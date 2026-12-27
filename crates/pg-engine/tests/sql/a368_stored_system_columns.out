@@ -1,0 +1,310 @@
+> CREATE SCHEMA sc
+-- CREATE SCHEMA
+
+> SET search_path = sc, public
+-- SET
+
+> CREATE TABLE sc_a (id int, s text)
+-- CREATE TABLE
+
+> CREATE TABLE sc_l (o oid, t text)
+-- CREATE TABLE
+
+> CREATE TABLE sc_p (k int, v int) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE sc_p1 PARTITION OF sc_p FOR VALUES IN (1)
+-- CREATE TABLE
+
+> CREATE TABLE sc_p2 PARTITION OF sc_p FOR VALUES IN (2)
+-- CREATE TABLE
+
+> INSERT INTO sc_a VALUES (1, 'a'), (2, 'b')
+-- INSERT 0 2
+
+> INSERT INTO sc_p VALUES (1, 1), (2, 2), (2, 3)
+-- INSERT 0 3
+
+> CREATE VIEW sc_v1 AS SELECT tableoid FROM sc_a
+-- CREATE VIEW
+
+> CREATE VIEW sc_v2 AS SELECT a.tableoid::regclass, count(*) FROM sc_a a GROUP BY a.tableoid
+-- CREATE VIEW
+
+> CREATE VIEW sc_v3 AS SELECT ctid, xmin, cmin, xmax, cmax, tableoid = 'sc_a'::regclass AS t FROM sc_a WHERE tableoid <> 0 ORDER BY tableoid
+-- CREATE VIEW
+
+> CREATE VIEW sc_v4 AS SELECT sc_p.tableoid::regclass, v FROM sc_p
+-- CREATE VIEW
+
+> CREATE VIEW sc_v5 AS SELECT x.tableoid AS q, y.tableoid::regclass AS r, y.id FROM sc_a x LEFT JOIN sc_a y ON x.tableoid = y.tableoid AND y.id = x.id + 1
+-- CREATE VIEW
+
+> CREATE VIEW sc_v6 AS SELECT id FROM sc_a WHERE EXISTS (SELECT 1 FROM sc_p WHERE sc_p.tableoid <> sc_a.tableoid)
+-- CREATE VIEW
+
+> CREATE VIEW sc_v7 AS SELECT * FROM (SELECT tableoid, id FROM sc_a) q JOIN sc_p ON q.tableoid <> sc_p.tableoid
+-- CREATE VIEW
+
+> CREATE VIEW sc_v8 AS SELECT tableoid::regclass, max(v) OVER (PARTITION BY tableoid ORDER BY v) FROM sc_p UNION ALL SELECT tableoid, 1 FROM sc_a
+-- CREATE VIEW
+
+> CREATE VIEW sc_v9 AS WITH c AS (SELECT tableoid t, * FROM sc_p) SELECT c.t::regclass, a.tableoid::regclass AS o, c.v, a.id FROM c, sc_a a, LATERAL (SELECT a.tableoid) l
+-- CREATE VIEW
+
+> CREATE FUNCTION sc_f1() RETURNS oid LANGUAGE sql BEGIN ATOMIC SELECT max(tableoid) FROM sc_a; END
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sc_f2() RETURNS SETOF oid LANGUAGE sql BEGIN ATOMIC UPDATE sc_a SET s = s || sc_a.tableoid::regclass FROM sc_p p WHERE p.tableoid <> sc_a.tableoid AND p.k = sc_a.id RETURNING p.tableoid; END
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sc_f3() RETURNS SETOF oid LANGUAGE sql BEGIN ATOMIC DELETE FROM sc_a WHERE tableoid = 0 RETURNING old.tableoid; INSERT INTO sc_a VALUES (9, 'z') RETURNING tableoid; END
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sc_f4() RETURNS regclass LANGUAGE sql RETURN (SELECT tableoid::regclass FROM sc_a LIMIT 1)
+-- CREATE FUNCTION
+
+> CREATE RULE sc_r AS ON DELETE TO sc_a DO ALSO INSERT INTO sc_l SELECT p.tableoid, old.s FROM sc_p2 p WHERE p.k = old.id
+-- CREATE RULE
+
+> CREATE POLICY sc_y1 ON sc_a USING (tableoid > 0)
+-- CREATE POLICY
+
+> CREATE POLICY sc_y2 ON sc_a USING (EXISTS (SELECT 1 FROM sc_l WHERE sc_l.o = sc_a.tableoid AND sc_l.tableoid > 0))
+-- CREATE POLICY
+
+> ALTER TABLE sc_a ADD CONSTRAINT sc_c CHECK (tableoid > 0)
+-- ALTER TABLE
+
+> SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname ~ '^sc_v[0-9]$' ORDER BY 1
+relname:name | pg_get_viewdef:text
+sc_v1 |  SELECT tableoid
+   FROM sc_a;
+sc_v2 |  SELECT (tableoid)::regclass AS tableoid,
+    count(*) AS count
+   FROM sc_a a
+  GROUP BY tableoid;
+sc_v3 |  SELECT ctid,
+    xmin,
+    cmin,
+    xmax,
+    cmax,
+    (tableoid = ('sc_a'::regclass)::oid) AS t
+   FROM sc_a
+  WHERE (tableoid <> (0)::oid)
+  ORDER BY tableoid;
+sc_v4 |  SELECT (tableoid)::regclass AS tableoid,
+    v
+   FROM sc_p;
+sc_v5 |  SELECT x.tableoid AS q,
+    (y.tableoid)::regclass AS r,
+    y.id
+   FROM (sc_a x
+     LEFT JOIN sc_a y ON (((x.tableoid = y.tableoid) AND (y.id = (x.id + 1)))));
+sc_v6 |  SELECT id
+   FROM sc_a
+  WHERE (EXISTS ( SELECT 1
+           FROM sc_p
+          WHERE (sc_p.tableoid <> sc_a.tableoid)));
+sc_v7 |  SELECT q.tableoid,
+    q.id,
+    sc_p.k,
+    sc_p.v
+   FROM (( SELECT sc_a.tableoid,
+            sc_a.id
+           FROM sc_a) q
+     JOIN sc_p ON ((q.tableoid <> sc_p.tableoid)));
+sc_v8 |  SELECT (sc_p.tableoid)::regclass AS tableoid,
+    max(sc_p.v) OVER (PARTITION BY sc_p.tableoid ORDER BY sc_p.v) AS max
+   FROM sc_p
+UNION ALL
+ SELECT sc_a.tableoid,
+    1 AS max
+   FROM sc_a;
+sc_v9 |  WITH c AS (
+         SELECT sc_p.tableoid AS t,
+            sc_p.k,
+            sc_p.v
+           FROM sc_p
+        )
+ SELECT (c.t)::regclass AS t,
+    (a.tableoid)::regclass AS o,
+    c.v,
+    a.id
+   FROM c,
+    sc_a a,
+    LATERAL ( SELECT a.tableoid) l;
+-- SELECT 9
+
+> SELECT relname, pg_get_viewdef(oid, true) FROM pg_class WHERE relname ~ '^sc_v[359]$' ORDER BY 1
+relname:name | pg_get_viewdef:text
+sc_v3 |  SELECT ctid,
+    xmin,
+    cmin,
+    xmax,
+    cmax,
+    tableoid = 'sc_a'::regclass::oid AS t
+   FROM sc_a
+  WHERE tableoid <> 0::oid
+  ORDER BY tableoid;
+sc_v5 |  SELECT x.tableoid AS q,
+    y.tableoid::regclass AS r,
+    y.id
+   FROM sc_a x
+     LEFT JOIN sc_a y ON x.tableoid = y.tableoid AND y.id = (x.id + 1);
+sc_v9 |  WITH c AS (
+         SELECT sc_p.tableoid AS t,
+            sc_p.k,
+            sc_p.v
+           FROM sc_p
+        )
+ SELECT c.t::regclass AS t,
+    a.tableoid::regclass AS o,
+    c.v,
+    a.id
+   FROM c,
+    sc_a a,
+    LATERAL ( SELECT a.tableoid) l;
+-- SELECT 3
+
+> SELECT proname, pg_get_function_sqlbody(oid) FROM pg_proc WHERE proname ~ '^sc_f[0-9]$' ORDER BY 1
+proname:name | pg_get_function_sqlbody:text
+sc_f1 | BEGIN ATOMIC
+ SELECT max(sc_a.tableoid) AS max
+    FROM sc_a;
+END
+sc_f2 | BEGIN ATOMIC
+ UPDATE sc_a SET s = (sc_a.s || (sc_a.tableoid)::regclass)
+    FROM sc_p p
+   WHERE ((p.tableoid <> sc_a.tableoid) AND (p.k = sc_a.id))
+   RETURNING p.tableoid;
+END
+sc_f3 | BEGIN ATOMIC
+ DELETE FROM sc_a
+   WHERE (sc_a.tableoid = (0)::oid)
+   RETURNING old.tableoid;
+ INSERT INTO sc_a (id, s)
+   VALUES (9, 'z'::text)
+   RETURNING sc_a.tableoid;
+END
+sc_f4 | RETURN (SELECT (sc_a.tableoid)::regclass AS tableoid FROM sc_a LIMIT 1)
+-- SELECT 4
+
+> SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'sc_r'
+pg_get_ruledef:text
+CREATE RULE sc_r AS
+    ON DELETE TO sc.sc_a DO  INSERT INTO sc_l (o, t)  SELECT p.tableoid,
+            old.s
+           FROM sc_p2 p
+          WHERE (p.k = old.id);
+-- SELECT 1
+
+> SELECT polname, pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polname ~ '^sc_' ORDER BY 1
+polname:name | pg_get_expr:text
+sc_y1 | (tableoid > (0)::oid)
+sc_y2 | (EXISTS ( SELECT 1
+   FROM sc_l
+  WHERE ((sc_l.o = sc_a.tableoid) AND (sc_l.tableoid > (0)::oid))))
+-- SELECT 2
+
+> SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'sc_c'
+pg_get_constraintdef:text
+CHECK ((tableoid > (0)::oid))
+-- SELECT 1
+
+> CREATE SCHEMA sd
+-- CREATE SCHEMA
+
+> SET search_path = sd, sc, public
+-- SET
+
+> DO $$ DECLARE r record; BEGIN FOR r IN SELECT relname, pg_get_viewdef(oid) AS d FROM pg_class WHERE relname ~ '^sc_v[0-9]$' AND relnamespace = 'sc'::regnamespace ORDER BY 1 LOOP EXECUTE format('CREATE VIEW sd.%I AS %s', r.relname, r.d); END LOOP; END $$
+-- DO
+
+> SELECT a.relname, pg_get_viewdef(a.oid) = pg_get_viewdef(b.oid) AS same FROM pg_class a JOIN pg_class b USING (relname) WHERE a.relname ~ '^sc_v[0-9]$' AND a.relnamespace = 'sc'::regnamespace AND b.relnamespace = 'sd'::regnamespace ORDER BY 1
+relname:name | same:bool
+sc_v1 | t
+sc_v2 | t
+sc_v3 | t
+sc_v4 | t
+sc_v5 | t
+sc_v6 | t
+sc_v7 | t
+sc_v8 | t
+sc_v9 | t
+-- SELECT 9
+
+> SELECT * FROM sd.sc_v2
+tableoid:regclass | count:int8
+sc_a | 2
+-- SELECT 1
+
+> SELECT * FROM sd.sc_v4 ORDER BY v
+tableoid:regclass | v:int4
+sc_p1 | 1
+sc_p2 | 2
+sc_p2 | 3
+-- SELECT 3
+
+> SELECT r, id FROM sd.sc_v5 ORDER BY id
+r:regclass | id:int4
+sc_a | 2
+NULL | NULL
+-- SELECT 2
+
+> SELECT * FROM sd.sc_v6 ORDER BY id
+id:int4
+1
+2
+-- SELECT 2
+
+> SELECT * FROM sd.sc_v8 ORDER BY 2, 1::text
+tableoid:regclass | max:int4
+sc_p1 | 1
+sc_a | 1
+sc_a | 1
+sc_p2 | 2
+sc_p2 | 3
+-- SELECT 5
+
+> SELECT * FROM sd.sc_v9 ORDER BY v, id
+t:regclass | o:regclass | v:int4 | id:int4
+sc_p1 | sc_a | 1 | 1
+sc_p1 | sc_a | 1 | 2
+sc_p2 | sc_a | 2 | 1
+sc_p2 | sc_a | 2 | 2
+sc_p2 | sc_a | 3 | 1
+sc_p2 | sc_a | 3 | 2
+-- SELECT 6
+
+> SELECT sc_f1()::regclass, sc_f4()
+sc_f1:regclass | sc_f4:regclass
+sc_a | sc_a
+-- SELECT 1
+
+> SELECT sc_f2()::regclass
+sc_f2:regclass
+sc_p1
+sc_p2
+-- SELECT 2
+
+> SELECT sc_f3()::regclass
+sc_f3:regclass
+sc_a
+-- SELECT 1
+
+> DELETE FROM sc_a WHERE id = 2
+-- DELETE 1
+
+> SELECT o::regclass, t FROM sc_l ORDER BY 1::text
+o:regclass | t:text
+sc_p2 | bsc_a
+sc_p2 | bsc_a
+-- SELECT 2
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP SCHEMA sc, sd CASCADE
+-- DROP SCHEMA
+

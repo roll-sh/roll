@@ -50715,3 +50715,7 @@ type, record, where the other path makes a row of the OUT parameters (get_expr_r
 `o.total > ALL (SELECT f.v FROM f WHERE f.user_id = u.id)`, inside a sub-select of u, read f for each o. 18.6 puts a Material on a sub-select that takes nothing of its own level's row (build_subplan, no parParam), so f is read once for each u. `ExecCtx::any_kept` (it was `any_hashed`, a368-37) keeps the rows of every ANY and ALL of
 that kind, as a set where the operator and type allow it, else as they are; several columns and numeric too. Not under EXPLAIN ANALYZE, which counts the runs. **Open**: the rows are read to the end where 18.6's Material reads as far as the first that decides (a division by zero in a later row is raised by ours only). Golden
 `a368_all_around`.
+
+## tableoid and the other system columns in a stored rule, body or policy are written back by name (agent 368, cand/a368-43, 2026-12-28)
+
+`CREATE RULE .. SELECT p.tableoid FROM p` came back from pg_get_ruledef as `SELECT '20699'::oid AS tableoid`, without an error: pg_dump restored one of another number. (Views, policies with a sub-select and RETURNING's old and new rows had it from a367-57.) The printer's binder asks for system columns as the run does (`want_sys`). Golden `a368_stored_system_columns`. **Open**: tableoid of a system catalog (`SELECT tableoid FROM pg_class`), which has no such columns here.
