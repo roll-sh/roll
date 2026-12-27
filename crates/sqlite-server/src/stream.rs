@@ -373,6 +373,13 @@ pub fn both(a: Option<Hold>, b: Option<Hold>) -> Option<Hold> {
     }
 }
 
+/// Whether SQL is a SELECT for certain. (After WITH it may also write.)
+fn selects(sql: &str) -> bool {
+    let begins = |word: &str| sql.trim_start().get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    let writes = || ["insert", "update", "delete", "replace"].iter().any(|w| sql.as_bytes().windows(w.len()).any(|s| s.eq_ignore_ascii_case(w.as_bytes())));
+    begins("select") || begins("with") && !writes()
+}
+
 /// What the result of a step takes besides its rows.
 const STEP: usize = 256;
 
@@ -390,8 +397,7 @@ pub struct Run {
 
 impl Run {
     pub fn new(batch: Batch) -> Self {
-        let selects = |s: &Step| s.asked.sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select"));
-        Run { only_reads: batch.steps.iter().all(selects), steps: batch.steps.into(), ended: vec![], running: None, ready: VecDeque::new(), failed: false }
+        Run { only_reads: batch.steps.iter().all(|s| selects(&s.asked.sql)), steps: batch.steps.into(), ended: vec![], running: None, ready: VecDeque::new(), failed: false }
     }
 
     /// Its steps, before it runs.

@@ -147,7 +147,6 @@ async fn a_client_that_pauses_goes_on() {
     };
     let left = async |sql: &[&str]| pipeline(at, &J::Null, sql.iter().map(|sql| execute(sql)).collect()).await["baton"].clone();
     let long = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 200) SELECT printf('%01000d', i) FROM s";
-    let long = format!("SELECT * FROM ({long})");
     let two = ["INSERT INTO t VALUES (1), (2)", "INSERT INTO t VALUES (3)"];
     let goes_on = [
         (left(&["SELECT * FROM t"]).await, [0, 0, 0]),
@@ -155,7 +154,7 @@ async fn a_client_that_pauses_goes_on() {
         (left(&two).await, [3, 1, 3]),
         (cursor(&left(&["BEGIN", two[0]]).await, &["COMMIT", "SELECT 1"]).await, [5, 2, 2]),
         // (Its name was said when it had only begun.)
-        (cursor(&left(&["DELETE FROM t WHERE n = 3"]).await, &[&long, "SELECT 1"]).await, [0, 1, 1]),
+        (cursor(&left(&["DELETE FROM t WHERE n = 3"]).await, &[long, "SELECT 1"]).await, [0, 1, 1]),
     ];
     let is_over = [
         left(&["BEGIN"]).await,
@@ -169,7 +168,8 @@ async fn a_client_that_pauses_goes_on() {
         cursor(&J::Null, &["PRAGMA foreign_keys = OFF", "SELECT 1"]).await,
         cursor(&J::Null, &["BEGIN", "SELECT 1"]).await,
         // (Its name was said before its second step ran.)
-        cursor(&J::Null, &[&long, "PRAGMA foreign_keys = OFF"]).await,
+        cursor(&J::Null, &[long, "PRAGMA foreign_keys = OFF"]).await,
+        cursor(&J::Null, &[long, "WITH a AS (SELECT 1) INSERT INTO t SELECT 5 FROM a"]).await,
         pipeline(at, &J::Null, json!([{ "type": "store_sql", "sql_id": 1, "sql": "SELECT 1" }])).await["baton"].clone(),
     ];
     tokio::time::sleep(Duration::from_millis(1500)).await;
