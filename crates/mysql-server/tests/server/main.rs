@@ -7,6 +7,7 @@ mod asleep;
 mod clients;
 mod commands;
 mod compressed;
+mod halfway;
 mod hostile;
 mod login;
 mod real;
