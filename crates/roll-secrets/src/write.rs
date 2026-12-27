@@ -934,7 +934,9 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
                 match &cur {
                     None => what.push("added".to_string()),
                     Some(cur) => {
-                        if cur.fp != fp {
+                        // Going back to another version of a sensitive value is always a change.
+                        let back = via == Via::Rollback && value.is_some() && (names::sensitive(&cur.tags) || names::sensitive(&tags_now));
+                        if cur.fp != fp || back {
                             what.push("changed".into());
                         }
                         if cur.comment != comment_now {
@@ -1190,6 +1192,9 @@ fn tag_change(at: &Scope<'_>, key: &str, cur: Option<&[String]>, new: &[String],
     Ok(added.chain(before.difference(&after).map(|t| format!("{key} no longer opted in for {t}{by}"))).collect())
 }
 
+/// The tags each shared key has now, by folder and key.
+type TagsNow = BTreeMap<(String, String), Vec<String>>;
+
 /// A folder, key and version that held a credential.
 pub(crate) type Held = (String, String, i64);
 
@@ -1206,16 +1211,27 @@ pub(crate) fn retire(c: &Conn<'_>, env: &EnvRow, link: &Link, (handle, homed): (
     Ok(())
 }
 
+/// Moved keys one summary names at most.
+const MOVES_NAMED: usize = 10;
+
+/// What a change did, for its log line: counts, and which keys moved. Never a value, nor a folder
+/// (the line is read by who may not read the one a key went to; the change itself has it).
 pub(crate) fn summarize<D: std::borrow::Borrow<ItemDiff>>(diffs: &[D]) -> String {
     let diffs: Vec<&ItemDiff> = diffs.iter().map(std::borrow::Borrow::borrow).collect();
     let count = |w: &str| diffs.iter().filter(|d| d.what.first().map(String::as_str) == Some(w)).count();
     let (added, deleted) = (count("added"), count("deleted"));
-    let changed = diffs.len() - added - deleted;
+    let moves: Vec<&str> = diffs.iter().filter(|d| d.what.first().is_some_and(|w| w.starts_with("moved from "))).map(|d| d.key.as_str()).collect();
+    let changed = diffs.len() - added - deleted - moves.len();
     let mut parts = vec![];
     for (n, w) in [(added, "added"), (changed, "changed"), (deleted, "deleted")] {
         if n > 0 {
             parts.push(format!("{n} {w}"));
         }
+    }
+    if !moves.is_empty() {
+        let more = moves.len().saturating_sub(MOVES_NAMED);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        parts.push(format!("{} moved ({}{more})", moves.len(), moves[..moves.len().min(MOVES_NAMED)].join(", ")));
     }
     if parts.is_empty() { "no changes".into() } else { parts.join(", ") }
 }
@@ -1929,38 +1945,41 @@ impl Secrets {
                 return Err(Error::Forbidden(format!("this token may not change {} in {env}: it reaches only some keys", outside.join(", "))));
             }
         }
-        for i in items {
-            let at = Scope::at(project, env, &i.path).key(&i.key);
-            match &i.action {
-                ItemAction::Delete { .. } => caller.need(takes(i, caller), &at)?,
-                // Taken from one folder and written in another: write and delete where it is, write
-                // where it goes.
-                ItemAction::Move { from, replace } => {
-                    // Moving a value copies it where it goes: as a reveal then a set would, it needs
-                    // `reveal` where it is, so write and delete never add up to reading it.
-                    let there = Scope::at(project, env, from).key(&i.key);
-                    caller.need(Action::Reveal, &there)?;
-                    caller.need(Action::Write, &there)?;
-                    caller.need(Action::Delete, &there)?;
-                    caller.need(Action::Write, &at)?;
-                    if *replace {
-                        caller.need(Action::Delete, &at)?;
-                    }
+        items.iter().try_for_each(|i| self.check_item(project, env, i, caller))
+    }
+
+    /// One item of [`Self::check_items`].
+    fn check_item(&self, project: &str, env: &str, i: &Item, caller: &Caller) -> Result<()> {
+        let at = Scope::at(project, env, &i.path).key(&i.key);
+        match &i.action {
+            ItemAction::Delete { .. } => caller.need(takes(i, caller), &at)?,
+            // Taken from one folder and written in another: write and delete where it is, write
+            // where it goes.
+            ItemAction::Move { from, replace } => {
+                // Moving a value copies it where it goes: as a reveal then a set would, it needs
+                // `reveal` where it is, so write and delete never add up to reading it.
+                let there = Scope::at(project, env, from).key(&i.key);
+                caller.need(Action::Reveal, &there)?;
+                caller.need(Action::Write, &there)?;
+                caller.need(Action::Delete, &there)?;
+                caller.need(Action::Write, &at)?;
+                if *replace {
+                    caller.need(Action::Delete, &at)?;
                 }
-                ItemAction::Set { link, value, .. } => {
-                    caller.need(Action::Write, &at)?;
-                    if matches!(link, Some(Some(_))) {
-                        caller.need(Action::Admin, &at)?;
-                    }
-                    let refs = value.as_ref().map(|v| crate::refs::refs(v.expose())).unwrap_or_default();
-                    if crate::refs::folders(&refs) > crate::refs::FOLDERS_MAX {
-                        return Err(Error::BadRequest(format!("{} references more than {} folders: a value may reference at most {}", i.key, crate::refs::FOLDERS_MAX, crate::refs::FOLDERS_MAX)));
-                    }
-                    for r in refs {
-                        let Some(e) = r.env.as_deref().filter(|e| *e != env || r.path != i.path) else { continue };
-                        if !caller.allows(Action::Reveal, &Scope::at(project, e, &r.path).key(&r.key)) {
-                            return Err(Error::Forbidden(format!("{} references {}, which you may not reveal: everyone who reads {env} would read it", i.key, r.display())));
-                        }
+            }
+            ItemAction::Set { link, value, .. } => {
+                caller.need(Action::Write, &at)?;
+                if matches!(link, Some(Some(_))) {
+                    caller.need(Action::Admin, &at)?;
+                }
+                let refs = value.as_ref().map(|v| crate::refs::refs(v.expose())).unwrap_or_default();
+                if crate::refs::folders(&refs) > crate::refs::FOLDERS_MAX {
+                    return Err(Error::BadRequest(format!("{} references more than {} folders: a value may reference at most {}", i.key, crate::refs::FOLDERS_MAX, crate::refs::FOLDERS_MAX)));
+                }
+                for r in refs {
+                    let Some(e) = r.env.as_deref().filter(|e| *e != env || r.path != i.path) else { continue };
+                    if !caller.allows(Action::Reveal, &Scope::at(project, e, &r.path).key(&r.key)) {
+                        return Err(Error::Forbidden(format!("{} references {}, which you may not reveal: everyone who reads {env} would read it", i.key, r.display())));
                     }
                 }
             }
@@ -2134,7 +2153,7 @@ impl Secrets {
         let dek = self.project(project)?;
         let mut purged: Vec<String> = vec![];
         let mut tagged: Vec<String> = vec![];
-        let (target, items) = self.db.read(|c| {
+        let (target, items, tags_now) = self.db.read(|c| {
             purged.clear();
             tagged.clear();
             let env = envs::by_slug(c, project, slug)?;
@@ -2144,12 +2163,12 @@ impl Secrets {
                 _ => return Err(Error::BadRequest("rollback takes to (a change) or at (a time)".into())),
             };
             let state = state_at(c, &env.id, target)?;
-            // (path, key, owner, fp, comment, tags, link, expires_at) of every key now.
+            // (path, key, owner, fp, comment, tags, link, expires_at, version, id) of every key now.
             #[allow(clippy::type_complexity)]
-            let now: Vec<(String, String, String, String, String, String, Option<String>, Option<i64>)> = c.query(
-                "SELECT path, key, owner, fp, comment, tags, link, expires_at FROM secrets WHERE env_id = ?",
+            let now: Vec<(String, String, String, String, String, String, Option<String>, Option<i64>, i64, String)> = c.query(
+                "SELECT path, key, owner, fp, comment, tags, link, expires_at, version, id FROM secrets WHERE env_id = ?",
                 [&env.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
             )?;
             let mut items = vec![];
             // The shared keys and the caller's own personal values, nobody else's: a personal
@@ -2163,7 +2182,17 @@ impl Secrets {
                 let then: Vec<String> = from_json(&v.tags);
                 let tags = if v.closed { names::with_sensitive(&then) } else { then.clone() };
                 let tags_json = json(&tags);
-                let same = now.iter().any(|n| n.0 == v.path && n.1 == v.key && n.2 == v.owner && n.3 == v.fp && n.4 == v.comment && n.5 == tags_json && n.6 == v.link && n.7 == v.expires_at);
+                let link: Option<Link> = v.link.as_deref().and_then(|l| serde_json::from_str(l).ok());
+                // A managed link keeps the credential it has now and that one's end, so another one
+                // since is no difference.
+                let managed = link.as_ref().is_some_and(|l| l.mode == Mode::Managed);
+                // A sensitive value is the same while it's the same version of the same secret. Another
+                // secret moved over it can have its version, never its id.
+                let open = |now: &str| !names::sensitive(&tags) && !names::sensitive(&from_json::<Vec<String>>(now));
+                let alike = |fp: &str, id: &str, version: i64, now: &str| fp == v.fp && ((id, version) == (v.secret_id.as_str(), v.version) || open(now));
+                let same = now.iter().any(|n| {
+                    (&n.0, &n.1, &n.2) == (&v.path, &v.key, &v.owner) && (managed || alike(&n.3, &n.9, n.8, &n.5) && n.7 == v.expires_at) && n.4 == v.comment && n.5 == tags_json && n.6 == v.link
+                });
                 if same {
                     continue;
                 }
@@ -2175,7 +2204,6 @@ impl Secrets {
                 if tags != then {
                     tagged.push(v.key.clone());
                 }
-                let link: Option<Link> = v.link.as_deref().and_then(|l| serde_json::from_str(l).ok());
                 // A managed credential isn't rolled back: the old one was retired (and revoked)
                 // when it rotated. The link comes back; the current credential stays, or a new one
                 // is issued.
@@ -2184,11 +2212,19 @@ impl Secrets {
                     (Some(ct), _) => Some(dek.open(&value_aad(project, &v.secret_id, v.version), ct)?),
                     (None, _) => None,
                 };
+                // Its link or value is still what it was then: only its note, tags or end go back.
+                // That's a write, where bringing a link back is linking.
+                let there = now.iter().find(|n| n.0 == v.path && n.1 == v.key && n.2 == v.owner).filter(|n| n.6 == v.link);
+                let (value, link) = match (link.is_some(), there) {
+                    (true, Some(_)) => (None, None),
+                    (false, Some(n)) if alike(&n.3, &n.9, n.8, &n.5) => (None, None),
+                    _ => (value, Some(link)),
+                };
                 items.push(Item {
                     path: v.path.clone(),
                     key: v.key.clone(),
                     owner: v.owner.clone(),
-                    action: ItemAction::Set { value, comment: Some(v.comment.clone()), tags: Some(tags), link: Some(link), link_state: None, expires_at: Some(v.expires_at) },
+                    action: ItemAction::Set { value, comment: Some(v.comment.clone()), tags: Some(tags), link, link_state: None, expires_at: (!managed).then_some(v.expires_at) },
                 });
             }
             for n in now.iter().filter(|n| !theirs(&n.2)) {
@@ -2196,11 +2232,18 @@ impl Secrets {
                     items.push(Item { path: n.0.clone(), key: n.1.clone(), owner: n.2.clone(), action: ItemAction::Delete { retire_now: false } });
                 }
             }
-            Ok((target, items))
+            let tags_now: TagsNow = now.iter().filter(|n| n.2.is_empty()).map(|n| ((n.0.clone(), n.1.clone()), from_json(&n.5))).collect();
+            Ok((target, items, tags_now))
         })?;
         caller.kept_items(project, slug, &items)?;
+        self.check_back(project, slug, target, &items, &tags_now, caller)?;
         let message = r.message.unwrap_or_else(|| format!("rolled back to #{target}"));
         names::message(&message)?;
+        let left: Vec<String> = purged.iter().map(|k| format!("{k}'s value at #{target} was purged: it stays as it is now")).collect();
+        // Nothing differs: nothing to write, to approve or to log.
+        if items.is_empty() {
+            return Ok(Applied { change: None, items: vec![], warnings: left, request: None, pending: None });
+        }
         // A bypass that skips a gate is audited in the change's own transaction (as applying a
         // request without approval is): both or neither.
         let paths: Vec<String> = items.iter().flat_map(Item::paths).map(String::from).collect();
@@ -2213,9 +2256,49 @@ impl Secrets {
             Ok(())
         };
         let mut res = self.commit_then(project, slug, items, &[], Via::Rollback, &message, None, r.bypass, caller, &bypassed)?;
-        res.warnings.extend(purged.iter().map(|k| format!("{k}'s value at #{target} was purged: it stays as it is now")));
+        res.warnings.extend(left);
         res.warnings.extend(tagged.iter().map(|k| format!("{k} was made sensitive after #{target}: it stays sensitive")));
         Ok(res)
+    }
+
+    /// A rollback does nothing its caller may not do by hand: each item is asked as its own write
+    /// would be, all of them before anything is written, and one refused refuses the whole. The
+    /// refusal names each key they may see with what it takes, and counts the rest. Their own
+    /// personal values are theirs to take back.
+    fn check_back(&self, project: &str, env: &str, target: i64, items: &[Item], tags_now: &TagsNow, caller: &Caller) -> Result<()> {
+        const NAMED: usize = 20;
+        let (mut named, mut rest) = (vec![], 0);
+        for i in items.iter().filter(|i| i.owner.is_empty()) {
+            let at = Scope::at(project, env, &i.path).key(&i.key);
+            let asked = self.check_item(project, env, i, caller).and_then(|()| match &i.action {
+                ItemAction::Set { tags: Some(new), .. } => tag_change(&at, &i.key, tags_now.get(&(i.path.clone(), i.key.clone())).map(Vec::as_slice), new, caller, None).map(drop),
+                _ => Ok(()),
+            });
+            match asked {
+                Ok(()) => continue,
+                Err(Error::Forbidden(_)) => {}
+                Err(e) => return Err(e),
+            }
+            if named.len() == NAMED || !caller.allows(Action::Read, &at) {
+                rest += 1;
+                continue;
+            }
+            let takes = match &i.action {
+                ItemAction::Delete { .. } => "delete",
+                _ if !caller.allows(Action::Write, &at) => "write",
+                ItemAction::Set { link: Some(Some(_)), .. } if !caller.allows(Action::Admin, &at) => "admin, to link it again",
+                ItemAction::Set { value: Some(v), .. } if !crate::refs::refs(v.expose()).is_empty() => "reveal, on what its value references",
+                _ => "admin, for its tags",
+            };
+            named.push(if i.path == "/" { format!("{} ({takes})", i.key) } else { format!("{}/{} ({takes})", i.path, i.key) });
+        }
+        let what = match (named.is_empty(), rest) {
+            (true, 0) => return Ok(()),
+            (true, n) => format!("{} an admin has to do", plural(n, "key")),
+            (false, 0) => named.join(", "),
+            (false, n) => format!("{} and {n} more an admin has to do", named.join(", ")),
+        };
+        Err(Error::Forbidden(format!("going back to #{target} takes more than you may do in {env}: {what}. Nothing was changed")))
     }
 
     /// Copy keys from environment `from` into `to` (values, comments, tags, links) as one
@@ -2232,7 +2315,7 @@ impl Secrets {
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));
         }
-        let Promotion { items, stamps, versions, sources } = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        let Promotion { items, stamps, versions, sources, copies, copied, guarded } = self.promotion(project, from, to, &path, p.keys.as_deref(), p.expect.is_some(), caller)?;
         if let Some(expect) = &p.expect
             && *expect != stamps
         {
@@ -2251,31 +2334,40 @@ impl Secrets {
         for (env, l) in &lasting {
             caller.need_lasting_unspent(&Scope::env(project, env).takes(Takes::Nothing), PROMOTE_GATED, l.clone())?;
         }
-        let approvals = |c: &Conn<'_>, now: i64| -> Result<()> {
-            let Some(g) = caller.reveal_gate() else { return Ok(()) };
-            for (env, l) in &lasting {
-                g.lasting_in(c, caller, project, &crate::reveal_requests::Lasting { environment: env.clone(), ..l.clone() }, now)?.not_kept();
+        // And whoever reads `to` may read the values there afterwards, so the copy is a read of them
+        // in `from` too, recorded there with it: never a way to take them that the record misses.
+        // Where nothing changes, or a request that already waits is the answer, nothing is copied.
+        let (keys, rows): (Vec<String>, Vec<(String, String)>) = copied.into_iter().map(|(key, id)| (key, (id, project.to_string()))).unzip();
+        let took = std::cell::Cell::new(false);
+        let taken = |c: &Conn<'_>, copies: bool, now: i64| -> Result<()> {
+            if let Some(g) = caller.reveal_gate() {
+                for (env, l) in &lasting {
+                    g.lasting_in(c, caller, project, &crate::reveal_requests::Lasting { environment: env.clone(), ..l.clone() }, now)?.not_kept();
+                }
             }
+            if copies && !keys.is_empty() {
+                audit::record(c, self.keys()?, project, caller, "secrets.export", Some(from), Some(&path), &keys, &format!("copied {} to {to}", plural(keys.len(), "value")), now)?;
+            }
+            took.set(copies);
             Ok(())
         };
+        let read = || if took.get() { self.note_read(project, &rows, caller) };
         let message = p.message.unwrap_or_else(|| format!("promoted {} from {from}", plural(items.len(), "key")));
         names::message(&message)?;
         // Into a protected environment, or a folder with a change policy, a promotion is a change
         // request with the values in it.
-        let guarded = self.db.read(|c| {
-            let env = envs::by_slug(c, project, to)?;
-            let paths: Vec<&str> = items.iter().flat_map(Item::paths).collect();
-            Ok::<_, Error>(env.needs_request() || !crate::folder_policy::covering(c, &env.id, &paths)?.is_empty())
-        })?;
         if guarded {
             if items.is_empty() {
                 return Ok(Applied { change: None, items: vec![], warnings: vec![], request: None, pending: None });
             }
             let now = self.db.now_ms()?;
-            let request = self.open_request_hooked(project, to, &path, message, items, &versions, None, caller, &|c, _| approvals(c, now))?;
+            let request = self.open_request_hooked(project, to, &path, message, items, &versions, None, &copies, caller, &|c, _| taken(c, true, now))?;
+            read();
             return Ok(Applied { change: None, items: vec![], warnings: vec![], request: Some(request), pending: None });
         }
-        self.commit_then(project, to, items, &versions, Via::Promote, &message, None, false, caller, &|c, _, _, now| approvals(c, now))
+        let applied = self.commit_then(project, to, items, &versions, Via::Promote, &message, None, false, caller, &|c, _, change, now| taken(c, change.keys > 0, now))?;
+        read();
+        Ok(applied)
     }
 
     /// A person whose reveals wait in `from` (docs/secrets.md, "Approved reveals") never copies its
@@ -2320,19 +2412,14 @@ impl Secrets {
         if from == to {
             return Err(Error::BadRequest("promote copies between two environments".into()));
         }
-        let Promotion { items, stamps, sources, .. } = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        let Promotion { items, stamps, sources, guarded, .. } = self.promotion(project, from, to, &path, p.keys.as_deref(), true, caller)?;
         for (env, l) in self.promote_approvals(project, from, to, &path, p.keys.as_deref(), gated, &sources, caller)? {
             caller.need_lasting_unspent(&Scope::env(project, &env).takes(Takes::Nothing), PROMOTE_GATED, l)?;
         }
         let dek = self.project(project)?;
         let target = self.view(project, to, &path, caller, true, Action::Read)?;
         let to_link = |key: &str| target.iter().find(|t| t.row.owner.is_empty() && t.row.key == key).and_then(|t| t.row.link.clone());
-        let (diff, request) = self.db.read(|c| {
-            let env = envs::by_slug(c, project, to)?;
-            let paths: Vec<&str> = items.iter().flat_map(Item::paths).collect();
-            let request = env.needs_request() || !crate::folder_policy::covering(c, &env.id, &paths)?.is_empty();
-            Ok::<_, Error>((crate::requests::plan(c, &dek, &env, &items)?, request))
-        })?;
+        let diff = self.db.read(|c| crate::requests::plan(c, &dek, &envs::by_slug(c, project, to)?, &items, guarded, caller))?;
         let rows = diff
             .into_iter()
             .map(|d| {
@@ -2345,7 +2432,7 @@ impl Secrets {
                 PromoteRow { item: d.seen_by(caller, project, to, false), per_environment, source_stamp }
             })
             .collect();
-        Ok(PromotePlan { from: from.into(), to: to.into(), path, request, rows })
+        Ok(PromotePlan { from: from.into(), to: to.into(), path, request: guarded, rows })
     }
 
     /// The lasting approvals a promote needs (docs/secrets.md, "Approved reveals", "Copies out of
@@ -2368,11 +2455,15 @@ impl Secrets {
         Ok(out)
     }
 
-    /// The items that make `to` match `from` for `keys` (default: every key that differs), and each
-    /// one's source stamp ([`PromoteRow::source_stamp`]): a digest of the row's id and version (a
-    /// new value is a new version), comment, tags, link and expiry, never of a value or a
-    /// fingerprint.
-    pub(crate) fn promotion(&self, project: &str, from: &str, to: &str, path: &str, keys: Option<&[String]>, caller: &Caller) -> Result<Promotion> {
+    /// The items that make `to` match `from` for `keys` (default: every key that differs; in
+    /// what's `planned`, which is a dry run or the promote of what one showed, also a sensitive one
+    /// and any the caller can't see). Where a promote opens a request, others read its list of keys,
+    /// so there it's every key but what an applied promote brought and nothing changed since,
+    /// named or not, whoever asks: told from versions, never from a value. With each one's source stamp
+    /// ([`PromoteRow::source_stamp`]): a digest of the row's id and version (a new value is a new
+    /// version), comment, tags, link and expiry, never of a value or a fingerprint.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn promotion(&self, project: &str, from: &str, to: &str, path: &str, keys: Option<&[String]>, planned: bool, caller: &Caller) -> Result<Promotion> {
         let dek = self.project(project)?;
         // As the caller: what shows through the source's imports and base is only what it may read.
         let source = self.view(project, from, path, caller, true, Action::Reveal)?;
@@ -2381,10 +2472,18 @@ impl Secrets {
         if to_env.kind == envs::Kind::Ephemeral {
             return Err(Error::BadRequest("an ephemeral environment isn't a promotion target".into()));
         }
+        let (guarded, brought) = self.db.read(|c| {
+            let guarded = to_env.needs_request() || !crate::folder_policy::covering(c, &to_env.id, &[path])?.is_empty();
+            Ok::<_, Error>((guarded, if guarded { crate::requests::brought(c, &to_env.id, path)? } else { BTreeSet::new() }))
+        })?;
+        let planned = planned || guarded;
         let mut items = vec![];
         let mut stamps = BTreeMap::new();
         let mut versions = Vec::new();
         let mut sources = Sources::new();
+        let mut copies = BTreeMap::new();
+        let mut copied = vec![];
+        let mut done = BTreeSet::new();
         let shared: std::collections::HashMap<&str, &crate::read::Entry> = target.iter().filter(|t| t.row.owner.is_empty()).map(|t| (t.row.key.as_str(), t)).collect();
         let wanted: Option<BTreeSet<&str>> = keys.map(|k| k.iter().map(String::as_str).collect());
         // What a guardrail keeps of what shows through there: refused when it's asked for by name,
@@ -2409,10 +2508,21 @@ impl Secrets {
             // it inherits or imports gets a row of its own, without the source's opt-ins.
             let own = t.filter(|t| t.source == crate::read::Source::Own).map_or(&[][..], |t| t.row.tags.as_slice());
             let tags = names::carried_tags(&e.row.tags, own);
-            if keys.is_none() && t.is_some_and(|t| t.row.fp == e.row.fp && t.row.comment == e.row.comment && t.row.tags == tags && t.row.expires_at == e.row.expires_at) {
+            let copy = format!("{}@{}", e.row.id, e.row.version);
+            let there = brought.contains(&(e.row.key.clone(), copy.clone()));
+            let same = |t: &crate::read::Entry| {
+                // A managed link's value isn't copied: the target is issued its own.
+                let sends = e.row.value.is_some() && e.row.link.as_ref().is_none_or(|l| l.mode != Mode::Managed);
+                let sensitive = !caller.runtime && (names::sensitive(&t.row.tags) || names::sensitive(&tags));
+                let unseen = sends && planned && (guarded || sensitive || !caller.sees_key(project, &t.env, &t.row.path, &t.row.key, false));
+                if unseen { there } else { t.row.fp == e.row.fp }
+            };
+            if (keys.is_none() || there) && t.is_some_and(|t| same(t) && t.row.comment == e.row.comment && t.row.tags == tags && t.row.expires_at == e.row.expires_at) {
+                done.insert(e.row.key.clone());
                 continue;
             }
             let link = e.row.link.clone();
+            copies.insert(e.row.key.clone(), copy);
             let (paths, theirs) = sources.entry(e.env.clone()).or_default();
             paths.insert(e.row.path.clone());
             theirs.insert(e.row.key.clone());
@@ -2420,11 +2530,14 @@ impl Secrets {
             let target_own = t.filter(|t| t.source == crate::read::Source::Own).map(|t| (t.row.id.clone(), t.row.version));
             versions.push((items.len(), target_own.as_ref().map_or(0, |(_, v)| *v)));
             stamps.insert(e.row.key.clone(), stamp(&serde_json::json!([e.row.id, e.row.version, e.row.comment, tags, link, e.row.expires_at, target_own])));
-            let value = match (&link, &e.row.value) {
-                (Some(l), _) if l.mode == Mode::Managed => None,
-                (_, Some(ct)) => Some(dek.open(&value_aad(project, &e.row.id, e.row.version), ct)?),
+            let managed = link.as_ref().is_some_and(|l| l.mode == Mode::Managed);
+            let value = match &e.row.value {
+                Some(ct) if !managed => Some(dek.open(&value_aad(project, &e.row.id, e.row.version), ct)?),
                 _ => None,
             };
+            if !managed {
+                copied.push((e.row.key.clone(), e.row.id.clone()));
+            }
             items.push(Item {
                 path: path.to_string(),
                 key: e.row.key.clone(),
@@ -2433,11 +2546,21 @@ impl Secrets {
             });
         }
         if let Some(keys) = keys
-            && let Some(k) = keys.iter().find(|k| !items.iter().any(|i| &i.key == *k))
+            && let Some(k) = keys.iter().find(|k| !done.contains(*k) && !items.iter().any(|i| &i.key == *k))
         {
             return Err(Error::NotFound(format!("no secret {k} in {from}:{path}")));
         }
-        Ok(Promotion { items, stamps, versions, sources })
+        // What a plan leaves out (a managed link on both sides) isn't stamped either: sending back
+        // every stamp it showed is the plan.
+        if planned && keys.is_none() {
+            let shown: BTreeSet<String> = self.db.read(|c| crate::requests::plan(c, &dek, &to_env, &items, guarded, caller))?.into_iter().map(|d| d.key).collect();
+            stamps.retain(|k, _| shown.contains(k));
+            copies.retain(|k, _| shown.contains(k));
+            copied.retain(|(k, _)| shown.contains(k));
+            let (kept, there): (Vec<Item>, Vec<i64>) = items.into_iter().zip(versions).filter(|(i, _)| shown.contains(&i.key)).map(|(i, (_, v))| (i, v)).unzip();
+            (items, versions) = (kept, there.into_iter().enumerate().collect());
+        }
+        Ok(Promotion { items, stamps, versions, sources, copies, copied, guarded })
     }
 
     pub fn changes(&self, project: &str, slug: &str, before: Option<i64>, limit: Option<i64>, caller: &Caller) -> Result<Vec<Change>> {
@@ -2640,12 +2763,18 @@ const PROMOTE_GATED: &str = "promoting values that wait on approval into another
 
 /// What a promotion writes ([`Secrets::promotion`]): its items, each key's stamp (its source row
 /// and the target's own row, as they were read), the target's own version under each item (0:
-/// none) for the write to check again, and where the copied values live.
+/// none) for the write to check again, where the copied values live, the row each key is a copy of
+/// (its id and version), and whether it's a change request there.
 pub(crate) struct Promotion {
     pub items: Vec<Item>,
     pub stamps: BTreeMap<String, String>,
     pub versions: Vec<(usize, i64)>,
     pub sources: Sources,
+    pub copies: BTreeMap<String, String>,
+    /// The keys whose values it copies, each with its source's row: not a managed link's, which
+    /// gets a credential of its own.
+    pub copied: Vec<(String, String)>,
+    pub guarded: bool,
 }
 
 /// Each environment a promotion's values live in (`from`, an import's, the base's): their folders

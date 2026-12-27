@@ -2577,12 +2577,16 @@ new version of its secret, and a delete makes a tombstone version, so history is
 - **Point-in-time rollback.** `POST …/rollback {"to": seq}` or `{"at": ms}` computes the
   environment's state at that point from its versions and writes one new change that brings the
   environment back to it: it sets keys that changed, restores keys that were deleted and deletes
-  keys that didn't exist yet. Rollback never rewrites history: the rollback itself can be rolled
-  back. It is of the shared keys and the caller's own personal values: another person's
+  keys that didn't exist yet. It asks what each of these asks by hand: `delete` for a key it
+  deletes, `admin` for a link it brings back, `reveal` for what a restored value references
+  elsewhere; one it may not do refuses the whole, naming those keys. Rollback never rewrites history: the rollback
+  itself can be rolled back. It is of the shared keys and the caller's own personal values: another person's
   overrides are left as they are (neither taken back nor restored, and never in its answer),
   and each person rolls their own back with their own rollback. A key that moved to another folder
   since stays where it is now. Where it was moved over another key, the other one comes back there;
-  the moved one's value is in that key's history.
+  the moved one's value is in that key's history. When nothing differs it writes nothing (`change`
+  is null); a `sensitive` key goes back as a new version whenever it has another version now. A key's history says "moved from <path>", and only "moved" to a caller who may not read
+  that folder.
 - **Snapshot.** `GET …/changes/{seq}` with `?state=1` lists every key as it was after that change
   (metadata and fingerprints).
 - **Values as they were.** `GET …/values?seq=` (or `?at=` a time) answers a folder's own values as
@@ -2820,10 +2824,10 @@ newer of the two is the last read; nothing is decrypted. A stale
 key is only flagged: it doesn't stop `roll run`, a deploy or a check.
 
 **Daily notices.** An environment with a notify URL (its protection policy's `notify_url`) gets one
-notice a day with its health findings (see Health): expired, missing, exposed, expiring and stale
+notice a day with its health findings (see Health): expired, missing, exposed (certificates only), expiring and stale
 keys, worst first, each with its detail (`findings`), up to 10 per kind in the text, and a link to
-the Health view. Weak values aren't in it (that says something about a value, and a channel's
-readers needn't be ones who may reveal it), nor unread ones; `decoy_used` is only for a URL a
+the Health view. Weak values and those also set elsewhere aren't in it (a channel's readers needn't
+be ones who may reveal them; a public certificate whose key is linked elsewhere is), nor unread ones; `decoy_used` is only for a URL a
 session or the operator set, and a decoy is stale as any key is (see Decoys). Stale needs a `max_age_days`; live
 and dynamic links never count as stale (they change on their own), managed ones do. The same
 outbox and retries as approval notices carry it; two nodes never both send it, since the day is
@@ -2850,7 +2854,8 @@ environment, each key's `exposed_in` names the unprotected environments that hol
 value: production's database password pasted into staging, where more people, previews and less
 vetted code can read it. Values are compared by fingerprint (per project; nothing is decrypted),
 stored values only: links and references are expected to match, the empty value is skipped, and so
-is a plain key ("Plain keys"). Only environments the caller may read are named. The environment's
+is a plain key ("Plain keys"). It's told only to a caller who may reveal the value in both
+environments, as Health's `exposed` is (its count too), and never of a `sensitive` key. The environment's
 list marks the key "also in staging", and `roll secrets insights` prints `ALSO IN staging`. A key
 whose value was found leaked carries `leak` ("Leak alerts") until the value changes or someone
 dismisses it, and its row says "leaked".
@@ -3170,11 +3175,17 @@ project.
   promote moves values, not who may use them, so it never opts a key in or out (it leaves the
   source's `use-…` tags behind) and never takes `sensitive` off (`names::carried_tags`). A key
   whose only difference is the source's opt-ins is `same`. Past 16 tags, the source's last tags
-  are the ones left behind, never the target's own.
+  are the ones left behind, never the target's own. Whoever reads the target may read the values
+  there afterwards, so a copy is a read of them in the source too: one `secrets.export` row there,
+  with the keys and where they went, and each key's last read. Into a target that takes changes only
+  through approvals it's written when the request opens.
 - **Review before it writes.** `{"dry_run": true}` in the same body answers 200 `PromotePlan` and
   writes nothing: each key it would add or change (`what`: `added`, or `changed` for the value,
   `comment`, `tags`, `link`, `expiry`) with fingerprints (the target's now → the one it would get,
-  only where the caller may reveal the key there, as a request's diff), and `request: true` when the
+  only where the caller may reveal the key there, as a request's diff; a value there it can't see, or a
+  `sensitive` one on either side, is always listed as `changed`; copying an equal one changes
+  nothing. Where the target takes changes only through approvals every key that's there is listed,
+  whoever asks, and whoever may reveal it sees both fingerprints), and `request: true` when the
   target takes changes only through approvals. A promote never removes a key: one only in the
   target stays. A row's `per_environment` says why the key probably differs between the two by
   design, so clients leave it unticked unless asked: the target's own credential (it's linked
@@ -3208,6 +3219,13 @@ project.
     fingerprints, then what it left out and why) and asks on a terminal. With no terminal it
     refuses unless `--yes`. `--dry-run` only prints (`--json`: the plan). The apply sends the
     printed keys' stamps, so a source that moved after the listing is refused, never promoted unseen.
+- **Repeating one** (CI's nightly promote). Into a target that takes changes only through
+  approvals, a promote of the same keys at the same source versions answers its author's request
+  that already waits (open, or approved while its approvals still count, its keys unchanged since)
+  instead of opening another. What an applied request brought is left out until either side
+  changes, named or not, told from versions; with nothing left there's no request and no change.
+  Elsewhere a value the target already has is no change: no new version, and nothing that follows
+  the environment (a sync, `roll run --watch`) sees one.
 
 ## Links
 
