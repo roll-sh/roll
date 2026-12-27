@@ -321,6 +321,22 @@ fn commit_settings(state: &SessionState, txn: &mut Txn) {
     };
 }
 
+/// Whether `stmt` may be a superuser's change of a system catalog, which has its own ways at the Execute
+/// (`ddl::catalog_dml_query` and the like).
+fn changes_a_catalog(stmt: &Node) -> bool {
+    let table = match inner(stmt) {
+        Some(NodeEnum::InsertStmt(s)) => s.relation.as_ref(),
+        Some(NodeEnum::UpdateStmt(s)) => s.relation.as_ref(),
+        Some(NodeEnum::DeleteStmt(s)) => s.relation.as_ref(),
+        Some(NodeEnum::MergeStmt(s)) => s.relation.as_ref(),
+        _ => None,
+    };
+    table.is_some_and(|t| t.relname.starts_with("pg_"))
+}
+
+/// A Bind's plan, and how long planning it took (when pg_stat_statements tracks that).
+type BindPlan = (Arc<BoundQuery>, std::time::Duration);
+
 /// A bound portal (extended protocol), run on Execute; rows beyond `max_rows` wait here.
 pub struct Portal {
     pub stmt: Arc<Prepared>,
@@ -336,7 +352,9 @@ pub struct Portal {
     /// moves into and out of `portals` with every Bind and Execute.)
     lazy: Option<Box<cursor::Lazy>>,
     /// The plan the Bind made (GetCachedPlan), when it planned: the Execute runs it.
-    planned: Option<Arc<BoundQuery>>,
+    planned: Option<BindPlan>,
+    /// A SELECT not run yet, READ COMMITTED: the snapshot it reads by, its Bind's (`TxnState::bind_snapshot`).
+    snapshot: Option<(u64, u64)>,
     /// The savepoint level it was bound at, as a cursor's (`Cursor::subxact`).
     subxact: usize,
 }
@@ -552,7 +570,9 @@ pub struct Session {
     /// How often a prepared statement's binding stayed over a change of the catalog.
     passed_over: u64,
     /// The plan a portal's Bind made, for the `run_query` of its Execute.
-    portal_plan: Option<Arc<BoundQuery>>,
+    portal_plan: Option<BindPlan>,
+    /// Its `Portal::snapshot`.
+    portal_snapshot: Option<(u64, u64)>,
     /// What a chain gave the block's transaction (isolation, read-only, deferrable), set
     /// directly rather than as its settings, so an abort keeps it; None: the defaults (a BEGIN's
     /// block, whose options an abort undoes).
@@ -751,6 +771,7 @@ impl Session {
             generic_failed: false,
             passed_over: 0,
             portal_plan: None,
+            portal_snapshot: None,
             chain_base: None,
             top_aborted: false,
             ro_stack: Vec::new(),
@@ -822,7 +843,7 @@ impl Session {
     /// reads with it (their snapshots stay registered, as Postgres's do).
     pub fn note_idle(&self) {
         let Some(t) = &self.txn else { return };
-        if self.state.cursors.borrow().is_empty() && self.portals.values().all(|p| p.lazy.is_none()) {
+        if self.state.cursors.borrow().is_empty() && self.portals.values().all(|p| p.lazy.is_none() && p.snapshot.is_none()) {
             t.borrow_mut().release_statement_snapshot();
         }
     }
@@ -858,6 +879,13 @@ impl Session {
             (_, Some(d)) => Some((d, crate::txn::locks::transaction_timeout())),
             (idle, None) => idle,
         }
+    }
+
+    /// When a session waiting for a message before the Sync (no ReadyForQuery since the last) times out: with its transaction.
+    /// (The session isn't idle: no idle timeout runs.)
+    pub fn message_timeout(&self) -> Option<(std::time::Instant, Error)> {
+        let d = self.txn.as_ref()?.borrow().txn_deadline?;
+        Some((d, crate::txn::locks::transaction_timeout()))
     }
 
     /// The open transaction block's transaction (begun if it hasn't yet), None outside a
@@ -1428,6 +1456,9 @@ impl Session {
             if let Some(s) = &self.utility_snapshot {
                 t.read_as_of(s);
             }
+            if let Some(b) = self.portal_snapshot {
+                t.read_bound(b);
+            }
         }
         // (The catalog the statement reads, which `begin_statement` took.)
         crate::sql::binder::note_catalog(&txn.borrow().catalog());
@@ -1767,7 +1798,16 @@ impl Session {
         if counted {
             self.state.pgss.borrow_mut().level += 1;
         }
+        // (The portal that runs isn't in `portals`.)
+        let waiting = self.portals.values().any(|p| p.snapshot.is_some()).then(|| {
+            let of = |p: &Portal| p.planned.as_ref().filter(|_| p.snapshot.is_some()).map(|(bq, _)| bq.clone());
+            let rels = self.portals.values().filter_map(of).flat_map(|bq| bq.perms.rels.iter().map(|r| r.oid).collect::<Vec<_>>()).collect();
+            self.state.bound_rels.replace(rels)
+        });
         let r = self.execute_with_inner(p, params, max_rows);
+        if let Some(was) = waiting {
+            self.state.bound_rels.replace(was);
+        }
         if counted {
             self.state.pgss.borrow_mut().level -= 1;
         }
@@ -1914,33 +1954,7 @@ impl Session {
                     Some(NodeEnum::ExecuteStmt(_))
                 ) =>
             {
-                let Some(NodeEnum::ExecuteStmt(es)) = c.query.as_deref().and_then(inner) else {
-                    unreachable!()
-                };
-                let (prep, values) = self.prepared_args(es)?;
-                if !prep.is_query()
-                    || !matches!(prep.stmt.as_ref().and_then(inner), Some(NodeEnum::SelectStmt(_)))
-                {
-                    return Err(Error::new(
-                        code::WRONG_OBJECT_TYPE,
-                        "prepared statement is not a SELECT",
-                    ));
-                }
-                let mut ctas = (**c).clone();
-                ctas.query = prep.stmt.clone().map(Box::new);
-                let node = NodeEnum::CreateTableAsStmt(Box::new(ctas));
-                let types = prep.param_types.clone();
-                let domains = prep.plans.lock().param_oids.clone();
-                let tag = self.with_ctx(&values, |ctx| {
-                    ddl::execute_with_params(ctx, &node, &types, &domains)
-                })?;
-                // The prepared query runs (with no rows WITH NO DATA): a SELECT's tag.
-                let skip = c.into.as_ref().is_some_and(|i| i.skip_data);
-                done(QueryResult::command(if skip && tag == "CREATE TABLE AS" {
-                    "SELECT 0".to_string()
-                } else {
-                    tag
-                }))
+                done(self.as_utility(|me| me.ctas_execute(c))?)
             }
             n if ddl::is_pg_description_dml(n) => {
                 let tag = self.with_ctx(params, |ctx| ddl::pg_description_dml(ctx, node))?;
@@ -2126,7 +2140,20 @@ impl Session {
         params: &[Value],
         cursor: bool,
     ) -> Result<Arc<BoundQuery>> {
-        self.bound_with(p, stmt, params, cursor, false)
+        let mut rounds = Rounds::default();
+        loop {
+            match self.bound_with(p, stmt, params, cursor, false) {
+                // (What is wrong with it may be another transaction's change that has only just committed, or that the
+                // one it would have waited for undoes.)
+                Err(e) if e.code.starts_with("42") || e.code == code::FEATURE_NOT_SUPPORTED => {
+                    if !self.with_ctx(&[], |ctx| crate::sql::binder::perms::lock_written(stmt, ctx))? {
+                        return Err(e);
+                    }
+                    self.bound_round(p, &[], &mut rounds)?;
+                }
+                r => return r,
+            }
+        }
     }
 
     /// `bound_as`; `as_planned`: for EXPLAIN of a statement of its own (`p` is kept by nobody
@@ -2365,16 +2392,26 @@ impl Session {
                 .as_deref()
                 .is_some_and(|c| c.lines().any(|l| l.ends_with("during inlining")))
         };
-        let types = types.to_vec();
-        let analyzed = self.with_ctx(&[], |ctx| {
-            let mut b = Binder::new(ctx, types.clone());
-            b.unplanned = true;
-            b.bind_statement(stmt)
-        });
-        match analyzed {
+        match self.analyzed(stmt, types) {
             Ok(b) => Ok((b.params.clone(), b.cols.to_vec())),
-            Err(e) if inlining(&e) && inlining(&planned) => Ok((types, Vec::new())),
+            Err(e) if inlining(&e) && inlining(&planned) => Ok((types.to_vec(), Vec::new())),
             Err(_) => Err(planned),
+        }
+    }
+
+    /// Statement `stmt` analyzed, not planned, with the relations it names locked, as parse analysis locks them.
+    fn analyzed(&mut self, stmt: &Node, types: &[DataType]) -> Result<BoundQuery> {
+        let mut rounds = Rounds::default();
+        loop {
+            let b = self.with_ctx(&[], |ctx| {
+                let mut b = Binder::new(ctx, types.to_vec());
+                b.unplanned = true;
+                b.bind_statement(stmt)
+            })?;
+            if self.hold_named(&b)? {
+                return Ok(b);
+            }
+            self.with_ctx(&[], |ctx| rounds.again(ctx))?;
         }
     }
 
@@ -2606,7 +2643,7 @@ impl Session {
 
     /// Statement `p` is bound once more, the same execution's: from its text, if what is kept for it didn't fit this
     /// catalog before.
-    fn bound_round(&mut self, p: &Prepared, params: &[Value], rounds: &mut Rounds) -> Result<()> {
+    pub(super) fn bound_round(&mut self, p: &Prepared, params: &[Value], rounds: &mut Rounds) -> Result<()> {
         if self.with_ctx(params, |ctx| rounds.again(ctx))? {
             *p.bound.lock() = None;
             self.forget_plans(p);
@@ -2674,8 +2711,37 @@ impl Session {
         }
     }
 
+    /// CREATE TABLE ... AS EXECUTE: the prepared query, over the EXECUTE's values.
+    fn ctas_execute(&mut self, c: &pb::CreateTableAsStmt) -> Result<QueryResult> {
+        let Some(NodeEnum::ExecuteStmt(es)) = c.query.as_deref().and_then(inner) else { unreachable!() };
+        let (prep, values) = self.prepared_args(es)?;
+        if !prep.is_query()
+            || !matches!(prep.stmt.as_ref().and_then(inner), Some(NodeEnum::SelectStmt(_)))
+        {
+            return Err(Error::new(
+                code::WRONG_OBJECT_TYPE,
+                "prepared statement is not a SELECT",
+            ));
+        }
+        let mut ctas = c.clone();
+        ctas.query = prep.stmt.clone().map(Box::new);
+        let node = NodeEnum::CreateTableAsStmt(Box::new(ctas));
+        let types = prep.param_types.clone();
+        let domains = prep.plans.lock().param_oids.clone();
+        let tag = self.with_ctx(&values, |ctx| {
+            ddl::execute_with_params(ctx, &node, &types, &domains)
+        })?;
+        // The prepared query runs (with no rows WITH NO DATA): a SELECT's tag.
+        let skip = c.into.as_ref().is_some_and(|i| i.skip_data);
+        Ok(QueryResult::command(if skip && tag == "CREATE TABLE AS" {
+            "SELECT 0".to_string()
+        } else {
+            tag
+        }))
+    }
+
     /// Run `f`, a utility statement that may keep to a snapshot from before its locks.
-    fn as_utility<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    pub(super) fn as_utility<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let r = f(self);
         self.utility_snapshot = None;
         r
@@ -2755,7 +2821,9 @@ impl Session {
         }
         // (A simple query's template's kept plan, run with its literals' values; or the plan
         // a portal's Bind made.)
-        let (mut bq, mut lit_vals) = if let Some(bind) = self.portal_plan.take() {
+        let mut bind_took = None;
+        let (mut bq, mut lit_vals) = if let Some((bind, took)) = self.portal_plan.take() {
+            bind_took = Some(took);
             (bind, Vec::new())
         } else {
             #[cfg(debug_assertions)]
@@ -2788,7 +2856,7 @@ impl Session {
             }
         };
         if let Some(p) = planning {
-            self.pgss_planned(p.elapsed());
+            self.pgss_planned(p.elapsed() + bind_took.unwrap_or_default());
         }
         // Its relations are locked before it runs; a wait for a lock may end with another
         // transaction's DDL committed, which the statement then sees (Postgres analyzes it
@@ -2802,8 +2870,8 @@ impl Session {
         // (ExecuteQuery's PortalStart with the active snapshot); a query's own Bind or
         // simple query takes a new one once it holds them (PortalStart's
         // GetTransactionSnapshot), and so does an EXECUTE whose plan writes, which the executor starts
-        // only when it is run.
-        let keep_snapshot = std::mem::take(&mut self.sql_execute);
+        // only when it is run. (A portal's SELECT has its Bind's.)
+        let keep_snapshot = std::mem::take(&mut self.sql_execute) || self.portal_snapshot.is_some();
         // pg_stat_statements' execution time starts once the locks are held (the executor's).
         let timed = self.pgss_tracked.is_some();
         let mut locked_at = None;
@@ -2849,7 +2917,12 @@ impl Session {
             let mut ran = None;
             let r = self.with_ctx(params, |ctx| {
                 if fused {
-                    if !crate::sql::binder::perms::lock(&bq.perms, ctx)? {
+                    // (Its own transaction changed the catalog since the Bind: it is bound again, or refused.)
+                    if bind_took.is_some() && bq.perms.own_since(ctx) {
+                        return Ok(None);
+                    }
+                    // (A portal's plan is locked since its Bind, and no lock since has let in another catalog.)
+                    if !(bind_took.is_some() && bq.perms.current(ctx)) && !crate::sql::binder::perms::lock(&bq.perms, ctx)? {
                         return Ok(None);
                     }
                     if timed {
@@ -3068,7 +3141,51 @@ impl Session {
         }
     }
 
+    /// A query's Parse locks what it names, in a transaction it starts, until the Sync (in a block: its
+    /// end), as parse analysis does. One that waited, and let in another catalog, reads the statement again.
     fn parse_message_inner(&mut self, sql: &str, param_oids: &[u32]) -> Result<Arc<Prepared>> {
+        let mut rounds = Rounds::default();
+        loop {
+            let p = self.parse_message_once(sql, param_oids)?;
+            let bound = p.bound.lock().as_ref().map(|b| b.3.clone());
+            match bound {
+                Some(bq) if p.is_query() && !self.hold_named(&bq)? => self.bound_round(&p, &[], &mut rounds)?,
+                _ => return Ok(p),
+            }
+        }
+    }
+
+    /// Lock the relations `bq` names (parse analysis's locks). False: it was bound to an older catalog than
+    /// they let in.
+    pub(super) fn hold_named(&mut self, bq: &BoundQuery) -> Result<bool> {
+        if !self.lock_free(bq, bq.perms.named_locks)? {
+            self.with_ctx(&[], |ctx| crate::sql::binder::perms::lock_named_relations(&bq.perms, ctx))?;
+        }
+        Ok(bq.perms.current_in(&self.txn.as_ref().unwrap().borrow()))
+    }
+
+    /// Lock all the relations of plan `bq` (AcquireExecutorLocks). False: it is to be made again.
+    fn hold_plan(&mut self, bq: &BoundQuery, params: &[Value]) -> Result<bool> {
+        if self.lock_free(bq, bq.perms.locks.len())? && bq.perms.current_in(&self.txn.as_ref().unwrap().borrow()) {
+            return Ok(true);
+        }
+        self.with_ctx(params, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))
+    }
+
+    /// Take the first `n` locks of `bq` while they are free, in the transaction this starts; whether all were.
+    /// (Without a statement of its own: a Bind and its Execute cost together what the Execute did.)
+    pub(super) fn lock_free(&mut self, bq: &BoundQuery, n: usize) -> Result<bool> {
+        self.ensure_txn();
+        let mut t = self.txn.as_ref().unwrap().borrow_mut();
+        for (oid, mode) in &bq.perms.locks[..n.min(bq.perms.locks.len())] {
+            if !t.lock_relation(*oid, *mode, crate::txn::locks::WaitPolicy::SkipLocked, &|| oid.to_string())? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn parse_message_once(&mut self, sql: &str, param_oids: &[u32]) -> Result<Arc<Prepared>> {
         self.sync_lex();
         let parsed = crate::sql::parse::parse_live(sql);
         self.take_lex_warnings();
@@ -3322,17 +3439,12 @@ impl Session {
                         "materialized views may not be defined using bound parameters",
                     ));
                 }
+                // (It types $n and locks the tables; its errors wait for execution.)
                 let types = p.param_types.clone();
-                // (Analysis only types $n here, its errors wait for execution: a query reading
-                // none isn't bound twice, at Parse and when it runs.)
-                if max_param(q, sql) > 0
-                    && let Ok(t) = self.with_ctx(&[], |ctx| {
-                        let mut b = Binder::new(ctx, types);
-                        b.unplanned = true;
-                        b.bind_statement(q).map(|bq| bq.params)
-                    })
-                {
-                    p.param_types = t;
+                match self.analyzed(q, &types) {
+                    Ok(b) => p.param_types = b.params,
+                    Err(e) if matches!(e.code, code::LOCK_NOT_AVAILABLE | code::QUERY_CANCELED | code::DEADLOCK_DETECTED) => return Err(e),
+                    Err(_) => {}
                 }
                 let max = max_param(q, sql);
                 while p.param_types.len() < max {
@@ -3699,6 +3811,13 @@ impl Session {
             return Err(Error::new(code::PROTOCOL_VIOLATION, "invalid message format"));
         }
         self.generic_failed = false;
+        // (RevalidateCachedQuery: what the statement names is locked, then it is looked at again.)
+        if p.is_query() {
+            let bound = p.bound.lock().as_ref().map(|b| b.3.clone());
+            if let Some(bq) = bound {
+                self.hold_named(&bq)?;
+            }
+        }
         let cols = self.describe(&p)?;
         let generic_failed = std::mem::take(&mut self.generic_failed);
         // PortalSetResultFormat's count check (after GetCachedPlan and PortalStart: an error
@@ -3721,6 +3840,24 @@ impl Session {
         // (A statement whose analysis left PL/pgSQL calls or reads of columns' ends for the
         // planner, `procs`: planning runs them, at the Bind.)
         let mut planned = None;
+        // (A transaction's own snapshot is taken by its first Bind.)
+        if p.is_query() && self.txn.as_ref().is_some_and(|t| t.borrow().snapshot_due()) {
+            self.with_ctx(&[], |_| Ok(()))?;
+        }
+        if p.is_query()
+            && !(mismatch || generic_failed || folds || procs)
+            && let Some(stmt) = p.stmt.as_ref()
+            && !changes_a_catalog(stmt)
+        {
+            let started = crate::ext::pg_stat_statements::track_planning(&self.state).then(std::time::Instant::now);
+            self.ensure_txn();
+            let mut bq = self.planned(&p, stmt, &values)?.0;
+            let mut rounds = Rounds::default();
+            while !self.hold_plan(&bq, &values)? {
+                bq = self.planned_again(&p, stmt, &values, &mut rounds)?;
+            }
+            planned = Some((bq, started.map(|s| s.elapsed()).unwrap_or_default()));
+        }
         if p.is_query()
             && (mismatch || generic_failed || folds || procs)
             && let Some(stmt) = p.stmt.as_ref()
@@ -3730,7 +3867,7 @@ impl Session {
             if mismatch {
                 self.with_ctx(&values, |ctx| bq.check_perms(ctx))?;
             }
-            planned = Some(bq);
+            planned = Some((bq, Default::default()));
         }
         if let Some(cols) = &cols
             && mismatch
@@ -3750,6 +3887,14 @@ impl Session {
         if portal.is_empty() {
             self.close_portal(portal)?;
         }
+        // (PORTAL_ONE_SELECT is started here; what writes takes its snapshot when it runs.)
+        let snapshot = match &planned {
+            Some((bq, _)) if !bq.plan.writes() && matches!(p.stmt.as_ref().and_then(inner), Some(NodeEnum::SelectStmt(_))) => {
+                let alone = !self.portals.values().any(|p| p.snapshot.is_some());
+                self.txn.as_ref().and_then(|t| t.borrow_mut().bind_snapshot(alone))
+            }
+            _ => None,
+        };
         self.portals.insert(
             portal.to_string(),
             Portal {
@@ -3761,6 +3906,7 @@ impl Session {
                 cols,
                 lazy: None,
                 planned,
+                snapshot,
                 subxact: self.txn.as_ref().map_or(0, |t| t.borrow().subtxn_depth()),
             },
         );
@@ -3845,6 +3991,7 @@ impl Session {
             self.fetch_limit = max_rows;
         }
         self.portal_plan = pt.planned.take();
+        self.portal_snapshot = pt.snapshot.take();
         let ends = self.state.txn_ends.get();
         let out = self.execute_with(&stmt, &params, max_rows);
         // A transaction the statement ended itself (a procedure's COMMIT) took the other
@@ -3867,6 +4014,12 @@ impl Session {
         };
         pt.params = params;
         self.portal_plan = None;
+        if self.portal_snapshot.take().is_some()
+            && let Some(t) = &self.txn
+            && !self.portals.values().any(|p| p.snapshot.is_some())
+        {
+            t.borrow_mut().bound_run();
+        }
         self.fetch_limit = 0;
         pt.lazy = self.suspended.take();
         let out = match out {
