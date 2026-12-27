@@ -11,7 +11,7 @@ production uses. Everything else that tests them runs on a model in memory or a 
 | `races` | 16 writers of one key: one wins. A large and a small create at once. A segment sent twice at once. Deletes in between |
 | `lists` | 1,105 keys listed right after they were written, from a key on, after deletes; ranges; reads after overwrites |
 | `large` | 48 MB in one request and in parts |
-| `trouble` | 15 databases commit while writes are answered 503, stored without an answer, or sent twice |
+| `trouble` | 15 databases commit while writes are answered 503 or 409, stored without an answer, or sent twice |
 | `contest` | two processes take one database from each other for 15 seconds; every answer is checked |
 | `killed` | a process that commits to 12 databases gets `kill -9`, five times |
 | `parts` | `kill -9` while a layer is stored in parts, and what that leaves |
@@ -20,8 +20,9 @@ production uses. Everything else that tests them runs on a model in memory or a 
 | `wakes` | the same for waking, the first read and the first commit, at 1 and 64 MB |
 
 At the end it prints every status and error code the endpoint answered with, by kind of request, and how long requests
-took. Refused, lost and doubled requests in `trouble` are made by the program: nobody can make S3 answer 503 at will. A
-503 that S3 says by itself is in the table.
+took. Refused, lost and doubled requests in `trouble` are made by the program, with the codes and bodies S3 documents: nobody
+can make S3 answer 503 or 409 at will. Over plain HTTP they come from a listener of its own, so the client reads them off
+the wire; they aren't in the table. What S3 says by itself is.
 
 **Its bounds.** Every request of all its processes is counted where it goes out, retries included, and refused beyond
 `--requests` (40,000) or `--mb` (4,000, sent and read together). Another process says what it's going to send before it
