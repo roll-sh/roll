@@ -3633,6 +3633,16 @@ the rest are skipped by the tests' own prerequisites.
   429 `circuit_breaking_exception`; a refused document's partial postings stay charged until
   its buffer goes. `index.analyze.max_token_count` goes up to 100,000 and
   `index.highlight.max_analyzed_offset` to 10,000,000 (Elasticsearch: `Integer.MAX_VALUE`).
+- An analyzer or normalizer of a new index or template, and the one an `_analyze` request brings,
+  has at most 1,000 char and token filters. Those inside its `multiplexer` and `condition` filters
+  count wherever they are named (at most 100,000 over the analyzers of an index), and these two go
+  at most 100 deep into one another. Past it, a 400 `illegal_argument_exception` naming the
+  analyzer and the limit (Elasticsearch has none). Indices made before the limit keep their
+  analyzers, up to 1,000 deep into one another and 1,000,000 inside others in an index (past that
+  the index doesn't open: requests for it say why, and it can be deleted). A clone, split or
+  shrink of one, a change of its analysis settings, an index made from an older template and one
+  restored from an Elasticsearch snapshot count as new. `_analyze` with `explain` lists at most
+  1,000,000 tokens over the tokenizer and all filters.
 - An Elasticsearch-flavor cluster holds at most 1,000 open points in time (roll's own;
   Elasticsearch has no limit). The 1,001st fails as OpenSearch 3.9 refuses one past
   `search.max_open_pit_context` (a 429 `rejected_execution_exception`), which
