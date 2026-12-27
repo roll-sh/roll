@@ -1,99 +1,171 @@
-//! rv-worker's second review: each test says what should hold, and fails where it doesn't.
+//! rv-worker's last look at roll sqlite as a whole: says what should hold, and fails where it doesn't.
 
 mod common;
 
 sqlite_worker::test_worker!();
 
-use axum::body::{Body, Bytes};
-use axum::extract::Request;
-use axum::http::StatusCode;
-use common::{Node, Shared, now_ms};
+use common::{Node, Shared};
+use futures::{SinkExt, StreamExt};
 use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
 use serde_json::{Value, json};
-use std::time::Duration;
+use sqlite_control::{Address, PRODUCT, Sqlite};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tenant_control::{Catalog, Payer, Settings};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tower::ServiceExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-/// A write whose body is still on its way when `meanwhile` happens; what it's answered.
-async fn slow_write(n: &Node, token: &str, meanwhile: impl Future<Output = ()>) -> StatusCode {
-    let (to, from) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-    let body = Body::from_stream(futures::stream::unfold(from, async |mut f| f.recv().await.map(|b| (b, f))));
-    let req = Request::post("/query").header("authorization", format!("Bearer {token}")).body(body).unwrap();
-    let answer = tokio::spawn(sqlite_control::data::router(n.sqlite.clone()).oneshot(req));
-    to.send(Ok(r#"{"sql":"INSERT INTO "#.into())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    meanwhile.await;
-    to.send(Ok(r#"t VALUES (7)"}"#.into())).await.unwrap();
-    drop(to);
-    answer.await.unwrap().unwrap().status()
+const DOMAIN: &str = "sqlite.r1.roll.test";
+
+/// A node as behind the edge: each database at a host of its own.
+async fn behind_the_edge(dir: &std::path::Path, name: &str) -> (Arc<Sqlite>, SocketAddr) {
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("sqlite.db")), name).unwrap();
+    let catalog = Catalog::open(db, PRODUCT).unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.join("objects"))).unwrap();
+    let store = sqlite_store::Store::start(tenant_log::Log::start("n", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
+    let worker = sqlite_worker::Config::new(sqlite_worker::Program::test());
+    let s = Sqlite::new(catalog, store, worker, sqlite_control::engine::IDLE, "r1", Address::Domain(DOMAIN.into())).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    let router = sqlite_control::data::router(s.clone());
+    tokio::spawn(async move { axum::serve(l, router).await });
+    (s, at)
 }
 
-/// A. A write that is acknowledged after a restore is in the database.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_write_acknowledged_after_a_restore_is_there() {
-    let n = Node::start().await;
-    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
-    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
-    let one = format!("/v1/sqlite/databases/{id}");
-    n.ok("POST", &format!("{one}/query"), json!({ "sql": "CREATE TABLE t (a)" })).await;
-    let then = now_ms();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let status = slow_write(&n, token, async {
-        n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": then })).await;
-    })
-    .await;
-    let rows = n.data(token, "SELECT count(*) FROM t").await.1["results"][0]["rows"][0][0].clone();
-    println!("restore: the write was answered {status}, and the database has {rows} rows");
-    assert!(!status.is_success() || rows == 1, "acknowledged into what the database was before");
+async fn query(at: SocketAddr, id: &str, token: &str, sql: &str) -> (u16, String) {
+    let body = json!({ "sql": sql }).to_string();
+    let mut c = TcpStream::connect(at).await.unwrap();
+    c.write_all(format!("POST /query HTTP/1.1\r\nhost: {id}.{DOMAIN}\r\nauthorization: Bearer {token}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    let mut said = String::new();
+    c.read_to_string(&mut said).await.unwrap();
+    (said[9..12].parse().unwrap(), said.rsplit("\r\n\r\n").next().unwrap().to_string())
 }
 
-/// B. A deleted database is refused, also to a request that began before.
+/// A. Whoever knows only a database's address, which is no secret, can't keep its clients out.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_deleted_database_takes_no_write() {
-    let n = Node::start().await;
-    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
-    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
-    let one = format!("/v1/sqlite/databases/{id}");
-    n.ok("POST", &format!("{one}/query"), json!({ "sql": "CREATE TABLE t (a)" })).await;
-    let status = slow_write(&n, token, async {
-        n.ok("DELETE", &one, Value::Null).await;
-    })
-    .await;
-    println!("delete: a write after it was answered {status}; databases open: {}", n.sqlite.engine.open_now());
-    assert!(!status.is_success());
-}
-
-/// C. A body that stops halfway is given up in time, whichever way it came in: 30 s (`Config::body_time`).
-#[tokio::test(flavor = "multi_thread")]
-async fn half_a_body_is_given_up_on_every_way_in() {
-    let (shared, store) = (Shared::new("sqlite_review"), MemoryStore::new());
-    let node = shared.node("node-a").await;
-    let alone = Node::start().await;
-    let internal = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", internal.local_addr().unwrap());
-    let cluster = tokio::task::spawn_blocking(move || Cluster::join(Box::new(Memory::new(store)), ClusterConfig::for_tests("node-a", url, b"sqlite cluster test secret".to_vec()))).await.unwrap().unwrap();
-    node.sqlite.control.join(cluster);
-    let mut ways = vec![];
-    for (what, n) in [("the data API of a node of its own", &*alone), ("the data API in a cluster", &node), ("/v1/sqlite/…/query", &*alone)] {
-        let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
-        let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
-        let (router, path) = if what.starts_with('/') { (sqlite_control::api::router(n.sqlite.clone()), format!("/v1/sqlite/databases/{id}/query")) } else { (sqlite_control::data::router(n.sqlite.clone()), "/query".into()) };
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut s = tokio::net::TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
-        tokio::spawn(async move { axum::serve(l, router).await });
-        s.write_all(format!("POST {path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\ncontent-length: 4000000\r\n\r\n").as_bytes()).await.unwrap();
-        s.write_all(&vec![b' '; 3_900_000]).await.unwrap();
-        ways.push((what, s));
-    }
-    tokio::time::sleep(Duration::from_secs(20)).await;
+async fn a_stranger_takes_nothing_of_a_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, at) = behind_the_edge(dir.path(), "sqlite_stranger").await;
+    let d = s.control.create(Settings { name: Some("shop".into()), ..Default::default() }).await.unwrap();
+    let token = s.tokens().create(&d.id, Default::default()).unwrap().token;
+    assert_eq!(query(at, &d.id, &token, "CREATE TABLE t (a)").await.0, 200);
     let mut kept = vec![];
-    for (what, mut s) in ways {
-        let mut some = [0; 200];
-        let n = tokio::time::timeout(Duration::from_secs(15), s.read(&mut some)).await.map(|n| String::from_utf8_lossy(&some[..n.unwrap_or(0)]).lines().next().unwrap_or("").to_string());
-        println!("half a body: {what}: {n:?}");
-        if n.is_err() {
-            kept.push(what);
+    for with in ["", "connection: upgrade\r\nupgrade: websocket\r\n"] {
+        let start = Instant::now();
+        for _ in 0..200 {
+            let mut c = TcpStream::connect(at).await.unwrap();
+            c.write_all(format!("POST /query HTTP/1.1\r\nhost: {}.{DOMAIN}\r\n{with}content-length: 10\r\n\r\n{{", d.id).as_bytes()).await.unwrap();
+            kept.push(c);
         }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (status, said) = query(at, &d.id, &token, "SELECT count(*) FROM t").await;
+        println!("strangers, upgrade: {}: after {:?} the owner hears {status} {said}", !with.is_empty(), start.elapsed());
+        let mut some = [0; 200];
+        let first = tokio::time::timeout(Duration::from_millis(200), kept.last_mut().unwrap().read(&mut some)).await.map(|n| String::from_utf8_lossy(&some[..n.unwrap_or(0)]).lines().next().unwrap_or("").to_string());
+        println!("strangers, upgrade: {}: one of them hears {first:?}", !with.is_empty());
+        assert_eq!(status, 200, "with nothing but its address: {said}");
+        kept.clear();
     }
-    assert!(kept.is_empty(), "kept for as long as the client likes: {kept:?}");
+}
+
+/// B. An account that changes its plan has the new part of the node, also for a database that is never idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_database_gets_its_new_plan() {
+    let shared = Shared::new("sqlite_plan");
+    let n = shared.node("n").await;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    n.sqlite.control.paid_by(Box::new(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(Payer { account: "a".into(), percent: 25 }))
+    }));
+    let d = n.sqlite.control.create(Settings { name: Some("a".into()), ..Default::default() }).await.unwrap();
+    let token = n.sqlite.tokens().create(&d.id, Default::default()).unwrap().token;
+    assert_eq!(n.data(&token, "SELECT 1").await.0, 200);
+    let before = asked.load(std::sync::atomic::Ordering::Relaxed);
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        assert_eq!(n.data(&token, "SELECT 1").await.0, 200);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let after = asked.load(std::sync::atomic::Ordering::Relaxed);
+    println!("plan: asked who pays {before} times, and in 15 s of use {} times more", after - before);
+    assert!(after > before, "nobody asks again while it's in use");
+}
+
+async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node, Arc<Cluster>, SocketAddr) {
+    let node = shared.node_with(name, Duration::from_millis(500)).await;
+    let internal = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", internal.local_addr().unwrap());
+    let backend = Box::new(Memory::new(store.clone()));
+    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()))).await.unwrap().unwrap();
+    node.sqlite.control.join(cluster.clone());
+    let forwarded = sqlite_control::data::internal_router(node.sqlite.clone());
+    tokio::spawn(async move { axum::serve(internal, forwarded).await });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    let router = sqlite_control::data::router(node.sqlite.clone());
+    tokio::spawn(async move { axum::serve(l, router).await });
+    (node, cluster, at)
+}
+
+/// C. A WebSocket that was silent while its database went to another node goes on, or is closed so that its client connects again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_socket_finds_its_database_again() {
+    let (shared, store) = (Shared::new("sqlite_silent"), MemoryStore::new());
+    let (a, cluster_a, at) = join(&shared, &store, "node-a").await;
+    let (b, cluster_b, _) = join(&shared, &store, "node-b").await;
+    let (id, token) = loop {
+        let d = a.sqlite.control.create(Settings { name: Some("d".into()), ..Default::default() }).await.unwrap();
+        if cluster_a.preferred(&tenant_control::lease_key(PRODUCT, &d.id)).is_some_and(|n| n.id == "node-a") {
+            let token = a.sqlite.tokens().create(&d.id, Default::default()).unwrap().token;
+            break (d.id, token);
+        }
+    };
+    let key = tenant_control::lease_key(PRODUCT, &id);
+    let mut r = format!("ws://{at}/").into_client_request().unwrap();
+    r.headers_mut().insert("sec-websocket-protocol", "hrana3".parse().unwrap());
+    r.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let mut ws = tokio_tungstenite::connect_async(r).await.unwrap().0;
+    let on = |id: i32, r: Value| Message::text(json!({ "type": "request", "request_id": id, "request": r }).to_string());
+    let sql = |id: i32, stream: i32| on(id, json!({ "type": "execute", "stream_id": stream, "stmt": { "sql": "SELECT 1" } }));
+    ws.send(Message::text(json!({ "type": "hello", "jwt": token }).to_string())).await.unwrap();
+    ws.send(on(1, json!({ "type": "open_stream", "stream_id": 1 }))).await.unwrap();
+    ws.send(sql(2, 1)).await.unwrap();
+    for _ in 0..3 {
+        assert!(ws.next().await.unwrap().unwrap().to_text().unwrap().contains("ok"));
+    }
+    // It says nothing until the database sleeps, and its lease is given back. The next request comes in at the other node.
+    let asleep = async {
+        while a.sqlite.engine.open_now() > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(40), asleep).await.expect("it sleeps");
+    let until = Instant::now() + Duration::from_secs(10);
+    while !(cluster_a.release_if_idle(&key, Duration::ZERO, || true) || !cluster_a.owns(&key)) && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    while !cluster_b.owns(&key) && Instant::now() < until {
+        let _ = cluster_b.acquire(&key);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(cluster_b.owns(&key));
+    assert_eq!(b.data(&token, "SELECT 1").await.0, 200);
+    let (mut said, mut good) = (vec![], false);
+    for i in 0..8 {
+        // (A new stream each time, as clients do after an error.)
+        let _ = ws.send(on(10 + 2 * i, json!({ "type": "open_stream", "stream_id": 10 + i }))).await;
+        let _ = ws.send(sql(11 + 2 * i, 10 + i)).await;
+        while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_millis(700), ws.next()).await {
+            good |= matches!(m, Message::Close(_)) || m.to_text().is_ok_and(|t| t.contains("\"execute\""));
+            said.push(m.to_text().unwrap_or("?").to_string());
+        }
+        assert_eq!(b.data(&token, "SELECT 1").await.0, 200, "the database is there all the time");
+    }
+    println!("silent socket: {}", said.join("\nsilent socket: "));
+    assert!(good, "neither answered nor closed");
 }
