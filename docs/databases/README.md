@@ -200,6 +200,8 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
   only after it lost it. So does one that ran out, and one whose taking wasn't answered. The first open that
   succeeded settles it for as long as the node keeps the lease; a close that failed unsettles it again. Such a
   lease is given back only after 10 minutes without use, not 30 seconds (`tenant-control/src/cluster.rs` has why).
+  A claim isn't absolute: a node that stands still in the middle of an open can still claim after its lease ran out, and
+  throw the rightful owner out once. No acknowledged commit is lost, and the owner claims again at its next open.
   Without a cluster nothing is claimed. If roll runs on a single node that is killed and started again at
   once, no acknowledged commit is lost, but one whose client got no answer, or `uncertain`, can appear a
   moment after a read that didn't show it.
