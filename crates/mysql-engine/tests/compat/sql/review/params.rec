@@ -1,0 +1,352 @@
+>>> 058faf95 s1 CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, n INT, s VARCHAR(20), d DATETIME, j JSON, x DECIM
+  ok 0
+>>> 63534f2a s1 INSERT INTO t (n, s, d, j, x) VALUES (1, 'a', '2024-01-01', '{"a": 1}', 1.5), (2, 'b', '2024-01-02',
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> 952bc4d0 s1 SET @i = 2, @s = 'b', @n = NULL, @d = '2024-01-02', @z = 0, @o = 1
+  ok 0
+>>> 84f9149e s1 PREPARE p FROM 'SELECT ?'
+  ok 0 Statement prepared
+>>> 62334446 s1 EXECUTE p USING @i
+# ? longlong(21) charset 63 binary
+  = ?
+  2
+  rows 1
+>>> 49681278 s1 EXECUTE p USING @s
+# ? longlong(21) charset 63 binary
+  = ?
+  0
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'b'
+>>> be48f647 s1 EXECUTE p USING @n
+# ? longlong(21) charset 63 binary
+  = ?
+  \N
+  rows 1
+>>> cd480641 s1 PREPARE p FROM 'SELECT ? + 1, CONCAT(?, 1), ? IS NULL, COALESCE(?, 5), IF(?, 1, 2)'
+  ok 0 Statement prepared
+>>> 786d8076 s1 EXECUTE p USING @i, @i, @i, @i, @i
+# ? + 1 longlong(22) charset 63 binary
+# CONCAT(?, 1) var_string(92,31) charset 255
+# ? IS NULL longlong(1) charset 63 not_null binary
+# COALESCE(?, 5) longlong(21) charset 63 not_null binary
+# IF(?, 1, 2) longlong(2) charset 63 not_null binary
+  = ? + 1 | CONCAT(?, 1) | ? IS NULL | COALESCE(?, 5) | IF(?, 1, 2)
+  3 | 21 | 0 | 2 | 1
+  rows 1
+>>> 81d1ca4b s1 EXECUTE p USING @s, @s, @n, @n, @z
+# ? + 1 longlong(22) charset 63 binary
+# CONCAT(?, 1) var_string(92,31) charset 255
+# ? IS NULL longlong(1) charset 63 not_null binary
+# COALESCE(?, 5) longlong(21) charset 63 not_null binary
+# IF(?, 1, 2) longlong(2) charset 63 not_null binary
+  = ? + 1 | CONCAT(?, 1) | ? IS NULL | COALESCE(?, 5) | IF(?, 1, 2)
+  1 | b1 | 1 | 5 | 2
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: 'b'
+>>> 3bdedf04 s1 PREPARE p FROM 'SELECT id, ? AS tag FROM t WHERE n = ? ORDER BY id'
+  ok 0 Statement prepared
+>>> fb267607 s1 EXECUTE p USING @s, @i
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# tag var_string(65532,31) charset 255
+  = id | tag
+  2 | b
+  rows 1
+>>> 42a0b230 s1 EXECUTE p USING @i, @n
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# tag longlong(21) charset 63 binary
+  = id | tag
+  rows 0
+>>> 6e7c5a26 s1 PREPARE p FROM 'SELECT id FROM t WHERE n IN (?, ?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 2e008059 s1 EXECUTE p USING @i, @o, @n
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 87b3293a s1 PREPARE p FROM 'SELECT id FROM t WHERE n BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8d107433 s1 EXECUTE p USING @o, @i
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> dbc29653 s1 PREPARE p FROM 'SELECT id FROM t WHERE (n, s) = (?, ?)'
+  ok 0 Statement prepared
+>>> 2224cc2f s1 EXECUTE p USING @i, @s
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  2
+  rows 1
+>>> 4e24dcb4 s1 PREPARE p FROM 'SELECT id FROM t WHERE s LIKE ? OR s LIKE CONCAT(?, ''%'') ORDER BY id'
+  ok 0 Statement prepared
+>>> fe941485 s1 EXECUTE p USING @s, @s
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  2
+  rows 1
+>>> d649c534 s1 PREPARE p FROM 'SELECT id FROM t WHERE d >= ? AND d < ? + INTERVAL ? DAY ORDER BY id'
+  ok 0 Statement prepared
+>>> 6b1338dc s1 EXECUTE p USING @d, @d, @o
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  2
+  rows 1
+>>> 213caf5c s1 PREPARE p FROM 'SELECT id FROM t WHERE ? = ? ORDER BY id LIMIT ? OFFSET ?'
+  ok 0 Statement prepared
+>>> 7926f96d s1 EXECUTE p USING @i, @i, @o, @o
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  2
+  rows 1
+>>> 52780363 s1 EXECUTE p USING @i, @o, @o, @o
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  rows 0
+>>> 2ba44689 s1 PREPARE p FROM 'SELECT s, COUNT(*) FROM t WHERE id > ? GROUP BY s HAVING COUNT(*) >= ? ORDER BY s'
+  ok 0 Statement prepared
+>>> 3245949e s1 EXECUTE p USING @z, @o
+# s var_string(80) charset 255 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = s | COUNT(*)
+  a | 1
+  b | 1
+  c | 1
+  rows 3
+>>> ad943ac8 s1 PREPARE p FROM 'SELECT id FROM t ORDER BY FIELD(id, ?, ?), id'
+  ok 0 Statement prepared
+>>> c187ca3b s1 EXECUTE p USING @i, @o
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  3
+  2
+  1
+  rows 3
+>>> d6b24cea s1 PREPARE p FROM 'SELECT id, CASE WHEN n = ? THEN ? ELSE ? END AS c FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 0263ac0d s1 EXECUTE p USING @i, @s, @n
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# c var_string(65532,31) charset 255
+  = id | c
+  1 | \N
+  2 | b
+  3 | \N
+  rows 3
+>>> 25d1682d s1 EXECUTE p USING @o, @i, @z
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# c longlong(21) charset 63 binary
+  = id | c
+  1 | 2
+  2 | 0
+  3 | 0
+  rows 3
+>>> 5b5e7ff9 s1 PREPARE p FROM 'SELECT JSON_EXTRACT(j, ?) FROM t WHERE id = ?'
+  ok 0 Statement prepared
+>>> 4f2e3e80 s1 SET @p = '$.a'
+  ok 0
+>>> 5c39b012 s1 EXECUTE p USING @p, @i
+# JSON_EXTRACT(j, ?) json(4294967292,31) charset 255 binary
+  = JSON_EXTRACT(j, ?)
+  2
+  rows 1
+>>> 09a8c72d s1 PREPARE p FROM 'SELECT id FROM t WHERE id = (SELECT MAX(id) FROM t WHERE n < ?) AND EXISTS (SELECT ?
+  ok 0 Statement prepared
+>>> 2124ca9c s1 EXECUTE p USING @i, @s
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  1
+  rows 1
+>>> 38b54fba s1 PREPARE p FROM 'SELECT * FROM (SELECT ? AS a UNION ALL SELECT ?) q ORDER BY a'
+  ok 0 Statement prepared
+>>> c087c8a8 s1 EXECUTE p USING @i, @o
+# a longlong(21) charset 63
+  = a
+  1
+  2
+  rows 2
+>>> 1148c796 s1 PREPARE p FROM 'WITH RECURSIVE q AS (SELECT ? AS n UNION ALL SELECT n + 1 FROM q WHERE n < ?) SELECT
+  ok 0 Statement prepared
+>>> 3b5b0290 s1 SET @m = 4
+  ok 0
+>>> 48aadc9f s1 EXECUTE p USING @o, @m
+# n longlong(21) charset 63
+  = n
+  1
+  2
+  3
+  4
+  rows 4
+>>> 3f88e64c s1 PREPARE p FROM 'SELECT a.id FROM t a LEFT JOIN t b ON b.n = a.n AND b.s = ? WHERE b.id IS NULL ORDER
+  ok 0 Statement prepared
+>>> 4a68140b s1 EXECUTE p USING @s
+# id long(11) charset 63 not_null from test.a (t.id)
+  = id
+  1
+  3
+  rows 2
+>>> 4253bd7c s1 PREPARE p FROM 'SELECT id, LAG(n, ?, ?) OVER (ORDER BY id) AS l FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> da628e8e s1 EXECUTE p USING @o, @z
+# id long(11) charset 63 not_null from test.t
+# l longlong(21) charset 63
+  = id | l
+  1 | 0
+  2 | 1
+  3 | 2
+  rows 3
+>>> 01095a8d s1 PREPARE p FROM 'SELECT SUBSTRING(?, ?, ?), ROUND(?, ?), DATE_FORMAT(?, ?), CAST(? AS CHAR), LEFT(s, 
+  ok 0 Statement prepared
+>>> 18a32574 s1 SET @f = '%Y', @r = 2.345
+  ok 0
+>>> fe8d8984 s1 EXECUTE p USING @d, @o, @m, @r, @o, @d, @f, @i, @o
+# SUBSTRING(?, ?, ?) var_string(65532,31) charset 255
+# ROUND(?, ?) newdecimal(67,30) charset 63 binary
+# DATE_FORMAT(?, ?) medium_blob(2621280,31) charset 255
+# CAST(? AS CHAR) var_string(65532,31) charset 255
+# LEFT(s, ?) var_string(80,31) charset 255
+  = SUBSTRING(?, ?, ?) | ROUND(?, ?) | DATE_FORMAT(?, ?) | CAST(? AS CHAR) | LEFT(s, ?)
+  2024 | 2.300000000000000000000000000000 | 2024 | 2 | a
+  rows 1
+>>> c0710df8 s1 PREPARE p FROM 'INSERT INTO t (n, s, d, j, x) VALUES (?, ?, ?, ?, ?)'
+  ok 0 Statement prepared
+>>> 3b17e6f7 s1 SET @j = '{"a": 9}'
+  ok 0
+>>> 2a30c1db s1 EXECUTE p USING @m, @s, @d, @j, @r
+  ok 1 id 4
+  note 1265 Data truncated for column 'x' at row 1
+>>> 1894d847 s1 EXECUTE p USING @n, @n, @n, @n, @n
+  ok 1 id 5
+>>> ccb8e43e s1 PREPARE p FROM 'INSERT INTO t (id, n) VALUES (?, ?), (?, ?) ON DUPLICATE KEY UPDATE n = VALUES(n) + 
+  ok 0 Statement prepared
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> 26201190 s1 EXECUTE p USING @o, @i, @i, @i, @m
+  ok 4 id 2 Records: 2  Duplicates: 2  Warnings: 0
+>>> a46e3645 s1 PREPARE p FROM 'INSERT INTO t (n, s) SELECT n + ?, ? FROM t WHERE id = ?'
+  ok 0 Statement prepared
+>>> 08d18fd6 s1 EXECUTE p USING @m, @s, @o
+  ok 1 id 6 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9ceb30f2 s1 PREPARE p FROM 'REPLACE INTO t (id, n) VALUES (?, ? * 2)'
+  ok 0 Statement prepared
+>>> 47aadb0c s1 EXECUTE p USING @o, @m
+  ok 2 id 1
+>>> 510573ea s1 PREPARE p FROM 'UPDATE t SET n = n + ?, s = IFNULL(?, s), d = ? WHERE id = ? LIMIT ?'
+  ok 0 Statement prepared
+>>> c14b6e48 s1 EXECUTE p USING @o, @n, @d, @i, @o
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 34e64b12 s1 PREPARE p FROM 'DELETE FROM t WHERE id IN (SELECT * FROM (SELECT id FROM t WHERE n = ? LIMIT ?) q)'
+  ok 0 Statement prepared
+>>> 32772b47 s1 EXECUTE p USING @m, @o
+  ok 1
+>>> bd3e1e42 s1 SELECT id, n, s, d, j, x FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# n long(11) charset 63 multiple_key part_key from test.t
+# s var_string(80) charset 255 from test.t
+# d datetime(19) charset 63 binary from test.t
+# j json(4294967295) charset 63 blob binary from test.t
+# x newdecimal(12,2) charset 63 from test.t
+  = id | n | s | d | j | x
+  1 | 8 | \N | \N | \N | \N
+  2 | 7 | b | 2024-01-02 00:00:00 | {"a": 2} | 2.50
+  3 | 3 | c | \N | \N | \N
+  5 | \N | \N | \N | \N | \N
+  6 | 10 | b | \N | \N | \N
+  rows 5
+>>> 04e8cda0 s1 PREPARE p FROM 'CREATE TABLE made AS SELECT ? AS a, id FROM t WHERE id < ?'
+  ok 0 Statement prepared
+>>> bf8b441b s1 EXECUTE p USING @s, @m
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 20109f05 s1 SELECT * FROM made ORDER BY id
+# a blob(262140) charset 255 blob from test.made
+# id long(11) charset 63 not_null from test.made
+  = a | id
+  b | 1
+  b | 2
+  b | 3
+  rows 3
+>>> d74218af s1 PREPARE p FROM 'SET @out = ?'
+  ok 0 Statement prepared
+>>> 633345d9 s1 EXECUTE p USING @i
+  ok 0
+>>> e63e5550 s1 SELECT @out
+# @out longlong(21) charset 63 binary
+  = @out
+  2
+  rows 1
+>>> 134f0681 s1 PREPARE p FROM 'DO ?'
+  ok 0 Statement prepared
+>>> 60334120 s1 EXECUTE p USING @i
+  ok 0
+>>> 94181fa5 s1 PREPARE p FROM 'CALL nothing(?, ?)'
+  error 1305 42000 PROCEDURE test.nothing does not exist
+>>> 0fe606b9 s1 CREATE PROCEDURE q(a INT, b VARCHAR(10)) SELECT a, b
+  ok 0
+>>> 70520883 s1 PREPARE p FROM 'CALL q(?, ?)'
+  ok 0 Statement prepared
+>>> 2424cf55 s1 EXECUTE p USING @i, @s
+# a long(11) charset 63
+# b var_string(40) charset 255
+  = a | b
+  2 | b
+  rows 1
+  ok 0
+>>> 62d0f7f5 s1 PREPARE p FROM 'SHOW TABLES LIKE ?'
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1
+>>> 48ea7ce2 s1 PREPARE p FROM 'SELECT * FROM t LIMIT ?, ?'
+  ok 0 Statement prepared
+>>> 33459631 s1 EXECUTE p USING @z, @o
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+# n long(11) charset 63 multiple_key part_key from test.t
+# s var_string(80) charset 255 from test.t
+# d datetime(19) charset 63 binary from test.t
+# j json(4294967295) charset 63 blob binary from test.t
+# x newdecimal(12,2) charset 63 from test.t
+  = id | n | s | d | j | x
+  1 | 8 | \N | \N | \N | \N
+  rows 1
+>>> 6a24f57f s1 PREPARE p FROM 'SELECT ? FROM ?'
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1
+>>> b404cec2 s1 PREPARE p FROM 'SELECT id FROM t ORDER BY ?'
+  ok 0 Statement prepared
+>>> 3f61de3c s1 EXECUTE p USING @o
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.t
+  = id
+  5
+  3
+  2
+  1
+  6
+  rows 5
+>>> 8e2ac4b9 s1 PREPARE p FROM 'SELECT ?, COUNT(*) FROM t GROUP BY ?'
+  ok 0 Statement prepared
+>>> a7177495 s1 EXECUTE p USING @o, @o
+# ? longlong(21) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = ? | COUNT(*)
+  1 | 5
+  rows 1
+>>> e56847bb s1 PREPARE p FROM 'SELECT MATCH (s) AGAINST (?) FROM t'
+  error 1191 HY000 Can't find FULLTEXT index matching the column list
+>>> 2d198505 s1 PREPARE p FROM 'EXPLAIN SELECT id FROM t WHERE id = ?'
+  ok 0 Statement prepared
+>>> 4061dfcf s1 EXECUTE p USING @o
+# id longlong(4) charset 63 not_null unsigned binary
+# select_type var_string(76,31) charset 255 not_null
+# table var_string(256,31) charset 255
+# partitions medium_blob(25264128,31) charset 255
+# type var_string(40,31) charset 255
+# possible_keys var_string(16384,31) charset 255
+# key var_string(256,31) charset 255
+# key_len var_string(16384,31) charset 255
+# ref var_string(4096,31) charset 255
+# rows longlong(11) charset 63 unsigned binary
+# filtered double(4,2) charset 63 binary
+# Extra var_string(1020,31) charset 255 not_null
+  = id | select_type | table | partitions | type | possible_keys | key | key_len | ref | rows | filtered | Extra
+  1 | SIMPLE | t | \N | const | PRIMARY | PRIMARY | 4 | const | 1 | 100.00 | Using index
+  rows 1
+  note 1003 /* select#1 */ select '1' AS `id` from `test`.`t` where true
+>>> c852f0f3 s1 EXECUTE p
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> a6177302 s1 EXECUTE p USING @o, @o
+  error 1210 HY000 Incorrect arguments to EXECUTE
