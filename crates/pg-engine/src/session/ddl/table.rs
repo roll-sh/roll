@@ -9510,10 +9510,13 @@ pub(super) fn alter_cmd_lock(cmd: &pb::AlterTableCmd) -> i32 {
 
 impl Ddl<'_, '_> {
     /// CheckTableNotInUse: not while this session's queries use the table, nor with
-    /// trigger events on it still pending (deferred).
+    /// trigger events on it still pending (deferred). A deferred unique or exclusion
+    /// constraint's recheck of a row is one (unique_key_recheck): what the statement does to
+    /// the rows would leave it nothing to look at.
     pub(super) fn not_in_use(&self, oid: u32, stmt: &str, name: &str) -> Result<()> {
         self.ctx.sess.check_not_in_use(oid, stmt, name)?;
-        if self.ctx.txn.borrow().deferred_triggers.iter().any(|d| d.table == oid) {
+        let txn = self.ctx.txn.borrow();
+        if txn.deferred_triggers.iter().any(|d| d.table == oid) || txn.deferred.iter().any(|d| d.table == oid && d.recheck.is_some()) {
             return Err(Error::new(
                 code::OBJECT_IN_USE,
                 format!("cannot {stmt} \"{name}\" because it has pending trigger events"),
@@ -9595,6 +9598,17 @@ impl Ddl<'_, '_> {
                         code::FEATURE_NOT_SUPPORTED,
                         "cannot alter temporary tables of other sessions",
                     ));
+                }
+                let safe = |c: A| {
+                    matches!(c, A::AtValidateConstraint | A::AtAlterConstraint | A::AtEnableTrig | A::AtEnableAlwaysTrig | A::AtEnableReplicaTrig)
+                        || matches!(c, A::AtEnableTrigAll | A::AtEnableTrigUser | A::AtDisableTrig | A::AtDisableTrigAll | A::AtDisableTrigUser)
+                };
+                if !safe(A::try_from(c.subtype).unwrap_or(A::Undefined)) {
+                    for oid in self.cat.inheritors(t.oid).into_iter().skip(1) {
+                        if let Some(child) = self.cat.tables.get(&oid).cloned() {
+                            self.not_in_use(oid, "ALTER TABLE", &child.name)?;
+                        }
+                    }
                 }
             }
             match A::try_from(c.subtype).unwrap_or(A::Undefined) {

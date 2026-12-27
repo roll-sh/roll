@@ -1,0 +1,508 @@
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create table d(id int, x text, v int, constraint k exclude using btree (x with =) deferrable initially deferred)
+-- CREATE TABLE
+
+> create index d_v on d(v)
+-- CREATE INDEX
+
+> insert into d values (1, 'a', 1)
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> insert into d values (2, 'a', 2)
+-- INSERT 0 1
+
+> alter table d add z float default random()
+ERROR 55006: cannot ALTER TABLE "d" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into d values (2, 'a', 2)
+-- INSERT 0 1
+
+> alter table d alter x type varchar
+ERROR 55006: cannot ALTER TABLE "d" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into d values (2, 'a', 2)
+-- INSERT 0 1
+
+> alter table d alter id type bigint
+ERROR 55006: cannot ALTER TABLE "d" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into d values (2, 'a', 2)
+-- INSERT 0 1
+
+> alter table d drop constraint k
+ERROR 55006: cannot ALTER TABLE "d" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into d values (2, 'a', 2)
+-- INSERT 0 1
+
+> truncate d
+ERROR 55006: cannot TRUNCATE "d" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into d values (2, 'a', 2)
+-- INSERT 0 1
+
+> drop table d
+ERROR 55006: cannot DROP TABLE "d" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into d values (2, 'a', 2)
+-- INSERT 0 1
+
+> cluster d using d_v
+ERROR 55006: cannot CLUSTER "d" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into d values (2, 'a', 2)
+-- INSERT 0 1
+
+> create index on d(id)
+ERROR 55006: cannot CREATE INDEX "d" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into d values (2, 'a', 2)
+-- INSERT 0 1
+
+> alter table d rename x to y
+-- ALTER TABLE
+
+> commit
+ERROR 23P01: conflicting key value violates exclusion constraint "k"
+DETAIL: Key (y)=(a) conflicts with existing key (y)=(a).
+OBJECTS: schema=public table=d constraint=k
+
+> begin
+-- BEGIN
+
+> insert into d values (2, 'b', 2)
+-- INSERT 0 1
+
+> alter table d add z float default random()
+-- ALTER TABLE
+
+> commit
+-- COMMIT
+
+> begin
+-- BEGIN
+
+> insert into d values (3, 'a', 3)
+-- INSERT 0 1
+
+> set constraints all immediate
+ERROR 23P01: conflicting key value violates exclusion constraint "k"
+DETAIL: Key (x)=(a) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=d constraint=k
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> savepoint s
+-- SAVEPOINT
+
+> insert into d values (3, 'a', 3)
+-- INSERT 0 1
+
+> rollback to s
+-- ROLLBACK
+
+> alter table d add w float default random()
+-- ALTER TABLE
+
+> commit
+-- COMMIT
+
+> begin
+-- BEGIN
+
+> insert into d values (3, 'a', 3)
+-- INSERT 0 1
+
+> delete from d where id = 3
+-- DELETE 1
+
+> alter table d add u int
+ERROR 55006: cannot ALTER TABLE "d" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> select count(*) from d
+count:int8
+2
+-- SELECT 1
+
+> create table u(id int primary key deferrable initially deferred, x text unique deferrable initially deferred)
+-- CREATE TABLE
+
+> insert into u values (1, 'a')
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> insert into u values (1, 'b')
+-- INSERT 0 1
+
+> alter table u add z int
+ERROR 55006: cannot ALTER TABLE "u" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into u values (2, 'a')
+-- INSERT 0 1
+
+> alter table u alter x type varchar
+ERROR 55006: cannot ALTER TABLE "u" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into u values (2, 'a')
+-- INSERT 0 1
+
+> drop table u
+ERROR 55006: cannot DROP TABLE "u" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into u values (2, 'b')
+-- INSERT 0 1
+
+> alter table u add z int
+-- ALTER TABLE
+
+> commit
+-- COMMIT
+
+> create table g(x text, r int4range, constraint gk unique (x, r without overlaps) deferrable initially deferred)
+-- CREATE TABLE
+
+> insert into g values ('a', '[1,5)')
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> insert into g values ('a', '[2,6)')
+-- INSERT 0 1
+
+> alter table g add z float default random()
+ERROR 55006: cannot ALTER TABLE "g" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> create table p(k int, x text) partition by list (k)
+-- CREATE TABLE
+
+> create table p1 partition of p for values in (1)
+-- CREATE TABLE
+
+> alter table p1 add constraint pk exclude using gist (x with =) deferrable initially deferred
+-- ALTER TABLE
+
+> insert into p values (1, 'a')
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> insert into p values (1, 'a')
+-- INSERT 0 1
+
+> alter table p add z float default random()
+ERROR 55006: cannot ALTER TABLE "p1" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into p values (1, 'a')
+-- INSERT 0 1
+
+> truncate p
+ERROR 55006: cannot TRUNCATE "p1" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into p values (1, 'a')
+-- INSERT 0 1
+
+> drop table p
+ERROR 55006: cannot DROP TABLE "p1" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into p values (1, 'a')
+-- INSERT 0 1
+
+> alter table p detach partition p1
+-- ALTER TABLE
+
+> rollback
+-- ROLLBACK
+
+> create table f(id int references u deferrable initially deferred)
+ERROR 55000: cannot use a deferrable primary key for referenced table "u"
+
+> begin
+-- BEGIN
+
+> insert into f values (9)
+ERROR 42P01: relation "f" does not exist (at 13)
+
+> drop table f
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f values (9)
+ERROR 42P01: relation "f" does not exist (at 13)
+
+> truncate f
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into f values (9)
+ERROR 42P01: relation "f" does not exist (at 13)
+
+> alter table u add w int
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> rollback
+-- ROLLBACK
+
+> drop table d, f, u, g, p
+ERROR 42P01: table "f" does not exist
+
+> drop extension btree_gist
+ERROR 2BP01: cannot drop extension btree_gist because other objects depend on it
+DETAIL: constraint gk on table g depends on operator class gist_text_ops for access method gist
+DETAIL: constraint pk on table p1 depends on operator class gist_text_ops for access method gist
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> create schema ds
+-- CREATE SCHEMA
+
+> create table ds.a(id int primary key deferrable initially deferred)
+-- CREATE TABLE
+
+> insert into ds.a values (1)
+-- INSERT 0 1
+
+> create table ds.par(k int, x int) partition by list (k)
+-- CREATE TABLE
+
+> create table ds.p1 partition of ds.par default
+-- CREATE TABLE
+
+> alter table ds.p1 add unique (x) deferrable initially deferred
+-- ALTER TABLE
+
+> insert into ds.par values (1, 1)
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> insert into ds.a values (1)
+-- INSERT 0 1
+
+> drop schema ds cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to table ds.a
+DETAIL: drop cascades to table ds.par
+ERROR 55006: cannot DROP TABLE "a" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into ds.par values (1, 1)
+-- INSERT 0 1
+
+> alter table ds.par add z int
+ERROR 55006: cannot ALTER TABLE "p1" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into ds.par values (1, 1)
+-- INSERT 0 1
+
+> alter table ds.par alter x type bigint
+ERROR 55006: cannot ALTER TABLE "p1" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into ds.par values (1, 1)
+-- INSERT 0 1
+
+> alter table ds.par rename x to y
+-- ALTER TABLE
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into ds.par values (1, 1)
+-- INSERT 0 1
+
+> drop table ds.par
+ERROR 55006: cannot DROP TABLE "p1" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into ds.par values (1, 1)
+-- INSERT 0 1
+
+> alter table ds.par disable trigger all
+-- ALTER TABLE
+
+> rollback
+-- ROLLBACK
+
+> drop schema ds cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to table ds.a
+DETAIL: drop cascades to table ds.par
+-- DROP SCHEMA
+
+> create table r(id int primary key deferrable initially deferred)
+-- CREATE TABLE
+
+> create view rv as select * from r
+-- CREATE VIEW
+
+> insert into r values (1)
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> insert into r values (1)
+-- INSERT 0 1
+
+> drop table r
+ERROR 2BP01: cannot drop table r because other objects depend on it
+DETAIL: view rv depends on table r
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into r values (1)
+-- INSERT 0 1
+
+> drop table r cascade
+NOTICE 00000: drop cascades to view rv
+ERROR 55006: cannot DROP TABLE "r" because it has pending trigger events
+
+> rollback
+-- ROLLBACK
+
+> drop table r cascade
+NOTICE 00000: drop cascades to view rv
+-- DROP TABLE
+
