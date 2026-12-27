@@ -139,7 +139,9 @@ impl Binder<'_, '_> {
         let mut rel = table_rel(t, &t.name, Some(self.cat.schema_name(t.schema).to_string()));
         self.own_columns(t, &mut rel)?;
         if applied {
-            self.virtual_columns(t, &mut rel)?;
+            // (Where they matter, the row has its system columns: `virtual_reads_tableoid`.)
+            let sys = sys.filter(|_| self.virtual_reads_tableoid(t));
+            self.virtual_columns(t, &mut rel, sys)?;
         }
         rel.sys_col = sys;
         self.level_of_its_own(Scope { rels: vec![rel] }, |b| {

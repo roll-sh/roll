@@ -24,6 +24,8 @@ pub enum Place<'t> {
     Policy(&'t Arc<Table>),
     /// A generated column's expression: the table, the column's type and name.
     Generated(&'t Arc<Table>, &'t DataType, &'t str),
+    /// The same of a virtual one, read from rows that have their system columns there: `tableoid` is the row's own.
+    Virtual(&'t Arc<Table>, &'t DataType, &'t str, usize),
     /// A default of a column, domain or parameter: over nothing, assigned to this type and name.
     Default(&'t DataType, &'t str),
     /// A CHECK of a domain over this type.
@@ -50,7 +52,7 @@ impl<'t> Place<'t> {
     /// The table whose columns its names reach.
     pub fn table(self) -> Option<&'t Arc<Table>> {
         match self {
-            Place::Check(t) | Place::Predicate(t) | Place::Key(t) | Place::Policy(t) | Place::Generated(t, ..) | Place::When(t) => Some(t),
+            Place::Check(t) | Place::Predicate(t) | Place::Key(t) | Place::Policy(t) | Place::Generated(t, ..) | Place::Virtual(t, ..) | Place::When(t) => Some(t),
             Place::Default(..) | Place::Domain(_) | Place::Exclude(_) => None,
         }
     }
@@ -58,7 +60,7 @@ impl<'t> Place<'t> {
     /// Whether every column it names is its table's: written without the table's name then, so that a
     /// copy means the copy's. (A policy has subqueries, and no copies.)
     pub fn own_columns_only(self) -> bool {
-        matches!(self, Place::Check(_) | Place::Predicate(_) | Place::Key(_) | Place::Generated(..))
+        matches!(self, Place::Check(_) | Place::Predicate(_) | Place::Key(_) | Place::Generated(..) | Place::Virtual(..))
     }
 
     pub fn clause(self) -> Clause {
@@ -67,7 +69,7 @@ impl<'t> Place<'t> {
             Place::Predicate(_) => Clause::IndexPredicate,
             Place::Key(_) => Clause::IndexExpr,
             Place::Policy(_) => Clause::Policy,
-            Place::Generated(..) => Clause::Generated,
+            Place::Generated(..) | Place::Virtual(..) => Clause::Generated,
             Place::Default(..) => Clause::Default,
             Place::When(_) | Place::Exclude(_) => Clause::Where,
         }
@@ -154,7 +156,7 @@ impl Binder<'_, '_> {
         use crate::types::{DataType, Value};
         self.following.then(|| {
             let ty = match place {
-                Place::Generated(_, ty, _) | Place::Default(ty, _) => ty.clone(),
+                Place::Generated(_, ty, _) | Place::Virtual(_, ty, ..) | Place::Default(ty, _) => ty.clone(),
                 Place::Key(_) => DataType::Text,
                 Place::Check(_) | Place::Predicate(_) | Place::Policy(_) | Place::Domain(_) | Place::When(_) | Place::Exclude(_) => DataType::Bool,
             };
@@ -173,6 +175,10 @@ impl Binder<'_, '_> {
             Place::Policy(t) => self.policy_expr(t, n, Some(t.columns.len()), false),
             Place::Generated(t, ty, name) => {
                 let e = self.bind_here_over(t, n, place.clause())?;
+                self.coerce_assign(e, ty, name)
+            }
+            Place::Virtual(t, ty, name, sys) => {
+                let e = self.bind_here_over_row(t, n, place.clause(), Some(sys))?;
                 self.coerce_assign(e, ty, name)
             }
             Place::Default(ty, name) => {
@@ -200,7 +206,7 @@ impl Binder<'_, '_> {
     /// the partition's of that name (a virtual one its expression there), the rows are still `over`'s.
     pub(crate) fn when_on_partition(&mut self, e: Expr, over: &Arc<Table>, t: &Arc<Table>) -> Result<Expr> {
         let mut rel = table_rel(t, "new", None);
-        self.virtual_columns(t, &mut rel)?;
+        self.virtual_columns(t, &mut rel, None)?;
         let (n, width) = (over.columns.len(), t.columns.len());
         e.transform(&mut |x| {
             let Expr::Col(i, _) = x else { return Ok(x) };
@@ -220,7 +226,7 @@ impl Binder<'_, '_> {
             let mut rel = table_rel(t, name, None);
             self.own_columns(t, &mut rel)?;
             if firing {
-                self.virtual_columns(t, &mut rel)?;
+                self.virtual_columns(t, &mut rel, None)?;
             }
             rels.append(&mut Scope { rels: vec![rel] }.shifted(at).rels);
         }
