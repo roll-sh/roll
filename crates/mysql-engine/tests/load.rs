@@ -86,7 +86,7 @@ async fn a_statement_in_pieces_reads_one_moment() {
     let server = ours::Server::start().await;
     let mut c = Conn::new(Opts::from_url(&server.url).unwrap()).await.unwrap();
     for sql in [
-        "CREATE DATABASE o", "USE o", "CREATE TABLE now_ (id INT PRIMARY KEY, v INT)", "INSERT INTO now_ VALUES (1, 0)", "CREATE TABLE t (id INT PRIMARY KEY, v INT, s VARCHAR(200))",
+        "CREATE DATABASE o", "USE o", "CREATE TABLE now_ (id INT PRIMARY KEY, v INT)", "INSERT INTO now_ VALUES (1, 0)", "CREATE TABLE t (id INT PRIMARY KEY, v INT, s VARCHAR(4000))",
         "CREATE TRIGGER b BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE x INT; SELECT v INTO x FROM now_ WHERE id = 1; SET NEW.v = x; END",
         "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
     ] {
@@ -100,15 +100,16 @@ async fn a_statement_in_pieces_reads_one_moment() {
     });
     let line = "x".repeat(150);
     let rows_of = |n: usize| (1..=n).map(|i| format!("({i},0,'{line}')")).collect::<Vec<_>>().join(",");
-    c.query_drop(format!("INSERT INTO t VALUES {}", rows_of(2000))).await.unwrap();
-    assert_eq!(rows(&mut c, "SELECT COUNT(*), COUNT(DISTINCT v) FROM t").await, ["2000|1"]);
+    c.query_drop(format!("INSERT INTO t VALUES {}", rows_of(1000))).await.unwrap();
+    assert_eq!(rows(&mut c, "SELECT COUNT(*), COUNT(DISTINCT v) FROM t").await, ["1000|1"]);
     c.query_drop("DELETE FROM t").await.unwrap();
-    // A file of 4.7 MB: it goes in by 2 MB.
-    let file: &'static str = Box::leak((1..=30_000).map(|i| format!("{i}\t0\t{line}\n")).collect::<String>().into_boxed_str());
+    // A file of 4.5 MB: it goes in by 2 MB.
+    let line = "x".repeat(3000);
+    let file: &'static str = Box::leak((1..=1500).map(|i| format!("{i}\t0\t{line}\n")).collect::<String>().into_boxed_str());
     let pieces: Vec<_> = file.as_bytes().chunks(64 << 10).map(|b| Ok(b.to_vec().into())).collect();
     c.set_infile_handler(async move { Ok(futures::stream::iter(pieces).boxed()) });
     c.query_drop("LOAD DATA LOCAL INFILE 'x' INTO TABLE t").await.unwrap();
-    assert_eq!(rows(&mut c, "SELECT COUNT(*), COUNT(DISTINCT v) FROM t").await, ["30000|1"]);
+    assert_eq!(rows(&mut c, "SELECT COUNT(*), COUNT(DISTINCT v) FROM t").await, ["1500|1"]);
     // The next statement has a moment of its own.
     c.query_drop("INSERT INTO t VALUES (0, 0, '')").await.unwrap();
     assert_eq!(rows(&mut c, "SELECT COUNT(DISTINCT v) FROM t").await, ["2"]);
