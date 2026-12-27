@@ -709,7 +709,7 @@ impl<E: Engine> Conn<E> {
             } => match never {},
         };
         let r = match (r, handle.why()) {
-            (Err(e), Some(Why::Shutdown)) if e.code == 1317 => Err(shutdown()),
+            (Err(e), Some(Why::Shutdown)) if e.code == 1317 || e.code == CONNECTION_KILLED => Err(shutdown()),
             (Err(e), why) if e.code == CONNECTION_KILLED || e.code == 1317 && why == Some(Why::Killed) => {
                 results.give_up();
                 handle.runs(None);

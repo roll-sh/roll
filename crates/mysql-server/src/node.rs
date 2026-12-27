@@ -312,7 +312,11 @@ impl<E: Engine> Node<E> {
                     drop(state);
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                State::Over => {}
+                // (It is forgotten already, unless closing it panicked.)
+                State::Over => {
+                    drop(state);
+                    self.forget(&slot);
+                }
                 State::New => {
                     // On a task of its own: a caller that gives up leaves nothing half loaded.
                     let (node, slot) = (self.clone(), slot.clone());

@@ -84,8 +84,8 @@ pub struct Start<'a> {
     pub schema: Option<&'a str>,
 }
 
-/// Ends the statement that runs now with error 1317, from any thread. Starting a statement clears
-/// one that came too late.
+/// Ends the statement that runs now with error 1317 or 1927, from any thread, and all that is still to
+/// come of it: the connection is over, or its client gone.
 pub type Interrupt = Arc<dyn Fn() + Send + Sync>;
 
 /// The session variables a connection obeys, and the state it reports.

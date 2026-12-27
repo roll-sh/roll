@@ -42,6 +42,23 @@ pub struct Counts {
     pub lost: CancellationToken,
     /// Statements that run, by connection, and what stops them.
     pub running: Mutex<BTreeMap<u32, (String, Stop)>>,
+    /// So long takes falling asleep, and waking.
+    pub slow: Mutex<Duration>,
+    /// Those that are at it now.
+    pub between: AtomicUsize,
+    /// Closing the next database panics.
+    pub breaks: AtomicBool,
+}
+
+impl Counts {
+    async fn dawdle(&self) {
+        let slow = *self.slow.lock();
+        if !slow.is_zero() {
+            self.between.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(slow).await;
+            self.between.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 type Stop = Arc<(AtomicBool, Notify)>;
@@ -109,6 +126,7 @@ impl Database for FakeDb {
     }
 
     async fn wake(&self, start: Start<'_>, state: &[u8]) -> Result<FakeSession, SqlError> {
+        self.counts.dawdle().await;
         let mut s = self.session(start);
         let mut c = Cursor(state);
         let mut text = || String::from_utf8(c.lenenc_bytes().unwrap().to_vec()).unwrap();
@@ -123,6 +141,7 @@ impl Database for FakeDb {
 
     async fn close(&self) -> anyhow::Result<()> {
         self.counts.closed.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.counts.breaks.swap(false, Ordering::SeqCst), "as asked");
         Ok(())
     }
 
@@ -357,6 +376,7 @@ impl Session for FakeSession {
         if self.transaction && self.over.is_none_or(|t| std::time::Instant::now() < t) {
             return Err(self);
         }
+        self.counts.dawdle().await;
         let mut state = Vec::new();
         for s in [&self.schema, &self.variable] {
             mysql_proto::wire::put_lenenc_bytes(&mut state, s.as_bytes());

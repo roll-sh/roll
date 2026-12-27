@@ -202,7 +202,8 @@ impl engine::Session for Session {
 
     fn interrupt(&self) -> Interrupt {
         let killer = self.0.killer();
-        Arc::new(move || killer.kill_query())
+        // (Ending the query alone would end one SLEEP() of several.)
+        Arc::new(move || killer.kill_connection())
     }
 
     fn killed(&self) -> BoxFuture<'static, ()> {

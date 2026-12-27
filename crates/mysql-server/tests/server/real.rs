@@ -139,6 +139,27 @@ async fn locks_end_with_their_connection_and_stay_in_their_database() {
     until("all is unloaded", || node.loaded() == 0).await;
 }
 
+/// Who is killed or has left waits for nothing any more: not for the next of a statement's waits either.
+#[tokio::test]
+async fn a_connection_that_is_over_ends_all_of_its_statement() {
+    let (node, _log, addr) = node().await;
+    let mut a = Client::connect(addr, "app.my-1").await;
+    for leaves in [true, false] {
+        let mut c = Client::connect(addr, "reader.my-1").await;
+        c.command(b"\x03SELECT SLEEP(100), SLEEP(100), SLEEP(100)").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(a.query("SELECT COUNT(*) FROM performance_schema.processlist WHERE STATE = 'User sleep'").await.unwrap(), ["1"]);
+        if leaves {
+            drop(c);
+        } else {
+            // From outside, as it is for one that wakes: the engine isn't told whom it is about.
+            node.disconnect("my-1", Some("reader"));
+            assert_eq!(c.recv().await, None);
+        }
+        until("it is over", || node.connections("my-1") == 1).await;
+    }
+}
+
 /// KILL ends a connection at any moment: as it falls asleep, as it wakes, while it sends to a client
 /// that doesn't read.
 #[tokio::test]
