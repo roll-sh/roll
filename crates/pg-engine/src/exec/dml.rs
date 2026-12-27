@@ -458,6 +458,59 @@ pub fn check_replica_identity(
     })
 }
 
+/// CheckValidResultRel of what each data-modifying statement in `plan` changes, for a plan that isn't run (EXPLAIN):
+/// a node asks for its own as it starts.
+pub fn check_targets(plan: &crate::sql::plan::Plan, ctx: &ExecCtx) -> Result<()> {
+    use crate::sql::plan::Plan;
+    match plan {
+        Plan::Insert(p) => insert_target(p, ctx)?,
+        Plan::Update(p) => update_targets(p, ctx)?,
+        Plan::Delete(p) => delete_targets(p, ctx)?,
+        Plan::Merge(p) => super::merge::merge_targets(p, ctx)?,
+        _ => {}
+    }
+    crate::sql::explain::plan_children(plan).into_iter().try_for_each(|c| check_targets(c, ctx))
+}
+
+fn insert_target(p: &InsertPlan, ctx: &ExecCtx) -> Result<()> {
+    if let Some(e) = ctx.with_catalog(|cat| cat.fdw_modify_error(&p.rules.table, "insert into")) {
+        return Err(e);
+    }
+    let updates = p.on_conflict.as_ref().is_some_and(|oc| matches!(oc.action, crate::sql::plan::ConflictAction::Update { .. }));
+    if !p.rules.view && updates {
+        check_replica_identity(&p.rules.table, crate::catalog::pubsub::RiCmd::Update, ctx)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn update_targets(p: &UpdatePlan, ctx: &ExecCtx) -> Result<()> {
+    if p.rules.view {
+        return Ok(());
+    }
+    let tables = || std::iter::once(&p.rules.table).chain(p.members.iter().map(|m| &m.rules.table));
+    for t in tables() {
+        check_replica_identity(t, crate::catalog::pubsub::RiCmd::Update, ctx)?;
+    }
+    match ctx.with_catalog(|cat| tables().find_map(|t| cat.fdw_modify_error(t, "update"))) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn delete_targets(p: &DeletePlan, ctx: &ExecCtx) -> Result<()> {
+    if p.view {
+        return Ok(());
+    }
+    let tables = || std::iter::once(&p.table).chain(p.members.iter().map(|m| &m.table));
+    for t in tables() {
+        check_replica_identity(t, crate::catalog::pubsub::RiCmd::Delete, ctx)?;
+    }
+    match ctx.with_catalog(|cat| tables().find_map(|t| cat.fdw_modify_error(t, "delete from"))) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// ExecBuildSlotPartitionKeyDescription: whether the user may see the partition key's
 /// values (not under row-level security; with SELECT on the table, or on every key column
 /// when the key has no expressions).
@@ -5566,16 +5619,7 @@ impl InsertNode {
         // (ExecutorStart: es_output_cid, which the next command moves past.)
         ctx.txn.borrow_mut().output_cid();
         let rules = &plan.rules;
-        if let Some(e) = ctx.with_catalog(|cat| cat.fdw_modify_error(&rules.table, "insert into")) {
-            return Err(e);
-        }
-        if !rules.view
-            && plan.on_conflict.as_ref().is_some_and(|oc| {
-                matches!(oc.action, crate::sql::plan::ConflictAction::Update { .. })
-            })
-        {
-            check_replica_identity(&rules.table, crate::catalog::pubsub::RiCmd::Update, ctx)?;
-        }
+        insert_target(&plan, ctx)?;
         let conflict_cols = Self::conflict_cols(&plan);
         for &e in Self::events(&plan) {
             trigger::statement(&rules.triggers, &rules.table, true, e, &conflict_cols, ctx)?;
@@ -6864,16 +6908,7 @@ impl UpdateNode {
             return Err(crate::ext::postgres_fdw::modify::transition_error());
         }
         ctx.txn.borrow_mut().output_cid();
-        if !plan.rules.view {
-            check_replica_identity(&plan.rules.table, crate::catalog::pubsub::RiCmd::Update, ctx)?;
-            for m in &plan.members {
-                check_replica_identity(&m.rules.table, crate::catalog::pubsub::RiCmd::Update, ctx)?;
-            }
-            let tables = std::iter::once(&plan.rules.table).chain(plan.members.iter().map(|m| &m.rules.table));
-            if let Some(e) = ctx.with_catalog(|cat| tables.filter_map(|t| cat.fdw_modify_error(t, "update")).next()) {
-                return Err(e);
-            }
-        }
+        update_targets(&plan, ctx)?;
         let deferred = ctx.defer_after.replace(false);
         let capture = ctx.capture.replace(false);
         let UpdateShape { set_cols, member_cols, once, volatile_sets } = shape.unwrap_or_else(|| UpdateShape::of(&plan));
@@ -7983,17 +8018,7 @@ impl DeleteNode {
             return Err(crate::ext::postgres_fdw::modify::transition_error());
         }
         ctx.txn.borrow_mut().output_cid();
-        if !plan.view {
-            check_replica_identity(&plan.table, crate::catalog::pubsub::RiCmd::Delete, ctx)?;
-            for m in &plan.members {
-                check_replica_identity(&m.table, crate::catalog::pubsub::RiCmd::Delete, ctx)?;
-            }
-            let cat = ctx.catalog();
-            let tables = std::iter::once(&plan.table).chain(plan.members.iter().map(|m| &m.table));
-            if let Some(e) = tables.filter_map(|t| cat.fdw_modify_error(t, "delete from")).next() {
-                return Err(e);
-            }
-        }
+        delete_targets(&plan, ctx)?;
         let deferred = ctx.defer_after.replace(false);
         let capture = ctx.capture.replace(false);
         trigger::statement(&plan.triggers, &plan.table, true, tt::DELETE, &[], ctx)?;

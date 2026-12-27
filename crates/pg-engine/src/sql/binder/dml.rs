@@ -533,7 +533,7 @@ impl Binder<'_, '_> {
         }
         match self.target_relation(rv)? {
             Some(Relation::Table(t)) if merge && t.is_foreign() => Err(Error::new(
-                code::WRONG_OBJECT_TYPE,
+                code::FEATURE_NOT_SUPPORTED,
                 format!("cannot execute MERGE on relation \"{}\"", rv.relname),
             )
             .detail("This operation is not supported for foreign tables.")),
@@ -572,7 +572,7 @@ impl Binder<'_, '_> {
                 if v.materialized && merge {
                     // (transformMergeStmt's relkind check.)
                     return Err(Error::new(
-                        code::WRONG_OBJECT_TYPE,
+                        code::FEATURE_NOT_SUPPORTED,
                         format!("cannot execute MERGE on relation \"{}\"", v.name),
                     )
                     .detail("This operation is not supported for materialized views."));
