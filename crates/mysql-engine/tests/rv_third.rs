@@ -573,3 +573,30 @@ async fn w2_a_sweep_beside_the_first_ones() {
         all(&mut c, "ALTER TABLE t MODIFY s VARCHAR(100)").await;
     }
 }
+
+/// A small table without a key, whose rows an ALTER copies: the next rows are rows of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn x5_a_copy_of_a_table_without_a_key() {
+    let s = Server::start().await;
+    let mut wrong = Vec::new();
+    for temporary in ["", "TEMPORARY "] {
+        for alter in ["MODIFY a BIGINT", "ADD COLUMN g INT AS (a * 2) STORED", "CONVERT TO CHARACTER SET latin1", "ADD KEY e ((a + 1))", "PARTITION BY HASH (id) PARTITIONS 3", "ADD KEY k (a), ALGORITHM=COPY", "ENGINE=InnoDB"] {
+            for into in ["INSERT INTO", "INSERT IGNORE INTO", "REPLACE INTO"] {
+                if !temporary.is_empty() && alter.starts_with("PARTITION") {
+                    continue;
+                }
+                let mut c = s.connect(Some("test")).await;
+                all(&mut c, &format!("DROP TABLE IF EXISTS t; CREATE {temporary}TABLE t (id INT, a INT, s VARCHAR(20)); INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c')")).await;
+                let altered = c.run(&format!("ALTER TABLE t {alter}")).await;
+                assert!(!failed(&altered), "{alter}: {altered}");
+                let said = c.run(&format!("{into} t (id, a, s) VALUES (4, 4, 'd'), (5, 5, 'e')")).await;
+                let there = c.run("SELECT id FROM t ORDER BY id").await.replace('\n', ",");
+                if there != "1,2,3,4,5" {
+                    wrong.push(format!("{temporary}table, ALTER TABLE t {alter}; {into} …: {said}; there are {there}"));
+                }
+            }
+        }
+    }
+    println!("{}", wrong.join("\n"));
+    assert!(wrong.is_empty(), "{} of 39:\n{}", wrong.len(), wrong.join("\n"));
+}
