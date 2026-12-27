@@ -50418,6 +50418,10 @@ Each a missed rw-conflict on every run, right on 18.6, found by comparing predic
   Not for a KNN scan (`ORDER BY p <-> ..`): it reads as far as it is asked to, so it is known by its pages alone and can still miss this.
 - A bitmap scan of such an index took the lock on the whole index, and any insertion met it. It locks the pages gistgetbitmap reads now; a scan whose key is NULL reads and locks none. Other GiST indexes (ranges, boxes, btree_gist, several columns) are still locked
   whole, by either scan: no conflict is missed, unrelated transactions are refused.
+- Open, speed: a SERIALIZABLE bitmap scan of a GiST, SP-GiST, GIN or BRIN index reads every row of the table, so it grows with the table (`searched()` in exec/scan.rs gives up under predicate locks, and the scan falls to every row; the module notes of
+  exec/search.rs say so). GiST, 20,000 points, a box of 62: 61.0M instructions against 0.8M in READ COMMITTED, 14 to 18 ms against 0.4 ms. The other methods are from the code, not measured, and no profile was taken (the one tried gave nothing). An index scan
+  isn't affected (0.9M).
+- Open: pg_locks lists the asking session's own SIReadLocks alone (`txn.si_locks` in session/ddl/stats_import.rs); 18.6 lists every session's.
 - GIN, and GiST where no `Area` is kept, are known by pages: when an index has another number of pages than the other transaction saw, a page split, and the two count as meeting (`read_sizes`, `write_sizes`; PredicateLockPageSplit copies the lock). May refuse once too often then.
 - A prepared transaction after a restart is taken to have conflicts in and out (`recovered`, as SXACT_FLAG_SUMMARY_CONFLICT_*), and its state record keeps its entries, ranges, row versions and the indexes it added to: new fields at the end, a record
   without them is read as before: one prepared before the upgrade is taken to have conflicts, but its index entries, ranges and row versions aren't known, and a report through an index can still miss it.
