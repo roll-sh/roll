@@ -50426,8 +50426,11 @@ what was refused).
 
 **A scan asks its cheaper sub-select first** (a373-14, 2026-12-27; wrong errors, and seconds for milliseconds): create_scan_plan sorts a scan's quals by cost (order_qual_clauses), and a sub-plan costs what its plan does. The binder sorts them as it adds them, before a sub-select is planned (`qual_cost`: each one 1000), so two sub-selects kept the order they were written in. `.. WHERE (dear sub-select dividing by zero) > 0 AND (cheap one) < 0` raised where 18.6 answers, and the other way round answered where it raises. `Planner::order_scans` sorts again once the level is planned, only scans whose filter has a sub-select beside another condition, with `optimize::order_scan_quals`: under row security the levels keep their order. One of the random slow queries (103.496): 0.03 s of CPU, before cancelled at 40 s of statement time. Golden `a373_scan_order`. **Open**: with a policy 18.6 numbers the user's sub-plans before the policy's, ours after.
 **A range type's own SUBTYPE_DIFF** (a369-0r, 2026-12-27). `RangeDef::subdiff_fn` keeps the function's oid (`subdiff_function`): ANALYZE runs that one and
-pg_range shows it. A type made before has a name only: a function of the type's owner or a superuser is taken for it if no second one could be meant, else
-its length statistics are made without one, as for a type that has none. Golden `a369_range_subdiff`. A function is never to be found by its name alone.
+pg_range shows it. A type made before has a name only: its function is the only one of that name and those arguments, whoever's, older than the type, and is run
+if it's the type's owner's or a superuser's; else the length statistics are made without one, as for a type that has none, until the type is made again. Golden
+`a369_range_subdiff`. A function is never to be found by its name alone.
+**Open**: DROP FUNCTION drops a type's SUBTYPE_DIFF (18.6 refuses, the type depends on it), and the lengths are 0 from then on; an error in it is swallowed where 18.6's ANALYZE fails;
+a built-in function that isn't one of the ranges' own or `float8mi` (`float8pl`) gives lengths 0.
 
 **A volatile SQL function in FROM of a sub-select runs once** (a373-15a, 2026-12-27; wrong rows): `DELETE FROM b WHERE EXISTS (SELECT 1 FROM f() v WHERE v = b.x)`, f reading b, deleted 10 rows for 18.6's 20: f was run again for each row, without the rows already gone. A FunctionScan reads its tuplestore again (`exec/kept.rs` keeps a node whose run can be seen, `plan_observable`); a call of an SQL function is a join with `from_call`, whose volatility nothing asked. Golden `a373_function_once`.
 
