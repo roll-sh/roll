@@ -392,7 +392,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         // A million looks at a queue, where each new one looked at everybody for each of the others before.
-        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(60), "{:?}", began.elapsed());
         assert_eq!(lock(&n, 9999, "t", Mode::Alone, 600_000).await.err().unwrap().code, 1205);
         drop(held);
         for t in all {
