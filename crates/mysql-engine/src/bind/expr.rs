@@ -153,7 +153,7 @@ impl Binder<'_> {
                 negate(sure(ExprKind::IsNull(Box::new(a))), *not)
             }
             A::IsTruth { expr, value, not } => {
-                let a = Box::new(self.expr(expr)?);
+                let a = Box::new(self.truth(expr)?);
                 negate(sure(match value {
                     Some(true) => ExprKind::IsTrue(a),
                     Some(false) => ExprKind::IsFalse(a),
@@ -425,13 +425,13 @@ impl Binder<'_> {
         Ok(typing::of(ExprKind::Const(value), ty, true))
     }
 
-    /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
     /// CASE's parts. What it answers is bound first where there are parameters: it may be open.
     #[allow(clippy::type_complexity)]
     fn cases(&mut self, operand: Option<&ast::Expr>, whens: &[(ast::Expr, ast::Expr)], otherwise: Option<&ast::Expr>, wanted: Option<Type>) -> Bound<(Option<Expr>, Vec<(Expr, Expr)>, Option<Expr>)> {
         if !self.has_params {
             let of = operand.map(|o| self.expr(o)).transpose()?;
-            let made = whens.iter().map(|(a, b)| Ok((self.expr(a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
+            let asked = |s: &mut Self, a| if operand.is_some() { s.expr(a) } else { s.truth(a) };
+            let made = whens.iter().map(|(a, b)| Ok((asked(self, a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
             return Ok((of, made, otherwise.map(|o| self.expr(o)).transpose()?));
         }
         let text = Type::varchar(0, self.types.env.collation);
@@ -448,6 +448,7 @@ impl Binder<'_> {
         Ok((of, asked.into_iter().zip(answers).collect(), last))
     }
 
+    /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
     fn not(&mut self, a: &ast::Expr) -> Bound<Expr> {
         let a = self.truth(a)?;
         Ok(negate(a, true))
