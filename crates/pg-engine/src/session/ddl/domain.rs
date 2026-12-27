@@ -218,7 +218,7 @@ impl Ddl<'_, '_> {
                     nd = self.domain_locked(&d)?;
                     self.domain_check_not_null(&nd)?;
                     nd.not_null = true;
-                    nd.not_null_name = Some(format!("{}_not_null", d.name));
+                    nd.not_null_name = Some(self.domain_constraint_name(&nd, "not_null", |_| false));
                 }
             }
             "C" => {
@@ -244,7 +244,7 @@ impl Ddl<'_, '_> {
                             self.domain_check_not_null(&nd)?;
                             nd.not_null = true;
                             nd.not_null_name = Some(if c.conname.is_empty() {
-                                format!("{}_not_null", d.name)
+                                self.domain_constraint_name(&nd, "not_null", |_| false)
                             } else {
                                 c.conname.clone()
                             });
@@ -262,17 +262,9 @@ impl Ddl<'_, '_> {
                         if !c.skip_validation {
                             nd = self.domain_locked(&d)?;
                         }
-                        let taken = |n: &str| nd.checks.iter().any(|(x, _)| x == n) || nd.not_null_name.as_deref() == Some(n);
                         let sql = self.store_at(Place::Domain(&d.base, d.over()), e)?;
                         let name = if c.conname.is_empty() {
-                            let base = format!("{}_check", d.name);
-                            let mut n = base.clone();
-                            let mut i = 1;
-                            while taken(&n) {
-                                n = format!("{base}{i}");
-                                i += 1;
-                            }
-                            n
+                            self.domain_constraint_name(&nd, "check", |_| false)
                         } else {
                             c.conname.clone()
                         };
@@ -324,6 +316,11 @@ impl Ddl<'_, '_> {
         self.cat.domains.insert(nd.oid, Arc::new(nd));
         self.save()?;
         Ok(TAG.into())
+    }
+
+    /// ChooseConstraintName for domain `d`: a name no constraint of its schema has, nor any that is `given`.
+    pub(super) fn domain_constraint_name(&self, d: &crate::catalog::Domain, label: &str, given: impl Fn(&str) -> bool) -> String {
+        crate::catalog::ObjectName::new(&d.name, None, label).choose(|n| given(n) || self.constraint_named(d.schema, None, n))
     }
 
     /// ALTER DOMAIN … RENAME CONSTRAINT.
