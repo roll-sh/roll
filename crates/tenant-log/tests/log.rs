@@ -234,7 +234,7 @@ async fn a_branch_has_the_parent_at_any_moment_of_its_history() {
     assert_eq!(say(&t, "7").await, 7);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_frame_is_acknowledged_only_with_those_before_it() {
     let b = Bucket::new(7, Faults::default());
     let (first, second) = (b.another(), b.another());
@@ -253,10 +253,8 @@ async fn a_frame_is_acknowledged_only_with_those_before_it() {
     t.append(&[b"d"]).unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
     let b2 = t.append(&[b"e"]).unwrap();
-    while b.objects().list("dblog/seg/").await.unwrap().is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(b.objects().list("dblog/seg/").await.unwrap().len(), 1);
     assert!(tokio::time::timeout(Duration::from_millis(30), t.durable(b2)).await.is_err(), "acknowledged with a frame before it on its way");
     // Another node takes one tenant: its fence gets the first segment's number.
     assert_eq!(texts(&mut two.open(T).await.unwrap()).await, ["a", "b", "c"]);
@@ -354,6 +352,51 @@ async fn fencing_a_tenant_stops_whoever_has_it() {
         assert!(matches!(t.durable(lsn).await, Err(Error::Fenced(_))));
         assert_eq!(texts(&mut two.open(T).await.unwrap()).await.len(), had + n);
     }
+}
+
+/// Others that open it all the time, here too, don't keep it from being taken from whoever had it. What
+/// that owner has in its log goes to storage of the tenant's own first, which takes a while.
+#[tokio::test(start_paused = true)]
+async fn a_fence_ends_while_others_go_on_opening() {
+    let (one, two, t, long) = with_an_owner_that_logs().await;
+    let opening: Vec<_> = (0..3)
+        .map(|_| {
+            let two = two.clone();
+            tokio::spawn(async move {
+                loop {
+                    drop(two.open(T).await.unwrap());
+                }
+            })
+        })
+        .collect();
+    two.fence(T).await.unwrap();
+    opening.iter().for_each(|o| o.abort());
+    let lsn = t.append(&[b"lost"]).unwrap();
+    assert!(matches!(t.durable(lsn).await, Err(Error::Fenced(_))));
+    assert!(texts(&mut one.open(T).await.unwrap()).await == ["a", "b", "c", &long]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_fences_at_once_both_end() {
+    let (one, two, t, long) = with_an_owner_that_logs().await;
+    let (x, y) = futures::join!(two.fence(T), two.fence(T));
+    x.and(y).unwrap();
+    let lsn = t.append(&[b"lost"]).unwrap();
+    assert!(matches!(t.durable(lsn).await, Err(Error::Fenced(_))));
+    assert!(texts(&mut one.open(T).await.unwrap()).await == ["a", "b", "c", &long]);
+}
+
+async fn with_an_owner_that_logs() -> (Arc<Log>, Arc<Log>, Tenant, String) {
+    let b = Bucket::new(12, Faults { latency: Duration::from_millis(25), ..Default::default() });
+    let (one, two) = (node("n1", &b).await, node("n2", &b).await);
+    one.create(T, state(0, &[]), HOUR).await.unwrap();
+    let t = one.open(T).await.unwrap().tenant;
+    say_abc(&t).await;
+    // Too long for the manifest, packed too.
+    let mut n = 1u64;
+    let long: String = (0..100_000).map(|_| { n = n.wrapping_mul(6364136223846793005).wrapping_add(1); (b'a' + (n >> 33) as u8 % 26) as char }).collect();
+    say(&t, &long).await;
+    (one, two, t, long)
 }
 
 /// The owner's epoch is the same when it's back in its log: that isn't what tells.

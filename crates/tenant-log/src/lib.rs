@@ -199,7 +199,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tenant::{Held, Shared, Spare, Step};
-use tuning::Moment;
+use tuning::{Moment, tuning};
 
 #[doc(hidden)]
 pub use tuning::Tuning;
@@ -340,13 +340,19 @@ impl Log {
     /// closed that is all there is to do; for one whose owner died it's some round trips before this
     /// returns: a product starts to fetch what it will need, and answers nothing from it until then.
     pub async fn open_with(self: &Arc<Self>, id: &str, found: impl FnOnce(&State)) -> Result<Opened> {
+        self.take(id, false, found).await
+    }
+
+    /// `claim`: also one that names no log of another's is written, so that whoever opened it before, on
+    /// any node, can't write it any more.
+    async fn take(self: &Arc<Self>, id: &str, claim: bool, found: impl FnOnce(&State)) -> Result<Opened> {
         manifest::check_id(id)?;
         self.evict(id, None);
         // What that open had on its way ends first.
         let turn = self.turn(id);
         let _turn = turn.lock.lock().await;
         self.evict(id, None);
-        let (mark, mut tries, mut found) = (rand::random::<u64>(), 0, Some(found));
+        let (mark, mut tries, mut found) = ((tuning().random)(), 0, Some(found));
         let (m, version, claimed) = loop {
             let started = self.started();
             let (m, version) = manifest::read(self.objects(), id).await?;
@@ -355,13 +361,13 @@ impl Log {
             }
             // It names a log that this process writes to, or none: nobody has to be kept from writing.
             let ours = m.run.as_ref().is_none_or(|r| *r.log == *self.name());
-            let (mut m, version, claimed) = if ours || m.wrote == mark {
+            let (mut m, version, claimed) = if ours && !claim || m.wrote == mark {
                 let claimed = m.wrote == mark;
                 (m, version, claimed)
             } else {
                 let mut next = m;
                 next.next_owner();
-                (next.wrote, next.made) = (mark, rand::random());
+                (next.wrote, next.made) = (mark, (tuning().random)());
                 let put = self.objects().put_if(&manifest::manifest_key(id), next.json()?, Some(&version)).await;
                 tries += 1;
                 match put {
@@ -377,7 +383,7 @@ impl Log {
                 }
             };
             let Some(run) = m.run.clone() else { break (m, version, claimed) };
-            let new = if ours && !claimed {
+            let new = if ours {
                 self.resolved(started).await;
                 self.reader(&run.log).read(id, &run).await
             } else {
@@ -407,22 +413,19 @@ impl Log {
         let spare = Spare::new(self, &id);
         let shared = Arc::new(Shared { log: self.clone(), id, handle, status, held, spare });
         self.known_as(&shared);
-        Ok(Opened { tenant: Tenant { shared, keys: AtomicU64::new(1), random: rand::random() }, state, replay })
+        Ok(Opened { tenant: Tenant { shared, keys: AtomicU64::new(1), random: (tuning().random)() as u32 }, state, replay })
     }
 
     /// Take a tenant from whoever has it open, without opening it: from here on no write of theirs
     /// succeeds. Opening alone does that only to an owner that writes to a log.
     pub async fn fence(self: &Arc<Self>, id: &str) -> Result<()> {
-        for _ in 0..20 {
-            let tenant = self.open(id).await?.tenant;
-            let mut held = tenant.shared.held.lock().await;
-            match tenant.shared.write(&mut held, &Step::Close(None)).await {
-                // They wrote just before.
-                Err(Error::Fenced(_)) => {}
-                r => return r,
-            }
+        let tenant = self.take(id, true, |_| {}).await?.tenant;
+        // That is done, whatever becomes of this: whoever has it now opened it later. But it should name
+        // no log that nobody writes to.
+        if let Err(e) = tenant.close().await {
+            tracing::debug!(error = %e, tenant = id, "a tenant was fenced, and not closed");
         }
-        Err(Error::Storage(anyhow::anyhow!("{id} is written faster than it can be taken")))
+        Ok(())
     }
 
     /// A tenant's manifest with every frame acknowledged before this call, without taking it over.
@@ -534,7 +537,7 @@ impl Log {
         while quarantine.is_zero() || began.elapsed() < quarantine / 4 {
             let (mut m, version) = manifest::read(self.objects(), id).await?;
             change(&mut m);
-            m.made = rand::random();
+            m.made = (tuning().random)();
             if self.objects().put_if(&manifest::manifest_key(id), m.json()?, Some(&version)).await?.is_some() {
                 return Ok(());
             }

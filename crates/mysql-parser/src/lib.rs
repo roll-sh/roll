@@ -87,6 +87,13 @@ pub fn parse_within(sql: &[u8], mode: &Mode, room: &mut dyn FnMut(usize) -> bool
     parser::parse(sql, mode, Some(room))
 }
 
+/// The first of the rows that are an [`ast::InsertSource::Listed`], whose text from some row on is `sql`:
+/// so many as begin in its first `most` bytes, and where the next one begins, or the length of `sql`.
+/// `room` as for [`parse_within`].
+pub fn rows(sql: &[u8], mode: &Mode, most: usize, room: &mut dyn FnMut(usize) -> bool) -> Result<(Vec<Vec<ast::Expr>>, usize), ParseError> {
+    parser::rows(sql, mode, most, room)
+}
+
 /// Calls `f`, which goes one level deeper into something, on more stack if little is left: levels are
 /// bounded ([`Mode::max_depth`]), but what is left of a worker's 2 MiB when we are called isn't known.
 fn deeper<T>(f: impl FnOnce() -> T) -> T {
