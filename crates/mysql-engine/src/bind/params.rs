@@ -165,8 +165,8 @@ impl Binder<'_> {
             let d = d.round(digits).unwrap_or(*d);
             return Ok(typing::constant(Value::Decimal(d), Type::decimal(65, digits)));
         }
-        // Compared, a double and a date are the number they are. (Node sends each number as a double.)
-        if sits != Sits::Free && want.kind != Kind::Double && let Some((made, ty)) = self.types.exactly(&made, &made_ty, want, true) {
+        // Compared, a date is the number it is. (A double beside a column too: `literals` sees to that.)
+        if sits != Sits::Free && want.kind != Kind::Double && !matches!(made, Value::Real(_)) && let Some((made, ty)) = self.types.exactly(&made, &made_ty, want, false) {
             return Ok(typing::constant(made, ty));
         }
         Ok(typing::constant(made, made_ty))

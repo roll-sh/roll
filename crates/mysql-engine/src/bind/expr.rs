@@ -587,8 +587,9 @@ impl Binder<'_> {
         if said(b.0) {
             self.types.literal(b.1, a.1, column(a.0).as_deref(), at)?;
         }
-        self.types.as_counted(a.1, b.1);
-        self.types.as_counted(b.1, a.1);
+        let sent = |e: &ast::Expr| at == Beside::One && matches!(e.kind, ast::ExprKind::Param(_));
+        self.types.as_counted(a.1, b.1, sent(a.0));
+        self.types.as_counted(b.1, a.1, sent(b.0));
         Ok(())
     }
 

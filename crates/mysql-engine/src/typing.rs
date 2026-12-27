@@ -394,11 +394,11 @@ impl Typing<'_> {
     /// A double that is written beside a column of large numbers is compared as what it is exactly: 9007199254740992e0 is
     /// one BIGINT and not also the next. So is one in a variable. (In a list beside a BIGINT, and for a variable beside a
     /// column that has no index, the server finds the next too: that isn't copied.)
-    pub fn as_counted(self, e: &mut Expr, beside: &Expr) {
+    pub fn as_counted(self, e: &mut Expr, beside: &Expr, sent: bool) {
         let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..));
         let large = matches!(beside.ty.kind, Kind::Decimal | Kind::BigInt);
         if let (ExprKind::Const(v @ Value::Real(_)), true) = (&e.kind, column && large)
-            && let Some((v, ty)) = self.exactly(v, &e.ty, &beside.ty, false)
+            && let Some((v, ty)) = self.exactly(v, &e.ty, &beside.ty, sent)
         {
             *e = constant(v, ty);
         }
@@ -406,8 +406,9 @@ impl Typing<'_> {
 
     /// A double, a date or a time as the integer or the decimal it is, beside one of `like`; `None` when it is none.
     ///
-    /// A double that was `sent` is what its shortest text says, as the server has it: 1234567890123456768 is …800 then, also
-    /// beside a BIGINT. One that is written there is its own value.
+    /// A double that was `sent` to be compared with one column is what its shortest text says, as the server has it:
+    /// 1234567890123456768 is …800 then, also beside a BIGINT. One that is written there is its own value, and so is one in
+    /// a list or a range, where the server finds that row and its neighbours.
     pub fn exactly(self, v: &Value, ty: &Type, like: &Type, sent: bool) -> Option<(Value, Type)> {
         let d = match v {
             Value::Real(r) => mysql_types::Decimal::from_f64(*r)?,
