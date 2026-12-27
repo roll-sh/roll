@@ -68,6 +68,11 @@ impl TableLocks {
         self.tables.iter().any(|l| l.table == *table)
     }
 
+    /// LOCK TABLES … WRITE: whoever used the table is done, and nobody else can.
+    pub fn alone(&self, table: &Name) -> bool {
+        self.tables.iter().any(|l| l.write && l.table == *table)
+    }
+
     /// Whether a statement may use a table by this name. 1100 and 1099.
     pub fn check(&self, table: &Name, alias: &str, write: bool) -> Result<()> {
         if write && self.all.is_some() {

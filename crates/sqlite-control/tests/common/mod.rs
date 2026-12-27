@@ -106,6 +106,13 @@ impl Node {
         (read(r).await.1, next)
     }
 
+    /// One statement in a stream of Hrana over HTTP: a new one, or the one `baton` names. Its answer.
+    pub async fn stream(&self, token: &str, baton: &Value, sql: &str) -> Value {
+        let body = json!({ "baton": baton, "requests": [{ "type": "execute", "stmt": { "sql": sql } }] });
+        let req = Request::post("/v3/pipeline").header("authorization", format!("Bearer {token}")).body(Body::from(body.to_string())).unwrap();
+        read(sqlite_control::data::router(self.sqlite.clone()).oneshot(req).await.unwrap()).await.1
+    }
+
     /// SQL through the data API, as a client with `token` sends it.
     pub async fn data(&self, token: &str, sql: &str) -> (StatusCode, Value) {
         let req = Request::post("/query").header("authorization", format!("Bearer {token}")).body(Body::from(json!({ "sql": sql }).to_string())).unwrap();

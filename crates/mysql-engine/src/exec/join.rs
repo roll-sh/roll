@@ -301,8 +301,7 @@ fn filled(n: &Node, out: &mut Vec<Range<usize>>) {
             out.push(s.first_slot..s.first_slot + s.table.columns.len());
             out.extend(s.key_slot.map(|k| k..k + 1));
         }
-        Op::Rows { first_slot, rows } => out.push(*first_slot..first_slot + rows.first().map_or(0, |r| r.len())),
-        Op::Derived { slots, .. } | Op::Working { slots, .. } => out.push(slots.clone()),
+        Op::Rows { slots, .. } | Op::Derived { slots, .. } | Op::Working { slots, .. } => out.push(slots.clone()),
         Op::Filter { input, .. } => filled(input, out),
         Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => {
             filled(left, out);

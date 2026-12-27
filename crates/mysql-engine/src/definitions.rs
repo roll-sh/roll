@@ -384,7 +384,7 @@ impl Session {
         let counter = self.engine.db.counter(t.id as u64).await.map_err(from_store)?;
         let hidden = self.engine.db.counter(t.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
         let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine);
-        let w = Writer { rows: &to, tx: tx };
+        let w = Writer::new(&to, &cx);
         let mut run = crate::exec::Run::new(plan);
         let mut count = 0;
         while let Some(rows) = run.next(&mut cx).await? {

@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 /// A command of the largest `max_allowed_packet` (1 GB) isn't worth moving: such a connection
 /// closes instead.
 const MAX: usize = 96 << 20;
@@ -31,7 +31,11 @@ pub struct Resume {
     pub(crate) tls: Option<(String, String)>,
     /// Of the password that was checked: it may be another by the time the session starts.
     pub(crate) stamp: [u8; 16],
-    pub(crate) read_only: bool,
+    /// The account of the database's that the user is: its host and id, and how many connections it may
+    /// have (0: no limit of its own).
+    pub(crate) host: String,
+    pub(crate) account: u64,
+    pub(crate) most: u32,
     pub(crate) max_connections: u32,
     /// Agreed with the client.
     pub(crate) capabilities: u32,
@@ -67,10 +71,12 @@ impl Resume {
     fn encode(&self) -> Vec<u8> {
         let mut o = vec![VERSION];
         o.extend_from_slice(&self.id.to_le_bytes());
-        for s in [&self.db, &self.user, &self.peer.to_string()] {
+        for s in [&self.db, &self.user, &self.peer.to_string(), &self.host] {
             put_lenenc_bytes(&mut o, s.as_bytes());
         }
-        o.push(self.tls.is_some() as u8 | (self.read_only as u8) << 1 | (self.who.is_some() as u8) << 2);
+        o.extend_from_slice(&self.account.to_le_bytes());
+        o.extend_from_slice(&self.most.to_le_bytes());
+        o.push(self.tls.is_some() as u8 | (self.who.is_some() as u8) << 1);
         if let Some(who) = &self.who {
             put_lenenc_bytes(&mut o, who.owner.as_bytes());
             o.push(who.percent);
@@ -125,8 +131,10 @@ impl Resume {
         let id = c.u32()?;
         let (db, user) = (text(&mut c)?, text(&mut c)?);
         let peer = text(&mut c)?.parse().map_err(|_| Malformed)?;
+        let host = text(&mut c)?;
+        let (account, most) = (u64::from_le_bytes(c.array()?), c.u32()?);
         let flags = c.u8()?;
-        let who = if flags & 4 != 0 { Some(Who::new(&text(&mut c)?, &db).with_percent(c.u8()?)) } else { None };
+        let who = if flags & 2 != 0 { Some(Who::new(&text(&mut c)?, &db).with_percent(c.u8()?)) } else { None };
         let tls = if flags & 1 != 0 { Some((text(&mut c)?, text(&mut c)?)) } else { None };
         let stamp = c.array()?;
         let (max_connections, capabilities) = (c.u32()?, c.u32()?);
@@ -161,7 +169,7 @@ impl Resume {
         };
         let command = Bytes::copy_from_slice(c.lenenc_bytes()?);
         let (plain, raw) = (BytesMut::from(c.lenenc_bytes()?), BytesMut::from(c.lenenc_bytes()?));
-        Ok(Resume { id, db, who, user, peer, tls, stamp, read_only: flags & 2 != 0, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw })
+        Ok(Resume { id, db, who, user, peer, tls, stamp, host, account, most, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw })
     }
 
     /// The first thing on a stream to the owner; the client's bytes follow.
@@ -205,7 +213,9 @@ mod tests {
             peer: "[::1]:5000".parse().unwrap(),
             tls: Some(("TLSv1.3".into(), "TLS_AES_128_GCM_SHA256".into())),
             stamp: [7; 16],
-            read_only: false,
+            host: "10.%".into(),
+            account: 1 << 40,
+            most: 5,
             max_connections: 100,
             capabilities: 0x1234_5678,
             zstd_level: 3,
@@ -218,7 +228,7 @@ mod tests {
         };
         let settings = Settings { wait_timeout: Duration::from_secs(28800), net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: 2 };
         let types = vec![ParamType { kind: 8, unsigned: true }, ParamType { kind: 253, unsigned: false }];
-        let asleep = Resume { read_only: true, who: None, tls: None, session: Rest::Asleep { state: vec![9; 300], settings, statements: vec![(1, 2, types), (5, 0, vec![])], forgotten: vec![3, 4] }, command: Bytes::from_static(b"\x03select 1"), ..new.clone() };
+        let asleep = Resume { who: None, tls: None, session: Rest::Asleep { state: vec![9; 300], settings, statements: vec![(1, 2, types), (5, 0, vec![])], forgotten: vec![3, 4] }, command: Bytes::from_static(b"\x03select 1"), ..new.clone() };
         for r in [new, asleep] {
             let mut wire = Vec::new();
             r.send(&mut wire).await.unwrap();

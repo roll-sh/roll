@@ -38,6 +38,12 @@ impl Error {
         Error::new(1235, format!("This version of MySQL doesn't yet support '{what}'"))
     }
 
+    /// It isn't about a value but about the statement, which ends with it: no memory left, KILL, a time
+    /// limit. Whoever answers something else for a wrong value hands this one on.
+    pub fn ends_statement(&self) -> bool {
+        matches!(self.code, 1041 | 1317 | 1927 | 3024)
+    }
+
     /// The five characters clients read beside the code.
     pub fn sqlstate(&self) -> &str {
         self.signal.as_ref().map_or(sqlstate(self.code), |s| s.state())

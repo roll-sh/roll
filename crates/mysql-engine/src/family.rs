@@ -28,6 +28,8 @@ pub struct Member {
     pub children: Vec<Name>,
     /// The statement changes it itself, and it has triggers.
     pub has_triggers: bool,
+    /// Nobody else can use it until the session's locks on tables go.
+    pub alone: bool,
 }
 
 /// By the table's id: a temporary table and the one it hides have one name, and a view reads the hidden
@@ -192,7 +194,7 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
                 if above.len() >= MAX_DEPTH {
                     return Err(Error::new(3008, format!("Foreign key cascade delete/update exceeds max depth of {MAX_DEPTH}.")));
                 }
-                let w = Writer { rows: &child.rows, tx: cx.tx };
+                let w = Writer::new(&child.rows, cx);
                 let mut above = above.clone();
                 above.push(me.clone());
                 let places: Vec<usize> = f.columns.iter().filter_map(|id| child.rows.table.columns.iter().position(|c| c.id == *id)).collect();

@@ -140,6 +140,10 @@ async fn play(name: &str, text: &str) -> Vec<(String, Vec<String>, Vec<String>)>
             }
         }
         let ours = answer(sessions.get_mut(&key).unwrap(), sql).await;
+        // A new password ends the connections of the old one, on purpose. Whoever it was connects again.
+        if let Some((user, _)) = sql.strip_prefix("alter user ").and_then(|s| s.split_once(" identified by ")) {
+            sessions.retain(|k, _| *k == key || k.split('/').next() != Some(user));
+        }
         out.push((format!("{name} {line}"), theirs, ours));
     }
     out

@@ -85,3 +85,64 @@ async fn a_client_and_the_console_use_the_same_database_through_its_life() {
     let u = n.ok("GET", &format!("/v1/mysql/databases/{previous}/usage"), Value::Null).await;
     assert!(u["wakes"].as_i64() == Some(1) && u["queries"].as_i64() == Some(1), "{u}");
 }
+
+/// Whoever may only write to a database doesn't make people who may: not in plain SQL, and not through a
+/// program that runs with roll's own rights.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_who_administers_a_database_changes_its_users_in_sql() {
+    use mysql_control::Engine as _;
+    use mysql_control::sql::{Query, Statement};
+    let shared = Shared::new("mysql_accounts");
+    let n = shared.node("test", None).await;
+    let (id, _) = n.create("shop").await;
+    let d = n.mysql.control.catalog.live(&id).unwrap();
+    let run = async |accounts: bool, sql: &str| {
+        let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts, schema: Some("app".into()) };
+        n.engine.run(&d, q).await.map(drop).map_err(|e| e.to_string())
+    };
+    run(false, "CREATE TABLE t (a INT)").await.unwrap();
+    run(false, "CREATE PROCEDURE p() CREATE ROLE sneaky").await.unwrap();
+    for sql in ["CREATE ROLE r", "CALL p()", "GRANT SELECT ON app.* TO app", "SET GLOBAL partial_revokes = ON", "DROP USER app"] {
+        let e = run(false, sql).await.unwrap_err();
+        assert!(e.contains("Access denied"), "{sql}: {e}");
+    }
+    run(true, "CREATE ROLE r").await.unwrap();
+    run(true, "GRANT SELECT ON app.* TO r").await.unwrap();
+}
+
+/// A user made in SQL is let in with its password, and out when that changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_made_in_sql_logs_in_until_its_password_changes() {
+    let shared = Shared::new("mysql_made");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("shop").await;
+    let mut admin = n.connect(&url).await.unwrap();
+    admin.query_drop("CREATE TABLE t (a INT)").await.unwrap();
+    admin.query_drop("CREATE USER clerk IDENTIFIED BY 'Tr1cky-enough-words'").await.unwrap();
+    admin.query_drop("GRANT SELECT ON app.t TO clerk").await.unwrap();
+    let clerk = |password: &str| format!("mysql://clerk.{id}:{password}@127.0.0.1:{}/app", n.port);
+    let mut awake = n.connect(&clerk("Tr1cky-enough-words")).await.unwrap();
+    assert_eq!(awake.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(0));
+    assert_eq!(code(awake.query_drop("DELETE FROM t").await.unwrap_err()), 1142);
+    let users = n.ok("GET", &format!("/v1/mysql/databases/{id}/users"), Value::Null).await;
+    assert!(users.to_string().contains("clerk@%") && !users.to_string().contains("Tr1cky"), "{users}");
+
+    awake.query_drop("BEGIN").await.unwrap();
+    awake.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap();
+    admin.query_drop("ALTER USER clerk IDENTIFIED BY 'An0ther-long-password'").await.unwrap();
+    assert!(awake.query_drop("SELECT 1 FROM t").await.is_err(), "the old password's connection ends");
+    assert_eq!(code(n.connect(&clerk("Tr1cky-enough-words")).await.unwrap_err()), 1045);
+    let mut again = n.connect(&clerk("An0ther-long-password")).await.unwrap();
+    admin.query_drop("DROP USER clerk").await.unwrap();
+    assert!(again.query_drop("SELECT 1 FROM t").await.is_err());
+    // A branch reads what a user of its parent made as that user, who can't log in there.
+    let report = n.ok("POST", &format!("/v1/mysql/databases/{id}/users"), json!({ "name": "report" })).await;
+    let report = report["url"].as_str().unwrap();
+    n.connect(report).await.unwrap().query_drop("CREATE VIEW v AS SELECT COUNT(*) AS n FROM t").await.unwrap();
+    let b = n.ok("POST", &format!("/v1/mysql/databases/{id}/branches"), json!({})).await;
+    let mut branch = n.connect(b["user"]["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(branch.query_first::<i64, _>("SELECT n FROM v").await.unwrap(), Some(0));
+    assert_eq!(code(n.connect(&report.replace(&id, b["id"].as_str().unwrap())).await.unwrap_err()), 1045);
+    // The API's own user isn't SQL's to change.
+    assert_eq!(code(admin.query_drop("ALTER USER app IDENTIFIED BY 'An0ther-long-password'").await.unwrap_err()), 1396);
+}

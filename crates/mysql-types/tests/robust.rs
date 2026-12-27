@@ -51,7 +51,7 @@ impl Random {
             12 => (Type::members(Kind::Set, vec![b"x".to_vec(), b"y".to_vec()], Collation::DEFAULT), Value::UInt(self.below(4) as u64)),
             13 => {
                 let j = Json::parse(self.pick(&["null", "[]", r#"{"a":[1,{"b":"x"}],"é":true}"#, "1.5", "\"12\""])).unwrap();
-                (Type::new(Kind::Json), Value::Json(Arc::new(j)))
+                (Type::new(Kind::Json), Value::Json(Arc::new(j.into())))
             }
             14 => {
                 let b = self.text();
@@ -112,7 +112,7 @@ fn calls(at: usize, functions: &[(&str, usize, usize)]) -> (usize, Vec<String>) 
             let n = min + r.below(max.min(min + 4) - min + 1);
             let given: Vec<(Type, Value)> = (0..n).map(|_| r.value()).collect();
             let known = r.below(1 << 16);
-            match std::panic::catch_unwind(|| call(name, &given, known)) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(name, &given, known))) {
                 Ok(gave) => evaluated += gave as usize,
                 Err(e) => {
                     let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();

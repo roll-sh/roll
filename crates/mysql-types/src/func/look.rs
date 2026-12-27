@@ -8,12 +8,11 @@
 
 use crate::env::Env;
 use crate::error::{Error, Result};
+use crate::work::Work;
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::{Class, HirKind};
 use std::iter::Peekable;
 use std::str::CharIndices;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Groups in groups.
 const DEEPEST: usize = 100;
@@ -30,13 +29,18 @@ pub type Groups = Vec<Option<(usize, usize)>>;
 /// What one call may still do.
 pub struct Budget {
     left: usize,
-    cancelled: Option<Arc<AtomicBool>>,
+    work: Work,
 }
 
 impl Budget {
     pub fn new(s: &str, env: &Env) -> Budget {
         // Enough to go through a long text once, whatever its length.
-        Budget { left: STEPS.saturating_add(s.len().saturating_mul(32)), cancelled: env.cancelled.clone() }
+        Budget { left: STEPS.saturating_add(s.len().saturating_mul(32)), work: env.work.clone() }
+    }
+
+    /// A pass of the other matcher over so many bytes.
+    pub fn pass(&mut self, bytes: usize) -> Result<()> {
+        self.work.step(1 + bytes / 16)
     }
 
     /// Work that is more than a step: so many words to copy.
@@ -49,10 +53,7 @@ impl Budget {
             return Err(Error::new(3699, "Timeout exceeded in regular expression match."));
         }
         self.left -= 1;
-        if self.left.is_multiple_of(65_536) && self.cancelled.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(Error::new(1317, "Query execution was interrupted"));
-        }
-        Ok(())
+        self.work.step(1)
     }
 }
 
