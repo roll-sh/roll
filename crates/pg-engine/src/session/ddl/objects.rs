@@ -6468,14 +6468,17 @@ impl Ddl<'_, '_> {
             }
             .map_err(required)?
         };
-        // AcquireDeletionLock of each relation the walk found (the roots are locked already), in the
-        // order it came upon them, before what deleting the others locks; then the walk again if
-        // others committed DDL while one was waited for.
-        let mut rels: Vec<&depend::Target> =
-            targets.iter().filter(|t| t.obj.0 == depend::REL && !(t.obj.2 == 0 && roots.contains(&t.obj))).collect();
-        rels.sort_by_key(|t| t.met);
-        for t in rels {
-            self.note_lock_ok(t.obj.1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        // AcquireDeletionLock of each object the walk found (the roots are locked already), in the order it came upon them,
+        // before what deleting the others locks; then the walk again if others committed DDL while one was waited for: what
+        // they made of one of these goes too, or stands in the way. (Whoever refers to one waits, and finds it gone.)
+        let mut found: Vec<&depend::Target> = targets.iter().filter(|t| !(t.obj.2 == 0 && roots.contains(&t.obj))).collect();
+        found.sort_by_key(|t| t.met);
+        for t in found {
+            if t.obj.0 == depend::REL {
+                self.note_lock_ok(t.obj.1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+            } else {
+                self.lock_object(t.obj.0, t.obj.1, crate::txn::locks::LockMode::AccessExclusive)?;
+            }
         }
         for t in &targets {
             let root = t.obj.0 == depend::REL && t.obj.2 == 0 && roots.contains(&t.obj);
