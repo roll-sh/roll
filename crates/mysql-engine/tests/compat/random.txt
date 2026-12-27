@@ -1,21 +1,18 @@
-2026-12-27, engine of cdd293dbdd: 22,267 statements over random schemas (seeds from 111000 and 112000 as customers write them, 113000 anything
-the grammar allows), 3,150 of them writes. 8,383 queries answered rows, 526,545 in all. MySQL has its binary log on.
-106 differ (0.5%); 31 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
-After every write all tables are compared, and each index of ours with its table: no index disagreed. Ours without its secondary indexes never
-answered differently. A fifth of the conditions on texts are LIKE, mostly ranges of an index: none of them differs.
+2026-12-27, engine of bdbe3f5c8e: 12,303 statements over random schemas (seeds from 131000 and 132000 as customers write them, 133000 anything
+the grammar allows), 1,810 of them writes. 4,914 queries answered rows, 490,617 in all. MySQL has its binary log on.
+57 differ (0.5%); 44 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
+After every write all tables are compared, and each index of ours with its table: no index disagreed.
 
-  2  WRONG ROWS: BETWEEN with 0 or a malformed date below and a number with a time above
- 75  collations, nearly all in what no customer writes: which of 1267, 1270 and 1271 is said, or none here
-  9  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
-  8  how many decimals IF, CASE and NULLIF show, and a BIT in them
-  4  1265 for a date with something behind it, where MySQL says 1292
-  3  which of two errors comes first; a malformed constant in a list, where MySQL's answer changes with an index
-  3  1140 is missing or comes before another error
+  9  what a transaction sees or locks: 1412 after another connection's ALTER, as decided (docs/mysql); and a job queue's SELECT ... ORDER BY ...
+     LIMIT ... FOR UPDATE, whose rows are right but which LOCKS TOO MUCH (up to the whole table when nothing matches)
+ 37  collations, nearly all in what no customer writes: which of 1267, 1270 and 1271 is said, or none here; 1140
+  6  how many decimals IF and CASE show, a BIT or YEAR 0 in them, a long column's name cut by characters (by bytes there)
   2  known: a DELETE of two tables, a trigger's cascade that takes rows of the statement (docs/mysql, "Better on purpose")
+  1  1264 of a CAST in a subquery of a DELETE is missing
+  2  where ours seems right: 0 < ANY over a join, and = ALL over an empty subquery with a window function
 
-Words in the languages' collations (random/words.rs), engine of ab2a4f80c0: 25,236 statements over 103 collations, Japanese and Chinese among
-them, 3,104 of them writes; 18,571 answered rows, 383,867 in all. 31 aren't counted, as MySQL answers them differently itself. No index disagreed
-with its table. One differs: FIND_IN_SET('čCs', ',ccs') in utf8mb3_hungarian_ci is 0 there and 2 here.
+Words in the languages' collations (random/words.rs), the same engine: 21,475 statements over 103 collations, 2,627 of them writes; 15,854
+answered rows, 333,399 in all. None differs; 19 aren't counted, as MySQL answers them differently itself. No index disagreed with its table.
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
