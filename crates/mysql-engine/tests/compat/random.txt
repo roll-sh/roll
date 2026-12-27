@@ -33,3 +33,4 @@ Known, and left as they are (whoever finds them again needn't report them):
   - A range over an index of a column's first characters, in a collation that tells accents or case apart: MySQL misses rows with the index
     ('az' for a > 'áb' with KEY (a(1))), ours answers as MySQL does without it.
   - A Japanese text that begins with one of the marks ー ゝ ゞ ヽ ヾ: MySQL takes the text's last character for the one before the mark.
+  - Warning 4096 for a separator too many in a date (a space at the end) is missing here; the value is the same.
