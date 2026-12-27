@@ -1,0 +1,75 @@
+> CREATE TABLE m(id int, v int[])
+-- CREATE TABLE
+
+> INSERT INTO m SELECT g, ARRAY[g, g % 50] FROM generate_series(1, 100) g
+-- INSERT 0 100
+
+> CREATE INDEX m_gin ON m USING gin (v)
+-- CREATE INDEX
+
+> CREATE INDEX m_hash ON m USING hash (id)
+-- CREATE INDEX
+
+> CREATE INDEX m_bt ON m (id)
+-- CREATE INDEX
+
+> SELECT relname, relpages FROM pg_class WHERE relname IN ('m_gin', 'm_bt') ORDER BY 1
+relname:name | relpages:int4
+m_bt | 2
+m_gin | 2
+-- SELECT 2
+
+> INSERT INTO m SELECT g, ARRAY[g, g % 50] FROM generate_series(101, 5000) g
+-- INSERT 0 4900
+
+> VACUUM m
+-- VACUUM
+
+> SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('m_gin', 'm_bt') ORDER BY 1
+relname:name | relpages:int4 | reltuples:float4
+m_bt | 2 | 100
+m_gin | 62 | 5000
+-- SELECT 2
+
+> INSERT INTO m SELECT g, ARRAY[g, g % 50] FROM generate_series(5001, 9000) g
+-- INSERT 0 4000
+
+> VACUUM ANALYZE m
+-- VACUUM
+
+> SELECT relname, CASE WHEN relname <> 'm_hash' THEN relpages END, reltuples, relpages = pg_relation_size(oid) / 8192 FROM pg_class WHERE relname LIKE 'm\_%' ORDER BY 1
+relname:name | case:int4 | reltuples:float4 | ?column?:bool
+m_bt | 27 | 9000 | t
+m_gin | 84 | 9000 | t
+m_hash | NULL | 9000 | t
+-- SELECT 3
+
+> DELETE FROM m WHERE id % 10 = 0
+-- DELETE 900
+
+> VACUUM m
+-- VACUUM
+
+> SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('m_gin', 'm_bt') ORDER BY 1
+relname:name | relpages:int4 | reltuples:float4
+m_bt | 27 | 8100
+m_gin | 84 | 8100
+-- SELECT 2
+
+> CREATE TABLE b(id int, v bytea)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT g, convert_to(repeat('long value ' || g, 2000), 'UTF8') FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> CREATE INDEX b_brin ON b USING brin (v)
+-- CREATE INDEX
+
+> SELECT pg_relation_size('b_brin') / 8192
+?column?:int8
+3
+-- SELECT 1
+
+> DROP TABLE m, b
+-- DROP TABLE
+
