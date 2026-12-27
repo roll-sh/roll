@@ -58,11 +58,18 @@ async fn a_fence_of_a_claimer_that_was_overtaken_costs_the_owner_nothing() {
             say(&t, &format!("before {i}")).await.unwrap_or_else(|e| panic!("{at}: {e:?}"));
             all.push(format!("before {i}"));
         }
-        let segments = async || b.objects().list("dblog/seg/").await.unwrap().len();
+        let segments = async || {
+            let all = b.objects().list("dblog/seg/").await.unwrap();
+            (all.iter().filter(|o| o.0.contains("/ours.")).count(), all.len())
+        };
+        // What the open noted for the collector goes into a segment of its own, a moment later.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let there = segments().await;
         slow.hold(None);
         let theirs = theirs.await.unwrap();
-        assert_eq!(segments().await, there + 1, "{at}: the fence is in our log");
+        let now = segments().await;
+        println!("{at}: segments of our log and all, before {there:?}, after {now:?}; their open: {:?}", theirs.as_ref().map(|_| "opened"));
+        assert_eq!(now.0, there.0 + 1, "{at}: the fence is in our log");
         if claim || commits > 0 {
             assert!(matches!(theirs, Err(Error::Fenced(_))), "{at}: {:?}", theirs.map(|_| "opened"));
         }
