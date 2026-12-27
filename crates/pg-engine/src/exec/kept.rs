@@ -7,7 +7,8 @@
 use super::nodes::{self, CteState};
 use super::{BoxNode, ExecCtx, Node, Row};
 use crate::error::Result;
-use crate::sql::expr::Expr;
+use crate::sql::expr::{Expr, Subquery};
+use crate::types::Value;
 use crate::sql::plan::{Plan, SetOpKind};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -66,6 +67,41 @@ struct Read {
     /// Each value by the row it comes from and its column there.
     rows: Vec<(Rc<Row>, usize)>,
     ctes: Vec<Rc<RefCell<CteState>>>,
+}
+
+impl Read {
+    fn same(&self, now: &Read) -> bool {
+        now.rows.iter().zip(&self.rows).all(|(a, b)| Rc::ptr_eq(&a.0, &b.0) && a.1 == b.1) && now.ctes.iter().zip(&self.ctes).all(|(a, b)| Rc::ptr_eq(a, b))
+    }
+}
+
+/// The rows of an ANY or ALL sub-select under an enclosing row (`ExecCtx::list_rows`).
+pub(super) struct List {
+    plan: Arc<Plan>,
+    /// None: they depend on the row it is tested for.
+    reads: Option<Reads>,
+    made: Option<(Read, Rc<Vec<Row>>)>,
+}
+
+impl List {
+    fn of(s: &Subquery) -> List {
+        let mut reads = if s.params.iter().all(super::outer_only) { Reads::of(&s.plan) } else { None };
+        if let Some(r) = &mut reads
+            && !s.params.is_empty()
+        {
+            // (The nearest row of its plan is the parameters'.)
+            r.rows.retain(|c| c.0 > 1);
+            r.rows.iter_mut().for_each(|c| c.0 -= 1);
+            for p in &s.params {
+                p.walk(&mut |x| {
+                    if let Expr::Outer(l, i, ..) = x {
+                        r.rows.push((*l, *i));
+                    }
+                });
+            }
+        }
+        List { plan: s.plan.clone(), reads, made: None }
+    }
 }
 
 /// Where the values passed to a plan that runs again come from: for each, the enclosing row and
@@ -134,9 +170,7 @@ impl ExecCtx<'_> {
         let k = s.kept.get_mut(&key).expect("the entry");
         debug_assert!(Arc::ptr_eq(&k.plan, plan));
         let same = match (&k.reads, &k.made) {
-            (Some(r), Some((read, _))) => self.read_now(r).is_some_and(|now| {
-                now.rows.iter().zip(&read.rows).all(|(a, b)| Rc::ptr_eq(&a.0, &b.0) && a.1 == b.1) && now.ctes.iter().zip(&read.ctes).all(|(a, b)| Rc::ptr_eq(a, b))
-            }),
+            (Some(r), Some((read, _))) => self.read_now(r).is_some_and(|now| read.same(&now)),
             _ => false,
         };
         f(k, same)
@@ -163,6 +197,37 @@ impl ExecCtx<'_> {
             rows: r.rows.iter().map(|&(l, c)| self.origin(&outer, outer.len().checked_sub(l)?, c)).collect::<Option<_>>()?,
             ctes: r.ctes.iter().map(|c| ctes.get(c).cloned()).collect::<Option<_>>()?,
         })
+    }
+
+    /// The rows of ANY or ALL sub-select `s`, inside another, where they don't depend on `row`, which it is tested for: run once
+    /// for the values it reads from further out, as a SubPlan without build_subplan's parParam keeps its hash table, or the
+    /// Materialize over it, until one of those is set again. None: they do.
+    pub(super) fn list_rows(&self, s: &Subquery, row: &[Value]) -> Result<Option<Rc<Vec<Row>>>> {
+        let now = {
+            let mut subplans = self.subplans();
+            let l = subplans.lists.entry(s.id).or_insert_with(|| List::of(s));
+            if !Arc::ptr_eq(&l.plan, &s.plan) {
+                *l = List::of(s);
+            }
+            let now = l.reads.as_ref().and_then(|r| self.read_now(r));
+            if let (Some(now), Some((read, rows))) = (&now, &l.made)
+                && read.same(now)
+            {
+                return Ok(Some(rows.clone()));
+            }
+            l.made = None;
+            now
+        };
+        if now.is_none() && !s.params.is_empty() {
+            return Ok(None);
+        }
+        let rows = Rc::new(self.run_with_params(s, row, None)?);
+        if let Some(now) = now
+            && let Some(l) = self.subplans().lists.get_mut(&s.id)
+        {
+            l.made = Some((now, rows.clone()));
+        }
+        Ok(Some(rows))
     }
 
     /// Whether CTE `p`'s state from the run before is read again; else it is noted as made now.

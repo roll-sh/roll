@@ -1,0 +1,297 @@
+> CREATE TABLE t (id int, a int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 1), (2, 2), (3, NULL)
+-- INSERT 0 3
+
+> CREATE TABLE u (id int, b int)
+-- CREATE TABLE
+
+> INSERT INTO u VALUES (1, 1), (2, 2), (3, 0), (4, 4)
+-- INSERT 0 4
+
+> ANALYZE t, u
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> CREATE SEQUENCE sq
+-- CREATE SEQUENCE
+
+> CREATE SEQUENCE sl
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION calls(q text) RETURNS text LANGUAGE plpgsql AS $$DECLARE r record; o text := ''; BEGIN
+>   PERFORM setval('sq', 1, false), setval('sl', 1, false);
+>   FOR r IN EXECUTE q LOOP o := o || r::text; END LOOP;
+>   RETURN o || ' list ' || coalesce(pg_sequence_last_value('sq'), 0) || ' left ' || coalesce(pg_sequence_last_value('sl'), 0);
+> END$$
+-- CREATE FUNCTION
+
+> SELECT id FROM t WHERE a IN (SELECT u.id * t.id / t.id * (4 / u.b) * u.b / 4 FROM u) OR id < 0
+ERROR 22012: division by zero
+
+> SELECT id, a = ANY (SELECT u.id FROM u WHERE t.id > 0 AND 4 / u.b > 0) FROM t WHERE id < 3
+id:int4 | ?column?:bool
+1 | t
+2 | t
+-- SELECT 2
+
+> SELECT id, a <> ALL (SELECT u.id FROM u WHERE t.id > 0 AND 4 / u.b > 0) FROM t WHERE id < 3
+id:int4 | ?column?:bool
+1 | f
+2 | f
+-- SELECT 2
+
+> SELECT id, a < ANY (SELECT u.id FROM u WHERE 4 / u.b > 0) FROM t WHERE id = 1
+id:int4 | ?column?:bool
+1 | t
+-- SELECT 1
+
+> SELECT id, (a, a) = ANY (SELECT u.id, u.id FROM u WHERE t.id > 0 AND 4 / u.b > 0) FROM t WHERE id < 3
+id:int4 | ?column?:bool
+1 | t
+2 | t
+-- SELECT 2
+
+> SELECT id, a = ANY (SELECT u.id FROM u WHERE 4 / u.b > 0) FROM t WHERE id = 1
+ERROR 22012: division by zero
+
+> SELECT id, a = ANY (SELECT u.id FROM u WHERE t.id > 0 AND 4 / u.b > 0) FROM t WHERE id = 3
+ERROR 22012: division by zero
+
+> SELECT calls($$SELECT id, a = ANY (SELECT u.id + 0 * nextval('sq') FROM u WHERE t.id > 0) FROM t$$)
+calls:text
+(1,t)(2,t)(3,) list 7 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a = ANY (SELECT u.id + 0 * nextval('sq') FROM u WHERE t.id > 0) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 3 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a <> ALL (SELECT u.id + 0 * nextval('sq') FROM u WHERE t.id > 0) FROM t WHERE id < 3$$)
+calls:text
+(1,f)(2,f) list 3 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a >= ALL (SELECT u.id + 0 * nextval('sq') FROM u WHERE t.id > 0) FROM t WHERE id < 3$$)
+calls:text
+(1,f)(2,f) list 5 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, (a, id) <= ANY (SELECT u.id, u.b + 0 * nextval('sq') FROM u WHERE t.id > 0) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 3 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, (a, id) <> ANY (SELECT u.id, u.b + 0 * nextval('sq') FROM u WHERE t.id > 0) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 3 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a > ANY (SELECT u.id - 5 + 0 * nextval('sq') FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 1 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a < ANY (SELECT u.id + 0 * nextval('sq') FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 3 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a <> ALL (SELECT u.id + 0 * nextval('sq') FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,f)(2,f) list 2 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a = ANY (SELECT u.id + 0 * nextval('sq') FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 4 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, (a, id) = ANY (SELECT u.id, u.b + 0 * nextval('sq') FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 4 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, (a, id) < ANY (SELECT u.id, u.b + 0 * nextval('sq') FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 3 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a > ANY (SELECT u.id - 5 + 0 * nextval('sq') FROM u ORDER BY 1) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 4 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a > ANY (SELECT g + 0 * nextval('sq') FROM generate_series(-3, 3) g) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 2 left 0
+-- SELECT 1
+
+> SELECT calls($$WITH k AS MATERIALIZED (SELECT u.id + 0 * nextval('sq') i FROM u) SELECT id, a < ANY (SELECT i FROM k) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 3 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, (SELECT count(*) FROM t WHERE a < ANY (SELECT u.id + 0 * nextval('sq') FROM u WHERE u.id > v.id)) FROM u v$$)
+calls:text
+(1,2)(2,2)(3,2)(4,0) list 6 left 0
+-- SELECT 1
+
+> SET enable_material = off
+-- SET
+
+> SELECT calls($$SELECT id, a < ANY (SELECT u.id + 0 * nextval('sq') FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 5 left 0
+-- SELECT 1
+
+> RESET enable_material
+-- RESET
+
+> SELECT calls($$SELECT id, a + 0 * nextval('sl') = ANY (SELECT u.id FROM u WHERE t.id > 0) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 0 left 3
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a + 0 * nextval('sl') < ANY (SELECT u.id FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 0 left 5
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a + 0 * nextval('sl') = ANY (SELECT u.id FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 0 left 2
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a + 0 * nextval('sl') = ANY (SELECT u.id FROM u WHERE u.id > 9) FROM t WHERE id < 3$$)
+calls:text
+(1,f)(2,f) list 0 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a + 0 * nextval('sl') < ALL (SELECT u.id FROM u WHERE u.id > 9) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 0 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, (a + 0 * nextval('sl'), id) = ANY (SELECT u.id, u.b FROM u WHERE t.id > 0) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 0 left 3
+-- SELECT 1
+
+> SELECT calls($$SELECT id, ('(' || a || ',0)')::point ~= ANY (SELECT point(u.id + 0 * nextval('sq'), 0) FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 2 left 0
+-- SELECT 1
+
+> SELECT calls($$SELECT id, a::text::money = ANY (SELECT (u.id + 0 * nextval('sq'))::text::money FROM u) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 2 left 0
+-- SELECT 1
+
+> CREATE TABLE b AS SELECT i, repeat('x', 40) || i AS s FROM generate_series(1, 4000) i
+-- SELECT 4000
+
+> ANALYZE b
+-- ANALYZE
+
+> SET work_mem = '64kB'
+-- SET
+
+> SET hash_mem_multiplier = 1
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id FROM t WHERE a::text IN (SELECT s FROM b) OR id = 1
+QUERY PLAN:text
+Seq Scan on t
+  Filter: ((ANY ((a)::text = (SubPlan 1).col1)) OR (id = 1))
+  SubPlan 1
+    ->  Materialize
+          ->  Seq Scan on b
+-- EXPLAIN
+
+> SELECT calls($$SELECT id, repeat('x', 40) || id = ANY (SELECT b.s || left(nextval('sq')::text, 0) FROM b) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 2 left 0
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> RESET hash_mem_multiplier
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT id FROM t WHERE a::text IN (SELECT s FROM b) OR id = 1
+QUERY PLAN:text
+Seq Scan on t
+  Filter: ((ANY ((a)::text = (hashed SubPlan 1).col1)) OR (id = 1))
+  SubPlan 1
+    ->  Seq Scan on b
+-- EXPLAIN
+
+> SELECT calls($$SELECT id, repeat('x', 40) || id = ANY (SELECT b.s || left(nextval('sq')::text, 0) FROM b) FROM t WHERE id < 3$$)
+calls:text
+(1,t)(2,t) list 4000 left 0
+-- SELECT 1
+
+> SELECT q.id, (SELECT count(*) FROM u WHERE q.id IN (SELECT x.id FROM u x WHERE x.b >= u.b)) FROM t q ORDER BY 1
+id:int4 | count:int8
+1 | 2
+2 | 3
+3 | 1
+-- SELECT 3
+
+> SELECT q.id, (SELECT count(*) FROM u WHERE (q.id, u.id) IN (SELECT x.id, u.b FROM u x WHERE x.b <= q.id)) FROM t q ORDER BY 1
+id:int4 | count:int8
+1 | 3
+2 | 3
+3 | 3
+-- SELECT 3
+
+> SELECT q.id, (SELECT count(*) FROM u WHERE q.a <> ALL (SELECT x.b FROM u x WHERE u.b NOT IN (SELECT x.id FROM t WHERE t.id <> q.id))) FROM t q ORDER BY 1
+id:int4 | count:int8
+1 | 1
+2 | 1
+3 | 0
+-- SELECT 3
+
+> SELECT q.id, l.* FROM t q, LATERAL (SELECT u.id FROM u WHERE q.a + (SELECT count(*) FROM t WHERE t.id < q.id) > ANY (SELECT u.b FROM t WHERE t.a <= u.id)) l ORDER BY 1, 2
+id:int4 | id:int4
+1 | 3
+2 | 1
+2 | 2
+2 | 3
+-- SELECT 4
+
+> CREATE FUNCTION loops(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$DECLARE l text; BEGIN
+>   FOR l IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
+>     IF l !~ 'Memory|Storage' THEN RETURN NEXT l; END IF;
+>   END LOOP; END$$
+-- CREATE FUNCTION
+
+> SELECT loops($$SELECT id FROM t WHERE a >= ALL (SELECT u.id FROM u WHERE u.b > 0)$$)
+loops:text
+                Filter: (b > 0)
+                Rows Removed by Filter: 1
+          ->  Seq Scan on u (actual rows=3.00 loops=1)
+    ->  Materialize (actual rows=2.67 loops=3)
+  Filter: (ALL (a >= (SubPlan 1).col1))
+  Rows Removed by Filter: 3
+  SubPlan 1
+Seq Scan on t (actual rows=0.00 loops=1)
+-- SELECT 8
+
+> SELECT loops($$SELECT id FROM t WHERE a = ANY (SELECT u.id FROM u WHERE t.id > 0) OR id < 0$$)
+loops:text
+          ->  Seq Scan on u (actual rows=2.33 loops=3)
+          One-Time Filter: (t.id > 0)
+    ->  Result (actual rows=2.33 loops=3)
+  Filter: ((ANY (a = (SubPlan 1).col1)) OR (id < 0))
+  Rows Removed by Filter: 1
+  SubPlan 1
+Seq Scan on t (actual rows=2.00 loops=1)
+-- SELECT 7
+

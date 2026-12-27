@@ -807,8 +807,8 @@ pub struct ExecCtx<'a> {
     /// Correlated EXISTS subqueries run as hashed lookups (by subquery id; None: not
     /// convertible).
     exists_hash: RefCell<HashMap<usize, Option<Rc<ExistsHash>>>>,
-    /// Uncorrelated `= ANY (subquery)`s run as set lookups (by subquery id; None: not).
-    any_hash: RefCell<HashMap<usize, Option<Rc<AnyHash>>>>,
+    /// `= ANY (subquery)`s run as set lookups, by subquery id: the rows each set was made of (None: not one).
+    any_hash: RefCell<HashMap<usize, (std::rc::Weak<Vec<Row>>, Option<Rc<AnyHash>>)>>,
     /// Correlated scalar subqueries over a sequentially scanned table, run as hashed
     /// lookups of its rows by the correlated columns.
     scalar_hash: RefCell<HashMap<usize, Option<Rc<ScalarHash>>>>,
@@ -889,7 +889,7 @@ pub struct ExistsHash {
 /// a hashed SubPlan runs it (ExecHashSubPlan): the subquery's values in a set, whether one
 /// of them is NULL, and whether there are none.
 pub struct AnyHash {
-    set: std::collections::HashSet<Value>,
+    set: fasthash::HashSet<Value>,
     null: bool,
     empty: bool,
 }
@@ -1145,7 +1145,7 @@ pub struct Run {
     cte_plans: HashMap<usize, Rc<crate::sql::explain::CtePlan>>,
     work: HashMap<usize, Rc<Vec<Row>>>,
     exists_hash: HashMap<usize, Option<Rc<ExistsHash>>>,
-    any_hash: HashMap<usize, Option<Rc<AnyHash>>>,
+    any_hash: HashMap<usize, (std::rc::Weak<Vec<Row>>, Option<Rc<AnyHash>>)>,
     scalar_hash: HashMap<usize, Option<Rc<ScalarHash>>>,
     moved: std::collections::HashSet<Vec<u8>>,
     sys_rescans: HashMap<u32, Rc<nodes::SysRescan>>,
@@ -1166,6 +1166,8 @@ struct Subplans {
     kept: HashMap<usize, kept::Kept>,
     /// Where each one's parameters come from (`kept::passed`), by subquery id.
     passed: HashMap<usize, Option<Rc<kept::Passed>>>,
+    /// The rows of ANY and ALL sub-selects, by subquery id.
+    lists: HashMap<usize, kept::List>,
 }
 
 /// `ExecCtx::subplans`: its drop is one test of the pointer, inlined, the box's own out of
@@ -1329,6 +1331,17 @@ pub(crate) fn reads_enclosing(p: &crate::sql::plan::Plan, depth: usize) -> bool 
 /// `reads_enclosing` for the planner, which plans a scan again from its clauses as written.
 pub(crate) fn written_reads_enclosing(p: &crate::sql::plan::Plan) -> bool {
     anywhere(p, 0, true, &|_| false, &|x, d| matches!(x, crate::sql::expr::Expr::Outer(l, ..) if *l > d))
+}
+
+/// Whether a sub-select's parameter `p` reads no value of the row the sub-select is evaluated for.
+pub(crate) fn outer_only(p: &Expr) -> bool {
+    let mut only = true;
+    p.walk(&mut |x| match x {
+        Expr::Col(..) | Expr::Subquery(_) => only = false,
+        Expr::Call(d, ..) if d.volatility == 'v' => only = false,
+        _ => {}
+    });
+    only
 }
 
 /// Whether `p` reads a CTE of a WITH above it.
@@ -2063,6 +2076,14 @@ impl<'a> ExecCtx<'a> {
         {
             return Ok(rows);
         }
+        // (Outside a sub-select there is nothing further out: `subq_cache`.)
+        if matches!(s.kind, SubqueryKind::Any | SubqueryKind::All)
+            && s.func.is_none()
+            && !self.outer.borrow().is_empty()
+            && let Some(rows) = self.list_rows(s, row)?
+        {
+            return Ok(rows);
+        }
         // A STABLE function's call with no argument from the row (a call the binder runs as a
         // subquery, `Subquery::func`): run for every row it is evaluated for, as PostgreSQL's
         // FuncExpr is, not once per statement like an uncorrelated sub-select's InitPlan. (A
@@ -2082,19 +2103,10 @@ impl<'a> ExecCtx<'a> {
         // every row of the scan it is in.
         // So is one whose parameters read only the enclosing queries' rows (PostgreSQL's
         // InitPlan of a correlated sub-select).
-        let outer_only = |p: &Expr| {
-            let mut only = true;
-            p.walk(&mut |x| match x {
-                Expr::Col(..) | Expr::Subquery(_) => only = false,
-                Expr::Call(d, ..) if d.volatility == 'v' => only = false,
-                _ => {}
-            });
-            only
-        };
         // (An IMMUTABLE call over constants is folded as 18.6 plans; one still here has one value as well.)
         let fixed = s.func.is_some_and(|v| v != 'v')
             && (gates && s.params.iter().all(outer_only) || s.func == Some('i') && s.params.iter().all(|p| matches!(p, Expr::Const(..))));
-        // (ANY / ALL sub-selects are SubPlans, rescanned at every call: ExecScanSubPlan. A function's call is none of
+        // (ANY / ALL sub-selects: `list_rows`. A function's call is none of
         // these but a FuncExpr, run for each row it is evaluated for, whatever its arguments read: inside a function
         // there is always an outer row, its variables.)
         if fixed && (gates || !s.params.is_empty())
@@ -2344,27 +2356,29 @@ impl<'a> ExecCtx<'a> {
         Ok(out)
     }
 
-    /// An uncorrelated `x = ANY (subquery)` whose `=` compares equal values of one type
-    /// exactly (`hashable_type`): its values in a set, read once (the subquery's cached rows).
-    fn any_hashed(&self, s: &Subquery, row: &[Value]) -> Result<Option<Rc<AnyHash>>> {
-        if let Some(h) = self.any_hash.borrow().get(&s.id) {
-            return Ok(h.clone());
+    /// `x = ANY (subquery)` whose `=` compares equal values of one type exactly (`hashable_type`), over `rows` that are
+    /// kept for more than this row (`subquery_rows`): its values in a set, made once for these very rows.
+    fn any_hashed(&self, s: &Subquery, rows: &Rc<Vec<Row>>) -> Option<Rc<AnyHash>> {
+        if let Some((of, h)) = self.any_hash.borrow().get(&s.id)
+            && std::ptr::eq(of.as_ptr(), Rc::as_ptr(rows))
+        {
+            return h.clone();
+        }
+        // (Run for this row alone: no one else has them.)
+        if Rc::strong_count(rows) == 1 {
+            return None;
         }
         let op = &s.ops[0];
         let t = s.left[0].ty().without_typmod();
         let ok = s.kind == SubqueryKind::Any
             && s.left.len() == 1
-            && s.params.is_empty()
-            && self.outer.borrow().is_empty()
             && op.name == "="
             && op.args.len() == 2
             && op.args.iter().all(|a| a.without_typmod() == t)
             && crate::sql::binder::optimize::hashable_type(&t)
-            && op.coll.as_ref().is_none_or(|c| c.deterministic)
-            && !self.instrumented();
+            && op.coll.as_ref().is_none_or(|c| c.deterministic);
         let made = if ok {
-            let rows = self.subquery_rows(s, row, None)?;
-            let mut set = std::collections::HashSet::with_capacity(rows.len());
+            let mut set = fasthash::HashSet::with_capacity_and_hasher(rows.len(), Default::default());
             let mut null = false;
             for r in rows.iter() {
                 match r.first() {
@@ -2378,8 +2392,8 @@ impl<'a> ExecCtx<'a> {
         } else {
             None
         };
-        self.any_hash.borrow_mut().insert(s.id, made.clone());
-        Ok(made)
+        self.any_hash.borrow_mut().insert(s.id, (Rc::downgrade(rows), made.clone()));
+        made
     }
 
     /// A correlated EXISTS whose correlation is equalities of plain parameters with
@@ -2584,7 +2598,7 @@ impl<'a> ExecCtx<'a> {
                 }
                 if listed
                     && !all
-                    && let Some(h) = self.any_hashed(s, row)?
+                    && let Some(h) = self.any_hashed(s, &rows)
                 {
                     // (array_op's answers over rows: a NULL, NULL; a match, true.)
                     let x = &left[0];

@@ -8390,7 +8390,6 @@ impl Node for MaterialNode {
 /// Snapshot only work owned by this inner input. Lazy InitPlans and enclosing CTE
 /// producers can run during collection, but are not rescanned with the input.
 fn rescan_snapshot(plan: &Arc<Plan>, instr: &super::Instr, enclosing: bool) -> HashMap<usize, super::NodeStats> {
-    use crate::sql::expr::SubqueryKind;
     use crate::sql::plan::{Access, BitmapQual, IndexBounds};
 
     fn bounds<'a>(b: &'a IndexBounds, exprs: &mut Vec<&'a Expr>) {
@@ -8447,9 +8446,8 @@ fn rescan_snapshot(plan: &Arc<Plan>, instr: &super::Instr, enclosing: bool) -> H
         for e in exprs {
             e.walk(&mut |e| {
                 if let Expr::Subquery(s) = e {
-                    // Enclosing-only parameters are cached per outer frame. ANY/ALL
-                    // with parameters are SubPlans, rescanned at every call.
-                    let mut rescanned = !enclosing || matches!(s.kind, SubqueryKind::Any | SubqueryKind::All);
+                    // Enclosing-only parameters are cached per outer frame.
+                    let mut rescanned = !enclosing;
                     for param in &s.params {
                         param.walk(&mut |e| match e {
                             Expr::Col(..) | Expr::Subquery(_) => rescanned = true,

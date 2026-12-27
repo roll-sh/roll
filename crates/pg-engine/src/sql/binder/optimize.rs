@@ -3873,16 +3873,15 @@ fn qual_cost(e: &Expr) -> f64 {
         {
             cost += 1.0
         }
-        // (An uncorrelated `= ANY` over hashable values is a hashed SubPlan: per row, its
+        // (An `= ANY` over hashable values that reads none of this level is a hashed SubPlan: per row, its
         // comparisons (cost_subplan with useHashTable; the table is built once).)
         Expr::Subquery(s)
             if s.kind == crate::sql::expr::SubqueryKind::Any
-                && s.params.is_empty()
+                && s.params.iter().all(crate::exec::outer_only)
                 && s.test_op.is_none()
                 && !s.left.is_empty()
                 && s.ops.iter().all(|o| o.name == "=")
-                && s.left.iter().all(|l| pg_hashable(&l.ty()))
-                && !crate::exec::reads_enclosing(&s.plan, 0) =>
+                && s.left.iter().all(|l| pg_hashable(&l.ty())) =>
         {
             cost += s.ops.len().max(1) as f64
         }

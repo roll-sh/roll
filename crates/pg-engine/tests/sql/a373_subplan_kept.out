@@ -1,0 +1,307 @@
+> CREATE TABLE t (id int PRIMARY KEY, a int, b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i % 3, nullif(i % 5, 4), i % 7 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE TABLE u (id int, a int, b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO u SELECT i, i % 4, nullif(i % 6, 5), i % 5 FROM generate_series(1, 30) i
+-- INSERT 0 30
+
+> CREATE TABLE w (id int, a int, b int, c int)
+-- CREATE TABLE
+
+> INSERT INTO w SELECT i, i % 2, i % 5, i % 3 FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> ANALYZE t, u, w
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> CREATE SEQUENCE sq
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION tell(int) RETURNS int LANGUAGE plpgsql STABLE AS $$BEGIN RAISE NOTICE 'told %', $1; RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION loops(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$DECLARE l text; BEGIN
+>   FOR l IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
+>     IF l !~ 'Memory|Rows Removed|Materialize' THEN RETURN NEXT regexp_replace(l, 'actual rows=[0-9.]+ ', ''); END IF;
+>   END LOOP; END$$
+-- CREATE FUNCTION
+
+> SELECT loops($$SELECT id, (SELECT count(*) FROM t WHERE t.id NOT IN (SELECT u.id FROM u WHERE u.a <= q.a)) FROM w q$$)
+loops:text
+                        Filter: (a <= q.a)
+                  ->  Seq Scan on u (loops=6)
+                Filter: (NOT (ANY (id = (hashed SubPlan 1).col1)))
+                SubPlan 1
+          ->  Seq Scan on t (loops=6)
+    ->  Aggregate (loops=6)
+  SubPlan 2
+Seq Scan on w q (loops=1)
+-- SELECT 8
+
+> SELECT loops($$SELECT id, (SELECT count(*) FROM t WHERE t.id < 3 OR t.id IN (SELECT u.id FROM u WHERE u.a <= q.a)) FROM w q$$)
+loops:text
+                        Filter: (a <= q.a)
+                  ->  Seq Scan on u (loops=6)
+                Filter: ((id < 3) OR (ANY (id = (hashed SubPlan 1).col1)))
+                SubPlan 1
+          ->  Seq Scan on t (loops=6)
+    ->  Aggregate (loops=6)
+  SubPlan 2
+Seq Scan on w q (loops=1)
+-- SELECT 8
+
+> SELECT loops($$SELECT id, (SELECT count(CASE WHEN t.id IN (SELECT u.id FROM u WHERE u.a <= q.a) THEN 1 END) FROM t) FROM w q$$)
+loops:text
+                  Filter: (a <= q.a)
+            ->  Seq Scan on u (loops=6)
+          ->  Seq Scan on t (loops=6)
+          SubPlan 1
+    ->  Aggregate (loops=6)
+  SubPlan 2
+Seq Scan on w q (loops=1)
+-- SELECT 7
+
+> SET enable_memoize = off
+-- SET
+
+> SELECT loops($$SELECT q.id, x.n FROM w q, LATERAL (SELECT count(*) n FROM t WHERE t.id NOT IN (SELECT u.id FROM u WHERE u.a <= q.a)) x$$)
+loops:text
+                      Filter: (a <= q.a)
+                ->  Seq Scan on u (loops=6)
+              Filter: (NOT (ANY (id = (hashed SubPlan 1).col1)))
+              SubPlan 1
+        ->  Seq Scan on t (loops=6)
+  ->  Aggregate (loops=6)
+  ->  Seq Scan on w q (loops=1)
+Nested Loop (loops=1)
+-- SELECT 8
+
+> RESET enable_memoize
+-- RESET
+
+> SELECT loops($$SELECT id, (SELECT count(*) FROM t WHERE t.id > ALL (SELECT u.id FROM u WHERE u.a <= q.a AND u.id < 9)) FROM w q$$)
+loops:text
+                              Filter: ((a <= q.a) AND (id < 9))
+                        ->  Seq Scan on u (loops=6)
+                Filter: (ALL (id > (SubPlan 1).col1))
+                SubPlan 1
+          ->  Seq Scan on t (loops=6)
+    ->  Aggregate (loops=6)
+  SubPlan 2
+Seq Scan on w q (loops=1)
+-- SELECT 8
+
+> SELECT loops($$SELECT id, (SELECT count(*) FROM t WHERE t.id NOT IN (SELECT u.id FROM u WHERE u.a <= q.a AND u.c > t.a)) FROM w q$$)
+loops:text
+                        Filter: ((a <= q.a) AND (c > t.a))
+                  ->  Seq Scan on u (loops=240)
+                Filter: (NOT (ANY (id = (SubPlan 1).col1)))
+                SubPlan 1
+          ->  Seq Scan on t (loops=6)
+    ->  Aggregate (loops=6)
+  SubPlan 2
+Seq Scan on w q (loops=1)
+-- SELECT 8
+
+> SELECT loops($$SELECT id, (WITH k AS MATERIALIZED (SELECT u.id FROM u WHERE u.a <= q.a) SELECT count(*) FROM t WHERE t.id NOT IN (SELECT k.id FROM k)) FROM w q$$)
+loops:text
+                  ->  CTE Scan on k (loops=6)
+                  Filter: (a <= q.a)
+                Filter: (NOT (ANY (id = (hashed SubPlan 2).col1)))
+                SubPlan 2
+            ->  Seq Scan on u (loops=6)
+          ->  Seq Scan on t (loops=6)
+          CTE k
+    ->  Aggregate (loops=6)
+  SubPlan 3
+Seq Scan on w q (loops=1)
+-- SELECT 10
+
+> SELECT loops($$WITH k AS MATERIALIZED (SELECT u.id, u.a FROM u) SELECT id, (SELECT count(*) FROM t WHERE t.id NOT IN (SELECT k.id FROM k WHERE k.a <= q.a)) FROM w q$$)
+loops:text
+                        Filter: (a <= q.a)
+                  ->  CTE Scan on k (loops=6)
+                Filter: (NOT (ANY (id = (hashed SubPlan 2).col1)))
+                SubPlan 2
+          ->  Seq Scan on t (loops=6)
+    ->  Aggregate (loops=6)
+    ->  Seq Scan on u (loops=1)
+  CTE k
+  SubPlan 3
+Seq Scan on w q (loops=1)
+-- SELECT 10
+
+> SELECT loops($$SELECT id, (SELECT sum((SELECT count(*) FROM t WHERE t.a = x.a AND t.id NOT IN (SELECT u.id FROM u WHERE u.a <= q.a))) FROM w x) FROM w q$$)
+loops:text
+                                Filter: (a <= q.a)
+                          ->  Seq Scan on u (loops=6)
+                        Filter: ((NOT (ANY (id = (hashed SubPlan 1).col1))) AND (a = x.a))
+                        SubPlan 1
+                  ->  Seq Scan on t (loops=36)
+            ->  Aggregate (loops=36)
+          ->  Seq Scan on w x (loops=6)
+          SubPlan 2
+    ->  Aggregate (loops=6)
+  SubPlan 3
+Seq Scan on w q (loops=1)
+-- SELECT 11
+
+> SELECT id, (SELECT count(*) FROM t WHERE t.id NOT IN (SELECT u.id FROM u WHERE u.a <= q.a)) FROM w q ORDER BY 1
+id:int4 | count:int8
+1 | 25
+2 | 33
+3 | 25
+4 | 33
+5 | 25
+6 | 33
+-- SELECT 6
+
+> SELECT id, (SELECT count(*) FROM t WHERE t.b NOT IN (SELECT u.b FROM u WHERE u.a <= q.a)) FROM w q ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 16
+3 | 0
+4 | 16
+5 | 0
+6 | 16
+-- SELECT 6
+
+> SELECT id, (SELECT count(*) FROM t WHERE t.b NOT IN (SELECT u.b FROM u WHERE u.a > q.b)) FROM w q ORDER BY 1
+id:int4 | count:int8
+1 | 0
+2 | 0
+3 | 40
+4 | 40
+5 | 0
+6 | 0
+-- SELECT 6
+
+> SELECT id, (SELECT count(*) FROM t WHERE (t.b IN (SELECT u.b FROM u WHERE u.a > q.b)) IS NULL) FROM w q ORDER BY 1
+id:int4 | count:int8
+1 | 8
+2 | 24
+3 | 0
+4 | 0
+5 | 8
+6 | 8
+-- SELECT 6
+
+> SELECT id, (SELECT count(*) FROM t WHERE (t.b, t.c) NOT IN (SELECT u.b, u.c FROM u WHERE u.a > q.b)) FROM w q ORDER BY 1
+id:int4 | count:int8
+1 | 16
+2 | 20
+3 | 40
+4 | 40
+5 | 11
+6 | 16
+-- SELECT 6
+
+> SELECT id, (SELECT count(*) FROM t WHERE t.c > ALL (SELECT u.b FROM u WHERE u.a > q.b AND u.b IS NOT NULL)) FROM w q ORDER BY 1
+id:int4 | count:int8
+1 | 11
+2 | 17
+3 | 40
+4 | 40
+5 | 11
+6 | 11
+-- SELECT 6
+
+> SELECT id, (SELECT count(*) FROM t WHERE t.c NOT IN (SELECT u.b FROM u WHERE u.a NOT IN (SELECT x.b FROM w x WHERE x.b > q.b) AND u.b IS NOT NULL)) FROM w q ORDER BY 1
+id:int4 | count:int8
+1 | 11
+2 | 11
+3 | 11
+4 | 11
+5 | 23
+6 | 11
+-- SELECT 6
+
+> SELECT id, (SELECT count(*) FROM t WHERE t.c NOT IN (SELECT u.b FROM u WHERE u.a NOT IN (SELECT x.b FROM w x WHERE x.b > q.b) AND u.c > t.a AND u.b IS NOT NULL)) FROM w q ORDER BY 1
+id:int4 | count:int8
+1 | 11
+2 | 11
+3 | 11
+4 | 11
+5 | 23
+6 | 11
+-- SELECT 6
+
+> SELECT id, (SELECT count(*) FROM t WHERE t.id NOT IN (SELECT u.id + 0 * nextval('sq')::int FROM u WHERE u.a <= q.a)) FROM w q ORDER BY 1
+id:int4 | count:int8
+1 | 25
+2 | 33
+3 | 25
+4 | 33
+5 | 25
+6 | 33
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+66
+-- SELECT 1
+
+> SELECT id, (SELECT count(*) FROM t WHERE t.id < 4 AND t.id NOT IN (SELECT tell(x.id) FROM w x WHERE x.id <= q.id)) FROM w q WHERE id < 3 ORDER BY 1
+NOTICE 00000: told 1
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: told 1
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+id:int4 | count:int8
+1 | 2
+2 | 1
+-- SELECT 2
+
+> CREATE FUNCTION f(n int) RETURNS SETOF bigint LANGUAGE plpgsql AS $$BEGIN
+>   FOR i IN 1..n LOOP
+>     RETURN NEXT (SELECT count(*) FROM t WHERE t.id NOT IN (SELECT u.id FROM u WHERE u.a <= i));
+>     UPDATE u SET a = a + 1;
+>     RETURN QUERY SELECT count(*) FROM t WHERE t.id NOT IN (SELECT u.id FROM u WHERE u.a <= i);
+>   END LOOP; END$$
+-- CREATE FUNCTION
+
+> SELECT * FROM f(3)
+f:int8
+25
+25
+25
+33
+33
+33
+-- SELECT 6
+
+> BEGIN
+-- BEGIN
+
+> DECLARE k CURSOR FOR SELECT id, (SELECT count(*) FROM t WHERE t.id NOT IN (SELECT u.id FROM u WHERE u.a <= q.a + 3)) FROM w q ORDER BY 1
+-- DECLARE CURSOR
+
+> FETCH 2 FROM k
+id:int4 | count:int8
+1 | 25
+2 | 33
+-- FETCH 2
+
+> DELETE FROM u
+-- DELETE 30
+
+> FETCH ALL FROM k
+id:int4 | count:int8
+3 | 25
+4 | 33
+5 | 25
+6 | 33
+-- FETCH 4
+
+> ROLLBACK
+-- ROLLBACK
+
