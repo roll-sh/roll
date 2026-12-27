@@ -3,6 +3,7 @@ import { Suspense, useEffect, useRef, useState, useSyncExternalStore } from "rea
 import { onDemand } from "@/components/on-demand";
 import { closeTeammate, DEFAULT_PANEL_WIDTH, PanelLinks, useDocked, shellPresence, useTeammatePanel } from "@/lib/bots-panel";
 import { useTeamFollow } from "@/lib/bots-team";
+import { savesData } from "@/lib/early";
 import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
 
@@ -54,6 +55,7 @@ function Follow({ handle }: { handle: string | null }) {
   const owners = handle && status !== "loading" ? [handle, ...orgs.map((o) => o.name)] : [];
   useTeamFollow(owners);
   useEffect(() => {
+    if (savesData()) return;
     const t = window.setTimeout(() => Panel.warm(), 3000);
     return () => window.clearTimeout(t);
   }, []);
@@ -105,7 +107,7 @@ function Frame() {
         }
       }}
       style={{ "--panel-default": `${DEFAULT_PANEL_WIDTH}px` } as React.CSSProperties}
-      className={`fixed inset-0 z-[45] flex flex-col overflow-hidden bg-sheet outline-none md:inset-y-2 md:right-2 md:left-auto md:w-[var(--teammate-width,var(--panel-default))] md:rounded-xl md:border md:border-line-2 md:shadow-sheet md:inset-shadow-highlight ${
+      className={`fixed inset-0 z-[45] flex flex-col print:hidden overflow-hidden bg-sheet outline-none md:inset-y-2 md:right-2 md:left-auto md:w-[var(--teammate-width,var(--panel-default))] md:rounded-xl md:border md:border-line-2 md:shadow-sheet md:inset-shadow-highlight ${
         shown ? "translate-x-0 opacity-100 transition-[translate,opacity] duration-[260ms] ease-drawer" : "translate-x-[calc(100%+16px)] opacity-0 transition-[translate,opacity] duration-[260ms] ease-[cubic-bezier(0.4,0,0.2,1)]"
       } motion-reduce:transition-none`}
     >

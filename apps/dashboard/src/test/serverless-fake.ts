@@ -75,7 +75,7 @@ export function serverlessFake({ now = Date.now, answer = () => ({ columns: ["1"
           tls: true,
           defaults: { history_days: 7, schema: "app" },
           limits: { max_history_days: 30, recover_days: 7, max_database_bytes: 10 * 1024 ** 3, max_users: 100, max_answer_bytes: 10 << 20, max_statement_ms: 30_000 },
-          pricing: { proposed: true, usd_per_gb_month: 0.3, usd_per_million_rows_read: 0.001, usd_per_million_rows_written: 1 },
+          pricing: { proposed: true, usd_per_gb_month: 0.25, usd_per_million_rows_read: 0.001, usd_per_million_rows_written: 1 },
         },
       };
     if (!id) {
@@ -123,7 +123,7 @@ export function serverlessFake({ now = Date.now, answer = () => ({ columns: ["1"
         const old = db.last_used_ms === null ? 0 : Math.min(count, Math.ceil((now() - db.created_ms) / DAY));
         const by_day = Array.from({ length: old }, (_, i) => ({ day: new Date(now() - (old - 1 - i) * DAY).toISOString().slice(0, 10), queries: 900 + ((i * 7919) % 700), rows_read: 41_000 + ((i * 104_729) % 38_000), rows_written: 210 + ((i * 1299) % 330) }));
         const sum = (key: "queries" | "rows_read" | "rows_written") => by_day.reduce((s, d) => s + d[key], 0);
-        const cost = { storage_usd: ((db.size_bytes / 1e9) * 0.3 * old) / 30, rows_read_usd: sum("rows_read") * 1e-9, rows_written_usd: sum("rows_written") * 1e-6 };
+        const cost = { storage_usd: ((db.size_bytes / 1e9) * 0.25 * old) / 30, rows_read_usd: sum("rows_read") * 1e-9, rows_written_usd: sum("rows_written") * 1e-6 };
         return { status: 200, body: { id, days: count, queries: sum("queries"), rows_read: sum("rows_read"), rows_written: sum("rows_written"), storage_bytes: db.size_bytes, by_day, cost: { ...cost, total_usd: cost.storage_usd + cost.rows_read_usd + cost.rows_written_usd } } };
       }
       case "schema":

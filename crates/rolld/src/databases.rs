@@ -294,10 +294,15 @@ impl Databases {
         }
     }
 
-    pub async fn shutdown(&self) -> anyhow::Result<()> {
-        // Connections end and databases are let go, which their counts are of.
-        if let Some(f) = &self.mysql_front {
-            f.shutdown().await;
+    /// Stores what is left to store, within `limit`. What databases acknowledged is stored already.
+    pub async fn shutdown(&self, limit: Duration) -> anyhow::Result<()> {
+        // Connections end and databases are let go, which their counts are of. A statement that still
+        // runs doesn't take the time those counts and the log need: letting go runs on beside them.
+        if let Some(f) = self.mysql_front.clone() {
+            let ends = tokio::spawn(async move { f.shutdown().await });
+            if tokio::time::timeout(limit.saturating_sub(LAST), ends).await.is_err() {
+                tracing::warn!("mysql: some connections still run at shutdown; they end with the process");
+            }
         }
         for (_, c) in self.controls() {
             c.shutdown().await;
@@ -315,6 +320,9 @@ fn percent_of(plan: Option<&str>) -> u8 {
         _ => 100,
     }
 }
+
+/// What [`Databases::shutdown`] keeps of its time for the counts and the log.
+const LAST: Duration = Duration::from_secs(4);
 
 /// How long a client may take to send a request's headers.
 const HEADERS: Duration = Duration::from_secs(30);

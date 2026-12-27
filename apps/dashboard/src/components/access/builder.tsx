@@ -385,7 +385,7 @@ function Pick({ product, chosen, known, onChange }: { product: string; chosen: s
           placeholder={product === "search" ? "cl_… or cl_…/logs-*" : product === "secrets" ? "prj_… or prj_…/key" : "Add by id"}
           title={
             product === "search"
-              ? "A cluster, or some of its indices: cl_…/logs-* (only through their index routes)"
+              ? "A cluster, or some of its indexes: cl_…/logs-* (only through their index routes)"
               : product === "secrets"
                 ? "A project, or some of its encryption keys: prj_…/payments or prj_…/pay-* (only through their own routes: encrypt, sign, HMAC)"
                 : undefined

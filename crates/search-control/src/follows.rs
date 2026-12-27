@@ -164,10 +164,14 @@ impl Control {
             Ok(None) => return FollowCheck::Gone,
             Err(e) => return FollowCheck::Unknown(e.to_string()),
         };
-        if !self.link_holds(&row, &l, &t).await {
-            return FollowCheck::Denied(format!("the link to remote cluster [{alias}] no longer holds"));
+        // Only a no ends the follow (it pauses until someone resumes it); not knowing reads
+        // nothing and is asked again.
+        match self.link_holds(&row, &l, &t).await {
+            Ok(true) => FollowCheck::Granted { leader: t.name },
+            Ok(false) if !crate::remotes::linkable(&l, &t) => FollowCheck::Denied(format!("remote cluster [{alias}] and this one no longer run the same flavor")),
+            Ok(false) => FollowCheck::Denied(format!("whoever linked remote cluster [{alias}] may no longer administer it")),
+            Err(e) => FollowCheck::Unknown(e),
         }
-        FollowCheck::Granted { leader: t.name }
     }
 
     /// The grants cluster `id` gave its followers (for tests and the operator).

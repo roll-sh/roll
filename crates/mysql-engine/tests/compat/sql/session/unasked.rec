@@ -1,0 +1,1410 @@
+>>> ed557431 s1 CREATE TABLE w (n INT, s VARCHAR(5))
+  ok 0
+>>> 4aea04bd s1 INSERT INTO w VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, '5')
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 718fa643 s1 CREATE TABLE k (id INT PRIMARY KEY)
+  ok 0
+>>> 66385b89 s1 CREATE PROCEDURE p() SELECT 1/0, n FROM w
+  ok 0
+>>> 0c1df1d9 s1 CREATE PROCEDURE q() INSERT IGNORE INTO k VALUES (1), (1)
+  ok 0
+>>> c4444143 s1 CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN CAST('x' AS SIGNED)
+  ok 0
+>>> d3f06970 s1 SELECT 1/0
+# 1/0 newdecimal(7,4) charset 63 binary
+  = 1/0
+  \N
+  rows 1
+  warnings 1
+>>> b550e942 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> d4f06b03 s1 SELECT 1/0
+# 1/0 newdecimal(7,4) charset 63 binary
+  = 1/0
+  \N
+  rows 1
+  warnings 1
+>>> b7aa6d8a s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> d5f06c96 s1 SELECT 1/0
+# 1/0 newdecimal(7,4) charset 63 binary
+  = 1/0
+  \N
+  rows 1
+  warnings 1
+>>> 98419380 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> d6f06e29 s1 SELECT 1/0
+# 1/0 newdecimal(7,4) charset 63 binary
+  = 1/0
+  \N
+  rows 1
+  warnings 1
+>>> 895b5ad8 s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  1
+  rows 1
+  warnings 0
+>>> d7f06fbc s1 SELECT 1/0
+# 1/0 newdecimal(7,4) charset 63 binary
+  = 1/0
+  \N
+  rows 1
+  warnings 1
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1365 | Division by 0
+  rows 1
+  warnings 0
+>>> d8f0714f s1 SELECT 1/0
+# 1/0 newdecimal(7,4) charset 63 binary
+  = 1/0
+  \N
+  rows 1
+  warnings 1
+>>> b699d2fc s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> d9f072e2 s1 SELECT 1/0
+# 1/0 newdecimal(7,4) charset 63 binary
+  = 1/0
+  \N
+  rows 1
+  warnings 1
+>>> f465991d s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> 1d324712 s1 SELECT CAST('x' AS SIGNED)
+# CAST('x' AS SIGNED) longlong(21) charset 63 not_null binary
+  = CAST('x' AS SIGNED)
+  0
+  rows 1
+  warnings 1
+>>> b650ead5 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> 1e3248a5 s1 SELECT CAST('x' AS SIGNED)
+# CAST('x' AS SIGNED) longlong(21) charset 63 not_null binary
+  = CAST('x' AS SIGNED)
+  0
+  rows 1
+  warnings 1
+>>> b8aa6f1d s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> 1b3243ec s1 SELECT CAST('x' AS SIGNED)
+# CAST('x' AS SIGNED) longlong(21) charset 63 not_null binary
+  = CAST('x' AS SIGNED)
+  0
+  rows 1
+  warnings 1
+>>> 99419513 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> 1c32457f s1 SELECT CAST('x' AS SIGNED)
+# CAST('x' AS SIGNED) longlong(21) charset 63 not_null binary
+  = CAST('x' AS SIGNED)
+  0
+  rows 1
+  warnings 1
+>>> 8a5b5c6b s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  1
+  rows 1
+  warnings 0
+>>> 193240c6 s1 SELECT CAST('x' AS SIGNED)
+# CAST('x' AS SIGNED) longlong(21) charset 63 not_null binary
+  = CAST('x' AS SIGNED)
+  0
+  rows 1
+  warnings 1
+>>> 59b15909 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1292 | Truncated incorrect INTEGER value: 'x'
+  rows 1
+  warnings 0
+>>> 1a324259 s1 SELECT CAST('x' AS SIGNED)
+# CAST('x' AS SIGNED) longlong(21) charset 63 not_null binary
+  = CAST('x' AS SIGNED)
+  0
+  rows 1
+  warnings 1
+>>> b799d48f s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> 17323da0 s1 SELECT CAST('x' AS SIGNED)
+# CAST('x' AS SIGNED) longlong(21) charset 63 not_null binary
+  = CAST('x' AS SIGNED)
+  0
+  rows 1
+  warnings 1
+>>> f365978a s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> 08f346ba s1 SELECT CAST(s AS SIGNED) FROM w
+# CAST(s AS SIGNED) longlong(21) charset 63 binary
+  = CAST(s AS SIGNED)
+  0
+  0
+  0
+  5
+  rows 4
+  warnings 3
+>>> b350e61c s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  3 | 0
+  rows 1
+  warnings 0
+>>> 09f3484d s1 SELECT CAST(s AS SIGNED) FROM w
+# CAST(s AS SIGNED) longlong(21) charset 63 binary
+  = CAST(s AS SIGNED)
+  0
+  0
+  0
+  5
+  rows 4
+  warnings 3
+>>> b5aa6a64 s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  4 | -1
+  rows 1
+  warnings 1
+>>> 06f34394 s1 SELECT CAST(s AS SIGNED) FROM w
+# CAST(s AS SIGNED) longlong(21) charset 63 binary
+  = CAST(s AS SIGNED)
+  0
+  0
+  0
+  5
+  rows 4
+  warnings 3
+>>> 9a4196a6 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 4
+  rows 1
+  warnings 1
+>>> 07f34527 s1 SELECT CAST(s AS SIGNED) FROM w
+# CAST(s AS SIGNED) longlong(21) charset 63 binary
+  = CAST(s AS SIGNED)
+  0
+  0
+  0
+  5
+  rows 4
+  warnings 3
+>>> 8b5b5dfe s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  3
+  rows 1
+  warnings 0
+>>> 04f3406e s1 SELECT CAST(s AS SIGNED) FROM w
+# CAST(s AS SIGNED) longlong(21) charset 63 binary
+  = CAST(s AS SIGNED)
+  0
+  0
+  0
+  5
+  rows 4
+  warnings 3
+>>> 56b15450 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1292 | Truncated incorrect INTEGER value: 'a'
+  Warning | 1292 | Truncated incorrect INTEGER value: 'b'
+  Warning | 1292 | Truncated incorrect INTEGER value: 'c'
+  rows 3
+  warnings 0
+>>> 05f34201 s1 SELECT CAST(s AS SIGNED) FROM w
+# CAST(s AS SIGNED) longlong(21) charset 63 binary
+  = CAST(s AS SIGNED)
+  0
+  0
+  0
+  5
+  rows 4
+  warnings 3
+>>> b899d622 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> 02f33d48 s1 SELECT CAST(s AS SIGNED) FROM w
+# CAST(s AS SIGNED) longlong(21) charset 63 binary
+  = CAST(s AS SIGNED)
+  0
+  0
+  0
+  5
+  rows 4
+  warnings 3
+>>> f26595f7 s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> aa1fcf7e s1 SELECT * FROM w WHERE s = 0 LIMIT 1
+# n long(11) charset 63 from test.w
+# s var_string(20) charset 255 from test.w
+  = n | s
+  1 | a
+  rows 1
+  warnings 1
+>>> b450e7af s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> ab1fd111 s1 SELECT * FROM w WHERE s = 0 LIMIT 1
+# n long(11) charset 63 from test.w
+# s var_string(20) charset 255 from test.w
+  = n | s
+  1 | a
+  rows 1
+  warnings 1
+>>> b6aa6bf7 s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> a81fcc58 s1 SELECT * FROM w WHERE s = 0 LIMIT 1
+# n long(11) charset 63 from test.w
+# s var_string(20) charset 255 from test.w
+  = n | s
+  1 | a
+  rows 1
+  warnings 1
+>>> 9b419839 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> a91fcdeb s1 SELECT * FROM w WHERE s = 0 LIMIT 1
+# n long(11) charset 63 from test.w
+# s var_string(20) charset 255 from test.w
+  = n | s
+  1 | a
+  rows 1
+  warnings 1
+>>> 8c5b5f91 s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  1
+  rows 1
+  warnings 0
+>>> ae1fd5ca s1 SELECT * FROM w WHERE s = 0 LIMIT 1
+# n long(11) charset 63 from test.w
+# s var_string(20) charset 255 from test.w
+  = n | s
+  1 | a
+  rows 1
+  warnings 1
+>>> 57b155e3 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1292 | Truncated incorrect DOUBLE value: 'a'
+  rows 1
+  warnings 0
+>>> af1fd75d s1 SELECT * FROM w WHERE s = 0 LIMIT 1
+# n long(11) charset 63 from test.w
+# s var_string(20) charset 255 from test.w
+  = n | s
+  1 | a
+  rows 1
+  warnings 1
+>>> b999d7b5 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> ac1fd2a4 s1 SELECT * FROM w WHERE s = 0 LIMIT 1
+# n long(11) charset 63 from test.w
+# s var_string(20) charset 255 from test.w
+  = n | s
+  1 | a
+  rows 1
+  warnings 1
+>>> f1659464 s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> d8b749e4 s1 INSERT IGNORE INTO k VALUES (1), (1), (9)
+  ok 2 Records: 3  Duplicates: 1  Warnings: 1
+  warnings 1
+>>> b150e2f6 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> d9b74b77 s1 INSERT IGNORE INTO k VALUES (1), (1), (9)
+  ok 0 Records: 3  Duplicates: 3  Warnings: 3
+  warnings 3
+>>> b3aa673e s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | 0
+  rows 1
+  warnings 1
+>>> dab74d0a s1 INSERT IGNORE INTO k VALUES (1), (1), (9)
+  ok 0 Records: 3  Duplicates: 3  Warnings: 3
+  warnings 3
+>>> 9c4199cc s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> dbb74e9d s1 INSERT IGNORE INTO k VALUES (1), (1), (9)
+  ok 0 Records: 3  Duplicates: 3  Warnings: 3
+  warnings 3
+>>> 8d5b6124 s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  3
+  rows 1
+  warnings 0
+>>> d4b74398 s1 INSERT IGNORE INTO k VALUES (1), (1), (9)
+  ok 0 Records: 3  Duplicates: 3  Warnings: 3
+  warnings 3
+>>> 5cb15dc2 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1062 | Duplicate entry '1' for key 'k.PRIMARY'
+  Warning | 1062 | Duplicate entry '1' for key 'k.PRIMARY'
+  Warning | 1062 | Duplicate entry '9' for key 'k.PRIMARY'
+  rows 3
+  warnings 0
+>>> d5b7452b s1 INSERT IGNORE INTO k VALUES (1), (1), (9)
+  ok 0 Records: 3  Duplicates: 3  Warnings: 3
+  warnings 3
+>>> b299ccb0 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> d6b746be s1 INSERT IGNORE INTO k VALUES (1), (1), (9)
+  ok 0 Records: 3  Duplicates: 3  Warnings: 3
+  warnings 3
+>>> f06592d1 s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> 3a9433c9 s1 UPDATE w SET n = n + 1 WHERE n < 3
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+  warnings 0
+>>> b250e489 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  0 | 0
+  rows 1
+  warnings 0
+>>> 39943236 s1 UPDATE w SET n = n + 1 WHERE n < 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+  warnings 0
+>>> b4aa68d1 s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | 1
+  rows 1
+  warnings 1
+>>> 389430a3 s1 UPDATE w SET n = n + 1 WHERE n < 3
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+  warnings 0
+>>> 9d419b5f s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 0
+  rows 1
+  warnings 1
+>>> 37942f10 s1 UPDATE w SET n = n + 1 WHERE n < 3
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+  warnings 0
+>>> 8e5b62b7 s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  0
+  rows 1
+  warnings 0
+>>> 3e943a15 s1 UPDATE w SET n = n + 1 WHERE n < 3
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+  warnings 0
+>>> 5db15f55 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> 3d943882 s1 UPDATE w SET n = n + 1 WHERE n < 3
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+  warnings 0
+>>> b399ce43 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> 3c9436ef s1 UPDATE w SET n = n + 1 WHERE n < 3
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+  warnings 0
+>>> ef65913e s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> 421a59e1 s1 DROP TABLE IF EXISTS nothing
+  ok 0
+  warnings 1
+>>> af50dfd0 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> 411a584e s1 DROP TABLE IF EXISTS nothing
+  ok 0
+  warnings 1
+>>> b1aa6418 s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | 0
+  rows 1
+  warnings 1
+>>> 401a56bb s1 DROP TABLE IF EXISTS nothing
+  ok 0
+  warnings 1
+>>> 9e419cf2 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> 3f1a5528 s1 DROP TABLE IF EXISTS nothing
+  ok 0
+  warnings 1
+>>> 8f5b644a s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  1
+  rows 1
+  warnings 0
+>>> 461a602d s1 DROP TABLE IF EXISTS nothing
+  ok 0
+  warnings 1
+>>> 5ab15a9c s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Note | 1051 | Unknown table 'test.nothing'
+  rows 1
+  warnings 0
+>>> 451a5e9a s1 DROP TABLE IF EXISTS nothing
+  ok 0
+  warnings 1
+>>> b499cfd6 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> 441a5d07 s1 DROP TABLE IF EXISTS nothing
+  ok 0
+  warnings 1
+>>> ee658fab s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> e39c5f19 s1 SELECT nothing
+  error 1054 42S22 Unknown column 'nothing' in 'field list'
+  warnings 0
+>>> b050e163 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 1
+  rows 1
+  warnings 0
+>>> e29c5d86 s1 SELECT nothing
+  error 1054 42S22 Unknown column 'nothing' in 'field list'
+  warnings 0
+>>> b2aa65ab s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> e19c5bf3 s1 SELECT nothing
+  error 1054 42S22 Unknown column 'nothing' in 'field list'
+  warnings 0
+>>> 9f419e85 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> e09c5a60 s1 SELECT nothing
+  error 1054 42S22 Unknown column 'nothing' in 'field list'
+  warnings 0
+>>> 905b65dd s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  1
+  rows 1
+  warnings 0
+>>> e79c6565 s1 SELECT nothing
+  error 1054 42S22 Unknown column 'nothing' in 'field list'
+  warnings 0
+>>> 5bb15c2f s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1054 | Unknown column 'nothing' in 'field list'
+  rows 1
+  warnings 0
+>>> e69c63d2 s1 SELECT nothing
+  error 1054 42S22 Unknown column 'nothing' in 'field list'
+  warnings 0
+>>> b599d169 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1054 | Unknown column 'nothing' in 'field list'
+  rows 1
+  warnings 0
+>>> e59c623f s1 SELECT nothing
+  error 1054 42S22 Unknown column 'nothing' in 'field list'
+  warnings 0
+>>> ed658e18 s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> bf9f9cc7 s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+  warnings 0
+>>> bd50f5da s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  0 | 0
+  rows 1
+  warnings 0
+>>> be9f9b34 s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+  warnings 0
+>>> afaa60f2 s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> c19f9fed s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+  warnings 0
+>>> a041a018 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> c09f9e5a s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+  warnings 0
+>>> 815b4e40 s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  0
+  rows 1
+  warnings 0
+>>> bb9f967b s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+  warnings 0
+>>> 60b1640e s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> ba9f94e8 s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+  warnings 0
+>>> be99df94 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> bd9f99a1 s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+  warnings 0
+>>> ec658c85 s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> e81b4fff s1 SET @x = 1/0
+  ok 0
+  warnings 1
+>>> be50f76d s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> e71b4e6c s1 SET @x = 1/0
+  ok 0
+  warnings 1
+>>> b0aa6285 s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | 0
+  rows 1
+  warnings 1
+>>> ea1b5325 s1 SET @x = 1/0
+  ok 0
+  warnings 1
+>>> a141a1ab s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> e91b5192 s1 SET @x = 1/0
+  ok 0
+  warnings 1
+>>> 825b4fd3 s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  1
+  rows 1
+  warnings 0
+>>> e41b49b3 s1 SET @x = 1/0
+  ok 0
+  warnings 1
+>>> 61b165a1 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1365 | Division by 0
+  rows 1
+  warnings 0
+>>> e31b4820 s1 SET @x = 1/0
+  ok 0
+  warnings 1
+>>> bf99e127 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> e61b4cd9 s1 SET @x = 1/0
+  ok 0
+  warnings 1
+>>> eb658af2 s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> debc403d s1 DO 1/0
+  ok 0
+  warnings 1
+>>> e661c67f s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> ddbc3eaa s1 DO 1/0
+  ok 0
+  warnings 1
+>>> e14d03d7 s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | 0
+  rows 1
+  warnings 1
+>>> dcbc3d17 s1 DO 1/0
+  ok 0
+  warnings 1
+>>> 653dc619 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> dbbc3b84 s1 DO 1/0
+  ok 0
+  warnings 1
+>>> 28d26341 s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  1
+  rows 1
+  warnings 0
+>>> dabc39f1 s1 DO 1/0
+  ok 0
+  warnings 1
+>>> 6b2f74bb s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1365 | Division by 0
+  rows 1
+  warnings 0
+>>> d9bc385e s1 DO 1/0
+  ok 0
+  warnings 1
+>>> c629e8ad s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> d8bc36cb s1 DO 1/0
+  ok 0
+  warnings 1
+>>> e2edd9ce s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> 142f088f s1 CALL p()
+# 1/0 newdecimal(7,4) charset 63 binary
+# n long(11) charset 63 from test.w
+  = 1/0 | n
+  \N | 3
+  \N | 3
+  \N | 3
+  \N | 4
+  rows 4
+  ok 0
+  warnings 4
+>>> e561c4ec s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  4 | 0
+  rows 1
+  warnings 0
+>>> 132f06fc s1 CALL p()
+# 1/0 newdecimal(7,4) charset 63 binary
+# n long(11) charset 63 from test.w
+  = 1/0 | n
+  \N | 3
+  \N | 3
+  \N | 3
+  \N | 4
+  rows 4
+  ok 0
+  warnings 4
+>>> e04d0244 s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  4 | 0
+  rows 1
+  warnings 1
+>>> 162f0bb5 s1 CALL p()
+# 1/0 newdecimal(7,4) charset 63 binary
+# n long(11) charset 63 from test.w
+  = 1/0 | n
+  \N | 3
+  \N | 3
+  \N | 3
+  \N | 4
+  rows 4
+  ok 0
+  warnings 4
+>>> 643dc486 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 4
+  rows 1
+  warnings 1
+>>> 152f0a22 s1 CALL p()
+# 1/0 newdecimal(7,4) charset 63 binary
+# n long(11) charset 63 from test.w
+  = 1/0 | n
+  \N | 3
+  \N | 3
+  \N | 3
+  \N | 4
+  rows 4
+  ok 0
+  warnings 4
+>>> 27d261ae s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  4
+  rows 1
+  warnings 0
+>>> 102f0243 s1 CALL p()
+# 1/0 newdecimal(7,4) charset 63 binary
+# n long(11) charset 63 from test.w
+  = 1/0 | n
+  \N | 3
+  \N | 3
+  \N | 3
+  \N | 4
+  rows 4
+  ok 0
+  warnings 4
+>>> 6a2f7328 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1365 | Division by 0
+  Warning | 1365 | Division by 0
+  Warning | 1365 | Division by 0
+  Warning | 1365 | Division by 0
+  rows 4
+  warnings 0
+>>> 0f2f00b0 s1 CALL p()
+# 1/0 newdecimal(7,4) charset 63 binary
+# n long(11) charset 63 from test.w
+  = 1/0 | n
+  \N | 3
+  \N | 3
+  \N | 3
+  \N | 4
+  rows 4
+  ok 0
+  warnings 4
+>>> c529e71a s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> 122f0569 s1 CALL p()
+# 1/0 newdecimal(7,4) charset 63 binary
+# n long(11) charset 63 from test.w
+  = 1/0 | n
+  \N | 3
+  \N | 3
+  \N | 3
+  \N | 4
+  rows 4
+  ok 0
+  warnings 4
+>>> e3eddb61 s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> df623eac s1 CALL q()
+  ok 0
+  warnings 2
+>>> e861c9a5 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  2 | 0
+  rows 1
+  warnings 0
+>>> e062403f s1 CALL q()
+  ok 0
+  warnings 2
+>>> e34d06fd s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | 0
+  rows 1
+  warnings 1
+>>> e16241d2 s1 CALL q()
+  ok 0
+  warnings 2
+>>> 633dc2f3 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> e2624365 s1 CALL q()
+  ok 0
+  warnings 2
+>>> 26d2601b s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  2
+  rows 1
+  warnings 0
+>>> db623860 s1 CALL q()
+  ok 0
+  warnings 2
+>>> 6d2f77e1 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1062 | Duplicate entry '1' for key 'k.PRIMARY'
+  Warning | 1062 | Duplicate entry '1' for key 'k.PRIMARY'
+  rows 2
+  warnings 0
+>>> dc6239f3 s1 CALL q()
+  ok 0
+  warnings 2
+>>> c429e587 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> dd623b86 s1 CALL q()
+  ok 0
+  warnings 2
+>>> e0edd6a8 s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> fdb85d01 s1 SELECT f()
+# f() long(11) charset 63
+  = f()
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+  warnings 0
+>>> e761c812 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 1
+  rows 1
+  warnings 0
+>>> fcb85b6e s1 SELECT f()
+# f() long(11) charset 63
+  = f()
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+  warnings 0
+>>> e24d056a s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> fbb859db s1 SELECT f()
+# f() long(11) charset 63
+  = f()
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+  warnings 0
+>>> 623dc160 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> fab85848 s1 SELECT f()
+# f() long(11) charset 63
+  = f()
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+  warnings 0
+>>> 25d25e88 s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  1
+  rows 1
+  warnings 0
+>>> 01b8634d s1 SELECT f()
+# f() long(11) charset 63
+  = f()
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+  warnings 0
+>>> 6c2f764e s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1292 | Truncated incorrect INTEGER value: 'x'
+  rows 1
+  warnings 0
+>>> 00b861ba s1 SELECT f()
+# f() long(11) charset 63
+  = f()
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+  warnings 0
+>>> c329e3f4 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1292 | Truncated incorrect INTEGER value: 'x'
+  rows 1
+  warnings 0
+>>> ffb86027 s1 SELECT f()
+# f() long(11) charset 63
+  = f()
+  error 1292 22007 Truncated incorrect INTEGER value: 'x'
+  warnings 0
+>>> e1edd83b s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> a3d6658e s1 CREATE TABLE IF NOT EXISTS w (a INT)
+  ok 0
+  warnings 1
+>>> e261c033 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> a4d66721 s1 CREATE TABLE IF NOT EXISTS w (a INT)
+  ok 0
+  warnings 1
+>>> dd4cfd8b s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | 0
+  rows 1
+  warnings 1
+>>> a1d66268 s1 CREATE TABLE IF NOT EXISTS w (a INT)
+  ok 0
+  warnings 1
+>>> 693dcc65 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> a2d663fb s1 CREATE TABLE IF NOT EXISTS w (a INT)
+  ok 0
+  warnings 1
+>>> 2cd2698d s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  1
+  rows 1
+  warnings 0
+>>> a7d66bda s1 CREATE TABLE IF NOT EXISTS w (a INT)
+  ok 0
+  warnings 1
+>>> 6f2f7b07 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Note | 1050 | Table 'w' already exists
+  rows 1
+  warnings 0
+>>> a8d66d6d s1 CREATE TABLE IF NOT EXISTS w (a INT)
+  ok 0
+  warnings 1
+>>> c229e261 s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+  warnings 0
+>>> a5d668b4 s1 CREATE TABLE IF NOT EXISTS w (a INT)
+  ok 0
+  warnings 1
+>>> e6ede01a s1 SELECT COUNT(*) FROM w
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+  warnings 0
+>>> 03f33edb s1 SELECT CAST(s AS SIGNED) FROM w
+# CAST(s AS SIGNED) longlong(21) charset 63 binary
+  = CAST(s AS SIGNED)
+  0
+  0
+  0
+  5
+  rows 4
+  warnings 3
+>>> e161bea0 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  3 | 0
+  rows 1
+  warnings 0
+>>> dc4cfbf8 s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> 683dcad2 s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> 6e2f7974 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1287 | FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+  rows 1
+  warnings 0
+>>> e461c359 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> df4d00b1 s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> e49c60ac s1 SELECT nothing
+  error 1054 42S22 Unknown column 'nothing' in 'field list'
+  warnings 0
+>>> e361c1c6 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 1
+  rows 1
+  warnings 0
+>>> de4cff1e s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> 673dc93f s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> 712f7e2d s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1287 | FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+  rows 1
+  warnings 0
+>>> ee61d317 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> d94cf73f s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> 112f03d6 s1 CALL p()
+# 1/0 newdecimal(7,4) charset 63 binary
+# n long(11) charset 63 from test.w
+  = 1/0 | n
+  \N | 3
+  \N | 3
+  \N | 3
+  \N | 4
+  rows 4
+  ok 0
+  warnings 4
+>>> ed61d184 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  4 | 0
+  rows 1
+  warnings 0
+>>> d84cf5ac s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1
+>>> 663dc7ac s1 SELECT LAST_INSERT_ID(), FOUND_ROWS()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = LAST_INSERT_ID() | FOUND_ROWS()
+  0 | 1
+  rows 1
+  warnings 1
+>>> 702f7c9a s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1287 | FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+  rows 1
+  warnings 0
+>>> 745a5744 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+  warnings 0
+>>> 4f45623c s1 SELECT FOUND_ROWS(), ROW_COUNT()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# ROW_COUNT() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS() | ROW_COUNT()
+  1 | -1
+  rows 1
+  warnings 1

@@ -1,0 +1,407 @@
+> create extension if not exists pg_trgm
+-- CREATE EXTENSION
+
+> create function f(int) returns point language plpgsql immutable as $$ begin return point($1, 0); end $$
+-- CREATE FUNCTION
+
+> create function r(int) returns int4range language plpgsql immutable as $$ begin return int4range($1, $1 + 1); end $$
+-- CREATE FUNCTION
+
+> create function g(int) returns text language plpgsql immutable as $$ begin return 'abc' || $1; end $$
+-- CREATE FUNCTION
+
+> create function nm(text) returns text language sql immutable as $$ select lower($1) $$
+-- CREATE FUNCTION
+
+> create function n(int) returns int language plpgsql immutable as $$ begin return $1; end $$
+-- CREATE FUNCTION
+
+> create table t(a int, k int)
+-- CREATE TABLE
+
+> insert into t select g, g % 10 from generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> analyze t
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> create index i on t using gist (f(a)) where a > 50
+-- CREATE INDEX
+
+> select a from t where a > 50 order by f(a) <-> point '(45,0)' limit 3
+a:int4
+51
+52
+53
+-- SELECT 3
+
+> select count(*) from t where a > 50 and f(a) <@ box '((40,1),(52,-1))'
+count:int8
+2
+-- SELECT 1
+
+> set enable_bitmapscan = off
+-- SET
+
+> select count(*) from t where a > 50 and f(a) <@ box '((40,1),(52,-1))'
+count:int8
+2
+-- SELECT 1
+
+> reset enable_bitmapscan
+-- RESET
+
+> begin
+-- BEGIN
+
+> delete from t where a in (select a from t where a > 50 order by f(a) <-> point '(45,0)' limit 2) returning a
+a:int4
+51
+52
+-- DELETE 2
+
+> select count(*) from t where a < 60
+count:int8
+57
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> update t set k = -1 where a > 50 and f(a) <@ box '((40,1),(52,-1))'
+-- UPDATE 2
+
+> select a from t where k = -1 order by a
+a:int4
+51
+52
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into t values (60, 0), (46, 0)
+-- INSERT 0 2
+
+> select a from t where a > 50 order by f(a) <-> point '(59.6,0)' limit 3
+a:int4
+60
+60
+59
+-- SELECT 3
+
+> rollback
+-- ROLLBACK
+
+> select a from t where a > 50 order by f(a) <-> point '(45,0)' limit 2 for update
+a:int4
+51
+52
+-- SELECT 2
+
+> drop index i
+-- DROP INDEX
+
+> create index i on t using spgist (f(a)) where a > 50
+-- CREATE INDEX
+
+> select a from t where a > 50 order by f(a) <-> point '(45,0)' limit 3
+a:int4
+51
+52
+53
+-- SELECT 3
+
+> select count(*) from t where a > 50 and f(a) <@ box '((40,1),(52,-1))'
+count:int8
+2
+-- SELECT 1
+
+> set enable_bitmapscan = off
+-- SET
+
+> select count(*) from t where a > 50 and f(a) <@ box '((40,1),(52,-1))'
+count:int8
+2
+-- SELECT 1
+
+> reset enable_bitmapscan
+-- RESET
+
+> begin
+-- BEGIN
+
+> delete from t where a in (select a from t where a > 50 order by f(a) <-> point '(45,0)' limit 2) returning a
+a:int4
+51
+52
+-- DELETE 2
+
+> rollback
+-- ROLLBACK
+
+> drop index i
+-- DROP INDEX
+
+> create index i on t using gist (f(a), (point(k, 0))) where a > 50
+-- CREATE INDEX
+
+> select a from t where a > 50 and f(a) <@ box '((40,1),(70,-1))' order by f(a) <-> point '(45,0)' limit 3
+a:int4
+51
+52
+53
+-- SELECT 3
+
+> drop index i
+-- DROP INDEX
+
+> create index i on t using gist (g(a) gist_trgm_ops) where a % 2 = 0
+-- CREATE INDEX
+
+> select a from t where a % 2 = 0 order by g(a) <-> 'abc101', a limit 1
+a:int4
+1010
+-- SELECT 1
+
+> select a from t where a % 2 = 0 and g(a) like '%c101'
+a:int4
+-- SELECT 0
+
+> set enable_bitmapscan = off
+-- SET
+
+> select count(*) from t where a % 2 = 0 and g(a) like '%c10%'
+count:int8
+56
+-- SELECT 1
+
+> reset enable_bitmapscan
+-- RESET
+
+> drop index i
+-- DROP INDEX
+
+> create index i on t using gist (r(a)) where a % 2 = 0
+-- CREATE INDEX
+
+> select count(*) from t where a % 2 = 0 and r(a) && int4range(1, 10)
+count:int8
+4
+-- SELECT 1
+
+> drop index i
+-- DROP INDEX
+
+> create index i on t using gin ((array[g(a)])) where a % 2 = 0
+-- CREATE INDEX
+
+> select count(*) from t where a % 2 = 0 and array[g(a)] && array['abc1', 'abc2', 'abc3', 'abc4']
+count:int8
+2
+-- SELECT 1
+
+> drop index i
+-- DROP INDEX
+
+> create index i on t using brin (n(a)) with (pages_per_range = 1) where a % 2 = 0
+-- CREATE INDEX
+
+> select count(*) from t where a % 2 = 0 and n(a) < 10
+count:int8
+4
+-- SELECT 1
+
+> drop index i
+-- DROP INDEX
+
+> create table s(id int, org int, name text)
+-- CREATE TABLE
+
+> insert into s select g, 1 + g % 2, 'Name ' || g from generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> create index on s using gist (nm(name) gist_trgm_ops) where org = 1
+-- CREATE INDEX
+
+> analyze s
+-- ANALYZE
+
+> select id, org from s where org = 1 order by nm(name) <-> 'name 78' limit 1
+id:int4 | org:int4
+78 | 1
+-- SELECT 1
+
+> select org, count(*) from s where org = 1 and nm(name) like '%77%' group by 1
+org:int4 | count:int8
+1 | 10
+-- SELECT 1
+
+> create index i on t using gist (point(a, 0)) where a > 50
+-- CREATE INDEX
+
+> select a from t where a > 50 order by point(a, 0) <-> point '(45,0)' limit 3
+a:int4
+51
+52
+53
+-- SELECT 3
+
+> select count(*) from t where a > 50 and point(a, 0) <@ box '((40,1),(52,-1))'
+count:int8
+2
+-- SELECT 1
+
+> drop index i
+-- DROP INDEX
+
+> create index i on t using spgist (point(a, 0)) where a > 50
+-- CREATE INDEX
+
+> select a from t where a > 50 order by point(a, 0) <-> point '(45,0)' limit 3
+a:int4
+51
+52
+53
+-- SELECT 3
+
+> drop index i
+-- DROP INDEX
+
+> create table h(p point, a int)
+-- CREATE TABLE
+
+> insert into h select point(g, 0), g from generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> analyze h
+-- ANALYZE
+
+> set enable_bitmapscan = off
+-- SET
+
+> create index hs on h using spgist (p) where a > 60
+-- CREATE INDEX
+
+> explain (costs off) select a from h where a > 60 order by p <-> point '(45,0)' limit 2
+QUERY PLAN:text
+Limit
+  ->  Index Scan using hs on h
+        Order By: (p <-> '(45,0)'::point)
+-- EXPLAIN
+
+> select a from h where a > 60 order by p <-> point '(45,0)' limit 2
+a:int4
+61
+62
+-- SELECT 2
+
+> begin isolation level serializable
+-- BEGIN
+
+> select a from h where a > 60 order by p <-> point '(45,0)' limit 2
+a:int4
+61
+62
+-- SELECT 2
+
+> commit
+-- COMMIT
+
+> begin
+-- BEGIN
+
+> insert into h values ('(45,0)', 3), ('(44,0)', 70)
+-- INSERT 0 2
+
+> select a from h where a > 60 order by p <-> point '(45,0)' limit 2
+a:int4
+70
+61
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> delete from h where a in (select a from h where a > 60 order by p <-> point '(45,0)' limit 2) returning a
+a:int4
+61
+62
+-- DELETE 2
+
+> select count(*) from h where a < 70
+count:int8
+67
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> drop index hs
+-- DROP INDEX
+
+> create index hg on h using gist (p) where a > 50
+-- CREATE INDEX
+
+> select a from h where a > 50 order by p <-> point '(45,0)' limit 2
+a:int4
+51
+52
+-- SELECT 2
+
+> begin isolation level serializable
+-- BEGIN
+
+> select a from h where a > 50 order by p <-> point '(45,0)' limit 2
+a:int4
+51
+52
+-- SELECT 2
+
+> commit
+-- COMMIT
+
+> begin
+-- BEGIN
+
+> delete from h where a in (select a from h where a > 50 order by p <-> point '(45,0)' limit 2) returning a
+a:int4
+51
+52
+-- DELETE 2
+
+> select count(*) from h where a < 60
+count:int8
+57
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> drop table h
+-- DROP TABLE
+
+> drop table t, s
+-- DROP TABLE
+
+> drop function f, r, g, nm, n
+-- DROP FUNCTION
+
+> drop extension pg_trgm
+-- DROP EXTENSION
+

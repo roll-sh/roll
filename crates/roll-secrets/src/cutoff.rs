@@ -31,7 +31,7 @@
 //!
 //! [`Workloads::revoke_many`]: crate::access::Workloads::revoke_many
 
-use crate::access::{Action, Caller, REVOKE_MAX, Scope};
+use crate::access::{Action, Caller, REVOKE_MAX, Scope, Takes};
 use crate::{Error, Result, Secrets, audit, envs, names};
 use code_sql::{Conn, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -369,6 +369,8 @@ impl Secrets {
             return Err(Error::Forbidden("lifting a freeze takes an admin's own role here: a time-boxed elevation does the work, never decides for others".into()));
         }
         let path = names::path(path)?;
+        // It opens the folder again. Cutting off and freezing only take away: no guardrail holds those.
+        caller.kept(Action::Admin, &Scope::at(project, slug, &path).takes(Takes::All))?;
         self.project(project)?;
         let now = self.db.now_ms()?;
         self.db.write(|c| {

@@ -265,6 +265,26 @@ button.rp-state:hover {
     text-overflow: ellipsis;
   }
 }
+/* Where the places leave it little room, the address goes before a word of what's wrong does, then the kind, which its mark says too, and the end of a long name. */
+@container rp (760px <= width < 1180px) {
+  .rp-title:has(~ .rp-state [data-tone="bad"]) {
+    min-width: 104px;
+    min-height: 34px;
+  }
+  .rp-title:has(~ .rp-state [data-tone="bad"]) :is(.rp-where, p) {
+    display: none;
+  }
+  .rp-title:not([data-long]):has(~ .rp-state [data-tone="bad"]) {
+    min-width: min-content;
+  }
+  .rp-title:not([data-long]):has(~ .rp-state [data-tone="bad"]) strong {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 4px;
+    height: 18px;
+  }
+}
 .rp-head nav {
   display: flex;
   align-items: center;

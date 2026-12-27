@@ -305,6 +305,7 @@ impl Harness {
             isolated: false,
             provider: None,
             no_web: false,
+            no_memory: false,
         }
     }
 

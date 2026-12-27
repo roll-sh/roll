@@ -179,16 +179,6 @@ fn send_delivery(c: &ChanShared, sink: Option<&Sink>, d: Delivery) -> std::resul
     Ok(())
 }
 
-const DEATH_HEADERS: [&str; 7] = [
-    "x-death",
-    "x-first-death-reason",
-    "x-first-death-queue",
-    "x-first-death-exchange",
-    "x-last-death-reason",
-    "x-last-death-queue",
-    "x-last-death-exchange",
-];
-
 /// RabbitMQ refuses to declare, delete or bind the default exchange before it checks any
 /// permission (`rabbit_channel:check_not_default_exchange`).
 fn not_default(exchange: &str) -> Result<()> {
@@ -772,9 +762,13 @@ impl Channel {
                         TxOp::Settle(taken, outcome) => self.apply(taken, outcome).await,
                     }
                 }
-                // Commit-ok means durable, like RabbitMQ.
+                // Commit-ok means durable, and what isn't ends in an error, like RabbitMQ.
+                let mut all = true;
                 for w in waits {
-                    let _ = w.await;
+                    all &= w.await.unwrap_or(false);
+                }
+                if !all {
+                    return Err(AmqpError::precondition("partial tx completion"));
                 }
                 self.send(Method::TxCommitOk {});
             }
@@ -1023,16 +1017,7 @@ impl Channel {
     async fn publish_now(&mut self, c: Content, ticket: Option<ConfirmTicket>) -> Result<()> {
         let vh = self.conn.vhost.clone();
         self.check(Access::Write, false, &c.exchange)?;
-        let mut msg = Message::from_wire(c.exchange.clone(), c.routing_key.clone(), c.props, c.body).map_err(|e| AmqpError::new(FRAME_ERROR, e.to_string()))?;
-        // RabbitMQ 3.13+: dead-letter history is the broker's own. Publisher-set x-death headers
-        // still reach consumers verbatim (props_raw is untouched) but don't seed the history.
-        if let Some(h) = msg.props.headers.as_mut()
-            && DEATH_HEADERS.iter().any(|k| h.get(k).is_some())
-        {
-            for k in DEATH_HEADERS {
-                h.remove(k);
-            }
-        }
+        let msg = Message::from_wire(c.exchange.clone(), c.routing_key.clone(), c.props, c.body).map_err(|e| AmqpError::new(FRAME_ERROR, e.to_string()))?;
         if let Some(uid) = &msg.props.user_id
             && *uid != self.conn.user.name
             && !self.conn.user.has_tag("impersonator")
@@ -1127,6 +1112,7 @@ impl CloneForReturn for Message {
             props_raw: self.props_raw.clone(),
             body: self.body.clone(),
             received_ms: self.received_ms,
+            sent_deaths: self.sent_deaths,
         }
     }
 }
@@ -1135,6 +1121,6 @@ impl CloneForReturn for Message {
 struct NoHost;
 
 impl mq_core::queue::engine::QueueHost for NoHost {
-    fn republish(&self, _exchange: String, _msg: Message, _from: String) {}
+    fn hand_over(&self, _: String, _: Vec<mq_core::queue::letters::Handed>, _: String, _: mq_core::gate::Pass) {}
     fn queue_removed(&self, _name: &str) {}
 }

@@ -11,12 +11,14 @@
  * The fleet counts these lines (deploy/cloud's metric filters `RollCloud/DashboardErrors` and
  * `DashboardStaleErrors`, alarmed outside deploy rollbacks): keep one JSON object a line, `event`
  * exactly "dashboard_client_error" and `stale` a JSON boolean, or the filters stop counting.
+ * A drawing that stopped (`@roll/brand`'s `useDrawing`) left its page whole, so its line has an
+ * `event` of its own, "dashboard_drawing_stopped", and no broken page is counted for it.
  */
 
 export const REPORT_PATH = "/dashboard/client-errors";
 
-/** Where in the dashboard it broke: a route (loader, code that didn't arrive), a page's own render, the agents page. */
-export type ReportKind = "route" | "content" | "agents";
+/** Where in the dashboard it broke: a route (loader, code that didn't arrive), a page's own render, the agents page, a canvas. */
+export type ReportKind = "route" | "content" | "agents" | "drawing";
 
 export interface Report {
   kind: ReportKind;
@@ -31,7 +33,7 @@ export interface Report {
 }
 
 const MAX_BODY = 4096;
-const KINDS: ReadonlySet<string> = new Set(["route", "content", "agents"]);
+const KINDS: ReadonlySet<string> = new Set(["route", "content", "agents", "drawing"]);
 
 /** A URL's query and fragment, wherever one appears in text: `?token=…` never reaches a log. */
 const QUERY = /[?#][^\s)'"]*/g;
@@ -100,6 +102,14 @@ export function rateLimiter({ per = 10, all = 300, window = 60_000 } = {}) {
 
 const limit = rateLimiter();
 
+/**
+ * Whether an `Origin` is this site's own. The host decides, not the scheme: TLS ends in front of
+ * this server, so what a browser sent from https://roll.sh arrives here as http://roll.sh.
+ */
+function ownOrigin(origin: string, request: Request): boolean {
+  return URL.canParse(origin) && new URL(origin).host === new URL(request.url).host;
+}
+
 /** The body as text, or null past `max` bytes: a chunked body that never says its length stops there. */
 async function readCapped(request: Request, max: number): Promise<string | null> {
   if (!request.body) return "";
@@ -131,7 +141,7 @@ async function readCapped(request: Request, max: number): Promise<string | null>
  */
 export async function receiveReport(request: Request, log: (line: string) => void = (l) => console.error(l), allow = limit, now = Date.now()): Promise<Response> {
   const origin = request.headers.get("origin");
-  if (origin !== null && origin !== new URL(request.url).origin) return new Response(null, { status: 403 });
+  if (origin !== null && !ownOrigin(origin, request)) return new Response(null, { status: 403 });
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY) return new Response(null, { status: 413 });
   const raw = await readCapped(request, MAX_BODY);
   if (raw === null) return new Response(null, { status: 413 });
@@ -146,6 +156,6 @@ export async function receiveReport(request: Request, log: (line: string) => voi
   // moves the sender into another bucket, and the global cap still holds.
   const address = request.headers.get("cf-connecting-ip") ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "direct";
   if (!allow(address, now)) return new Response(null, { status: 429 });
-  log(JSON.stringify({ event: "dashboard_client_error", at: new Date(now).toISOString(), ...report }));
+  log(JSON.stringify({ event: report.kind === "drawing" ? "dashboard_drawing_stopped" : "dashboard_client_error", at: new Date(now).toISOString(), ...report }));
   return new Response(null, { status: 204 });
 }

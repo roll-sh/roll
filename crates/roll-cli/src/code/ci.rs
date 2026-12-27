@@ -1,4 +1,4 @@
-//! `roll code ci runs|show|logs|cancel|rerun|usage|reset`: roll CI's runs over the HTTP API
+//! `roll code ci runs|receipt|look|init|show|logs|cancel|rerun|usage|reset`: roll CI's runs over the HTTP API
 //! (docs/code/http-api.md, "CI runs"; docs/code/ci-runs.md).
 //!
 //! What a check printed is its code's text, a fork's included: a log is printed line by line
@@ -32,7 +32,7 @@ pub enum CiCmd {
         /// queued, running, success, failure, skipped or cancelled.
         #[arg(long)]
         status: Option<String>,
-        /// change, queue, main or probe.
+        /// change, queue, main, probe or look.
         #[arg(long)]
         stage: Option<String>,
         /// Runs numbered below this (the next page).
@@ -40,6 +40,44 @@ pub enum CiCmd {
         before: Option<i64>,
         #[arg(long, default_value_t = 30)]
         limit: i64,
+    },
+    /// What was checked on a change and what wasn't: checks that ran, earlier passes that still hold,
+    /// and changed files no check used.
+    Receipt {
+        /// chg_… or owner/repo#number
+        change: String,
+        /// Until its checks end; exit 1 when one failed.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Look again at a change, for what its own tests can't say: the tests it edited or removed run
+    /// as they were (`--old-tests`), or roll writes a few that pass before it and fail after
+    /// (`--new-tests`). It's charged like a check and blocks nothing.
+    #[command(group(clap::ArgGroup::new("what").required(true)))]
+    Look {
+        /// chg_… or owner/repo#number
+        change: String,
+        #[arg(long, group = "what")]
+        old_tests: bool,
+        #[arg(long, group = "what")]
+        new_tests: bool,
+        /// Until it ends; exit 1 when it found something.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// The checks a repo without any could start from, read from its GitHub Actions jobs or its
+    /// own project files. Prints a roll.toml; nothing changes unless `--open`.
+    Init {
+        /// owner/repo
+        repo: String,
+        /// Open it as a change, where the checks run once before it lands.
+        #[arg(long)]
+        open: bool,
+    },
+    /// What CI saves here: of the last landings, how many needed each check. Nothing runs.
+    Estimate {
+        /// owner/repo
+        repo: String,
     },
     /// One run: what it was for, the decision, how it ended, timings and cost.
     Show { repo: String, run: i64 },
@@ -68,6 +106,18 @@ pub enum CiCmd {
     /// Throw away what CI keeps for owner/repo (build outputs and caches of landed runs): the next
     /// checks start from the default branch's tree. Whoever manages the repo.
     Reset { repo: String },
+    /// GitHub Actions on roll's machines: whether an owner's GitHub organisations use them, what
+    /// runs now, and what a size costs. A job goes there by saying `runs-on: roll`.
+    Actions {
+        /// The owner whose GitHub organisation it is.
+        owner: String,
+        /// Turn it on, or off again (jobs going end where they are).
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+        /// The organisation's name on GitHub, when several are connected.
+        #[arg(long, requires = "state")]
+        org: Option<String>,
+    },
     /// Runners on your own machines: register one, enable it for a repo, run it (`up`).
     #[command(subcommand)]
     Runner(RunnerCmd),
@@ -149,6 +199,116 @@ fn run_line(r: &Value) -> String {
     format!("{:>6}  {:<20} {:<9} {:<14} {:<8} {took}", r["number"], printable(&s(&r["check"])), s(&r["status"]), how, change)
 }
 
+fn receipt(v: &Value) {
+    println!("{}", printable(&s(&v["said"])));
+    for k in v["checks"].as_array().into_iter().flatten() {
+        println!("  {:<14} {:<20} {}", s(&k["how"]).replace('_', " "), printable(&s(&k["name"])), printable(&s(&k["why"])));
+        if let Some(why) = k["always_runs"].as_str() {
+            println!("  {:<14} {:<20} runs on every change: {}", "", "", printable(why));
+        }
+    }
+    let unchecked: Vec<&Value> = v["files"].as_array().into_iter().flatten().filter(|f| f["state"] == "unchecked").collect();
+    if !unchecked.is_empty() {
+        println!("not checked:");
+        for f in unchecked {
+            println!("  {}", printable(&s(&f["path"])));
+        }
+    }
+    for u in v["unknown"].as_array().into_iter().flatten() {
+        println!("can't say what {} checked: {}", printable(&s(&u["check"])), printable(&s(&u["why"])));
+    }
+    let list = |v: &Value| v.as_array().into_iter().flatten().map(|x| printable(&s(x))).collect::<Vec<_>>();
+    if v["risk"]["level"].as_str().is_some_and(|l| l != "low") {
+        println!("{} risk: {}", s(&v["risk"]["level"]), list(&v["risk"]["reasons"]).join(", "));
+    }
+    for (k, said) in [("edited", "test edited"), ("removed", "test removed")] {
+        for p in list(&v["tests"][k]) {
+            println!("{said}: {p}");
+        }
+    }
+    if let Some(n) = v["preview"]["new_errors"].as_u64() {
+        println!("its preview against {}'s: new errors {n}, slower routes {}", printable(&s(&v["preview"]["against"])), v["preview"]["slower_routes"].as_array().map_or(0, Vec::len));
+        if let Some(asked) = v["preview"]["replay"]["asked"].as_u64() {
+            println!("the same {asked} requests asked of both: {} answered differently", v["preview"]["replay"]["differs"]);
+        }
+        for q in v["preview"]["replay"]["differ"].as_array().into_iter().flatten() {
+            println!("  {} {}: {}, was {}", printable(&s(&q["method"])), printable(&s(&q["path"])), q["status"], q["main_status"]);
+        }
+    }
+    for l in v["second_look"]["looks"].as_array().into_iter().flatten() {
+        look(l);
+    }
+}
+
+fn estimate(v: &Value) {
+    let (landings, every, needed) = (&v["landings"], v["every"]["runs"].as_u64().unwrap_or(0), v["needed"]["runs"].as_u64().unwrap_or(0));
+    if every == 0 {
+        println!("roll can't say yet: it needs one passing run of a check, on any change");
+    } else {
+        println!("of the last {landings} landings' {every} check runs, roll would have run {needed} (an estimate)");
+        if let Some((all, some)) = v["every"]["ms"].as_u64().filter(|m| *m > 0).zip(v["needed"]["ms"].as_u64()) {
+            println!("run time: {} instead of {}", ms(&json!(some)), ms(&json!(all)));
+        }
+        if v["saved_nanos"].as_i64().is_some_and(|n| n > 0) {
+            println!("saved: about {}", usd(&json!(v["saved_nanos"].as_f64().unwrap_or(0.0) / 1e9)));
+        }
+    }
+    for k in v["checks"].as_array().into_iter().flatten() {
+        let needed = match k["needed"].as_u64() {
+            Some(n) => format!("{n} of {landings}"),
+            None => "not known yet".into(),
+        };
+        println!("  {:<20} {needed:<14} {}", printable(&s(&k["name"])), k["always_runs"].as_str().map(|w| format!("always runs: {}", printable(w))).unwrap_or_default());
+    }
+}
+
+/// A second look, as `ci look` and the receipt print it.
+fn look(l: &Value) {
+    let what = if l["what"] == "old_tests" { "old tests" } else { "new tests" };
+    match l["state"].as_str() {
+        Some("done") => println!("{what}: {}", printable(&s(&l["result"]["said"]))),
+        Some("failed") => println!("{what}: it didn't run: {}", printable(&s(&l["error"]))),
+        _ => println!("{what}: running"),
+    }
+    for t in l["result"]["tests"].as_array().into_iter().flatten().filter(|t| t["state"] == "found") {
+        println!("  {}", printable(&s(if t["why"].is_null() { &t["checks"] } else { &t["why"] })));
+        println!("  {} (run {} before, {} after): {}", printable(&s(&t["path"])), t["before"], t["after"], printable(&s(&t["command"])));
+    }
+}
+
+/// `roll code green`.
+pub(super) async fn green(c: &Client<'_>, json_out: bool, repo: &str, start: bool) -> anyhow::Result<()> {
+    let v = c.get(&format!("{}/green", Spec::parse(repo)?.path())).await?;
+    if json_out {
+        return out(&v);
+    }
+    let commit = |k: &str| v[k]["git"].as_str().map(str::to_string);
+    if start {
+        println!("{}", commit("start").context("nothing has landed there yet")?);
+        return Ok(());
+    }
+    let short = |k: &str| commit(k).map(|g| g.chars().take(12).collect::<String>()).unwrap_or_else(|| s(&v[k]["changeset"]));
+    let branch = printable(&s(&v["branch"]));
+    if v["green"].is_null() {
+        println!("no commit of {branch} has passed every check yet");
+    } else {
+        let behind = match v["behind"].as_u64() {
+            Some(0) => "the newest commit".to_string(),
+            Some(1) => "1 landing since".into(),
+            Some(n) => format!("{n} landings since"),
+            None => String::new(),
+        };
+        println!("{branch} is green at {} ({behind})  {}", short("green"), printable(&s(&v["green"]["summary"])));
+    }
+    for b in v["broken"].as_array().into_iter().flatten() {
+        println!("broken: #{} {}", b["number"], printable(&s(&b["title"])));
+    }
+    if !v["start"].is_null() {
+        println!("start new work from {}", short("start"));
+    }
+    Ok(())
+}
+
 fn show(r: &Value) {
     println!("run {} · {} · {}", r["number"], printable(&s(&r["check"])), s(&r["status"]));
     let what = match r["change"]["number"].as_u64() {
@@ -195,7 +355,7 @@ fn show(r: &Value) {
     println!("  log       {} bytes{}{}", s(&r["log"]["bytes"]), if r["log"]["cut"] == true { ", cut at its cap" } else { "" }, if r["log"]["live"] == true { ", still being written" } else { "" });
     if let Some(c) = r["cost"].as_object() {
         match c["charged_to"].as_str() {
-            Some("owner") => println!("  cost      {} ({} the runner's provider + {} roll's markup) for {} billed", usd(&c["price_usd"]), usd(&c["cost_usd"]), usd(&c["markup_usd"]), ms(&c["billed_ms"])),
+            Some("owner") => println!("  cost      {} for {}", usd(&c["price_usd"]), ms(&c["billed_ms"])),
             _ => println!("  cost      nothing: {}", printable(&s(&c["free"]))),
         }
     }
@@ -255,6 +415,83 @@ pub(super) async fn ci(c: &Client<'_>, json_out: bool, cmd: CiCmd) -> anyhow::Re
                 println!("more: --before {n}");
             }
         }
+        CiCmd::Receipt { change, wait } => {
+            let path = format!("{}/receipt", c.item("changes", &change).await?.0);
+            // Its checks are planned a moment after a push: none yet isn't none.
+            let mut unplanned = 5;
+            let v = loop {
+                let v = c.get(&path).await?;
+                let checks = v["checks"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let planning = checks.is_empty() && unplanned > 0;
+                if !wait || !(planning || checks.iter().any(|k| k["how"] == "running")) {
+                    break v;
+                }
+                unplanned -= u32::from(planning);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            };
+            let failed = v["checks"].as_array().is_some_and(|k| k.iter().any(|k| k["how"] == "failed"));
+            if json_out {
+                out(&v)?;
+            } else {
+                receipt(&v);
+            }
+            if wait && failed {
+                bail!("a check failed");
+            }
+        }
+        CiCmd::Look { change, old_tests, new_tests: _, wait } => {
+            let path = c.item("changes", &change).await?.0;
+            let mut l = c.post(&format!("{path}/second-look"), json!({ "what": if old_tests { "old_tests" } else { "new_tests" } })).await?;
+            while wait && l["state"] == "running" {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let v = c.get(&format!("{path}/receipt")).await?;
+                // Gone from the receipt: the change has a newer head.
+                l = v["second_look"]["looks"].as_array().into_iter().flatten().find(|x| x["id"] == l["id"]).cloned().context("the change moved on: ask again for its new head")?;
+            }
+            if json_out {
+                out(&l)?;
+            } else {
+                look(&l);
+            }
+            if wait && (l["state"] == "failed" || l["result"]["found"] == true) {
+                bail!(if l["state"] == "failed" { "it didn't run" } else { "it found something to look at" });
+            }
+        }
+        CiCmd::Init { repo, open } => {
+            let path = Spec::parse(&repo)?.path();
+            let v = c.get(&format!("{path}/ci/starter")).await?;
+            if json_out && !open {
+                return out(&v);
+            }
+            for l in v["left_out"].as_array().into_iter().flatten() {
+                eprintln!("left out: {}: {}", printable(&s(&l["what"])), printable(&s(&l["why"])));
+            }
+            let Some(text) = v["files"]["roll.toml"]["content"].as_str() else {
+                bail!(if v["declares"] == true { "its roll.toml has checks already" } else { "roll didn't find how this repository is tested: write a check in roll.toml (docs/code/ci.md)" });
+            };
+            if !open {
+                for line in text.lines() {
+                    println!("{}", printable(line));
+                }
+                return Ok(());
+            }
+            const TITLE: &str = "Add checks to roll.toml";
+            let from: std::collections::BTreeSet<String> = v["checks"].as_array().into_iter().flatten().map(|k| s(&k["from"])).collect();
+            let body = format!("roll suggested these checks from {}.", from.into_iter().collect::<Vec<_>>().join(", "));
+            let made = c.post(&format!("{path}/changes"), json!({ "title": TITLE, "message": TITLE, "body": body, "base": v["base"], "files": v["files"] })).await?;
+            if json_out {
+                return out(&made);
+            }
+            println!("opened change #{}: its checks run there first (roll code ci receipt {repo}#{} --wait)", made["number"], made["number"]);
+        }
+        CiCmd::Estimate { repo } => {
+            let v = c.get(&format!("{}/ci/estimate", Spec::parse(&repo)?.path())).await?;
+            if json_out {
+                out(&v)?;
+            } else {
+                estimate(&v);
+            }
+        }
         CiCmd::Show { repo, run } => {
             let v = c.get(&format!("{}/ci/runs/{run}", Spec::parse(&repo)?.path())).await?;
             if json_out {
@@ -310,6 +547,22 @@ pub(super) async fn ci(c: &Client<'_>, json_out: bool, cmd: CiCmd) -> anyhow::Re
             }
             println!("run {} · {} · {} (follow it: roll code ci logs {repo} {} -f)", v["number"], printable(&s(&v["check"])), s(&v["status"]), v["number"]);
         }
+        CiCmd::Actions { owner, state, org } => {
+            let path = format!("/v1/code/owners/{}/ci/actions", enc(&owner));
+            let mut v = c.get(&path).await?;
+            if let Some(state) = state {
+                let mut body = json!({ "on": state == "on" });
+                if let Some(org) = org {
+                    let found = v["organisations"].as_array().into_iter().flatten().find(|o| s(&o["account"]).eq_ignore_ascii_case(&org));
+                    body["installation_id"] = found.with_context(|| format!("{owner} has no GitHub organisation {org} connected"))?["installation_id"].clone();
+                }
+                v = c.call(Method::PUT, &path, Some(body)).await?;
+            }
+            if json_out {
+                return out(&v);
+            }
+            actions_view(&owner, &v);
+        }
         CiCmd::Usage { of, month } => {
             let m = month.map(|m| format!("?month={}", enc(&m))).unwrap_or_default();
             let path = if of.contains('/') { format!("{}/ci/usage{m}", Spec::parse(&of)?.path()) } else { format!("/v1/code/owners/{}/ci/usage{m}", enc(&of)) };
@@ -319,7 +572,7 @@ pub(super) async fn ci(c: &Client<'_>, json_out: bool, cmd: CiCmd) -> anyhow::Re
             }
             let t = &v["totals"];
             println!(
-                "{} · {} · {} runs charged, {} decided without running, {} on roll · {} billed · {} ({} the runners' provider + {} roll's {}% markup)",
+                "{} · {} · {} runs charged, {} decided without running, {} on roll · {} billed · {}",
                 s(&v["owner"]),
                 s(&v["month"]),
                 s(&t["runs"]),
@@ -327,10 +580,11 @@ pub(super) async fn ci(c: &Client<'_>, json_out: bool, cmd: CiCmd) -> anyhow::Re
                 s(&t["free_runs"]),
                 ms(&t["billed_ms"]),
                 usd(&t["price_usd"]),
-                usd(&t["cost_usd"]),
-                usd(&t["markup_usd"]),
-                s(&v["markup_percent"]),
             );
+            if let Some(p) = v["plan"].as_object() {
+                let used = p["used_minutes"].as_f64().unwrap_or(0.0);
+                println!("  this month: {:.0} of {} free minutes used (a 2 CPU check's)", used.min(p["free_minutes"].as_f64().unwrap_or(0.0)), s(&p["free_minutes"]));
+            }
             for r in v["repos"].as_array().into_iter().flatten() {
                 println!("  {:<30} {:>5} runs  {:>9}  {}", s(&r["repo"]), s(&r["runs"]), ms(&r["billed_ms"]), usd(&r["price_usd"]));
                 for k in r["checks"].as_array().into_iter().flatten() {
@@ -415,6 +669,42 @@ async fn follow_log(c: &Client<'_>, json_out: bool, base: &str, tail: Option<u64
             print_log("", &mut carry, true);
             bail!("the log's stream ended before the run did: follow it again with `--tail`");
         }
+    }
+}
+
+fn actions_view(owner: &str, v: &Value) {
+    if let Some(why) = v["unavailable_because"].as_str() {
+        println!("not available: {why}");
+        return;
+    }
+    let organisations = v["organisations"].as_array().cloned().unwrap_or_default();
+    if organisations.is_empty() {
+        println!("no GitHub organisation connected to {owner}: connect one in the dashboard first");
+    }
+    let mut on = false;
+    for o in &organisations {
+        let state = match (o["on"] == true, o["organisation"] == true) {
+            (true, _) => "on",
+            (_, true) => "off",
+            _ => "a personal account: GitHub shares runners in organisations only",
+        };
+        on |= o["on"] == true;
+        println!("{:<24} {state}", printable(&s(&o["account"])));
+        if let Some(p) = o["problem"].as_str() {
+            println!("  {}", printable(p));
+        }
+    }
+    if let Some(why) = v["refused_because"].as_str() {
+        println!("jobs wait: {why}");
+    } else if v["waits_for_room"] == true {
+        println!("some jobs wait: roll's machines are all busy. They start in turn, and waiting is free");
+    }
+    for z in v["sizes"].as_array().into_iter().flatten() {
+        let price = z["nanos_per_minute"].as_f64().unwrap_or(0.0) / 1e9;
+        println!("  runs-on: {:<8} {:>2} vCPU, {:>2} GB  ${price:.4} a minute  {} running, {} starting", s(&z["label"]), s(&z["vcpus"]), s(&z["memory_gb"]), s(&z["running"]), s(&z["starting"]));
+    }
+    if !on && !organisations.is_empty() {
+        println!("turn it on: roll ci actions {owner} on");
     }
 }
 

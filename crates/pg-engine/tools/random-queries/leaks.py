@@ -1,6 +1,7 @@
 """What a user's own condition gets to see (area `leaks`): relations under row-security policies and security barrier
 views, read and written with conditions that fail on a hidden row and on no other: by an error of their own (a cast, a
 division, a domain, a pattern) or in a function or operator that raises one (`peek`). A row is hidden when its id is over 100.
+`told` does so once rq.tell is set, after the indexes on it are made: an index condition may not come before the policy.
 
 18.6 checks a policy first and runs these statements; an error only the engine gives is a leak, and run.py files it as other
 rows. The database sets a role that is no superuser, so every way run.py runs a statement is under the policies.
@@ -14,10 +15,11 @@ ONE = ["10 / (r.id - 150) IS NOT NULL", "r.id + 2147483547 > 0", "r.n::numeric(3
        "10 / (r.id - 150) IN (0, 1, -1, 2, 3, 4, 5)", "coalesce(10 / (r.id - 150), 1) < 20", "CASE WHEN r.d >= 0 THEN 10 / (r.id - 150) ELSE 1 END < 20", "CASE r.t::int WHEN 1 THEN false ELSE true END", "(10 / (r.id - 150) < 20 OR r.d < 0)",
        "NOT (r.t::int < 0)", "sqrt(100 - r.id) >= 0", "(SELECT count(*) FROM m WHERE m.id = 10 / (r.id - 150)) >= 0", "NOT EXISTS (SELECT 1 FROM m WHERE m.id = 1000 + 10 / (r.id - 150))", "10 / (r.id - 150) NOT IN (SELECT id + 500 FROM m)",
        "nullif(r.t::int, -1) > 0", "greatest(r.t::int, 1) > 0", "(r.t::int, 1) > (0, 0)", "r.t::int IS DISTINCT FROM -1", "(ARRAY[1, 2, 3])[1 + r.t::int * 0] = 1", "substr('abc', 1, 100 - r.id) IS NOT NULL", "r.x::xml IS NOT NULL",
-       "xmlparse(CONTENT r.x) IS NOT NULL", "json_value(r.j::jsonb, '$.a' RETURNING int ERROR ON ERROR) = 1", "(r.t::int)::bigint > 0", "to_date(r.t || '-01-01', 'YYYY-MM-DD') IS NOT NULL"]
+       "xmlparse(CONTENT r.x) IS NOT NULL", "json_value(r.j::jsonb, '$.a' RETURNING int ERROR ON ERROR) = 1", "(r.t::int)::bigint > 0", "to_date(r.t || '-01-01', 'YYYY-MM-DD') IS NOT NULL"] + ["told(r.id) = 7", "told(r.id) IN (5, 6)", "told(r.id) < 5", "ARRAY[told(r.id)] @> ARRAY[7]", "ARRAY[told(r.id)] && ARRAY[5, 6]", "(told(r.id) = 7 OR told(r.id) = 9)",
+       "(told(r.id), r.d) < (6, 0)", "(ARRAY[told(r.id)] @> ARRAY[7] OR r.id = 3)", "told(r.id) BETWEEN 3 AND 8", "told(r.id) IS NOT NULL"] * 2
 TWO = ["1 / (CASE WHEN r.id > 100 THEN 0 ELSE {b} + 1 END) >= 0", "r.id + 2147483547 - {b} * 0 > 0", "peek(r.id, {b})", "peekv(r.id, {b})", "body(r.id, {b})", "r.id <<~ {b}", "r.id <<~ ANY (ARRAY[{b}, 1])", "r.t::int + {b} > 0",
        "(r.id::rq_le) <> {b} + 1000", "r.n::numeric(3,0) <> {b} + 5000", "('a' || {b}) ~ r.p", "r.t::int % 50 = {b}", "r.t::int IN ({b}, 1, r.id)", "{b} NOT IN (r.t::int + 1000, -5)", "greatest(r.t::int, {b}) > 0", "nullif({b}, r.t::int) IS DISTINCT FROM -1",
-       "(SELECT count(*) FROM m WHERE m.id = 10 / (r.id - 150) + {b}) >= 0"]
+       "(SELECT count(*) FROM m WHERE m.id = 10 / (r.id - 150) + {b}) >= 0"] + ["told(r.id) = {b}", "ARRAY[told(r.id)] @> ARRAY[{b}]", "told(r.id) < {b}", "told(r.id) = ANY (ARRAY[{b}, 3])"] * 2
 FINE = ["r.id > 0", "r.d < 60", "r.s < 't'", "coalesce(r.d, 1) >= 0", "r.s IS NOT NULL", "abs(r.d) >= 0", "r.d IN (SELECT i FROM generate_series(0, 49) i)", "r.id <> {b} - 1000"]
 # Policies' and views' conditions. The last ones read no column: every row is hidden then.
 SAFE = ["pol(id)", "id <= 100", "id IN (SELECT id FROM m)", "EXISTS (SELECT 1 FROM m WHERE m.id = {t}.id)", "id <= (SELECT max(id) FROM m)", "pol(id) AND d >= 0", "abs(id) <= 100 AND current_setting('work_mem') <> ''"]
@@ -39,6 +41,7 @@ class Schema:
               "CREATE FUNCTION peek(int, int) RETURNS bool LANGUAGE plpgsql PARALLEL SAFE COST 0.0001 AS 'BEGIN IF $1 > 100 THEN RAISE EXCEPTION ''LEAK %'', $1; END IF; RETURN true; END'",
               "CREATE FUNCTION peekv(int, int) RETURNS bool LANGUAGE plpgsql VOLATILE COST 1 AS 'BEGIN IF $1 > 100 THEN RAISE EXCEPTION ''LEAK %'', $1; END IF; RETURN true; END'",
               "CREATE FUNCTION body(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT 10 / ($1 - 150) + $2 IS NOT NULL OR $1 IS NULL'",
+              "CREATE FUNCTION told(int) RETURNS int LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS 'BEGIN IF $1 > 100 AND current_setting(''rq.tell'', true) = ''yes'' THEN RAISE EXCEPTION ''LEAK %'', $1; END IF; RETURN $1; END'",
               "CREATE OPERATOR <<~ (LEFTARG = int, RIGHTARG = int, FUNCTION = peek)", "CREATE TABLE f (id int PRIMARY KEY, d int, s text)", f"INSERT INTO f SELECT i, i, 's' || i % 7 FROM generate_series(1, {r.choice([4, 12, 40])}) i"]
         cols = "id int, d int, s text, n numeric, k int, t text, p text, l text, j text, x text"
         n = r.choice([200, 200, 200, 2000])
@@ -57,6 +60,8 @@ class Schema:
             if kind == "inh":
                 o += [f"CREATE TABLE {t}_c (y int) INHERITS ({t})", f"INSERT INTO {t}_c {row(101 if none else 1)}"]
             for c in r.sample(["(d)", "(id)", "(d, id)", "(id, d)"], r.choice([0, 1, 1, 2])):
+                o += [f"CREATE INDEX ON {x} {c}" for x in ([t, t + "_c"] if kind == "inh" else [t])]
+            for c in r.sample(["((told(id)))", "USING gin ((ARRAY[told(id)]))", "USING brin ((told(id))) WITH (pages_per_range = 1)", "(d, (told(id)))"], r.choice([0, 1, 2])):
                 o += [f"CREATE INDEX ON {x} {c}" for x in ([t, t + "_c"] if kind == "inh" else [t])]
             cond = lambda: r.choice(NONE if none else SAFE).replace("{t}", t)
             if r.random() < .5:
@@ -82,7 +87,7 @@ class Schema:
         o += [f"ALTER VIEW v{k} OWNER TO {ROLE}" for k in range(4) if any("security_invoker" in q and f"VIEW v{k} " in q for q in o)]
         if r.random() < .8:
             o.append("VACUUM ANALYZE")
-        o.append(f"DO $$BEGIN EXECUTE format('ALTER DATABASE %I SET role = {ROLE}', current_database()); END$$")
+        o.append(f"DO $$BEGIN EXECUTE format('ALTER DATABASE %I SET role = {ROLE}', current_database()); EXECUTE format('ALTER DATABASE %I SET rq.tell = yes', current_database()); END$$")
 
     def ddl(s):
         return s.out

@@ -1,6 +1,7 @@
 import { accentIndex, accentRadius, globeNodes, horizonTarget, type Node } from "./geometry";
 import { colors, densities, densityForSize, type Density } from "./tokens";
 import { resolveColor, type RGB } from "./color";
+import { drawing } from "./drawing";
 
 export type MarkState = "idle" | "thinking" | "deploying" | "success" | "error" | "sleep";
 
@@ -193,7 +194,7 @@ export class RollMarkEngine {
     return (this.size / 2) * 0.84;
   }
 
-  private frame = (nowMs: number) => {
+  private frame = drawing()((nowMs: number) => {
     this.raf = 0;
     const reduced = !!this.opts.reducedMotion;
     const now = nowMs / 1000;
@@ -329,5 +330,5 @@ export class RollMarkEngine {
 
     // Idle breathes continuously; reduced motion renders a single frame per change.
     if (!reduced) this.kick();
-  };
+  });
 }

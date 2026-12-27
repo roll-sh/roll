@@ -25,7 +25,8 @@
 //! the platform's mask applies. A policy entry that doesn't fit its column (`mask_inner` on an
 //! `int`) masks with `mask_default` instead, so a mistake never shows real data. A table's entries
 //! also cover the columns of its materialized views, index views and CDC log
-//! (`cdc$deleted_elements_<c>` with `c`'s entry, which falls back to `mask_default`).
+//! (`cdc$deleted_elements_<c>` with `c`'s entry, which falls back to `mask_default`). An entry for
+//! the view or the log itself can hide more of a column, never show more of it than the table's.
 //!
 //! The policy holds against the reader's own queries, as a copy with the masked columns rewritten
 //! would: the row filter compares a masked column's masked value (an index lookup on it keeps its
@@ -34,6 +35,7 @@
 //! ([`check_platform_keys`]), since keys reach the reader through lookups, token ranges and
 //! paging states; and a masked column can't be in an `IF` ([`check_platform_conditions`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -382,6 +384,60 @@ pub fn parse_call(text: &str) -> std::result::Result<MaskCall, String> {
     Ok(MaskCall { function, args })
 }
 
+/// The mask for whatever can't be told: a value's type and whether there is one, no more.
+impl Default for MaskCall {
+    fn default() -> MaskCall {
+        MaskCall {
+            function: "mask_default".into(),
+            args: Vec::new(),
+        }
+    }
+}
+
+impl MaskCall {
+    /// The mask that hides whatever this one or `other` hides (this one where it does that by
+    /// itself). Where no other is known to, `mask_default()`.
+    pub fn hiding_both(&self, other: &MaskCall) -> MaskCall {
+        // Nothing, only that there's no value, or a part of it.
+        let shows = |m: &MaskCall| match m.function.as_str() {
+            "mask_null" | "mask_replace" => 0,
+            "mask_default" => 1,
+            _ => 2,
+        };
+        if self == other || shows(self) < 2 && shows(self) <= shows(other) {
+            return self.clone();
+        }
+        if shows(other) < 2 {
+            return other.clone();
+        }
+        // Characters at the start and at the end: shown by `mask_inner`, hidden by `mask_outer`.
+        let ends = |m: &MaskCall| -> Option<(u32, u32)> {
+            let n = |i: usize| match m.args.get(i) {
+                Some(a) if !a.eq_ignore_ascii_case("null") => a.parse().ok(),
+                _ => Some(0),
+            };
+            Some((n(0)?, n(1)?))
+        };
+        let (Some(a), Some(b)) = (ends(self), ends(other)) else {
+            return MaskCall::default();
+        };
+        let both = match self.function.as_str() {
+            f if f != other.function => return MaskCall::default(),
+            "mask_inner" => (a.0.min(b.0), a.1.min(b.1)),
+            _ => (a.0.max(b.0), a.1.max(b.1)),
+        };
+        if both == a {
+            return self.clone();
+        }
+        let mut args = vec![both.0.to_string(), both.1.to_string()];
+        args.extend(self.args.get(2).cloned());
+        MaskCall {
+            function: self.function.clone(),
+            args,
+        }
+    }
+}
+
 /// Whether a platform call saved before it was refused is `mask_hash`: it stands for
 /// `mask_default()` now.
 pub fn is_hash(text: &str) -> bool {
@@ -514,17 +570,21 @@ fn policy_tables(t: &Table) -> Vec<&str> {
 }
 
 /// The platform call for column `column` of `t` ([`policy_tables`]; a CDC log's
-/// `cdc$deleted_elements_<c>` follows `c`).
-fn policy_call<'p>(policy: &'p Policy, t: &Table, column: &str) -> Option<&'p MaskCall> {
+/// `cdc$deleted_elements_<c>` follows `c`). Of several what all of them hide
+/// ([`MaskCall::hiding_both`]).
+fn policy_call<'p>(policy: &'p Policy, t: &Table, column: &str) -> Option<Cow<'p, MaskCall>> {
     let mut names = vec![column];
     if let Some(c) = column.strip_prefix("cdc$deleted_elements_") {
         names.push(c);
     }
-    policy_tables(t).into_iter().find_map(|table| {
-        names
-            .iter()
-            .find_map(|c| policy.get(&(t.keyspace.clone(), table.to_string(), c.to_string())))
-    })
+    policy_tables(t)
+        .into_iter()
+        .flat_map(|table| names.iter().map(move |c| (table, *c)))
+        .filter_map(|(table, c)| {
+            policy.get(&(t.keyspace.clone(), table.to_string(), c.to_string()))
+        })
+        .map(Cow::Borrowed)
+        .reduce(|a, b| Cow::Owned(a.hiding_both(&b)))
 }
 
 /// The masks a read of `t` applies (`None`: no column is masked for it).
@@ -548,7 +608,7 @@ pub fn read_masks(
     let mut out = ReadMasks::default();
     for (i, c) in t.columns.iter().enumerate() {
         if has_platform && let Some(call) = policy_call(&policy, t, &c.name) {
-            if let Some(m) = platform(db, &schema, t, &c.ty, call) {
+            if let Some(m) = platform(db, &schema, t, &c.ty, &call) {
                 out.columns.insert(i, m);
                 out.platform.insert(i);
             }
@@ -586,7 +646,7 @@ pub fn mask_conditional_rows(db: &Database, t: &Table, rows: &mut crate::respons
         .map(|spec| {
             let c = t.column(&spec.name)?;
             let call = policy_call(&policy, t, &c.name)?;
-            platform(db, &schema, t, &c.ty, call)
+            platform(db, &schema, t, &c.ty, &call)
         })
         .collect();
     for row in &mut rows.rows {

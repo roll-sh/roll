@@ -191,7 +191,7 @@ fn runner(f: &Fake) -> (CheckRunner, Arc<Pool>) {
 }
 
 fn runner_draining(f: &Fake, drain: Drain) -> (CheckRunner, Arc<Pool>) {
-    let config = PoolConfig { node: Size { millicpus: 2000, memory_mb: 4096 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
+    let config = PoolConfig { node: Size { millicpus: 2000, memory_mb: 4096 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000, watch: true };
     let pool = Pool::new(DockerBackend::with_drain(Engine::at(f.socket.clone()), "roll-ci-fake", drain), config);
     (CheckRunner::pooled(Arc::new(docker::Docker), pool.clone()), pool)
 }
@@ -375,7 +375,7 @@ async fn checked(code: &Arc<Code>, repo: &RepoRow, runner: &CheckRunner) -> (Val
     let settings = code.settings(repo).await;
     let cs = code.store.resolve(&repo.id, &c.head).unwrap().unwrap();
     let numbers = [c.number];
-    let job = code_control::ci::Job { repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &numbers, rerun: None };
+    let job = code_control::ci::Job { repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &numbers, rerun: None, look: false };
     code.ci_check(&job, runner, &|| true, &|_| {}).await.unwrap();
     let get = async |path: String| {
         let req = Request::builder().uri(path).body(Body::empty()).unwrap();

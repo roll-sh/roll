@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
-import { ahead, useKnown } from "./known";
+import { ahead, knownNow, useKnown } from "./known";
 import { subscribeRefused } from "./reach";
 import { resourceKey } from "./resource-key";
 import { workspaceApi, type ProjectCan, type WorkspaceProject } from "./workspace-api";
@@ -7,6 +7,8 @@ import { workspaceApi, type ProjectCan, type WorkspaceProject } from "./workspac
 const pathOf = (id: string) => `/v1/workspace/projects/${encodeURIComponent(id)}/can`;
 /** Asked with the project, so what somebody may do is there when its canvas is. */
 export const canAhead = (id: string) => ahead(pathOf(id), () => workspaceApi.can(id));
+/** What's known of it already, when something is done. Asks nothing. */
+export const canNow = (id: string) => knownNow<ProjectCan>(pathOf(id));
 
 /** A timer can't wait longer. */
 const LONGEST = 2 ** 31 - 1;

@@ -288,6 +288,65 @@ async fn signed_urls() {
     assert_error(&t.send(t.http.put(format!("{}/object/upload/sign/sig-a/up/new.txt?token={dl_token}", t.url)).body("x")).await, "400", "InvalidSignature");
 }
 
+/// The CDN's Worker holds the key download links are signed with, and it signs no upload: upload
+/// links have a key of their own. For an hour after the change they're still signed as before (a
+/// node of the version before may answer for one), and two hours later, when the last of those has
+/// ended, the Worker's key opens none. A restart doesn't begin that again.
+#[tokio::test]
+async fn the_workers_key_signs_no_uploads() {
+    use s3_store::api::jwt;
+    const MINUTE: i64 = 60_000;
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(common::now_s() * 1000));
+    let (c, begun) = (clock.clone(), clock.load(std::sync::atomic::Ordering::SeqCst));
+    let at = |minutes: i64| clock.store(begun + minutes * MINUTE, std::sync::atomic::Ordering::SeqCst);
+    let t = common::start_at(tempfile::tempdir().unwrap(), s3_store::test_backend("s3-api").await, std::sync::Arc::new(move || c.load(std::sync::atomic::Ordering::SeqCst)), |_| {}).await;
+    t.bucket("up-a", false).await;
+    assert_eq!(t.upload("up-a", "kept.txt", As::Service, "text/plain", b"kept").await.status, 200);
+    let vars = s3_server::cdn::worker_env(&t.store, &t.s3, Some(&t.url), true).await.unwrap()["vars"].clone();
+    let workers = hex::decode(vars["ROLL_CDN_JWT_SECRET"].as_str().unwrap().strip_prefix("hex:").unwrap()).unwrap();
+    // A link as the version before made them, to overwrite a file.
+    let before = |minutes: i64| {
+        let now = begun / 1000 + minutes * 60;
+        jwt::sign_hs256(&workers, &json!({ "url": "up-a/kept.txt", "scope": "upload", "upsert": true, "iat": now, "exp": now + 7200 }))
+    };
+    async fn link(t: &common::T, key: &str) -> String {
+        t.json(Method::POST, &format!("/object/upload/sign/up-a/{key}"), As::Service, json!({})).await.json()["token"].as_str().unwrap().to_string()
+    }
+    async fn put(t: &common::T, key: &str, token: &str) -> common::Resp {
+        t.send(t.http.put(format!("{}/object/upload/sign/up-a/{key}?token={token}", t.url)).header("content-type", "text/plain").body("new")).await
+    }
+    let download = t.json(Method::POST, "/object/sign/up-a/kept.txt", As::Service, json!({ "expiresIn": 86_400 })).await.json()["signedURL"].as_str().unwrap().to_string();
+
+    // The first hour: either version's links work on either.
+    at(59);
+    let last = link(&t, "last.txt").await;
+    assert!(jwt::verify_hs256(&workers, &last).is_ok(), "a node of the version before takes it");
+    assert_eq!(put(&t, "kept.txt", &before(59)).await.status, 200, "a node of the version before made it");
+    // From then on a new link has the key of its own, and those that are out go on working.
+    at(61);
+    let own = link(&t, "own.txt").await;
+    assert_eq!(jwt::verify_hs256(&workers, &own), Err(jwt::JwtError::Signature));
+    assert_eq!(put(&t, "own.txt", &own).await.status, 200);
+    at(178);
+    assert_eq!(put(&t, "last.txt", &last).await.status, 200, "within its two hours");
+    // Then no link signed with the Worker's key uploads, also after a restart.
+    at(181);
+    let t = {
+        assert_error(&put(&t, "kept.txt", &before(181)).await, "400", "InvalidJWT");
+        t.restart().await
+    };
+    assert_error(&put(&t, "kept.txt", &before(181)).await, "400", "InvalidJWT");
+    let resumable = t.http.post(format!("{}/upload/resumable/sign", t.url)).header("tus-resumable", "1.0.0").header("x-signature", before(181)).header("upload-length", "3");
+    // bucketName up-a, objectName kept.txt
+    assert_eq!(t.send(resumable.header("upload-metadata", "bucketName dXAtYQ==,objectName a2VwdC50eHQ=")).await.status, 400);
+    let own = link(&t, "later.txt").await;
+    assert_eq!(put(&t, "later.txt", &own).await.status, 200);
+    // Downloads are as they were: a link that was out opens, and the Worker checks a new one.
+    assert_eq!(t.get(&download, As::Nobody).await.body, b"new");
+    let url = t.json(Method::POST, "/object/sign/up-a/kept.txt", As::Service, json!({ "expiresIn": 60 })).await.json()["signedURL"].as_str().unwrap().to_string();
+    assert!(jwt::verify_hs256(&workers, url.split("token=").nth(1).unwrap()).is_ok());
+}
+
 #[tokio::test]
 async fn render_routes_answer() {
     // The routes in depth: tests/render.rs.
@@ -349,4 +408,33 @@ async fn roll_extras() {
     assert_eq!(r["policy"]["Statement"][0]["Principal"], "*");
     assert_eq!(t.get("/object/public/ext-b/gone.txt", As::Nobody).await.body, b"bye");
     assert_error(&t.json(Method::POST, "/roll/rules/ext-b", As::Service, json!({ "preset": "nope" })).await, "400", "InvalidRequest");
+}
+
+/// Asked whether a request's headers show a caller whose body may be kept, the router says so and
+/// runs nothing.
+#[tokio::test]
+async fn a_known_caller_is_told_from_the_headers() {
+    let t = start().await;
+    t.json(Method::POST, "/bucket", As::Service, json!({ "name": "known-a" })).await;
+    let url = t.json(Method::POST, "/object/upload/sign/known-a/new.txt", As::Service, json!({})).await.json()["url"].as_str().unwrap().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asked = format!("http://{}/storage/v1", listener.local_addr().unwrap());
+    let app = s3_api::router(t.api.clone()).layer(axum::Extension(s3_server::cluster::Asked));
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let put = |path: &str, key: Option<&str>| {
+        let r = t.http.put(format!("{asked}{path}"));
+        let r = match key {
+            Some(k) => r.header("authorization", format!("Bearer {k}")),
+            None => r,
+        };
+        async move { r.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(put("/object/known-a/a.txt", Some(t.service.as_str())).await, 204);
+    assert_eq!(put("/object/known-a/a.txt", Some("nobody")).await, 403);
+    assert_eq!(put("/object/known-a/a.txt", None).await, 403);
+    assert_eq!(put(&url, None).await, 204);
+    assert_eq!(put(&url.replace("new.txt", "other.txt"), None).await, 403);
+    serving.abort();
+    // Nothing was written.
+    assert_error(&t.get("/object/info/known-a/a.txt", As::Service).await, "404", "NoSuchKey");
 }

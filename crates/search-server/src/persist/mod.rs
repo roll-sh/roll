@@ -990,14 +990,15 @@ impl ClusterData {
         // A following shard's WAL is its leader's, read by the follow task: the ordinary replay
         // would freeze the leader's open range at what exists.
         let ordinary = self.opened_follower(&mut c, st);
-        if let Some(mut rec) = c.recovery.take().filter(|_| ordinary) {
+        // In place, so a client that hangs up meanwhile leaves it for the next request.
+        if ordinary && let Some(rec) = c.recovery.as_mut() {
             let r = {
                 let (failed, records) = (&mut failed, &mut records);
                 let engine = &cluster.engine;
                 let state = cluster.state();
                 let id = &st.id;
                 self.store
-                    .replay(&mut rec, &mut |r| {
+                    .replay(rec, &mut |r| {
                         let op = record::decode(r.payload).with_context(|| format!("WAL record at seq_no {} of shard {id}", r.seq_no))?;
                         *records += 1;
                         // Uncommitted, so in the translog again (`translog` stats), as after
@@ -1014,8 +1015,9 @@ impl ClusterData {
                     })
                     .await
             };
-            c.recovery = Some(rec);
             r.map_err(|e| PersistError::Failed(e.context(format!("replaying the WAL of shard {}", st.id))))?;
+        } else if ordinary {
+            tracing::error!(cluster = self.cluster, shard = %st.id, "shard opened without the writes in its log: nothing says where they are");
         }
         // (A following shard fills its holes where its leader did: at the tenure boundary.)
         let filled = if ordinary { se.shard.fill_seq_no_gaps() } else { 0 };
@@ -1407,8 +1409,10 @@ impl ClusterData {
             }
         }
         anyhow::ensure!(!st.needs_replay.load(Ordering::SeqCst), "shard {} is still recovering", st.id);
-        let rec = match c.recovery.take() {
-            Some(r) => r,
+        // Kept until it's attached: a node that read the shard again here couldn't tell its own
+        // from data it never loaded, so after one storage error no write would go through.
+        let rec = match &c.recovery {
+            Some(r) => r.clone(),
             None => {
                 let rec = self.store.recover_shard(&self.cluster, &st.id).await?;
                 // A shard the engine opened empty must not have history.
@@ -1421,6 +1425,7 @@ impl ClusterData {
             }
         };
         let (wal, m) = self.store.attach_shard(rec).await?;
+        c.recovery = None;
         c.manifest = Some(m);
         *st.wal.write() = Some(wal);
         Ok(())

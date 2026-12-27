@@ -4,6 +4,7 @@
 //! hashed into a spool file (its length isn't known up front, and the backend needs it), and
 //! anything after the file is ignored, as S3 does.
 
+use crate::auth::Signature;
 use crate::body::Finished;
 use crate::ctx::Ctx;
 use crate::error::{StoreResult, store_error};
@@ -15,7 +16,9 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use s3_proto::checksum::{Algorithm, BodyHasher};
 use s3_proto::http::{quote_etag, uri_encode, user_metadata, validate_key, validate_tags};
-use s3_proto::sigv4::{check_post_policy, parse_post_auth, signing_key, verify_post_signature};
+use s3_proto::auth::Scheme;
+use s3_proto::sigv4::{MAX_SKEW_S, check_post_policy, parse_post_auth, signing_key, verify_post_signature};
+use s3_proto::time::parse_amz_date;
 use s3_proto::{Code, S3Error, xml};
 use s3_store::{Checksum, Class, NewObject, ObjectHeaders, WriteCondition};
 use std::collections::BTreeMap;
@@ -192,8 +195,16 @@ impl Form {
     }
 }
 
-fn field<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn field<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
     fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+/// When a SigV4 form was signed (Unix seconds), as far as its signature says: `day`
+/// (`YYYYMMDD`) is in the signing key, and the time is `x-amz-date`, if the form's policy fixes it
+/// (`exact`). Otherwise that day's start. A form dated ahead of the clock counts as the oldest.
+fn form_signed_at(day: &str, amz_date: &str, exact: bool, now_s: i64) -> i64 {
+    let at = parse_amz_date(amz_date).filter(|_| exact && amz_date.starts_with(day)).or_else(|| parse_amz_date(&format!("{day}T000000Z")));
+    at.filter(|at| *at <= now_s + MAX_SKEW_S).unwrap_or_default()
 }
 
 pub(crate) async fn upload(ctx: &mut Ctx, body: Body) -> Reply {
@@ -226,21 +237,27 @@ pub(crate) async fn upload(ctx: &mut Ctx, body: Body) -> Reply {
     // Who's uploading: the policy's signer (SigV2 or SigV4), who must be allowed to write here.
     let token = field(&fields, "x-amz-security-token").map(str::trim).filter(|t| !t.is_empty());
     let find = |ak: &str| crate::temporary::resolve(ctx.store(), ak, token);
-    let (access, policy_b64) = match s3_proto::sigv2::parse_post_auth(&fields)? {
+    let (access, policy_b64, v4) = match s3_proto::sigv2::parse_post_auth(&fields)? {
         Some((ak, policy, signature)) => {
             let access = find(&ak)?;
             s3_proto::sigv2::verify_post_signature(&ak, &policy, &signature, &access.secret)?;
-            (access, policy)
+            (access, policy, None)
         }
         None => {
             let auth = parse_post_auth(&fields)?.ok_or_else(|| S3Error::msg(Code::AccessDenied, "Anonymous POST uploads are not allowed."))?;
             let access = find(&auth.credential.access_key)?;
             let c = &auth.credential;
             verify_post_signature(&auth, &signing_key(&access.secret, &c.date, &c.region, &c.service))?;
-            (access, auth.policy)
+            (access, auth.policy, Some((auth.credential.date, auth.amz_date)))
         }
     };
     let policy = check_post_policy(&policy_b64, &fields, &bucket.name, ctx.store().now())?;
+    ctx.form = Some(fields.clone());
+    let now = ctx.now_s();
+    let signature = match v4 {
+        Some((day, amz_date)) => Signature::new("POST", Scheme::V4, Some(form_signed_at(&day, &amz_date, policy.exact.iter().any(|f| f == "x-amz-date"), now)), now),
+        None => Signature::new("POST", Scheme::V2, Some(now), now),
+    };
     // The signer is the request's principal from here on (its form body isn't signed in
     // chunks).
     let identity = crate::auth::identity_of(ctx, &access)?;
@@ -248,6 +265,7 @@ pub(crate) async fn upload(ctx: &mut Ctx, body: Body) -> Reply {
     ctx.auth = Some(crate::auth::Auth {
         verified: s3_proto::sigv4::Verified { access_key: access.id.clone(), payload: s3_proto::sigv4::Payload::Unsigned, stream: None },
         key: access.clone(),
+        signature,
         identity,
     });
     crate::access::authorize(ctx, ctx.who(), &bucket.name, Some(&key), "s3:PutObject", crate::auth::Need::Write)?;

@@ -31,6 +31,16 @@ use std::sync::Arc;
 /// How long an offered transfer waits for its target's answer.
 pub const TRANSFER_DAYS: i64 = 7;
 
+/// Refuses taking `svc` out of a project a guardrail names (docs/permissions.md, "Guardrails"),
+/// from where it is now: rolld's gate asked before the request ran, and the write that moves it
+/// takes it only from the project read here.
+fn fixed_in(fixed: &roll_auth::Fixed, svc: &ServiceRow, target: &str) -> Result<()> {
+    match fixed.out_of("apps", &svc.id, std::slice::from_ref(&svc.project), &[target.to_string()]) {
+        Some(s) => Err(Error::Forbidden(s.refusal(&svc.name))),
+        None => Ok(()),
+    }
+}
+
 impl Apps {
     /// What keeps `service` in its project, each named: on its own side (`own`), and in the
     /// `target` project when one is given (`there`). `transfer`: to another owner, where links
@@ -185,13 +195,15 @@ impl Apps {
     /// request, as roll secrets asks it: its link keys leave the old project's folders as them
     /// ([`Apps::leave_link_keys`]), and what stays is named in `left_out`, recorded to be tried
     /// again as `maker` (the same request, as roll secrets records a maker).
-    pub async fn move_service(self: &Arc<Self>, id: &str, body: Value, grants: [Option<&roll_auth::Grant>; 2], who: crate::integrations::Asker<'_>, actor: Option<String>, maker: Option<String>) -> Result<Value> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn move_service(self: &Arc<Self>, id: &str, body: Value, grants: [Option<&roll_auth::Grant>; 2], who: crate::integrations::Asker<'_>, actor: Option<String>, maker: Option<String>, fixed: &roll_auth::Fixed) -> Result<Value> {
         let target = body["project"].as_str().filter(|p| !p.is_empty()).ok_or_else(|| Error::BadRequest("project is the project to move it to".into()))?.to_string();
         let sid = id.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
         if svc.project == target {
             return Err(Error::Conflict(format!("{} is already in that project", svc.name)));
         }
+        fixed_in(fixed, &svc, &target)?;
         let (ws, from, to) = self.both_projects(&svc, &target)?;
         if from.owner != to.owner {
             return Err(Error::Forbidden("a service moves only to another project of the same owner: offer it to another owner's (POST …/transfer)".into()));
@@ -323,7 +335,7 @@ impl Apps {
     /// done, accepting it again is a 409 as for any transfer that isn't pending. The service's
     /// link keys leave its old project's folders right after the write, as whoever offered it,
     /// else as `who`, the same request ([`Apps::leave_moved_link_keys`]).
-    pub async fn accept_transfer(self: &Arc<Self>, tid: &str, grants: [Option<&roll_auth::Grant>; 2], who: crate::integrations::Asker<'_>, actor: Option<String>) -> Result<Value> {
+    pub async fn accept_transfer(self: &Arc<Self>, tid: &str, grants: [Option<&roll_auth::Grant>; 2], who: crate::integrations::Asker<'_>, actor: Option<String>, fixed: &roll_auth::Fixed) -> Result<Value> {
         let t = tid.to_string();
         let t = self.db(move |s| s.transfer(&t)).await?;
         if !Self::admin_there(grants, &t.to_project) {
@@ -351,6 +363,7 @@ impl Apps {
         if svc.project != t.from_project {
             return Err(Error::Refused(Code::Stale, format!("{} moved since it was offered", svc.name)));
         }
+        fixed_in(fixed, &svc, &t.to_project)?;
         let (_, from, to) = self.both_projects(&svc, &t.to_project)?;
         if from.owner == to.owner {
             return Err(Error::Conflict(format!("{} has the same owner as {} now: move it instead", to.name, from.name)));

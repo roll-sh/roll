@@ -1,0 +1,576 @@
+>>> fcb6246b s1 CREATE TABLE two (a INT)
+  ok 0
+>>> b5827bca s1 INSERT INTO two VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 511ed3a5 s1 CREATE TABLE seen (n INT)
+  ok 0
+>>> c7f77b02 s1 CREATE FUNCTION w(x INT) RETURNS INT MODIFIES SQL DATA BEGIN INSERT INTO seen VALUES (x); RETURN x; 
+  ok 0
+>>> bb225ae5 s1 SELECT COALESCE(1, (SELECT a FROM two))
+# COALESCE(1, (SELECT a FROM two)) longlong(11) charset 63 not_null binary
+  = COALESCE(1, (SELECT a FROM two))
+  1
+  rows 1
+>>> c5f3cfa6 s1 SELECT COALESCE(1, w(7))
+# COALESCE(1, w(7)) longlong(11) charset 63 not_null binary
+  = COALESCE(1, w(7))
+  1
+  rows 1
+>>> 90481f5f s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 9be5903c s1 DELETE FROM seen
+  ok 0
+>>> 2a3c4883 s1 SELECT COALESCE(NULL, 2, (SELECT a FROM two))
+# COALESCE(NULL, 2, (SELECT a FROM two)) longlong(11) charset 63 not_null binary
+  = COALESCE(NULL, 2, (SELECT a FROM two))
+  2
+  rows 1
+>>> 708d924c s1 SELECT COALESCE(NULL, 2, w(7))
+# COALESCE(NULL, 2, w(7)) longlong(11) charset 63 not_null binary
+  = COALESCE(NULL, 2, w(7))
+  2
+  rows 1
+>>> 8f481dcc s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 9ce591cf s1 DELETE FROM seen
+  ok 0
+>>> dde8f1c4 s1 SELECT IFNULL(1, (SELECT a FROM two))
+# IFNULL(1, (SELECT a FROM two)) longlong(11) charset 63 not_null binary
+  = IFNULL(1, (SELECT a FROM two))
+  1
+  rows 1
+>>> c90d2211 s1 SELECT IFNULL(1, w(7))
+# IFNULL(1, w(7)) longlong(11) charset 63 not_null binary
+  = IFNULL(1, w(7))
+  1
+  rows 1
+>>> 92482285 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 9de59362 s1 DELETE FROM seen
+  ok 0
+>>> 26a7766a s1 SELECT IFNULL(NULL, (SELECT a FROM two))
+# IFNULL(NULL, (SELECT a FROM two)) long(11) charset 63 binary
+  = IFNULL(NULL, (SELECT a FROM two))
+  error 1242 21000 Subquery returns more than 1 row
+>>> 241a8c0f s1 SELECT IFNULL(NULL, w(7))
+# IFNULL(NULL, w(7)) long(11) charset 63 binary
+  = IFNULL(NULL, w(7))
+  7
+  rows 1
+>>> 914820f2 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> 9ee594f5 s1 DELETE FROM seen
+  ok 1
+>>> 11ab97a7 s1 SELECT IF(1, 2, (SELECT a FROM two))
+# IF(1, 2, (SELECT a FROM two)) longlong(11) charset 63 binary
+  = IF(1, 2, (SELECT a FROM two))
+  2
+  rows 1
+>>> 2e1456b8 s1 SELECT IF(1, 2, w(7))
+# IF(1, 2, w(7)) longlong(11) charset 63 binary
+  = IF(1, 2, w(7))
+  2
+  rows 1
+>>> 8c481913 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 97e589f0 s1 DELETE FROM seen
+  ok 0
+>>> 0744d58b s1 SELECT IF(0, (SELECT a FROM two), 3)
+# IF(0, (SELECT a FROM two), 3) longlong(11) charset 63 binary
+  = IF(0, (SELECT a FROM two), 3)
+  3
+  rows 1
+>>> 1d7122b0 s1 SELECT IF(0, w(7), 3)
+# IF(0, w(7), 3) longlong(11) charset 63 binary
+  = IF(0, w(7), 3)
+  3
+  rows 1
+>>> 8b481780 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 98e58b83 s1 DELETE FROM seen
+  ok 0
+>>> aed39fde s1 SELECT NULLIF(NULL, (SELECT a FROM two))
+# NULLIF(NULL, (SELECT a FROM two)) null(0) binary
+  = NULLIF(NULL, (SELECT a FROM two))
+  \N
+  rows 1
+>>> bcc11ddb s1 SELECT NULLIF(NULL, w(7))
+# NULLIF(NULL, w(7)) null(0) binary
+  = NULLIF(NULL, w(7))
+  \N
+  rows 1
+>>> 8e481c39 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 99e58d16 s1 DELETE FROM seen
+  ok 0
+>>> eb7e6748 s1 SELECT ELT(1, 'a', (SELECT a FROM two))
+# ELT(1, 'a', (SELECT a FROM two)) var_string(44,31) charset 255
+  = ELT(1, 'a', (SELECT a FROM two))
+  a
+  rows 1
+>>> 2f41ddbd s1 SELECT ELT(1, 'a', w(7))
+# ELT(1, 'a', w(7)) var_string(44,31) charset 255
+  = ELT(1, 'a', w(7))
+  a
+  rows 1
+>>> 8d481aa6 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 9ae58ea9 s1 DELETE FROM seen
+  ok 0
+>>> 35e070db s1 SELECT ELT(2, 'a', (SELECT a FROM two))
+# ELT(2, 'a', (SELECT a FROM two)) var_string(44,31) charset 255
+  = ELT(2, 'a', (SELECT a FROM two))
+  error 1242 21000 Subquery returns more than 1 row
+>>> 42818354 s1 SELECT ELT(2, 'a', w(7))
+# ELT(2, 'a', w(7)) var_string(44,31) charset 255
+  = ELT(2, 'a', w(7))
+  7
+  rows 1
+>>> 98482bf7 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> a3e59cd4 s1 DELETE FROM seen
+  ok 1
+>>> 61a9da59 s1 SELECT ELT(NULL, (SELECT a FROM two))
+# ELT(NULL, (SELECT a FROM two)) var_string(44,31) charset 255
+  = ELT(NULL, (SELECT a FROM two))
+  \N
+  rows 1
+>>> 41486ff2 s1 SELECT ELT(NULL, w(7))
+# ELT(NULL, w(7)) var_string(44,31) charset 255
+  = ELT(NULL, w(7))
+  \N
+  rows 1
+>>> 97482a64 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> a4e59e67 s1 DELETE FROM seen
+  ok 0
+>>> 30b27b84 s1 SELECT CONCAT(NULL, (SELECT a FROM two))
+# CONCAT(NULL, (SELECT a FROM two)) var_string(44,31) charset 255
+  = CONCAT(NULL, (SELECT a FROM two))
+  \N
+  rows 1
+>>> 257948d1 s1 SELECT CONCAT(NULL, w(7))
+# CONCAT(NULL, w(7)) var_string(44,31) charset 255
+  = CONCAT(NULL, w(7))
+  \N
+  rows 1
+>>> 8a8733b4 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> fc64d46d s1 DELETE FROM seen
+  ok 0
+>>> 9dd320b1 s1 SELECT CONCAT_WS(NULL, (SELECT a FROM two))
+# CONCAT_WS(NULL, (SELECT a FROM two)) var_string(44,31) charset 255
+  = CONCAT_WS(NULL, (SELECT a FROM two))
+  \N
+  rows 1
+>>> 52a6631a s1 SELECT CONCAT_WS(NULL, w(7))
+# CONCAT_WS(NULL, w(7)) var_string(44,31) charset 255
+  = CONCAT_WS(NULL, w(7))
+  \N
+  rows 1
+>>> 8b873547 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> fb64d2da s1 DELETE FROM seen
+  ok 0
+>>> 32d1192b s1 SELECT CONCAT_WS(',', NULL, (SELECT a FROM two))
+# CONCAT_WS(',', NULL, (SELECT a FROM two)) var_string(48,31) charset 255
+  = CONCAT_WS(',', NULL, (SELECT a FROM two))
+  error 1242 21000 Subquery returns more than 1 row
+>>> 56e025e4 s1 SELECT CONCAT_WS(',', NULL, w(7))
+# CONCAT_WS(',', NULL, w(7)) var_string(48,31) charset 255
+  = CONCAT_WS(',', NULL, w(7))
+  7
+  rows 1
+>>> 8c8736da s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> fa64d147 s1 DELETE FROM seen
+  ok 1
+>>> 4cb36f54 s1 SELECT NULL = (SELECT a FROM two)
+# NULL = (SELECT a FROM two) longlong(1) charset 63 binary
+  = NULL = (SELECT a FROM two)
+  \N
+  rows 1
+>>> 60ecf6f1 s1 SELECT NULL = w(7)
+# NULL = w(7) longlong(1) charset 63 binary
+  = NULL = w(7)
+  \N
+  rows 1
+>>> 8d87386d s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> f964cfb4 s1 DELETE FROM seen
+  ok 0
+>>> 4768e104 s1 SELECT NULL <=> (SELECT a FROM two)
+# NULL <=> (SELECT a FROM two) longlong(1) charset 63 not_null binary
+  = NULL <=> (SELECT a FROM two)
+  error 1242 21000 Subquery returns more than 1 row
+>>> 44c0e161 s1 SELECT NULL <=> w(7)
+# NULL <=> w(7) longlong(1) charset 63 not_null binary
+  = NULL <=> w(7)
+  0
+  rows 1
+>>> 86872d68 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> f864ce21 s1 DELETE FROM seen
+  ok 1
+>>> 26a88201 s1 SELECT GREATEST(NULL, (SELECT a FROM two))
+# GREATEST(NULL, (SELECT a FROM two)) long(11) charset 63 binary
+  = GREATEST(NULL, (SELECT a FROM two))
+  \N
+  rows 1
+>>> 91eaecea s1 SELECT GREATEST(NULL, w(7))
+# GREATEST(NULL, w(7)) long(11) charset 63 binary
+  = GREATEST(NULL, w(7))
+  \N
+  rows 1
+>>> 87872efb s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> f764cc8e s1 DELETE FROM seen
+  ok 0
+>>> d343da3f s1 SELECT LEAST(1, (SELECT a FROM two))
+# LEAST(1, (SELECT a FROM two)) longlong(11) charset 63 binary
+  = LEAST(1, (SELECT a FROM two))
+  error 1242 21000 Subquery returns more than 1 row
+>>> 1817b400 s1 SELECT LEAST(1, w(7))
+# LEAST(1, w(7)) longlong(11) charset 63 binary
+  = LEAST(1, w(7))
+  1
+  rows 1
+>>> 8887308e s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> f664cafb s1 DELETE FROM seen
+  ok 1
+>>> 7b7865c6 s1 SELECT NULL LIKE (SELECT a FROM two)
+# NULL LIKE (SELECT a FROM two) longlong(1) charset 63 binary
+  = NULL LIKE (SELECT a FROM two)
+  \N
+  rows 1
+>>> a2332ce3 s1 SELECT NULL LIKE w(7)
+# NULL LIKE w(7) longlong(1) charset 63 binary
+  = NULL LIKE w(7)
+  \N
+  rows 1
+>>> 89873221 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> f564c968 s1 DELETE FROM seen
+  ok 0
+>>> f76cbd7f s1 SELECT 0 AND (SELECT a FROM two)
+# 0 AND (SELECT a FROM two) longlong(1) charset 63 binary
+  = 0 AND (SELECT a FROM two)
+  0
+  rows 1
+>>> 8e1db1d4 s1 SELECT 0 AND w(7)
+# 0 AND w(7) longlong(1) charset 63 binary
+  = 0 AND w(7)
+  0
+  rows 1
+>>> 8287271c s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> f464c7d5 s1 DELETE FROM seen
+  ok 0
+>>> d5646592 s1 SELECT 1 OR (SELECT a FROM two)
+# 1 OR (SELECT a FROM two) longlong(1) charset 63 binary
+  = 1 OR (SELECT a FROM two)
+  1
+  rows 1
+>>> 0224aa97 s1 SELECT 1 OR w(7)
+# 1 OR w(7) longlong(1) charset 63 binary
+  = 1 OR w(7)
+  1
+  rows 1
+>>> 838728af s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> f364c642 s1 DELETE FROM seen
+  ok 0
+>>> 4c3a02ba s1 SELECT NULL AND (SELECT a FROM two)
+# NULL AND (SELECT a FROM two) longlong(1) charset 63 binary
+  = NULL AND (SELECT a FROM two)
+  error 1242 21000 Subquery returns more than 1 row
+>>> 7af8fbef s1 SELECT NULL AND w(7)
+# NULL AND w(7) longlong(1) charset 63 binary
+  = NULL AND w(7)
+  \N
+  rows 1
+>>> fc8ea2ef s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> e266ea16 s1 DELETE FROM seen
+  ok 1
+>>> d7260f68 s1 SELECT 1 IN (1, (SELECT a FROM two))
+# 1 IN (1, (SELECT a FROM two)) longlong(1) charset 63 binary
+  = 1 IN (1, (SELECT a FROM two))
+  error 1242 21000 Subquery returns more than 1 row
+>>> f5088c5d s1 SELECT 1 IN (1, w(7))
+# 1 IN (1, w(7)) longlong(1) charset 63 binary
+  = 1 IN (1, w(7))
+  1
+  rows 1
+>>> fb8ea15c s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> e366eba9 s1 DELETE FROM seen
+  ok 0
+>>> 5c4ddeb3 s1 SELECT 1 IN (NULL, 1, (SELECT a FROM two))
+# 1 IN (NULL, 1, (SELECT a FROM two)) longlong(1) charset 63 binary
+  = 1 IN (NULL, 1, (SELECT a FROM two))
+  error 1242 21000 Subquery returns more than 1 row
+>>> 628a14bc s1 SELECT 1 IN (NULL, 1, w(7))
+# 1 IN (NULL, 1, w(7)) longlong(1) charset 63 binary
+  = 1 IN (NULL, 1, w(7))
+  1
+  rows 1
+>>> fe8ea615 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> e066e6f0 s1 DELETE FROM seen
+  ok 0
+>>> 30e5970e s1 SELECT 1 BETWEEN 2 AND (SELECT a FROM two)
+# 1 BETWEEN 2 AND (SELECT a FROM two) longlong(1) charset 63 binary
+  = 1 BETWEEN 2 AND (SELECT a FROM two)
+  error 1242 21000 Subquery returns more than 1 row
+>>> 5a7ff25b s1 SELECT 1 BETWEEN 2 AND w(7)
+# 1 BETWEEN 2 AND w(7) longlong(1) charset 63 binary
+  = 1 BETWEEN 2 AND w(7)
+  0
+  rows 1
+>>> fd8ea482 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> e166e883 s1 DELETE FROM seen
+  ok 1
+>>> f7cef5f5 s1 SELECT NULL BETWEEN 1 AND (SELECT a FROM two)
+# NULL BETWEEN 1 AND (SELECT a FROM two) longlong(1) charset 63 binary
+  = NULL BETWEEN 1 AND (SELECT a FROM two)
+  \N
+  rows 1
+>>> 30e07b02 s1 SELECT NULL BETWEEN 1 AND w(7)
+# NULL BETWEEN 1 AND w(7) longlong(1) charset 63 binary
+  = NULL BETWEEN 1 AND w(7)
+  \N
+  rows 1
+>>> f88e9ca3 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> e666f062 s1 DELETE FROM seen
+  ok 0
+>>> fda92ca6 s1 SELECT CASE 1 WHEN 1 THEN 2 WHEN (SELECT a FROM two) THEN 3 END
+# CASE 1 WHEN 1 THEN 2 WHEN (SELECT a FROM two) THEN 3 END longlong(2) charset 63 binary
+  = CASE 1 WHEN 1 THEN 2 WHEN (SELECT a FROM two) THEN 3 END
+  2
+  rows 1
+>>> d9570d77 s1 SELECT CASE 1 WHEN 1 THEN 2 WHEN w(7) THEN 3 END
+# CASE 1 WHEN 1 THEN 2 WHEN w(7) THEN 3 END longlong(2) charset 63 binary
+  = CASE 1 WHEN 1 THEN 2 WHEN w(7) THEN 3 END
+  2
+  rows 1
+>>> f78e9b10 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> e766f1f5 s1 DELETE FROM seen
+  ok 0
+>>> 59ae8552 s1 SELECT CASE WHEN 1 THEN 2 ELSE (SELECT a FROM two) END
+# CASE WHEN 1 THEN 2 ELSE (SELECT a FROM two) END longlong(11) charset 63 binary
+  = CASE WHEN 1 THEN 2 ELSE (SELECT a FROM two) END
+  2
+  rows 1
+>>> f84b3b41 s1 SELECT CASE WHEN 1 THEN 2 ELSE w(7) END
+# CASE WHEN 1 THEN 2 ELSE w(7) END longlong(11) charset 63 binary
+  = CASE WHEN 1 THEN 2 ELSE w(7) END
+  2
+  rows 1
+>>> fa8e9fc9 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> e466ed3c s1 DELETE FROM seen
+  ok 0
+>>> 6ef2a29f s1 SELECT FIELD(1, 1, (SELECT a FROM two))
+# FIELD(1, 1, (SELECT a FROM two)) longlong(3) charset 63 not_null binary
+  = FIELD(1, 1, (SELECT a FROM two))
+  1
+  rows 1
+>>> af64e960 s1 SELECT FIELD(1, 1, w(7))
+# FIELD(1, 1, w(7)) longlong(3) charset 63 not_null binary
+  = FIELD(1, 1, w(7))
+  1
+  rows 1
+>>> f98e9e36 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> e566eecf s1 DELETE FROM seen
+  ok 0
+>>> 59cbddc7 s1 SELECT INTERVAL(NULL, (SELECT a FROM two))
+# INTERVAL(NULL, (SELECT a FROM two)) longlong(2) charset 63 not_null binary
+  = INTERVAL(NULL, (SELECT a FROM two))
+  -1
+  rows 1
+>>> 16940158 s1 SELECT INTERVAL(NULL, w(7))
+# INTERVAL(NULL, w(7)) longlong(2) charset 63 not_null binary
+  = INTERVAL(NULL, w(7))
+  -1
+  rows 1
+>>> 048eaf87 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> ea66f6ae s1 DELETE FROM seen
+  ok 0
+>>> 66be2ace s1 SELECT NULL + (SELECT a FROM two)
+# NULL + (SELECT a FROM two) double(11) charset 63 binary
+  = NULL + (SELECT a FROM two)
+  error 1242 21000 Subquery returns more than 1 row
+>>> 9756191b s1 SELECT NULL + w(7)
+# NULL + w(7) double(11) charset 63 binary
+  = NULL + w(7)
+  \N
+  rows 1
+>>> 038eadf4 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> eb66f841 s1 DELETE FROM seen
+  ok 1
+>>> 03d3f579 s1 SELECT REPLACE(NULL, (SELECT a FROM two), 'a')
+# REPLACE(NULL, (SELECT a FROM two), 'a') var_string(0,31) charset 63 binary
+  = REPLACE(NULL, (SELECT a FROM two), 'a')
+  \N
+  rows 1
+>>> f6b48806 s1 SELECT REPLACE(NULL, w(7), 'a')
+# REPLACE(NULL, w(7), 'a') var_string(0,31) charset 63 binary
+  = REPLACE(NULL, w(7), 'a')
+  \N
+  rows 1
+>>> 768b9166 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> e869321f s1 DELETE FROM seen
+  ok 0
+>>> 37311515 s1 SELECT SUBSTRING(NULL, (SELECT a FROM two))
+# SUBSTRING(NULL, (SELECT a FROM two)) var_string(0,31) charset 63 binary
+  = SUBSTRING(NULL, (SELECT a FROM two))
+  \N
+  rows 1
+>>> cc5e5756 s1 SELECT SUBSTRING(NULL, w(7))
+# SUBSTRING(NULL, w(7)) var_string(0,31) charset 63 binary
+  = SUBSTRING(NULL, w(7))
+  \N
+  rows 1
+>>> 778b92f9 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> e769308c s1 DELETE FROM seen
+  ok 0
+>>> 42d859d0 s1 SELECT LPAD(NULL, (SELECT a FROM two), 'a')
+# LPAD(NULL, (SELECT a FROM two), 'a') long_blob(16777216,31) charset 63 binary
+  = LPAD(NULL, (SELECT a FROM two), 'a')
+  \N
+  rows 1
+>>> 33b7197d s1 SELECT LPAD(NULL, w(7), 'a')
+# LPAD(NULL, w(7), 'a') long_blob(16777216,31) charset 63 binary
+  = LPAD(NULL, w(7), 'a')
+  \N
+  rows 1
+>>> 748b8e40 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> ea693545 s1 DELETE FROM seen
+  ok 0
+>>> 865df2f3 s1 SELECT DATE_ADD(NULL, INTERVAL (SELECT a FROM two) DAY)
+# DATE_ADD(NULL, INTERVAL (SELECT a FROM two) DAY) string(116,31) charset 255
+  = DATE_ADD(NULL, INTERVAL (SELECT a FROM two) DAY)
+  \N
+  rows 1
+>>> c36f6080 s1 SELECT DATE_ADD(NULL, INTERVAL w(7) DAY)
+# DATE_ADD(NULL, INTERVAL w(7) DAY) string(116,31) charset 255
+  = DATE_ADD(NULL, INTERVAL w(7) DAY)
+  \N
+  rows 1
+>>> 758b8fd3 s1 SELECT COUNT(*) FROM seen
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> e96933b2 s1 DELETE FROM seen
+  ok 0

@@ -2,6 +2,10 @@
 
 use comrak::nodes::NodeValue;
 
+use std::sync::atomic::Ordering::Relaxed;
+
+pub use crate::render_room::Room;
+
 /// Where relative links and images in a README point.
 pub struct LinkBase<'a> {
     /// `{web}/{owner}/{repo}`: links become `…/blob/{rev}/{path}`.
@@ -20,15 +24,16 @@ pub type Attachments = std::collections::HashMap<String, String>;
 /// Render markdown to sanitized HTML. Relative links and images are rewritten to absolute URLs
 /// in the repo; anything ammonia doesn't allow (scripts, event handlers, `javascript:` URLs,
 /// styles) is dropped. Math (`$…$`, `$$…$$`, ```` ```math ````) is MathML, GitHub's syntax.
+/// A document of more HTML than a page takes ([`Room`]) reads as its source.
 pub fn markdown(md: &str, base: &LinkBase) -> String {
-    markdown_with(md, base, &Attachments::new(), &mut 0)
+    markdown_with(md, base, &Attachments::new(), &mut Room::new(0))
 }
 
 /// [`markdown`], with a notebook cell's attached pictures.
-/// `budget`: the bytes of attached pictures it may still write (each use is the whole picture
-/// again, so a cell naming one a thousand times would be a thousand pictures); past it, a use
-/// shows nothing.
-pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments, budget: &mut usize) -> String {
+/// `room`: what the notebook may still take. A picture past the bytes left for them shows nothing
+/// (each use is the whole picture again, so a cell naming one a thousand times would be a thousand
+/// pictures).
+pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments, room: &mut Room) -> String {
     let mut opts = comrak::Options::default();
     opts.extension.strikethrough = true;
     opts.extension.table = true;
@@ -47,24 +52,32 @@ pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments, budge
     opts.extension.math_code = true;
     // Raw HTML is common in READMEs (centered logos, badges); ammonia sanitizes it below.
     opts.render.r#unsafe = true;
+    if !room.read(md) {
+        return source(md);
+    }
     let arena = comrak::Arena::new();
     let root = comrak::parse_document(&arena, md, &opts);
-    let mut maths = 0;
+    let (mut maths, mut fits) = (0, true);
     for node in root.descendants() {
         let mut data = node.data_mut();
         let replace = match &mut data.value {
             NodeValue::Link(l) => {
                 l.url = rewrite(&l.url, base, false);
+                fits = room.address(&l.url);
                 None
             }
             NodeValue::Image(l) => {
                 l.url = match l.url.strip_prefix("attachment:").and_then(|name| attachments.get(name)) {
-                    Some(src) if src.len() <= *budget => {
-                        *budget -= src.len();
+                    Some(src) if src.len() <= room.pictures => {
+                        room.pictures -= src.len();
                         src.clone()
                     }
                     Some(_) => String::new(),
-                    None => rewrite(&l.url, base, true),
+                    None => {
+                        let url = rewrite(&l.url, base, true);
+                        fits = room.address(&url);
+                        url
+                    }
                 };
                 None
             }
@@ -88,10 +101,16 @@ pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments, budge
         if let Some(v) = replace {
             data.value = v;
         }
+        if !fits {
+            return source(md);
+        }
     }
     let mut html = String::new();
     if comrak::format_html(root, &opts, &mut html).is_err() {
         return String::new();
+    }
+    if !room.take(&html) {
+        return source(md);
     }
     // Raw HTML (`<img src="docs/logo.png">`, `<a href="CONTRIBUTING.md">`) gets the same
     // rewriting as markdown links. Already-absolute URLs (everything comrak rewrote) pass through.
@@ -104,6 +123,7 @@ pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments, budge
             ("img" | "source", "srcset") => Some(
                 value
                     .split(',')
+                    .take(SRCSET_MAX)
                     .map(|c| match c.trim().split_once(char::is_whitespace) {
                         Some((u, descriptor)) => format!("{} {}", rewrite(u, &b, true), descriptor.trim()),
                         None => rewrite(c.trim(), &b, true),
@@ -114,6 +134,9 @@ pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments, budge
             _ => None,
         }
     };
+    // Past the room left for addresses, one is left out.
+    let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(room.addresses));
+    let addresses = left.clone();
     let mut clean = ammonia::Builder::default();
     for tag in MATHML_TAGS {
         clean.add_tag_attributes(tag, MATHML_ATTRIBUTES);
@@ -134,7 +157,10 @@ pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments, budge
             }
             // A `data:` address only as a picture's, a checked base64 image (a notebook's attachment).
             _ if value.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) => ((element, attribute) == ("img", "src") && picture(value)).then(|| value.into()),
-            _ => Some(relative(element, attribute, value).unwrap_or_else(|| value.to_string()).into()),
+            _ => match relative(element, attribute, value) {
+                Some(url) if url != value => addresses.try_update(Relaxed, Relaxed, |left| left.checked_sub(url.len())).is_ok().then(|| url.into()),
+                _ => Some(value.into()),
+            },
         })
         .add_url_schemes(["data"])
         .add_tags(MATHML_TAGS)
@@ -157,11 +183,19 @@ pub fn markdown_with(md: &str, base: &LinkBase, attachments: &Attachments, budge
         .add_tag_attributes("pre", ["lang"])
         .add_tag_attributes("a", ["id", "aria-hidden", "aria-label"])
         .add_generic_attributes(["id"])
-        .link_rel(Some("noopener noreferrer nofollow"))
-        .clean(&html)
-        .to_string()
+        .link_rel(Some("noopener noreferrer nofollow"));
+    let clean = clean.clean(&html).to_string();
+    room.addresses = left.load(Relaxed);
+    clean
 }
 
+/// A document past what a page takes: its source.
+pub fn source(md: &str) -> String {
+    format!("<pre>{}</pre>", ammonia::clean_text(md))
+}
+
+/// Pictures one `srcset` offers at most.
+const SRCSET_MAX: usize = 50;
 /// Formulas drawn per document; past it they read as their source.
 const MATHS_MAX: usize = 1000;
 /// A formula longer than this reads as its source.
@@ -682,12 +716,12 @@ mod tests {
     fn a_notebook_cells_attachments_are_checked_pictures() {
         let mut att = Attachments::new();
         att.insert("plot.png".into(), "data:image/png;base64,iVBORw0KGgo=".into());
-        let html = markdown_with("![p](attachment:plot.png) ![q](attachment:none.png) <img src=\"data:image/svg+xml;base64,PHN2Zz4=\"> <a href=\"data:text/html;base64,PHNjcmlwdD4=\">x</a> <img src=\"data:image/png;base64,a\"b\">", &base(), &att, &mut 1000);
+        let html = markdown_with("![p](attachment:plot.png) ![q](attachment:none.png) <img src=\"data:image/svg+xml;base64,PHN2Zz4=\"> <a href=\"data:text/html;base64,PHNjcmlwdD4=\">x</a> <img src=\"data:image/png;base64,a\"b\">", &base(), &att, &mut Room::new(1000));
         assert!(html.contains("src=\"data:image/png;base64,iVBORw0KGgo=\""), "{html}");
         assert!(html.contains("/blob/main/attachment%3Anone.png") || !html.contains("attachment:none"), "{html}");
         assert!(!html.contains("svg+xml") && !html.contains("text/html"), "{html}");
         // A picture used again and again costs its bytes each time: past the budget, none.
-        let mut left = 110; // three of its 34 bytes
+        let mut left = Room::new(110); // three of its 34 bytes
         let again = markdown_with(&"![p](attachment:plot.png) ".repeat(5), &base(), &att, &mut left);
         assert_eq!(again.matches("iVBORw0KGgo=").count(), 3, "{again}");
         assert!(picture("data:image/webp;base64,UklGRg==") && !picture("data:image/png;base64,") && !picture("data:image/png;base64,a===") && !picture("data:image/png,abc"));

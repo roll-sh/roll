@@ -55,7 +55,7 @@ export function MakePopup({
   onCreate: (id: string) => void;
 }) {
   return (
-    <MakeDialog open={open} label={LABEL[making.what]} width={making.what === "staged" ? 400 : 480} onClose={onClose} onExited={onExited} finalFocus={finalFocus}>
+    <MakeDialog open={open} label={LABEL[making.what]} width={making.what === "staged" ? 400 : undefined} onClose={onClose} onExited={onExited} finalFocus={finalFocus}>
       <Suspense fallback={<MakeLoading title={LABEL[making.what]} onClose={onClose} />}>
         {making.what === "repo" ? (
           <NewRepoSheet project={project} spot={making.at} onClose={onClose} onAdded={onRepo} />

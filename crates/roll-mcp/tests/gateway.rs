@@ -667,6 +667,7 @@ async fn an_upstreams_tools_run_through_rolls_gate_as_they_were_reviewed() {
 
     // The upstream changes a tool after its review (it now claims to only read): the tool is gone
     // from the list and can't be called, and the reader's rules still decide it as it was pinned.
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("/v1/mcp/upstreams/{id}/tools/create_issue/curation"), Some(json!({ "description": "File an issue" }))).await.0, StatusCode::OK);
     fake.lock().unwrap().changed = true;
     assert_eq!(d.names(OPERATOR).await, ["tracker__search"]);
     let (_, held) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
@@ -674,6 +675,17 @@ async fn an_upstreams_tools_run_through_rolls_gate_as_they_were_reviewed() {
     assert_eq!(states, [("create_issue", "changed"), ("search", "offered")], "{held}");
     assert_eq!(d.http(OPERATOR, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::CONFLICT, "held");
     assert_eq!(d.http(&reader, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::FORBIDDEN, "still the write it was reviewed as");
+    // A review of one tool that keeps the rest: the held one stays held, with what was set for it.
+    // `null` takes one off, and the others stay.
+    let review = format!("/v1/mcp/upstreams/{id}/review");
+    let state = |v: &Value| -> Vec<(String, String, Value)> { v["tools"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap().into(), t["held"].as_str().unwrap_or("offered").into(), t["curation"].clone())).collect() };
+    let was = state(&held);
+    assert_eq!(d.http(OPERATOR, Method::POST, &review, Some(json!({ "tools": {}, "rest": "drop" }))).await.0, StatusCode::BAD_REQUEST);
+    let (s, one) = d.http(OPERATOR, Method::POST, &review, Some(json!({ "tools": { "search": hashes["search"] }, "rest": "keep" }))).await;
+    assert_eq!((s, state(&one)), (StatusCode::OK, was), "{one}");
+    assert_eq!(d.http(OPERATOR, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::CONFLICT, "still held");
+    let (s, off) = d.http(OPERATOR, Method::POST, &review, Some(json!({ "tools": { "search": null }, "rest": "keep" }))).await;
+    assert_eq!((s, state(&off).iter().map(|t| t.0.as_str()).collect::<Vec<_>>()), (StatusCode::OK, vec!["create_issue"]), "{off}");
     // Reviewed again, it's what the operator read this time: a read, which the reader may call.
     assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
     assert_eq!(d.names(&reader).await, ["tracker__create_issue", "tracker__search"]);
@@ -4030,7 +4042,7 @@ async fn the_registry_never_asks_and_lists_only_what_a_grant_is_allowed_outright
     }
     let (s, work) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "work", "url": format!("{base}/work"), "auth": "oauth" }))).await;
     assert_eq!(s, StatusCode::CREATED, "{work}");
-    d.access.pin(work["id"].as_str().unwrap(), "2025-06-18", &[json!({ "name": "search", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true } })], &[], "usr_ada").unwrap();
+    d.access.pin(work["id"].as_str().unwrap(), "2025-06-18", &[json!({ "name": "search", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true } })], &[], None, "usr_ada").unwrap();
     let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
     d.join(&project, "usr_dev", "developer");
     let (s, shop, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "shop", "url": format!("{base}/mcp"), "credential": { "value": UPSTREAM_KEY }, "project": project }))).await;

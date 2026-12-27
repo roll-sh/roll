@@ -2,7 +2,7 @@
 //! connections, workload identities' logins), a signed-in person, or the operator. Looked up on
 //! every request, never cached.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::reveal_requests::{Lasting, Trust};
 use crate::{Error, Result, Secrets, names};
 use code_sql::OptionalExtension;
@@ -29,14 +29,15 @@ pub(crate) fn scope(project: &str, name: &str, environments: Option<Vec<String>>
             names::slug(e)?;
         }
     }
+    // Its logins are tokens: roll's guardrails hold each request they make, so none is asked here.
     for a in &actions {
         match &environments {
             Some(envs) => {
                 for e in envs {
-                    caller.need_ungated(*a, &Scope::env(project, e))?;
+                    caller.need_ungated(*a, &Scope::env(project, e).takes(Takes::Nothing))?;
                 }
             }
-            None => caller.need_ungated(*a, &Scope::project(project))?,
+            None => caller.need_ungated(*a, &Scope::project(project).takes(Takes::Nothing))?,
         }
     }
     let lasted = identity_lasting(project, name, &environments, &paths, &actions, trust, caller)?;
@@ -81,11 +82,11 @@ pub(crate) fn lasting_in(project: &str, environments: &Option<Vec<String>>, what
         Some(envs) => {
             let mut lasted = crate::lasting::Lasted::default();
             for e in envs {
-                lasted.extend(caller.need_lasting(&Scope::env(project, e), what, l.clone())?);
+                lasted.extend(caller.need_lasting(&Scope::env(project, e).takes(Takes::Nothing), what, l.clone())?);
             }
             Ok(lasted.reading(environments))
         }
-        None => caller.need_lasting(&Scope::project(project), what, l),
+        None => caller.need_lasting(&Scope::project(project).takes(Takes::Nothing), what, l),
     }
 }
 
@@ -132,6 +133,9 @@ impl Secrets {
         // Only with a grant: the gate sets it beside the grant whose request an approval let through.
         if roll_auth::Grant::on(&parts.extensions).is_some() {
             caller.approval = roll_auth::Approved::on(&parts.extensions).map(crate::access::approval);
+        }
+        if let Some(g) = roll_auth::Guarded::on(&parts.extensions) {
+            caller = caller.guarded_by(g);
         }
         Ok(caller)
     }
@@ -280,6 +284,10 @@ impl Secrets {
                 None => Arc::new(self.no_session(id)),
             };
         }
+        // Its own grants looked up again: the request's guardrails hold them as they held these.
+        if let (Some(g), None) = (caller.grants.guarded(), standing.grants.guarded()) {
+            standing = standing.guarded_by(g);
+        }
         standing.grants.know(project);
         Ok(standing)
     }
@@ -363,7 +371,7 @@ impl Secrets {
         })
     }
 
-    /// Which environments are protected (a protection policy), for rules that leave them out.
+    /// Which environments are protected (a protection policy) and which are previews', for rules.
     pub(crate) fn protected(&self) -> crate::access::Protected {
         self.stand.protected()
     }
@@ -438,7 +446,7 @@ impl Secrets {
     /// that person may, never past them.
     pub(crate) fn registration_reaches(&self, by: &str, needs: &[(Action, Scope<'_>)]) -> Result<bool> {
         if let (Some(id), Some(grants)) = (by.strip_prefix("token:"), &self.grants)
-            && let Some(Some(user)) = grants.owner(id)
+            && let Some(Some(user)) = grants.try_owner(id).map_err(|e| crate::write::right_unread(by, "manage it", &e))?
         {
             return self.maker_reaches(&user, needs);
         }

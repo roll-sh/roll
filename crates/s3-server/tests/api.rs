@@ -561,6 +561,64 @@ async fn post_policy_uploads() {
     assert_eq!(send(f, b"x".to_vec()).await.status(), 403);
 }
 
+/// A bucket policy's conditions on what a write asks for (its ACL, tags, encryption) read a form's
+/// fields, as they read a PUT's headers. The headers of a form's request ask for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bucket_policy_reads_a_forms_fields() {
+    let t = start().await;
+    bucket(&t, "bkt").await;
+    let amz_date = s3_proto::time::amz_date(now_s());
+    let date = &amz_date[..8];
+    let credential = format!("{ACCESS}/{date}/{REGION}/s3/aws4_request");
+    let send = async |key: &str, fields: &[(&str, &str)], header: Option<(&str, &str)>| {
+        let mut all = vec![("key", key), ("x-amz-algorithm", "AWS4-HMAC-SHA256"), ("x-amz-credential", credential.as_str()), ("x-amz-date", amz_date.as_str())];
+        all.extend(fields);
+        let conditions: Vec<_> = [("bucket", "bkt")].iter().chain(&all).map(|(k, v)| serde_json::json!(["eq", format!("${k}"), v])).collect();
+        let policy = serde_json::json!({ "expiration": s3_proto::time::iso8601_ms((now_s() + 600) * 1000), "conditions": conditions });
+        let policy = s3_proto::checksum::b64(policy.to_string().as_bytes());
+        let signature = s3_proto::sigv4::sign(&s3_proto::sigv4::signing_key(SECRET, date, REGION, "s3"), &policy);
+        all.extend([("policy", policy.as_str()), ("x-amz-signature", signature.as_str())]);
+        let mut r = reqwest::Client::new().post(format!("{}/bkt", t.endpoint)).header("content-type", "multipart/form-data; boundary=rollform");
+        if let Some((k, v)) = header {
+            r = r.header(k, v);
+        }
+        status_code(r.body(form_body("rollform", &all, b"jpeg bytes")).send().await.unwrap()).await
+    };
+    let tags = "<Tagging><TagSet><Tag><Key>class</Key><Value>shared</Value></Tag></TagSet></Tagging>";
+    let cases = [
+        ("s3:x-amz-acl", "bucket-owner-full-control", ("acl", "bucket-owner-full-control"), ("x-amz-acl", "bucket-owner-full-control")),
+        ("s3:RequestObjectTag/class", "shared", ("tagging", tags), ("x-amz-tagging", "class=shared")),
+        ("s3:x-amz-server-side-encryption", "AES256", ("x-amz-server-side-encryption", "AES256"), ("x-amz-server-side-encryption", "AES256")),
+    ];
+    for (condition, value, field, header) in cases {
+        let rule = |operator: &str| {
+            let statement = serde_json::json!({"Effect": "Deny", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::bkt/*", "Condition": {operator: {condition: value}}});
+            t.client.put_bucket_policy().bucket("bkt").policy(serde_json::json!({"Version": "2012-10-17", "Statement": [statement]}).to_string()).send()
+        };
+        let refused = (403, "AccessDenied".to_string());
+        // The policy asks for it: a field says so, a header doesn't.
+        rule("StringNotEquals").await.unwrap();
+        assert_eq!(send("asked", &[field], None).await, (204, String::new()), "{condition}");
+        assert_eq!(send("missing", &[], None).await, refused, "{condition}");
+        assert_eq!(send("missing", &[], Some(header)).await, refused, "{condition}: only a header");
+        // The policy forbids it: spaces around it don't hide it, and a header doesn't add it.
+        rule("StringEquals").await.unwrap();
+        assert_eq!(send("forbidden", &[field], None).await, refused, "{condition}");
+        if field.1 == value {
+            assert_eq!(send("forbidden", &[(field.0, format!(" {value} ").as_str())], None).await, refused, "{condition}: with spaces");
+        }
+        assert_eq!(send("plain", &[], Some(header)).await, (204, String::new()), "{condition}: only a header");
+        for key in ["missing", "forbidden"] {
+            assert!(t.client.head_object().bucket("bkt").key(key).send().await.is_err(), "{condition}: {key} wasn't written");
+        }
+    }
+    // A field that an upload doesn't act on says nothing: a form copies nothing.
+    let statement = serde_json::json!({"Effect": "Deny", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::bkt/*", "Condition": {"StringNotEquals": {"s3:x-amz-copy-source": "/bkt/asked"}}});
+    t.client.put_bucket_policy().bucket("bkt").policy(serde_json::json!({"Version": "2012-10-17", "Statement": [statement]}).to_string()).send().await.unwrap();
+    assert_eq!(send("copied", &[("x-amz-copy-source", "/bkt/asked")], None).await, (403, "AccessDenied".to_string()));
+    assert!(t.client.head_object().bucket("bkt").key("copied").send().await.is_err());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn anonymous_and_permissions() {
     let t = start().await;
@@ -1410,6 +1468,31 @@ async fn multipart_errors() {
     seen.sort();
     ids.sort();
     assert_eq!(seen, ids, "every upload exactly once");
+}
+
+/// Ending old unfinished uploads keeps to one folder: older ones outside it and a young one in it stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_uploads_end_only_in_their_folder() {
+    let t = start().await;
+    bucket(&t, "data").await;
+    let begin = async |key: &str| {
+        t.client.create_multipart_upload().bucket("data").key(key).send().await.unwrap();
+    };
+    for key in ["code/repo_a/clone/full.pack", "code/release-assets/repo_a/x", "codex/other", "s3/blobs/ab/customers", "top"] {
+        begin(key).await;
+    }
+    // Times are to the second in some answers.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let cut = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    begin("code/repo_a/clone/young.pack").await;
+    assert_eq!(s3_store::abort_uploads(&t.client, "data", "code/", cut).await.unwrap(), 2);
+    let left = t.client.list_multipart_uploads().bucket("data").send().await.unwrap();
+    let left: Vec<_> = left.uploads().iter().filter_map(|u| u.key()).collect();
+    assert_eq!(left, ["code/repo_a/clone/young.pack", "codex/other", "s3/blobs/ab/customers", "top"]);
+    for under in ["", "/", "code", "s3/", "s3/blobs/"] {
+        assert!(s3_store::abort_uploads(&t.client, "data", under, i64::MAX).await.is_err(), "{under:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
