@@ -42467,6 +42467,20 @@ Golden a365_set_functions.
 - Random sub-selects with outer joins in each other, two to four deep, with such expressions at every level: 28 of 14,400 gave other rows than 18.6, none now.
 Golden a365_nulled_columns.
 
+## What a PL/pgSQL expression sees, and equal set-returning calls (agent 365, cand/a365-47, 2026-12-27)
+
+- **A PL/pgSQL expression, or a one-row query without FROM, reads by one snapshot, taken as it begins** (exec_eval_simple_expr, _SPI_execute_plan): evaluated directly, each sub-select and STABLE call in it took its own, so one after a volatile call saw what that call wrote (`v := nx() + (SELECT count(*) FROM t)`).
+  `several_reads`: only where a volatile call stands beside another call or a sub-select; one alone takes the same itself, and an expression of operators takes none, as before. An assignment to an element (`v[f()] := g()`) is one too, its parts bound apart: `Interp::held`.
+- **Equal set-returning calls in a select list** run each for itself where every one is a whole item, volatile or not, and none has a deeper one beside it: PostgreSQL makes one ProjectSet for each depth of calls in calls' arguments, every one but the last with
+  each call once, the last one with the list's items as they stand (split_pathtarget_at_srfs, add_sp_item_to_pathtarget). They are one as soon as one is inside an expression or a grouping key. They were always one.
+- **A query without FROM of an EXECUTE** (`INTO`, OPEN .. FOR, FOR .. IN) reads by a snapshot of its own (`routine_command`): it read by that of the statement that called the function, so that two sessions that took a lock and then the next number got the same one.
+- Open, the next one: **a FOR loop's query is run to its end before the first round.** 18.6 fetches ten rows, then fifty at a time in a function, and ONE at a time in a DO block or procedure that isn't in a transaction block: a volatile function in the select list
+  sees what earlier rounds wrote (0, 1, 2, 3 there, 0, 0, 0, 0 here), and after an EXIT it hasn't run for the rest. A cursor over a query without FROM runs at OPEN here, at the first FETCH there.
+- Open: argument lists are evaluated one by one (`OPEN c(w(), r())`, `CALL p(..)`, EXECUTE of a prepared statement); 18.6 takes one snapshot for all. `CALL p((SELECT ..))` runs here, 18.6 refuses it (0A000).
+- Open: an ordinary volatile call between set-returning ones runs after all of them, in 18.6 in the list's order. `GROUP BY 1, 2` over two equal volatile items has a key for each in 18.6, one here; equal window calls over a STABLE function are one there.
+- Open, older: PL/pgSQL can't assign to an element of a jsonb variable (`j['k'] := v`: 42804), to an array's slice (`a[1:2] := ..`) or to a field of an element (`p[1].a := ..`).
+Goldens a365_one_snapshot, a365_snapshot_edges; isolation spec roll-plpgsql-snapshots.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:

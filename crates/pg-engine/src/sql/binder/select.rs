@@ -2966,6 +2966,75 @@ impl Binder<'_, '_> {
             e.walk(&mut |x| f |= matches!(x, Expr::Srf(..)));
             f
         };
+        // (Equal calls are one where a call is inside an expression: split_pathtarget_at_srfs
+        // computes it below, for all that read it. Where each is a whole item of the select list
+        // one ProjectSet runs the items as they stand, equal ones each for itself.)
+        if !srfs.is_empty() && !tgt_exprs.iter().chain(&order_exprs).chain(&on_exprs).any(|e| has_srf(e) && !matches!(e, Expr::Srf(..))) {
+            // (One ProjectSet for each depth of calls in calls' arguments: every one but the last has each call once,
+            // in the order they are met; the last one has the list's items, then those only a sort key is.
+            // add_sp_item_to_pathtarget.)
+            fn within<'e>(e: &'e Expr, f: &mut dyn FnMut(usize)) {
+                e.walk(&mut |x| {
+                    if let Expr::Srf(j, _) = x {
+                        f(*j);
+                    }
+                });
+            }
+            fn meet(e: &Expr, srfs: &[SrfCall], met: &mut Vec<usize>) {
+                within(e, &mut |j| {
+                    if !met.contains(&j) {
+                        met.push(j);
+                        srfs[j].args.iter().for_each(|a| meet(a, srfs, met));
+                    }
+                });
+            }
+            let mut met = Vec::new();
+            tgt_exprs.iter().chain(&order_exprs).chain(&on_exprs).for_each(|e| meet(e, &srfs, &mut met));
+            // (A call's arguments' are bound before it.)
+            let mut depth = vec![1usize; srfs.len()];
+            for j in 0..srfs.len() {
+                let mut d = 1;
+                srfs[j].args.iter().for_each(|a| within(a, &mut |k| d = d.max(depth[k] + 1)));
+                depth[j] = d;
+            }
+            let last = met.iter().map(|j| depth[*j]).max().unwrap_or(1);
+            let mut below: Vec<usize> = met.iter().copied().filter(|j| depth[*j] < last).collect();
+            below.sort_by_key(|j| depth[*j]);
+            let mut first = vec![None; srfs.len()];
+            let mut runs: Vec<SrfCall> = Vec::with_capacity(srfs.len());
+            for j in below {
+                first[j] = Some(runs.len());
+                runs.push(srfs[j].clone());
+            }
+            for e in &mut tgt_exprs {
+                if let Expr::Srf(j, _) = e {
+                    *j = match first[*j] {
+                        Some(at) if depth[*j] < last => at,
+                        _ => {
+                            first[*j].get_or_insert(runs.len());
+                            runs.push(srfs[*j].clone());
+                            runs.len() - 1
+                        }
+                    };
+                }
+            }
+            for j in met {
+                if first[j].is_none() {
+                    first[j] = Some(runs.len());
+                    runs.push(srfs[j].clone());
+                }
+            }
+            let to = |e: Expr| {
+                e.rewrite(&mut |x| match x {
+                    Expr::Srf(j, t) => Expr::Srf(first[j].unwrap_or(j), t),
+                    x => x,
+                })
+            };
+            for e in runs.iter_mut().flat_map(|c| &mut c.args).filter(|e| has_srf(e)).chain(order_exprs.iter_mut().chain(&mut on_exprs)) {
+                *e = to(std::mem::replace(e, Expr::Const(Value::Null, DataType::Unknown)));
+            }
+            srfs = runs;
+        }
         // (An ORDER BY of constants sorts nothing.)
         let late_srfs = (!srfs.is_empty()
             && order_exprs.iter().any(|e| !e.columns().is_empty() || e.is_volatile() || has_srf(e))

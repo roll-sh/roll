@@ -2988,6 +2988,12 @@ impl ExecCtx<'_> {
         snap.expect("taking a snapshot can't fail")
     }
 
+    /// `fresh_snapshot`, or in a non-volatile function its caller's.
+    pub fn command_snapshot(&self) -> Rc<crate::txn::Snap> {
+        let stable = self.stable_snap.borrow().clone();
+        stable.unwrap_or_else(|| self.fresh_snapshot())
+    }
+
     /// A cursor's snapshot for a command of its own, as the transaction reads now (in a non-volatile
     /// function: the calling query's).
     pub fn cursor_snapshot(&self) -> Rc<crate::txn::Snap> {
