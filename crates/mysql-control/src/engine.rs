@@ -11,8 +11,10 @@ use mysql_engine::{Options, Work};
 use mysql_proto::response::Change;
 use mysql_server::engine::Interrupt;
 use mysql_server::{Config, Connections, Field, Known, Node, OpenError, Prepared, Results, Served, Settings, SqlError, Start};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tenant_control::{Catalog, Database, Error, Fut, Payer, Result, Usage, Used, count};
 use tenant_log::{At, Log};
@@ -27,7 +29,15 @@ pub struct Engine {
     pub node: Arc<Node<Stored>>,
     users: Users,
     pays: Pays,
+    grows: Grows,
+    opened: Opened,
 }
+
+/// Whether an account's databases may grow, asked when one is opened.
+type Grows = Arc<OnceLock<Box<dyn Fn(&str) -> bool + Send + Sync>>>;
+
+/// The databases that are open here, each with its size when it was opened.
+type Opened = Arc<Mutex<HashMap<String, (Weak<mysql_engine::Engine>, i64)>>>;
 
 /// How a database's payer is found, once there is a [`Control`](tenant_control::Control).
 type Pays = Arc<OnceLock<Box<dyn Fn(&str) -> Payer + Send + Sync>>>;
@@ -35,14 +45,25 @@ type Pays = Arc<OnceLock<Box<dyn Fn(&str) -> Payer + Send + Sync>>>;
 impl Engine {
     /// `work` is what all statements of the node sort and keep rows in; `cfg` says where clients connect and what they are told; `usage` counts what databases did.
     pub fn start(log: Arc<Log>, store: Arc<Store>, work: Arc<Work>, cfg: Config, catalog: Catalog, usage: Arc<Usage>, users: Users) -> Arc<Self> {
-        let stored = Stored { store: store.clone(), work: work.clone(), catalog, usage, users: users.clone() };
-        let pays = Pays::default();
-        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays })
+        let (pays, grows, opened) = (Pays::default(), Grows::default(), Opened::default());
+        let stored = Stored { store: store.clone(), work: work.clone(), catalog, usage, users: users.clone(), pays: pays.clone(), grows: grows.clone(), opened: opened.clone() };
+        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays, grows, opened })
     }
 
     /// Whose part of the node's memory a database's connections and statements take. Set once.
     pub fn paid_by(&self, f: impl Fn(&str) -> Payer + Send + Sync + 'static) {
         let _ = self.pays.set(Box::new(f));
+    }
+
+    /// Whether the databases an account pays for may grow ([`Control::may_grow`](tenant_control::Control::may_grow)). Set once.
+    pub fn grows_if(&self, f: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let _ = self.grows.set(Box::new(f));
+    }
+
+    fn opened(&self, id: &str) -> Option<(Arc<mysql_engine::Engine>, i64)> {
+        let opened = self.opened.lock();
+        let (db, was) = opened.get(id)?;
+        Some((db.upgrade()?, *was))
     }
 }
 
@@ -72,6 +93,9 @@ pub struct Stored {
     catalog: Catalog,
     usage: Arc<Usage>,
     users: Users,
+    pays: Pays,
+    grows: Grows,
+    opened: Opened,
 }
 
 impl mysql_server::Engine for Stored {
@@ -85,8 +109,12 @@ impl mysql_server::Engine for Stored {
         served.0.meter(move |u| {
             usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
         });
+        if let (Some(pays), Some(grows)) = (self.pays.get(), self.grows.get()) {
+            served.0.may_grow(grows(&pays(id).account));
+        }
+        self.opened.lock().insert(id.to_string(), (Arc::downgrade(&served.0), served.0.size_now() as i64));
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
-        Ok(Open { served, id: id.to_string(), tenant, usage: self.usage.clone() })
+        Ok(Open { served, id: id.to_string(), tenant, usage: self.usage.clone(), opened: self.opened.clone() })
     }
 
     async fn is_current(&self, id: &str, db: &Open) -> bool {
@@ -109,6 +137,20 @@ pub struct Open {
     /// Where its data was when it was opened.
     tenant: String,
     usage: Arc<Usage>,
+    opened: Opened,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let mut opened = self.opened.lock();
+        // (It may have been opened again already.)
+        if opened.get(&self.id).is_some_and(|o| o.0.as_ptr() == Arc::as_ptr(&self.served.0)) {
+            opened.remove(&self.id);
+        }
+        if opened.is_empty() {
+            opened.shrink_to_fit();
+        }
+    }
 }
 
 impl mysql_server::Database for Open {
@@ -254,6 +296,17 @@ impl tenant_control::Engine for Engine {
 
     fn is_open(&self, id: &str) -> bool {
         self.node.is_loaded(id)
+    }
+
+    fn may_grow(&self, id: &str, yes: bool) {
+        if let Some((db, _)) = self.opened(id) {
+            db.may_grow(yes);
+        }
+    }
+
+    fn grown(&self, id: &str) -> Option<i64> {
+        let (db, was) = self.opened(id)?;
+        Some(db.size_now() as i64 - was)
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {

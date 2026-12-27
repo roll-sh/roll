@@ -177,3 +177,39 @@ async fn the_api_changes_users_made_in_sql_where_they_are() {
     assert_eq!(n.call("DELETE", &format!("{one}/users/clerk@127.%25"), Value::Null).await.0.as_u16(), 404);
     n.connect(&as_clerk(new["password"].as_str().unwrap())).await.unwrap().query_drop("SELECT 1").await.unwrap();
 }
+
+/// What an account may have (docs/databases/README.md): past its number of databases no other is made, and past what it may
+/// store none grows, while what is there is read and deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_has_what_its_plan_gives() {
+    use tenant_control::{Allowance, Held, Limits, Payer};
+    let shared = Shared::new("mysql_limits");
+    let n = shared.node("a", None).await;
+    let limits = Some(Limits { databases: 2, stored_bytes: 2_000_000 });
+    n.mysql.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, elsewhere: Held::default() }))));
+    n.mysql.control.paid_by(Box::new(|_| Ok(Some(Payer { account: "usr_a".into(), percent: 100 }))));
+    n.engine.paid_by(|_| Payer { account: "usr_a".into(), percent: 100 });
+    let ((a, url), (b, _)) = (n.create("a").await, n.create("b").await);
+    let all = "/v1/mysql/databases";
+    let (status, no) = n.call("POST", all, json!({ "name": "c" })).await;
+    assert_eq!((status.as_u16(), &no["code"]), (409, &json!("limit_reached")), "{no}");
+
+    let mut c = n.connect(&url).await.unwrap();
+    c.query_drop("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a LONGBLOB)").await.unwrap();
+    // (Bytes that don't pack.)
+    let row = "INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 750) SELECT RANDOM_BYTES(1000) FROM n";
+    for _ in 0..4 {
+        c.query_drop(row).await.unwrap();
+    }
+    n.mysql.control.usage.flush().await;
+    let no = c.query_drop(row).await.unwrap_err();
+    assert!(matches!(&no, mysql_async::Error::Server(e) if e.code == 1114), "{no}");
+    assert_eq!(n.console(&a, "SELECT COUNT(*) FROM t").await, json!([[3000]]));
+    // The other one, which is opened only now, grows as little.
+    let (status, no) = n.call("POST", &format!("{all}/{b}/query"), json!({ "sql": "CREATE TABLE u AS SELECT 1 AS a" })).await;
+    assert!(status == 400 && no.to_string().contains("1114"), "{status} {no}");
+    // What makes room goes on, and then all does.
+    c.query_drop("DROP TABLE t").await.unwrap();
+    n.mysql.control.usage.flush().await;
+    n.console(&b, "CREATE TABLE u AS SELECT 1 AS a").await;
+}

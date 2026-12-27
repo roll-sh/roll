@@ -169,6 +169,8 @@ impl Databases {
             let mysql = Mysql::new(catalog, usage, log.clone(), engine.clone(), region, address)?;
             let control = Arc::downgrade(&mysql.control);
             engine.paid_by(move |id| control.upgrade().map_or_else(|| tenant_control::Payer { account: id.into(), percent: 100 }, |c| c.payer(id)));
+            let control = Arc::downgrade(&mysql.control);
+            engine.grows_if(move |account| control.upgrade().is_none_or(|c| c.may_grow(account)));
             Some(mysql)
         } else {
             None

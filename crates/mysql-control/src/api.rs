@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tenant_control::api::{Body, Params, on_owner, routes, view, with};
+use tenant_control::api::{Body, Params, on_owner, project_of, routes, view, with};
 use tenant_control::sql::MAX_STATEMENTS;
 use tenant_control::{Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, PRICING, RECOVER_DAYS, Result, Settings};
 
@@ -85,7 +85,8 @@ fn made(s: &Mysql, d: &Database) -> Result<Response> {
     Ok((StatusCode::CREATED, Json(with(view(s, d), json!({ "user": user })))).into_response())
 }
 
-async fn create(State(s): Me, Body(settings): Body<Settings>) -> Result<Response> {
+async fn create(State(s): Me, headers: axum::http::HeaderMap, Body(mut settings): Body<Settings>) -> Result<Response> {
+    settings.project = project_of(&headers);
     let d = s.control.create(settings).await?;
     made(&s, &d)
 }
