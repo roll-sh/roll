@@ -1,0 +1,761 @@
+>>> 7c5ae8f5 s1 CREATE TABLE One (id INT PRIMARY KEY, a INT, KEY (a))
+  ok 0
+>>> cf2cd935 s1 CREATE TABLE one2 (id INT PRIMARY KEY, o INT, FOREIGN KEY (o) REFERENCES One (id))
+  ok 0
+>>> 79ef5d22 s1 CREATE VIEW v1 AS SELECT id, a + 1 AS b FROM One
+  ok 0
+>>> 1149dd94 s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER B
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  One | BASE TABLE
+  one2 | BASE TABLE
+  v1 | VIEW
+  rows 3
+>>> 5654a8e6 s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_N
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  rows 0
+>>> f6637c46 s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_N
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  One | BASE TABLE
+  rows 1
+>>> 29e37104 s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'TEST' ORDER BY 1,
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  rows 0
+>>> 660cb006 s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test ' AND TABLE_
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  One | BASE TABLE
+  rows 1
+>>> be2d8e0c s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_N
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  rows 0
+>>> 54d6e177 s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_N
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  One | BASE TABLE
+  v1 | VIEW
+  rows 2
+>>> 00a99bea s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND (TABLE_
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  One | BASE TABLE
+  v1 | VIEW
+  rows 2
+>>> c4cdd75b s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_N
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  one2 | BASE TABLE
+  rows 1
+>>> b44a6f2e s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_N
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  One | BASE TABLE
+  one2 | BASE TABLE
+  v1 | VIEW
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: 'One'
+  warning 1292 Truncated incorrect DOUBLE value: 'one2'
+>>> 1ea63818 s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = _latin1'test' ORDE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  One | BASE TABLE
+  one2 | BASE TABLE
+  v1 | VIEW
+  rows 3
+>>> 5ebd9b4a s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_T
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  v1 | VIEW
+  rows 1
+>>> d731d589 s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'nothing' ORDER BY
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  rows 0
+>>> 417bda30 s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA IS NULL ORDER BY 1, 
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  rows 0
+>>> 5a2f6d57 s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = (SELECT 'test') OR
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  One | BASE TABLE
+  one2 | BASE TABLE
+  v1 | VIEW
+  rows 3
+>>> 8cfb2ecb s1 SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE 'test' = TABLE_SCHEMA AND TABLE_N
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_NAME | TABLE_TYPE
+  One | BASE TABLE
+  rows 1
+>>> c6b58619 s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  One | a | 2 | int | YES
+  One | id | 1 | int | NO
+  one2 | id | 1 | int | NO
+  one2 | o | 2 | int | YES
+  v1 | b | 2 | bigint | YES
+  v1 | id | 1 | int | NO
+  rows 6
+>>> 4ad07e1d s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  rows 0
+>>> b879e53d s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  One | a | 2 | int | YES
+  One | id | 1 | int | NO
+  rows 2
+>>> 412b6c2d s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  rows 0
+>>> e8e9380d s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  One | a | 2 | int | YES
+  One | id | 1 | int | NO
+  rows 2
+>>> adab6ac7 s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256,31) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12,31) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  rows 0
+>>> ce0f6b4c s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  One | a | 2 | int | YES
+  One | id | 1 | int | NO
+  v1 | b | 2 | bigint | YES
+  v1 | id | 1 | int | NO
+  rows 4
+>>> 2265e27b s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  One | a | 2 | int | YES
+  One | id | 1 | int | NO
+  v1 | b | 2 | bigint | YES
+  v1 | id | 1 | int | NO
+  rows 4
+>>> 5d50d7c6 s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  one2 | id | 1 | int | NO
+  one2 | o | 2 | int | YES
+  rows 2
+>>> a55fce79 s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  One | a | 2 | int | YES
+  One | id | 1 | int | NO
+  one2 | id | 1 | int | NO
+  one2 | o | 2 | int | YES
+  v1 | b | 2 | bigint | YES
+  v1 | id | 1 | int | NO
+  rows 6
+  warning 1292 Truncated incorrect DOUBLE value: 'One'
+  warning 1292 Truncated incorrect DOUBLE value: 'one2'
+>>> 7ff54f07 s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  One | a | 2 | int | YES
+  One | id | 1 | int | NO
+  one2 | id | 1 | int | NO
+  one2 | o | 2 | int | YES
+  v1 | b | 2 | bigint | YES
+  v1 | id | 1 | int | NO
+  rows 6
+>>> 4b7d1a6a s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  One | id | 1 | int | NO
+  one2 | id | 1 | int | NO
+  v1 | id | 1 | int | NO
+  rows 3
+>>> 8e0f1f40 s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  rows 0
+>>> 16274ceb s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256,31) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12,31) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  rows 0
+>>> 156a660e s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  One | a | 2 | int | YES
+  One | id | 1 | int | NO
+  one2 | id | 1 | int | NO
+  one2 | o | 2 | int | YES
+  v1 | b | 2 | bigint | YES
+  v1 | id | 1 | int | NO
+  rows 6
+>>> 47b030de s1 SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE FROM information_schema.C
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# IS_NULLABLE var_string(12) charset 255 not_null
+  = TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_TYPE | IS_NULLABLE
+  One | a | 2 | int | YES
+  One | id | 1 | int | NO
+  rows 2
+>>> a1aaddf0 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = D
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  One | a | a
+  One | PRIMARY | id
+  one2 | o | o
+  one2 | PRIMARY | id
+  rows 4
+>>> 99fed6a4 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  rows 0
+>>> 9741a444 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  One | a | a
+  One | PRIMARY | id
+  rows 2
+>>> 24d6cb60 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  rows 0
+>>> 975f9afc s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  One | a | a
+  One | PRIMARY | id
+  rows 2
+>>> d0ad0a72 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256,31) charset 255
+# COLUMN_NAME var_string(256,31) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  rows 0
+>>> 8ac84971 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  One | a | a
+  One | PRIMARY | id
+  rows 2
+>>> bcf19c86 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  One | a | a
+  One | PRIMARY | id
+  rows 2
+>>> 19bccdf7 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  one2 | o | o
+  one2 | PRIMARY | id
+  rows 2
+>>> f6d42360 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  One | a | a
+  One | PRIMARY | id
+  one2 | o | o
+  one2 | PRIMARY | id
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: 'One'
+  warning 1292 Truncated incorrect DOUBLE value: 'one2'
+>>> 1114049e s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = _
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  One | a | a
+  One | PRIMARY | id
+  one2 | o | o
+  one2 | PRIMARY | id
+  rows 4
+>>> dbb8ac22 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  One | a | a
+  one2 | o | o
+  rows 2
+>>> 462d0aa9 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = '
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  rows 0
+>>> 8508f6b6 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA IS 
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256,31) charset 255
+# COLUMN_NAME var_string(256,31) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  rows 0
+>>> 27c6da23 s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = (
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  One | a | a
+  One | PRIMARY | id
+  one2 | o | o
+  one2 | PRIMARY | id
+  rows 4
+>>> c5da559b s1 SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS WHERE 'test' = TABLE_S
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | INDEX_NAME | COLUMN_NAME
+  One | a | a
+  One | PRIMARY | id
+  rows 2
+>>> 7bd6424c s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  One | PRIMARY | id
+  one2 | one2_ibfk_1 | o
+  one2 | PRIMARY | id
+  rows 3
+>>> c8dee690 s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  rows 0
+>>> 632fca70 s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  One | PRIMARY | id
+  rows 1
+>>> f87dcd8c s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  rows 0
+>>> deac5b48 s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  One | PRIMARY | id
+  rows 1
+>>> 26451d66 s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256,31) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  rows 0
+>>> ce25621d s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  One | PRIMARY | id
+  rows 1
+>>> 65112eba s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  One | PRIMARY | id
+  rows 1
+>>> dfa8ed63 s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  one2 | one2_ibfk_1 | o
+  one2 | PRIMARY | id
+  rows 2
+>>> 55c27604 s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  One | PRIMARY | id
+  one2 | one2_ibfk_1 | o
+  one2 | PRIMARY | id
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: 'One'
+  warning 1292 Truncated incorrect DOUBLE value: 'one2'
+>>> 1947f9d2 s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  One | PRIMARY | id
+  one2 | one2_ibfk_1 | o
+  one2 | PRIMARY | id
+  rows 3
+>>> e5b2e8eb s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  one2 | one2_ibfk_1 | o
+  rows 1
+>>> 627616dd s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  rows 0
+>>> 68f4463a s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256,31) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  rows 0
+>>> 0a36fe37 s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  One | PRIMARY | id
+  one2 | one2_ibfk_1 | o
+  one2 | PRIMARY | id
+  rows 3
+>>> 15902387 s1 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE 'test
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME
+  One | PRIMARY | id
+  rows 1
+>>> 7d2f0d4e s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DA
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  One | PRIMARY
+  one2 | one2_ibfk_1
+  one2 | PRIMARY
+  rows 3
+>>> 73b1c740 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 't
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  rows 0
+>>> fe34ca60 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 't
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  One | PRIMARY
+  rows 1
+>>> 8af31022 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'T
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  rows 0
+>>> e0d3d6d0 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 't
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  One | PRIMARY
+  rows 1
+>>> 6a760e8a s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 't
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  rows 0
+>>> c6ffa6b1 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 't
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  One | PRIMARY
+  rows 1
+>>> b98811f8 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 't
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  One | PRIMARY
+  rows 1
+>>> e9b28be9 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 't
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  one2 | one2_ibfk_1
+  one2 | PRIMARY
+  rows 2
+>>> 0c129b80 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 't
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  One | PRIMARY
+  one2 | one2_ibfk_1
+  one2 | PRIMARY
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: 'One'
+  warning 1292 Truncated incorrect DOUBLE value: 'one2'
+>>> 8387dd32 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = _l
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  One | PRIMARY
+  one2 | one2_ibfk_1
+  one2 | PRIMARY
+  rows 3
+>>> a2563ddd s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 't
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  one2 | one2_ibfk_1
+  rows 1
+>>> 9a808c4f s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = 'n
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  rows 0
+>>> adcf910e s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA IS N
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  rows 0
+>>> bf190899 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = (S
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  One | PRIMARY
+  one2 | one2_ibfk_1
+  one2 | PRIMARY
+  rows 3
+>>> 0e55ce45 s1 SELECT TABLE_NAME, CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE 'test' = TABLE_SC
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+  = TABLE_NAME | CONSTRAINT_NAME
+  One | PRIMARY
+  rows 1
+>>> 83678679 s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE() ORDER 
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  v1 | YES
+  rows 1
+>>> f4f1a1dd s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'test' AND TABLE_
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  rows 0
+>>> aeb1477d s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'test' AND TABLE_
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  rows 0
+>>> 19783e2d s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'TEST' ORDER BY 1
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  rows 0
+>>> 6669439d s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'test ' AND TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  rows 0
+>>> 8647ee87 s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'test' AND TABLE_
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  rows 0
+>>> d2f9b746 s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'test' AND TABLE_
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  v1 | YES
+  rows 1
+>>> 20660b1b s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'test' AND (TABLE
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  v1 | YES
+  rows 1
+>>> 551b6c98 s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'test' AND TABLE_
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  rows 0
+>>> ad02ec01 s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'test' AND TABLE_
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  v1 | YES
+  rows 1
+>>> 9ffd6357 s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = _latin1'test' ORD
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  v1 | YES
+  rows 1
+>>> 2ccf653e s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'test' AND TABLE_
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  v1 | YES
+  rows 1
+>>> 8000eff2 s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'nothing' ORDER B
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  rows 0
+>>> 8910fe3b s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA IS NULL ORDER BY 1,
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  rows 0
+>>> 845e07a8 s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE TABLE_SCHEMA = (SELECT 'test') O
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  v1 | YES
+  rows 1
+>>> f88323f0 s1 SELECT TABLE_NAME, IS_UPDATABLE FROM information_schema.VIEWS WHERE 'test' = TABLE_SCHEMA AND TABLE_
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# IS_UPDATABLE string(12) charset 255 binary enum
+  = TABLE_NAME | IS_UPDATABLE
+  rows 0
+>>> b22c9850 s1 SELECT t.TABLE_NAME, c.COLUMN_NAME FROM information_schema.TABLES t LEFT JOIN information_schema.COL
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256) charset 255
+  = TABLE_NAME | COLUMN_NAME
+  One | a
+  One | id
+  one2 | \N
+  v1 | \N
+  rows 4
+>>> bc0c8027 s1 SELECT a.TABLE_NAME, b.TABLE_NAME FROM information_schema.TABLES a JOIN information_schema.TABLES b 
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME | TABLE_NAME
+  One | One
+  One | one2
+  One | v1
+  rows 3
+>>> 9ae938ce s1 SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND EXISTS (SELECT * FR
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+  = TABLE_NAME
+  one2
+  rows 1
+>>> 14c31a0d s1 SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'One' 
+# TABLE_NAME var_string(256) charset 255 not_null binary
+  = TABLE_NAME
+  One
+  v1
+  rows 2
+>>> e5385bb5 s1 PREPARE s FROM 'SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_
+  ok 0 Statement prepared
+>>> 9e260b8f s1 SET @a = 'test', @b = 'One', @c = 'one2'
+  ok 0
+>>> 5284991b s1 EXECUTE s USING @a, @b
+# COLUMN_NAME var_string(256) charset 255
+  = COLUMN_NAME
+  a
+  id
+  rows 2
+>>> 539e4a90 s1 EXECUTE s USING @a, @c
+# COLUMN_NAME var_string(256) charset 255
+  = COLUMN_NAME
+  id
+  o
+  rows 2

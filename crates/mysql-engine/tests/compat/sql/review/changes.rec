@@ -1,0 +1,761 @@
+>>> f05da9b8 s1 CREATE TABLE o (id INT PRIMARY KEY, v INT, KEY v (v))
+  ok 0
+>>> fa93fc1f s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> de4e6b9e s1 CREATE TABLE t (id INT PRIMARY KEY, w INT)
+  ok 0
+>>> 2c92e546 s1 INSERT INTO t VALUES (1, 0), (2, 0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> dd63ce1d s1 CREATE TABLE u (id INT PRIMARY KEY, w INT)
+  ok 0
+>>> 59caa6bf s1 CREATE TABLE f (id INT PRIMARY KEY, b TEXT, FULLTEXT KEY b (b))
+  ok 0
+>>> 6fffab86 s1 INSERT INTO f VALUES (1, 'apple tree'), (2, 'cherry tree'), (3, 'nothing')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 072acbeb s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 491e1a72 s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 4e48e030 s2 BEGIN
+  ok 0
+>>> 5a9b5364 s2 SELECT COUNT(*) FROM o, f
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  9
+  rows 1
+>>> 92851cfd s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 3ac510d1 s1 INSERT INTO o VALUES (4, 40)
+  ok 1
+>>> d4f5dfdd s1 DELETE FROM f WHERE id = 1
+  ok 1
+>>> 3730e194 s1 INSERT INTO f VALUES (4, 'apple pie')
+  ok 1
+>>> 59288b57 s2 REPLACE INTO u SELECT id, v FROM o WHERE v > 15
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d336a369 s2 INSERT IGNORE INTO u SELECT 50 + id, v FROM o
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 23b7ce37 s2 INSERT INTO u SELECT id, v FROM o ON DUPLICATE KEY UPDATE w = u.w + o.v
+  ok 7 Records: 4  Duplicates: 3  Warnings: 0
+>>> eaa40c61 s2 INSERT INTO u VALUES (90, 1) ON DUPLICATE KEY UPDATE w = (SELECT MAX(v) FROM o)
+  ok 1
+>>> 248a8f1d s2 INSERT INTO u SELECT 100 + a.id, b.n FROM o a, (SELECT COUNT(*) AS n FROM o) b
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> d32a35d8 s2 INSERT INTO u WITH c AS (SELECT id, v FROM o WHERE v < 25) SELECT 200 + id, v FROM c
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1acc0e19 s2 UPDATE t JOIN (SELECT MAX(v) AS m FROM o) x SET w = m
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 636873b6 s2 UPDATE t SET w = w + (SELECT COUNT(*) FROM o WHERE v > t.id * 11)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> fb597c59 s2 DELETE t FROM t JOIN o ON o.id = t.id WHERE o.v = 11
+  ok 1
+>>> 34a2eac6 s2 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# w long(11) charset 63 from test.u
+  = id | w
+  1 | 11
+  2 | 42
+  3 | 62
+  4 | 80
+  51 | 11
+  52 | 21
+  53 | 31
+  54 | 40
+  90 | 1
+  101 | 4
+  102 | 4
+  103 | 4
+  104 | 4
+  201 | 11
+  202 | 21
+  rows 15
+>>> 15548429 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | w
+  2 | 42
+  rows 1
+>>> c636282e s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  60
+  rows 1
+>>> 204b9b87 s2 SELECT SUM(v) INTO @s FROM o
+  ok 1
+>>> eaa2508c s2 SELECT @s
+# @s newdecimal(67,30) charset 63 binary
+  = @s
+  60
+  rows 1
+>>> 1fada033 s2 SET @s = (SELECT SUM(v) FROM o)
+  ok 0
+>>> eba2521f s2 SELECT @s
+# @s newdecimal(67,30) charset 63 binary
+  = @s
+  103
+  rows 1
+>>> 4a32c722 s2 CREATE TEMPORARY TABLE tt AS SELECT id, v FROM o
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 059932f3 s2 SELECT * FROM tt ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.tt
+# v long(11) charset 63 from test.tt
+  = id | v
+  1 | 11
+  2 | 21
+  3 | 31
+  4 | 40
+  rows 4
+>>> 3a69ca3f s2 DROP TEMPORARY TABLE tt
+  ok 0
+>>> 80f318b6 s2 COMMIT
+  ok 0
+>>> 4f48e1c3 s2 BEGIN
+  ok 0
+>>> e6867872 s2 INSERT INTO u SELECT 300 + id, v FROM o WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a8cf11d6 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> a698b940 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 209b5ab8 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 841e7283 s2 ROLLBACK
+  ok 0
+>>> 5048e356 s2 BEGIN
+  ok 0
+>>> 56a0e339 s2 INSERT INTO u VALUES (400, (SELECT v FROM o WHERE id = 2))
+  ok 1
+>>> a9cf1369 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> a798bad3 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 219b5c4b s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 831e70f0 s2 ROLLBACK
+  ok 0
+>>> 5148e4e9 s2 BEGIN
+  ok 0
+>>> c4dcd4f0 s2 UPDATE t SET w = (SELECT v FROM o WHERE id = 2) WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a6cf0eb0 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> a898bc66 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 229b5dde s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 861e75a9 s2 ROLLBACK
+  ok 0
+>>> 5248e67c s2 BEGIN
+  ok 0
+>>> 3a4d2ef8 s2 DELETE FROM t WHERE w = (SELECT v FROM o WHERE id = 2)
+  ok 0
+>>> a7cf1043 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> a998bdf9 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 239b5f71 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 851e7416 s2 ROLLBACK
+  ok 0
+>>> 5348e80f s2 BEGIN
+  ok 0
+>>> 30d278be s2 SET @a = (SELECT v FROM o WHERE id = 2)
+  ok 0
+>>> accf1822 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> aa98bf8c s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 249b6104 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 881e78cf s2 ROLLBACK
+  ok 0
+>>> 5448e9a2 s2 BEGIN
+  ok 0
+>>> 441c862e s2 SELECT v INTO @a FROM o WHERE id = 2
+  ok 1
+>>> adcf19b5 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> ab98c11f s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 259b6297 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 871e773c s2 ROLLBACK
+  ok 0
+>>> 5548eb35 s2 BEGIN
+  ok 0
+>>> 1dec0fa5 s2 DO (SELECT v FROM o WHERE id = 2)
+  ok 0
+>>> aacf14fc s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> ac98c2b2 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 269b642a s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 8a1e7bf5 s2 ROLLBACK
+  ok 0
+>>> 5648ecc8 s2 BEGIN
+  ok 0
+>>> a9997d52 s2 SELECT (SELECT v FROM o WHERE id = 2)
+# (SELECT v FROM o WHERE id = 2) long(11) charset 63 binary
+  = (SELECT v FROM o WHERE id = 2)
+  22
+  rows 1
+>>> abcf168f s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> ad98c445 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 279b65bd s3 UPDATE o SET v = v + 1 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 891e7a62 s2 ROLLBACK
+  ok 0
+>>> 5748ee5b s2 BEGIN
+  ok 0
+>>> 3f21eeb7 s2 SAVEPOINT a
+  ok 0
+>>> c73629c1 s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  105
+  rows 1
+>>> 3fae3785 s1 UPDATE o SET v = v + 100
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> c4362508 s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  105
+  rows 1
+>>> bf9b4bdb s2 ROLLBACK TO a
+  ok 0
+>>> c536269b s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  505
+  rows 1
+>>> 81f31a49 s2 COMMIT
+  ok 0
+>>> b99884cb s1 DROP TABLE o, t, u, f
+  ok 0
+>>> f15dab4b s1 CREATE TABLE o (id INT PRIMARY KEY, v INT, KEY v (v))
+  ok 0
+>>> f993fa8c s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> df4e6d31 s1 CREATE TABLE t (id INT PRIMARY KEY, w INT)
+  ok 0
+>>> 2d92e6d9 s1 INSERT INTO t VALUES (1, 0), (2, 0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> dc63cc8a s1 CREATE TABLE u (id INT PRIMARY KEY, w INT)
+  ok 0
+>>> 58caa52c s1 CREATE TABLE f (id INT PRIMARY KEY, b TEXT, FULLTEXT KEY b (b))
+  ok 0
+>>> 70ffad19 s1 INSERT INTO f VALUES (1, 'apple tree'), (2, 'cherry tree'), (3, 'nothing')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9a9bfedc s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 4adbb90f s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> c2bbb189 s2 BEGIN
+  ok 0
+>>> 5b9b54f7 s2 SELECT COUNT(*) FROM o, f
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  9
+  rows 1
+>>> 91851b6a s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 39c50f3e s1 INSERT INTO o VALUES (4, 40)
+  ok 1
+>>> d3f5de4a s1 DELETE FROM f WHERE id = 1
+  ok 1
+>>> 3830e327 s1 INSERT INTO f VALUES (4, 'apple pie')
+  ok 1
+>>> 582889c4 s2 REPLACE INTO u SELECT id, v FROM o WHERE v > 15
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d236a1d6 s2 INSERT IGNORE INTO u SELECT 50 + id, v FROM o
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 22b7cca4 s2 INSERT INTO u SELECT id, v FROM o ON DUPLICATE KEY UPDATE w = u.w + o.v
+  ok 7 Records: 4  Duplicates: 3  Warnings: 0
+>>> e9a40ace s2 INSERT INTO u VALUES (90, 1) ON DUPLICATE KEY UPDATE w = (SELECT MAX(v) FROM o)
+  ok 1
+>>> 238a8d8a s2 INSERT INTO u SELECT 100 + a.id, b.n FROM o a, (SELECT COUNT(*) AS n FROM o) b
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> d42a376b s2 INSERT INTO u WITH c AS (SELECT id, v FROM o WHERE v < 25) SELECT 200 + id, v FROM c
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 19cc0c86 s2 UPDATE t JOIN (SELECT MAX(v) AS m FROM o) x SET w = m
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 64687549 s2 UPDATE t SET w = w + (SELECT COUNT(*) FROM o WHERE v > t.id * 11)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> fa597ac6 s2 DELETE t FROM t JOIN o ON o.id = t.id WHERE o.v = 11
+  ok 1
+>>> 35a2ec59 s2 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# w long(11) charset 63 from test.u
+  = id | w
+  1 | 11
+  2 | 42
+  3 | 62
+  4 | 80
+  51 | 11
+  52 | 21
+  53 | 31
+  54 | 40
+  90 | 1
+  101 | 4
+  102 | 4
+  103 | 4
+  104 | 4
+  201 | 11
+  202 | 21
+  rows 15
+>>> 14548296 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | w
+  2 | 42
+  rows 1
+>>> ca362e7a s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  103
+  rows 1
+>>> 1f4b99f4 s2 SELECT SUM(v) INTO @s FROM o
+  ok 1
+>>> eca253b2 s2 SELECT @s
+# @s newdecimal(67,30) charset 63 binary
+  = @s
+  103
+  rows 1
+>>> 1ead9ea0 s2 SET @s = (SELECT SUM(v) FROM o)
+  ok 0
+>>> eda25545 s2 SELECT @s
+# @s newdecimal(67,30) charset 63 binary
+  = @s
+  103
+  rows 1
+>>> 4b32c8b5 s2 CREATE TEMPORARY TABLE tt AS SELECT id, v FROM o
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 04993160 s2 SELECT * FROM tt ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.tt
+# v long(11) charset 63 from test.tt
+  = id | v
+  1 | 11
+  2 | 21
+  3 | 31
+  4 | 40
+  rows 4
+>>> 3969c8ac s2 DROP TEMPORARY TABLE tt
+  ok 0
+>>> 7ef31590 s2 COMMIT
+  ok 0
+>>> c1bbaff6 s2 BEGIN
+  ok 0
+>>> e7867a05 s2 INSERT INTO u SELECT 300 + id, v FROM o WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b0cf1e6e s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> ae98c5d8 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 189b4e20 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8c1e7f1b s2 ROLLBACK
+  ok 0
+>>> c0bbae63 s2 BEGIN
+  ok 0
+>>> 55a0e1a6 s2 INSERT INTO u VALUES (400, (SELECT v FROM o WHERE id = 2))
+  ok 1
+>>> b1cf2001 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> af98c76b s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 199b4fb3 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 8b1e7d88 s2 ROLLBACK
+  ok 0
+>>> bfbbacd0 s2 BEGIN
+  ok 0
+>>> c5dcd683 s2 UPDATE t SET w = (SELECT v FROM o WHERE id = 2) WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a9fb751b s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> b86e3359 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 629295a1 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 28eb7e40 s2 ROLLBACK
+  ok 0
+>>> c6bbb7d5 s2 BEGIN
+  ok 0
+>>> 3b4d308b s2 DELETE FROM t WHERE w = (SELECT v FROM o WHERE id = 2)
+  ok 0
+>>> a8fb7388 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> b76e31c6 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6192940e s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 29eb7fd3 s2 ROLLBACK
+  ok 0
+>>> c5bbb642 s2 BEGIN
+  ok 0
+>>> 31d27a51 s2 SET @a = (SELECT v FROM o WHERE id = 2)
+  ok 0
+>>> abfb7841 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> b66e3033 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6092927b s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 2aeb8166 s2 ROLLBACK
+  ok 0
+>>> c4bbb4af s2 BEGIN
+  ok 0
+>>> 451c87c1 s2 SELECT v INTO @a FROM o WHERE id = 2
+  ok 1
+>>> aafb76ae s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> b56e2ea0 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5f9290e8 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2beb82f9 s2 ROLLBACK
+  ok 0
+>>> c3bbb31c s2 BEGIN
+  ok 0
+>>> 1cec0e12 s2 DO (SELECT v FROM o WHERE id = 2)
+  ok 0
+>>> adfb7b67 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> bc6e39a5 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 66929bed s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 2ceb848c s2 ROLLBACK
+  ok 0
+>>> cabbbe21 s2 BEGIN
+  ok 0
+>>> aa997ee5 s2 SELECT (SELECT v FROM o WHERE id = 2)
+# (SELECT v FROM o WHERE id = 2) long(11) charset 63 binary
+  = (SELECT v FROM o WHERE id = 2)
+  24
+  rows 1
+>>> acfb79d4 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> bb6e3812 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 65929a5a s3 UPDATE o SET v = v + 1 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2deb861f s2 ROLLBACK
+  ok 0
+>>> c9bbbc8e s2 BEGIN
+  ok 0
+>>> 3e21ed24 s2 SAVEPOINT a
+  ok 0
+>>> cb36300d s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  107
+  rows 1
+>>> 3eae35f2 s1 UPDATE o SET v = v + 100
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> c8362b54 s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  507
+  rows 1
+>>> be9b4a48 s2 ROLLBACK TO a
+  ok 0
+>>> c9362ce7 s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  507
+  rows 1
+>>> 7ff31723 s2 COMMIT
+  ok 0
+>>> b8988338 s1 DROP TABLE o, t, u, f
+  ok 0
+>>> f25dacde s1 CREATE TABLE o (id INT PRIMARY KEY, v INT, KEY v (v))
+  ok 0
+>>> fc93ff45 s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> dc4e6878 s1 CREATE TABLE t (id INT PRIMARY KEY, w INT)
+  ok 0
+>>> 2a92e220 s1 INSERT INTO t VALUES (1, 0), (2, 0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> db63caf7 s1 CREATE TABLE u (id INT PRIMARY KEY, w INT)
+  ok 0
+>>> 5bcaa9e5 s1 CREATE TABLE f (id INT PRIMARY KEY, b TEXT, FULLTEXT KEY b (b))
+  ok 0
+>>> 6dffa860 s1 INSERT INTO f VALUES (1, 'apple tree'), (2, 'cherry tree'), (3, 'nothing')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 121682e5 s1 SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> d1affa12 s2 SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> c8bdf992 s2 BEGIN
+  ok 0
+>>> e486754c s2 INSERT INTO u SELECT 300 + id, v FROM o WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> affb7e8d s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> ba6e367f s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 649298c7 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 2eeb87b2 s2 ROLLBACK
+  ok 0
+>>> c9bdfb25 s2 BEGIN
+  ok 0
+>>> 54a0e013 s2 INSERT INTO u VALUES (400, (SELECT v FROM o WHERE id = 2))
+  ok 1
+>>> aefb7cfa s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> b96e34ec s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 63929734 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 2feb8945 s2 ROLLBACK
+  ok 0
+>>> c6bdf66c s2 BEGIN
+  ok 0
+>>> c6dcd816 s2 UPDATE t SET w = (SELECT v FROM o WHERE id = 2) WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a1fb6883 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> c06e3ff1 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 5a928909 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 30eb8ad8 s2 ROLLBACK
+  ok 0
+>>> c7bdf7ff s2 BEGIN
+  ok 0
+>>> 3c4d321e s2 DELETE FROM t WHERE w = (SELECT v FROM o WHERE id = 2)
+  ok 0
+>>> a0fb66f0 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> bf6e3e5e s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 59928776 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 31eb8c6b s2 ROLLBACK
+  ok 0
+>>> c4bdf346 s2 BEGIN
+  ok 0
+>>> 2ed27598 s2 SET @a = (SELECT v FROM o WHERE id = 2)
+  ok 0
+>>> 17f3d380 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> be707b62 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6894ddaa s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> baf31fdb s2 ROLLBACK
+  ok 0
+>>> c5bdf4d9 s2 BEGIN
+  ok 0
+>>> 421c8308 s2 SELECT v INTO @a FROM o WHERE id = 2
+  ok 1
+>>> 18f3d513 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> bf707cf5 s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6994df3d s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> b9f31e48 s2 ROLLBACK
+  ok 0
+>>> c2bdf020 s2 BEGIN
+  ok 0
+>>> 1bec0c7f s2 DO (SELECT v FROM o WHERE id = 2)
+  ok 0
+>>> 19f3d6a6 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> bc70783c s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6694da84 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> bcf32301 s2 ROLLBACK
+  ok 0
+>>> c3bdf1b3 s2 BEGIN
+  ok 0
+>>> a7997a2c s2 SELECT (SELECT v FROM o WHERE id = 2)
+# (SELECT v FROM o WHERE id = 2) long(11) charset 63 binary
+  = (SELECT v FROM o WHERE id = 2)
+  20
+  rows 1
+>>> 1af3d839 s3 SET innodb_lock_wait_timeout = 1
+  ok 0
+>>> bd7079cf s3 UPDATE o SET v = v + 0, id = id WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> 6794dc17 s3 UPDATE o SET v = v + 1 WHERE id = 2
+  error 1205 HY000 Lock wait timeout exceeded; try restarting transaction
+>>> bbf3216e s2 ROLLBACK
+  ok 0
+>>> bb9887f1 s1 DROP TABLE o, t, u, f
+  ok 0
+>>> 32c8ae25 s1 CREATE TABLE p (id INT NOT NULL, v INT, KEY id (id)) PARTITION BY RANGE (id) (PARTITION p0 VALUES LE
+  ok 0
+>>> 780b086b s1 CREATE TABLE o (id INT NOT NULL, v INT, KEY id (id))
+  ok 0
+>>> 2937ad42 s1 INSERT INTO p VALUES (1, 1), (2, 1), (200, 1)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5e8afa76 s1 INSERT INTO o VALUES (11, 2), (12, 2), (13, 2), (14, 2)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> e4e20ec2 s1 ALTER TABLE p EXCHANGE PARTITION p0 WITH TABLE o
+  ok 0
+>>> c3f6b1ac s1 INSERT INTO o VALUES (3, 3), (4, 3), (5, 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a55e5531 s1 INSERT INTO p VALUES (50, 3), (51, 3), (52, 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 33b86ba4 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null multiple_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  11 | 2
+  12 | 2
+  13 | 2
+  14 | 2
+  50 | 3
+  51 | 3
+  52 | 3
+  200 | 1
+  rows 8
+>>> 851f1ec5 s1 SELECT * FROM o ORDER BY id
+# id long(11) charset 63 not_null multiple_key no_default_value part_key from test.o
+# v long(11) charset 63 from test.o
+  = id | v
+  1 | 1
+  2 | 1
+  3 | 3
+  4 | 3
+  5 | 3
+  rows 5
+>>> 95de4c53 s1 INSERT INTO o VALUES (500, 9)
+  ok 1
+>>> e5e21055 s1 ALTER TABLE p EXCHANGE PARTITION p0 WITH TABLE o
+  error 1737 HY000 Found a row that does not match the partition
+>>> 93e8eb69 s1 ALTER TABLE p EXCHANGE PARTITION p0 WITH TABLE o WITHOUT VALIDATION
+  ok 0
+>>> 227d2de2 s1 SELECT * FROM p WHERE id = 500
+# id long(11) charset 63 not_null multiple_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  rows 0
+>>> 5c16e470 s1 SELECT COUNT(*) FROM p
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  7
+  rows 1
+>>> c50d3cbd s1 ALTER TABLE p REORGANIZE PARTITION p0, p1 INTO (PARTITION r VALUES LESS THAN MAXVALUE)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 34b86d37 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null multiple_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 1
+  2 | 1
+  3 | 3
+  4 | 3
+  5 | 3
+  200 | 1
+  500 | 9
+  rows 7
+>>> e72fda42 s1 DROP TABLE p, o
+  ok 0
+>>> 8291bb3e s1 CREATE TABLE p (id INT NOT NULL, v INT, PRIMARY KEY (id)) PARTITION BY RANGE (id) (PARTITION p0 VALU
+  ok 0
+>>> 2a732c26 s1 CREATE TABLE o (id INT NOT NULL, v INT, PRIMARY KEY (id))
+  ok 0
+>>> 2a37aed5 s1 INSERT INTO p VALUES (1, 1), (2, 1), (200, 1)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5f8afc09 s1 INSERT INTO o VALUES (11, 2), (12, 2), (13, 2), (14, 2)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> e2e20b9c s1 ALTER TABLE p EXCHANGE PARTITION p0 WITH TABLE o
+  ok 0
+>>> c4f6b33f s1 INSERT INTO o VALUES (3, 3), (4, 3), (5, 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a45e539e s1 INSERT INTO p VALUES (50, 3), (51, 3), (52, 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 35b86eca s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  11 | 2
+  12 | 2
+  13 | 2
+  14 | 2
+  50 | 3
+  51 | 3
+  52 | 3
+  200 | 1
+  rows 8
+>>> 841f1d32 s1 SELECT * FROM o ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# v long(11) charset 63 from test.o
+  = id | v
+  1 | 1
+  2 | 1
+  3 | 3
+  4 | 3
+  5 | 3
+  rows 5
+>>> 94de4ac0 s1 INSERT INTO o VALUES (500, 9)
+  ok 1
+>>> e3e20d2f s1 ALTER TABLE p EXCHANGE PARTITION p0 WITH TABLE o
+  error 1737 HY000 Found a row that does not match the partition
+>>> 92e8e9d6 s1 ALTER TABLE p EXCHANGE PARTITION p0 WITH TABLE o WITHOUT VALIDATION
+  ok 0
+>>> 237d2f75 s1 SELECT * FROM p WHERE id = 500
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  rows 0
+>>> 5d16e603 s1 SELECT COUNT(*) FROM p
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  7
+  rows 1
+>>> c40d3b2a s1 ALTER TABLE p REORGANIZE PARTITION p0, p1 INTO (PARTITION r VALUES LESS THAN MAXVALUE)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 36b8705d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# v long(11) charset 63 from test.p
+  = id | v
+  1 | 1
+  2 | 1
+  3 | 3
+  4 | 3
+  5 | 3
+  200 | 1
+  500 | 9
+  rows 7
+>>> e82fdbd5 s1 DROP TABLE p, o
+  ok 0
+>>> e0aca686 s1 CREATE TABLE p (id INT PRIMARY KEY, a INT) PARTITION BY HASH (id) PARTITIONS 4
+  ok 0
+>>> 25daa7fb s1 INSERT INTO p VALUES (1, 1), (2, 2), (3, 3), (4, 4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 68971b5f s1 UPDATE p SET id = id + 1 ORDER BY id DESC
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 2fb86558 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+  = id | a
+  2 | 1
+  3 | 2
+  4 | 3
+  5 | 4
+  rows 4
+>>> a848b9c8 s1 UPDATE p x JOIN p y ON x.id = y.id SET x.id = 9, y.a = 1
+  error 1706 HY000 Primary key/partition key update is not allowed since the table is updated both as 'x' and 'y'.
+>>> 0910fb29 s1 UPDATE p SET id = id * 10
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 30b866eb s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# a long(11) charset 63 from test.p
+  = id | a
+  20 | 1
+  30 | 2
+  40 | 3
+  50 | 4
+  rows 4
+>>> a8db2875 s1 DROP TABLE p
+  ok 0
