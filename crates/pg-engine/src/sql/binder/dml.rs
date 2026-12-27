@@ -183,7 +183,7 @@ impl Binder<'_, '_> {
                                     // (Under the index column's collation: index_recheck_constraint.)
                                     let ty = keys[i].ty();
                                     let side = |c: usize| match ty.collatable() {
-                                        true => Expr::Collate(Box::new(Expr::Col(c, ty.clone())), key_collation(t, &ix.columns[i], &keys[i]), -1),
+                                        true => Expr::Collate(Box::new(Expr::Col(c, ty.clone())), exclusion_collation(t, &ix, &ix.columns[i], &keys[i]), -1),
                                         false => Expr::Col(c, ty.clone()),
                                     };
                                     // (Its operator class's operator, whatever one of that name the
@@ -4020,7 +4020,12 @@ pub(crate) fn column_key_colls(
 /// as a btree's (inner None: by their bytes). None: they may not.
 pub(crate) fn equality_keys(cat: &crate::catalog::Catalog, t: &Table, ix: &crate::catalog::Index, keys: &[Expr]) -> Vec<Option<Option<crate::storage::keys::KeyColl>>> {
     let mut as_btree = crate::catalog::Index { method: "btree".into(), ..ix.clone() };
-    as_btree.columns.iter_mut().for_each(|c| c.opclass = 0);
+    for (c, k) in as_btree.columns.iter_mut().zip(keys) {
+        c.opclass = 0;
+        if k.ty().collatable() {
+            c.collation = Some(exclusion_collation(t, ix, c, k));
+        }
+    }
     let colls = key_colls(cat, t, &as_btree, keys);
     keys.iter()
         .enumerate()
@@ -4035,6 +4040,16 @@ pub(crate) fn equality_keys(cat: &crate::catalog::Catalog, t: &Table, ix: &crate
 /// The collation of index column `c`, whose key is `k`: its COLLATE, else what the key derives.
 fn key_collation(t: &Table, c: &crate::catalog::IndexColumn, k: &Expr) -> String {
     c.collation.clone().or_else(|| expr_collation(t, k)).unwrap_or_else(|| "default".into())
+}
+
+/// The collation an exclusion constraint of index `ix` compares its column `c`, whose key is `k`, under. SP-GiST's: by
+/// bytes, as spg_text_leaf_consistent finds text's `=` (strategy 3) whatever the column's collation is, so that `A` and `a`
+/// go together under one that takes them for equal.
+fn exclusion_collation(t: &Table, ix: &crate::catalog::Index, c: &crate::catalog::IndexColumn, k: &Expr) -> String {
+    match ix.method.as_str() {
+        "spgist" => "C".into(),
+        _ => key_collation(t, c, k),
+    }
 }
 
 /// Whether two values of index column `c` (key `k`) are equal exactly when they are keyed as the
