@@ -100,6 +100,36 @@ pub(crate) struct Piece {
     pub cmd: char,
 }
 
+/// The statement's WITH, which came into the action's `plan` with its rows, around the whole of it: what it writes and
+/// nothing reads is written after the action has (ExecPostprocessPlan), not once the action has read its rows.
+fn with_around(plan: &mut Plan) {
+    fn out(p: &mut Plan) -> Option<Plan> {
+        for input in crate::sql::explain::plan_inputs_mut(p) {
+            if !input.modifies() {
+                continue;
+            }
+            let i = Arc::make_mut(input);
+            if matches!(i, Plan::With { ctes, .. } if ctes.iter().any(|c| c.1.modifies())) {
+                let mut with = std::mem::replace(i, Plan::One);
+                if let Plan::With { body, .. } = &mut with {
+                    *i = Arc::try_unwrap(std::mem::replace(body, Arc::new(Plan::One))).unwrap_or_else(|b| (*b).clone());
+                }
+                return Some(with);
+            }
+            if let Some(with) = out(i) {
+                return Some(with);
+            }
+        }
+        None
+    }
+    if let Some(mut with) = out(plan) {
+        if let Plan::With { body, .. } = &mut with {
+            *body = Arc::new(std::mem::replace(plan, Plan::One));
+        }
+        *plan = with;
+    }
+}
+
 /// The FROM item standing for the statement's rows.
 fn marker() -> Node {
     ast::mk(NodeEnum::RangeVar(pb::RangeVar {
@@ -1094,6 +1124,9 @@ impl Binder<'_, '_> {
                 code::FEATURE_NOT_SUPPORTED,
                 "WITH cannot be used in a query that is rewritten by rules into multiple queries",
             ));
+        }
+        if modifying_with {
+            pieces.iter_mut().filter(|p| p.cmd != 'n').for_each(|p| with_around(&mut p.plan));
         }
         Ok(Some(pieces))
     }

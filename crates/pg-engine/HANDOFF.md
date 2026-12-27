@@ -42467,6 +42467,12 @@ Golden a365_set_functions.
 - Random sub-selects with outer joins in each other, two to four deep, with such expressions at every level: 28 of 14,400 gave other rows than 18.6, none now.
 Golden a365_nulled_columns.
 
+## A WITH that writes, beside a rule's action (agent 365, cand/a365-57, 2026-12-27)
+
+- **What a statement's WITH writes and nothing reads is written after the rule's action has**, as after a plain statement (ExecPostprocessPlan): it came into the action with the statement's rows, and ran once these were read to their end, before the action's own writes. Of two updates of one row the WITH's was kept, and
+  the statement said it changed none. `with_around` (`rules.rs`) puts it around the whole action.
+Golden a365_with_and_rules.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:
