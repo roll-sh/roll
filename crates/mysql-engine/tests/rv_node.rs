@@ -424,6 +424,33 @@ async fn n16_columns_of_views_of_views() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Many short columns that name one large one: read, changed, and made into views in turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n17_many_columns_of_one_large_one() {
+    let node = Node::start().await;
+    let mut s = node.session(Some("test")).await;
+    let case = |n: usize| format!("CASE {} ELSE 0 END", (0..n).map(|i| format!("WHEN n = {i} THEN {i}")).collect::<Vec<_>>().join(" "));
+    run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, n INT, k INT); INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)").await;
+    let mut wrong = Vec::new();
+    for whens in [300, 1_300, 6_000] {
+        let said = run(&mut s, &format!("DROP VIEW IF EXISTS b, m, o; CREATE VIEW b AS SELECT id, k, {} AS a FROM t", case(whens))).await;
+        println!("{whens} WHENs: {said}");
+        let of = |view: &str| format!("SELECT id, k, {} FROM {view}", (0..1_000).map(|i| format!("a AS a{i}")).collect::<Vec<_>>().join(", "));
+        for q in [
+            of("b"), format!("CREATE VIEW m AS {}", of("b")), "SELECT * FROM m".into(), "SELECT id FROM m WHERE k = 1".into(), "UPDATE m SET k = 5 WHERE id = 1".into(), "UPDATE m SET k = a7 WHERE a3 > 0".into(), "DELETE FROM m WHERE a1 + a2 + a3 < 0".into(),
+            "SELECT * FROM m x JOIN m y USING (id)".into(), "SELECT * FROM m x NATURAL JOIN m y".into(), format!("SELECT {} FROM b", vec!["a"; 3_000].join(" + a * ")), format!("SELECT id FROM b WHERE {}", vec!["a <> 5"; 3_000].join(" AND ")), format!("CREATE VIEW o AS SELECT id, {} AS a FROM b", vec!["a"; 200].join(" + ")), "SELECT a FROM o".into(), format!("SELECT {} FROM (SELECT a, id FROM b) d", vec!["d.a"; 2_000].join(", ")),
+            format!("SELECT a, COUNT(*) FROM b GROUP BY a HAVING {}", vec!["a >= 0"; 2_000].join(" AND ")), format!("UPDATE b SET {} WHERE id = 1", vec!["k = a"; 1].join(", ")), format!("SELECT (SELECT {}) FROM b", vec!["a"; 2_000].join(" + ")),
+        ] {
+            let began = Instant::now();
+            let (most, counted, said) = peak(&node, &q).await;
+            if most > MOST || began.elapsed() > Duration::from_secs(10) {
+                wrong.push(format!("{whens} WHENs: {}: {most} MB, {counted} of them counted, in {:.1?}: {said}", q.chars().take(80).collect::<String>(), began.elapsed()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n11_query_expansion() {
     let node = Arc::new(Node::start().await);
