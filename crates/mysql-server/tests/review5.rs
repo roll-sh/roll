@@ -410,7 +410,8 @@ fn cpu() -> u64 {
     (of[11].parse::<u64>().unwrap() + of[12].parse::<u64>().unwrap()) * 10
 }
 
-/// As many connections as a database may have wait for their turn, for five bytes each: what that costs the node.
+/// As many connections as a database may have wait for their turn, for 9 KB each (less doesn't get in line), behind one whose
+/// statement runs: what that costs the node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_that_wait_for_their_turn_cost_next_to_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -418,6 +419,12 @@ async fn many_that_wait_for_their_turn_cost_next_to_nothing() {
     let addr = node(&memory, Duration::from_secs(60), dir.path()).await;
     let mut other = Client::connect(addr, "app.my-2").await;
     let mut took = vec![];
+    let mut first = Client::connect(addr, "app.my-1").await;
+    first.command(&[b"\x03SELECT SLEEP(25), LENGTH('", &vec![b'x'; 16 * MB - 200][..], b"')"].concat()).await;
+    let mut second = Client::connect(addr, "app.my-1").await;
+    second.command(&[b"\x03SELECT SLEEP(25), LENGTH('", &vec![b'x'; 7 * MB + 900_000][..], b"')"].concat()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let said = [&[0u8, 0, 2, 0, 3][..], &[b'x'; 9000]].concat();
     for clients in [150, 850] {
         let mut stay = vec![];
         for _ in 0..clients {
@@ -426,9 +433,8 @@ async fn many_that_wait_for_their_turn_cost_next_to_nothing() {
         let (idle, began) = (cpu(), std::time::Instant::now());
         tokio::time::sleep(Duration::from_secs(1)).await;
         let idle = (cpu() - idle) as f64 / began.elapsed().as_millis() as f64;
-        for (n, c) in stay.iter_mut().enumerate() {
-            let says: &[u8] = if n == 0 { &[0xff, 0xff, 0xff, 0, 3] } else { &[0, 0, 2, 0, 3] };
-            tokio::io::AsyncWriteExt::write_all(&mut c.io, says).await.unwrap();
+        for c in &mut stay {
+            tokio::io::AsyncWriteExt::write_all(&mut c.io, &said).await.unwrap();
         }
         let (busy, began, mut slowest) = (cpu(), std::time::Instant::now(), Duration::ZERO);
         while began.elapsed() < Duration::from_secs(6) {
@@ -437,10 +443,136 @@ async fn many_that_wait_for_their_turn_cost_next_to_nothing() {
             slowest = slowest.max(asked.elapsed());
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // They do wait: one more of the same is held up too.
+        let mut last = Client::connect(addr, "app.my-1").await;
+        let waits = tokio::time::timeout(Duration::from_secs(1), last.query(&format!("SELECT LENGTH('{}')", "x".repeat(100 << 10)))).await.is_err();
+        assert!(waits, "nobody waits, so this measures nothing");
         took.push((clients, idle, (cpu() - busy) as f64 / began.elapsed().as_millis() as f64, slowest));
         drop(stay);
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     println!("connections, cores while they are silent, cores while they wait, another customer's slowest SELECT: {took:#?}");
     assert!(took.iter().all(|t| t.2 < 0.3), "{took:?}");
+}
+
+/// Half of `says` bytes or so arrive at once, and then nothing: `(clients, arrive)`.
+async fn half_sent(addr: std::net::SocketAddr, clients: usize, arrive: usize) -> Vec<Client> {
+    let mut stay = vec![];
+    for _ in 0..clients {
+        let mut c = Client::connect(addr, "app.my-1").await;
+        tokio::io::AsyncWriteExt::write_all(&mut c.io, &[&[0xf0, 0xff, 0xff, 0, 3][..], &vec![b'x'; arrive]].concat()).await.unwrap();
+        stay.push(c);
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stay
+}
+
+/// Two uploads whose line broke in the middle: the others' large commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_that_broke_off_dont_hold_up_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = eight();
+    let addr = node(&memory, Duration::from_secs(60), dir.path()).await;
+    let mut own = Client::connect(addr, "app.my-1").await;
+    own.query("SELECT 1").await.unwrap();
+    let _stay = half_sent(addr, 2, 13 * MB).await;
+    let mut took = vec![];
+    for _ in 0..2 {
+        let began = std::time::Instant::now();
+        own.query(&format!("SELECT LENGTH('{}')", "x".repeat(100 << 10))).await.unwrap();
+        took.push(began.elapsed());
+    }
+    println!("beside 2 that stopped after 13 MB ({} MB counted), 100 KB took {took:?}", memory.held() / MB);
+    assert!(took.iter().all(|t| *t < Duration::from_secs(2)), "{took:?}");
+}
+
+/// Many of them: what is left for statements.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_that_broke_off_and_the_databases_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = eight();
+    let addr = node(&memory, Duration::from_secs(60), dir.path()).await;
+    let (mut own, mut other) = (Client::connect(addr, "app.my-1").await, Client::connect(addr, "app.my-2").await);
+    own.query("SELECT 1").await.unwrap();
+    let _stay = half_sent(addr, 8, 15 * MB).await;
+    let mut said = vec![];
+    for at in 0..3 {
+        let began = std::time::Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(18), own.query("SELECT LENGTH(REPEAT('x', 3000000))")).await;
+        said.push((at, memory.held() / MB, r, began.elapsed()));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    other.query("SELECT LENGTH(REPEAT('x', 3000000))").await.unwrap();
+    println!("beside 8 that stopped after 15 MB: MB counted, a SELECT that needs 3 MB: {said:#?}");
+    assert!(said.iter().all(|s| matches!(s.2, Ok(Ok(_)))), "{said:?}");
+}
+
+/// 16 MB over a line of 1.3 MB/s, beside clients that never stop sending 1 MB; then eight such lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_but_steady_sender_gets_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = eight();
+    let addr = node(&memory, Duration::from_secs(60), dir.path()).await;
+    let slow = move |n: u8| async move {
+        let mut c = Client::connect(addr, "app.my-1").await;
+        let text = [b"\x03SELECT LENGTH('", &vec![b'x'; 15 * MB][..], b"')"].concat();
+        let sent = [&(text.len() as u32).to_le_bytes()[..3], &[0], &text[..]].concat();
+        let began = std::time::Instant::now();
+        for piece in sent.chunks(128 << 10) {
+            if tokio::io::AsyncWriteExt::write_all(&mut c.io, piece).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(95)).await;
+        }
+        c.seq = 1;
+        let said = tokio::time::timeout(Duration::from_secs(18), c.recv()).await.ok().flatten();
+        (n, said.map(|p| if p[0] == 0xff { Err(error(&p)) } else { Ok(()) }), began.elapsed())
+    };
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let others: Vec<_> = (0..8).map(|_| {
+        let over = over.clone();
+        tokio::spawn(async move {
+            let mut c = Client::connect(addr, "app.my-1").await;
+            let sql = format!("SELECT LENGTH('{}')", "x".repeat(MB));
+            let (mut n, mut slowest) = (0, Duration::ZERO);
+            while !over.load(SeqCst) {
+                let began = std::time::Instant::now();
+                c.query(&sql).await.unwrap();
+                (n, slowest) = (n + 1, slowest.max(began.elapsed()));
+            }
+            (n, slowest)
+        })
+    }).collect();
+    let one = slow(0).await;
+    over.store(true, SeqCst);
+    let mut beside = vec![];
+    for t in others {
+        beside.push(t.await.unwrap());
+    }
+    println!("one slow sender: {one:?}; beside it (commands, the slowest): {beside:?}");
+    let mut eight = vec![];
+    for t in (1..=8).map(|n| tokio::spawn(slow(n))).collect::<Vec<_>>() {
+        eight.push(t.await.unwrap());
+    }
+    println!("eight slow senders, 120 MB where there are 96: {eight:#?}");
+    assert!(matches!(one.1, Some(Ok(()))) && beside.iter().all(|b| b.1 < Duration::from_secs(3)), "{one:?} {beside:?}");
+}
+
+/// How long a client is kept that sent 15 of 16 MB at once and then nothing more. (The clock runs ahead while all wait.)
+#[tokio::test(start_paused = true)]
+async fn a_client_that_fell_silent_in_a_packet_isnt_kept_for_long() {
+    let s = server(Config { memory: eight(), ..quick() }, None).await;
+    let (client, theirs) = tokio::io::duplex(MB);
+    let node = s.node.clone();
+    let over = tokio::spawn(async move {
+        let (io, resume) = node.accept(Box::new(theirs), "10.1.2.3:1000".parse().unwrap(), None).await.unwrap();
+        node.serve(io, resume, Default::default()).await;
+        tokio::time::Instant::now()
+    });
+    let mut c = Client::with(client, CAPS, "app.my-1", None).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut c.io, &[&[0xf0, 0xff, 0xff, 0, 3][..], &vec![b'x'; 15 * MB]].concat()).await.unwrap();
+    let silent = tokio::time::Instant::now();
+    let kept = over.await.unwrap() - silent;
+    println!("silent after 15 of 16 MB: kept for {kept:?}");
+    assert!(kept <= Duration::from_secs(150), "{kept:?}");
 }
