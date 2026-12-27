@@ -8,9 +8,10 @@ use crate::scratch::{BLOCK, Scratch};
 use budget::{Budget, Share, Who};
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use mysql_proto::auth::Secret;
+use mysql_engine::{LoginRecord, Verifier};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,7 +55,7 @@ pub struct Config {
     pub asleep: Share,
     /// Bytes of the node's disk for open cursors' rows.
     pub cursors: Share,
-    /// Connections, awake or asleep. (Besides, a user has a limit of its own: `Account::max_connections`.)
+    /// Connections, awake or asleep. (Besides, a database and an account have limits of their own.)
     pub connections: Share,
     /// Where the file they are in goes (it has no name, and ends with the process).
     pub scratch: PathBuf,
@@ -86,23 +87,48 @@ impl Default for Config {
     }
 }
 
-/// A database's user, as the control plane keeps it.
-#[derive(Clone, Debug)]
-pub struct Account {
-    pub secret: Secret,
-    pub read_only: bool,
+/// What the control plane knows of a user's name in a database.
+#[derive(Clone, Debug, Default)]
+pub struct Known {
+    /// The accounts of that name, one a host: the API's user (at `%`), and those made in SQL. Empty when
+    /// there is no such user, no such database, or it is deleted.
+    pub logins: Vec<LoginRecord>,
     /// The database and whoever pays for it: all of theirs share an owner's part of the node. `None`:
     /// it is its own.
     pub who: Option<Who>,
-    /// Connections its database may have on one node.
+    /// Connections the database may have on one node.
     pub max_connections: u32,
+}
+
+/// The one of them that a client logs in as.
+pub(crate) struct Account {
+    pub host: String,
+    pub id: u64,
+    pub verifier: [u8; 32],
+    /// Connections it may have itself; 0: as many as the database.
+    pub most: u32,
+    pub who: Option<Who>,
+    pub max_connections: u32,
+}
+
+impl Known {
+    /// Whom a client from this address logs in as. `None`: nobody, which a client is told as if its
+    /// password were wrong.
+    pub(crate) fn account(self, from: IpAddr, tls: bool) -> Option<Account> {
+        let l = LoginRecord::choose(&self.logins, from)?;
+        let Verifier::Is(verifier) = l.verifier else { return None };
+        if l.locked || l.require_tls && !tls {
+            return None;
+        }
+        Some(Account { host: l.host.clone(), id: l.id, verifier, most: l.max_connections, who: self.who, max_connections: self.max_connections })
+    }
 }
 
 /// The control plane's users.
 pub trait Catalog: Send + Sync + 'static {
-    /// `user` of the database `db`; `None` when there is no such database, no such user, or the
-    /// database is deleted. Asked at every login and every time a session wakes: never cached.
-    fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Account>>>;
+    /// What there is of `user` in the database `db`. Asked at every login and every time a session wakes:
+    /// never cached.
+    fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>>;
 }
 
 /// Which node serves a database: roll's cluster layer in a fleet (`mysql-control`). A node without

@@ -1,6 +1,6 @@
 //! Types of bound expressions: the one place that asks mysql-types' registry of functions.
 
-use crate::plan::{By, Compare, Expr, ExprKind, Function};
+use crate::plan::{By, Compare, Expr, ExprKind, Function, Values};
 use mysql_parser::ast::{self, AggregateFunc, IntervalUnit, TemporalKind};
 use mysql_types::compare::{Comparator, mix};
 use mysql_types::func::{self, Arg, Volatility};
@@ -45,6 +45,16 @@ pub fn truth(kind: ExprKind, nullable: bool) -> Expr {
 
 pub fn charset(name: &str) -> Result<Charset> {
     Charset::by_name(name)
+}
+
+/// A constant that can't be written in the character set of what it is put beside.
+fn lost(e: &Expr, c: Collation) -> bool {
+    match &e.kind {
+        ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !b.is_ascii() && e.ty.charset() != c.charset() && !e.ty.is_binary() && c != Collation::BINARY => {
+            e.ty.charset().convert(b, c.charset()).1
+        }
+        _ => false,
+    }
 }
 
 /// Texts can be joined so (the result has no collation of its own), and not compared: 1267 of two, 1270
@@ -95,7 +105,7 @@ impl Typing<'_> {
             if let Ok(v) = bound.eval(&values, &mut env)
                 && env.warnings.count == 0
             {
-                return Ok(Expr { nullable: v.is_null(), kind: ExprKind::Const(v), ty, strength });
+                return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength });
             }
         }
         Ok(Expr { kind: ExprKind::Call { function: Function(Arc::new(bound)), args }, ty, nullable, strength })
@@ -129,6 +139,9 @@ impl Typing<'_> {
                     _ => return Err(clash(&texts, what)),
                 },
             });
+        }
+        if let Some((c, _)) = found && all.iter().any(|e| lost(e, c)) {
+            return Err(clash(&texts, what));
         }
         Ok(found.map_or(self.env.collation, |c| c.0))
     }
@@ -215,8 +228,36 @@ impl Typing<'_> {
         }
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
         self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
-        let list = list.into_iter().map(|b| self.by(&a, &b, " IN ").map(|by| (b, by))).collect::<Result<_>>()?;
-        Ok(truth(ExprKind::In(Box::new(a), list), nullable))
+        let list: Vec<_> = list.into_iter().map(|b| {
+            // (A list of years is compared by rules of its own.)
+            let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
+            self.by(&a, &b, " IN ").map(|by| (b, by))
+        }).collect::<Result<_>>()?;
+        let values = self.values(&a, &list)?;
+        Ok(truth(ExprKind::In(Box::new(a), list, values), nullable))
+    }
+
+    /// The constants of a long list, when they are all compared alike.
+    fn values(self, a: &Expr, list: &[(Expr, By)]) -> Result<Option<Arc<Values>>> {
+        let alike = |(e, by): &(Expr, By)| {
+            matches!(e.kind, ExprKind::Const(_)) && (matches!(e.ty.kind, Kind::Null) || by.0.by == list[0].1.0.by && crate::exec::hashes(by, &a.ty, &e.ty))
+        };
+        if list.len() < 8 || !list.iter().all(alike) || matches!(list[0].0.ty.kind, Kind::Null) {
+            return Ok(None);
+        }
+        let mut out = Values { by: list[0].1.clone(), keys: Default::default(), null: false };
+        let mut env = self.env.clone();
+        for (e, _) in list {
+            let ExprKind::Const(v) = &e.kind else { unreachable!("just seen") };
+            if v.is_null() {
+                out.null = true;
+                continue;
+            }
+            let mut key = Vec::new();
+            crate::exec::key_part(v, &e.ty, &out.by, &mut env, &mut key)?;
+            out.keys.insert(key);
+        }
+        Ok(Some(Arc::new(out)))
     }
 
     /// `(left…) op ANY or ALL (query)`, whose columns are `right`.
@@ -249,6 +290,7 @@ impl Typing<'_> {
     pub fn unify<'e>(self, all: impl Iterator<Item = &'e Expr>, what: &str) -> Result<Type> {
         let mut types = Vec::new();
         let mut collation: Option<(Collation, Coercibility)> = None;
+        let mut texts = Vec::new();
         for e in all {
             if e.ty.is_string() || matches!(e.ty.kind, Kind::Enum | Kind::Set) {
                 let its = (e.ty.collation, e.strength);
@@ -256,8 +298,12 @@ impl Typing<'_> {
                     None => its,
                     Some(c) => mix(c, its, what)?,
                 });
+                texts.push((its, e));
             }
             types.push(&e.ty);
+        }
+        if let Some((c, _)) = collation && texts.iter().any(|(_, e)| lost(e, c)) {
+            return Err(clash(&texts.iter().map(|t| t.0).collect::<Vec<_>>(), what));
         }
         compare::unify(types, collation.map_or(self.env.collation, |c| c.0)).ok_or_else(|| Error::unsupported("an expression without a type"))
     }

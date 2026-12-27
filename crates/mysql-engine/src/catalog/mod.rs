@@ -9,6 +9,7 @@ pub mod store;
 
 pub use programs::{Event, Kind as ProgramKind, Made, Param, ParamMode, Routine, RowEvent, Schedule, Trigger};
 
+use crate::exec::spill::Kept;
 use mysql_types::{Collation, Error, Kind, Type};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -139,6 +140,9 @@ pub struct Generated {
     /// As the server prints it.
     pub expr: String,
     pub stored: bool,
+    /// The column is a functional index's part: nobody can name it, or sees it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub part: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -270,7 +274,7 @@ pub enum Relation {
     View(View),
     /// A table made for one statement, with its rows: information_schema's.
     #[serde(skip)]
-    Made(Arc<Table>, Arc<Vec<mysql_types::Row>>),
+    Made(Arc<Table>, Arc<Kept>),
 }
 
 const KINDS: [(Kind, &str); 25] = [
@@ -319,6 +323,16 @@ impl Index {
 }
 
 impl Column {
+    /// The value of a part of a functional index: [`Generated::part`].
+    pub fn is_part(&self) -> bool {
+        self.generated.as_ref().is_some_and(|g| g.part)
+    }
+
+    /// The expression of that part.
+    pub fn part(&self) -> Option<&str> {
+        self.generated.as_ref().filter(|g| g.part).map(|g| &*g.expr)
+    }
+
     /// A column of a table made for a moment.
     pub fn plain(id: u32, name: &str, ty: &Type) -> Column {
         Column {
@@ -381,6 +395,16 @@ impl Table {
     }
 
     /// The name the server gives an index without one: its first column's, then `_2`, `_3`….
+    /// The functional parts that no index has any more go, and the others stand behind the columns that
+    /// can be seen.
+    pub fn tidy_parts(&mut self) {
+        let used: std::collections::HashSet<u32> = self.indexes.iter().flat_map(|i| i.parts.iter().map(|p| p.column)).collect();
+        let gone = |c: &Column| c.is_part() && !used.contains(&c.id);
+        self.dropped.extend(self.columns.iter().filter(|c| gone(c)).map(|c| (c.id, c.ty.clone())));
+        self.columns.retain(|c| !gone(c));
+        self.columns.sort_by_key(Column::is_part);
+    }
+
     pub fn free_index_name(&self, first_column: &str) -> String {
         free_index_name(first_column, |n| self.index(n).is_some())
     }
@@ -397,7 +421,10 @@ pub fn free_index_name(first_column: &str, taken: impl Fn(&str) -> bool) -> Stri
 /// Names of columns, indexes and constraints compare without case. Those of schemas and tables
 /// compare byte by byte: `lower_case_table_names` is 0, as on every Linux server.
 pub fn same_name(a: &str, b: &str) -> bool {
-    a == b || a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// Where things are in the store. All numbers are big-endian, so that keys sort as they do.
@@ -412,6 +439,7 @@ pub mod keys {
     /// What `access` keeps: the settings about accounts, and each account.
     pub const ACCOUNT_SETTINGS: u8 = 8;
     pub const ACCOUNT: u8 = 9;
+    const UNFINISHED: u8 = 10;
     const ROWS: u8 = 16;
 
     pub fn schema(name: &str) -> Vec<u8> {
@@ -452,6 +480,15 @@ pub mod keys {
 
     pub fn temporaries() -> Vec<u8> {
         vec![TEMPORARY]
+    }
+
+    /// An index that an ALTER TABLE makes while others use its table.
+    pub fn unfinished(table: u32, index: u32) -> Vec<u8> {
+        [&[UNFINISHED][..], &table.to_be_bytes(), &index.to_be_bytes()].concat()
+    }
+
+    pub fn all_unfinished() -> Vec<u8> {
+        vec![UNFINISHED]
     }
 
     /// All indexes of a table.

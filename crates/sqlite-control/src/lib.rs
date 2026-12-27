@@ -10,6 +10,10 @@ pub mod tokens;
 
 use engine::Engine;
 use serde_json::{Value, json};
+use sqlite_server::Takes;
+use axum::extract::Request;
+use axum::response::Response;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tenant_control::{Catalog, Control, Database, Product, Result, Usage};
@@ -39,6 +43,9 @@ pub struct Sqlite {
     pub control: Arc<Control>,
     pub engine: Arc<Engine>,
     address: Address,
+    /// The data API, one for this node whichever way a request comes in: rolld's own port, the edge, or
+    /// another node. They share its budgets, and the streams that wait for their client's next request.
+    server: Arc<sqlite_server::Server>,
 }
 
 impl Sqlite {
@@ -49,7 +56,17 @@ impl Sqlite {
         let engine = Engine::start(store.clone(), worker, usage.clone(), catalog.clone(), idle)?;
         let control = Control::new(catalog, store.log().clone(), usage, engine.clone(), region);
         engine.counts_for(&control);
-        Ok(Arc::new(Self { control, engine, address }))
+        let server = engine.server(&address);
+        Ok(Arc::new(Self { control, engine, address, server }))
+    }
+
+    /// `run` a request for database `id`, counted for whoever pays for it: its place among those served at a
+    /// time, and its body, which is here before it runs and has at most `most` bytes. An import's isn't: it
+    /// may take as long as a whole database does.
+    pub(crate) async fn counted<F: Future<Output = Response>>(&self, id: &str, most: usize, req: Request, run: impl FnOnce(Request) -> F) -> Response {
+        // (A stream doesn't say how long it is, so nobody on its way keeps it to send it again.)
+        let takes = if req.uri().path().ends_with("/import") { Takes::Stream } else { Takes::Whole(most) };
+        self.server.intake().enter(&self.engine.who(id), takes, req, run).await
     }
 
     pub fn tokens(&self) -> &Tokens {

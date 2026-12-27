@@ -6,7 +6,7 @@ use crate::io::{Broken, Io, Wire};
 use crate::node::{Account, Node};
 use crate::resume::{Resume, Rest};
 use bytes::{Bytes, BytesMut};
-use mysql_proto::auth::{self, Nonce, Secret};
+use mysql_proto::auth::{self, Nonce};
 use mysql_proto::handshake::{Answer, Greeting, Login};
 use mysql_proto::{Error, Writer, cap, response};
 use std::net::SocketAddr;
@@ -26,7 +26,7 @@ pub(crate) const CHARSET: u8 = 255;
 /// `domain` being what follows its first label).
 pub fn identify(user: &str, sni: Option<&str>, domain: Option<&str>) -> Option<(String, String)> {
     if let Some((name, db)) = user.rsplit_once('.')
-        && !db.is_empty()
+        && is_id(db)
     {
         return Some((db.to_string(), name.to_string()));
     }
@@ -36,6 +36,11 @@ pub fn identify(user: &str, sni: Option<&str>, domain: Option<&str>) -> Option<(
         None => sni.split('.').next()?,
     };
     (!label.is_empty() && !label.contains('.')).then(|| (label.to_string(), user.to_string()))
+}
+
+/// Whether it looks like a database's id. (A user's name may have a dot in it too.)
+fn is_id(s: &str) -> bool {
+    s.strip_prefix("my-").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
 pub(crate) fn denied(user: &str, peer: SocketAddr, password: bool) -> SqlError {
@@ -145,7 +150,7 @@ impl<E: Engine> Node<E> {
         let mut wire = Wire::new(io.take().ok_or(None)?, CancellationToken::new());
         wire.input.get_mut().packets.seq = seq.unwrap_or(0);
         wire.output.packets.seq = seq.unwrap_or(0);
-        let checked = self.check(&mut wire, peer, &db, &user, Some((&plugin, &had, &nonce))).await;
+        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, Some((&plugin, &had, &nonce))).await;
         *seq = Some(wire.output.packets.seq);
         let unsent = std::mem::take(&mut wire.output.packets.out);
         let (mut stream, unread) = wire.into_io();
@@ -167,8 +172,10 @@ impl<E: Engine> Node<E> {
                 user,
                 peer,
                 tls: secured,
-                stamp: account.secret.stamp(),
-                read_only: account.read_only,
+                stamp: auth::stamp(&account.verifier),
+                host: account.host,
+                account: account.id,
+                most: account.most,
                 max_connections: account.max_connections,
                 capabilities,
                 zstd_level,
@@ -185,20 +192,15 @@ impl<E: Engine> Node<E> {
     /// Check a client's password against the catalog. `had` is what it sent with its login: the
     /// plugin it answered as, its answer, and the nonce that was for. What the client must see
     /// before the OK is left unsent in `wire`.
-    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, db: &str, user: &str, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
-        let account = self.catalog.lookup(db, user).await.map_err(|e| {
+    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
+        let known = self.catalog.lookup(db, user).await.map_err(|e| {
             tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
             Some(SqlError::new(1105, "HY000", "The database's users couldn't be read just now: try again"))
         })?;
+        let account = known.account(peer.ip(), tls);
         // Nobody learns whether the database or the user exists: both look like a wrong password.
-        let secret = account.as_ref().map_or(Secret { sha2: [0; 32], sha1: Some([0; 20]) }, |a| a.secret.clone());
+        let verifier = account.as_ref().map_or([0; 32], |a| a.verifier);
         let no = |password| Some(denied(user, peer, password));
-        if let (Some((auth::NATIVE, answer, nonce)), Some(kept)) = (had, &secret.sha1)
-            && answer.len() == 20
-            && let Ok(right) = auth::check_native(kept, nonce, answer)
-        {
-            return account.filter(|_| right).ok_or(no(true));
-        }
         let new;
         let (nonce, answer) = match had {
             Some((auth::CACHING_SHA2, answer, nonce)) => (nonce, Bytes::copy_from_slice(answer)),
@@ -211,7 +213,7 @@ impl<E: Engine> Node<E> {
         if answer.is_empty() || answer[..] == [0] {
             return Err(no(false));
         }
-        if !auth::check_sha2(&secret.sha2, nonce, &answer) {
+        if !auth::check(&verifier, nonce, &answer) {
             return Err(no(true));
         }
         let account = account.ok_or_else(|| no(true))?;
@@ -273,5 +275,9 @@ mod tests {
         assert_eq!(id("app", Some("my-1.elsewhere"), domain), None);
         assert_eq!(id("app", Some("my-1.localhost"), None).as_deref(), Some("my-1/app"));
         assert_eq!((id("app", None, None), id("app.", None, None)), (None, None));
+        // A name with a dot is one when what follows is no id.
+        assert_eq!(id("first.last", Some("my-1.mysql.eu.roll.sh"), domain).as_deref(), Some("my-1/first.last"));
+        assert_eq!(id("first.last.my-2", None, domain).as_deref(), Some("my-2/first.last"));
+        assert_eq!(id("first.my-Last", None, domain), None);
     }
 }

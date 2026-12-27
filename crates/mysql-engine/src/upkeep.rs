@@ -51,7 +51,7 @@ pub async fn sample(db: &Db, t: &Table, most: usize) -> Result<Stats> {
             for at in 0..batch.len() {
                 match n {
                     0 => layout.decode(batch.value(at), &columns, &mut row)?,
-                    _ => layout.decode_entry(n, batch.key(at), batch.value(at), &columns, &mut row)?,
+                    _ => layout.decode_entry(n, batch.key(at), batch.value(at), &columns, &mut row, &mut Default::default())?,
                 }
                 let mut parts = Vec::with_capacity(e.parts.len());
                 for (c, p) in &e.parts {

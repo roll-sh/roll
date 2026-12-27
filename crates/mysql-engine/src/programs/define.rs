@@ -97,6 +97,9 @@ impl Session {
         if c.name.schema.as_ref().is_some_and(|s| s.name != table.schema) {
             return Err(Error::new(1435, "Trigger in wrong schema"));
         }
+        if self.temporary.get(&table).is_some() {
+            return Err(Error::new(1361, format!("Trigger's '{}' is view or temporary table", table.name)));
+        }
         let name = Name { schema: table.schema.clone(), name: c.name.name.name.clone() };
         let _name = self.lock_name(Kind::Trigger.name(&name.schema, &name.name), Mode::Alone).await?;
         let _table = self.lock_names(std::slice::from_ref(&table)).await?;

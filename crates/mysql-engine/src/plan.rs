@@ -11,6 +11,7 @@
 //! reads nothing of the outer row runs once.
 
 use crate::catalog::Table;
+use crate::exec::spill::Kept;
 use crate::fulltext::Search;
 use crate::userlocks::LockCall;
 use mysql_types::compare::Comparator;
@@ -37,6 +38,21 @@ pub struct By(pub Comparator);
 
 impl PartialEq for By {
     fn eq(&self, _: &By) -> bool {
+        true
+    }
+}
+
+/// The constants of a long IN list, all compared in one way, by [`crate::exec::key_part`].
+#[derive(Debug)]
+pub struct Values {
+    pub by: By,
+    pub keys: std::collections::HashSet<Vec<u8>>,
+    pub null: bool,
+}
+
+/// They are the list's own.
+impl PartialEq for Values {
+    fn eq(&self, _: &Values) -> bool {
         true
     }
 }
@@ -69,7 +85,8 @@ pub enum ExprKind {
     Compare(Compare, Box<Expr>, Box<Expr>, By),
     /// Pairs compared from the left, as `(a, b) < (c, d)` is.
     CompareRows(Compare, Vec<(Expr, Expr, By)>),
-    In(Box<Expr>, Vec<(Expr, By)>),
+    /// Many constants are looked up at once: [`Values`].
+    In(Box<Expr>, Vec<(Expr, By)>, Option<Arc<Values>>),
     /// `CASE WHEN a THEN b`: the values have this node's type.
     Case { whens: Vec<(Expr, Expr)>, otherwise: Option<Box<Expr>> },
     /// `CASE operand WHEN a THEN b`: the operand is evaluated once.
@@ -225,7 +242,7 @@ pub enum Op {
     Nothing,
     Scan(Arc<Scan>),
     /// A list of rows: VALUES, and tables made in memory (information_schema).
-    Rows { first_slot: usize, rows: Arc<Vec<Vec<Value>>> },
+    Rows { slots: Range<usize>, rows: Arc<Kept> },
     /// The rows of a document, from the first slot on.
     JsonTable { doc: Expr, table: Arc<crate::json::JsonTable> },
     /// A derived table, view or CTE, filling `slots`.
@@ -488,7 +505,7 @@ impl Expr {
             Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),
             Compare(_, a, b, _) => vec![a, b],
             CompareRows(_, pairs) => pairs.iter().flat_map(|(a, b, _)| [a, b]).collect(),
-            In(e, l) => std::iter::once(&**e).chain(l.iter().map(|(e, _)| e)).collect(),
+            In(e, l, _) => std::iter::once(&**e).chain(l.iter().map(|(e, _)| e)).collect(),
             Case { whens, otherwise } => whens.iter().flat_map(|(a, b)| [a, b]).chain(otherwise.as_deref()).collect(),
             Switch { operand, whens, otherwise } => std::iter::once(&**operand)
                 .chain(whens.iter().flat_map(|(a, _, b)| [a, b]))
@@ -508,7 +525,7 @@ impl Expr {
             Quantified { left, .. } => left.iter_mut().for_each(|(e, _)| e.change(f)),
             Compare(_, a, b, _) => [a, b].into_iter().for_each(|e| e.change(f)),
             CompareRows(_, pairs) => pairs.iter_mut().flat_map(|(a, b, _)| [a, b]).for_each(|e| e.change(f)),
-            In(e, l) => std::iter::once(&mut **e).chain(l.iter_mut().map(|(e, _)| e)).for_each(|e| e.change(f)),
+            In(e, l, _) => std::iter::once(&mut **e).chain(l.iter_mut().map(|(e, _)| e)).for_each(|e| e.change(f)),
             Case { whens, otherwise } => whens.iter_mut().flat_map(|(a, b)| [a, b]).chain(otherwise.as_deref_mut()).for_each(|e| e.change(f)),
             Switch { operand, whens, otherwise } => std::iter::once(&mut **operand)
                 .chain(whens.iter_mut().flat_map(|(a, _, b)| [a, b]))

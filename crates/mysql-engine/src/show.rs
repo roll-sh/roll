@@ -46,8 +46,11 @@ impl Session {
                 }
                 let mut found: Vec<(String, &str)> = crate::info::tables_of(&schema);
                 if !crate::info::is_system(&schema) {
-                    let its = self.engine.catalog.relations(&schema).await?;
-                    found.extend(its.iter().map(|r| (r.name().to_string(), if matches!(r, Relation::Table(_)) { "BASE TABLE" } else { "VIEW" })));
+                    let mut its = self.engine.catalog.each::<Relation>(crate::catalog::keys::relations(&schema))?;
+                    while let Some(r) = its.next(&|_| true).await? {
+                        self.killer.check()?;
+                        found.push((r.name().to_string(), if matches!(r, Relation::Table(_)) { "BASE TABLE" } else { "VIEW" }));
+                    }
                 }
                 found.retain(|(name, _)| self.rights.sees_table(&Name { schema: schema.clone(), name: name.clone() }));
                 let rows = found.iter().map(|(name, kind)| if *full { vec![text(name), text(kind)] } else { vec![text(name)] }).collect();
@@ -175,10 +178,9 @@ impl Session {
             Show::TableStatus { schema, filter } => {
                 let schema = self.schema_of(schema.as_ref()).await?;
                 let mut rows = Vec::new();
-                for r in self.engine.catalog.relations(&schema).await? {
-                    if !self.rights.sees_table(&Name { schema: schema.clone(), name: r.name().into() }) {
-                        continue;
-                    }
+                let mut its = self.engine.catalog.each::<Relation>(crate::catalog::keys::relations(&schema))?;
+                while let Some(r) = its.next(&|n| self.rights.sees_table(&Name { schema: schema.clone(), name: n.into() })).await? {
+                    self.killer.check()?;
                     let Relation::Table(t) = &r else {
                         let mut row = vec![Value::Null; 18];
                         (row[0], row[17]) = (text(r.name()), text("VIEW"));
@@ -286,7 +288,7 @@ impl Session {
         let name = Name { schema: String::new(), name: "show".into() };
         let mut table = Table::NONE;
         (table.name, table.next_column, table.columns) = (name.name.clone(), made.len() as u32, made);
-        let relations = [(crate::bind::Called { name, shared: false }, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows)))))].into();
+        let relations = [(crate::bind::Called { name, shared: false }, Some(Arc::new(Relation::Made(Arc::new(table), Arc::new(rows.into())))))].into();
         let from = ast::NamedTable { name: ast::ObjectName { schema: Some(ident("")), name: ident("show") }, partitions: vec![], alias: None, index_hints: vec![] };
         let select = ast::Select {
             hints: vec![], options: Default::default(), items: vec![ast::SelectItem::Wildcard { schema: None, table: None, span }],
@@ -416,7 +418,7 @@ fn default(d: &DefaultValue) -> String {
 pub fn create_table(t: &Table, next: u64) -> Result<String> {
     let t = &*t.as_written();
     let mut lines = Vec::new();
-    for c in &t.columns {
+    for c in t.columns.iter().filter(|c| !c.is_part()) {
         let ty = c.ty.to_type()?;
         let mut l = format!("  {} {}", quoted(&c.name), ty.sql());
         let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
@@ -461,7 +463,7 @@ pub fn create_table(t: &Table, next: u64) -> Result<String> {
     }
     for i in t.indexes.iter().filter(|i| i.kind != IndexKind::Hidden) {
         let parts: Vec<String> = i.parts.iter().map(|p| {
-            let name = t.column_by_id(p.column).map_or(String::new(), |c| quoted(&c.name));
+            let name = t.column_by_id(p.column).map_or(String::new(), |c| c.part().map_or_else(|| quoted(&c.name), |e| format!("({e})")));
             let prefix = p.prefix.map_or(String::new(), |n| format!("({n})"));
             format!("{name}{prefix}{}", if p.desc { " DESC" } else { "" })
         }).collect();
@@ -561,7 +563,7 @@ pub fn key_and_extra(t: &Table, c: &crate::catalog::Column) -> (&'static str, St
 }
 
 fn column_rows(t: &Table, full: bool) -> Result<Vec<Row>> {
-    t.columns.iter().map(|c| {
+    t.columns.iter().filter(|c| !c.is_part()).map(|c| {
         let ty = c.ty.to_type()?;
         let (key, extra) = key_and_extra(t, c);
         let shown = match &c.default {
@@ -598,7 +600,7 @@ fn index_rows(t: &Table) -> Vec<Row> {
                 Value::UInt(!i.is_unique() as u64),
                 Value::str(&i.name),
                 Value::UInt(n as u64 + 1),
-                c.map_or(Value::Null, |c| Value::str(&c.name)),
+                c.filter(|c| !c.is_part()).map_or(Value::Null, |c| Value::str(&c.name)),
                 if i.kind == IndexKind::FullText { Value::Null } else { Value::str(if p.desc { "D" } else { "A" }) },
                 Value::UInt(distinct),
                 p.prefix.map_or(Value::Null, |n| Value::UInt(n as u64)),
@@ -608,7 +610,7 @@ fn index_rows(t: &Table) -> Vec<Row> {
                 Value::str(""),
                 Value::str(&i.comment),
                 Value::str(if i.invisible { "NO" } else { "YES" }),
-                Value::Null,
+                c.and_then(|c| c.part()).map_or(Value::Null, Value::str),
             ]);
         }
     }

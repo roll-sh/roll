@@ -91,7 +91,7 @@ pub struct Statement {
 impl Query {
     /// Statements of roll's own, that only read.
     pub fn reading(statements: Vec<Statement>) -> Self {
-        Self { statements, read_only: true, schema: None }
+        Self { statements, read_only: true, accounts: false, schema: None }
     }
 }
 
@@ -107,6 +107,8 @@ pub struct Query {
     pub statements: Vec<Statement>,
     /// The database itself refuses to write.
     pub read_only: bool,
+    /// It may change MySQL's users and privileges: the caller may administer the database.
+    pub accounts: bool,
     /// MySQL's current database.
     pub schema: Option<String>,
 }
@@ -131,7 +133,7 @@ impl QueryBody {
             (None, Some(_)) => return Err(Error::Invalid(format!("statements: 1 to {MAX_STATEMENTS}"))),
             _ => return Err(Error::Invalid("give either sql or statements".into())),
         };
-        Ok(Query { statements, read_only: self.read_only, schema: self.schema })
+        Ok(Query { statements, read_only: self.read_only, accounts: false, schema: self.schema })
     }
 }
 

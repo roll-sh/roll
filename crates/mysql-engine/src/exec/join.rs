@@ -94,6 +94,8 @@ pub struct Hash {
     probe: Probe,
     /// Left rows, with their keys, that are to be looked up.
     rows: VecDeque<(Vec<u8>, Row)>,
+    /// The one that is being: how many right rows of its key it was put beside, and whether one matched.
+    at: Option<(Vec<u8>, Row, usize, bool)>,
     table: HashMap<Vec<u8>, Vec<Row>>,
     charge: Charge,
     /// The slots the right side fills.
@@ -158,7 +160,7 @@ impl Hash {
             }
         }
         let mut h = Hash {
-            budget: cx.budget.clone(), probe: Probe::Input(left), rows: VecDeque::new(), table: HashMap::new(), charge: cx.charge(),
+            budget: cx.budget.clone(), probe: Probe::Input(left), rows: VecDeque::new(), at: None, table: HashMap::new(), charge: cx.charge(),
             slots, level: 0, split: None, pieces: Vec::new(),
         };
         h.take(b).await?;
@@ -239,7 +241,10 @@ impl Hash {
         let mut bytes = 0;
         loop {
             cx.killer.check()?;
-            let Some((key, left)) = self.rows.pop_front() else {
+            if self.at.is_none() {
+                self.at = self.rows.pop_front().map(|(key, left)| (key, left, 0, false));
+            }
+            let Some((key, left, from, matched)) = &mut self.at else {
                 if !out.is_empty() {
                     return Ok(Some(out));
                 }
@@ -252,9 +257,12 @@ impl Hash {
                 }
                 continue;
             };
-            let found = self.table.get(&key).map_or(&[][..], |v| v);
-            let mut matched = false;
-            for right in found {
+            // One key may have very many rows.
+            let found = self.table.get(key).map_or(&[][..], |v| v);
+            let some = &found[*from..found.len().min(*from + BATCH)];
+            *from += some.len();
+            let mut ended = *from == found.len();
+            for right in some {
                 let mut row = left.clone();
                 for s in &self.slots {
                     row[s.clone()].clone_from_slice(&right[s.clone()]);
@@ -262,18 +270,22 @@ impl Hash {
                 if !block.all_hold(cx, on, &row).await? {
                     continue;
                 }
-                matched = true;
-                match kind {
-                    Join::Inner | Join::Left => {
-                        bytes += row_size(&row);
-                        out.push(row);
-                    }
-                    Join::Semi | Join::Anti => break,
+                *matched = true;
+                if matches!(kind, Join::Semi | Join::Anti) {
+                    ended = true;
+                    break;
                 }
+                bytes += row_size(&row);
+                out.push(row);
             }
-            if alone(kind, matched) {
-                bytes += row_size(&left);
-                out.push(left);
+            if ended {
+                if alone(kind, *matched) {
+                    bytes += row_size(left);
+                    out.push(std::mem::take(left));
+                }
+                self.at = None;
+            } else {
+                cx.step().await?;
             }
             if out.len() >= BATCH || bytes >= BATCH_BYTES {
                 return Ok(Some(out));
@@ -289,8 +301,7 @@ fn filled(n: &Node, out: &mut Vec<Range<usize>>) {
             out.push(s.first_slot..s.first_slot + s.table.columns.len());
             out.extend(s.key_slot.map(|k| k..k + 1));
         }
-        Op::Rows { first_slot, rows } => out.push(*first_slot..first_slot + rows.first().map_or(0, |r| r.len())),
-        Op::Derived { slots, .. } | Op::Working { slots, .. } => out.push(slots.clone()),
+        Op::Rows { slots, .. } | Op::Derived { slots, .. } | Op::Working { slots, .. } => out.push(slots.clone()),
         Op::Filter { input, .. } => filled(input, out),
         Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => {
             filled(left, out);

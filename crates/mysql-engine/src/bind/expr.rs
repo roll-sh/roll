@@ -8,7 +8,7 @@ use crate::{typing, walk};
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
-use mysql_types::{Charset, Collation, Decimal, Kind, Value};
+use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Value};
 
 impl Binder<'_> {
     /// An expression of no table and no subquery; `None` when it has one.
@@ -73,7 +73,12 @@ impl Binder<'_> {
             A::SystemVar { scope, base, name } => {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
                 let (value, ty) = (self.settings.system)(*scope, &full)?;
-                typing::constant(value, ty)
+                let mut e = typing::constant(value, ty);
+                // Weaker than a column and stronger than a literal: it joins with whatever a client speaks.
+                if e.ty.is_string() && e.strength == Coercibility::Literal {
+                    e.strength = Coercibility::System;
+                }
+                e
             }
 
             A::And(list) => logic(ExprKind::And, self.exprs(list)?),

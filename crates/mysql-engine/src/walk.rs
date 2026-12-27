@@ -12,6 +12,13 @@ pub fn deeper<T>(f: impl FnOnce() -> T) -> T {
     stacker::maybe_grow(384 << 10, 4 << 20, f)
 }
 
+/// Calls `f`, which goes into the many parts of a long statement one after the other: each of them would
+/// be given a stack of its own by [`deeper`], and the kernel takes its time for that, if this one ends
+/// just where they begin. A short statement isn't worth one.
+pub fn roomy<T>(length: usize, f: impl FnOnce() -> T) -> T {
+    if length > 4 << 10 { stacker::maybe_grow(3 << 19, 8 << 20, f) } else { deeper(f) }
+}
+
 /// Trees higher than this get a stack for all their levels at once ([`tall`]): cloning, comparing and
 /// dropping them are the compiler's code, which asks for none.
 const TALL: u32 = 32;

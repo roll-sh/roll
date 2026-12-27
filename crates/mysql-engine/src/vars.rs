@@ -385,7 +385,7 @@ impl Vars {
             return Err(Error::new(1238, format!("Variable '{}' is a GLOBAL variable", v.name)));
         }
         let text = if global { Some(v.default.to_string()) } else { self.of(v) };
-        let varchar = |n: usize| Type::varchar(n as u32, Collation::by_name("utf8mb4_0900_ai_ci").unwrap_or(Collation::DEFAULT));
+        let varchar = |n: usize| Type::varchar(n as u32, Collation::UTF8MB3_GENERAL_CI);
         let Some(text) = text else { return Ok((Value::Null, varchar(0))) };
         let number = matches!(v.kind, Int(..)) || matches!(v.kind, Fixed) && !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
         Ok(match text.as_str() {

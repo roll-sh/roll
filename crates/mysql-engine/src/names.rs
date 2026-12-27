@@ -8,7 +8,7 @@
 use crate::api::Killer;
 use mysql_types::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -20,7 +20,19 @@ pub struct Name {
     pub name: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+impl Name {
+    /// What DDL has alone beside the name, from its beginning to its end: another one waits for it here,
+    /// where it is in nobody's way. No name has a NUL.
+    pub fn definer(&self) -> Name {
+        Name { schema: self.schema.clone(), name: format!("\0{}", self.name) }
+    }
+
+    fn is_definer(&self) -> bool {
+        self.name.starts_with('\0')
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Mode {
     /// A query, or a change of rows.
     Use,
@@ -40,6 +52,8 @@ impl Mode {
 }
 
 struct Wait {
+    /// Its place in the queue is by this.
+    ticket: i64,
     owner: u32,
     mode: Mode,
     granted: oneshot::Sender<()>,
@@ -56,24 +70,19 @@ impl Entry {
         self.held.iter().all(|(o, m)| *o == owner || m.goes_with(mode))
     }
 
-    /// Whom the owner of `wait` waits for: holders in its way, and those before it in the queue.
-    fn blockers<'a>(&'a self, owner: u32, mode: Mode) -> impl Iterator<Item = u32> + 'a {
-        let before = self.queue.iter().take_while(move |w| w.owner != owner).filter(move |w| !w.mode.goes_with(mode)).map(|w| w.owner);
-        self.held.iter().filter(move |(o, m)| *o != owner && !m.goes_with(mode)).map(|(o, _)| *o).chain(before)
-    }
-
     fn release(&mut self, owner: u32, mode: Mode) {
         if let Some(at) = self.held.iter().position(|h| *h == (owner, mode)) {
             self.held.swap_remove(at);
         }
     }
 
-    fn grant(&mut self) {
+    fn grant(&mut self, waiting: &mut HashMap<u32, (Name, Mode, i64)>) {
         while let Some(w) = self.queue.front() {
             if !self.free_for(w.owner, w.mode) {
                 return;
             }
             let w = self.queue.pop_front().unwrap();
+            waiting.remove(&w.owner);
             // Its receiver lives as long as it is in the queue: [`Waiting`].
             if w.granted.send(()).is_ok() {
                 self.held.push((w.owner, w.mode));
@@ -82,9 +91,73 @@ impl Entry {
     }
 }
 
+#[derive(Default)]
+struct All {
+    names: HashMap<Name, Entry>,
+    /// What each connection waits for that waits: it does nothing else meanwhile, so it is one thing.
+    waiting: HashMap<u32, (Name, Mode, i64)>,
+    /// Of the last who came to the end of a queue, and to the front of one.
+    tickets: (i64, i64),
+}
+
+impl All {
+    /// Nobody waits for `owner` there any more, or it doesn't: whoever can goes on.
+    fn go_on(&mut self, name: &Name) {
+        let Some(e) = self.names.get_mut(name) else { return };
+        e.grant(&mut self.waiting);
+        if e.held.is_empty() && e.queue.is_empty() {
+            self.names.remove(name);
+        }
+    }
+
+    fn leave_queue(&mut self, name: &Name, owner: u32) {
+        self.waiting.remove(&owner);
+        if let Some(e) = self.names.get_mut(name) {
+            e.queue.retain(|w| w.owner != owner);
+        }
+    }
+
+    /// Does `from` wait, through others, for itself? Everybody it can reach is looked at once, and so is
+    /// each place in a queue for each way to wait, however many wait there.
+    fn circle(&self, from: u32) -> bool {
+        // Of a name and a mode: whether its holders were looked at, and how much of its queue.
+        let mut looked: HashMap<(&Name, Mode), (bool, usize)> = HashMap::new();
+        let mut seen = HashSet::from([from]);
+        let mut next = vec![from];
+        while let Some(o) = next.pop() {
+            let Some((name, mode, ticket)) = self.waiting.get(&o) else { continue };
+            let Some(e) = self.names.get(name) else { continue };
+            let (holders, before) = looked.entry((name, *mode)).or_default();
+            let mut found = Vec::new();
+            if !*holders {
+                // (One that holds it itself isn't in its own way, but may be in another's.)
+                *holders = !e.held.iter().any(|(h, _)| *h == o);
+                found.extend(e.held.iter().filter(|(h, m)| *h != o && !m.goes_with(*mode)).map(|(h, _)| *h));
+            }
+            let mine = e.queue.partition_point(|w| w.ticket < *ticket);
+            if mine > *before {
+                found.extend(e.queue.range(*before..mine).filter(|w| !w.mode.goes_with(*mode)).map(|w| w.owner));
+                *before = mine;
+            }
+            for b in found {
+                if b == from {
+                    return true;
+                }
+                if seen.insert(b) {
+                    next.push(b);
+                }
+            }
+        }
+        false
+    }
+}
+
+/// So many wait for one name at most; one more hears at once that it waited in vain.
+const WAITING: usize = 1000;
+
 /// The engine's locked names. A name nobody holds takes no memory. With what the process list says
 /// of who waits.
-pub struct Names(Mutex<HashMap<Name, Entry>>, &'static str);
+pub struct Names(Mutex<All>, &'static str);
 
 /// A lock, until it's dropped.
 pub struct Held {
@@ -107,12 +180,9 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         let mut all = self.names.0.lock().unwrap();
-        let Some(e) = all.get_mut(&self.name) else { return };
+        let Some(e) = all.names.get_mut(&self.name) else { return };
         e.release(self.owner, self.mode);
-        e.grant();
-        if e.held.is_empty() && e.queue.is_empty() {
-            all.remove(&self.name);
-        }
+        all.go_on(&self.name);
     }
 }
 
@@ -129,15 +199,13 @@ struct Waiting<'a> {
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let mut all = self.names.0.lock().unwrap();
-        let Some(e) = all.get_mut(self.name) else { return };
-        e.queue.retain(|w| w.owner != self.owner);
-        if self.granted.try_recv().is_ok() {
+        all.leave_queue(self.name, self.owner);
+        if self.granted.try_recv().is_ok()
+            && let Some(e) = all.names.get_mut(self.name)
+        {
             e.release(self.owner, self.mode);
         }
-        e.grant();
-        if e.held.is_empty() && e.queue.is_empty() {
-            all.remove(self.name);
-        }
+        all.go_on(self.name);
     }
 }
 
@@ -149,7 +217,7 @@ impl Names {
     /// Every lock held and waited for: whose, in which mode, and whether it is granted.
     pub fn all(&self) -> Vec<(Name, u32, Mode, bool)> {
         let all = self.0.lock().unwrap();
-        let mut out: Vec<_> = all.iter().flat_map(|(n, e)| {
+        let mut out: Vec<_> = all.names.iter().filter(|(n, _)| !n.is_definer()).flat_map(|(n, e)| {
             let held = e.held.iter().map(|(o, m)| (n.clone(), *o, *m, true));
             held.chain(e.queue.iter().map(|w| (n.clone(), w.owner, w.mode, false)))
         }).collect();
@@ -159,7 +227,7 @@ impl Names {
 
     /// Who holds a name, if anybody does.
     pub fn holder(&self, name: &Name) -> Option<u32> {
-        self.0.lock().unwrap().get(name)?.held.first().map(|(o, _)| *o)
+        self.0.lock().unwrap().names.get(name)?.held.first().map(|(o, _)| *o)
     }
 
     /// Lock `name` for the connection `owner`. It waits at most `timeout` (`lock_wait_timeout`:
@@ -168,20 +236,25 @@ impl Names {
     pub async fn lock(self: &Arc<Self>, owner: u32, name: Name, mode: Mode, timeout: Duration, killer: &Killer) -> Result<Held> {
         let granted = {
             let mut all = self.0.lock().unwrap();
-            let e = all.entry(name.clone()).or_default();
+            let all = &mut *all;
+            let e = all.names.entry(name.clone()).or_default();
             let mine = e.held.iter().any(|(o, _)| *o == owner);
             // Who has the name already goes before those who wait: they wait for its owner.
             if e.free_for(owner, mode) && (mine || e.queue.iter().all(|w| w.mode.goes_with(mode))) {
                 e.held.push((owner, mode));
                 None
             } else {
+                if e.queue.len() >= WAITING {
+                    return Err(Error::new(1205, "Lock wait timeout exceeded; too many connections wait for this lock already"));
+                }
                 let (granted, wait) = oneshot::channel();
-                let w = Wait { owner, mode, granted };
+                let ticket = if mine { all.tickets.1 -= 1; all.tickets.1 } else { all.tickets.0 += 1; all.tickets.0 };
+                let w = Wait { ticket, owner, mode, granted };
                 if mine { e.queue.push_front(w) } else { e.queue.push_back(w) }
-                if circle(&all, owner) {
-                    let e = all.get_mut(&name).unwrap();
-                    e.queue.retain(|w| w.owner != owner);
-                    e.grant();
+                all.waiting.insert(owner, (name.clone(), mode, ticket));
+                if all.circle(owner) {
+                    all.leave_queue(&name, owner);
+                    all.go_on(&name);
                     return Err(Error::new(1213, "Deadlock found when trying to get lock; try restarting transaction"));
                 }
                 Some(wait)
@@ -196,28 +269,6 @@ impl Names {
         }
         Ok(Held { names: self.clone(), name, owner, mode })
     }
-}
-
-/// Does `from` wait, through others, for itself?
-fn circle(all: &HashMap<Name, Entry>, from: u32) -> bool {
-    let mut seen = Vec::new();
-    let mut next = vec![from];
-    while let Some(o) = next.pop() {
-        for e in all.values() {
-            for w in e.queue.iter().filter(|w| w.owner == o) {
-                for b in e.blockers(o, w.mode) {
-                    if b == from {
-                        return true;
-                    }
-                    if !seen.contains(&b) {
-                        seen.push(b);
-                        next.push(b);
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -247,7 +298,7 @@ mod tests {
         assert_eq!(lock(&n, 3, "t", Mode::Use, 10).await.err().unwrap().code, 1205);
         drop(ddl);
         drop(lock(&n, 3, "t", Mode::Use, 10).await.unwrap());
-        assert!(n.0.lock().unwrap().is_empty());
+        assert!({ let all = n.0.lock().unwrap(); all.names.is_empty() && all.waiting.is_empty() });
     }
 
     #[tokio::test(start_paused = true)]
@@ -274,6 +325,44 @@ mod tests {
         k.kill_query();
         assert_eq!(waiting.await.unwrap().unwrap_err().code, 1317);
         drop(held);
-        assert!(n.0.lock().unwrap().is_empty());
+        assert!({ let all = n.0.lock().unwrap(); all.names.is_empty() && all.waiting.is_empty() });
+    }
+
+    /// Two that share a lock and both want it alone wait for each other, though one name is all there is.
+    #[tokio::test(start_paused = true)]
+    async fn who_holds_what_they_wait_for_can_be_in_a_circle() {
+        let n = Arc::new(Names::new(""));
+        let one = lock(&n, 1, "t", Mode::Use, 10).await.unwrap();
+        let _two = lock(&n, 2, "t", Mode::Use, 10).await.unwrap();
+        let n2 = n.clone();
+        let waits = tokio::spawn(async move { lock(&n2, 1, "t", Mode::Alone, 60_000).await.map(|_| ()) });
+        tokio::task::yield_now().await;
+        assert_eq!(lock(&n, 2, "t", Mode::Alone, 60_000).await.err().unwrap().code, 1213);
+        drop(_two);
+        waits.await.unwrap().unwrap();
+        drop(one);
+    }
+
+    /// However many wait for a name, one more costs a look at each of them, and there is an end to them.
+    #[tokio::test]
+    async fn a_long_queue_is_looked_at_once() {
+        let n = Arc::new(Names::new(""));
+        let held = lock(&n, 1, "t", Mode::Alone, 10).await.unwrap();
+        let mut all = Vec::new();
+        for owner in 2..2 + WAITING as u32 {
+            let n = n.clone();
+            all.push(tokio::spawn(async move { lock(&n, owner, "t", Mode::Alone, 600_000).await.map(|_| ()) }));
+        }
+        let began = std::time::Instant::now();
+        while n.0.lock().unwrap().waiting.len() < WAITING {
+            tokio::task::yield_now().await;
+        }
+        // A million looks at a queue, where each new one looked at everybody for each of the others before.
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        assert_eq!(lock(&n, 9999, "t", Mode::Alone, 600_000).await.err().unwrap().code, 1205);
+        drop(held);
+        for t in all {
+            t.await.unwrap().unwrap();
+        }
     }
 }
