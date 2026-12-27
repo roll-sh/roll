@@ -50674,3 +50674,8 @@ Golden `a368_lateral_below_semi`: the NULL rows, sub-selects that are queries of
 
 `a CROSS JOIN LATERAL (SELECT * FROM m WHERE m.x = a.y AND m.y = a.y) m WHERE m.y IN (..)`: the class {m.x, a.y, m.y} listed m.y first, the IN's, as the order the pulled-up WHERE was written in was lost; the join's rows were estimated by y (7 values) for x (2,000): 2,857 for 18.6's 10. With an IN ordered among the joins (a368-49) that cost 71,921 for 423,
 1.1 s for 50 ms. `written_eqs` (paths/joinpath.rs) gives a LATERAL's equalities (`JoinMeta::lateral_quals`) before the join's own. Written `m.y = a.y AND m.x = a.y` 18.6 estimates by y as well. Golden `a368_lateral_written_order`.
+
+## The index for a class's clause that is made late (agent 368, cand/a368-30, 2026-12-27)
+
+`(SELECT count(*) FROM big a WHERE a.g = f.i AND a.g = a.id)`, or the same under a row-security policy `g = id`, read the whole table for every row of f: the class gives `id = f.i`, which the index on id answers, but classes with values of the row around are made when the
+level around is planned (`subplan_classes`), after the scan's path was chosen. The path is chosen again then, with the columns the level reads. Golden `a368_class_index`.

@@ -1,0 +1,48 @@
+-- A sub-select's scan with an equality to a value of the row around, and one that puts an indexed column into its class: the index is
+-- found by the class's clause, under a row-security policy (tenant = id) as without one.
+DROP ROLE IF EXISTS ci_u;
+CREATE ROLE ci_u;
+CREATE FUNCTION ci_may(text) RETURNS bool LANGUAGE plpgsql STABLE COST 100 AS 'BEGIN RETURN $1 = ''me''; END';
+CREATE TABLE ci_big (id int PRIMARY KEY, g int, own text, v int);
+INSERT INTO ci_big SELECT i, i, CASE WHEN i % 2 = 0 THEN 'me' ELSE 'other' END, i % 7 FROM generate_series(1, 5000) i;
+CREATE TABLE ci_pol (LIKE ci_big INCLUDING ALL);
+INSERT INTO ci_pol SELECT * FROM ci_big;
+ALTER TABLE ci_pol ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON ci_pol USING (g = id AND ci_may(own));
+CREATE TABLE ci_f (i int, j int);
+INSERT INTO ci_f SELECT i * 10, i * 10 + CASE WHEN i % 5 = 0 THEN 1 ELSE 0 END FROM generate_series(1, 20) i;
+GRANT ALL ON ci_big, ci_pol, ci_f TO ci_u;
+VACUUM ANALYZE ci_big, ci_pol, ci_f;
+SET ROLE ci_u;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.g = f.i AND a.g = a.id) FROM ci_f f;
+SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.g = f.i AND a.g = a.id) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.g = f.i AND a.g = f.j AND a.g = a.id) FROM ci_f f;
+SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.g = f.i AND a.g = f.j AND a.g = a.id) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT a.v FROM ci_big a WHERE a.g = f.i AND a.g = a.id) FROM ci_f f;
+SELECT f.i, (SELECT a.v FROM ci_big a WHERE a.g = f.i AND a.g = a.id) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, EXISTS (SELECT 1 FROM ci_big a WHERE a.g = f.i AND a.g = f.j AND a.g = a.id) FROM ci_f f;
+SELECT f.i, EXISTS (SELECT 1 FROM ci_big a WHERE a.g = f.i AND a.g = f.j AND a.g = a.id) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT a.v FROM ci_big a WHERE a.g = f.i AND a.g = a.id ORDER BY a.v LIMIT 1) FROM ci_f f;
+SELECT f.i, (SELECT a.v FROM ci_big a WHERE a.g = f.i AND a.g = a.id ORDER BY a.v LIMIT 1) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT max(a.v) FROM ci_big a WHERE a.g = f.i AND a.v > 2 AND a.g = a.id) FROM ci_f f;
+SELECT f.i, (SELECT max(a.v) FROM ci_big a WHERE a.g = f.i AND a.v > 2 AND a.g = a.id) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_pol a WHERE a.g = f.i) FROM ci_f f;
+SELECT f.i, (SELECT count(*) FROM ci_pol a WHERE a.g = f.i) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_pol a WHERE a.g = f.i AND a.g = f.j) FROM ci_f f;
+SELECT f.i, (SELECT count(*) FROM ci_pol a WHERE a.g = f.i AND a.g = f.j) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT a.v FROM ci_pol a WHERE a.g = f.i) FROM ci_f f;
+SELECT f.i, (SELECT a.v FROM ci_pol a WHERE a.g = f.i) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, EXISTS (SELECT 1 FROM ci_pol a WHERE a.g = f.i AND a.g = f.j) FROM ci_f f;
+SELECT f.i, EXISTS (SELECT 1 FROM ci_pol a WHERE a.g = f.i AND a.g = f.j) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT a.v FROM ci_pol a WHERE a.g = f.i ORDER BY a.v LIMIT 1) FROM ci_f f;
+SELECT f.i, (SELECT a.v FROM ci_pol a WHERE a.g = f.i ORDER BY a.v LIMIT 1) FROM ci_f f ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT max(a.v) FROM ci_pol a WHERE a.g = f.i AND a.v > 2) FROM ci_f f;
+SELECT f.i, (SELECT max(a.v) FROM ci_pol a WHERE a.g = f.i AND a.v > 2) FROM ci_f f ORDER BY 1;
+-- The classes' equalities follow the other conditions, in the order the classes began.
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.v = f.j AND a.g = a.id AND a.g = f.i AND a.v > 0) FROM ci_f f;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_big a WHERE a.g = a.id AND a.v = 4 AND a.g = f.i AND a.v > 0) FROM ci_f f;
+EXPLAIN (COSTS OFF) SELECT f.i, (SELECT count(*) FROM ci_pol a WHERE a.g = f.i AND a.v = 4) FROM ci_f f;
+RESET ROLE;
+DROP TABLE ci_big, ci_pol, ci_f;
+DROP FUNCTION ci_may(text);
+DROP ROLE ci_u;
