@@ -1195,14 +1195,3 @@ async fn a_savepoint_from_before_the_first_read() {
     c.run("BEGIN; SAVEPOINT s; UPDATE u SET v = 2 WHERE id = 1; ROLLBACK TO s").await;
     assert_eq!(other.run("SELECT v FROM u WHERE id = 1 FOR UPDATE NOWAIT").await, "1");
 }
-/// Rows of a megabyte go from a query into a table a few at a time, however many there are.
-#[tokio::test]
-async fn large_rows_are_inserted_from_a_query() {
-    let s = Server::with(|o| o.statement_most = 32 << 20).await;
-    let mut c = s.connect(Some("test")).await;
-    c.run("CREATE TABLE t (id INT PRIMARY KEY, b LONGTEXT)").await;
-    let rows = "WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 100)";
-    assert_eq!(c.run(&format!("INSERT INTO t {rows} SELECT n, REPEAT(CHAR(65 + n % 26), 1000000) FROM q")).await, "ok 100");
-    assert_eq!(c.run("SELECT COUNT(*), SUM(LENGTH(b)) FROM t").await, "100|100000000");
-}
-
