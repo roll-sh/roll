@@ -1,0 +1,25 @@
+-- A rule's action reads its own tables' system columns: a partition's tableoid, not its parent's.
+CREATE TABLE rs_l (o oid, t text);
+CREATE TABLE rs_p (k int, v int) PARTITION BY LIST (k);
+CREATE TABLE rs_p1 PARTITION OF rs_p FOR VALUES IN (1);
+CREATE TABLE rs_p2 PARTITION OF rs_p FOR VALUES IN (2);
+INSERT INTO rs_p VALUES (1, 1), (2, 2), (2, 3);
+CREATE TABLE rs_a (id int, s text);
+INSERT INTO rs_a VALUES (1, 'x'), (2, 'y'), (3, 'z');
+CREATE RULE r1 AS ON DELETE TO rs_a DO ALSO INSERT INTO rs_l SELECT p.tableoid, old.s FROM rs_p p WHERE p.k = old.id;
+CREATE RULE r2 AS ON INSERT TO rs_a DO ALSO INSERT INTO rs_l SELECT a.tableoid, (a.ctid IS NOT NULL)::text FROM rs_a a WHERE a.id = new.id;
+CREATE RULE r3 AS ON UPDATE TO rs_a DO ALSO DELETE FROM rs_p WHERE k = old.id AND tableoid = 'rs_p2'::regclass;
+CREATE RULE r4 AS ON UPDATE TO rs_a DO ALSO UPDATE rs_l SET t = t || xmax::text WHERE o = tableoid;
+CREATE VIEW rs_v AS SELECT id FROM rs_a;
+CREATE RULE r5 AS ON DELETE TO rs_v DO INSTEAD DELETE FROM rs_a WHERE id = old.id AND rs_a.tableoid > 0;
+SELECT rulename, pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename ~ '^r[1-5]$' ORDER BY 1;
+DELETE FROM rs_a WHERE id = 1;
+DELETE FROM rs_a WHERE tableoid = 'rs_a'::regclass AND id = 2;
+INSERT INTO rs_a VALUES (5, 'n');
+SELECT o::regclass, t FROM rs_l ORDER BY 1::text, 2;
+UPDATE rs_a SET id = 2 WHERE id = 5;
+UPDATE rs_a SET s = 'u' WHERE id = 2;
+SELECT tableoid::regclass, * FROM rs_p ORDER BY k, v;
+DELETE FROM rs_v WHERE id = 3;
+SELECT * FROM rs_a ORDER BY id;
+DROP TABLE rs_l, rs_p, rs_a CASCADE;

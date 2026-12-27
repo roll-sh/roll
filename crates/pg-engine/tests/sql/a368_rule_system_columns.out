@@ -1,0 +1,102 @@
+> CREATE TABLE rs_l (o oid, t text)
+-- CREATE TABLE
+
+> CREATE TABLE rs_p (k int, v int) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE rs_p1 PARTITION OF rs_p FOR VALUES IN (1)
+-- CREATE TABLE
+
+> CREATE TABLE rs_p2 PARTITION OF rs_p FOR VALUES IN (2)
+-- CREATE TABLE
+
+> INSERT INTO rs_p VALUES (1, 1), (2, 2), (2, 3)
+-- INSERT 0 3
+
+> CREATE TABLE rs_a (id int, s text)
+-- CREATE TABLE
+
+> INSERT INTO rs_a VALUES (1, 'x'), (2, 'y'), (3, 'z')
+-- INSERT 0 3
+
+> CREATE RULE r1 AS ON DELETE TO rs_a DO ALSO INSERT INTO rs_l SELECT p.tableoid, old.s FROM rs_p p WHERE p.k = old.id
+-- CREATE RULE
+
+> CREATE RULE r2 AS ON INSERT TO rs_a DO ALSO INSERT INTO rs_l SELECT a.tableoid, (a.ctid IS NOT NULL)::text FROM rs_a a WHERE a.id = new.id
+-- CREATE RULE
+
+> CREATE RULE r3 AS ON UPDATE TO rs_a DO ALSO DELETE FROM rs_p WHERE k = old.id AND tableoid = 'rs_p2'::regclass
+-- CREATE RULE
+
+> CREATE RULE r4 AS ON UPDATE TO rs_a DO ALSO UPDATE rs_l SET t = t || xmax::text WHERE o = tableoid
+-- CREATE RULE
+
+> CREATE VIEW rs_v AS SELECT id FROM rs_a
+-- CREATE VIEW
+
+> CREATE RULE r5 AS ON DELETE TO rs_v DO INSTEAD DELETE FROM rs_a WHERE id = old.id AND rs_a.tableoid > 0
+-- CREATE RULE
+
+> SELECT rulename, pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename ~ '^r[1-5]$' ORDER BY 1
+rulename:name | pg_get_ruledef:text
+r1 | CREATE RULE r1 AS
+    ON DELETE TO public.rs_a DO  INSERT INTO rs_l (o, t)  SELECT p.tableoid,
+            old.s
+           FROM rs_p p
+          WHERE (p.k = old.id);
+r2 | CREATE RULE r2 AS
+    ON INSERT TO public.rs_a DO  INSERT INTO rs_l (o, t)  SELECT a.tableoid,
+            ((a.ctid IS NOT NULL))::text AS text
+           FROM rs_a a
+          WHERE (a.id = new.id);
+r3 | CREATE RULE r3 AS
+    ON UPDATE TO public.rs_a DO  DELETE FROM rs_p
+  WHERE ((rs_p.k = old.id) AND (rs_p.tableoid = ('rs_p2'::regclass)::oid));
+r4 | CREATE RULE r4 AS
+    ON UPDATE TO public.rs_a DO  UPDATE rs_l SET t = (rs_l.t || (rs_l.xmax)::text)
+  WHERE (rs_l.o = rs_l.tableoid);
+r5 | CREATE RULE r5 AS
+    ON DELETE TO public.rs_v DO INSTEAD  DELETE FROM rs_a
+  WHERE ((rs_a.id = old.id) AND (rs_a.tableoid > (0)::oid));
+-- SELECT 5
+
+> DELETE FROM rs_a WHERE id = 1
+-- DELETE 1
+
+> DELETE FROM rs_a WHERE tableoid = 'rs_a'::regclass AND id = 2
+-- DELETE 1
+
+> INSERT INTO rs_a VALUES (5, 'n')
+-- INSERT 0 1
+
+> SELECT o::regclass, t FROM rs_l ORDER BY 1::text, 2
+o:regclass | t:text
+rs_a | true
+rs_p1 | x
+rs_p2 | y
+rs_p2 | y
+-- SELECT 4
+
+> UPDATE rs_a SET id = 2 WHERE id = 5
+-- UPDATE 1
+
+> UPDATE rs_a SET s = 'u' WHERE id = 2
+-- UPDATE 1
+
+> SELECT tableoid::regclass, * FROM rs_p ORDER BY k, v
+tableoid:regclass | k:int4 | v:int4
+rs_p1 | 1 | 1
+-- SELECT 1
+
+> DELETE FROM rs_v WHERE id = 3
+-- DELETE 1
+
+> SELECT * FROM rs_a ORDER BY id
+id:int4 | s:text
+2 | u
+-- SELECT 1
+
+> DROP TABLE rs_l, rs_p, rs_a CASCADE
+NOTICE 00000: drop cascades to view rs_v
+-- DROP TABLE
+

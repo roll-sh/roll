@@ -50733,3 +50733,8 @@ asked in the order written by 18.6, the one over the queries around first by our
 `FROM f(m => 1, n => 2)` lost its names, and a name to be quoted was XX000. `binder::stored_call` lays a call out as 18.6's tree has it (funcvariadic is set also where the parser built the array). Golden `a368_stored_call_arguments` makes the views again from their texts. **Open**: a built-in with a VARIADIC array (`jsonb_extract_path(j, 'a', 'b')`)
 is written with its arguments apart; 18.6 writes the array. It means the same.
 **DELIBERATE DIFFERENCE**: 18.6 prints a variadic aggregate as a window function without VARIADIC (`agv(ARRAY[x]) OVER ..`), which can't be made again; ours keeps VARIADIC.
+
+## A rule's action reads its tables' system columns (agent 368, cand/a368-46, 2026-12-27)
+
+`CREATE RULE .. DO ALSO INSERT INTO log SELECT p.tableoid, .. FROM p` over a partitioned p stored the parent's oid for the partition's, in silence, and `a.ctid` in an action was 42703: `want_sys` was the running statement's, which doesn't name the action's columns. It is the action's own now, as it is checked (`check_rule`) and as it runs
+(`bind_rule_action`). Golden `a368_rule_system_columns`. **Open**: new.tableoid and old.ctid (42703).

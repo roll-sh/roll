@@ -1624,6 +1624,8 @@ impl Binder<'_, '_> {
         // (Another statement: no check option is its.)
         let saved_through = std::mem::take(&mut self.written_through);
         let saved_as = self.check_as.replace(owner);
+        // (Its own tables' system columns, a partition's tableoid.)
+        let saved_sys = std::mem::replace(&mut self.want_sys, super::mentions_sys_column(node, None));
         let mut lvl = Level::new();
         lvl.barrier = true;
         self.levels.push(lvl);
@@ -1640,6 +1642,7 @@ impl Binder<'_, '_> {
             }])
         });
         self.levels.pop();
+        self.want_sys = saved_sys;
         self.check_as = saved_as;
         self.written_through = saved_through;
         self.back_in_statement(saved_reach);
@@ -2370,6 +2373,7 @@ impl Binder<'_, '_> {
             let saved_src = self.rule_src.replace(dummy.clone());
             let saved_reach = self.leave_statement();
             let saved_v = std::mem::replace(&mut self.rule_validate, true);
+            let saved_sys = std::mem::replace(&mut self.want_sys, super::mentions_sys_column(&node, None));
             let mut lvl = Level::new();
             lvl.barrier = true;
             self.levels.push(lvl);
@@ -2382,6 +2386,7 @@ impl Binder<'_, '_> {
             };
             self.levels.pop();
             self.rule_validate = saved_v;
+            self.want_sys = saved_sys;
             self.back_in_statement(saved_reach);
             self.rule_src = saved_src;
             let (_, cols) = r?;
