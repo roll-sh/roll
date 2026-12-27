@@ -24325,8 +24325,15 @@ fn sort_group_named(input: &Plan, keys: &[SortKey]) -> Vec<(usize, String)> {
 }
 
 /// A DISTINCT's input (through a projection) whose every output column that isn't a
-/// constant is a scan column its filter equates with a constant.
+/// constant is a scan column its filter equates with a constant; or whose columns are all
+/// constants, or values of the queries around, whatever it reads.
 pub(crate) fn distinct_keys_fixed(input: &Plan) -> bool {
+    if let Plan::Project { exprs, .. } = input
+        && !exprs.is_empty()
+        && (0..exprs.len()).all(|i| param_free_constant(input, i))
+    {
+        return true;
+    }
     let (exprs, scan) = match input {
         Plan::Project { input, exprs } => match &**input {
             Plan::Scan(s) => (exprs.clone(), s),

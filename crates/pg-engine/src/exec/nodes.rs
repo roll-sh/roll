@@ -927,6 +927,17 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             drain: input.modifies(),
         }),
         // (Rows a nondeterministic collation finds equal: never a Unique comparing bytes.)
+        // (create_final_distinct_paths: no key left to tell rows apart, the first row is the
+        // one distinct row, and nothing past it is read.)
+        Plan::Distinct { input, on: None, .. } if crate::sql::explain::distinct_keys_fixed(input) => Box::new(LimitNode {
+            drain: input.writes(),
+            input: open(input, ctx)?,
+            limit: Some(Expr::Const(Value::Int8(1), crate::types::DataType::Int8)),
+            offset: None,
+            with_ties: None,
+            state: None,
+            last: None,
+        }),
         Plan::Distinct { input, on, hashed, nondet, .. } => {
             let unique = if nondet.is_empty() { UniqueNode::of(plan, input, on.is_none(), ctx)? } else { None };
             match unique {

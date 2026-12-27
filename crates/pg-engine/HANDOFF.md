@@ -49977,6 +49977,19 @@ elimination only: this one stayed a join's, and nothing said that the scan has t
 - An index-only scan asked for a column its index hasn't is an error in every build now, when the level is planned (`paths::uncovered`; only for plans that have such a scan). It was an assertion of checked builds, and no query of the random areas had the shape with rows in it.
 - Golden `a368_self_join_clause`. Not affected (h/sjm.py, 9,636 statements): UNION ALL arms, partitions, FOR UPDATE, UPDATE / DELETE / MERGE.
 
+## IN and = ANY sub-selects joined as convert_ANY_sublink_to_join does (agent 373, cand/a373-5, 2026-12-27)
+
+18.6 makes a join of `x op ANY (SELECT ..)` as long as the sub-select reads no relation but this level's (then LATERAL) and those further out, the left side reads this level and isn't volatile. Ours kept a SubPlan, run for every row, for four forms; random queries
+that took 18.6 0.001 to 0.5 s took 5 s to over 60 s (deep 1798700100/24 and /57, 1798321340/27, 1798321335/218). `binder/sublink.rs`, nothing in the planner:
+- A clause of the sub-select with a sub-select of its own that reads the parent (`u.a <> ALL (SELECT .. WHERE w.c <> t.a)`): the join's clause, its SubPlan with it (`joins_with_sublinks`, `sub_join`).
+- DISTINCT, LIMIT, a set operation or windows in it (`any_join_lateral`, `whole`): a LATERAL "ANY_subquery". One that reads values from further out alone isn't LATERAL: any plan with those values in place (`deepen::without`; it was a table scan only).
+- No FROM (`c IN (SELECT t.a)`): the comparison itself (`one_row_to_ops`).
+- A STABLE or IMMUTABLE user function's call in its WHERE is an expression, not a sub-select (`shallow_sublinks`); for EXISTS too.
+- A DISTINCT of nothing but constants and values from outside ends at its first row (`distinct_keys_fixed`, a LimitNode; EXPLAIN showed the Limit already for constants).
+- What stays a SubPlan is in the golden beside its 18.6 plan: under OR and NOT, in a select list, a volatile left side, a left side of another query, an ON clause that reads the side it isn't on.
+- Left: a VOLATILE call in the sub-select's WHERE keeps it a SubPlan (18.6 joins it, and calls it less often). A semi join over a side distinct by its clauses isn't made an inner join with a Memoize when the side is LATERAL: cand/a373-5b.
+Golden `a373_in_joins`, with row security and a barrier view: what a hidden row holds isn't told.
+
 ## Estimates on small tables, and of set-returning select lists (agent 373, cand/a373-4, 2026-12-27)
 
 `e100 WHERE k::numeric IN (1, 2, 3, 4)` was estimated at 2 rows, 18.6 says 4: an expression without statistics compared by `=` or `<>` counted 200 distinct values whatever the table's size. get_variable_numdistinct takes the relation's tuples when
