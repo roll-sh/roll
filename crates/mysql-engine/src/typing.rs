@@ -169,9 +169,10 @@ impl Typing<'_> {
         Ok(truth(ExprKind::Compare(op, Box::new(a), Box::new(b), by), nullable))
     }
 
-    /// A constant beside a column of years is a year, `1` as 2001, if it can be.
+    /// A constant beside a column of years is a year, `1` as 2001, if it can be. (A year that was computed,
+    /// `MAX(y)`, isn't written with zeros in front, and is a number.)
     fn year(self, e: &mut Expr, beside: &Expr) {
-        if let (ExprKind::Const(v), ExprKind::Slot(_) | ExprKind::Outer(..), Kind::Year) = (&e.kind, &beside.kind, beside.ty.kind)
+        if let (ExprKind::Const(v), ExprKind::Slot(_) | ExprKind::Outer(..), Kind::Year, true) = (&e.kind, &beside.kind, beside.ty.kind, beside.ty.zerofill)
             && let Some(y) = cast::year_beside(v, &e.ty, self.env) {
                 *e = constant(Value::UInt(y), Type::new(Kind::Year));
             }

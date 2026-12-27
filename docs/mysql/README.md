@@ -321,14 +321,14 @@ reopen it: real statements whose planning alone takes over about 5 ms.
 A few words of SQL make a call that needs gigabytes or minutes. Two things hold for every built-in
 function (`mysql-types`, `work.rs`):
 
-**Memory is asked for first.** Whatever builds a value of 1 KB or more takes that much from its statement
+**Memory is asked for first.** Whatever builds a value of 256 bytes or more takes that much from its statement
 before it does. A result and a document hold their part until the last copy is dropped, and give it back
 then. When there is no more the statement ends with 1041. The bounds are the statement's (256 MB for what
 its functions hold, and as much for what its operators do), and with all others those of its database,
 its owner and the node. A result over `max_allowed_packet` is NULL with 1301, as MySQL has it. A document
 is counted as it is in memory, which is up to thirty times its text.
 
-Not counted: what is less than 1 KB, a text read as a number or a date, the error message that quotes a
+Not counted: what is less than 256 bytes (whoever keeps many values counts its rows), a text read as a number or a date, the error message that quotes a
 value, and a document's text on its way to the client, one value at a time.
 
 **Time is counted in steps**, and every so many of them (a few milliseconds) the statement is asked

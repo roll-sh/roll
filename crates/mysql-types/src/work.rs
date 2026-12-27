@@ -27,8 +27,9 @@ pub trait Host: Send + Sync {
 
 /// A step is some nanoseconds of work: these are a few milliseconds.
 const EVERY: usize = 1 << 18;
-/// Smaller values aren't counted: a statement's text and tree take as much for each of them.
-pub const LARGE: usize = 1 << 10;
+/// Smaller values aren't counted here: a call's own tree is about as large, and whoever keeps many of them
+/// counts its rows.
+pub const LARGE: usize = 256;
 
 /// For nobody, it counts nothing and never ends: constants in tests, what the server makes itself.
 #[derive(Default)]
@@ -68,6 +69,11 @@ impl Work {
     fn tick(&mut self) -> Result<()> {
         self.steps = 0;
         self.host.as_ref().map_or(Ok(()), |h| h.tick())
+    }
+
+    /// Now, whatever was counted: after something that isn't in steps.
+    pub fn ask(&mut self) -> Result<()> {
+        self.tick()
     }
 
     /// Nothing yet: what is to grow.

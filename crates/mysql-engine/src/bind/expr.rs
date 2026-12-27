@@ -150,6 +150,8 @@ impl Binder<'_> {
                 self.types.call("member of", args)?
             }
             A::Row(_) => return Err(one_column().into()),
+            // `(SELECT x)` is x, as the server has it: a constant in one stands beside a column as it is.
+            A::Subquery(q) if alone(q).is_some() => self.expr(alone(q).expect("just asked"))?,
             A::Subquery(q) => {
                 let (n, columns) = self.subquery(q)?;
                 if columns.len() != 1 {
@@ -666,4 +668,13 @@ pub fn wrong_arguments(r: &crate::catalog::Routine, given: usize) -> Error {
 
 fn one_column() -> Error {
     Error::new(1241, "Operand should contain 1 column(s)")
+}
+
+/// The expression of a query that is nothing but it, of no table: it has one row, whatever is around it.
+fn alone(q: &ast::Query) -> Option<&ast::Expr> {
+    let ast::Query { with: None, body: ast::QueryBody::Select(s), order_by, limit: None, locking, into: None, .. } = q else { return None };
+    let plain = order_by.is_empty() && locking.is_empty() && s.from.is_empty() && s.filter.is_none() && s.group_by.is_empty() && s.having.is_none() && s.windows.is_empty();
+    let [ast::SelectItem::Expr { expr, .. }] = &s.items[..] else { return None };
+    let collects = walk::any(expr, &mut |e| matches!(e.kind, ast::ExprKind::Aggregate(_) | ast::ExprKind::Window(_)));
+    (plain && !collects).then_some(expr)
 }

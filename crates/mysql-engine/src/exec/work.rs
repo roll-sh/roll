@@ -12,6 +12,8 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::runtime::RuntimeFlavor;
 
 #[derive(Clone, Debug)]
 pub struct WorkOptions {
@@ -209,8 +211,33 @@ impl Drop for Charge {
 /// What evaluation takes of its statement: crate `mysql_types`, "work". It lives as long as the last value
 /// that was made in it.
 pub(crate) struct Evaluation {
-    pub budget: Arc<Budget>,
-    pub killer: Killer,
+    budget: Arc<Budget>,
+    killer: Killer,
+    began: Instant,
+    /// When others last had the thread, in microseconds from `began`.
+    given: AtomicU64,
+}
+
+/// A call in the middle of a row can't wait, and holds its thread. After so long it lets others have it.
+const HOLD: u64 = 20_000;
+
+impl Evaluation {
+    pub fn new(budget: Arc<Budget>, killer: Killer) -> Evaluation {
+        Evaluation { budget, killer, began: Instant::now(), given: AtomicU64::new(0) }
+    }
+
+    /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
+    fn give_way(&self) {
+        let now = self.began.elapsed().as_micros() as u64;
+        if now - self.given.load(Relaxed).min(now) < HOLD {
+            return;
+        }
+        self.given.store(now, Relaxed);
+        if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+            // (The pause is for the other thread to begin: without it this one would take the work back.)
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_micros(50)));
+        }
+    }
 }
 
 impl Host for Evaluation {
@@ -223,7 +250,9 @@ impl Host for Evaluation {
     }
 
     fn tick(&self) -> Result<()> {
-        self.killer.check()
+        self.killer.check()?;
+        self.give_way();
+        Ok(())
     }
 }
 

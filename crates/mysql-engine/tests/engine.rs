@@ -329,8 +329,8 @@ async fn a_statement_that_needs_too_much_fails_alone() {
 }
 
 /// What functions make counts as their statement's memory, wherever it is evaluated, and goes with it. A
-/// call that takes long ends with its statement.
-#[tokio::test(flavor = "multi_thread")]
+/// call that takes long ends with its statement, and others go on beside it on the same worker thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn functions_take_from_their_statement() {
     let s = Server::with(|o| o.statement_most = 8 << 20).await;
     let mut c = s.connect(Some("test")).await;
@@ -363,8 +363,19 @@ async fn functions_take_from_their_statement() {
         let (mut c, asked) = (s.connect(Some("test")).await, sql.clone());
         let killer = c.0.killer();
         let running = tokio::spawn(async move { c.run(&asked).await });
+        let beat = tokio::spawn(async {
+            let (mut last, mut longest) = (std::time::Instant::now(), std::time::Duration::ZERO);
+            for _ in 0..100 {
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                longest = longest.max(last.elapsed());
+                last = std::time::Instant::now();
+            }
+            longest
+        });
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!running.is_finished(), "{sql} is over too soon to say anything");
+        let longest = beat.await.unwrap();
+        assert!(longest.as_millis() < 250, "{sql} held its thread for {longest:?}");
         let began = std::time::Instant::now();
         killer.kill_query();
         assert!(running.await.unwrap().starts_with("1317 "), "{sql}");
@@ -653,10 +664,16 @@ async fn a_constant_beside_a_column_of_years_is_a_year() {
         ("NULLIF(y, 1) IS NULL", "2001"),
         ("i = 1 AND 0.5 = ANY (SELECT y FROM t)", "2001"),
         ("CASE y WHEN 1 THEN 1 END", "-"),
+        ("y = (SELECT 1)", "2001"),
+        ("(SELECT y) = 1", "2001"),
+        ("y IN ((SELECT 1))", "2001"),
+        ("y = (SELECT 1 LIMIT 0)", "-"),
     ] {
         let got = c.run(&format!("SELECT COALESCE(GROUP_CONCAT(y ORDER BY y), '-') FROM t WHERE {which}")).await;
         assert_eq!(got, years, "{which}");
     }
+    // One that was computed is a number.
+    assert_eq!(c.run("SELECT MAX(y) = 2001, MAX(y) = 1 FROM t WHERE y < 2002; SELECT y FROM t GROUP BY y HAVING MAX(y) = 1; SELECT y FROM t GROUP BY y HAVING y = 1").await, "1|0\n2001");
     assert_eq!(c.run("PREPARE p FROM 'SELECT y FROM t WHERE y = ?'; SET @a = 1; EXECUTE p USING @a").await.lines().last(), Some("2001"));
 }
 

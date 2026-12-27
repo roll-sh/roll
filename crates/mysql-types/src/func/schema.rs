@@ -2,20 +2,20 @@
 //! manual says MySQL follows. References go to places in the schema itself and nowhere else.
 
 use super::json::{doc, json_type};
-use super::regexp::{TOO_LONG, states};
+use super::regexp::Pattern;
 use super::string::small_int;
 use super::{Call, Def, def};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::json::{Doc, Json, Number};
 use crate::value::Value;
-use regex::{Regex, RegexBuilder};
+use crate::work::Work;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) static DEFS: &[Def] = &[
-    def("json_schema_valid", 2, 2, |c, e| { small_int::<1>(c, e)?; bind(c) }, |c, a, e| Ok(Value::bool(check(c, a, e)?.is_none()))),
-    def("json_schema_validation_report", 2, 2, |c, e| { json_type(c, e)?; bind(c) }, |c, a, e| Ok(Value::Json(Arc::new(report(check(c, a, e)?).into())))),
+    def("json_schema_valid", 2, 2, |c, e| { small_int::<1>(c, e)?; bind(c, e) }, |c, a, e| Ok(Value::bool(check(c, a, e)?.is_none()))),
+    def("json_schema_validation_report", 2, 2, |c, e| { json_type(c, e)?; bind(c, e) }, |c, a, e| Ok(Value::Json(Arc::new(report(check(c, a, e)?).into())))),
 ];
 
 /// Schemas in schemas, and references to references: a schema that goes deeper goes round in circles.
@@ -27,8 +27,7 @@ const PATTERNS: usize = 8 << 20;
 
 struct Schema {
     root: Arc<Doc>,
-    /// Each with its [`states`].
-    patterns: HashMap<Box<str>, (Regex, usize)>,
+    patterns: HashMap<Box<str>, Pattern>,
 }
 
 /// The first thing that isn't as the schema says.
@@ -39,9 +38,9 @@ struct Failure {
     document: String,
 }
 
-fn bind(c: &mut Call) -> Result<()> {
+fn bind(c: &mut Call, env: &Env) -> Result<()> {
     if let Some(v @ (Value::Bytes(_) | Value::Json(_))) = &c.args[0].value {
-        let s = Schema::new(doc(c, std::slice::from_ref(v), 0, &mut Env::default())?, c.def.name)?;
+        let s = Schema::new(doc(c, std::slice::from_ref(v), 0, &mut env.clone())?, c.def.name, &env.work)?;
         c.data = Some(Arc::new(s));
     }
     Ok(())
@@ -52,7 +51,7 @@ fn check(c: &Call, a: &[Value], env: &mut Env) -> Result<Option<Failure>> {
     let schema = match c.data::<Schema>() {
         Some(s) => s,
         None => {
-            made = Schema::new(doc(c, a, 0, env)?, c.def.name)?;
+            made = Schema::new(doc(c, a, 0, env)?, c.def.name, &env.work)?;
             &made
         }
     };
@@ -75,13 +74,13 @@ fn report(f: Option<Failure>) -> Json {
 }
 
 impl Schema {
-    fn new(root: Arc<Doc>, name: &str) -> Result<Schema> {
+    fn new(root: Arc<Doc>, name: &str, work: &Work) -> Result<Schema> {
         if !matches!(&**root, Json::Object(_)) {
             return Err(Error::new(3853, format!("Invalid JSON type in argument 1 to function {name}; an object is required.")));
         }
         let mut patterns = HashMap::new();
         let mut room = PATTERNS;
-        compile(&root, &mut patterns, &mut room)?;
+        compile(&root, &mut patterns, &mut room, work)?;
         Ok(Schema { root, patterns })
     }
 
@@ -119,13 +118,14 @@ fn percent(s: &str) -> String {
 }
 
 /// Every pattern once. One that isn't a regular expression says nothing of any text.
-fn compile(j: &Json, out: &mut HashMap<Box<str>, (Regex, usize)>, room: &mut usize) -> Result<()> {
+fn compile(j: &Json, out: &mut HashMap<Box<str>, Pattern>, room: &mut usize, work: &Work) -> Result<()> {
     let mut one = |p: &str| -> Result<()> {
         if !out.contains_key(p) {
-            match RegexBuilder::new(p).size_limit(*room).build() {
-                Ok(r) => drop(out.insert(p.into(), (r, states(p)))),
-                Err(regex::Error::CompiledTooBig(_)) => return Err(Error::unsupported("a JSON schema with patterns this large")),
-                Err(_) => {}
+            match Pattern::plain(p, (false, false, false), *room, work) {
+                Ok(Ok(r)) => drop(out.insert(p.into(), r)),
+                Ok(Err(_)) => {}
+                Err(e) if e.code == 3698 => return Err(Error::unsupported("a JSON schema with patterns this large")),
+                Err(e) => return Err(e),
             }
             // An estimate: the crate doesn't say what one took.
             *room = room.saturating_sub(p.len() * 64 + 4096);
@@ -140,9 +140,9 @@ fn compile(j: &Json, out: &mut HashMap<Box<str>, (Regex, usize)>, room: &mut usi
             if let Some(Json::Object(p)) = j.get("patternProperties") {
                 p.iter().try_for_each(|(p, _)| one(p))?;
             }
-            m.iter().try_for_each(|(_, v)| compile(v, out, room))
+            m.iter().try_for_each(|(_, v)| compile(v, out, room, work))
         }
-        Json::Array(a) => a.iter().try_for_each(|v| compile(v, out, room)),
+        Json::Array(a) => a.iter().try_for_each(|v| compile(v, out, room, work)),
         _ => Ok(()),
     }
 }
@@ -280,12 +280,7 @@ impl<'a> Validator<'a> {
 
     /// Whether a pattern of the schema matches; `None` for one that is none.
     fn fits(&mut self, pattern: &str, s: &str) -> Result<Option<bool>> {
-        let Some((r, states)) = self.schema.patterns.get(pattern) else { return Ok(None) };
-        self.env.work.step(1 + s.len() / 4)?;
-        if states.saturating_mul(s.len()) > TOO_LONG {
-            return Err(Error::new(3699, "Timeout exceeded in regular expression match."));
-        }
-        Ok(Some(r.is_match(s)))
+        self.schema.patterns.get(pattern).map(|p| p.is_match(s, &mut self.env.work)).transpose()
     }
 
     /// What is asked of what is in it.
