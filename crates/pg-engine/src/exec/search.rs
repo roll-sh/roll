@@ -517,8 +517,10 @@ impl Quant {
         (x.saturating_sub(self.base) >> self.shift).min(u32::MAX as u64) as u32
     }
 
-    /// One that keeps most of `keys` apart: from their 0.1th to their 99.9th percentile
-    /// (unbounded ends left out).
+    /// One that keeps most of `keys` apart: from their 0.1th to their 99.9th percentile (unbounded ends
+    /// left out) at 24 bits, or each by itself where they span less; and as well what comes past
+    /// either end, up to a hundred times as far (rows are added later, and times and numbers that
+    /// count up all come past the last one: clamped there, every search found them all).
     fn fit(mut keys: Vec<u64>) -> Quant {
         keys.retain(|&k| k != 0 && k != u64::MAX);
         if keys.is_empty() {
@@ -527,7 +529,8 @@ impl Quant {
         let n = keys.len();
         let lo = *keys.select_nth_unstable(n / 1000).1;
         let hi = *keys.select_nth_unstable(n - 1 - n / 1000).1;
-        Quant { base: lo, shift: (64 - (hi - lo).leading_zeros()).saturating_sub(32) }
+        let shift = (64 - (hi - lo).leading_zeros()).saturating_sub(24).min(32);
+        Quant { base: lo.saturating_sub(1 << (shift + 31)), shift }
     }
 
     /// The least float whose key maps to `q` (an f64 key's, `ord_key`; -inf past the
@@ -628,6 +631,9 @@ struct Grid {
     /// A point column's grid: each row's point as placed (NaN: not placed), which decides a
     /// condition on it without reading the row (`candidate_points`).
     pts: Option<Vec<(f64, f64)>>,
+    /// The entries' keys before they were mapped, of a grid that isn't built at once but grows (a
+    /// transaction's own rows): mapped anew as it does (`refit`).
+    log: Option<Vec<RawEnt>>,
 }
 
 impl Grid {
@@ -655,6 +661,7 @@ impl Grid {
             ypmax: Vec::new(),
             built: 0,
             pts: None,
+            log: None,
         }
     }
 
@@ -695,6 +702,9 @@ impl Grid {
             Place::At(p, x, yy) => {
                 let part = self.part_id(p);
                 y = yy;
+                if let Some(log) = &mut self.log {
+                    log.push((part, x, yy, row));
+                }
                 match &mut self.raw {
                     Some(raw) => raw.push((part, x, yy, row)),
                     None => self.delta.push(Ent { part, lo: self.qx.q(x.0), hi: self.qx.q(x.1), row }),
@@ -727,6 +737,15 @@ impl Grid {
                 self.ys[row as usize] = (self.qy.q(y.0), self.qy.q(y.1));
             }
         }
+    }
+
+    /// Every entry mapped again, by quantizers fit to all of them (`log`).
+    fn refit(&mut self) {
+        self.raw = self.log.clone();
+        self.sorted.clear();
+        self.delta.clear();
+        self.map_raw();
+        self.merge();
     }
 
     fn merge(&mut self) {
@@ -1016,7 +1035,9 @@ impl Placing for Grid {
         &self.fingerprint
     }
     fn stale(&self) -> bool {
-        self.rows.len() > 2 * self.built + 4096
+        // (Sooner while it is small: its keys are mapped by the rows it was built of, and by a
+        // handful, or none, every later one may be the same.)
+        self.rows.len() > 2 * self.built + self.built.clamp(16, 4096)
     }
     fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
@@ -1076,6 +1097,12 @@ fn placed_by(t: &Table, bix: &BoundIndex, ctx: &ExecCtx) -> Option<BoundIndex> {
         true => Some(unpredicated(bix)),
         false => super::derive::keys_of(t, bix, ctx).map(|b| unpredicated(&b)),
     }
+}
+
+/// Whether index `index` of `table` has a structure made of its rows already, or being made.
+pub fn has_structure(db: &crate::txn::Database, table: u32, index: u32) -> bool {
+    let st = db.watch.state(table, crate::txn::watch::slot(index, false));
+    st.is_some_and(|st| st.try_lock().is_none_or(|g| !g.is::<TooBig>()))
 }
 
 /// Whether index `index` of `table` has a structure now (for tests).
@@ -1326,7 +1353,7 @@ impl Prepared {
         let end = prefix_end(&prefix);
         match &mut found {
             Found::Keys(keys) => {
-                match own_rows(t, bix, &sh, &q, ctx)? {
+                match own_rows(t, bix, &sh, &q, snapshot.is_none(), ctx)? {
                     Some(rows) => keys.extend(rows),
                     None => keys.extend(ctx.txn.borrow().writes_in(&prefix, &end)?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k)),
                 }
@@ -1388,7 +1415,7 @@ pub fn candidate_points(
             .collect()
     };
     let end = prefix_end(&prefix);
-    let own = match own_rows(t, bix, &sh, &q, ctx)? {
+    let own = match own_rows(t, bix, &sh, &q, snapshot.is_none(), ctx)? {
         Some(rows) => rows,
         None => ctx.txn.borrow().writes_in(&prefix, &end)?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k).collect(),
     };
@@ -1475,36 +1502,104 @@ pub fn nearest(
     Ok(Some(Near { own: own.into_iter(), walk }))
 }
 
+/// The rows given placed for a GiST or SP-GiST index, to be checked against each other
+/// (`dml::first_conflict`).
+pub struct Placed {
+    sh: Shape,
+    grid: Grid,
+}
+
+impl Placed {
+    /// `rows`: their key values. None: the index's types have no structure.
+    pub fn of(bix: &BoundIndex, rows: &[Vec<Value>], ctx: &ExecCtx) -> Result<Option<Placed>> {
+        let Some(sh) = shape(bix).filter(|_| matches!(bix.index.method.as_str(), "gist" | "spgist")) else { return Ok(None) };
+        let mut grid = <Grid as Placing>::make(sh.clone(), String::new(), 0);
+        for vals in rows {
+            ctx.check()?;
+            grid.add(&[], Some(vals));
+        }
+        grid.built();
+        Ok(Some(Placed { sh, grid }))
+    }
+
+    /// The numbers of the rows `conds` may all hold for, ascending. False: they narrow nothing.
+    pub fn search(&self, conds: &[(usize, &str, Value)], out: &mut Vec<u32>) -> bool {
+        let q = query(&self.sh, conds);
+        if !q.narrowed {
+            return false;
+        }
+        out.clear();
+        self.grid.search(&q, out);
+        out.sort_unstable();
+        out.dedup();
+        true
+    }
+}
+
 /// A transaction's own writes to the table placed for index `bix` (`Txn::derived`), and
 /// the journal position it has read them to.
 struct Own {
     pos: usize,
     grid: Grid,
+    /// How many rows it had when their keys were last mapped (`Grid::refit`). A new grid's mapping
+    /// (`Quant::TOP`) takes whole numbers for one and the same: every search found every row, and a
+    /// check of each row a statement writes was quadratic.
+    fitted: usize,
+    /// It was made after the journal was spilled, of the rows as they were then: for `latest` alone.
+    latest: bool,
 }
 
 /// The data keys of the transaction's own writes `q` may hold for: every version it wrote
 /// placed as it reads them from its journal (so a snapshot of an earlier command finds
-/// what it sees too). None: its journal was spilled (every own write is to be read).
-fn own_rows(t: &Table, bix: &BoundIndex, sh: &Shape, q: &Query, ctx: &ExecCtx) -> Result<Option<Vec<Vec<u8>>>> {
+/// what it sees too). None: its journal was spilled (every own write is to be read). `latest`: only
+/// the rows as they are now are asked for; a spill then costs one read of them, not one each time.
+fn own_rows(t: &Table, bix: &BoundIndex, sh: &Shape, q: &Query, latest: bool, ctx: &ExecCtx) -> Result<Option<Vec<Vec<u8>>>> {
     let prefix = index_prefix(t.oid, 0);
-    let (own, new) = {
+    let end = prefix_end(&prefix);
+    let fresh = || Own { pos: 0, grid: Grid { log: Some(Vec::new()), ..Grid::new(sh.clone(), String::new(), 0) }, fitted: 0, latest: false };
+    let (mut own, new) = {
         let mut txn = ctx.txn.borrow_mut();
         let own = match txn.derived.remove(&bix.index.oid).and_then(|b| b.downcast::<Own>().ok()) {
-            Some(o) if o.grid.shape == *sh => *o,
-            _ => Own { pos: 0, grid: Grid::new(sh.clone(), String::new(), 0) },
+            Some(o) if o.grid.shape == *sh && (latest || !o.latest) => *o,
+            _ => fresh(),
         };
         let pos = txn.journal_pos();
-        let Some(new) = txn.written_since(&prefix, &prefix_end(&prefix), own.pos) else {
-            return Ok(None);
-        };
-        (Own { pos, ..own }, new)
-    };
-    let mut own = own;
-    let Some(nopred) = placed_by(t, bix, ctx) else { return Ok(None) };
-    for (k, now, before) in new {
-        for v in [now, before].into_iter().flatten() {
-            own.grid.add(&k[8..], row_values(t, &nopred, &v, ctx).as_deref());
+        match txn.written_since(&prefix, &end, own.pos, latest) {
+            Some(new) => (Own { pos, ..own }, new),
+            None if latest => {
+                let now = txn.writes_in(&prefix, &end)?.into_iter().map(|(k, v)| (k, v, None)).collect();
+                (Own { pos, latest: true, ..fresh() }, now)
+            }
+            None => return Ok(None),
         }
+    };
+    let Some(nopred) = placed_by(t, bix, ctx) else { return Ok(None) };
+    let grown = !new.is_empty();
+    for (k, now, before) in new {
+        ctx.check()?;
+        // (With what is stored out of line, a long value of any column: without it no row could be placed.)
+        if let Some(v) = now {
+            let v = match crate::storage::toast::has_external(&v) {
+                true => ctx.txn.borrow().whole_own(&k, v)?,
+                false => Some(v),
+            };
+            own.grid.add(&k[8..], v.and_then(|v| row_values(t, &nopred, &v, ctx)).as_deref());
+        }
+        // (What a replaced version had out of line may be gone: it is always a candidate, or, where only
+        // the rows as they are now are asked for, none.)
+        match before {
+            Some(v) if latest && crate::storage::toast::has_external(&v) => own.latest = true,
+            Some(v) => own.grid.add(&k[8..], row_values(t, &nopred, &v, ctx).as_deref()),
+            None => {}
+        }
+    }
+    let n = own.grid.rows.len();
+    if n >= 2 * own.fitted.max(8) {
+        own.grid.refit();
+        own.fitted = n;
+    } else if !grown && !own.grid.delta.is_empty() {
+        // (Searched again without a row more: worth sorting.)
+        own.grid.merge();
     }
     let mut rows = Vec::new();
     own.grid.search(q, &mut rows);

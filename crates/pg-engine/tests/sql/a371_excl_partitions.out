@@ -1,0 +1,239 @@
+> CREATE EXTENSION btree_gist
+-- CREATE EXTENSION
+
+> CREATE VIEW cons AS SELECT conrelid::regclass::text r, conname, contype, conislocal l, coninhcount h, conparentid <> 0 AS par, indisvalid v, pg_get_constraintdef(c.oid) FROM pg_constraint c JOIN pg_index ON indexrelid = conindid
+>   WHERE conrelid::regclass::text LIKE 'x_%' ORDER BY 1, 2
+-- CREATE VIEW
+
+> CREATE TABLE x_q(k int, t text) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE x_q1 PARTITION OF x_q FOR VALUES IN (1)
+-- CREATE TABLE
+
+> CREATE TABLE x_q2 PARTITION OF x_q FOR VALUES IN (2) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE x_q21 PARTITION OF x_q2 DEFAULT
+-- CREATE TABLE
+
+> ALTER TABLE x_q ADD EXCLUDE USING gist (k WITH =, t WITH =) DEFERRABLE
+-- ALTER TABLE
+
+> INSERT INTO x_q VALUES (1, 'a'), (2, 'a')
+-- INSERT 0 2
+
+> INSERT INTO x_q VALUES (1, 'a')
+ERROR 23P01: conflicting key value violates exclusion constraint "x_q1_k_t_excl"
+DETAIL: Key (k, t)=(1, a) conflicts with existing key (k, t)=(1, a).
+OBJECTS: schema=public table=x_q1 constraint=x_q1_k_t_excl
+
+> INSERT INTO x_q21 VALUES (2, 'a')
+ERROR 23P01: conflicting key value violates exclusion constraint "x_q21_k_t_excl"
+DETAIL: Key (k, t)=(2, a) conflicts with existing key (k, t)=(2, a).
+OBJECTS: schema=public table=x_q21 constraint=x_q21_k_t_excl
+
+> SELECT * FROM cons
+r:text | conname:name | contype:char | l:bool | h:int2 | par:bool | v:bool | pg_get_constraintdef:text
+x_q | x_q_k_t_excl | x | t | 0 | f | t | EXCLUDE USING gist (k WITH =, t WITH =) DEFERRABLE
+x_q1 | x_q1_k_t_excl | x | f | 1 | t | t | EXCLUDE USING gist (k WITH =, t WITH =) DEFERRABLE
+x_q2 | x_q2_k_t_excl | x | f | 1 | t | t | EXCLUDE USING gist (k WITH =, t WITH =) DEFERRABLE
+x_q21 | x_q21_k_t_excl | x | f | 1 | t | t | EXCLUDE USING gist (k WITH =, t WITH =) DEFERRABLE
+-- SELECT 4
+
+> ALTER TABLE x_q1 DROP CONSTRAINT x_q1_k_t_excl
+ERROR 42P16: cannot drop inherited constraint "x_q1_k_t_excl" of relation "x_q1"
+
+> ALTER TABLE x_q ALTER t TYPE text COLLATE "POSIX"
+-- ALTER TABLE
+
+> ALTER TABLE x_q ALTER t TYPE text USING 'b'
+-- ALTER TABLE
+
+> INSERT INTO x_q VALUES (1, 'b')
+ERROR 23P01: conflicting key value violates exclusion constraint "x_q1_k_t_excl"
+DETAIL: Key (k, t)=(1, b) conflicts with existing key (k, t)=(1, b).
+OBJECTS: schema=public table=x_q1 constraint=x_q1_k_t_excl
+
+> ALTER TABLE x_q DROP CONSTRAINT x_q_k_t_excl
+-- ALTER TABLE
+
+> SELECT * FROM cons
+r:text | conname:name | contype:char | l:bool | h:int2 | par:bool | v:bool | pg_get_constraintdef:text
+-- SELECT 0
+
+> DROP TABLE x_q
+-- DROP TABLE
+
+> CREATE TABLE x_w(k int, r int4range) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE x_w1 PARTITION OF x_w FOR VALUES IN (1)
+-- CREATE TABLE
+
+> INSERT INTO x_w VALUES (1, '[1,5)')
+-- INSERT 0 1
+
+> ALTER TABLE x_w ADD PRIMARY KEY (k, r WITHOUT OVERLAPS)
+-- ALTER TABLE
+
+> INSERT INTO x_w VALUES (1, '[2,3)')
+ERROR 23P01: conflicting key value violates exclusion constraint "x_w1_pkey"
+DETAIL: Key (k, r)=(1, [2,3)) conflicts with existing key (k, r)=(1, [1,5)).
+OBJECTS: schema=public table=x_w1 constraint=x_w1_pkey
+
+> ALTER TABLE x_w DROP CONSTRAINT x_w_pkey
+-- ALTER TABLE
+
+> INSERT INTO x_w VALUES (1, '[2,3)')
+-- INSERT 0 1
+
+> ALTER TABLE x_w ADD UNIQUE (k, r WITHOUT OVERLAPS)
+ERROR 23P01: could not create exclusion constraint "x_w1_k_r_excl"
+DETAIL: Key (k, r)=(1, [1,5)) conflicts with key (k, r)=(1, [2,3)).
+OBJECTS: schema=public table=x_w1 constraint=x_w1_k_r_excl
+
+> DELETE FROM x_w WHERE r = '[2,3)'
+-- DELETE 1
+
+> ALTER TABLE x_w ADD UNIQUE (k, r WITHOUT OVERLAPS)
+-- ALTER TABLE
+
+> CREATE TABLE x_w2 PARTITION OF x_w FOR VALUES IN (2)
+-- CREATE TABLE
+
+> CREATE TABLE x_wl(LIKE x_w INCLUDING ALL)
+-- CREATE TABLE
+
+> CREATE TABLE x_w3(k int NOT NULL, r int4range NOT NULL, CONSTRAINT x_m EXCLUDE USING gist (k WITH =, r WITH &&))
+-- CREATE TABLE
+
+> ALTER TABLE x_w ATTACH PARTITION x_w3 FOR VALUES IN (3)
+-- ALTER TABLE
+
+> CREATE TABLE x_w4(k int NOT NULL, r int4range NOT NULL, CONSTRAINT x_m4 UNIQUE (k, r WITHOUT OVERLAPS))
+-- CREATE TABLE
+
+> ALTER TABLE x_w ATTACH PARTITION x_w4 FOR VALUES IN (4)
+-- ALTER TABLE
+
+> SELECT * FROM cons
+r:text | conname:name | contype:char | l:bool | h:int2 | par:bool | v:bool | pg_get_constraintdef:text
+x_w | x_w_k_r_key | u | t | 0 | f | t | UNIQUE (k, r WITHOUT OVERLAPS)
+x_w1 | x_w1_k_r_excl | u | f | 1 | t | t | UNIQUE (k, r WITHOUT OVERLAPS)
+x_w2 | x_w2_k_r_excl | u | f | 1 | t | t | UNIQUE (k, r WITHOUT OVERLAPS)
+x_w3 | x_m | x | t | 0 | f | t | EXCLUDE USING gist (k WITH =, r WITH &&)
+x_w3 | x_w3_k_r_excl | u | f | 1 | t | t | UNIQUE (k, r WITHOUT OVERLAPS)
+x_w4 | x_m4 | u | f | 1 | t | t | UNIQUE (k, r WITHOUT OVERLAPS)
+x_wl | x_wl_k_r_excl | u | t | 0 | f | t | UNIQUE (k, r WITHOUT OVERLAPS)
+-- SELECT 7
+
+> DROP TABLE x_w, x_wl
+-- DROP TABLE
+
+> CREATE TABLE x_e(k int, t int, EXCLUDE USING gist (k WITH =, t WITH =)) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE x_e1(k int, t int, CONSTRAINT x_mine EXCLUDE USING gist (k WITH =, t WITH =))
+-- CREATE TABLE
+
+> CREATE TABLE x_e2(k int, t int, CONSTRAINT x_other EXCLUDE USING gist (k WITH =, t WITH <>))
+-- CREATE TABLE
+
+> INSERT INTO x_e2 VALUES (2, 1), (2, 1)
+-- INSERT 0 2
+
+> ALTER TABLE x_e ATTACH PARTITION x_e1 FOR VALUES IN (1)
+-- ALTER TABLE
+
+> ALTER TABLE x_e ATTACH PARTITION x_e2 FOR VALUES IN (2)
+ERROR 23P01: could not create exclusion constraint "x_e2_k_t_excl"
+DETAIL: Key (k, t)=(2, 1) conflicts with key (k, t)=(2, 1).
+OBJECTS: schema=public table=x_e2 constraint=x_e2_k_t_excl
+
+> DELETE FROM x_e2
+-- DELETE 2
+
+> ALTER TABLE x_e ATTACH PARTITION x_e2 FOR VALUES IN (2)
+-- ALTER TABLE
+
+> INSERT INTO x_e VALUES (2, 1)
+-- INSERT 0 1
+
+> INSERT INTO x_e VALUES (2, 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "x_e2_k_t_excl"
+DETAIL: Key (k, t)=(2, 1) conflicts with existing key (k, t)=(2, 1).
+OBJECTS: schema=public table=x_e2 constraint=x_e2_k_t_excl
+
+> INSERT INTO x_e VALUES (2, 2)
+ERROR 23P01: conflicting key value violates exclusion constraint "x_other"
+DETAIL: Key (k, t)=(2, 2) conflicts with existing key (k, t)=(2, 1).
+OBJECTS: schema=public table=x_e2 constraint=x_other
+
+> CREATE INDEX x_plain ON x_e USING gist (k, t)
+-- CREATE INDEX
+
+> SELECT * FROM cons
+r:text | conname:name | contype:char | l:bool | h:int2 | par:bool | v:bool | pg_get_constraintdef:text
+x_e | x_e_k_t_excl | x | t | 0 | f | t | EXCLUDE USING gist (k WITH =, t WITH =)
+x_e1 | x_mine | x | f | 1 | t | t | EXCLUDE USING gist (k WITH =, t WITH =)
+x_e2 | x_e2_k_t_excl | x | f | 1 | t | t | EXCLUDE USING gist (k WITH =, t WITH =)
+x_e2 | x_other | x | t | 0 | f | t | EXCLUDE USING gist (k WITH =, t WITH <>)
+-- SELECT 4
+
+> SELECT c.relname, p.relname AS parent FROM pg_inherits JOIN pg_class c ON c.oid = inhrelid JOIN pg_class p ON p.oid = inhparent WHERE c.relkind IN ('i', 'I') AND p.relname IN ('x_plain', 'x_e_k_t_excl') ORDER BY 2, 1
+relname:name | parent:name
+x_e2_k_t_excl | x_e_k_t_excl
+x_mine | x_e_k_t_excl
+x_e1_k_t_idx | x_plain
+x_e2_k_t_idx | x_plain
+-- SELECT 4
+
+> DROP TABLE x_e
+-- DROP TABLE
+
+> CREATE TABLE x_o(k int, t int) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE x_o1 PARTITION OF x_o FOR VALUES IN (1)
+-- CREATE TABLE
+
+> ALTER TABLE ONLY x_o ADD CONSTRAINT x_oc EXCLUDE USING gist (k WITH =, t WITH =)
+-- ALTER TABLE
+
+> ALTER TABLE x_o1 ADD CONSTRAINT x_a1 EXCLUDE USING gist (k WITH =, t WITH <>)
+-- ALTER TABLE
+
+> ALTER TABLE x_o1 ADD CONSTRAINT x_a2 EXCLUDE USING gist (k WITH =, t WITH =)
+-- ALTER TABLE
+
+> SELECT * FROM cons
+r:text | conname:name | contype:char | l:bool | h:int2 | par:bool | v:bool | pg_get_constraintdef:text
+x_o | x_oc | x | t | 0 | f | f | EXCLUDE USING gist (k WITH =, t WITH =)
+x_o1 | x_a1 | x | t | 0 | f | t | EXCLUDE USING gist (k WITH =, t WITH <>)
+x_o1 | x_a2 | x | t | 0 | f | t | EXCLUDE USING gist (k WITH =, t WITH =)
+-- SELECT 3
+
+> ALTER INDEX x_oc ATTACH PARTITION x_a1
+ERROR 42P17: cannot attach index "x_a1" as a partition of index "x_oc"
+DETAIL: The index definitions do not match.
+
+> ALTER INDEX x_oc ATTACH PARTITION x_a2
+-- ALTER INDEX
+
+> SELECT * FROM cons
+r:text | conname:name | contype:char | l:bool | h:int2 | par:bool | v:bool | pg_get_constraintdef:text
+x_o | x_oc | x | t | 0 | f | t | EXCLUDE USING gist (k WITH =, t WITH =)
+x_o1 | x_a1 | x | t | 0 | f | t | EXCLUDE USING gist (k WITH =, t WITH <>)
+x_o1 | x_a2 | x | f | 1 | t | t | EXCLUDE USING gist (k WITH =, t WITH =)
+-- SELECT 3
+
+> DROP TABLE x_o
+-- DROP TABLE
+
+> DROP VIEW cons
+-- DROP VIEW
+
+> DROP EXTENSION btree_gist
+-- DROP EXTENSION
+

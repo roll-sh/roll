@@ -900,9 +900,7 @@ impl Ddl<'_, '_> {
                             ),
                         ));
                     };
-                    if !system::opclass_accepts(c.intype, &key_ty)
-                        && system::type_oid(&self.cat, &key_ty) != c.intype
-                    {
+                    if !self.cat.class_accepts(c.intype, &key_ty) {
                         return Err(Error::new(
                             code::DATATYPE_MISMATCH,
                             format!(

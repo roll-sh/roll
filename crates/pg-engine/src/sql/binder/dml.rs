@@ -155,6 +155,9 @@ impl Binder<'_, '_> {
                 Some(d) => Some(self.bind_def_at(Place::Predicate(t), d)?),
                 None => None,
             };
+            // (A clustered primary key's entries are its rows' data keys: by bytes.)
+            let colls = if ix.id == 0 { Vec::new() } else { key_colls(&self.cat, t, &ix, &keys) };
+            let mut op_names = Vec::new();
             let constraint = match t
                 .constraints
                 .iter()
@@ -167,33 +170,56 @@ impl Binder<'_, '_> {
                             let mut out = Vec::with_capacity(n);
                             for (i, op) in ops.iter().enumerate() {
                                 let e = self.bind_def_at(Place::Exclude(&keys[i].ty()), op)?;
-                                // (Of the row's value and of the one it meets.)
-                                out.push(e.transform(&mut |x| {
+                                // (Of the row's value and of the one it meets, under the index column's collation:
+                                // index_recheck_constraint.)
+                                let side = |c: usize, ty: DataType| match ty.collatable() {
+                                    true => Expr::Collate(Box::new(Expr::Col(c, ty)), key_collation(t, &ix.columns[i], &keys[i]), -1),
+                                    false => Expr::Col(c, ty),
+                                };
+                                let e = e.transform(&mut |x| {
                                     Ok(match x {
-                                        Expr::Col(0, t) => Expr::Col(i, t),
-                                        Expr::Col(_, t) => Expr::Col(n + i, t),
+                                        Expr::Col(0, t) => side(i, t),
+                                        Expr::Col(_, t) => side(n + i, t),
                                         x => x,
                                     })
-                                })?);
+                                })?;
+                                op_names.push((op.operator(), op.uses.operator().flatten().is_none()));
+                                out.push(match e {
+                                    Expr::Call(d, args, ty) => Expr::Call(self.input_collation_def(d, &args), args, ty),
+                                    e => e,
+                                });
                             }
                             Some(out)
                         }
                         _ => None,
                     };
-                    let leading_eq = matches!(exclusion.as_deref(), Some([Expr::Call(d, ..), ..]) if d.name == "=");
+                    let leading_eq = matches!(&con.kind, ConstraintKind::Exclusion { ops, .. } if ops.first().is_some_and(|o| o.operator() == "="));
+                    // (A btree's and a hash index's entries are keyed under the collation. A GiST
+                    // index's by the value's bytes; no other method keeps any.)
+                    let one_key = |i: usize| {
+                        let c = &ix.columns[i];
+                        self.cat.equal_has_key(&ix.method, c.opclass, &keys[i].ty())
+                            && (colls.get(i).is_some_and(Option::is_some) || equal_by_bytes(&self.cat, t, c, &keys[i]))
+                    };
+                    let by_values = match &con.kind {
+                        ConstraintKind::Exclusion { ops, .. } if ix.id != 0 && matches!(ix.method.as_str(), "btree" | "hash" | "gist") => {
+                            ops.iter().enumerate().take_while(|(i, o)| o.operator() == "=" && one_key(*i)).count()
+                        }
+                        _ => 0,
+                    };
                     Some(Arc::new(IndexConstraint {
                         oid: con.oid,
                         name: con.name.clone(),
                         deferral: con.deferral(),
                         exclusion,
+                        ops: op_names,
                         leading_eq,
+                        by_values,
                         without_overlaps: con.without_overlaps(),
                     }))
                 }
                 None => None,
             };
-            // (A clustered primary key's entries are its rows' data keys: by bytes.)
-            let colls = if ix.id == 0 { Vec::new() } else { key_colls(&self.cat, t, &ix, &keys) };
             let by_class = if ix.unique && ix.method == "btree" && !self.cat.opclasses.is_empty() {
                 let by: Vec<_> = ix
                     .columns
@@ -3900,8 +3926,7 @@ pub(crate) fn key_colls(
             let ty = k.ty();
             let bpchar = matches!(ty, DataType::Bpchar(_));
             let coll = if ty.collatable() {
-                let name = c.collation.clone().or_else(|| expr_collation(t, k)).unwrap_or_else(|| "default".into());
-                let coll = collation::by_name(cat, &name)?;
+                let coll = collation::by_name(cat, &key_collation(t, c, k))?;
                 match bpchar {
                     true => Some(coll).filter(|c| !c.bytewise() || !c.deterministic || trims),
                     false if trims => collation::for_strings(coll, &ty),
@@ -3933,6 +3958,44 @@ pub(crate) fn column_key_colls(
         })
         .collect();
     key_colls(cat, t, ix, &keys)
+}
+
+/// For each key column of `ix` how equal values get one key, whatever entries the index itself keeps:
+/// as a btree's (inner None: by their bytes). None: they may not.
+pub(crate) fn equality_keys(cat: &crate::catalog::Catalog, t: &Table, ix: &crate::catalog::Index, keys: &[Expr]) -> Vec<Option<Option<crate::storage::keys::KeyColl>>> {
+    let mut as_btree = crate::catalog::Index { method: "btree".into(), ..ix.clone() };
+    as_btree.columns.iter_mut().for_each(|c| c.opclass = 0);
+    let colls = key_colls(cat, t, &as_btree, keys);
+    keys.iter()
+        .enumerate()
+        .map(|(i, k)| match colls.get(i) {
+            _ if !cat.equal_has_key(&ix.method, ix.columns[i].opclass, &k.ty()) => None,
+            Some(Some(c)) => Some(Some(c.clone())),
+            _ => equal_by_bytes(cat, t, &as_btree.columns[i], k).then_some(None),
+        })
+        .collect()
+}
+
+/// The collation of index column `c`, whose key is `k`: its COLLATE, else what the key derives.
+fn key_collation(t: &Table, c: &crate::catalog::IndexColumn, k: &Expr) -> String {
+    c.collation.clone().or_else(|| expr_collation(t, k)).unwrap_or_else(|| "default".into())
+}
+
+/// Whether two values of index column `c` (key `k`) are equal exactly when they are keyed as the
+/// same bytes without a `KeyColl`: not under a nondeterministic collation, nor a bpchar without a
+/// length, whose trailing spaces don't count, nor what holds one of those.
+fn equal_by_bytes(cat: &crate::catalog::Catalog, t: &Table, c: &crate::catalog::IndexColumn, k: &Expr) -> bool {
+    use crate::types::collation;
+    let ty = k.ty();
+    match ty {
+        DataType::Enum(..) => true,
+        DataType::Bpchar(m) => m >= 0 && collation::by_name(cat, &key_collation(t, c, k)).is_some_and(|c| c.deterministic),
+        _ if !ty.equal_keys() => false,
+        _ if ty.collatable() => {
+            collation::by_name(cat, &key_collation(t, c, k)).is_some_and(|c| c.deterministic && collation::for_strings(c, &ty).is_none_or(|c| c.deterministic))
+        }
+        _ => collation::for_type(cat, &ty).is_none(),
+    }
 }
 
 /// The collation of an index expression without a COLLATE clause of its own (as far as it
