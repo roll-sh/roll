@@ -624,7 +624,7 @@ impl Session {
         let checks = self.vars.on("foreign_key_checks");
         let _parents = self.lock_others(parents, &name, if checks { Mode::Read } else { Mode::Use }).await?;
         let old = self.base_table(&name).await?;
-        if self.alter_partitions(a, &old).await? {
+        if deep(self.alter_partitions(a, &old)).await? {
             return Ok(0);
         }
         let schema = self.schema(&name.schema).await?;
