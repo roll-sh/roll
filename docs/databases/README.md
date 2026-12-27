@@ -557,8 +557,9 @@ roll's own accounts have no limit, and neither has a rolld without billing.
   three times as many, and three times as much stored.
 - **Stored** is what is on their bills (above), history included. It is known when a database closes. While it is
   open, what it has grown by since then counts too, on the limit and not on the bill.
-- Past either, a new database, a branch or a restore is refused with 409 `limit_reached`, which says which limit
-  and which plan. A restore makes no database that counts: only the storage and the trash can refuse it.
+- Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which
+  plan. A restore makes no database that counts, and going back to before what filled a database is a way out: only
+  the trash, where it puts what was there, can refuse it.
 - Past the storage, the account's databases **don't grow**: roll sqlite answers `SQLITE_FULL`, "the database may not
   grow any further", MySQL 1114, "The table is full". Reads, deletes and drops go on, and so does everything after enough was deleted. An
   open database learns it within a minute. A statement that is running goes on to its end, so one long one can go
