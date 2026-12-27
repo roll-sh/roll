@@ -402,6 +402,7 @@ impl Binder<'_> {
             f.used = (0..width).filter(|s| !documents.contains(s)).chain(b.lent.iter().copied()).collect();
             let asked: Vec<usize> = f.conditions().into_iter().chain(by.iter().map(|o| &o.expr)).flat_map(|e| e.slots()).collect();
             f.used.extend(asked);
+            self.may_look(&mut f);
             let planned = planner::join(f);
             if planned.ordered {
                 by.clear();
