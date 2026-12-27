@@ -37,6 +37,9 @@ const LINGER: Duration = Duration::from_secs(3);
 /// waits for it on every node.
 pub const HANDOVER_LINGER: Duration = Duration::from_secs(10);
 
+/// How long a closed HTTP connection waits for its client to close it too: a round trip, and some.
+pub(crate) const GOODBYE: Duration = Duration::from_secs(1);
+
 /// Where a stop is, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Phase {
@@ -187,12 +190,13 @@ impl Drain {
     }
 
     /// Give the HTTP connections still open time for their last answer, then have the silent ones
-    /// closed.
+    /// closed, and wait for that: the process ends soon after the stop.
     async fn last_answers(&self) {
         let linger = if self.0.borrow().relieved { HANDOVER_LINGER } else { LINGER };
         let mut open = self.1.subscribe();
         let _ = tokio::time::timeout(linger, open.wait_for(|n| *n == 0)).await;
         self.reach(Phase::Finishing);
+        let _ = tokio::time::timeout(GOODBYE, open.wait_for(|n| *n == 0)).await;
     }
 
     /// The stop, in order (see the module docs): fail health checks, keep accepting for `delay`,

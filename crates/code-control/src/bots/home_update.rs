@@ -158,6 +158,11 @@ pub(crate) async fn bring_up(code: &Code, bot: &BotRow, m: &MachineRow, missing:
     // On its way to the new image, or just moved: wait for the new daemon's hello. An asleep one
     // boots the new image only once something wakes it.
     if s.image_pending() || asked.is_some_and(|a| at - a < RESTART_WAIT) {
+        // Moved while it slept: held first here too, since the wake can take a while.
+        if !online && asked.is_none() && state[STATE]["held"].is_null() {
+            state[STATE]["held"] = json!(true);
+            return Ok(updating);
+        }
         wake(code, &s.id, m, online).await;
         return Ok(updating);
     }

@@ -766,8 +766,9 @@ async fn delete_secret(State(s): S, Who(c): Who, Path((project, env, key)): Path
 
 async fn reveal(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
     let resolve = flag(&q, "resolve", true);
-    let (value, problems) = blocking(s, move |s| s.reveal(&project, &env, &path_of(&q), &key, resolve, &c)).await?;
-    Ok(secret_response(ok(json!({ "value": value, "problems": problems }))))
+    let value = blocking(s, move |s| s.reveal(&project, &env, &path_of(&q), &key, resolve, &c)).await?;
+    // (`problems`: for a client from before a key that doesn't resolve was a 409.)
+    Ok(secret_response(ok(json!({ "value": value, "problems": [] }))))
 }
 
 /// A TOTP key's current code (docs/secrets.md, "TOTP keys").
@@ -894,8 +895,19 @@ async fn values(State(s): S, Who(c): Who, Path((project, env)): Path<(String, St
             ok(j)
         }
         Some(f) => {
-            let text = dotenv::format(&v.values, f, &manifest).map_err(Error::BadRequest)?;
-            ([(header::CONTENT_TYPE, f.content_type())], text.to_string()).into_response()
+            let text = dotenv::format(&v.values, &v.problems, f, &manifest).map_err(Error::BadRequest)?;
+            let mut r = ([(header::CONTENT_TYPE, f.content_type())], text.to_string()).into_response();
+            // The keys it leaves out, by name: JSON has no comments to say so in.
+            let mut names: Vec<&str> = dotenv::left_out(&v.values, &v.problems).map(|p| p.key.as_str()).collect();
+            let more = names.len().saturating_sub(UNRESOLVED_NAMES);
+            names.truncate(UNRESOLVED_NAMES);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            if !names.is_empty()
+                && let Ok(h) = HeaderValue::from_str(&format!("{}{more}", names.join(", ")))
+            {
+                r.headers_mut().insert("roll-unresolved", h);
+            }
+            r
         }
     };
     // The digest it was read against: what a cache sends back as `If-None-Match`.
@@ -907,6 +919,9 @@ async fn values(State(s): S, Who(c): Who, Path((project, env)): Path<(String, St
     }
     Ok(secret_response(r))
 }
+
+/// The keys `Roll-Unresolved` names at most (a header has a size; the text has a line for each).
+const UNRESOLVED_NAMES: usize = 20;
 
 /// The most a delta read's claim may hold (`POST …/values/delta`): every key's name and stamp of a
 /// large folder (about 60 bytes a key). Past it a watcher reads the full set.

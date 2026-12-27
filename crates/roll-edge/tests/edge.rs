@@ -375,10 +375,11 @@ async fn kept_open(addr: SocketAddr, c: &TlsConnector) -> tokio_rustls::client::
 trait Both: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> Both for T {}
 
-/// What the server still says on `io` until it closes it.
-async fn rest(io: &mut (impl AsyncRead + Unpin)) -> String {
+/// What the server still says on `io` until it closes it; then the client closes it too.
+async fn rest(io: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> String {
     let mut got = String::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), io.read_to_string(&mut got)).await.expect("closed after its answer");
+    let _ = io.shutdown().await;
     got
 }
 
@@ -432,6 +433,25 @@ async fn a_stop_answers_on_every_connection_it_took() {
     }
     assert!(unanswered.is_empty(), "closed without an answer: {unanswered:?}");
     tokio::time::timeout(Duration::from_secs(5), stop).await.expect("a silent connection doesn't hold it up for long").unwrap();
+}
+
+/// A stop closes a silent connection without a reset, though a request crosses the close: it waits
+/// for the client to close it too, and no longer.
+#[tokio::test]
+async fn a_stop_closes_a_silent_connection_without_a_reset() {
+    let (addr, c, drain) = serving(axum::Router::new().route("/", get(|| async { "answer" }))).await;
+    let mut kept = kept_open(addr, &c).await;
+    let stop = tokio::spawn(async move { drain.stop(Duration::ZERO, async {}).await });
+    let mut buf = [0; 64];
+    let n = tokio::time::timeout(Duration::from_secs(5), kept.read(&mut buf)).await.expect("closed").unwrap();
+    assert_eq!(n, 0, "nothing was asked");
+    // A reset comes back for the first of these, and fails the next.
+    kept.write_all(ASK).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!stop.is_finished(), "the stop is over before the client closed");
+    kept.shutdown().await.expect("no reset");
+    tokio::time::timeout(Duration::from_millis(500), stop).await.expect("over once the client closed").unwrap();
+    assert!(kept.get_ref().0.take_error().unwrap().is_none(), "no reset");
 }
 
 /// A stop waits for the answers under way (the process ends after it, and would cut them), and no

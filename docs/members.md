@@ -93,7 +93,7 @@ Concretely, for roll secrets:
 | --- | --- | --- | --- |
 | names, versions, history, audit log | yes | yes | yes |
 | values (`reveal`) | no (D2) | in its environments (D3) | everywhere (D4) |
-| set, change, rollback, promote into | no | in its environments; a protected environment opens a change request | yes |
+| set, change, rollback (unless it deletes a key or brings a link back), promote into | no | in its environments; a protected environment opens a change request | yes |
 | delete secrets, environments | no | no | yes |
 | protection, approvals, syncs, links, tokens, identities, sinks, purge | no | no | yes |
 | review a change request | no | no | yes, or when named as an approver |
@@ -170,7 +170,9 @@ after a link made this environment protected"), and an admin's redeploy lifts it
 restart or a takeover keeps them, made of none of the environment's variables. A deployment
 records whether its environment was protected when its person made it (`protected_at_deploy`),
 and one that already was is never held: production deployed by an admin who was demoted since
-goes on. What apps
+goes on. Nor is one held because roll can't tell right now (`Apps::maker_deploys` answers
+`unavailable`): what runs is kept, nothing else starts, and it's asked again
+(docs/apps/README.md, "Variables that can't be read"). What apps
 keeps per project (notifications, the status page, limits, signing, domains) is its admins'.
 
 | | viewer | developer | admin and owner |

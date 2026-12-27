@@ -17,6 +17,7 @@
 use std::cell::Cell;
 
 use search_codec::automaton::room;
+use search_index::query::patterns;
 
 /// Below this much free stack, the next level runs on a new thread. Generous because debug
 /// frames of the big parsers run to tens of KiB and a level may span several of them.
@@ -72,16 +73,19 @@ fn grow<R, F: FnOnce() -> R>(f: F) -> R {
     unsafe impl<T> Send for AssertSend<T> {}
     let job = AssertSend(f);
     // The request's dialect follows the work onto the continuation thread, and so do the CPU
-    // sink it's charged to (`search_index::cpu`) and the room its automata are counted in.
+    // sink it's charged to (`search_index::cpu`), the room its automata are counted in and the
+    // search whose patterns they are.
     let opensearch = crate::opensearch::active();
     let sink = search_index::cpu::current();
     let room = room::current();
+    let search = patterns::Scope::current();
     let out = std::thread::scope(|s| {
         let handle = std::thread::Builder::new()
             .name("search-deep".into())
             .stack_size(GROWN)
             .spawn_scoped(s, move || {
                 let job = job;
+                let _patterns = patterns::Scope::adopt(search);
                 let counted = || match room {
                     Some(r) => room::within(r, job.0),
                     None => (job.0)(),
@@ -176,6 +180,14 @@ mod tests {
         }
         assert!(room::within(std::sync::Arc::new(Unasked), || grow(room::is_open)));
         assert!(!grow(room::is_open));
+    }
+
+    /// And a search asks for a pattern there as it does here.
+    #[test]
+    fn the_patterns_of_a_search_cross_the_continuation() {
+        let _search = patterns::Scope::enter();
+        let here = patterns::wildcard("a*", false).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&here, &grow(|| patterns::wildcard("a*", false).unwrap())));
     }
 
     #[test]

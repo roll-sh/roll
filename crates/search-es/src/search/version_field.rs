@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use search_aggs::version_string::{NO_PRERELEASE_SEPARATOR, NUMERIC_MARKER, PRERELEASE_SEPARATOR};
-use search_codec::automaton::{Automaton, DEAD, Dfa};
-use search_index::query::{MultiTermQuery, RewriteMethod, TermsMatcher};
+use search_codec::automaton::{Automaton, DEAD};
+use search_index::query::{MultiTermQuery, RewriteMethod, TermsMatcher, patterns};
 
 use crate::engine::fields::FieldInfo;
 use crate::error::{EsError, EsResult};
@@ -102,9 +102,8 @@ fn decoded(field: u32, aut: Arc<dyn Automaton>, desc: String) -> MultiTermQuery 
 /// literal, there is no escaping).
 pub fn wildcard(f: &FieldInfo, pattern: &str, case_insensitive: bool) -> EsResult<MultiTermQuery> {
     let escaped = pattern.replace('\\', "\\\\");
-    let aut = Dfa::wildcard(&escaped, case_insensitive, search_codec::automaton::dfa::DEFAULT_WORK_LIMIT)
-        .map_err(|e| EsError::new(400, "too_complex_to_determinize_exception", e.to_string()))?;
-    Ok(decoded(f.number, Arc::new(aut), pattern.to_string()))
+    let aut = patterns::wildcard(&escaped, case_insensitive).map_err(super::query::index_err)?;
+    Ok(decoded(f.number, aut, pattern.to_string()))
 }
 
 /// `prefixQuery`: the wildcard `value*` (so `*` and `?` in the value are wildcards too).
@@ -125,12 +124,14 @@ pub fn regexp(q: MultiTermQuery) -> MultiTermQuery {
 /// edit-distance boost), still under `top_terms_blended_freqs_{max_expansions}`.
 pub fn fuzzy(f: &FieldInfo, value: &str, max_edits: u32, prefix_len: usize, max_expansions: usize, transpositions: bool) -> MultiTermQuery {
     let edits = max_edits.min(2);
-    let aut = Dfa::levenshtein(value, edits, prefix_len, transpositions);
-    decoded(f.number, Arc::new(aut), format!("{value}~{edits}")).with_rewrite(RewriteMethod::TopTermsBlendedFreqs(max_expansions))
+    let aut = patterns::fuzzy(value, edits, prefix_len, transpositions);
+    decoded(f.number, aut, format!("{value}~{edits}")).with_rewrite(RewriteMethod::TopTermsBlendedFreqs(max_expansions))
 }
 
 #[cfg(test)]
 mod tests {
+    use search_codec::automaton::Dfa;
+
     use super::*;
 
     fn enc(s: &str) -> Vec<u8> {

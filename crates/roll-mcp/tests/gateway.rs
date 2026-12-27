@@ -1493,6 +1493,14 @@ async fn an_upstreams_calls_are_limited_held_and_counted() {
     // the last one's reason is kept (the upstream's own words marked as its answers are).
     mood("error");
     assert_eq!(d.send(as_who(OPERATOR), Some(json!({}))).await.1["is_error"], true);
+    // Its row in the audit log says so beside the 200, whoever called; a refusal's says why.
+    assert_eq!(d.tool(OPERATOR, "tracker__search").await["isError"], true);
+    let other = d.token(json!([{ "product": "mcp", "resources": [{ "id": id }], "actions": { "read": "allow" } }])).await;
+    assert_eq!(d.send(as_who(&other), Some(json!({}))).await.1["is_error"], true);
+    assert_eq!(d.tool(&other, "tracker__search").await["isError"], true);
+    let failed = audit_rows(&d, "limit=200", |e| e["outcome"] == "tool_error", 3).await;
+    assert!(failed.len() == 3 && failed.iter().all(|e| e["status"] == 200) && failed.iter().any(|e| e["grant_id"].is_null()) && failed.iter().filter(|e| e["grant_id"].is_string()).count() == 2, "{failed:?}");
+    assert!(!audit_rows(&d, "limit=200", |e| e["status"] == 429 && e["outcome"] == "upstream_rate_limited" && e["grant_id"].is_string(), 1).await.is_empty());
     let stats = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.1["stats"].clone();
     assert_eq!(stats["last_error"], json!({ "kind": "tool_error", "upstream_text": "no such issue", "outside": true }), "{stats}");
     mood("down");
@@ -1510,12 +1518,12 @@ async fn an_upstreams_calls_are_limited_held_and_counted() {
     assert!(matches!(header(&headers, "retry-after"), Some(1..=120)) && sent() == reached, "a held call reached the upstream");
     assert_eq!(d.names(OPERATOR).await, ["tracker__create_issue", "tracker__search"]);
 
-    // Eleven calls got as far as the limits: five answered (one of them the tool's own error),
+    // Fourteen calls got as far as the limits: eight answered (four of them the tool's own error),
     // one unreachable, five refused by a limit or a hold. A token that only reads it gets no stats.
     let (_, seen) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
     let stats = &seen["stats"];
     let counted = ["calls", "tool_errors", "unreachable", "limited"].map(|k| stats[k].as_u64());
-    assert_eq!(counted, [Some(11), Some(1), Some(1), Some(5)], "{stats}");
+    assert_eq!(counted, [Some(14), Some(4), Some(1), Some(5)], "{stats}");
     assert!(stats["p50_ms"].is_u64() && stats["p95_ms"].is_u64() && stats["last_error_at"].is_i64() && stats["last_error"]["kind"] == "limited", "{stats}");
     let (s, read) = d.http(&reader, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
     assert_eq!((s, read.get("stats")), (StatusCode::OK, None), "{read}");

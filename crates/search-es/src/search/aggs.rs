@@ -217,12 +217,12 @@ pub fn parse(aggs: &Map, raw: Option<(&crate::search_source::AggsRaw, &Map)>) ->
         tsid_after_keys(aggs.to_mut())?;
     }
     let j = to_json(&Value::Obj(aggs.into_owned()));
-    let check = |q: &Json, path: &[search_aggs::xparser::Seg]| check_agg_query(q, path, None);
+    let check = |q: &Json, path: &dyn Fn() -> Vec<search_aggs::xparser::Seg>| check_agg_query(q, path, None);
     let req = match search_aggs::parse(&j, &search_aggs::ParseOptions { check_query: Some(&check), ..Default::default() }) {
         Ok(r) => r,
         Err(e) => {
             if let Some((r, original)) = raw {
-                let check = |q: &Json, path: &[search_aggs::xparser::Seg]| check_agg_query(q, path, Some(&r.body));
+                let check = |q: &Json, path: &dyn Fn() -> Vec<search_aggs::xparser::Seg>| check_agg_query(q, path, Some(&r.body));
                 let opts = search_aggs::ParseOptions {
                     src: Some(&r.body),
                     base: vec![search_aggs::xparser::Seg::Key(r.key.clone())],
@@ -249,7 +249,7 @@ pub fn parse(aggs: &Map, raw: Option<(&crate::search_source::AggsRaw, &Map)>) ->
 pub fn parse_error(aggs: &Map, raw: Option<&crate::search_source::AggsRaw>) -> EsResult<()> {
     let j = to_json(&Value::Obj(aggs.clone()));
     let src = raw.map(|r| r.body.as_slice());
-    let check = |q: &Json, path: &[search_aggs::xparser::Seg]| check_agg_query(q, path, src);
+    let check = |q: &Json, path: &dyn Fn() -> Vec<search_aggs::xparser::Seg>| check_agg_query(q, path, src);
     let opts = match raw {
         Some(r) => search_aggs::ParseOptions { src, base: vec![search_aggs::xparser::Seg::Key(r.key.clone())], check_query: Some(&check), ..Default::default() },
         None => search_aggs::ParseOptions { check_query: Some(&check), ..Default::default() },
@@ -260,7 +260,12 @@ pub fn parse_error(aggs: &Map, raw: Option<&crate::search_source::AggsRaw>) -> E
 /// Parses a query embedded in an aggregation (`filter`, `filters`, `adjacency_matrix`) as
 /// Elasticsearch does while it parses the request: a malformed one fails the whole request,
 /// located in the body, before any shard runs.
-fn check_agg_query(q: &Json, path: &[search_aggs::xparser::Seg], src: Option<&[u8]>) -> search_aggs::Result<()> {
+fn check_agg_query(q: &Json, path: &dyn Fn() -> Vec<search_aggs::xparser::Seg>, src: Option<&[u8]>) -> search_aggs::Result<()> {
+    let q = from_json(q);
+    let read = crate::query::parse_query(&q, None, &[]).map(|_| ());
+    // Only an error is looked up in the body.
+    let (Err(_), Some(src)) = (&read, src) else { return read.map_err(es_to_agg_error) };
+    let path = path();
     let segs: Vec<crate::json::locate::Seg<'_>> = path
         .iter()
         .map(|s| match s {
@@ -268,7 +273,7 @@ fn check_agg_query(q: &Json, path: &[search_aggs::xparser::Seg], src: Option<&[u
             search_aggs::xparser::Seg::Index(i) => crate::json::locate::Seg::Index(*i),
         })
         .collect();
-    crate::query::parse_query(&from_json(q), src, &segs).map(|_| ()).map_err(es_to_agg_error)
+    crate::query::parse_query(&q, Some(src), &segs).map(|_| ()).map_err(es_to_agg_error)
 }
 
 /// The inverse of [`agg_error`], for query errors raised inside aggregation parsing.

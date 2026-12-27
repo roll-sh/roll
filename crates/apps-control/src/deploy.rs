@@ -937,16 +937,26 @@ impl Apps {
     /// Never held: an environment that isn't protected now, one that already was when its person
     /// deployed it (a demoted admin's production goes on), a deployment no person made (a push,
     /// a hook, roll's own) and the operator's. A hold stops no running instance
-    /// ([`Apps::template_kept`]).
+    /// ([`Apps::template_kept`]). It lasts until that deploy, so it's only for a known no: where
+    /// either can't be told now (roll-access or roll previews not up yet, a lookup that failed),
+    /// nothing is held and it's asked again ([`Error::Unavailable`]).
     pub(crate) async fn maker_deploys(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<()> {
-        if self.env_protected(&svc.id, &env.name) == Some(false) {
+        let protected = self.read_env_protected(&svc.id, &env.name).and_then(|p| p.ok_or_else(|| "it isn't there any more".into()));
+        if matches!(protected, Ok(false)) {
             return Ok(());
         }
         let d = dep.id.clone();
         let Some((person, Some(false))) = self.db(move |s| s.deploy_maker(&d)).await?.filter(|(p, _)| p.starts_with("usr_")) else { return Ok(()) };
         let Some(makers) = self.link_makers() else { return Ok(()) };
-        if makers.deploys(&person, &svc.id, &env.name).await {
-            return Ok(());
+        let refused = match (makers.deploys(&person, &svc.id, &env.name).await, protected) {
+            (Ok(true), _) => return Ok(()),
+            (Ok(false), Ok(_)) => Ok(()),
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(anyhow::anyhow!(e)),
+        };
+        if let Err(e) = refused {
+            tracing::warn!(service = svc.id, env = env.name, deployment = dep.id, error = %e, "apps: whether a deployment's maker may still deploy there couldn't be told");
+            return Err(Error::Unavailable(format!("whether the person who deployed {} may still deploy here can't be checked right now", dep.id)));
         }
         let (sid, e) = (svc.id.clone(), env.name.clone());
         if env.held_by.is_none() && self.db(move |s| s.set_hold(&sid, &e, Some(PROTECTED_HOLD))).await.unwrap_or(false) {
@@ -1652,6 +1662,10 @@ impl Apps {
                 Err(e) => log.stream(Stream::System).line(format!("static site: its files couldn't be exported ({e:#}); a container serves it")),
             }
         }
+        // roll's own move of what's live, made though a link's variables can't be read
+        // ([`Self::renew_intercept`]).
+        let of_live = d.trigger == Trigger::Rollback && d.actor.as_deref() == Some("roll") && d.rollback_of.is_some() && d.rollback_of == env.active;
+        let same = of_live && self.intercept_renewing.lock().get(&crate::env_key(&svc.id, &env.name)).is_some_and(|(_, u)| u.is_some());
         // Read before the instances' values are (a change in between then says "changed", the
         // safe side, never that nothing did): the secrets' digest, the environment's own
         // variables (what a rollback to it restores, kept with its switch to live) and the hash
@@ -1661,7 +1675,7 @@ impl Apps {
         let snapshot = self.db(move |s| s.seal_snapshot(&did, &sid, &e)).await?;
         let vars_hash = {
             let r = self.checked_vars(&svc, &env, &dep.id).await?;
-            r.check_refs()?;
+            if same { r.check_move()? } else { r.check_refs()? }
             fingerprint(&r.vars_for_hash(), &svc, &env.egress)
         };
         // A service's own deploy goes live only with the settings roll checked (docs/mcp.md, "A
@@ -1673,7 +1687,7 @@ impl Apps {
         {
             anyhow::bail!("its settings or variables changed after roll checked them for this deploy; deploy again to put them live");
         }
-        let tpl = Arc::new(self.template(&svc, &env, &dep).await?);
+        let tpl = Arc::new(if same { self.template_moved(&svc, &env, &dep).await? } else { self.template(&svc, &env, &dep).await? });
         // Its private network up before its instances start (they may connect at boot).
         self.apply_peering(&svc.id, &env.name).await;
         // Whether it runs closed, for any node to read (a project environment's placeholders end
@@ -1721,7 +1735,7 @@ impl Apps {
         }
         let live = self.live(&svc.id, &env.name);
         // Instances of the old deployment are known here (after a restart: loaded from the store).
-        self.load_live(&svc.id, &env.name).await?;
+        self.load_kept(&svc.id, &env.name).await?;
         log.stream(Stream::System).line(match tpl.run.kind {
             RunType::Web => "rolling out: starting the new deployment next to the old one".to_string(),
             RunType::Worker => "rolling out the worker".to_string(),
@@ -2155,6 +2169,9 @@ impl Apps {
     /// `cmd` once in a container of `tpl`'s image with its variables and the project network (no
     /// volume, no port): what `what` (`pre-deploy`, `teardown`) runs; its exit code 0 is Ok.
     async fn run_once(self: &Arc<Self>, tpl: &Template, cmd: &str, what: &str, limit: Duration, log: &LogSink, cancel: &CancellationToken) -> anyhow::Result<()> {
+        if let Some(why) = tpl.no_start() {
+            anyhow::bail!("nothing starts here: {why}");
+        }
         let mut spec = tpl.spec.clone();
         let svc = spec.service.strip_prefix("svc_").unwrap_or(&spec.service).to_string();
         let short = if what == "teardown" { "down" } else { "pre" };
@@ -2758,17 +2775,27 @@ impl Apps {
     /// What a deployment's instances are made from.
     pub async fn template(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<Template> {
         // Boxed: the futures that wait on it are deep enough already.
-        Box::pin(self.template_as(svc, env, dep, false)).await
+        Box::pin(self.template_as(svc, env, dep, For::Deploy)).await
+    }
+
+    /// [`Self::template`] for roll's own move of what's live to the same version
+    /// ([`ResolvedVars::check_move`]): without a link's variables where they can't be read, which
+    /// it says ([`Template::unread`]).
+    async fn template_moved(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<Template> {
+        Box::pin(self.template_as(svc, env, dep, For::Move)).await
     }
 
     /// [`Self::template`] for a deployment's instances already running (a restart, a takeover):
     /// one held for its maker ([`Self::maker_deploys`]) keeps them, made of none of the
-    /// environment's variables, and starts no other ([`Template::held`]).
+    /// environment's variables, and starts no other ([`Template::held`]). One whose variables
+    /// can't all be read now keeps them too, and says so ([`Template::unread`]): a server that
+    /// restarts never takes down what was live.
     pub(crate) async fn template_kept(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment) -> Result<Template> {
-        Box::pin(self.template_as(svc, env, dep, true)).await
+        Box::pin(self.template_as(svc, env, dep, For::Kept)).await
     }
 
-    async fn template_as(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment, kept: bool) -> Result<Template> {
+    async fn template_as(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow, dep: &Deployment, of: For) -> Result<Template> {
+        let kept = of == For::Kept;
         let image = dep.image.clone().ok_or_else(|| Error::Internal(format!("{} has no image", dep.id)))?;
         let mut run = dep.run.clone();
         if run.kind == RunType::Web && run.port.is_none() {
@@ -2776,21 +2803,46 @@ impl Apps {
         }
         let mut probe = svc.clone();
         probe.run.port = run.port;
-        let held = match self.maker_deploys(svc, env, dep).await {
-            Ok(()) => false,
-            Err(Error::Conflict(_)) if kept => true,
+        let cant = |e: Error| crate::live::Unread { why: e.to_string(), starts: false, once: false };
+        let (held, unasked) = match self.maker_deploys(svc, env, dep).await {
+            Ok(()) => (false, None),
+            Err(Error::Conflict(_)) if kept => (true, None),
+            Err(e) if kept => (false, Some(cant(e))),
             Err(e) => return Err(e),
         };
         // When its variables are read: a link's credential current then is what it holds.
         let before = self.db(|s| s.now()).await?;
-        let resolved = if held { ResolvedVars::default() } else { self.resolve_vars(&probe, env, &dep.id).await? };
-        let built = (before, self.db(|s| s.now()).await?);
-        resolved.check_refs()?;
+        let (resolved, mut unread) = match held || unasked.is_some() {
+            true => (ResolvedVars::default(), unasked),
+            false => match self.resolve_vars(&probe, env, &dep.id).await {
+                Ok(r) => {
+                    match of {
+                        For::Deploy => r.check_refs()?,
+                        For::Move => r.check_move()?,
+                        For::Kept => {}
+                    }
+                    let unread = r.unread();
+                    (r, unread)
+                }
+                Err(e) if kept => (ResolvedVars::default(), Some(cant(e))),
+                Err(e) => return Err(e),
+            },
+        };
+        let values_unread = unread.is_some();
+        // Not all read (a held one's never are), what's kept may hold any credential there was: a
+        // rotation waits for it.
+        let built = (if kept && (held || values_unread) { 0 } else { before }, self.db(|s| s.now()).await?);
         // Its secret values never reach any of the environment's logs, whoever prints them: its
         // output, its requests' paths, its spans and its metrics.
         let secrets = resolved.secret_values();
+        // Not all of them were read: what this process knew of its values stays masked too, since
+        // what runs has them.
+        let some = held || unread.is_some();
         for k in [format!("env:{}/{}", svc.id, env.name), format!("http:{}/{}", svc.id, env.name), crate::traces::key(&svc.id, &env.name), crate::traces::metric_key(&svc.id, &env.name)] {
-            self.logs.redact(&k, &dep.id, secrets.clone());
+            match some {
+                true => self.logs.redact_too(&k, &dep.id, secrets.clone()),
+                false => self.logs.redact(&k, &dep.id, secrets.clone()),
+            }
         }
         if !resolved.unresolved.is_empty() {
             self.logs.sink(format!("env:{}/{}", svc.id, env.name), Stream::System).line(format!("references that name nothing, left empty: {}", resolved.unresolved.join(", ")));
@@ -2867,9 +2919,16 @@ impl Apps {
             // the hosts the keys are bound to, and its instances trust the interception CA (with
             // the host's roots, one file every runtime reads).
             intercept_hosts = resolved.placeholders.values().flat_map(|b| b.split(',')).filter(|h| !h.is_empty()).map(str::to_string).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-            match self.deps.secrets.intercept(&svc.project, &env.name, &intercept_hosts).await {
-                Ok(Some(i)) => {
-                    let next = Serving { digest: ca_digest(&i.ca_pem), pem: i.ca_pem.clone(), interception: i.interception.clone() };
+            // Not while which keys it has isn't known: what its network's proxy does for the
+            // project's other services stays as it is.
+            let ca = match unread.as_ref().is_some_and(|u| !u.starts) {
+                true => None,
+                false => Some(self.deps.secrets.intercept(&svc.project, &env.name, &intercept_hosts).await),
+            };
+            match ca {
+                None => {}
+                Some(Ok(Some(i))) => {
+                    let next = Serving { digest: ca_digest(&i.ca_pem), pem: i.ca_pem.clone(), ends: i.expires_at, interception: i.interception.clone() };
                     let serving = self.intercept_cas.lock().get(&network).cloned();
                     // The proxy is the network's, shared by the project environment's closed
                     // services: while any of them runs instances, those may trust only the CA it
@@ -2895,8 +2954,8 @@ impl Apps {
                         }
                     }
                 }
-                Ok(None) => self.deps.runtime.set_interception(&network, None),
-                Err(e) => {
+                Some(Ok(None)) => self.deps.runtime.set_interception(&network, None),
+                Some(Err(e)) => {
                     self.deps.runtime.set_interception(&network, None);
                     self.logs.sink(format!("env:{}/{}", svc.id, env.name), Stream::System).line(format!("keys bound to hosts can't be swapped by its proxy now ({e:#}): their placeholders reach no one"));
                 }
@@ -2905,9 +2964,14 @@ impl Apps {
         // An image service's registry login, for a runtime that pulls at each start; only the
         // registry it's for gets it.
         let registry = match &svc.source {
-            Source::Image { .. } => {
-                self.pull_login(&svc.id, &image).await?
-            }
+            Source::Image { .. } => match self.pull_login(&svc.id, &image).await {
+                Ok(l) => l,
+                Err(e) if kept => {
+                    unread = Some(crate::live::Unread { why: format!("the login its image is pulled with: {e}"), starts: false, once: false });
+                    None
+                }
+                Err(e) => return Err(e),
+            },
             _ => None,
         };
         // Other ports its custom domains send to (Railway's target ports).
@@ -2988,7 +3052,7 @@ impl Apps {
             _ => Vec::new(),
         };
         let edge_service: String = format!("{}-fn", svc.name).chars().take(40).collect();
-        Ok(Template { deployment: dep.id.clone(), spec, run, spa, site, edge, edge_service, intercept_hosts, built, held })
+        Ok(Template { deployment: dep.id.clone(), spec, run, spa, site, edge, edge_service, intercept_hosts, built, held, unread, values_unread })
     }
 
     // ── the owner's background work ──
@@ -3134,14 +3198,14 @@ impl Apps {
         let sid = service.to_string();
         let Ok(envs) = self.db(move |s| s.environments(&sid)).await else { return };
         for e in envs {
-            // A passing failure (the database, a secret's provider) is tried again before what
-            // the previous owner ran is given up.
+            // A passing failure (the database) is tried again before what the previous owner ran
+            // is given up. Variables that can't be read aren't one ([`Self::template_kept`]).
             let mut loaded = Err(Error::Internal(String::new()));
             for attempt in 0..3u64 {
                 if attempt > 0 {
                     tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
                 }
-                loaded = self.load_live(service, &e.name).await;
+                loaded = self.load_kept(service, &e.name).await;
                 if loaded.is_ok() {
                     break;
                 }
@@ -4288,40 +4352,98 @@ impl Apps {
         }
     }
 
+    /// Each environment loaded while what it starts with couldn't be read ([`crate::live::Unread`])
+    /// asked again, each on its own task: one product that answers slowly holds up no other's.
+    fn read_again_pass(self: &Arc<Self>) {
+        for live in self.lives() {
+            if self.waits_to_be_read(&live) && live.read_due() {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    // Being read already: the next pass asks again if that didn't do.
+                    let Ok(_one) = live.reading.try_lock() else { return };
+                    this.read_again(&live).await;
+                });
+            }
+        }
+    }
+
+    fn waits_to_be_read(&self, live: &EnvLive) -> bool {
+        self.owns(&live.service) && !live.paused() && live.template().is_some_and(|t| t.unread.is_some())
+    }
+
+    /// The same without waiting for the pass: rolld has handed over what it starts after roll apps
+    /// (roll-access, roll previews), which is all some of them waited for.
+    pub fn read_unread_now(self: &Arc<Self>) {
+        for live in self.lives() {
+            if self.waits_to_be_read(&live) {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    // One that's being read may have begun before they were there.
+                    let _one = live.reading.lock().await;
+                    this.read_again(&live).await;
+                });
+            }
+        }
+    }
+
     /// A closed environment's CA changed, its placeholders are gone, or its instances may trust
     /// one its proxy doesn't serve: awake, its instances move to a deployment of the same image
     /// whose bundle trusts both CAs (the proxy switches once every service on the network
     /// trusts the new one); asleep or paused, its template is made again now (new placeholders
     /// and the new CA, nothing started). At most every ten minutes; an hour after a move that
     /// didn't start.
+    ///
+    /// What can't be read now is waited for: what runs has it, and what it moves to wouldn't. A
+    /// reference stops a move for as long as it can't be read. A link's variables only until the
+    /// CA that's served has an hour left, or has ended: past it, every call its keys are for
+    /// would fail, over a database that may be gone for good.
     async fn renew_intercept(self: &Arc<Self>, svc: &crate::store::ServiceRow, row: &crate::store::EnvRow, key: &str, log: &crate::logs::LogSink, now: i64) {
-        if self.intercept_renewing.lock().get(key).is_some_and(|t| now < *t) {
+        if self.intercept_renewing.lock().get(key).is_some_and(|(at, _)| now < *at) {
             return;
         }
-        self.intercept_renewing.lock().insert(key.to_string(), now + 10 * 60_000);
         let Some(active) = row.active.clone() else { return };
         let live = self.live(&svc.id, &row.name);
+        let awake = || live.awake() > 0 && !live.paused();
+        // Read before anything is made: a move that stops is a failed deploy, one every ten
+        // minutes.
+        let unread = match self.checked_vars(svc, row, &active).await {
+            Ok(r) => r.unread(),
+            Err(e) => Some(crate::live::Unread { why: e.to_string(), starts: false, once: false }),
+        };
+        let was = self.intercept_renewing.lock().insert(key.to_string(), (now + 10 * 60_000, unread.clone())).and_then(|(_, u)| u);
+        if let Some(u) = unread.filter(|u| !u.starts || awake()) {
+            let seen = was.is_some_and(|w| w.same(&u));
+            if !seen {
+                log.line(format!("its interception CA or its placeholders changed, and its instances don't move to the next yet: {}", u.why));
+            }
+            // (Not on the first look, however little is left: it may be back in ten minutes.)
+            let served = self.intercept_cas.lock().get(&closed_network_name(&svc.project, &row.name)).cloned();
+            let stands = !self.intercept_stale.lock().contains(key) && served.is_some_and(|s| s.ends - now > 60 * 60_000 && s.interception.live().unwrap_or(false));
+            if !u.starts || !seen || stands {
+                return;
+            }
+        }
         let roll = async |why: &str| match self.rollback(&svc.id, &row.name, &active, Some("roll".into()), true, false, None).await {
             Ok(d) => log.line(format!("{why}: moving its instances ({}) to trust the next before its proxy serves it", d.id)),
             Err(e) => {
-                self.intercept_renewing.lock().insert(key.to_string(), now + 60 * 60_000);
+                self.intercept_renewing.lock().insert(key.to_string(), (now + 60 * 60_000, None));
                 log.line(format!("{why}, and moving its instances to the next didn't start (tried again in an hour): {e}"));
             }
         };
-        if live.awake() > 0 && !live.paused() {
+        if awake() {
             roll("its interception CA changed (near its end, ended, a host bound since) or its instances may trust another").await;
             return;
         }
         let made = async {
             let active = active.clone();
             let dep = self.db(move |s| s.deployment(&active)).await?;
-            self.template(svc, row, &dep).await
+            self.template_moved(svc, row, &dep).await
         };
         match made.await {
             Ok(t) => {
                 live.set_template(Arc::new(t));
                 // Woken while it was made: those instances are the old template's.
-                if live.awake() > 0 && !live.paused() {
+                if awake() {
                     roll("woken while its interception CA changed").await;
                     return;
                 }
@@ -4394,6 +4516,7 @@ impl Apps {
         if now - self.intercepts_checked.load(std::sync::atomic::Ordering::Relaxed) >= 60_000 {
             self.intercepts_checked.store(now, std::sync::atomic::Ordering::Relaxed);
             self.refresh_intercepts(&services, now).await;
+            self.read_again_pass();
             self.retry_orphan_branches().await;
             self.retry_copy_logins().await;
             self.follow_pass(now).await;
@@ -4820,13 +4943,26 @@ fn build_timeout(own: Option<u32>, node: Duration, log: &LogSink) -> Duration {
 /// Where a closed environment's instances find the interception CA, with the host's roots.
 pub const INTERCEPT_CA: &str = "/etc/roll/intercept-ca.pem";
 
-/// A CA's PEM, as which one instances trust is kept.
+/// What a template is made for, which decides what happens when not all of its variables can be
+/// read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum For {
+    /// A deploy: it stops.
+    Deploy,
+    /// roll's own move of what's live: it goes on without a link's, and stops on the rest.
+    Move,
+    /// What's live already, loaded again: it goes on, and says so.
+    Kept,
+}
+
 /// A closed environment's CA as its proxy serves it: its PEM's digest, the PEM, and roll secrets'
 /// interception for it.
 #[derive(Clone)]
 pub(crate) struct Serving {
     pub digest: String,
     pub pem: String,
+    /// When it ends (unix ms).
+    pub ends: i64,
     pub interception: Arc<dyn roll_intercept::Interception>,
 }
 

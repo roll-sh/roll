@@ -2384,12 +2384,13 @@ type AuditEvent = {
 
 - **How it ended** (`outcome`): roll's own short code, when the HTTP status isn't the whole answer. A
   tool of an upstream MCP server that answered an error is `status: 200` and `outcome:
-  "tool_error"`. Never the upstream's own code or its text. Left out when the status says it all and on
+  "tool_error"`, and a call the gateway refused says roll's code for why (`upstream_rate_limited`,
+  `hook_denied`, …). Never the upstream's own code or its text. Left out when the status says it all and on
   rows from before it. It's the CSV export's last column. It's under the row's hash, so every server
   has to know it before one writes it: a server from before it hands such a row out without it but
   with its hash, and that copy (a sink's, an export's) never verifies, though the log itself does.
-  That's why the release that adds the column writes none. Going back to a release from before the
-  column once rows have one does the same.
+  That's why the release that added the column wrote none: run that one on every server, read regions
+  too, before this one. Going back to a release from before the column does the same.
 - **Which rule decided** (`rule`, as GCP's Policy Troubleshooter and AWS's policy simulator name
   the statement that matched): a request's `allow` or `ask` names the rule that gave it, so
   "why could this token do that?" has an answer and a token is tightened knowing which rule

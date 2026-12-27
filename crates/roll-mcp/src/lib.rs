@@ -2274,6 +2274,8 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, mut args: Value, quiet: Option<&str
     let mut narrowing = None;
     // What the answer marks the grant with for the flow guard (`mark_flow`), from where it came.
     let from;
+    // How an upstream's call ended, when its status doesn't say: for the operator's audit row.
+    let mut ended = None;
     let (mut result, route) = if let Some(t) = tools::by_name(name) {
         outside = t.outside;
         narrowing = t.narrowing();
@@ -2286,7 +2288,9 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, mut args: Value, quiet: Option<&str
         (result, format!("{} {}", t.method, t.path))
     } else if let Some(o) = ctx.upstream.iter().find(|o| o.name == name) {
         from = AnswerFrom::Upstream(o);
-        (run_upstream(ctx, o, &args, ext, via).await, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
+        let (result, how) = run_upstream(ctx, o, &args, ext, via).await;
+        ended = how;
+        (result, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
     } else {
         let (set, read_only) = ctx.m.fronted(name).map(|(f, t)| (&f.set, t["annotations"]["readOnlyHint"] == true))?;
         let headers = forward_headers(&ctx.headers, &args);
@@ -2379,8 +2383,10 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, mut args: Value, quiet: Option<&str
         result = finish_result(ctx, name, result).await;
     }
     // The operator's calls don't pass the evaluator: the audit row is written here.
-    let status = result["structuredContent"]["http_status"].as_u64().unwrap_or(if result["isError"] == true { 400 } else { 200 }) as u16;
-    operator_audit(ctx, row, name, &route, status, kept_args(name, &args), started).await;
+    // An upstream's tool that answered an error came with a 200, as a grant's row of the call says.
+    let tool_error = ended.as_ref().and_then(|o| o.code()) == Some("tool_error");
+    let status = result["structuredContent"]["http_status"].as_u64().unwrap_or(if result["isError"] == true && !tool_error { 400 } else { 200 }) as u16;
+    operator_audit(ctx, row, name, &route, (status, ended), kept_args(name, &args), started).await;
     Some(result)
 }
 
@@ -2434,7 +2440,7 @@ fn operator_row(ctx: &Ctx) -> Option<String> {
 
 /// The audit row of an MCP request the operator made: the gate decides (and audits) every
 /// request a grant makes, and the operator's don't pass it.
-async fn operator_audit(ctx: &Arc<Ctx>, row: Option<String>, name: &str, route: &str, status: u16, args: Value, started: std::time::Instant) {
+async fn operator_audit(ctx: &Arc<Ctx>, row: Option<String>, name: &str, route: &str, (status, ended): (u16, Option<roll_auth::Outcome>), args: Value, started: std::time::Instant) {
     if let (Principal::Operator, Some(access)) = (&ctx.principal, &ctx.m.config.access) {
         let e = roll_access::store::AuditEvent {
             id: row.unwrap_or_else(|| roll_access::new_id("aud")),
@@ -2458,7 +2464,7 @@ async fn operator_audit(ctx: &Arc<Ctx>, row: Option<String>, name: &str, route: 
             user: None,
             connection: ctx.connection.as_deref().map(str::to_string),
             rule: None,
-            outcome: None,
+            outcome: ended.as_ref().and_then(|o| o.code()).map(str::to_string),
         };
         let access = access.clone();
         if let Some(e) = access.store.queue_audit(e) {
@@ -2916,7 +2922,7 @@ async fn run(ctx: &Arc<Ctx>, t: &tools::Tool, args: &Value, ext: Extensions, via
 /// A call of an upstream MCP server's tool ([`gateway`]): its route through the gated router, as
 /// the caller, and the upstream's answer as the MCP result. A refusal (the gate's, or the
 /// route's own: held, unreachable) is roll's answer, read as any route's is.
-async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: Extensions, via: Option<&'static str>) -> Value {
+async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: Extensions, via: Option<&'static str>) -> (Value, Option<roll_auth::Outcome>) {
     // roll's `approval` argument is roll's (the gate reads it from the header); a tool with an
     // `approval` of its own keeps it, and its calls find their approval without one.
     let mut arguments = args.clone();
@@ -2929,20 +2935,21 @@ async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: E
     }
     let mut req = match req.body(Body::from(json!({ "arguments": arguments }).to_string())) {
         Ok(r) => r,
-        Err(e) => return tool_error(format!("couldn't build the request: {e}"), json!({})),
+        Err(e) => return (tool_error(format!("couldn't build the request: {e}"), json!({})), None),
     };
     req.extensions_mut().extend(ext);
     ctx.sent();
     let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
+    let ended = resp.extensions().get::<roll_auth::Outcome>().cloned();
     if !resp.status().is_success() {
         // A tool with an `approval` of its own finds roll's without one: its retry is the same call.
         let called = Called { tool: &o.name, args: o.roll_approval.then_some(args), via, lists: &|n| ctx.lists(n) };
         let mut r = outcome(&called, None, resp).await;
         hook_reason(&mut r, ctx.lockdown);
-        return r;
+        return (r, ended);
     }
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.unwrap_or_default();
-    match serde_json::from_slice::<Value>(&bytes) {
+    let result = match serde_json::from_slice::<Value>(&bytes) {
         Ok(envelope) if envelope["outside"] == true => match gateway::elicitation_pages(&envelope, ctx.lockdown) {
             None => gateway::result(envelope, ctx.lockdown),
             // A page for the person to open first: passed on only to a client that said it opens
@@ -2958,7 +2965,8 @@ async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: E
             }),
         },
         _ => tool_error("the gateway's route answered something else".into(), json!({})),
-    }
+    };
+    (result, ended)
 }
 
 /// A refusal by an upstream's hook (docs/mcp.md, "Hooks") says the hook's reason after roll's
@@ -3024,7 +3032,8 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
     }
     let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     let status = resp.status();
-    operator_audit(ctx, row, label, route, status.as_u16(), redacted, started).await;
+    let ended = resp.extensions().get::<roll_auth::Outcome>().cloned();
+    operator_audit(ctx, row, label, route, (status.as_u16(), ended), redacted, started).await;
     if !status.is_success() {
         let mut r = outcome(&Called { tool: label, args: None, via: None, lists: &|n| ctx.lists(n) }, None, resp).await;
         hook_reason(&mut r, ctx.lockdown);

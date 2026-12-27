@@ -21,6 +21,7 @@ use crate::json::{Map, Value};
 use crate::routes::{self, Api, BodySpec, Method, RouteMatch, Routed};
 use crate::xcontent::{self, MediaType, XContentType, filter::FilterPath};
 use bytes::Bytes;
+use indexmap::IndexSet;
 use parking_lot::Mutex;
 
 /// An HTTP request as the server received it.
@@ -189,7 +190,7 @@ pub struct Ctx<'a> {
     pub compat: Option<u8>,
     /// The `compatible-with` version the response's content type carries.
     pub response_compat: Option<u8>,
-    warnings: Mutex<Vec<String>>,
+    warnings: Mutex<IndexSet<String>>,
     /// Headers a handler adds to its answer, success or error ([`Ctx::add_header`]).
     headers: Mutex<Vec<(String, String)>>,
     /// Memory the answer holds, charged until it's written ([`Ctx::hold`]).
@@ -244,10 +245,7 @@ impl<'a> Ctx<'a> {
             return;
         }
         let msg = msg.into();
-        let mut w = self.warnings.lock();
-        if !w.contains(&msg) {
-            w.push(msg);
-        }
+        self.warnings.lock().insert(msg);
     }
 
     /// An Elasticsearch deprecation warning that requests from Elastic products get too.
@@ -256,10 +254,7 @@ impl<'a> Ctx<'a> {
             return;
         }
         let msg = msg.into();
-        let mut w = self.warnings.lock();
-        if !w.contains(&msg) {
-            w.push(msg);
-        }
+        self.warnings.lock().insert(msg);
     }
 
     /// A warning in the cluster's dialect (`None` skips it for that dialect).
@@ -272,10 +267,7 @@ impl<'a> Ctx<'a> {
         if self.request.header("x-elastic-product-origin").is_some() {
             return;
         }
-        let mut w = self.warnings.lock();
-        if !w.contains(&msg) {
-            w.push(msg);
-        }
+        self.warnings.lock().insert(msg);
     }
 
     /// Adds a header to the answer (a roll extension's, never one Elasticsearch sends).
@@ -692,7 +684,7 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
         request: req,
         compat: neg.compat,
         response_compat: compat_of(Some(&neg)),
-        warnings: Mutex::new(Vec::new()),
+        warnings: Mutex::default(),
         headers: Mutex::new(Vec::new()),
         held: Mutex::new(Vec::new()),
         ingest_nanos: std::sync::atomic::AtomicU64::new(0),
@@ -914,7 +906,7 @@ pub(crate) fn with_ctx<R>(cluster: &Cluster, req: &EsRequest, f: impl FnOnce(&Ct
         request: req,
         compat: neg.compat,
         response_compat: compat_of(Some(&neg)),
-        warnings: Mutex::new(Vec::new()),
+        warnings: Mutex::default(),
         headers: Mutex::new(Vec::new()),
         held: Mutex::new(Vec::new()),
         ingest_nanos: std::sync::atomic::AtomicU64::new(0),
@@ -1098,7 +1090,7 @@ fn body_ignorable(api: Api) -> bool {
     matches!(api, Api::IndicesGet | Api::Info | Api::Ping | Api::CatCount)
 }
 
-fn warning_headers(warnings: &[String], dialect: Dialect) -> Vec<(String, String)> {
+fn warning_headers(warnings: &IndexSet<String>, dialect: Dialect) -> Vec<(String, String)> {
     let prefix = match dialect {
         Dialect::Elasticsearch => crate::version::warning_prefix(),
         Dialect::OpenSearch => crate::version::opensearch_warning_prefix(),

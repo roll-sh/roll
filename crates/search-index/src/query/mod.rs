@@ -18,6 +18,7 @@ pub mod knn;
 pub mod mlt;
 pub mod multiterm;
 pub mod nested;
+pub mod patterns;
 pub mod phrase;
 pub mod range;
 pub mod script;

@@ -504,6 +504,12 @@ impl Apps {
         if f.state != FollowState::Following {
             return Err(Error::Conflict(format!("copy {id} is {}: only a copy that follows its source is cut over", f.state.as_str().replace('_', " "))));
         }
+        // Once the follow has ended there's no way back to the source: a redeploy that stops then
+        // would leave the app off.
+        if let Some(u) = self.stops_on(service, env, None, None).await? {
+            let how = if u.starts { ". If the app doesn't need that link any more, unlink it and cut over again" } else { "" };
+            return Err(Error::Conflict(format!("{}, so the redeploy on postgres {} would stop. Nothing was stopped{how}", u.why, f.target_ref)));
+        }
         // Named, so each of its steps is a compare-and-swap on it: one that loses the follow
         // (another process took it over) changes nothing that's now another's.
         let cutover = crate::model::new_id("cut");
@@ -829,8 +835,10 @@ impl Apps {
     }
 
     /// The environment redeployed with the linked database's URL, followed until it's live:
-    /// its id, and the variable of its own removed (if any). `resume`: it was paused for the
-    /// cutover, and resumes with a template that has the new URL already.
+    /// its id, and the variable of its own removed (if any). It's paused, and nothing it had
+    /// starts again: that has the old database's URL, which nothing copies from any more.
+    /// `resume`: it was paused for the cutover, and resumes with what has the new URL already;
+    /// it stays paused when that can't be made.
     async fn redeploy_on_target(self: &Arc<Self>, f: &CopyFollow, svc: &crate::store::ServiceRow, resume: bool, actor: Option<String>) -> (std::result::Result<String, String>, Option<String>) {
         let (service, env) = (f.service.as_str(), f.env.as_str());
         let sid = service.to_string();
@@ -852,19 +860,13 @@ impl Apps {
                 removed = Some(name.clone());
             }
         }
-        if resume {
-            // Its next start reads the variables as they are now, not as the paused template had them.
-            let (sid, e) = (service.to_string(), env.to_string());
-            if let Ok(row) = self.db(move |s| s.environment(&sid, &e)).await
-                && let Some(active) = row.active.clone()
-                && let Ok(dep) = self.db(move |s| s.deployment(&active)).await
-                && let Ok(t) = self.template(svc, &row, &dep).await
-            {
-                self.live(service, env).set_template(Arc::new(t));
-            }
-            if let Err(e) = self.set_env_paused(service, env, false).await {
-                return (Err(format!("it couldn't be resumed to redeploy: {e}")), removed);
-            }
+        let (tpl, stays) = self.template_on_target(svc, env).await;
+        self.live(service, env).start_over(tpl.map(Arc::new)).await;
+        if let Some(why) = stays {
+            return (Err(format!("{why}, so it stays paused: once that can be read (or is unlinked), resume it and deploy again")), removed);
+        }
+        if resume && let Err(e) = self.set_env_paused(service, env, false).await {
+            return (Err(format!("it couldn't be resumed to redeploy: {e}")), removed);
         }
         let message = format!("data copy {}: cut over to postgres {}", f.id, f.target_ref);
         let d = match self.redeploy(service, env, json!({ "message": message }), actor, None).await {
@@ -880,6 +882,32 @@ impl Apps {
                 Ok(_) if began.elapsed() < REDEPLOY => tokio::time::sleep(Duration::from_millis(250)).await,
                 Ok(_) => return (Err(format!("{} isn't live after {} minutes", d.id, REDEPLOY.as_secs() / 60)), removed),
                 Err(e) => return (Err(format!("{}: {e}", d.id)), removed),
+            }
+        }
+    }
+
+    /// What's live in `env`, with its variables as they are now, and why it can't start with all
+    /// of them (then as a server that restarts loads it, for whoever resumes it). None: nothing
+    /// is live, or it couldn't be loaded.
+    async fn template_on_target(self: &Arc<Self>, svc: &crate::store::ServiceRow, env: &str) -> (Option<crate::live::Template>, Option<String>) {
+        let (sid, e) = (svc.id.clone(), env.to_string());
+        let read = self
+            .db(move |s| {
+                let row = s.environment(&sid, &e)?;
+                let dep = row.active.as_deref().map(|d| s.deployment(d)).transpose()?;
+                Ok((row, dep))
+            })
+            .await;
+        let (row, dep) = match read {
+            Ok((row, Some(dep))) => (row, dep),
+            Ok((_, None)) => return (None, None),
+            Err(e) => return (None, Some(format!("what's live there couldn't be read ({e})"))),
+        };
+        match self.template(svc, &row, &dep).await {
+            Ok(t) => (Some(t), None),
+            Err(e) => {
+                let why = self.stops_on(&svc.id, env, None, None).await.ok().flatten().map_or_else(|| e.to_string(), |u| u.why);
+                (self.template_kept(svc, &row, &dep).await.ok(), Some(why))
             }
         }
     }

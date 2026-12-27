@@ -8,14 +8,17 @@
 
 use std::cell::Cell;
 
-/// What the patterns of one request may take, about a second: those of a search's aggregations
-/// or of an ES|QL query together, and each regexp query.
+/// What the patterns of one request may take, a few seconds at most: those of a search's
+/// aggregations or of an ES|QL query together, and each regexp query.
 pub const REQUEST: u64 = 200_000_000;
 
 /// What a state or a transition takes to make.
 pub(super) const MADE: usize = 16;
 /// What a member of a determinized state's set takes.
 pub(super) const MEMBER: usize = 2;
+/// What a state takes to become one over bytes, and each node its characters' bytes make there.
+pub(super) const STATE: usize = 9 * MADE;
+pub(super) const NODE: usize = 3 * MADE;
 
 thread_local! {
     static LEFT: Cell<Option<u64>> = const { Cell::new(None) };
@@ -72,5 +75,16 @@ mod tests {
         assert!(within(&mut left, build).is_err());
         assert!(within(&mut (one - 1), build).is_err());
         assert!(build().is_ok());
+    }
+
+    #[test]
+    fn characters_of_several_bytes_take_more_steps() {
+        let steps = |pattern: &str| {
+            let mut left = u64::MAX;
+            within(&mut left, || regexp::compile(pattern, regexp::ALL, false, DEFAULT_WORK_LIMIT)).unwrap();
+            u64::MAX - left
+        };
+        assert!(steps("[a-z]{3}") < steps("[à-ÿ]{3}"));
+        assert!(steps("[à-ÿ]{3}") < steps(".{3}"));
     }
 }

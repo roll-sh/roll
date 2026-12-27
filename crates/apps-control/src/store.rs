@@ -1746,10 +1746,22 @@ pub struct EnvironmentSeen {
 
 /// Whether an environment with data of its own still holds production's rows in the clear: a link
 /// whose kind branches, neither left out there nor branched masked ([`Store::env_protected`]).
-fn in_the_clear(links: &[(LinkKind, String)], left_out: &[NoCopy], made: &[Branched], digest: &dyn Fn(LinkKind, &str) -> Option<String>) -> bool {
-    links.iter().filter(|(k, _)| k.branches()).any(|(k, r)| {
-        !left_out.iter().any(|n| !n.failed && n.kind == *k && n.r#ref == *r) && !made.iter().any(|(mk, mr, kept)| mk == k.as_str() && mr == r && branch_masked(kept, digest(*k, r).as_deref()))
-    })
+/// `Err`: no link is known to, and what one of them is masked under couldn't be read.
+fn in_the_clear(links: &[(LinkKind, String)], left_out: &[NoCopy], made: &[Branched], digest: &dyn Fn(LinkKind, &str) -> Result<Option<String>>) -> Result<bool> {
+    let mut unsaid = None;
+    for (k, r) in links.iter().filter(|(k, _)| k.branches()) {
+        if left_out.iter().any(|n| !n.failed && n.kind == *k && n.r#ref == *r) {
+            continue;
+        }
+        // (One branch a link.)
+        let Some((_, _, kept)) = made.iter().find(|(mk, mr, _)| mk == k.as_str() && mr == r) else { return Ok(true) };
+        match digest(*k, r) {
+            Ok(now) if branch_masked(kept, now.as_deref()) => {}
+            Ok(_) => return Ok(true),
+            Err(e) => unsaid = Some(e),
+        }
+    }
+    unsaid.map_or(Ok(false), Err)
 }
 
 /// A branch nothing will record, for the minute's retry to delete.
@@ -1950,6 +1962,8 @@ pub struct Accept<'a> {
     /// The old project's secrets its environments got, by name: said by name to the old side
     /// only, counted for the new one.
     pub secrets: &'a [String],
+    /// The environments whose secrets there couldn't be read: they may have got more.
+    pub unread: &'a [String],
 }
 
 /// What an accepted transfer answers ([`Store::accept_transfer`]).
@@ -2965,7 +2979,7 @@ impl Store {
     /// owner's. Its answer is kept for a repeated accept ([`Store::transfer_result`]), and the
     /// transfer stays unsettled until [`Store::settle_transfer`].
     pub fn accept_transfer(&self, a: &Accept<'_>) -> Result<Accepted> {
-        let Accept { id, by, offered_by, service, from, to, name, secrets } = *a;
+        let Accept { id, by, offered_by, service, from, to, name, secrets, unread } = *a;
         let now = self.now()?;
         self.write(|c| {
             let n = c.execute(
@@ -3066,6 +3080,11 @@ impl Store {
             if !secrets.is_empty() {
                 named_left.push(format!("its old project's secrets {}", secrets.join(", ")));
                 left_out.push(format!("{} of its old project (never copied: its environments get this project's secrets once resumed)", counted(secrets.len(), "secret")));
+            }
+            if !unread.is_empty() {
+                let said = format!("its old project's secrets for {}, which couldn't be read to name them (never copied)", unread.join(", "));
+                named_left.push(said.clone());
+                left_out.push(said);
             }
 
             // What deploys it from its old owner's side.
@@ -8083,8 +8102,9 @@ impl Store {
     /// previews said so: `"masked": true`, rules changed since) is production's rows in the clear
     /// and keeps the environment protected. A link the project's previews leave out holds no data
     /// there. The one function the gate's resolver and apps' own second checks ask
-    /// ([`crate::Apps::env_protected`]).
-    pub fn env_protected(&self, service: &str, env: &str, digest: &dyn Fn(&str, LinkKind, &str) -> Option<String>) -> Result<bool> {
+    /// ([`crate::Apps::env_protected`]). `Err`: it can't be told now.
+    #[allow(clippy::type_complexity)]
+    pub fn env_protected(&self, service: &str, env: &str, digest: &dyn Fn(&str, LinkKind, &str) -> Result<Option<String>>) -> Result<bool> {
         if env == crate::model::PRODUCTION {
             return Ok(true);
         }
@@ -8105,7 +8125,7 @@ impl Store {
         let made: Vec<Branched> = self.db.query("SELECT kind, ref, kept FROM env_branches WHERE service = ? AND env = ?", [service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let left_out = self.env_left_out(service, env)?;
         let linked: Vec<(LinkKind, String)> = links.into_iter().map(|(k, r, _)| (k, r)).collect();
-        Ok(in_the_clear(&linked, &left_out, &made, &|k, r| digest(&svc.project, k, r)))
+        in_the_clear(&linked, &left_out, &made, &|k, r| digest(&svc.project, k, r))
     }
 
     /// Every environment of each of `services`, with what [`Store::env_protected`] says of it, in
@@ -8145,7 +8165,7 @@ impl Store {
             let protected = env == crate::model::PRODUCTION
                 || (!ephemeral
                     && linked.iter().any(|(k, _)| *k != LinkKind::Service)
-                    && (!own.contains(&at) || in_the_clear(linked, left.get(&at).map_or(&[][..], Vec::as_slice), made.get(&at).map_or(&[][..], Vec::as_slice), &|k, r| digest(project, k, r))));
+                    && (!own.contains(&at) || in_the_clear(linked, left.get(&at).map_or(&[][..], Vec::as_slice), made.get(&at).map_or(&[][..], Vec::as_slice), &|k, r| Ok(digest(project, k, r)))?));
             out.entry(service).or_default().push(EnvironmentSeen { name: env, preview: ephemeral, protected });
         }
         Ok(out)
@@ -9508,7 +9528,7 @@ mod tests {
         s.execute("INSERT INTO services (id, project, name, source, build, run, created_at) VALUES ('svc_a', 'prj_a', 'api', '{\"kind\": \"upload\"}', '{}', '{}', 0)", params![]).unwrap();
         s.execute("INSERT INTO links (service, kind, ref, prefix) VALUES ('svc_a', 'postgres', 'db', '')", params![]).unwrap();
         s.set_env_data("svc_a", "staging", true).unwrap();
-        let rules = |_: &str, _: LinkKind, _: &str| Some("rules-v2".to_string());
+        let rules = |_: &str, _: LinkKind, _: &str| Ok(Some("rules-v2".to_string()));
         let with = |kept: serde_json::Value| {
             s.execute("DELETE FROM env_branches", params![]).unwrap();
             s.execute("INSERT INTO env_branches (service, env, kind, ref, kept, vars) VALUES ('svc_a', 'staging', 'postgres', 'db', ?, '')", params![kept.to_string()]).unwrap();
@@ -9519,9 +9539,12 @@ mod tests {
         assert!(with(serde_json::json!({ "id": "br_1", "name": "n", "masked": { "fields": 0, "rules": "rules-v2" } })), "nothing masked");
         assert!(with(serde_json::json!({ "id": "br_1", "name": "n", "masked": { "fields": 3, "rules": "rules-v1" } })), "rules changed since");
         assert!(!with(serde_json::json!({ "id": "br_1", "name": "n", "masked": { "fields": 3, "rules": "rules-v2" } })), "masked under today's rules");
-        assert!(s.env_protected("svc_a", "staging", &|_, _, _| None).unwrap(), "roll previews not saying");
+        assert!(s.env_protected("svc_a", "staging", &|_, _, _| Ok(None)).unwrap(), "nothing masks it");
+        let unread = |_: &str, _: LinkKind, _: &str| Err(Error::Unavailable("not now".into()));
+        assert!(s.env_protected("svc_a", "staging", &unread).is_err(), "roll previews not saying is no answer");
         s.execute("DELETE FROM env_branches", params![]).unwrap();
         assert!(s.env_protected("svc_a", "staging", &rules).unwrap(), "no branch yet");
+        assert!(s.env_protected("svc_a", "staging", &unread).unwrap(), "whatever its rules");
         s.execute("INSERT INTO env_left_out (service, env, kind, ref, why) VALUES ('svc_a', 'staging', 'postgres', 'db', 'skip')", params![]).unwrap();
         assert!(!s.env_protected("svc_a", "staging", &rules).unwrap(), "left out: no data there");
     }

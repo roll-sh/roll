@@ -34,7 +34,8 @@ pub struct KeyInsight {
     /// It expires within `EXPIRING_DAYS`, or already has.
     pub expiring: bool,
     /// In a protected environment: the unprotected environments holding the very same value
-    /// (those the caller may read), where more people and less vetted code can read it.
+    /// where more people and less vetted code can read it. Only for a caller who may reveal it in
+    /// both ([`Caller::sees`]).
     pub exposed_in: Vec<String>,
     /// Why its value is easy to guess (a credential's): only for a caller who may reveal it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,21 +72,21 @@ impl Secrets {
         // plain values (no link, no reference), and never the empty one.
         let mut exposed: HashMap<String, Vec<String>> = HashMap::new();
         if env.protected {
-            let rows: Vec<(String, String, String)> = self.db.read(|c| {
+            let rows: Vec<(String, String, String, String)> = self.db.read(|c| {
                 c.query(
-                    "SELECT o.key, e.slug, s.path FROM secrets o
+                    "SELECT o.key, e.slug, s.path, s.tags FROM secrets o
                      JOIN secrets s ON s.project_id = o.project_id AND s.fp = o.fp AND s.env_id <> o.env_id
                      JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL
                      WHERE o.env_id = ? AND o.path = ? AND o.owner = '' AND o.link IS NULL AND COALESCE(o.refs, '[]') = '[]' AND o.fp <> ?
                        AND s.owner = '' AND s.link IS NULL AND COALESCE(s.refs, '[]') = '[]' AND e.protected = 0
                      ORDER BY e.position, e.slug",
                     params![env.id, path, dek.fingerprint("")],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
             })?;
-            for (key, other, at) in rows {
+            for (key, other, at, tags) in rows {
                 let list = exposed.entry(key).or_default();
-                if !list.contains(&other) && caller.allows(Action::Read, &Scope::at(project, &other, &at)) {
+                if !list.contains(&other) && caller.sees(project, &other, &at, &from_json::<Vec<String>>(&tags)) {
                     list.push(other);
                 }
             }
@@ -154,7 +155,7 @@ impl Secrets {
                     expires_at: e.row.expires_at,
                     expiring: e.row.expires_at.is_some_and(|t| t < now + EXPIRING_DAYS * 86_400_000),
                     weak: e.row.weak.clone().filter(|_| !config && caller.allows(Action::Reveal, &Scope::at(project, &e.env, &e.row.path))),
-                    exposed_in: if own && !config { exposed.get(&e.row.key).cloned().unwrap_or_default() } else { vec![] },
+                    exposed_in: if own && !config && caller.sees(project, &e.env, &e.row.path, &e.row.tags) { exposed.get(&e.row.key).cloned().unwrap_or_default() } else { vec![] },
                     leak: if own && e.row.owner.is_empty() { leaks.get(&e.row.key).cloned() } else { None },
                     last_read_at: read.as_ref().map(|r| r.0),
                     last_read_by: read.and_then(|r| r.1),

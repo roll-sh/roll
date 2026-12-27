@@ -128,12 +128,14 @@ fn content(arguments: &Value, answer: &Value) -> (Value, usize) {
     (json!({ "arguments": arguments, "answer": answer }), cut_args + cut_answer)
 }
 
-/// How a call went, from its answer: `answered`, `tool_error`, or the refusal's code.
-fn outcome(status: StatusCode, answer: &Value) -> String {
-    if status.is_success() {
-        return if answer["is_error"] == true { "tool_error" } else { "answered" }.to_string();
+/// How a call went: `answered`, or how the gateway says it ended ([`super::ended`]).
+fn outcome(answer: &axum::http::response::Parts) -> String {
+    match answer.extensions.get::<roll_auth::Outcome>().and_then(|o| o.code()) {
+        Some(code) => code,
+        None if answer.status.is_success() => "answered",
+        None => "refused",
     }
-    answer["code"].as_str().filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).unwrap_or("refused").to_string()
+    .to_string()
 }
 
 impl Gateway {
@@ -151,7 +153,7 @@ impl Gateway {
         let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let audit = ext.get::<roll_auth::AuditRow>().map(|r| r.0.clone());
         if !seen.sent {
-            let stop = stopped::Stop { upstream: seen.upstream, kind: seen.kind, name: seen.name, method: seen.method, outcome: outcome(parts.status, &answer), caller: caller(ext) };
+            let stop = stopped::Stop { upstream: seen.upstream, kind: seen.kind, name: seen.name, method: seen.method, outcome: outcome(&parts), caller: caller(ext) };
             let time = stopped::Time { at: crate::code_sql_now(), status: parts.status.as_u16(), duration_ms: took.as_millis() as i64, audit };
             self.stopped.record(&self.access, &seal, stop, time).await;
             return Response::from_parts(parts, axum::body::Body::from(bytes));
@@ -167,7 +169,7 @@ impl Gateway {
             Err(e) => tracing::warn!(upstream = %seen.upstream, "an upstream MCP call couldn't be recorded: {e}"),
             Ok(sealed) => {
                 let (a, who, status) = (self.access.clone(), caller(ext), parts.status);
-                let outcome = outcome(status, &answer);
+                let outcome = outcome(&parts);
                 let at = crate::code_sql_now();
                 let kept = blocking(move || {
                     a.keep_recording(&NewRecording {

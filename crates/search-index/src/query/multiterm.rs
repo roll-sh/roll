@@ -22,13 +22,14 @@ use std::any::Any;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use search_codec::automaton::{Automaton, Dfa, Prefix, steps};
+use search_codec::automaton::{Automaton, Dfa, Prefix};
 use search_codec::{NO_MORE_DOCS, PostingsCursor, PostingsFlags, TermState, TermsIter, TermsReader};
 
 use crate::buffer::MAX_TERM_LENGTH;
 use crate::error::{Error, Result};
 use crate::query::basic::{BoostQuery, ConstScorer, ConstantScoreQuery, SetScorer, explain_const};
 use crate::query::boolean::{BooleanQuery, Occur};
+use crate::query::patterns;
 use crate::query::term::{TermQuery, term_text};
 use crate::schema::Schema;
 use crate::search::scorers::DisjunctionScorer;
@@ -150,41 +151,20 @@ impl MultiTermQuery {
         // `Operations.concatenate` of none is the empty language: `""` matches nothing, not
         // the empty term.
         let none = pattern.is_empty() || (field != u32::MAX && past_every_term(pattern.len(), 0) && past_every_term(least_bytes(pattern), 0));
-        let aut = if none {
-            Dfa::empty()
-        } else {
-            Dfa::wildcard(pattern, case_insensitive, search_codec::automaton::dfa::DEFAULT_WORK_LIMIT)
-                .map_err(|e| Error::es("too_complex_to_determinize_exception", e.to_string(), 400))?
-        };
+        let aut = if none { Arc::new(Dfa::empty()) } else { patterns::wildcard(pattern, case_insensitive)? };
         Ok(MultiTermQuery {
             field,
-            matcher: TermsMatcher::Automaton { aut: Arc::new(aut), desc: pattern.to_string() },
+            matcher: TermsMatcher::Automaton { aut, desc: pattern.to_string() },
             rewrite: RewriteMethod::default(),
         })
     }
 
     /// A Lucene regular expression with `flags` (`regexp::ALL` = Elasticsearch's default).
     pub fn regexp(field: u32, pattern: &str, flags: u32, case_insensitive: bool, max_determinized_states: u32) -> Result<MultiTermQuery> {
-        // Bound the unrolled size before building anything (repetitions multiply).
-        if crate::util::regex_size::estimated_states(pattern) > crate::util::regex_size::MAX_EXPANDED_STATES {
-            return Err(Error::es(
-                "too_complex_to_determinize_exception",
-                format!(
-                    "Determinizing automaton would result in more than {max_determinized_states} states: the regular expression [{pattern}] expands to too many states"
-                ),
-                400,
-            ));
-        }
-        let aut = steps::within(&mut { steps::REQUEST }, || search_codec::automaton::regexp::compile(pattern, flags, case_insensitive, max_determinized_states))
-            .map_err(|e| match e {
-                search_codec::automaton::regexp::RegexpError::TooComplex(t) => {
-                    Error::es("too_complex_to_determinize_exception", t.to_string(), 400)
-                }
-                other => Error::illegal(other.to_string()),
-            })?;
+        let aut = patterns::regexp(pattern, flags, case_insensitive, max_determinized_states)?;
         Ok(MultiTermQuery {
             field,
-            matcher: TermsMatcher::Automaton { aut: Arc::new(aut), desc: format!("/{pattern}/") },
+            matcher: TermsMatcher::Automaton { aut, desc: format!("/{pattern}/") },
             rewrite: RewriteMethod::default(),
         })
     }
@@ -193,10 +173,10 @@ impl MultiTermQuery {
     /// `top_terms_blended_freqs_{max_expansions}`.
     pub fn fuzzy(field: u32, term: &str, max_edits: u32, prefix_len: usize, max_expansions: usize, transpositions: bool) -> MultiTermQuery {
         let none = field != u32::MAX && past_every_term(term.len(), max_edits.min(2));
-        let aut = if none { Dfa::empty() } else { Dfa::levenshtein(term, max_edits.min(2), prefix_len, transpositions) };
+        let aut = if none { Arc::new(Dfa::empty()) } else { patterns::fuzzy(term, max_edits.min(2), prefix_len, transpositions) };
         MultiTermQuery {
             field,
-            matcher: TermsMatcher::Fuzzy { term: term.to_string(), max_edits: max_edits.min(2), prefix_len, transpositions, aut: Arc::new(aut) },
+            matcher: TermsMatcher::Fuzzy { term: term.to_string(), max_edits: max_edits.min(2), prefix_len, transpositions, aut },
             rewrite: RewriteMethod::TopTermsBlendedFreqs(max_expansions),
         }
     }
