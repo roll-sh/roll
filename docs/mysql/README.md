@@ -356,6 +356,11 @@ value, and a document's text on its way to the client, one value at a time.
 **Time is counted in steps**, and every so many of them (a few milliseconds) the statement is asked
 whether it goes on: `KILL`, and a time limit, end a call in the middle.
 
+**Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
+another one. After that it runs in turns (`exec/turns.rs`): at once at most half as many such calls as there are
+processors for a database, and as many as processors for the node. Up to 32 of a database and 128 of the node
+wait for a turn; one more ends with 1041. A time limit is looked up by the call itself, and needs no free thread.
+
 | | Grows with | |
 | --- | --- | --- |
 | `LOCATE`, `INSTR`, `POSITION` | text + needle | in every collation |
@@ -364,7 +369,7 @@ whether it goes on: `KILL`, and a time limit, end a call in the middle.
 | `JSON_CONTAINS`, `JSON_OVERLAPS` | (a + b) × log b for numbers and strings; a × b for objects and arrays in arrays, in steps | |
 | `JSON_SET` and its like | the paths, and what moves behind an element that comes or goes | |
 | `JSON_EXTRACT` | what it finds, once for each path | |
-| `REGEXP` and its functions | text × places in the pattern; not in steps up to 2^30 of these (a few seconds), after that by the matcher that counts | a pattern takes 8 MB at most |
+| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. Beyond, the same automaton is followed in steps | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
 | those that look around or refer back | 10 million tries and 32 for each byte of the text, then 3699 | |
 | `JSON_SCHEMA_VALID` | a million schemas applied to values, 200 in one another | |
 | `AES_ENCRYPT`, `AES_DECRYPT`, `COMPRESS`, `UNCOMPRESS` | the text, in steps; `cfb1` enciphers eight blocks for each byte | |

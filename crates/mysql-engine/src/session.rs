@@ -527,7 +527,7 @@ impl Session {
         if env.now_utc == 0 {
             env.now_utc = now_micros();
         }
-        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation::new(exec::work::Budget::new(self.engine.work.clone(), self.engine.room.clone()), self.killer.clone())));
+        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation::new(exec::work::Budget::new(self.engine.work.clone(), self.engine.room.clone()), self.killer.clone(), self.engine.turns.clone())));
         let i = &mut env.info;
         i.connection_id = self.login.connection_id as u64;
         i.user = format!("{}@{}", self.login.user, self.login.host);

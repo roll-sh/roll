@@ -353,7 +353,10 @@ async fn functions_take_from_their_statement() {
     // One after the other they fit, and so do parts of one value.
     assert_eq!(c.run("SELECT LENGTH(REPEAT(id, 3000000)), LENGTH(REPEAT(id + 1, 3000000)), LENGTH(REPEAT(id + 2, 3000000)) FROM t").await, "3000000|3000000|3000000\n3000000|3000000|3000000");
 
-    let objects = |k: &str| list(&format!("{{\"{k}\":1}}"), 15_000);
+    // Ten thousand million pairs, and more characters than that: long on every machine.
+    let s = Server::start().await;
+    s.connect(Some("test")).await.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
+    let objects = |k: &str| list(&format!("{{\"{k}\":1}}"), 100_000);
     for sql in [
         format!("SELECT JSON_OVERLAPS({}, {})", objects("a"), objects("b")),
         // (Each is the last one there.)
@@ -381,6 +384,48 @@ async fn functions_take_from_their_statement() {
         assert!(running.await.unwrap().starts_with("1317 "), "{sql}");
         assert!(began.elapsed().as_secs() < 2, "{sql} went on for {:?}", began.elapsed());
     }
+}
+
+/// With a long call for every worker thread, and more, others are answered, a time limit ends one of them, and
+/// so does KILL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_calls_leave_the_threads_to_others() {
+    let s = Server::start().await;
+    let list = |k: &str| format!("CONCAT('[', REPEAT('{{\"{k}\":1}},', 100000), '{{\"{k}\":1}}]')");
+    let long = format!("SELECT JSON_OVERLAPS({}, {})", list("a"), list("b"));
+    let mut calls = Vec::new();
+    for _ in 0..8 {
+        let (mut c, sql) = (s.connect(Some("test")).await, long.clone());
+        calls.push((c.0.killer(), tokio::spawn(async move { c.run(&sql).await })));
+    }
+    let mut other = s.connect(Some("test")).await;
+    let mut slowest = std::time::Duration::ZERO;
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let began = std::time::Instant::now();
+        assert_eq!(other.run("SELECT 1").await, "1");
+        slowest = slowest.max(began.elapsed());
+    }
+    assert!(slowest.as_millis() < 500, "SELECT 1 took {slowest:?}");
+    let began = std::time::Instant::now();
+    assert!(other.run(&format!("SET max_execution_time = 200; {long}")).await.contains("3024 "));
+    assert!(began.elapsed().as_secs() < 5, "a limit of 0.2 s ended it after {:?}", began.elapsed());
+    assert!(calls.iter().all(|c| !c.1.is_finished()), "they are to go on meanwhile");
+    calls.iter().for_each(|c| c.0.kill_query());
+    for (_, c) in calls {
+        assert!(c.await.unwrap().starts_with("1317 "));
+    }
+}
+
+/// Rows of a megabyte go from a query into a table a few at a time, however many there are.
+#[tokio::test]
+async fn large_rows_are_inserted_from_a_query() {
+    let s = Server::with(|o| o.statement_most = 32 << 20).await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, b LONGTEXT)").await;
+    let rows = "WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 100)";
+    assert_eq!(c.run(&format!("INSERT INTO t {rows} SELECT n, REPEAT(CHAR(65 + n % 26), 1000000) FROM q")).await, "ok 100");
+    assert_eq!(c.run("SELECT COUNT(*), SUM(LENGTH(b)) FROM t").await, "100|100000000");
 }
 
 /// What a dump does: everybody waits while it begins its transaction, and it reads what was there then.
@@ -666,7 +711,9 @@ async fn a_constant_beside_a_column_of_years_is_a_year() {
         ("CASE y WHEN 1 THEN 1 END", "-"),
         ("y = (SELECT 1)", "2001"),
         ("(SELECT y) = 1", "2001"),
-        ("y IN ((SELECT 1))", "2001"),
+        ("y IN (SELECT 1)", "2001"),
+        ("y <> ALL (SELECT 1)", "0000,1999,2002,2069"),
+        ("y IN (SELECT 1 UNION SELECT 5)", "-"),
         ("y = (SELECT 1 LIMIT 0)", "-"),
     ] {
         let got = c.run(&format!("SELECT COALESCE(GROUP_CONCAT(y ORDER BY y), '-') FROM t WHERE {which}")).await;

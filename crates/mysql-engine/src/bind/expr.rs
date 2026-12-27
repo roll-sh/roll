@@ -457,6 +457,10 @@ impl Binder<'_> {
     }
 
     fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query) -> Bound<Expr> {
+        // One value: any of it and all of it are the same.
+        if let (Some(one), false) = (alone(query), matches!(left.kind, ast::ExprKind::Row(_))) {
+            return self.compare(op, left, one);
+        }
         let left = match &left.kind {
             ast::ExprKind::Row(l) => self.exprs(l)?,
             _ => vec![self.expr(left)?],

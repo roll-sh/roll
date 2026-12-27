@@ -4,6 +4,7 @@
 //! steps, so that a row costs no lock, and gives it back when it is over. An operator that can goes to
 //! disk before a limit is met; one that can't fails its statement.
 
+use super::turns::{self, Turns};
 use crate::api::Killer;
 use crate::kept::{Room, no_memory};
 use budget::{Hold, Share, Who};
@@ -41,6 +42,7 @@ pub struct Work {
     disk: Arc<budget::Budget>,
     /// What statements hold of the memory now.
     memory: AtomicUsize,
+    turns: Turns,
 }
 
 impl Work {
@@ -48,7 +50,7 @@ impl Work {
     /// would fail when it does.
     pub fn new(options: WorkOptions) -> io::Result<Arc<Work>> {
         tempfile::tempfile_in(&options.dir).map_err(|e| io::Error::new(e.kind(), format!("roll mysql's statements need a directory for their temporary files: {}: {e}", options.dir.display())))?;
-        Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0) }))
+        Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0), turns: Turns::default() }))
     }
 
     /// What statements hold now: bytes in memory, and on disk.
@@ -217,30 +219,28 @@ impl Drop for Charge {
 pub(crate) struct Evaluation {
     budget: Arc<Budget>,
     killer: Killer,
-    began: Instant,
-    /// When others last had the thread, in microseconds from `began`.
-    given: AtomicU64,
+    /// The database's; the node's are [`Work`]'s.
+    turns: Arc<Turns>,
+    /// When others last had the thread.
+    given: Mutex<Instant>,
 }
 
-/// A call in the middle of a row can't wait, and holds its thread. After so long it lets others have it.
-const HOLD: u64 = 20_000;
-
 impl Evaluation {
-    pub fn new(budget: Arc<Budget>, killer: Killer) -> Evaluation {
-        Evaluation { budget, killer, began: Instant::now(), given: AtomicU64::new(0) }
+    pub fn new(budget: Arc<Budget>, killer: Killer, turns: Arc<Turns>) -> Evaluation {
+        Evaluation { budget, killer, turns, given: Mutex::new(Instant::now()) }
     }
 
     /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
-    fn give_way(&self) {
-        let now = self.began.elapsed().as_micros() as u64;
-        if now - self.given.load(Relaxed).min(now) < HOLD {
-            return;
-        }
-        self.given.store(now, Relaxed);
+    fn give_way(&self) -> Result<()> {
         if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
-            // (The pause is for the other thread to begin: without it this one would take the work back.)
-            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_micros(50)));
+            tokio::task::block_in_place(|| {
+                // For the other thread to begin: without it this one would take the work back.
+                std::thread::sleep(Duration::from_micros(50));
+                turns::next(std::ptr::from_ref(self).addr(), &self.turns, &self.budget.work.turns, &self.killer)
+            })?;
         }
+        self.rested();
+        Ok(())
     }
 }
 
@@ -255,8 +255,16 @@ impl Host for Evaluation {
 
     fn tick(&self) -> Result<()> {
         self.killer.check()?;
-        self.give_way();
-        Ok(())
+        let held = self.given.lock().unwrap().elapsed();
+        if held < turns::HOLD { Ok(()) } else { self.give_way() }
+    }
+
+    fn aside(&self) -> Result<()> {
+        self.give_way()
+    }
+
+    fn rested(&self) {
+        *self.given.lock().unwrap() = Instant::now();
     }
 }
 

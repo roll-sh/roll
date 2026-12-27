@@ -88,7 +88,7 @@ fn arg(e: &Expr) -> Arg {
 
 impl Typing<'_> {
     /// A function or an operator. One of constants alone is a constant, unless it fails: then it
-    /// fails (or not) when a row gets there.
+    /// fails (or not) when a row gets there. KILL isn't its failure, and ends the statement here.
     pub fn call(self, name: &str, mut args: Vec<Expr>) -> Result<Expr> {
         if let ("nullif" | "strcmp", [a, b]) = (name, &mut args[..]) {
             self.years(a, b);
@@ -102,10 +102,10 @@ impl Typing<'_> {
         if let (Some(values), Volatility::Immutable) = (constants, bound.volatility()) {
             let mut env = self.env.clone();
             env.warnings.clear();
-            if let Ok(v) = bound.eval(&values, &mut env)
-                && env.warnings.count == 0
-            {
-                return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength });
+            match bound.eval(&values, &mut env) {
+                Ok(v) if env.warnings.count == 0 => return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength }),
+                Err(e) if e.is_interrupt() => return Err(e),
+                _ => {}
             }
         }
         Ok(Expr { kind: ExprKind::Call { function: Function(Arc::new(bound)), args }, ty, nullable, strength })
@@ -320,8 +320,10 @@ impl Typing<'_> {
         if let ExprKind::Const(v) = &e.kind && !matches!(e.ty.kind, Kind::Time | Kind::Timestamp) {
             let mut env = self.env.clone();
             env.warnings.clear();
-            if let Ok(v) = cast::cast(v, &e.ty, &ty, &mut env) && env.warnings.count == 0 {
-                return Ok(Expr { nullable, kind: ExprKind::Const(v), ty, strength });
+            match cast::cast(v, &e.ty, &ty, &mut env) {
+                Ok(v) if env.warnings.count == 0 => return Ok(Expr { nullable, kind: ExprKind::Const(v), ty, strength }),
+                Err(e) if e.is_interrupt() => return Err(e),
+                _ => {}
             }
         }
         Ok(Expr { kind: ExprKind::Cast(Box::new(e)), ty, nullable, strength })

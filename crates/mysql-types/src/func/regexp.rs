@@ -36,9 +36,9 @@ pub(super) const SIZE: usize = 8 << 20;
 const CACHE: usize = 256 << 10;
 
 /// The crate's search can't be ended in the middle, and at its slowest it looks at each of a pattern's
-/// places for each byte of the text. Where that would be more than this, [`Pike`] is asked, which counts
-/// its steps and finds the same.
-const TOO_LONG: usize = 1 << 30;
+/// places for each byte of the text, about 10 ns each (measured: `[ab]*a[ab]{30}c`, `\\w{100}z` in Greek).
+/// Where that could be more than this, some 90 ms, [`Pike`] is asked, which counts its steps and finds the same.
+const TOO_LONG: usize = 8 << 20;
 
 /// About how many places a pattern has.
 fn states(h: &Hir) -> usize {
@@ -114,6 +114,10 @@ impl Pattern {
             Ok(t) => t,
             Err(e) => return Ok(Err(e.to_string())),
         };
+        // One near the limit takes some hundred milliseconds.
+        if states(&tree) > 64 {
+            work.aside()?;
+        }
         let config = Config::new().nfa_size_limit(Some(room)).hybrid_cache_capacity(CACHE);
         let r = Regex::builder().configure(config).build_from_hir(&tree).map_err(|_| too_large())?;
         let _held = work.take(pattern.len() + r.memory_usage() + 2 * CACHE)?;
