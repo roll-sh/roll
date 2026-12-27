@@ -413,6 +413,9 @@ fn hold_here(point: impl FnOnce() -> String) {
 
 pub struct Engine {
     opts: EngineOptions,
+    /// Testing: a login ends after so many steps of the upgrade (and one).
+    #[doc(hidden)]
+    pub upgrade_steps: AtomicUsize,
     cache: Arc<BlockCache>,
     registry: Mutex<Registry>,
     open: Mutex<OpenDbs>,
@@ -762,6 +765,7 @@ impl Engine {
                 s.start_lsn = s.wal_lsn();
             }
             Engine {
+                upgrade_steps: AtomicUsize::new(usize::MAX),
                 opts,
                 cache,
                 stats,
@@ -1725,11 +1729,20 @@ impl Engine {
         // then the steps may fail on the closed store: it is opened again, or reported gone.)
         let session = loop {
             let db = self.open_db(&entry)?;
+            let step = |n: usize| match n > self.upgrade_steps.load(Ordering::Relaxed) {
+                true => Err(internal("the upgrade was stopped")),
+                false => Ok(()),
+            };
             let ready = self
                 .ensure_synced(&db)
                 // (First: the others read definitions.)
                 .and_then(|_| self.upgrade_names(&db))
+                .and_then(|_| step(1))
                 .and_then(|_| self.upgrade_index_keys(&db))
+                .and_then(|_| step(2))
+                .and_then(|_| self.mark_new_places(&db))
+                .and_then(|_| step(3))
+                .and_then(|_| self.place_prepared(&db))
                 .and_then(|_| self.upgrade_storage(&db))
                 .and_then(|_| self.repair_tids(&db));
             let open = self.open.lock();
@@ -2116,12 +2129,13 @@ impl Engine {
                 if key.strategy == partition::PartStrategy::Hash {
                     return !cat.partition_old_order.contains(&t.oid) && key.cols.iter().any(|k| partition::holds_enum(&k.ty));
                 }
+                // (Builds before compared by the type where the class's function is in C.)
                 !cat.partition_old_order.contains(&t.oid)
-                    && partition::key_collations(cat, t).iter().zip(&key.cols).any(|(c, k)| {
+                    && (partition::reordered(cat, t) || partition::key_collations(cat, t).iter().zip(&key.cols).any(|(c, k)| {
                         c.as_ref().is_some_and(|c| partition::comparator_fn(c).is_none())
                             && (!k.ty.collatable()
                                 || matches!(k.ty, crate::types::DataType::Array(_) | crate::types::DataType::Bpchar(_)))
-                    })
+                    }))
             })
             .map(|t| t.oid)
             .collect()
@@ -2367,7 +2381,14 @@ impl Engine {
             info!(database = %db.name, indexes = names.len() - left - kept, kept, invalid = left, "rebuilt indexes for the current key format");
         }
         self.validate_again(db)?;
-        self.check_partition_order(db, from)?;
+        let look = {
+            let cat = db.catalog();
+            let mut look = if from < 5 { Self::reordered_partitions(&cat) } else { Vec::new() };
+            let named = cat.recollated.keys().filter(|o| !cat.partition_old_order.contains(o) && !look.contains(o)).copied().collect::<Vec<_>>();
+            look.extend(named);
+            look
+        };
+        self.check_partition_order(db, look, from)?;
         Self::warn_of_generated(db, from);
         if from < 6 {
             Self::warn_of_unchecked(db);
@@ -2430,16 +2451,15 @@ impl Engine {
     /// where the new order puts them follows it from here on; any other stays on the order
     /// before (`Catalog::partition_old_order`), with a warning that names it. The same with one whose key's
     /// collation was a name (`Catalog::recollated`).
-    fn check_partition_order(&self, db: &Arc<Database>, from: u32) -> Result<()> {
+    /// `asked`: the tables that can be concerned. `from`: the index key format the database is in.
+    fn check_partition_order(&self, db: &Arc<Database>, asked: Vec<u32>, from: u32) -> Result<()> {
         use crate::catalog::partition;
         let cat = db.catalog();
         let mut stay = Vec::new();
         let recollated = |oid: &u32| cat.recollated.contains_key(oid) && !cat.partition_old_order.contains(oid);
-        let mut look = if from < 5 { Self::reordered_partitions(&cat) } else { Vec::new() };
         // (What fails tells nothing of such a one: `Doubt::Called`.)
         let only_called = |oid: &u32| from >= 5 && cat.recollated.get(oid) == Some(&Doubt::Called);
-        look.extend(cat.recollated.keys().filter(|o| recollated(o) && !look.contains(o)).copied().collect::<Vec<_>>());
-        for t in look.into_iter().filter_map(|o| cat.table(o)).filter(|t| t.partkey.is_some()) {
+        for t in asked.into_iter().filter_map(|o| cat.table(o)).filter(|t| t.partkey.is_some()) {
             let name = |t: &crate::catalog::Table| {
                 format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name))
             };
@@ -2473,7 +2493,7 @@ impl Engine {
                     if leaf.partkey.is_some() || leaf.foreign.is_some() {
                         continue;
                     }
-                    match s.apply_step(|ctx| crate::session::maintain::as_owner(ctx, t.owner, |ctx| crate::exec::dml::misplaced_rows(leaf, t.oid, ctx))) {
+                    match s.apply_step(|ctx| crate::session::maintain::as_owner(ctx, t.owner, |ctx| crate::exec::dml::misplaced_rows(leaf, None, t.oid, ctx))) {
                         Ok(n) => misplaced += n,
                         Err(e) if self.passing(&e) => return Err(e),
                         // (A key's expression that fails: nothing says where the row belongs. The
@@ -2485,6 +2505,11 @@ impl Engine {
                         }
                     }
                 }
+            }
+            // (What is only prepared goes where the build that prepared it had it: one that knew the class or one that didn't.)
+            for (xid, mine) in db.twophase().catalogs(db.oid) {
+                let mine = mine.filter(|m| m.tables.contains_key(&t.oid)).unwrap_or_else(|| cat.clone());
+                misplaced += u64::from(!self.prepared_in_place(db, &mut s, &mine, t.oid, xid)?);
             }
             s.apply_commit()?;
             if !agree || misplaced > 0 {
@@ -2533,6 +2558,118 @@ impl Engine {
                     c.put_table(t);
                 }
             }
+        })
+    }
+
+    /// Whether prepared transaction `xid` of `db`, with catalog `cat`, has the bounds and its rows of partitioned table `t` where the
+    /// table's operator classes have them. What fails to say so isn't.
+    fn prepared_in_place(&self, db: &Arc<Database>, s: &mut Session, cat: &Arc<Catalog>, t: u32, xid: u64) -> Result<bool> {
+        use crate::catalog::partition;
+        let Some(table) = cat.table(t) else { return Ok(true) };
+        let known = db.catalog();
+        // (A partition more or less, or other bounds: also a row that was there and stays may belong elsewhere now, one of the DEFAULT
+        // partition's or of a table attached with its rows.)
+        let tree = |c: &Catalog| c.inheritors(t).into_iter().map(|o| (o, c.table(o).map(|p| format!("{:?}", p.partbound)))).collect::<Vec<_>>();
+        let changed = tree(&known) != tree(cat);
+        let mut rows = Vec::new();
+        for leaf in cat.inheritors(t).into_iter().skip(1).filter_map(|o| cat.table(o)).filter(|l| l.partkey.is_none() && l.foreign.is_none()) {
+            let start = crate::storage::keys::index_prefix(leaf.oid, 0);
+            let all = db.twophase().writes_in(db.oid, &start, &crate::storage::keys::prefix_end(&start))?;
+            let own: Vec<_> = all.into_iter().filter(|w| w.0 == xid).flat_map(|w| w.1.into_values().flatten()).collect();
+            rows.push((leaf, own));
+        }
+        // (A class made in the transaction itself can't be asked: no statement sees its function yet.)
+        let keys = table.partkey.as_ref().map_or(0, |k| k.cols.len());
+        if (0..keys).filter_map(|i| cat.btree_support_function(table, i)).any(|f| !known.functions.contains_key(&f)) {
+            return Ok(false);
+        }
+        let r = s.apply_step(|ctx| {
+            crate::session::maintain::as_owner(ctx, table.owner, |ctx| {
+                if !partition::bounds_agree(cat, table, partition::key_collations(cat, table)) {
+                    return Ok(false);
+                }
+                for (leaf, own) in rows {
+                    if changed && crate::exec::dml::misplaced_rows(leaf, Some(cat.clone()), t, ctx)? > 0 {
+                        return Ok(false);
+                    }
+                    if crate::exec::dml::misplaced_among(own.into_iter().map(Ok), Some(cat.clone()), leaf, t, ctx)? > 0 {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+        });
+        match r {
+            Err(e) if self.passing(&e) => Err(e),
+            r => Ok(r.unwrap_or(false)),
+        }
+    }
+
+    /// Look at the partitioned tables builds before made in a transaction that is still prepared (`Txn::unplaced`): one with
+    /// everything where its class has it follows that from its commit on, any other stays in the order before.
+    fn place_prepared(&self, db: &Arc<Database>) -> Result<()> {
+        if db.twophase().unplaced(db.oid).is_empty() {
+            return Ok(());
+        }
+        let _g = db.upgrading.lock();
+        for (xid, made) in db.twophase().unplaced(db.oid) {
+            let Some(mine) = db.twophase().catalogs(db.oid).into_iter().find(|c| c.0 == xid).and_then(|c| c.1) else { continue };
+            let mut follow = Vec::new();
+            for t in made {
+                let mut c = (*mine).clone();
+                c.partition_old_order.remove(&t);
+                let mut s = self.upgrade_session(db)?;
+                s.apply_begin();
+                let fits = self.prepared_in_place(db, &mut s, &Arc::new(c), t, xid)?;
+                s.apply_commit()?;
+                if fits {
+                    follow.push(t);
+                } else if let Some(t) = mine.table(t) {
+                    warn!(database = %db.name, table = %t.name, xid, "partitioned table left in the order builds before gave its key, since one of them prepared the transaction that makes it: every partition is read. A new table made from its dump follows its operator class's order: dump it with pg_dump --load-via-partition-root (18's does so by itself)");
+                }
+            }
+            db.twophase().placed(xid, &follow);
+        }
+        Ok(())
+    }
+
+    /// Name the partitioned tables whose rows go where a build before doesn't look
+    /// (`Catalog::partition_new_places`), those there were before builds named them: once for a database,
+    /// before its first session, and again after a build that doesn't know of it wrote the catalog.
+    fn mark_new_places(&self, db: &Arc<Database>) -> Result<()> {
+        if db.catalog().places_checked {
+            return Ok(());
+        }
+        let _g = db.upgrading.lock();
+        let cat = db.catalog();
+        if cat.places_checked {
+            return Ok(());
+        }
+        // (By a class in C: builds up to index key format 5's first ones placed rows by the type's order, and one of
+        // them can have had the directory since the upgrade looked.)
+        // (And by the hash of an enum, which is its label's text: a build at that format can have renamed one since, and the rows from
+        // before are elsewhere.)
+        let to_ask = |t: &crate::catalog::Table| {
+            use crate::catalog::partition;
+            let labels = |k: &partition::PartKey| k.strategy == partition::PartStrategy::Hash && k.cols.iter().any(|k| partition::holds_enum(&k.ty));
+            t.partkey.as_ref().is_some_and(|k| !cat.partition_old_order.contains(&t.oid) && (partition::reordered(&cat, t) || labels(k)))
+        };
+        let asked: Vec<u32> = cat.tables.values().filter(|t| to_ask(t)).map(|t| t.oid).collect();
+        if !asked.is_empty() {
+            self.check_partition_order(db, asked, crate::storage::keys::INDEX_KEY_FORMAT)?;
+        }
+        Self::change_catalog(db, "the tables an older build can't read", |c| {
+            c.look_at_places();
+        })
+    }
+
+    /// `dbname`'s catalog as a build stored it that put rows in new places and named no table.
+    #[doc(hidden)]
+    pub fn forget_new_places_for_test(&self, dbname: &str) -> Result<()> {
+        let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
+        Self::change_catalog(&self.open_db(&entry)?, "the catalog of a build before", |c| {
+            c.partition_new_places.clear();
+            c.places_checked = false;
         })
     }
 
@@ -2593,6 +2730,16 @@ impl Engine {
         Ok(head["catalog_format"].as_u64().unwrap_or(0) as u32)
     }
 
+    /// The format `dbname`'s catalog is in, whatever older builds are told (`persist::PLACES_FORMAT`).
+    #[doc(hidden)]
+    pub fn real_catalog_format_for_test(&self, dbname: &str) -> Result<u32> {
+        let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
+        let db = self.open_db(&entry)?;
+        let head = db.store.get(crate::txn::CATALOG_KEY, db.store.visible_ts())?.ok_or_else(|| internal("no catalog"))?;
+        let head: serde_json::Value = serde_json::from_slice(&head).map_err(|e| internal(e.to_string()))?;
+        Ok(head.get("stored_format").unwrap_or(&head["catalog_format"]).as_u64().unwrap_or(0) as u32)
+    }
+
     /// Run `sql` in `dbname` as the build before would: with no upgrade.
     #[doc(hidden)]
     pub fn without_index_upgrade_for_test(&self, dbname: &str, sql: &str) -> Result<()> {
@@ -2644,6 +2791,9 @@ impl Engine {
         Self::change_catalog(&db, "the formats before", |c| {
             names.iter().for_each(|n| Self::unread(c, n.1));
             c.partition_old_order.clear();
+            // (Those builds had no such mark: with it the catalog would be stored as of a later format.)
+            c.partition_new_places.clear();
+            c.places_checked = false;
             c.catalog_format = crate::catalog::persist::RECORDS_FORMAT;
         })?;
         let mut s = self.internal_session(&db);

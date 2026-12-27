@@ -381,7 +381,7 @@ fn comparable(v: &Value, key_ty: &DataType) -> bool {
 /// The key's collation is the clause's (PartCollMatchesExprColl), byte-order ones alike.
 fn coll_matches(clause: Option<&std::sync::Arc<crate::types::collation::Collation>>, key: Option<&std::sync::Arc<crate::types::collation::Collation>>) -> bool {
     let norm = |c: Option<&std::sync::Arc<crate::types::collation::Collation>>| {
-        c.and_then(|c| c.order_oid())
+        c.filter(|c| crate::catalog::partition::comparator_fn(c).is_none()).and_then(|c| c.order_oid())
     };
     norm(clause) == norm(key)
 }
