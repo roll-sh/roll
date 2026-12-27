@@ -116,6 +116,11 @@ impl Input {
             }
             self.tidy();
             let whole = self.whole[1];
+            // For a moment the parts of a payload over 16 MB are there twice.
+            let larger = self.packets.larger(&self.plain);
+            if larger > 0 {
+                self.count(larger)?;
+            }
             if let Some(mut payload) = self.packets.next(&mut self.plain, max).map_err(Broken::Protocol)? {
                 // One of several packets was put together in a buffer of its own.
                 let mut size = payload.len();
@@ -145,7 +150,8 @@ impl Input {
         }
     }
 
-    /// The payload read last is a command, which runs from now on.
+    /// The payload read last is a command, which runs from now on. (Long data's own packet as well: it is
+    /// copied into its parameter, and let go at the next [`Input::restart`].)
     pub fn run(&mut self) {
         self.runs = std::mem::take(&mut self.taken);
     }

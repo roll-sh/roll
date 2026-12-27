@@ -591,7 +591,7 @@ impl<E: Engine> Conn<E> {
                     return Ok(());
                 }
                 self.wake().await?;
-                self.statement(Work::Query(sql), Sent::new(vec![payload.clone()])).await;
+                self.statement(Work::Query(sql), Sent::new(std::iter::once(payload.clone()))).await;
             }
             Command::Prepare(sql) => {
                 self.wake().await?;
@@ -773,7 +773,7 @@ impl<E: Engine> Conn<E> {
             return Err(e.into());
         }
         let ahead: BTreeMap<u16, Bytes> = long.as_mut().map(|l| std::mem::take(&mut l.data)).into_iter().flatten().map(|(n, d)| (n, d.into())).collect();
-        let sent = Sent::new(std::iter::once(payload).chain(ahead.values()).cloned().collect());
+        let sent = Sent::new(std::iter::once(payload).chain(ahead.values()).cloned());
         let read = Execute::decode(body, capabilities, s.params as usize, &mut s.types, |i| ahead.get(&(i as u16)).map(|d| &d[..]));
         // They stay with the statement whatever becomes of this.
         let fits = s.count();

@@ -91,15 +91,19 @@ impl Sent {
     /// A smaller buffer isn't counted: what is taken of it is a copy, and the buffer can go.
     const SMALL: usize = 64 << 10;
 
-    pub fn new(buffers: Vec<Bytes>) -> Sent {
-        Sent(buffers)
+    /// (There may be a buffer for each of 65,535 parameters, and each is asked for: the few large ones are kept,
+    /// by address.)
+    pub fn new(buffers: impl Iterator<Item = Bytes>) -> Sent {
+        let mut large: Vec<Bytes> = buffers.filter(|b| b.len() > Self::SMALL).collect();
+        large.sort_unstable_by_key(|b| b.as_ptr());
+        Sent(large)
     }
 
     /// `part` for the engine to have until the statement is over.
     pub fn part(&self, part: &[u8]) -> Bytes {
-        let holds = |b: &&Bytes| b.len() > Self::SMALL && b.as_ptr_range().start <= part.as_ptr() && part.as_ptr_range().end <= b.as_ptr_range().end;
-        match self.0.iter().find(holds) {
-            Some(b) if !part.is_empty() => b.slice_ref(part),
+        let before = self.0.partition_point(|b| b.as_ptr() <= part.as_ptr());
+        match before.checked_sub(1).map(|n| &self.0[n]) {
+            Some(b) if !part.is_empty() && part.as_ptr_range().end <= b.as_ptr_range().end => b.slice_ref(part),
             _ => Bytes::copy_from_slice(part),
         }
     }
@@ -185,7 +189,7 @@ mod tests {
     #[test]
     fn only_what_is_counted_is_shared() {
         let (packet, ahead, small) = (Bytes::from(vec![1; 100_000]), Bytes::from(vec![2; 70_000]), Bytes::from(vec![3; 1000]));
-        let sent = Sent::new(vec![packet.clone(), ahead.clone(), small.clone()]);
+        let sent = Sent::new([packet.clone(), ahead.clone(), small.clone()].into_iter());
         let is_in = |b: &Bytes, of: &Bytes| of.as_ptr_range().contains(&b.as_ptr());
         assert!(is_in(&sent.part(&packet[10..20]), &packet) && is_in(&sent.part(&ahead), &ahead));
         assert!(!is_in(&sent.part(&small[..]), &small));
