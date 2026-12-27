@@ -924,7 +924,7 @@ impl Session {
                     me.bound_with(&p, q, &values, declare, true)
                 }
             };
-            let bq = self.locked_plan(&values, bind, |_, _| Ok(()));
+            let bq = self.locked_plan(&p, &values, bind, |_, _| Ok(()));
             self.infer_params = false;
             (bq?, generic)
         };
@@ -1089,7 +1089,7 @@ impl Session {
             }
             Ok(())
         };
-        let bq = self.locked_plan(params, |me| me.bound_as(&p, q, params, true), refused)?;
+        let bq = self.locked_plan(&p, params, |me| me.bound_as(&p, q, params, true), refused)?;
         // (CreatePortal: a Bind's portal of the name too.)
         if self.state.cursors.borrow().contains_key(&s.portalname)
             || (!s.portalname.is_empty() && self.portals.contains_key(&s.portalname))

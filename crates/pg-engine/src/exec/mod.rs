@@ -1785,6 +1785,11 @@ impl<'a> ExecCtx<'a> {
         self.catalog_snapshot.is_some()
     }
 
+    /// `TxnState::bound`.
+    pub fn bound(&self, version: u64) -> crate::sql::binder::perms::Bound {
+        self.txn.borrow().bound(version)
+    }
+
     /// `catalog().version`, without a reference to the catalog (`Txn::with_catalog`).
     pub fn catalog_version(&self) -> u64 {
         match &self.catalog_snapshot {
