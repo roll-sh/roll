@@ -3881,3 +3881,15 @@ s1: BEGIN
 s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = k WHERE id = 5
 s2: SELECT id, (SELECT count(*) FROM gs() v WHERE v = t.k) AS n FROM t WHERE EXISTS (SELECT FROM onoff o WHERE o.id > t.k) ORDER BY id FOR UPDATE
 s1: COMMIT
+== IN over a function, FOR UPDATE, column 4 to 5, with a volatile column
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'
+s1: BEGIN
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = 5 WHERE id = 4
+s2: SELECT id, random() < 2 AS r FROM t WHERE k IN (SELECT v FROM gp() v) ORDER BY id FOR UPDATE
+s1: COMMIT
+== EXISTS less over a function, FOR UPDATE, the row it was joined with is too small now
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(3, 6) i; CREATE TABLE onoff(id int PRIMARY KEY, on_ bool); INSERT INTO onoff SELECT i, i <> 6 FROM generate_series(1, 8) i; CREATE FUNCTION gs() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM onoff WHERE on_'; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE on_; END'; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE sql VOLATILE AS 'SELECT on_ FROM onoff WHERE id = i'
+s1: BEGIN
+s1: UPDATE onoff SET on_ = false WHERE id = 5; UPDATE t SET k = 7 WHERE id = 4
+s2: SELECT id FROM t WHERE EXISTS (SELECT FROM gp() v WHERE v > t.k) ORDER BY id FOR UPDATE
+s1: COMMIT
