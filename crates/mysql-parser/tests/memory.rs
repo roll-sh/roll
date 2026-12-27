@@ -81,7 +81,7 @@ fn a_tree_takes_about_what_is_counted() {
 
     // With room it is a part of the text, unless something in it means something else.
     for (inside, copied) in [("x", false), ("''", true), ("\\n", true)] {
-        let sql = bytes::Bytes::from(format!("SELECT '{}'", inside.repeat(1 << 20)));
+        let sql = bytes::Bytes::from(format!("INSERT INTO t VALUES ('{}')", inside.repeat(1 << 20)));
         let mut counted = 0;
         let before = LIVE.load(Relaxed);
         PEAK.store(before, Relaxed);

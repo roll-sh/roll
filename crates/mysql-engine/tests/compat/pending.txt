@@ -467,7 +467,6 @@ basic/prepared 46cc81b8 answer
 basic/prepared 50968361 columns
 basic/prepared 5bab1194 columns
 basic/prepared a18fb9c1 answer
-basic/prepared af2b3019 columns
 basic/prepared b7aa6d8a answer
 basic/prepared dfb944e3 answer
 basic/prepared ee737be3 columns
@@ -483,7 +482,6 @@ basic/writes 3390a855 answer
 basic/writes ac8bc074 answer
 basic/writes d5d9e5c6 answer
 ddl/alter 72e6b047 answer
-ddl/alter a16426e0 answer
 ddl/fulltext 3e8d82b0 answer
 ddl/fulltext 68f36439 answer
 ddl/fulltext 7aa7ab02 columns
