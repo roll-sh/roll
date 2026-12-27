@@ -295,7 +295,10 @@ impl Binder<'_, '_> {
     /// `f`, and the functions what it bound calls, which the statement doesn't ask for with its own.
     pub(crate) fn noting<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<(T, Vec<u32>)> {
         let outer = std::mem::take(&mut self.perms.funcs);
+        let (refused, needed) = (self.perms.refused.len(), self.perms.needed.len());
         let r = f(self);
+        self.perms.refused.truncate(refused);
+        self.perms.needed.truncate(needed);
         let called = std::mem::replace(&mut self.perms.funcs, outer);
         r.map(|r| (r, called))
     }
@@ -309,9 +312,7 @@ impl Binder<'_, '_> {
             // (In the order of the target list.)
             let default = defaulted.contains(&i).then_some(&c.default).into_iter().flatten();
             for f in default.chain(written.contains(&i).then_some(&c.domain).into_iter().flatten()) {
-                if !self.perms.funcs.contains(f) {
-                    self.perms.funcs.push(*f);
-                }
+                self.require_always(*f);
             }
         }
     }
@@ -340,10 +341,8 @@ impl Binder<'_, '_> {
         self.perms = saved;
         // The functions generated columns call are run by the statement: EXECUTE on them
         // is checked (ExecInitFunc).
-        for f in gen_funcs.into_iter().filter(|_| self.deps.is_none()) {
-            if !self.perms.funcs.contains(&f) {
-                self.perms.funcs.push(f);
-            }
+        if self.deps.is_none() {
+            gen_funcs.into_iter().for_each(|f| self.require_always(f));
         }
         r
     }
@@ -2264,7 +2263,7 @@ impl Binder<'_, '_> {
                 // (Its domain is asked of the row as it is stored; what that calls, as the statement starts.)
                 if let Some(d) = c.domain {
                     let (_, called) = self.noting(|b| b.domain_coerce(d))?;
-                    self.perms.funcs.extend(called);
+                    called.into_iter().for_each(|f| self.require_always(f));
                 }
                 self.literal_domain_check(&lit, out, c.domain)?
             } else {

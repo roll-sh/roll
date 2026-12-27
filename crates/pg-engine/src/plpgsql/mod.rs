@@ -5238,6 +5238,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         if self.read_only {
             return self.spi("SQL statement", &e.text, 0, |_| Err(crate::session::cmdtag::not_allowed("CALL")));
         }
+        b.perms.expressions(&args);
         crate::sql::binder::perms::check(&b.perms, &self.cx())?;
         let values: Vec<Value> = self.vars.iter().map(|v| self.passed(&v.value)).collect();
         let cx = self.cx();
@@ -5847,6 +5848,7 @@ fn bind_simple(
                     .any(|(x, ..)| matches!(x, pg_query::NodeRef::SubLink(_)))
             })
         });
+    b.perms.expressions(&out);
     if b.expanded {
         // (Its sub-selects' partitions are locked with it.)
         let plan = Plan::Project { input: Arc::new(Plan::One), exprs: out.clone() };

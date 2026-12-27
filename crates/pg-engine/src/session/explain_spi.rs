@@ -61,6 +61,7 @@ pub(crate) fn explain(
             let x = b.bind_scalar(n, crate::sql::binder::Clause::ExecuteParam)?;
             given.push(b.coerce_assign(x, t, "parameter")?);
         }
+        b.perms.expressions(&given);
         b.check_perms()?;
         for x in &given {
             values.push(crate::sql::expr::eval(x, &[], ctx)?);

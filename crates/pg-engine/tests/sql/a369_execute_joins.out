@@ -1,0 +1,295 @@
+> create role a369j_u
+-- CREATE ROLE
+
+> create schema a369j_s
+-- CREATE SCHEMA
+
+> grant usage on schema a369j_s to public
+-- GRANT
+
+> set search_path = a369j_s
+-- SET
+
+> create type rint
+-- CREATE TYPE
+
+> create function rint_in(cstring) returns rint language internal immutable strict as 'int4in'
+NOTICE 42809: return type rint is only a shell
+-- CREATE FUNCTION
+
+> create function rint_out(rint) returns cstring language internal immutable strict as 'int4out'
+NOTICE 42809: argument type rint is only a shell (at 26)
+-- CREATE FUNCTION
+
+> create type rint (input = rint_in, output = rint_out, internallength = 4, passedbyvalue, alignment = int4)
+-- CREATE TYPE
+
+> create function rint_eq(rint, rint) returns bool language internal immutable strict as 'int4eq'
+-- CREATE FUNCTION
+
+> create function rint_lt(rint, rint) returns bool language internal immutable strict as 'int4lt'
+-- CREATE FUNCTION
+
+> create function rint_le(rint, rint) returns bool language internal immutable strict as 'int4le'
+-- CREATE FUNCTION
+
+> create function rint_gt(rint, rint) returns bool language internal immutable strict as 'int4gt'
+-- CREATE FUNCTION
+
+> create function rint_ge(rint, rint) returns bool language internal immutable strict as 'int4ge'
+-- CREATE FUNCTION
+
+> create function rint_cmp(rint, rint) returns int language internal immutable strict as 'btint4cmp'
+-- CREATE FUNCTION
+
+> create function rint_h(rint) returns int language internal immutable strict as 'hashint4'
+-- CREATE FUNCTION
+
+> create operator = (leftarg = rint, rightarg = rint, function = rint_eq, commutator = =, merges, hashes, restrict = eqsel, join = eqjoinsel)
+-- CREATE OPERATOR
+
+> create operator < (leftarg = rint, rightarg = rint, function = rint_lt, commutator = >)
+-- CREATE OPERATOR
+
+> create operator <= (leftarg = rint, rightarg = rint, function = rint_le, commutator = >=)
+-- CREATE OPERATOR
+
+> create operator > (leftarg = rint, rightarg = rint, function = rint_gt, commutator = <)
+-- CREATE OPERATOR
+
+> create operator >= (leftarg = rint, rightarg = rint, function = rint_ge, commutator = <=)
+-- CREATE OPERATOR
+
+> create operator class rint_b default for type rint using btree as operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >, function 1 rint_cmp(rint, rint)
+-- CREATE OPERATOR CLASS
+
+> create operator class rint_hc default for type rint using hash as operator 1 =, function 1 rint_h(rint)
+-- CREATE OPERATOR CLASS
+
+> create table a (id int, r rint)
+-- CREATE TABLE
+
+> create table b (id int primary key, r rint)
+-- CREATE TABLE
+
+> create table m (id int, r rint)
+-- CREATE TABLE
+
+> insert into a values (1, '1'), (2, '2')
+-- INSERT 0 2
+
+> insert into b values (1, '1'), (3, '3')
+-- INSERT 0 2
+
+> create index on b (r)
+-- CREATE INDEX
+
+> insert into m values (1, '1')
+-- INSERT 0 1
+
+> analyze a
+-- ANALYZE
+
+> analyze b
+-- ANALYZE
+
+> grant select, insert, update, delete on a, b, m to public
+-- GRANT
+
+> create view v as select a.id, b.id as k from a left join b on a.r = b.r
+-- CREATE VIEW
+
+> grant select on v to public
+-- GRANT
+
+> create function f() returns setof int language sql stable set search_path = a369j_s as 'select b.id from a left join b on a.r = b.r'
+-- CREATE FUNCTION
+
+> create function g() returns int language plpgsql as 'begin return (select count(*) from a left join b on a.r = b.r); end'
+-- CREATE FUNCTION
+
+> prepare q as select a.id, b.id from a left join b on a.r = b.r order by 1
+-- PREPARE
+
+> select a.id, b.id from a left join b on a.r = b.r order by 1
+id:int4 | id:int4
+1 | 1
+2 | NULL
+-- SELECT 2
+
+> select * from v order by id
+id:int4 | k:int4
+1 | 1
+2 | NULL
+-- SELECT 2
+
+> execute q
+id:int4 | id:int4
+1 | 1
+2 | NULL
+-- SELECT 2
+
+> select count(*) from f()
+count:int8
+2
+-- SELECT 1
+
+> select g()
+g:int4
+2
+-- SELECT 1
+
+> revoke execute on function rint_eq(rint, rint) from public
+-- REVOKE
+
+> set role a369j_u
+-- SET
+
+> select a.id, b.id from a join b on a.r = b.r
+ERROR 42501: permission denied for function rint_eq
+
+> select a.id, b.id from a left join b on a.r = b.r
+ERROR 42501: permission denied for function rint_eq
+
+> select a.id, b.id from a right join b on a.r = b.r
+ERROR 42501: permission denied for function rint_eq
+
+> select a.id, b.id from a full join b on a.r = b.r
+ERROR 42501: permission denied for function rint_eq
+
+> select a.id, b.id from a left join b using (r)
+ERROR 42501: permission denied for function rint_eq
+
+> select a.id, b.id from a full join b using (r)
+ERROR 42501: permission denied for function rint_eq
+
+> select count(*) from a left join b on b.r = a.r and b.id > 0
+ERROR 42501: permission denied for function rint_eq
+
+> select a.id from a left join b on a.r = b.r where b.id is null
+ERROR 42501: permission denied for function rint_eq
+
+> select a.id from a left join (select * from b where id > 0) x on x.r = a.r
+ERROR 42501: permission denied for function rint_eq
+
+> set enable_hashjoin = off
+-- SET
+
+> select a.id, b.id from a left join b on a.r = b.r
+ERROR 42501: permission denied for function rint_eq
+
+> set enable_mergejoin = off
+-- SET
+
+> select a.id, b.id from a left join b on a.r = b.r
+ERROR 42501: permission denied for function rint_eq
+
+> set enable_nestloop = off
+-- SET
+
+> set enable_hashjoin = on
+-- SET
+
+> select a.id, b.id from a right join b on a.r = b.r
+ERROR 42501: permission denied for function rint_eq
+
+> reset enable_hashjoin
+-- RESET
+
+> reset enable_mergejoin
+-- RESET
+
+> reset enable_nestloop
+-- RESET
+
+> select id from a where exists (select 1 from b where b.r = a.r)
+ERROR 42501: permission denied for function rint_eq
+
+> select id from a where not exists (select 1 from b where b.r = a.r)
+ERROR 42501: permission denied for function rint_eq
+
+> select id from a where r in (select r from b)
+ERROR 42501: permission denied for function rint_eq
+
+> select id, (select b.id from b where b.r = a.r) from a
+ERROR 42501: permission denied for function rint_eq
+
+> select id from a, lateral (select 1 from b where b.r = a.r) x
+ERROR 42501: permission denied for function rint_eq
+
+> merge into m using a on m.r = a.r when matched then update set id = 5 when not matched then insert values (a.id, a.r)
+ERROR 42501: permission denied for function rint_eq
+
+> update m set id = 2 from a where m.r = a.r
+ERROR 42501: permission denied for function rint_eq
+
+> delete from m using a where m.r = a.r
+ERROR 42501: permission denied for function rint_eq
+
+> insert into m select a.id, a.r from a left join b on a.r = b.r
+ERROR 42501: permission denied for function rint_eq
+
+> with w as (select a.id from a left join b on a.r = b.r) select * from w
+ERROR 42501: permission denied for function rint_eq
+
+> with w as materialized (select a.id from a left join b on a.r = b.r) select * from w
+ERROR 42501: permission denied for function rint_eq
+
+> select * from v
+ERROR 42501: permission denied for function rint_eq
+
+> select count(*) from f()
+ERROR 42501: permission denied for function rint_eq
+CONTEXT: SQL function "f" statement 1
+
+> select g()
+ERROR 42501: permission denied for function rint_eq
+CONTEXT: PL/pgSQL expression "(select count(*) from a left join b on a.r = b.r)"
+CONTEXT: PL/pgSQL function g() line 1 at RETURN
+
+> execute q
+ERROR 42501: permission denied for function rint_eq
+
+> begin
+-- BEGIN
+
+> declare c cursor for select a.id from a left join b on a.r = b.r
+ERROR 42501: permission denied for function rint_eq
+
+> fetch c
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> rollback
+-- ROLLBACK
+
+> select a.id from a left join b on a.r = b.r union all select 1
+ERROR 42501: permission denied for function rint_eq
+
+> explain (analyze, costs off, timing off, summary off, buffers off) select a.id from a left join b on a.r = b.r
+ERROR 42501: permission denied for function rint_eq
+
+> do $$ begin perform a.id from a left join b on a.r = b.r; end $$
+ERROR 42501: permission denied for function rint_eq
+CONTEXT: SQL statement "SELECT a.id from a left join b on a.r = b.r"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at PERFORM
+
+> reset role
+-- RESET
+
+> select * from m
+id:int4 | r:user
+1 | 1
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> reset search_path
+-- RESET
+
+> drop schema a369j_s cascade
+-- DROP SCHEMA
+
+> drop role a369j_u
+-- DROP ROLE
+

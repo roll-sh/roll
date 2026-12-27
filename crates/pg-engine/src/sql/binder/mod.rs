@@ -21,6 +21,7 @@ pub(crate) mod partition;
 pub(crate) mod partprune;
 pub mod perms;
 pub(crate) mod pin;
+mod reached;
 pub(crate) mod refute;
 mod recursion;
 mod look;

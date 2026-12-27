@@ -1959,7 +1959,7 @@ impl Binder<'_, '_> {
         let Some(dc) = dc else {
             return Ok(out);
         };
-        self.perms.funcs.extend(called);
+        called.into_iter().for_each(|f| self.require_always(f));
         // (Read by the array type's input function: domain_in asks for EXECUTE on what the checks call. A literal of a
         // stored text was read when that was made.)
         if !(self.bound_before && dc.runs_functions()) {
@@ -1994,6 +1994,9 @@ impl Binder<'_, '_> {
         checks.extend(bound?);
         for f in &called {
             self.require_function(*f);
+            if super::perms::may_not_run(*f, None, self.ctx).is_some() {
+                self.perms.refused.push(*f);
+            }
         }
         let shown =
             crate::sql::func::system::format_type_oid(d.oid, -1, &self.cat, self.names_path())
@@ -2017,6 +2020,13 @@ impl Binder<'_, '_> {
             base,
             fields: Vec::new(),
         })))
+    }
+
+    /// What the constraints of domain `oid` call is asked for as the statement starts, where no expression of the plan shows it.
+    pub(crate) fn require_domain(&mut self, oid: u32) -> Result<()> {
+        let (_, called) = self.noting(|b| b.domain_coerce(oid))?;
+        called.into_iter().for_each(|f| self.require_always(f));
+        Ok(())
     }
 
     /// The checks a value of composite type `ty` (or of an array of one) owes its fields'
@@ -2523,6 +2533,22 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// Whether `op` over these types is a user-defined operator (an extension's too), whatever its function is. A definition
+    /// that a build stored which didn't ask this says nothing of it: it meant none, and nothing is looked for now.
+    fn has_user_op(&mut self, op: &str, lt: &DataType, rt: &DataType, loc: i32) -> Result<bool> {
+        if !self.asks_operators() {
+            return Ok(false);
+        }
+        let probe = |t: &DataType| Expr::Const(Value::Null, t.clone());
+        if let super::decisions::Mode::Stored(d) = &self.mode {
+            return Ok(matches!(d.known(&self.operator_ask(None, op, Some(&probe(lt)), &probe(rt)))?, Some(super::decisions::Answer::User(_))));
+        }
+        let planned = std::mem::replace(&mut self.unplanned, true);
+        let found = self.user_operator(None, op, Some(probe(lt)), probe(rt), loc);
+        self.unplanned = planned;
+        Ok(found?.is_some())
+    }
+
     /// `f`, the operators it resolves without a schema looked for in `scope`.
     pub(crate) fn in_ops<T>(&mut self, scope: super::OpScope, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let saved = std::mem::replace(&mut self.op_scope, scope);
@@ -2959,6 +2985,7 @@ impl Binder<'_, '_> {
                 });
             }
             // (A routine's call that isn't inlined shows as the operator: an OpExpr.)
+            self.note_refused(&f, true);
             let call = self.user_call(f, args, loc)?;
             return Ok(match call {
                 Expr::Subquery(sq) if sq.call.as_ref().is_some_and(|c| !c.inline && c.nargs == 2) => {
@@ -3641,13 +3668,16 @@ impl Binder<'_, '_> {
             }
             return Ok(if not { Expr::And(parts) } else { Expr::Or(parts) });
         }
-        // Values of a type whose `=` is a user-defined operator (an extension's type):
-        // constants of the common type probed as one array, others compared one by one.
+        // Values of a type whose `=` (NOT IN: `<>`) is a user-defined operator (an extension's
+        // type): constants of the common type probed as one array, others compared one by one.
         if self.asks_operators() {
             let mut types = vec![l.ty()];
             types.extend(items.iter().map(|e| e.ty()));
             if let Ok(ty) = super::unify_types(&types, "IN")
-                && self.user_op_def("=", &ty, &ty, loc)?.is_some()
+                && match not {
+                    true => self.has_user_op("<>", &ty, &ty, loc)?,
+                    false => self.user_op_def("=", &ty, &ty, loc)?.is_some(),
+                }
             {
                 let consts = items.len() > 1 && items.iter().all(|i| matches!(i, Expr::Const(..)));
                 if consts {
@@ -9254,6 +9284,7 @@ impl Binder<'_, '_> {
         if fdef.language == "plpgsql" {
             self.call_collation(&args)?;
         }
+        self.note_refused(fdef, true);
         let at = self.sql_fn_at(fdef, &args, FnPlace::Run);
         let (body, cols) = self.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args))?;
         let body = self.sql_fn_plan(fdef, at, body, Some((crate::sql::plan::SqlFnPlace::Srf, &args)));
@@ -9404,16 +9435,23 @@ impl Binder<'_, '_> {
             true => b.native_call(f, args, loc),
             false => b.internal_call(f, args, loc),
         })?;
-        let Expr::Call(d, args, ty) = call else { return Ok(call) };
+        let Expr::Call(d, args, ty) = call else {
+            // (A strict one over NULL is that NULL; a set-returning one is there.)
+            self.note_refused(f, !matches!(call, Expr::Const(..)));
+            return Ok(call);
+        };
         if !refused {
             return Ok(Expr::Call(d, args, ty));
         }
         let e = Expr::Call(d, args, ty);
         // (evaluate_function asks, of what a statement being planned says itself.)
-        match self.fold_err.is_some() && !self.unplanned && !self.bound_before && !self.defer_procs {
-            true => self.fold_call(e),
-            false => Ok(e),
-        }
+        let e = match self.fold_err.is_some() && !self.unplanned && !self.bound_before && !self.defer_procs {
+            true => self.fold_call(e)?,
+            false => e,
+        };
+        // (A constant is the NULL of a strict one over NULL: a refused one gives no other.)
+        self.note_refused(f, !matches!(e, Expr::Const(..)));
+        Ok(e)
     }
 
     /// A call of a C function: its native code (a set-returning one as the select list's
@@ -9613,6 +9651,7 @@ impl Binder<'_, '_> {
         if fdef.returns_set {
             return self.user_srf_call(&fdef, coerced, loc);
         }
+        self.note_refused(&fdef, false);
         let refused = self.refused(&fdef);
         let agg_owner = self.agg_owner;
         let ret = fdef.ret.clone();

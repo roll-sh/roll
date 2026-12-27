@@ -1,0 +1,147 @@
+> create schema a369n_e
+-- CREATE SCHEMA
+
+> create table a369n_t (i int, j int)
+-- CREATE TABLE
+
+> insert into a369n_t values (1, 1), (2, 3), (null, 2)
+-- INSERT 0 3
+
+> create function a369n_e.c_eq(int, int) returns bool language internal immutable strict as 'int4eq'
+-- CREATE FUNCTION
+
+> create function a369n_e.c_ge(int, int) returns bool language internal immutable strict as 'int4ge'
+-- CREATE FUNCTION
+
+> create function a369n_e.p_ge(int, int) returns bool language plpgsql immutable strict as 'begin return $1 >= $2; end'
+-- CREATE FUNCTION
+
+> create role a369n_u
+-- CREATE ROLE
+
+> grant select on a369n_t to a369n_u
+-- GRANT
+
+> grant usage on schema a369n_e to a369n_u
+-- GRANT
+
+> set search_path = a369n_e, pg_catalog, public
+-- SET
+
+> create operator a369n_e.<> (leftarg = int, rightarg = int, function = a369n_e.c_ge)
+-- CREATE OPERATOR
+
+> select i not in (2, 3), i in (2, 3) from a369n_t
+?column?:bool | ?column?:bool
+NULL | NULL
+f | f
+f | t
+-- SELECT 3
+
+> select i not in (2, j), i not in (j), 1 not in (2, 3) from a369n_t
+?column?:bool | ?column?:bool | ?column?:bool
+NULL | NULL | f
+f | f | f
+f | t | f
+-- SELECT 3
+
+> create operator a369n_e.= (leftarg = int, rightarg = int, function = a369n_e.c_eq)
+-- CREATE OPERATOR
+
+> select i not in (2, 3), i in (2, 3) from a369n_t
+?column?:bool | ?column?:bool
+NULL | NULL
+f | f
+f | t
+-- SELECT 3
+
+> drop operator a369n_e.<> (int, int)
+-- DROP OPERATOR
+
+> create operator a369n_e.<> (leftarg = int, rightarg = int, function = a369n_e.p_ge)
+-- CREATE OPERATOR
+
+> select i not in (2, 3), i in (2, 3) from a369n_t
+?column?:bool | ?column?:bool
+NULL | NULL
+f | f
+f | t
+-- SELECT 3
+
+> prepare p(int) as select i not in (2, $1) from a369n_t
+-- PREPARE
+
+> execute p(3)
+?column?:bool
+NULL
+f
+f
+-- SELECT 3
+
+> deallocate p
+-- DEALLOCATE
+
+> revoke execute on function a369n_e.p_ge(int, int), a369n_e.c_eq(int, int) from public
+-- REVOKE
+
+> set role a369n_u
+-- SET
+
+> select i not in (2, 3) from a369n_t
+ERROR 42501: permission denied for function p_ge
+
+> select 1 not in (2, 3)
+ERROR 42501: permission denied for function p_ge
+
+> select i in (2, 3) from a369n_t
+ERROR 42501: permission denied for function c_eq
+
+> reset role
+-- RESET
+
+> drop operator a369n_e.<> (int, int)
+-- DROP OPERATOR
+
+> set role a369n_u
+-- SET
+
+> select i not in (2, 3) from a369n_t
+?column?:bool
+NULL
+f
+t
+-- SELECT 3
+
+> select i not in (2, j) from a369n_t
+?column?:bool
+NULL
+f
+f
+-- SELECT 3
+
+> select 1 not in (2, 3)
+?column?:bool
+t
+-- SELECT 1
+
+> select i in (2, 3) from a369n_t
+ERROR 42501: permission denied for function c_eq
+
+> reset role
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> reset search_path
+-- RESET
+
+> drop schema a369n_e cascade
+-- DROP SCHEMA
+
+> drop table a369n_t
+-- DROP TABLE
+
+> drop role a369n_u
+-- DROP ROLE
+
