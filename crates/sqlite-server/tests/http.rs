@@ -190,7 +190,7 @@ async fn a_client_that_pauses_goes_on() {
 /// The same on a WebSocket, whose streams give their connections back while nobody uses them.
 #[tokio::test]
 async fn a_socket_that_pauses_goes_on() {
-    let (_node, at) = start(|c| c.stream_idle = Duration::from_millis(500)).await;
+    let (node, at) = start(|c| c.stream_idle = Duration::from_millis(500)).await;
     query(at, json!({ "sql": "CREATE TABLE t(n)" })).await;
     let mut ws = socket(at, "full").await;
     hear(&mut ws).await;
@@ -200,6 +200,8 @@ async fn a_socket_that_pauses_goes_on() {
         assert_eq!(ask(&mut ws, 2, on(i, sql)).await["type"], "response_ok", "{sql}");
     }
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    // (Nothing was open here, so the database may have been elsewhere.)
+    node.a.lease.store(2, Relaxed);
     let row = ask(&mut ws, 3, on(0, COUNTS)).await["response"]["result"]["rows"][0].clone();
     assert_eq!([&row[0]["value"], &row[1]["value"], &row[2]["value"]], ["2", "2", "2"]);
     for (i, code) in [(1, "STREAM_EXPIRED"), (2, "STREAM_EXPIRED"), (3, "TRANSACTION_CLOSED")] {
