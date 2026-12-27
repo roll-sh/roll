@@ -30,3 +30,10 @@ INSERT INTO k1 DEFAULT VALUES RETURNING *;
 DROP TABLE d0, d11q, d12, ds1, ds2 CASCADE;
 DROP TABLE IF EXISTS k1, k2, k3, k4, k5, k6, k7;
 DROP SEQUENCE dq;
+-- a constraint of the child's own takes its name before the parent's not-null one gets there
+CREATE TABLE np (a int CONSTRAINT n NOT NULL, b int);
+CREATE TABLE nq (b int CONSTRAINT n NOT NULL) INHERITS (np);
+CREATE TABLE nr (CONSTRAINT n CHECK (b > 0)) INHERITS (np);
+CREATE TABLE ns (b int CONSTRAINT n UNIQUE) INHERITS (np);
+SELECT conrelid::regclass, conname, conislocal, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid::regclass::text IN ('nq', 'nr') ORDER BY 1::text, 2;
+DROP TABLE np CASCADE;

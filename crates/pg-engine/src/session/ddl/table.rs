@@ -1101,7 +1101,7 @@ impl Ddl<'_, '_> {
             };
             match C::try_from(c.contype).unwrap_or(C::Undefined) {
                 C::ConstrNull => {
-                    if col.not_null && serial.is_none() {
+                    if col.not_null {
                         return Err(with_pos(conflicting_null(&colname, &t.name), c.location));
                     }
                     saw_null = true;
@@ -1829,7 +1829,7 @@ impl Ddl<'_, '_> {
                 let col = n.first().and_then(|n| t.column_index(n)).ok_or_else(|| {
                     Error::new(
                         code::UNDEFINED_COLUMN,
-                        "column of NOT NULL constraint does not exist",
+                        format!("column \"{}\" of relation \"{}\" does not exist", n.first().map_or("", String::as_str), t.name),
                     )
                 })?;
                 Pending::NotNull {
@@ -2170,6 +2170,9 @@ impl Ddl<'_, '_> {
                         c.islocal = true;
                         if c.name.is_empty() {
                             let n = match name {
+                                Some(n) if t.constraints.iter().any(|c| c.name == n && !unnamed(c)) => {
+                                    return Err(Error::new(code::DUPLICATE_OBJECT, format!("constraint \"{n}\" for relation \"{tname}\" already exists")));
+                                }
                                 Some(n) => n,
                                 None => {
                                     let colname = t.columns[col].name.clone();
@@ -2184,7 +2187,13 @@ impl Ddl<'_, '_> {
                         }
                     } else {
                         if let Some(n) = &name
-                            && t.constraints.iter().any(|c| &c.name == n)
+                            && !existing
+                            && t.constraints.iter().any(|c| &c.name == n && matches!(c.kind, ConstraintKind::Check { .. }))
+                        {
+                            return Err(two_kinds_named(&t, n));
+                        }
+                        if let Some(n) = &name
+                            && t.constraints.iter().any(|c| &c.name == n && !unnamed(c))
                         {
                             return Err(Error::new(
                                 code::DUPLICATE_OBJECT,
@@ -2281,9 +2290,21 @@ impl Ddl<'_, '_> {
                         }
                         continue;
                     }
+                    // Only CREATE TABLE's errors point into the statement (ALTER TABLE's
+                    // carry no position).
+                    let written = raw.is_some();
+                    let raw = raw.filter(|_| !existing);
+                    let bound = self.bind_check_raw(&t, &expr, raw.as_deref(), written)?;
                     let name = match name {
                         Some(n) => {
-                            if t.constraints.iter().any(|c| c.name == n) {
+                            // (AddRelationNewConstraints: two of the statement's own.)
+                            if !existing && t.constraints.iter().any(|c| c.name == n && c.islocal && matches!(c.kind, ConstraintKind::Check { .. })) {
+                                return Err(Error::new(code::DUPLICATE_OBJECT, format!("check constraint \"{n}\" already exists")));
+                            }
+                            if !existing && t.constraints.iter().any(|c| c.name == n && !unnamed(c) && matches!(c.kind, ConstraintKind::NotNull { .. })) {
+                                return Err(two_kinds_named(&t, &n));
+                            }
+                            if t.constraints.iter().any(|c| c.name == n && !unnamed(c)) {
                                 return Err(Error::new(
                                     code::DUPLICATE_OBJECT,
                                     format!(
@@ -2303,11 +2324,6 @@ impl Ddl<'_, '_> {
                             self.constraint_name(&t, &refs, "check")
                         }
                     };
-                    // Only CREATE TABLE's errors point into the statement (ALTER TABLE's
-                    // carry no position).
-                    let written = raw.is_some();
-                    let raw = raw.filter(|_| !existing);
-                    let bound = self.bind_check_raw(&t, &expr, raw.as_deref(), written)?;
                     if existing && !not_valid && enforced {
                         self.validate_check(&t, &name, &bound)?;
                     }
@@ -2382,10 +2398,10 @@ impl Ddl<'_, '_> {
                         &compared,
                         if primary { "PRIMARY KEY" } else { "UNIQUE" },
                     )?;
-                    // ALTER TABLE ONLY: the partitions' columns must be NOT NULL already
+                    // ALTER TABLE ONLY: the children's columns must be NOT NULL already
                     // (nothing is added to them).
-                    if primary && existing && self.only && t.partkey.is_some() {
-                        for p in self.cat.inheritors(t.oid).into_iter().skip(1) {
+                    if primary && existing && self.only {
+                        for p in self.cat.children(t.oid).to_vec() {
                             let Some(part) = self.cat.tables.get(&p).cloned() else {
                                 continue;
                             };
@@ -2410,12 +2426,11 @@ impl Ddl<'_, '_> {
                     if primary && existing {
                         // (A partitioned table's partitions too: they get the not-nulls.)
                         let mut rels: Vec<Arc<Table>> = vec![Arc::new(t.clone())];
-                        if t.partkey.is_some() {
+                        if t.partkey.is_some() || self.only {
+                            let under = if self.only { self.cat.children(t.oid).to_vec() } else { self.cat.inheritors(t.oid).split_off(1) };
                             rels.extend(
-                                self.cat
-                                    .inheritors(t.oid)
+                                under
                                     .into_iter()
-                                    .skip(1)
                                     .filter_map(|o| self.cat.tables.get(&o).cloned()),
                             );
                         }
@@ -2450,17 +2465,21 @@ impl Ddl<'_, '_> {
                         }
                     }
                     // (ChooseIndexColumnNames names INCLUDE columns too.)
-                    let colnames: Vec<&str> = cols
-                        .iter()
-                        .chain(&include)
-                        .map(|c| t.columns[*c].name.as_str())
-                        .collect();
+                    let colnames = super::objects::unlike(cols.iter().chain(&include).map(|c| t.columns[*c].name.clone()));
+                    let colnames: Vec<&str> = colnames.iter().map(String::as_str).collect();
                     let name = match name {
                         Some(n) => {
                             if self.cat.name_taken(t.schema, &n) {
                                 return Err(Error::new(
                                     code::DUPLICATE_TABLE,
                                     format!("relation \"{n}\" already exists"),
+                                ));
+                            }
+                            // (index_create: ConstraintNameIsUsed.)
+                            if t.constraints.iter().any(|c| c.name == n) {
+                                return Err(Error::new(
+                                    code::DUPLICATE_OBJECT,
+                                    format!("constraint \"{n}\" for relation \"{}\" already exists", t.name),
                                 ));
                             }
                             n
@@ -3141,7 +3160,7 @@ impl Ddl<'_, '_> {
             } else {
                 parent.pkey.clone().filter(|_| valid(parent.pkey_index)).ok_or_else(|| {
                     Error::new(
-                        code::INVALID_FOREIGN_KEY,
+                        code::UNDEFINED_OBJECT,
                         format!(
                             "there is no primary key for referenced table \"{}\"",
                             parent.name
@@ -5868,6 +5887,15 @@ impl Ddl<'_, '_> {
                     t.columns[idx].identity = pc.identity.clone();
                     t.columns[idx].seq = pc.seq;
                 }
+                // A serial column that comes from a parent draws from the parent's sequence, and its NOT NULL comes after it
+                // (`new_constraints_to_children`).
+                let from_parent = cd.type_name.as_ref().and_then(serial_type).and_then(|_| self.serial_above(&t, &t.columns[idx].name));
+                if let Some((default, seq)) = &from_parent {
+                    let c = &mut t.columns[idx];
+                    seqs.retain(|s| Some(s.oid) != c.seq);
+                    pending.retain(|p| !matches!(p, Pending::NotNull { .. }));
+                    (c.default, c.seq, c.not_null) = (Some(default.clone()), Some(*seq), false);
+                }
                 for sq in seqs {
                     self.cat.put_sequence(sq);
                 }
@@ -5879,6 +5907,10 @@ impl Ddl<'_, '_> {
                 let added = super::stored::Change::AddColumn(t.oid, t.columns[idx].name.clone());
                 self.follow_renames(&before, &[added])?;
                 self.fill_new_column(&old, &mut t, idx)?;
+                if from_parent.is_some() {
+                    // (Which the parent's column owns.)
+                    t.columns[idx].seq = None;
+                }
                 // The rows' new values are of the column's domain: checked
                 // (ATRewriteTable's domain constraint checks).
                 if t.columns[idx].domain.is_some() {
@@ -6002,17 +6034,24 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
-                // A NOT VALID one gets validated.
-                let invalid = t.constraints.iter().any(|c| {
-                    !c.validated && matches!(c.kind, ConstraintKind::NotNull { column } if column == idx)
-                });
+                // An inherited one is the table's own too then, no more; a NOT VALID one of its own gets validated.
+                let mut invalid = false;
+                if let Some(c) = t.constraints.iter_mut().find(|c| matches!(c.kind, ConstraintKind::NotNull { column } if column == idx)) {
+                    invalid = c.islocal && !c.validated;
+                    c.islocal = true;
+                    if !invalid {
+                        return Ok(t);
+                    }
+                }
+                // (ONLY of a table with children: they needn't have it.)
+                let no_inherit = self.only && t.partkey.is_none() && !invalid && !self.cat.children(t.oid).is_empty();
                 if !t.columns[idx].not_null || invalid {
                     t = self.apply_pending(
                         t,
                         vec![Pending::NotNull {
                             col: idx,
                             name: None,
-                            no_inherit: false,
+                            no_inherit,
                             not_valid: false,
                             table_level: false,
                         }],
@@ -6147,7 +6186,10 @@ impl Ddl<'_, '_> {
                         format!("relation \"{}\" already exists", c.conname),
                     ));
                 }
+                // (A CHECK's expression is read first: `apply_pending`. So is a NOT NULL's column.)
+                let read_first = c.contype == pb::ConstrType::ConstrCheck as i32 || c.contype == pb::ConstrType::ConstrNotnull as i32 && nn_col.is_none();
                 if !c.conname.is_empty()
+                    && !read_first
                     && t.constraints.iter().any(|x| x.name == c.conname && !merges(x))
                 {
                     return Err(Error::new(
@@ -6321,7 +6363,7 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
-                if t.columns[idx].default.is_some() {
+                if t.columns[idx].default.is_some() || t.columns[idx].generated.is_some() {
                     return Err(Error::new(
                         code::OBJECT_NOT_IN_PREREQUISITE_STATE,
                         format!(
@@ -6337,17 +6379,6 @@ impl Ddl<'_, '_> {
                 });
                 t.columns[idx].seq = Some(seq.oid);
                 self.cat.put_sequence(seq);
-                t = self.apply_pending(
-                    t,
-                    vec![Pending::NotNull {
-                        col: idx,
-                        name: None,
-                        no_inherit: false,
-                        not_valid: false,
-                        table_level: false,
-                    }],
-                    true,
-                )?;
                 self.identity_to_partitions(&t);
             }
             A::AtDropIdentity => {
@@ -6923,6 +6954,20 @@ impl Ddl<'_, '_> {
         Ok(t)
     }
 
+    /// The default and the sequence of a serial column `name` of one of `t`'s ancestors.
+    fn serial_above(&self, t: &Table, name: &str) -> Option<(String, u32)> {
+        let mut up = t.inherits.clone();
+        while let Some(p) = up.pop().and_then(|p| self.cat.tables.get(&p)) {
+            if let Some(c) = p.column_index(name).map(|i| &p.columns[i])
+                && let (Some(d), Some(s)) = (&c.default, c.seq)
+            {
+                return Some((d.clone(), s));
+            }
+            up.extend(&p.inherits);
+        }
+        None
+    }
+
     /// After ADD COLUMN: existing rows get the default (stored as the column's "missing"
     /// value when it's a constant, otherwise computed per row).
     fn fill_new_column(&mut self, old: &Table, t: &mut Table, idx: usize) -> Result<()> {
@@ -7070,7 +7115,12 @@ impl Ddl<'_, '_> {
         recurse: bool,
         roots: &mut Vec<crate::catalog::depend::Addr>,
     ) -> Result<()> {
-        for mut child in self.child_tables(parent) {
+        let kids: Vec<u32> = self.child_tables(parent).iter().map(|c| c.oid).collect();
+        for oid in kids {
+            // Fresh: an earlier child's recursion may have reached it (multiple inheritance).
+            let Some(mut child) = self.cat.table(oid).map(|c| (**c).clone()) else {
+                continue;
+            };
             let Some(i) = child.column_index(name) else {
                 continue;
             };
@@ -7645,6 +7695,12 @@ impl Ddl<'_, '_> {
         };
         if let ConstraintKind::NotNull { column } = con.kind {
             not_null_droppable(&self.cat, &t, column)?;
+            if t.columns[column].identity.is_some() {
+                return Err(Error::new(
+                    code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("column \"{}\" of relation \"{}\" is an identity column", t.columns[column].name, t.name),
+                ));
+            }
         }
         // (dropconstraint_internal: the referenced table must be safe to alter too, and
         // the partitions whose copies go with it.)
@@ -11427,6 +11483,18 @@ pub(super) fn replident_columns(cat: &Catalog, t: &Table) -> Vec<usize> {
             _ => None,
         })
         .collect()
+}
+
+/// CREATE TABLE's inherited not-null constraints until they are made, after the table's own: a name one of those took isn't theirs
+/// (AddRelationNotNullConstraints).
+fn unnamed(c: &Constraint) -> bool {
+    c.oid == 0 && !c.islocal && matches!(c.kind, ConstraintKind::NotNull { .. })
+}
+
+/// A CHECK and a NOT NULL constraint of one name in a CREATE TABLE: only pg_constraint's index tells.
+fn two_kinds_named(t: &Table, name: &str) -> Error {
+    Error::new(code::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_constraint_conrelid_contypid_conname_index\"")
+        .detail(format!("Key (conrelid, contypid, conname)=({}, 0, {name}) already exists.", t.oid))
 }
 
 /// dropconstraint_internal: a not-null constraint can't go from a primary key's column,

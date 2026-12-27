@@ -1384,7 +1384,8 @@ mod tests {
             assert_eq!(code_of(&mut two, "DROP ROLE r"), "55P03", "{finish}");
             s.query("SET lock_timeout = 30").unwrap();
             assert_eq!(code_of(&mut s, "INSERT INTO t VALUES (7, 'x')"), "55P03", "{finish}");
-            s.query("COMMIT PREPARED 'q'; DELETE FROM t WHERE i = 7").unwrap();
+            s.query("COMMIT PREPARED 'q'").unwrap();
+            s.query("DELETE FROM t WHERE i = 7").unwrap();
             let left = get(&mut s, "SELECT count(*) FROM pg_prepared_xacts");
             assert_eq!(code_of(&mut two, again), if left == "1" { "42710" } else { "" }, "{finish}");
             if left == "1" {

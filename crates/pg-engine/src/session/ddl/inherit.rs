@@ -176,7 +176,7 @@ impl Ddl<'_, '_> {
                         }
                         // One parent's column generated and another's not: an error now
                         // (two expressions are resolved by the child's own).
-                        if c.generated.is_some() != pc.generated.is_some() {
+                        if (c.generated.is_some(), c.virtual_gen) != (pc.generated.is_some(), pc.virtual_gen) {
                             return Err(Error::new(
                                 code::DATATYPE_MISMATCH,
                                 format!("inherited column \"{}\" has a generation conflict", pc.name),
@@ -395,7 +395,7 @@ impl Ddl<'_, '_> {
                 )
                 .detail(kind_detail(c, &local)));
             }
-            if local.default.is_some() && local.seq.is_none() {
+            if local.default.is_some() {
                 return Err(Error::new(
                     code::INVALID_COLUMN_DEFINITION,
                     format!(
@@ -420,7 +420,12 @@ impl Ddl<'_, '_> {
         }
         let c = &mut t.columns[e];
         c.not_null |= local.not_null;
-        if local.default.is_some() {
+        // (DEFAULT NULL too, which is none.)
+        let says = cd.raw_default.is_some()
+            || cd.constraints.iter().any(|k| {
+                matches!(crate::sql::binder::ast::inner(k), Some(pg_query::NodeEnum::Constraint(k)) if k.contype == pb::ConstrType::ConstrDefault as i32)
+            });
+        if local.default.is_some() || says {
             c.default = local.default;
             c.def_oid = 0;
             inh.conflict_default[e] = false;
@@ -756,16 +761,49 @@ impl Ddl<'_, '_> {
                 )
                 .hint("Do not specify the ONLY keyword."));
             }
+            A::AtAlterConstraint if t.partkey.is_some() && !recurse => {
+                return Err(inherited("constraint must be altered in child tables too".into()).hint("Do not specify the ONLY keyword."));
+            }
+            // QueueCheckConstraintValidation, QueueNNConstraintValidation (SET NOT NULL's too, for one of the table's own).
+            A::AtValidateConstraint | A::AtSetNotNull
+                if !recurse
+                    && has_children
+                    && t.constraints.iter().any(|k| {
+                        !k.validated
+                            && k.enforced
+                            && match k.kind {
+                                ConstraintKind::Check { no_inherit, .. } => !no_inherit && k.name == cmd.name,
+                                ConstraintKind::NotNull { column } => {
+                                    !k.no_inherit
+                                        && if cmd.subtype == A::AtSetNotNull as i32 {
+                                            k.islocal && t.columns[column].name == cmd.name
+                                        } else {
+                                            k.name == cmd.name
+                                        }
+                                }
+                                _ => false,
+                            }
+                    }) =>
+            {
+                return Err(inherited("constraint must be validated on child tables too".into()));
+            }
             A::AtAddConstraint => {
                 let Some(pg_query::NodeEnum::Constraint(c)) =
                     cmd.def.as_deref().and_then(crate::sql::binder::ast::inner)
                 else {
                     return Ok(());
                 };
-                if c.contype == pb::ConstrType::ConstrCheck as i32
-                    && !c.is_no_inherit
+                // (ATAddCheckNNConstraint. A not-null one that is there already is only adjusted.)
+                let new_not_null = || {
+                    crate::sql::binder::ast::names(&c.keys).first().and_then(|n| t.column_index(n)).is_some_and(|i| {
+                        !t.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::NotNull { column } if column == i))
+                    })
+                };
+                if !c.is_no_inherit
                     && has_children
                     && !recurse
+                    && (c.contype == pb::ConstrType::ConstrCheck as i32
+                        || c.contype == pb::ConstrType::ConstrNotnull as i32 && new_not_null())
                 {
                     return Err(inherited(
                         "constraint must be added to child tables too".into(),
@@ -822,7 +860,10 @@ impl Ddl<'_, '_> {
         let cascade = cmd.behavior == pb::DropBehavior::DropCascade as i32;
         match A::try_from(cmd.subtype).unwrap_or(A::Undefined) {
             A::AtAddColumn if recurse && t.columns.len() > before.columns.len() => {
-                self.add_column_children(before, t, cmd)?
+                self.add_column_children(t, cmd)?;
+                // (transformAlterTableStmt makes its CHECK and NOT NULL constraints subcommands of their own, which
+                // recurse as any: to a child's own column of the name too, whose rows are read for them.)
+                self.new_constraints_to_children(before, t)?
             }
             // (ALTER COLUMN SET / RESET ( options ) and SET COMPRESSION never recurse.)
             A::AtAlterColumnType
@@ -855,12 +896,12 @@ impl Ddl<'_, '_> {
                     .iter()
                     .find(|c| matches!(c.kind, ConstraintKind::NotNull { column } if column == i))
                     .map(|c| c.name.clone());
-                let had = before.constraints.iter().any(
-                    |c| matches!(c.kind, ConstraintKind::NotNull { column } if column == i),
-                );
-                if had {
-                    // The children have it already: SET NOT NULL validates their copies.
-                    self.validate_not_null_children(t.oid, &cmd.name)?;
+                let had = before.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::NotNull { column } if column == i));
+                if let Some(c) = had {
+                    // The children have it already: SET NOT NULL validates their copies, if it did the table's.
+                    if !c.validated && c.islocal {
+                        self.validate_not_null_children(t.oid, &cmd.name)?;
+                    }
                 } else if let Some(name) = name {
                     self.not_null_children(t.oid, &cmd.name, &name)?;
                 }
@@ -876,35 +917,11 @@ impl Ddl<'_, '_> {
                     && !c.no_inherit
                     && !t.constraints.iter().any(|x| x.oid == c.oid)
                 {
-                    self.drop_constraint_children(t.oid, &c.name, recurse, cascade)?;
+                    self.drop_constraint_children(t.oid, &c.name, Some(&cmd.name), recurse, cascade)?;
                 }
             }
-            A::AtAddConstraint if recurse => {
-                let added: Vec<Constraint> = t
-                    .constraints
-                    .iter()
-                    .filter(|c| !before.constraints.iter().any(|b| b.oid == c.oid))
-                    .cloned()
-                    .collect();
-                for c in added {
-                    if matches!(
-                        c.kind,
-                        ConstraintKind::Check {
-                            no_inherit: false,
-                            ..
-                        }
-                    ) {
-                        self.check_children(t.oid, &c)?;
-                    }
-                    // A not-null one reaches the children too.
-                    if let ConstraintKind::NotNull { column } = c.kind
-                        && !c.no_inherit
-                    {
-                        let col = t.columns[column].name.clone();
-                        self.not_null_children_valid(t.oid, &col, &c.name, c.validated, true)?;
-                    }
-                }
-            }
+            // (Without recursing: a primary key's NOT NULL, which the children have. Any other constraint was refused.)
+            A::AtAddConstraint => self.new_constraints_to_children(before, t)?,
             A::AtDropConstraint => {
                 // (A NO INHERIT one has no copies to drop.)
                 if let Some(c) = before.constraints.iter().find(|c| c.name == cmd.name)
@@ -917,7 +934,11 @@ impl Ddl<'_, '_> {
                     )
                     && !c.no_inherit
                 {
-                    self.drop_constraint_children(t.oid, &cmd.name, recurse, cascade)?;
+                    let col = match c.kind {
+                        ConstraintKind::NotNull { column } => Some(before.columns[column].name.clone()),
+                        _ => None,
+                    };
+                    self.drop_constraint_children(t.oid, &cmd.name, col.as_deref(), recurse, cascade)?;
                 }
             }
             // QueueCheckConstraintValidation: the children's copies are validated too.
@@ -956,10 +977,29 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// ADD COLUMN on a parent: each child gets the column (or merges its own of the name).
+    /// The CHECK and NOT NULL constraints `t` has beyond those of `before` go to its children.
+    fn new_constraints_to_children(&mut self, before: &Table, t: &Table) -> Result<()> {
+        let added = t.constraints.iter().filter(|c| !before.constraints.iter().any(|b| b.oid == c.oid));
+        for c in added {
+            match c.kind {
+                ConstraintKind::Check { no_inherit: false, .. } => self.check_children(t.oid, c)?,
+                // (A partitioned table's new identity column has brought its own to the partitions.)
+                ConstraintKind::NotNull { column }
+                    if !c.no_inherit && (column < before.columns.len() || t.columns[column].identity.is_none()) =>
+                {
+                    let col = t.columns[column].name.clone();
+                    self.not_null_children_valid(t.oid, &col, &c.name, c.validated, true)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// ADD COLUMN on a parent: each child gets the column (or merges its own of the name), without its CHECK and NOT NULL
+    /// constraints (`new_constraints_to_children`).
     fn add_column_children(
         &mut self,
-        before: &Table,
         parent: &Table,
         cmd: &pb::AlterTableCmd,
     ) -> Result<()> {
@@ -969,12 +1009,10 @@ impl Ddl<'_, '_> {
             return Ok(());
         };
         let pcol = parent.columns.last().expect("added column").clone();
-        let new_cons: Vec<Constraint> = parent
-            .constraints
-            .iter()
-            .filter(|c| !before.constraints.iter().any(|b| b.oid == c.oid))
-            .cloned()
-            .collect();
+        let column = parent.columns.len() - 1;
+        let not_null = (parent.constraints.iter())
+            .find(|c| matches!(c.kind, ConstraintKind::NotNull { column: i } if i == column))
+            .map(|c| c.name.clone());
         // Children don't get the parent's indexes or foreign keys.
         let mut ccmd = cmd.clone();
         let mut ccd = (**cd).clone();
@@ -983,7 +1021,7 @@ impl Ddl<'_, '_> {
         ccd.constraints.retain(|c| {
             use pb::ConstrType as C;
             matches!(crate::sql::binder::ast::inner(c), Some(pg_query::NodeEnum::Constraint(k))
-                if (matches!(C::try_from(k.contype), Ok(C::ConstrNull | C::ConstrNotnull | C::ConstrDefault | C::ConstrCheck | C::ConstrGenerated))
+                if (matches!(C::try_from(k.contype), Ok(C::ConstrNull | C::ConstrDefault | C::ConstrGenerated))
                     || partitioned && C::try_from(k.contype) == Ok(C::ConstrIdentity))
                     && !k.is_no_inherit)
         });
@@ -1014,35 +1052,6 @@ impl Ddl<'_, '_> {
                     pcol.name, child.name
                 ));
                 child.columns[i].inhcount += 1;
-                // The column's CHECK constraints reach it all the same (merging with a copy
-                // it has).
-                for pc in new_cons.iter().filter(|c| matches!(c.kind, ConstraintKind::Check { .. })) {
-                    let ConstraintKind::Check { expr, .. } = &pc.kind else { continue };
-                    let tc = Arc::new(Table::clone(&child));
-                    let same = child.constraints.iter().find(|c| c.name == pc.name).is_some_and(|c| {
-                        matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if self.same_check(&tc, e, expr))
-                    });
-                    if let Some(c) = child.constraints.iter_mut().find(|c| c.name == pc.name) {
-                        if same {
-                            self.notice(format!(
-                                "merging constraint \"{}\" with inherited definition",
-                                pc.name
-                            ));
-                            c.inhcount += 1;
-                        }
-                        continue;
-                    }
-                    let mut c = Constraint::new(
-                        self.cat.alloc_oid(),
-                        pc.name.clone(),
-                        pc.kind.clone(),
-                        pc.validated,
-                    );
-                    c.enforced = pc.enforced;
-                    c.inhcount = 1;
-                    c.islocal = false;
-                    child.constraints.push(c);
-                }
                 self.cat.put_table(child.into_table());
                 continue;
             }
@@ -1056,23 +1065,16 @@ impl Ddl<'_, '_> {
                 .iter_mut()
                 .filter(|c| !old.constraints.iter().any(|b| b.oid == c.oid))
             {
-                let from = new_cons.iter().find(|p| match (&p.kind, &c.kind) {
-                    (ConstraintKind::NotNull { .. }, ConstraintKind::NotNull { .. }) => true,
-                    (
-                        ConstraintKind::Check { expr: a, .. },
-                        ConstraintKind::Check { expr: b, .. },
-                    ) => a == b,
-                    _ => false,
-                });
-                if let Some(p) = from {
-                    c.name.clone_from(&p.name);
+                // (A shared identity column's NOT NULL, which comes with it.)
+                if let Some(n) = &not_null {
+                    c.name.clone_from(n);
                 }
                 c.inhcount = 1;
                 c.islocal = false;
             }
             self.cat.put_table(Table::clone(&child));
             if !self.cat.children(child.oid).is_empty() {
-                self.add_column_children(&old, &child, &ccmd)?;
+                self.add_column_children(&child, &ccmd)?;
             }
         }
         Ok(())
@@ -1140,6 +1142,14 @@ impl Ddl<'_, '_> {
                         e
                     });
                 }
+                // (ADD CONSTRAINT's: AdjustNotNullInheritance. SET NOT NULL only counts it.)
+                if hint && valid && !c.validated {
+                    return Err(Error::new(
+                        code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("incompatible NOT VALID constraint \"{}\" on relation \"{cname}\"", c.name),
+                    )
+                    .hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
+                }
                 c.inhcount += 1;
                 self.cat.put_table(child.into_table());
                 continue;
@@ -1170,7 +1180,12 @@ impl Ddl<'_, '_> {
         let ConstraintKind::Check { expr, .. } = &con.kind else {
             return Ok(());
         };
-        for child in self.child_tables(parent) {
+        let kids: Vec<u32> = self.child_tables(parent).iter().map(|c| c.oid).collect();
+        for oid in kids {
+            // Fresh: an earlier child's recursion may have reached it (multiple inheritance).
+            let Some(child) = self.cat.table(oid).cloned() else {
+                continue;
+            };
             let mut child = self.mine(&child)?;
             let tc = Arc::new(Table::clone(&child));
             let partition = child.partbound.is_some();
@@ -1244,11 +1259,13 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// DROP CONSTRAINT (or DROP NOT NULL) on a parent, for the children's copies.
+    /// DROP CONSTRAINT (or DROP NOT NULL) on a parent, for the children's copies: those of its name, or column `not_null`'s,
+    /// which may have another name there (dropconstraint_internal).
     fn drop_constraint_children(
         &mut self,
         parent: u32,
         name: &str,
+        not_null: Option<&str>,
         recurse: bool,
         cascade: bool,
     ) -> Result<()> {
@@ -1261,7 +1278,14 @@ impl Ddl<'_, '_> {
             let Some(i) = child
                 .constraints
                 .iter()
-                .position(|c| c.name == name && c.inhcount > 0)
+                .position(|c| {
+                    c.inhcount > 0
+                        && match (not_null, &c.kind) {
+                            (Some(col), ConstraintKind::NotNull { column }) => child.columns[*column].name == col,
+                            (Some(_), _) => false,
+                            (None, _) => c.name == name,
+                        }
+                })
             else {
                 continue;
             };
@@ -1271,10 +1295,11 @@ impl Ddl<'_, '_> {
                 if let ConstraintKind::NotNull { column } = child.constraints[i].kind {
                     child.columns[column].not_null = false;
                 }
-                let child = child.change(|t| self.drop_constraint(t, name, false, cascade))?;
+                let own = child.constraints[i].name.clone();
+                let child = child.change(|t| self.drop_constraint(t, &own, false, cascade))?;
                 let oid = child.oid;
                 self.cat.put_table(child.into_table());
-                self.drop_constraint_children(oid, name, true, cascade)?;
+                self.drop_constraint_children(oid, &own, not_null, true, cascade)?;
                 continue;
             }
             let c = &mut child.constraints[i];
