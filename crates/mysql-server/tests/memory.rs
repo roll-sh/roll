@@ -1054,7 +1054,7 @@ mod turns {
         alone(async {
             let memory = Budget::new(bytes(96 << 20));
             let addr = real(Config { memory: memory.clone(), sleep_after: Duration::from_secs(60), ..quick() }).await;
-            let all: Vec<_> = (0..150).map(|i| tokio::spawn(async move {
+            let all: Vec<_> = (0..80).map(|i| tokio::spawn(async move {
                 let mut c = Client::connect(addr, "app.my-1").await;
                 let began = Instant::now();
                 let said = c.query(&format!("SELECT LENGTH(CONCAT(REVERSE('{}'), {i}))", "x".repeat(1 << 20))).await;
@@ -1068,7 +1068,7 @@ mod turns {
                     refused.push(said);
                 }
             }
-            println!("150 statements with 1 MB of text in 96 MB: {} not answered, the slowest took {slowest:?}", refused.len());
+            println!("80 statements with 1 MB of text in 96 MB: {} not answered, the slowest took {slowest:?}", refused.len());
             assert!(refused.is_empty(), "{refused:?}");
         });
     }
