@@ -610,7 +610,7 @@ fn index_rows(t: &Table) -> Vec<Row> {
                 Value::str(""),
                 Value::str(&i.comment),
                 Value::str(if i.invisible { "NO" } else { "YES" }),
-                c.and_then(|c| c.part()).map_or(Value::Null, Value::str),
+                c.and_then(|c| c.part()).map_or(Value::Null, |e| Value::str(&e.replace('\'', "\\'"))),
             ]);
         }
     }
