@@ -504,6 +504,10 @@ pub struct JoinMeta {
     /// `ec_written` once reduce_outer_joins makes it an inner join (deconstruct_jointree
     /// then distributes them as an inner join's, before the WHERE's).
     pub on_written: Vec<crate::sql::expr::Expr>,
+    /// Those of an outer join's conditions that were in the WHERE of the sub-select on its nullable side (`Binder::last_rising`; they
+    /// read no column). They go back there when the join turns out to be an anti join: remove_useless_results_recurse hands an anti
+    /// join nothing of its right side.
+    pub risen: Risen,
     /// The join's clauses that are the WHERE of a LATERAL subquery pulled up into its right
     /// side (`paths::joinpath::lift`), over the join's row. reduce_outer_joins meets them in
     /// the subquery's own FROM list: they say nothing of an outer join beside it.
@@ -1200,6 +1204,23 @@ pub struct SrfCall {
     /// column: each row's values are checked against them as the function returns it, read
     /// or not (the record's tuple descriptor has the domain types).
     pub domains: Vec<Option<u32>>,
+}
+
+impl JoinMeta {
+    /// `risen` for the join as the search builds it. None of a LATERAL sub-select's whose WHERE the join has too (`lateral_quals`):
+    /// reduce_outer_joins finds only the ON clause to be strict, so that join never becomes an anti join by it, and the join built has
+    /// one condition of both.
+    pub fn risen_kept(&self) -> Risen {
+        if self.lateral_quals.is_empty() { self.risen.clone() } else { Risen::default() }
+    }
+}
+
+/// Conditions of a sub-select's WHERE that the outer join over it asks (`JoinMeta::risen`).
+#[derive(Clone, Debug, Default)]
+pub struct Risen {
+    pub quals: Vec<Expr>,
+    /// The WHERE they were in, as written, over the rows of the sub-select's own FROM item: their places in it.
+    pub among: Vec<Expr>,
 }
 
 #[derive(Clone, Debug)]

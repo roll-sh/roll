@@ -19,6 +19,8 @@ pub(super) struct Sj {
     pub min_r: u32,
     /// The join's condition is strict for some item of its left side.
     pub lhs_strict: bool,
+    /// `JoinMeta::risen`.
+    pub risen: crate::sql::plan::Risen,
 }
 
 /// A join node of the tree, bottom-up: its kind, its sides' items, its condition's
@@ -43,6 +45,7 @@ struct RawJoin {
     /// Inside a LATERAL subquery pulled up: its clauses may read the left side's items
     /// (the lateral references), outside their syntactic scope.
     framed: bool,
+    risen: crate::sql::plan::Risen,
 }
 
 /// What `gather_group` makes of a join tree.
@@ -313,6 +316,7 @@ fn walk(
             kept: meta.kept.iter().map(|&c| map(c)).collect(),
             swapped,
             framed: !frame.is_empty(),
+            risen: meta.risen_kept(),
         });
         return (l | r, inner);
     }
@@ -342,6 +346,7 @@ fn walk(
             kept: Vec::new(),
             swapped: Vec::new(),
             framed: !frame.is_empty(),
+            risen: Default::default(),
         });
         return (m, inner);
     }
@@ -729,6 +734,7 @@ pub(super) fn gather_group(p: &Plan, extra: &[Expr], limit: Limits) -> Option<Gr
             min_l,
             min_r,
             lhs_strict: strict & j.l != 0,
+            risen: j.risen.clone(),
         };
         let me = sjs.len();
         // (`place_lateral_placeholders`: one still reading the column.)

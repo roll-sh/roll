@@ -1985,8 +1985,13 @@ impl Binder<'_, '_> {
         let from = self.bind_from(&s.from_clause, locking.as_ref());
         self.from_stmt = saved_from;
         let mut plan = from?;
+        let below = std::mem::take(&mut self.last_rising);
         let lv = self.level();
         lv.written.from_reads |= lv.reads > 0;
+        let one_item = s.from_clause.len() == 1;
+        if one_item {
+            lv.rising = below;
+        }
 
         // Grouping sets null the columns a set leaves out: virtual generated columns that
         // wouldn't go NULL with them are computed below (their PlaceHolderVars).
@@ -2024,6 +2029,20 @@ impl Binder<'_, '_> {
             let below = self.level().on_reads > 0;
             self.note_joins_read(&pred, below);
             self.level().written.volatile_where = crate::sql::explain::expr_volatile_deep(&pred);
+            if one_item && self.level().written.volatile_where {
+                let mut parts = Vec::new();
+                optimize::conjuncts(pred.clone(), &mut parts);
+                self.level().rising.extend(parts.into_iter().filter(optimize::volatile_alone));
+            }
+            // (pull_up_sublinks puts the join it makes of an EXISTS or ANY over the FROM clause with the rest of the WHERE: that stays
+            // below the join, and nothing rises.)
+            if !self.level().rising.is_empty() {
+                let mut parts = Vec::new();
+                optimize::conjuncts(pred.clone(), &mut parts);
+                if self.level().joins_exists || parts.iter().any(becomes_join) {
+                    self.level().rising.clear();
+                }
+            }
             optimize::mark_gates(&pred);
             let (src, parts) = if self.deparse {
                 (Vec::new(), Vec::new())
@@ -4353,7 +4372,12 @@ impl Binder<'_, '_> {
         item: &Node,
         locking: Option<&Locking>,
     ) -> Result<(Plan, Scope, Vec<Expr>)> {
-        crate::stack::guard(|| self.bind_from_item_here(item, locking))
+        self.last_rising.clear();
+        let r = crate::stack::guard(|| self.bind_from_item_here(item, locking));
+        if !matches!(inner(item), Some(NodeEnum::RangeSubselect(_) | NodeEnum::RangeVar(_))) {
+            self.last_rising.clear();
+        }
+        r
     }
 
     fn bind_from_item_here(
@@ -4835,6 +4859,7 @@ impl Binder<'_, '_> {
         if let Some(l) = self.levels.pop() {
             self.last_rt_flat = l.rt_flat.max(l.rt_len);
             self.last_written = l.written;
+            self.last_rising = l.rising;
         }
         r
     }
@@ -6697,6 +6722,7 @@ impl Binder<'_, '_> {
             let l = self.bind_from_item(j.larg.as_deref().unwrap(), locking);
             self.unscanned -= lnever as u32;
             let (mut lp, lscope, mut lparams) = l?;
+            let lrising = std::mem::take(&mut self.last_rising);
             let mut visible = lscope.clone();
             // (A RIGHT / FULL join's right side can't reference its left one.)
             if matches!(kind, JoinKind::Right | JoinKind::Full) {
@@ -6725,6 +6751,7 @@ impl Binder<'_, '_> {
             let r = self.bind_from_item(j.rarg.as_deref().unwrap(), locking);
             self.unscanned -= rnever as u32;
             let (mut rp, rscope, mut rparams) = r?;
+            let rrising = std::mem::take(&mut self.last_rising);
             // The right side's references to them: the item's parameters after the left
             // side's, renumbered; with them, the enclosing query's values it reads come
             // through the item's parameters too (the join the item is the right side of
@@ -6841,7 +6868,15 @@ impl Binder<'_, '_> {
                 self.natural_using
                     .insert(j as *const pb::JoinExpr as usize, using.clone());
             }
-            let mut conds = Vec::new();
+            // (The nullable side's conditions that are this join's.)
+            let (mut lp, mut rp) = (lp, rp);
+            let risen = match kind {
+                _ if self.deparse => Default::default(),
+                JoinKind::Left => optimize::take_rising(&mut rp, rrising),
+                JoinKind::Right => optimize::take_rising(&mut lp, lrising),
+                _ => Default::default(),
+            };
+            let mut conds = risen.quals.clone();
             let (mut lscope, mut rscope) = (lscope, rscope);
             if !using.is_empty() {
                 let mut merged = ScopeRel {
@@ -7003,7 +7038,9 @@ impl Binder<'_, '_> {
                     }
                     _ => e,
                 };
-                conds.push(e);
+                if !(!risen.quals.is_empty() && matches!(e, Expr::Const(Value::Bool(true), _))) {
+                    conds.push(e);
+                }
             }
             // Above the join, its nullable sides' rows may be null-extended.
             let nulled = match kind {
@@ -7216,6 +7253,7 @@ impl Binder<'_, '_> {
                     meta.ec_written = on_written;
                 } else {
                     meta.on_written = on_written;
+                    meta.risen = risen;
                 }
             }
             if !self.deparse {
@@ -7241,17 +7279,22 @@ impl Binder<'_, '_> {
             e.walk(&mut |x| found |= matches!(x, Expr::Outer(1, i, _) if lv.params.get(*i).is_some_and(|p| !p.columns().is_empty())));
             found
         };
-        let joined = |q: &Expr| match q {
-            Expr::Subquery(s) => crate::exec::epq::joins(s),
-            Expr::Not(x) => matches!(&**x, Expr::Subquery(s) if s.kind == SubqueryKind::Exists && crate::exec::epq::joins(s)),
-            _ => false,
-        };
+        let joined = becomes_join;
         // (Of an ANY that stays a subquery only its test is a condition.)
         let reads = |q: &Expr| match q {
             Expr::Subquery(s) if joined(q) && s.joined != Joined::Merged => s.left.iter().any(around),
             q => around(q),
         };
         lv.written.join_reads |= parts.iter().any(joined) && (below || parts.iter().any(reads));
+    }
+}
+
+/// Whether condition `q` is an EXISTS, NOT EXISTS or ANY that pull_up_sublinks makes a join.
+fn becomes_join(q: &Expr) -> bool {
+    match q {
+        Expr::Subquery(s) => crate::exec::epq::joins(s),
+        Expr::Not(x) => matches!(&**x, Expr::Subquery(s) if s.kind == SubqueryKind::Exists && crate::exec::epq::joins(s)),
+        _ => false,
     }
 }
 

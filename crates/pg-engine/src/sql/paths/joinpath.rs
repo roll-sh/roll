@@ -8227,6 +8227,18 @@ impl Search<'_, '_, '_> {
                     .filter(|&&c| !post_join(c))
                     .map(|&c| remap(&self.clauses[c].expr, &both))
                     .collect();
+                // (What rose out of a sub-select to an outer join asked here, `JoinMeta::risen`: it may still become an anti join, by a
+                // condition of the level around this one.)
+                let risen = match jt {
+                    Jt::Left | Jt::Right => quals
+                        .iter()
+                        .filter_map(|&c| self.sjs.get(self.clauses[c].sj?))
+                        .map(|j| &j.risen)
+                        .find(|r| !r.quals.is_empty())
+                        .cloned()
+                        .unwrap_or_default(),
+                    _ => Default::default(),
+                };
                 let mut hash = None;
                 let mut merge_dirs = Vec::new();
                 let mut key_flipped = Vec::new();
@@ -8534,6 +8546,7 @@ impl Search<'_, '_, '_> {
                         hash_swapped: Vec::new(),
                         ec_written: Vec::new(),
                         on_written: Vec::new(),
+                        risen,
                         lateral_quals: Vec::new(),
                         fdw_alt: Default::default(),
                         par_alt: Default::default(),
@@ -11424,6 +11437,13 @@ impl Planner<'_, '_> {
                 .collect(),
             _ => Vec::new(),
         };
+        // (An outer join of two items has no `Sj` to have kept what rose to it, `JoinMeta::risen`.)
+        if !general
+            && let Plan::Join { meta: own, .. } = &*p
+            && let Plan::Join { kind: JoinKind::Left | JoinKind::Right, meta, .. } = &mut plan
+        {
+            meta.risen = own.risen_kept();
+        }
         if let Plan::Join { meta, .. } = &mut plan {
             for k in kept {
                 if !meta.kept.contains(&k) {

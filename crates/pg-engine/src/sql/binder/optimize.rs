@@ -72,7 +72,7 @@ pub fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
     }
 }
 
-pub(super) fn and_all(mut items: Vec<Expr>) -> Option<Expr> {
+pub(crate) fn and_all(mut items: Vec<Expr>) -> Option<Expr> {
     match items.len() {
         0 => None,
         1 => items.pop(),
@@ -175,6 +175,96 @@ pub(crate) fn unsettled(out: &mut Vec<&'static str>) {
 pub fn add_filter_phv(cat: &Catalog, plan: Plan, pred: Expr) -> Plan {
     let _phv = crate::scoped::set(&PHV_OUTPUTS, true, "optimize::PHV_OUTPUTS");
     add_filter(cat, plan, pred)
+}
+
+/// Whether condition `e` is volatile and reads no column at all, of its query or of one around it.
+pub fn volatile_alone(e: &Expr) -> bool {
+    let mut sub = false;
+    e.walk(&mut |x| sub |= matches!(x, Expr::Subquery(_)));
+    e.is_volatile() && !sub && e.columns().is_empty() && !e.has_outer_refs()
+}
+
+/// Take those of the conditions `want` out of `p`, a pulled-up sub-select's plan, that are found in it (`Binder::last_rising`).
+pub fn take_rising(p: &mut Plan, mut want: Vec<Expr>) -> crate::sql::plan::Risen {
+    use crate::sql::plan::Risen;
+    fn split(pred: Expr, want: &mut Vec<Expr>, out: &mut Risen) -> Option<Expr> {
+        let mut parts = Vec::new();
+        conjuncts(pred, &mut parts);
+        out.among.extend(parts.iter().cloned());
+        parts.retain(|e| match want.iter().position(|w| w.same_as(e)) {
+            Some(i) => {
+                out.quals.push(want.remove(i));
+                false
+            }
+            None => true,
+        });
+        and_all(parts)
+    }
+    fn go(p: &mut Plan, want: &mut Vec<Expr>, out: &mut Risen) {
+        if want.is_empty() {
+            return;
+        }
+        match p {
+            Plan::Project { input, .. } => go(Arc::make_mut(input), want, out),
+            Plan::Filter { input, pred } => {
+                go(Arc::make_mut(input), want, out);
+                match split(pred.clone(), want, out) {
+                    Some(rest) => *pred = rest,
+                    None => *p = (**input).clone(),
+                }
+            }
+            Plan::Scan(s) if s.secured.is_none() && s.limit.is_none() && s.current_of.is_none() => {
+                if let Some(f) = s.filter.take() {
+                    let n = out.quals.len();
+                    out.among.extend(s.written.iter().cloned());
+                    s.filter = split(f, want, out);
+                    s.written.retain(|w| !out.quals[n..].iter().any(|o| o.same_as(w)));
+                }
+            }
+            Plan::Join { kind: JoinKind::Inner, cond, meta, .. } if meta.from_call.is_none() => {
+                if let Some(c) = cond.take() {
+                    *cond = split(c, want, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Risen::default();
+    go(p, &mut want, &mut out);
+    out
+}
+
+/// What rose out of sub-select `p` put back into it, each condition at its written place (`take_rising`; the join over it became an
+/// anti join).
+pub(crate) fn sink_risen(cat: &Catalog, p: Plan, risen: crate::sql::plan::Risen) -> Plan {
+    let among = risen.among;
+    let place = |e: &Expr| among.iter().position(|a| a.same_as(e)).unwrap_or(usize::MAX);
+    let mut p = risen.quals.into_iter().fold(p, |p, e| add_filter(cat, p, e));
+    let mut at = &mut p;
+    loop {
+        match at {
+            Plan::Project { input, .. } | Plan::Sort { input, .. } => at = Arc::make_mut(input),
+            Plan::Scan(s) if s.secured.is_none() => {
+                s.written.sort_by_key(place);
+                if let Some(f) = s.filter.take() {
+                    let mut parts = Vec::new();
+                    conjuncts(f, &mut parts);
+                    parts.sort_by_key(place);
+                    s.filter = and_all(order_restrictions(cat, None, parts));
+                }
+                break;
+            }
+            Plan::Filter { pred, .. } => {
+                let mut parts = Vec::new();
+                conjuncts(pred.clone(), &mut parts);
+                parts.sort_by_key(place);
+                *pred = Expr::And(order_restrictions(cat, None, parts));
+                break;
+            }
+            _ => break,
+        }
+    }
+    p
 }
 
 /// Binding a statement: whether it has row-level security quals starts false, and its
@@ -1061,6 +1151,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             // computes, stay with it.)
             let (old_wk, old_phv) = (meta.written_kind, (meta.phv_eval, meta.phv_join));
             let old_written = meta.ec_written;
+            let old_risen = meta.risen;
             let old_sort = meta.sort_left_out;
             // (And that it is JOIN syntax, which join_collapse_limit asks about.)
             let old_explicit = (meta.explicit, meta.from_top);
@@ -1162,6 +1253,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 meta.kept = kept;
                 meta.written_kind = old_wk;
                 meta.ec_written = old_written;
+                meta.risen = old_risen;
                 meta.sort_left_out = old_sort;
                 (meta.explicit, meta.from_top) = old_explicit;
                 (meta.phv_eval, meta.phv_join) = old_phv;

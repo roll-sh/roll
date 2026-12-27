@@ -3263,3 +3263,38 @@ s1: BEGIN
 s1: UPDATE t SET k = 2, note = 'is' WHERE id = 1
 s2: SELECT id, k, note FROM t WHERE (t.k IN (SELECT DISTINCT e.k FROM e WHERE e.m = t.note))::bool ORDER BY id FOR UPDATE
 s1: COMMIT
+== UPDATE, an EXISTS with a volatile ON, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE SEQUENCE sv
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT 1 FROM e JOIN e f ON f.n = e.n AND nextval('sv') > 0 WHERE e.k = t.k) RETURNING id, k, note
+s1: COMMIT
+== DELETE, an EXISTS with a volatile ON, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE SEQUENCE sv
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: DELETE FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e f ON f.n = e.n AND nextval('sv') > 0 WHERE e.k >= t.k) RETURNING id, k
+s1: COMMIT
+== UPDATE, an EXISTS with a volatile WHERE, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE SEQUENCE sv
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT 1 FROM e WHERE e.k = t.k AND nextval('sv') > 0) RETURNING id, k, note
+s1: COMMIT
+== FOR UPDATE, an EXISTS with a volatile ON, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE SEQUENCE sv
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT id, k FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e f ON f.n = e.n AND nextval('sv') > 0 WHERE e.k = t.k) ORDER BY id FOR UPDATE
+s1: COMMIT
+== FOR UPDATE, the same with a volatile select list, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+s0: CREATE SEQUENCE sv
+s1: BEGIN
+s1: UPDATE t SET k = 2 WHERE id = 1
+s2: SELECT id, k, nextval('sv') > 0 AS s FROM t WHERE EXISTS (SELECT 1 FROM e WHERE e.k = t.k) ORDER BY id FOR UPDATE
+s1: COMMIT

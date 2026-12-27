@@ -238,7 +238,7 @@ macro_rules! node_walker {
                         return;
                     }
                     let JoinMeta {
-                        memoize, from_call, ec_written, on_written, lateral_quals, bound_pushed, sort_left_out,
+                        memoize, from_call, ec_written, on_written, risen: Risen { quals: risen, among: _ }, lateral_quals, bound_pushed, sort_left_out,
                         // (Trees, not expressions: whoever walks the inputs walks them.)
                         fdw_alt: _, par_alt: _, ord_alt: _, ord_alt_start: _,
                         kept: _, method: _, material: _, inner_unique: _, rows: _, semi: _, indexed: _, scansel: _, swapped: _,
@@ -258,7 +258,7 @@ macro_rules! node_walker {
                         let FromCall { def: _, call, schema: _, alias: _, cols: _, rows: _, cost: _, width: _ } = $arc(c);
                         call.into_iter().for_each(&mut *f);
                     }
-                    ec_written.into_iter().chain(on_written).chain(lateral_quals).chain(bound_pushed).for_each(&mut *f);
+                    ec_written.into_iter().chain(on_written).chain(risen).chain(lateral_quals).chain(bound_pushed).for_each(&mut *f);
                     sort_keys(sort_left_out, f);
                 }
                 // (A statement that writes is no input of a join or a sub-select: no value of a

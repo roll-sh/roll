@@ -162,7 +162,8 @@ pub(crate) fn joins(s: &Subquery) -> bool {
         && s.func.is_none()
         && match s.kind {
             SubqueryKind::Any => reads(&s.left) && !s.left.iter().any(crate::sql::paths::expr_volatile_deep),
-            SubqueryKind::Exists => reads(&s.params) && !crate::sql::paths::plan_volatile_deep(&s.plan),
+            // (A volatile WHERE: `Joined::No`.)
+            SubqueryKind::Exists => reads(&s.params),
             _ => false,
         }
 }
@@ -230,7 +231,7 @@ pub fn found_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Result<boo
     }
     // Which row it was is found again from the version read; not where that would lock rows, or may find another. (What
     // an `=` had found isn't what it finds now.)
-    if crate::sql::paths::plan_volatile_deep(plan) || crate::sql::paths::locks_rows(plan) {
+    if copied(q) && crate::sql::paths::plan_volatile_deep(plan) || crate::sql::paths::locks_rows(plan) {
         return Ok(false);
     }
     let framed = |row: &Row, f: &mut dyn FnMut() -> Result<Option<Row>>| match s.params.is_empty() {
@@ -255,7 +256,7 @@ pub fn found_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Result<boo
 /// EvalPlanQual for SELECT ... FOR UPDATE / SHARE: the level's plan run again with `tests`, one for each table with a row
 /// mark, beside the same rows of its other sources (`copies`, in `row`); its semi joins with the rows they had found.
 pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row, tests: Vec<Test>, ctx: &ExecCtx) -> Result<Option<Row>> {
-    let found = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::plan_volatile_deep(plan) && !crate::sql::paths::locks_rows(plan);
+    let found = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::locks_rows(plan);
     let Some((joined, marks)) = found.then(|| crate::sql::paths::with_rows(plan)).flatten() else {
         return run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true));
     };
@@ -266,7 +267,13 @@ pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row,
         t => t.clone(),
     }).collect();
     let same = |r: &Row| Ok((0..row.len()).all(|c| col(r, c) == row[c]));
-    let Some(found) = run(&joined, marks.tests(&read, |_| Test::Reads), ctx, same)? else { return Ok(None) };
+    let Some(found) = run(&joined, marks.tests(&read, |_| Test::Reads), ctx, same)? else {
+        // (One with a volatile value isn't made again as it was: beside whatever rows there are.)
+        if crate::sql::paths::plan_volatile_deep(plan) {
+            return run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true));
+        }
+        return Ok(None);
+    };
     let pinned = Arc::new(crate::sql::paths::pinned(&joined, &marks.copies, &found));
     let now = run(&pinned, marks.tests(&tests, |col| Test::of(&found[col])), ctx, |_| Ok(true))?;
     Ok(now.map(|r| (0..row.len()).map(|c| col(&r, c)).collect()))

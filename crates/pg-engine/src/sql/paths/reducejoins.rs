@@ -463,6 +463,9 @@ impl Planner<'_, '_> {
             && local
                 .intersection(forced)
                 .any(|c| (nl..nl + nr).contains(c));
+        // (A right join is a left join with its sides swapped there, and becomes an anti join too. It stays a right join under the IS NULL
+        // here, but for what rose from its nullable side.)
+        let right_anti = k == JoinKind::Right && params.is_empty() && local.intersection(forced).any(|c| *c < nl);
         // What each side is told (a semi join is inner here; constraints never pass
         // through a full join).
         let (lpass, rpass) = match k {
@@ -539,6 +542,20 @@ impl Planner<'_, '_> {
                 }
             }
             *p = j;
+        }
+        if (anti || right_anti)
+            && let Plan::Join { left, right, cond, meta, .. } = p
+            && !meta.risen.quals.is_empty()
+        {
+            changed = true;
+            let mut parts = Vec::new();
+            cond.take().into_iter().for_each(|c| conjuncts(c, &mut parts));
+            let side = if anti { right } else { left };
+            let mut risen = std::mem::take(&mut meta.risen);
+            risen.quals.retain(|e| parts.iter().position(|q| q.same_as(e)).map(|i| parts.remove(i)).is_some());
+            let below = std::mem::replace(take(side), Plan::One);
+            *side = Arc::new(crate::sql::binder::optimize::sink_risen(&self.cat, below, risen));
+            *cond = crate::sql::binder::optimize::and_all(parts);
         }
         if anti {
             changed = true;

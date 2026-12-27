@@ -6833,3 +6833,78 @@ s1: COMMIT
   s1 <- ok
   s2 <- 2|1|was ; 3|2|was
 F132
+== UPDATE, an EXISTS with a volatile ON, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE SEQUENCE sv
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2 WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT 1 FROM e JOIN e f ON f.n = e.n AND nextval('sv') > 0 WHERE e.k = t.k) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|was+ ; 3|2|was+
+F90
+== DELETE, an EXISTS with a volatile ON, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE SEQUENCE sv
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2 WHERE id = 1
+  s1 <- ok
+s2: DELETE FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e f ON f.n = e.n AND nextval('sv') > 0 WHERE e.k >= t.k) RETURNING id, k
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1 ; 3|2
+F11
+== UPDATE, an EXISTS with a volatile WHERE, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE SEQUENCE sv
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2 WHERE id = 1
+  s1 <- ok
+s2: UPDATE t SET note = note || '+' WHERE EXISTS (SELECT 1 FROM e WHERE e.k = t.k AND nextval('sv') > 0) RETURNING id, k, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|2|was+ ; 2|1|was+ ; 3|2|was+
+F92
+== FOR UPDATE, an EXISTS with a volatile ON, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE SEQUENCE sv
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2 WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k FROM t WHERE EXISTS (SELECT 1 FROM e JOIN e f ON f.n = e.n AND nextval('sv') > 0 WHERE e.k = t.k) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1 ; 3|2
+F25
+== FOR UPDATE, the same with a volatile select list, to another row of it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int UNIQUE, note text); CREATE INDEX tk ON t(k); INSERT INTO t VALUES (1,1,10,'was'),(2,1,20,'was'),(3,2,30,'was')
+  s0 <- ok
+s0: CREATE SEQUENCE sv
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 2 WHERE id = 1
+  s1 <- ok
+s2: SELECT id, k, nextval('sv') > 0 AS s FROM t WHERE EXISTS (SELECT 1 FROM e WHERE e.k = t.k) ORDER BY id FOR UPDATE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|1|t ; 3|2|t
+F25

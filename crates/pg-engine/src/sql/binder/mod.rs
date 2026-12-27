@@ -731,6 +731,12 @@ pub(crate) struct Level {
     pub reads: u32,
     pub on_reads: u32,
     pub written: Written,
+    /// Its WHERE's volatile conditions that read no column, and its one FROM sub-select's: an outer join it is a nullable side of
+    /// asks them (`Binder::last_rising`).
+    pub rising: Vec<Expr>,
+    /// Its WHERE has an EXISTS or NOT EXISTS that pull_up_sublinks makes a join, as written: one whose own WHERE folds to a constant is
+    /// a join all the same, before anything is folded.
+    pub joins_exists: bool,
 }
 
 /// What pull_up_sublinks and pull_up_subqueries ask of a sub-select's query that its plan no longer tells.
@@ -820,6 +826,8 @@ impl Level {
             reads: 0,
             on_reads: 0,
             written: Written::default(),
+            rising: Vec::new(),
+            joins_exists: false,
         }
     }
 
@@ -1184,6 +1192,9 @@ pub struct Binder<'b, 'a> {
     pub(crate) last_rt_flat: u32,
     /// `Level::written` of that level.
     pub(crate) last_written: Written,
+    /// `Level::rising` of the FROM item bound last. remove_useless_result_rtes makes the WHERE of a pulled-up sub-select with one FROM item
+    /// the condition of the LEFT JOIN above it.
+    last_rising: Vec<Expr>,
     /// The expression bound next is a WHERE or JOIN ... ON condition by itself, or an arm of one's ANDs, as written.
     pub(crate) qual_root: bool,
     /// The EXISTS sub-selects of `SelectState::as_written` levels still to be stripped, by id.
@@ -1330,6 +1341,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             cur_rtindex: 0,
             last_rt_flat: 0,
             last_written: Written::default(),
+            last_rising: Vec::new(),
             qual_root: false,
             late_exists: Vec::new(),
         }
@@ -1510,6 +1522,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         let lvl = self.levels.pop().unwrap();
         self.last_rt_flat = lvl.rt_flat.max(lvl.rt_len);
         self.last_written = lvl.written;
+        self.last_rising = lvl.rising;
         if let Some(parent) = self.levels.last_mut()
             && matches!(parent.clause, Clause::Select | Clause::Having | Clause::OrderBy | Clause::DistinctOn)
             && !parent.st.in_agg

@@ -3,11 +3,13 @@ SET max_parallel_workers_per_gather = 0;
 CREATE TABLE c AS SELECT i id, i % 2 v FROM generate_series(1, 3) i;
 CREATE TABLE d AS SELECT i id, 0 v FROM generate_series(1, 2) i;
 CREATE TABLE u AS SELECT i id, i % 3 k, 0 v FROM generate_series(1, 6) i;
+EXPLAIN (COSTS OFF) SELECT id FROM u WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) z1 (id) WHERE z1.id = u.k AND (SELECT max(id) FROM c z2 WHERE z2.v = u.v) > 0);
 SELECT id FROM u WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) z1 (id) WHERE z1.id = u.k AND (SELECT max(id) FROM c z2 WHERE z2.v = u.v) > 0) ORDER BY 1;
 EXPLAIN (COSTS OFF) SELECT id FROM u WHERE EXISTS (SELECT 1 FROM (VALUES (1), (2)) z1 (id) WHERE z1.id = u.k AND EXISTS (SELECT 1 FROM c z2 WHERE z2.v = u.v));
 SELECT id FROM u WHERE EXISTS (SELECT 1 FROM (VALUES (1), (2)) z1 (id) WHERE z1.id = u.k AND EXISTS (SELECT 1 FROM c z2 WHERE z2.v = u.v)) ORDER BY 1;
 EXPLAIN (COSTS OFF) SELECT id FROM u WHERE EXISTS (SELECT 1 FROM c z1 LEFT JOIN d y ON y.id = z1.id WHERE z1.id = u.k AND NOT EXISTS (SELECT 1 FROM c z2 WHERE z2.id = u.id));
 SELECT id FROM u WHERE EXISTS (SELECT 1 FROM c z1 LEFT JOIN d y ON y.id = z1.id WHERE z1.id = u.k AND NOT EXISTS (SELECT 1 FROM c z2 WHERE z2.id = u.id)) ORDER BY 1;
+EXPLAIN (COSTS OFF) SELECT id FROM u WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) z1 (id) WHERE z1.id = u.k AND EXISTS (SELECT 1 FROM c z2 WHERE z2.v = u.v));
 SELECT id FROM u WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) z1 (id) WHERE z1.id = u.k AND EXISTS (SELECT 1 FROM c z2 WHERE z2.v = u.v)) ORDER BY 1;
 -- The outer join's sides swapped in the sub-select's plan: a projection stands between its WHERE and the join
 EXPLAIN (COSTS OFF) SELECT id FROM u WHERE EXISTS (SELECT 1 FROM c z1 LEFT JOIN d y ON y.id = z1.id WHERE z1.id = u.k AND u.v = 0);

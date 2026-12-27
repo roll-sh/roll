@@ -4972,6 +4972,9 @@ impl Binder<'_, '_> {
         (self.defer_level, self.deferred) = saved_defer;
         self.arm_limit = saved_limit;
         let (plan, cols, params) = r?;
+        if root && kind == T::ExistsSublink && self.clause() == Clause::Where && written.exists(s.subselect.as_deref()) != Joined::No {
+            self.level().joins_exists |= params.iter().any(|e| !e.columns().is_empty());
+        }
         let (plan, unplanned) = if deferred {
             let unplanned = plan.clone();
             let mut p = Arc::unwrap_or_clone(plan);
