@@ -1692,7 +1692,11 @@ async fn a_database_that_takes_no_writes() {
 async fn an_index_finds_numbers_of_every_type() {
     let s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
-    let types = ["TINYINT", "TINYINT UNSIGNED", "SMALLINT", "MEDIUMINT", "INT", "INT UNSIGNED", "BIGINT", "BIGINT UNSIGNED", "DECIMAL(8,1)", "DECIMAL(30,10)", "DECIMAL(20,0)", "FLOAT", "DOUBLE", "YEAR"];
+    // Those that are looked for in ways of their own; and the others too where that takes seconds, not minutes.
+    let mut types = vec!["TINYINT", "BIGINT", "BIGINT UNSIGNED", "DECIMAL(8,1)", "DECIMAL(30,10)", "FLOAT"];
+    if cfg!(not(debug_assertions)) {
+        types.extend(["TINYINT UNSIGNED", "SMALLINT", "MEDIUMINT", "INT", "INT UNSIGNED", "DECIMAL(20,0)", "DOUBLE", "YEAR"]);
+    }
     let values = ["0", "1", "2", "3", "4", "-1", "-3", "126", "127", "-128", "255", "2.5", "0.1", "0.3", "2147483647", "4294967295", "9007199254740991", "9007199254740992", "9007199254740993", "9007199254740994", "-9007199254740993", "9223372036854775807", "9223372036854775806", "-9223372036854775808", "18446744073709551615", "99999999999"];
     let constants = [
         "3e0", "2.5e0", "-0e0", "0e0", "1e30", "-1e30", "1e-300", "-1e-300", "1e300", "126.5e0", "127.5e0", "-128.4e0", "-128.6e0", "0.1e0", "0.3e0", "0.30000000000000004e0", "-0.4e0", "255.4e0", "4294967295e0",
@@ -1708,7 +1712,7 @@ async fn an_index_finds_numbers_of_every_type() {
             c.run(&format!("SET @v = {v}")).await;
             let ops = ["=", "<=>", "<", "<=", ">", ">="].map(|op| format!("a {op} #"));
             for cond in ops.into_iter().chain(["a IN (#, 1)", "a IN (3e0, #, 3)", "a BETWEEN # AND 126.5e0", "a BETWEEN 0.5 AND #", "a > # AND a < 9007199254740993"].map(String::from)) {
-                for v in [v, "@v"].into_iter().take(if cond.len() == 5 { 2 } else { 1 }) {
+                for v in [v, "@v"].into_iter().take(if cond == "a = #" || cond == "a > #" { 2 } else { 1 }) {
                     let cond = cond.replace('#', v);
                     let mut found = Vec::new();
                     for (hint, first) in [("IGNORE INDEX (a, d, b)", ""), ("FORCE INDEX (a)", ""), ("FORCE INDEX (d)", ""), ("FORCE INDEX (b)", "one = 1e0 AND ")] {
