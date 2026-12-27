@@ -50651,7 +50651,7 @@ What a statement is bound over fits if it is no older than the last lock (`Perms
 versions of the transaction's own that go (`perms::Undone`, the session's), looked up for what was bound with such changes (`Bound::own`). So **others' DDL
 never makes a statement stale**, nor does the transaction's own catalog when it follows theirs. Own ones are neither shared (`shared_env`) nor moved on
 (`env_stands`, `passed_over`). Loops around `perms::lock` count by `perms::Rounds`: a cancel ends them, and the second round over one catalog throws what is kept away. A sequence read as
-a table is read when the statement runs (`seq_column`), not when it is bound.
+a table is read when the statement runs (a373-10, above).
 Different from 18.6 on purpose: a prepared statement looks its names up again after any DDL. 18.6 keeps what they
 meant until something of the plan is invalidated, so a table, view, sequence, function or type made later in a schema earlier in
 the search_path is found by ours and not by 18.6 (12 of 19 cases, among them a session's second temporary table that takes a
