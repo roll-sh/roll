@@ -830,3 +830,24 @@ async fn a_branch_of_an_old_big_state_has_what_that_refers_to() {
     log.branch(T, "sqlite/then", At::Lsn(1), HOUR).await.unwrap();
     assert_eq!(log.open("sqlite/then").await.unwrap().state, first);
 }
+
+/// The old owner doesn't know that it is none any more, and has written to no log yet. It is the one that is
+/// refused, whoever writes first.
+#[tokio::test]
+async fn an_open_that_claims_refuses_the_owner_before() {
+    let b = Bucket::new(32, Faults::default());
+    let (one, two) = (node("n1", &b).await, node("n2", &b).await);
+    for (id, before) in [("sqlite/read", 0), ("sqlite/wrote", 1), ("sqlite/logs", 5)] {
+        one.create(id, state(0, &[]), HOUR).await.unwrap();
+        let old = one.open(id).await.unwrap().tenant;
+        for i in 0..before {
+            say(&old, &i.to_string()).await;
+        }
+        let new = two.open_claiming(id, true, |_| {}).await.unwrap().tenant;
+        let lsn = old.append(&[b"late"]).unwrap();
+        assert!(matches!(old.durable(lsn).await, Err(Error::Fenced(_))), "{id}");
+        assert_eq!(say(&new, "new").await, before + 1, "{id}");
+        new.close().await.unwrap();
+        assert_eq!(texts(&mut one.open(id).await.unwrap()).await.len() as u64, before + 1, "{id}");
+    }
+}

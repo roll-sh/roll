@@ -78,9 +78,11 @@
 //! no index covers stays for thirty quarantines: until then the writer finds it at `k`, whatever it
 //! believes the time to be. (One that an index covers it has met: it writes the index.)
 //!
-//! *One case rests on the clocks alone.* A manifest that is stored later than a quarantine after it was
-//! built, by a machine whose two clocks both don't say so, and that nobody else wrote meanwhile, may name
-//! an object that is gone. It takes a suspension of more than a day in the middle of that one write.
+//! *One case rests on the clocks alone.* A manifest is stored later than a quarantine after it was built, by
+//! a machine whose two clocks both don't say so, and nobody else wrote it meanwhile. It may name an object
+//! that is gone. If it is the one that names the log, segments behind the number it names may be gone too:
+//! what is acknowledged in the log after that can be lost, since the next owner takes the first gap for the end. It takes a
+//! suspension of more than a day in the middle of that one write, and a wall clock that is still wrong after it.
 //!
 //! *A lost answer.* An owner that finds another's mark in the manifest may have written before that one
 //! without hearing of it. So every manifest has the last mark of each of the eight owners before: if
@@ -370,8 +372,15 @@ impl Log {
         self.take(id, false, found).await
     }
 
-    /// `claim`: also one that names no log of another's is written, so that whoever opened it before, on
-    /// any node, can't write it any more.
+    /// Like [`Log::open_with`]. `claim`: whoever opened the tenant before, on any node, can't write it any more
+    /// once this returns, also if none of them wrote to a log yet. (Without it the first to write goes on, and
+    /// that may be a node that lost its lease and doesn't know it yet.) One write of the manifest more: for a
+    /// node that takes over from one that may still have it open, not for a tenant that nobody had.
+    pub async fn open_claiming(self: &Arc<Self>, id: &str, claim: bool, found: impl FnOnce(&State)) -> Result<Opened> {
+        self.take(id, claim, found).await
+    }
+
+    /// `claim`: also one that names no log of another's is written.
     async fn take(self: &Arc<Self>, id: &str, claim: bool, found: impl FnOnce(&State)) -> Result<Opened> {
         manifest::check_id(id)?;
         self.evict(id, None);
