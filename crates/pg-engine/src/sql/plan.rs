@@ -816,6 +816,8 @@ pub struct PartLevel {
     pub siblings: Vec<crate::catalog::PartBound>,
     /// The key's collations (`catalog::partition::key_collations`).
     pub colls: Vec<Option<Arc<crate::types::collation::Collation>>>,
+    /// `catalog::partition::pattern_keys`.
+    pub pattern: Vec<Option<Option<Arc<crate::types::collation::Collation>>>>,
     /// `catalog::partition::unhashable`.
     pub unhashable: Vec<(usize, String)>,
     /// Its partitions are in the order builds before gave the key, not in the key type's
