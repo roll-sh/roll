@@ -1688,7 +1688,8 @@ fn run_routine(
             .position(|(n, _)| n.as_deref() == Some(name.as_str()))
         {
             Some(i) => i,
-            None => it.push_var(name, ty.clone(), empty_value(ty)),
+            // (NULL until something is assigned: a composite one as a whole.)
+            None => it.push_var(name, ty.clone(), Value::Null),
         };
         if it.vars[slot].domain.is_none() {
             it.vars[slot].domain = match domain(f.out_domains.get(i).copied().flatten())? {
@@ -2054,14 +2055,6 @@ pub fn table_row_type(t: &Table) -> DataType {
             .map(|c| (c.name.clone(), c.ty.clone()))
             .collect(),
     )
-}
-
-/// Initial value of a variable: composite variables start as a row of NULLs.
-fn empty_value(ty: &DataType) -> Value {
-    match ty {
-        DataType::Row(f) => Value::Record(Arc::new(vec![Value::Null; f.len()])),
-        _ => Value::Null,
-    }
 }
 
 /// A bound expression or statement.
@@ -3266,7 +3259,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         self.cast(v, &from, &ty)?
                     }
                     Some(e) => self.eval(e, Some(&ty))?.0,
-                    None => empty_value(&ty),
+                    None => Value::Null,
                 };
                 // (A composite variable without a DEFAULT starts out NULL as a whole: its
                 // fields' domains have nothing to check yet.)
@@ -3580,7 +3573,16 @@ impl<'c, 'a> Interp<'c, 'a> {
                 } else {
                     p.ty.clone()
                 };
-                self.store(&p, v, &vty)?;
+                if have_row {
+                    return self.store(&p, v, &vty);
+                }
+                // (exec_move_row without a row: a row of NULLs, which no domain is asked about, its own
+                // or its fields'.)
+                let var = &mut self.vars[p.slot];
+                if var.dynamic {
+                    var.ty = vty;
+                }
+                var.value = v;
                 return Ok(());
             }
         }
@@ -3918,6 +3920,10 @@ impl<'c, 'a> Interp<'c, 'a> {
                     }
                 };
                 let any = !rows.is_empty();
+                if !any {
+                    // (exec_for_query: without a row its variables are set to NULL.)
+                    self.assign_row(targets, None, &cols)?;
+                }
                 for row in rows {
                     self.assign_row(targets, Some(row), &cols)?;
                     let f = self.stmts(body)?;
@@ -4115,10 +4121,15 @@ impl<'c, 'a> Interp<'c, 'a> {
                                 "RETURN NEXT must have a parameter",
                             ));
                         }
-                        self.out_slots
-                            .iter()
-                            .map(|&s| self.vars[s].value.clone())
-                            .collect()
+                        let mut row: Row = self.out_slots.iter().map(|&s| self.vars[s].value.clone()).collect();
+                        // (The one OUT parameter is the row: a composite that is NULL is returned as a row
+                        // of NULLs, as the expression's below.)
+                        if let ([slot], [v @ Value::Null]) = (&self.out_slots[..], &mut row[..])
+                            && let DataType::Row(f) = &self.vars[*slot].ty
+                        {
+                            *v = Value::Record(Arc::new(vec![Value::Null; f.len()]));
+                        }
+                        row
                     }
                     Some(e) => {
                         if !self.out_slots.is_empty() {
@@ -4134,6 +4145,14 @@ impl<'c, 'a> Interp<'c, 'a> {
                             Some(&ret)
                         };
                         let (v, vty) = self.eval(e, target)?;
+                        // (instantiate_empty_record_variable.)
+                        if v.is_null()
+                            && let Some(name) = parse::variable_name(&e.text)
+                            && self.lookup(&name).is_some_and(|s| self.vars[s].ty == DataType::Record)
+                        {
+                            return Err(Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("record \"{name}\" is not assigned yet"))
+                                .detail("The tuple structure of a not-yet-assigned record is indeterminate."));
+                        }
                         // (A row is returned as it is when its fields are of the result
                         // row's types, as declared, and refused otherwise: exec_stmt_return_next
                         // converts by position and coerces nothing. A row variable's
@@ -5051,12 +5070,12 @@ impl<'c, 'a> Interp<'c, 'a> {
                 .iter()
                 .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
                 .collect();
+            // (exec_move_row of the row into the arguments' variables, a value each: a composite one is a value too, not a
+            // row to take apart.)
             for ((t, v), c) in targets.iter().zip(row).zip(&cols) {
-                self.assign_row(
-                    std::slice::from_ref(t),
-                    Some(vec![v]),
-                    std::slice::from_ref(c),
-                )?;
+                let p = self.place(t)?;
+                let v = self.cast(v, &c.ty, &p.ty)?;
+                self.store(&p, v, if p.ty == DataType::Record { &c.ty } else { &p.ty })?;
             }
         }
         Ok(())
