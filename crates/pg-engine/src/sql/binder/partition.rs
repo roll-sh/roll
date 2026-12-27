@@ -218,6 +218,7 @@ impl Binder<'_, '_> {
             old_order: self.cat.partition_old_order.contains(&parent.oid) || colls.iter().flatten().any(|c| c.legacy_hash),
             colls,
             pattern: crate::catalog::partition::pattern_keys(&self.cat, parent),
+            classes: crate::catalog::partition::class_operators(&self.cat, parent),
             unhashable: crate::catalog::partition::unhashable(&self.cat, parent, &self.ctx.search_path),
             raw: self.raw_key(parent, t)?,
             parent: parent.clone(),
