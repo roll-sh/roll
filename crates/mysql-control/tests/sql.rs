@@ -185,7 +185,7 @@ async fn an_account_has_what_its_plan_gives() {
     use tenant_control::{Allowance, Limits, Payer};
     let shared = Shared::new("mysql_limits");
     let n = shared.node("a", None).await;
-    let limits = Some(Limits { databases: 2, stored_bytes: 2_000_000 });
+    let limits = Some(Limits::new(2, 2_000_000, 10));
     n.mysql.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
     n.mysql.control.paid_by(Box::new(|_| Ok(Some(Payer { account: "usr_a".into(), percent: 100 }))));
     n.engine.paid_by(|_| Payer { account: "usr_a".into(), percent: 100 });

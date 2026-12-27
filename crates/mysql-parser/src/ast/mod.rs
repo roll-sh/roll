@@ -74,10 +74,17 @@ pub struct ObjectName {
 }
 
 /// One statement. `span` leaves out the `;` and the comments around it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Statement {
     pub kind: StatementKind,
     pub span: Span,
+}
+
+/// By hand: each level asks for stack.
+impl Clone for Statement {
+    fn clone(&self) -> Statement {
+        crate::deeper(|| Statement { kind: self.kind.clone(), span: self.span })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

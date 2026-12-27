@@ -17,6 +17,8 @@ export interface ServerlessDb {
   parent_at_ms: number | null;
   /** How far back it can be restored or branched, 0 to 30. */
   history_days: number;
+  /** How far back it goes now, if less: its account stores as much with history as its plan gives. */
+  history_ms?: number | null;
   /** Only its project's admins change it. */
   protected: boolean;
   /** Its data when it was last used. */

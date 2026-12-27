@@ -68,7 +68,12 @@ impl Parser<'_> {
     /// An expression of operators that bind at least as closely as `min`. `first` is its first
     /// operand, if it was parsed already.
     fn expr_at(&mut self, min: u8, first: Option<Expr>) -> Res<Expr> {
-        self.nest(|p| p.operators(min, first))
+        // What was made of it before is under these operators.
+        let under = if first.is_some() { self.high } else { 0 };
+        self.nest(|p| {
+            p.high = under;
+            p.operators(min, first)
+        })
     }
 
     fn operators(&mut self, min: u8, first: Option<Expr>) -> Res<Expr> {
