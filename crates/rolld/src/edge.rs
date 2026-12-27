@@ -497,7 +497,10 @@ pub async fn stopping(products: impl std::future::Future<Output = ()>, handover:
     };
     let delay = if handover { Duration::ZERO } else { *delay };
     match handover {
-        true => info!("edge: handing over; the next process accepts on these listeners"),
+        true => {
+            drain.set_relieved();
+            info!("edge: handing over; the next process accepts on these listeners")
+        }
         false => info!(delay_s = delay.as_secs(), "edge: draining; health checks fail, listeners keep accepting until the NLB lets go"),
     }
     drain

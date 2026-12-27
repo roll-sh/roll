@@ -197,9 +197,6 @@ struct Opened {
 }
 
 async fn open(api: &Arc<HttpApi>, auth: &Auth, vhost: &str, queue: &str, protocol: &str, opts: &Opts, last_event_id: Option<&str>) -> ApiResult<Opened> {
-    if api.is_stopping() {
-        return Err(ApiError::unavailable("the broker is shutting down; reconnect"));
-    }
     let broker = &api.broker;
     let vh = api.vhost(auth, vhost).await?;
     api.allow(auth, vhost, Op::Consume, "queue", queue, None)?;
@@ -298,7 +295,14 @@ pub(crate) async fn stopped(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|s| *s).await;
 }
 
+/// Why a stream ends, or isn't begun, while the broker drains.
+const STOPPING: &str = "the broker is shutting down; reconnect";
+
 // ── SSE ──
+
+fn sse_close(reason: &str) -> SseEvent {
+    SseEvent::default().event("close").data(json!({"reason": reason}).to_string())
+}
 
 struct SseState {
     key: Vec<u8>,
@@ -325,11 +329,11 @@ impl SseState {
             _ = info.close.notified() => {
                 self.done = true;
                 let reason = info.close_reason.lock().clone().unwrap_or_else(|| "closed via management plugin".into());
-                return Some(SseEvent::default().event("close").data(json!({"reason": reason}).to_string()));
+                return Some(sse_close(&reason));
             }
             _ = stopped(&mut self.stop) => {
                 self.done = true;
-                return Some(SseEvent::default().event("close").data(json!({"reason": "the broker is shutting down; reconnect"}).to_string()));
+                return Some(sse_close(STOPPING));
             }
         };
         match next {
@@ -365,6 +369,12 @@ impl SseState {
 /// `GET .../queues/{queue}/events?ack=auto|manual&prefetch=N[&offset=..]`
 pub async fn events(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, queue)): P<(String, String)>, Q(query): Q<StreamQuery>, headers: HeaderMap) -> ApiResult<Response> {
     let opts = query.opts()?;
+    let unbuffered = [("cache-control", "no-cache"), ("x-accel-buffering", "no")];
+    if api.is_stopping() {
+        // A stream that ends: `EventSource` comes back after one, and never after a 503.
+        let end = futures_util::stream::iter([Ok::<_, Infallible>(sse_close(STOPPING))]);
+        return Ok((unbuffered, Sse::new(end)).into_response());
+    }
     let last_event_id = headers.get("last-event-id").and_then(|v| v.to_str().ok());
     let o = open(&api, &auth, &vhost, &queue, "HTTP SSE", &opts, last_event_id).await?;
     let first = SseEvent::default().event("open").data(opened_json(&o.session, &opts).to_string());
@@ -380,7 +390,7 @@ pub async fn events(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, queue
     };
     let stream = futures_util::stream::unfold(state, |mut s| async move { s.next().await.map(|e| (Ok::<_, Infallible>(e), s)) });
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(api.config.heartbeat).text("heartbeat"));
-    Ok(([("cache-control", "no-cache"), ("x-accel-buffering", "no")], sse).into_response())
+    Ok((unbuffered, sse).into_response())
 }
 
 // ── WebSocket ──
@@ -439,6 +449,9 @@ pub async fn websocket(
 ) -> ApiResult<Response> {
     let ws = ws.map_err(|e| ApiError::bad_request(e.body_text()))?;
     let opts = query.opts()?;
+    if api.is_stopping() {
+        return Err(ApiError::unavailable(STOPPING));
+    }
     let last_event_id = headers.get("last-event-id").and_then(|v| v.to_str().ok());
     let o = open(&api, &auth, &vhost, &queue, "WebSocket", &opts, last_event_id).await?;
     Ok(ws.on_upgrade(move |socket| run_ws(api, auth, o, opts, socket)))
@@ -554,7 +567,7 @@ async fn run_ws(api: Arc<HttpApi>, auth: Auth, o: Opened, opts: Opts, socket: We
                 let reason = info.close_reason.lock().clone().unwrap_or_else(|| "closed via management plugin".into());
                 close(1001, &reason)
             }
-            _ = stopped(&mut stop) => close(1001, "the broker is shutting down; reconnect"),
+            _ = stopped(&mut stop) => close(1001, STOPPING),
         };
         let _ = sink.send(msg).await;
         break;

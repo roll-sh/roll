@@ -672,7 +672,9 @@ for the capacity provider's spare instance, then a minute a node). A swap keeps 
 3. Once every node has it ready, the nodes switch one at a time: the record's `nodes` names the
    next node, whose new process takes keys and connections (SIGHUP), says so, and only then the
    old one stops accepting and hands its leases over as on SIGTERM (new owners load from object
-   storage, as on any handoff). The old dashboard server keeps its connections (the edge may reuse
+   storage, as on any handoff). It still answers on the HTTP connections it took, each closing with
+   its answer, and closes the silent ones after 10 s (`roll_edge::drain::HANDOVER_LINGER`): their
+   request may be on the way. The old dashboard server keeps its connections (the edge may reuse
    an idle one), answers on them with `Connection: close`, and exits once they're gone (40 s at
    most). The sockets stay open in the supervisor throughout, so nothing is refused
    or reset. `deploy.sh` moves on once that node's old processes are gone (its leases moved), then

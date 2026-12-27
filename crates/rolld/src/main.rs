@@ -1594,9 +1594,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Under the supervisor the API's socket is shared with the process this one takes over from,
     // which keeps answering on it until this one is ready (`ready`, below).
     let (ready_tx, ready) = tokio::sync::watch::channel(!listen::supervised());
-    let make = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let shared = {
-        let (make, mut ready, mut closing, mut handing) = (make.clone(), ready.clone(), closing.clone(), handing);
+        let (router, mut ready, mut closing, mut handing) = (router.clone(), ready.clone(), closing.clone(), handing);
         async move {
             tokio::select! {
                 _ = ready.wait_for(|r| *r) => {}
@@ -1605,11 +1604,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             }
             let stop = async move {
                 tokio::select! {
-                    _ = closing.wait_for(|c| *c) => {}
-                    _ = handing.wait_for(|h| *h) => {}
+                    _ = closing.wait_for(|c| *c) => false,
+                    _ = handing.wait_for(|h| *h) => true,
                 }
             };
-            serve_api(bound, make, stop).await
+            serve_api(bound, router, stop).await
         }
     };
     let own = {
@@ -1617,8 +1616,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         async move {
             match private {
                 Some(l) => {
-                    serve_api(l, make, async move {
+                    serve_api(l, router, async move {
                         let _ = closing.wait_for(|c| *c).await;
+                        false
                     })
                     .await
                 }
@@ -2118,14 +2118,25 @@ impl StopSignals {
     }
 }
 
-/// The control API on `listener` until `stop` resolves, then its requests in flight.
-async fn serve_api(
-    listener: tokio::net::TcpListener,
-    make: axum::extract::connect_info::IntoMakeServiceWithConnectInfo<axum::Router, std::net::SocketAddr>,
-    stop: impl std::future::Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    let listener = axum::serve::ListenerExt::tap_io(listen::Api(listener), |_| {});
+/// The control API on `listener` until `stop` resolves, then its requests in flight. `stop` says
+/// whether another process takes over: a connection taken by then may have its request on the way,
+/// so it's served first, for a few seconds at most (`roll_edge::drain::HANDOVER_LINGER`).
+async fn serve_api(listener: tokio::net::TcpListener, router: axum::Router, stop: impl std::future::Future<Output = bool> + Send + 'static) -> std::io::Result<()> {
+    let drain = roll_edge::Drain::new();
+    let listener = axum::serve::ListenerExt::tap_io(listen::Api::new(listener, drain.clone()), |_| {});
+    let stopping = drain.clone();
+    let router = router.layer(axum::middleware::map_response(move |mut resp: axum::response::Response| {
+        roll_edge::http::close_with_answer(&stopping, &mut resp);
+        std::future::ready(resp)
+    }));
     // Client addresses reach handlers (roll code counts anonymous event streams per address).
+    let make = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let stop = async move {
+        if stop.await {
+            drain.set_relieved();
+            drain.stop(std::time::Duration::ZERO, async {}).await;
+        }
+    };
     axum::serve(listener, make).with_graceful_shutdown(stop).await
 }
 
