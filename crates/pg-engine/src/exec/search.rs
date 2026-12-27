@@ -10,6 +10,7 @@
 //!
 //! What it keys: one range, geometric or ordered scalar column (an interval per row, two
 //! for a box), and the columns of integer-like types compared by `=` (a partition each).
+//! One text column (`Words`, SP-GiST's text_ops and btree_gist's): the rows by their strings' bytes.
 //! Other conditions narrow nothing; an index with nothing to key, a scan whose snapshot is
 //! older than the structure, or a serializable scan (its predicate locks are the full
 //! scan's) reads every row. KNN scans walk a structure nearest-first instead (`near`,
@@ -1315,11 +1316,13 @@ fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &
 pub struct Conds {
     list: Vec<(usize, &'static str, Value)>,
     whole: bool,
+    /// Whether every one of `list` compares strings by their bytes (its own collation does).
+    by_bytes: bool,
 }
 
 impl Conds {
     pub fn new() -> Conds {
-        Conds { list: Vec::new(), whole: true }
+        Conds { list: Vec::new(), whole: true, by_bytes: true }
     }
 
     /// A condition the structures are told nothing of.
@@ -1333,6 +1336,7 @@ impl Conds {
     pub fn add(&mut self, col: usize, e: &Expr, arg: impl FnOnce(&Expr) -> Result<Value>) -> Result<()> {
         match e {
             Expr::Call(def, args, _) if args.len() == 2 && def.coll.as_ref().is_none_or(|c| c.deterministic) => {
+                self.by_bytes &= def.coll.as_ref().is_none_or(|c| c.bytewise());
                 self.list.push((col, def.name, arg(&args[1])?));
             }
             _ => self.whole = false,
@@ -1395,6 +1399,9 @@ pub fn prepare(
     }
     if bix.index.method == "gin" {
         return Ok(element_candidates(t, bix, conds, snapshot, ctx)?.map(|f| Prepared(Prep::Found(f))));
+    }
+    if words_index(bix) {
+        return Ok(word_candidates(t, bix, conds, snapshot, ctx)?.map(|f| Prepared(Prep::Found(f))));
     }
     let Some(sh) = shape(bix) else { return Ok(None) };
     let mut q = query(&sh, conds);
@@ -1465,7 +1472,7 @@ impl Prepared {
         let end = prefix_end(&prefix);
         match &mut found {
             Found::Keys(keys) => {
-                match own_rows(t, bix, &sh, &q, snapshot.is_none(), ctx)? {
+                match own_rows::<Grid>(t, bix, &sh, snapshot.is_none(), ctx, |g, out| g.search(&q, out))? {
                     Some(rows) => keys.extend(rows),
                     None => keys.extend(ctx.txn.borrow().writes_in(&prefix, &end)?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k)),
                 }
@@ -1527,7 +1534,7 @@ pub fn candidate_points(
             .collect()
     };
     let end = prefix_end(&prefix);
-    let own = match own_rows(t, bix, &sh, &q, snapshot.is_none(), ctx)? {
+    let own = match own_rows::<Grid>(t, bix, &sh, snapshot.is_none(), ctx, |g, out| g.search(&q, out))? {
         Some(rows) => rows,
         None => ctx.txn.borrow().writes_in(&prefix, &end)?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k).collect(),
     };
@@ -1650,29 +1657,73 @@ impl Placed {
 
 /// A transaction's own writes to the table placed for index `bix` (`Txn::derived`), and
 /// the journal position it has read them to.
-struct Own {
+struct Own<P> {
     pos: usize,
-    grid: Grid,
-    /// How many rows it had when their keys were last mapped (`Grid::refit`). A new grid's mapping
-    /// (`Quant::TOP`) takes whole numbers for one and the same: every search found every row, and a
-    /// check of each row a statement writes was quadratic.
+    placed: P,
+    /// How many rows it had when their keys were last mapped (`Grid::refit`).
     fitted: usize,
     /// It was made after the journal was spilled, of the rows as they were then: for `latest` alone.
     latest: bool,
 }
 
-/// The data keys of the transaction's own writes `q` may hold for: every version it wrote
+/// A structure that takes a transaction's own writes too (`own_rows`).
+trait PlacingOwn: Placing {
+    fn of_own(sh: &Shape) -> Self;
+    /// Whether it places rows as `sh` has them.
+    fn placed_as(&self, sh: &Shape) -> bool;
+    /// Rows were added since the last search, or none (`grown`); `fitted`: `Own::fitted`.
+    fn before_search(&mut self, _grown: bool, _fitted: &mut usize) {}
+    fn rows(&self) -> &RowKeys;
+}
+
+impl PlacingOwn for Grid {
+    fn of_own(sh: &Shape) -> Grid {
+        Grid { log: Some(Vec::new()), ..Grid::new(sh.clone(), String::new(), 0) }
+    }
+    fn placed_as(&self, sh: &Shape) -> bool {
+        self.shape == *sh
+    }
+    fn before_search(&mut self, grown: bool, fitted: &mut usize) {
+        // (A new grid's mapping (`Quant::TOP`) takes whole numbers for one and the same: every search
+        // found every row, and a check of each row a statement writes was quadratic.)
+        let n = self.rows.len();
+        if n >= 2 * (*fitted).max(8) {
+            self.refit();
+            *fitted = n;
+        } else if !grown && !self.delta.is_empty() {
+            // (Searched again without a row more: worth sorting.)
+            self.merge();
+        }
+    }
+    fn rows(&self) -> &RowKeys {
+        &self.rows
+    }
+}
+
+impl PlacingOwn for Words {
+    fn of_own(sh: &Shape) -> Words {
+        Words::make(sh.clone(), String::new(), 0)
+    }
+    fn placed_as(&self, _: &Shape) -> bool {
+        true
+    }
+    fn rows(&self) -> &RowKeys {
+        &self.rows
+    }
+}
+
+/// The data keys of the transaction's own writes `search` finds: every version it wrote
 /// placed as it reads them from its journal (so a snapshot of an earlier command finds
 /// what it sees too). None: its journal was spilled (every own write is to be read). `latest`: only
 /// the rows as they are now are asked for; a spill then costs one read of them, not one each time.
-fn own_rows(t: &Table, bix: &BoundIndex, sh: &Shape, q: &Query, latest: bool, ctx: &ExecCtx) -> Result<Option<Vec<Vec<u8>>>> {
+fn own_rows<P: PlacingOwn>(t: &Table, bix: &BoundIndex, sh: &Shape, latest: bool, ctx: &ExecCtx, search: impl FnOnce(&P, &mut Vec<u32>)) -> Result<Option<Vec<Vec<u8>>>> {
     let prefix = index_prefix(t.oid, 0);
     let end = prefix_end(&prefix);
-    let fresh = || Own { pos: 0, grid: Grid { log: Some(Vec::new()), ..Grid::new(sh.clone(), String::new(), 0) }, fitted: 0, latest: false };
+    let fresh = || Own { pos: 0, placed: P::of_own(sh), fitted: 0, latest: false };
     let (mut own, new) = {
         let mut txn = ctx.txn.borrow_mut();
-        let own = match txn.derived.remove(&bix.index.oid).and_then(|b| b.downcast::<Own>().ok()) {
-            Some(o) if o.grid.shape == *sh && (latest || !o.latest) => *o,
+        let own = match txn.derived.remove(&bix.index.oid).and_then(|b| b.downcast::<Own<P>>().ok()) {
+            Some(o) if o.placed.placed_as(sh) && (latest || !o.latest) => *o,
             _ => fresh(),
         };
         let pos = txn.journal_pos();
@@ -1695,30 +1746,20 @@ fn own_rows(t: &Table, bix: &BoundIndex, sh: &Shape, q: &Query, latest: bool, ct
                 true => ctx.txn.borrow().whole_own(&k, v)?,
                 false => Some(v),
             };
-            own.grid.add(&k[8..], v.and_then(|v| row_values(t, &nopred, &v, ctx)).as_deref());
+            own.placed.add(&k[8..], v.and_then(|v| row_values(t, &nopred, &v, ctx)).as_deref());
         }
         // (What a replaced version had out of line may be gone: it is always a candidate, or, where only
         // the rows as they are now are asked for, none.)
         match before {
             Some(v) if latest && crate::storage::toast::has_external(&v) => own.latest = true,
-            Some(v) => own.grid.add(&k[8..], row_values(t, &nopred, &v, ctx).as_deref()),
+            Some(v) => own.placed.add(&k[8..], row_values(t, &nopred, &v, ctx).as_deref()),
             None => {}
         }
     }
-    let n = own.grid.rows.len();
-    if n >= 2 * own.fitted.max(8) {
-        own.grid.refit();
-        own.fitted = n;
-    } else if !grown && !own.grid.delta.is_empty() {
-        // (Searched again without a row more: worth sorting.)
-        own.grid.merge();
-    }
+    own.placed.before_search(grown, &mut own.fitted);
     let mut rows = Vec::new();
-    own.grid.search(q, &mut rows);
-    let keys = rows
-        .into_iter()
-        .map(|r| own.grid.rows.key(&prefix, r))
-        .collect();
+    search(&own.placed, &mut rows);
+    let keys = rows.into_iter().map(|r| own.placed.rows().key(&prefix, r)).collect();
     ctx.txn.borrow_mut().derived.insert(bix.index.oid, Box::new(own));
     Ok(Some(keys))
 }
@@ -1921,6 +1962,138 @@ fn trigram_candidates(t: &Table, bix: &BoundIndex, conds: &Conds, snapshot: Opti
     let by_gin = bix.index.method == "gin";
     let sel = conds.list.iter().fold(gin::Sel::All, |acc, (_, op, v)| acc.and(tg.select(op, v, by_gin, ctx)));
     selected(t, &tg.rows, sel, &tg.always, false, ctx)
+}
+
+/// The rows of one text column by their strings, in the order of the strings' bytes.
+struct Words {
+    fingerprint: String,
+    ts: u64,
+    rows: RowKeys,
+    words: std::collections::BTreeMap<Box<[u8]>, Posting>,
+    /// The memory of `words`: its strings and lists, and a share of its nodes for each.
+    word_bytes: usize,
+    always: Vec<u32>,
+    nulls: Vec<u32>,
+    built: usize,
+}
+
+impl Placing for Words {
+    const ROW_CAP: bool = true;
+    fn make(_: Shape, fingerprint: String, ts: u64) -> Words {
+        Words { fingerprint, ts, rows: RowKeys::default(), words: Default::default(), word_bytes: 0, always: Vec::new(), nulls: Vec::new(), built: 0 }
+    }
+    fn add(&mut self, suffix: &[u8], vals: Option<&[Value]>) {
+        let row = self.rows.push(suffix);
+        match vals.and_then(|v| v.first()) {
+            Some(Value::Text(s)) => {
+                self.word_bytes += match self.words.get_mut(s.as_bytes()) {
+                    Some(l) => l.push(row),
+                    None => s.len() + gin::ENTRY + self.words.entry(s.as_bytes().into()).or_default().push(row),
+                };
+            }
+            // (NULL: no operator holds for it.)
+            Some(Value::Null) => self.nulls.push(row),
+            _ => self.always.push(row),
+        }
+    }
+    fn built(&mut self) {
+        self.built = self.rows.len();
+        self.rows.shrink();
+        self.words.values_mut().for_each(|l| l.bytes.shrink_to_fit());
+        self.word_bytes = self.words.iter().map(|(k, l)| k.len() + l.heap_bytes() + gin::ENTRY).sum();
+    }
+    fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+    fn stale(&self) -> bool {
+        self.rows.len() > 2 * self.built + 4096
+    }
+    fn heap_bytes(&self) -> usize {
+        self.rows.heap_bytes() + self.word_bytes + (self.always.capacity() + self.nulls.capacity()) * 4
+    }
+    fn full(&self) -> bool {
+        self.rows.full()
+    }
+}
+
+impl Words {
+    /// The rows `op arg` may hold for, where `op` is one of those a string's bytes decide (`narrows`).
+    fn select(&self, op: &str, arg: &Value, narrows: bool) -> gin::Sel {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let Value::Text(s) = arg else { return gin::Sel::All };
+        if !narrows {
+            return gin::Sel::All;
+        }
+        let b = s.as_bytes();
+        let op = match op {
+            "~<~" => "<",
+            "~<=~" => "<=",
+            "~>~" => ">",
+            "~>=~" => ">=",
+            op => op,
+        };
+        let after = prefix_end(b);
+        let (lo, hi) = match op {
+            "=" => (Included(b), Included(b)),
+            "<" => (Unbounded, Excluded(b)),
+            "<=" => (Unbounded, Included(b)),
+            ">" => (Excluded(b), Unbounded),
+            ">=" => (Included(b), Unbounded),
+            // (No string starts with a byte 0xff, so a prefix has an end; the empty one is every string's.)
+            "^@" if b.is_empty() => (Unbounded, Unbounded),
+            "^@" => (Included(b), Excluded(&after[..])),
+            _ => return gin::Sel::All,
+        };
+        let mut rows: Vec<u32> = self.words.range::<[u8], _>((lo, hi)).flat_map(|(_, l)| l.iter()).collect();
+        rows.sort_unstable();
+        gin::Sel::Rows(rows)
+    }
+}
+
+/// Whether `bix` is a GiST or SP-GiST index of one text column (not pg_trgm's: `trigram_index`).
+fn words_index(bix: &BoundIndex) -> bool {
+    matches!(bix.index.method.as_str(), "gist" | "spgist")
+        && bix.index.columns.len() == 1
+        && matches!(bix.keys.first().map(|k| k.ty()), Some(DataType::Text | DataType::Varchar(_)))
+}
+
+/// `candidates` for an index of one text column (`Words`).
+fn word_candidates(t: &Table, bix: &BoundIndex, conds: &Conds, snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
+    // (What a string's bytes decide, whatever the index's collation: `<` under one that orders by
+    // them, as `~<~` does under any. `=` under any here: `Conds` takes no nondeterministic one.)
+    let narrows = |op: &str| match op {
+        "=" | "^@" | "~<~" | "~<=~" | "~>~" | "~>=~" => true,
+        "<" | "<=" | ">" | ">=" => conds.by_bytes,
+        _ => false,
+    };
+    if !conds.list.iter().any(|(_, op, v)| narrows(op) && matches!(v, Value::Text(_))) {
+        return Ok(None);
+    }
+    let sh = Shape { dim: None, parts: Vec::new(), tys: Vec::new(), path_ops: Vec::new() };
+    let Some(st) = structure::<Words>(t, bix, &sh, ctx)? else { return Ok(None) };
+    let g = st.lock();
+    let Some(w) = g.downcast_ref::<Words>() else { return Ok(None) };
+    if snapshot.is_some_and(|s| s < w.ts) {
+        return Ok(None);
+    }
+    let find = |w: &Words, out: &mut Vec<u32>| {
+        if let gin::Sel::Rows(sel) = conds.list.iter().fold(gin::Sel::All, |acc, (_, op, v)| acc.and(w.select(op, v, narrows(op)))) {
+            out.extend(sel);
+            out.extend_from_slice(&w.always);
+        }
+    };
+    let mut rows = Vec::new();
+    find(w, &mut rows);
+    let prefix = index_prefix(t.oid, 0);
+    let mut keys: Vec<Vec<u8>> = rows.into_iter().map(|r| w.rows.key(&prefix, r)).collect();
+    drop(g);
+    match own_rows::<Words>(t, bix, &sh, snapshot.is_none(), ctx, find)? {
+        Some(own) => keys.extend(own),
+        None => keys.extend(ctx.txn.borrow().writes_in(&prefix, &prefix_end(&prefix))?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k)),
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(Some(Found::Keys(keys)))
 }
 
 /// `candidates` for a GIN index over arrays, jsonb or tsvector (`gin::Elements`).
