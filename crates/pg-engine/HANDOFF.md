@@ -50578,3 +50578,8 @@ and gets them with the sub-select it is in, once the level around that is planne
 clause, whatever took it there. Golden `a368_policy_nested_exists`.
 Until that is decided its scan isn't given the classes with outer values (`subplan_classes`): of a policy `tenant = current_setting(..)` and `q.tenant = u.tenant` they made two clauses that read u, the pull-up took both into the join, and the scan, which puts a policy's clause back in its place, failed (XX000; found by rv-a368-4). It waits,
 and gets them with the sub-select it is in, once the level around that is planned (`level_classes`). In a function's body no level around is planned: there it goes without. Golden `a368_policy_nested_exists`.
+
+## A value the row outside hasn't is an error, not a NULL (agent 368, cand/a368-33, 2026-12-27)
+
+`ExecCtx::outer_value` gave NULL for a number past the end of the row outside. No plan means that: the value is another row's, misread. A cursor's query runs under the row of the PL/pgSQL variables (often empty), a SQL function's under its arguments, so a value read one row off found a row there and became NULL:
+that is how cand/a368-29's fault was silent through a cursor, on checked builds too. XX000 "value .. of a row outside that has .." now, in every build. Two values of one row changed for each other it can't tell.
