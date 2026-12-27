@@ -708,6 +708,9 @@ pub struct ExecCtx<'a> {
     /// The first error a user function's call raised while the planner ran it for an
     /// estimate (`estimate_call`): the planning's error (`take_estimate_error`).
     est_error: RefCell<Option<Error>>,
+    /// The first plan made that can't be run rightly (`bad_plan`): the statement's error (`take_bad_plan`), whichever of its
+    /// levels it is of and whenever that was planned.
+    plan_error: RefCell<Option<Error>>,
     /// The tree made for the plan this statement runs, for what its nodes ask of it
     /// (`explain::KeptLevel`).
     pub(crate) kept_level: RefCell<Option<crate::sql::explain::KeptLevel>>,
@@ -1428,6 +1431,7 @@ impl<'a> ExecCtx<'a> {
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
+            plan_error: RefCell::new(None),
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
             est_defer: Default::default(),
@@ -1655,6 +1659,7 @@ impl<'a> ExecCtx<'a> {
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
+            plan_error: RefCell::new(None),
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
             est_defer: Default::default(),
@@ -2274,6 +2279,16 @@ impl<'a> ExecCtx<'a> {
     /// Planning can't go on: it fails with `e` (`take_estimate_error`).
     pub(crate) fn fail_estimate(&self, e: impl FnOnce() -> Error) {
         self.est_error.borrow_mut().get_or_insert_with(e);
+    }
+
+    /// A plan was made that reads a column another than it means, or one that isn't there: nothing else would show it, its
+    /// rows would be wrong in silence. The statement fails with `e` (`take_bad_plan`).
+    pub(crate) fn bad_plan(&self, e: impl FnOnce() -> Error) {
+        self.plan_error.borrow_mut().get_or_insert_with(e);
+    }
+
+    pub fn take_bad_plan(&self) -> Option<Error> {
+        self.plan_error.borrow_mut().take()
     }
 
     /// The error a user function's call raised while the planner ran it for an estimate

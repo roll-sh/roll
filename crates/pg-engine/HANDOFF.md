@@ -50411,3 +50411,12 @@ what was refused).
 **A range type's own SUBTYPE_DIFF** (a369-0r, 2026-12-27). `RangeDef::subdiff_fn` keeps the function's oid (`subdiff_function`): ANALYZE runs that one and
 pg_range shows it. A type made before has a name only: a function of the type's owner or a superuser is taken for it if no second one could be meant, else
 its length statistics are made without one, as for a type that has none. Golden `a369_range_subdiff`. A function is never to be found by its name alone.
+
+## A plan known to be wrong is an error, however its levels were planned (agent 368, cand/a368-36, 2026-12-27)
+
+Two checks of the finished plan are meant to fail the statement in every build, since its rows would be wrong in silence: a join reads a column its input doesn't return (`misplaced`), an index-only scan hasn't a column read of it (`uncovered`). On plain builds they were dropped for a statement with a
+sub-select, a UNION or a WITH, whose levels are planned as they are bound (`Step::Planned`): they went the way of the errors functions raise for an estimate, and those aren't taken there. They have their own now (`ExecCtx::bad_plan`).
+- The functions' errors stay dropped there: the levels include some 18.6 never plans (golden `a368_planned_unread`; taking them all failed 7 of its statements and CREATE VIEW). **Open**: `SELECT count(*) FROM t WHERE id < 0 AND x > boom() AND EXISTS (..)`, boom() STABLE and raising, answers 0 where 18.6 raises.
+- **Open, older**: `CREATE VIEW v AS SELECT count(*) FROM t WHERE x > boom()` raises here (a view's query without a sub-select is planned when it is made); 18.6 creates it.
+A statement with a sub-select, a UNION or a WITH is planned level by level as it is bound (`Step::Planned`), and what its planning failed with (`ExecCtx::fail_estimate`) was dropped: `SELECT count(*) FROM t WHERE id < 0 AND x > boom() AND EXISTS (..)`, boom() a STABLE function that raises, answered 0
+where 18.6 raises. The check that an index-only scan has the columns read of it (`uncovered`, paths.rs) reports the same way: on a plain build it was silent for such statements, and a missing column would have been NULL. Golden `a368_planning_errors`.

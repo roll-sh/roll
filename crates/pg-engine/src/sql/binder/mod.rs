@@ -336,7 +336,7 @@ impl Analyzed {
                 drop(_locks);
                 // (A STABLE function the planner ran for an estimate raised: the planning's
                 // error, estimate_expression_value's.)
-                if let Some(e) = ctx.take_estimate_error() {
+                if let Some(e) = ctx.take_bad_plan().or_else(|| ctx.take_estimate_error()) {
                     return Err(e);
                 }
                 ctx.compared_in_planning()?;
@@ -352,7 +352,14 @@ impl Analyzed {
             }
             // (Planned level by level while it was analyzed: a join search that was ended leaves
             // a plan nobody may keep or show.)
-            Step::Planned => ctx.check_now()?,
+            // (Nor a wrong one. An error a function raised for an estimate isn't the statement's here: 18.6 may never plan the
+            // level it was met in, a WITH query nothing reads, a sub-select folded away.)
+            Step::Planned => {
+                if let Some(e) = ctx.take_bad_plan() {
+                    return Err(e);
+                }
+                ctx.check_now()?
+            }
             Step::Select(t) => planned(&mut plan, t.lim, Some((t.pushed, t.own)))?,
             Step::Dml => {
                 planned(&mut plan, None, None)?;
@@ -1589,6 +1596,9 @@ impl<'b, 'a> Binder<'b, 'a> {
         let r = self.bind_user_body(f, args);
         let pending = std::mem::replace(&mut self.fold_err, prev).unwrap_or_default();
         let (plan, cols) = r?;
+        if let Some(e) = self.ctx.take_bad_plan() {
+            return Err(e);
+        }
         if !pending.is_empty()
             && let Some(e) = fold::first_error(&settled(&plan), &pending, self.ctx)
         {

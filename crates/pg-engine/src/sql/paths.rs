@@ -8308,7 +8308,7 @@ fn plan_level_ordered(
         && let Some(what) = uncovered(plan, needed)
     {
         debug_assert!(false, "{what}");
-        ctx.fail_estimate(|| crate::error::internal(what));
+        ctx.bad_plan(|| crate::error::internal(what));
     }
     p.removed.get()
 }
