@@ -142,11 +142,11 @@ impl<'a> Writer<'a> {
     }
 
     /// The same, with NULL in the columns that aren't wanted.
-    async fn some_again(&self, key: &[u8], wanted: impl Fn(&Type) -> bool) -> Result<Option<Row>> {
+    async fn some_again(&self, key: &[u8], wanted: impl Fn(usize) -> bool) -> Result<Option<Row>> {
         let found = self.tx.get_locked(&self.rows.indexes[0].span, key, LockMode::Exclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
         let Some(stored) = found else { return Ok(None) };
         let mut row: Row = vec![Value::Null; self.rows.types.len()];
-        let columns: Vec<usize> = (0..row.len()).filter(|c| wanted(&self.rows.types[*c])).collect();
+        let columns: Vec<usize> = (0..row.len()).filter(|c| wanted(*c)).collect();
         self.rows.decode(&stored, &columns, &mut row)?;
         Ok(Some(row))
     }
@@ -931,7 +931,7 @@ pub async fn delete(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
                 let w = Writer::new(&s.me.rows, cx);
                 // Its triggers may read all of it, and nobody else its documents.
                 let fires = s.me.fires(true, RowEvent::Delete) || s.me.fires(false, RowEvent::Delete);
-                let Some(now) = w.some_again(&key, |t| fires || t.kind != Kind::Json).await? else { continue };
+                let Some(now) = w.some_again(&key, |c| fires || s.me.rows.types[c].kind != Kind::Json || s.me.rows.table.columns[c].array().is_some()).await? else { continue };
                 old = now;
             }
             cx.fire(s.me, true, RowEvent::Delete, Some(&old), None).await?;
