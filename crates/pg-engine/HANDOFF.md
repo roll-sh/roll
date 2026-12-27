@@ -1727,6 +1727,12 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     conflicts are logged as PostgreSQL 18 logs them. The launcher looks every 0.5 s while the
     cluster has subscriptions (or for 10 s after
     subscription DDL woke it) and sleeps otherwise: no periodic work without subscriptions.
+    Shutdown (a371-20): the workers have 18.6's backend types, so a smart shutdown doesn't wait
+    for them as for clients; `Workers::end` stops them and interrupts one that waits for a lock
+    (a prepared transaction's too). On the publisher `Repl::drain` lets the walsenders send what
+    is committed and waits for the clients' confirmation, as 18.6 at most wal_sender_timeout
+    without progress; unlike 18.6 SIGINT gives up after 10 s, a second signal at once
+    (`hurry_shutdown`), and SIGQUIT ends the process during that wait too.
     Verified (agent 87, debug build, PostgreSQL 18.6 publisher): initial copy of three tables
     (PK, REPLICA IDENTITY FULL, unique), then 10,000 small transactions plus PK updates,
     TRUNCATE and FULL-identity updates, both sides identical (row counts, sums, md5 of every

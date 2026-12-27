@@ -872,11 +872,16 @@ impl Engine {
         self.refusing.store(true, Ordering::Release);
     }
 
+    /// The shutdown under way waits no longer than `within` for its walsenders' clients.
+    pub fn hurry_shutdown(&self, within: Duration) {
+        self.repl.hurry(within);
+    }
+
     pub fn refusing_connections(&self) -> bool {
         self.refusing.load(Ordering::Acquire)
     }
 
-    /// Client backends connected (not the engine's own workers).
+    /// Client backends connected (not the engine's own workers, nor walsenders).
     pub fn client_backends(&self) -> usize {
         self.backends.lock().values().filter(|b| b.activity.lock().backend_type.is_none()).count()
     }
@@ -888,7 +893,6 @@ impl Engine {
         self.backends
             .lock()
             .values()
-            .filter(|b| b.activity.lock().backend_type.is_none())
             .filter_map(|b| b.socket.as_ref().map(|(s, _)| s.clone()))
             .collect()
     }
@@ -3080,6 +3084,7 @@ impl Engine {
         // (Apply workers hold sessions: they end before the databases close.)
         self.workers.shutdown();
         self.autovacuum.shutdown();
+        self.repl.drain();
         self.repl.slots.flush();
         for b in self.backends.lock().values() {
             Self::terminate(b);

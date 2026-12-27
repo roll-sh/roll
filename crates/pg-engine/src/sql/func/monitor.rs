@@ -417,10 +417,14 @@ fn numbered_activity_rows(want: Option<i64>, c: &FnCtx) -> Vec<(i32, Vec<Value>)
             // text/state and transaction fields come from LocalPgBackendStatus.
             let current = live.iter().find(|a| a.pid == b.pid);
             let wait = current.and_then(|a| {
-                if a.state.starts_with("idle") {
+                let lock = || waits.get(&a.pid).map(|t| ("Lock", *t));
+                // (An apply worker stays idle while its session's steps run.)
+                if a.backend_type.is_some_and(|t| t.starts_with("logical replication ")) {
+                    lock().or(a.wait).or(Some(("Activity", "LogicalApplyMain")))
+                } else if a.state.starts_with("idle") {
                     Some(("Client", "ClientRead"))
                 } else {
-                    waits.get(&a.pid).map(|t| ("Lock", *t)).or(a.wait)
+                    lock().or(a.wait)
                 }
             });
             if let Some((t, e)) = wait.filter(|_| !me_now) {
@@ -440,7 +444,7 @@ fn numbered_activity_rows(want: Option<i64>, c: &FnCtx) -> Vec<(i32, Vec<Value>)
             }
             row[17] = text(b.backend_type.unwrap_or("client backend"));
             row[29] = current.and_then(|a| a.leader_pid).map_or(Value::Null, Value::Int4);
-            if b.backend_type.is_some() {
+            if b.backend_type.is_some_and(|t| t != "walsender") {
                 // (No client: address, host name and port are null.)
                 row[14] = Value::Null;
             }

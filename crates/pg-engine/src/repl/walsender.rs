@@ -20,6 +20,8 @@ pub trait Wire {
     fn flush(&mut self) -> std::io::Result<()>;
     /// A client message if one arrives within `wait` (None: none yet; an error at EOF).
     fn poll(&mut self, wait: Duration) -> std::io::Result<Option<(u8, Vec<u8>)>>;
+    /// The connection ends once what is queued has gone out.
+    fn end(&mut self);
 }
 
 /// What kind of walsender (the startup packet's `replication`).
@@ -265,8 +267,10 @@ pub fn exec(w: &mut dyn Wire, s: &mut Session, mode: Mode, cmd: Cmd, exported: &
                     "logical decoding requires a database connection",
                 ));
             }
-            stream_logical(w, s, &r, &slot, lsn, &options)?;
-            complete(w, "START_REPLICATION");
+            match stream_logical(w, s, &r, &slot, lsn, &options)? {
+                Streamed::Stopped => complete(w, "START_REPLICATION"),
+                Streamed::Drained => w.end(),
+            }
         }
         Cmd::BaseBackup => {
             prevent_in_block(s, "BASE_BACKUP")?;
@@ -438,8 +442,15 @@ fn be64(b: &[u8], at: usize) -> u64 {
     b.get(at..at + 8).map_or(0, |x| u64::from_be_bytes(x.try_into().unwrap()))
 }
 
+/// How a stream ended: the client stopped it, or the server shuts down and the client has
+/// everything (`Repl::drain`).
+enum Streamed {
+    Stopped,
+    Drained,
+}
+
 /// StartLogicalReplication and WalSndLoop(XLogSendLogical).
-fn stream_logical(w: &mut dyn Wire, s: &mut Session, r: &Arc<Repl>, slot: &str, start: u64, opts: &[(String, Option<String>)]) -> Result<()> {
+fn stream_logical(w: &mut dyn Wire, s: &mut Session, r: &Arc<Repl>, slot: &str, start: u64, opts: &[(String, Option<String>)]) -> Result<Streamed> {
     let pid = s.state.pid;
     let db = s.state.db.clone();
     let sl = r.slots.acquire(slot, pid, false, &|| Ok(()))?;
@@ -458,7 +469,7 @@ fn stream_acquired(
     sl: &super::slot::Slot,
     start: u64,
     opts: &[(String, Option<String>)],
-) -> Result<()> {
+) -> Result<Streamed> {
     let name = sl.data.name.clone();
     let Some(plugin) = sl.data.plugin.clone() else {
         return Err(Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot use physical replication slot for logical decoding"));
@@ -516,7 +527,7 @@ fn stream_acquired(
     // (What the client reported having written and flushed.)
     let mut client = (confirmed, confirmed);
     let mut keepalive_at = 0u64;
-    r.senders.lock().push(Sender { pid, state: "catchup", sent_lsn: sent, slot: name.clone(), ..Default::default() });
+    r.senders.lock().push(Sender { pid, state: "catchup", sent_lsn: sent, slot: name.clone(), timeout, ..Default::default() });
     let update = |f: &dyn Fn(&mut Sender)| {
         if let Some(x) = r.senders.lock().iter_mut().find(|x| x.pid == pid) {
             f(x);
@@ -614,7 +625,7 @@ fn stream_acquired(
                     }
                     add_stats(r, &name, &mut dec);
                     complete(w, "COPY 0");
-                    return Ok(());
+                    return Ok(Streamed::Stopped);
                 }
                 b'X' => {
                     if confirmed > saved {
@@ -641,6 +652,22 @@ fn stream_acquired(
             add_stats(r, &name, &mut dec);
             saved = confirmed;
             last_save = Instant::now();
+        }
+        // WalSndDone: the server shuts down, and nothing is committed any more.
+        if r.draining.load(std::sync::atomic::Ordering::SeqCst) && db.log.commit_count() == seen && db.log.safe_end(&r.wal) <= pos {
+            if client.1 >= sent {
+                if confirmed > saved {
+                    save(r, db, &name, confirmed);
+                }
+                add_stats(r, &name, &mut dec);
+                complete(w, "COPY 0");
+                return Ok(Streamed::Drained);
+            }
+            if last_keepalive.elapsed() >= Duration::from_millis(100) {
+                w.put(b'd', &keepalive(sent, true));
+                w.flush()?;
+                last_keepalive = Instant::now();
+            }
         }
         // Keepalives: a caught-up client learns where the WAL is, and one silent for half
         // of wal_sender_timeout is asked to reply.

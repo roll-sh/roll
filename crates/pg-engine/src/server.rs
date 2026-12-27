@@ -459,6 +459,10 @@ impl crate::repl::walsender::Wire for Conn {
         Conn::flush(self)
     }
 
+    fn end(&mut self) {
+        self.fatal = true;
+    }
+
     fn poll(&mut self, wait: std::time::Duration) -> std::io::Result<Option<(u8, Vec<u8>)>> {
         let eof = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected EOF on standby connection");
         if self.rd.buffer().is_empty() {
@@ -763,6 +767,8 @@ pub fn quit_clients(engine: &Engine) {
     // session reads no more queries.)
     let sockets = engine.client_sockets();
     for s in &sockets {
+        // (One whose client reads nothing would block here: it goes without the message.)
+        let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(20)));
         let _ = (&**s).write_all(&b);
         let _ = s.shutdown(std::net::Shutdown::Both);
     }
@@ -1180,6 +1186,9 @@ fn handle(
     }
     // InitProcess: a walsender's slot comes from the walsenders' list.
     let kind = if c.repl.is_some() { crate::txn::procs::ProcKind::WalSender } else { crate::txn::procs::ProcKind::Backend };
+    if c.repl.is_some() {
+        engine.set_activity(pid, |a| a.backend_type = Some("walsender"));
+    }
     let proc = engine.assign_proc(pid, kind);
     if let Some(s) = c.log.startup.as_mut() {
         s.ps = "authentication";

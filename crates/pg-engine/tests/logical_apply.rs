@@ -865,3 +865,56 @@ fn first_copies_beside_writers() {
     x.same("SELECT i, v, count(*) FROM bare GROUP BY 1, 2 ORDER BY 1");
     x.same("SELECT * FROM whole ORDER BY i, v");
 }
+
+/// A subscriber ends when it is told to while its subscription streams: its workers are no client
+/// sessions a smart shutdown waits for, and one that waits for a lock (a prepared transaction's,
+/// which nobody will give up) is interrupted. The next start applies what that one hadn't, once.
+#[test]
+fn a_streaming_subscriber_shuts_down() {
+    let mut x = pair();
+    x.both("CREATE TABLE t (id int PRIMARY KEY, n int)");
+    rows(&mut x.p, "INSERT INTO t SELECT g, 0 FROM generate_series(1, 10) g");
+    rows(&mut x.p, "CREATE PUBLICATION p FOR TABLE t");
+    x.subscribe("s", "p", "copy_data = true");
+    x.same("SELECT * FROM t ORDER BY id");
+    let kinds = "SELECT backend_type, count(*) FROM pg_stat_activity WHERE backend_type LIKE 'logical%apply%' GROUP BY 1";
+    wait_for(&mut x.s, kinds, &["[Text(\"logical replication apply worker\"), Int8(1)]".to_string()]);
+    assert_eq!(x._sub_engine.client_backends(), 0);
+    rows(&mut x.s, "BEGIN; UPDATE t SET n = 100 WHERE id = 1; PREPARE TRANSACTION 'g'");
+    rows(&mut x.p, "BEGIN; UPDATE t SET n = n + 1 WHERE id = 2; UPDATE t SET n = n + 1 WHERE id = 1; COMMIT");
+    wait_for(&mut x.s, "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted", &["[Int8(1)]".to_string()]);
+    let start = Instant::now();
+    x._sub_engine.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(10), "ended after {:?}", start.elapsed());
+    let Pair { _dirs: dirs, _pub_engine: publisher, _sub_engine: old, mut p, s, port: _ } = x;
+    drop((s, old));
+    let subscriber = open(dirs.1.path(), &["127.0.0.1"], &[]);
+    let mut s = subscriber.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut s, "ROLLBACK PREPARED 'g'");
+    rows(&mut p, "UPDATE t SET n = n + 1 WHERE id > 8");
+    let all = "SELECT * FROM t ORDER BY id";
+    let want = rows(&mut p, all);
+    wait_for(&mut s, all, &want);
+    drop(s);
+    subscriber.shutdown();
+    publisher.shutdown();
+}
+
+/// A publisher that shuts down sends what it committed and waits until its subscriber has it.
+#[test]
+fn a_publisher_ends_once_its_subscriber_has_everything() {
+    let mut x = pair();
+    x.both("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    rows(&mut x.p, "CREATE PUBLICATION p FOR TABLE t");
+    x.subscribe("s", "p", "copy_data = true");
+    rows(&mut x.p, "INSERT INTO t VALUES (0, 'first')");
+    x.same("SELECT * FROM t ORDER BY id");
+    assert_eq!(x._pub_engine.client_backends(), 0);
+    for i in 0..20 {
+        rows(&mut x.p, &format!("INSERT INTO t SELECT g, 'v' || g FROM generate_series({}, {}) g", i * 1000 + 1, (i + 1) * 1000));
+    }
+    let start = Instant::now();
+    x._pub_engine.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(30), "ended after {:?}", start.elapsed());
+    assert_eq!(rows(&mut x.s, "SELECT count(*), max(id) FROM t"), ["[Int8(20001), Int4(20000)]"]);
+}
