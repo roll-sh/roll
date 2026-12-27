@@ -204,9 +204,10 @@ impl Binder<'_> {
         let parsed = mysql_parser::parse(sql.as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
         walk::check_kept(parsed.height)?;
         let StatementKind::Do(list) = &parsed.statement.kind else { return Err(Error::new(1033, "Incorrect information in the catalog: an expression").into()) };
-        let (locals, text) = (self.settings.locals.take(), std::mem::replace(&mut self.settings.text, (&[], 0)));
+        // (Nor does a view that is being made note its names: places in this text are others in its own.)
+        let (locals, text, resolved) = (self.settings.locals.take(), std::mem::replace(&mut self.settings.text, (&[], 0)), self.resolved.take());
         let bound = self.during(clause, Phase::Input, |b| b.expr(&list[0]));
-        (self.settings.locals, self.settings.text) = (locals, text);
+        (self.settings.locals, self.settings.text, self.resolved) = (locals, text, resolved);
         bound
     }
 }
