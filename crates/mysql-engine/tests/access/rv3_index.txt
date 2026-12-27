@@ -1,0 +1,127 @@
+# Functional indexes and ALTER TABLE: whose rights they ask for, and what their errors show.
+root: create database app
+root: create database mine
+root: create table app.t (id int primary key, a varchar(20), secret varchar(20), key f ((concat(a, secret))))
+root: insert into app.t values (1, 'x', 'red'), (2, 'y', 'blue')
+root: create table app.g (id int primary key, a varchar(20), secret varchar(20), both_ varchar(50) as (concat(a, secret)) stored, key f (both_))
+root: insert into app.g (id, a, secret) values (1, 'x', 'red')
+root: create user u, ix, al, wr
+root: grant select (id, a) on app.t to u
+root: grant select (id, a) on app.g to u
+root: grant all on mine.* to u
+u: select concat(a, secret) from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select id from app.t where concat(a, secret) = 'xred'
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: create procedure mine.p(secret varchar(20)) sql security invoker select id, concat(a, secret) as c from app.t order by id
+u: call mine.p('mine')
+  | 1 | xmine
+  | 2 | ymine
+u: create procedure mine.q(secret varchar(20)) sql security invoker select id from app.t where concat(a, secret) = 'xred'
+u: call mine.q('mine')
+u: create procedure mine.r(secret varchar(20)) sql security invoker select id, concat(a, secret) as c from app.g order by id
+u: call mine.r('mine')
+  | 1 | xmine
+root: create procedure mine.s(secret varchar(20)) select id, concat(a, secret) as c from app.t order by id
+root: call mine.s('mine')
+  | 1 | xmine
+  | 2 | ymine
+root: create table app.n (id int primary key, v varchar(20), w varchar(20))
+root: insert into app.n values (1, 'pin 4711', 'same'), (2, 'pin 4712', 'same')
+ix: create index i on app.n ((lower(v)))
+  ! 1142 42000 INDEX command denied to user 'ix'@'localhost' for table 'n'
+root: grant index on app.n to ix
+ix: select * from app.n
+  ! 1142 42000 SELECT command denied to user 'ix'@'localhost' for table 'n'
+ix: create index i1 on app.n ((cast(v as signed)))
+  ! 3751 01000 Data truncated for functional index 'i1' at row 1
+ix: create unique index i2 on app.n (w)
+  ! 1062 23000 Duplicate entry 'same' for key 'n.i2'
+ix: create unique index i3 on app.n ((concat(w, '!')))
+  ! 1062 23000 Duplicate entry 'same!' for key 'n.i3'
+ix: create unique index i4 on app.n ((left(v, 3)))
+  ! 1062 23000 Duplicate entry 'pin' for key 'n.i4'
+ix: create index i5 on app.n ((cast(v as date)))
+  ! 3751 01000 Data truncated for functional index 'i5' at row 1
+ix: create index i6 on app.n ((nosuch + 1))
+  ! 1054 42S22 Unknown column 'nosuch' in 'functional index'
+ix: create index i7 on app.n ((mine.one(v)))
+  ! 3758 HY000 Expression of functional index 'i7' contains a disallowed function.
+ix: create index i8 on app.n (((select secret from app.t limit 1)))
+  ! 1142 42000 SELECT command denied to user 'ix'@'localhost' for table 't'
+ix: create index i9 on app.n (((select max(x) from app.nosuch)))
+  ! 1142 42000 SELECT command denied to user 'ix'@'localhost' for table 'nosuch'
+ix: create index i10 on app.n (((select max(nosuch) from app.t)))
+  ! 1142 42000 SELECT command denied to user 'ix'@'localhost' for table 't'
+ix: create index i11 on app.n (((select max(x) from nosuch.t)))
+  ! 1142 42000 SELECT command denied to user 'ix'@'localhost' for table 't'
+ix: create index i12 on app.n ((concat(v, current_user())))
+  ! 3758 HY000 Expression of functional index 'i12' contains a disallowed function.
+ix: create index i13 on app.n ((concat(v, @x)))
+  ! 3772 HY000 Default value expression of column 'i13' cannot refer user or system variables.
+ix: alter table app.n add index i14 ((lower(v)))
+  ! 1142 42000 ALTER command denied to user 'ix'@'localhost' for table 'n'
+root: grant alter on app.n to al
+al: alter table app.n modify v int
+  ! 1366 HY000 Incorrect integer value: 'pin 4711' for column 'v' at row 1
+al: alter table app.n modify v varchar(3)
+  ! 1265 01000 Data truncated for column 'v' at row 1
+al: alter table app.n add unique u1 (w)
+  ! 1062 23000 Duplicate entry 'same' for key 'n.u1'
+al: alter table app.n add unique u2 ((concat(w, '?')))
+  ! 1062 23000 Duplicate entry 'same?' for key 'n.u2'
+al: alter table app.n add c int as (cast(v as signed)) stored
+  ! 1292 22007 Truncated incorrect INTEGER value: 'pin 4711'
+al: alter table app.n add check (v = 'x')
+  ! 3819 HY000 Check constraint 'n_chk_1' is violated.
+al: alter table app.n add foreign key (id) references app.t (id)
+  ! 1142 42000 REFERENCES command denied to user 'al'@'localhost' for table 'app.t'
+al: alter table app.n rename to app.other
+  ! 1142 42000 DROP command denied to user 'al'@'localhost' for table 'n'
+al: alter table app.n modify v varchar(30), algorithm = copy, lock = shared
+al: create index i on app.n (v)
+  ! 1142 42000 INDEX command denied to user 'al'@'localhost' for table 'n'
+root: create table app.par (id int primary key, x int)
+root: create table app.hidden_kid (id int, constraint fk_kid foreign key (id) references app.par (id))
+root: grant alter on app.par to al
+al: alter table app.par drop column id
+  ! 1829 HY000 Cannot drop column 'id': needed in a foreign key constraint 'fk_kid' of table 'hidden_kid'
+al: alter table app.par modify id bigint
+  ! 3780 HY000 Referencing column 'id' and referenced column 'id' in foreign key constraint 'fk_kid' are incompatible.
+root: create unique index fx on app.t ((concat(a, '-', secret)))
+root: grant insert on app.t to wr
+wr: insert into app.t values (3, 'x', 'red')
+  ! 1062 23000 Duplicate entry 'x-red' for key 't.fx'
+root: create table app.w (id int primary key, v varchar(20), key fw ((cast(v as signed))))
+root: grant insert on app.w to wr
+wr: insert into app.w values (1, 'abc')
+  ! 3751 01000 Data truncated for functional index 'fw' at row 1
+u: show index from app.t
+  | t | 0 | PRIMARY | 1 | id | A | 2 | NULL | NULL |  | BTREE |  |  | YES | NULL
+  | t | 0 | fx | 1 | NULL | A | 2 | NULL | NULL | YES | BTREE |  |  | YES | concat(`a`,_utf8mb4\'-\',`secret`)
+  | t | 1 | f | 1 | NULL | A | 2 | NULL | NULL | YES | BTREE |  |  | YES | concat(`a`,`secret`)
+u: select index_name, column_name, expression from information_schema.statistics where table_schema = 'app' and table_name = 't' order by 1
+  | f | NULL | concat(`a`,`secret`)
+  | fx | NULL | concat(`a`,_utf8mb4\'-\',`secret`)
+  | PRIMARY | id | NULL
+u: select constraint_name, column_name from information_schema.key_column_usage where table_schema = 'app' and table_name = 't' order by 1, 2
+  | PRIMARY | id
+root: select constraint_name, column_name from information_schema.key_column_usage where table_schema = 'app' and table_name = 't' order by 1, 2
+  | PRIMARY | id
+root: create table app.all3 (id int primary key, a int, key f ((a + 1)))
+root: insert into app.all3 values (1, 2)
+root: grant select (id, a) on app.all3 to u
+u: select * from app.all3
+  ! 1142 42000 SELECT command denied to user 'u'@'localhost' for table 'all3'
+u: select all3.* from app.all3
+  ! 1142 42000 SELECT command denied to user 'u'@'localhost' for table 'all3'
+u: select * from app.all3 natural join (select 1 as id) x
+  ! 1142 42000 SELECT command denied to user 'u'@'localhost' for table 'all3'
+u: alter table mine.nothing add c int default ((select max(secret) from app.n))
+  ! 3769 HY000 Default value expression of column 'c' contains a disallowed function.
+u: create table mine.d1 (a int default ((select max(nosuch) from app.n)))
+  ! 3769 HY000 Default value expression of column 'a' contains a disallowed function.
+u: create table mine.d2 (a int default ((select max(v) from app.n)))
+  ! 3769 HY000 Default value expression of column 'a' contains a disallowed function.
+u: create table mine.d3 (a int default ((select max(v) from app.nosuch)))
+  ! 3769 HY000 Default value expression of column 'a' contains a disallowed function.

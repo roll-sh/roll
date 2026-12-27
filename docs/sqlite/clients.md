@@ -22,6 +22,8 @@ What holds for all of them:
   stream isn't there any more.
 - **A connection that nobody used for 10 seconds** goes on as if nothing had happened, unless something was open or set on it: a
   transaction, a temporary table, a setting (`PRAGMA foreign_keys = OFF`). That's an error then, never a connection without it.
+- **An error for `BEGIN` means a new connection**, also if it's the network's. If only the answer was lost, some clients go on as
+  before it, and what follows runs outside the transaction.
 - **No embedded replicas**: a client that keeps a copy of the database in a file and syncs it (`syncUrl` in JavaScript,
   `sync_url` or `turso.sync` in Python) needs a protocol that roll doesn't have. Connect to the URL itself. For a copy to read
   from, `GET /v1/sqlite/databases/{id}/dump` answers with a SQLite file.
