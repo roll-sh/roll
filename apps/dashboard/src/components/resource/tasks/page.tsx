@@ -8,7 +8,7 @@ import { refusal } from "../doing";
 import { ResourcePage } from "../head";
 import { hearing } from "../heard";
 import type { Action, KindPage, PageProps } from "../page";
-import { noRole } from "../people";
+import { OnlyRoll } from "../people";
 import { Heard, Lost, Say } from "../states";
 import { baseOf, OpenTasks, tasksAhead, useDays, useFunctions, useLatest, useSchedules, useTasks, type Tasks } from "./data";
 import { Events, OneEvent } from "./events";
@@ -31,7 +31,7 @@ import "./tasks.css";
 /** What an address opens next to its place. */
 const ones: Readonly<Partial<Record<string, typeof OneRun>>> = { runs: OneRun, functions: OneFunction, schedules: OneSchedule, events: OneEvent, messages: OneMessage };
 
-function Page({ card, project }: PageProps) {
+function Page({ card }: PageProps) {
   const { asked, go } = usePageAddress();
   const base = baseOf(card.ref);
   const functions = useFunctions(base);
@@ -75,7 +75,7 @@ function Page({ card, project }: PageProps) {
   const look = fns && lookOf(fns);
   // Only whoever runs this roll gets an answer from it.
   if ((functions.error instanceof ApiError && functions.error.status === 401) || notOpen(functions.error))
-    return <ResourcePage state="Not open to you" tone="quiet" places={{ overview: <Say title={`You can't open ${card.ref === "default" ? "Tasks" : card.name}`}>Only the people who run this roll can open this one.{noRole(project)}</Say> }} />;
+    return <ResourcePage state="Not open to you" tone="quiet" places={{ overview: <Say title={`You can't open ${card.ref === "default" ? "Tasks" : card.name}`}><OnlyRoll /></Say> }} />;
   const page = (
     <ResourcePage
       where={whereOf(base)}

@@ -77,12 +77,16 @@ pub(crate) fn observed(code: &Code, repo_id: &str, sha: Option<String>) {
 ///
 /// This can replace someone's commits: a change made from a branch pushed to GitHub keeps that
 /// branch's name, so a commit pushed there that roll hasn't brought in yet is replaced by the
-/// change's head. It's never the default branch, and a change that has its pull request already
-/// never gets here.
+/// change's head. It's never the default branch, roll's (the caller's) or the one GitHub's HEAD
+/// names, and a change that has its pull request already never gets here.
 pub(crate) async fn push_branch(code: &Code, repo: &str, branch: &str, to: &str) -> Result<(), (bool, String)> {
     let hub = code.github_hub().ok_or((false, "the GitHub App isn't configured".to_string()))?;
     let name = format!("refs/heads/{branch}");
     let ep = endpoint(code, hub, repo).await.map_err(|e| (true, e))?;
+    let there = hub.git.ls_refs(&ep.url, ep.creds.as_ref()).await.map_err(|e| (true, e.to_string()))?;
+    if there.head.as_deref() == Some(name.as_str()) {
+        return Err((false, format!("{branch} is the default branch on GitHub: nothing is pushed over it")));
+    }
     match push(code, &hub.git, &ep, repo, &name, None, to).await {
         Ok(()) => Ok(()),
         // The branch is there already: again over where it is.

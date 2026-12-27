@@ -606,7 +606,7 @@ impl Ddl<'_, '_> {
             DataType::Multirange(rt) => (true, DataType::Range(rt.clone())),
             _ => (false, atttype.clone()),
         };
-        let (eq_opr, lt_opr) = type_ops(&atttype);
+        let (eq_opr, lt_opr) = type_ops(&self.cat, &atttype);
         if matches!(atttype, DataType::TsVector) {
             coll = 100;
         }
@@ -622,7 +622,7 @@ impl Ddl<'_, '_> {
                 _ => None,
             };
             match et.map(|t| {
-                let eq = type_ops(&t).0;
+                let eq = type_ops(&self.cat, &t).0;
                 (t, eq)
             }) {
                 Some((t, eq)) if eq != 0 => elem = Some((t, eq)),
@@ -987,9 +987,14 @@ pub(crate) fn relation_lock_rows(ctx: &ExecCtx) -> Vec<Vec<Value>> {
     // The cluster's locks: this database's, then the other open ones' (a closed database
     // has no sessions).
     let others = ctx.sess.cluster.opened_databases();
-    let locks: Vec<_> = ctx.sess.db.locks.snapshot().into_iter().chain(
+    let mut locks: Vec<_> = ctx.sess.db.locks.snapshot().into_iter().chain(
         others.iter().filter(|d| !Arc::ptr_eq(d, &ctx.sess.db)).flat_map(|d| d.locks.snapshot()),
     ).collect();
+    // (A lock on a role that is in several databases' managers is one lock: waited for, if it is in
+    // one of them.)
+    use crate::txn::sharedlocks::elsewhere;
+    let waits: Vec<_> = locks.iter().filter(|l| elsewhere(l.owner) && !l.granted).map(|l| (l.tag.clone(), l.pid, l.mode)).collect();
+    locks.retain(|l| if elsewhere(l.owner) { !l.granted } else { !l.granted || !waits.iter().any(|w| (&w.0, w.1, w.2) == (&l.tag, l.pid, l.mode)) });
     // A virtual transaction id's lock is a fast-path one until another backend waits for it
     // (VirtualXactLock moves it to the main table).
     let waited: std::collections::HashSet<u64> = locks

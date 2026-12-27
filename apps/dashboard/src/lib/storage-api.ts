@@ -4,6 +4,7 @@
  * Times are Unix milliseconds. Contract: docs/storage/architecture.md.
  */
 
+import { sourceOf } from "./own-stars";
 import { apiUrl, ROLL_API } from "./roll-api";
 import { agoMs as since } from "./time";
 import { bucketPath as bucket, bucketsApi } from "./storage-buckets";
@@ -1575,6 +1576,7 @@ export function devApiSnippet(client: DevApiClient, endpoint: string, anonKey: s
     const cdn = cdnEndpoint?.replace(/\/storage\/v1\/?$/, "");
     const create = cdn ? `createClient('${endpoint}', '${anonKey}', { cdnUrl: '${cdn}' })` : `createClient('${endpoint}', '${anonKey}')`;
     return [
+      `// Not published yet, install it from ${sourceOf("packages/storage")}`,
       "import { createClient } from '@roll/storage'",
       "",
       `const storage = ${create}`,

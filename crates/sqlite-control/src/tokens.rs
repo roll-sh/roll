@@ -149,10 +149,10 @@ impl Tokens {
         &self.catalog
     }
 
-    /// Whether the token opens database `db` still, as [`Tokens::check`] found.
-    pub fn opens(&self, secret: &str, db: &str) -> Result<bool> {
-        let sql = "SELECT 1 FROM tokens t JOIN databases d ON d.id = t.db_id WHERE t.hash = ?1 AND t.db_id = ?2 AND (t.expires_ms IS NULL OR t.expires_ms > ?3) AND d.deleted_ms IS NULL";
-        Ok(self.catalog.sql().query_row(sql, params![hash(secret), db, now_ms()], |r| r.get::<_, i64>(0)).optional()?.is_some())
+    /// If the token opens database `db` still, as [`Tokens::check`] found: where that one's data is now ([`Database::tenant`]).
+    pub fn opens(&self, secret: &str, db: &str) -> Result<Option<String>> {
+        let sql = "SELECT d.tenant FROM tokens t JOIN databases d ON d.id = t.db_id WHERE t.hash = ?1 AND t.db_id = ?2 AND (t.expires_ms IS NULL OR t.expires_ms > ?3) AND d.deleted_ms IS NULL";
+        Ok(self.catalog.sql().query_row(sql, params![hash(secret), db, now_ms()], |r| r.get(0)).optional()?)
     }
 
     pub fn list(&self, db: &str) -> Result<Vec<Token>> {

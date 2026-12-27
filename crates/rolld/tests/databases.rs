@@ -100,6 +100,57 @@ async fn a_killed_rolld_has_everything_it_acknowledged() {
     assert_eq!(rolld.api(Method::POST, agent, &format!("/v1/sqlite/databases/{id}/tokens"), json!({})).await.0, StatusCode::FORBIDDEN);
 }
 
+/// A database that moves to another project leaves the logins its old one made for it behind
+/// (docs/secrets.md, "When a resource moves"): the token and the user roll secrets made there stop,
+/// and one made by hand goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_that_moves_leaves_its_old_projects_logins_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let rolld = start(home.path()).await;
+    let ask = async |method: Method, path: String, body: Value| {
+        let (status, v) = rolld.api(method, ADMIN, &path, body).await;
+        assert!(status.is_success(), "{path}: {status} {v}\n{}", rolld.started.tail());
+        v
+    };
+    let mut projects = Vec::new();
+    for name in ["shop", "archive"] {
+        projects.push(ask(Method::POST, "/v1/workspace/projects".into(), json!({ "name": name })).await["id"].as_str().unwrap().to_string());
+    }
+    let mut made = Vec::new();
+    let mut ops = Vec::new();
+    for (kind, key, field) in [("sqlite", "DATABASE_AUTH_TOKEN", "token"), ("mysql", "DATABASE_URL", "url")] {
+        let d = ask(Method::POST, format!("/v1/{kind}/databases"), json!({ "name": "shop" })).await;
+        let id = d["id"].as_str().unwrap().to_string();
+        ask(Method::PUT, format!("/v1/workspace/projects/{}/resources/{kind}/{id}", projects[0]), json!({ "x": 0, "y": 0 })).await;
+        ask(Method::PUT, format!("/v1/workspace/projects/{}/homes/{kind}/{id}", projects[0]), Value::Null).await;
+        ops.push(json!({ "op": "set", "key": key, "link": { "kind": kind, "ref": id, "field": field, "mode": "managed" } }));
+        made.push(d);
+    }
+    let environment = format!("/v1/secrets/projects/{}/environments/production", projects[0]);
+    ask(Method::POST, format!("{environment}/changes"), json!({ "ops": ops })).await;
+    let values = ask(Method::GET, format!("{environment}/values?path=/"), Value::Null).await["values"].clone();
+    let (token, url) = (values["DATABASE_AUTH_TOKEN"].as_str().unwrap(), values["DATABASE_URL"].as_str().unwrap());
+    let opens = async |token: &str| rolld.ask(format!("{}/query", rolld.data), Method::POST, token, json!({ "sql": "SELECT 1" })).await.0;
+    assert_eq!(opens(token).await, StatusCode::OK);
+    mysql_async::Conn::from_url(url).await.unwrap();
+
+    for (kind, d) in [("sqlite", &made[0]), ("mysql", &made[1])] {
+        ask(Method::PUT, format!("/v1/workspace/projects/{}/homes/{kind}/{}", projects[1], d["id"].as_str().unwrap()), Value::Null).await;
+    }
+    // The move ends them right after its answer.
+    let mut ended = (false, false);
+    for _ in 0..200 {
+        ended = (opens(token).await == StatusCode::UNAUTHORIZED, mysql_async::Conn::from_url(url).await.is_err());
+        if ended == (true, true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(ended, (true, true), "the old project's logins still open them\n{}", rolld.started.tail());
+    assert_eq!(opens(made[0]["auth"]["token"].as_str().unwrap()).await, StatusCode::OK, "one made by hand is the database's own");
+    mysql_async::Conn::from_url(made[1]["user"]["url"].as_str().unwrap()).await.unwrap();
+}
+
 /// Neither is released: a node that wasn't told to run them has nothing of them, behind the edge
 /// either. No port, no file, no name in a certificate (public logs would show it), and no route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

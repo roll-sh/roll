@@ -23,6 +23,8 @@
 //! division by zero, a failing library call — bails out, and the document is run through the
 //! interpreter, which produces the result or the exact error.
 
+use std::cell::Cell;
+
 use crate::ast::Op;
 use crate::contexts::ContextDef;
 use crate::ir::{Cast, Const, DefOp, Place, Prim, TExpr, TStmt, TK};
@@ -30,6 +32,14 @@ use crate::lookup::{registry, MethodId};
 use crate::types::{cls, Ty};
 use crate::value::Value;
 use crate::vm::Vm;
+
+/// How deep a plan's closures may nest: an expression holds its operands, a statement the ones
+/// after it. They run (and are dropped) on the host's stack, one call per level; a deeper script
+/// is the interpreter's.
+const MAX_DEPTH: u32 = 256;
+/// How many nodes a specialization may visit (a branch under a conversion is visited more than
+/// once).
+const MAX_VISITS: u32 = 4096;
 
 /// A script reduced to fast-path statements: declarations of locals, `if`/`else` and
 /// `return`s of expressions.
@@ -195,6 +205,7 @@ pub fn plan(exec: &crate::ir::TFunction, def: &ContextDef) -> Option<Plan> {
         doc: def.var_index("doc").map(|i| i as u32),
         first_local: def.vars.len() as u32,
         locals: exec.local_tys.clone(),
+        depth: Cell::new(0),
     };
     let body = stmts(&exec.body, &vars)?;
     if void {
@@ -255,7 +266,10 @@ fn returns(b: &[FStmt]) -> bool {
 
 fn stmts(ss: &[TStmt], v: &Vars) -> Option<Vec<FStmt>> {
     let mut out = Vec::with_capacity(ss.len());
+    let depth = v.depth.get();
     for st in ss {
+        // not left before the block ends: each statement runs the ones after it
+        v.deeper()?;
         let next = match st {
             TStmt::Decl { slot, init: Some(e), .. } if *slot >= v.first_local && operand(v.locals[*slot as usize]).is_some() => FStmt::Decl { slot: *slot, init: expr(e, v)? },
             TStmt::If { c, then, els } => FStmt::If { c: expr(c, v)?, then: stmts(then, v)?, els: match els {
@@ -289,6 +303,7 @@ fn stmts(ss: &[TStmt], v: &Vars) -> Option<Vec<FStmt>> {
         };
         out.push(next);
     }
+    v.depth.set(depth);
     Some(out)
 }
 
@@ -334,6 +349,20 @@ struct Vars {
     /// Slots below are context variables.
     first_local: u32,
     locals: Vec<Ty>,
+    /// How many levels enclose the code being reduced.
+    depth: Cell<u32>,
+}
+
+impl Vars {
+    /// Enters a level and returns the one it was entered from; `None` past [`MAX_DEPTH`].
+    fn deeper(&self) -> Option<u32> {
+        let depth = self.depth.get();
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth.set(depth + 1);
+        Some(depth)
+    }
 }
 
 /// `doc['f']` with a literal field name.
@@ -462,6 +491,13 @@ fn operand(t: Ty) -> Option<Option<Prim>> {
 }
 
 fn expr(e: &TExpr, v: &Vars) -> Option<FExpr> {
+    let depth = v.deeper()?;
+    let out = expr_here(e, v);
+    v.depth.set(depth);
+    out
+}
+
+fn expr_here(e: &TExpr, v: &Vars) -> Option<FExpr> {
     let b = |x: &TExpr| expr(x, v).map(Box::new);
     Some(match &e.k {
         TK::Const(c) => match c {
@@ -783,6 +819,8 @@ struct Spec<'p> {
     doc_fields: &'p [Box<str>],
     /// The specialized type of each local slot declared so far (in program order).
     locals: std::cell::RefCell<Vec<Option<Prim>>>,
+    /// What is left of [`MAX_VISITS`].
+    visits: Cell<u32>,
 }
 
 /// A compiled statement: `Some` when it returned.
@@ -800,8 +838,18 @@ pub enum Ret {
 }
 
 impl Spec<'_> {
+    /// Counts a visit; `None` when the visits or this stack are used up.
+    fn visit(&self) -> Option<()> {
+        if crate::guard::stack_exhausted() {
+            return None;
+        }
+        self.visits.set(self.visits.get().checked_sub(1)?);
+        Some(())
+    }
+
     fn node(&self, e: &FExpr, vm: &mut Vm) -> Option<Typed> {
         use Typed::*;
+        self.visit()?;
         Some(match e {
             FExpr::Int(x) => constant(&Value::Int(*x))?,
             FExpr::Long(x) => constant(&Value::Long(*x))?,
@@ -1456,6 +1504,7 @@ impl Spec<'_> {
         let Some((first, rest)) = body.split_first() else {
             return Some(Box::new(|_| Ok(None)));
         };
+        self.visit()?;
         Some(match first {
             FStmt::Decl { slot, init } => {
                 let t = self.node(init, vm)?;
@@ -1636,7 +1685,7 @@ impl Compiled {
 /// document); `None` when some value is not of a supported type.
 pub fn specialize(plan: &Plan, params: Option<&Value>, ret: Ty, vm: &mut Vm) -> Option<Compiled> {
     let prog = vm.prog;
-    let spec = Spec { params, doc_fields: &prog.doc_fields, locals: std::cell::RefCell::new(Vec::new()) };
+    let spec = Spec { params, doc_fields: &prog.doc_fields, locals: std::cell::RefCell::new(Vec::new()), visits: Cell::new(MAX_VISITS) };
     let void = ret == Ty::VOID;
     let ret = if void {
         Some(Prim::Bool)

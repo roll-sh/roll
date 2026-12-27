@@ -662,8 +662,19 @@ async fn access_approvals_are_decided_from_slack() {
         title: "ci wants to delete postgres prj_x".into(),
         detail: "DELETE /v1/projects/{id}".into(),
         destructive: true,
+        partial: true,
         decided: None,
     };
+    // One that can't show what it does has no yes on it, nor one Slack or Discord would cut.
+    let detail = std::mem::replace(&mut card.detail, "a".repeat(3000));
+    for partial in [false, true] {
+        card.partial = partial;
+        w.a.code.post_access_card(&install, "C9", &card).await.unwrap();
+        let posted = w.mock.calls_to("chat.postMessage").last().unwrap().to_string();
+        assert!(posted.contains("x:apr_abcdefghijklmnop:n") && !posted.contains("x:apr_abcdefghijklmnop:y"), "{posted}");
+        card.detail = detail.clone();
+    }
+    card.partial = false;
     let ts = w.a.code.post_access_card(&install, "C9", &card).await.unwrap();
     let posted = w.mock.calls_to("chat.postMessage");
     let approve = posted.last().unwrap()["blocks"]

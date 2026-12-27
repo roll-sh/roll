@@ -42,10 +42,12 @@ export function decisionWords(d: CheckDecision | Run["decision"], opts: { retrie
           detail: isRun && d.retry_of !== null ? `It failed in run ${d.retry_of} and its history says it's flaky, so it ran once more.` : "It failed, its history says it's flaky, and it ran once more.",
           fromRun: null,
         };
-      return { label: "ran", detail: bare(reason, "run"), fromRun: null };
+      return { label: !isRun && d.audit ? "ran to test roll's answer" : "ran", detail: bare(reason, "run"), fromRun: null };
     case "skipped":
       return { label: "skipped", detail: bare(reason, "skipped"), fromRun };
     case "reused":
+      // No file its run used changed (docs/code/proofs.md).
+      if (/^still valid:/i.test(reason)) return { label: "still valid", detail: bare(reason, "still valid"), fromRun };
       return { label: fromRun !== null ? `reused from run ${fromRun}` : "reused a pass", detail: bare(reason, "reused"), fromRun };
     case "tested_tree":
       return { label: fromRun !== null ? `same tree passed in run ${fromRun}` : "same tree already passed", detail: bare(reason, "tested_tree"), fromRun };
@@ -125,16 +127,6 @@ export function formatNanos(nanos: number): string {
   return `$${usd.toFixed(digits).replace(/0+$/, "")}`;
 }
 
-/** "$0.0045 + 20% $0.0009 = $0.0054": the provider's cost, roll's markup, the price. */
-export function moneyLine(m: Money, markupPercent?: number): { cost: string; markup: string; price: string; pct: string } {
-  return {
-    cost: formatNanos(m.cost_nanos),
-    markup: formatNanos(m.markup_nanos),
-    price: formatNanos(m.price_nanos),
-    pct: markupPercent !== undefined ? `${markupPercent}%` : m.cost_nanos > 0 ? `${Math.round((m.markup_nanos / m.cost_nanos) * 100)}%` : "",
-  };
-}
-
 /** A run that was free because its runner has no rates set (docs/code/ci-runs.md, "Metering"). */
 export const noRates = (r: Pick<Run, "cost">) => r.cost?.free_kind === "no_rates";
 
@@ -173,14 +165,15 @@ export function actionRefusal(e: unknown, action: "cancel" | "rerun"): string | 
 }
 
 export const STATUSES: RunStatus[] = ["queued", "running", "success", "failure", "skipped", "cancelled"];
-export const STAGES: RunStage[] = ["change", "queue", "main", "probe"];
-export const STAGE_LABEL: Record<RunStage, string> = { change: "change", queue: "merge queue", main: "default branch", probe: "probe" };
+export const STAGES: RunStage[] = ["change", "queue", "main", "probe", "look"];
+export const STAGE_LABEL: Record<RunStage, string> = { change: "change", queue: "merge queue", main: "default branch", probe: "probe", look: "second look" };
 
 /** What a run was for, in a few words: "change #12", "merge queue: #3, #4", "default branch". */
 export function runFor(r: Pick<Run, "stage" | "change" | "changes">): string {
   const nums = r.changes.map((n) => `#${n}`).join(", ");
   if (r.stage === "change") return r.change?.number ? `change #${r.change.number}` : nums ? `change ${nums}` : "a change";
   if (r.stage === "queue") return nums ? `merge queue: ${nums}` : "merge queue";
+  if (r.stage === "look") return nums ? `second look at ${nums}` : "a second look";
   if (r.stage === "main") return nums ? `default branch after ${nums}` : "default branch";
   return "probe of the base";
 }

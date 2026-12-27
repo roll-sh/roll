@@ -10,6 +10,10 @@
 #
 #   curl -fsSL https://roll.sh/install.sh | sh -s -- --with-rolld
 #
+# A new release has the CLI first and rolld some time later, since rolld takes longer to build:
+# until it's there, `--with-rolld` installs nothing and names the newest release before it that has
+# both.
+#
 # Given an install code from "Connect your computer" in the dashboard (`rli_…`, good once for 15
 # minutes), it also connects this computer to roll and keeps the agent running in the background:
 # it exchanges the code for this machine's token (`roll agent login`, kept in
@@ -17,6 +21,9 @@
 # login and after a crash (`roll agent service install`: launchd on macOS, systemd on Linux; no sudo):
 #
 #   curl -fsSL https://roll.sh/install.sh | sh -s -- rli_… --api https://your-roll
+#
+# Run again, it updates roll to the newest release. An agent that's running keeps the roll it
+# started with until it restarts, and this script says how: it never stops somebody's work.
 #
 # Settings (environment):
 #   ROLL_VERSION        a release tag (`cli-v0.2.0`) or version (`0.2.0`); default: the newest cli-v* release
@@ -33,7 +40,7 @@
 #                       to check it when it isn't; attestation: refuse to install without that
 #                       check; checksum: SHA256SUMS only
 #
-# SHA256SUMS comes from the same release as the downloads, so it catches a broken download, not a
+# SHA256SUMS (rolld's: SHA256SUMS.rolld) comes from the same release as the downloads, so it catches a broken download, not a
 # replaced release. The attestation does: the release workflow signs one for every asset with its
 # own GitHub identity, and GitHub keeps it outside the release.
 set -eu
@@ -124,6 +131,7 @@ releases() { # url → lines
          $1 == "prerelease" { if (t == "" || p != "") bad = 1; p = $2; next }
          END { flush(); if (bad) exit 3 }'
 }
+list=
 if [ -z "$tag" ]; then
   list=$(releases "$API") || die "couldn't list the releases of $REPO"
   tag=$(printf '%s\n' "$list" | awk '$1 ~ /^cli-v/ && $2 == "false" && $3 == "false" { print $1; exit }')
@@ -140,6 +148,47 @@ bins=roll
 [ "$rolld" = 0 ] || bins="roll rolld"
 say "installing $tag ($bins) for $target into $DIR"
 fetch "$RELEASES/download/$tag/SHA256SUMS" "$tmp/SHA256SUMS" || die "couldn't download the checksums of $tag"
+
+# The checksum a file of them has for an asset, if it lists it.
+listed() { # sums file, asset → sha256
+  awk -v f="$2" '$2 == f || $2 == "*" f { print $1 }' "$1"
+}
+# Whether a file that couldn't be fetched isn't there, rather than out of reach.
+gone() { # url
+  case "$1" in file://*) [ ! -e "${1#file://}" ]; return ;; esac
+  if command -v curl >/dev/null 2>&1; then
+    [ "$(curl -sL -o /dev/null -w '%{http_code}' "$1" 2>/dev/null)" = 404 ]
+  else
+    wget -S --spider "$1" 2>&1 | grep -q ' 404 '
+  fi
+}
+# A release's checksums of rolld for this machine: 0 with them in the file, 1 when the release has
+# no rolld (yet), 2 when that can't be told. They're in SHA256SUMS.rolld, which the release gets
+# last, once everything it lists is there; in cli-v0.0.1, in SHA256SUMS.
+rolld_sums() { # tag, file
+  for f in SHA256SUMS.rolld SHA256SUMS; do
+    if fetch "$RELEASES/download/$1/$f" "$2" 2>/dev/null; then
+      [ -z "$(listed "$2" "rolld-$target.tar.gz")" ] || return 0
+    elif ! gone "$RELEASES/download/$1/$f"; then
+      return 2
+    fi
+  done
+  return 1
+}
+if [ "$rolld" = 1 ]; then
+  has=0
+  rolld_sums "$tag" "$tmp/SHA256SUMS.rolld" || has=$?
+  [ "$has" != 2 ] || die "couldn't download the checksums of $tag's rolld"
+  if [ "$has" = 1 ]; then
+    # The releases before it, newest first; a few are enough.
+    for older in $(printf '%s\n' "$list" | awk -v t="$tag" 'seen && $1 ~ /^cli-v/ && $2 == "false" && $3 == "false" { print $1; if (++n == 5) exit } $1 == t { seen = 1 }'); do
+      if rolld_sums "$older" "$tmp/older"; then
+        die "$tag's rolld is still being built, so nothing was installed. Try again later, or take roll and rolld of $older, the newest release before it that has both: curl -fsSL https://roll.sh/install.sh | ROLL_VERSION=$older sh -s -- --with-rolld"
+      fi
+    done
+    die "$tag's rolld is still being built, so nothing was installed. Try again later, or run this without --with-rolld for the CLI alone"
+  fi
+fi
 
 # Checks a download's build provenance: made by release-cli.yml in roll-sh/roll, from this very
 # tag (so an older genuine build re-uploaded under a newer tag fails), on GitHub's runners. Only for
@@ -160,12 +209,12 @@ attest() {
   fi
 }
 
-# Downloads `<bin>-<target>.tar.gz`, checks it against SHA256SUMS and unpacks its one binary into
+# Downloads `<bin>-<target>.tar.gz`, checks it against its checksum file and unpacks its one binary into
 # $tmp/<bin>/. Every download is checked before anything is installed.
-unpack() {
+unpack() { # bin, sums file
   asset=$1-$target.tar.gz
-  want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS")
-  [ -n "$want" ] || die "$tag has no $asset (SHA256SUMS doesn't list it)"
+  want=$(listed "$tmp/$2" "$asset")
+  [ -n "$want" ] || die "$tag has no $asset ($2 doesn't list it)"
   fetch "$RELEASES/download/$tag/$asset" "$tmp/$asset" || die "couldn't download $asset of $tag"
   if command -v sha256sum >/dev/null 2>&1; then
     have=$(sha256sum "$tmp/$asset" | awk '{ print $1 }')
@@ -181,7 +230,8 @@ unpack() {
   [ -f "$tmp/$1/$1" ] || die "$asset has no $1 binary"
   chmod 755 "$tmp/$1/$1"
 }
-for b in $bins; do unpack "$b"; done
+unpack roll SHA256SUMS
+[ "$rolld" = 0 ] || unpack rolld SHA256SUMS.rolld
 if [ "$attested" = 1 ]; then
   say "checked against SHA256SUMS and the build provenance of $REPO's release workflow"
 elif [ "$verify" = auto ] && [ "$RELEASES" = "https://github.com/$REPO/releases" ]; then
@@ -191,13 +241,27 @@ elif [ "$verify" != attestation ]; then
 fi
 
 mkdir -p "$DIR"
+had=
+[ ! -x "$DIR/roll" ] || had=$("$DIR/roll" --version 2>/dev/null || echo roll)
 for b in $bins; do
   # Moved into place in one step, so a running `roll agent up` (or rolld) keeps its old binary
   # until it restarts.
   mv -f "$tmp/$b/$b" "$DIR/$b.new"
   mv -f "$DIR/$b.new" "$DIR/$b"
-  say "installed $("$DIR/$b" --version 2>/dev/null || echo "$b")"
+  now=$("$DIR/$b" --version 2>/dev/null || echo "$b")
+  if [ "$b" = roll ] && [ -n "$had" ] && [ "$had" != "$now" ]; then
+    say "updated $had to $now"
+  elif [ "$b" = roll ] && [ -n "$had" ]; then
+    say "installed $now, the version that was here already"
+  else
+    say "installed $now"
+  fi
 done
+# `roll agent service install`'s unit (crates/roll-cli/src/agent/service.rs, `unit_path`).
+case "$os" in
+  apple-darwin) unit=${HOME:-}/Library/LaunchAgents/sh.roll.agent.plist ;;
+  *) unit=${XDG_CONFIG_HOME:-${HOME:-}/.config}/systemd/user/roll-agent.service ;;
+esac
 
 case ":$PATH:" in
   *":$DIR:"*) ;;
@@ -217,8 +281,15 @@ if [ -n "$code" ]; then
     say "connected, but the background service couldn't be installed (above): run  roll agent up  in a terminal to keep this computer connected"
     exit 1
   fi
-elif [ "$rolld" = 0 ]; then
-  say "next: roll agent login, then roll agent service install (or roll agent up in a terminal)"
 else
-  say "next: start rolld as https://github.com/$REPO/blob/main/docs/secrets/getting-started.md (step 0) shows"
+  if [ -f "$unit" ]; then
+    say "roll agent runs in the background here and keeps the roll it started with. Once its work is done, restart it: roll agent service install"
+  elif [ -n "$had" ]; then
+    say "if roll agent up is running in a terminal, stop it and start it again: it keeps the roll it started with"
+  fi
+  if [ "$rolld" = 1 ]; then
+    say "next: start rolld as https://github.com/$REPO/blob/main/docs/secrets/getting-started.md (step 0) shows"
+  elif [ ! -f "$unit" ]; then
+    say "next: roll agent login, then roll agent service install (or roll agent up in a terminal)"
+  fi
 fi

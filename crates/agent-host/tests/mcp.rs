@@ -56,6 +56,7 @@ async fn lead_of(w: &World, provider: &str, runtime_mode: RuntimeMode, turn: Opt
             attachments: Vec::new(),
             orchestrator: false,
             bot_turn: turn.map(String::from),
+            guide: None,
         })
         .await;
     let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
@@ -376,6 +377,38 @@ async fn async_results_wake_the_parent_queued_behind_its_turn_or_at_once_when_id
     answer(&codex.session(3).await, "docs written");
     w.wait_thread(&parent, |t| t.run_count == 3).await;
     assert_eq!(w.state().await.runs(&parent)[2].prompt, format!("Delegated task {third} (Docs) [completed]:\ndocs written"));
+}
+
+/// A result the parent had before the daemon stopped doesn't wake it again when somebody opens the
+/// sub-agent after the restart; what the sub-agent does from then on does.
+#[tokio::test]
+async fn a_finished_task_wakes_its_parent_once_over_a_restart() {
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    let parent = lead(&w, "codex", RuntimeMode::FullAccess).await;
+    let lead_session = codex.session(0).await;
+    let (_, child) = Mcp::of(&lead_session).await.delegate(json!({ "task": "look around" })).await;
+    answer(&lead_session, "waiting");
+    w.wait_thread(&parent, |t| t.active_run.is_none() && t.run_count == 1).await;
+    answer(&codex.session(1).await, "seen it");
+    w.wait_thread(&parent, |t| t.run_count == 2).await;
+    answer(&lead_session, "done");
+    w.wait_thread(&parent, |t| t.active_run.is_none()).await;
+    w.host.shutdown().await;
+    let World { host, home, dirs, .. } = w;
+    drop(host);
+
+    let codex = manual("codex");
+    let host = open(&home, vec![codex.clone()]).await;
+    assert_eq!(run(&host, Command::ThreadVisit { thread: child.clone() }).await, Reply::Ok);
+    settle().await;
+    assert_eq!(state(&host).await.thread(&parent).unwrap().run_count, 2, "the old result woke the parent");
+    assert!(codex.sessions().is_empty(), "nothing started by itself");
+    let send = Command::MessageSend { thread: child, text: "look again".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: None };
+    assert!(matches!(run(&host, send).await, Reply::Created { .. }));
+    answer(&codex.session(0).await, "seen it twice");
+    wait(&host, |s| s.thread(&parent).filter(|t| t.run_count == 3).map(|_| ()), "the new result's wake").await;
+    drop(dirs);
 }
 
 #[tokio::test]
@@ -716,6 +749,7 @@ async fn orchestrator(w: &World, provider: &str, goal: &str) -> ThreadId {
             attachments: Vec::new(),
             orchestrator: true,
             bot_turn: None,
+            guide: None,
         })
         .await;
     let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
@@ -970,6 +1004,139 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
     assert_eq!(lead.config.mcp.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["roll"]);
 }
 
+/// A thread a roll bot starts takes none of the checkout's own config, as the bot's turn doesn't: it
+/// gets the project's instructions as roll sent them (`guide`), and so do the agent it delegates to
+/// and its forks. One a bot starts or forks where the relay sent none takes none of it either. A
+/// person's thread, and its fork, are as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_a_bot_starts_gets_the_projects_instructions_from_roll() {
+    use agent_host::Daemon;
+    const GUIDE: &str = "## AGENTS.md (the repo's default branch, main)\n\nUse pnpm, never npm.";
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    let by = async |id: &str, who: &str, command: Command| match w.host.run(id.into(), who.into(), command).await {
+        Reply::Created { id } => ThreadId(id),
+        r => panic!("{id}: {r:?}"),
+    };
+    let create = |guide: Option<&str>| Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::AutoEdit,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: Some("fix it".into()),
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: None,
+        guide: guide.map(String::from),
+    };
+    let fork = |thread: &ThreadId| Command::ThreadFork { thread: thread.clone(), at: None, worktree: false, runtime_mode: None, bot_turn: None };
+    let say = |thread: &ThreadId| Command::MessageSend { thread: thread.clone(), text: "go on".into(), attachments: Vec::new(), mode: SendMode::Queue, bot_turn: None };
+    // What the thread's session (the `n`th made) takes of the checkout's, and what it's told.
+    let config = async |n: usize| {
+        let c = codex.session(n).await.config.clone();
+        (c.isolated && c.no_memory && c.no_web, c.instructions.unwrap_or_default().ends_with(GUIDE))
+    };
+    let ended = async |thread: &ThreadId, n: usize| {
+        answer(&codex.session(n).await, "done");
+        w.wait_thread(thread, |t| t.active_run.is_none() && t.run_count == 1).await;
+    };
+
+    let bots = by("b-1", "agent:rev", create(Some(GUIDE))).await;
+    assert_eq!(config(0).await, (true, true));
+    let (_, child) = Mcp::of(&codex.session(0).await).await.delegate(json!({ "task": "look at the parser", "title": "Look" })).await;
+    assert_eq!(config(1).await, (true, true), "the agent it delegated to");
+    ended(&child, 1).await;
+    let untold = by("b-2", "agent:rev", create(None)).await;
+    assert_eq!(config(2).await, (true, false), "an older relay's");
+    ended(&untold, 2).await;
+    let forked = by("p-1", "owner", fork(&untold)).await;
+    by("p-2", "owner", say(&forked)).await;
+    assert_eq!(config(3).await, (true, false), "a bot's thread, whoever forks it");
+    let persons = by("p-3", "owner", create(None)).await;
+    assert_eq!(config(4).await, (false, false), "a person's own");
+    ended(&persons, 4).await;
+    let own = by("p-4", "owner", fork(&persons)).await;
+    by("p-5", "owner", say(&own)).await;
+    assert_eq!(config(5).await, (false, false));
+    let taken = by("b-3", "agent:rev", fork(&persons)).await;
+    by("p-6", "owner", say(&taken)).await;
+    assert_eq!(config(6).await, (true, false), "a bot's fork of a person's thread");
+    assert_eq!(w.state().await.thread(&bots).unwrap().run_count, 1);
+}
+
+/// What goes on from a bot's own turn stays without the checkout's own config: a person's fork of
+/// its thread, and no setup script (it runs what the checkout says) in the worktree of that fork,
+/// of a bot's agent or of a thread a bot starts (docs/code/bots.md §7.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_fork_of_a_bots_turn_leaves_the_checkouts_config_out() {
+    use agent_host::Daemon;
+    let codex = manual("codex");
+    let w = world(vec![codex.clone()], "").await;
+    let start = Command::BotStart {
+        project: Some(w.project.clone()),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        title: "@rev in acme/web".into(),
+        prompt: "Look at the change.".into(),
+        thread: None,
+        branch: "bot/rev/a1b2c3".into(),
+        mcp: Box::new(BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() }),
+        more_mcp: Vec::new(),
+        isolated: true,
+        pool: None,
+        gateway: None,
+        lead: false,
+        agents: 1,
+        private_to: None,
+        runtime_mode: None,
+        turn: None,
+    };
+    let Reply::BotStarted { id, .. } = w.run(start).await else { panic!("the bot's turn didn't start") };
+    let bot = ThreadId(id);
+    let session = codex.session(0).await;
+    let install = ProjectScript { id: "setup".into(), name: "Install".into(), command: "true".into(), icon: ScriptIcon::Play, on_worktree: true };
+    let settings = ProjectSettings { scripts: vec![install], ..ProjectSettings::default() };
+    assert_eq!(w.run(Command::ProjectUpdate { project: w.project.clone(), name: None, settings: Some(settings) }).await, Reply::Ok);
+    let (_, agent) = Mcp::named(&session, "agents").await.delegate(json!({ "task": "Part 1", "title": "Part 1", "worktree": true })).await;
+    codex.session(1).await;
+    answer(&session, "Looked.");
+    w.wait_thread(&bot, |t| t.active_run.is_none() && t.run_count == 1).await;
+    let Reply::Created { id } = w.run(Command::ThreadFork { thread: bot, at: None, worktree: true, runtime_mode: None, bot_turn: None }).await else { panic!("thread.fork") };
+    let fork = ThreadId(id);
+    let create = Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::AutoEdit,
+        interaction_mode: InteractionMode::Default,
+        worktree: true,
+        title: None,
+        prompt: None,
+        attachments: Vec::new(),
+        orchestrator: false,
+        bot_turn: None,
+        guide: None,
+    };
+    let Reply::Created { id } = w.host.run("b-1".into(), "agent:rev".into(), create).await else { panic!("thread.create") };
+    let made = ThreadId(id);
+    assert!(matches!(w.send(&fork, "go on", SendMode::Queue).await, Reply::Created { .. }));
+    assert!(codex.session(2).await.config.isolated, "a person's fork of the bot's turn");
+    settle().await;
+    let s = w.state().await;
+    for thread in [&agent, &fork, &made] {
+        assert!(s.thread(thread).unwrap().worktree.is_some(), "{thread}: a worktree of its own");
+        assert!(!s.live.values().any(|e| matches!(e, Entity::Terminal(t) if t.thread.as_ref() == Some(thread))), "{thread}: no setup script");
+    }
+}
+
 /// Lowering a thread's runtime mode lowers the agents it delegated to in the same step, a running
 /// one before its next tool call (roll lowers a bot's turn that read outside text; docs/code/bots.md,
 /// "Its own sandbox"): what the parent read reaches them through their tasks.
@@ -1029,6 +1196,7 @@ async fn bot_lower_lowers_every_thread_of_the_turn_before_it_answers() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: Some(turn.into()),
+        guide: None,
     };
     let made = |r: Reply| match r {
         Reply::Created { id } => ThreadId(id),
@@ -1127,6 +1295,7 @@ async fn a_failed_stop_blocks_the_lowering_until_a_retry_holds() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: Some("btn_1".into()),
+        guide: None,
     };
     let Reply::Created { id } = w.run(create.clone()).await else { panic!() };
     let thread = ThreadId(id);
@@ -1189,6 +1358,7 @@ async fn an_outside_answer_lowers_its_threads_turn_first() {
         attachments: Vec::new(),
         orchestrator: false,
         bot_turn: Some("btn_r".into()),
+        guide: None,
     };
     let Reply::Created { id } = w.run(create).await else { panic!() };
     let thread = ThreadId(id);

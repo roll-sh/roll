@@ -1,0 +1,70 @@
+> CREATE FUNCTION a372_c(b bytea, f name, t name) RETURNS text LANGUAGE plpgsql AS $$
+> BEGIN RETURN encode(convert(b, f, t), 'hex'); EXCEPTION WHEN others THEN RETURN SQLSTATE; END $$
+-- CREATE FUNCTION
+
+> SELECT h >> 4 AS lead, count(*), md5(string_agg(a372_c(b, 'BIG5', 'EUC_TW'), ',' ORDER BY b)) AS euc_tw, md5(string_agg(a372_c(b, 'BIG5', 'MULE_INTERNAL'), ',' ORDER BY b)) AS mule
+>   FROM (SELECT h, set_byte(set_byte('\x0000', 0, h), 1, l) b FROM generate_series(128, 255) h, generate_series(0, 255) l) x GROUP BY 1 ORDER BY 1
+lead:int4 | count:int8 | euc_tw:text | mule:text
+8 | 4096 | 54c97708bb803b36682bf99fbe197c41 | 54c97708bb803b36682bf99fbe197c41
+9 | 4096 | 31270d939cc5f80ec1cfd452949a4b65 | 31270d939cc5f80ec1cfd452949a4b65
+10 | 4096 | 2c71edfb273ec100c5c48715fa354860 | e7f0ca73b69f5180c7cf94143a8f6353
+11 | 4096 | a1644517594cb31e7cf93e81e55358ad | a2e9a948761264ca96b91c0cd0334d41
+12 | 4096 | 4f53aeb105a3c832eb2abce28776e2d6 | cf162f4d7f7ca64b68137afcbba126ea
+13 | 4096 | 5a1c98acdd869de051c73d1f985a46ac | 21bb151a302de0637b0eba8b943050a6
+14 | 4096 | 7ca312914f1d02239a72cf7efabc7252 | d3fb82486dd2529d02f7c2957f37c965
+15 | 4096 | ebbe84cf4661d45df10d9b8faad9da28 | 6a5023a15d35cb265dee4437687210b1
+-- SELECT 8
+
+> SELECT p, count(*), md5(string_agg(a372_c(p || b, 'EUC_TW', 'BIG5'), ',' ORDER BY b)) AS big5
+>   FROM (VALUES (''::bytea), ('\x8ea1'), ('\x8ea2'), ('\x8ea3'), ('\x8ea4'), ('\x8ea5'), ('\x8ea6'), ('\x8ea7'), ('\x8ea8')) v(p),
+>        (SELECT set_byte(set_byte('\x0000', 0, h), 1, l) b FROM generate_series(160, 255) h, generate_series(160, 255) l) x GROUP BY 1 ORDER BY 1
+p:bytea | count:int8 | big5:text
+\x | 9216 | 60137e0155ab682c8017c0ec9afc9831
+\x8ea1 | 9216 | 418d12341c4bc622c4f1076b7c6cba0b
+\x8ea2 | 9216 | b6b2569d89f707d9b5869a156f5368e8
+\x8ea3 | 9216 | f13e15b8bdee45de63663392b6e1927d
+\x8ea4 | 9216 | 4dfe67e19f8432fe529ea963dd6f7e7a
+\x8ea5 | 9216 | e9467229f2d0cb9be8a139732ff6f9cb
+\x8ea6 | 9216 | e9467229f2d0cb9be8a139732ff6f9cb
+\x8ea7 | 9216 | e9467229f2d0cb9be8a139732ff6f9cb
+\x8ea8 | 9216 | b2184e60e60b8edf971cacd72708a52f
+-- SELECT 9
+
+> SELECT p, count(*), md5(string_agg(a372_c(p || b, 'MULE_INTERNAL', 'BIG5'), ',' ORDER BY b)) AS big5
+>   FROM (VALUES ('\x91'::bytea), ('\x95'), ('\x96'), ('\x9df5'), ('\x9df6'), ('\x9df7'), ('\x9df8'), ('\x9dfa'), ('\x9dfb')) v(p),
+>        (SELECT set_byte(set_byte('\x0000', 0, h), 1, l) b FROM generate_series(126, 255) h, generate_series(126, 255) l) x GROUP BY 1 ORDER BY 1
+p:bytea | count:int8 | big5:text
+\x91 | 16900 | 9562450984b7ea37b1fb678bb0588c63
+\x95 | 16900 | 4f948b952691bc3b63687f3a3cda5a32
+\x96 | 16900 | 3a44f0e231d46b536c56041603b80f94
+\x9df5 | 16900 | 9562450984b7ea37b1fb678bb0588c63
+\x9df6 | 16900 | 146d6a4fcc3e899fa8a5fc67dbbd91c2
+\x9df7 | 16900 | db556cafd7f081b130dba49fba560c9f
+\x9df8 | 16900 | 9562450984b7ea37b1fb678bb0588c63
+\x9dfa | 16900 | 9562450984b7ea37b1fb678bb0588c63
+\x9dfb | 16900 | 9562450984b7ea37b1fb678bb0588c63
+-- SELECT 9
+
+> SELECT convert('\x61a44062'::bytea, 'BIG5', 'EUC_TW'), convert('\x61c4a162'::bytea, 'EUC_TW', 'BIG5'), convert('\xc940a440'::bytea, 'BIG5', 'MULE_INTERNAL')
+convert:bytea | convert:bytea | convert:bytea
+\x61c4a162 | \x61a44062 | \x96a1a195c4a1
+-- SELECT 1
+
+> SELECT convert('\xf9fe'::bytea, 'BIG5', 'EUC_TW')
+ERROR 22P05: character with byte sequence 0xf9 0xfe in encoding "BIG5" has no equivalent in encoding "EUC_TW"
+
+> SELECT convert('\xffff'::bytea, 'BIG5', 'MULE_INTERNAL')
+ERROR 22P05: character with byte sequence 0xff 0xff in encoding "BIG5" has no equivalent in encoding "MULE_INTERNAL"
+
+> SELECT convert('\xa4'::bytea, 'BIG5', 'EUC_TW')
+ERROR 22021: invalid byte sequence for encoding "BIG5": 0xa4
+
+> SELECT convert('\x8ea7a1a1'::bytea, 'EUC_TW', 'BIG5')
+ERROR 22P05: character with byte sequence 0x8e 0xa7 0xa1 0xa1 in encoding "EUC_TW" has no equivalent in encoding "BIG5"
+
+> SELECT convert('\x91b0a1'::bytea, 'MULE_INTERNAL', 'BIG5')
+ERROR 22P05: character with byte sequence 0x91 0xb0 0xa1 in encoding "MULE_INTERNAL" has no equivalent in encoding "BIG5"
+
+> DROP FUNCTION a372_c
+-- DROP FUNCTION
+

@@ -13,6 +13,7 @@ use nosql_cql::ast::IntoStatic;
 use crate::database::Database;
 use crate::error::{Error, ErrorCode, Result};
 use crate::messages as msg;
+use crate::passwords;
 use crate::response::{
     Batch, ClientInfo, Param, Prepared as PreparedResult, QueryParams, Response,
 };
@@ -69,6 +70,12 @@ impl Session {
         }
     }
 
+    /// What's kept of a text sent with `keyspace` ([`crate::passwords`]).
+    fn kept(&self, keyspace: Option<&str>, text: &str) -> String {
+        let keyspace = keyspace.or(self.state.keyspace.as_deref());
+        passwords::kept(self.db.dialect(), keyspace, text).into_owned()
+    }
+
     /// Remembers the warnings of a request's outcome (`Database::recent_warnings`).
     fn note_warnings(&self, r: &Result<Response>, statement: impl FnOnce() -> String) {
         let warnings = match r {
@@ -118,14 +125,17 @@ impl Session {
     pub async fn query(&mut self, text: &str, p: QueryParams) -> Result<Response> {
         let request = trace::Request::Query { text, params: &p };
         let mut t = trace::begin(&self.db, &self.state, self.tracing, request);
-        let cl = p.consistency;
+        let (cl, ks) = (p.consistency, p.keyspace.clone());
         let mut prepared = None;
         let r = self.query_traced(text, p, t.as_mut(), &mut prepared).await;
         let r = trace::finish(&self.db, t, r).await;
-        self.note_warnings(&r, || text.to_string());
+        self.note_warnings(&r, || self.kept(ks.as_deref(), text));
         match prepared {
             Some(p) => self.audit(&p, text, cl, &r).await,
-            None => crate::audit::unprepared(&self.db, &self.state, text, cl, &r).await,
+            None => {
+                let ks = ks.as_deref();
+                crate::audit::unprepared(&self.db, &self.state, ks, text, cl, &r).await
+            }
         }
         r
     }
@@ -150,7 +160,7 @@ impl Session {
         out: &mut Option<Arc<Prepared>>,
     ) -> Result<Response> {
         if let Some(t) = t.as_deref_mut() {
-            t.parsing(text);
+            t.parsing();
         }
         let prepared = self.prepare_text(text, p.keyspace.as_deref(), false)?;
         *out = Some(prepared.clone());
@@ -175,10 +185,10 @@ impl Session {
             &self.db,
             &self.state,
             self.tracing,
-            trace::Request::Prepare { text },
+            trace::Request::Prepare { text, keyspace },
         );
         if let Some(t) = t.as_mut() {
-            t.parsing(text);
+            t.parsing();
         }
         let r = self.prepare_text(text, keyspace, true);
         if let (Some(t), Ok(_)) = (t.as_mut(), &r) {
@@ -237,7 +247,7 @@ impl Session {
             t.executed(&self.db, &r);
         }
         let r = trace::finish(&self.db, t, r).await;
-        self.note_warnings(&r, || prepared.text.clone());
+        self.note_warnings(&r, || passwords::kept_prepared(&prepared).into_owned());
         self.audit(&prepared, &prepared.text, cl, &r).await;
         r
     }
@@ -255,7 +265,7 @@ impl Session {
             t.batch(&self.db, &b);
         }
         // What a warning names: the first statement (one allocation at most).
-        let count = b.statements.len();
+        let (count, ks) = (b.statements.len(), b.params.keyspace.clone());
         let first = b.statements.first().map(|s| match s {
             crate::response::BatchStatement::Query { text, .. } => Ok(text.clone()),
             crate::response::BatchStatement::Prepared { id, .. } => Err(id.clone()),
@@ -272,11 +282,11 @@ impl Session {
         let r = trace::finish(&self.db, t, r).await;
         self.note_warnings(&r, || {
             let first = match first {
-                Some(Ok(text)) => text,
+                Some(Ok(text)) => self.kept(ks.as_deref(), &text),
                 Some(Err(id)) => self
                     .db
                     .get_prepared(&id)
-                    .map(|p| p.text.clone())
+                    .map(|p| passwords::kept_prepared(&p).into_owned())
                     .unwrap_or_default(),
                 None => String::new(),
             };

@@ -66,6 +66,20 @@ export interface Attention {
   n?: number;
   /** There may be more than it says, so no number is made of it. */
   more?: boolean;
+  /** It's in a project this person only looks at. */
+  watched?: boolean;
+}
+
+const URGENT = { danger: 0, accent: 1, plain: 2 };
+type Weighed = Pick<Attention, "tone" | "watched">;
+/** What this person can do something about first, and of that the most urgent. */
+export const urgentFirst = (a: Weighed, b: Weighed) => +!!a.watched - +!!b.watched || URGENT[a.tone] - URGENT[b.tone];
+
+/** What stands at the top of Home, and what its "4 more" opens: the first three where they stand, and beside them whichever of the three most urgent came later. */
+export function firstOf<T extends Weighed>(all: readonly T[]): [T[], T[]] {
+  const urgent = new Set([...all].sort(urgentFirst).slice(0, 3));
+  const stands = (w: T, i: number) => i < 3 || urgent.has(w);
+  return [all.filter(stands), all.filter((w, i) => !stands(w, i))];
 }
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;

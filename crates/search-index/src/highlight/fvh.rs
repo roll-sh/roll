@@ -31,18 +31,21 @@
 //!
 //! Offsets are UTF-16 code units over the values joined with one separator char, as in Java.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use search_analysis::Analyzer;
 
 use crate::error::{Error, Result};
 use crate::highlight::breaks::{Boundaries, Content};
-use crate::highlight::{BoundaryScanner, Encoder, HighlightOptions, HlToken, analyze};
+use crate::highlight::{BoundaryScanner, Encoder, HighlightOptions, HlToken, Steps, analyze};
 use crate::query::MultiTermQuery;
 use crate::search::{QueryRef, QueryVisitor, Searcher, TermMatcher};
 
 /// Lucene's `FieldQuery.MAX_MTQ_TERMS`.
 const MAX_MTQ_TERMS: usize = 1024;
+
+/// The most a request's `phrase_limit` counts for.
+const MAX_PHRASE_LIMIT: usize = 5_000;
 
 /// A flattened query clause.
 enum Flat {
@@ -175,45 +178,54 @@ impl QueryVisitor for Flatten<'_> {
     }
 }
 
-/// Lucene's `FieldQuery.expand`: overlapping phrases with the same slop add their union.
-fn expand(flat: Vec<Flat>) -> Vec<Flat> {
+/// A phrase's terms and its slop.
+type Words = (Vec<Vec<u8>>, u32);
+
+/// Lucene's `FieldQuery.expand`: overlapping phrases with the same slop add their union, as far
+/// as the field's `steps` go.
+fn expand(flat: Vec<Flat>, steps: &mut Steps) -> Vec<Flat> {
     let mut out: Vec<Flat> = Vec::new();
+    // The phrases of boost 1 in `out`: Lucene gives a union that boost whatever the original's.
+    let mut seen: HashSet<Words> = HashSet::new();
     let mut rest: VecDeque<Flat> = flat.into();
     while let Some(q) = rest.pop_front() {
         let mut added = Vec::new();
-        if let Flat::Phrase { terms: a, slop: sa, .. } = &q {
+        if let Flat::Phrase { terms: a, slop: sa, boost } = &q {
+            if *boost == 1.0 {
+                seen.insert((a.clone(), *sa));
+            }
             for qj in rest.iter() {
                 if let Flat::Phrase { terms: b, slop: sb, .. } = qj
                     && sa == sb
+                    && (overlap(&mut added, &mut seen, a, b, *sa, steps).is_none() || overlap(&mut added, &mut seen, b, a, *sb, steps).is_none())
                 {
-                    overlap(&mut added, a, b, *sa);
-                    overlap(&mut added, b, a, *sb);
+                    break;
                 }
             }
         }
         out.push(q);
-        for p in added {
-            if !out.iter().any(|x| x.same(&p)) {
-                out.push(p);
-            }
-        }
+        out.extend(added.into_iter().map(|(terms, slop)| Flat::Phrase { terms, slop, boost: 1.0 }));
     }
     out
 }
 
-fn overlap(out: &mut Vec<Flat>, src: &[Vec<u8>], dest: &[Vec<u8>], slop: u32) {
+/// Adds the unions of `src`'s end with `dest`'s start that aren't `seen` yet; `None` past the
+/// field's steps.
+fn overlap(out: &mut Vec<Words>, seen: &mut HashSet<Words>, src: &[Vec<u8>], dest: &[Vec<u8>], slop: u32, steps: &mut Steps) -> Option<()> {
     for i in 1..src.len() {
-        let ok = (i..src.len()).all(|j| j - i >= dest.len() || src[j] == dest[j - i]);
-        if ok && src.len() - i < dest.len() {
+        let equal = src[i..].iter().zip(dest).take_while(|(a, b)| a == b).count();
+        steps.take(equal + 1)?;
+        if equal == src.len() - i && equal < dest.len() {
+            // Each term is kept twice, in `out` and in `seen`.
+            steps.take(4 * (i + dest.len()))?;
             let mut terms = src.to_vec();
-            terms.extend(dest[src.len() - i..].iter().cloned());
-            // Lucene wraps it in a boost of 1 whatever the original boost.
-            let p = Flat::Phrase { terms, slop, boost: 1.0 };
-            if !out.iter().any(|x| x.same(&p)) {
-                out.push(p);
+            terms.extend(dest[equal..].iter().cloned());
+            if seen.insert((terms.clone(), slop)) {
+                out.push((terms, slop));
             }
         }
     }
+    Some(())
 }
 
 /// A node of the term trie (`QueryPhraseMap`).
@@ -272,14 +284,6 @@ impl PhraseMap {
         }
         true
     }
-
-    fn search(&self, cand: &[usize], infos: &[TermInfo]) -> Option<usize> {
-        let mut n = 0;
-        for &c in cand {
-            n = self.get(n, &infos[c].term)?;
-        }
-        self.valid(n, cand, infos).then_some(n)
-    }
 }
 
 struct TermInfo {
@@ -330,8 +334,8 @@ impl PhraseInfo {
     }
 }
 
-/// `FieldPhraseList`: walks the term stack through the trie.
-fn phrase_list(map: &PhraseMap, infos: &[TermInfo], mut stack: VecDeque<usize>, limit: usize) -> Vec<PhraseInfo> {
+/// `FieldPhraseList`: walks the term stack through the trie, as far as the field's `steps` go.
+fn phrase_list(map: &PhraseMap, infos: &[TermInfo], mut stack: VecDeque<usize>, limit: usize, steps: &mut Steps) -> Vec<PhraseInfo> {
     let mut list: Vec<PhraseInfo> = Vec::new();
     let add = |list: &mut Vec<PhraseInfo>, p: PhraseInfo| {
         for e in list.iter_mut() {
@@ -343,8 +347,11 @@ fn phrase_list(map: &PhraseMap, infos: &[TermInfo], mut stack: VecDeque<usize>, 
         list.push(p);
     };
     let mut cand: Vec<usize> = Vec::new();
-    while !stack.is_empty() && list.len() < limit {
+    // The trie node each candidate reached.
+    let mut path: Vec<usize> = Vec::new();
+    while !stack.is_empty() && list.len() < limit && steps.take(1).is_some() {
         cand.clear();
+        path.clear();
         let first = stack.pop_front().unwrap();
         let mut ti = first;
         let mut cur = map.get(0, &infos[ti].term);
@@ -354,6 +361,7 @@ fn phrase_list(map: &PhraseMap, infos: &[TermInfo], mut stack: VecDeque<usize>, 
         }
         let Some(mut cur) = cur else { continue };
         cand.push(ti);
+        path.push(cur);
         loop {
             let popped = stack.pop_front();
             let mut next = None;
@@ -368,7 +376,11 @@ fn phrase_list(map: &PhraseMap, infos: &[TermInfo], mut stack: VecDeque<usize>, 
             }
             match next {
                 Some(n) if popped.is_some() => {
+                    if steps.take(1).is_none() {
+                        return list;
+                    }
                     cand.push(ti);
+                    path.push(n);
                     cur = n;
                 }
                 _ => {
@@ -381,7 +393,9 @@ fn phrase_list(map: &PhraseMap, infos: &[TermInfo], mut stack: VecDeque<usize>, 
                     } else {
                         while cand.len() > 1 {
                             stack.push_front(cand.pop().unwrap());
-                            if let Some(n) = map.search(&cand, infos) {
+                            path.pop();
+                            let n = path[path.len() - 1];
+                            if map.valid(n, &cand, infos) {
                                 let node = &map.nodes[n];
                                 add(&mut list, PhraseInfo::new(&cand, infos, node.boost, node.seqnum));
                                 break;
@@ -399,6 +413,7 @@ fn phrase_list(map: &PhraseMap, infos: &[TermInfo], mut stack: VecDeque<usize>, 
 /// Steps 1-3 for one field: its field query, the term stack of `values` analyzed by
 /// `analyzer`, and the phrases found. `seq` numbers the query's terms and phrases across the
 /// fields of one highlight (`FieldQuery.nextTermOrPhraseNumber`).
+#[allow(clippy::too_many_arguments)]
 fn field_phrases(
     searcher: Option<&Searcher>,
     query: &QueryRef,
@@ -407,6 +422,7 @@ fn field_phrases(
     fields: Option<&[u32]>,
     opts: &HighlightOptions,
     seq: &mut usize,
+    steps: &mut Steps,
 ) -> Result<Vec<PhraseInfo>> {
     // 1. Field query.
     let mut fl = Flatten { fields, boosts: Vec::new(), out: Vec::new() };
@@ -462,7 +478,7 @@ fn field_phrases(
         }
     }
     let mut map = PhraseMap { nodes: vec![Node::default()], seq: *seq };
-    for f in expand(flat) {
+    for f in expand(flat, steps) {
         match f {
             Flat::Term { term, boost } => {
                 let n = map.child(0, &term);
@@ -499,7 +515,7 @@ fn field_phrases(
     }
     // 3. Phrases.
     *seq = map.seq;
-    Ok(phrase_list(&map, &infos, stack, opts.phrase_limit))
+    Ok(phrase_list(&map, &infos, stack, opts.phrase_limit.min(MAX_PHRASE_LIMIT), steps))
 }
 
 /// The fields a query's clauses name, in first-visit order.
@@ -887,8 +903,9 @@ pub fn highlight(
     // 1-3 per matched field (`FieldPhraseList` per field, merged): with `matched_fields`
     // only those fields highlight, each through its own analysis of the values (its term
     // vectors), and the main field only when it is listed.
+    let mut steps = Steps::new(opts);
     let phrases = if opts.matched_fields.is_empty() {
-        field_phrases(searcher, query, values, analyzer, fields, opts, &mut 0)?
+        field_phrases(searcher, query, values, analyzer, fields, opts, &mut 0, &mut steps)?
     } else {
         // The query's terms and phrases are numbered in query order (which picks `styled`
         // tags): the fields go in the order the query first mentions them.
@@ -903,10 +920,11 @@ pub fn highlight(
             let f = &opts.matched_fields[i];
             let a = opts.matched_analyzers.get(i).and_then(|a| a.as_ref()).or(analyzer);
             let only = std::slice::from_ref(f);
-            lists.push(field_phrases(searcher, query, values, a, opts.require_field_match.then_some(only), opts, &mut seq)?);
+            lists.push(field_phrases(searcher, query, values, a, opts.require_field_match.then_some(only), opts, &mut seq, &mut steps)?);
         }
         merge_phrase_lists(lists)
     };
+    steps.check(opts)?;
     // 4. Fragments.
     let frags = if whole {
         if phrases.is_empty() { Vec::new() } else { vec![frag(0, i32::MAX as i64, phrases)] }

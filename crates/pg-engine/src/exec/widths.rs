@@ -109,64 +109,101 @@ fn may_order(p: &Plan, c: usize) {
             if c < *nleft {
                 return may_order(left, c);
             }
-            // The outer side's columns the inner one equals.
+            // (The column, and those of the inner side its own clauses equate it with: `g.id = u.age` with
+            // `u.age = u.org` in u's scan sorts u.org as g.id.)
+            let mut same = vec![c];
+            // The outer side's columns one of them equals.
             let mut outer = Vec::new();
             let mut known = true;
+            // (One it is passed, or a constant, in a scan's own clauses: not followed into other nodes.)
+            let mut at: Vec<Option<usize>> = (0..crate::sql::binder::plan_width(right)).map(Some).collect();
+            let mut q = &**right;
+            while let Plan::Project { input, exprs } = q
+                && matches!(at[c - nleft].and_then(|i| exprs.get(i)), Some(Expr::Col(..)))
+            {
+                for x in at.iter_mut() {
+                    *x = match x.and_then(|i| exprs.get(i)) {
+                        Some(Expr::Col(i, _)) => Some(*i),
+                        _ => None,
+                    };
+                }
+                q = input;
+            }
+            let mut own: Vec<&Expr> = Vec::new();
+            match q {
+                Plan::Scan(s) => {
+                    own.extend(&s.filter);
+                    if let Some((_, b)) = &s.index {
+                        known &= b.eq.is_empty();
+                    }
+                    match &s.access {
+                        Access::Index { quals, .. } => own.extend(quals.iter().map(|q| &q.expr)),
+                        Access::Unplanned | Access::Seq => {}
+                        _ => known = false,
+                    }
+                }
+                _ => known = params.is_empty() && !matches!(q, Plan::Join { .. }),
+            }
+            // (A scan's column as the join's row has it.)
+            let above = |i: usize| at.iter().position(|x| *x == Some(i)).map(|k| k + nleft);
+            loop {
+                let n = same.len();
+                let mut add = |x: Option<usize>, y: Option<usize>| {
+                    if let (Some(x), Some(y)) = (x, y)
+                        && same.contains(&x)
+                        && !same.contains(&y)
+                    {
+                        same.push(y);
+                    }
+                };
+                for e in &own {
+                    equal(e, &mut |a, b| {
+                        if let (Expr::Col(a, _), Expr::Col(b, _)) = (a, b) {
+                            add(above(*a), above(*b));
+                        }
+                    });
+                }
+                if let Some(e) = cond {
+                    equal(e, &mut |a, b| {
+                        if let (Expr::Col(a, _), Expr::Col(b, _)) = (a, b)
+                            && a >= nleft
+                            && b >= nleft
+                        {
+                            add(Some(*a), Some(*b));
+                        }
+                    });
+                }
+                if same.len() == n {
+                    break;
+                }
+            }
             for (l, r) in hash.iter().flat_map(|(l, r)| l.iter().zip(r)) {
                 if let (Expr::Col(l, _), Expr::Col(r, _)) = (l, r)
-                    && r + nleft == c
+                    && same.contains(&(r + nleft))
                 {
                     outer.push(*l);
                 }
             }
             if let Some(e) = cond {
                 equal(e, &mut |a, b| match (a, b) {
-                    (Expr::Col(a, _), Expr::Col(b, _)) if *a == c && b < nleft => outer.push(*b),
-                    (Expr::Col(a, _), b) if *a == c && b.columns().is_empty() => known = false,
+                    (Expr::Col(a, _), Expr::Col(b, _)) if same.contains(a) && b < nleft => outer.push(*b),
+                    (Expr::Col(a, _), b) if same.contains(a) && b.columns().is_empty() => known = false,
                     _ => {}
                 });
             }
-            // (One it is passed, or a constant, in a scan's own clauses: not followed into other nodes.)
-            let (mut q, mut at) = (&**right, c - nleft);
-            loop {
-                match q {
-                    Plan::Project { input, exprs } if matches!(exprs.get(at), Some(Expr::Col(..))) => {
-                        if let Expr::Col(i, _) = &exprs[at] {
-                            at = *i;
-                        }
-                        q = input;
-                    }
-                    Plan::Scan(s) => {
-                        let mut es: Vec<&Expr> = s.filter.iter().collect();
-                        if let Some((_, b)) = &s.index {
-                            known &= b.eq.is_empty();
-                        }
-                        match &s.access {
-                            Access::Index { quals, .. } => es.extend(quals.iter().map(|q| &q.expr)),
-                            Access::Unplanned | Access::Seq => {}
+            for e in own {
+                equal(e, &mut |a, b| {
+                    if matches!(a, Expr::Col(a, _) if above(*a).is_some_and(|x| same.contains(&x))) && b.columns().is_empty() {
+                        match b {
+                            Expr::Outer(1, k, _) if matches!(params.get(*k), Some(Expr::Col(..))) => {
+                                if let Some(Expr::Col(l, _)) = params.get(*k) {
+                                    outer.push(*l);
+                                }
+                            }
                             _ => known = false,
                         }
-                        for e in es {
-                            equal(e, &mut |a, b| {
-                                if matches!(a, Expr::Col(a, _) if *a == at) && b.columns().is_empty() {
-                                    match b {
-                                        Expr::Outer(1, k, _) if matches!(params.get(*k), Some(Expr::Col(..))) => {
-                                            if let Some(Expr::Col(l, _)) = params.get(*k) {
-                                                outer.push(*l);
-                                            }
-                                        }
-                                        _ => known = false,
-                                    }
-                                }
-                            });
-                        }
-                        break;
                     }
-                    _ => {
-                        known = params.is_empty() && !matches!(q, Plan::Join { .. });
-                        break;
-                    }
-                }
+                });
             }
             match outer.first() {
                 Some(l) => may_order(left, *l),

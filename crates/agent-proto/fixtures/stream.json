@@ -612,6 +612,7 @@
           "bot.runtime_mode",
           "bot.lower",
           "thread.agent_ceiling",
+          "bot.no_project_config",
           "machine.usage"
         ]
       },

@@ -1,0 +1,157 @@
+> create table b(id int, a timestamptz, d date)
+-- CREATE TABLE
+
+> insert into b select g, '2026-06-01 00:00+00'::timestamptz + g * interval '1 day', '2026-01-31'::date + g from generate_series(1, 200) g
+-- INSERT 0 200
+
+> set timezone = 'UTC'
+-- SET
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> create index bg on b using gist (tstzrange(least(a, '2026-07-01 00:00'), '2026-07-01 00:00'))
+-- CREATE INDEX
+
+> create index bi on b using gin ((array[d > '02/03/2026'::date]))
+-- CREATE INDEX
+
+> create index bs on b using spgist (tstzrange(least(a, '2026-07-01 00:00'), '2026-07-01 00:00'))
+-- CREATE INDEX
+
+> create index bp on b using gist (int4range(id, id + 1)) where a > '2026-07-01 00:00'
+-- CREATE INDEX
+
+> analyze b
+-- ANALYZE
+
+> create function counts() returns text language plpgsql as $$ declare q text; n int; o text = current_setting('timezone') || ' ' || current_setting('datestyle'); begin foreach q in array array['tstzrange(least(a, ''2026-07-01 00:00''), ''2026-07-01 00:00'') @> ''2026-07-01 03:00+00''::timestamptz', 'tstzrange(least(a, ''2026-07-01 00:00''), ''2026-07-01 00:00'') @> ''2026-06-30 23:00+00''::timestamptz', 'array[d > ''02/03/2026''::date] @> array[true]', 'int4range(id, id + 1) && int4range(28, 33) and a > ''2026-07-01 00:00'''] loop execute 'select count(*) from b where ' || q into n; o := o || ' ' || n; end loop; return o; end $$
+-- CREATE FUNCTION
+
+> set enable_seqscan = off
+-- SET
+
+> select counts()
+counts:text
+UTC ISO, MDY 0 29 197 2
+-- SELECT 1
+
+> select counts()
+counts:text
+UTC ISO, MDY 0 29 197 2
+-- SELECT 1
+
+> set timezone = 'America/New_York'
+-- SET
+
+> select counts()
+counts:text
+America/New_York ISO, MDY 30 29 197 2
+-- SELECT 1
+
+> set timezone = 'Asia/Tokyo'
+-- SET
+
+> select counts()
+counts:text
+Asia/Tokyo ISO, MDY 0 0 197 3
+-- SELECT 1
+
+> set datestyle = 'ISO, DMY'
+-- SET
+
+> select counts()
+counts:text
+Asia/Tokyo ISO, DMY 0 0 170 3
+-- SELECT 1
+
+> set timezone = 'UTC'
+-- SET
+
+> select counts()
+counts:text
+UTC ISO, DMY 0 29 170 2
+-- SELECT 1
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> select counts()
+counts:text
+UTC ISO, MDY 0 29 197 2
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> set local timezone = 'America/New_York'
+-- SET
+
+> select counts()
+counts:text
+America/New_York ISO, MDY 30 29 197 2
+-- SELECT 1
+
+> savepoint s
+-- SAVEPOINT
+
+> set local timezone = 'Asia/Tokyo'
+-- SET
+
+> select counts()
+counts:text
+Asia/Tokyo ISO, MDY 0 0 197 3
+-- SELECT 1
+
+> rollback to s
+-- ROLLBACK
+
+> select counts()
+counts:text
+America/New_York ISO, MDY 30 29 197 2
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> select counts()
+counts:text
+UTC ISO, MDY 0 29 197 2
+-- SELECT 1
+
+> set enable_seqscan = on
+-- SET
+
+> set enable_indexscan = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> select counts()
+counts:text
+UTC ISO, MDY 0 29 197 2
+-- SELECT 1
+
+> set timezone = 'America/New_York'
+-- SET
+
+> select counts()
+counts:text
+America/New_York ISO, MDY 30 29 197 2
+-- SELECT 1
+
+> set datestyle = 'ISO, DMY'
+-- SET
+
+> select counts()
+counts:text
+America/New_York ISO, DMY 30 29 170 2
+-- SELECT 1
+
+> drop table b
+-- DROP TABLE
+
+> drop function counts()
+-- DROP FUNCTION
+

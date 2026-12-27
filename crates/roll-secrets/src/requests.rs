@@ -1,7 +1,7 @@
 //! Change requests (docs/secrets.md, "Protected environments and approvals"): a batch that waits
 //! for approvals, with its values encrypted, applied as one change.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::crypto::{Dek, request_aad};
 use crate::envs::{self, EnvRow};
 use crate::folder_policy::Standing;
@@ -359,16 +359,20 @@ fn shown_items(c: &Conn<'_>, env: &EnvRow, r: &RequestRow, caller: &Caller, sens
                     sensitive.get_or_init(|| s)
                 }
             };
-            let is = until.get(&(i.path.clone(), i.key.clone())).is_some_and(|seq| *seq > r.base_seq);
+            let is = std::iter::once(i.path.as_str()).chain(moved_from(&i)).any(|path| until.get(&(path.to_string(), i.key.clone())).is_some_and(|seq| *seq > r.base_seq));
             Ok(i.seen_by(caller, project, &env.slug, is))
         })
         .collect()
 }
 
+/// The folder a move takes `i`'s key from.
+fn moved_from(i: &ItemDiff) -> impl Iterator<Item = &str> {
+    i.what.iter().filter_map(|w| w.strip_prefix("moved from "))
+}
+
 /// Whether `who` may read `i`'s folder, and a move's source folder.
 fn readable(who: &Caller, project: &str, slug: &str, i: &ItemDiff) -> bool {
-    let from = i.what.iter().filter_map(|w| w.strip_prefix("moved from "));
-    std::iter::once(i.path.as_str()).chain(from).all(|p| who.allows(Action::Read, &Scope::at(project, slug, p)))
+    std::iter::once(i.path.as_str()).chain(moved_from(i)).all(|p| who.allows(Action::Read, &Scope::at(project, slug, p)))
 }
 
 /// A request `caller` may see: they read its folder, and a request that changes keys changes one
@@ -493,9 +497,9 @@ pub(crate) fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Res
     let mut out = vec![];
     for i in items {
         #[allow(clippy::type_complexity)]
-        let cur: Option<(String, String, String, Option<String>, Option<i64>)> = c
-            .query_row("SELECT fp, comment, tags, link, expires_at FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ?", [&env.id, &i.path, &i.key, &i.owner], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        let cur: Option<(String, String, String, Option<String>, Option<i64>, Option<String>)> = c
+            .query_row("SELECT fp, comment, tags, link, expires_at, link_state FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ?", [&env.id, &i.path, &i.key, &i.owner], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
             })
             .optional()?;
         let kind = if i.owner.is_empty() { SecretType::Shared } else { SecretType::Personal };
@@ -519,7 +523,7 @@ pub(crate) fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Res
                 };
                 match cur {
                     None => (vec!["added".to_string()], fp),
-                    Some((cfp, ccomment, ctags, clink, cexp)) => {
+                    Some((cfp, ccomment, ctags, clink, cexp, cstate)) => {
                         let mut w = vec![];
                         if fp.as_ref().is_some_and(|f| f != cfp) {
                             w.push("changed".to_string());
@@ -530,7 +534,9 @@ pub(crate) fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Res
                         if tags.as_ref().is_some_and(|t| json(t) != *ctags) {
                             w.push("tags".into());
                         }
-                        if link.as_ref().is_some_and(|l| l.as_ref().map(json) != *clink) {
+                        // The same link again is one too, where its login was ended: it gets a new one.
+                        let ended = || cstate.as_ref().is_some_and(|s| crate::sweep::spent(serde_json::from_str(s).ok().as_ref()));
+                        if link.as_ref().is_some_and(|l| l.as_ref().map(json) != *clink || (l.is_some() && ended())) {
                             w.push("link".into());
                         }
                         if expires_at.is_some_and(|e| e != *cexp) {
@@ -647,7 +653,7 @@ impl Secrets {
             // A sensitive key's values stay out of reach here too: reviewers approve without them.
             // …whether it's sensitive now or the request makes it so (a promote, a new key), or it
             // was after the request was opened and is gone since.
-            let since = o.owner.is_empty() && until.get(&(o.path.clone(), o.key.clone())).is_some_and(|seq| *seq > r.base_seq);
+            let since = o.owner.is_empty() && std::iter::once(&o.path).chain(&o.moved_from).any(|path| until.get(&(path.clone(), o.key.clone())).is_some_and(|seq| *seq > r.base_seq));
             // Nor a personal value nobody owns any more (`access::unowned`): no one reads those.
             let hidden = crate::access::unowned(&o.owner) || (!caller.runtime && (since || cur.as_ref().is_some_and(|c| crate::names::sensitive(&c.tags)) || o.tags.as_ref().is_some_and(|t| crate::names::sensitive(t))));
             let now = match &cur {
@@ -765,8 +771,10 @@ impl Secrets {
         let st = self.standing(project, slug, None);
         let path = path.to_string();
         let members = if items.iter().any(|i| matches!(i.action, ItemAction::Set { link: Some(Some(_)), .. })) { self.members(project)? } else { Default::default() };
+        caller.kept_items(project, slug, &items)?;
         for i in &items {
-            caller.need(if matches!(i.action, ItemAction::Delete { .. }) { Action::Delete } else { Action::Write }, &Scope::at(project, slug, &i.path))?;
+            // Its folder as a whole, for the grant; the key alone was asked of roll's guardrails.
+            caller.need(if matches!(i.action, ItemAction::Delete { .. }) { Action::Delete } else { Action::Write }, &Scope::at(project, slug, &i.path).takes(Takes::Nothing))?;
             if let ItemAction::Set { link: Some(Some(l)), .. } = &i.action {
                 // The project's own resource before the product is asked about it.
                 if !members.contains(&(l.kind.clone(), l.r#ref.clone())) {
@@ -1078,6 +1086,7 @@ impl Secrets {
             }
             items.push(Item { path: o.path.clone(), key: o.key.clone(), owner: o.owner.clone(), action });
         }
+        caller.kept_items(project, slug, &items)?;
         let message = if r.message.is_empty() { format!("applied {id}") } else { format!("{} ({id})", r.message) };
         // Not with bypass: that's the applier's own admin.
         let admins = if bypass { BTreeMap::new() } else { self.approving_admins(project, slug, &from_json::<Vec<Review>>(&r.reviews), &items) };
@@ -1099,6 +1108,7 @@ impl Secrets {
         // One transaction: the request is still in the state it was read in, no key it touches
         // changed since it was opened, the change, and the request marked applied.
         let res = self.db.write(|c| {
+            let kept = self.still_reached_all(c, project, slug, &prepared)?;
             let env = envs::by_slug(c, project, slug)?;
             let current = load(c, &env, id)?;
             if current.state != r.state {
@@ -1120,7 +1130,7 @@ impl Secrets {
                     return Err(Error::Conflict("stale", format!("{} changed after {id} was opened: open a new request", i.key)));
                 }
             }
-            let (change, diffs) = crate::write::apply_approved(c, &dek, self.keys()?, &env, &prepared.items, crate::write::Via::Request, &message, caller, now, &admins, Some(&author))?;
+            let (change, diffs) = crate::write::apply_approved(c, &dek, self.keys()?, &env, &kept, crate::write::Via::Request, &message, caller, now, &admins, Some(&author))?;
             let seq = (!diffs.is_empty()).then_some(change.seq);
             c.execute("UPDATE requests SET state = 'applied', applied_seq = ? WHERE id = ? AND state = ?", params![seq, id, r.state])?;
             drop_values(c, id)?;
@@ -1130,7 +1140,7 @@ impl Secrets {
             Ok(())
         });
         if let Err(e) = res {
-            self.discard(&prepared);
+            self.discard(project, &prepared);
             if matches!(e, Error::Conflict("stale", _)) {
                 self.db.write(|c| {
                     if c.execute("UPDATE requests SET state = 'stale' WHERE id = ? AND state = ?", [id, r.state.as_str()])? == 1 {

@@ -58,6 +58,11 @@ pub struct Payer {
     pub percent: u8,
 }
 
+/// Database `id` as its own payer.
+fn alone(id: &str) -> Payer {
+    Payer { account: id.to_string(), percent: 100 }
+}
+
 /// The payer of database `id`; `None` for one that no account pays for (the operator's).
 pub type PaidBy = Box<dyn Fn(&str) -> std::result::Result<Option<Payer>, String> + Send + Sync>;
 
@@ -142,12 +147,15 @@ impl Control {
     /// Who pays for database `id`. One that nobody pays for, or whose payer can't be found just now,
     /// is on its own, with what one database may have.
     pub fn payer(&self, id: &str) -> Payer {
-        let found = self.paid_by.get().map_or(Ok(None), |f| f(id));
-        let found = found.unwrap_or_else(|e| {
+        self.find_payer(id).unwrap_or_else(|e| {
             tracing::warn!(id, error = %e, "finding who pays for a database failed: it's counted by itself");
-            None
-        });
-        found.unwrap_or_else(|| Payer { account: id.to_string(), percent: 100 })
+            alone(id)
+        })
+    }
+
+    /// The same for a database whose payer is known already, and stays that if this fails.
+    pub fn find_payer(&self, id: &str) -> std::result::Result<Payer, String> {
+        Ok(self.paid_by.get().map_or(Ok(None), |f| f(id))?.unwrap_or_else(|| alone(id)))
     }
 
     pub(crate) fn project_databases(&self, project: &str) -> Result<Vec<String>> {
@@ -182,12 +190,17 @@ impl Control {
 
     /// Give up on a database that was just made. What can't be undone now, housekeeping does.
     async fn purge(&self, d: &Database) {
-        if let Err(e) = self.purge_now(d).await {
+        if let Err(e) = self.purge_now(d, i64::MAX).await {
             tracing::warn!(id = d.id, error = %e, "undoing a database that couldn't be made failed; it is purged later");
         }
     }
 
-    async fn purge_now(&self, d: &Database) -> Result<()> {
+    /// `due_ms`: only if its time in the trash ends then at the latest.
+    async fn purge_now(&self, d: &Database, due_ms: i64) -> Result<()> {
+        // Another node's clock may be behind: somebody may have undeleted it there just now. From here on nobody can.
+        if !self.catalog.condemn(d, due_ms)? {
+            return Ok(());
+        }
         // Only once storage has answered that is it gone, whatever becomes of requests on their way.
         self.log.delete(&d.tenant).await?;
         self.catalog.forget(&d.id, |c| self.engine.forget(c, &d.id))?;
@@ -363,7 +376,7 @@ impl Control {
             let (before, most) = (failed, 100 + failed);
             let due = self.catalog.due(most)?;
             for d in due.iter().skip(before) {
-                if let Err(e) = self.purge_now(d).await {
+                if let Err(e) = self.purge_now(d, d.purge_ms.unwrap_or(0)).await {
                     tracing::warn!(id = d.id, error = %e, "purging a deleted database failed; trying again in an hour");
                     failed += 1;
                 }

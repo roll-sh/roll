@@ -35,7 +35,7 @@ pub mod access;
 pub(crate) mod agent;
 pub(crate) mod api;
 pub(crate) mod bots;
-mod cards;
+pub(crate) mod cards;
 pub mod discord;
 mod follow;
 pub mod github;

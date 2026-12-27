@@ -5,6 +5,8 @@
 //! `tests/cdn_worker.rs`.
 
 mod common;
+#[path = "common/iamkit.rs"]
+mod iamkit;
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -403,6 +405,92 @@ async fn presigned_cdn_urls_are_checked_again_at_the_origin() {
     assert_eq!(go(query.replace("X-Amz-Expires=600", "X-Amz-Expires=601"), "cdn.test:8787").await.unwrap().status(), 403);
     // The CDN key isn't one of the account's keys.
     assert!(t.store.access_key(s3_server::cdn::CDN_KEY_ID).unwrap().is_some());
+}
+
+/// The key the CDN's links are signed with opens files the CDN serves, by a link. Whatever else is
+/// signed with it is refused, and it's no key to a form, STS or IAM.
+#[tokio::test]
+async fn the_cdns_key_only_opens_files_the_cdn_serves() {
+    let (t, server) = cdn_server(|_| {}).await;
+    let e = iamkit::Env { t, server, clock: Arc::new(std::sync::atomic::AtomicI64::new(now_s() * 1000)) };
+    let t = &e.t;
+    settings(t, CdnSettingsPatch { base_url: Some(t.endpoint.clone()), ..Default::default() }).await;
+    for b in ["served", "plain"] {
+        t.client.create_bucket().bucket(b).send().await.unwrap();
+        put(t, b, "a.txt", b"body".to_vec()).await;
+    }
+    t.store.set_bucket_cdn("served", Some(&BucketCdn { enabled: true, mode: CdnMode::Mutable })).await.unwrap();
+    let on = aws_sdk_s3::types::VersioningConfiguration::builder().status(aws_sdk_s3::types::BucketVersioningStatus::Enabled).build();
+    t.client.put_bucket_versioning().bucket("served").versioning_configuration(on).send().await.unwrap();
+    let version = t.client.put_object().bucket("served").key("a.txt").body(b"body".to_vec().into()).send().await.unwrap().version_id().unwrap().to_string();
+    let meta = t.store.get_object("served", "a.txt").unwrap();
+    let made = s3_server::cdn::object_url(&t.store, "served", &meta, false, Some(600), REGION).await.unwrap().unwrap().url;
+    let (id, secret) = s3_server::cdn::presign_key(&t.store).await.unwrap();
+    let h = http();
+    let send = async |method: &str, path: &str, query: &[(&str, &str)]| {
+        let url = s3_proto::sigv4::presign_url(&s3_proto::sigv4::Presign { method, endpoint: &t.endpoint, path, query, access_key: &id, secret: &secret, region: REGION, now: now_s(), expires_s: 600 });
+        h.request(method.parse().unwrap(), url).send().await.unwrap()
+    };
+
+    // A link to a file, as roll makes it and as the Worker hands it on.
+    let r = h.get(&made).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.text().await.unwrap().as_str()), (200, "body"));
+    let links: [(&str, &[(&str, &str)]); 4] = [("GET", &[]), ("HEAD", &[]), ("GET", &[("versionId", version.as_str())]), ("GET", &[("response-content-type", "text/plain")])];
+    for (method, query) in links {
+        assert_eq!(send(method, "/served/a.txt", query).await.status(), 200, "{method} {query:?}");
+    }
+
+    // Nothing else: no write, no list, no file's or bucket's settings, and no other bucket, whether
+    // there is one or not.
+    let refused = (403, "AccessDenied".to_string());
+    type Query<'a> = &'a [(&'a str, &'a str)];
+    let others: [(&str, &str, Query); 13] = [
+        ("PUT", "/served/new.txt", &[]),
+        ("DELETE", "/served/a.txt", &[]),
+        ("POST", "/served/new.txt", &[("uploads", "")]),
+        ("PUT", "/served/a.txt", &[("acl", "")]),
+        ("GET", "/served/a.txt", &[("acl", "")]),
+        ("GET", "/served/a.txt", &[("tagging", "")]),
+        ("GET", "/served", &[("list-type", "2")]),
+        ("GET", "/served", &[("policy", "")]),
+        ("DELETE", "/served", &[]),
+        ("GET", "/", &[]),
+        ("GET", "/plain/a.txt", &[]),
+        ("PUT", "/plain/new.txt", &[]),
+        ("GET", "/none/a.txt", &[]),
+    ];
+    for (method, path, query) in others {
+        assert_eq!(status_code(send(method, path, query).await).await, refused, "{method} {path} {query:?}");
+    }
+    // Not signed in its headers, nor with SigV2.
+    assert_eq!(status_code(Raw::new("GET", "/served/a.txt").send_as(t, &id, &secret).await).await, refused, "in the headers");
+    let host = format!("127.0.0.1:{}", t.port);
+    let v2 = s3_proto::sigv2::presign_query(&s3_proto::sigv4::Request { method: "GET", path: "/served/a.txt", query: "", headers: &[("host", host.as_str())] }, &id, &secret, now_s() + 300, None);
+    assert_eq!(status_code(h.get(format!("{}/served/a.txt?{v2}", t.endpoint)).send().await.unwrap()).await, refused, "SigV2");
+
+    // A form, STS and IAM don't know it.
+    let date = s3_proto::time::amz_date(now_s());
+    let credential = format!("{id}/{}/{REGION}/s3/aws4_request", &date[..8]);
+    let policy = json!({ "expiration": "2099-01-01T00:00:00Z", "conditions": [{ "bucket": "served" }, { "key": "form" }, { "x-amz-algorithm": "AWS4-HMAC-SHA256" }, { "x-amz-credential": credential }, { "x-amz-date": date }] });
+    let policy = s3_proto::checksum::b64(policy.to_string().as_bytes());
+    let signature = s3_proto::sigv4::sign(&s3_proto::sigv4::signing_key(&secret, &date[..8], REGION, "s3"), &policy);
+    let mut form = String::new();
+    for (k, v) in [("key", "form"), ("x-amz-algorithm", "AWS4-HMAC-SHA256"), ("x-amz-credential", credential.as_str()), ("x-amz-date", date.as_str()), ("policy", policy.as_str()), ("x-amz-signature", signature.as_str())] {
+        form.push_str(&format!("--b\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"));
+    }
+    form.push_str("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\nx\r\n--b--\r\n");
+    let r = h.post(format!("{}/served", t.endpoint)).header("content-type", "multipart/form-data; boundary=b").body(form).send().await.unwrap();
+    assert_eq!(status_code(r).await, (403, "InvalidAccessKeyId".into()), "a form");
+    let key = iamkit::Creds(id.clone(), secret.clone(), None);
+    assert_eq!(iamkit::code(key.sts(t).get_caller_identity().send().await), "InvalidClientTokenId");
+    assert_eq!(key.fail(&e, &[("Action", "ListUsers")]).await, (403, "InvalidClientTokenId".into()));
+
+    // The files are as they were.
+    let listed = t.client.list_objects_v2().bucket("served").send().await.unwrap();
+    assert_eq!(listed.contents().iter().filter_map(|o| o.key()).collect::<Vec<_>>(), ["a.txt"]);
+    // With the CDN off, a link made before opens nothing any more.
+    t.store.set_bucket_cdn("served", None).await.unwrap();
+    assert_eq!(status_code(h.get(&made).send().await.unwrap()).await, refused);
 }
 
 // ---- Purges ----

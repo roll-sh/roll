@@ -242,7 +242,7 @@ impl Databases {
             access.on_leaked(roll_auth::credentials::SQLITE_TOKEN_PREFIX, move |secret, _| said("a roll sqlite token", s.tokens().revoke_leaked(secret)));
         }
         if let Some(m) = self.mysql.clone() {
-            access.on_leaked(roll_auth::credentials::MYSQL_PASSWORD_PREFIX, move |secret, _| said("a roll mysql user's password", m.users.revoke_leaked(secret)));
+            access.on_leaked(roll_auth::credentials::MYSQL_PASSWORD_PREFIX, move |secret, _| said("a roll mysql user's password", m.revoke_leaked(secret)));
         }
     }
 
@@ -265,10 +265,14 @@ impl Databases {
 
     /// What other nodes forward here (their databases are open on this one).
     pub fn internal(&self, router: axum::Router) -> axum::Router {
-        match &self.sqlite {
-            Some(s) if s.control.cluster().is_some() => router.merge(sqlite_control::data::internal_router(s.clone())),
-            _ => router,
+        let mut router = router;
+        if let Some(s) = self.sqlite.as_ref().filter(|s| s.control.cluster().is_some()) {
+            router = router.merge(sqlite_control::data::internal_router(s.clone()));
         }
+        if let Some(m) = self.mysql.as_ref().filter(|m| m.control.cluster().is_some()) {
+            router = router.merge(mysql_control::api::internal_router(m.clone()));
+        }
+        router
     }
 
     /// While rolld's API finishes its requests: a client whose socket just breaks can't know whether its last
@@ -290,10 +294,15 @@ impl Databases {
         }
     }
 
-    pub async fn shutdown(&self) -> anyhow::Result<()> {
-        // Connections end and databases are let go, which their counts are of.
-        if let Some(f) = &self.mysql_front {
-            f.shutdown().await;
+    /// Stores what is left to store, within `limit`. What databases acknowledged is stored already.
+    pub async fn shutdown(&self, limit: Duration) -> anyhow::Result<()> {
+        // Connections end and databases are let go, which their counts are of. A statement that still
+        // runs doesn't take the time those counts and the log need: letting go runs on beside them.
+        if let Some(f) = self.mysql_front.clone() {
+            let ends = tokio::spawn(async move { f.shutdown().await });
+            if tokio::time::timeout(limit.saturating_sub(LAST), ends).await.is_err() {
+                tracing::warn!("mysql: some connections still run at shutdown; they end with the process");
+            }
         }
         for (_, c) in self.controls() {
             c.shutdown().await;
@@ -311,6 +320,9 @@ fn percent_of(plan: Option<&str>) -> u8 {
         _ => 100,
     }
 }
+
+/// What [`Databases::shutdown`] keeps of its time for the counts and the log.
+const LAST: Duration = Duration::from_secs(4);
 
 /// How long a client may take to send a request's headers.
 const HEADERS: Duration = Duration::from_secs(30);

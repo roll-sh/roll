@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { LogIn, LogOut, RefreshCw } from "lucide-react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { connectLanding, gatewayApi, landingNotice, rowKey } from "@/lib/mcp-gateway-api";
+import { mcpLogo } from "@/lib/mcp-logo";
 import { standingOf } from "@/lib/mcp-upstreams";
 import { useViewer } from "@/lib/viewer";
 import { useProjectPeople } from "@/components/workspace/team";
@@ -95,6 +96,7 @@ function Page({ card, project, can }: PageProps) {
     : null;
   const page = (
     <ResourcePage
+      logo={up ? mcpLogo(up.origin) : undefined}
       where={up?.origin.replace(/^https?:\/\//, "")}
       state={is?.says}
       tone={is?.tone}

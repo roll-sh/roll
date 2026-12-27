@@ -408,16 +408,21 @@ pub(super) fn hash_ltree(a: &[Value], _: &FnCtx) -> Result<Value> {
 
 pub(super) fn hash_ltree_extended(a: &[Value], _: &FnCtx) -> Result<Value> {
     let seed = a[1].as_i64().unwrap_or(0) as u64;
-    let l = data::labels(bytes(&a[0]));
+    Ok(Value::Int8(hash_extended(bytes(&a[0]), seed) as i64))
+}
+
+/// `hash_ltree_extended` of a value's bytes.
+pub fn hash_extended(b: &[u8], seed: u64) -> u64 {
+    let l = data::labels(b);
     if l.is_empty() {
-        return Ok(Value::Int8(1u64.wrapping_add(seed) as i64));
+        return 1u64.wrapping_add(seed);
     }
     let mut r: u64 = 1;
     for x in l {
         let h = crate::types::hash::hash_bytes_extended(x, seed);
         r = (r << 5).wrapping_sub(r).wrapping_add(h);
     }
-    Ok(Value::Int8(r as i64))
+    r
 }
 
 /// `*_send`: version 1, then the text.

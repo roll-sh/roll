@@ -102,7 +102,7 @@ fn previews_refusal(e: roll_secrets::Error) -> roll_previews::Error {
         E::LastingApprovalRequired(why, ask) => approval("lasting_approval_required", why, ask.fields()),
         E::RevealApprovalRequired(why) => approval("reveal_approval_required", why, Default::default()),
         E::StepUpRequired(why) => approval("step_up_required", why, Default::default()),
-        E::Forbidden(m) | E::Unauthorized(m) | E::NeedsSession(m) | E::MakerUnreachable(m) => roll_previews::Error::Forbidden(m),
+        E::Forbidden(m) | E::PolicyNever(m, _) | E::Unauthorized(m) | E::NeedsSession(m) | E::MakerUnreachable(m) => roll_previews::Error::Forbidden(m),
         E::NotFound(m) => roll_previews::Error::NotFound(m),
         E::BadRequest(m) | E::Invalid(_, m) => roll_previews::Error::BadRequest(m),
         other => roll_previews::Error::Internal(format!("roll secrets: {other}")),

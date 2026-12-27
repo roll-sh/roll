@@ -6,7 +6,8 @@
 //!   for. Nothing listens on the machine; roll never dials it. Jittered reconnects; a refused
 //!   token stops it for good.
 //! - **A job.** Claimed by its attempt (the fencing token roll checks on every call), its tree
-//!   fetched with the attempt's own grant, run as one container of the machine's Docker hardened
+//!   fetched with the attempt's own grant (once for all the jobs of a push, and only what
+//!   changed since the last one held: [`trees`]), run as one container of the machine's Docker hardened
 //!   exactly as roll's nodes harden a check's ([`docker::Hardening`]), its output sent as it
 //!   comes, its lease renewed, its end (from Docker, never the job) reported, everything made for
 //!   it removed. A lease it can't renew for a whole lease kills the job: roll has given it up.
@@ -16,9 +17,13 @@
 //! The runner needs the Docker CLI and a daemon it may use (the `docker` group, or rootless
 //! Docker), never root itself. Its token never reaches `docker` or a job ([`docker::TOKEN_ENV`]).
 
+pub mod actions;
 pub mod container;
 pub mod docker;
+mod hosted;
 mod job;
+mod trees;
+mod wire;
 
 use agent_proto::ci::{CI_PROTOCOL, LinkFrame, RunnerFrame, RunnerHello};
 use futures_util::{SinkExt, StreamExt};
@@ -62,6 +67,12 @@ pub struct Config {
     /// The `roll` this is.
     pub version: String,
     pub engine: Engine,
+    /// Record what a passing job used, when roll asks for it.
+    pub watch: bool,
+    /// The machine this is, of roll's own (`ROLL_CI_MACHINE`, set where roll makes them): its
+    /// link and its jobs go by [`hosted`]. Its Docker is on the same disk there, so jobs get layers
+    /// over their tree (Docker makes the mount), not copies.
+    pub machine: Option<String>,
 }
 
 impl std::fmt::Debug for Config {
@@ -94,17 +105,13 @@ pub enum Stop {
     Config(String),
 }
 
-/// The link's URL for an API base.
-pub fn connect_url(api: &str) -> Result<String, Stop> {
-    let api = api.trim().trim_end_matches('/');
-    let rest = if let Some(r) = api.strip_prefix("https://") {
-        format!("wss://{r}")
-    } else if let Some(r) = api.strip_prefix("http://") {
-        format!("ws://{r}")
-    } else {
-        return Err(Stop::Config(format!("{api:?} isn't an http(s):// URL")));
-    };
-    Ok(format!("{rest}/v1/code/ci/connect"))
+/// The WebSocket address of an address of the API's.
+fn ws_url(at: &str) -> Result<String, Stop> {
+    match (at.strip_prefix("https://"), at.strip_prefix("http://")) {
+        (Some(r), _) => Ok(format!("wss://{r}")),
+        (_, Some(r)) => Ok(format!("ws://{r}")),
+        _ => Err(Stop::Config(format!("{at:?} isn't an http(s):// URL"))),
+    }
 }
 
 /// TLS with the system's roots (and ring, or the FIPS provider a FIPS build installs).
@@ -151,6 +158,10 @@ pub(crate) struct Shared {
     /// The key this process made when it started (never written anywhere): an attempt's values
     /// come sealed to its public half, which each claim carries.
     pub seal: (zeroize::Zeroizing<[u8; 32]>, String),
+    pub trees: trees::Trees,
+    /// On roll's own machine: what its jobs send, and when its link was last up.
+    pub wire: wire::Wire,
+    pub linked: std::sync::Mutex<std::time::Instant>,
     /// The lock on this runner's state in `--state`, held while the process runs.
     pub lock: std::sync::Mutex<Option<std::fs::File>>,
 }
@@ -182,10 +193,21 @@ pub async fn up(cfg: Config, on: impl Fn(Event) + Send + Sync + 'static, stop: i
         claimed: Mutex::new(HashSet::new()),
         runner: std::sync::OnceLock::new(),
         seal: agent_proto::seal::key_pair(),
+        trees: trees::Trees::default(),
+        wire: wire::Wire::default(),
+        linked: std::sync::Mutex::new(std::time::Instant::now()),
         lock: std::sync::Mutex::new(None),
     });
+    let links = async {
+        match shared.cfg.machine.clone() {
+            Some(machine) => hosted::links(shared.clone(), machine).await,
+            None => links(shared.clone()).await,
+        }
+    };
     let result = tokio::select! {
-        r = links(shared.clone()) => r,
+        r = links => r,
+        // Trees no job uses any more go by themselves, not only when the next job comes.
+        _ = async { loop { tokio::time::sleep(Duration::from_secs(60)).await; shared.trees.sweep() } } => Ok(()),
         _ = stop => Ok(()),
     };
     let names: Vec<String> = shared.running.lock().await.values().cloned().collect();
@@ -227,12 +249,17 @@ enum LinkEnd {
 }
 
 async fn open(cfg: &Config) -> Result<Ws, LinkEnd> {
-    let url = connect_url(&cfg.api).map_err(LinkEnd::Stop)?;
+    connect(cfg, &format!("{}/v1/code/ci/connect", cfg.api.trim().trim_end_matches('/')), MAX_FRAME).await
+}
+
+/// A link to `at`, an address of the API's, opened with the runner's token.
+async fn connect(cfg: &Config, at: &str, max: usize) -> Result<Ws, LinkEnd> {
+    let url = ws_url(at).map_err(LinkEnd::Stop)?;
     let mut req = url.as_str().into_client_request().map_err(|e| LinkEnd::Stop(Stop::Config(format!("{url}: {e}"))))?;
     let auth = format!("Bearer {}", cfg.token).parse().map_err(|_| LinkEnd::Stop(Stop::Config("the runner token isn't a valid header".into())))?;
     req.headers_mut().insert("authorization", auth);
     let connector = if url.starts_with("wss://") { Some(tokio_tungstenite::Connector::Rustls(tls().map_err(LinkEnd::Stop)?)) } else { None };
-    let ws_config = WebSocketConfig::default().max_message_size(Some(MAX_FRAME)).max_frame_size(Some(MAX_FRAME));
+    let ws_config = WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max));
     match tokio_tungstenite::connect_async_tls_with_config(req, Some(ws_config), false, connector).await {
         Ok((ws, _)) => Ok(ws),
         Err(tungstenite::Error::Http(r)) if r.status() == 401 => Err(LinkEnd::Stop(Stop::Revoked)),
@@ -258,6 +285,8 @@ async fn hello(cfg: &Config) -> RunnerHello {
         memory_mb,
         docker,
         docker_error,
+        seal_key: None,
+        jobs: Vec::new(),
     }
 }
 
@@ -312,7 +341,8 @@ async fn link(shared: &Arc<Shared>) -> Result<bool, LinkEnd> {
             Ok(In::Frame(Err(_))) => {}
             Ok(In::Frame(Ok(LinkFrame::Ping))) => ws.send(text(&RunnerFrame::Pong)).await.map_err(|e| LinkEnd::Retry(e.to_string()))?,
             Ok(In::Frame(Ok(LinkFrame::Notice { message }))) => (shared.on)(Event::Notice { message }),
-            Ok(In::Frame(Ok(LinkFrame::Welcome { .. }))) => {}
+            // The rest is for roll's own machines.
+            Ok(In::Frame(Ok(LinkFrame::Welcome { .. } | LinkFrame::Start(_) | LinkFrame::Stop { .. } | LinkFrame::Took { .. } | LinkFrame::Forget { .. } | LinkFrame::Rest))) => {}
             Ok(In::Frame(Ok(LinkFrame::Offer(offer)))) => {
                 {
                     // A claim in flight holds its slot (with no container yet): roll leases a

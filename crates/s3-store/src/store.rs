@@ -395,6 +395,7 @@ impl Store {
             unexpected_orphans: Default::default(),
             events: Default::default(),
         });
+        store.ensure_upload_key().await?;
         store.ensure_owner().await?;
         store.ensure_default_account().await?;
         store.load_event_state()?;

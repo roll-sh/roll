@@ -7,6 +7,7 @@
 
 import { withSession } from "./code-token";
 import { noteRefusal } from "./elevation-offer";
+import { fetchRoll } from "./html-asks";
 import { forRead } from "./in-time";
 import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
@@ -61,7 +62,7 @@ export const earlyKey = (path: string) => `${ROLL_API}${path}|${JSON.stringify(a
 // `quiet`: started early, so it never asks for sign-in itself.
 export const send = <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => forRead(method, (signal) => sendOnce<T>(method, path, body, quiet, signal));
 async function sendOnce<T>(method: string, path: string, body: unknown, quiet: boolean, signal?: AbortSignal): Promise<T> {
-  const res = await reaching(fetch(
+  const res = await reaching(fetchRoll(
     apiUrl(path),
     withSession({
       method,

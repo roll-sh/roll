@@ -54,6 +54,10 @@ async fn a_failed_run_is_continued_and_started_over() {
     let first = fail().await;
     let shown = ok(&["runs", "show", &first]).await;
     assert!(shown.contains("stopped at step ship"), "{shown}");
+    for address in [env.api.clone(), format!("{}/v1/tasks", env.api)] {
+        let shown = ok(&["runs", "show", &first, "--tasks-url", &address]).await;
+        assert!(shown.contains("stopped at step ship"), "{address}: {shown}");
+    }
 
     down.store(false, SeqCst);
     let on = run(&["runs", "retry", &first]).await["id"].as_str().unwrap().to_string();

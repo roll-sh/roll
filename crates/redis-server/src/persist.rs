@@ -36,10 +36,11 @@ use redis_engine::{Effect, Engine};
 use redis_engine::commands::eq;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, watch};
 
 pub use pg_storage::{ObjectVersion, Objects, StorageConfig};
 
@@ -147,15 +148,17 @@ fn shorten(m: &mut Manifest, keep: usize) {
 }
 
 /// Drop what no moment from `since_ms` on needs: snapshots before the newest one that old, and the
-/// log only they (or, while `whole`, the beginning) needed. Returns the dropped snapshots.
-fn trim(m: &mut Manifest, since_ms: i64) -> Vec<SnapRef> {
+/// log only they (or, while `whole`, the beginning) needed.
+fn trim(m: &mut Manifest, since_ms: i64) {
     let Some(first) = m.snapshots.iter().rposition(|s| s.at_ms <= since_ms) else {
-        return m.base.as_mut().and_then(|b| b.history.as_mut()).map_or_else(Vec::new, |h| trim(h, since_ms));
+        if let Some(h) = m.base.as_mut().and_then(|b| b.history.as_mut()) {
+            trim(h, since_ms);
+        }
+        return;
     };
-    let dropped = m.snapshots.drain(..first).collect();
+    m.snapshots.drain(..first);
     m.whole = false;
     drop_before_snapshots(m);
-    dropped
 }
 
 fn drop_before_snapshots(m: &mut Manifest) {
@@ -319,11 +322,28 @@ struct Pending {
     ends: HashMap<String, u64>,
 }
 
+/// Frames a flush took out of the buffer. Unless they're stored they go back in front of what was
+/// buffered since, however the flush ends (an error, a panic): they're every database's.
+struct Taken<'a> {
+    shipper: &'a Shipper,
+    p: Pending,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if !self.p.data.is_empty() {
+            self.shipper.requeue(std::mem::take(&mut self.p));
+        }
+    }
+}
+
 struct DbLog {
     manifest: Manifest,
     durable: watch::Sender<u64>,
     dirty: bool,
     feed_id: u64,
+    /// Held while the database is shipped: its [`ShipSink`] buffers nothing afterwards.
+    stay: Arc<()>,
     /// The log the stored manifest names (`manifest.node` as last written): frames go into a
     /// segment of the current log only once this is it.
     named: Option<String>,
@@ -378,6 +398,20 @@ fn new_log(node: &str) -> String {
     format!("{node}.{:012x}", h.finish() & 0xffff_ffff_ffff)
 }
 
+/// Runs `work` on a task of its own and waits for it, so a caller that goes away (a request whose
+/// client hung up) doesn't stop it halfway. An error nobody waits for any more is logged.
+pub(crate) async fn to_its_end<T: Send + 'static>(what: impl std::fmt::Display, work: impl Future<Output = anyhow::Result<T>> + Send + 'static) -> anyhow::Result<T> {
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let what = what.to_string();
+    let name = what.clone();
+    tokio::spawn(async move {
+        if let Err(Err(e)) = tell.send(work.await) {
+            tracing::warn!(error = %e, "{name} failed after its caller went away");
+        }
+    });
+    told.await.map_err(|_| anyhow::anyhow!("{what} stopped halfway"))?
+}
+
 /// What a [`Shipper`] calls with a database another node took over.
 type FencedHook = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -398,13 +432,18 @@ pub struct Shipper {
     pub objects: Objects,
     cfg: ShipperConfig,
     log: Mutex<String>,
+    /// The logs this process wrote before (each was fenced).
+    former_logs: Mutex<Vec<String>>,
     pending: Mutex<Pending>,
     kick: Notify,
     dbs: Mutex<HashMap<String, DbLog>>,
+    /// The number the current log's next segment gets. It moves on only once that segment is
+    /// stored: a takeover's fence takes the next number, and a log that skipped one would go on
+    /// behind the fence.
     next_seq: AtomicU64,
-    flush_lock: tokio::sync::Mutex<()>,
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes manifest writes (each compares against the version the last one left).
-    manifest_lock: tokio::sync::Mutex<()>,
+    manifest_lock: Arc<tokio::sync::Mutex<()>>,
     fenced: std::sync::OnceLock<FencedHook>,
     /// Bytes and objects written (metering / tests).
     pub bytes_put: AtomicU64,
@@ -414,10 +453,16 @@ pub struct Shipper {
 struct ShipSink {
     shipper: Arc<Shipper>,
     db: String,
+    stay: Weak<()>,
 }
 
 impl FeedSink for ShipSink {
     fn write(&self, chunk: &Bytes, end: u64) {
+        if self.stay.strong_count() == 0 {
+            // Another node has it: a last command here is nobody's any more, and the database may
+            // be back already, loaded anew.
+            return;
+        }
         let big = {
             let mut p = self.shipper.pending.lock();
             put_frame(&mut p.data, &self.db, end - chunk.len() as u64, redis_engine::util::now_ms(), chunk);
@@ -446,6 +491,7 @@ impl Shipper {
         let node = node.into();
         let me = Arc::new(Self {
             log: Mutex::new(new_log(&node)),
+            former_logs: Default::default(),
             node,
             objects,
             cfg,
@@ -453,8 +499,8 @@ impl Shipper {
             kick: Notify::new(),
             dbs: Mutex::new(HashMap::new()),
             next_seq: AtomicU64::new(1),
-            flush_lock: tokio::sync::Mutex::new(()),
-            manifest_lock: tokio::sync::Mutex::new(()),
+            flush_lock: Default::default(),
+            manifest_lock: Default::default(),
             fenced: std::sync::OnceLock::new(),
             bytes_put: AtomicU64::new(0),
             objects_put: AtomicU64::new(0),
@@ -513,7 +559,15 @@ impl Shipper {
         // No flush in between: every frame of the database lands in a segment it records.
         let _serial = self.flush_lock.lock().await;
         let _one = self.manifest_lock.lock().await;
-        let sink = Arc::new(ShipSink { shipper: self.clone(), db: db.id.clone() });
+        // Frames of an earlier stay here, which another node ended: not part of what it left.
+        {
+            let mut p = self.pending.lock();
+            if p.ends.remove(&db.id).is_some() {
+                p.data = filter_frames(&p.data, |id| id != db.id);
+            }
+        }
+        let stay = Arc::new(());
+        let sink = Arc::new(ShipSink { shipper: self.clone(), db: db.id.clone(), stay: Arc::downgrade(&stay) });
         let (feed_id, offset) = db.subscribe(sink);
         let log = self.log();
         manifest.end = offset;
@@ -542,14 +596,15 @@ impl Shipper {
                 }
             }),
         });
-        self.dbs.lock().insert(db.id.clone(), DbLog { manifest, durable, dirty: false, feed_id, named: Some(log) });
+        self.dbs.lock().insert(db.id.clone(), DbLog { manifest, durable, dirty: false, feed_id, stay, named: Some(log) });
         Ok(())
     }
 
     /// Stop shipping: flush, write the final manifest. Call after the database stopped serving.
     /// The final manifest names no log: everything is in the segments it lists, so the next
-    /// owner has nothing to fence.
-    pub async fn detach(&self, db: &Database) -> anyhow::Result<Manifest> {
+    /// owner has nothing to fence. An error leaves it shipped or not ([`Shipper::log_stats`]): one
+    /// that isn't any more must not serve again. Runs on the caller's task: one that isn't dropped.
+    pub async fn detach(self: &Arc<Self>, db: &Database) -> anyhow::Result<Manifest> {
         self.flush().await?;
         let _one = self.manifest_lock.lock().await;
         let log = self.dbs.lock().remove(&db.id);
@@ -592,11 +647,17 @@ impl Shipper {
         self.dbs.lock().get(db).map(|l| l.manifest.clone())
     }
 
-    /// Flush everything buffered as one segment.
-    pub async fn flush(&self) -> anyhow::Result<()> {
-        let _serial = self.flush_lock.lock().await;
+    /// Flush everything buffered as one segment. It's every database's, so it's written to its end
+    /// whatever becomes of the caller.
+    pub async fn flush(self: &Arc<Self>) -> anyhow::Result<()> {
+        let turn = self.flush_lock.clone().lock_owned().await;
+        to_its_end("a redis log flush", self.clone().flush_now(turn)).await
+    }
+
+    async fn flush_now(self: Arc<Self>, _turn: OwnedMutexGuard<()>) -> anyhow::Result<()> {
         loop {
-            let mut p = std::mem::take(&mut *self.pending.lock());
+            let mut taken = Taken { shipper: &self, p: std::mem::take(&mut *self.pending.lock()) };
+            let p = &mut taken.p;
             if p.data.is_empty() {
                 return Ok(());
             }
@@ -607,10 +668,7 @@ impl Shipper {
                 p.ends.keys().filter(|id| dbs.get(*id).is_some_and(|l| l.named.as_ref() != Some(&log))).cloned().collect()
             };
             for id in &stale {
-                if let Err(e) = self.store_manifest(id, |_| {}).await {
-                    self.requeue(p);
-                    return Err(e);
-                }
+                self.store_manifest(id).await?;
             }
             // Frames of databases taken over (now, or while they waited) stay out of the log.
             let gone = {
@@ -625,7 +683,7 @@ impl Shipper {
                     continue;
                 }
             }
-            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+            let seq = self.next_seq.load(Ordering::SeqCst);
             let level = self.cfg.zstd_level;
             let raw = p.data.clone();
             let data = if raw.len() > 64 << 10 {
@@ -640,15 +698,19 @@ impl Shipper {
                 // These frames go there, behind manifests that name it.
                 let next = new_log(&self.node);
                 tracing::warn!(log, seq, next, "this node's redis log was fenced by a takeover; continuing on a new log");
-                *self.log.lock() = next;
+                // Name and number at once: a manifest with the new name and the old number would
+                // hide the new log's segments.
+                let _dbs = self.dbs.lock();
+                self.former_logs.lock().push(std::mem::replace(&mut *self.log.lock(), next));
                 self.next_seq.store(1, Ordering::SeqCst);
-                self.requeue(p);
                 continue;
             }
             self.bytes_put.fetch_add(data.len() as u64, Ordering::Relaxed);
             self.objects_put.fetch_add(1, Ordering::Relaxed);
             let mut dbs = self.dbs.lock();
-            for (db, end) in p.ends {
+            // With the databases' manifests held: none says it covers this segment without listing it.
+            self.next_seq.store(seq + 1, Ordering::SeqCst);
+            for (db, end) in std::mem::take(p).ends {
                 let Some(l) = dbs.get_mut(&db) else { continue };
                 match l.manifest.segments.last_mut() {
                     Some(last) if last.node == log && last.seq == seq => last.end = end,
@@ -699,21 +761,47 @@ impl Shipper {
         self.objects.put_if(&key, raw, m.version.as_ref()).await
     }
 
-    /// Store `id`'s manifest as this node knows it (after `edit`), naming the current log. False
-    /// if the database isn't attached, or was taken over (it's dropped).
-    async fn store_manifest(&self, id: &str, edit: impl FnOnce(&mut Manifest)) -> anyhow::Result<bool> {
-        let _one = self.manifest_lock.lock().await;
-        let log = self.log();
-        let m = {
+    /// The version of `id`'s stored manifest if this process wrote it. Storage can keep a write whose
+    /// answer is lost (a timeout, a broken connection); the next one then finds a version this
+    /// node doesn't know. A manifest that names a log of this process is its own: whoever takes a
+    /// database over, or restores it, writes another name or none.
+    async fn own_version(&self, id: &str) -> anyhow::Result<Option<ObjectVersion>> {
+        let Some(m) = read_manifest(&self.objects, id).await? else { return Ok(None) };
+        let own = m.node.is_some_and(|n| n == *self.log.lock() || self.former_logs.lock().contains(&n));
+        Ok(m.version.filter(|_| own))
+    }
+
+    /// Store `id`'s manifest as this node knows it, naming the current log. False if the database
+    /// isn't attached, or was taken over (it's dropped). Written to its end whatever becomes of
+    /// the caller: a version stored but not noted here would look like another node's.
+    async fn store_manifest(self: &Arc<Self>, id: &str) -> anyhow::Result<bool> {
+        let one = self.manifest_lock.clone().lock_owned().await;
+        to_its_end("a redis manifest write", self.clone().store_manifest_now(id.to_string(), one)).await
+    }
+
+    async fn store_manifest_now(self: Arc<Self>, id: String, _one: OwnedMutexGuard<()>) -> anyhow::Result<bool> {
+        let id = id.as_str();
+        let (log, mut m) = {
             let mut dbs = self.dbs.lock();
             let Some(l) = dbs.get_mut(id) else { return Ok(false) };
-            edit(&mut l.manifest);
+            // Name and number of one log ([`Shipper::flush_now`] changes both under `dbs`).
+            let log = self.log();
             l.manifest.node = Some(log.clone());
             l.manifest.after_seq = self.last_seq();
             l.dirty = false;
-            l.manifest.clone()
+            (log, l.manifest.clone())
         };
-        match self.cas_manifest(id, &m).await {
+        let stored = async {
+            let stored = self.cas_manifest(id, &m).await?;
+            if stored.is_some() {
+                return Ok(stored);
+            }
+            let Some(own) = self.own_version(id).await? else { return Ok(None) };
+            tracing::info!(db = id, "a manifest write whose answer was lost had gone through");
+            m.version = Some(own);
+            self.cas_manifest(id, &m).await
+        };
+        match stored.await {
             Ok(Some(v)) => {
                 if let Some(l) = self.dbs.lock().get_mut(id) {
                     l.manifest.version = Some(v);
@@ -735,7 +823,7 @@ impl Shipper {
     }
 
     /// Rewrite manifests of databases that changed (all of them with `force`).
-    pub async fn write_manifests(&self, force: bool) -> anyhow::Result<()> {
+    pub async fn write_manifests(self: &Arc<Self>, force: bool) -> anyhow::Result<()> {
         let after = self.last_seq();
         let todo: Vec<String> = {
             let dbs = self.dbs.lock();
@@ -746,7 +834,7 @@ impl Shipper {
                 .collect()
         };
         for id in todo {
-            self.store_manifest(&id, |_| {}).await?;
+            self.store_manifest(&id).await?;
         }
         Ok(())
     }
@@ -770,9 +858,10 @@ impl Shipper {
     /// (see [`Shipper::snapshotted`] for `retain_ms`). Writes wait while the keyspace is
     /// encoded; compression and upload don't. `None` without a codec, or when nothing changed
     /// since the last snapshot.
-    pub async fn snapshot(&self, db: &Arc<Database>, retain_ms: i64) -> anyhow::Result<Option<SnapRef>> {
+    pub async fn snapshot(self: &Arc<Self>, db: &Arc<Database>, retain_ms: i64) -> anyhow::Result<Option<SnapRef>> {
         let Some(codec) = self.cfg.codec.clone() else { return Ok(None) };
-        let Some(m) = self.manifest(&db.id) else { anyhow::bail!("database {} is not attached", db.id) };
+        let attached = self.dbs.lock().get(&db.id).map(|l| (l.manifest.clone(), Arc::downgrade(&l.stay)));
+        let Some((m, stay)) = attached else { anyhow::bail!("database {} is not attached", db.id) };
         let (offset, raw) = {
             let eng = db.engine(0);
             let offset = db.snapshot_point();
@@ -788,8 +877,11 @@ impl Shipper {
         // The log up to the snapshot is in storage too, so the manifest stays consistent.
         self.flush().await?;
         let snap = SnapRef { key, offset, at_ms };
-        self.snapshotted(&db.id, snap.clone(), retain_ms);
-        self.store_manifest(&db.id, |_| {}).await?;
+        // An unload ended this stay: the database that has the name now may be another state of it.
+        if !self.snapshotted(&db.id, &stay, snap.clone(), retain_ms) {
+            return Ok(None);
+        }
+        self.store_manifest(&db.id).await?;
         Ok(Some(snap))
     }
 
@@ -826,14 +918,14 @@ impl Shipper {
 
     /// Record a snapshot. What no moment of the last `retain_ms` needs is dropped from the
     /// manifest ([`trim`]): the log from before the first snapshot stays until a snapshot is that
-    /// old. Returns the dropped snapshots.
-    pub fn snapshotted(&self, db: &str, snap: SnapRef, retain_ms: i64) -> Vec<SnapRef> {
+    /// old. False: `stay` is over.
+    fn snapshotted(&self, db: &str, stay: &Weak<()>, snap: SnapRef, retain_ms: i64) -> bool {
         let mut dbs = self.dbs.lock();
-        let Some(l) = dbs.get_mut(db) else { return Vec::new() };
+        let Some(l) = dbs.get_mut(db).filter(|l| Arc::downgrade(&l.stay).ptr_eq(stay)) else { return false };
         let horizon = snap.at_ms - retain_ms;
         // Two snapshots of the same point (a periodic one racing the one on unload).
         if l.manifest.snapshots.last().is_some_and(|s| s.offset == snap.offset) {
-            return Vec::new();
+            return true;
         }
         let m = &mut l.manifest;
         if m.snapshots.is_empty() {
@@ -842,13 +934,13 @@ impl Shipper {
             m.whole = m.base.as_ref().is_none_or(leads_back);
         }
         m.snapshots.push(snap);
-        let dropped = trim(m, horizon);
+        trim(m, horizon);
         if !m.whole {
             drop_before_snapshots(m);
         }
         shorten(m, MAX_DEPTH);
         l.dirty = true;
-        dropped
+        true
     }
 }
 

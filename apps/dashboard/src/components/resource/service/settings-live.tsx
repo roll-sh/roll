@@ -142,7 +142,7 @@ export function GoingLive({ s }: Props) {
   const way: Way = alone || rollout.overlap === false ? "after" : rollout.steps.length ? "steps" : "once";
   const roll = (now: Partial<typeof rollout>, say?: string) => {
     const next = Object.fromEntries(Object.entries({ ...rollout, ...now }).filter(([, v]) => v !== undefined && v !== null)) as typeof rollout;
-    start({ rollout: next.steps.length || next.overlap === false ? next : null }, say);
+    start({ rollout: next.steps.length || next.overlap === false || next.untested === false ? next : null }, say);
   };
   const own = { may: may.service };
   const http = r.type === "web" && !r.tcp && !r.udp;
@@ -182,6 +182,9 @@ export function GoingLive({ s }: Props) {
             <Toggle {...own} name="Its browser checks fail" hint="They run on the new version before anybody gets it." on={!!rollout.checks} set={(on) => roll({ checks: on || undefined })} />
           </Folded>
         </>
+      )}
+      {way === "once" && http && service.source.kind === "repo" && (
+        <Toggle {...own} name="A push nothing tested starts small" hint="It gets one request in ten for 30 seconds, and goes back if those fail." on={rollout.untested !== false} set={(on) => roll({ untested: on ? undefined : false })} />
       )}
       <Toggle {...own} name="Go back by itself" hint="When a new version keeps ending in its first ten minutes." on={!!r.rollback_on_crash} set={(on) => start({ rollback_on_crash: on || null })} />
       <OneOf {...own} name="Known security holes" hint="Every version is looked through for them." value={r.block_on ?? "none"} options={HOLES} set={(v) => start({ block_on: v === "none" ? null : v })} />

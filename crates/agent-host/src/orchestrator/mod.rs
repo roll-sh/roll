@@ -229,6 +229,11 @@ pub(crate) struct Private {
     /// `thread.fork`'s `bot_turn`; its agents and forks inherit it): `bot.lower` lowers it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bot_turn: Option<String>,
+    /// A roll bot made it (`thread.create`'s `guide`), or it's an agent or a fork of a bot's
+    /// thread, whoever asked ([`Private::guide_on`]): the project's own instructions as roll read
+    /// them, in place of the checkout's own config; empty when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) guide: Option<String>,
     /// It was a lowered turn's (`bot.lower`): it runs in `auto_edit` at most for good, whichever
     /// turn goes on in it, and its agents and forks too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -239,6 +244,19 @@ pub(crate) struct Private {
     /// What it still owes ([`crate::provider::Session::owed`]), asked of the provider that ran it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unresolved_stop: Option<Owed>,
+}
+
+impl Private {
+    /// A roll bot's: its turns, the threads they start, and those threads' agents and forks.
+    pub(crate) fn of_bot(&self) -> bool {
+        self.bot.is_some() || self.bot_child.is_some() || self.bot_turn.is_some() || self.guide.is_some()
+    }
+
+    /// What its agents and forks keep of [`Private::guide`]: a mark for every bot's thread, its
+    /// turn's own too (that one was told in its prompt).
+    pub(crate) fn guide_on(&self) -> Option<String> {
+        self.guide.clone().or_else(|| self.of_bot().then(String::new))
+    }
 }
 
 /// What a stop that failed owes: the provider that ran the session, and its ids of what may run on.
@@ -378,6 +396,7 @@ impl Host {
         }
         let store = Store::open(&config.db_path())?;
         crate::copied::settle(&config, &store)?;
+        threads::mark_bots_threads(&store)?;
         store.prune_receipts(now().saturating_sub(RECEIPT_DAYS * 86_400_000))?;
         let providers: BTreeMap<_, _> = providers.into_iter().map(|p| (p.id(), p)).collect();
         let registry = crate::registry::Registry::new(&config);
@@ -399,7 +418,7 @@ impl Host {
                 hostname: hostname(),
                 os: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: agent_proto::VERSION.into(),
                 home: String::new(),
                 file_attachments: true,
                 providers: Vec::new(),
@@ -479,10 +498,13 @@ impl Host {
             self.store.list(EntityKind::Request)?.into_iter().filter_map(|e| if let Entity::Request(r) = e { Some(r) } else { None }).collect();
         let pending = |run: &RunId| requests.iter().filter(|r| &r.run == run && r.status == RequestStatus::Pending).count() as u32;
         let mut parked = std::collections::HashSet::new();
+        let mut newest: HashMap<ThreadId, (u32, RunId)> = HashMap::new();
         for entity in self.store.list(EntityKind::Run)? {
-            if let Entity::Run(mut run) = entity
-                && !run.status.is_terminal()
-            {
+            let Entity::Run(mut run) = entity else { continue };
+            if newest.get(&run.thread).is_none_or(|(ordinal, _)| *ordinal < run.ordinal) {
+                newest.insert(run.thread.clone(), (run.ordinal, run.id.clone()));
+            }
+            if !run.status.is_terminal() {
                 if run.status == RunStatus::Waiting && pending(&run.id) > 0 {
                     parked.insert(run.id.clone());
                     continue;
@@ -517,6 +539,13 @@ impl Host {
         }
         for entity in self.store.list(EntityKind::Thread)? {
             let Entity::Thread(mut thread) = entity else { continue };
+            // Opening a sub-agent that ended before this start doesn't wake its parent with the old
+            // result. One that waits on its user still does once it ends.
+            if thread.lineage.as_ref().is_some_and(|l| l.relation == Relation::Subagent)
+                && let Some((_, run)) = newest.remove(&thread.id).filter(|(_, run)| !parked.contains(run))
+            {
+                self.tasks.ended_before(&thread.id, run);
+            }
             if let Some(run) = thread.active_run.clone().filter(|r| parked.contains(r)) {
                 let waiting = pending(&run);
                 if (thread.status, thread.pending_requests) != (ThreadStatus::Waiting, waiting) {
@@ -748,6 +777,7 @@ impl Host {
                 attachments,
                 orchestrator,
                 bot_turn,
+                guide,
             } => {
                 let spec = threads::NewThread {
                     runtime_mode: held(runtime_mode, bot_turn.as_deref()),
@@ -761,6 +791,7 @@ impl Host {
                     title,
                     orchestrator,
                     bot_turn,
+                    guide: guide.or_else(|| by_bot(by)),
                 };
                 self.thread_create(spec, prompt, attachments, grant).await
             }
@@ -783,6 +814,7 @@ impl Host {
                     title: Some(title),
                     orchestrator: false,
                     bot_turn: turn,
+                    guide: None,
                 };
                 self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp: *mcp, more_mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to, grant).await
             }
@@ -792,7 +824,7 @@ impl Host {
             }
             Command::ThreadFork { thread, at, worktree, runtime_mode, bot_turn } => {
                 let agent_sender = capped(bot_turn.as_deref());
-                self.thread_fork(&thread, at, worktree, runtime_mode, bot_turn, agent_sender).await
+                self.thread_fork(&thread, at, worktree, runtime_mode, bot_turn, agent_sender, by_bot(by)).await
             }
             Command::BotLower { turn } => self.bot_lower(&turn).await,
             Command::ThreadArchive { thread } => self.thread_archive(&thread, true).await,
@@ -1125,6 +1157,12 @@ impl crate::Daemon for Host {
 /// out; a daemon whose agents run as itself never takes it. A person's command isn't held.
 pub(crate) fn agent_capped(by: &str, ceiling: Option<RuntimeMode>, bot_turn: Option<&str>, isolated: bool) -> bool {
     by.starts_with("agent:") && !(ceiling == Some(RuntimeMode::FullAccess) && isolated && bot_turn.is_some())
+}
+
+/// The `guide` of a thread a roll bot (`agent:<handle>`) makes where the relay sent none: an empty
+/// one, so it starts without the checkout's own config all the same.
+fn by_bot(by: &str) -> Option<String> {
+    by.starts_with("agent:").then(String::new)
 }
 
 pub(crate) fn hostname() -> String {

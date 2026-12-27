@@ -1,16 +1,18 @@
 ---
 name: roll
-description: Connect to roll and use it. Sandboxes to run commands in, app hosting, Postgres, Redis, storage, queues, streams, search and secrets, from the command line. Use it when someone asks you to connect to roll, or to run, deploy or store something on it.
+description: Sign someone up to roll, connect to it and use it. Sandboxes to run commands in, app hosting, CI, Postgres, Redis, storage, queues, streams, search and secrets, from the command line. Use it when someone asks you to set them up on roll or connect to it, or to run, deploy or store something on it.
 ---
 
 # roll
 
-roll runs apps, databases and sandboxes. You use it through its command line, `roll`, signed in as
-the person you work for. Connecting takes one yes from them, in their browser, once.
+roll runs apps, databases, CI and sandboxes. You use it through its command line, `roll`, signed in
+as the person you work for. You can do all of the setup, an account included. They only read you a
+code from their mail, or press Allow once.
 
 ## Connect
 
-1. **Get the command line.** If `roll --version` works, skip this.
+1. **Get the command line.** If `roll login --help` lists `--email`, skip this. An older `roll` is
+   replaced by the same command.
 
    ```sh
    curl -fsSL https://roll.sh/install.sh | sh
@@ -19,20 +21,65 @@ the person you work for. Connecting takes one yes from them, in their browser, o
    It checks what it downloads, needs no sudo and prints where it put `roll` (`~/.local/bin`). Use
    that path until a new shell finds it. On Windows: `irm https://roll.sh/install.ps1 | iex`.
 
-2. **Check whether you're connected already.** If `roll token whoami` answers, you're done.
+2. **Check whether you're connected already.** If `roll token whoami` answers, go to "Set it up".
 
-3. **Sign in.**
+3. **Ask one question:** "Which email address should I use for roll?" Don't take one from git or
+   from a file. If they say they have a roll account and their browser is on this computer, run
+   `roll login https://api.roll.sh` instead, tell them to press Allow, and skip the next step.
+
+4. **Sign in.**
 
    ```sh
-   roll login https://api.roll.sh
+   roll login https://api.roll.sh --email <their address>
    ```
 
-   Say first: "Your browser is opening. Press Allow to connect me." Then run it and leave it
-   running until they have. Over SSH or in a container it prints a link and a code instead: give
-   them both.
+   It returns at once and prints what to tell them, with a link. Someone new gets a 6-digit code by
+   mail. Tell them that reading it to you makes their account, connects you to it, and means they
+   agree to roll's terms (https://roll.sh/legal/terms). Then:
 
-That's all. Don't ask them to make a key, open a settings page or allow anything a second time.
-Commands remember who you are from here on.
+   ```sh
+   roll login --code <code>   # they read you the code
+   roll login --wait          # they had an account, opened the link and pressed Allow
+   ```
+
+   `--wait` waits up to 90 seconds. Run it again if they need longer. The code and the link work for
+   10 minutes: after that, start this step again.
+
+   **If `roll` doesn't know `--email`**, run `roll login https://api.roll.sh` instead: they sign up or
+   sign in in the browser it opens, or with the link and code it prints, and press Allow.
+
+   **If it says roll is in beta and they're on the list**, that's all for now. Tell them roll emails
+   them when they can come in, and that they can ask you again then. Don't try another address.
+
+That's the whole sign-in. Don't ask them to make a key, open a settings page or allow anything a
+second time. Commands remember who you are from here on.
+
+## Set it up
+
+If they told you what they want, do that. If not, look at the project you're in and suggest what
+fits, in a sentence or two. Wait for their yes: an app that's deployed can be reached by others, and
+some things cost money (https://roll.sh/#pricing).
+
+- **Put the app online.** `roll up` in its folder deploys it and prints its address.
+- **Give it a database.** `roll db --help` and `roll redis --help`.
+- **Run its CI on roll.** See below.
+
+At the end, tell them in a few lines what now runs, where, and what you left alone.
+
+### Move GitHub Actions to roll
+
+The workflows stay as they are. Only the machine a job runs on changes.
+
+1. It works for repositories in a GitHub organization, not in a personal account. Run
+   `roll ci actions <owner>`, where the owner is their name or their team's on roll. If it says no
+   organization is connected, they connect it at `https://roll.sh/<owner>?tab=settings`,
+   in their browser: GitHub asks them, not you.
+2. Turn it on with `roll ci actions <owner> on`. If roll answers that it isn't available, say so and
+   leave their CI as it is.
+3. On a new branch, change `runs-on: ubuntu-latest` to `runs-on: roll` in `.github/workflows`. That's
+   2 vCPUs and 8 GB; `roll-4`, `roll-8` and `roll-16` are larger. Leave jobs for macOS, Windows or
+   Arm, and jobs that already name their own machines. Change nothing else.
+4. Open a pull request with their usual git. Its own checks show whether it works. Let them merge it.
 
 ## Use it
 
@@ -61,7 +108,7 @@ agents on this computer. That's a connection of its own, so only do it when they
   one sentence what you want to do, and go on when they've allowed it.
 - **It isn't allowed.** Say what you tried and what it needs. They can give you full access under
   Connections, https://roll.sh/dashboard/access. Don't try another way around it.
-- **You're signed out.** Run `roll login https://api.roll.sh` again.
+- **You're signed out.** Do "Connect" again, from step 3.
 
 ## Take care
 

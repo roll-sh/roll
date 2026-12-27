@@ -62,6 +62,11 @@ impl GitAdapter {
             Err(e) => Err(internal(e)),
         }
     }
+
+    /// Whether `path` is a name its repo was renamed or moved away from.
+    fn moved(&self, path: &str) -> bool {
+        path.split_once('/').is_some_and(|(owner, name)| matches!(self.code.find_repo(owner, name), Err(Error::Moved(_))))
+    }
 }
 
 fn internal(e: impl std::fmt::Display) -> GitError {
@@ -133,7 +138,13 @@ impl GitBackend for GitAdapter {
         }
         // rolld's gate decided this request for a scoped token (docs/permissions.md): fetch is code
         // read, push write, deploy to the default branch. It pushes as the token.
+        // It decided by the name in the URL, so a name the repo was moved away from opens nothing:
+        // the rules on its name now were never asked (the API's routes answer such a name 301).
+        // What it's called now isn't said: the gate didn't say this token may know.
         if let Some(c) = credentials.filter(|c| c.vouched) {
+            if self.moved(repo) {
+                return Err(GitError::Forbidden(format!("{repo} was renamed, and a token reaches a repo by the name it has now: point the remote at it (git remote set-url)")));
+            }
             self.repo(repo)?;
             return Ok(Some(c.username.clone()));
         }
@@ -159,7 +170,7 @@ impl GitBackend for GitAdapter {
 
     async fn refs(&self, repo: &str) -> GitResult<RefList> {
         let r = self.repo(repo)?;
-        let refs = self
+        let mut refs: Vec<Ref> = self
             .code
             .store
             .refs(&r.id)
@@ -170,6 +181,10 @@ impl GitBackend for GitAdapter {
                 None => Ref { name: i.name, oid: to_git(&i.commit), peeled: None },
             })
             .collect();
+        if let Some((name, oid)) = self.code.green_ref(&r) {
+            let at = refs.partition_point(|x| x.name < name);
+            refs.insert(at, Ref { name, oid: to_git(&oid), peeled: None });
+        }
         Ok(RefList { head: Some(code_store::full_ref(&r.default_branch)), refs })
     }
 
@@ -373,12 +388,13 @@ impl GitAdapter {
             return Ok(());
         }
         let (c, blockers) = self.code.needs_review_change(r, &Caller::Admin, cs, blockers).await.map_err(|e| e.to_string())?;
-        messages.push(format!("{} needs review before anything lands on it", r.default_branch));
+        let strict = blockers.iter().all(|b| b.kind == crate::ci::strict::STRICT);
+        messages.push(if strict { format!("{} takes protected paths only once their checks pass", r.default_branch) } else { format!("{} needs review before anything lands on it", r.default_branch) });
         for b in blockers.iter().skip(1) {
             messages.push(format!("  {}", b.message));
         }
         messages.push(format!("opened change #{}: {}/changes/{}", c.number, self.code.web_url(r), c.number));
-        Err(format!("review required: opened as change #{}", c.number))
+        Err(format!("{} required: opened as change #{}", if strict { "checks" } else { "review" }, c.number))
     }
 
     fn changeset_of(&self, r: &RepoRow, oid: &ObjectId) -> Result<Option<ChangesetId>, String> {

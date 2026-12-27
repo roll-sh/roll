@@ -5,7 +5,7 @@
 //! while they may, as everything a person made does (`maker_reaches`, `registration_reaches`). Or
 //! they remove it where it's registered. Only `operator`'s: never another person's.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::caller::Origin;
 use crate::{Error, Result, Secrets, audit};
 use code_sql::params;
@@ -99,7 +99,8 @@ impl Secrets {
     /// project who is a person (signed in, or their own token). In one write, only while its maker
     /// is still `operator`. Audited as `registration.adopt`.
     pub fn adopt(&self, project: &str, a: &Adopt, caller: &Caller) -> Result<Adopted> {
-        caller.need(Action::Admin, &Scope::whole(project))?;
+        // What it adopts acts from now on, wherever it is.
+        caller.need(Action::Admin, &Scope::whole(project).takes(Takes::All))?;
         let k = kind(&a.kind).ok_or_else(|| Error::BadRequest(format!("kind is one of {}", KINDS.iter().map(|k| k.name).collect::<Vec<_>>().join(", "))))?;
         if a.id.is_empty() || a.id.len() > 200 {
             return Err(Error::BadRequest("id names the registration, as Health lists it".into()));

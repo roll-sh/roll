@@ -77,11 +77,17 @@ POST /v1/code/chat/slack/events                                                 
 POST /v1/code/chat/slack/interactions                                           Slack's own deliveries, signed by Slack
 GET /v1/code/chat/slack/oauth                                                   a person's: installing is OAuth in a browser
 GET /v1/code/ci/connect                                                         a CI runner's link (its runner token's), not a caller's
+POST /v1/code/changes/{id}/second-look/{look}/verdict                           a person's call: whether what the second look found was right
 POST /v1/code/ci/jobs/{job}/{attempt}/claim                                     a CI runner's own call about a job leased to it (its runner token's), not a caller's
 POST /v1/code/ci/jobs/{job}/{attempt}/ended                                     a CI runner's own call about a job leased to it (its runner token's), not a caller's
 POST /v1/code/ci/jobs/{job}/{attempt}/output                                    a CI runner's own call about a job leased to it (its runner token's), not a caller's
 POST /v1/code/ci/jobs/{job}/{attempt}/renew                                     a CI runner's own call about a job leased to it (its runner token's), not a caller's
 GET /v1/code/ci/jobs/{job}/{attempt}/tree                                       a credential's: one attempt's grant opens it, for its runner
+POST /v1/code/ci/jobs/{job}/{attempt}/used                                      a CI runner's own call about a job leased to it (its runner token's), not a caller's
+GET /v1/code/ci/machines/{machine}/connect                                      the link of one of roll's own machines (its token's), not a caller's
+GET /v1/code/ci/machines/{machine}/trees/{changeset}                            one of roll's own machines' (its token's): the tree of a job it runs
+POST /v1/code/ci/actions/machines/{machine}/task                                a GitHub job's machine's own call (its token's): which runner it is
+POST /v1/code/ci/actions/machines/{machine}/done                                a GitHub job's machine's own call (its token's): its runner ended
 GET /v1/code/github                                                             an admin's: GitHub installations span tenants
 GET /v1/code/github/installations                                               an admin's: GitHub installations span tenants
 GET /v1/code/github/me                                                          a person's GitHub authorization
@@ -96,6 +102,8 @@ GET /v1/code/hosts                                                              
 POST /v1/code/hosts/hooks/{repo}                                                a host's own deliveries, verified with the repo's secret
 POST /v1/code/owners/{owner}/ci/runners                                         a credential: the runner's token is answered once
 DELETE /v1/code/owners/{owner}/ci/runners/{runner}                              a person's: revoking a machine that runs the owner's code
+GET /v1/code/owners/{owner}/ci/actions                                          no tool yet: whether its GitHub organisations' jobs run on roll's machines
+PUT /v1/code/owners/{owner}/ci/actions                                          a person's: moves an organisation's jobs onto machines the owner pays for
 GET /v1/code/owners/{owner}/github                                              no tool yet: an owner's GitHub connection, shown in its settings (bots use list_github_repos)
 GET /v1/code/owners/{owner}/github/repos                                        no tool yet: the import picker for people (bots use list_github_repos)
 POST /v1/code/owners/{owner}/github/connect                                     a person's: binding GitHub is OAuth in a browser, as an admin of the GitHub account

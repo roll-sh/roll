@@ -290,3 +290,43 @@ async fn queue_federation_pulls_only_for_consumers() {
     assert_eq!(got, (0..40).map(|i| format!("w-{i}")).collect::<Vec<_>>());
     until(5, "upstream drained", async || up.queue_len("work") == 0).await;
 }
+
+/// Where a message was dead-lettered on the upstream decides nothing about its way here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sent_death_headers_are_no_history_from_an_upstream() {
+    let (up, down) = (Node::start("qd-a").await, Node::start("qd-b").await);
+    let text = |t: &str| AMQPValue::LongString(t.into());
+    let (mut death, mut sent) = (FieldTable::default(), FieldTable::default());
+    death.insert("queue".into(), text("retry"));
+    death.insert("reason".into(), text("expired"));
+    sent.insert("x-death".into(), AMQPValue::FieldArray(vec![AMQPValue::FieldTable(death)].into()));
+    let (_c1, ch_up) = up.channel().await;
+    declare(&ch_up, "work").await;
+    ch_up.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+    for id in ["0", "1"] {
+        let props = lapin::BasicProperties::default().with_delivery_mode(2).with_headers(sent.clone());
+        let c = ch_up.basic_publish("".into(), "work".into(), BasicPublishOptions::default(), id.as_bytes(), props).await.unwrap().await.unwrap();
+        assert!(c.is_ack());
+    }
+
+    let (_c2, ch_down) = down.channel().await;
+    declare(&ch_down, "retry").await;
+    let mut a = FieldTable::default();
+    a.insert("x-message-ttl".into(), AMQPValue::LongInt(500));
+    a.insert("x-dead-letter-exchange".into(), text(""));
+    a.insert("x-dead-letter-routing-key".into(), text("retry"));
+    ch_down.queue_declare("work".into(), QueueDeclareOptions { durable: true, ..Default::default() }, a).await.unwrap();
+    federate(&down, "a", &up.url, json!({"prefetch-count": 10}), "^work$", "queues").await;
+    link_running(&down, 1).await;
+
+    // The consumer brings both here and holds the first. The second runs out behind it.
+    ch_down.basic_qos(1, BasicQosOptions::default()).await.unwrap();
+    let _held = ch_down.basic_consume("work".into(), "c".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
+    until(10, "the second message on retry", async || down.queue_len("retry") == 1).await;
+    let (_c3, ch) = down.channel().await;
+    let m = &drain(&ch, "retry").await[0];
+    let headers = m.delivery.properties.headers().clone().unwrap();
+    let Some(AMQPValue::FieldArray(deaths)) = headers.inner().get("x-death") else { panic!("no x-death") };
+    let [AMQPValue::FieldTable(death)] = deaths.as_slice() else { panic!("not one death: {deaths:?}") };
+    assert_eq!(death.inner().get("queue"), Some(&text("work")));
+}
