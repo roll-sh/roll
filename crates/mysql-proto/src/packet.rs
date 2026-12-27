@@ -28,6 +28,16 @@ impl Packets {
         self.partial.capacity()
     }
 
+    /// The size of the buffer that [`Packets::next`] is about to make for the parts of a payload over 16 MB,
+    /// while it still has those before: 0 if it makes none. (Only for the first packet of `buf`: where two whole ones
+    /// are in it, the second growth of that call isn't in this.)
+    pub fn larger(&self, buf: &[u8]) -> usize {
+        let Some(header) = buf.get(..HEADER) else { return 0 };
+        let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+        let grows = buf.len() >= HEADER + len && (len == MAX_PAYLOAD || !self.partial.is_empty()) && self.partial.capacity() - self.partial.len() < len;
+        if grows { self.partial.len() + len } else { 0 }
+    }
+
     /// The next whole payload in `buf`, of at most `max` bytes (`max_allowed_packet`); `None`
     /// when more bytes are needed. A packet that is too large is refused by its header, before
     /// its bytes come.
@@ -49,6 +59,12 @@ impl Packets {
             self.seq = self.seq.wrapping_add(1);
             if self.partial.is_empty() && len < MAX_PAYLOAD {
                 return Ok(Some(part.freeze()));
+            }
+            // As large as it has to be: whoever has it may have it for long.
+            if self.partial.capacity() - self.partial.len() < len {
+                let mut larger = BytesMut::with_capacity(self.partial.len() + len);
+                larger.extend_from_slice(&self.partial);
+                self.partial = larger;
             }
             self.partial.extend_from_slice(&part);
             if len < MAX_PAYLOAD {

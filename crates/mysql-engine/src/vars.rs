@@ -302,6 +302,27 @@ fn known(name: &str) -> Option<&'static Var> {
     VARS.binary_search_by(|v| v.name.cmp(name)).ok().map(|at| &VARS[at])
 }
 
+/// Those of ours that the server warns of, read or set.
+const DEPRECATED: [&str; 11] = [
+    "have_profiling", "have_query_cache", "log_bin_trust_function_creators", "max_delayed_threads", "max_insert_delayed_threads", "max_length_for_sort_data", "profiling",
+    "profiling_history_size", "query_prealloc_size", "terminology_use_previous", "transaction_prealloc_size",
+];
+
+/// 1287's text for a variable that is to go.
+pub fn deprecated(name: &str) -> Option<String> {
+    let old = DEPRECATED.iter().find(|n| n.eq_ignore_ascii_case(name))?;
+    Some(format!("'@@{old}' is deprecated and will be removed in a future release."))
+}
+
+/// What the server warns of when this one is set.
+pub fn set_warns(name: &str) -> Option<(u16, String)> {
+    match name {
+        "character_set_database" | "collation_database" | "default_collation_for_utf8mb4" => Some((1681, format!("Updating '{name}' is deprecated. It will be made read-only in a future release."))),
+        "restrict_fk_on_non_standard_key" => Some((1681, format!("'{name}' is deprecated and will be removed in a future release."))),
+        _ => deprecated(name).map(|m| (1287, m)),
+    }
+}
+
 fn find(name: &str) -> Result<&'static Var> {
     let found = known(name).or_else(|| known(&name.to_ascii_lowercase()));
     found.ok_or_else(|| Error::new(1193, format!("Unknown system variable '{name}'")))

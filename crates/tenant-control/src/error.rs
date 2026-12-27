@@ -28,6 +28,8 @@ pub enum Error {
     Late(String),
     #[error("{0}")]
     Busy(String),
+    #[error("the account's spend cap is reached: raise it, or wait for the month to end")]
+    SpendCap,
     /// Nothing ran: the database is another node's.
     #[error("the database is on another node now; try again")]
     Elsewhere,
@@ -53,6 +55,7 @@ impl Error {
             Error::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             Error::Conflict { code, .. } => (StatusCode::CONFLICT, code),
+            Error::SpendCap => (StatusCode::PAYMENT_REQUIRED, "spend_cap_reached"),
             Error::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
             Error::Late(_) => (StatusCode::REQUEST_TIMEOUT, "timeout"),
             Error::Busy(_) | Error::Elsewhere => (StatusCode::SERVICE_UNAVAILABLE, "busy"),

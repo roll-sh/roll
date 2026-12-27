@@ -38,7 +38,9 @@ account and no record, so nobody gets in either.
 
 1. `mysql-server` finds the user's records in the control plane's catalog: for a name the user of the
    API and those made in SQL, one a host. `LoginRecord::choose` takes the narrowest host that fits the
-   client's address. No name is looked up: `localhost` is a client on the same machine.
+   client's address, in MySQL's order: an address, networks (`/16` before `/8`), masks written out, patterns by
+   their beginning, and last everybody: `0.0.0.0/0`, then `%`. (With `0.0.0.0/0` nobody gets into MySQL itself; here it is
+   everybody, as it says.) No name is looked up: `localhost` is a client on the same machine.
 2. It checks the password in the one fast exchange of `caching_sha2_password`. An unknown user, a
    wrong host, a missing or wrong password and a locked account look the same.
 3. The engine gets `Access::Account { host, id }`. It looks the account up again and refuses one that is

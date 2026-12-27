@@ -189,8 +189,9 @@ impl Db {
         if grow {
             self.most.store(max, Relaxed);
         } else if self.most_pages() == max {
-            // (A delete may need a page before it frees some.)
-            self.most.store(self.state.lock().pages().saturating_add(16).min(max - 1), Relaxed);
+            // (A delete may need a page before it frees some, so there are a few more, up to the next multiple: what has reached that has
+            // no more the next time it's opened.)
+            self.most.store(self.state.lock().pages().next_multiple_of(16).min(max - 1), Relaxed);
         }
     }
 

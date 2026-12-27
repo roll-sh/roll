@@ -58,33 +58,36 @@ export function Overview() {
   );
 }
 
-/** What it cost in the days that are shown, and what for. Its place is there before the answer is. */
+/** What it did in the days that are shown, and what that cost once there are prices. Its place is there before the answer is. */
 function Cost({ usage, since }: { usage?: ServerlessUsage; since: number }) {
   const { product } = usePage();
   const { value: info } = useInfo(product);
   const p = info?.pricing;
+  const what = p ? "Cost" : "Use";
+  const has = usage?.account;
   const rows = [
-    ["Stored", usage && formatBytes(usage.storage_bytes), usage?.cost.storage_usd, p && `${money(p.usd_per_gb_month)} for a GB a month, its history too`],
-    ["Rows read", usage && formatCount(usage.rows_read), usage?.cost.rows_read_usd, p && `${rate(p.usd_per_million_rows_read)} a million`],
-    ["Rows written", usage && formatCount(usage.rows_written), usage?.cost.rows_written_usd, p && `${rate(p.usd_per_million_rows_written)} a million`],
+    ["Stored", usage && formatBytes(usage.storage_bytes), usage?.cost?.storage_usd, p && `${money(p.usd_per_gb_month)} for a GB a month, its history too`],
+    ["Rows read", usage && formatCount(usage.rows_read), usage?.cost?.rows_read_usd, p && `${rate(p.usd_per_million_rows_read)} a million`],
+    ["Rows written", usage && formatCount(usage.rows_written), usage?.cost?.rows_written_usd, p && `${rate(p.usd_per_million_rows_written)} a million`],
   ] as const;
   const lived = Math.max(1, Math.ceil((Date.now() - since) / 86_400_000));
   const shown = usage && Math.min(usage.days, lived);
   return (
-    <section className="sv-cost" aria-label="Cost" aria-busy={!usage}>
-      <h2>{shown ? (shown === 1 ? "Cost today" : `Cost of the last ${shown} days`) : "Cost"}</h2>
-      <strong>{usage ? money(usage.cost.total_usd) : "\u00a0"}</strong>
+    <section className="sv-cost" aria-label={what} aria-busy={!usage}>
+      <h2>{shown ? (shown === 1 ? `${what} today` : `${what} of the last ${shown} days`) : what}</h2>
+      {p && <strong>{usage?.cost ? money(usage.cost.total_usd) : "\u00a0"}</strong>}
       <dl>
         {rows.map(([name, much, usd, how]) => (
           <div key={name}>
             <dt>{name}</dt>
             <dd>{much}</dd>
-            <dd>{usd !== undefined && money(usd)}</dd>
-            <small>{how}</small>
+            {p && <dd>{usd !== undefined && money(usd)}</dd>}
+            {p && <small>{how}</small>}
           </div>
         ))}
       </dl>
-      <p>{`${p?.proposed ? "An estimate: the prices aren't final. " : ""}While nobody uses it, only what's stored costs anything.`}</p>
+      <p>{p ? "While nobody uses it, only what's stored costs anything." : info && "Nothing is charged for it yet."}</p>
+      {has && <p>{`This account has ${formatCount(has.databases)} of the ${has.plan} plan's ${formatCount(has.max_databases)} ${product.name} databases, and stores ${formatBytes(has.stored_bytes)} of its ${formatBytes(has.max_stored_bytes)}.`}</p>}
     </section>
   );
 }

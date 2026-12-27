@@ -52,6 +52,12 @@ struct Open {
     payer_until: Instant,
     /// What [`Engine::lease`] said when it was opened.
     lease: i64,
+    /// Its size when it was opened.
+    was: i64,
+}
+
+fn size_of(store: &sqlite_store::Db) -> Option<i64> {
+    Some(store.snapshot().ok()?.pages() as i64 * PAGE as i64)
 }
 
 impl Open {
@@ -182,9 +188,9 @@ impl Engine {
     /// opened under an older lease isn't: another node may have written to it since. Nor is what it was before
     /// a restore. (That closes it, but only on the node that ran it: the lease may have gone to another
     /// meanwhile, which opened what was still the database's data then.)
-    fn ready(&self, id: &str, tenant: &str) -> Option<(Awake, i64)> {
+    fn ready(&self, id: &str, tenant: &str) -> Option<(Awake, i64, String)> {
         let lease = self.lease(id)?;
-        self.look(id, |o| if o.lease == lease && o.tenant == tenant { Some((o.ask().ok()?, lease)) } else { None })
+        self.look(id, |o| if o.lease == lease && o.tenant == tenant { Some((o.ask().ok()?, lease, o.tenant.clone())) } else { None })
     }
 
     /// `what` of database `id`, if it is open and nobody is opening or closing it. The map is held
@@ -207,8 +213,9 @@ impl Engine {
         Ok(self.held(id, &tenant).await?.0)
     }
 
-    /// The same for whoever just read where its data is, and what [`Engine::lease`] said when it was opened.
-    async fn held(&self, id: &str, tenant: &str) -> Result<(Awake, i64)> {
+    /// The same for whoever just read where its data is. And what [`Engine::lease`] said when it was opened, and
+    /// where the data of what is open is: a restore may have put it elsewhere since that was read.
+    async fn held(&self, id: &str, tenant: &str) -> Result<(Awake, i64, String)> {
         if let Some(db) = self.ready(id, tenant) {
             return Ok(db);
         }
@@ -221,7 +228,7 @@ impl Engine {
         }
     }
 
-    async fn opened(&self, id: &str) -> Result<(Awake, i64)> {
+    async fn opened(&self, id: &str) -> Result<(Awake, i64, String)> {
         let slot = self.slot(id);
         let mut place = slot.lock().await;
         // A WebSocket that said nothing for a while finds the lease given back: it's taken again, or the
@@ -250,7 +257,7 @@ impl Engine {
         };
         let lease = guard.as_ref().map_or(0, |g| g.tenure() as i64);
         if let Some(o) = place.as_ref().filter(|o| o.lease == lease && o.tenant == d.tenant) {
-            return Ok((o.ask()?, lease));
+            return Ok((o.ask()?, lease, d.tenant));
         }
         if let Some(old) = place.take() {
             self.let_go(id, old, true).await;
@@ -259,8 +266,9 @@ impl Engine {
             // (The place is held here, so this looks it up.)
             let payer = self.payer(id);
             let store = self.store.open(&d.tenant).await.map_err(stored)?;
+            let was = size_of(&store).unwrap_or_default();
             let db = self.over(id, &payer, store)?;
-            Ok(Open { db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
+            Ok(Open { was, db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
         };
         let opened: Result<Open> = opening.await;
         let o = match opened {
@@ -271,14 +279,14 @@ impl Engine {
                 return Err(e);
             }
         };
-        let (db, asked) = (o.db.clone(), o.ask());
+        let (db, asked, tenant) = (o.db.clone(), o.ask(), o.tenant.clone());
         *place = Some(o);
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
         if let Some(me) = self.me.upgrade() {
             tokio::spawn(me.watch(id.to_string(), db));
         }
         drop(guard);
-        Ok((asked?, lease))
+        Ok((asked?, lease, tenant))
     }
 
     /// SQL for database `id` over its open `store`. Its process starts with the first request.
@@ -288,7 +296,11 @@ impl Engine {
         let meter = move |u: sqlite_worker::Used| {
             usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
         };
-        Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))
+        let db = Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))?;
+        if let Some(c) = self.control.get().and_then(Weak::upgrade) {
+            db.may_grow(c.may_grow(&payer.account));
+        }
+        Ok(db)
     }
 
     /// Let a database go once nobody uses it, or when it can't go on here: its process first, and
@@ -348,7 +360,7 @@ impl Engine {
     /// waits for it (a restore, another node), so merges at work are given up.
     async fn let_go(&self, id: &str, o: Open, soon: bool) {
         o.db.close();
-        let size_bytes = o.db.store().snapshot().ok().map(|s| s.pages() as i64 * PAGE as i64);
+        let size_bytes = size_of(o.db.store());
         let store = o.db.store();
         if let Err(e) = if soon { store.close_soon().await } else { store.close().await } {
             tracing::debug!(id, error = %e, "a database was closed without storing its last state: the next open replays its log");
@@ -407,6 +419,17 @@ impl tenant_control::Engine for Engine {
 
     fn is_open(&self, id: &str) -> bool {
         self.open.lock().contains_key(id)
+    }
+
+    fn may_grow(&self, id: &str, yes: bool) {
+        self.look(id, |o| Some(o.db.may_grow(yes)));
+    }
+
+    fn size_now(&self, id: &str) -> Option<(i64, i64)> {
+        self.look(id, |o| {
+            let size = size_of(o.db.store())?;
+            Some((size, size - o.was))
+        })
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {
@@ -469,7 +492,7 @@ impl sqlite_server::Database for One {
     /// while, its stream waited): the token has to be good still.
     async fn open(&self) -> Result<Awake, Refused> {
         let tenant = self.engine.tokens.opens(&self.token, &self.id).map_err(refused)?.ok_or_else(Refused::unauthorized)?;
-        let (db, lease) = self.engine.held(&self.id, &tenant).await.map_err(refused)?;
+        let (db, lease, tenant) = self.engine.held(&self.id, &tenant).await.map_err(refused)?;
         self.under.store(lease, Relaxed);
         *self.tenant.lock() = tenant;
         Ok(db)
@@ -580,6 +603,8 @@ mod tests {
         let s = crate::Sqlite::new(catalog, store, worker, Duration::ZERO, "eu", Address::Shared("http://127.0.0.1:1".into())).unwrap();
         let d = s.control.create(Settings { name: Some("a".into()), ..Default::default() }).await.unwrap();
         let found = s.engine.db(&d.id).await.unwrap();
+        // (Whoever read where its data was before a restore hears where it is.)
+        assert_eq!(s.engine.held(&d.id, "sqlite/before").await.unwrap().2, d.tenant);
         tokio::time::sleep(Duration::from_millis(300)).await;
         // (An import uses it without a process.)
         assert!(found.rewrite().await.is_ok(), "it was closed under the request");

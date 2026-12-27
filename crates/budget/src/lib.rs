@@ -275,6 +275,23 @@ impl Hold {
         self.budget.left(&self.who) < self.budget.bounds(&self.who).0 / 4
     }
 
+    /// So much of the same budget for the same database, as a hold of its own: [`Budget::wait`].
+    pub async fn wait_more(&self, n: usize, until: Instant) -> Result<Hold, Full> {
+        self.budget.wait(&self.who, n, until).await
+    }
+
+    /// One that is to hold `n` in all would go past somebody of the same database or owner who waits. (Never for next
+    /// to nothing.)
+    pub fn goes_past(&self, n: usize) -> bool {
+        n > self.budget.small && self.budget.held.lock().waiting.iter().any(|w| !w.to.is_closed() && (w.who.database == self.who.database || w.who.owner == self.who.owner))
+    }
+
+    /// The most that this one's database may hold in all, and what it holds now.
+    pub fn of_database(&self) -> (usize, usize) {
+        let (database, owner) = self.budget.bounds(&self.who);
+        (database.min(owner), self.budget.held.lock().of(&self.who).1)
+    }
+
     pub fn size(&self) -> usize {
         self.n + self.and.as_ref().map_or(0, |a| a.size())
     }
@@ -458,5 +475,20 @@ mod tests {
         });
         assert_eq!(*order.lock(), ["next to nothing", "other", "large", "fits, but came later"]);
         assert!(nothing_is_left(&b));
+    }
+
+    /// Who holds something asks for more in its own name, and sees that somebody waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_waits_for_more() {
+        let b = Budget::new(Share { node: 1000, owner: 1000, database: 100 });
+        let (a, other) = (Who::new("o", "a"), Who::new("p", "c"));
+        let first = b.take(&a, 80).unwrap();
+        assert_eq!((first.of_database(), first.goes_past(50)), ((100, 80), false));
+        let nothing = b.nothing(&a);
+        let waits = tokio::spawn(async move { nothing.wait_more(60, Instant::now() + Duration::from_secs(5)).await.map(|h| h.size()) });
+        tokio::task::yield_now().await;
+        assert!(first.goes_past(90) && !first.goes_past(1) && !b.nothing(&other).goes_past(90));
+        drop(first);
+        assert_eq!(waits.await.unwrap(), Ok(60));
     }
 }

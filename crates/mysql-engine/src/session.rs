@@ -76,7 +76,9 @@ pub struct Session {
     pub(crate) text: (Bytes, u32),
     /// What the names in it have made of it.
     pub(crate) grown: Grown,
-    tally: Arc<Tally>,
+    pub(crate) tally: Arc<Tally>,
+    /// What it evaluates now is for a program's variable: strict as what a column is given.
+    pub(crate) storing: bool,
     /// Its login's own password, when it gave itself another: [`Session::new_password`].
     pub(crate) new_password: Option<[u8; 32]>,
 }
@@ -152,7 +154,7 @@ impl Session {
         let kept = || Kept::new(engine.room.clone());
         Session {
             texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), new_password: None,
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, new_password: None,
         }
     }
 
@@ -169,6 +171,7 @@ impl Session {
             database: self.database.clone(),
             killer: self.killer.clone(),
             me: self.me.clone(),
+            storing: false,
             new_password: None,
             // What a trigger does, the statement that fired it did.
             tally: self.tally.clone(),
@@ -230,15 +233,26 @@ impl Session {
     /// client may send them; the first error ends the text and is returned (what ran before it
     /// stays done). Dropping the future cancels the statement and rolls it back.
     pub async fn execute(&mut self, sql: &[u8], sink: &mut dyn Sink) -> Result<()> {
-        let _busy = self.begin_command("Query", sql)?;
-        // The one copy of it: what is long in the statements are parts of this.
-        let mut copy = Kept::new(self.engine.room.clone());
-        copy.set(if sql.len() > LONG { sql.len() } else { 0 }).inspect_err(|e| self.note(e))?;
-        let sql = Bytes::from(self.statement_text(sql).into_owned());
+        let mut copy = Kept::of(&self.engine, &self.killer);
+        self.count_text(&mut copy, sql.len()).await.inspect_err(|e| self.note(e))?;
+        self.execute_shared(Bytes::copy_from_slice(sql), sink).await
+    }
+
+    /// [`Session::execute`] of a text that its caller counts until this is over: what is long in the
+    /// statements are parts of it.
+    pub async fn execute_shared(&mut self, sql: Bytes, sink: &mut dyn Sink) -> Result<()> {
+        let _busy = self.begin_command("Query", &sql)?;
+        let mut other = Kept::of(&self.engine, &self.killer);
+        let converted = match self.statement_text(&sql) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(text) => Some(Bytes::from(text)),
+        };
+        self.count_text(&mut other, converted.as_ref().map_or(0, Bytes::len)).await.inspect_err(|e| self.note(e))?;
+        let sql = converted.unwrap_or(sql);
         let mut at = 0;
-        let mut tree = Kept::new(self.engine.room.clone());
+        let mut tree = Kept::of(&self.engine, &self.killer);
         loop {
-            let parsed = parse_shared(&sql.slice(at..), &self.parser(), &mut tree);
+            let parsed = self.parsed(&mut tree, |mode, tree| parse_shared(&sql.slice(at..), mode, tree)).await?;
             let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| {
                 self.warnings = self.fresh_warnings();
                 self.note(e)
@@ -265,6 +279,49 @@ impl Session {
                 Some(next) => at += next,
                 None => return Ok(()),
             }
+        }
+    }
+
+    /// Parse, and if there is no room for the tree just now, once there is.
+    pub(crate) async fn parsed(&self, tree: &mut Kept, parse: impl Fn(&mysql_parser::Mode, &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError>) -> Result<std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError>> {
+        let mode = self.parser();
+        for tries in 1.. {
+            let out = parse(&mode, tree);
+            if tries > 3 || !matches!(&out, Err(e) if e.code == 1041) || !self.waits_for_room(tree, tries).await? {
+                self.has_room_enough();
+                return Ok(out);
+            }
+        }
+        unreachable!("it returns")
+    }
+
+    /// `bytes` of a statement's text, counted in `kept`, once there is room.
+    async fn count_text(&self, kept: &mut Kept, bytes: usize) -> Result<()> {
+        if bytes > LONG && let Err(e) = kept.set(bytes) {
+            if !self.waits_for_room(kept, 1).await? {
+                return Err(e);
+            }
+            let out = kept.set(bytes);
+            self.has_room_enough();
+            return out;
+        }
+        Ok(())
+    }
+
+    /// `kept` had no room: a place is kept for it, unless it is part of a program's statement.
+    async fn waits_for_room(&self, kept: &mut Kept, tries: u32) -> Result<bool> {
+        let wanted = kept.give_up();
+        if wanted == 0 || self.programs.nested.is_some() {
+            return Ok(false);
+        }
+        self.killer.place().is_brief(self.transaction.begun && self.transaction.holds);
+        self.larger_place(wanted, tries).await.map(|()| true)
+    }
+
+    /// What of that isn't needed goes back.
+    fn has_room_enough(&self) {
+        if self.programs.nested.is_none() {
+            self.killer.place().end();
         }
     }
 
@@ -341,11 +398,11 @@ impl Session {
             return Err(Error::new(1210, format!("Incorrect arguments to {by}")));
         }
         let text = s.text.clone();
-        let mut copy = Kept::new(self.engine.room.clone());
-        copy.set(if text.len() > LONG { text.len() } else { 0 })?;
+        let mut copy = Kept::of(&self.engine, &self.killer);
+        self.count_text(&mut copy, text.len()).await?;
         let text = Bytes::copy_from_slice(text.as_bytes());
-        let mut tree = Kept::new(self.engine.room.clone());
-        let parsed = parse_shared(&text, &self.parser(), &mut tree).map_err(from_parser)?;
+        let mut tree = Kept::of(&self.engine, &self.killer);
+        let parsed = self.parsed(&mut tree, |mode, tree| parse_shared(&text, mode, tree)).await?.map_err(from_parser)?;
         let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
         owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await
@@ -528,6 +585,8 @@ impl Session {
         }
         self.killer.begin();
         self.leave_programs();
+        // One that was dropped as it ran left its own.
+        self.text = Default::default();
         self.count("questions");
         Ok(self.me.command(command, text))
     }
@@ -547,10 +606,11 @@ impl Session {
     /// A statement's settings, its clock and its warnings.
     pub(crate) fn env(&self) -> Env {
         let mut env = self.vars.env();
+        env.writing = self.storing;
         if env.now_utc == 0 {
             env.now_utc = now_micros();
         }
-        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation::new(exec::work::Budget::new(self.engine.work.clone(), self.engine.room.clone()), self.killer.clone(), self.engine.turns.clone())));
+        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation::new(exec::work::Budget::of(&self.engine, &self.killer), self.killer.clone(), self.engine.turns.clone())));
         let i = &mut env.info;
         i.connection_id = self.login.connection_id as u64;
         i.user = format!("{}@{}", self.login.user, self.login.host);

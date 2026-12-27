@@ -77,10 +77,19 @@ pub enum Takes {
     ToValue,
     /// Up to the first NULL, which is the answer.
     ToNull,
+    /// None after the first when that is NULL.
+    Given,
     /// The second or the third, as the first says.
     If,
     /// The one of that number.
     Nth,
+    /// None after a first one that is NULL.
+    ToFirstNull,
+    /// Those whose bits the first one has.
+    Bits,
+    /// Up to the one that equals the first, or is greater than it. None after a first one that is NULL.
+    ToEqual,
+    ToGreater,
 }
 
 impl Takes {
@@ -89,6 +98,11 @@ impl Takes {
             "coalesce" | "ifnull" => Takes::ToValue,
             "if" => Takes::If,
             "elt" => Takes::Nth,
+            "concat_ws" => Takes::Given,
+            "nullif" => Takes::ToFirstNull,
+            "make_set" => Takes::Bits,
+            "field" => Takes::ToEqual,
+            "interval" => Takes::ToGreater,
             "concat" | "greatest" | "least" | "replace" | "substring" | "substr" | "mid" | "like" | "date_add" | "date_sub" | "lpad" | "rpad" | "xor" => Takes::ToNull,
             _ => Takes::All,
         }
@@ -384,6 +398,8 @@ pub struct KeyRange {
     pub null_safe: Vec<bool>,
     pub low: Bound<Expr>,
     pub high: Bound<Expr>,
+    /// Instead of bounds: the LIKE whose pattern says how the next part begins.
+    pub like: Option<Expr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

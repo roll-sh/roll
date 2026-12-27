@@ -18,6 +18,7 @@
 //! ROLL_RANDOM_SECS=30       how long
 //! ROLL_RANDOM_USUAL=1       a shop's tables and customers' queries (random/usual.rs) instead of anything
 //!                           the grammar allows (random/generate.rs)
+//! ROLL_RANDOM_WORDS=1       words in the languages' collations (random/words.rs)
 //! ROLL_RANDOM_WORKERS=4     at once; ROLL_RANDOM_URL=a,b,c shares them among real servers
 //! ```
 
@@ -28,6 +29,8 @@ mod generate;
 mod target;
 #[path = "random/usual.rs"]
 mod usual;
+#[path = "random/words.rs"]
+mod words;
 
 use generate::{Query, Rng};
 use std::collections::BTreeMap;
@@ -457,13 +460,52 @@ async fn own(sides: &mut Sides, done: &[String], q: Query, seed: u64, seen: &Mut
     sides.set_up(done, false).await;
 }
 
+/// What makes the schemas and queries.
+#[derive(Clone, Copy)]
+enum Kind {
+    Anything,
+    Usual,
+    Words,
+}
+
+enum World {
+    Anything(generate::Schema),
+    Usual(usual::World),
+    Words(words::World),
+}
+
+impl World {
+    fn new(kind: Kind, r: &mut Rng) -> World {
+        match kind {
+            Kind::Anything => World::Anything(generate::schema(r)),
+            Kind::Usual => World::Usual(usual::World::new(r)),
+            Kind::Words => World::Words(words::World::new(r)),
+        }
+    }
+
+    fn setup(&self) -> &[String] {
+        match self {
+            World::Anything(w) => &w.setup,
+            World::Usual(w) => &w.setup,
+            World::Words(w) => &w.setup,
+        }
+    }
+
+    fn query(&self, r: &mut Rng) -> Query {
+        match self {
+            World::Anything(w) => generate::query(r, w),
+            World::Usual(w) => w.query(r),
+            World::Words(w) => w.query(r),
+        }
+    }
+}
+
 /// Schemas from `seed` on, each `step` further, until the time is over.
-async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself: bool, usual: bool, seen: Arc<Mutex<Seen>>) {
+async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself: bool, kind: Kind, seen: Arc<Mutex<Seen>>) {
     while Instant::now() < until {
         let mut r = Rng::new(seed);
-        let shop = usual.then(|| usual::World::new(&mut r));
-        let schema = (!usual).then(|| generate::schema(&mut r));
-        let mut done = shop.as_ref().map(|w| &w.setup).or(schema.as_ref().map(|s| &s.setup)).unwrap().clone();
+        let world = World::new(kind, &mut r);
+        let mut done = world.setup().to_vec();
         let differs = sides.set_up(&done, true).await;
         if let Some(how) = differs {
             seen.lock().unwrap().found();
@@ -475,10 +517,7 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
             if Instant::now() > until {
                 break;
             }
-            let q = match (&shop, &schema) {
-                (Some(w), _) => w.query(&mut r),
-                (_, schema) => generate::query(&mut r, schema.as_ref().unwrap()),
-            };
+            let q = world.query(&mut r);
             let (a, b) = sides.ask(&q).await;
             let c = sides.bare.ask(&q).await;
             // (A read is asked again only if somebody differs.)
@@ -615,13 +654,21 @@ fn customers_queries_have_what_they_are_for() {
     }
 }
 
+#[test]
+fn every_language_has_letters() {
+    let all = words::collations();
+    // 22 by the old names in two character sets, 28 by the new ones in two strengths.
+    assert_eq!(all.len(), 100, "{all:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn random_queries_have_the_real_servers_answers() {
     let Ok(urls) = std::env::var("ROLL_RANDOM_URL") else { return };
     let number = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().expect("a number"));
     let other = std::env::var("ROLL_RANDOM_OTHER").ok();
     let itself = other.is_none();
-    let usual = std::env::var("ROLL_RANDOM_USUAL").is_ok();
+    let is = |name: &str| std::env::var(name).is_ok();
+    let kind = if is("ROLL_RANDOM_WORDS") { Kind::Words } else if is("ROLL_RANDOM_USUAL") { Kind::Usual } else { Kind::Anything };
     // (Several seeds: one of the workers for each.)
     let seeds: Vec<u64> = std::env::var("ROLL_RANDOM_SEED").map_or(vec![1], |v| v.split(',').map(|s| s.parse().expect("a number")).collect());
     let workers = if seeds.len() > 1 { seeds.len() as u64 } else { number("ROLL_RANDOM_WORKERS", 4) };
@@ -641,7 +688,7 @@ async fn random_queries_have_the_real_servers_answers() {
         let same = if itself { &mut sides.other } else { &mut sides.plain };
         let said = same.session.quiet(PLAIN, true).await;
         assert!(said.starts_with("  ok"), "{said}");
-        all.push(work(sides, seeds.get(n as usize).copied().unwrap_or(seeds[0] + n), workers, until, itself, usual, seen.clone()));
+        all.push(work(sides, seeds.get(n as usize).copied().unwrap_or(seeds[0] + n), workers, until, itself, kind, seen.clone()));
     }
     // (What they wait for are the servers.)
     futures::future::join_all(all).await;
