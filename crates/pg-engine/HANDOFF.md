@@ -50450,3 +50450,12 @@ Whoever leaves a sort out because of its input's order asks `same_orders` first 
 18.6 merges by the collation and stops there too; ours reads such an outer side to its end. To stop as early, `merge_sort_keys` would need the collation's `<`, for the stop and for `mergesim`.
 Locale test `a370_order_of_a_subselect`; ~/.cache/a370/r7/all44.sh asks an engine some 5,000 such questions beside 18.6, above.py 2,700 of every kind of node above a merge join.
 **An index on (v, n) under a nondeterministic collation, read for one v** (a370-46, 2026-12-28; found through a question of rv-a370-1b's). `where v = 'w7' order by n limit 3` gave other rows than the first three: `collation_equal_run` took all that the condition finds for one run of equal keys and put it in heap order, whatever columns the index has after v. That was for indexes that couldn't be searched by the collation, before index key format 2. text and text[] under such a collation, bpchar[] under any. Only an index of one column is read so now. Locale test `a370_equal_run`; r7/eqn.py asks it of 16 types.
+
+## PL/pgSQL assignments convert as exec_cast_value does (agent 374, cand/a374-7, 2026-12-27)
+
+A constant too long for a varchar(n), char(n), bit(n) or varbit(n) variable was cut without an error, also in a trigger's NEW: a failed assignment cast was tried again as an explicit one.
+- Only an assignment binds its conversion into the expression (`coerce_pl`; `Compiled::Query::through_text` where the types have no assignment cast). A DEFAULT, a condition, a loop bound, RETURN and a composite value are evaluated in their own type and converted then
+  (`eval_as`, `Interp::cast`, `exec_cast_value`): through text where there is no assignment cast, read without the type's modifier, which is applied after (5 is `00:00:05` for an interval, nothing for an `interval day`).
+- A condition's name catches every code it has (`string_data_right_truncation` is 22001 and 01004) and names errors alone, as plerrcodes.h does. For a release note: a stored function with `WHEN no_data` or `WHEN warning` fails when it is called (42704), as in 18.6; it was accepted.
+- cand/a365-47 and -54 change the same struct (`Compiled::Query`: `one_snapshot`, `cols` as an Arc) and the functions around it. Whoever lands second type-checks on the first.
+Golden `plpgsql_values_that_do_not_fit`.
