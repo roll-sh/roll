@@ -1,0 +1,220 @@
+> create extension btree_gist
+-- CREATE EXTENSION
+
+> create collation ci(provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> create schema o
+-- CREATE SCHEMA
+
+> create function o.lt(int,int) returns bool language sql immutable as 'select abs($1)<abs($2)'
+-- CREATE FUNCTION
+
+> create function o.le(int,int) returns bool language sql immutable as 'select abs($1)<=abs($2)'
+-- CREATE FUNCTION
+
+> create function o.eq(int,int) returns bool language sql immutable as 'select abs($1)=abs($2)'
+-- CREATE FUNCTION
+
+> create function o.ge(int,int) returns bool language sql immutable as 'select abs($1)>=abs($2)'
+-- CREATE FUNCTION
+
+> create function o.gt(int,int) returns bool language sql immutable as 'select abs($1)>abs($2)'
+-- CREATE FUNCTION
+
+> create function o.cmp(int,int) returns int language sql immutable as 'select btint4cmp(abs($1),abs($2))'
+-- CREATE FUNCTION
+
+> create operator o.< (leftarg=int,rightarg=int,function=o.lt)
+-- CREATE OPERATOR
+
+> create operator o.<= (leftarg=int,rightarg=int,function=o.le)
+-- CREATE OPERATOR
+
+> create operator o.= (leftarg=int,rightarg=int,function=o.eq,commutator=operator(o.=))
+-- CREATE OPERATOR
+
+> create operator o.>= (leftarg=int,rightarg=int,function=o.ge)
+-- CREATE OPERATOR
+
+> create operator o.> (leftarg=int,rightarg=int,function=o.gt)
+-- CREATE OPERATOR
+
+> create operator class ab_ops for type int using btree as operator 1 o.<, operator 2 o.<=, operator 3 o.=, operator 4 o.>=, operator 5 o.>, function 1 o.cmp(int,int)
+-- CREATE OPERATOR CLASS
+
+> create table a(k int, n int) partition by list(k)
+-- CREATE TABLE
+
+> alter table a add exclude using btree(k ab_ops with operator(o.=))
+ERROR 0A000: cannot match partition key to index on column "k" using non-equal operator "="
+
+> alter table a add exclude using btree(k with =)
+-- ALTER TABLE
+
+> alter table a add exclude using gist(k with operator(pg_catalog.=), n with =)
+-- ALTER TABLE
+
+> alter table a add exclude using gist(k with <>)
+ERROR 0A000: cannot match partition key to index on column "k" using non-equal operator "<>"
+
+> alter table a add exclude using gist(n with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "a" lacks column "k" which is part of the partition key.
+
+> create table b(k int, n int) partition by range(k ab_ops)
+-- CREATE TABLE
+
+> alter table b add exclude using btree(k with =)
+ERROR 0A000: cannot match partition key to index on column "k" using non-equal operator "="
+
+> alter table b add exclude using btree(k ab_ops with operator(o.=))
+-- ALTER TABLE
+
+> create table h(k int, n int) partition by hash(k)
+-- CREATE TABLE
+
+> alter table h add exclude using gist(k with =, n with <>)
+-- ALTER TABLE
+
+> create table x(k int, n int) partition by list((k + 1))
+-- CREATE TABLE
+
+> alter table x add exclude using gist(k with =)
+ERROR 0A000: unsupported EXCLUDE constraint with partition key definition
+DETAIL: EXCLUDE constraints cannot be used when partition keys include expressions.
+
+> create table c(k text, v varchar(9), n int) partition by list(k)
+-- CREATE TABLE
+
+> alter table c add exclude using gist(k collate ci with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "c" lacks column "k" which is part of the partition key.
+
+> alter table c add exclude using btree(k collate ci with =, k with =)
+-- ALTER TABLE
+
+> alter table c add exclude using gist(n with =, k with =)
+-- ALTER TABLE
+
+> create table d(k text collate ci, v varchar(9), n int) partition by list(k)
+-- CREATE TABLE
+
+> alter table d add exclude using gist(k collate "C" with =)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "d" lacks column "k" which is part of the partition key.
+
+> alter table d add exclude using gist(k with =)
+-- ALTER TABLE
+
+> create table e(k text, v varchar(9)) partition by range(v)
+-- CREATE TABLE
+
+> alter table e add exclude using gist(v with =)
+-- ALTER TABLE
+
+> create table w(k int, r int4range, x text) partition by list(k)
+-- CREATE TABLE
+
+> alter table w add unique(x, r without overlaps)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "w" lacks column "k" which is part of the partition key.
+
+> alter table w add primary key(x, r without overlaps)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: PRIMARY KEY constraint on table "w" lacks column "k" which is part of the partition key.
+
+> alter table w add primary key(k, r without overlaps)
+-- ALTER TABLE
+
+> create table wr(k int, r int4range) partition by range(r)
+-- CREATE TABLE
+
+> alter table wr add unique(k, r without overlaps)
+ERROR 0A000: cannot match partition key to index on column "r" using non-equal operator "&&"
+
+> create table wa(k int, r int4range, unique(k, r without overlaps)) partition by range(k ab_ops)
+ERROR 0A000: cannot match partition key to index on column "k" using non-equal operator "="
+
+> create table wx(k int, r int4range, primary key(k, r without overlaps)) partition by list((k + 0))
+ERROR 0A000: unsupported PRIMARY KEY constraint with partition key definition
+DETAIL: PRIMARY KEY constraints cannot be used when partition keys include expressions.
+
+> create table wc(x text collate ci, r int4range, unique(x, r without overlaps)) partition by list(x collate "C")
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "wc" lacks column "x" which is part of the partition key.
+
+> create table wh(k int, r int4range, primary key(k, r without overlaps)) partition by hash(k)
+-- CREATE TABLE
+
+> create table wh0 partition of wh for values with (modulus 2, remainder 0)
+-- CREATE TABLE
+
+> create table wh1 partition of wh for values with (modulus 2, remainder 1)
+-- CREATE TABLE
+
+> insert into wh select g, '[1,5)' from generate_series(1, 20) g
+-- INSERT 0 20
+
+> insert into wh values (7, '[4,6)')
+ERROR 23P01: conflicting key value violates exclusion constraint "wh1_pkey"
+DETAIL: Key (k, r)=(7, [4,6)) conflicts with existing key (k, r)=(7, [1,5)).
+OBJECTS: schema=public table=wh1 constraint=wh1_pkey
+
+> create table p(a int, k int, r int4range, primary key(a, r without overlaps)) partition by list(a)
+-- CREATE TABLE
+
+> create table p1 partition of p for values in (1) partition by list(k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: PRIMARY KEY constraint on table "p1" lacks column "k" which is part of the partition key.
+
+> create table p2 partition of p for values in (2) partition by range(r)
+ERROR 0A000: cannot match partition key to index on column "r" using non-equal operator "&&"
+
+> create table p3 partition of p for values in (3) partition by hash(a)
+-- CREATE TABLE
+
+> create table p4(a int not null, k int, r int4range not null) partition by list(k)
+-- CREATE TABLE
+
+> alter table p attach partition p4 for values in (4)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: PRIMARY KEY constraint on table "p4" lacks column "k" which is part of the partition key.
+
+> create table l(like p including all) partition by list(k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: PRIMARY KEY constraint on table "l" lacks column "k" which is part of the partition key.
+
+> create table m(like p including all) partition by list(a)
+-- CREATE TABLE
+
+> create table q(a int, k int, exclude using btree(a with =, k ab_ops with operator(o.=))) partition by list(a)
+-- CREATE TABLE
+
+> create table q1 partition of q for values in (1) partition by list(k)
+ERROR 0A000: cannot match partition key to index on column "k" using non-equal operator "="
+
+> create table q2 partition of q for values in (2) partition by list(k ab_ops)
+-- CREATE TABLE
+
+> select conrelid::regclass, conname, contype, pg_get_constraintdef(oid) from pg_constraint where contype in ('p', 'u', 'x') and conrelid >= 16384 order by conrelid::regclass::text collate "C", conname collate "C"
+conrelid:regclass | conname:name | contype:char | pg_get_constraintdef:text
+a | a_k_excl | x | EXCLUDE USING btree (k WITH =)
+a | a_k_n_excl | x | EXCLUDE USING gist (k WITH =, n WITH =)
+b | b_k_excl | x | EXCLUDE USING btree (k ab_ops WITH OPERATOR(o.=))
+c | c_k_k1_excl | x | EXCLUDE USING btree (k COLLATE ci WITH =, k WITH =)
+c | c_n_k_excl | x | EXCLUDE USING gist (n WITH =, k WITH =)
+d | d_k_excl | x | EXCLUDE USING gist (k WITH =)
+e | e_v_excl | x | EXCLUDE USING gist (v WITH =)
+h | h_k_n_excl | x | EXCLUDE USING gist (k WITH =, n WITH <>)
+m | m_pkey | p | PRIMARY KEY (a, r WITHOUT OVERLAPS)
+p | p_pkey | p | PRIMARY KEY (a, r WITHOUT OVERLAPS)
+p3 | p3_pkey | p | PRIMARY KEY (a, r WITHOUT OVERLAPS)
+q | q_a_k_excl | x | EXCLUDE USING btree (a WITH =, k ab_ops WITH OPERATOR(o.=))
+q2 | q2_a_k_excl | x | EXCLUDE USING btree (a WITH =, k ab_ops WITH OPERATOR(o.=))
+w | w_pkey | p | PRIMARY KEY (k, r WITHOUT OVERLAPS)
+wh | wh_pkey | p | PRIMARY KEY (k, r WITHOUT OVERLAPS)
+wh0 | wh0_pkey | p | PRIMARY KEY (k, r WITHOUT OVERLAPS)
+wh1 | wh1_pkey | p | PRIMARY KEY (k, r WITHOUT OVERLAPS)
+-- SELECT 17
+

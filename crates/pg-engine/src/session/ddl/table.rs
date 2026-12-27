@@ -2828,9 +2828,7 @@ impl Ddl<'_, '_> {
             }
             ops.push(def);
         }
-        if x.period.is_none() {
-            self.check_exclusion_partkey(t, &parts.columns, &ops)?;
-        }
+        self.check_exclusion_partkey(t, &parts.columns, &ops, super::partition::exclusion_kind(x.period))?;
         let name = match x.name {
             Some(n) => {
                 if t.constraints.iter().any(|c| c.name == n) {
