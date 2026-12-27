@@ -1072,6 +1072,7 @@ impl Deparser<'_, '_> {
                 self.buf.push_str("::");
                 self.buf.push_str(&self.type_name(to));
             }
+            Expr::Collate(inner, _, crate::sql::binder::PARAM_COLLATE) => self.expr(inner, showimplicit)?,
             // The planner folds a COLLATE into its constant, or relabels the value.
             Expr::Collate(inner, coll, _) if self.subplans.is_some() => match &**inner {
                 Expr::Const(v, t) => {

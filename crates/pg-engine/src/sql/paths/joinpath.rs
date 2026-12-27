@@ -1078,14 +1078,15 @@ fn clause_collation(colls: &[Option<String>], a: &Expr, b: &Expr) -> Option<Stri
     if !a.ty().collatable() {
         return None;
     }
-    let mut implicit = None;
+    let (mut implicit, mut param) = (None, None);
     for e in [a, b] {
         let mut x = e;
         while let Expr::Collate(inner, c, l) = x {
-            if *l != crate::sql::binder::IMPLICIT_COLLATE {
-                return Some(c.clone());
+            match *l {
+                crate::sql::binder::IMPLICIT_COLLATE => implicit = implicit.or(Some(c.clone()).filter(|c| c != "default")),
+                crate::sql::binder::PARAM_COLLATE => param = param.or(Some(c.clone())),
+                _ => return Some(c.clone()),
             }
-            implicit = implicit.or(Some(c.clone()).filter(|c| c != "default"));
             x = inner;
         }
         if let Some(c) = key_col(x).and_then(|g| colls.get(g).cloned().flatten())
@@ -1094,7 +1095,7 @@ fn clause_collation(colls: &[Option<String>], a: &Expr, b: &Expr) -> Option<Stri
             implicit = implicit.or(Some(c));
         }
     }
-    Some(implicit.unwrap_or_else(|| a.ty().default_collation().unwrap_or("default").to_string()))
+    Some(param.or(implicit).unwrap_or_else(|| a.ty().default_collation().unwrap_or("default").to_string()))
 }
 
 /// A plan's output column `c`'s collation by name when it is a table's column, through
