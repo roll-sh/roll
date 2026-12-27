@@ -145,7 +145,7 @@ impl Binder<'_> {
         let columns = q.columns.clone();
         let inner_reads = !matches!(q.root.op, Op::Set { .. });
         let mut b = Block { width, ..Block::default() };
-        b.tables.push(Table { of: None, asks: None, schema: None, alias: String::new(), columns: columns.iter().map(Column::of).collect(), first_slot: 0, optional: false, hidden: false, merged: None, places: Default::default(), _held: Default::default() });
+        b.tables.push(Table { of: None, asks: None, schema: None, alias: String::new(), columns: Columns::new(columns.iter().map(Column::of).collect(), Default::default()), joined: BTreeSet::new(), first_slot: 0, optional: false, hidden: false, merged: None });
         self.blocks.push(b);
         let bound = (|| -> Bound<_> {
             let mut by = Vec::new();
@@ -640,7 +640,7 @@ impl Binder<'_> {
                     let (x, y) = (self.at(a), self.at(b));
                     on.push(self.types.compare(crate::plan::Compare::Eq, x, y)?);
                     let (kept, gone) = if keep_right { (b, a) } else { (a, b) };
-                    self.block().tables[gone.0].columns[gone.1].joined = true;
+                    self.block().tables[gone.0].joined.insert(gone.1);
                     star.push(kept);
                 }
                 star.extend(l);
@@ -839,15 +839,15 @@ impl Binder<'_> {
     }
 
     /// Take names out of sight for a while: slots stay as they are.
-    fn hide(&mut self, tables: Range<usize>) -> Vec<(usize, Vec<Column>)> {
+    fn hide(&mut self, tables: Range<usize>) -> Vec<(usize, Arc<Columns>)> {
         let b = self.block();
         tables.map(|t| (t, std::mem::take(&mut b.tables[t].columns))).collect()
     }
 
-    fn show(&mut self, hidden: Vec<(usize, Vec<Column>)>) {
+    fn show(&mut self, hidden: Vec<(usize, Arc<Columns>)>) {
         let b = self.block();
         for (t, columns) in hidden {
-            (b.tables[t].columns, b.tables[t].places) = (columns, Default::default());
+            b.tables[t].columns = columns;
         }
     }
 
@@ -861,6 +861,10 @@ impl Binder<'_> {
 
     /// A base table under a name, and its slots.
     pub(super) fn add_table(&mut self, table: &Arc<crate::catalog::Table>, alias: String, schema: Option<String>) -> Bound<Range<usize>> {
+        if let Some((_, columns)) = self.shapes.get(&(Arc::as_ptr(table) as usize)) {
+            let columns = columns.clone();
+            return self.add_shared(schema, alias, columns);
+        }
         // (Not collected: a Result doesn't say how many there will be, and there may be thousands.)
         let mut columns = Vec::with_capacity(table.columns.len());
         for (at, c) in table.columns.iter().enumerate() {
@@ -870,16 +874,29 @@ impl Binder<'_> {
                 strength: typing::strength(&ty),
                 ty,
                 nullable: c.nullable,
-                source: Some(Source { alias: alias.clone(), table: table.clone(), column: at, view: None }),
+                source: Some(Source { alias: String::new(), table: table.clone(), column: at, view: None }),
                 hidden: c.invisible,
-                joined: false,
             });
         }
-        self.add(schema, alias, columns)
+        let columns = self.held(columns)?;
+        // (The table stays, or another could be where it was.)
+        self.shapes.insert(Arc::as_ptr(table) as usize, (table.clone(), columns.clone()));
+        self.add_shared(schema, alias, columns)
+    }
+
+    /// (A wide one has its names twice: `Columns::places`.)
+    fn held(&self, columns: Vec<Column>) -> Result<Arc<Columns>, Error> {
+        let size = columns.iter().map(|c| 3 * c.name.len() + size_of::<Column>() + 72).sum();
+        Ok(Columns::new(columns, self.settings.grown.hold(size)?))
     }
 
     /// A new table of the block, and its slots.
     pub(super) fn add(&mut self, schema: Option<String>, alias: String, columns: Vec<Column>) -> Bound<Range<usize>> {
+        let columns = self.held(columns)?;
+        self.add_shared(schema, alias, columns)
+    }
+
+    fn add_shared(&mut self, schema: Option<String>, alias: String, columns: Arc<Columns>) -> Bound<Range<usize>> {
         let b = self.block();
         if b.tables.iter().any(|t| !t.hidden && t.alias == alias && (t.schema == schema || t.schema.is_none() || schema.is_none())) {
             return Err(Error::new(1066, format!("Not unique table/alias: '{alias}'")).into());
@@ -887,13 +904,11 @@ impl Binder<'_> {
         if b.tables.len() == planner::MAX_TABLES {
             return Err(Error::new(1116, format!("Too many tables; MySQL can only use {} tables in a join", planner::MAX_TABLES)).into());
         }
-        // (A wide one has its names twice: Table::places.)
-        let names: usize = columns.iter().map(|c| 3 * c.name.len() + alias.len() + size_of::<Column>() + 72).sum();
-        let held = self.settings.grown.hold(names)?;
+        self.settings.grown.add(size_of::<Table>() + alias.len())?;
         let b = self.block();
         let slots = b.width..b.width + columns.len();
         b.width = slots.end;
-        b.tables.push(Table { of: None, asks: None, schema, alias, columns, first_slot: slots.start, optional: false, hidden: false, merged: None, places: Default::default(), _held: held });
+        b.tables.push(Table { of: None, asks: None, schema, alias, columns, joined: BTreeSet::new(), first_slot: slots.start, optional: false, hidden: false, merged: None });
         Ok(slots)
     }
 }
@@ -919,7 +934,7 @@ impl Table {
 
 impl Column {
     pub(super) fn of(o: &Output) -> Column {
-        Column { name: o.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: None, hidden: false, joined: false }
+        Column { name: o.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: None, hidden: false }
     }
 }
 

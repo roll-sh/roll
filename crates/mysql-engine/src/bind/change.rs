@@ -159,25 +159,29 @@ impl Binder<'_> {
                 let new = self.block().tables.last_mut().unwrap();
                 new.named_as(&names);
                 match &i.row_alias {
-                    None => new.columns.iter_mut().for_each(|c| c.joined = true),
+                    None => new.joined = (0..new.columns.len()).collect(),
                     Some(a) if a.columns.is_empty() => {}
                     Some(a) => {
                         if a.columns.len() != columns.len() {
                             return Err(wrong_count(1).into());
                         }
                         let names: Vec<_> = columns.iter().zip(&a.columns).map(|(at, n)| (*at, n.name.clone())).collect();
-                        for (at, c) in new.columns.iter_mut().enumerate() {
+                        let mut list = new.columns.list.clone();
+                        for (at, c) in list.iter_mut().enumerate() {
                             c.name = names.iter().find(|(n, _)| *n == at).map_or(String::new(), |(_, n)| n.clone());
                         }
+                        new.columns = Columns::new(list, Default::default());
                     }
                 }
                 for of in beside.chunk_by(|a, b| from(a.0) == from(b.0)) {
                     let n = of[0].0;
                     let columns = of.iter().map(|(n, o)| Column {
-                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true, joined: n.table.is_some(),
+                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true,
                     }).collect();
                     let alias = n.table.as_ref().map_or(BESIDE, |t| &t.name).to_string();
                     self.add(n.schema.as_ref().map(|s| s.name.clone()), alias, columns)?;
+                    let table = self.block().tables.last_mut().unwrap();
+                    table.joined = of.iter().enumerate().filter(|(_, (n, _))| n.table.is_some()).map(|(at, _)| at).collect();
                 }
                 for a in &i.on_duplicate {
                     let at = place(&names, &a.column)?;
@@ -549,9 +553,14 @@ fn keeps_place(t: &catalog::Table, column: usize) -> bool {
 impl Table {
     /// Its columns as the statement calls them: through a view that has others for some, or none.
     fn named_as(&mut self, names: &[Option<String>]) {
-        for (c, n) in self.columns.iter_mut().zip(names) {
+        if self.columns.iter().zip(names).all(|(c, n)| n.as_ref() == Some(&c.name)) {
+            return;
+        }
+        let mut list = self.columns.list.clone();
+        for (c, n) in list.iter_mut().zip(names) {
             c.name = n.clone().unwrap_or_else(|| "\0".into());
         }
+        self.columns = Columns::new(list, Default::default());
     }
 }
 
