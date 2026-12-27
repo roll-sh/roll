@@ -54,12 +54,12 @@ three. They never answered 409 or 503 by themselves, so what S3 really sends the
 
 | | roll's server | versitygw | SeaweedFS |
 | --- | ---: | ---: | ---: |
-| Commits told before `kill -9`, all there | 147 | 4,724 | 4,610 |
-| Two processes on one database: commits told, all there | 113 | 557 | 901 |
-| `trouble`: refused with 503, with 409, unanswered, doubled | 35, –, 23, 61 | 15, –, 18, 42 | 22, 41, 22, 35 |
+| Commits told before `kill -9`, all there | 147; 5,055 | 4,724 | 4,610 |
+| Two processes on one database: commits told, all there | 113; 1,012 | 557 | 901 |
+| `trouble`: refused with 503, with 409, unanswered, doubled | 35, –, 23, 61; 35, 25, 17, 34 | 15, –, 18, 42 | 22, 41, 22, 35 |
 | A whole run | 9,914 requests, $0.03 | 26,538, $0.05 | 22,237, $0.06 |
 
-Roll's server had its data on a disk whose writes take up to 5 seconds in that column. In memory:
+Roll's server had its data on a disk whose writes take up to 5 seconds, and in memory the second time. Also in memory:
 
 | | commits/s | p50 | p99 | requests a commit | $ a million |
 | --- | ---: | ---: | ---: | --- | ---: |
@@ -80,7 +80,7 @@ database costs more because each wake here also commits 4 KB, which the next one
 **What closing costs.** The log keeps 16 MB of what was committed, for all databases of a node, so that closing one needn't read
 its history back out of the shared segments. Beyond that each commit costs a GET at the close. 64 sqlite databases that
 had written 100 MB of pages that don't pack took 254 GETs each to close, $0.40 for a million commits: five times what
-the commits themselves cost, which shared their uploads. Rows that fit (64 mysql databases, 230 small commits each) took
+the commits themselves cost, which shared their uploads. Rows that fit (64 mysql databases, some 250 small commits each) took
 0.7.
 
 ## Against AWS
