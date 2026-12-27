@@ -424,8 +424,11 @@ impl tenant_control::Engine for Engine {
         self.look(id, |o| Some(o.db.may_grow(yes)));
     }
 
-    fn grown(&self, id: &str) -> Option<i64> {
-        self.look(id, |o| Some(size_of(o.db.store())? - o.was))
+    fn size_now(&self, id: &str) -> Option<(i64, i64)> {
+        self.look(id, |o| {
+            let size = size_of(o.db.store())?;
+            Some((size, size - o.was))
+        })
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {

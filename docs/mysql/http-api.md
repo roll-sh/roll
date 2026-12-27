@@ -112,7 +112,7 @@ interface Database {
   parent_at_ms: number | null;
   history_days: number;
   protected: boolean;
-  size_bytes: number;
+  size_bytes: number;                // its data when it was last used
   created_ms: number;
   last_used_ms: number | null;       // to about a minute; null: never
   deleted_ms: number | null;
@@ -153,7 +153,7 @@ interface Usage {                    // as roll sqlite's
   storage_bytes: number;             // now: data and kept history. Not what it shares with its parent, until that is gone for good
   by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices
-  // What the account that pays for it has of roll mysql, and may have. null: nothing limits it.
+  // What the account that pays for it has of roll mysql, and may have. null: nothing limits it. Its data as it is now, without history.
   account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number } | null;
 }
 

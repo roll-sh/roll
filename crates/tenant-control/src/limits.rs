@@ -14,7 +14,7 @@ use code_sql::{Conn, OptionalExtension, params};
 pub struct Limits {
     /// Not deleted.
     pub databases: i64,
-    /// Their history included: what is on their bills.
+    /// Their data as it is now, so that deleting helps at once: neither their history nor what they share.
     pub stored_bytes: i64,
 }
 
@@ -58,8 +58,10 @@ pub struct Held {
     pub databases: i64,
     /// In the trash.
     pub deleted: i64,
+    /// As [`Limits::stored_bytes`].
     pub stored_bytes: i64,
-    pub deleted_bytes: i64,
+    /// All that is on its bill: history, and what is in the trash.
+    pub all_bytes: i64,
 }
 
 /// An account and its plan.
@@ -125,11 +127,14 @@ impl Allowance {
         if held.databases + held.deleted >= WITH_TRASH * l.databases {
             return refuse(format!("this account has {} deleted roll {product} databases, which count for some days more: the {plan} plan has room for {} with them", held.deleted, WITH_TRASH * l.databases));
         }
-        if held.stored_bytes.saturating_add(held.deleted_bytes) >= WITH_TRASH * l.stored_bytes {
-            return refuse(format!("this account's deleted roll {product} databases store {}, for some days more: the {plan} plan has room for {} with them", size(held.deleted_bytes), size(WITH_TRASH * l.stored_bytes)));
+        // (Going back to before what filled a database is a way out, and stores nothing by itself.)
+        if adds == Adds::Copy {
+            return Ok(());
         }
-        // (Going back to before what filled a database is a way out.)
-        if adds != Adds::Copy && held.stored_bytes >= l.stored_bytes {
+        if held.all_bytes >= WITH_TRASH * l.stored_bytes {
+            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: the {plan} plan has room for {} with those", size(held.all_bytes), size(WITH_TRASH * l.stored_bytes)));
+        }
+        if held.stored_bytes >= l.stored_bytes {
             return refuse(format!("the {plan} plan stores {} in roll {product}, and this account's databases there store {}: delete what isn't needed, or change the plan", size(l.stored_bytes), size(held.stored_bytes)));
         }
         Ok(())
@@ -137,7 +142,7 @@ impl Allowance {
 
     /// Whether its databases may grow.
     pub fn may_grow(&self, held: Held) -> bool {
-        !self.capped && self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes && held.stored_bytes.saturating_add(held.deleted_bytes) < WITH_TRASH * l.stored_bytes)
+        !self.capped && self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes && held.all_bytes < WITH_TRASH * l.stored_bytes)
     }
 }
 
@@ -191,9 +196,10 @@ impl Catalog {
         })
     }
 
-    /// Database `id` is open, and has so many bytes more than when it was opened. What it stores is only known
+    /// Database `id` is open, `size` bytes large, and that many bytes larger than when it was opened. What it stores is only known
     /// when it closes; until then this counts beside what it stored before (its day has begun: it did something).
-    pub(crate) fn grows(&self, id: &str, bytes: i64) -> Result<()> {
+    pub(crate) fn grows(&self, id: &str, size: i64, bytes: i64) -> Result<()> {
+        self.sql().execute("UPDATE databases SET size_bytes = ?2 WHERE id = ?1 AND size_bytes <> ?2", params![id, size])?;
         self.sql().execute("UPDATE usage_days SET growing_bytes = ?2 WHERE id = ?1 AND growing_bytes <> ?2 AND day = (SELECT MAX(l.day) FROM usage_days l WHERE l.id = ?1)", params![id, bytes.max(0)])?;
         Ok(())
     }
@@ -217,16 +223,17 @@ impl Catalog {
     }
 }
 
-/// One that is being made counts as one that is there.
+/// One that is being made counts as one that is there. Of a database's data what it shares isn't its own, and of what is
+/// its own the history isn't its data: the smaller of the two is both.
 fn held(c: &Conn<'_>, account: &str) -> code_sql::Result<Held> {
-    let sql = "SELECT CAST(COALESCE(SUM(a.live), 0) AS BIGINT), COUNT(*), CAST(COALESCE(SUM(a.bytes * a.live), 0) AS BIGINT), CAST(COALESCE(SUM(a.bytes), 0) AS BIGINT)
-                 FROM (SELECT CASE WHEN d.deleted_ms IS NULL OR d.purge_ms - d.deleted_ms BETWEEN 1 AND ?2 THEN 1 ELSE 0 END AS live,
-                         COALESCE((SELECT u.stored_bytes + u.growing_bytes + u.kept_bytes FROM usage_days u WHERE u.id = d.id ORDER BY u.day DESC LIMIT 1), 0) AS bytes
-                       FROM databases d WHERE d.account = ?1) a";
+    let sql = "SELECT CAST(COALESCE(SUM(a.live), 0) AS BIGINT), COUNT(*), CAST(COALESCE(SUM(a.live * CASE WHEN a.size < a.own THEN a.size ELSE a.own END), 0) AS BIGINT), CAST(COALESCE(SUM(a.own + a.kept), 0) AS BIGINT)
+                 FROM (SELECT CASE WHEN d.deleted_ms IS NULL OR d.purge_ms - d.deleted_ms BETWEEN 1 AND ?2 THEN 1 ELSE 0 END AS live, d.size_bytes AS size,
+                         COALESCE(u.stored_bytes + u.growing_bytes, 0) AS own, COALESCE(u.kept_bytes, 0) AS kept
+                       FROM databases d LEFT JOIN usage_days u ON u.id = d.id AND u.day = (SELECT MAX(l.day) FROM usage_days l WHERE l.id = d.id)
+                       WHERE d.account = ?1) a";
     c.query_row(sql, params![account, MAKING_MS], |r| {
         let (databases, all): (i64, i64) = (r.get(0)?, r.get(1)?);
-        let (stored_bytes, all_bytes): (i64, i64) = (r.get(2)?, r.get(3)?);
-        Ok(Held { databases, deleted: all - databases, stored_bytes, deleted_bytes: all_bytes - stored_bytes })
+        Ok(Held { databases, deleted: all - databases, stored_bytes: r.get(2)?, all_bytes: r.get(3)? })
     })
 }
 
@@ -241,7 +248,7 @@ mod tests {
         let of = |plan| Allowance { account: "usr_a".into(), plan: String::from(plan), limits: Limits::of(PRODUCT, plan), capped: false };
         let (free, none) = (of("free"), of("enterprise"));
         let one_more = |held, adds| free.one_more(PRODUCT, held, adds);
-        let held = |databases, deleted, stored_bytes| Held { databases, deleted, stored_bytes, deleted_bytes: 0 };
+        let held = |databases, deleted, stored_bytes| Held { databases, deleted, stored_bytes, all_bytes: stored_bytes };
         assert!(one_more(held(99, 100, 499 * MB), Adds::Database).is_ok() && free.may_grow(held(0, 0, 499 * MB)));
         for (has, adds, says) in [
             (held(100, 0, 0), Adds::Database, "has 100 roll sqlite databases, and this account has 100"),
@@ -255,10 +262,11 @@ mod tests {
         // A restore of an account that has all its databases makes none, and one that is full may go back.
         assert!(one_more(held(100, 0, 600 * MB), Adds::Copy).is_ok() && one_more(held(99, 300, 600 * MB), Adds::Undeleted).is_ok());
         assert!(!free.may_grow(held(0, 0, 500 * MB)));
-        // Deleting helps at once, up to a point.
-        let deleted = |deleted_bytes| Held { deleted_bytes, ..held(0, 1, 0) };
-        assert!(free.may_grow(deleted(1_499 * MB)) && !free.may_grow(deleted(1_500 * MB)));
-        assert!(one_more(deleted(1_500 * MB), Adds::Database).unwrap_err().to_string().contains("deleted roll sqlite databases store 1.5 GB"));
+        // Deleting helps at once, up to a point: history and the trash are there for some days more.
+        let with = |all_bytes| Held { all_bytes, ..held(0, 1, 0) };
+        assert!(free.may_grow(with(1_499 * MB)) && !free.may_grow(with(1_500 * MB)));
+        assert!(one_more(with(1_500 * MB), Adds::Database).unwrap_err().to_string().contains("store 1.5 GB with their history and the deleted ones"));
+        assert!(one_more(with(1_500 * MB), Adds::Copy).is_ok());
         assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.may_grow(held(0, 0, i64::MAX)));
         // At the spend cap nothing is made and nothing grows, whatever the plan. Going back stays a way out.
         let capped = Allowance { capped: true, ..none };

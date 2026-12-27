@@ -151,7 +151,7 @@ interface Usage {
   storage_bytes: number;             // now: data and kept history. Not what it shares with its parent, until that is gone for good
   by_day: { day: string /* "2026-12-26", UTC */; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[]; // days without use are left out
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices
-  // What the account that pays for it has of roll sqlite, and may have. null: nothing limits it.
+  // What the account that pays for it has of roll sqlite, and may have. null: nothing limits it. Its data as it is now, without history.
   account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number } | null;
 }
 

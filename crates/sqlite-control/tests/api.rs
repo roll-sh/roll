@@ -491,8 +491,7 @@ async fn an_account_has_what_its_plan_gives() {
     assert!(full.to_string().contains("may not grow"), "{full}");
     // A restore is no new database. What was too much is a deleted one's then.
     n.ok("POST", &format!("{all}/{a}/restore"), json!({ "at_ms": then })).await;
-    n.sqlite.control.usage.flush().await;
-    assert_eq!(sql(a, "INSERT INTO t VALUES (randomblob(100000))").await.0, StatusCode::OK);
+    n.ok("POST", &format!("{all}/{a}/query"), json!({ "sql": "INSERT INTO t VALUES (randomblob(100000))" })).await;
 }
 
 /// What accounts used is on their bills by day: who paid when the day ended, databases that are gone since, and none for

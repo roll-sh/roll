@@ -166,10 +166,9 @@ impl mysql_server::Database for Open {
 
     async fn close(&self) -> anyhow::Result<()> {
         self.served.close().await?;
-        // What it needs, its history too, and what of that no branch shares.
-        if let Some((own, all)) = self.served.0.stored_bytes() {
-            self.usage.add(&self.id, Used { size_bytes: Some(all as i64), stored_bytes: Some(own as i64), ..Default::default() });
-        }
+        // How large it is, and what of what it needs, its history too, is its own.
+        let stored_bytes = self.served.0.stored_bytes().map(|(own, _)| own as i64);
+        self.usage.add(&self.id, Used { size_bytes: Some(self.served.0.size_now() as i64), stored_bytes, ..Default::default() });
         Ok(())
     }
 
@@ -304,9 +303,10 @@ impl tenant_control::Engine for Engine {
         }
     }
 
-    fn grown(&self, id: &str) -> Option<i64> {
+    fn size_now(&self, id: &str) -> Option<(i64, i64)> {
         let (db, was) = self.opened(id)?;
-        Some(db.size_now() as i64 - was)
+        let size = db.size_now() as i64;
+        Some((size, size - was))
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {

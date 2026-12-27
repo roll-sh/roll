@@ -43,9 +43,9 @@ pub trait Engine: Send + Sync + 'static {
     /// Whether database `id` may get larger than it is, if it's open here. One that is opened asks
     /// [`Control::may_grow`].
     fn may_grow(&self, _id: &str, _yes: bool) {}
-    /// About how many bytes database `id` has more than when it was opened, if it's open here: without asking
-    /// storage. (All that it has would be too much: a branch shares its data with where it came from.)
-    fn grown(&self, _id: &str) -> Option<i64> {
+    /// About how large database `id` is now, and by how much of that it grew since it was opened, if it's open here:
+    /// without asking storage. (A branch shares its data with where it came from: only what it grew by is its own.)
+    fn size_now(&self, _id: &str) -> Option<(i64, i64)> {
         None
     }
     /// Delete the product's own rows of a database that is gone for good (tokens, users).
@@ -223,8 +223,8 @@ impl Control {
         }
         for (account, ids) in self.catalog.accounts_of(ids)? {
             for id in &ids {
-                if let Some(bytes) = self.engine.grown(id) {
-                    self.catalog.grows(id, bytes)?;
+                if let Some((size, grown)) = self.engine.size_now(id) {
+                    self.catalog.grows(id, size, grown)?;
                 }
             }
             self.grows.lock().remove(&account);
@@ -401,6 +401,8 @@ impl Control {
         {
             tracing::warn!(id, error = %e, "moving what a database stored before its restore to the deleted one's bill failed");
         }
+        // (What was too much may be in the trash now.)
+        self.grows.lock().clear();
         if !swapped? {
             return Err(Error::Busy(format!("{} was changed by another restore just now, or this one took too long: nothing was restored; look at it, then try again", d.name)));
         }
@@ -435,6 +437,7 @@ impl Control {
     pub async fn delete(&self, id: &str) -> Result<Database> {
         self.catalog.live(id)?;
         self.catalog.delete(id)?;
+        self.grows.lock().clear();
         self.engine.close(id).await?;
         self.catalog.find(id)?.ok_or_else(|| no_such(id))
     }

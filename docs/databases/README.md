@@ -557,9 +557,15 @@ one there for each of their agents or users, and the same storage, as it costs t
 roll's own accounts have no limit, and neither has a rolld without billing.
 
 - **Both count databases that aren't deleted**, so deleting one helps at once. With those in the trash there may be
-  three times as many, and three times as much stored (proposed).
-- **Stored** is what is on their bills (above), history included. It is known when a database closes. While it is
-  open, what it has grown by since then counts too.
+  three times as many (proposed).
+- **Stored** is their data as it is now, so deleting data helps at once too. Neither their history counts, which is
+  there for days whatever is deleted, nor what a branch shares with where it came from. It is known when a database
+  closes; while it is open, what it has grown by since then counts.
+- **All of it together** (history, and the trash) may be three times as much stored: whoever writes and deletes without
+  end fills nothing. An account at that bound is as full as one at the limit until some of it is over; fewer days of
+  history bring that nearer.
+- SQLite keeps the pages of what was deleted for what comes next, and is as large as before: the same database goes on
+  in them. `VACUUM` gives them back to the account's others.
 - Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which
   plan. A restore makes no database that counts, and going back to before what filled a database is a way out: only
   the trash, where it puts what was there, can refuse it.
