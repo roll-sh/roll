@@ -163,8 +163,16 @@ impl Ddl<'_, '_> {
                             _ => {}
                         }
                         c.not_null |= inh_not_null;
-                        if c.default != pc.default {
-                            conflict_default[i] = true;
+                        // (MergeAttributes: a parent without one has no say, and two are compared by their trees.)
+                        if c.default.is_none() {
+                            c.default = pc.default.clone();
+                        } else if let (Some(a), Some(b)) = (&c.default, &pc.default)
+                            && a != b
+                        {
+                            let tree = |d: &str| crate::sql::nodetree::default_exprs_tree(self.ctx, &[(d, &pc.ty)], false);
+                            if tree(a).is_none_or(|a| Some(a) != tree(b)) {
+                                conflict_default[i] = true;
+                            }
                         }
                         // One parent's column generated and another's not: an error now
                         // (two expressions are resolved by the child's own).
