@@ -637,7 +637,10 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
             let op = Op::HashJoin { left: Arc::new(left), right: Arc::new(whole), kind, keys, on: rest };
             Node { op, rows, cost: cost + rows }
         }
-        _ => Node { op: Op::NestedLoop { left: Arc::new(left), right: Arc::new(looked_up), kind, on: stay }, rows, cost: loop_cost + rows },
+        _ => {
+            let (first, on) = stay.into_iter().partition(|c| movable(c) && !c.slots().iter().any(|s| right_slots.contains(s)));
+            Node { op: Op::NestedLoop { left: Arc::new(left), right: Arc::new(looked_up), kind, first, on }, rows, cost: loop_cost + rows }
+        }
     }
 }
 

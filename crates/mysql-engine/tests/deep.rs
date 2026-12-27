@@ -150,23 +150,42 @@ async fn queries_and_programs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn definitions_of_definitions() {
     let mut views = vec![("CREATE VIEW x0 AS SELECT id, n FROM t".to_string(), true)];
+    let mut merged = vec![("CREATE VIEW u0 AS SELECT id, n FROM t; CREATE VIEW o0 AS SELECT id FROM t".to_string(), true)];
     let mut functions = vec![("CREATE FUNCTION y0() RETURNS INT DETERMINISTIC RETURN 1".to_string(), true)];
     let mut triggers = vec![("CREATE TABLE z0 (id INT)".to_string(), true)];
     let mut generated = vec!["c0 INT".to_string()];
     for i in 1..320 {
         let of = i - 1;
         // (Every other one can't be merged into its reader.)
-        views.push((format!("CREATE VIEW x{i} AS SELECT {}id, n + 1 AS n FROM x{of}", if i % 2 == 0 { "DISTINCT " } else { "" }), i < 30));
+        views.push((format!("CREATE VIEW x{i} AS SELECT {}id, n + 1 AS n FROM x{of}", if i % 2 == 0 { "DISTINCT " } else { "" }), i <= 62));
+        merged.push((format!("CREATE VIEW u{i} AS SELECT id, n + 1 AS n FROM u{of}; CREATE VIEW o{i} AS SELECT x.id FROM t LEFT JOIN o{of} x ON x.id = t.id"), i <= 62));
         functions.push((format!("CREATE FUNCTION y{i}() RETURNS INT DETERMINISTIC RETURN y{of}() + 1"), true));
         triggers.push((format!("CREATE TABLE z{i} (id INT); CREATE TRIGGER zz{i} AFTER INSERT ON z{i} FOR EACH ROW INSERT INTO z{of} VALUES (NEW.id)"), true));
         generated.push(format!("c{i} INT AS (c{of} + 1)"));
     }
     for i in [30, 60, 100, 200, 299, 319] {
+        merged.push((format!("SELECT * FROM u{i}; SELECT * FROM u{i} a JOIN u{i} b ON a.n = b.n; SELECT COUNT(*) FROM o{i}; EXPLAIN SELECT * FROM o{i}"), i <= 60));
         views.push((format!("SELECT * FROM x{i}; EXPLAIN FORMAT=TREE SELECT * FROM x{i} a JOIN x{i} b ON a.id = b.id"), i == 30));
         functions.push((format!("SELECT y{i}()"), i == 30));
         triggers.push((format!("INSERT INTO z{i} VALUES (1)"), i == 30));
     }
     views.push(("SELECT COUNT(*) FROM information_schema.views".into(), false));
+    // As many as in MySQL, and what it says of more.
+    views.push(("SELECT SUM(n) FROM x62".into(), true));
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1), (2, 2)").await;
+    for (sql, _) in views.iter().take(64) {
+        assert_eq!(c.run(sql).await, "ok 0", "{sql}");
+    }
+    let too_many = "1473 Too high level of nesting for select";
+    assert_eq!([c.run("SELECT SUM(n) FROM x62").await, c.run("SELECT SUM(n) FROM x63").await], ["127", too_many]);
+    for (open, close) in [("(SELECT ", ")"), ("(SELECT * FROM (SELECT ", " AS a) x)"), ("EXISTS (SELECT ", ")")] {
+        let each = if open.contains("FROM") { 2 } else { 1 };
+        let said = [62 / each, 64 / each + 1].map(|n| format!("SELECT {}", around(open, "1", close, n)));
+        assert_eq!([c.run(&said[0]).await, c.run(&said[1]).await], ["1", too_many], "{open}");
+    }
+    assert_eq!(c.run("CREATE VIEW c1 AS SELECT 1 AS a; CREATE VIEW c2 AS SELECT a FROM c1; ALTER VIEW c1 AS SELECT a FROM c2").await.lines().last().unwrap().split(' ').next(), Some("1462"));
     let generated = vec![(format!("CREATE TABLE gg ({}); INSERT INTO gg (c0) VALUES (1); SELECT c319 FROM gg; UPDATE gg SET c0 = 2", generated.join(", ")), false)];
-    all(vec![("views of views".into(), views), ("functions that call functions".into(), functions), ("triggers that fire triggers".into(), triggers), ("columns of columns".into(), generated)]).await;
+    all(vec![("views of views".into(), views), ("views that are taken into their readers".into(), merged), ("functions that call functions".into(), functions), ("triggers that fire triggers".into(), triggers), ("columns of columns".into(), generated)]).await;
 }

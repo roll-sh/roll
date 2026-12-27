@@ -283,8 +283,8 @@ pub enum Op {
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
     Filter { input: Arc<Node>, on: Vec<Expr> },
     /// For each row of `left`, the rows of `right`, which may read the left row's slots (an index
-    /// lookup, a lateral table).
-    NestedLoop { left: Arc<Node>, right: Arc<Node>, kind: Join, on: Vec<Expr> },
+    /// lookup, a lateral table). They are only read when the left row alone meets `first`.
+    NestedLoop { left: Arc<Node>, right: Arc<Node>, kind: Join, first: Vec<Expr>, on: Vec<Expr> },
     /// `right` is read whole, into a table by its keys.
     HashJoin { left: Arc<Node>, right: Arc<Node>, kind: Join, keys: Vec<HashKey>, on: Vec<Expr> },
     /// Out: the keys, then the aggregates. `ordered`: the input comes grouped already.

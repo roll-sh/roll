@@ -234,6 +234,8 @@ async fn joins_change_each_row_once() {
     assert_eq!(c.run("SELECT * FROM a; SELECT * FROM b").await, "1|1\n2|1\n3|0\n1|1|0\n2|1|0\n3|2|0");
     assert_eq!(c.run("DELETE a, b FROM a LEFT JOIN b ON b.a = a.id WHERE a.id <> 2").await, "ok 4");
     assert_eq!(c.run("SELECT * FROM a; SELECT * FROM b").await, "2|1\n3|2|0");
+    // The values that a subquery is joined by have a place in the rows too.
+    assert_eq!(c.run("UPDATE a, b SET a.n = 9 WHERE b.a = a.id AND a.id IN (SELECT y.a FROM b y LEFT JOIN a z ON z.id = y.id); SELECT * FROM a").await, "ok 1\n2|9");
 }
 
 #[tokio::test]

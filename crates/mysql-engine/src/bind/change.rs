@@ -386,6 +386,8 @@ impl Binder<'_> {
                 _ => None,
             }).collect::<Option<_>>().unwrap_or_default();
             planner::unnest(&mut f, &b.subqueries);
+            // (Its rows have place for the subqueries' values too.)
+            b.width = f.width;
             let planned = planner::join(f);
             if planned.ordered {
                 by.clear();

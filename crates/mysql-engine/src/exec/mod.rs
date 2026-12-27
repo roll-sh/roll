@@ -591,7 +591,7 @@ impl Cursor {
                 }
                 Ok(Some(out))
             }
-            (State::Loop(l), Op::NestedLoop { right, kind, on, .. }) => l.next(right, *kind, on, cx, block).await,
+            (State::Loop(l), Op::NestedLoop { right, kind, first, on, .. }) => l.next(right, *kind, first, on, cx, block).await,
             (State::Hash(h), Op::HashJoin { kind, keys, on, .. }) => h.next(*kind, keys, on, cx, block).await,
             (State::Distinct(input, seen), Op::Distinct { columns, .. }) => {
                 while let Some(from) = input {
