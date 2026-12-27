@@ -196,6 +196,9 @@ impl Control {
     /// Whether `account`'s databases may grow: asked when one is opened. Where it can't be told they may.
     pub fn may_grow(&self, account: &str) -> bool {
         const KNOWN: Duration = Duration::from_secs(60);
+        if self.allowances.get().is_none() {
+            return true;
+        }
         let now = Instant::now();
         if let Some((yes, _)) = self.grows.lock().get(account).filter(|g| g.1 > now) {
             return *yes;
@@ -214,10 +217,7 @@ impl Control {
             tracing::warn!(account, error = %e, "whether an account's databases may grow can't be told: they may");
             true
         });
-        let mut known = self.grows.lock();
-        // (Only accounts in use stay.)
-        known.retain(|_, g| g.1 > now);
-        known.insert(account.to_string(), (yes, now + KNOWN));
+        self.grows.lock().insert(account.to_string(), (yes, now + KNOWN));
         yes
     }
 
@@ -226,6 +226,14 @@ impl Control {
     fn used(&self, ids: &[String]) -> Result<()> {
         if self.allowances.get().is_none() {
             return Ok(());
+        }
+        // Only accounts in use stay known, and none on a node that isn't used.
+        {
+            let (now, mut known) = (Instant::now(), self.grows.lock());
+            known.retain(|_, g| !ids.is_empty() && g.1 > now);
+            if known.len() < known.capacity() / 4 {
+                known.shrink_to_fit();
+            }
         }
         for (account, ids) in self.catalog.accounts_of(ids)? {
             for id in &ids {
