@@ -89,12 +89,13 @@ pub fn parameters(sql: &str, numbers: Numbers) -> Option<(String, Vec<Value>)> {
         let before = |n: usize| i.checked_sub(n).map(|i| &tokens[i].0);
         let word = |t: Option<&Token>| if let Some(Token::Word(w)) = t { w.clone() } else { String::new() };
         let after = tokens.get(i + 1).map(|t| &t.0);
-        let last = around.last_mut().unwrap();
         match token {
             Token::Sign('(') => around.push((word(before(1)), false)),
             Token::Sign(')') if around.len() > 1 => _ = around.pop(),
-            Token::Word(w) if w == "by" => last.1 = true,
-            Token::Word(w) if ["limit", "having", "rows", "range", "select", "for", "union", "separator"].contains(&w.as_str()) => last.1 = false,
+            Token::Word(w) if w == "by" => around.last_mut().unwrap().1 = true,
+            Token::Word(w) if ["limit", "having", "rows", "range", "select", "for", "union", "separator"].contains(&w.as_str()) => {
+                around.last_mut().unwrap().1 = false;
+            }
             _ => {}
         }
         if i < from {
@@ -197,7 +198,7 @@ fn unquoted(c: &[char]) -> Option<String> {
 
 #[test]
 fn literals_become_parameters() {
-    let p = |sql| parameters(sql, Numbers::Typed).map(|(sql, v)| (sql, v.iter().map(|v| v.as_sql(false)).collect::<Vec<_>>().join(" ")));
+    let p = |sql: &str| parameters(sql, Numbers::Typed).map(|(sql, v)| (sql, v.iter().map(|v| v.as_sql(false)).collect::<Vec<_>>().join(" ")));
     let is = |sql: &str, to: &str, values: &str| assert_eq!(p(sql), Some((to.to_string(), values.to_string())), "{sql}");
     is("SELECT a1, 'it''s' FROM t WHERE a=1.5 AND b IS NULL LIMIT 3", "SELECT a1, ? FROM t WHERE a=? AND b IS NULL LIMIT ?", "'it\\'s' '1.5' 3");
     is("INSERT INTO t2 VALUES (1, NULL, DATE'2024-01-01'), (-2, 'x', 0x10)", "INSERT INTO t2 VALUES (?, ?, DATE'2024-01-01'), (-?, ?, 0x10)", "1 NULL 2 'x'");

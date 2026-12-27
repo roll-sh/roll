@@ -8,7 +8,8 @@
 //! ROLL_COMPAT=check                       roll mysql, in this process: right, or in pending.txt
 //! ROLL_COMPAT=accept                      the same, then writes pending.txt and STATUS.md
 //! ROLL_COMPAT=params ROLL_COMPAT_URL=…    both servers, each statement prepared and its literals as parameters
-//! ROLL_COMPAT_NUMBERS=doubles             how those send numbers: doubles as Node, typed as Go and Java, texts as PHP
+//! ROLL_COMPAT_NUMBERS=doubles             how those send numbers: typed as Go and Java, texts as PHP, doubles as Node's
+//!                                         older drivers (MySQL refuses those in a LIMIT)
 //! ROLL_COMPAT_URL=a,b,c                   several servers share the scripts: faster
 //! ROLL_COMPAT_ONLY=ddl/                   only scripts whose path contains one of these (a,b)
 //! ```
@@ -459,18 +460,24 @@ async fn answers_are_the_real_servers() {
 
 /// The scripts again, prepared and with parameters, on both servers: nothing is recorded, what differs is printed.
 async fn as_parameters(url: &str) {
-    let numbers = std::env::var("ROLL_COMPAT_NUMBERS").unwrap_or("doubles".into());
+    let numbers = std::env::var("ROLL_COMPAT_NUMBERS").unwrap_or("typed".into());
     let numbers = Numbers::named(&numbers).unwrap_or_else(|| panic!("ROLL_COMPAT_NUMBERS={numbers}"));
     let (real, ours) = (played(Some(url), Some(numbers)).await, played(None, Some(numbers)).await);
     let pending = std::fs::read_to_string(root().join("pending.txt")).unwrap_or_default();
-    let (mut asked, mut known, mut causes) = (0, 0, BTreeMap::<String, Vec<String>>::new());
+    let (mut asked, mut known, mut more, mut causes) = (0, 0, 0, BTreeMap::<String, Vec<String>>::new());
     for ((name, _, statements, was), (_, _, _, is)) in real.into_iter().zip(ours) {
         for ((s, was), is) in statements.into_iter().zip(was).zip(is) {
             if !was.text.contains("  prepared: ") && !is.text.contains("  prepared: ") {
                 continue;
             }
             asked += 1;
-            if loose(&was.text) == loose(&is.text) {
+            // (What MySQL refuses as a parameter and roll takes isn't wrong, but the script goes on otherwise.)
+            let refused = |r: &Reply| r.text.contains("  not prepared: ") || r.text.contains("Incorrect arguments to mysqld_stmt_execute");
+            if refused(&was) && !refused(&is) {
+                more += 1;
+                break;
+            }
+            if loose(&plain(&was.text)) == loose(&plain(&is.text)) {
                 continue;
             }
             // (Wrong without parameters too.)
@@ -485,7 +492,7 @@ async fn as_parameters(url: &str) {
     let mut causes: Vec<_> = causes.into_iter().collect();
     causes.sort_by_key(|(_, of)| std::cmp::Reverse(of.len()));
     let wrong: usize = causes.iter().map(|(_, of)| of.len()).sum();
-    println!("{asked} statements with parameters ({numbers:?}), {wrong} differ, {known} more as without parameters");
+    println!("{asked} statements with parameters ({numbers:?}), {wrong} differ, {known} more as without parameters; {more} scripts left where only MySQL refuses one");
     for (cause, of) in causes {
         println!("== {} x {cause}\n{}", of.len(), of.join("\n"));
     }
