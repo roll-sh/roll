@@ -1096,6 +1096,10 @@ pub struct Binder<'b, 'a> {
     /// A definition is being stored, or compared with what was written: PostgreSQL runs no function for that, SQL ones
     /// neither (with `skip_procs`, for those of other languages).
     pub(crate) nothing_runs: bool,
+    /// The body of a function the user may not run is being bound: nothing in it runs (`Binder::refused`).
+    pub(crate) unrun: bool,
+    /// Binding a function of an aggregate: the aggregate's owner, who is asked for EXECUTE on it.
+    pub(crate) agg_owner: Option<u32>,
     /// How the call whose body is bound next takes a composite result, when it runs its
     /// function (`bind_user_body` takes it).
     pub(crate) call_row: crate::sql::plan::CallRow,
@@ -1413,6 +1417,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             defer_procs: false,
             skip_procs: false,
             nothing_runs: false,
+            unrun: false,
+            agg_owner: None,
             call_row: Default::default(),
             procs: Procs::default(),
             proc_memo: None,
@@ -3160,6 +3166,8 @@ impl<'b, 'a> Binder<'b, 'a> {
                     d.push((crate::catalog::depend::PROC, f.oid));
                 }
                 self.require_routine(f.oid);
+                // (`bind_type_cast` says where, of a cast that is written.)
+                self.user_fn_loc.get_or_insert(-1);
                 let call = self.user_call(f, args, -1)?;
                 Ok(if ret.oid() == to.oid() {
                     call

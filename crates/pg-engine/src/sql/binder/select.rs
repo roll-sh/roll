@@ -928,7 +928,7 @@ impl Binder<'_, '_> {
         // eval_const_expressions folds them.)
         let (base, base_exprs) = match &base {
             Plan::Project { input, exprs: consts }
-                if matches!(&**input, Plan::One) && consts.iter().all(|e| matches!(e, Expr::Const(..))) =>
+                if !self.unrun && matches!(&**input, Plan::One) && consts.iter().all(|e| matches!(e, Expr::Const(..))) =>
             {
                 let folded: Vec<Expr> = base_exprs
                     .iter()
@@ -6062,6 +6062,7 @@ impl Binder<'_, '_> {
                     Expr::Subquery(sub) if !b.unplanned && super::fold::proc_call(&sub).is_some() => Some(Expr::Subquery(sub)),
                     Expr::Subquery(sub)
                         if sub.func == Some('i')
+                            && !b.unrun
                             && sub.params.iter().all(|p| matches!(p, Expr::Const(..))) =>
                     {
                         let ty = sub.ty.clone();
@@ -6091,12 +6092,14 @@ impl Binder<'_, '_> {
             if fdef.language == "plpgsql" {
                 b.call_collation(&args)?;
             }
+            let refused = b.refused(&fdef);
             let at = b.sql_fn_at(&fdef, &args, place);
+            let at = if refused.is_some() { at.map(super::expr::SqlFnCall::called) } else { at };
             // OUT parameters returned as one row value: expanded (and checked) outside the
             // function, as the scan reads its result.
             let mut expand: Option<Vec<OutCol>> = None;
-            let (body, mut cols) =
-                b.in_sql_fn(&fdef, at, |b| b.range_fn_body(&fdef, &args, &name, &mut expand))?;
+            let bound = b.unrun(refused.is_some(), |b| b.in_sql_fn(&fdef, at, |b| b.range_fn_body(&fdef, &args, &name, &mut expand)));
+            let (body, mut cols) = bound.map_err(|e| refused.unwrap_or(e))?;
             let mut body = b.sql_fn_plan(&fdef, at, body, Some((crate::sql::plan::SqlFnPlace::From { name: name.clone() }, &args)));
             mark_scan(&mut body);
             if let Some(outs) = expand {

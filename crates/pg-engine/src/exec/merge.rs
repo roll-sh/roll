@@ -434,7 +434,7 @@ impl MergeNode {
                             return self.returning(row, stored, &key, table, "UPDATE", ctx);
                         }
                     }
-                    let stored = update_row_rls(rules, rls_new, &dkey, &old, new, ctx)?;
+                    let stored = update_row_rls(rules, rls_new, &dkey, &old, new, &|i| sets.iter().any(|(c, _)| *c == i), ctx)?;
                     self.touched.insert(dkey.clone());
                     if self.trans {
                         self.captured.push(AfterRow {

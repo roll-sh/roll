@@ -1813,6 +1813,7 @@ fn exec_cast_value(v: Value, from: &DataType, to: &DataType, ctx: &ExecCtx) -> R
     {
         let mut b = Binder::new(ctx, Vec::new());
         let e = b.coerce_assign(Expr::Const(v, from.clone()), to, "")?;
+        b.check_perms()?;
         return eval(&e, &[], ctx);
     }
     let fmt = ctx.fmt();
@@ -3200,10 +3201,6 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     // ── declarations ──
 
-    fn resolve_type(&self, t: &TypeSpec) -> Result<DataType> {
-        self.resolve_type_domain(t).map(|r| r.0)
-    }
-
     /// A declared type, and the domain (or array of one) it names.
     fn resolve_type_domain(&self, t: &TypeSpec) -> Result<(DataType, Option<u32>)> {
         if let TypeSpec::ArrayOf(inner) = t {
@@ -3315,6 +3312,14 @@ impl<'c, 'a> Interp<'c, 'a> {
                 args,
                 scroll,
             } => {
+                // (Its parameters are variables of the block: NULL until it is opened, which their domains have to allow.)
+                for (_, t) in args {
+                    if let Some(d) = self.resolve_type_domain(t)?.1
+                        && let Some(dc) = Binder::new(&self.cx(), Vec::new()).domain_coerce(d)?
+                    {
+                        dc.check(&Value::Null, &self.cx())?;
+                    }
+                }
                 // A bound cursor's portal is named after its variable unless reassigned.
                 // Null until OPEN names the portal (PostgreSQL 16+).
                 let slot = self.push_var(&d.name, DataType::Refcursor, Value::Null);
@@ -5114,7 +5119,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 for ((_, ty), (_, e)) in params.iter().zip(args) {
-                    let ty = self.resolve_type(ty)?;
+                    let (ty, domain) = self.resolve_type_domain(ty)?;
                     let (v, _) = self.eval(e, Some(&ty)).map_err(|mut err| {
                         if let Some(c) = &err.context {
                             let one = format!("PL/pgSQL expression \"{}\"", e.text);
@@ -5123,6 +5128,13 @@ impl<'c, 'a> Interp<'c, 'a> {
                         }
                         err
                     })?;
+                    let check = match domain {
+                        Some(d) => Binder::new(&self.cx(), Vec::new()).domain_coerce(d)?,
+                        None => None,
+                    };
+                    if let Some(dc) = check {
+                        dc.check(&v, &self.cx())?;
+                    }
                     values.push(Some((v, ty)));
                 }
                 let (scope, nvars) = (self.scope.len(), self.vars.len());

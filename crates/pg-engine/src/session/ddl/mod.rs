@@ -447,7 +447,7 @@ pub(crate) struct Ddl<'c, 'a> {
     /// An ALTER TABLE of several ALTER COLUMN TYPEs (and DROP COLUMNs): the table as the
     /// statement found it, which every USING reads, and the conversions (column, over that
     /// row) made in its one rewrite at the end (ATRewriteTable).
-    pub combined_types: Option<(Arc<crate::catalog::Table>, Vec<(usize, crate::sql::expr::Expr)>)>,
+    pub combined_types: Option<(Arc<crate::catalog::Table>, Vec<super::ddl::table::Conversion>)>,
     /// ALTER COLUMN TYPE: the definitions that use the columns, as they printed under the old
     /// types, stored anew once the new ones are all in place (`Ddl::store_reprints`).
     pub(super) reprints: Vec<(stored::Reprint, String)>,

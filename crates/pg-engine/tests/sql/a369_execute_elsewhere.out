@@ -1,0 +1,519 @@
+> create role a369e_u
+-- CREATE ROLE
+
+> create schema a369e_s
+-- CREATE SCHEMA
+
+> grant usage on schema a369e_s to public
+-- GRANT
+
+> grant create on schema public to a369e_u
+-- GRANT
+
+> create function a369e_s.f(int) returns int language plpgsql immutable as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create function a369e_s.fq(int) returns int language sql immutable as 'select $1'
+-- CREATE FUNCTION
+
+> create function a369e_s.b(int) returns bool language plpgsql immutable as 'begin return $1 > 0; end'
+-- CREATE FUNCTION
+
+> create function a369e_s.t(int) returns text language plpgsql immutable as 'begin return $1::text; end'
+-- CREATE FUNCTION
+
+> create operator a369e_s.@@@ (rightarg = int, function = a369e_s.f)
+-- CREATE OPERATOR
+
+> create operator a369e_s.@@! (rightarg = int, function = a369e_s.t)
+-- CREATE OPERATOR
+
+> create type a369e_s.k as (v int)
+-- CREATE TYPE
+
+> create function a369e_s.mk(int) returns a369e_s.k language plpgsql immutable as 'begin return row($1); end'
+-- CREATE FUNCTION
+
+> create cast (int as a369e_s.k) with function a369e_s.mk(int) as assignment
+-- CREATE CAST
+
+> create domain a369e_s.d as int check (a369e_s.b(value))
+-- CREATE DOMAIN
+
+> create type a369e_s.c as (a a369e_s.d, b int)
+-- CREATE TYPE
+
+> revoke execute on all functions in schema a369e_s from public
+-- REVOKE
+
+> grant usage on type a369e_s.d, a369e_s.c, a369e_s.k to public
+-- GRANT
+
+> set role a369e_u
+-- SET
+
+> create table a1 (x int, y int)
+-- CREATE TABLE
+
+> insert into a1 values (1, 2)
+-- INSERT 0 1
+
+> create table a2 (x int)
+-- CREATE TABLE
+
+> create table a3 (x int, y int) partition by list (y)
+-- CREATE TABLE
+
+> create table a3p partition of a3 for values in (1)
+-- CREATE TABLE
+
+> insert into a3 values (1, 1)
+-- INSERT 0 1
+
+> alter table a1 alter x type a369e_s.k
+ERROR 42501: permission denied for function mk
+
+> alter table a1 alter x type int using a369e_s.f(x)
+ERROR 42501: permission denied for function f
+
+> alter table a1 alter x type int using operator(a369e_s.@@@) x
+ERROR 42501: permission denied for function f
+
+> alter table a1 alter x type a369e_s.d
+ERROR 42501: permission denied for function b
+
+> alter table a1 alter x type bigint, alter y type a369e_s.k
+ERROR 42501: permission denied for function mk
+
+> alter table a2 alter x type a369e_s.k
+ERROR 42501: permission denied for function mk
+
+> alter table a2 alter x type a369e_s.d
+ERROR 42501: permission denied for function b
+
+> alter table a3 alter x type a369e_s.k
+ERROR 42501: permission denied for function mk
+
+> alter table a1 alter x type bigint
+-- ALTER TABLE
+
+> select * from a1
+x:int8 | y:int4
+1 | 2
+-- SELECT 1
+
+> select atttypid::regtype from pg_attribute where attrelid in ('a1'::regclass, 'a2'::regclass) and attnum > 0 order by attrelid, attnum
+atttypid:regtype
+bigint
+integer
+integer
+-- SELECT 3
+
+> select a369e_s.f(1)
+ERROR 42501: permission denied for function f
+
+> select operator(a369e_s.@@@) 1
+ERROR 42501: permission denied for function f
+
+> select (operator(a369e_s.@@!) 7)::bool
+ERROR 42501: permission denied for function t
+
+> select (a369e_s.t(7))::bool
+ERROR 42501: permission denied for function t
+
+> select a369e_s.fq(1)
+ERROR 42501: permission denied for function fq
+
+> select 1 where a369e_s.f(1) = 2
+ERROR 42501: permission denied for function f
+
+> explain (costs off) select (a369e_s.t(7))::bool
+ERROR 42501: permission denied for function t
+
+> select * from a369e_s.f(1)
+ERROR 42501: permission denied for function f
+
+> prepare a369e_p as select a369e_s.f(1)
+-- PREPARE
+
+> execute a369e_p
+ERROR 42501: permission denied for function f
+
+> create table a4 (x int, y int) partition by range (x)
+-- CREATE TABLE
+
+> create table a4p partition of a4 for values from (a369e_s.f(1)) to (5)
+ERROR 42501: permission denied for function f
+
+> select 1::a369e_s.d
+ERROR 42501: permission denied for function b
+
+> select '1'::a369e_s.d
+ERROR 42501: permission denied for function b
+
+> select '(1,2)'::a369e_s.c
+ERROR 42501: permission denied for function b (at 8)
+
+> select row(1, 2)::a369e_s.c
+ERROR 42501: permission denied for function b
+
+> select '{1}'::a369e_s.d[]
+ERROR 42501: permission denied for function b (at 8)
+
+> select json_populate_record(null::a369e_s.c, '{"a": 1}')
+ERROR 42501: permission denied for function b
+
+> select * from json_to_record('{"a": 1}') as x(a a369e_s.d)
+ERROR 42501: permission denied for function b
+
+> select json_value('{"a": 1}', '$.a' returning a369e_s.d)
+ERROR 42501: permission denied for function b
+
+> select * from json_table('[1]', '$[*]' columns (a a369e_s.d path '$'))
+ERROR 42501: permission denied for function b
+
+> select pg_input_is_valid('1', 'a369e_s.d')
+ERROR 42501: permission denied for function b
+
+> select * from pg_input_error_info('1', 'a369e_s.d')
+ERROR 42501: permission denied for function b
+
+> do $$ declare x a369e_s.d := 1; begin end $$
+ERROR 42501: permission denied for function b
+CONTEXT: PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+
+> do $$ declare x a369e_s.d; begin x := 1; end $$
+ERROR 42501: permission denied for function b
+CONTEXT: PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+
+> do $$ declare x a369e_s.d; begin select 1 into x; end $$
+ERROR 42501: permission denied for function b
+CONTEXT: PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+
+> do $$ declare x a369e_s.c; begin x.a := 1; end $$
+ERROR 42501: permission denied for function b
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> do $$ declare x a369e_s.d[]; begin x[1] := 1; end $$
+ERROR 42501: permission denied for function b
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> do $$ declare x a369e_s.d; begin for x in select 1 loop null; end loop; end $$
+ERROR 42501: permission denied for function b
+CONTEXT: PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+
+> do $$ declare c cursor (p a369e_s.d) for select p; begin open c(1); end $$
+ERROR 42501: permission denied for function b
+CONTEXT: PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+
+> create function r1(int) returns a369e_s.k language plpgsql as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> select r1(1)
+ERROR 42804: cannot return non-composite value from function returning composite type
+CONTEXT: PL/pgSQL function r1(integer) line 1 at RETURN
+
+> prepare a369e_q(int) as select $1
+-- PREPARE
+
+> do $$ declare r record; begin for r in execute 'explain (costs off) execute a369e_q(a369e_s.f(1))' loop raise notice '%', r; end loop; end $$
+ERROR 42501: permission denied for function f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+
+> do $$ declare r record; begin for r in execute 'explain (costs off) execute a369e_q(operator(a369e_s.@@@) 1)' loop raise notice '%', r; end loop; end $$
+ERROR 42501: permission denied for function f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+
+> reset role
+-- RESET
+
+> create function a369e_s.tr(int, int) returns int language plpgsql immutable as 'begin return coalesce($1, 0) + $2; end'
+-- CREATE FUNCTION
+
+> create function a369e_s.fin(int) returns int language plpgsql immutable as 'begin return $1 * 10; end'
+-- CREATE FUNCTION
+
+> grant execute on function a369e_s.tr, a369e_s.fin to a369e_u
+-- GRANT
+
+> grant create on schema a369e_s to a369e_u
+-- GRANT
+
+> set role a369e_u
+-- SET
+
+> create aggregate a369e_s.ag(int) (sfunc = a369e_s.tr, stype = int, finalfunc = a369e_s.fin)
+-- CREATE AGGREGATE
+
+> reset role
+-- RESET
+
+> select a369e_s.ag(i) from generate_series(1, 3) i
+ag:int4
+60
+-- SELECT 1
+
+> revoke execute on function a369e_s.fin from a369e_u, public
+-- REVOKE
+
+> select a369e_s.ag(i) from generate_series(1, 3) i
+ERROR 42501: permission denied for function fin
+
+> set search_path = public, a369e_s
+-- SET
+
+> select ag(i) over () from generate_series(1, 3) i
+ERROR 42501: permission denied for function fin
+
+> reset search_path
+-- RESET
+
+> grant execute on function a369e_s.fin to a369e_u
+-- GRANT
+
+> revoke execute on function a369e_s.tr from a369e_u, public
+-- REVOKE
+
+> select a369e_s.ag(i) from generate_series(1, 3) i
+ERROR 42501: permission denied for function tr
+
+> explain (costs off) select a369e_s.ag(i) from generate_series(1, 3) i
+ERROR 42501: permission denied for function tr
+
+> alter aggregate a369e_s.ag(int) owner to current_user
+-- ALTER AGGREGATE
+
+> select a369e_s.ag(i) from generate_series(1, 3) i
+ag:int4
+60
+-- SELECT 1
+
+> set role a369e_u
+-- SET
+
+> select a369e_s.ag(i) from generate_series(1, 3) i
+ag:int4
+60
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create table a5 (x int, y int generated always as (a369e_s.f(x)) virtual)
+ERROR 0A000: generation expression uses user-defined function (at 52)
+DETAIL: Virtual generated columns that make use of user-defined functions are not yet supported.
+
+> create table a5 (x int, y int generated always as (operator(a369e_s.@@@) x) virtual)
+ERROR 0A000: generation expression uses user-defined function (at 52)
+DETAIL: Virtual generated columns that make use of user-defined functions are not yet supported.
+
+> create table a5 (x int, y text generated always as (operator(a369e_s.@@!) x) stored)
+-- CREATE TABLE
+
+> create table a6 (x int)
+-- CREATE TABLE
+
+> alter table a6 add y int generated always as (operator(a369e_s.@@@) x) virtual
+ERROR 0A000: generation expression uses user-defined function
+DETAIL: Virtual generated columns that make use of user-defined functions are not yet supported.
+
+> alter table a6 add z int generated always as (x) virtual
+-- ALTER TABLE
+
+> alter table a6 alter z set expression as (operator(a369e_s.@@@) x)
+ERROR 0A000: generation expression uses user-defined function
+DETAIL: Virtual generated columns that make use of user-defined functions are not yet supported.
+
+> create table a8 (x int, y bool generated always as ((x::a369e_s.k) is null) virtual)
+ERROR 0A000: generation expression uses user-defined function (at 54)
+DETAIL: Virtual generated columns that make use of user-defined functions are not yet supported.
+
+> create table a8 (x int, y bool generated always as (cast(x as a369e_s.k) is null) virtual)
+ERROR 0A000: generation expression uses user-defined function (at 53)
+DETAIL: Virtual generated columns that make use of user-defined functions are not yet supported.
+
+> alter table a6 add w bool generated always as ((x::a369e_s.k) is null) virtual
+ERROR 0A000: generation expression uses user-defined function
+DETAIL: Virtual generated columns that make use of user-defined functions are not yet supported.
+
+> create type a369e_s.e as enum ('a')
+-- CREATE TYPE
+
+> create function a369e_s.me(int) returns a369e_s.e language plpgsql immutable as 'begin return ''a''; end'
+-- CREATE FUNCTION
+
+> create cast (int as a369e_s.e) with function a369e_s.me(int) as assignment
+-- CREATE CAST
+
+> create table a8 (x int, y bool generated always as (x::a369e_s.e = 'a') virtual)
+ERROR 0A000: generation expression uses user-defined function (at 53)
+DETAIL: Virtual generated columns that make use of user-defined functions are not yet supported.
+
+> create function a369e_s.up(text) returns text language internal immutable strict as 'upper'
+-- CREATE FUNCTION
+
+> create operator a369e_s.@^ (rightarg = text, function = a369e_s.up)
+-- CREATE OPERATOR
+
+> revoke execute on function a369e_s.up from public
+-- REVOKE
+
+> set role a369e_u
+-- SET
+
+> select a369e_s.up('x')
+ERROR 42501: permission denied for function up
+
+> select (a369e_s.up('x'))::int
+ERROR 42501: permission denied for function up
+
+> select (operator(a369e_s.@^) 'x')::int
+ERROR 42501: permission denied for function up
+
+> explain (costs off) select (a369e_s.up('x'))::int
+ERROR 42501: permission denied for function up
+
+> select (a369e_s.up('x') || 'y')::int
+ERROR 42501: permission denied for function up
+
+> with w as (select a369e_s.up('x') as z) select z::int from w
+ERROR 42501: permission denied for function up
+
+> create table a7 (x text default a369e_s.up('x'), y int check (y > length(a369e_s.up('x'))))
+-- CREATE TABLE
+
+> insert into a7 values (default, 9)
+ERROR 42501: permission denied for function up
+
+> insert into a7(y) values (9)
+ERROR 42501: permission denied for function up
+
+> insert into a7 values ('a', 9)
+ERROR 42501: permission denied for function up
+
+> alter table a7 alter y type int using (a369e_s.up('x'))::int
+ERROR 42501: permission denied for function up
+
+> create index on a7 (a369e_s.up(x))
+-- CREATE INDEX
+
+> drop table a7
+-- DROP TABLE
+
+> reset role
+-- RESET
+
+> grant execute on all functions in schema a369e_s to public
+-- GRANT
+
+> set role a369e_u
+-- SET
+
+> select a369e_s.f(1), operator(a369e_s.@@@) 1, a369e_s.fq(1), 1::a369e_s.d, '(1,2)'::a369e_s.c
+f:int4 | ?column?:int4 | fq:int4 | d:int4 | c:user
+1 | 1 | 1 | 1 | (1,2)
+-- SELECT 1
+
+> execute a369e_p
+f:int4
+1
+-- SELECT 1
+
+> do $$ declare x a369e_s.d := 1; begin raise notice '%', x; end $$
+NOTICE 00000: 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select r1(1)
+ERROR 42804: cannot return non-composite value from function returning composite type
+CONTEXT: PL/pgSQL function r1(integer) line 1 at RETURN
+
+> alter table a1 alter x type int using a369e_s.f(x::int), alter y type a369e_s.k
+-- ALTER TABLE
+
+> select * from a1
+x:int4 | y:user
+1 | (2)
+-- SELECT 1
+
+> alter table a2 alter x type a369e_s.d
+-- ALTER TABLE
+
+> reset role
+-- RESET
+
+> revoke execute on function a369e_s.f, a369e_s.fq from public
+-- REVOKE
+
+> prepare a369e_w as select a369e_s.f(1), a369e_s.fq(2)
+-- PREPARE
+
+> set role a369e_u
+-- SET
+
+> execute a369e_w
+ERROR 42501: permission denied for function f
+
+> reset role
+-- RESET
+
+> execute a369e_w
+f:int4 | fq:int4
+1 | 2
+-- SELECT 1
+
+> set role a369e_u
+-- SET
+
+> prepare a369e_v as select a369e_s.f(1), a369e_s.fq(2)
+-- PREPARE
+
+> execute a369e_v
+ERROR 42501: permission denied for function f
+
+> reset role
+-- RESET
+
+> execute a369e_v
+f:int4 | fq:int4
+1 | 2
+-- SELECT 1
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> drop table a1, a2, a3, a4, a5, a6
+-- DROP TABLE
+
+> drop function r1
+-- DROP FUNCTION
+
+> drop schema a369e_s cascade
+NOTICE 00000: drop cascades to 19 other objects
+DETAIL: drop cascades to function a369e_s.f(integer)
+DETAIL: drop cascades to function a369e_s.fq(integer)
+DETAIL: drop cascades to function a369e_s.b(integer)
+DETAIL: drop cascades to function a369e_s.t(integer)
+DETAIL: drop cascades to operator a369e_s.@@@(NONE,integer)
+DETAIL: drop cascades to operator a369e_s.@@!(NONE,integer)
+DETAIL: drop cascades to type a369e_s.k
+DETAIL: drop cascades to function a369e_s.mk(integer)
+DETAIL: drop cascades to cast from integer to a369e_s.k
+DETAIL: drop cascades to type a369e_s.d
+DETAIL: drop cascades to type a369e_s.c
+DETAIL: drop cascades to function a369e_s.tr(integer,integer)
+DETAIL: drop cascades to function a369e_s.fin(integer)
+DETAIL: drop cascades to function a369e_s.ag(integer)
+DETAIL: drop cascades to type a369e_s.e
+DETAIL: drop cascades to function a369e_s.me(integer)
+DETAIL: drop cascades to cast from integer to a369e_s.e
+DETAIL: drop cascades to function a369e_s.up(text)
+DETAIL: drop cascades to operator a369e_s.@^(NONE,text)
+-- DROP SCHEMA
+
+> revoke create on schema public from a369e_u
+-- REVOKE
+
+> drop role a369e_u
+-- DROP ROLE
+

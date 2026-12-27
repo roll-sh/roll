@@ -378,6 +378,9 @@ impl RewriteEntries {
     }
 }
 
+/// A column whose type changes: its position, its new value over the old row, and the functions that calls.
+pub(crate) type Conversion = (usize, Expr, Vec<u32>);
+
 impl Ddl<'_, '_> {
     // ── CREATE TABLE ──
 
@@ -7339,6 +7342,10 @@ impl Ddl<'_, '_> {
                 })?
             }
         };
+        if let Some(d) = domain.filter(|_| !t.is_foreign()) {
+            b.domain_coerce(d)?;
+        }
+        let calls = std::mem::take(&mut b.perms.funcs);
         // (What uses the column, ATExecAlterColumnType's RememberAllDependentForRebuilding:
         // after the conversion is known to exist, ATPrepAlterColumnType's.)
         if t.columns[idx].generated.is_some() && cd.raw_default.is_some() {
@@ -7534,6 +7541,7 @@ impl Ddl<'_, '_> {
         if let Some(m) = missing.filter(|_| t.partkey.is_none() && !t.is_foreign() && !self.rewrites.contains(&t.oid)) {
             let mut row = vec![Value::Null; old.columns.len()];
             row[idx] = m;
+            crate::sql::binder::perms::may_call(&calls, self.ctx)?;
             t.columns[idx].missing = Some(eval(&conv, &row, self.ctx)?);
         }
         // The column's indexes are made anew over the new type before any row converts
@@ -7566,10 +7574,14 @@ impl Ddl<'_, '_> {
         }
         // Converted with the statement's others, in one rewrite at its end.
         if let Some((_, convs)) = &mut self.combined_types {
-            convs.push((idx, conv));
+            convs.push((idx, conv, calls));
             return Ok(t);
         }
         self.store_reprints(&mut t)?;
+        // (ATRewriteTable, of a relation with storage: EXECUTE is asked for before a row is read, of whoever alters it.)
+        if t.partkey.is_none() && !t.is_foreign() {
+            crate::sql::binder::perms::may_call(&calls, self.ctx)?;
+        }
         // Foreign keys must stay type-compatible: re-check by rebuilding them.
         if !self.stored_alike(&old, &t, &[idx]) {
             self.rewrite_column(&old, &t, Some((idx, &conv)), |mut r| {
@@ -7637,13 +7649,18 @@ impl Ddl<'_, '_> {
         &mut self,
         from: &Table,
         t: &Table,
-        convs: &[(usize, Expr)],
+        convs: &[Conversion],
     ) -> Result<()> {
-        let columns: Vec<usize> = convs.iter().map(|(i, _)| *i).collect();
+        let columns: Vec<usize> = convs.iter().map(|c| c.0).collect();
+        if t.partkey.is_none() && !t.is_foreign() {
+            for (_, _, calls) in convs {
+                crate::sql::binder::perms::may_call(calls, self.ctx)?;
+            }
+        }
         if !self.stored_alike(from, t, &columns) {
             self.rewrite(from, t, |r| {
                 let mut out = r.clone();
-                for (idx, conv) in convs {
+                for (idx, conv, _) in convs {
                     out[*idx] = eval(conv, &r, self.ctx)?;
                 }
                 Ok(out)
