@@ -644,31 +644,30 @@ impl Session {
     }
 
     pub(super) fn execute_stmt(&mut self, s: &pb::ExecuteStmt) -> Result<Outcome> {
+        self.as_utility(|me| me.execute_prepared(s))
+    }
+
+    fn execute_prepared(&mut self, s: &pb::ExecuteStmt) -> Result<Outcome> {
         let (p, values) = self.prepared_args(s)?;
         // (Errors analyzing the statement anew point at its own text, not EXECUTE's.)
         let strip = |mut e: Error| {
             e.position = None;
             e
         };
-        // RevalidateCachedQuery: the result's columns can't change under a client.
-        let cols = p.plans.lock().cols.clone();
-        if let Some(cols) = cols
-            && let Some(stmt) = p.stmt.clone()
-        {
-            // (Analyzed again, not planned: planning's PL/pgSQL calls run with the plan.)
-            let defer = std::mem::replace(&mut self.defer_procs, true);
-            let b = self.bound(&p, &stmt, &values);
-            self.defer_procs = defer;
-            let b = b.map_err(strip)?;
-            // (equalRowTypes, by the types' oids: a composite is the same one whatever columns it has now, and a record is a record.)
-            let now = super::result_types(&b.cols);
-            let same = |((a, x), (b, y)): (&super::ResultType, &super::ResultType)| (a.oid(), a.typmod(), x) == (b.oid(), b.typmod(), y);
-            if now.len() != cols.len() || !now.iter().zip(&cols).all(same) {
-                return Err(Error::new(
-                    code::FEATURE_NOT_SUPPORTED,
-                    "cached plan must not change result type",
-                )
-                .routine("RevalidateCachedQuery"));
+        // RevalidateCachedQuery: what it names is locked (`prepared_args`), then it is analyzed again (`bound`, which
+        // refuses another result row; not planned: planning's PL/pgSQL calls run with the plan).
+        let known = p.plans.lock().cols.is_some();
+        if known && let Some(stmt) = p.stmt.clone() {
+            let mut rounds = crate::sql::binder::perms::Rounds::default();
+            loop {
+                let defer = std::mem::replace(&mut self.defer_procs, true);
+                let b = self.bound(&p, &stmt, &values);
+                self.defer_procs = defer;
+                let b = b.map_err(strip)?;
+                if self.hold_executed(&b)? {
+                    break;
+                }
+                self.bound_round(&p, &[], &mut rounds)?;
             }
         }
         self.sql_execute = true;
@@ -749,7 +748,21 @@ impl Session {
             b.check_perms()?;
             given_exprs.iter().map(|e| eval(e, &[], ctx)).collect::<Result<Vec<_>>>()
         })?;
+        // (GetCachedPlan's AcquirePlannerLocks: a wait comes before the look at what the statement is now.)
+        let kept = p.bound.lock().as_ref().map(|b| b.3.clone());
+        if let Some(bq) = kept.filter(|_| p.is_query()) {
+            self.hold_executed(&bq)?;
+        }
         Ok((p, values))
+    }
+
+    /// `hold_named` for an EXECUTE, whose snapshot is its own: from before a wait. (What a rewrite moved is new to that: not
+    /// a writer's.)
+    fn hold_executed(&mut self, bq: &crate::sql::binder::BoundQuery) -> Result<bool> {
+        if !self.lock_free(bq, bq.perms.named_locks)? && self.utility_snapshot.is_none() && !bq.plan.writes() {
+            self.utility_snapshot = self.with_ctx(&[], |ctx| Ok(ctx.txn.borrow().utility_snapshot()))?;
+        }
+        self.hold_named(bq)
     }
 
     pub(super) fn deallocate_stmt(&mut self, s: &pb::DeallocateStmt) -> Result<QueryResult> {

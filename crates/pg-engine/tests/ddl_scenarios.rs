@@ -2,10 +2,11 @@
 //! renamed, replaced, dropped or given away while a command waits for its lock (`names.txt`),
 //! commands of users without rights, and of owners who lose the table meanwhile (`rights.txt`),
 //! the locks each command holds (`locks.txt`), drops' cascades (`drops.txt`), foreign keys' actions
-//! (`actions.txt`) and what they do with a row they had to wait for (`actions_wait.txt`), DDL that a command's functions run (`nested.txt`), as whom SECURITY DEFINER functions
+//! (`actions.txt`) and what they do with a row they had to wait for (`actions_wait.txt`), as every statement does (`asked_again.txt`,
+//! `large_objects.txt`), DDL that a command's functions run (`nested.txt`), as whom SECURITY DEFINER functions
 //! do it (`definer.txt`), transactions that ran DDL going on with what others commit (`moved.txt`), definitions changed and used
-//! beside each other (`stored.txt`), and what
-//! statements of every kind do once they have the locks they waited for (`bound.txt`). The files, in
+//! beside each other (`stored.txt`), what statements of every kind do once they have the locks they waited for (`bound.txt`), and
+//! what each message of the extended protocol locks and waits for (`protocol.txt`). The files, in
 //! `ddl_scenarios/`, each with its
 //! transcript recorded from 18.6 (`.out`):
 //!
@@ -15,6 +16,7 @@
 //!     s1: <sql>         a step of session s1 (`s1@role`: as that role)
 //!     s1: +<sql>        likewise, waited for until it ends (a lock_timeout's)
 //!     s1: <copy> <- <line>    COPY FROM STDIN and its data (\n between its lines)
+//!     s1: \bind <name>  one message of the extended protocol (`PgClient::send_step`)
 //!     LK                the locks the sessions hold on what was there before
 //!     F: <query>        one more at the end
 //!
@@ -25,7 +27,7 @@
 //!     DDL_SCENARIOS_REF=127.0.0.1:55499 cargo test -p pg-engine --test ddl_scenarios
 //!
 //! (one with max_prepared_transactions; user postgres, password from DDL_SCENARIOS_PASSWORD or `pw`; it makes and drops databases
-//! `ddl_scenarios*` and the roles `rvo` and `rvp` there).
+//! `ddl_scenarios*` and the roles `rvo` and `rvp` there). DDL_SCENARIOS_FILES="protocol bound": only these files, there or here.
 
 mod common;
 
@@ -183,16 +185,19 @@ fn transcript(srv: &Server, ctl: &mut PgClient, db: &str, finals: &[String], ste
             }
             sessions.insert(s.into(), c);
         }
-        assert!(!waiting.iter().any(|w| w == s), "{step}: {s} still waits");
+        assert!(!waiting.iter().any(|w| w == s), "{step}: {s} still waits\n{out}");
         writeln!(out, "{who}: {sql}").unwrap();
         // (Waited for to its end, a lock_timeout's.)
         if let Some(sql) = sql.strip_prefix('+') {
-            writeln!(out, "  {s} <- {}", line(&sessions.get_mut(s).unwrap().simple_query(sql).unwrap())).unwrap();
+            let c = sessions.get_mut(s).unwrap();
+            let r = if sql.starts_with('\\') { c.send_step(sql).and_then(|_| c.results()) } else { c.simple_query(sql) };
+            writeln!(out, "  {s} <- {}", line(&r.unwrap())).unwrap();
             continue;
         }
         // (COPY FROM STDIN <- its line.)
         let copy = sql.split_once(" <- ").map(|(copy, data)| format!("{copy}\n\\copy-data\n{}\n", data.replace("\\n", "\n")));
-        sessions.get_mut(s).unwrap().send_query(copy.as_deref().unwrap_or(sql)).unwrap();
+        let c = sessions.get_mut(s).unwrap();
+        if sql.starts_with('\\') { c.send_step(sql) } else { c.send_query(copy.as_deref().unwrap_or(sql)) }.unwrap();
         waiting.push(s.into());
         // Every session has answered or is blocked, twice in a row (one that was woken may
         // block again).
@@ -296,7 +301,7 @@ fn unpacked(text: &str) -> BTreeMap<String, String> {
     all
 }
 
-const FILES: [&str; 13] = ["locks", "names", "rights", "drops", "actions", "actions_wait", "nested", "definer", "moved", "stored", "bound", "asked_again", "large_objects"];
+const FILES: [&str; 14] = ["locks", "names", "rights", "drops", "actions", "actions_wait", "nested", "definer", "moved", "stored", "bound", "asked_again", "large_objects", "protocol"];
 
 /// Every scenario's transcript, by file.
 fn transcripts(srv: &Server, threads: usize) -> Vec<(&'static str, Vec<(String, String)>)> {
@@ -311,7 +316,8 @@ fn transcripts(srv: &Server, threads: usize) -> Vec<(&'static str, Vec<(String, 
     clean(&mut ctl);
     run(&mut ctl, "CREATE ROLE rvo; CREATE ROLE rvp");
     let mut all = Vec::new();
-    for name in FILES {
+    let only = std::env::var("DDL_SCENARIOS_FILES").unwrap_or_default();
+    for name in FILES.into_iter().filter(|f| only.is_empty() || only.split(' ').any(|o| o == *f)) {
         let f = parse(&format!("{name}.txt"));
         run(&mut ctl, "DROP DATABASE IF EXISTS ddl_scenarios_template WITH (FORCE)");
         run(&mut ctl, "CREATE DATABASE ddl_scenarios_template");
