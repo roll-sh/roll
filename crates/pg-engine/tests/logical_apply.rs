@@ -4,6 +4,9 @@
 //! transactions with rolled-back subtransactions, two-phase commit and disable_on_error. Checked against what PostgreSQL 18.6 subscribers do on the same
 //! streams (HANDOFF "Logical replication").
 
+#[path = "common/raw.rs"]
+mod raw;
+
 use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::server::{AuthMethod, ServerOptions};
 use pg_engine::session::Session;
@@ -917,4 +920,71 @@ fn a_publisher_ends_once_its_subscriber_has_everything() {
     x._pub_engine.shutdown();
     assert!(start.elapsed() < Duration::from_secs(30), "ended after {:?}", start.elapsed());
     assert_eq!(rows(&mut x.s, "SELECT count(*), max(id) FROM t"), ["[Int8(20001), Int4(20000)]"]);
+}
+
+/// The snapshot a slot's creation exports can be imported until the connection's next query, SQL
+/// or a replication command, or its end; it sees its rows whatever is written since, and holds
+/// VACUUM back no longer than that.
+#[test]
+fn a_slots_exported_snapshot_ends_with_the_next_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let mut o = e.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut o, "CREATE TABLE t (i int, n int); INSERT INTO t SELECT g, 0 FROM generate_series(1, 200) g");
+    rows(&mut o, "CREATE TABLE h (i int) WITH (autovacuum_enabled = off)");
+    for (k, end) in [Some("IDENTIFY_SYSTEM"), Some("SELECT 1"), Some("nonsense"), None].into_iter().enumerate() {
+        // (A walsender's connection: one more startup parameter behind the user's name.)
+        let mut r = raw::Raw::connect(&addr, "postgres\0replication\0database");
+        let made = r.query(&format!("CREATE_REPLICATION_SLOT s{k} LOGICAL test_decoding (SNAPSHOT 'export')"));
+        let name = made.iter().find_map(|m| m.strip_prefix("D ")?.split('|').nth(2)).unwrap_or_else(|| panic!("{made:?}")).to_string();
+        let import = format!("SET TRANSACTION SNAPSHOT '{name}'");
+        let sum = "SELECT count(*), sum(n) FROM t";
+        let want = rows(&mut o, sum);
+        rows(&mut o, "UPDATE t SET n = n + 1; UPDATE t SET n = n + 1; VACUUM t");
+        let mut i = e.connect(5, "postgres", "postgres", "t").unwrap();
+        rows(&mut i, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        rows(&mut i, &import);
+        assert_eq!(rows(&mut i, sum), want, "{end:?}");
+        rows(&mut i, "COMMIT");
+        match end {
+            Some(q) => drop(r.query(q)),
+            None => drop(r),
+        }
+        // (A closed connection is noticed a little later.)
+        let start = Instant::now();
+        loop {
+            rows(&mut i, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+            let got = i.query(&import).map(drop).map_err(|e| e.code);
+            rows(&mut i, "ROLLBACK");
+            if got == Err("42704") {
+                break;
+            }
+            assert!(end.is_none() && start.elapsed() < Duration::from_secs(20), "{end:?}: {got:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        rows(&mut o, "INSERT INTO h SELECT generate_series(1, 300); DELETE FROM h");
+        rows(&mut o, "VACUUM h");
+        assert_eq!(rows(&mut o, "SELECT pg_relation_size('h')"), ["[Int8(0)]"], "VACUUM held back after {end:?}");
+    }
+}
+
+/// A walsender whose client closed the connection while its new slot waited keeps no slot.
+#[test]
+fn a_slot_nobody_waits_for_any_more_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let mut o = e.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut o, "CREATE TABLE t (i int)");
+    let mut w = e.connect(2, "postgres", "postgres", "t").unwrap();
+    rows(&mut w, "BEGIN; INSERT INTO t VALUES (1)");
+    let mut r = raw::Raw::connect(&addr, "postgres\0replication\0database");
+    r.send(b'Q', b"CREATE_REPLICATION_SLOT s LOGICAL test_decoding (SNAPSHOT 'export')\0");
+    let waits = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'transactionid'";
+    wait_for(&mut o, waits, &["[Int8(1)]".to_string()]);
+    drop(r);
+    rows(&mut w, "COMMIT");
+    wait_for(&mut o, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'walsender'", &["[Int8(0)]".to_string()]);
+    assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_replication_slots"), ["[Int8(0)]"]);
 }

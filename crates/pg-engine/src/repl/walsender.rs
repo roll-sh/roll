@@ -22,6 +22,8 @@ pub trait Wire {
     fn poll(&mut self, wait: Duration) -> std::io::Result<Option<(u8, Vec<u8>)>>;
     /// The connection ends once what is queued has gone out.
     fn end(&mut self);
+    /// Whether the client has closed the connection (what it sent before is read first).
+    fn gone(&mut self) -> bool;
 }
 
 /// What kind of walsender (the startup packet's `replication`).
@@ -122,23 +124,22 @@ fn prevent_in_block(s: &Session, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// The snapshot a CREATE_REPLICATION_SLOT exported, which lives until the next command.
+/// The snapshot a CREATE_REPLICATION_SLOT exported, until this is dropped: at the connection's
+/// next query, SQL or a replication command (SnapBuildClearExportedSnapshot), or with it.
 pub struct Exported {
+    xids: Arc<crate::txn::xids::Xids>,
     db_instance: u64,
     owner: u64,
 }
 
-impl Exported {
-    pub fn release(self, s: &Session) {
-        s.state.db.xids().unexport(self.db_instance, self.owner);
+impl Drop for Exported {
+    fn drop(&mut self) {
+        self.xids.unexport(self.db_instance, self.owner);
     }
 }
 
 /// exec_replication_command.
 pub fn exec(w: &mut dyn Wire, s: &mut Session, mode: Mode, cmd: Cmd, exported: &mut Option<Exported>) -> Result<()> {
-    if let Some(e) = exported.take() {
-        e.release(s);
-    }
     if s.status() == TxnStatus::Failed {
         return Err(Error::new(
             code::IN_FAILED_SQL_TRANSACTION,
@@ -370,6 +371,9 @@ fn create_slot(
     let db = s.state.db.clone();
     let xid = s.block_txn().and_then(|t| t.borrow().xid_if_assigned());
     let cancel = s.cancel.clone();
+    // (From before the consistent point: nothing its snapshot sees is pruned until the transactions that
+    // read by it are over.)
+    let held = matches!(action, "export" | "use").then(|| db.xids().register_snapshot_of(Some((1u64 << 62) | pid as u64)));
     let made = {
         let settings = s.state.settings.borrow();
         // (lock_timeout ends the wait, statement_timeout doesn't: it isn't started for a
@@ -377,8 +381,13 @@ fn create_slot(
         let mut waits = locks::Waits::new(locks::WaitPolicy::Block, &cancel);
         waits.lock_timeout = Some(settings.lock_timeout()).filter(|t| *t > 0).map(|t| Duration::from_millis(t as u64));
         waits.deadlock_timeout = Duration::from_millis(settings.hot().deadlock_timeout.max(1) as u64);
-        let by = super::sqlfn::Waiting { owner: s.state.lock_owner, proc: s.state.lock_owner, waits };
-        super::sqlfn::create_logical(&db, r, pid, xid, &settings, &name, &plugin, temporary, two_phase, failover, &by)?
+        // (ProcessRepliesIfAny, as the slot's start is looked for in the WAL.)
+        let mut then = || match w.gone() {
+            true => Err(Error::new(code::CONNECTION_EXCEPTION, "unexpected EOF on standby connection").fatal()),
+            false => Ok(()),
+        };
+        let mut by = super::sqlfn::Waiting { owner: s.state.lock_owner, proc: s.state.lock_owner, waits, then: &mut then };
+        super::sqlfn::create_logical(&db, r, pid, xid, &settings, &name, &plugin, temporary, two_phase, failover, &mut by)?
     };
     let snap_name = match action {
         "export" => {
@@ -392,18 +401,18 @@ fn create_slot(
                     db: db.instance,
                     owner,
                     db_oid: db.oid,
-                    ts: made.snapshot_ts,
+                    ts: made.snapshot.ts,
                     serializable: false,
                     read_only: true,
-                    over: false,
-                    pin: db.store.pin(made.snapshot_ts),
+                    xmin: held,
+                    pin: made.snapshot,
                 },
             );
-            *exported = Some(Exported { db_instance: db.instance, owner });
+            *exported = Some(Exported { xids: xids.clone(), db_instance: db.instance, owner });
             Some(id)
         }
         "use" => {
-            s.block_txn().expect("a transaction block").borrow_mut().use_snapshot(made.snapshot_ts);
+            s.block_txn().expect("a transaction block").borrow_mut().use_snapshot(made.snapshot, held.as_ref().expect("registered for it"));
             None
         }
         _ => None,

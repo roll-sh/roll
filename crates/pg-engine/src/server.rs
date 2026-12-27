@@ -464,28 +464,41 @@ impl crate::repl::walsender::Wire for Conn {
     }
 
     fn poll(&mut self, wait: std::time::Duration) -> std::io::Result<Option<(u8, Vec<u8>)>> {
-        let eof = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected EOF on standby connection");
-        if self.rd.buffer().is_empty() {
-            let sock = &self.rd.get_ref().s;
-            let prev = sock.read_timeout()?;
-            sock.set_read_timeout(Some(wait.max(std::time::Duration::from_millis(1))))?;
-            let mut b = [0u8; 1];
-            let r = sock.peek(&mut b);
-            sock.set_read_timeout(prev)?;
-            match r {
-                Ok(0) => return Err(eof()),
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            }
+        if !self.arrived(wait)? {
+            return Ok(None);
         }
-        self.read_message(any_limit)?.map(Some).ok_or_else(eof)
+        self.read_message(any_limit)?.map(Some).ok_or_else(standby_eof)
+    }
+
+    fn gone(&mut self) -> bool {
+        self.arrived(std::time::Duration::ZERO).is_err()
     }
 }
 
+fn standby_eof() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected EOF on standby connection")
+}
+
 impl Conn {
+    /// Whether the client has sent something within `wait` (an error: it has gone).
+    fn arrived(&mut self, wait: std::time::Duration) -> std::io::Result<bool> {
+        if !self.rd.buffer().is_empty() {
+            return Ok(true);
+        }
+        let sock = &self.rd.get_ref().s;
+        let prev = sock.read_timeout()?;
+        sock.set_read_timeout(Some(wait.max(std::time::Duration::from_millis(1))))?;
+        let mut b = [0u8; 1];
+        let r = sock.peek(&mut b);
+        sock.set_read_timeout(prev)?;
+        match r {
+            Ok(0) => Err(standby_eof()),
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn read_i32(&mut self) -> std::io::Result<i32> {
         let mut b = [0u8; 4];
         self.rd.read_exact(&mut b)?;
@@ -1391,6 +1404,7 @@ fn handle(
 
     let started = std::time::Instant::now();
     let r = message_loop(&mut c, &engine, &mut s, pid, &terminated);
+    c.exported = None;
     // pgStatSessionEndCause: a termination (pg_terminate_backend, a fast shutdown), else a
     // FATAL error (a timeout's, the connection lost while writing) unless the client went.
     {
@@ -2193,6 +2207,7 @@ fn dispatch(
             };
             start_activity(act, s, "active", Some(sql), s.message_starts());
             s.start_xact_command();
+            c.exported = None;
             if let Some(mode) = c.repl
                 && (crate::repl::cmd::is_command(sql) || mode == crate::repl::walsender::Mode::Physical)
             {
@@ -2204,7 +2219,7 @@ fn dispatch(
                         ));
                     }
                     let cmd = crate::repl::cmd::parse(sql)?;
-                    let mut exported = c.exported.take();
+                    let mut exported = None;
                     let r = crate::repl::walsender::exec(c, s, mode, cmd, &mut exported);
                     c.exported = exported;
                     r

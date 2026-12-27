@@ -50109,3 +50109,16 @@ Open: a range over a composite, or over cidr, has the same fault, made in the qu
 `h LEFT JOIN LATERAL (SELECT .. FROM t a JOIN t b ON b.id = a.id WHERE g.y = 1) l ON true`, g from the query around, lost h's rows without a match. A clause that names no item belongs to the join it was written in (`gather_group`: its scope). Self-join elimination leaves
 one table of that join; no join below the outer one was left to check the clause at, and it was a One-Time Filter over the outer join's result. `restrict_items` gives it to that table now.
 - Golden `a368_outer_values_only`.
+
+## An imported snapshot holds back what it sees (agent 371, cand/a371-18, 2026-12-27; found by rv-a371-15)
+
+SET TRANSACTION SNAPSHOT registered the xmin of the day the importer came, and an export held none of its own (a READ COMMITTED exporter let go of it with the statement). Whatever the snapshot saw and had been
+deleted or updated between the export and the import was free to go: another session's GiST search marked its entries dead, and the importer found 229 of 400 rows by the index, from then on until its end (a scan of the
+table, btree and hash read the store's versions, which its pin keeps). pg_dump with several jobs reads by such snapshots. An export holds its snapshot's xmin until its transaction ends or fails (`Exported::xmin`), the import
+registers that one (ProcArrayInstallImportedXmin: `Xids::import`). A replication slot's snapshot (CREATE_REPLICATION_SLOT .. EXPORT_SNAPSHOT / USE_SNAPSHOT) holds one from before its consistent point.
+- The import takes its pin of the store's versions under the exports' lock too: an exporter that committed between the two let the versions go, and a plain scan missed rows (1 import of 4,100 at the same moment as the COMMIT;
+  with a sleep between them within 51). A slot's own snapshot is pinned under the commit lock, at its consistent point; by reading, no lost row was ever seen there.
+- A slot's exported snapshot ends with the connection's next query, SQL or a replication command, and with the connection (`walsender::Exported`'s drop): only a replication command let it go before the last cure, and VACUUM was held back until a restart.
+- A replication connection closed while its new slot waits leaves no slot (`Wire::gone`), as in 18.6; the SQL function's does, as in 18.6.
+- Lock order: SSI's lock, then the exports', then the store's snapshots. Never call into SSI under the exports' lock.
+Tests app_concurrency::an_imported_snapshot_sees_its_rows (also `against_reference`), logical_apply::{a_slots_exported_snapshot_ends_with_the_next_query, a_slot_nobody_waits_for_any_more_goes}, xids::an_import_pins_before_the_export_goes.

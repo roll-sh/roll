@@ -6072,7 +6072,11 @@ impl TxnState {
                 ts: self.snapshot_ts,
                 serializable: self.isolation == Isolation::Serializable,
                 read_only: self.read_only,
-                over: false,
+                // (A READ COMMITTED transaction lets go of its own with the statement.)
+                xmin: Some(match &self.xmin {
+                    Some(x) => xids.register_as(x, None, Some(self.id)),
+                    None => xids.register_snapshot_of(Some(self.id)),
+                }),
                 pin: self.db.store.pin(self.snapshot_ts),
             },
         );
@@ -6082,9 +6086,11 @@ impl TxnState {
 
     /// Take the store state `ts` as this fresh REPEATABLE READ transaction's snapshot (a
     /// logical slot's consistent point: CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')).
-    pub fn use_snapshot(&mut self, ts: u64) {
-        self._pin = Some(self.db.store.pin(ts));
-        self.xmin = Some(self.db.with_xids(|x| x.register_snapshot_in(self.xmin_slot.as_ref(), Some(self.id))));
+    /// `xmin`: held back since before that point.
+    pub fn use_snapshot(&mut self, pin: crate::storage::SnapshotPin, xmin: &xids::SnapshotXmin) {
+        let ts = pin.ts;
+        self._pin = Some(pin);
+        self.xmin = Some(self.db.with_xids(|x| x.register_as(xmin, self.xmin_slot.as_ref(), Some(self.id))));
         self.snapshot_ts = ts;
         self.start_ts = ts;
         self.snapshot_fixed = true;
@@ -6118,11 +6124,11 @@ impl TxnState {
             );
         }
         // (ProcArrayInstallImportedXmin finds the exporter without a snapshot.)
-        if self.db.xids().export_over(id) {
+        let Some((xmin, pin)) = self.db.with_xids(|x| x.import(id, self.xmin_slot.as_ref(), Some(self.id), || self.db.store.pin(ts))) else {
             bail!(OBJECT_NOT_IN_PREREQUISITE_STATE, "could not import the requested snapshot");
-        }
-        self._pin = Some(self.db.store.pin(ts));
-        self.xmin = Some(self.db.with_xids(|x| x.register_snapshot_in(self.xmin_slot.as_ref(), Some(self.id))));
+        };
+        self._pin = Some(pin);
+        self.xmin = Some(xmin);
         self.snapshot_ts = ts;
         self.start_ts = ts;
         // (The transaction's snapshot is this one now: SSI tracks it from here.)
