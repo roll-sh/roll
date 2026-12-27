@@ -131,6 +131,20 @@ fn bytewise(cat: &super::Catalog, t: &super::Table, i: usize) -> Option<Bytewise
     (made.language == "internal" && matches!(made.body.trim(), "bttext_pattern_cmp" | "btbpchar_pattern_cmp")).then_some(Bytewise::Renamed)
 }
 
+/// The key columns of `t` in byte order by their class, whose operators are `~<~` and its like and the type's `=`: the collation
+/// that `=` compares under (None: by bytes). Empty where there is none.
+#[allow(clippy::type_complexity)]
+pub fn pattern_keys(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Option<Arc<Collation>>>> {
+    let Some(key) = &t.partkey else { return Vec::new() };
+    if !(0..key.cols.len()).any(|i| bytewise(cat, t, i).is_some()) {
+        return Vec::new();
+    }
+    let of = |(i, k): (usize, &PartKeyCol)| {
+        bytewise(cat, t, i).map(|_| crate::types::collation::by_name(cat, &key_collation(t, k)).and_then(|c| crate::types::collation::for_strings(c, &k.ty)))
+    };
+    key.cols.iter().enumerate().map(of).collect()
+}
+
 /// Whether made comparison function `f` is Postgres's own of a string type under another name: the order of a class
 /// that has it is the type's, under the key's collation.
 fn type_order_of(f: &super::Function) -> bool {
@@ -1084,8 +1098,29 @@ fn key_null_test(k: &str, ty: &crate::types::DataType, not: bool) -> String {
     }
 }
 
+/// The operators `<`, `<=`, `=`, `>=` and `>` of each key column's operator class, as SQL (get_partition_operator).
+fn key_operators(cat: &super::Catalog, key: &PartKey) -> Vec<[String; 5]> {
+    const TYPE: [&str; 5] = ["<", "<=", "=", ">=", ">"];
+    let of = |k: &PartKeyCol| {
+        let class = match key.strategy {
+            PartStrategy::Hash => None,
+            _ => cat.opclass_info(k.class_in(cat, key.strategy)),
+        };
+        std::array::from_fn(|i| {
+            let op = class.as_ref().map_or(0, |c| cat.opfamily_member(c.family, c.intype, c.intype, i as i16 + 1));
+            match (crate::sql::func::operator_by_oid(op), cat.operators.get(&op)) {
+                (Some(o), _) => o.name.to_string(),
+                (_, Some(o)) => format!("OPERATOR({}.{})", super::quote_ident(cat.schema_name(o.schema)), o.name),
+                _ => TYPE[i].to_string(),
+            }
+        })
+    };
+    key.cols.iter().map(of).collect()
+}
+
 /// One level's partition constraint as a list of ANDed SQL items (get_qual_from_partbound).
 fn level_items(
+    cat: &super::Catalog,
     parent: &super::Table,
     key: &PartKey,
     bound: &PartBound,
@@ -1095,23 +1130,25 @@ fn level_items(
 ) -> Vec<String> {
     let ks = key_sql(parent, key, leaf);
     let types = key.types();
+    let ops = key_operators(cat, key);
     let list_expr = |vals: &[&Value], with_null: bool| -> Vec<String> {
         let k = &ks[0];
+        let eq = &ops[0][2];
         let cmp = match vals {
             [] => None,
-            [v] => Some(format!("({k} = {})", typed_literal(v, &types[0]))),
+            [v] => Some(format!("({k} {eq} {})", typed_literal(v, &types[0]))),
             // An array key can't be compared with = ANY: an OR of equalities.
             vs if types[0].is_array() => Some(format!(
                 "({})",
                 vs.iter()
-                    .map(|v| format!("({k} = {})", typed_literal(v, &types[0])))
+                    .map(|v| format!("({k} {eq} {})", typed_literal(v, &types[0])))
                     .collect::<Vec<_>>()
                     .join(" OR ")
             )),
             // (Folded by eval_const_expressions: an array constant.)
-            vs if folded => Some(format!("({k} = ANY ({}))", array_literal(vs, &types[0]))),
+            vs if folded => Some(format!("({k} {eq} ANY ({}))", array_literal(vs, &types[0]))),
             vs => Some(format!(
-                "({k} = ANY (ARRAY[{}]))",
+                "({k} {eq} ANY (ARRAY[{}]))",
                 vs.iter()
                     .map(|v| typed_literal(v, &types[0]))
                     .collect::<Vec<_>>()
@@ -1132,7 +1169,7 @@ fn level_items(
         while i < n {
             match (&from[i], &to[i]) {
                 (RangeDatum::Value(a), RangeDatum::Value(b)) if a == b => {
-                    out.push(format!("({} = {})", ks[i], typed_literal(&a.0, &types[i])));
+                    out.push(format!("({} {} {})", ks[i], ops[i][2], typed_literal(&a.0, &types[i])));
                     i += 1;
                 }
                 _ => break,
@@ -1144,15 +1181,15 @@ fn level_items(
                 let RangeDatum::Value(v) = &ds[j] else { break };
                 let last = j + 1 == n || !matches!(ds[j + 1], RangeDatum::Value(_));
                 let op = match (lower, last) {
-                    (true, true) if j + 1 == n || ds[j + 1] == RangeDatum::MinValue => ">=",
-                    (true, _) => ">",
-                    (false, true) if j + 1 < n && ds[j + 1] == RangeDatum::MaxValue => "<=",
-                    (false, _) => "<",
+                    (true, true) if j + 1 == n || ds[j + 1] == RangeDatum::MinValue => &ops[j][3],
+                    (true, _) => &ops[j][4],
+                    (false, true) if j + 1 < n && ds[j + 1] == RangeDatum::MaxValue => &ops[j][1],
+                    (false, _) => &ops[j][0],
                 };
                 let mut parts: Vec<String> = (i..j)
                     .map(|k| match &ds[k] {
                         RangeDatum::Value(w) => {
-                            format!("({} = {})", ks[k], typed_literal(&w.0, &types[k]))
+                            format!("({} {} {})", ks[k], ops[k][2], typed_literal(&w.0, &types[k]))
                         }
                         _ => String::new(),
                     })
@@ -1287,7 +1324,7 @@ fn constraint_sql_with(cat: &super::Catalog, oid: u32, folded: bool) -> Option<S
             .filter(|c| **c != cur)
             .filter_map(|c| cat.tables.get(c).and_then(|s| s.partbound.clone()))
             .collect();
-        levels.push(level_items(parent, key, bound, &siblings, leaf, folded));
+        levels.push(level_items(cat, parent, key, bound, &siblings, leaf, folded));
         cur = parent.oid;
     }
     let items: Vec<String> = levels.into_iter().rev().flatten().collect();
