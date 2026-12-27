@@ -1183,6 +1183,7 @@ mod tests {
         ("CREATE TABLE b{n} (i int); CREATE TABLE b1{n} () INHERITS (b{n})", "DROP TABLE b{n} CASCADE"),
         ("DROP TABLE y{n}; ANALYZE x{n}; CREATE TABLE hd{n} (i int); CREATE TRIGGER t BEFORE INSERT ON hd{n} FOR EACH ROW EXECUTE FUNCTION tf(); DROP TRIGGER t ON hd{n}", "DROP TABLE hd{n}; CREATE TABLE y{n} () INHERITS (x{n})"),
         ("CREATE TABLE c{n} (i int, k text) PARTITION BY RANGE (i); CREATE TABLE c1{n} PARTITION OF c{n} FOR VALUES FROM (0) TO (9); CREATE INDEX ON c{n} (i)", "DROP TABLE c{n}"),
+        ("CREATE TABLE hp{n} (k int4range) PARTITION BY HASH (k); CREATE TABLE hp1{n} PARTITION OF hp{n} FOR VALUES WITH (MODULUS 1, REMAINDER 0)", "DROP TABLE hp{n}"),
         ("CREATE STATISTICS st{n} ON a, b FROM x{n}; ANALYZE x{n}", "DROP STATISTICS st{n}"),
         ("CREATE VIEW v{n} AS SELECT * FROM x{n}; CREATE MATERIALIZED VIEW m{n} AS SELECT 1 AS a", "DROP VIEW v{n}; DROP MATERIALIZED VIEW m{n}"),
         ("CREATE SEQUENCE sq{n}", "DROP SEQUENCE sq{n}"),

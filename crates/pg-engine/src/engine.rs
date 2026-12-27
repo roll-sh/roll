@@ -1706,6 +1706,7 @@ impl Engine {
             let ready = self
                 .ensure_synced(&db)
                 .and_then(|_| self.upgrade_index_keys(&db))
+                .and_then(|_| self.mark_new_places(&db))
                 .and_then(|_| self.upgrade_storage(&db))
                 .and_then(|_| self.repair_tids(&db));
             let open = self.open.lock();
@@ -2019,12 +2020,13 @@ impl Engine {
                 if key.strategy == partition::PartStrategy::Hash {
                     return !cat.partition_old_order.contains(&t.oid) && key.cols.iter().any(|k| partition::holds_enum(&k.ty));
                 }
+                // (Builds before compared by the type where the class's function is in C.)
                 !cat.partition_old_order.contains(&t.oid)
-                    && partition::key_collations(cat, t).iter().zip(&key.cols).any(|(c, k)| {
+                    && (partition::reordered(cat, t) || partition::key_collations(cat, t).iter().zip(&key.cols).any(|(c, k)| {
                         c.as_ref().is_some_and(|c| partition::comparator_fn(c).is_none())
                             && (!k.ty.collatable()
                                 || matches!(k.ty, crate::types::DataType::Array(_) | crate::types::DataType::Bpchar(_)))
-                    })
+                    }))
             })
             .map(|t| t.oid)
             .collect()
@@ -2225,7 +2227,7 @@ impl Engine {
             info!(database = %db.name, indexes = names.len() - left - kept, kept, invalid = left, "rebuilt indexes for the current key format");
         }
         if from < 5 {
-            self.check_partition_order(db)?;
+            self.check_partition_order(db, Self::reordered_partitions(&db.catalog()))?;
         }
         Self::set_index_key_format(db, crate::storage::keys::INDEX_KEY_FORMAT)
     }
@@ -2234,11 +2236,12 @@ impl Engine {
     /// values' bytes: an enum's, a bpchar's, an array's, a range's and a composite's. A partitioned table whose bounds and rows are
     /// where the new order puts them follows it from here on; any other stays on the order
     /// before (`Catalog::partition_old_order`), with a warning that names it.
-    fn check_partition_order(&self, db: &Arc<Database>) -> Result<()> {
+    /// `asked`: the tables that can be concerned.
+    fn check_partition_order(&self, db: &Arc<Database>, asked: Vec<u32>) -> Result<()> {
         use crate::catalog::partition;
         let cat = db.catalog();
         let mut stay = Vec::new();
-        for t in Self::reordered_partitions(&cat).into_iter().filter_map(|o| cat.table(o)) {
+        for t in asked.into_iter().filter_map(|o| cat.table(o)) {
             let name = |t: &crate::catalog::Table| {
                 format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name))
             };
@@ -2323,6 +2326,40 @@ impl Engine {
                     c.put_table(t);
                 }
             }
+        })
+    }
+
+    /// Name the partitioned tables whose rows go where a build before doesn't look
+    /// (`Catalog::partition_new_places`), those there were before builds named them: once for a database,
+    /// before its first session, and again after a build that doesn't know of it wrote the catalog.
+    fn mark_new_places(&self, db: &Arc<Database>) -> Result<()> {
+        if db.catalog().places_checked {
+            return Ok(());
+        }
+        let _g = db.upgrading.lock();
+        let cat = db.catalog();
+        if cat.places_checked {
+            return Ok(());
+        }
+        // (By a class in C: builds up to index key format 5's first ones placed rows by the type's order, and one of
+        // them can have had the directory since the upgrade looked.)
+        let by_class = |t: &crate::catalog::Table| t.partkey.is_some() && !cat.partition_old_order.contains(&t.oid) && crate::catalog::partition::reordered(&cat, t);
+        let asked: Vec<u32> = cat.tables.values().filter(|t| by_class(t)).map(|t| t.oid).collect();
+        if !asked.is_empty() {
+            self.check_partition_order(db, asked)?;
+        }
+        Self::change_catalog(db, "the tables an older build can't read", |c| {
+            c.look_at_places();
+        })
+    }
+
+    /// `dbname`'s catalog as a build stored it that put rows in new places and named no table.
+    #[doc(hidden)]
+    pub fn forget_new_places_for_test(&self, dbname: &str) -> Result<()> {
+        let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
+        Self::change_catalog(&self.open_db(&entry)?, "the catalog of a build before", |c| {
+            c.partition_new_places.clear();
+            c.places_checked = false;
         })
     }
 
@@ -2414,6 +2451,9 @@ impl Engine {
         Self::change_catalog(&db, "the formats before", |c| {
             names.iter().for_each(|n| Self::unread(c, n.1));
             c.partition_old_order.clear();
+            // (Those builds had no such mark: with it the catalog would be stored as of a later format.)
+            c.partition_new_places.clear();
+            c.places_checked = false;
             c.catalog_format = crate::catalog::persist::RECORDS_FORMAT;
         })?;
         let mut s = self.internal_session(&db);

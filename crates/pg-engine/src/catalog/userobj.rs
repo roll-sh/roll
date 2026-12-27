@@ -800,19 +800,27 @@ impl Catalog {
     /// partition key column `k` when its operator class is a made btree one whose function
     /// is a made one.
     pub fn btree_support_function(&self, t: &super::Table, k: usize) -> Option<u32> {
+        self.btree_support_oid(t, k).filter(|f| self.functions.contains_key(f))
+    }
+
+    /// The same, whoever's function it is, also of PostgreSQL's pattern classes; None by any other of its classes.
+    pub fn btree_support_oid(&self, t: &super::Table, k: usize) -> Option<u32> {
         let key = t.partkey.as_ref()?;
         if key.strategy == super::PartStrategy::Hash {
             return None;
         }
         let name = key.cols.get(k)?.opclass.as_ref()?;
-        let c = self
-            .opclasses
-            .values()
-            .find(|c| c.method == 403 && &c.name == name)?;
+        let Some(c) = self.opclasses.values().find(|c| c.method == 403 && &c.name == name) else {
+            return match name.as_str() {
+                "text_pattern_ops" | "varchar_pattern_ops" => Some(2166),
+                "bpchar_pattern_ops" => Some(2180),
+                _ => None,
+            };
+        };
         let m = self.opmembers.values().find(|m| {
             m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype
         })?;
-        self.functions.contains_key(&m.object).then_some(m.object)
+        Some(m.object)
     }
 
     /// The comparison function (FUNCTION 1 for its input type) of made btree operator class `class`, when it is

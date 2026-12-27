@@ -42,6 +42,13 @@ pub fn conflict() -> Error {
 pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
     let apart = given_away(base, mine, cur);
     let (base, mine, cur) = apart.as_ref().map_or((base, mine, cur), |[b, m, c]| (b, m, c));
+    // (Prepared before this database's partitioned tables were looked at, which its first login did since: that isn't
+    // another's change of theirs.)
+    let looked = match cur.places_checked && !base.places_checked {
+        true => Some(looked_at(base.clone(), mine.clone(), cur)?),
+        false => None,
+    };
+    let (base, mine) = looked.as_ref().map_or((base, mine), |(b, m)| (b, m));
     shared_apart(base, mine, cur)?;
     let mut out = cur.clone();
     // The header: scalars and lists (comments, ACLs, memberships, ...). Only the fields this
@@ -483,15 +490,47 @@ pub fn recovered(
     };
     // (A record nobody changed since stays `cur`'s own entry: `merge` compares entries by
     // pointer, and would take one read again for another's change, whose statistics win.)
+    // (Compared as this build has it: one that a build before wrote lacks the fields made since.)
     let mut since = Vec::new();
+    let mut old = Catalog::default();
     for (tag, oid, v) in was.unwrap_or_default() {
-        let old = persist::stored_json(tag, v.as_deref())?;
-        if persist::record_json(cur, tag, oid)? != old {
+        persist::apply_record(&mut old, tag, oid, v.as_deref())?;
+        if persist::record_json(cur, tag, oid)? != persist::record_json(&old, tag, oid)? {
             since.push((tag, oid, v));
         }
     }
+    let tables: Vec<u32> = changes.iter().filter(|r| r.0 == persist::TABLE_TAG).map(|r| r.1).collect();
     let base = make(cur, hb, since)?;
-    let mine = make(&base, hm, changes)?;
+    let mut mine = make(&base, hm, changes)?;
+    // (Prepared by a build that names no such tables: the ones it made, changed or dropped. Where `cur`'s haven't been looked
+    // at either, `merge` does it.)
+    for oid in tables.iter().filter(|t| !mine.tables.contains_key(t)).copied().collect::<Vec<_>>() {
+        mine.partition_new_places.remove(&oid);
+    }
+    match cur.places_checked {
+        true => looked_at(base, mine, cur),
+        false => Ok((base, mine)),
+    }
+}
+
+/// A prepared transaction's catalogs with what the first login of its database found out about partitioned tables
+/// (`Catalog::look_at_places`), as `cur` has it. A table that is alike in two of them then is one entry: `merge` would take
+/// two for a change.
+fn looked_at(mut base: Catalog, mut mine: Catalog, cur: &Catalog) -> Result<(Catalog, Catalog)> {
+    fn share(c: &mut Catalog, with: &Catalog) -> Result<()> {
+        for (tag, oid) in persist::changed_record_keys_of(c, with, &[persist::TABLE_TAG]) {
+            let j = persist::record_json(c, tag, oid)?;
+            if j.is_some() && j == persist::record_json(with, tag, oid)? {
+                persist::copy_record(with, c, tag, oid);
+            }
+        }
+        Ok(())
+    }
+    base.look_at_places();
+    mine.look_at_places();
+    share(&mut base, cur)?;
+    share(&mut mine, cur)?;
+    share(&mut mine, &base)?;
     Ok((base, mine))
 }
 

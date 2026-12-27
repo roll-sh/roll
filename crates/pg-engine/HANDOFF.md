@@ -49614,8 +49614,6 @@ the stored entries instead. Test `tests/index_functions.rs`.
 
 **A prepared transaction's catalog records** (a364-73, 2026-12-27). Its state record has the records it changed and what they were (`twophase::catalog_records`).
 Not every one is JSON: a member of a set (`persist.rs`, `sets:`; class_has_triggers ..) is a key with an empty value. `catmerge::recovered` read them all as
-JSON: after a prepared DROP TABLE of a table with a trigger the server didn't start. Read a stored record by `persist::stored_json`, which knows each tag's
-form from the table of fields. **A new map or set needs a line in `twophase::tests::KINDS`** (a statement that writes it), else the test fails and names it.
 OPEN: one prepared transaction that can't be read still keeps the whole server from starting (its error names the transaction and the database). To start without
 its database: only where the identity record says for certain which it is; and until it opens the transaction has to count as running for everything
 cluster-wide: its id, VACUUM of shared objects, the store's clean-up, pg_prepared_xacts, and a way to roll it back (branch wip/a364-73-start has the start).
@@ -50267,3 +50265,15 @@ Open: partitions by such a type without a class named, and ranges over one, stil
 `gin_cmp_tslexeme`, `bttextcmp` under "C", and the ties of a deterministic collation. They use `json::memcmp` now. A function with a collation gets it in its `FuncDef`: `bpcharcmp`, `btnametextcmp` and `bttextnamecmp`
 never did (`needs_collation` didn't name them), so they were wrong under `COLLATE "en-x-icu"` in every database. Nothing on disk is ordered by `varstr_cmp` but the RANGE partitions of pattern classes (agent 370's).
 Known: `tsvector_cmp` returns 1 where 18.6 returns 31 (the sign is right). Test: locale's bytes.sql.
+JSON: after a prepared DROP TABLE of a table with a trigger the server didn't start. Read a stored record into a catalog (`persist::apply_record`, which knows
+each tag's form), then compare: its JSON lacks the fields made since it was written. **A new map or set needs a line in `twophase::tests::KINDS`** (a statement that writes it), else the test fails and names it.
+**What an older build would misread** (a370-12, 2026-12-26). The new hash of partitions (a370-9) and the order of some classes (`partition::col_reordered`) put rows where a build before doesn't look, and nothing told it: a class whose function is in C
+(citext_pattern_ops, in a database whose default collation isn't by bytes), which those didn't call, and one whose function is Postgres's bttextcmp or bpcharcmp under another name, which they called under the database's default collation, not the key's.
+text_pattern_ops, varchar_pattern_ops and bpchar_pattern_ops too, where the key's collation isn't by bytes: such keys went by it. They go by bytes now, as the operators do since a371-22.
+`Catalog::partition_new_places` names those tables; while there is one, the header says `persist::PLACES_FORMAT`, which such a build refuses. Every other database stays in `CATALOG_FORMAT`. In memory a catalog always has that.
+Tables made by builds between d3b33c6f7e and this one are named at the first login (`Engine::mark_new_places`, once: `Catalog::places_checked`, which a build that doesn't know it drops). Whether such a table's rows are where the class has them is asked there too,
+not only below index key format 5: a build with that format that still followed the type can have had the directory in between. If not, it stays in the order before: every partition is read, and new rows follow the old ones.
+A transaction such a build prepared marks or unmarks its tables when it is committed here (`catmerge::recovered`), and what the first login says of its tables isn't a change that keeps it from committing (`catmerge::looked_at`). The set is shared by a catalog's copies (`SharedSet`): DDL pays nothing for it.
+Also different since 53402a8fe5, not marked: an expression index over a hash function of a composite, array or range, or over a geometric distance, holds what the build that wrote it computed (REINDEX).
+The same in a database whose default collation isn't by bytes for what was computed with `~<~` and its like: an expression index, a partial index's predicate (REINDEX), a stored generated column, a materialized view.
+An older build says "unknown record tag 108" where it finds the mark in a transaction this one prepared, instead of naming the format.
