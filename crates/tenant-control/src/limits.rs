@@ -110,7 +110,8 @@ impl Allowance {
         if held.stored_bytes.saturating_add(held.deleted_bytes) >= WITH_TRASH * l.stored_bytes {
             return refuse(format!("this account's deleted databases store {}, for some days more: the {plan} plan has room for {} with them", size(held.deleted_bytes), size(WITH_TRASH * l.stored_bytes)));
         }
-        if held.stored_bytes >= l.stored_bytes {
+        // (Going back to before what filled a database is a way out.)
+        if adds != Adds::Copy && held.stored_bytes >= l.stored_bytes {
             return refuse(format!("the {plan} plan stores {}, and this account's databases store {}: delete what isn't needed, or change the plan", size(l.stored_bytes), size(held.stored_bytes)));
         }
         Ok(())
@@ -226,7 +227,7 @@ mod tests {
             assert!(matches!(&e, Error::Conflict { code: "limit_reached", message } if message.contains(says)), "{e}");
         }
         // A restore of an account that has all its databases makes none.
-        assert!(free.one_more(here(40, 0, 0), Adds::Copy).is_ok() && free.one_more(here(39, 300, 200 * MB), Adds::Undeleted).is_ok());
+        assert!(free.one_more(here(40, 0, 200 * MB), Adds::Copy).is_ok() && free.one_more(here(39, 300, 200 * MB), Adds::Undeleted).is_ok());
         assert!(!free.may_grow(here(0, 0, 100 * MB)));
         // Deleting helps at once, up to a point.
         let deleted = |deleted_bytes| Held { deleted_bytes, ..here(0, 1, 0) };
