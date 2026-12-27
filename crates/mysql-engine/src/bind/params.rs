@@ -136,7 +136,7 @@ impl Binder<'_> {
             return Ok(typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)));
         }
         if want.has_date() && sits != Sits::Free && !self.skipped {
-            return self.day(at, sent(), sits);
+            return self.day(at, sent(), want, sits);
         }
         if !matches!(want.kind, Kind::BigInt | Kind::Decimal | Kind::Double) {
             return Ok(sent());
@@ -156,7 +156,7 @@ impl Binder<'_> {
     }
 
     /// A parameter that is compared with a date.
-    fn day(&mut self, at: ast::Span, sent: Expr, sits: Sits) -> Bound<Expr> {
+    fn day(&mut self, at: ast::Span, sent: Expr, want: &Type, sits: Sits) -> Bound<Expr> {
         let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
         let number = matches!(v, Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_));
         if !number && !sent.ty.is_string() || v.is_null() {
@@ -167,7 +167,16 @@ impl Binder<'_> {
         env.warnings.clear();
         let text = cast::to_text(v, &sent.ty, &env);
         // (The zero date is one.)
-        if text.trim_ascii().starts_with(b"0000") || cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut env).is_ok() {
+        let zero = text.trim_ascii().starts_with(b"0000");
+        if let Ok(d) = cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut env) {
+            // A number that says one is one, also in a list with others.
+            let is_day = want.kind == Kind::Date && (d.hour, d.minute, d.second, d.micros) == (0, 0, 0, 0);
+            return Ok(match number && !zero && d.month > 0 {
+                true => typing::constant(Value::DateTime(d), if is_day { Type::new(Kind::Date) } else { Type::temporal(Kind::DateTime, 0) }),
+                false => sent,
+            });
+        }
+        if zero {
             return Ok(sent);
         }
         // `2024-02-30` as the number it is: it has a place among the days.

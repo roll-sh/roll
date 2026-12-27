@@ -2135,8 +2135,8 @@ async fn a_parameter_has_the_type_of_what_stands_beside_it() {
         c.run("ROLLBACK").await;
         assert_eq!(is, said, "{q} with {v}");
     }
-    for (q, v, rows) in [("dt > ?", "'x'", ""), ("dt <= ?", "'2024-02-30'", "1"), ("da = ?", "'2024-02-30'", ""), ("dt > ?", "'0000-00-00'", "1"), ("COALESCE(da, ?) IS NOT NULL", "'x'", "1"), ("CONV(?, 16, 10) = 255", "'ff'", "1")] {
-        c.run(&format!("SET @v = {v}; PREPARE s FROM 'SELECT id FROM a WHERE {q}'")).await;
+    for (q, v, rows) in [("dt > ?", "'x'", ""), ("dt <= ?", "'2024-02-30'", "1"), ("da = ?", "'2024-02-30'", ""), ("dt > ?", "'0000-00-00'", "1"), ("dt IN ('2020-01-01 10:00:00', ?)", "20240131100000", "1"), ("da NOT IN ('2020-01-01', ?)", "20240131", ""), ("da IN (?, '2020-01-01')", "20240131", "1"), ("COALESCE(da, ?) IS NOT NULL", "'x'", "1"), ("CONV(?, 16, 10) = 255", "'ff'", "1")] {
+        c.run(&format!("SET @v = {v}; PREPARE s FROM 'SELECT id FROM a WHERE {}'", q.replace('\'', "''"))).await;
         assert_eq!(c.run("EXECUTE s USING @v").await, rows, "{q} with {v}");
     }
 }
