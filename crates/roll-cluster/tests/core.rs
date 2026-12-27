@@ -282,7 +282,14 @@ fn idle_keys_are_released_and_reacquired_on_demand() {
     assert!(a.owns(&keys[2]) && rec(&a, &keys[2]).is_some());
     // Anybody may have had it in between, and only the tenure tells: the epoch began again.
     assert!(a.epoch(&keys[2]) == Some(epoch) && a.tenure(&keys[2]).unwrap() != tenure);
-    assert_eq!(a.guard(&keys[2]).unwrap().tenure(), a.tenure(&keys[2]).unwrap());
+    let guard = a.guard(&keys[2]).unwrap();
+    assert_eq!(guard.tenure(), a.tenure(&keys[2]).unwrap());
+    // Given up as idle, nobody has anything left to do for it, until its holder says that it may have itself.
+    assert!(guard.unheld());
+    a.unsettle(&keys[2]);
+    assert!(!guard.unheld());
+    guard.settle();
+    assert_eq!(a.unheld(&keys[2]), Some(true));
     assert_eq!(rec(&a, &keys[0]).unwrap().epoch, before);
 }
 

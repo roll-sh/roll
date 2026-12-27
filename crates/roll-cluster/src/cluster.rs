@@ -64,6 +64,8 @@ struct Tenure {
     last_active: AtomicU64,
     /// Becomes true when the key starts being handed off or is lost.
     ending: watch::Sender<bool>,
+    /// [`Guard::unheld`].
+    unheld: AtomicBool,
 }
 
 struct Held {
@@ -210,6 +212,19 @@ impl Guard {
         self.tenure.number
     }
 
+    /// Whether nobody else may still be finishing something for the key: there was no lease of it when this stay began (the
+    /// last holder had given it up as idle, [`Cluster::release_if_idle`], or there never was one), or this node has put that
+    /// out of the way ([`Guard::settle`]). False for a key that moved, whose holder is told after its lease went; for one
+    /// whose lease ran out; and where it can't be told.
+    pub fn unheld(&self) -> bool {
+        self.tenure.unheld.load(Ordering::Acquire)
+    }
+
+    /// What an earlier holder may still do for the key can do no harm any more, for as long as this stay lasts.
+    pub fn settle(&self) {
+        self.tenure.unheld.store(true, Ordering::Release);
+    }
+
     /// Whether the key is still held under this guard's epoch, within its local deadline, and
     /// not being handed off. Long operations can check this before committing to more work;
     /// correctness must still come from compare-and-swap writes.
@@ -311,10 +326,10 @@ impl Inner {
         Some(h)
     }
 
-    fn adopt(&self, st: &mut State, key: &str, epoch: i64, deadline: Duration, why: &str) {
+    fn adopt(&self, st: &mut State, key: &str, epoch: i64, deadline: Duration, unheld: bool, why: &str) {
         let (ending, _) = watch::channel(false);
         static NUMBERS: AtomicU64 = AtomicU64::new(1);
-        let tenure = Arc::new(Tenure { number: NUMBERS.fetch_add(1, Ordering::Relaxed), inflight: AtomicUsize::new(0), last_active: AtomicU64::new(now_ms()), ending });
+        let tenure = Arc::new(Tenure { number: NUMBERS.fetch_add(1, Ordering::Relaxed), inflight: AtomicUsize::new(0), last_active: AtomicU64::new(now_ms()), ending, unheld: AtomicBool::new(unheld) });
         // Placement is computed on first use (no generation matches `u64::MAX`).
         st.held.insert(key.to_string(), Held { epoch, deadline, handoff: None, tenure, pref: (u64::MAX, true), retire: false });
         st.earliest = Some(st.earliest.map_or(deadline, |e| e.min(deadline)));
@@ -439,7 +454,7 @@ impl Inner {
                 // a lease fenced while the backend was slow, or one we meant to give up.
                 let leaving = self.no_acquire() || st.release.contains(k);
                 if !leaving && deadline > now {
-                    self.adopt(&mut st, k, epoch, deadline, "the renewal found it still ours");
+                    self.adopt(&mut st, k, epoch, deadline, false, "the renewal found it still ours");
                 } else {
                     to_release.push((k.clone(), epoch));
                 }
@@ -505,7 +520,7 @@ impl Inner {
         }
         let mut out = HashMap::new();
         for (k, e) in won {
-            self.adopt(&mut st, &k, e, deadline, "acquired");
+            self.adopt(&mut st, &k, e, deadline, confirmed.unheld.contains(&k), "acquired");
             out.insert(k, e);
         }
         Ok(Some(out))
@@ -1152,6 +1167,18 @@ impl Cluster {
     /// [`Cluster::dispatch`], which does that for you.
     pub fn route(&self, key: &str) -> Result<Route> {
         self.inner.route(key)
+    }
+
+    /// [`Guard::unheld`] of a key held here.
+    pub fn unheld(&self, key: &str) -> Option<bool> {
+        self.inner.state.lock().held.get(key).map(|h| h.tenure.unheld.load(Ordering::Acquire))
+    }
+
+    /// This node itself may have left something unfinished for `key`: takes back what [`Guard::settle`] said.
+    pub fn unsettle(&self, key: &str) {
+        if let Some(h) = self.inner.state.lock().held.get(key) {
+            h.tenure.unheld.store(false, Ordering::Release);
+        }
     }
 
     /// Forget where `key` was routed (after a forward to that node failed or answered

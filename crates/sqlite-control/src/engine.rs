@@ -363,6 +363,10 @@ impl Engine {
         let store = o.db.store();
         if let Err(e) = if soon { store.close_soon().await } else { store.close().await } {
             tracing::debug!(id, error = %e, "a database was closed without storing its last state: the next open replays its log");
+            // (Its last write may still be on its way.)
+            if let Some(c) = self.cluster() {
+                c.unsettle(&db_key(id));
+            }
             return;
         }
         let stored_bytes = store.stored_bytes().map(|(own, _)| own as i64);
