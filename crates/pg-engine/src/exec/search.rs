@@ -465,11 +465,11 @@ fn narrow(q: &mut Query, kind: Kind, op: &str, arg: &Value) {
 
 /// The query of conditions `conds` (index column, operator, argument) on an index of
 /// shape `sh`.
-fn query(sh: &Shape, conds: &[(usize, &str, Value)]) -> Query {
+fn query(sh: &Shape, conds: &Conds) -> Query {
     let mut q = Query { part: None, x: ANY, y: ANY, empties: true, narrowed: false, disc: None };
     let mut part = Vec::new();
     for &p in &sh.parts {
-        match conds.iter().find(|(c, op, v)| *c == p && *op == "=" && fits(&sh.tys[p], v)) {
+        match conds.list.iter().find(|(c, op, v)| *c == p && *op == "=" && fits(&sh.tys[p], v)) {
             Some((_, _, v)) => encode_index_value(&mut part, v, false, false, None),
             None => {
                 part.clear();
@@ -482,7 +482,7 @@ fn query(sh: &Shape, conds: &[(usize, &str, Value)]) -> Query {
         q.narrowed = true;
     }
     if let Some((i, kind)) = sh.dim {
-        for (c, op, v) in conds {
+        for (c, op, v) in &conds.list {
             // (A range's or a geometric column's argument: keyed by its own type.)
             if *c == i && !v.is_null() && (kind != Kind::Scalar || fits(&sh.tys[i], v)) {
                 narrow(&mut q, kind, op, v);
@@ -1228,10 +1228,41 @@ fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &
     Ok(Some(st))
 }
 
-/// The rows of `t` (all of them, and maybe more) for which every one of `conds` (index
-/// column, operator name, argument) may hold, among those committed as of `snapshot` (None:
-/// the latest) and the transaction's own writes. None: the index has no structure, or the
-/// conditions narrow nothing: every row is to be read.
+/// Conditions on an index's columns as the structures take them: (index column, operator,
+/// argument). One they can't take is left out, and `whole` says so: rows found by the others
+/// aren't all rows it holds for, so nothing found is exact.
+pub struct Conds {
+    list: Vec<(usize, &'static str, Value)>,
+    whole: bool,
+}
+
+impl Conds {
+    pub fn new() -> Conds {
+        Conds { list: Vec::new(), whole: true }
+    }
+
+    /// A condition the structures are told nothing of.
+    pub fn leave_out(&mut self) {
+        self.whole = false;
+    }
+
+    /// Adds condition `e` on index column `col`, `arg` its second operand's value. Left out: what
+    /// isn't an operator with an argument, and one under a nondeterministic collation, where
+    /// equal strings differ in the bytes the structures go by.
+    pub fn add(&mut self, col: usize, e: &Expr, arg: impl FnOnce(&Expr) -> Result<Value>) -> Result<()> {
+        match e {
+            Expr::Call(def, args, _) if args.len() == 2 && def.coll.as_ref().is_none_or(|c| c.deterministic) => {
+                self.list.push((col, def.name, arg(&args[1])?));
+            }
+            _ => self.whole = false,
+        }
+        Ok(())
+    }
+}
+
+/// The rows of `t` (all of them, and maybe more) for which every one of `conds` may hold, among
+/// those committed as of `snapshot` (None: the latest) and the transaction's own writes. None: the
+/// index has no structure, or the conditions narrow nothing: every row is to be read.
 pub enum Found {
     /// Data keys, ascending.
     Keys(Vec<Vec<u8>>),
@@ -1248,7 +1279,7 @@ pub enum Found {
 pub fn candidates(
     t: &Table,
     bix: &BoundIndex,
-    conds: &[(usize, &str, Value)],
+    conds: &Conds,
     snapshot: Option<u64>,
     ctx: &ExecCtx,
 ) -> Result<Option<Found>> {
@@ -1274,7 +1305,7 @@ enum Prep {
 pub fn prepare(
     t: &Table,
     bix: &BoundIndex,
-    conds: &[(usize, &str, Value)],
+    conds: &Conds,
     snapshot: Option<u64>,
     ctx: &ExecCtx,
 ) -> Result<Option<Prepared>> {
@@ -1380,7 +1411,7 @@ impl Prepared {
 pub fn candidate_points(
     t: &Table,
     bix: &BoundIndex,
-    conds: &[(usize, &str, Value)],
+    conds: &Conds,
     snapshot: Option<u64>,
     ctx: &ExecCtx,
 ) -> Result<Option<(usize, usize, Vec<(Vec<u8>, Option<crate::types::geo::Point>)>)>> {
@@ -1445,7 +1476,7 @@ pub fn nearest(
     col: usize,
     op: &str,
     arg: &Value,
-    conds: &[(usize, &str, Value)],
+    conds: &Conds,
     snapshot: Option<u64>,
     ctx: &ExecCtx,
 ) -> Result<Option<Near>> {
@@ -1523,7 +1554,7 @@ impl Placed {
     }
 
     /// The numbers of the rows `conds` may all hold for, ascending. False: they narrow nothing.
-    pub fn search(&self, conds: &[(usize, &str, Value)], out: &mut Vec<u32>) -> bool {
+    pub fn search(&self, conds: &Conds, out: &mut Vec<u32>) -> bool {
         let q = query(&self.sh, conds);
         if !q.narrowed {
             return false;
@@ -1791,8 +1822,8 @@ fn every(mut lists: Vec<&Posting>) -> Vec<u32> {
 }
 
 /// `candidates` for a pg_trgm index.
-fn trigram_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)], snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
-    if !conds.iter().any(|(_, op, v)| similarity_share(op, ctx).is_some() || !required_trigrams(op, v).is_empty()) {
+fn trigram_candidates(t: &Table, bix: &BoundIndex, conds: &Conds, snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
+    if !conds.list.iter().any(|(_, op, v)| similarity_share(op, ctx).is_some() || !required_trigrams(op, v).is_empty()) {
         return Ok(None);
     }
     let sh = Shape { dim: None, parts: Vec::new(), tys: Vec::new(), path_ops: Vec::new() };
@@ -1803,14 +1834,14 @@ fn trigram_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)
         return Ok(None);
     }
     let by_gin = bix.index.method == "gin";
-    let sel = conds.iter().fold(gin::Sel::All, |acc, (_, op, v)| acc.and(tg.select(op, v, by_gin, ctx)));
+    let sel = conds.list.iter().fold(gin::Sel::All, |acc, (_, op, v)| acc.and(tg.select(op, v, by_gin, ctx)));
     selected(t, &tg.rows, sel, &tg.always, false, ctx)
 }
 
 /// `candidates` for a GIN index over arrays, jsonb or tsvector (`gin::Elements`).
-fn element_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)], snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
+fn element_candidates(t: &Table, bix: &BoundIndex, conds: &Conds, snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
     let cols = gin::element_columns(bix, ctx);
-    if !conds.iter().any(|(c, _, _)| cols.contains(c)) {
+    if !conds.list.iter().any(|(c, _, _)| cols.contains(c)) {
         return Ok(None);
     }
     let path_ops = cols.iter().copied().filter(|&c| gin::path_ops(bix, c)).collect();
@@ -1821,7 +1852,7 @@ fn element_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)
     if snapshot.is_some_and(|s| s < el.ts) {
         return Ok(None);
     }
-    let sel = conds.iter().fold(gin::Sel::All, |acc, (c, op, v)| {
+    let sel = conds.list.iter().fold(gin::Sel::All, |acc, (c, op, v)| {
         acc.and(match (*op, v) {
             // (jsonb `@?` / `@@` jsonpath: the jsonpath's text.)
             ("@?" | "@@", Value::Text(p)) if bix.keys.get(*c).is_some_and(|k| k.ty() == DataType::Jsonb) => {
@@ -1843,7 +1874,8 @@ fn element_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)
     let exact = snapshot.is_some_and(|s| s >= el.ts)
         && !el.written
         && bix.predicate.is_none()
-        && conds.iter().all(|(c, op, v)| builtin(*c) && el.exact(*c, op, v));
+        && conds.whole
+        && conds.list.iter().all(|(c, op, v)| builtin(*c) && el.exact(*c, op, v));
     selected(t, &el.rows, sel, &el.always, exact, ctx)
 }
 
