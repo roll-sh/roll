@@ -44,6 +44,6 @@ the end: the rule is for those.
   layer that took so long be of use: an object has to be named within the log's quarantine, a day.
 - *One that S3 ended fails its merge, and nothing else.* S3 answers 404 (`NoSuchUpload`) to the next part or the end, which
   isn't tried again. A manifest names a layer only after its upload succeeded. The next merge writes a new object.
-  This is read from the code; no test has an upload fail in its middle yet.
+  `sqlite-store/tests/store.rs`, `uploads_in_parts_that_fail_lose_nothing`.
 
 `express-log.md` counts a segment's storage for "a day or two": with old versions kept it is 35 days longer.
