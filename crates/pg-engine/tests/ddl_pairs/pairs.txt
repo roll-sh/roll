@@ -825,3 +825,41 @@ ALTER TEXT SEARCH CONFIGURATION tc SET SCHEMA information_schema | ALTER TEXT SE
 ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR tag WITH simple | ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR tag WITH english_stem | waits, ERR 23505 duplicate key value violates unique constraint "pg_ts_config_map_index"
 ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR tag WITH simple | ALTER TEXT SEARCH CONFIGURATION tc ADD MAPPING FOR entity WITH simple | waits, ERR XX000 tuple concurrently deleted
 ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH english_stem | DROP TEXT SEARCH CONFIGURATION tc | waits, ERR XX000 tuple concurrently deleted
+ALTER OPERATOR FAMILY of0 USING btree ADD FUNCTION 1 (int, int) f2(int, int) | DROP FUNCTION f2 | waits, ok
+DROP FUNCTION f2 | ALTER OPERATOR FAMILY of0 USING btree ADD FUNCTION 1 (int, int) f2(int, int) | waits, ERR 42704 referenced function was concurrently dropped
+ALTER OPERATOR FAMILY of0 USING btree ADD OPERATOR 1 ### (int, int) | DROP OPERATOR ### (int, int) | waits, ok
+DROP OPERATOR ### (int, int) | ALTER OPERATOR FAMILY of0 USING btree ADD OPERATOR 1 ### (int, int) | waits, ERR 42704 referenced operator was concurrently dropped
+ALTER OPERATOR FAMILY of0 USING btree ADD OPERATOR 1 ### (int, int) | DROP OPERATOR FAMILY of0 USING btree | waits, ok
+DROP OPERATOR FAMILY of0 USING btree | ALTER OPERATOR FAMILY of0 USING btree ADD OPERATOR 1 ### (int, int) | waits, ERR 42704 referenced operator family was concurrently dropped
+CREATE TABLE zz (a int) USING am0 | DROP ACCESS METHOD am0 | waits, ERR 2BP01 cannot drop access method am0 because other objects depend on it
+DROP ACCESS METHOD am0 | CREATE TABLE zz (a int) USING am0 | waits, ERR 42704 referenced access method was concurrently dropped
+CREATE STATISTICS sr.zz ON x, y FROM k | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | CREATE STATISTICS sr.zz ON x, y FROM k | waits, ERR 42704 referenced schema was concurrently dropped
+CREATE TYPE zz AS RANGE (subtype = text, collation = cl) | DROP COLLATION cl | waits, ERR 2BP01 cannot drop collation cl because other objects depend on it
+DROP COLLATION cl | CREATE TYPE zz AS RANGE (subtype = text, collation = cl) | waits, ERR 42704 referenced collation was concurrently dropped
+CREATE TABLE zz (a text COLLATE cl) | DROP COLLATION cl | waits, ERR 2BP01 cannot drop collation cl because other objects depend on it
+DROP COLLATION cl | CREATE TABLE zz (a text COLLATE cl) | waits, ERR 42704 referenced collation was concurrently dropped
+CREATE COLLATION sr.zz FROM "C" | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | CREATE COLLATION sr.zz FROM "C" | waits, ERR 42704 referenced schema was concurrently dropped
+ALTER COLLATION cl SET SCHEMA sr | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | ALTER COLLATION cl SET SCHEMA sr | waits, ERR 42704 referenced schema was concurrently dropped
+CREATE TEXT SEARCH DICTIONARY sr.zz (TEMPLATE = simple) | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | CREATE TEXT SEARCH DICTIONARY sr.zz (TEMPLATE = simple) | waits, ERR 42704 referenced schema was concurrently dropped
+CREATE TEXT SEARCH CONFIGURATION sr.zz (COPY = simple) | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | CREATE TEXT SEARCH CONFIGURATION sr.zz (COPY = simple) | waits, ERR 42704 referenced schema was concurrently dropped
+ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH td0 | DROP TEXT SEARCH DICTIONARY td0 | waits, ERR 2BP01 cannot drop text search dictionary td0 because other objects depend on it
+DROP TEXT SEARCH DICTIONARY td0 | ALTER TEXT SEARCH CONFIGURATION tc ALTER MAPPING FOR word WITH td0 | waits, ERR 42704 referenced text search dictionary was concurrently dropped
+ALTER TEXT SEARCH CONFIGURATION tc SET SCHEMA sr | DROP SCHEMA sr | waits, ERR 2BP01 cannot drop schema sr because other objects depend on it
+DROP SCHEMA sr | ALTER TEXT SEARCH CONFIGURATION tc SET SCHEMA sr | waits, ERR 42704 referenced schema was concurrently dropped
+CREATE PUBLICATION zz FOR TABLES IN SCHEMA sr | DROP SCHEMA sr | waits, ok
+ALTER PUBLICATION pb ADD TABLES IN SCHEMA sr | DROP SCHEMA sr | waits, ok
+ALTER EXTENSION hstore ADD FUNCTION fc(int) | DROP FUNCTION fc | waits, ERR 2BP01 cannot drop function fc(integer) because extension hstore requires it
+DROP FUNCTION fc | ALTER EXTENSION hstore ADD FUNCTION fc(int) | waits, ERR 42883 function fc(integer) does not exist
+DROP SCHEMA sx CASCADE | CREATE TABLE zz (a sx.e) | waits, ERR 42704 referenced type was concurrently dropped
+CREATE TABLE zz (a sx.e) | DROP SCHEMA sx CASCADE | waits, ok
+DROP SCHEMA sx CASCADE | CREATE FUNCTION zz(sx.e) RETURNS int LANGUAGE sql AS 'SELECT 1' | waits, ERR 42704 referenced type was concurrently dropped
+CREATE FUNCTION zz(sx.e) RETURNS int LANGUAGE sql AS 'SELECT 1' | DROP SCHEMA sx CASCADE | waits, ok
+DROP EXTENSION hstore | CREATE TABLE zz (a hstore) | waits, ERR 42704 referenced type was concurrently dropped
+CREATE TABLE zz (a hstore) | DROP EXTENSION hstore | waits, ERR 2BP01 cannot drop extension hstore because other objects depend on it
+DROP FOREIGN DATA WRAPPER fw CASCADE | CREATE FOREIGN TABLE zz (a int) SERVER sv | waits, ERR 42704 referenced foreign server was concurrently dropped
+CREATE FOREIGN TABLE zz (a int) SERVER sv | DROP FOREIGN DATA WRAPPER fw CASCADE | waits, ok

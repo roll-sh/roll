@@ -184,6 +184,7 @@ pub fn there(c: &Catalog, (class, oid): Row) -> bool {
         TSCONFIG | TSCONFIG_MAP => c.ts_configs.contains_key(&oid),
         COLLATION => c.collations.contains_key(&oid),
         TSDICT => c.ts_dicts.contains_key(&oid),
+        AM => c.access_methods.contains_key(&oid),
         OPERATOR => c.operators.contains_key(&oid),
         OPFAMILY => c.opfamilies.contains_key(&oid),
         OPCLASS => c.opclasses.contains_key(&oid),
