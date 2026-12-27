@@ -15,6 +15,11 @@
   letter-spacing: -0.025em;
 }
 
+/* Why it goes back less far than it's set to */
+.sv-shorter {
+  margin-bottom: 18px;
+}
+
 /* What it cost */
 .sv-cost > strong {
   display: block;
