@@ -26,14 +26,17 @@ const WAIT_S: u32 = 20;
 /// Output `--json` answers, from the end.
 const JSON_TAIL: usize = 256 << 10;
 /// What a sandbox made by `create` is given to live, unused.
-const DELETE_AFTER: &str = "7d";
+const DELETE_AFTER: &str = "3d";
+/// Idle minutes after which a `--temporary` one is deleted.
+const TEMPORARY: u64 = 30;
 
 /// What an agent that only has the command line needs to know.
 pub const HELP: &str = "\
 Once: `roll sandbox run --get dist -- npm run build` makes a sandbox, sends this folder, runs the
 command, brings the results back and deletes the sandbox.
 A whole task: make one with `create`, use it with `run --in` and `exec`, then `rm` it.
-A sandbox sleeps when nothing goes on and is deleted after 7 days without use (--keep: never), but it
+For one sitting: `create --temporary` makes one that's deleted after 30 idle minutes.
+Any other sleeps when nothing goes on and is deleted after 3 days without use (--keep: never), but it
 costs money while it's awake: delete yours as soon as its work is done.";
 
 #[derive(clap::Args)]
@@ -77,7 +80,7 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Make a sandbox that stays until nobody has used it for 7 days (--keep: for good).
+    /// Make a sandbox that stays until nobody has used it for 3 days (--temporary: 30 idle minutes; --keep: for good).
     Create {
         name: Option<String>,
         #[arg(long)]
@@ -85,6 +88,9 @@ enum Cmd {
         /// Delete it once nobody has used it this long: `12h`, `3d`.
         #[arg(long, default_value = DELETE_AFTER, conflicts_with = "keep")]
         delete_after: String,
+        /// Delete it once nothing has gone on there for 30 minutes (or --sleep-after), instead of putting it to sleep.
+        #[arg(long, conflicts_with_all = ["keep", "delete_after"])]
+        temporary: bool,
         /// Keep it until someone deletes it.
         #[arg(long)]
         keep: bool,
@@ -572,18 +578,23 @@ pub async fn run(api: &Api, json_out: bool, a: Sandbox) -> anyhow::Result<()> {
             }
             exit(run["exit_code"].as_i64().unwrap_or(1))
         }
-        Cmd::Create { name, size, delete_after, keep, sleep_after } => {
+        Cmd::Create { name, size, delete_after, temporary, keep, sleep_after } => {
             let mut body = Map::new();
             for (k, v) in [("name", name), ("size", size)] {
                 if let Some(v) = v {
                     body.insert(k.into(), json!(v));
                 }
             }
-            if !keep {
-                body.insert("temporary".into(), json!({ "idle_hours": seconds(&delete_after)?.div_ceil(3600) }));
-            }
-            if let Some(t) = sleep_after {
-                body.insert("idle_minutes".into(), json!(seconds(&t)?.div_ceil(60)));
+            let idle = sleep_after.map(|t| anyhow::Ok(u64::from(seconds(&t)?.div_ceil(60)))).transpose()?;
+            if temporary {
+                body.insert("temporary".into(), json!({ "idle_minutes": idle.unwrap_or(TEMPORARY) }));
+            } else {
+                if !keep {
+                    body.insert("temporary".into(), json!({ "idle_hours": seconds(&delete_after)?.div_ceil(3600) }));
+                }
+                if let Some(m) = idle {
+                    body.insert("idle_minutes".into(), json!(m));
+                }
             }
             let made = b.create(Value::Object(body)).await?;
             if json_out {
@@ -591,6 +602,10 @@ pub async fn run(api: &Api, json_out: bool, a: Sandbox) -> anyhow::Result<()> {
             }
             let (name, id) = (s(&made["name"]), s(&made["id"]));
             println!("{name} is up ({id})");
+            if temporary {
+                println!("it's deleted after {} idle minutes (`roll sandbox keep {name}` keeps it); `roll sandbox rm {name}` when you're done", idle.unwrap_or(TEMPORARY));
+                return Ok(());
+            }
             if let Some(m) = made["idle_minutes"].as_u64() {
                 println!("it sleeps after {m} minutes with nothing going on, and wakes for the next command");
             }

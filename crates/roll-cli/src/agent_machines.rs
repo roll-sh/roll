@@ -50,9 +50,12 @@ enum Cmd {
     },
 }
 
-/// `--expires` as the API takes it: `{"idle_hours": N}` or `{"at": <unix ms>}`.
+/// `--expires` as the API takes it: `{"idle_minutes": N}`, `{"idle_hours": N}` or `{"at": <unix ms>}`.
 fn lifetime(s: &str) -> anyhow::Result<Value> {
     let s = s.trim();
+    if let Some(n) = s.strip_suffix('m').and_then(|n| n.parse::<u32>().ok()) {
+        return Ok(json!({ "idle_minutes": n }));
+    }
     if let Some(n) = s.strip_suffix('h').and_then(|n| n.parse::<u32>().ok()) {
         return Ok(json!({ "idle_hours": n }));
     }
@@ -62,7 +65,7 @@ fn lifetime(s: &str) -> anyhow::Result<Value> {
     let at = chrono::DateTime::parse_from_rfc3339(s)
         .map(|t| t.timestamp_millis())
         .or_else(|_| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc().timestamp_millis()))
-        .with_context(|| format!("--expires {s:?}: say `24h`, `3d`, or a time like 2026-12-24T18:00:00Z"))?;
+        .with_context(|| format!("--expires {s:?}: say `30m` (a sandbox), `24h`, `3d`, or a time like 2026-12-24T18:00:00Z"))?;
     Ok(json!({ "at": at }))
 }
 
@@ -212,6 +215,7 @@ mod tests {
 
     #[test]
     fn expires_reads_hours_days_and_times() {
+        assert_eq!(lifetime("30m").unwrap(), json!({ "idle_minutes": 30 }));
         assert_eq!(lifetime("24h").unwrap(), json!({ "idle_hours": 24 }));
         assert_eq!(lifetime("3d").unwrap(), json!({ "idle_hours": 72 }));
         assert_eq!(lifetime("2026-12-24T18:00:00Z").unwrap(), json!({ "at": 1_798_135_200_000i64 }));

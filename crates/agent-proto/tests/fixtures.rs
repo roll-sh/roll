@@ -1614,7 +1614,7 @@ fn asleep() -> Vec<Machine> {
     vec![
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Idle)), ..machine() },
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Owner)), appearance: MachineAppearance { role: Some(MachineRole::Custom("eval box".into())), ..MachineAppearance::default() }, temporary: Some(Temporary { lifetime: MachineLifetime::At(T + 3_600_000), expires_at: T + 3_600_000, waiting: None }), ..machine() },
-        Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None).map(|s| SandboxInfo { local: true, ..s }), ..machine() },
+        Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None).map(|s| SandboxInfo { local: true, ..s }), temporary: Some(Temporary { lifetime: MachineLifetime::IdleMinutes(30), expires_at: T + 1_800_000, waiting: None }), ..machine() },
         Machine { sandbox: Some(SandboxInfo { local: false, size: "vm".into(), tier: SandboxTier::Vm, status: SandboxStatus::Running, hourly: Some(vm), stopped_reason: None, disk: None, preview: None, public_ports: Vec::new() }), ..machine() },
     ]
 }

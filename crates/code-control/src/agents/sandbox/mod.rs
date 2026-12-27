@@ -231,6 +231,8 @@ pub struct SandboxConfig {
     /// A running sandbox whose machine did nothing for this long goes to sleep (is stopped until
     /// a command wakes it); zero keeps sandboxes up.
     pub idle_stop: Duration,
+    /// A minute of a lifetime in idle minutes (tests shorten it).
+    pub minute: Duration,
     /// A thread that shows nothing for this long (no record, no output, next to no CPU) no longer
     /// keeps its sandbox up; zero: it always does.
     pub stuck_stop: Duration,
@@ -275,6 +277,7 @@ impl Default for SandboxConfig {
             sweep_every: Duration::from_secs(10 * 60),
             api_url: None,
             idle_stop: Duration::from_secs(30 * 60),
+            minute: Duration::from_secs(60),
             stuck_stop: Duration::from_secs(2 * 3600),
             wake_timeout: Duration::from_secs(180),
         }
