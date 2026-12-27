@@ -81,7 +81,8 @@ async fn a_request_through_any_node_runs_on_the_databases_owner() {
     // A node that leaves hands its databases over with everything it acknowledged.
     tokio::time::timeout(Duration::from_secs(20), cluster_a.drain(Duration::from_secs(10))).await.unwrap();
     for (id, token) in &databases {
-        assert_eq!(b.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], 3);
+        let said = b.data(token, "SELECT COUNT(*) FROM t").await;
+        assert_eq!(said.1["results"][0]["rows"][0][0], 3, "{said:?}");
         assert!(b.sqlite.engine.is_open(id));
     }
 }

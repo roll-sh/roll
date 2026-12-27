@@ -2,7 +2,7 @@
 
 use bytes::{Bytes, BytesMut};
 use mysql_proto::compress::{self, Algorithm};
-use mysql_proto::{Error, Packets, Writer};
+use mysql_proto::{Error, MAX_PAYLOAD, Packets, Writer};
 use crate::node::Tenure;
 use crate::peers::Counted;
 use budget::Full;
@@ -48,6 +48,8 @@ pub(crate) struct Input {
     pub share: Option<Counted>,
     /// The length of the command that runs: counted until [`Input::restart`], or until the next is read.
     pub taken: usize,
+    /// The same of the command that runs, while others are read for it: the pieces of a file.
+    pub runs: usize,
     /// The size of the buffer that `raw` is a part of, and of that `plain` is: what was taken from
     /// their fronts is there until all of it goes.
     whole: [usize; 2],
@@ -93,7 +95,7 @@ impl Input {
 
     /// Count the buffers and `more`, unless they are small: every connection may have small ones.
     fn count(&mut self, more: usize) -> Result<(), Broken> {
-        let n = self.raw.capacity() + self.plain.capacity() + self.packets.held() + self.taken + more;
+        let n = self.raw.capacity() + self.plain.capacity() + self.packets.held() + self.taken + self.runs + more;
         // Every awake connection has room for one read.
         self.share.as_mut().map_or(Ok(()), |s| s.set(if n <= READ + 4096 { 0 } else { n })).map_err(Broken::Full)
     }
@@ -114,13 +116,22 @@ impl Input {
             }
             self.tidy();
             let whole = self.whole[1];
+            // For a moment the parts of a payload over 16 MB are there twice.
+            let larger = self.packets.larger(&self.plain);
+            if larger > 0 {
+                self.count(larger)?;
+            }
             if let Some(mut payload) = self.packets.next(&mut self.plain, max).map_err(Broken::Protocol)? {
-                if payload.len() < whole / 2 {
+                // One of several packets was put together in a buffer of its own.
+                let mut size = payload.len();
+                if size < whole / 2 {
                     // Else a few bytes would hold all that came with them.
                     payload = Bytes::copy_from_slice(&payload);
+                } else if size > KEEP && size < MAX_PAYLOAD {
+                    size = whole.max(size);
                 }
                 self.tidy();
-                self.taken = payload.len();
+                self.taken = size;
                 // It is here already, and what held it was counted.
                 let _ = self.count(0);
                 return Ok(payload);
@@ -139,10 +150,16 @@ impl Input {
         }
     }
 
+    /// The payload read last is a command, which runs from now on. (Long data's own packet as well: it is
+    /// copied into its parameter, and let go at the next [`Input::restart`].)
+    pub fn run(&mut self) {
+        self.runs = std::mem::take(&mut self.taken);
+    }
+
     /// A new command begins: numbers start again. (Not the frames', if it came in the last one's frame.)
     pub fn restart(&mut self) {
         self.packets.seq = 0;
-        self.taken = 0;
+        (self.taken, self.runs) = (0, 0);
         if self.plain.is_empty() {
             self.frames = 0;
         }
@@ -263,7 +280,7 @@ impl Wire {
     pub fn new(io: Io, close: CancellationToken) -> Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
-            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, whole: [0; 2], came: 0 }),
+            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], came: 0 }),
             output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
         }
     }
