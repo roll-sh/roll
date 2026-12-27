@@ -1010,6 +1010,18 @@ impl Control {
     async fn query_session(self: &Arc<Self>, endpoint_id: &str, first: Option<&str>, sql: &str, as_: SqlAs, app: &str, db: &str, bound: Option<Bound>) -> Result<QueryOutput> {
         let ep = self.endpoint_or_404(endpoint_id)?;
         let project = self.project_or_404(&ep.project_id)?;
+        if !self.runs(&project.id) {
+            let q = crate::cluster::Sql { endpoint: ep.id, first: first.map(Into::into), sql: sql.into(), as_, app: app.into(), db: db.into(), bound };
+            return self.query_on_owner(&project.id, q).await;
+        }
+        self.query_here(endpoint_id, first, sql, as_, app, db, bound).await
+    }
+
+    /// [`Control::query_session`] on this node, which has the project or takes it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn query_here(self: &Arc<Self>, endpoint_id: &str, first: Option<&str>, sql: &str, as_: SqlAs, app: &str, db: &str, bound: Option<Bound>) -> Result<QueryOutput> {
+        let ep = self.endpoint_or_404(endpoint_id)?;
+        let project = self.project_or_404(&ep.project_id)?;
         let addr = self.ensure_running(endpoint_id).await?;
         self.connection_opened(endpoint_id);
         // Detached: the role made for a read-only query is dropped even if this request isn't
@@ -1489,7 +1501,7 @@ fn decoy_name_ok(role: &str) -> bool {
 
 /// One query's messages: as the owner, or (`read_only`) as a role made for it and dropped after.
 /// Who SQL on an endpoint runs as ([`Control::query`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SqlAs {
     /// A role made for the query whose one membership is `roll_reader` ([`crate::roles::READER_SQL`]:
     /// `USAGE` on the app's schemas, `SELECT` on what the database's owners own there), running
@@ -1592,7 +1604,7 @@ async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app
 }
 
 /// How much of an answer [`Control::query_bounded`] keeps, and for how long its SQL may run.
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bound {
     /// Rows kept, across its statements.
@@ -1968,7 +1980,7 @@ fn pg_error_text(e: &tokio_postgres::Error) -> String {
     }
 }
 
-#[derive(Default, serde::Serialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
@@ -1977,7 +1989,7 @@ pub struct QueryResult {
 
 /// What SQL on an endpoint answered ([`Control::query_tagged`]): each statement's result, and
 /// what roll did to the database before it ran.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct QueryOutput {
     pub results: Vec<QueryResult>,
     pub notices: Vec<String>,

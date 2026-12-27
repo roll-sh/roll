@@ -488,8 +488,8 @@ is owned.
   stores one under its SHA-256, and `crates/rolld/src/pg-engine.json` names the one a rolld runs, so an
   engine changes by a commit and rolld's builds don't wait for it.
 - **Not there yet**: replicas, the pooled URL, structure-only branches, decoy roles, versions other
-  than 18, one log for all of a node's databases (each pays its own PUTs), and roll's own SQL from
-  another product on a node that doesn't own the project (it answers 503).
+  than 18, one log for all of a node's databases (each pays its own PUTs), and branches another
+  product makes in process (roll previews') on a node that doesn't own the project (503).
 
 ## Postgres computes' networks
 

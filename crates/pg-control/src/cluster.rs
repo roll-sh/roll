@@ -7,6 +7,8 @@
 //! - **HTTP**: `/v1/projects/{id}/…` and `/v1/endpoints/{id}/…` run on the owner ([`route`]).
 //! - **Connections** reaching another node are spliced to the owner's proxy over roll-edge's
 //!   signed hop (product `pg`; [`crate::control::ProxyRouter`]).
+//! - **SQL other products run in process** (roll secrets' links, search connectors) goes to the
+//!   owner too ([`internal_router`]).
 //! - **Computes** ([`crate::engine`]) hold a guard of their project's lease while they run
 //!   ([`Control::reside`]): a handoff stops them first, whole, and a lease that's lost ends them
 //!   at once. Storage fences what leases can't (`pg_remote`: opening a branch's data refuses
@@ -16,14 +18,19 @@
 //!
 //! Only on the engine: PostgreSQL in Docker keeps its data on its node's disk.
 
-use crate::control::{Control, ControlError, Result};
+use crate::control::{Bound, Control, ControlError, QueryOutput, Result, SqlAs};
 use crate::store::{Endpoint, EndpointState};
+use anyhow::Context;
+use axum::body::Body;
 use axum::extract::{Request, State};
+use axum::http::{StatusCode, header::CONTENT_TYPE};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use futures::future::BoxFuture;
 use pg_proxy::{Io, Located};
-use roll_cluster::{Cluster, Guard, Ownership, Route};
+use roll_cluster::{Cluster, Forwarded, Guard, Ownership, Route};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -58,6 +65,38 @@ pub(crate) struct Fleet {
     joined: OnceLock<(Arc<Cluster>, Connector)>,
     /// The computes running here, by project, each project with a task holding its guard.
     residents: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+/// SQL for a project's owner ([`Control::query_on_owner`]).
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Sql {
+    pub endpoint: String,
+    pub first: Option<String>,
+    pub sql: String,
+    #[serde(rename = "as")]
+    pub as_: SqlAs,
+    pub app: String,
+    pub db: String,
+    pub bound: Option<Bound>,
+}
+
+const SQL: &str = "/internal/postgres/sql";
+/// The most an owner's answer to it takes.
+const MAX_ANSWER: usize = 64 << 20;
+
+/// What other nodes of the cluster ask this one: only a request one of them signed.
+pub fn internal_router(control: Arc<Control>) -> axum::Router {
+    let Some(cluster) = control.cluster().cloned() else { return axum::Router::new() };
+    async fn sql(State(c): State<Arc<Control>>, from: Option<Extension<Forwarded>>, Json(q): Json<Sql>) -> Response {
+        match from {
+            Some(_) => c.answer(q).await,
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+    axum::Router::new()
+        .route(SQL, axum::routing::post(sql))
+        .layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::accept_forwarded))
+        .with_state(control)
 }
 
 /// How long a project's lease stays with its node after its last use.
@@ -142,6 +181,41 @@ impl Control {
             }
         }
         Ok(())
+    }
+
+    /// SQL another product of this node runs in process ([`Control::query_tagged`] and the like),
+    /// on a project that isn't here: on its owner, over the internal API.
+    pub(crate) async fn query_on_owner(self: &Arc<Self>, project_id: &str, q: Sql) -> Result<QueryOutput> {
+        let cluster = self.cluster().cloned().context("no cluster")?;
+        let body = serde_json::to_vec(&q).map_err(anyhow::Error::from)?;
+        let req = Request::post(SQL).header(CONTENT_TYPE, "application/json").body(Body::from(body)).map_err(anyhow::Error::from)?;
+        let here = self.clone();
+        let resp = cluster.dispatch_waiting(&key(project_id), req, move |_| here.answer(q)).await;
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.context("reading the owner's answer")?;
+        if status.is_success() {
+            return Ok(serde_json::from_slice(&body).context("the owner's answer")?);
+        }
+        let said = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| Some(v.get("error")?.as_str()?.to_string()));
+        let said = said.unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+        Err(match status {
+            StatusCode::NOT_FOUND => ControlError::NotFound(said.trim_end_matches(" not found").into()),
+            StatusCode::BAD_REQUEST => ControlError::Invalid(said),
+            StatusCode::CONFLICT => ControlError::Conflict(said),
+            StatusCode::FORBIDDEN => ControlError::Forbidden(said),
+            StatusCode::SERVICE_UNAVAILABLE => ControlError::Elsewhere(said),
+            _ => ControlError::Internal(anyhow::anyhow!("{status}: {said}")),
+        })
+    }
+
+    /// (Boxed: SQL as a branch's own role makes the role first, with SQL.)
+    fn answer(self: Arc<Self>, q: Sql) -> BoxFuture<'static, Response> {
+        Box::pin(async move {
+            match self.query_here(&q.endpoint, q.first.as_deref(), &q.sql, q.as_, &q.app, &q.db, q.bound).await {
+                Ok(out) => Json(out).into_response(),
+                Err(e) => e.into_response(),
+            }
+        })
     }
 
     /// Whether this node does the cluster's one-off work `name` (always, on its own).

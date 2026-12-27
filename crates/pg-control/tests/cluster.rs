@@ -6,7 +6,8 @@
 //! - a drained node hands its projects over with every acknowledged commit;
 //! - so does one that died or lost its lease, and it can't write any more.
 
-use pg_control::{Config, Control, api, reconciler};
+use pg_control::control::ControlError;
+use pg_control::{Config, Control, SqlAs, api, reconciler};
 use pg_control::store::{Endpoint, EndpointState, Project};
 use pg_proxy::{Proxy, ProxyConfig};
 use pg_storage::StorageConfig;
@@ -103,6 +104,7 @@ impl Fleet {
             }),
         );
         let router = api::router(control.clone())
+            .merge(pg_control::cluster::internal_router(control.clone()))
             .merge(roll_edge::splice::router(signer, handlers))
             .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded));
         let tasks = vec![
@@ -180,6 +182,11 @@ async fn every_node_reaches_the_owner() {
         let (status, answer) = f.query(i, &ep.id, "SELECT count(*) FROM t").await;
         assert_eq!((status, answer["results"][0]["rows"][0][0].as_str()), (200, Some((i + 2).to_string().as_str())), "{answer}");
         assert_eq!(n.control.driver.engine().unwrap().ports(&ep.id).is_some(), i == owner, "it runs on its owner only");
+        // SQL another product of the node runs in process.
+        let r = n.control.query(&ep.id, "SELECT count(*) FROM t", SqlAs::Internal).await.unwrap();
+        assert_eq!(r[0].rows[0][0].as_deref(), Some((i + 2).to_string().as_str()));
+        let e = n.control.query(&ep.id, "SELECT nothing", SqlAs::Internal).await.err().unwrap();
+        assert!(matches!(&e, ControlError::Invalid(m) if m.starts_with("42703:")), "{e}");
         // Every node's loop leaves it alone but its owner's.
         reconciler::scale(&n.control, &mut Default::default()).await.unwrap();
     }

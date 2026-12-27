@@ -1544,6 +1544,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(s) = splice {
         router = router.merge(s);
     }
+    if let Some(p) = &postgres {
+        router = router.merge(pg_control::cluster::internal_router(p.control.clone()));
+    }
     if let Some(r) = &redis {
         router = r.internal(router);
     }
