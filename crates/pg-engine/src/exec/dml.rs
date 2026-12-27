@@ -1203,15 +1203,24 @@ pub(crate) fn row_tid(t: &Table, key: &[u8], ctx: &ExecCtx) -> (u32, u16) {
 /// as the key's type compares: for the index key format 5 upgrade
 /// (`Engine::check_partition_order`), as `parent`'s owner, whose expressions its key is.
 pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> Result<u64> {
-    let Some(level) = crate::sql::binder::Binder::new(ctx, Vec::new()).partition_level_in(leaf, parent)? else {
+    let start = index_prefix(leaf.oid, 0);
+    let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+    misplaced_among(rows.map(|r| r.map(|r| r.1)), None, leaf, parent, ctx)
+}
+
+/// How many of `rows`, stored ones of partition `leaf`, are outside its bounds in `parent`, as catalog `cat` (None: the statement's) has them.
+pub(crate) fn misplaced_among(rows: impl Iterator<Item = Result<bytes::Bytes>>, cat: Option<Arc<crate::catalog::Catalog>>, leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> Result<u64> {
+    let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+    if let Some(cat) = cat {
+        b.cat = cat;
+    }
+    let Some(level) = b.partition_level_in(leaf, parent)? else {
         return Ok(0);
     };
-    let start = index_prefix(leaf.oid, 0);
     let mut n = 0;
-    let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
     for r in rows {
         ctx.check()?;
-        let row = decode_table_row(leaf, &r?.1)?;
+        let row = decode_table_row(leaf, &r?)?;
         let fits = crate::sql::binder::partition::check_levels(std::slice::from_ref(&level), &mut |key| {
             key.iter().map(|e| crate::sql::expr::eval(e, &row, ctx)).collect()
         })?;
