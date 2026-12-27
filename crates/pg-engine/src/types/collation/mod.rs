@@ -677,6 +677,11 @@ pub fn identity(d: &CollationDef) -> String {
     if d.oid < crate::catalog::FIRST_USER_OID { d.name.clone() } else { format!("\0{}", d.oid) }
 }
 
+/// `identity` of a user's collation, by its oid.
+pub(crate) fn identity_of(oid: u32) -> String {
+    format!("\0{oid}")
+}
+
 pub(crate) fn identity_oid(id: &str) -> Option<u32> {
     id.strip_prefix('\0')?.parse().ok()
 }

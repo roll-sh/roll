@@ -110,6 +110,21 @@ pub(super) fn partkey_columns(columns: &[crate::catalog::IndexColumn]) -> Vec<(u
     columns.iter().filter_map(of).collect()
 }
 
+/// The collation `e` derives over `t`'s row (exprCollation), and whether a COLLATE in it says so: that goes before a column's, and a
+/// column's own before the default one.
+fn bound_collation(t: &Table, e: &Expr) -> (Option<String>, bool) {
+    match e {
+        Expr::Collate(_, name, _) => (Some(name.clone()), true),
+        Expr::Col(i, ty) if ty.collatable() => (t.columns.get(*i).and_then(|c| c.collation.clone()).or_else(|| ty.default_collation().map(str::to_string)), false),
+        e if !e.ty().collatable() => (None, false),
+        e => {
+            let below: Vec<_> = e.children().into_iter().map(|c| bound_collation(t, c)).filter(|c| c.0.is_some()).collect();
+            let own = |c: &&(Option<String>, bool)| c.0.as_deref() != Some("default");
+            below.iter().find(|c| c.1).or_else(|| below.iter().find(own)).cloned().unwrap_or_default()
+        }
+    }
+}
+
 impl Ddl<'_, '_> {
     /// PARTITION BY: the key of a new partitioned table (ComputePartitionAttrs).
     pub(super) fn partition_spec(
@@ -248,9 +263,16 @@ impl Ddl<'_, '_> {
                                 "cannot use constant expression as partition key",
                             ));
                         }
+                        let def = self.store_at(Place::Key(&ta), x)?;
+                        let own = bound_collation(&ta, &e).0.unwrap_or_else(|| "default".into());
+                        let said = crate::catalog::partition::expression_collation(&ta, &def);
+                        // (Written down where the text says another; for a hash, which older builds' tables have under the default one.)
+                        if collation.is_none() && e.ty().collatable() && (own != said || strategy == PartStrategy::Hash && own != "default") {
+                            collation = Some(own);
+                        }
                         PartKeyCol {
                             col: None,
-                            expr: Some(self.store_at(Place::Key(&ta), x)?),
+                            expr: Some(def),
                             ty: e.ty(),
                             collation,
                             opclass,

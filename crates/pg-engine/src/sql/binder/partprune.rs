@@ -382,7 +382,11 @@ fn comparable(v: &Value, key_ty: &DataType) -> bool {
 /// The key's collation is the clause's (PartCollMatchesExprColl), byte-order ones alike.
 fn coll_matches(clause: Option<&std::sync::Arc<crate::types::collation::Collation>>, key: Option<&std::sync::Arc<crate::types::collation::Collation>>) -> bool {
     let norm = |c: Option<&std::sync::Arc<crate::types::collation::Collation>>| {
-        c.filter(|c| crate::catalog::partition::comparator_fn(c).is_none()).and_then(|c| c.order_oid())
+        // (A function's stand-in says the collation it runs under: `comparator_under`.)
+        c.and_then(|c| match crate::catalog::partition::comparator_fn(c) {
+            Some(_) => Some(c.oid).filter(|o| *o != 0),
+            None => c.order_oid(),
+        })
     };
     norm(clause) == norm(key)
 }
@@ -605,13 +609,7 @@ impl Gen<'_> {
             return true;
         };
         let key = self.l.parent.partkey.as_ref().and_then(|p| p.cols.get(k));
-        let key_coll = key.and_then(|c| {
-            c.collation.clone().or_else(|| {
-                c.col
-                    .and_then(|i| self.l.parent.columns.get(i))
-                    .and_then(|col| col.collation.clone())
-            })
-        });
+        let key_coll = key.map(|c| crate::catalog::partition::key_collation(&self.l.parent, c));
         key_coll.as_deref().unwrap_or("default") == name
     }
 
