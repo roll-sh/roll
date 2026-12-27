@@ -240,10 +240,9 @@ answered differently. A fifth of the conditions on texts are LIKE, mostly ranges
   3  1140 is missing or comes before another error
   2  known: a DELETE of two tables, a trigger's cascade that takes rows of the statement (docs/mysql, "Better on purpose")
 
-Words in the languages' collations (random/words.rs), the same engine: 16,086 statements over 100 collations, 1,891 of them writes; 12,010
-answered rows, 251,279 in all. 38 differ, 20 more aren't counted. No index disagreed with its table.
-
- 38  FIND_IN_SET finds '' where the list has ' ', in the collations that otherwise don't count spaces at the end
+Words in the languages' collations (random/words.rs), engine of ab2a4f80c0: 25,236 statements over 103 collations, Japanese and Chinese among
+them, 3,104 of them writes; 18,571 answered rows, 383,867 in all. 31 aren't counted, as MySQL answers them differently itself. No index disagreed
+with its table. One differs: FIND_IN_SET('čCs', ',ccs') in utf8mb3_hungarian_ci is 0 there and 2 here.
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
@@ -257,6 +256,11 @@ Known, and left as they are (whoever finds them again needn't report them):
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
   - NULLIF(f(), x) calls f twice there when the two differ, once here.
+  - A range over an index of a column's first characters, in a collation that tells accents or case apart: MySQL misses rows with the index
+    ('az' for a > 'áb' with KEY (a(1))), ours answers as MySQL does without it.
+  - A Japanese text that begins with one of the marks ー ゝ ゞ ヽ ヾ: MySQL takes the text's last character for the one before the mark.
+  - Warning 4096 for a separator too many in a date (a space at the end) is missing here; the value is the same.
+  - DELETE c, p with a trigger on c that updates p: MySQL's 1442 hangs on which table it reads first, ours always says it.
 ```
 
 | script | right | of | wrong columns only |
