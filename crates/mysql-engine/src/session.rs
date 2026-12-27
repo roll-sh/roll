@@ -8,7 +8,7 @@ use crate::engine::Engine;
 use crate::exec;
 use crate::error::{from_parser, from_parser_in, from_store};
 use crate::bind::Grown;
-use crate::kept::{ENTRY, Kept, UserVars, parse};
+use crate::kept::{ENTRY, Kept, LONG, UserVars, parse_shared};
 use crate::listed::Among;
 use crate::names::{Held, Mode, Name};
 use crate::processes::{Busy, Process, Running};
@@ -17,6 +17,7 @@ use crate::table_locks::TableLocks;
 use crate::temporary::Temporary;
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
+use bytes::Bytes;
 use mysql_parser::ast;
 use kv_store::{InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
 use mysql_types::error::{Level, Warning};
@@ -69,7 +70,7 @@ pub struct Session {
     /// The running statement's names, as its rights were asked about.
     pub(crate) named: crate::access::named::Named,
     /// The running statement's text, and where it stood in the client's.
-    pub(crate) text: (Vec<u8>, u32),
+    pub(crate) text: (Bytes, u32),
     /// What the names in it have made of it.
     pub(crate) grown: Grown,
     tally: Arc<Tally>,
@@ -224,11 +225,14 @@ impl Session {
     /// stays done). Dropping the future cancels the statement and rolls it back.
     pub async fn execute(&mut self, sql: &[u8], sink: &mut dyn Sink) -> Result<()> {
         let _busy = self.begin_command("Query", sql)?;
-        let sql = self.statement_text(sql);
+        // The one copy of it: what is long in the statements are parts of this.
+        let mut copy = Kept::new(self.engine.room.clone());
+        copy.set(if sql.len() > LONG { sql.len() } else { 0 }).inspect_err(|e| self.note(e))?;
+        let sql = Bytes::from(self.statement_text(sql).into_owned());
         let mut at = 0;
         let mut tree = Kept::new(self.engine.room.clone());
         loop {
-            let parsed = parse(&sql[at..], &self.parser(), &mut tree);
+            let parsed = parse_shared(&sql.slice(at..), &self.parser(), &mut tree);
             let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| self.note(e))?;
             let height = parsed.height;
             if parsed.params > 0 {
@@ -239,9 +243,9 @@ impl Session {
                 let near: String = String::from_utf8_lossy(rest).chars().take(80).collect();
                 return Err(Error::new(1064, format!("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{near}' at line 1")));
             }
-            let text = parsed.statement.span.of(&sql[at..]);
+            let text = sql.slice_ref(parsed.statement.span.of(&sql[at..]));
             if at > 0 || parsed.next.is_some() {
-                self.me.statement(text);
+                self.me.statement(&text);
             }
             let next = parsed.next;
             let run = async { let parsed = parsed; self.run(&parsed.statement, text, &[], next.is_some(), sink).await };
@@ -328,9 +332,11 @@ impl Session {
             return Err(Error::new(1210, format!("Incorrect arguments to {by}")));
         }
         let text = s.text.clone();
-        let text = text.as_bytes();
+        let mut copy = Kept::new(self.engine.room.clone());
+        copy.set(if text.len() > LONG { text.len() } else { 0 })?;
+        let text = Bytes::copy_from_slice(text.as_bytes());
         let mut tree = Kept::new(self.engine.room.clone());
-        let parsed = parse(text, &self.parser(), &mut tree).map_err(from_parser)?;
+        let parsed = parse_shared(&text, &self.parser(), &mut tree).map_err(from_parser)?;
         let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
         owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await

@@ -219,7 +219,10 @@ impl<E: Engine> Node<E> {
             if !matches!(next, Next::Go) {
                 return Box::pin(conn.over(next)).await;
             }
-            next = match conn.idle().await {
+            conn.entry.handle.idle(Some(conn.used));
+            let came = conn.idle().await;
+            conn.entry.handle.idle(None);
+            next = match came {
                 Next::Go => Box::pin(conn.command()).await,
                 over => over,
             };

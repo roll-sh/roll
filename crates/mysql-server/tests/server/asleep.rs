@@ -372,6 +372,38 @@ async fn a_database_that_is_lost_is_let_go_at_once_and_nothing_written() {
     }
 }
 
+/// While a database is being handed over, everybody who wants it waits for those who hold something. A
+/// client that says nothing holds them up for less long than one that works.
+#[tokio::test]
+async fn a_silent_transaction_holds_a_move_up_for_less_long() {
+    let s = server(Config { grace: Duration::from_secs(20), idle_grace: Duration::from_millis(600), ..quick() }, None).await;
+    let owner = Until::default();
+    s.node.set_owner(Arc::new(owner.clone()));
+    let (mut silent, mut works, mut runs) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    silent.query("begin").await.unwrap();
+    works.query("begin").await.unwrap();
+    // It was silent before: that isn't held against it.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    runs.command(b"\x03sleep 1800").await;
+    let began = std::time::Instant::now();
+    owner.ending.cancel();
+    let working = async {
+        while began.elapsed() < Duration::from_millis(1500) {
+            works.query("select 5").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(works);
+    };
+    let silent = async {
+        assert_eq!(silent.recv().await, None);
+        began.elapsed()
+    };
+    let (silent, (), runs) = tokio::join!(silent, working, runs.recv());
+    assert!(silent > Duration::from_millis(500) && silent < Duration::from_millis(1400), "{silent:?}");
+    assert_eq!(runs.unwrap()[0], 0, "the statement ends well");
+    until("it is unloaded", || s.node.loaded() == 0).await;
+}
+
 /// Another node may have newer commits: nothing more is said of the database, not even the end of what
 /// was begun, and the client is sent away.
 #[tokio::test]
