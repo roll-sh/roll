@@ -49898,6 +49898,31 @@ a key WITHOUT OVERLAPS is a key to `any_key_column`; pg_trigger_depth() counts t
 tests/fk_actions.rs (random load: sums, references, indexes). tools/damaged-tables.sql finds what was damaged (`stale`, `orphans`): the lost values are
 still in the index.
 
+**Parse and Bind of the extended protocol lock** (B4, 2026-12-27; session/mod.rs `parse_message_inner`, `bind_inner`). Only the Execute did: a
+migration that committed between a client's Parse and its Execute gave it 0A000 or 42P01, where in 18.6 the migration waits. As 18.6 now: a Parse
+starts the transaction and locks what the statement names (`hold_named`; EXPLAIN's, DECLARE's and CREATE TABLE AS's query too, `analyzed`), and reads
+the statement again if a wait let in another catalog; a Bind locks the names, refuses a changed result type, plans, and locks the plan's relations
+(`hold_plan`); the Execute runs that plan (`Portal::planned`) and locks only if the catalog has moved since. All held to the Sync, in a block to its
+end; an error lets go. So a client that sends Parse and Flush and then sleeps holds up a migration, as in 18.6: idle_in_transaction_session_timeout doesn't
+end it there (the session is active until the Sync), transaction_timeout does; lock_timeout is the migration's protection. It costs nothing: `lock_free`
+takes the locks that are free without a statement of its own, and the Execute saves what the Bind does. Planning happens at the Bind: what it raises
+comes there, and pg_stat_statements' planning time is taken there.
+SQL's EXECUTE, EXPLAIN EXECUTE, CREATE TABLE AS EXECUTE: `prepared_args` locks what the kept statement names before it is looked at again, and keeps the
+snapshot from before that wait (`utility_snapshot`), as 18.6: rows committed while it waited aren't seen. **A statement whose analysis fails waits for
+the relations its text names (`perms::lock_written`) and is analyzed again if that let in another catalog**: what is wrong with it may be a change
+another transaction has only just made, or is about to undo. An INSERT keeps its indexes' locks to the end of the transaction, 18.6 gives them back (the
+table's lock blocks the same). Still at the Execute: check_perms (18.6: at the Bind, in ExecutorStart).
+A SELECT reads by its Bind's snapshot (`Portal::snapshot`, `TxnState::{bind_snapshot, read_bound}`), what writes by its Execute's, as PortalStart and
+PortalRun do; the transaction keeps such a snapshot pinned while later statements read by newer ones (`bound_pins`), until no portal waits.
+While one waits, its own transaction's DDL on its tables is refused (`SessionState::bound_rels`, CheckTableNotInUse). **A plan bound before its own
+transaction changed the catalog is made again at the Execute (`Perms::own_since`): `Perms::current` doesn't see that**, and the old plan wrote past an
+index or a CHECK made in between. **Open: a
+portal still sees what its own transaction changed between its Bind and its Execute** (a named portal, another statement's Execute, then its own: 18.6
+shows the rows as they were at the Bind, for FOR UPDATE leaves out the ones changed; `b4/own.py`'s seven cases); a suspended one doesn't. Also open, older:
+in a rule's condition 18.6 numbers the alias of a table the action reads too (`s1.u u_1`), we print it without. After another session's
+REVOKE USAGE ON SCHEMA, an EXECUTE in a transaction that has used the table already is refused at once; 18.6 answers it until the transaction ends. Tests: ddl_scenarios/protocol.txt; tools/random-sessions, area
+`parsed` (origin/wip/a371).
+
 **A role in use and its DROP ROLE wait for each other** (a364-61, 2026-12-25). `BEGIN; ALTER TABLE t OWNER
 TO r`, DROP ROLE r in another session, COMMIT: both went through, and t belonged to nobody; the same for
 each kind of owner, ACLs, policies, default privileges, user mappings, settings, large objects, CREATE

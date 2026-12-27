@@ -865,6 +865,7 @@ impl crate::txn::TxnState {
             self.db.ssi.detach(self.id);
         }
         self._pin = None;
+        self.bound_run();
         self.xmin = None;
         self.cancel = Arc::new(AtomicBool::new(false));
         self.limits = Default::default();
