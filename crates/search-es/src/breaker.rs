@@ -364,10 +364,15 @@ impl Drop for Reservation {
 /// Runs `f` with the automata it builds (of wildcards, regular expressions and fuzzy words)
 /// charged to `budget`: what one takes to build before it's built, then its tables for as long
 /// as it's kept. A refusal is Elasticsearch's `circuit_breaking_exception`, whatever `f` made of
-/// the automaton it didn't get. Inside another call, the outer one charges and answers.
+/// the automaton it didn't get. Inside another call, the outer one charges and answers with it;
+/// this one only fails, so nothing made without room is run or kept in between.
 pub fn charging_automata<T>(budget: impl FnOnce() -> Arc<MemoryBudget>, f: impl FnOnce() -> T) -> crate::error::EsResult<T> {
     if room::is_open() {
-        return Ok(f());
+        let out = f();
+        if room::refused() {
+            return Err(crate::error::EsError::new(429, "circuit_breaking_exception", "[request] Data too large"));
+        }
+        return Ok(out);
     }
     let refused = Refusal::default();
     let out = room::within(Arc::new(AutomatonRoom { budget: budget(), refused: refused.clone() }), f);

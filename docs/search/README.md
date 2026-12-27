@@ -2124,9 +2124,7 @@ Working order (2026-12-17: what touches security first, then 2026-12-07's order;
   and the search of its indices as its cursor's pages are (the same for `read`, different for
   a role of raw action names); a stored result's owner (`security::resource_owner`) is one for
   every caller of roll's own scoped routes, as a scroll's was (scopes that submit async
-  searches would read each other's by id); the automata of a query's include and exclude
-  regular expressions are still intersected whole (`Dfa::intersection` and its
-  `universal_states`: bounded by the query's 400,000 states, slow on a long chain);
+  searches would read each other's by id);
 - a by-query that answers 403 for its `refresh` has written by then (review 1 of #2757; not
   compared with Elasticsearch);
 - **what the size ceiling's scale runs found** (gap 5; [benchmarks, "The scale runs"](../benchmarks/search.md#the-scale-runs-2026-12-07)):

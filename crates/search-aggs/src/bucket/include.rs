@@ -9,11 +9,11 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use search_codec::automaton::dfa::DEFAULT_WORK_LIMIT;
 use search_codec::automaton::regexp::{self, Node};
-use search_codec::automaton::{Automaton, Budget, Dfa, TooComplex, steps};
+use search_codec::automaton::{Automaton, Budget, Dfa, TooComplex, room, steps};
 use search_codec::points::encode;
 
 use crate::error::{AggError, Result};
@@ -24,8 +24,25 @@ use crate::xparser::{Token, XParser};
 
 const HASH_PARTITIONING_SEED: u32 = 31;
 
-/// The steps all regexes of one request may take to compile together, about a second.
+/// The steps all regexes of one request may take to compile together, about a second, however
+/// often one is tried.
 const STEPS: u64 = 200_000_000;
+
+/// The steps it takes to read a byte of a regex again.
+const READ: u64 = 16;
+
+/// The most a byte of a regex takes once it's read: a node in a list, whose old place is still
+/// held while it moves to one twice as large.
+const NODE_BYTES: usize = 3 * std::mem::size_of::<Node>();
+
+/// What the shards of a search share of one [`IncludeExclude`]'s regexes.
+#[derive(Debug, Default)]
+struct Compiled {
+    /// `include` minus `exclude` as one DFA, once a shard has asked for it.
+    automaton: Option<Result<Arc<Dfa>>>,
+    /// The steps left to compile them, once a shard has tried.
+    steps: Option<u64>,
+}
 
 /// A parsed `include` / `exclude`.
 #[derive(Clone, Debug)]
@@ -38,8 +55,8 @@ pub struct IncludeExclude {
     pub partition: Option<(i32, i32)>,
     /// How many regex-based ones the request holds ([`XParser::patterns`]).
     patterns: Arc<AtomicUsize>,
-    /// `include` minus `exclude` as one DFA (regex-based only), once a shard has asked for it.
-    automaton: Arc<OnceLock<Result<Arc<Dfa>>>>,
+    /// The regexes compiled (regex-based only).
+    compiled: Arc<Mutex<Compiled>>,
 }
 
 fn regexp_error(e: regexp::RegexpError) -> AggError {
@@ -49,11 +66,14 @@ fn regexp_error(e: regexp::RegexpError) -> AggError {
     }
 }
 
+fn too_long(n: usize) -> AggError {
+    regexp_error(TooComplex { states: n, transitions: n, limit: DEFAULT_WORK_LIMIT }.into())
+}
+
 fn parse_regexp(pattern: &str) -> Result<Node> {
     // At most as long as the states it may have.
-    let n = pattern.len();
-    if n > regexp::MAX_STATES {
-        return Err(regexp_error(TooComplex { states: n, transitions: n, limit: DEFAULT_WORK_LIMIT }.into()));
+    if pattern.len() > regexp::MAX_STATES {
+        return Err(too_long(pattern.len()));
     }
     regexp::parse(pattern, regexp::ALL, false).map_err(regexp_error)
 }
@@ -75,30 +95,54 @@ impl IncludeExclude {
             exclude_values: None,
             partition: None,
             patterns: p.patterns.clone(),
-            automaton: Arc::default(),
+            compiled: Arc::default(),
         }
     }
 
-    /// The DFA of the regexes, if there are any. The regexes of one request share the states and
-    /// the work one of them alone may take.
+    /// The DFA of the regexes, if there are any.
     fn automaton(&self) -> Result<Option<Arc<Dfa>>> {
         if !self.is_regex_based() {
             return Ok(None);
         }
-        let compile = || {
-            let mut expression = self.include.as_deref().map_or(Ok(Node::AnyString), parse_regexp)?;
-            if let Some(exclude) = &self.exclude {
-                expression = Node::Intersection(vec![expression, Node::Complement(Box::new(parse_regexp(exclude)?))]);
-            }
-            let sharing = self.patterns.load(Ordering::Relaxed).max(1);
-            let Budget { states, transitions, .. } = Budget::QUERY;
-            let budget = Budget { states: states / sharing, transitions: transitions / sharing, ..Budget::QUERY };
-            // Up to ten have Lucene's limit each.
-            let work_limit = DEFAULT_WORK_LIMIT / u32::try_from(sharing.div_ceil(10)).unwrap_or(u32::MAX);
-            let compiled = steps::within(STEPS / sharing as u64, || regexp::compile_node(&expression, false, work_limit, &budget));
-            compiled.map(Arc::new).map_err(regexp_error)
-        };
-        self.automaton.get_or_init(compile).clone().map(Some)
+        let mut kept = self.compiled.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(automaton) = &kept.automaton {
+            return automaton.clone().map(Some);
+        }
+        let automaton = self.compile(&mut kept.steps);
+        // Without room for it this shard fails, and the next one tries again with the steps left.
+        if !room::refused() {
+            kept.automaton = Some(automaton.clone());
+        }
+        automaton.map(Some)
+    }
+
+    /// Compiles the regexes, which are counted in the shard's [`room`]. Those of one request
+    /// share the states and the work one of them alone may take, and all tries the same `steps`.
+    fn compile(&self, steps: &mut Option<u64>) -> Result<Arc<Dfa>> {
+        let read: usize = [&self.include, &self.exclude].into_iter().flatten().map(String::len).sum();
+        let sharing = self.patterns.load(Ordering::Relaxed).max(1);
+        let steps = steps.get_or_insert(STEPS / sharing as u64);
+        if *steps == 0 {
+            return Err(too_long(read));
+        }
+        // What they're read into, held until they're compiled.
+        let mut nodes = room::current().map(|r| r.open());
+        if nodes.as_mut().is_some_and(|n| !n.hold(read * NODE_BYTES)) {
+            return Err(too_long(read));
+        }
+        let mut expression = self.include.as_deref().map_or(Ok(Node::AnyString), parse_regexp)?;
+        if let Some(exclude) = &self.exclude {
+            expression = Node::Intersection(vec![expression, Node::Complement(Box::new(parse_regexp(exclude)?))]);
+        }
+        let Budget { states, transitions, .. } = Budget::QUERY;
+        let budget = Budget { states: states / sharing, transitions: transitions / sharing, ..Budget::QUERY };
+        // Up to ten have Lucene's limit each.
+        let work_limit = DEFAULT_WORK_LIMIT / u32::try_from(sharing.div_ceil(10)).unwrap_or(u32::MAX);
+        let compiled = steps::within(steps, || regexp::compile_node(&expression, false, work_limit, &budget));
+        if room::refused() {
+            *steps = steps.saturating_sub(read as u64 * READ);
+        }
+        compiled.map(Arc::new).map_err(regexp_error)
     }
 
     /// `parseInclude` (the parser is on the value).
@@ -155,7 +199,7 @@ impl IncludeExclude {
                 if i.is_regex_based() && e.is_regex_based() {
                     i.patterns.fetch_sub(1, Ordering::Relaxed);
                 }
-                Ok(Some(IncludeExclude { exclude: e.exclude, exclude_values: e.exclude_values, automaton: Arc::default(), ..i }))
+                Ok(Some(IncludeExclude { exclude: e.exclude, exclude_values: e.exclude_values, compiled: Arc::default(), ..i }))
             }
         }
     }

@@ -39,6 +39,7 @@ use super::cp::CpDfa;
 use super::dfa::{Budget, Dfa, TooComplex};
 use super::nfa::{MAX_CP, Nfa, regexp_case_variants};
 use super::room::Meter;
+use super::steps::{self, MADE};
 
 /// Syntax flag: `&` intersection.
 pub const INTERSECTION: u32 = 0x0001;
@@ -665,6 +666,8 @@ fn check_size(nfa: &mut Nfa, cx: &Cx) -> Result<(), RegexpError> {
     let grown = bytes.saturating_sub(nfa.counted);
     nfa.counted = bytes;
     if nfa.len() > cx.budget.states || nfa.edges() > cx.budget.transitions || !cx.meter.borrow_mut().take(grown) {
+        // Determinizing takes these. It doesn't come to that, but they were made.
+        let _ = steps::take((nfa.len() + nfa.edges()) * MADE);
         return Err(too_large(nfa.len(), nfa.transition_count(), cx.limit));
     }
     Ok(())

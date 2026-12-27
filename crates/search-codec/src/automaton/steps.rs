@@ -12,23 +12,22 @@ use std::cell::Cell;
 pub(super) const MADE: usize = 16;
 /// What a member of a determinized state's set takes.
 pub(super) const MEMBER: usize = 2;
-/// How many comparisons of two ranges are one step.
-pub(super) const COMPARED: usize = 16;
 
 thread_local! {
     static LEFT: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// Runs `f`, whose automata (those built on this thread) take at most `steps` together.
-pub fn within<T>(steps: u64, f: impl FnOnce() -> T) -> T {
+/// Runs `f`, whose automata (those built on this thread) take at most `steps` together, and
+/// leaves in it what they didn't take.
+pub fn within<T>(steps: &mut u64, f: impl FnOnce() -> T) -> T {
     /// Puts back what was left before, also when `f` panics.
-    struct Before(Option<u64>);
-    impl Drop for Before {
+    struct Before<'a>(Option<u64>, &'a mut u64);
+    impl Drop for Before<'_> {
         fn drop(&mut self) {
-            LEFT.set(self.0);
+            *self.1 = LEFT.replace(self.0).unwrap_or(0);
         }
     }
-    let _before = Before(LEFT.replace(Some(steps)));
+    let _before = Before(LEFT.replace(Some(*steps)), steps);
     f()
 }
 
@@ -50,19 +49,24 @@ mod tests {
     #[test]
     fn automata_built_together_share_their_steps() {
         let build = || regexp::compile("(logs|metrics)-.*&~(.*-old)", regexp::ALL, false, DEFAULT_WORK_LIMIT);
-        let one = within(u64::MAX, || {
-            build().unwrap();
-            u64::MAX - LEFT.get().unwrap()
-        });
+        let mut left = u64::MAX;
+        within(&mut left, build).unwrap();
+        let one = u64::MAX - left;
         assert!(one > 0);
-        within(2 * one, || {
+        within(&mut (2 * one), || {
             assert!(build().is_ok() && build().is_ok());
             assert!(matches!(build(), Err(RegexpError::TooComplex(_))));
             // Those of another caller are its own.
-            assert!(within(one, build).is_ok());
+            assert!(within(&mut { one }, build).is_ok());
             assert!(build().is_err());
         });
-        assert!(within(one - 1, build).is_err());
+        // What one caller leaves is there for the next.
+        let mut left = 2 * one;
+        assert!(within(&mut left, build).is_ok());
+        assert_eq!(left, one);
+        assert!(within(&mut left, build).is_ok());
+        assert!(within(&mut left, build).is_err());
+        assert!(within(&mut (one - 1), build).is_err());
         assert!(build().is_ok());
     }
 }

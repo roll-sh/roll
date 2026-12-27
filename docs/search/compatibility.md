@@ -2754,7 +2754,9 @@ Checked against Elasticsearch 9.5.5 (captures in
 - The `include` and `exclude` patterns of a search's aggregations are compiled once for all its
   shards and together take the size and the work one pattern may: past those the shards fail
   with `too_complex_to_determinize_exception`. A pattern longer than that many states is refused
-  with it as it's read.
+  with it as it's read. What they take is charged to the `request` breaker before it's built, and
+  until the search is answered. A shard without room for them fails, and the next one tries again
+  with the work that is left.
 - The shard request cache charges each entry what it holds (its aggregations and key) until it
   goes, and the cluster's entries together hold at most `indices.requests.cache.size` (1% of the
   node's budget), the least recently used going first. Searches on a point in time don't use
@@ -2772,7 +2774,8 @@ Checked against Elasticsearch 9.5.5 (captures in
   the search is answered.
 - What matching a wildcard, a regular expression, a fuzzy word or a term in any case takes is
   charged to `request` before it's built and until the search is answered, in a query, a
-  suggester and ES|QL's `LIKE` and `RLIKE`.
+  suggester and ES|QL's `LIKE` and `RLIKE`. A stored `percolator` query with a pattern too large
+  to build matches nothing.
 - roll's differences in the `request` breaker, because one node serves many clusters:
   - everything charged to it (aggregations, ES|QL, kept results and contexts, buffered
     `_msearch` responses, snapshot transfers) is also charged to the node's budget, which only
