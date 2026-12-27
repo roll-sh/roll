@@ -181,13 +181,11 @@ async fn a_kill_is_never_lost() {
     }
     until("all are closed", || node.connections("my-1") == 1).await;
 
-    // A cursor's fetch, and the last of a result: more than the sockets between them hold. (The cursor's row is
-    // on disk before it's answered, which takes a while on a busy machine.)
+    // A cursor's fetch, and the last of a result.
     for cursor in [true, false] {
-        let began = std::time::Instant::now();
         let mut c = Client::connect(addr, "app.my-1").await;
         if cursor {
-            c.command(b"\x16SELECT REPEAT('x', 12000000)").await;
+            c.command(b"\x16SELECT REPEAT('x', 30000000)").await;
             for _ in 0..2 {
                 c.recv().await.unwrap();
             }
@@ -198,9 +196,8 @@ async fn a_kill_is_never_lost() {
             }
             c.command(&[0x1c, 1, 0, 0, 0, 2, 0, 0, 0]).await;
         } else {
-            c.command(b"\x03SELECT REPEAT('x', 12000000)").await;
+            c.command(b"\x03SELECT REPEAT('x', 30000000)").await;
         }
-        println!("cursor {cursor}: answered after {:?}", began.elapsed());
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(node.connections("my-1"), 2);
         a.query(&format!("KILL {}", c.id)).await.unwrap();
