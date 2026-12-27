@@ -2822,9 +2822,7 @@ impl Ddl<'_, '_> {
                 return Err(crate::error::unsupported(format!("an exclusion constraint by operator {shown} over type {}", self.cat.format_type(&ty.without_typmod(), None, &[]))));
             }
         }
-        if x.period.is_none() {
-            self.check_exclusion_partkey(t, &parts.columns, &x.ops)?;
-        }
+        self.check_exclusion_partkey(t, method, &parts.columns, &x.ops, super::partition::exclusion_kind(x.period))?;
         let name = match x.name {
             Some(n) => {
                 if t.constraints.iter().any(|c| c.name == n) {
