@@ -52,6 +52,33 @@ fn on_thread(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap();
 }
 
+/// A statement kept since before a transaction with DDL that was prepared: its COMMIT PREPARED gives the catalog a version that
+/// the plan kept from within the transaction doesn't stand on, and it is made again, not looked at over and over.
+#[test]
+fn kept_statements_go_on_after_a_commit_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), 2);
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE t (a int PRIMARY KEY, b int); INSERT INTO t VALUES (1, 1), (2, 2); CREATE TABLE p (i int);
+        PREPARE k AS SELECT count(*) FROM t; PREPARE u AS UPDATE t SET b = b + 1 WHERE a = 1").unwrap();
+    let each = |s: &mut Session| {
+        for sql in ["EXECUTE k", "EXECUTE u", "SELECT sum(b) FROM t WHERE a = 1"] {
+            s.query(sql).unwrap_or_else(|e| panic!("{sql}: {} {}", e.code, e.message));
+        }
+    };
+    (0..6).for_each(|_| each(&mut s));
+    for (k, end) in ["COMMIT", "ROLLBACK", "COMMIT"].into_iter().enumerate() {
+        s.query(&format!("BEGIN; CREATE TABLE q{k} (i int)")).unwrap();
+        s.query("EXECUTE k; SELECT sum(b) FROM t WHERE a = 1").unwrap();
+        s.query("PREPARE TRANSACTION 'p'").unwrap();
+        s.query(&format!("{end} PREPARED 'p'")).unwrap();
+        (0..2).for_each(|_| each(&mut s));
+    }
+    assert_eq!(rows(&mut s, "SELECT b FROM t WHERE a = 1"), ["13"]);
+    drop(s);
+    e.shutdown();
+}
+
 /// PREPARE TRANSACTION takes the portals bound in the transaction, as COMMIT does
 /// (PreCommit_Portals).
 #[test]
