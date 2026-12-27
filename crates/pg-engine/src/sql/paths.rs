@@ -45,7 +45,7 @@ pub(crate) fn expr_volatile_deep(e: &Expr) -> bool {
 mod mergeappend;
 pub use mergeappend::{PartOrder, count_members, partition_order, plan_ordered_append};
 mod rowmarks;
-pub use rowmarks::level_scans;
+pub use rowmarks::{Copies, KeptCopies, has_ctes, level_scans, locks_rows, pinned, pulled_up, with_rows};
 pub(crate) use rowmarks::{OWN_LOCK, PUSHED_LEVEL};
 pub(crate) mod sublinkcopy;
 pub(crate) use sublinkcopy::make_copy as make_subquery_copy;
@@ -415,8 +415,8 @@ struct Rel {
     exprs: Vec<(Expr, VarRef)>,
     /// `=` for booleans (a boolean index matches `col` as `col = true`).
     booleq: Option<Arc<FuncDef>>,
-    /// Row security over it: the quals of its lowest security level (`ScanPlan::secured`).
-    secured: Option<Arc<Vec<Expr>>>,
+    /// Row security over it: the quals of its security levels (`ScanPlan::secured`).
+    secured: Option<Arc<Vec<Vec<Expr>>>>,
     /// The restriction clauses in baserestrictinfo order (`ScanPlan::written`).
     written: Arc<Vec<Expr>>,
     /// A parameterized path's parameters (`Outer(1, k)`): the outer expressions the nested
@@ -485,20 +485,21 @@ impl Rel {
             true => crate::sql::binder::optimize::promotable(cat, first, q),
             false => crate::sql::binder::optimize::promotable(cat, first, &self.unparam(q)),
         };
-        self.secured.as_ref().is_none_or(|first| ask(first))
+        self.secured.as_ref().is_none_or(|l| ask(l.first().map_or(&[], |f| &f[..])))
     }
 
     /// The relation as the arms of its clause `c` see it, which are at `c`'s security level
     /// (make_sub_restrictinfos): None when that says nothing new.
     fn within(&self, c: &Expr) -> Option<Rel> {
-        let first = self.secured.as_ref().filter(|f| f.iter().any(|x| x.same_as(c)))?;
-        let mut all = first.to_vec();
+        let levels = self.secured.as_ref().filter(|l| l.first().is_some_and(|f| f.iter().any(|x| x.same_as(c))))?;
+        let mut levels = (**levels).clone();
+        let all = &mut levels[0];
         c.walk(&mut |x| {
             if let Expr::And(l) | Expr::Or(l) = x {
                 all.extend(l.iter().cloned());
             }
         });
-        Some(Rel { secured: Some(Arc::new(all)), ..self.shallow_with_quals() })
+        Some(Rel { secured: Some(Arc::new(levels)), ..self.shallow_with_quals() })
     }
 
     fn vars(&self) -> impl Fn(usize) -> Option<VarRef> + '_ {
@@ -7239,7 +7240,7 @@ impl Planner<'_, '_> {
             return None;
         }
         let name = crate::sql::binder::optimize::output_collation(x, j)?;
-        let c = crate::types::collation::by_name(&self.cat, &name).filter(|c| !c.bytewise())?;
+        let c = crate::exec::agg::string_order(&self.cat, Some(&name), ty)?;
         let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
         Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
     }
@@ -8087,7 +8088,7 @@ fn plan_level_ordered(
     p.push_pw_targets(plan);
     p.minmax_aggs(plan);
     rowmarks::hoist(plan);
-    crate::sql::binder::optimize::subplan_classes(plan);
+    crate::sql::binder::optimize::subplan_classes(&p.cat, plan);
     // A sub-select output a projection reads twice: a copy per place, each run apart
     // (pullup_replace_vars, make_subplan per copy).
     let whole = Arc::new(std::mem::replace(plan, Plan::One));
@@ -8102,30 +8103,39 @@ fn plan_level_ordered(
     crate::ext::postgres_fdw::pushdown::push_level(ctx, plan);
     #[cfg(debug_assertions)]
     assert!(!passed || passes_params(plan, false), "a scan reads a value no join passes it: {plan:?}");
-    #[cfg(debug_assertions)]
-    covered(plan, needed);
+    if reads_index_alone(plan)
+        && let Some(what) = uncovered(plan, needed)
+    {
+        debug_assert!(false, "{what}");
+        ctx.fail_estimate(|| crate::error::internal(what));
+    }
     p.removed.get()
 }
 
-/// Debug builds: every index-only scan's index holds the columns the plan above it reads (check_index_only): one it hasn't is
-/// NULL in its rows. By the finished plan, whatever the scan was chosen by. (Not when it is run: a reader may ask for whole
-/// rows it uses a part of, a scroll cursor's.)
-#[cfg(debug_assertions)]
-fn covered(p: &Plan, needed: &[bool]) {
+/// Whether plan `p` has an index-only scan.
+fn reads_index_alone(p: &Plan) -> bool {
+    matches!(p, Plan::Scan(s) if matches!(s.access, Access::Index { only: true, .. }))
+        || crate::sql::explain::plan_children(p).into_iter().any(|c| reads_index_alone(c))
+}
+
+/// An index-only scan of `p` whose index hasn't a column the plan above it reads (check_index_only): it would be NULL in its rows,
+/// silently. An error in every build, once a plan. By the finished plan, whatever the scan was chosen by. (Not when it is run: a
+/// reader may ask for whole rows it uses a part of, a scroll cursor's.)
+fn uncovered(p: &Plan, needed: &[bool]) -> Option<String> {
     if let Plan::Scan(s) = p
         && let (Access::Index { only: true, .. }, Some((ix, _))) = (&s.access, &s.index)
     {
         let held = |c: usize| ix.include.contains(&c) || ix.columns.iter().any(|k| matches!(k.key, crate::catalog::IndexKey::Column(i) if i == c));
-        for (c, col) in s.table.columns.iter().enumerate() {
-            assert!(!needed.get(c).copied().unwrap_or(false) || held(c), "an index-only scan of {} gives column {}, which its index {} hasn't", s.table.name, col.name, ix.name);
-        }
+        return (s.table.columns.iter().enumerate())
+            .find(|(c, _)| needed.get(*c).copied().unwrap_or(false) && !held(*c))
+            .map(|(_, col)| format!("an index-only scan of {} gives column {}, which its index {} hasn't", s.table.name, col.name, ix.name));
     }
-    if let Plan::With { ctes, .. } = p {
-        ctes.iter().for_each(|(_, c)| covered(c, &vec![true; crate::sql::binder::plan_width(c)]));
+    if let Plan::With { ctes, .. } = p
+        && let Some(e) = ctes.iter().find_map(|(_, c)| uncovered(c, &vec![true; crate::sql::binder::plan_width(c)]))
+    {
+        return Some(e);
     }
-    for (c, n) in crate::sql::explain::plan_inputs(p).into_iter().zip(child_needs(p, needed)) {
-        covered(c, &n);
-    }
+    crate::sql::explain::plan_inputs(p).into_iter().zip(child_needs(p, needed)).find_map(|(c, n)| uncovered(c, &n))
 }
 
 /// Debug builds: whether no scan of the level reads a value no nested loop of it passes;
@@ -8646,6 +8656,9 @@ pub(super) fn key_order(k: &SortKey) -> Option<(u32, u32)> {
     let c = u.coll.as_deref().filter(|_| u.name == "<")?;
     match crate::catalog::partition::comparator_fn(c) {
         Some(f) => Some((f, 0)),
+        // (A bpchar's leaves out the trailing spaces by its collation, `blank_trimmed`, its index's
+        // keys by themselves: `KeyColl::bpchar`.)
+        None if matches!(k.expr.ty(), DataType::Bpchar(_)) => Some((0, c.order_oid().unwrap_or(0))),
         None if !c.bytewise() || !c.deterministic => Some((0, c.oid)),
         None => None,
     }

@@ -810,3 +810,25 @@ fn prepared_sequence_restarts_finish_with_their_transaction() {
         }
     });
 }
+
+/// A prepared serializable transaction is a concurrent writer to a READ ONLY one, with no other
+/// open: a report on the batch it still puts a receipt in fails, as on PostgreSQL 18.6 (also
+/// isolation spec `roll-prepared-reports`, which runs beside it).
+#[test]
+fn a_prepared_writer_is_concurrent_with_a_read_only_report() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 5);
+        let connect = |pid| e.connect(pid, "postgres", "postgres", "t").unwrap();
+        let (mut writer, mut closer, mut report) = (connect(1), connect(2), connect(3));
+        writer.query("CREATE TABLE batch (b int); INSERT INTO batch VALUES (1); CREATE TABLE receipt (b int); INSERT INTO receipt VALUES (1), (1)").unwrap();
+        writer.query("BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT b FROM batch; INSERT INTO receipt VALUES (1)").unwrap();
+        closer.query("BEGIN ISOLATION LEVEL SERIALIZABLE; UPDATE batch SET b = 2; COMMIT").unwrap();
+        writer.query("PREPARE TRANSACTION 'g'").unwrap();
+        report.query("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY; SELECT b FROM batch").unwrap();
+        assert_eq!(report.query("SELECT count(*) FROM receipt WHERE b = 1").unwrap_err().code, "40001");
+        report.query("ROLLBACK").unwrap();
+        writer.query("COMMIT PREPARED 'g'").unwrap();
+        assert_eq!(rows(&mut report, "SELECT count(*) FROM receipt WHERE b = 1"), ["3"]);
+    });
+}

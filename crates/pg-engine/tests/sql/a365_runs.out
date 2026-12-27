@@ -1,0 +1,789 @@
+> CREATE SCHEMA a365runs
+-- CREATE SCHEMA
+
+> SET search_path = a365runs
+-- SET
+
+> SET client_min_messages = error
+-- SET
+
+> CREATE TABLE no (a int)
+-- CREATE TABLE
+
+> CREATE TABLE src (g int PRIMARY KEY)
+-- CREATE TABLE
+
+> INSERT INTO src SELECT generate_series(1, 5)
+-- INSERT 0 5
+
+> CREATE TABLE acc (id int PRIMARY KEY, bal int)
+-- CREATE TABLE
+
+> CREATE TABLE inv (g int, n int)
+-- CREATE TABLE
+
+> CREATE TABLE fns (o int, f text)
+-- CREATE TABLE
+
+> CREATE FUNCTION ini() RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT coalesce((SELECT max(a) FROM no), 0) + 1 RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ini(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT coalesce((SELECT max(a) FROM no WHERE a < 100 * x), 0) + 1 RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inis(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT count(*) + x * 0 + 1 FROM (SELECT DISTINCT a FROM no) q RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nex(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT 7 WHERE NOT EXISTS (SELECT FROM no) RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nexc(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT x % 2 WHERE NOT EXISTS (SELECT FROM no WHERE a = x % 2) RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nin(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT 7 WHERE 7 NOT IN (SELECT a FROM no) RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nins(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT s.g FROM src s WHERE s.g NOT IN (SELECT a FROM no) ORDER BY s.g LIMIT 1 RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION anti(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT min(s.g) FROM src s WHERE NOT EXISTS (SELECT FROM no WHERE a = s.g) RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION left_(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT min(s.g) FROM src s LEFT JOIN no ON a = s.g WHERE a IS NULL RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wit(x int) RETURNS int LANGUAGE sql AS 'WITH m AS MATERIALIZED (SELECT max(a) t FROM no) INSERT INTO no SELECT coalesce((SELECT t FROM m), 0) + (SELECT count(*) FROM m) RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rec(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no WITH RECURSIVE r (n) AS (SELECT count(*) FROM no UNION ALL SELECT n + 1 FROM r WHERE n < (SELECT count(*) FROM no) + 2) SELECT max(n) FROM r RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION arr(x int) RETURNS text LANGUAGE sql AS 'INSERT INTO no VALUES (x); SELECT ARRAY(SELECT a FROM no ORDER BY 1)::text'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION corre(x int) RETURNS text LANGUAGE sql AS 'INSERT INTO no VALUES (x); SELECT string_agg((SELECT count(*) FROM no WHERE a <= s.g)::text, '''' ORDER BY g) FROM src s'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION corrin(x int) RETURNS text LANGUAGE sql AS 'INSERT INTO no VALUES (x); SELECT string_agg((SELECT count(*) FROM src t WHERE t.g <= (SELECT count(*) FROM no WHERE a <= s.g))::text, '''' ORDER BY g) FROM src s'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION take(x int) RETURNS int LANGUAGE sql AS 'UPDATE acc SET bal = bal - 30 WHERE id = 1 AND (SELECT bal FROM acc WHERE id = 1) >= 30 + 0 * x RETURNING bal'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION takes(x int) RETURNS int LANGUAGE sql SECURITY DEFINER AS 'UPDATE acc SET bal = bal - 30 WHERE id = 1 AND (SELECT bal FROM acc WHERE id = 1) >= 30 RETURNING bal'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION takeset(x int) RETURNS int LANGUAGE sql SET work_mem = '1MB' AS 'UPDATE acc SET bal = bal - 30 WHERE id = 1 AND (SELECT bal FROM acc WHERE id = 1) >= 30 RETURNING bal'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION takemerge(x int) RETURNS int LANGUAGE sql AS 'MERGE INTO acc USING (SELECT bal AS b FROM acc WHERE id = 1) q ON id = 1 WHEN MATCHED AND (SELECT max(bal) FROM acc) >= 30 THEN UPDATE SET bal = b - 30 RETURNING bal'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION del(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT g FROM src WHERE (SELECT count(*) FROM no) < 3; DELETE FROM no WHERE a = (SELECT max(a) FROM no) RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION two(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT count(*) FROM no; INSERT INTO no SELECT (SELECT max(a) FROM no) + 1 RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nested(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT ini(x) + (SELECT count(*) FROM no) * 0 + ini() RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION down(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT (SELECT count(*) FROM no) * 10 + coalesce((SELECT down(x - 1) WHERE x > 1), 0) * 0 + (SELECT count(*) FROM no) RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pl(x int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN ini(x) + ini(x); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION atomic_(x int) RETURNS int BEGIN ATOMIC INSERT INTO no SELECT coalesce((SELECT max(a) FROM no), 0) + 1 RETURNING a; END
+-- CREATE FUNCTION
+
+> CREATE FUNCTION setof_(x int) RETURNS SETOF int LANGUAGE sql AS 'INSERT INTO no SELECT (SELECT count(*) FROM no) + g FROM src WHERE g < 3 RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tab(x int) RETURNS TABLE (n bigint, m int) LANGUAGE sql AS 'INSERT INTO no VALUES (x); SELECT (SELECT count(*) FROM no), max(a) FROM no'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION stab(x int) RETURNS bigint LANGUAGE sql STABLE AS 'SELECT (SELECT count(*) FROM no) + 0 * x'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vol(x int) RETURNS bigint LANGUAGE sql AS 'SELECT (SELECT count(*) FROM no) + 0 * x'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION stabd(x int) RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT (SELECT count(*) FROM no) + 0 * x'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sett() RETURNS text LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT string_agg(g::text, '''') FROM src WHERE current_setting(''a365.on'', true) = (SELECT ''y'')'
+-- CREATE FUNCTION
+
+> INSERT INTO fns SELECT o, f FROM unnest('{ini(),ini(g),inis(g),nex(g),nexc(g),nin(g),nins(g),anti(g),left_(g),wit(g),rec(g),arr(g),corre(g),corrin(g),take(g),takes(g),takeset(g),takemerge(g),del(g),two(g),nested(g),down(g % 3 + 1),pl(g),atomic_(g)}'::text[]) WITH ORDINALITY x (f, o)
+-- INSERT 0 24
+
+> CREATE FUNCTION tried(stmt text) RETURNS text LANGUAGE plpgsql AS $f$ DECLARE r text; q text := ''; BEGIN FOR i IN 1..2 LOOP DELETE FROM no; DELETE FROM inv; DELETE FROM acc; INSERT INTO acc VALUES (1, 100); IF stmt LIKE 'DO %' THEN EXECUTE stmt; r := current_setting('a365.said'); ELSE EXECUTE stmt INTO r; END IF; q := q || coalesce(r, '-') || ' (' || coalesce((SELECT string_agg(a::text, ' ' ORDER BY a) FROM no), '') || ', ' || (SELECT bal FROM acc) || ') '; END LOOP; RETURN q; EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE || ' ' || SQLERRM; END $f$
+-- CREATE FUNCTION
+
+> SELECT f, tried('SELECT string_agg(coalesce(n::text, ''-''), '' '' ORDER BY g) FROM (SELECT g, ' || f || ' n FROM src) x') FROM fns ORDER BY o
+f:text | tried:text
+ini() | 1 2 3 4 5 (1 2 3 4 5, 100) 1 2 3 4 5 (1 2 3 4 5, 100) 
+ini(g) | 1 2 3 4 5 (1 2 3 4 5, 100) 1 2 3 4 5 (1 2 3 4 5, 100) 
+inis(g) | 1 2 3 4 5 (1 2 3 4 5, 100) 1 2 3 4 5 (1 2 3 4 5, 100) 
+nex(g) | 7 - - - - (7, 100) 7 - - - - (7, 100) 
+nexc(g) | 1 0 - - - (0 1, 100) 1 0 - - - (0 1, 100) 
+nin(g) | 7 - - - - (7, 100) 7 - - - - (7, 100) 
+nins(g) | 1 2 3 4 5 (1 2 3 4 5, 100) 1 2 3 4 5 (1 2 3 4 5, 100) 
+anti(g) | 1 2 3 4 5 (1 2 3 4 5, 100) 1 2 3 4 5 (1 2 3 4 5, 100) 
+left_(g) | 1 2 3 4 5 (1 2 3 4 5, 100) 1 2 3 4 5 (1 2 3 4 5, 100) 
+wit(g) | 1 2 3 4 5 (1 2 3 4 5, 100) 1 2 3 4 5 (1 2 3 4 5, 100) 
+rec(g) | 2 3 4 5 6 (2 3 4 5 6, 100) 2 3 4 5 6 (2 3 4 5 6, 100) 
+arr(g) | {1} {1,2} {1,2,3} {1,2,3,4} {1,2,3,4,5} (1 2 3 4 5, 100) {1} {1,2} {1,2,3} {1,2,3,4} {1,2,3,4,5} (1 2 3 4 5, 100) 
+corre(g) | 11111 12222 12333 12344 12345 (1 2 3 4 5, 100) 11111 12222 12333 12344 12345 (1 2 3 4 5, 100) 
+corrin(g) | 11111 12222 12333 12344 12345 (1 2 3 4 5, 100) 11111 12222 12333 12344 12345 (1 2 3 4 5, 100) 
+take(g) | 70 40 10 - - (, 10) 70 40 10 - - (, 10) 
+takes(g) | 70 40 10 - - (, 10) 70 40 10 - - (, 10) 
+takeset(g) | 70 40 10 - - (, 10) 70 40 10 - - (, 10) 
+takemerge(g) | 70 40 10 - - (, 10) 70 40 10 - - (, 10) 
+del(g) | 5 4 3 5 4 (1 1 2 2 3, 100) 5 4 3 5 4 (1 1 2 2 3, 100) 
+two(g) | 1 3 5 7 9 (0 1 2 3 4 5 6 7 8 9, 100) 1 3 5 7 9 (0 1 2 3 4 5 6 7 8 9, 100) 
+nested(g) | 3 9 21 45 93 (1 2 3 4 5 9 10 11 21 22 23 45 46 47 93, 100) 3 9 21 45 93 (1 2 3 4 5 9 10 11 21 22 23 45 46 47 93, 100) 
+down(g % 3 + 1) | 0 22 55 66 88 (0 0 22 22 22 55 66 66 88 88 88, 100) 0 22 55 66 88 (0 0 22 22 22 55 66 66 88 88 88, 100) 
+pl(g) | 3 7 11 15 19 (1 2 3 4 5 6 7 8 9 10, 100) 3 7 11 15 19 (1 2 3 4 5 6 7 8 9 10, 100) 
+atomic_(g) | 1 2 3 4 5 (1 2 3 4 5, 100) 1 2 3 4 5 (1 2 3 4 5, 100) 
+-- SELECT 24
+
+> SELECT f, tried('WITH i AS (INSERT INTO inv SELECT g, length(' || f || '::text) FROM src RETURNING *) SELECT string_agg(coalesce(n::text, ''-''), '' '' ORDER BY g) FROM i') FROM fns ORDER BY o
+f:text | tried:text
+ini() | 1 1 1 1 1 (1 2 3 4 5, 100) 1 1 1 1 1 (1 2 3 4 5, 100) 
+ini(g) | 1 1 1 1 1 (1 2 3 4 5, 100) 1 1 1 1 1 (1 2 3 4 5, 100) 
+inis(g) | 1 1 1 1 1 (1 2 3 4 5, 100) 1 1 1 1 1 (1 2 3 4 5, 100) 
+nex(g) | 1 - - - - (7, 100) 1 - - - - (7, 100) 
+nexc(g) | 1 1 - - - (0 1, 100) 1 1 - - - (0 1, 100) 
+nin(g) | 1 - - - - (7, 100) 1 - - - - (7, 100) 
+nins(g) | 1 1 1 1 1 (1 2 3 4 5, 100) 1 1 1 1 1 (1 2 3 4 5, 100) 
+anti(g) | 1 1 1 1 1 (1 2 3 4 5, 100) 1 1 1 1 1 (1 2 3 4 5, 100) 
+left_(g) | 1 1 1 1 1 (1 2 3 4 5, 100) 1 1 1 1 1 (1 2 3 4 5, 100) 
+wit(g) | 1 1 1 1 1 (1 2 3 4 5, 100) 1 1 1 1 1 (1 2 3 4 5, 100) 
+rec(g) | 1 1 1 1 1 (2 3 4 5 6, 100) 1 1 1 1 1 (2 3 4 5 6, 100) 
+arr(g) | 3 5 7 9 11 (1 2 3 4 5, 100) 3 5 7 9 11 (1 2 3 4 5, 100) 
+corre(g) | 5 5 5 5 5 (1 2 3 4 5, 100) 5 5 5 5 5 (1 2 3 4 5, 100) 
+corrin(g) | 5 5 5 5 5 (1 2 3 4 5, 100) 5 5 5 5 5 (1 2 3 4 5, 100) 
+take(g) | 2 2 2 - - (, 10) 2 2 2 - - (, 10) 
+takes(g) | 2 2 2 - - (, 10) 2 2 2 - - (, 10) 
+takeset(g) | 2 2 2 - - (, 10) 2 2 2 - - (, 10) 
+takemerge(g) | 2 2 2 - - (, 10) 2 2 2 - - (, 10) 
+del(g) | 1 1 1 1 1 (1 1 2 2 3, 100) 1 1 1 1 1 (1 1 2 2 3, 100) 
+two(g) | 1 1 1 1 1 (0 1 2 3 4 5 6 7 8 9, 100) 1 1 1 1 1 (0 1 2 3 4 5 6 7 8 9, 100) 
+nested(g) | 1 1 2 2 2 (1 2 3 4 5 9 10 11 21 22 23 45 46 47 93, 100) 1 1 2 2 2 (1 2 3 4 5 9 10 11 21 22 23 45 46 47 93, 100) 
+down(g % 3 + 1) | 1 2 2 2 2 (0 0 22 22 22 55 66 66 88 88 88, 100) 1 2 2 2 2 (0 0 22 22 22 55 66 66 88 88 88, 100) 
+pl(g) | 1 1 2 2 2 (1 2 3 4 5 6 7 8 9 10, 100) 1 1 2 2 2 (1 2 3 4 5 6 7 8 9 10, 100) 
+atomic_(g) | 1 1 1 1 1 (1 2 3 4 5, 100) 1 1 1 1 1 (1 2 3 4 5, 100) 
+-- SELECT 24
+
+> SELECT f, tried('SELECT string_agg(g::text || coalesce(q.n::text, ''-''), '' '' ORDER BY g) FROM src, LATERAL (SELECT ' || f || ' AS n OFFSET 0) q WHERE (SELECT count(*) FROM no) = 0') FROM fns ORDER BY o
+f:text | tried:text
+ini() | 11 21 31 41 51 (1, 100) 11 21 31 41 51 (1, 100) 
+ini(g) | 11 22 33 44 55 (1 2 3 4 5, 100) 11 22 33 44 55 (1 2 3 4 5, 100) 
+inis(g) | 11 22 33 44 55 (1 2 3 4 5, 100) 11 22 33 44 55 (1 2 3 4 5, 100) 
+nex(g) | 17 2- 3- 4- 5- (7, 100) 17 2- 3- 4- 5- (7, 100) 
+nexc(g) | 11 20 3- 4- 5- (0 1, 100) 11 20 3- 4- 5- (0 1, 100) 
+nin(g) | 17 2- 3- 4- 5- (7, 100) 17 2- 3- 4- 5- (7, 100) 
+nins(g) | 11 22 33 44 55 (1 2 3 4 5, 100) 11 22 33 44 55 (1 2 3 4 5, 100) 
+anti(g) | 11 22 33 44 55 (1 2 3 4 5, 100) 11 22 33 44 55 (1 2 3 4 5, 100) 
+left_(g) | 11 22 33 44 55 (1 2 3 4 5, 100) 11 22 33 44 55 (1 2 3 4 5, 100) 
+wit(g) | 11 22 33 44 55 (1 2 3 4 5, 100) 11 22 33 44 55 (1 2 3 4 5, 100) 
+rec(g) | 12 23 34 45 56 (2 3 4 5 6, 100) 12 23 34 45 56 (2 3 4 5 6, 100) 
+arr(g) | 1{1} 2{1,2} 3{1,2,3} 4{1,2,3,4} 5{1,2,3,4,5} (1 2 3 4 5, 100) 1{1} 2{1,2} 3{1,2,3} 4{1,2,3,4} 5{1,2,3,4,5} (1 2 3 4 5, 100) 
+corre(g) | 111111 212222 312333 412344 512345 (1 2 3 4 5, 100) 111111 212222 312333 412344 512345 (1 2 3 4 5, 100) 
+corrin(g) | 111111 212222 312333 412344 512345 (1 2 3 4 5, 100) 111111 212222 312333 412344 512345 (1 2 3 4 5, 100) 
+take(g) | 170 240 310 4- 5- (, 10) 170 240 310 4- 5- (, 10) 
+takes(g) | 170 240 310 4- 5- (, 10) 170 240 310 4- 5- (, 10) 
+takeset(g) | 170 240 310 4- 5- (, 10) 170 240 310 4- 5- (, 10) 
+takemerge(g) | 170 240 310 4- 5- (, 10) 170 240 310 4- 5- (, 10) 
+del(g) | 15 24 33 45 54 (1 1 2 2 3, 100) 15 24 33 45 54 (1 1 2 2 3, 100) 
+two(g) | 11 23 35 47 59 (0 1 2 3 4 5 6 7 8 9, 100) 11 23 35 47 59 (0 1 2 3 4 5 6 7 8 9, 100) 
+nested(g) | 13 29 321 445 593 (1 2 3 4 5 9 10 11 21 22 23 45 46 47 93, 100) 13 29 321 445 593 (1 2 3 4 5 9 10 11 21 22 23 45 46 47 93, 100) 
+down(g % 3 + 1) | 10 222 355 466 588 (0 0 22 22 22 55 66 66 88 88 88, 100) 10 222 355 466 588 (0 0 22 22 22 55 66 66 88 88 88, 100) 
+pl(g) | 13 27 311 415 519 (1 2 3 4 5 6 7 8 9 10, 100) 13 27 311 415 519 (1 2 3 4 5 6 7 8 9 10, 100) 
+atomic_(g) | 11 22 33 44 55 (1 2 3 4 5, 100) 11 22 33 44 55 (1 2 3 4 5, 100) 
+-- SELECT 24
+
+> SELECT f, tried('SELECT string_agg(g::text, '' '' ORDER BY g) FROM src WHERE ' || f || '::text < ''5'' AND (SELECT max(g) FROM src) = 5') FROM fns ORDER BY o
+f:text | tried:text
+ini() | 1 2 3 4 (1 2 3 4 5, 100) 1 2 3 4 (1 2 3 4 5, 100) 
+ini(g) | 1 2 3 4 (1 2 3 4 5, 100) 1 2 3 4 (1 2 3 4 5, 100) 
+inis(g) | 1 2 3 4 (1 2 3 4 5, 100) 1 2 3 4 (1 2 3 4 5, 100) 
+nex(g) | - (7, 100) - (7, 100) 
+nexc(g) | 1 2 (0 1, 100) 1 2 (0 1, 100) 
+nin(g) | - (7, 100) - (7, 100) 
+nins(g) | 1 2 3 4 (1 2 3 4 5, 100) 1 2 3 4 (1 2 3 4 5, 100) 
+anti(g) | 1 2 3 4 (1 2 3 4 5, 100) 1 2 3 4 (1 2 3 4 5, 100) 
+left_(g) | 1 2 3 4 (1 2 3 4 5, 100) 1 2 3 4 (1 2 3 4 5, 100) 
+wit(g) | 1 2 3 4 (1 2 3 4 5, 100) 1 2 3 4 (1 2 3 4 5, 100) 
+rec(g) | 1 2 3 (2 3 4 5 6, 100) 1 2 3 (2 3 4 5 6, 100) 
+arr(g) | - (1 2 3 4 5, 100) - (1 2 3 4 5, 100) 
+corre(g) | 1 2 3 4 5 (1 2 3 4 5, 100) 1 2 3 4 5 (1 2 3 4 5, 100) 
+corrin(g) | 1 2 3 4 5 (1 2 3 4 5, 100) 1 2 3 4 5 (1 2 3 4 5, 100) 
+take(g) | 2 3 (, 10) 2 3 (, 10) 
+takes(g) | 2 3 (, 10) 2 3 (, 10) 
+takeset(g) | 2 3 (, 10) 2 3 (, 10) 
+takemerge(g) | 2 3 (, 10) 2 3 (, 10) 
+del(g) | 2 3 5 (1 1 2 2 3, 100) 2 3 5 (1 1 2 2 3, 100) 
+two(g) | 1 2 (0 1 2 3 4 5 6 7 8 9, 100) 1 2 (0 1 2 3 4 5 6 7 8 9, 100) 
+nested(g) | 1 3 4 (1 2 3 4 5 9 10 11 21 22 23 45 46 47 93, 100) 1 3 4 (1 2 3 4 5 9 10 11 21 22 23 45 46 47 93, 100) 
+down(g % 3 + 1) | 1 2 (0 0 22 22 22 55 66 66 88 88 88, 100) 1 2 (0 0 22 22 22 55 66 66 88 88 88, 100) 
+pl(g) | 1 3 4 5 (1 2 3 4 5 6 7 8 9 10, 100) 1 3 4 5 (1 2 3 4 5 6 7 8 9 10, 100) 
+atomic_(g) | 1 2 3 4 (1 2 3 4 5, 100) 1 2 3 4 (1 2 3 4 5, 100) 
+-- SELECT 24
+
+> SELECT f, tried('DO $d$ DECLARE r record; s text := ''''; BEGIN FOR r IN SELECT g, ' || f || ' n FROM src LOOP s := s || coalesce(r.n::text, ''-'') || '' ''; END LOOP; FOR i IN 1..7 LOOP PERFORM ' || replace(f, '(g', '(i') || '; END LOOP; PERFORM set_config(''a365.said'', s, false); END $d$') FROM fns ORDER BY o
+f:text | tried:text
+ini() | 1 2 3 4 5  (1 2 3 4 5 6 7 8 9 10 11 12, 100) 1 2 3 4 5  (1 2 3 4 5 6 7 8 9 10 11 12, 100) 
+ini(g) | 1 2 3 4 5  (1 2 3 4 5 6 7 8 9 10 11 12, 100) 1 2 3 4 5  (1 2 3 4 5 6 7 8 9 10 11 12, 100) 
+inis(g) | 1 2 3 4 5  (1 2 3 4 5 6 7 8 9 10 11 12, 100) 1 2 3 4 5  (1 2 3 4 5 6 7 8 9 10 11 12, 100) 
+nex(g) | 7 - - - -  (7, 100) 7 - - - -  (7, 100) 
+nexc(g) | 1 0 - - -  (0 1, 100) 1 0 - - -  (0 1, 100) 
+nin(g) | 7 - - - -  (7, 100) 7 - - - -  (7, 100) 
+nins(g) | 1 2 3 4 5  (1 2 3 4 5, 100) 1 2 3 4 5  (1 2 3 4 5, 100) 
+anti(g) | 1 2 3 4 5  (1 2 3 4 5, 100) 1 2 3 4 5  (1 2 3 4 5, 100) 
+left_(g) | 1 2 3 4 5  (1 2 3 4 5, 100) 1 2 3 4 5  (1 2 3 4 5, 100) 
+wit(g) | 1 2 3 4 5  (1 2 3 4 5 6 7 8 9 10 11 12, 100) 1 2 3 4 5  (1 2 3 4 5 6 7 8 9 10 11 12, 100) 
+rec(g) | 2 3 4 5 6  (2 3 4 5 6 7 8 9 10 11 12 13, 100) 2 3 4 5 6  (2 3 4 5 6 7 8 9 10 11 12 13, 100) 
+arr(g) | {1} {1,2} {1,2,3} {1,2,3,4} {1,2,3,4,5}  (1 1 2 2 3 3 4 4 5 5 6 7, 100) {1} {1,2} {1,2,3} {1,2,3,4} {1,2,3,4,5}  (1 1 2 2 3 3 4 4 5 5 6 7, 100) 
+corre(g) | 11111 12222 12333 12344 12345  (1 1 2 2 3 3 4 4 5 5 6 7, 100) 11111 12222 12333 12344 12345  (1 1 2 2 3 3 4 4 5 5 6 7, 100) 
+corrin(g) | 11111 12222 12333 12344 12345  (1 1 2 2 3 3 4 4 5 5 6 7, 100) 11111 12222 12333 12344 12345  (1 1 2 2 3 3 4 4 5 5 6 7, 100) 
+take(g) | 70 40 10 - -  (, 10) 70 40 10 - -  (, 10) 
+takes(g) | 70 40 10 - -  (, 10) 70 40 10 - -  (, 10) 
+takeset(g) | 70 40 10 - -  (, 10) 70 40 10 - -  (, 10) 
+takemerge(g) | 70 40 10 - -  (, 10) 70 40 10 - -  (, 10) 
+del(g) | 5 4 3 5 4  (, 100) 5 4 3 5 4  (, 100) 
+two(g) | 1 3 5 7 9  (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23, 100) 1 3 5 7 9  (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23, 100) 
+nested(g) | 3 9 21 45 93  (1 2 3 4 5 9 10 11 21 22 23 45 46 47 93 94 95 189 190 191 192 381 382 383 384 574 575 576 577 958 959 1343 1344 1920 1921 2498, 100) 3 9 21 45 93  (1 2 3 4 5 9 10 11 21 22 23 45 46 47 93 94 95 189 190 191 192 381 382 383 384 574 575 576 577 958 959 1343 1344 1920 1921 2498, 100) 
+down(g % 3 + 1) | 0 22 55 66 88  (0 0 22 22 22 55 66 66 88 88 88 121 121 143 143 143 176 187 187 209 209 209 242 253 253, 100) 0 22 55 66 88  (0 0 22 22 22 55 66 66 88 88 88 121 121 143 143 143 176 187 187 209 209 209 242 253 253, 100) 
+pl(g) | 3 7 11 15 19  (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24, 100) 3 7 11 15 19  (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24, 100) 
+atomic_(g) | 1 2 3 4 5  (1 2 3 4 5 6 7 8 9 10 11 12, 100) 1 2 3 4 5  (1 2 3 4 5 6 7 8 9 10 11 12, 100) 
+-- SELECT 24
+
+> SELECT tried('SELECT string_agg(x::text, '' '') FROM (SELECT g, setof_(g) x FROM src) q'), tried('SELECT string_agg(x::text, '' '') FROM src, setof_(g) x'), tried('SELECT string_agg(t::text, '' '') FROM src, tab(g) t'), tried('SELECT string_agg((tab(g)).n::text, '' '') FROM src')
+tried:text | tried:text | tried:text | tried:text
+1 2 3 4 5 6 7 8 9 10 (1 2 3 4 5 6 7 8 9 10, 100) 1 2 3 4 5 6 7 8 9 10 (1 2 3 4 5 6 7 8 9 10, 100)  | 1 2 3 4 5 6 7 8 9 10 (1 2 3 4 5 6 7 8 9 10, 100) 1 2 3 4 5 6 7 8 9 10 (1 2 3 4 5 6 7 8 9 10, 100)  | (1,1) (2,2) (3,3) (4,4) (5,5) (1 2 3 4 5, 100) (1,1) (2,2) (3,3) (4,4) (5,5) (1 2 3 4 5, 100)  | 0A000 aggregate function calls cannot contain set-returning function calls
+-- SELECT 1
+
+> SELECT tried('SELECT string_agg(q::text, '' '') FROM (SELECT ini(g), stab(g), vol(g), stabd(g), (SELECT count(*) FROM no) FROM src) q'), tried('SELECT string_agg(q::text, '' '') FROM (SELECT nin(g), vol(g), ini(), vol(g) FROM src) q')
+tried:text | tried:text
+(1,0,1,0,0) (2,0,2,0,0) (3,0,3,0,0) (4,0,4,0,0) (5,0,5,0,0) (1 2 3 4 5, 100) (1,0,1,0,0) (2,0,2,0,0) (3,0,3,0,0) (4,0,4,0,0) (5,0,5,0,0) (1 2 3 4 5, 100)  | (7,1,8,2) (,2,9,3) (,3,10,4) (,4,11,5) (,5,12,6) (7 8 9 10 11 12, 100) (7,1,8,2) (,2,9,3) (,3,10,4) (,4,11,5) (,5,12,6) (7 8 9 10 11 12, 100) 
+-- SELECT 1
+
+> SELECT set_config('a365.on', CASE WHEN g = 2 THEN 'n' ELSE 'y' END, false), sett() FROM src
+set_config:text | sett:text
+n | NULL
+y | 12345
+y | 12345
+y | 12345
+y | 12345
+-- SELECT 5
+
+> SELECT set_config('a365.on', CASE WHEN g = 3 THEN 'n' ELSE 'y' END, false), sett() FROM src
+set_config:text | sett:text
+n | NULL
+y | 12345
+y | 12345
+y | 12345
+y | 12345
+-- SELECT 5
+
+> CREATE FUNCTION isy() RETURNS boolean LANGUAGE plpgsql STABLE AS 'BEGIN RETURN current_setting(''a365.on'', true) = ''y''; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION turn(int, boolean) RETURNS int LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''a365.on'', CASE WHEN $2 THEN ''y'' ELSE ''n'' END, false); RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION open_() RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT count(*) FROM src WHERE isy()'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION openg(int) RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT count(*) + 0 * $1 FROM src HAVING isy()'
+-- CREATE FUNCTION
+
+> SELECT turn(g, g <> 2), open_(), openg(g) FROM src
+turn:int4 | open_:int8 | openg:int8
+1 | 5 | 5
+2 | 0 | NULL
+3 | 5 | 5
+4 | 5 | 5
+5 | 5 | 5
+-- SELECT 5
+
+> SELECT turn(g, g <> 2), open_(), openg(1) FROM src
+turn:int4 | open_:int8 | openg:int8
+1 | 5 | 5
+2 | 0 | NULL
+3 | 5 | 5
+4 | 5 | 5
+5 | 5 | 5
+-- SELECT 5
+
+> DO $$ DECLARE r record; BEGIN FOR r IN SELECT turn(g, g <> 3) t, open_() o FROM src LOOP PERFORM set_config('a365.said', current_setting('a365.said') || r.t || r.o || ' ', false); END LOOP; END $$
+-- DO
+
+> SELECT right(current_setting('a365.said'), 15)
+right:text
+15 25 30 45 55 
+-- SELECT 1
+
+> SELECT turn(0, true)
+turn:int4
+0
+-- SELECT 1
+
+> WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT turn(n + 1, n <> 2) FROM r WHERE n < 6 AND isy()) SELECT n, isy() FROM r
+n:int4 | isy:bool
+1 | t
+2 | t
+3 | f
+-- SELECT 3
+
+> SELECT turn(0, true)
+turn:int4
+0
+-- SELECT 1
+
+> WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT turn(n + 1, n <> 2) FROM r WHERE n < 6 AND isy()) SELECT string_agg(n::text, ' ') FROM r WHERE isy()
+string_agg:text
+1 2 3
+-- SELECT 1
+
+> DO $$ BEGIN PERFORM turn(0, true); CREATE TEMP TABLE rounds AS WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT turn(n + 1, n <> 3) FROM r WHERE n < 6 AND isy()) SELECT n FROM r; END $$
+-- DO
+
+> SELECT string_agg(n::text, ' ' ORDER BY n) FROM rounds
+string_agg:text
+1 2 3 4
+-- SELECT 1
+
+> SELECT turn(0, true)
+turn:int4
+0
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT g FROM src WHERE isy()
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+g:int4
+1
+2
+-- FETCH 2
+
+> SELECT turn(0, false)
+turn:int4
+0
+-- SELECT 1
+
+> FETCH ALL FROM c
+g:int4
+3
+4
+5
+-- FETCH 3
+
+> SELECT turn(0, true)
+turn:int4
+0
+-- SELECT 1
+
+> DECLARE d CURSOR FOR SELECT g, g IN (SELECT a FROM no) FROM src WHERE (SELECT count(*) FROM no) = 0
+-- DECLARE CURSOR
+
+> FETCH 1 FROM d
+g:int4 | ?column?:bool
+-- FETCH 0
+
+> INSERT INTO no VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> FETCH ALL FROM d
+g:int4 | ?column?:bool
+-- FETCH 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT g, (SELECT max(g) FROM src) AS a, (SELECT min(g) FROM src) AS b, take(g) IS NULL AS c, (SELECT max(g) FROM src) AS d, g IN (SELECT g FROM src WHERE g > 2) AS e, nin(g) AS f, g IN (SELECT g FROM src WHERE g < 3) AS h FROM src ORDER BY g
+g:int4 | a:int4 | b:int4 | c:bool | d:int4 | e:bool | f:int4 | h:bool
+1 | 5 | 1 | f | 5 | f | NULL | t
+2 | 5 | 1 | f | 5 | f | NULL | t
+3 | 5 | 1 | f | 5 | t | NULL | f
+4 | 5 | 1 | t | 5 | t | NULL | f
+5 | 5 | 1 | t | 5 | t | NULL | f
+-- SELECT 5
+
+> WITH w AS MATERIALIZED (SELECT g * 10 AS v FROM src) SELECT g, wit(g), (SELECT sum(v) FROM w), (SELECT count(*) FROM w WHERE v > g * 10), rec(g) > 0 FROM src ORDER BY g
+g:int4 | wit:int4 | sum:int8 | count:int8 | ?column?:bool
+1 | 13 | 150 | 4 | t
+2 | 14 | 150 | 3 | t
+3 | 15 | 150 | 2 | t
+4 | 16 | 150 | 1 | t
+5 | 17 | 150 | 0 | t
+-- SELECT 5
+
+> TRUNCATE no
+-- TRUNCATE TABLE
+
+> CREATE TABLE def (g int, n int DEFAULT ini(), m int DEFAULT ini(1) CHECK (m > 0))
+-- CREATE TABLE
+
+> INSERT INTO def (g) SELECT g FROM src
+-- INSERT 0 5
+
+> INSERT INTO def (g) VALUES (6), (7)
+-- INSERT 0 2
+
+> UPDATE def SET n = ini() WHERE g < 3
+-- UPDATE 2
+
+> TABLE def ORDER BY g
+g:int4 | n:int4 | m:int4
+1 | 15 | 2
+2 | 16 | 4
+3 | 5 | 6
+4 | 7 | 8
+5 | 9 | 10
+6 | 11 | 12
+7 | 13 | 14
+-- SELECT 7
+
+> CREATE FUNCTION few(int) RETURNS boolean LANGUAGE sql AS 'SELECT (SELECT count(*) FROM no) < 20'
+-- CREATE FUNCTION
+
+> CREATE TABLE ck (g int CHECK (few(g)))
+-- CREATE TABLE
+
+> TRUNCATE no
+-- TRUNCATE TABLE
+
+> INSERT INTO ck SELECT ini(g) FROM src
+-- INSERT 0 5
+
+> INSERT INTO ck SELECT ini(src.g) FROM src, src t
+ERROR 23514: new row for relation "ck" violates check constraint "ck_g_check"
+DETAIL: Failing row contains (20).
+OBJECTS: schema=a365runs table=ck constraint=ck_g_check
+
+> SELECT count(*) FROM ck
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE no
+-- TRUNCATE TABLE
+
+> UPDATE inv SET n = 0
+-- UPDATE 0
+
+> INSERT INTO inv SELECT g, 0 FROM src RETURNING g, ini(g)
+g:int4 | ini:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+-- INSERT 0 5
+
+> SELECT sum(ini(g)), max(nins(g)) FROM src
+sum:int8 | max:int4
+40 | NULL
+-- SELECT 1
+
+> TRUNCATE no
+-- TRUNCATE TABLE
+
+> SELECT g FROM src ORDER BY ini(g) * -1
+g:int4
+5
+4
+3
+2
+1
+-- SELECT 5
+
+> TRUNCATE no
+-- TRUNCATE TABLE
+
+> PREPARE p AS SELECT ini(g), ini() FROM src
+-- PREPARE
+
+> EXECUTE p
+ini:int4 | ini:int4
+1 | 2
+3 | 4
+5 | 6
+7 | 8
+9 | 10
+-- SELECT 5
+
+> EXECUTE p
+ini:int4 | ini:int4
+11 | 12
+13 | 14
+15 | 16
+17 | 18
+19 | 20
+-- SELECT 5
+
+> TRUNCATE no
+-- TRUNCATE TABLE
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT g, ini(g), (SELECT count(*) FROM src) FROM src
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+g:int4 | ini:int4 | count:int8
+1 | 1 | 5
+2 | 2 | 5
+-- FETCH 2
+
+> INSERT INTO no VALUES (40)
+-- INSERT 0 1
+
+> FETCH 2 FROM c
+g:int4 | ini:int4 | count:int8
+3 | 41 | 5
+4 | 42 | 5
+-- FETCH 2
+
+> SELECT ini(1)
+ini:int4
+43
+-- SELECT 1
+
+> FETCH 2 FROM c
+g:int4 | ini:int4 | count:int8
+5 | 44 | 5
+-- FETCH 1
+
+> COMMIT
+-- COMMIT
+
+> TABLE no ORDER BY 1
+a:int4
+1
+2
+40
+41
+42
+43
+44
+-- SELECT 7
+
+> CREATE TABLE lim (g int)
+-- CREATE TABLE
+
+> INSERT INTO lim VALUES (3)
+-- INSERT 0 1
+
+> CREATE FUNCTION most(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT least($1, (SELECT max(g) FROM a365runs.lim))'
+-- CREATE FUNCTION
+
+> CREATE TABLE gen (g int, m int GENERATED ALWAYS AS (most(g)) STORED)
+-- CREATE TABLE
+
+> INSERT INTO gen SELECT g FROM src
+-- INSERT 0 5
+
+> UPDATE lim SET g = 4
+-- UPDATE 1
+
+> INSERT INTO gen SELECT g FROM src
+-- INSERT 0 5
+
+> UPDATE gen SET g = g + 1
+-- UPDATE 10
+
+> TABLE gen ORDER BY 1, 2
+g:int4 | m:int4
+2 | 2
+2 | 2
+3 | 3
+3 | 3
+4 | 4
+4 | 4
+5 | 4
+5 | 4
+6 | 4
+6 | 4
+-- SELECT 10
+
+> CREATE FUNCTION joins(x int) RETURNS text LANGUAGE sql AS 'INSERT INTO no SELECT x % 3; SELECT string_agg(s.g || ''.'' || q.c, '' '' ORDER BY s.g) FROM src s JOIN (SELECT a, count(*) c FROM no GROUP BY a ORDER BY a) q ON q.a = s.g % 3'
+-- CREATE FUNCTION
+
+> TRUNCATE no
+-- TRUNCATE TABLE
+
+> SELECT g, joins(g) FROM src
+g:int4 | joins:text
+1 | 1.1 4.1
+2 | 1.1 2.1 4.1 5.1
+3 | 1.1 2.1 3.1 4.1 5.1
+4 | 1.2 2.1 3.1 4.2 5.1
+5 | 1.2 2.2 3.1 4.2 5.2
+-- SELECT 5
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> TRUNCATE no
+-- TRUNCATE TABLE
+
+> SELECT g, joins(g) FROM src
+g:int4 | joins:text
+1 | 1.1 4.1
+2 | 1.1 2.1 4.1 5.1
+3 | 1.1 2.1 3.1 4.1 5.1
+4 | 1.2 2.1 3.1 4.2 5.1
+5 | 1.2 2.2 3.1 4.2 5.2
+-- SELECT 5
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> CREATE TABLE big AS SELECT g FROM generate_series(1, 3000) g
+-- SELECT 3000
+
+> ANALYZE big
+-- ANALYZE
+
+> CREATE FUNCTION above(int) RETURNS int LANGUAGE sql STABLE PARALLEL SAFE SECURITY DEFINER AS 'SELECT ($1 > (SELECT avg(g) FROM src))::int + (SELECT count(*) FROM lim WHERE g < $1)::int'
+-- CREATE FUNCTION
+
+> SET parallel_setup_cost = 0
+-- SET
+
+> SET parallel_tuple_cost = 0
+-- SET
+
+> SET min_parallel_table_scan_size = 0
+-- SET
+
+> SELECT sum(above(g % 10)), sum(above(3)) FROM big
+sum:int8 | sum:int8
+3300 | 0
+-- SELECT 1
+
+> SELECT sum(above(g % 10)), sum(above(3)) FROM big
+sum:int8 | sum:int8
+3300 | 0
+-- SELECT 1
+
+> RESET parallel_setup_cost
+-- RESET
+
+> RESET parallel_tuple_cost
+-- RESET
+
+> RESET min_parallel_table_scan_size
+-- RESET
+
+> CREATE SEQUENCE hits
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION hit(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN PERFORM nextval(''a365runs.hits''); RETURN $1; END'
+-- CREATE FUNCTION
+
+> SELECT g, (SELECT max(z) FROM (SELECT hit(o.g) z FROM src OFFSET 1) q) FROM src o
+g:int4 | max:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+-- SELECT 5
+
+> SELECT nextval('hits') - 1
+?column?:int8
+25
+-- SELECT 1
+
+> CREATE FUNCTION bad(x int) RETURNS int LANGUAGE sql AS 'INSERT INTO no SELECT (SELECT count(*) FROM no) + 1 / (x - 3) * 0 + 1 RETURNING a'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION safe(x int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN bad(x); EXCEPTION WHEN division_by_zero THEN RETURN -1; END'
+-- CREATE FUNCTION
+
+> TRUNCATE no
+-- TRUNCATE TABLE
+
+> SELECT g, safe(g), ini(g), (SELECT max(g) FROM src) FROM src
+g:int4 | safe:int4 | ini:int4 | max:int4
+1 | 1 | 2 | 5
+2 | 3 | 4 | 5
+3 | -1 | 5 | 5
+4 | 6 | 7 | 5
+5 | 8 | 9 | 5
+-- SELECT 5
+
+> SELECT g, safe(g), ini(g), (SELECT max(g) FROM src) FROM src
+g:int4 | safe:int4 | ini:int4 | max:int4
+1 | 10 | 11 | 5
+2 | 12 | 13 | 5
+3 | -1 | 14 | 5
+4 | 15 | 16 | 5
+5 | 17 | 18 | 5
+-- SELECT 5
+
+> CREATE TABLE pt (id int, k int) PARTITION BY LIST (k)
+-- CREATE TABLE
+
+> CREATE TABLE pt0 PARTITION OF pt FOR VALUES IN (0)
+-- CREATE TABLE
+
+> CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1)
+-- CREATE TABLE
+
+> INSERT INTO pt VALUES (1, 0), (2, 1)
+-- INSERT 0 2
+
+> CREATE FUNCTION flip(x int) RETURNS bigint LANGUAGE sql AS 'WITH u AS (UPDATE pt SET k = 1 - k RETURNING *) SELECT count(*) FROM u'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION flips(x int) RETURNS int LANGUAGE sql AS 'UPDATE pt SET k = 1 - k WHERE id = 1 AND (SELECT k FROM pt WHERE id = 1) = k RETURNING k'
+-- CREATE FUNCTION
+
+> SELECT g, flip(g), flips(g) FROM src
+g:int4 | flip:int8 | flips:int4
+1 | 2 | 0
+2 | 2 | 0
+3 | 2 | 0
+4 | 2 | 0
+5 | 2 | 0
+-- SELECT 5
+
+> SELECT g, flip(g), flips(g) FROM src
+g:int4 | flip:int8 | flips:int4
+1 | 2 | 0
+2 | 2 | 0
+3 | 2 | 0
+4 | 2 | 0
+5 | 2 | 0
+-- SELECT 5
+
+> TABLE pt ORDER BY id
+id:int4 | k:int4
+1 | 0
+2 | 1
+-- SELECT 2
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365runs CASCADE
+-- DROP SCHEMA
+

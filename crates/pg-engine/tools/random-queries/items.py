@@ -16,6 +16,8 @@ class Schema(outer.Schema):
     def ddl(s):
         # (Small: five of them in one query, under conditions that reject little.)
         ddl = [q.replace("generate_series(1, 25)", "generate_series(1, 7)").replace("generate_series(1, 16)", "generate_series(1, 7)").replace("generate_series(1, 9)", "generate_series(1, 6)") for q in super().ddl()]
+        # (g's tables filled nearly always: no row of g, and the sub-select isn't run.)
+        ddl = [q.replace("generate_series(1, 0)", "generate_series(1, 5)") if q[:15] in ("INSERT INTO ta ", "INSERT INTO tb ", "INSERT INTO td ") and s.r.random() < .93 else q for q in ddl]
         if s.r.random() < .6:
             # (Each column of a type of its own: a value read by another's number is an error of the checked build, deepen::assert_numbered.)
             ddl = [q.replace(" x int, y int", " x bigint, y smallint") for q in ddl]

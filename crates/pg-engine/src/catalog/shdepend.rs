@@ -90,6 +90,15 @@ impl Catalog {
         }
     }
 
+    /// `owner_by_class`, of what initdb made and the catalogs here only name too.
+    pub fn acl_owner(&self, class: u32, oid: u32, db_owner: u32) -> Option<u32> {
+        use super::acl::ObjKind as K;
+        self.owner_by_class(class, oid, db_owner).or_else(|| {
+            let kind = [K::Function, K::Type, K::Language, K::Tablespace, K::Parameter, K::ForeignDataWrapper, K::ForeignServer].into_iter().find(|k| k.class_oid() == class)?;
+            (oid < super::FIRST_USER_OID || kind == K::Parameter).then(|| self.obj_owner(kind, oid, db_owner)).flatten()
+        })
+    }
+
     /// Every pg_shdepend row of this database's objects and of the shared objects, given the
     /// large objects (oid, owner, ACL) the transaction sees and the cluster's databases
     /// (oid, owner).
@@ -275,7 +284,9 @@ impl Catalog {
     /// `shdepends`' rows but large objects': (class, object, sub-object, deptype, role).
     #[cfg(debug_assertions)]
     pub fn role_references(&self) -> BTreeSet<(u32, u32, i32, char, u32)> {
-        let dbs: Vec<(u32, u32)> = self.databases.iter().filter_map(|(o, d)| Some((*o, d.owner?))).collect();
+        // (A database whose owner was never changed has none here: its rights are listed all the same, the owner's too.)
+        let ids = self.databases.keys().copied().chain(self.acls.iter().filter(|a| a.class == DATABASE).map(|a| a.oid));
+        let dbs: Vec<(u32, u32)> = ids.map(|o| (o, self.databases.get(&o).and_then(|d| d.owner).unwrap_or(0))).collect();
         self.shdepends(&dbs, &[]).into_iter().map(|d| (d.classid, d.objid, d.objsubid, d.deptype, d.role)).collect()
     }
 

@@ -1978,6 +1978,7 @@ impl Binder<'_, '_> {
                 }
             };
             let pred = self.simplify_where(pred);
+            optimize::mark_gates(&pred);
             let (src, parts) = if self.deparse {
                 (Vec::new(), Vec::new())
             } else {
@@ -2084,7 +2085,9 @@ impl Binder<'_, '_> {
         let having = match s.having_clause.as_deref() {
             Some(h) => {
                 let e = self.in_clause(Clause::Having, |b| b.bind_expr(h))?;
-                Some(self.coerce_bool_at(e, "HAVING", h)?)
+                let e = self.coerce_bool_at(e, "HAVING", h)?;
+                optimize::mark_gates(&e);
+                Some(e)
             }
             None => None,
         };

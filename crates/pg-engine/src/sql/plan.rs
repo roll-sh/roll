@@ -212,11 +212,12 @@ pub struct ScanPlan {
     /// The role privileges on the table are checked as (RTEPermissionInfo.checkAsUser: a
     /// view's owner for the tables the view reads); None: the current user.
     pub check_as: Option<u32>,
-    /// The scan is under row security (a policy, or a security barrier view a statement writes
-    /// through), which no clause that can leak may run ahead of (`optimize::promotable`): the quals
-    /// of the lowest security level as they stand in `filter`. A pass that rewrites one of them there
-    /// alone leaves it unknown here: it is used in no index then, never let before its time.
-    pub secured: Option<Arc<Vec<Expr>>>,
+    /// The scan is under row security (policies, or security barrier views a statement writes
+    /// through), which no clause that can leak may run ahead of (`optimize::promotable`,
+    /// `optimize::order_restrictions`): the quals of each security level, the lowest first, as they
+    /// stand in `filter`; the statement's own are above them all. A pass that rewrites one of them there
+    /// alone leaves it unknown here: it is used in no index then, and the filter's order stays.
+    pub secured: Option<Arc<Vec<Vec<Expr>>>>,
     /// The scan's place in the range table: a pulled-up subquery's relations after the
     /// query's own (by query level), then in the order bound; EXPLAIN's names of same-named
     /// relations of one level follow it (0: not known).
@@ -1496,8 +1497,7 @@ pub struct UpdatePlan {
     /// Over (new row ++ source row's extra columns).
     pub returning: Vec<Expr>,
     pub old_new: Option<OldNew>,
-    /// Filter to re-check on a concurrently updated row (READ COMMITTED), over the table row.
-    pub recheck: Option<Expr>,
+    pub recheck: Asked,
     /// The source scan appends system columns after the key.
     pub sys: bool,
     /// A partitioned table (or an inheritance tree with partitioned members) updated: rows
@@ -1539,6 +1539,16 @@ pub struct DeleteMember {
     pub map: Vec<Option<usize>>,
 }
 
+/// The whole of what an UPDATE or DELETE asks of a row, over the source row: checked again with the newest version of a
+/// row another transaction changed (READ COMMITTED, `exec::epq`).
+#[derive(Clone, Debug, Default)]
+pub struct Asked {
+    /// Row security, and the conditions of security barrier views: checked first, their sub-selects run again.
+    pub secure: Vec<Expr>,
+    /// The WHERE clause and the other views' conditions.
+    pub quals: Vec<Expr>,
+}
+
 /// A member's row over its ancestor's columns (`map`: the ancestor's column → the member's).
 pub fn row_as_parent(map: &[Option<usize>], row: &[crate::types::Value]) -> Vec<crate::types::Value> {
     map.iter()
@@ -1556,7 +1566,7 @@ pub struct DeletePlan {
     pub source: Arc<Plan>,
     pub returning: Vec<Expr>,
     pub old_new: Option<OldNew>,
-    pub recheck: Option<Expr>,
+    pub recheck: Asked,
     pub indexes: Vec<BoundIndex>,
     /// The target is a view with INSTEAD OF DELETE triggers.
     pub view: bool,
@@ -1619,6 +1629,9 @@ pub struct MergePlan {
     pub actions: Vec<MergeAction>,
     /// The join condition, re-checked against a concurrently updated target row.
     pub join_cond: Option<Expr>,
+    /// What the target's rows are read under (a view's conditions, the SELECT policies), over the joined row:
+    /// re-checked before `join_cond`.
+    pub visible: Option<Expr>,
     /// Over the joined row with the target's columns replaced by the new (or deleted) row,
     /// then merge_action().
     pub returning: Vec<Expr>,

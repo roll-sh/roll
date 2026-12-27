@@ -1586,7 +1586,9 @@ fn keyed_scan(plan: &Plan) -> Option<(Plan, usize)> {
                 s.with_key = true;
                 let key = s.table.columns.len();
                 if s.sys {
-                    s.filter = s.filter.as_ref().map(|f| f.clone().remap_cols(&|i| if i >= key { i + 1 } else { i }));
+                    let shift = |f: &Expr| f.clone().remap_cols(&|i| if i >= key { i + 1 } else { i });
+                    s.filter = s.filter.as_ref().map(shift);
+                    s.secured = s.secured.as_ref().map(|l| std::sync::Arc::new(l.iter().map(|l| l.iter().map(shift).collect()).collect()));
                 }
                 let sys = s.sys;
                 Some((Plan::Scan(s), key, sys))
@@ -1716,6 +1718,7 @@ pub fn keyed_plan(plan: &Plan) -> Option<(Plan, u32)> {
                 let sh = s.sys.then_some(key);
                 if sh.is_some() {
                     s.filter = s.filter.as_ref().map(|f| fix(f, sh));
+                    s.secured = s.secured.as_ref().map(|l| std::sync::Arc::new(l.iter().map(|l| l.iter().map(|f| fix(f, sh)).collect()).collect()));
                     s.access = match &s.access {
                         crate::sql::plan::Access::Tid { quals, removed } => {
                             crate::sql::plan::Access::Tid {
