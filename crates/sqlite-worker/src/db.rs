@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -84,6 +84,8 @@ pub struct Db {
     who: Mutex<Who>,
     /// The most pages it may have now ([`Db::may_grow`]).
     most: AtomicU32,
+    /// Whether a write transaction may begin ([`Db::may_write`]).
+    writes: AtomicBool,
     store: store::Db,
     slots: Arc<Semaphore>,
     state: Mutex<In>,
@@ -154,7 +156,7 @@ impl Db {
         let newest = store.snapshot()?;
         let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, awake: 0, last_used: Instant::now(), closed: false };
         let slots = Arc::new(Semaphore::new(pool.cfg.limits.connections as usize));
-        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), most: AtomicU32::new(pool.cfg.limits.max_pages), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
+        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), most: AtomicU32::new(pool.cfg.limits.max_pages), writes: AtomicBool::new(true), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
     }
 
     /// For whom what this database takes is held.
@@ -193,6 +195,13 @@ impl Db {
             // no more the next time it's opened.)
             self.most.store(self.state.lock().pages().next_multiple_of(16).min(max - 1), Relaxed);
         }
+    }
+
+    /// Whether anything may be written. If not, every statement that would begin to write is refused (`SQLITE_READONLY`), whatever it
+    /// writes, and an import too; reads go on, and so does a write transaction that has begun, to its end. From the next statement on,
+    /// for as long as this is open. It answers before [`Db::may_grow`] does.
+    pub fn may_write(&self, write: bool) {
+        self.writes.store(write, Relaxed);
     }
 
     /// The most pages it may have now.
@@ -325,6 +334,9 @@ impl Db {
 
     /// Replace all of the database's pages: an import. Waits until nobody uses it, and keeps others out.
     pub async fn rewrite(self: &Arc<Self>) -> Result<Rewrite, Error> {
+        if !self.writes.load(Relaxed) {
+            return Err(SqlError { code: 8, message: wire::NO_WRITES.into() }.into());
+        }
         let one = tokio::time::timeout(self.pool.cfg.wait, self.starting.clone().lock_owned()).await.map_err(|_| Error::Busy("the database is being changed"))?;
         let user = User::new(self)?;
         let until = Instant::now() + self.pool.cfg.wait;
@@ -507,6 +519,8 @@ pub struct Conn {
     /// Its rows as they come, and what counts the one that isn't whole yet.
     rows: wire::Rows,
     begun: Option<Hold>,
+    /// What it writes is taken: that was allowed when its transaction began, or is.
+    writes: bool,
     /// The request that runs has handed a commit over.
     handed: bool,
     /// The database's size in pages after its last commit.
@@ -589,7 +603,7 @@ impl Conn {
     fn new(link: Link, user: User, slot: Option<OwnedSemaphorePermit>, told: Told) -> Self {
         let now = Instant::now();
         let state = State { autocommit: true, ..State::default() };
-        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: Some(Counts::default()), read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, handed: false, pages: None, told, stop_at: now, kill_at: now, stopped: false, user, slot }
+        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: Some(Counts::default()), read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, writes: true, handed: false, pages: None, told, stop_at: now, kill_at: now, stopped: false, user, slot }
     }
 
     /// Its user had another before, which had come to these counts: this one goes on from there. (Before anything runs on it.)
@@ -646,14 +660,22 @@ impl Conn {
     pub async fn start(&mut self, statement: Statement, bounds: Bounds) -> Result<(), Error> {
         self.room = usize::try_from(bounds.answer_bytes).unwrap_or(usize::MAX);
         self.need(FRAME, Instant::now() + self.user.0.pool.cfg.wait).await?;
-        let fresh = std::mem::take(&mut self.fresh);
-        self.request(ToWorker::Execute { statement, bounds, fresh, most: self.user.0.most_pages() }, bounds).await
+        let (fresh, most, write) = self.now();
+        self.request(ToWorker::Execute { statement, bounds, fresh, most, write }, bounds).await
+    }
+
+    /// What goes along with a request: its user's counts, if it's the first; the most pages; and whether it may begin to write.
+    fn now(&mut self) -> (Option<Counts>, u32, bool) {
+        let db = &self.user.0;
+        // (A transaction that writes keeps what it was told when it began.)
+        self.writes = db.writes.load(Relaxed) || (self.writes && self.state.writing);
+        (std::mem::take(&mut self.fresh), db.most_pages(), self.writes)
     }
 
     /// Run every statement of a text; the first that fails ends it.
     pub async fn sequence(&mut self, sql: String, bounds: Bounds) -> Result<Ran, Error> {
-        let fresh = std::mem::take(&mut self.fresh);
-        self.request(ToWorker::Sequence { sql, bounds, fresh, most: self.user.0.most_pages() }, bounds).await?;
+        let (fresh, most, write) = self.now();
+        self.request(ToWorker::Sequence { sql, bounds, fresh, most, write }, bounds).await?;
         match self.done().await? {
             Done::Ran(ran) => Ok(ran),
             Done::Described(_) => Err(self.lose()),
@@ -998,6 +1020,10 @@ impl Conn {
     async fn writer(&mut self, base: Version) -> Result<Writer, String> {
         if self.read_only {
             return Err("attempt to write a readonly database".into());
+        }
+        // (SQLite said so already, unless it's not itself any more.)
+        if !self.writes {
+            return Err(wire::NO_WRITES.into());
         }
         let db = self.user.0.clone();
         // A worker that was given up on writes nothing.
