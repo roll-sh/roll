@@ -496,3 +496,23 @@ async fn a_snapshot_from_before_an_alter() {
         assert_eq!(c.run("SELECT id, a FROM e ORDER BY id").await, "1|11\n3|30", "{alter}, afterwards");
     }
 }
+
+/// Loading a database and reading from it writes nothing, whatever is looked for at its beginning.
+#[tokio::test]
+async fn a_wake_that_only_reads_writes_nothing() {
+    let mut s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    table(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b VARCHAR(20))").await;
+    c.0.end().await;
+    for _ in 0..2 {
+        s = s.restart().await;
+        let before = s.log.stats();
+        let mut c = s.connect(Some("test")).await;
+        assert_eq!(c.run("SELECT a FROM t WHERE id = 77").await.lines().count(), 1);
+        c.0.end().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s = s.restart().await;
+        println!("{before:?}\n{:?}", s.log.stats());
+        assert_eq!(s.log.stats().puts, before.puts);
+    }
+}

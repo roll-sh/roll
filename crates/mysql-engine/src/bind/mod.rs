@@ -146,6 +146,8 @@ pub struct Binder<'a> {
     pub params: &'a [(Value, Type)],
     /// The blocks around what is being bound, the outermost first.
     blocks: Vec<Block>,
+    /// Binding is one piece of work: it looks for KILL, and lets others have the thread, by its expressions.
+    work: mysql_types::work::Work,
     /// The columns of the catalog's tables named so far, by where the table is.
     shapes: HashMap<usize, (Arc<crate::catalog::Table>, Arc<Columns>)>,
     /// Common table expressions in sight, the nearest last.
@@ -292,7 +294,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
