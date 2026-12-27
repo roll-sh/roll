@@ -4058,7 +4058,8 @@ pub fn update_row_rls(
     if t.foreign.is_none() {
         check_partition(rules, &new, ctx)?;
     }
-    check_row_except(rules, RowRls::of(rls), &new, &|i| !set(i), ctx)?;
+    // (A generated column's value, and what a BEFORE trigger changed, are the domain's to check too.)
+    check_row_except(rules, RowRls::of(rls), &new, &|i| !set(i) && old.get(i).zip(new.get(i)).is_some_and(|(a, b)| a.same_image(b)), ctx)?;
     refuse_unbuilt(rules, Some(old), &new, ctx)?;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
@@ -4355,7 +4356,12 @@ fn prepare_insert(
             },
         ));
     }
+    // (The values that were checked: what a BEFORE trigger puts in their place is the domain's to check as well.)
+    let mut given = None;
     if trigger::any(&rules.triggers, true, true, tt::INSERT, ctx) {
+        if checked && rules.domain_checks.iter().any(Option::is_some) {
+            given = Some(row.clone());
+        }
         let fits = |r: &Row| partition_ok(rules, r, ctx);
         let fits: Option<&dyn Fn(&Row) -> Result<bool>> = if rules.part_check.is_some() {
             Some(&fits)
@@ -4372,7 +4378,8 @@ fn prepare_insert(
             row[i] = generated_value(rules, i, e, &row, ctx)?;
         }
     }
-    check_row_except(rules, rls, &row, &|i| checked && target.contains(&i), ctx)?;
+    let same = |i: usize| given.as_ref().is_none_or(|g| g.get(i).zip(row.get(i)).is_some_and(|(a, b)| a.same_image(b)));
+    check_row_except(rules, rls, &row, &|i| checked && target.contains(&i) && same(i), ctx)?;
     refuse_unbuilt(rules, None, &row, ctx)?;
     // (ExecInsert checks a foreign partition's row by its server only.)
     if t.foreign.is_none() {

@@ -928,7 +928,7 @@ impl Binder<'_, '_> {
         // eval_const_expressions folds them.)
         let (base, base_exprs) = match &base {
             Plan::Project { input, exprs: consts }
-                if !self.unrun && matches!(&**input, Plan::One) && consts.iter().all(|e| matches!(e, Expr::Const(..))) =>
+                if matches!(&**input, Plan::One) && consts.iter().all(|e| matches!(e, Expr::Const(..))) =>
             {
                 let folded: Vec<Expr> = base_exprs
                     .iter()
@@ -6064,7 +6064,6 @@ impl Binder<'_, '_> {
                     Expr::Subquery(sub) if !b.unplanned && super::fold::proc_call(&sub).is_some() => Some(Expr::Subquery(sub)),
                     Expr::Subquery(sub)
                         if sub.func == Some('i')
-                            && !b.unrun
                             && sub.params.iter().all(|p| matches!(p, Expr::Const(..))) =>
                     {
                         let ty = sub.ty.clone();
@@ -6094,14 +6093,12 @@ impl Binder<'_, '_> {
             if fdef.language == "plpgsql" {
                 b.call_collation(&args)?;
             }
-            let refused = b.refused(&fdef);
             let at = b.sql_fn_at(&fdef, &args, place);
-            let at = if refused.is_some() { at.map(super::expr::SqlFnCall::called) } else { at };
             // OUT parameters returned as one row value: expanded (and checked) outside the
             // function, as the scan reads its result.
             let mut expand: Option<Vec<OutCol>> = None;
-            let bound = b.unrun(refused.is_some(), |b| b.in_sql_fn(&fdef, at, |b| b.range_fn_body(&fdef, &args, &name, &mut expand)));
-            let (body, mut cols) = bound.map_err(|e| refused.unwrap_or(e))?;
+            let (body, mut cols) =
+                b.in_sql_fn(&fdef, at, |b| b.range_fn_body(&fdef, &args, &name, &mut expand))?;
             let mut body = b.sql_fn_plan(&fdef, at, body, Some((crate::sql::plan::SqlFnPlace::From { name: name.clone() }, &args)));
             mark_scan(&mut body);
             if let Some(outs) = expand {
@@ -9498,18 +9495,18 @@ impl Binder<'_, '_> {
         }
         let (body, bcols) = b.bind_user_body(fdef, args)?;
         // A SQL one that runs when called: its rows are the column definitions' too.
-        if record && let Plan::PlCall { func, args, coll, scan, row, .. } = &body {
+        if record && let Plan::PlCall { func, args, coll, scan, row, refused, .. } = &body {
             let mut f = (**func).clone();
             // (A record returned as one value: checked outside the function, as below. The rows
             // of a query's columns have those columns' domains with them.)
             if matches!(&f.ret, DataType::Row(r) if r.domains.is_none()) {
                 let whole = OutCol::new(fdef.name.clone(), f.ret.clone());
-                let call = Plan::PlCall { func: func.clone(), args: args.clone(), ncols: 1, coll: coll.clone(), scan: *scan, row: CallRow::Value };
+                let call = Plan::PlCall { func: func.clone(), args: args.clone(), ncols: 1, coll: coll.clone(), scan: *scan, row: CallRow::Value, refused: *refused };
                 *expand = Some(cols);
                 return Ok((call, vec![whole]));
             }
             f.ret = crate::plpgsql::record_type(&cols);
-            let call = Plan::PlCall { func: Arc::new(f), args: args.clone(), ncols: cols.len(), coll: coll.clone(), scan: *scan, row: *row };
+            let call = Plan::PlCall { func: Arc::new(f), args: args.clone(), ncols: cols.len(), coll: coll.clone(), scan: *scan, row: *row, refused: *refused };
             return Ok((call, cols));
         }
         if fdef.language == "sql" {

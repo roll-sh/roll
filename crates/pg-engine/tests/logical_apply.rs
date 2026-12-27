@@ -367,6 +367,21 @@ fn run_as_owner_and_privileges() {
     assert_eq!(rows(&mut x.s, "SELECT count(*) FROM r"), vec!["[Int8(0)]".to_string()]);
     rows(&mut x.s, "ALTER TABLE r NO FORCE ROW LEVEL SECURITY");
     x.same("SELECT * FROM r ORDER BY id");
+    // A default and a generated column only the subscriber has call a function: the table's owner needs EXECUTE on it.
+    rows(&mut x.p, "CREATE TABLE d (id int PRIMARY KEY); CREATE PUBLICATION pd FOR TABLE d");
+    rows(&mut x.s, "CREATE FUNCTION made(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 + 1'");
+    rows(&mut x.s, "CREATE TABLE d (id int PRIMARY KEY, a int DEFAULT made(6), b int GENERATED ALWAYS AS (made(id)) STORED)");
+    rows(&mut x.s, "ALTER TABLE d OWNER TO app; REVOKE EXECUTE ON FUNCTION made FROM PUBLIC");
+    x.subscribe("sd", "pd", "copy_data = false");
+    rows(&mut x.p, "INSERT INTO d VALUES (1)");
+    wait_for(
+        &mut x.s,
+        "SELECT apply_error_count > 0 FROM pg_stat_subscription_stats WHERE subname = 'sd'",
+        &["[Bool(true)]".to_string()],
+    );
+    assert_eq!(rows(&mut x.s, "SELECT count(*) FROM d"), vec!["[Int8(0)]".to_string()]);
+    rows(&mut x.s, "GRANT EXECUTE ON FUNCTION made TO app");
+    wait_for(&mut x.s, "SELECT * FROM d", &["[Int4(1), Int4(7), Int4(2)]".to_string()]);
 }
 
 /// Publication row filters and column lists end to end: the initial copy takes only the rows

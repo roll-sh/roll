@@ -432,6 +432,15 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// The built-in window function `name` is called with `n` arguments.
+    pub(crate) fn note_window_call(&mut self, name: &str, n: usize) {
+        let class = ObjKind::Function.class_oid();
+        if self.cat.acls.iter().any(|a| a.class == class && a.oid < crate::catalog::FIRST_USER_OID) {
+            let sig = crate::catalog::system::builtin_proc_sigs().iter().find(|p| p.name == name && p.args.len() == n);
+            sig.into_iter().for_each(|p| self.note_builtin_call(p.oid));
+        }
+    }
+
     /// `note_builtin_call` for the call being bound (ahead of its arguments' functions).
     pub(crate) fn note_builtin_call_first(&mut self, oid: u32) {
         if acl::builtin_proc_acl(oid).is_some() || self.cat.acl(ObjKind::Function, oid, 0).is_some()
@@ -472,11 +481,10 @@ impl Binder<'_, '_> {
     }
 
     /// Whether the call of `f` being bound is refused to who runs it: the current user, or the owner of the aggregate it
-    /// is a function of. Such a call is bound for what it is, but neither its function nor anything in the function's body
-    /// is run while the statement is planned, nor is the body put in place of the call (evaluate_function and
-    /// inline_function ask first); whatever evaluates the call asks again (`FnShow::refused`).
+    /// is a function of. The body of such a function isn't read, as fmgr's callers don't before they have asked: its call
+    /// is a `PlCall` in any language, which asks as it runs, and nothing evaluates it while the statement is planned.
     /// (Of functions called by the engine, an operator class's or a type's, nobody's rights are asked.)
-    pub(crate) fn refused(&mut self, f: &crate::catalog::Function) -> Option<Error> {
+    pub(crate) fn refused(&self, f: &crate::catalog::Function) -> Option<Error> {
         let user = self.agg_owner;
         if self.unplanned || self.deparse || self.deps.is_some() || self.fmgr_call || user.is_none() && !self.perms.funcs.contains(&f.oid) {
             return None;
@@ -484,7 +492,7 @@ impl Binder<'_, '_> {
         may_not_run(f.oid, user, self.ctx)
     }
 
-    /// `f`, a refused function's body being bound if `refused`: no user's function runs meanwhile.
+    /// `f`, a refused function of the engine's being bound if `refused`: the call isn't folded.
     pub(crate) fn unrun<T>(&mut self, refused: bool, f: impl FnOnce(&mut Self) -> T) -> T {
         let was = self.unrun;
         self.unrun |= refused;
@@ -496,7 +504,18 @@ impl Binder<'_, '_> {
     /// EXECUTE on what aggregate `u` runs, asked of its owner (ExecInitAgg, initialize_peragg).
     pub(crate) fn require_agg_functions(&mut self, u: &crate::catalog::Function) {
         let Some(spec) = u.agg.as_deref() else { return };
-        for f in [spec.transfn, spec.finalfn, spec.mtransfn, spec.minvtransfn, spec.mfinalfn] {
+        for f in [spec.transfn, spec.finalfn] {
+            if f != 0 && !self.perms.agg_funcs.contains(&(u.owner, f)) {
+                self.perms.agg_funcs.push((u.owner, f));
+            }
+        }
+    }
+
+    /// The aggregate `oid` runs over a frame whose head moves, with its functions for that (use_ma_code).
+    pub(crate) fn require_moving_functions(&mut self, oid: u32) {
+        let Some(u) = self.cat.functions.get(&oid).cloned() else { return };
+        let Some(spec) = u.agg.as_deref() else { return };
+        for f in [spec.mtransfn, spec.minvtransfn, spec.mfinalfn] {
             if f != 0 && !self.perms.agg_funcs.contains(&(u.owner, f)) {
                 self.perms.agg_funcs.push((u.owner, f));
             }
@@ -840,8 +859,9 @@ fn no_execute(oid: u32, cat: &crate::catalog::Catalog) -> Error {
         Some(f) => ("function", f.name.clone()),
         None => {
             let known = crate::sql::func::registry().funcs.values().flatten().find(|d| d.oid == oid).map(|d| d.name.to_string());
-            let sig = || crate::catalog::system::builtin_proc_sigs().iter().find(|p| p.oid == oid).map(|p| p.name.to_string());
-            ("function", known.or_else(sig).unwrap_or_else(|| oid.to_string()))
+            let sig = crate::catalog::system::builtin_proc_sigs().iter().find(|p| p.oid == oid);
+            let word = if sig.is_some_and(|p| p.agg) { "aggregate" } else { "function" };
+            (word, known.or_else(|| sig.map(|p| p.name.to_string())).unwrap_or_else(|| oid.to_string()))
         }
     };
     Error::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for {word} {name}"))

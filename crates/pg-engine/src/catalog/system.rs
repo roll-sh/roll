@@ -7607,6 +7607,8 @@ pub struct ProcSig {
     /// procost, in units of cpu_operator_cost.
     pub cost: f32,
     pub volatility: char,
+    /// prokind 'a'.
+    pub agg: bool,
     pub nargdefaults: usize,
     /// OUT / TABLE columns: (name, type).
     pub out: Vec<(String, u32)>,
@@ -7652,6 +7654,7 @@ pub fn builtin_proc_sigs() -> &'static [ProcSig] {
                     rows: f[5].parse().unwrap_or(0.0),
                     cost: f[4].parse().unwrap_or(1.0),
                     volatility: f[13].chars().next().unwrap_or('v'),
+                    agg: f[8] == "a",
                     nargdefaults: num(16) as usize,
                     out,
                 }

@@ -79,13 +79,15 @@ fn no_such_op(l: Option<&DataType>, op: &str, r: &DataType, loc: i32) -> Error {
     )
 }
 
-/// A call whose body is run when it is called: the arguments arrive as the outer row.
-fn run_when_called(b: &Binder, fdef: &crate::catalog::Function, args: &[Expr], row: CallRow) -> (Plan, Vec<OutCol>) {
+/// A call whose body is run when it is called: the arguments arrive as the outer row. `refused`: who may not run it (`Plan::PlCall`),
+/// nor is its body read then.
+fn run_when_called(b: &Binder, fdef: &crate::catalog::Function, args: &[Expr], row: CallRow, refused: Option<Option<u32>>) -> (Plan, Vec<OutCol>) {
     let mut func = fdef.clone();
     if fdef.language == "sql"
         && fdef.ret == DataType::Record
         && fdef.out_cols.is_empty()
         && b.deps.is_none()
+        && refused.is_none()
         && !b.bodies.contains(&fdef.oid)
         && let Some(ty) = crate::plpgsql::sql_record_type(b.ctx, fdef, &b.bodies)
     {
@@ -111,7 +113,7 @@ fn run_when_called(b: &Binder, fdef: &crate::catalog::Function, args: &[Expr], r
     let outer = args.iter().enumerate().map(|(i, a)| Expr::Outer(1, i, a.ty())).collect();
     // (Explicit collations that disagree failed before the body: `call_collation`.)
     let coll = b.call_collation(args).unwrap_or(None);
-    let plan = Plan::PlCall { func: Arc::new(fdef.clone()), args: outer, ncols: cols.len(), coll, scan: false, row };
+    let plan = Plan::PlCall { func: Arc::new(fdef.clone()), args: outer, ncols: cols.len(), coll, scan: false, row, refused };
     (plan, cols)
 }
 
@@ -6972,9 +6974,11 @@ impl Binder<'_, '_> {
                 kind: crate::exec::agg::AggKind::Normal,
                 skip_nulls: false,
             }),
-            None => reg
-                .by_sig(&res.def)
-                .ok_or_else(|| crate::error::internal("aggregate signature"))?,
+            None => {
+                // (ExecInitAgg asks for a built-in one too.)
+                self.note_builtin_call(res.def.oid);
+                reg.by_sig(&res.def).ok_or_else(|| crate::error::internal("aggregate signature"))?
+            }
         };
         if ordered_set != def.kind.is_ordered() {
             return Err(with_pos(
@@ -7800,6 +7804,7 @@ impl Binder<'_, '_> {
 
     fn window_call(&mut self, schema: Option<&str>, name: &str, f: &pb::FuncCall) -> Result<WindowCall> {
         let loc = f.location;
+        let mut noted = 0;
         let builtin = match name {
             _ if schema.is_some_and(|s| s != "pg_catalog") => None,
             "row_number" => Some(WinKind::RowNumber),
@@ -7893,6 +7898,7 @@ impl Binder<'_, '_> {
                         args[0].ty()
                     }
                 };
+                self.note_window_call(name, n);
                 (WinFunc::Builtin(k), args, ty)
             }
             // A user function (LANGUAGE internal WINDOW) over a built-in window function's
@@ -7950,6 +7956,7 @@ impl Binder<'_, '_> {
                         loc,
                     ));
                 }
+                noted = self.perms.agg_funcs.len();
                 let call = self.agg_call(schema, name, f)?;
                 let ty = call.ty.clone();
                 let args = call.args.clone();
@@ -7960,7 +7967,7 @@ impl Binder<'_, '_> {
         let (partition_by, order_by, frame) =
             self.in_clause(Clause::Window, |b| b.bind_window_def(over))?;
         let partition_by = partition_by.into_iter().map(|k| SortKey { expr: self.collated_key(&k.expr), ..k }).collect();
-        Ok(WindowCall {
+        let call = WindowCall {
             func,
             args,
             partition_by,
@@ -7977,7 +7984,22 @@ impl Binder<'_, '_> {
             }),
             input_target: None,
             sort_refs: Default::default(),
-        })
+        };
+        // (initialize_peragg: over a frame whose head moves, the functions for that, not the others.)
+        if crate::exec::window::moves(&call)
+            && let WinFunc::Agg(a) = &call.func
+        {
+            // (What a sub-select in it runs was noted with them: then both are asked for.)
+            let mut plain = true;
+            for e in a.args.iter().chain(&a.filter) {
+                e.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(s) if s.func.is_none()));
+            }
+            if plain {
+                self.perms.agg_funcs.truncate(noted);
+            }
+            self.require_moving_functions(a.def.sig.oid);
+        }
+        Ok(call)
     }
 
     /// PARTITION BY / ORDER BY / frame of a window, resolving named windows.
@@ -8967,27 +8989,32 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, Vec<OutCol>)> {
         // PL/pgSQL, and SQL bodies of several statements, run when called.
         // So do functions with SET clauses, which hold while they run.
+        // (And one the user may not run, whose body isn't read: not to be planned, nor anything in it evaluated.)
+        let refused = self.refused(fdef).map(|_| self.agg_owner);
+        self.agg_owner = None;
         let by_statement = std::mem::take(&mut self.sql_fn_statement);
         let inline = std::mem::take(&mut self.inline_body);
         let row = std::mem::take(&mut self.call_row);
         if std::mem::take(&mut self.body_here) {
-            return self.bind_user_body_in(fdef, written, args, by_statement, inline, row);
+            // (Read for itself, to be stored, printed or followed through a rename: nothing in it runs.)
+            return self.bind_user_body_in(fdef, written, args, by_statement, inline, row, refused);
         }
         // (Neither does parse analysis read it, nor a printer.)
-        if self.closed_bodies || self.deparse {
-            return Ok(run_when_called(self, fdef, args, row));
+        if refused.is_some() || self.closed_bodies || self.deparse {
+            return Ok(run_when_called(self, fdef, args, row, refused));
         }
         if fdef.security_definer && !by_statement && self.owner_path_differs(fdef) {
-            return Ok(run_when_called(self, fdef, args, row));
+            return Ok(run_when_called(self, fdef, args, row, None));
         }
         // (A body written as a string is read under the caller's path, whatever calls it.)
         let stored = (std::mem::take(&mut self.op_scope), std::mem::take(&mut self.stored_call));
         // (Names in it are its own: a definition's table ends here, and a SQL-standard body has one.)
-        let (r, _) = self.with_mode(super::decisions::Mode::of_body(fdef), |b| b.bind_user_body_in(fdef, written, args, by_statement, inline, row));
+        let (r, _) = self.with_mode(super::decisions::Mode::of_body(fdef), |b| b.bind_user_body_in(fdef, written, args, by_statement, inline, row, None));
         (self.op_scope, self.stored_call) = stored;
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_user_body_in(
         &mut self,
         fdef: &crate::catalog::Function,
@@ -8996,6 +9023,7 @@ impl Binder<'_, '_> {
         by_statement: bool,
         inline: bool,
         row: CallRow,
+        refused: Option<Option<u32>>,
     ) -> Result<(Plan, Vec<OutCol>)> {
         if fdef.language == "plpgsql"
             || fdef.language == "internal"
@@ -9005,7 +9033,7 @@ impl Binder<'_, '_> {
             || (!by_statement && fdef.language == "sql" && self.body_writes_ruled_table(fdef))
             || (fdef.language == "sql" && !inline && self.bodies.contains(&fdef.oid))
         {
-            return Ok(run_when_called(self, fdef, args, row));
+            return Ok(run_when_called(self, fdef, args, row, refused));
         }
         let _left_out = super::optimize::leave_out_unreadable(self.ctx);
         let body = match written {
@@ -9223,9 +9251,7 @@ impl Binder<'_, '_> {
             self.call_collation(&args)?;
         }
         let at = self.sql_fn_at(fdef, &args, FnPlace::Run);
-        let refused = self.refused(fdef);
-        let bound = self.unrun(refused.is_some(), |b| b.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args)));
-        let (body, cols) = bound.map_err(|e| refused.unwrap_or(e))?;
+        let (body, cols) = self.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args))?;
         let body = self.sql_fn_plan(fdef, at, body, Some((crate::sql::plan::SqlFnPlace::Srf, &args)));
         let ncols = cols.len();
         let ty = match &fdef.ret {
@@ -9580,7 +9606,7 @@ impl Binder<'_, '_> {
             return self.user_srf_call(&fdef, coerced, loc);
         }
         let refused = self.refused(&fdef);
-        let agg_owner = self.agg_owner.take();
+        let agg_owner = self.agg_owner;
         let ret = fdef.ret.clone();
         let id = self.fresh_id();
         if fdef.language == "plpgsql" {
@@ -9597,8 +9623,6 @@ impl Binder<'_, '_> {
             return Ok(Expr::Const(Value::Null, ret));
         }
         let at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
-        let folds = at.is_some_and(|c| c.fold);
-        let at = if refused.is_some() { at.map(SqlFnCall::called) } else { at };
         let hidden_rtes = self.hidden_rtes;
         // (A body the planner runs (evaluate_function) is planned when it runs: the
         // PL/pgSQL calls in it run then, not as it is bound here.)
@@ -9606,7 +9630,8 @@ impl Binder<'_, '_> {
         let skip = self.skip_procs;
         self.skip_procs |= evaluated;
         let outside = std::mem::take(&mut self.mutable_default);
-        let bound = self.unrun(refused.is_some(), |b| b.in_sql_fn(&fdef, at, |b| b.scalar_fn_body(&fdef, &coerced)));
+        let bound = self.in_sql_fn(&fdef, at, |b| b.scalar_fn_body(&fdef, &coerced));
+        self.agg_owner = None;
         let mutable_default = self.mutable_default;
         self.mutable_default |= outside;
         self.skip_procs = skip;
@@ -9619,8 +9644,7 @@ impl Binder<'_, '_> {
             Err(_) if self.unplanned && fdef.language == "sql" => {
                 return Ok(Expr::Call(func::display_def(&fdef), coerced, ret));
             }
-            // (Its body isn't read before EXECUTE is asked for.)
-            Err(e) => return Err(refused.unwrap_or(e)),
+            Err(e) => return Err(e),
         };
         // (inline_function: a function declared immutable whose body isn't stays a call, `immutable_unaccent` over
         // the stable unaccent say. It looks before a call in the body has its defaults: one that isn't immutable is
@@ -9716,13 +9740,10 @@ impl Binder<'_, '_> {
             tlist: self.binding_tlist(),
             joined: Joined::No,
         }));
-        if self.unrun {
-            return Ok(sub);
-        }
         // (evaluate_function asks for EXECUTE. Not of what was bound before, a view's or a constraint's: that is asked
         // for as the statement starts, or with the first row.)
         if let Some(err) = refused {
-            let runs = matches!(&sub, Expr::Subquery(s) if folds && s.params.iter().all(Expr::is_const) || super::fold::proc_call(s).is_some());
+            let runs = matches!(&sub, Expr::Subquery(s) if fdef.volatility == 'i' && fdef.ret != DataType::Record && s.params.iter().all(Expr::is_const));
             if runs && !self.bound_before && !self.defer_procs && self.fold_err.is_some() && fdef.ret_domain.is_none() {
                 self.fold_failed(&sub, err)?;
             }
@@ -10087,7 +10108,7 @@ impl Binder<'_, '_> {
         args: &[Expr],
         place: FnPlace,
     ) -> Option<SqlFnCall> {
-        if f.language != "sql" || !f.config.is_empty() {
+        if f.language != "sql" || !f.config.is_empty() || self.refused(f).is_some() {
             return None;
         }
         let place = if self.fmgr_call { FnPlace::Run } else { place };
@@ -10319,16 +10340,6 @@ pub(crate) struct SqlFnCall {
     /// What its errors while the body is analyzed say: the planner tries to inline a scalar
     /// call (analyzing the body) before it finds the body can't be inlined.
     analyze: SqlFnAt,
-}
-
-impl SqlFnCall {
-    /// The same call run as a call, neither inlined nor evaluated while planning.
-    pub(crate) fn called(self) -> SqlFnCall {
-        match self.at {
-            SqlFnAt::Startup => self,
-            _ => SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..self },
-        }
-    }
 }
 
 /// The frame of SQL function `f` doing `at`.

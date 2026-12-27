@@ -1,0 +1,260 @@
+> create domain a369v_pos as int check (value > 0)
+-- CREATE DOMAIN
+
+> create domain a369v_nn as int not null
+-- CREATE DOMAIN
+
+> create type a369v_c as (p a369v_pos)
+-- CREATE TYPE
+
+> create table a369v_t (id int primary key, a int, b a369v_pos generated always as (a) stored, c a369v_pos, n a369v_nn default 1)
+-- CREATE TABLE
+
+> insert into a369v_t (id, a, c) values (1, 1, 1), (2, 2, 2)
+-- INSERT 0 2
+
+> update a369v_t set a = -1 where id = 1
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> update a369v_t set a = 5 where id = 1
+-- UPDATE 1
+
+> update a369v_t set c = -1 where id = 1
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> update a369v_t set (a, c) = (6, -1) where id = 1
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> insert into a369v_t (id, a) values (1, 0) on conflict (id) do update set a = -3
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> merge into a369v_t t using (values (1)) v(i) on t.id = v.i when matched then update set a = -4
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> update a369v_t set n = null where id = 1
+ERROR 23502: domain a369v_nn does not allow null values
+OBJECTS: schema=public datatype=a369v_nn
+
+> insert into a369v_t (id, a) values (3, -1)
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> select * from a369v_t order by id
+id:int4 | a:int4 | b:int4 | c:int4 | n:int4
+1 | 5 | 5 | 1 | 1
+2 | 2 | 2 | 2 | 1
+-- SELECT 2
+
+> create function a369v_bad() returns trigger language plpgsql as 'begin if tg_op = ''UPDATE'' or new.id > 10 then new.c := new.a - 100; end if; return new; end'
+-- CREATE FUNCTION
+
+> create trigger t before insert or update on a369v_t for each row execute function a369v_bad()
+-- CREATE TRIGGER
+
+> update a369v_t set a = 7 where id = 1
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+CONTEXT: PL/pgSQL function a369v_bad() line 1 at assignment
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> update a369v_t set a = 107 where id = 1
+-- UPDATE 1
+
+> insert into a369v_t (id, a, c) values (11, 1, 1)
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+CONTEXT: PL/pgSQL function a369v_bad() line 1 at assignment
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> insert into a369v_t (id, a, c) values (12, 200, 1)
+-- INSERT 0 1
+
+> insert into a369v_t (id, a) values (13, 1)
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+CONTEXT: PL/pgSQL function a369v_bad() line 1 at assignment
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> insert into a369v_t (id, a, c) values (1, 7, 1) on conflict (id) do update set a = 8
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+CONTEXT: PL/pgSQL function a369v_bad() line 1 at assignment
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> select * from a369v_t order by id
+id:int4 | a:int4 | b:int4 | c:int4 | n:int4
+1 | 107 | 107 | 7 | 1
+2 | 2 | 2 | 2 | 1
+12 | 200 | 200 | 100 | 1
+-- SELECT 3
+
+> drop trigger t on a369v_t
+-- DROP TRIGGER
+
+> create function a369v_null() returns trigger language plpgsql as 'begin new.n := null; return new; end'
+-- CREATE FUNCTION
+
+> create trigger t before insert or update on a369v_t for each row execute function a369v_null()
+-- CREATE TRIGGER
+
+> insert into a369v_t (id, a, c) values (20, 1, 1)
+ERROR 23502: domain a369v_nn does not allow null values
+CONTEXT: PL/pgSQL function a369v_null() line 1 at assignment
+OBJECTS: schema=public datatype=a369v_nn
+
+> update a369v_t set a = 9 where id = 1
+ERROR 23502: domain a369v_nn does not allow null values
+CONTEXT: PL/pgSQL function a369v_null() line 1 at assignment
+OBJECTS: schema=public datatype=a369v_nn
+
+> drop trigger t on a369v_t
+-- DROP TRIGGER
+
+> create domain a369v_sc as numeric check (scale(value) < 2)
+-- CREATE DOMAIN
+
+> create table a369v_e (id int, a numeric, g a369v_sc generated always as (a) stored, c a369v_sc)
+-- CREATE TABLE
+
+> insert into a369v_e (id, a, c) values (1, 1.0, 1.0)
+-- INSERT 0 1
+
+> update a369v_e set a = 1.00
+ERROR 23514: value for domain a369v_sc violates check constraint "a369v_sc_check"
+OBJECTS: schema=public datatype=a369v_sc constraint=a369v_sc_check
+
+> create function a369v_scale() returns trigger language plpgsql as 'begin new.c := new.a * 1.0; return new; end'
+-- CREATE FUNCTION
+
+> create trigger t before insert or update on a369v_e for each row execute function a369v_scale()
+-- CREATE TRIGGER
+
+> update a369v_e set id = 2
+ERROR 23514: value for domain a369v_sc violates check constraint "a369v_sc_check"
+CONTEXT: PL/pgSQL function a369v_scale() line 1 at assignment
+OBJECTS: schema=public datatype=a369v_sc constraint=a369v_sc_check
+
+> insert into a369v_e (id, a, c) values (3, 1.0, 1.0)
+ERROR 23514: value for domain a369v_sc violates check constraint "a369v_sc_check"
+CONTEXT: PL/pgSQL function a369v_scale() line 1 at assignment
+OBJECTS: schema=public datatype=a369v_sc constraint=a369v_sc_check
+
+> select * from a369v_e
+id:int4 | a:numeric | g:numeric | c:numeric
+1 | 1.0 | 1.0 | 1.0
+-- SELECT 1
+
+> create function a369v_caught() returns trigger language plpgsql as 'begin begin new.c := 1.00; exception when check_violation then raise notice ''caught''; end; return new; end'
+-- CREATE FUNCTION
+
+> drop trigger t on a369v_e
+-- DROP TRIGGER
+
+> create trigger t before insert or update on a369v_e for each row execute function a369v_caught()
+-- CREATE TRIGGER
+
+> update a369v_e set id = 4
+NOTICE 00000: caught
+CONTEXT: PL/pgSQL function a369v_caught() line 1 at RAISE
+-- UPDATE 1
+
+> select * from a369v_e
+id:int4 | a:numeric | g:numeric | c:numeric
+4 | 1.0 | 1.0 | 1.0
+-- SELECT 1
+
+> drop table a369v_e
+-- DROP TABLE
+
+> drop function a369v_caught
+-- DROP FUNCTION
+
+> drop function a369v_scale
+-- DROP FUNCTION
+
+> drop domain a369v_sc
+-- DROP DOMAIN
+
+> create table a369v_p (id int, a int, b a369v_pos generated always as (a) stored) partition by list (id)
+-- CREATE TABLE
+
+> create table a369v_p1 partition of a369v_p for values in (1)
+-- CREATE TABLE
+
+> create table a369v_p2 partition of a369v_p for values in (2)
+-- CREATE TABLE
+
+> insert into a369v_p values (1, 1)
+-- INSERT 0 1
+
+> update a369v_p set a = -1
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> update a369v_p set id = 2, a = -1
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> update a369v_p set id = 2, a = 3
+-- UPDATE 1
+
+> select tableoid::regclass, * from a369v_p
+tableoid:regclass | id:int4 | a:int4 | b:int4
+a369v_p2 | 2 | 3 | 3
+-- SELECT 1
+
+> create table a369v_k (i int primary key)
+-- CREATE TABLE
+
+> create table a369v_f (i int references a369v_k on update cascade, g a369v_pos generated always as (i) stored)
+-- CREATE TABLE
+
+> insert into a369v_k values (1)
+-- INSERT 0 1
+
+> insert into a369v_f values (1)
+-- INSERT 0 1
+
+> update a369v_k set i = -1
+ERROR 23514: value for domain a369v_pos violates check constraint "a369v_pos_check"
+CONTEXT: SQL statement "UPDATE ONLY "public"."a369v_f" SET "i" = $1 WHERE $2 OPERATOR(pg_catalog.=) "i""
+OBJECTS: schema=public datatype=a369v_pos constraint=a369v_pos_check
+
+> update a369v_k set i = 2
+-- UPDATE 1
+
+> select * from a369v_f
+i:int4 | g:int4
+2 | 2
+-- SELECT 1
+
+> create table a369v_o (i int, c a369v_c, d int)
+-- CREATE TABLE
+
+> insert into a369v_o values (1, row(1), 1)
+-- INSERT 0 1
+
+> alter domain a369v_pos add constraint big check (value <> 1) not valid
+-- ALTER DOMAIN
+
+> update a369v_o set d = 2
+-- UPDATE 1
+
+> update a369v_o set i = 3 returning *
+i:int4 | c:user | d:int4
+3 | (1) | 2
+-- UPDATE 1
+
+> drop table a369v_t, a369v_p, a369v_f, a369v_k, a369v_o
+-- DROP TABLE
+
+> drop function a369v_bad, a369v_null
+-- DROP FUNCTION
+
+> drop type a369v_c
+-- DROP TYPE
+
+> drop domain a369v_pos, a369v_nn
+-- DROP DOMAIN
+
