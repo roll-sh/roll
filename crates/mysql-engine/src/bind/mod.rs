@@ -79,7 +79,7 @@ pub struct Settings<'a> {
     /// `CURRENT_USER()`, where it isn't the session's.
     pub user: Option<&'a str>,
     pub grown: &'a Grown,
-    pub looks: &'a Arc<planner::Looks>,
+    pub looks: &'a Arc<crate::planner::Looks>,
 }
 
 /// Whose rights names are bound with: the session's, and inside a view its definer's.

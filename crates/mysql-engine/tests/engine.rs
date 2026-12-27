@@ -1710,3 +1710,23 @@ async fn an_empty_queue_locks_nobodys_rows() {
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+/// A number that a CAST can't hold is an error of whatever changes rows, wherever the CAST stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cast_out_of_range_ends_a_change() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (c0 BIGINT); INSERT INTO a VALUES (2147483647), (5); CREATE TABLE t (c3 DECIMAL(20,3)); INSERT INTO t VALUES (1), (2)").await;
+    let mut wrong = String::new();
+    for sql in [
+        "DELETE FROM t WHERE c3 = CAST(2147483647 AS DECIMAL(12,3))", "DELETE FROM t WHERE c3 = (SELECT MAX(CAST(c0 AS DECIMAL(12,3))) FROM a)", "DELETE FROM t WHERE c3 = ALL (SELECT CAST(c0 AS DECIMAL(12,3)) FROM a)", "DELETE FROM t WHERE c3 IN (SELECT CAST(c0 AS DECIMAL(12,3)) FROM a)",
+        "DELETE FROM t WHERE CAST(c3 * 9999999999 AS DECIMAL(12,3)) = 5", "UPDATE t SET c3 = CAST(2147483647 AS DECIMAL(12,3))", "INSERT INTO t SELECT CAST(c0 AS DECIMAL(12,3)) FROM a", "DELETE FROM t WHERE c3 = CAST(300 AS DECIMAL(2,0))", "DELETE FROM t WHERE c3 > ANY (SELECT CAST(c0 AS DECIMAL(12,3)) FROM a)",
+    ] {
+        let said = c.run(&format!("BEGIN; {sql}")).await;
+        c.run("ROLLBACK").await;
+        if !said.starts_with("ok 0\n1264 ") {
+            wrong += &format!("{sql}: {said}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
