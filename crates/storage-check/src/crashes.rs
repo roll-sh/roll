@@ -246,7 +246,7 @@ pub async fn other(run: &Run, what: &str, part: &str, name: &str) -> Result<()> 
             let node = Node::start(run, part, name, LogConfig::default(), true).await?;
             say("ready".into());
             let ids = victims();
-            try_join_all(ids.iter().map(|id| keep(&node, id, |_| false, |n| say(format!("{id} {n}"))))).await?;
+            try_join_all(ids.iter().map(|id| keep(&node, id, |_| false, move |n| say(format!("{id} {n}"))))).await?;
         }
         "import" => {
             run.meter.trouble.lock().unfinished = true;

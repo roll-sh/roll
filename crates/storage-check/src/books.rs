@@ -180,7 +180,7 @@ impl Book {
 
     pub async fn close(self) -> Result<()> {
         match self {
-            Book::Log(t) => t.close().await?,
+            Book::Log(t) => _ = t.close().await?,
             Book::Sqlite(db) => {
                 db.settled().await;
                 db.close().await?;

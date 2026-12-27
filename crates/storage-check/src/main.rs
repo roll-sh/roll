@@ -20,7 +20,7 @@ mod wire;
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use futures::{StreamExt, TryStreamExt};
-use futures::future::BoxFuture;
+use futures::future::LocalBoxFuture;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use run::{Place, ROOT, Run};
@@ -73,7 +73,7 @@ enum What {
     },
 }
 
-type Check = for<'a> fn(&'a Run) -> BoxFuture<'a, Result<()>>;
+type Check = for<'a> fn(&'a Run) -> LocalBoxFuture<'a, Result<()>>;
 
 const CHECKS: [(&str, &str, u64, Check); 11] = [
     ("rules", "What S3 documents for conditional writes, and how it is read here", 60, |r| Box::pin(rules::conditions(r))),
