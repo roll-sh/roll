@@ -668,7 +668,7 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
             if r.fits(to.length, to.scale) && !(to.unsigned && r.is_negative()) {
                 Value::Decimal(r)
             } else {
-                env.strict(1264, format!("Out of range value for column '{what}' at row {}", env.row))?;
+                env.strict(1264, format!("Out of range value for column '{what}' at row 1"))?;
                 Value::Decimal(clamp_decimal(&r, to))
             }
         }

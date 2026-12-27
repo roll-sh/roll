@@ -375,6 +375,7 @@ impl Session {
         let unlocked = TableLocks::default();
         let grown = self.grown.mark();
         let (looks, mut looked) = (Arc::<crate::planner::Looks>::default(), false);
+        let mut assigns = false;
         loop {
             for ranges in looks.wanted() {
                 let rows = self.engine.catalog.look(&ranges).await?;
@@ -402,6 +403,8 @@ impl Session {
                     text: (&self.text.0, self.text.1),
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
+                    // (A function may give one a value.)
+                    given: !assigns && functions.is_empty(),
                     system: &system,
                     locked: if own { &unlocked } else { &self.locked },
                     temporary: &self.temporary,
@@ -414,6 +417,11 @@ impl Session {
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
                 match roomy(self.text.0.len(), || what.bind(&mut b)) {
+                    // The variables it gives a value aren't what they were.
+                    Ok(_) if b.assigns && !assigns => {
+                        assigns = true;
+                        vec![]
+                    }
                     // It is planned once more with what it wanted to know.
                     Ok(_) if !looked && !looks.wanted().is_empty() => {
                         looked = true;

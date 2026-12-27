@@ -325,6 +325,28 @@ pub enum Op {
     Working { slots: Range<usize>, id: usize },
 }
 
+impl Node {
+    /// The same for EXISTS, which asks whether there is a row and nothing of what is in it: nobody evaluates the select
+    /// list, and neither order nor DISTINCT matters. `None`: it stays as it is. (MySQL drops DISTINCT and GROUP BY where
+    /// there is an OFFSET too, and then finds rows that aren't there.)
+    pub fn any_row(&self, columns: usize) -> Option<Node> {
+        let limited = |input: &Arc<Node>, limit: &Limit| match limit.offset {
+            None => Some(Op::Limit { input: Arc::new(input.any_row(columns)?), limit: limit.clone() }),
+            Some(_) => None,
+        };
+        let op = match &self.op {
+            Op::Limit { input, limit } | Op::Sort { input, top: Some(limit), .. } => limited(input, limit)?,
+            Op::Sort { input, top: None, .. } | Op::Distinct { input, .. } => return input.any_row(columns),
+            Op::Project { input, .. } => {
+                let nothing = crate::typing::constant(Value::Null, Type::new(mysql_types::Kind::Null));
+                Op::Project { input: input.clone(), exprs: vec![nothing; columns] }
+            }
+            _ => return None,
+        };
+        Some(Node { op, rows: self.rows, cost: self.cost })
+    }
+}
+
 /// An aggregate function bound to its arguments' types: they, its kind and its separator say all.
 #[derive(Clone, Debug)]
 pub struct Collect(pub Arc<mysql_types::agg::Aggregate>);
