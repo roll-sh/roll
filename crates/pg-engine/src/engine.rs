@@ -972,10 +972,22 @@ impl Engine {
         }
     }
 
+    /// Database `oid`, whose store has stopped, is open again, its prepared transactions with their locks.
+    fn reopen(&self, oid: u32) -> Result<()> {
+        self.open_db(&self.entry_of(oid)?)?;
+        // (Open to others a little before its transactions' locks are held in the other databases.)
+        let mut open = self.open.lock();
+        while open.opening.contains_key(&oid) {
+            self.reopenable.wait(&mut open);
+        }
+        Ok(())
+    }
+
     /// Database `entry`, if it is open; else this thread's turn to open it.
     fn claim_open(&self, entry: &DbEntry) -> Result<Claim<'_>> {
         {
             let mut open = self.open.lock();
+            let mut tries = 0;
             loop {
                 if let Some(db) = open.dbs.get(&entry.oid) {
                     if !db.store.fenced() {
@@ -990,7 +1002,12 @@ impl Engine {
                     drop(open);
                     // (By its prepared transactions, or by somebody else.)
                     if held && !self.twophase.stopped(entry.oid) {
-                        return Err(Error::crash_shutdown());
+                        // (Such as one that waited there for a lock of theirs, and is about to let go.)
+                        if tries == 50 {
+                            return Err(Error::crash_shutdown());
+                        }
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                     self.close_idle(Duration::MAX);
                     open = self.open.lock();
@@ -3212,6 +3229,10 @@ impl Engine {
     /// one DROP DATABASE ... FORCE just terminated). (0, 0) once there are none.
     fn count_other_backends(&self, oid: u32) -> (usize, usize) {
         let mut tries = 0;
+        // (One nobody can find, for nobody knows whether it is prepared: they do then.)
+        if self.twophase.unsettled(oid) {
+            let _ = self.reopen(oid);
+        }
         loop {
             // (An autovacuum worker there is told to go: TerminateOtherDBBackends.)
             self.autovacuum.stop_database(oid);
@@ -3663,6 +3684,9 @@ impl Cluster for Engine {
             ));
         }
         // (Its prepared transactions can't be read: they go with it. There is nobody there, and no other way.)
+        if self.twophase.unsettled(entry.oid) {
+            let _ = self.reopen(entry.oid);
+        }
         let shut = self.twophase.why_shut(entry.oid).is_some();
         let prepared = self.twophase.in_database(entry.oid);
         if force && prepared > 0 && !shut {
@@ -3755,7 +3779,7 @@ impl Cluster for Engine {
     }
 
     fn lock_shared(&self, txn: &mut crate::txn::TxnState, key: &[u8], mode: crate::txn::locks::LockMode) -> Result<()> {
-        self.shared_objects.lock(txn, key, mode)?;
+        self.shared_objects.lock(txn, key, mode, &|db| self.reopen(db))?;
         if mode > crate::txn::locks::LockMode::RowExclusive {
             // (A transaction of another database let its lock go as that committed, and what it did to
             // the cluster-wide catalogs is on its way into this one.)

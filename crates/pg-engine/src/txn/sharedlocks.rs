@@ -8,13 +8,18 @@
 //! PostgreSQL's fast-path relation locks work. So it waits for the weak ones of any database, and
 //! they for it, each in one queue. While it waits in one database it holds the lock in no other; a
 //! deadlock through several databases' locks is found by `deadlock`.
+//!
+//! A transaction whose database stopped with it prepared, or perhaps prepared (a sync failed), has no locks: they went
+//! with the database's memory. What it held on shared objects is listed (`Kept`) until the database is open again and
+//! it holds them, or isn't there. Who wants one of those doesn't wait, for nobody could see for what: it opens that database.
 
 use super::locks::{self, LockMode, WaitPolicy, Waits};
 use super::{Database, TxnState};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, code};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 /// The open databases, and their strong locks on shared objects.
 #[derive(Default)]
@@ -27,6 +32,17 @@ pub struct SharedLocks {
 struct All {
     dbs: Vec<Weak<Database>>,
     held: Vec<Arc<Held>>,
+    kept: Vec<KeptLock>,
+    /// How many times `kept` was added to.
+    keeps: u64,
+}
+
+struct KeptLock {
+    id: u64,
+    /// The database that stopped.
+    db: u32,
+    key: Vec<u8>,
+    mode: LockMode,
 }
 
 impl All {
@@ -49,6 +65,18 @@ struct Held {
     /// Taken in every open database: one opened from now on gets it too.
     whole: AtomicBool,
     dbs: Mutex<Vec<Weak<Database>>>,
+}
+
+/// What a transaction whose database has stopped held on shared objects (`TxnState::keep_shared`), until this drops.
+pub struct Kept {
+    all: Arc<SharedLocks>,
+    id: u64,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.all.all.lock().kept.retain(|k| k.id != self.id);
+    }
 }
 
 /// A strong lock on a shared object in the other databases, held until this drops.
@@ -81,11 +109,12 @@ impl Held {
         }
     }
 
-    /// Take it in `db` at once, if nothing there is in the way.
-    fn take_now(&self, db: &Arc<Database>) {
+    /// Take it in `db`, if nothing there is in the way (for longer than `wait`).
+    fn take_now(&self, db: &Arc<Database>, wait: Option<Duration>) {
         let none = AtomicBool::new(false);
-        let nowait = Waits::new(WaitPolicy::NoWait, &none);
-        match db.locks.acquire(&self.key, self.owner, self.proc.load(Ordering::Acquire), self.mode, &nowait, &String::new) {
+        let mut waits = Waits::new(if wait.is_some() { WaitPolicy::Block } else { WaitPolicy::NoWait }, &none);
+        waits.lock_timeout = wait;
+        match db.locks.acquire(&self.key, self.owner, self.proc.load(Ordering::Acquire), self.mode, &waits, &String::new) {
             Ok(_) => self.dbs.lock().push(Arc::downgrade(db)),
             Err(e) => tracing::warn!(database = %db.name, error = %e, "a lock on a role isn't held there"),
         }
@@ -113,12 +142,46 @@ impl SharedLocks {
         self.all.lock().dbs()
     }
 
-    /// Lock shared object `key` in `mode` for `txn` until it ends.
-    pub fn lock(self: &Arc<Self>, txn: &mut TxnState, key: &[u8], mode: LockMode) -> Result<()> {
-        let what = || "a shared object".to_string();
-        if !strong(mode) || txn.holds_lock_mode(key, mode) {
-            txn.lock(key, mode, WaitPolicy::Block, &what)?;
+    /// Lock shared object `key` in `mode` for `txn` until it ends. `open`: opens a database that has stopped, whose
+    /// transactions have their locks again then.
+    pub fn lock(self: &Arc<Self>, txn: &mut TxnState, key: &[u8], mode: LockMode, open: &dyn Fn(u32) -> Result<()>) -> Result<()> {
+        if txn.holds_lock_mode(key, mode) {
             return Ok(());
+        }
+        let mut opened = None;
+        loop {
+            let (kept, keeps) = {
+                let all = self.all.lock();
+                (all.kept.iter().find(|k| k.key == key && k.mode.conflicts_with(mode)).map(|k| k.db), all.keeps)
+            };
+            if let Some(db) = kept {
+                let again = opened == Some((db, keeps));
+                opened = Some((db, keeps));
+                if let Some(why) = open(db).err().map(|e| e.message.clone()).or(again.then(|| "it still isn't known".into())) {
+                    return Err(Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "a transaction that may be prepared holds a lock on this object")
+                        .detail(format!("Whether it is prepared shows once its database is open again, which failed: {why}"))
+                        .hint("Try again once one can connect to that database."));
+                }
+                continue;
+            }
+            let hold = self.take(txn, key, mode)?;
+            // (What it waited for may have gone with its database, prepared all the same.)
+            if self.all.lock().keeps == keeps {
+                txn.shared_holds.extend(hold);
+                break;
+            }
+            drop(hold);
+            txn.unlock(key, mode);
+        }
+        // (What the ones waited for committed.)
+        if strong(mode) { txn.accept_catalog() } else { Ok(()) }
+    }
+
+    fn take(self: &Arc<Self>, txn: &mut TxnState, key: &[u8], mode: LockMode) -> Result<Option<SharedHold>> {
+        let what = || "a shared object".to_string();
+        if !strong(mode) {
+            txn.lock(key, mode, WaitPolicy::Block, &what)?;
+            return Ok(None);
         }
         let hold = self.hold(key, mode, txn.lock_proc(), txn.depth());
         let (h, me) = (&hold.held, txn.db.clone());
@@ -168,9 +231,19 @@ impl SharedLocks {
         if !own {
             txn.lock(key, mode, WaitPolicy::Block, &what)?;
         }
-        txn.shared_holds.push(hold);
-        // (What the ones waited for committed.)
-        txn.accept_catalog()
+        Ok(Some(hold))
+    }
+
+    /// What transaction `owner` of `db`, whose store has stopped, holds on shared objects.
+    fn keep(self: &Arc<Self>, db: &Database, owner: u64) -> Option<Kept> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let locks = db.locks.held_by(owner).into_iter().filter(|(k, _)| locks::is_shared_object(k));
+        let mut locks = locks.map(|(key, mode)| KeptLock { id, db: db.oid, key, mode }).peekable();
+        locks.peek()?;
+        let mut all = self.all.lock();
+        all.kept.extend(locks);
+        all.keeps += 1;
+        Some(Kept { all: self.clone(), id })
     }
 
     /// `db` was just opened: it gets the strong locks held now, then `publish` lets others have it.
@@ -178,7 +251,7 @@ impl SharedLocks {
         let _ = db.locks.across.set(Arc::downgrade(self));
         let mut all = self.all.lock();
         for h in all.held.iter().filter(|h| h.whole.load(Ordering::Acquire)) {
-            h.take_now(db);
+            h.take_now(db, None);
         }
         all.dbs.push(Arc::downgrade(db));
         publish();
@@ -192,7 +265,8 @@ impl SharedLocks {
             .map(|(k, m)| {
                 let hold = self.hold(&k, m, 0, 0);
                 hold.prepared();
-                others.iter().for_each(|d| hold.held.take_now(d));
+                // (Somebody who waited as `db` stopped may have it, and lets it go at once: `lock`.)
+                others.iter().for_each(|d| hold.held.take_now(d, Some(Duration::from_millis(500))));
                 hold.held.whole.store(true, Ordering::Release);
                 hold
             })
@@ -211,6 +285,14 @@ impl SharedLocks {
             all.dbs()
         };
         locks::deadlock_across(&dbs.iter().map(|d| &d.locks).collect::<Vec<_>>(), proc)
+    }
+}
+
+impl TxnState {
+    /// Its database has stopped and it goes, but may be prepared: what it holds on shared objects, for who wants them. (Its
+    /// locks go after this: who waits for one looks there next.)
+    pub fn keep_shared(&self) -> Option<Kept> {
+        self.db.locks.across.get().and_then(Weak::upgrade)?.keep(&self.db, self.id)
     }
 }
 

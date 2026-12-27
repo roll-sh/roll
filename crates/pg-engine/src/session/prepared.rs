@@ -48,7 +48,7 @@ impl Session {
             Ok(info) => info,
             Err(e) => {
                 if reserved && e.uncertain_ts != 0 {
-                    tp.unsure(gid);
+                    tp.unsure(gid, self.txn.as_ref().and_then(|t| t.borrow().keep_shared()));
                 } else if reserved {
                     tp.remove(gid);
                 }
@@ -153,7 +153,7 @@ impl Session {
                     return Err(self.still_prepared(&info, t, Some(kept), e));
                 }
                 // (In the WAL or not, only recovery knows. The store has stopped.)
-                tp.unsure(gid);
+                tp.unsure(gid, t.kept.take());
                 return Err(e);
             }
             if let (Ok(()), Some(o)) = (&r, origin) {
@@ -177,12 +177,13 @@ impl Session {
                 t.pgstat = stats;
                 return Err(self.still_prepared(&info, t, None, r.unwrap_err()));
             }
+            let kept = r.is_err().then(|| t.keep_shared());
             t.rollback();
             if let (Ok(_), Some(o)) = (&r, origin) {
                 crate::repl::origin::after_commit(&self.state, o);
             }
-            if r.is_err() {
-                tp.unsure(gid);
+            if let Some(kept) = kept {
+                tp.unsure(gid, kept);
                 return r.map(|_| ());
             }
             Ok(())

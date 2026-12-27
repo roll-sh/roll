@@ -87,8 +87,8 @@ struct Gxact {
     /// Its PREPARE, or what finished it, was written and not synced: whether it is prepared only the next open of its
     /// database knows. Its identifier is taken until then.
     unsure: bool,
-    /// Of one whose database stopped (`stopped`): what it holds in the others, until its database is open again.
-    holds: Vec<super::sharedlocks::SharedHold>,
+    /// Of one whose database stopped: what it holds on shared objects, until its database is open again.
+    kept: Option<super::sharedlocks::Kept>,
 }
 
 /// Why a prepared transaction has no `Txn`: its state record, or that of another in its database, can't be read. The
@@ -151,7 +151,7 @@ impl TwoPhase {
                 .hint(format!("Increase \"max_prepared_transactions\" (currently {}).", self.max)));
         }
         let db = info.db;
-        l.push(Gxact { info, valid: false, busy: true, txn: None, shut: None, unsure: false, holds: Vec::new() });
+        l.push(Gxact { info, valid: false, busy: true, txn: None, shut: None, unsure: false, kept: None });
         drop(l);
         (self.on_prepare)(db);
         Ok(())
@@ -183,9 +183,11 @@ impl TwoPhase {
 
     /// The WAL's sync failed for `gid`'s PREPARE, or for what finished it: see `Gxact::unsure`. (PostgreSQL's server stops
     /// here. This one's other databases go on: an identifier free there would be taken twice after the recovery.)
-    pub fn unsure(&self, gid: &str) {
+    /// `kept`: what it held on shared objects, which it holds if it is prepared.
+    pub fn unsure(&self, gid: &str, kept: Option<super::sharedlocks::Kept>) {
         if let Some(g) = self.list.lock().iter_mut().find(|g| g.info.gid == gid) {
             g.unsure = true;
+            g.kept = kept;
         }
     }
 
@@ -260,7 +262,7 @@ impl TwoPhase {
         let mut l = self.list.lock();
         match l.iter_mut().find(|g| g.info.gid == info.gid) {
             Some(g) => (g.info, g.valid, g.busy, g.txn, g.unsure) = (info, true, false, Some(txn), false),
-            None => l.push(Gxact { info, valid: true, busy: false, txn: Some(txn), shut: None, unsure: false, holds: Vec::new() }),
+            None => l.push(Gxact { info, valid: true, busy: false, txn: Some(txn), shut: None, unsure: false, kept: None }),
         }
     }
 
@@ -281,7 +283,7 @@ impl TwoPhase {
             gone.extend(g.txn.take().map(|mut t| {
                 t.leave_ids();
                 g.busy = true;
-                g.holds.append(&mut t.shared_holds);
+                g.kept = t.keep_shared();
                 t
             }));
         }
@@ -299,7 +301,7 @@ impl TwoPhase {
             xids.recover_running(info.xid, &subs);
             debug_assert_eq!(info.db, db);
             let Some(g) = l.iter_mut().find(|g| g.info.gid == info.gid) else {
-                l.push(Gxact { info, valid: true, busy: false, txn: None, shut: Some(Shut { subs, why: why.clone(), discard: false }), unsure: false, holds: Vec::new() });
+                l.push(Gxact { info, valid: true, busy: false, txn: None, shut: Some(Shut { subs, why: why.clone(), discard: false }), unsure: false, kept: None });
                 continue;
             };
             read.extend(g.txn.take().map(|mut t| {
@@ -379,9 +381,14 @@ impl TwoPhase {
             if let Some(t) = &mut g.txn {
                 crate::engine::hold_at(|| format!("prepared shared {}", db.name));
                 t.shared_holds = locks.recovered(db, db.locks.held_by(t.id).into_iter());
-                g.holds.clear();
+                g.kept = None;
             }
         }
+    }
+
+    /// Whether only the next open of database `db` tells if a transaction of it is prepared.
+    pub fn unsettled(&self, db: u32) -> bool {
+        self.list.lock().iter().any(|g| g.info.db == db && g.unsure)
     }
 
     /// The prepared transactions of database `db`; `ddl`: only those that made or changed
@@ -1399,6 +1406,145 @@ mod tests {
             drop((s, two));
             e.shutdown();
         }
+    }
+
+    /// A cluster with databases `two` and `three`, a session on `two`, and one on `postgres` whose `finish` of 'p', which did
+    /// `change`, failed to sync: nobody knows whether 'p' is prepared.
+    fn uncertain(dir: &std::path::Path, finish: &str, change: &str) -> (Arc<Engine>, Session, Session) {
+        let e = open(dir);
+        let mut s = connect(&e, 1);
+        for sql in [SETUP, "CREATE ROLE r2", "CREATE DATABASE two", "CREATE DATABASE three"] {
+            s.query(sql).unwrap();
+        }
+        let mut two = e.connect(2, "two", "postgres", "t").unwrap();
+        two.query("SET lock_timeout = 30; CREATE TABLE u (i int)").unwrap();
+        s.query("BEGIN; INSERT INTO t VALUES (7, 'q'); ALTER ROLE r2 SET work_mem = '1MB'; PREPARE TRANSACTION 'q'").unwrap();
+        s.query(&format!("BEGIN; INSERT INTO t VALUES (2, 'b'); {change}")).unwrap();
+        if finish != "PREPARE TRANSACTION" {
+            s.query("PREPARE TRANSACTION 'p'").unwrap();
+        }
+        s.state.db.store.fail_next_wal_sync();
+        assert!(s.query(&format!("{finish} 'p'")).is_err(), "{finish}, {change}");
+        (e, s, two)
+    }
+
+    fn prepared(s: &mut Session, gid: &str) -> bool {
+        get(s, &format!("SELECT count(*) FROM pg_prepared_xacts WHERE gid = '{gid}'")) == "1"
+    }
+
+    /// What a transaction holds on a role it holds while nobody knows whether it is prepared. Who drops the role finds that
+    /// out, nobody else connecting: they wait for it then, as for any prepared one, or don't.
+    #[test]
+    fn a_role_stays_while_what_refers_to_it_is_uncertain() {
+        std::thread::scope(|threads| {
+            for finish in ["PREPARE TRANSACTION", "COMMIT PREPARED", "ROLLBACK PREPARED"] {
+                threads.spawn(move || {
+                    for change in ["ALTER ROLE r SET work_mem = '1MB'", "ALTER TABLE t OWNER TO r", "GRANT SELECT ON t TO r"] {
+                        let at = format!("{finish}, {change}");
+                        let dir = tempfile::tempdir().unwrap();
+                        let (e, s, mut two) = uncertain(dir.path(), finish, change);
+                        assert_eq!(code_of(&mut two, "DROP ROLE r"), "55000", "{at}: its session there");
+                        drop(s);
+                        let refers = finish == "COMMIT PREPARED" && !change.starts_with("ALTER ROLE");
+                        let dropped = code_of(&mut two, "DROP ROLE r, r2");
+                        // (`q` is prepared either way, and holds the other.)
+                        assert!(prepared(&mut two, "q"), "{at}");
+                        assert_eq!(dropped, "55P03", "{at}");
+                        let p = prepared(&mut two, "p");
+                        assert_eq!(p, finish == "PREPARE TRANSACTION", "{at}");
+                        assert_eq!(code_of(&mut two, "DROP ROLE r"), if p { "55P03" } else if refers { "2BP01" } else { "" }, "{at}");
+                        let mut s = connect(&e, 4);
+                        if p {
+                            s.query("COMMIT PREPARED 'p'").unwrap();
+                            assert_eq!(get(&mut s, "SELECT count(*) FROM t"), "2", "{at}");
+                            assert_eq!(get(&mut s, "SELECT count(*) FROM pg_roles WHERE rolname = 'r'"), "1", "{at}");
+                        }
+                        s.query("COMMIT PREPARED 'q'").unwrap();
+                        s.query("ALTER TABLE t OWNER TO postgres; DROP OWNED BY r2").unwrap();
+                        if p || refers {
+                            s.query("DROP OWNED BY r").unwrap();
+                            two.query("DROP ROLE r").unwrap_or_else(|e| panic!("{at}: {}", e.message));
+                        }
+                        two.query("DROP ROLE r2").unwrap_or_else(|e| panic!("{at}: {}", e.message));
+                        drop((s, two));
+                        e.shutdown();
+                    }
+                });
+            }
+        });
+    }
+
+    /// The other way about: the transaction nobody knows of drops the role, and others would refer to it.
+    #[test]
+    fn a_role_perhaps_dropped_is_not_referred_to() {
+        for finish in ["PREPARE TRANSACTION", "COMMIT PREPARED", "ROLLBACK PREPARED"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (e, s, mut two) = uncertain(dir.path(), finish, "DROP ROLE r");
+            assert_eq!(code_of(&mut two, "GRANT SELECT ON u TO r"), "55000", "{finish}: its session there");
+            drop(s);
+            let got = code_of(&mut two, "GRANT SELECT ON u TO r");
+            let p = prepared(&mut two, "p");
+            let gone = get(&mut two, "SELECT count(*) FROM pg_roles WHERE rolname = 'r'") == "0";
+            assert_eq!((got, p, gone), match finish {
+                "PREPARE TRANSACTION" => ("55P03", true, false),
+                "COMMIT PREPARED" => ("42704", false, true),
+                _ => ("", false, false),
+            }, "{finish}");
+            if p {
+                connect(&e, 4).query("COMMIT PREPARED 'p'").unwrap();
+                assert_eq!(code_of(&mut two, "GRANT SELECT ON u TO r"), "42704", "{finish}");
+            }
+            drop(two);
+            e.shutdown();
+        }
+    }
+
+    /// Who waits already for a transaction as nobody knows any more whether it is prepared isn't let through, nor waits on; and
+    /// a database with one that may be prepared is dropped if it isn't.
+    #[test]
+    fn waiting_for_a_transaction_that_becomes_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let mut s = connect(&e, 1);
+        for sql in ["CREATE ROLE r", "CREATE DATABASE two"] {
+            s.query(sql).unwrap();
+        }
+        let drops = |pid: i32| {
+            let e = e.clone();
+            let waits = std::thread::spawn(move || e.connect(pid, "postgres", "postgres", "t").unwrap().query("DROP ROLE r").err().map_or("", |e| e.code));
+            (pid, waits)
+        };
+        let waiting = |s: &mut Session, pid: i32| {
+            for _ in 0..1000 {
+                if get(s, &format!("SELECT count(*) FROM pg_locks WHERE NOT granted AND pid = {pid}")) == "1" {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("{pid} doesn't wait");
+        };
+        let mut two = e.connect(2, "two", "postgres", "t").unwrap();
+        two.query("CREATE TABLE t (i int); BEGIN; GRANT SELECT ON t TO r").unwrap();
+        let (pid, first) = drops(3);
+        waiting(&mut s, pid);
+        two.state.db.store.fail_next_wal_sync();
+        assert!(two.query("PREPARE TRANSACTION 'p'").is_err());
+        assert_eq!(first.join().unwrap(), "55000");
+        drop(two);
+        // (The first to do anything after the failure.)
+        let (pid, second) = drops(4);
+        waiting(&mut s, pid);
+        assert!(prepared(&mut s, "p"));
+        assert_eq!(code_of(&mut s, "DROP DATABASE two WITH (FORCE)"), "55006");
+        let mut two = e.connect(5, "two", "postgres", "t").unwrap();
+        two.state.db.store.fail_next_wal_sync();
+        assert!(two.query("ROLLBACK PREPARED 'p'").is_err());
+        drop(two);
+        assert!(["", "55000"].contains(&second.join().unwrap()));
+        s.query("DROP DATABASE two").unwrap();
+        s.query("DROP ROLE IF EXISTS r").unwrap();
+        drop(s);
+        e.shutdown();
     }
 
     /// What makes and what drops an object of a kind (`{n}`: a number of its own; `{a|b}`: the one for even numbers, the other
