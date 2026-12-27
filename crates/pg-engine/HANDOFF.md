@@ -50084,3 +50084,11 @@ Found by the farm's area `counted` (`random-queries/counted.py`: volatile functi
 Golden a371_counted.
 OPEN: a SCROLL cursor over a volatile LIMIT / OFFSET computes it once; 18.6 computes it again when the scan starts over after going back. A volatile condition in the ON of an outer join inside an EXISTS that became a semi join
 runs as often as the plan asks (2 rows here, 8 in 18.6).
+
+## Conditions merged into a scan inside a join are read one row further out (agent 368, cand/a368-26, 2026-12-27)
+
+Self-join elimination puts the removed scan's conditions, and the clauses between the two, into the kept one. Where that one is a LATERAL item (a join passes it a row), a value of the queries around is one row further out there; it was put in as it was
+and read from the join's row: too few rows, or too many, silently in a plain build (`n.x <= n.y` became `m.id <= ^1#1`); a checked build failed when the scan ran. `merge_self_join` moves them now (`enclosed`, as `restrict_items` does), and
+`self_join_pair`, which proves the self-join, compares the two scans' conditions after the same move: before, `s = n.y` in the one and `s = n.x` in the other read the same, and a join on half of a two-column key
+was taken for a self-join. A row-security policy reads no row but its own table's: none was misread.
+- Golden `a368_merged_enclosed`.

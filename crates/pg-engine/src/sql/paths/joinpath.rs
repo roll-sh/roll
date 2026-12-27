@@ -10695,6 +10695,11 @@ impl Planner<'_, '_> {
                     ],
                     rt.clone(),
                 );
+                // (Into a LATERAL item, which its join's values enclose.)
+                let q = match laterals.iter().any(|(li, _)| *li == l) {
+                    true => crate::sql::binder::optimize::enclosed(q),
+                    false => q,
+                };
                 // (Unless the item has it already: a partition join's partitions, their
                 // members too.)
                 let has = has_qual(&leaves[l].0, &q);

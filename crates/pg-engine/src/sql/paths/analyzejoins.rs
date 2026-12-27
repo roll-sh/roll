@@ -561,10 +561,10 @@ impl Planner<'_, '_> {
             let found = by_rti[tried + 1..]
                 .iter()
                 .copied()
-                .find(|&k| same_side(k) && !apart(k) && self.self_join_pair(leaves, clauses, r, k));
+                .find(|&k| same_side(k) && !apart(k) && self.self_join_pair(leaves, clauses, r, k, of(k).is_some()));
             match found {
                 Some(k) => {
-                    self.merge_self_join(leaves, clauses, alias, r, k, meta);
+                    self.merge_self_join(leaves, clauses, alias, r, k, of(k).is_some(), meta);
                     let remap = |m: u32| {
                         let m = if m >> r & 1 == 1 { (m | 1 << k) & !(1 << r) } else { m };
                         (m & ((1u32 << r) - 1)) | ((m >> (r + 1)) << r)
@@ -593,8 +593,9 @@ impl Planner<'_, '_> {
     }
 
     /// The scans of leaves `r` and `k` read one table and the join can be proven to pair
-    /// each row with itself (remove_self_joins_one_group's test).
-    fn self_join_pair(&self, leaves: &[(Plan, usize)], clauses: &[(Expr, bool)], r: usize, k: usize) -> bool {
+    /// each row with itself (remove_self_joins_one_group's test). `passed`: `k` is a LATERAL item, a row
+    /// between it and the queries around, whose values `r` reads one row nearer.
+    fn self_join_pair(&self, leaves: &[(Plan, usize)], clauses: &[(Expr, bool)], r: usize, k: usize, passed: bool) -> bool {
         let (Plan::Scan(rs), Plan::Scan(ks)) = (&leaves[r].0, &leaves[k].0) else {
             return false;
         };
@@ -694,12 +695,15 @@ impl Planner<'_, '_> {
         let Some(extra) = unique_index_ext(self.ctx, &ks.table, &cands) else {
             return false;
         };
+        let rq: Vec<Expr> = if passed { rq.into_iter().map(crate::sql::binder::optimize::enclosed).collect() } else { rq };
         extra.iter().all(|q| rq.iter().any(|x| same_qual(x, q)))
     }
 
     /// Merge leaf `r` into leaf `k` (remove_self_join_rel): `r`'s quals and the clauses
     /// now over `k` alone go to `k`'s scan, every reference to `r` reads `k`. (Not a clause
-    /// checked above an outer join that nulls `k`, `k.x IS NULL`: it stays there.)
+    /// checked above an outer join that nulls `k`, `k.x IS NULL`: it stays there.) `passed`: into a
+    /// LATERAL item, inside the join that passes it a row, the values of the queries around are one row
+    /// further out.
     fn merge_self_join(
         &self,
         leaves: &mut Vec<(Plan, usize)>,
@@ -707,6 +711,7 @@ impl Planner<'_, '_> {
         alias: &mut [usize],
         r: usize,
         k: usize,
+        passed: bool,
         meta: &mut Vec<(Option<usize>, u32, u32)>,
     ) {
         let (ro, ko) = (leaves[r].1, leaves[k].1);
@@ -719,9 +724,14 @@ impl Planner<'_, '_> {
         // (Each qual with its security level, the statement's own above all: `security_levels_in`.)
         let levels_in = crate::sql::binder::optimize::security_levels_in;
         let Plan::Scan(rs) = &leaves[r].0 else { unreachable!() };
-        let (mut quals, policies) = levels_in(rs.filter.clone(), rs.secured.as_ref().map(|l| &l[..]));
+        let inside = |q: Expr| if passed { crate::sql::binder::optimize::enclosed(q) } else { q };
+        let (quals, mut policies) = levels_in(rs.filter.clone(), rs.secured.as_ref().map(|l| &l[..]));
+        let mut quals: Vec<(Expr, usize)> = quals.into_iter().map(|(q, level)| (inside(q), level)).collect();
+        for (_, q) in policies.iter_mut().flat_map(|p| &mut p.1) {
+            *q = inside(q.clone());
+        }
         // (Its quals over PlaceHolderVars stay restrictions, of the kept relation now.)
-        let phv_quals = rs.phv_quals.clone();
+        let phv_quals: Vec<Expr> = rs.phv_quals.iter().cloned().map(inside).collect();
         let mut kept = Vec::new();
         for (ci, (e, on)) in std::mem::take(clauses).into_iter().enumerate() {
             let m = old_meta.get(ci).copied();
@@ -750,7 +760,7 @@ impl Planner<'_, '_> {
                 {
                     continue;
                 }
-                quals.push((q, usize::MAX));
+                quals.push((inside(q), usize::MAX));
             } else {
                 kept.push((e, on));
                 meta.extend(m);
