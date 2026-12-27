@@ -1450,7 +1450,7 @@ async fn what_warns_and_what_fails() {
         ("SELECT id, s + 0 FROM w LIMIT 1; SELECT @@warning_count", "1|0\n1"), ("SELECT id FROM w WHERE s = 0 ORDER BY id DESC LIMIT 2; SELECT @@warning_count", "5\n4\n2"),
         ("DELETE IGNORE FROM w WHERE s < 10", "ok 5"),
         ("SELECT m IN ('', 5) FROM d; SELECT @@warning_count", "0\n0"), ("DELETE FROM d WHERE m IN ('7.5', '')", "ok 0"), ("DELETE FROM d WHERE m IN ('7.5', 'x')", "1292 Truncated incorrect DOUBLE value: 'x'"),
-        ("SELECT CONCAT_WS(NULL, CAST('x' AS SIGNED)); SELECT @@warning_count", "Null\n0"),
+        ("SELECT CONCAT_WS(NULL, CAST('x' AS SIGNED)); SELECT @@warning_count", "NULL\n0"),
         ("REPLACE INTO r VALUES (2, 1)", "ok 2"), ("REPLACE INTO r VALUES (2, 2)", "ok 2"),
         ("ALTER TABLE h MODIFY d DATE", "ok 0"),
     ] {
