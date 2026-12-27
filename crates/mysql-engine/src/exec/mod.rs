@@ -41,6 +41,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Sort in one piece, and let others have the thread meanwhile. (Rows of ORDER BY go to a thread of their own.)
+fn sort_by<T>(all: &mut [T], work: &mut mysql_types::Work, mut compare: impl FnMut(&T, &T) -> std::cmp::Ordering) -> Result<()> {
+    let mut ended = Ok(());
+    all.sort_by(|a, b| {
+        if ended.is_ok() {
+            ended = work.step(16);
+        }
+        compare(a, b)
+    });
+    ended
+}
+
 /// Rows a cursor gives at once, about.
 pub const BATCH: usize = 256;
 /// So long a statement works before others have a turn: a thread is every database's.
