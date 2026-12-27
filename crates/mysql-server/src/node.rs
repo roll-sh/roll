@@ -93,9 +93,6 @@ pub struct Known {
     /// The accounts of that name, one a host: the API's user (at `%`), and those made in SQL. Empty when
     /// there is no such user, no such database, or it is deleted.
     pub logins: Vec<LoginRecord>,
-    /// The database and whoever pays for it: all of theirs share an owner's part of the node. `None`:
-    /// it is its own.
-    pub who: Option<Who>,
     /// Connections the database may have on one node.
     pub max_connections: u32,
 }
@@ -120,7 +117,7 @@ impl Known {
         if l.locked || l.require_tls && !tls {
             return None;
         }
-        Some(Account { host: l.host.clone(), id: l.id, verifier, most: l.max_connections, who: self.who, max_connections: self.max_connections })
+        Some(Account { host: l.host.clone(), id: l.id, verifier, most: l.max_connections, who: None, max_connections: self.max_connections })
     }
 }
 
@@ -129,6 +126,10 @@ pub trait Catalog: Send + Sync + 'static {
     /// What there is of `user` in the database `db`. Asked at every login and every time a session wakes:
     /// never cached.
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>>;
+
+    /// The database and whoever pays for it: all of theirs share an owner's part of the node. `None`: it is
+    /// its own. Asked once a password was right: a stranger costs no more than [`Catalog::lookup`].
+    fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<Who>>;
 }
 
 /// Which node serves a database: roll's cluster layer in a fleet (`mysql-control`). A node without

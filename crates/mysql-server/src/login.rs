@@ -218,7 +218,8 @@ impl<E: Engine> Node<E> {
         if !auth::check(&verifier, nonce, &answer) {
             return Err(no(true));
         }
-        let account = account.ok_or_else(|| no(true))?;
+        let mut account = account.ok_or_else(|| no(true))?;
+        account.who = self.catalog.payer(db).await;
         wire.output.packets.packet(|o| o.extend_from_slice(auth::FAST_OK));
         Ok(account)
     }

@@ -105,10 +105,10 @@ fn command(s: &S) -> Option<&'static str> {
 pub struct Counts(BTreeMap<String, u64>);
 
 impl Counts {
-    fn add(&mut self, name: &str) {
+    fn add(&mut self, name: &str, more: u64) {
         match self.0.get_mut(name) {
-            Some(n) => *n += 1,
-            None => drop(self.0.insert(name.into(), 1)),
+            Some(n) => *n += more,
+            None => drop(self.0.insert(name.into(), more)),
         }
     }
 
@@ -126,22 +126,28 @@ impl Counts {
 pub struct Status {
     pub loaded: Instant,
     pub counts: Mutex<Counts>,
-    /// Bytes that came from clients and went to them: whoever has the sockets says so.
-    pub received: AtomicU64,
-    pub sent: AtomicU64,
 }
 
 impl Default for Status {
     fn default() -> Self {
-        Status { loaded: Instant::now(), counts: Mutex::default(), received: AtomicU64::new(0), sent: AtomicU64::new(0) }
+        Status { loaded: Instant::now(), counts: Mutex::default() }
     }
 }
 
 impl Session {
     /// Count a command or a statement, for the session and for all.
     pub(crate) fn count(&mut self, name: &str) {
-        self.counts.add(name);
-        self.engine.status.counts.lock().unwrap().add(name);
+        self.counts.add(name, 1);
+        self.engine.status.counts.lock().unwrap().add(name, 1);
+    }
+
+    /// So many bytes more came from the session's client, and went to it.
+    pub fn traffic(&mut self, received: u64, sent: u64) {
+        let mut all = self.engine.status.counts.lock().unwrap();
+        for (name, n) in [("bytes_received", received), ("bytes_sent", sent)] {
+            self.counts.add(name, n);
+            all.add(name, n);
+        }
     }
 
     pub(crate) fn count_statement(&mut self, s: &S) {
@@ -162,8 +168,8 @@ impl Session {
         let mut out = vec![
             all("Aborted_clients", "0".into()),
             all("Aborted_connects", "0".into()),
-            all("Bytes_received", self.engine.status.received.load(Ordering::Relaxed).to_string()),
-            all("Bytes_sent", self.engine.status.sent.load(Ordering::Relaxed).to_string()),
+            all("Bytes_received", counts.of("bytes_received").to_string()),
+            all("Bytes_sent", counts.of("bytes_sent").to_string()),
             all("Connections", started.to_string()),
             all("Max_used_connections", most.to_string()),
             all("Queries", counts.of("questions").to_string()),

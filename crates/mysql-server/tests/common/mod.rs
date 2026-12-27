@@ -303,6 +303,12 @@ impl Session for FakeSession {
         Box::pin(self.killed.clone().cancelled_owned())
     }
 
+    fn new_password(&mut self) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn traffic(&mut self, _: u64, _: u64) {}
+
     async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
         self.stop.0.store(false, Ordering::SeqCst);
         let sql = String::from_utf8_lossy(sql).into_owned();
@@ -421,8 +427,12 @@ impl Catalog for Users {
             known.logins.iter_mut().for_each(|l| l.verifier = Verifier::Is(auth::verifier(p)));
         }
         known.max_connections = self.max_connections.lock().unwrap_or(20_000);
-        known.who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
         Box::pin(async move { Ok(known) })
+    }
+
+    fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
+        let who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
+        Box::pin(async move { who })
     }
 }
 

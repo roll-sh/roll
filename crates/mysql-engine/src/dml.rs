@@ -552,7 +552,11 @@ fn number(v: &Value, ty: &Type, counter: &Counter, by: Numbering, spare: &mut st
     let given = match v {
         Value::Null => None,
         Value::Int(0) | Value::UInt(0) if !by.zero_is_value => None,
-        Value::Int(n) if *n <= 0 => return Ok(v.clone()),
+        Value::Int(n) if *n <= 0 => {
+            // The client is told of one below 0 too, as the number its bits are.
+            out.given_id = Some(*n as u64);
+            return Ok(v.clone());
+        }
         Value::Int(n) => Some(*n as u64),
         Value::UInt(n) => Some(*n),
         Value::Real(r) => Some(*r as u64),

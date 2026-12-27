@@ -61,8 +61,8 @@ impl Engine for Told {
     fn users_changed<'a>(&'a self, _: &'a str) -> Fut<'a, ()> {
         Box::pin(async {})
     }
-    fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()> {
-        Box::pin(async move { self.ended.lock().unwrap().push(format!("{user}.{id}")) })
+    fn end_user<'a>(&'a self, l: &'a Login) -> Fut<'a, ()> {
+        Box::pin(async move { self.ended.lock().unwrap().push(format!("{}.{}", l.user, l.db)) })
     }
     fn info(&self) -> Value {
         json!({ "mysql_version": "8.4.13", "limits": { "max_statement_ms": 30_000 } })

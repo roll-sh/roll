@@ -153,10 +153,6 @@ impl Database for Served {
     async fn lost(&self) {
         self.0.gone().await
     }
-
-    fn traffic(&self, received: u64, sent: u64) {
-        self.0.traffic(received, sent)
-    }
 }
 
 fn internal(what: &str) -> SqlError {
@@ -213,6 +209,10 @@ impl engine::Session for Session {
 
     fn new_password(&mut self) -> Option<[u8; 32]> {
         self.0.new_password()
+    }
+
+    fn traffic(&mut self, received: u64, sent: u64) {
+        self.0.traffic(received, sent)
     }
 
     async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {

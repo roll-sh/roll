@@ -89,6 +89,19 @@ fn parts(name: &str) -> (&str, &str) {
     name.rsplit_once('@').unwrap_or((name, "%"))
 }
 
+/// One of a database's accounts, as its connections are known by.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    pub db: String,
+    pub user: String,
+    /// [`LoginRecord::id`].
+    pub account: u64,
+}
+
+fn new_password() -> String {
+    roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX)
+}
+
 #[derive(Clone)]
 pub struct Users {
     catalog: Catalog,
@@ -127,7 +140,7 @@ impl Users {
         if name == ROLL {
             return Err(Error::Invalid(format!("name: {ROLL} is what requests over the API run as")));
         }
-        let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
+        let password = new_password();
         let now = now_ms();
         let made = self.catalog.sql().write(|c| {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND access IS NOT NULL AND inherited = 0", [db], |r| r.get(0))?;
@@ -150,19 +163,34 @@ impl Users {
         }
     }
 
-    /// A new password for `name`, one made in SQL too; the old one is refused from the next connection on.
-    pub fn rotate(&self, db: &str, name: &str) -> Result<NewUser> {
+    /// A new password for `name`; the old one is refused from the next connection on. One made in SQL gets it
+    /// there, with `set`: its account may have expired, which only the database knows.
+    pub async fn rotate(&self, db: &str, name: &str, set: impl AsyncFnOnce(&str) -> Result<()>) -> Result<NewUser> {
         self.catalog.live(db)?;
-        let (user, host) = parts(name);
-        let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
-        let done = self.catalog.sql().execute(
-            "UPDATE logins SET verifier = ?4, password_ms = ?5 WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND inherited = 0",
-            params![db, user, host, verifier(&password), now_ms()],
-        )?;
-        if done == 0 {
-            return Err(no_such(name));
+        let password = new_password();
+        if self.is_of_sql(db, name)? {
+            set(&password).await?;
+        } else {
+            let sql = "UPDATE logins SET verifier = ?3, password_ms = ?4 WHERE db_id = ?1 AND name = ?2 AND access IS NOT NULL AND inherited = 0";
+            if self.catalog.sql().execute(sql, params![db, name, verifier(&password), now_ms()])? == 0 {
+                return Err(no_such(name));
+            }
         }
         Ok(self.shown(db, self.find(db, name)?, password))
+    }
+
+    pub fn login(&self, db: &str, name: &str) -> Result<Login> {
+        let (user, host) = parts(name);
+        let sql = "SELECT id FROM logins WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND inherited = 0";
+        let id: Option<i64> = self.catalog.sql().query_row(sql, [db, user, host], |r| r.get(0)).optional()?;
+        Ok(Login { db: db.into(), user: user.into(), account: id.ok_or_else(|| no_such(name))? as u64 })
+    }
+
+    /// Forget the login of a user made in SQL whose account isn't in the database any more: after a restore to
+    /// before it was made, say.
+    pub fn forget_login(&self, l: &Login) -> Result<()> {
+        self.catalog.sql().execute("DELETE FROM logins WHERE db_id = ?1 AND id = ?2 AND access IS NULL", params![l.db, l.account as i64])?;
+        Ok(())
     }
 
     fn find(&self, db: &str, name: &str) -> Result<User> {
@@ -222,14 +250,14 @@ impl Users {
         Ok(())
     }
 
-    /// Give the user of a password that was found where anyone reads it another one, which nobody
-    /// knows. Answers the database it opened.
-    pub fn revoke_leaked(&self, password: &str) -> Result<Option<String>> {
-        let (old, new) = (verifier(password), verifier(&roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX)));
+    /// Give whoever has a password that was found where anyone reads it another one, which nobody knows.
+    /// Answers whom it let in. Their connections are still open: [`crate::Mysql::revoke_leaked`].
+    pub(crate) fn revoke_leaked(&self, password: &str) -> Result<Vec<Login>> {
+        let (old, new) = (verifier(password), verifier(&new_password()));
         Ok(self.catalog.sql().write(|c| {
-            let db: Option<String> = c.query_row("SELECT db_id FROM logins WHERE verifier = ?1", [&old], |r| r.get(0)).optional()?;
+            let of = c.query("SELECT db_id, name, id FROM logins WHERE verifier = ?1 ORDER BY db_id", [&old], |r| Ok(Login { db: r.get(0)?, user: r.get(1)?, account: r.get::<_, i64>(2)? as u64 }))?;
             c.execute("UPDATE logins SET verifier = ?2, password_ms = ?3 WHERE verifier = ?1", params![old, new, now_ms()])?;
-            Ok::<_, code_sql::Error>(db)
+            Ok::<_, code_sql::Error>(of)
         })?)
     }
 }

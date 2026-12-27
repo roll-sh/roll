@@ -239,7 +239,7 @@ impl Databases {
             access.on_leaked(roll_auth::credentials::SQLITE_TOKEN_PREFIX, move |secret, _| said("a roll sqlite token", s.tokens().revoke_leaked(secret)));
         }
         if let Some(m) = self.mysql.clone() {
-            access.on_leaked(roll_auth::credentials::MYSQL_PASSWORD_PREFIX, move |secret, _| said("a roll mysql user's password", m.users.revoke_leaked(secret)));
+            access.on_leaked(roll_auth::credentials::MYSQL_PASSWORD_PREFIX, move |secret, _| said("a roll mysql user's password", m.revoke_leaked(secret)));
         }
     }
 
@@ -262,10 +262,14 @@ impl Databases {
 
     /// What other nodes forward here (their databases are open on this one).
     pub fn internal(&self, router: axum::Router) -> axum::Router {
-        match &self.sqlite {
-            Some(s) if s.control.cluster().is_some() => router.merge(sqlite_control::data::internal_router(s.clone())),
-            _ => router,
+        let mut router = router;
+        if let Some(s) = self.sqlite.as_ref().filter(|s| s.control.cluster().is_some()) {
+            router = router.merge(sqlite_control::data::internal_router(s.clone()));
         }
+        if let Some(m) = self.mysql.as_ref().filter(|m| m.control.cluster().is_some()) {
+            router = router.merge(mysql_control::api::internal_router(m.clone()));
+        }
+        router
     }
 
     pub async fn shutdown(&self) -> anyhow::Result<()> {
