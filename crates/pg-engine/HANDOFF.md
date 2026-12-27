@@ -50695,4 +50695,9 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   one column gives that column where 18.6 uses a made cast to the composite.
 - Cost, thousand instructions a one-row insert (10,000 in one loop), before / with this: plain 29.27 / 29.36, a built-in CHECK 30.81 / 30.89, a user's functions in CHECK, DEFAULT and
   index 80.40 / 84.10, a domain whose check calls one 69.61 / 72.99. The asking is about 1,200 instructions a function and row (`perms::may_not_run`).
+- information_schema's views the engine generates itself (tables, columns, table_constraints, key_column_usage, constraint_column_usage, check_constraints,
+  and what reads them) end in the conditions of PostgreSQL's definitions (`Catalog::sees`): a new one of these has to ask it too. `system::row_count` counts
+  what a superuser sees. (`a369_information_schema_rows`; a view's column shows its domain.) A foreign table that isn't `updatable` takes no changes
+  (`Catalog::takes_changes`, `a369_foreign_updatable`).
+- Open: UPDATE .. SET (a, b) = (SELECT ..) with an ON UPDATE rule that reads NEW runs here, 0A000 in 18.6.
 Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`, `_planned_away`.

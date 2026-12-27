@@ -4892,6 +4892,17 @@ impl Catalog {
             .map_or(0, |w| w.handler)
     }
 
+    /// Whether table `t` takes changes (relation_is_updatable): any but a foreign one whose wrapper can't, or that says it
+    /// isn't `updatable` (postgresIsForeignRelUpdatable).
+    pub fn takes_changes(&self, t: &Table) -> bool {
+        !t.is_foreign() || self.fdw_modifies(t) && crate::ext::postgres_fdw::scan::bool_option(self, t, "updatable", true)
+    }
+
+    /// Whether foreign table `t`'s wrapper changes rows: postgres_fdw's does, file_fdw's doesn't.
+    fn fdw_modifies(&self, t: &Table) -> bool {
+        self.functions.get(&self.fdw_handler_of(t)).is_some_and(|h| h.body == "postgres_fdw_handler")
+    }
+
     /// CheckValidResultRel for foreign table `t`: why it can't take the rows a command
     /// (`what`: "insert into", "update", "delete from", "truncate") would change: no
     /// handler, or a wrapper that can't change rows (file_fdw). None for other tables.
@@ -4899,12 +4910,23 @@ impl Catalog {
         if let Some(e) = self.fdw_routine_error(t) {
             return Some(e);
         }
-        // (postgres_fdw changes the remote table's rows.)
-        let modifies = self.functions.get(&self.fdw_handler_of(t)).is_some_and(|h| h.body == "postgres_fdw_handler");
-        (t.is_foreign() && !modifies).then(|| {
-            Error::new(
+        if t.is_foreign() && !self.fdw_modifies(t) {
+            return Some(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
                 format!("cannot {what} foreign table \"{}\"", t.name),
+            ));
+        }
+        let changes = match what {
+            "insert into" => "inserts",
+            "update" => "updates",
+            "delete from" => "deletes",
+            // (TRUNCATE has an option of its own.)
+            _ => return None,
+        };
+        (!self.takes_changes(t)).then(|| {
+            Error::new(
+                code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("foreign table \"{}\" does not allow {changes}", t.name),
             )
         })
     }

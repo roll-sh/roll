@@ -1048,6 +1048,19 @@ impl Catalog {
         }
     }
 
+    /// What `role` sees of the user's relations in information_schema.
+    pub fn sees(&self, role: u32, db_owner: u32) -> Sees<'_> {
+        let superuser = self.is_superuser(role);
+        let (mut roles, mut columns) = (Vec::new(), BTreeMap::new());
+        if !superuser {
+            roles = self.roles_of(role, true, db_owner);
+            for a in self.acls.iter().filter(|a| a.class == ObjKind::Table.class_oid() && a.sub > 0) {
+                columns.entry(a.oid).or_insert_with(Vec::new).push(a.sub);
+            }
+        }
+        Sees { cat: self, role, db_owner, superuser, roles, columns }
+    }
+
     /// The owner of a non-relation object with an ACL (None if it doesn't exist).
     pub fn obj_owner(&self, kind: ObjKind, oid: u32, db_owner: u32) -> Option<u32> {
         match kind {
@@ -1110,5 +1123,73 @@ impl Catalog {
             }
         }
         (p & kind.all(), g & kind.all())
+    }
+}
+
+/// The privileges information_schema's views ask for on a relation: any of them shows it.
+pub const READ_OR_WRITE: u32 = SELECT | INSERT | UPDATE | DELETE | TRUNCATE | REFERENCES | TRIGGER;
+
+/// What a role sees of the user's relations in the information_schema views the engine generates itself: the conditions
+/// their definitions end in (pg_has_role, has_table_privilege, has_any_column_privilege, has_column_privilege).
+pub struct Sees<'a> {
+    cat: &'a Catalog,
+    role: u32,
+    db_owner: u32,
+    superuser: bool,
+    /// The roles whose privileges it has.
+    roles: Vec<u32>,
+    /// The columns with rights of their own, by relation.
+    columns: BTreeMap<u32, Vec<i32>>,
+}
+
+/// A relation's columns a role sees.
+#[derive(PartialEq)]
+pub enum Columns {
+    All,
+    /// By attribute number.
+    Some(Vec<i32>),
+    None,
+}
+
+impl Columns {
+    pub fn has(&self, attnum: i32) -> bool {
+        match self {
+            Columns::All => true,
+            Columns::Some(c) => c.contains(&attnum),
+            Columns::None => false,
+        }
+    }
+}
+
+impl Sees<'_> {
+    /// What only its owner's roles see.
+    pub fn owner(&self, owner: u32) -> bool {
+        self.superuser || self.roles.contains(&owner)
+    }
+
+    /// A relation, for its owner or any of `privs` on it or on a column of it.
+    pub fn rel(&self, oid: u32, owner: u32, privs: u32) -> bool {
+        self.owner(owner) || self.held(oid) & privs != 0 || !self.granted(oid, privs).is_empty()
+    }
+
+    /// Its columns, for its owner or SELECT, INSERT, UPDATE or REFERENCES on it or on the column.
+    pub fn columns(&self, oid: u32, owner: u32) -> Columns {
+        if self.owner(owner) || self.held(oid) & COLUMN_PRIVS != 0 {
+            return Columns::All;
+        }
+        match self.granted(oid, COLUMN_PRIVS) {
+            c if c.is_empty() => Columns::None,
+            c => Columns::Some(c),
+        }
+    }
+
+    fn held(&self, oid: u32) -> u32 {
+        self.cat.rel_mask(oid, self.role, self.db_owner).map_or(0, |m| m.0)
+    }
+
+    /// The columns with a grant of their own that gives any of `privs`.
+    fn granted(&self, oid: u32, privs: u32) -> Vec<i32> {
+        let own = self.columns.get(&oid).into_iter().flatten().copied();
+        own.filter(|&n| self.cat.col_mask(oid, n, self.role, self.db_owner).0 & privs != 0).collect()
     }
 }

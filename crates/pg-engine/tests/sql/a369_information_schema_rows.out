@@ -1,0 +1,463 @@
+> create role a369i_ow
+-- CREATE ROLE
+
+> create role a369i_st
+-- CREATE ROLE
+
+> create role a369i_se
+-- CREATE ROLE
+
+> create role a369i_tr
+-- CREATE ROLE
+
+> create role a369i_co
+-- CREATE ROLE
+
+> create role a369i_me in role a369i_ow
+-- CREATE ROLE
+
+> create role a369i_rad in role pg_read_all_data
+-- CREATE ROLE
+
+> create role a369i_ni noinherit in role a369i_ow
+-- CREATE ROLE
+
+> create schema a369i_s authorization a369i_ow
+-- CREATE SCHEMA
+
+> set role a369i_ow
+-- SET
+
+> create domain a369i_s.d as int not null constraint dc check (value > 0)
+-- CREATE DOMAIN
+
+> create table a369i_s.p (id int constraint p_pk primary key, u text constraint p_u unique, chk int constraint p_chk check (chk > 0), dm a369i_s.d default 5, ar int[])
+-- CREATE TABLE
+
+> create table a369i_s.c (a int constraint c_fk references a369i_s.p, b int not null)
+-- CREATE TABLE
+
+> create view a369i_s.v as select id, dm from a369i_s.p
+-- CREATE VIEW
+
+> create table a369i_s.o (x int constraint o_pk primary key)
+-- CREATE TABLE
+
+> grant select on a369i_s.p, a369i_s.v to a369i_se
+-- GRANT
+
+> grant trigger on a369i_s.p to a369i_tr
+-- GRANT
+
+> grant select (id, u), update (chk) on a369i_s.p to a369i_co
+-- GRANT
+
+> grant references (a) on a369i_s.c to a369i_co
+-- GRANT
+
+> grant delete on a369i_s.c to public
+-- GRANT
+
+> reset role
+-- RESET
+
+> create view a369i_all as
+>   select 'tables' as v, table_name || ' ' || table_type || ' ' || is_insertable_into as r from information_schema.tables where table_schema = 'a369i_s'
+>   union all select 'columns', table_name || '.' || column_name || ' ' || is_nullable || ' ' || coalesce(domain_name, '-') || ' ' || coalesce(column_default, '-') from information_schema.columns where table_schema = 'a369i_s'
+>   union all select 'table_constraints', table_name || ' ' || constraint_type from information_schema.table_constraints where table_schema = 'a369i_s'
+>   union all select 'key_column_usage', constraint_name || ' ' || table_name || '.' || column_name from information_schema.key_column_usage where table_schema = 'a369i_s'
+>   union all select 'constraint_column_usage', constraint_name || ' ' || table_name || '.' || column_name from information_schema.constraint_column_usage where table_schema = 'a369i_s'
+>   union all select 'check_constraints', check_clause from information_schema.check_constraints where constraint_schema = 'a369i_s'
+>   union all select 'data_type_privileges', object_name || ' ' || object_type || ' ' || dtd_identifier from information_schema.data_type_privileges where object_schema = 'a369i_s'
+>   union all select 'element_types', object_name || ' ' || collection_type_identifier from information_schema.element_types where object_schema = 'a369i_s'
+>   union all select 'views', table_name || ' ' || coalesce(view_definition, 'hidden') from information_schema.views where table_schema = 'a369i_s'
+>   union all select 'referential_constraints', constraint_name || ' ' || unique_constraint_name from information_schema.referential_constraints where constraint_schema = 'a369i_s'
+-- CREATE VIEW
+
+> grant select on a369i_all to public
+-- GRANT
+
+> set role a369i_st
+-- SET
+
+> select v, count(*) from a369i_all group by v order by v collate "C"
+v:text | count:int8
+data_type_privileges | 1
+referential_constraints | 1
+table_constraints | 2
+tables | 1
+-- SELECT 4
+
+> select * from a369i_all order by v collate "C", r collate "C"
+v:text | r:text
+data_type_privileges | d DOMAIN 1
+referential_constraints | c_fk p_pk
+table_constraints | c CHECK
+table_constraints | c FOREIGN KEY
+tables | c BASE TABLE YES
+-- SELECT 5
+
+> select count(*) from information_schema.tables where table_schema like 'a369i%'
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from information_schema.columns where table_name = 'p' and table_schema = 'a369i_s'
+count:int8
+0
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> set role a369i_se
+-- SET
+
+> select * from a369i_all order by v collate "C", r collate "C"
+v:text | r:text
+columns | p.ar YES - -
+columns | p.chk YES - -
+columns | p.dm NO d 5
+columns | p.id NO - -
+columns | p.u YES - -
+columns | v.dm NO d -
+columns | v.id YES - -
+data_type_privileges | d DOMAIN 1
+data_type_privileges | p TABLE 1
+data_type_privileges | p TABLE 2
+data_type_privileges | p TABLE 3
+data_type_privileges | p TABLE 4
+data_type_privileges | p TABLE 5
+data_type_privileges | v TABLE 1
+data_type_privileges | v TABLE 2
+element_types | p 5
+key_column_usage | p_pk p.id
+key_column_usage | p_u p.u
+referential_constraints | c_fk p_pk
+table_constraints | c CHECK
+table_constraints | c FOREIGN KEY
+tables | c BASE TABLE YES
+tables | p BASE TABLE YES
+tables | v VIEW YES
+views | v hidden
+-- SELECT 25
+
+> select table_name, column_name from information_schema.columns where table_name = 'v' and table_schema = 'a369i_s' order by 2
+table_name:name | column_name:name
+v | dm
+v | id
+-- SELECT 2
+
+> reset role
+-- RESET
+
+> set role a369i_tr
+-- SET
+
+> select * from a369i_all order by v collate "C", r collate "C"
+v:text | r:text
+data_type_privileges | d DOMAIN 1
+referential_constraints | c_fk p_pk
+table_constraints | c CHECK
+table_constraints | c FOREIGN KEY
+table_constraints | p CHECK
+table_constraints | p CHECK
+table_constraints | p PRIMARY KEY
+table_constraints | p UNIQUE
+tables | c BASE TABLE YES
+tables | p BASE TABLE YES
+-- SELECT 10
+
+> reset role
+-- RESET
+
+> set role a369i_co
+-- SET
+
+> select * from a369i_all order by v collate "C", r collate "C"
+v:text | r:text
+columns | c.a YES - -
+columns | p.chk YES - -
+columns | p.id NO - -
+columns | p.u YES - -
+data_type_privileges | c TABLE 1
+data_type_privileges | d DOMAIN 1
+data_type_privileges | p TABLE 1
+data_type_privileges | p TABLE 2
+data_type_privileges | p TABLE 3
+key_column_usage | c_fk c.a
+key_column_usage | p_pk p.id
+key_column_usage | p_u p.u
+referential_constraints | c_fk p_pk
+table_constraints | c CHECK
+table_constraints | c FOREIGN KEY
+table_constraints | p CHECK
+table_constraints | p CHECK
+table_constraints | p PRIMARY KEY
+table_constraints | p UNIQUE
+tables | c BASE TABLE YES
+tables | p BASE TABLE YES
+-- SELECT 21
+
+> select column_name from information_schema.columns where table_name = 'p' and table_schema = 'a369i_s' order by 1
+column_name:name
+chk
+id
+u
+-- SELECT 3
+
+> reset role
+-- RESET
+
+> set role a369i_rad
+-- SET
+
+> select v, count(*) from a369i_all group by v order by v collate "C"
+v:text | count:int8
+columns | 10
+data_type_privileges | 11
+element_types | 1
+key_column_usage | 4
+referential_constraints | 1
+table_constraints | 2
+tables | 4
+views | 1
+-- SELECT 8
+
+> reset role
+-- RESET
+
+> set role a369i_ni
+-- SET
+
+> select v, count(*) from a369i_all group by v order by v collate "C"
+v:text | count:int8
+data_type_privileges | 1
+referential_constraints | 1
+table_constraints | 2
+tables | 1
+-- SELECT 4
+
+> reset role
+-- RESET
+
+> set role a369i_me
+-- SET
+
+> select v, count(*) from a369i_all group by v order by v collate "C"
+v:text | count:int8
+check_constraints | 6
+columns | 10
+constraint_column_usage | 8
+data_type_privileges | 11
+element_types | 1
+key_column_usage | 4
+referential_constraints | 1
+table_constraints | 8
+tables | 4
+views | 1
+-- SELECT 10
+
+> reset role
+-- RESET
+
+> set role a369i_ow
+-- SET
+
+> select * from a369i_all order by v collate "C", r collate "C"
+v:text | r:text
+check_constraints | (VALUE > 0)
+check_constraints | (chk > 0)
+check_constraints | VALUE IS NOT NULL
+check_constraints | b IS NOT NULL
+check_constraints | id IS NOT NULL
+check_constraints | x IS NOT NULL
+columns | c.a YES - -
+columns | c.b NO - -
+columns | o.x NO - -
+columns | p.ar YES - -
+columns | p.chk YES - -
+columns | p.dm NO d 5
+columns | p.id NO - -
+columns | p.u YES - -
+columns | v.dm NO d -
+columns | v.id YES - -
+constraint_column_usage | c_b_not_null c.b
+constraint_column_usage | c_fk p.id
+constraint_column_usage | o_pk o.x
+constraint_column_usage | o_x_not_null o.x
+constraint_column_usage | p_chk p.chk
+constraint_column_usage | p_id_not_null p.id
+constraint_column_usage | p_pk p.id
+constraint_column_usage | p_u p.u
+data_type_privileges | c TABLE 1
+data_type_privileges | c TABLE 2
+data_type_privileges | d DOMAIN 1
+data_type_privileges | o TABLE 1
+data_type_privileges | p TABLE 1
+data_type_privileges | p TABLE 2
+data_type_privileges | p TABLE 3
+data_type_privileges | p TABLE 4
+data_type_privileges | p TABLE 5
+data_type_privileges | v TABLE 1
+data_type_privileges | v TABLE 2
+element_types | p 5
+key_column_usage | c_fk c.a
+key_column_usage | o_pk o.x
+key_column_usage | p_pk p.id
+key_column_usage | p_u p.u
+referential_constraints | c_fk p_pk
+table_constraints | c CHECK
+table_constraints | c FOREIGN KEY
+table_constraints | o CHECK
+table_constraints | o PRIMARY KEY
+table_constraints | p CHECK
+table_constraints | p CHECK
+table_constraints | p PRIMARY KEY
+table_constraints | p UNIQUE
+tables | c BASE TABLE YES
+tables | o BASE TABLE YES
+tables | p BASE TABLE YES
+tables | v VIEW YES
+views | v  SELECT id,
+    dm
+   FROM a369i_s.p;
+-- SELECT 54
+
+> reset role
+-- RESET
+
+> select v, count(*) from a369i_all group by v order by v collate "C"
+v:text | count:int8
+check_constraints | 6
+columns | 10
+constraint_column_usage | 8
+data_type_privileges | 11
+element_types | 1
+key_column_usage | 4
+referential_constraints | 1
+table_constraints | 8
+tables | 4
+views | 1
+-- SELECT 10
+
+> set role a369i_st
+-- SET
+
+> select v, count(*) from a369i_all group by v order by v collate "C"
+v:text | count:int8
+data_type_privileges | 1
+referential_constraints | 1
+table_constraints | 2
+tables | 1
+-- SELECT 4
+
+> reset role
+-- RESET
+
+> grant a369i_ow to a369i_st
+-- GRANT ROLE
+
+> set role a369i_st
+-- SET
+
+> select v, count(*) from a369i_all group by v order by v collate "C"
+v:text | count:int8
+check_constraints | 6
+columns | 10
+constraint_column_usage | 8
+data_type_privileges | 11
+element_types | 1
+key_column_usage | 4
+referential_constraints | 1
+table_constraints | 8
+tables | 4
+views | 1
+-- SELECT 10
+
+> reset role
+-- RESET
+
+> revoke a369i_ow from a369i_st
+-- REVOKE ROLE
+
+> set role a369i_st
+-- SET
+
+> select v, count(*) from a369i_all group by v order by v collate "C"
+v:text | count:int8
+data_type_privileges | 1
+referential_constraints | 1
+table_constraints | 2
+tables | 1
+-- SELECT 4
+
+> reset role
+-- RESET
+
+> grant update (x) on a369i_s.o to a369i_st
+-- GRANT
+
+> set role a369i_st
+-- SET
+
+> select * from a369i_all order by v collate "C", r collate "C"
+v:text | r:text
+columns | o.x NO - -
+data_type_privileges | d DOMAIN 1
+data_type_privileges | o TABLE 1
+key_column_usage | o_pk o.x
+referential_constraints | c_fk p_pk
+table_constraints | c CHECK
+table_constraints | c FOREIGN KEY
+table_constraints | o CHECK
+table_constraints | o PRIMARY KEY
+tables | c BASE TABLE YES
+tables | o BASE TABLE YES
+-- SELECT 11
+
+> reset role
+-- RESET
+
+> alter table a369i_s.o owner to a369i_st
+-- ALTER TABLE
+
+> set role a369i_st
+-- SET
+
+> select * from a369i_all order by v collate "C", r collate "C"
+v:text | r:text
+check_constraints | x IS NOT NULL
+columns | o.x NO - -
+constraint_column_usage | o_pk o.x
+constraint_column_usage | o_x_not_null o.x
+data_type_privileges | d DOMAIN 1
+data_type_privileges | o TABLE 1
+key_column_usage | o_pk o.x
+referential_constraints | c_fk p_pk
+table_constraints | c CHECK
+table_constraints | c FOREIGN KEY
+table_constraints | o CHECK
+table_constraints | o PRIMARY KEY
+tables | c BASE TABLE YES
+tables | o BASE TABLE YES
+-- SELECT 14
+
+> reset role
+-- RESET
+
+> drop view a369i_all
+-- DROP VIEW
+
+> drop schema a369i_s cascade
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to type a369i_s.d
+DETAIL: drop cascades to table a369i_s.p
+DETAIL: drop cascades to table a369i_s.c
+DETAIL: drop cascades to view a369i_s.v
+DETAIL: drop cascades to table a369i_s.o
+-- DROP SCHEMA
+
+> drop role a369i_ow, a369i_st, a369i_se, a369i_tr, a369i_co, a369i_me, a369i_rad, a369i_ni
+-- DROP ROLE
+
