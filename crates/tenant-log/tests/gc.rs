@@ -655,3 +655,49 @@ async fn somebody_pays_for_what_is_kept_for_branches() {
     log.flush().await.unwrap();
     assert_eq!((told().await.unwrap(), there().await), (vec![], 0));
 }
+
+/// Nobody hears of a bill, and the next pass can't tell, because a manifest is damaged. Once that is put right
+/// it's said.
+#[tokio::test]
+async fn a_bill_is_said_once_it_can_be_told_again() {
+    let b = Bucket::new(19, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    log.create("kv/a", state(0, &[]), LONG).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    say(&t, "1").await;
+    layer(&log, &t, 1).await;
+    t.close().await.unwrap();
+    log.branch("kv/a", "kv/z", At::Now, LONG).await.unwrap();
+    log.delete("kv/a").await.unwrap();
+    log.flush().await.unwrap();
+    let pass = async || {
+        later(Duration::from_secs(1));
+        let c = log.collect_garbage().await.unwrap();
+        c.kept.into_iter().find(|k| k.of == "kv/a")
+    };
+    let mut first = None;
+    for _ in 0..10 {
+        first = pass().await.or(first);
+    }
+    assert_eq!(first.unwrap().by[0].0, "kv/z");
+    // It changes, by a branch that goes, and that is said to nobody.
+    log.branch("kv/z", "kv/y", At::Now, LONG).await.unwrap();
+    log.delete("kv/z").await.unwrap();
+    log.flush().await.unwrap();
+    let mut said = None;
+    for _ in 0..10 {
+        said = pass().await;
+        if said.is_some() {
+            break;
+        }
+    }
+    assert_eq!(said.unwrap().by[0].0, "kv/y");
+    let key = "dblog/t/kv/y/manifest.json";
+    let was = log.objects().get(key).await.unwrap().unwrap();
+    log.objects().put(key, bytes("not a manifest")).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(pass().await, None);
+    }
+    log.objects().put(key, was).await.unwrap();
+    assert_eq!(pass().await.expect("said again").by[0].0, "kv/y");
+}
