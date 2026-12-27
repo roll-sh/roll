@@ -1168,7 +1168,7 @@ impl Binder<'_, '_> {
             };
             if found.is_none()
                 && (told.is_none() || of.is_some())
-                && let Some((e, u, r)) = Self::system_column(scope, &picks, col, loc)?
+                && let Some((e, u, r)) = Self::system_column(scope, &picks, col, loc, self.deparse)?
             {
                 found = Some(match (e, self.rows_of) {
                     (Expr::Const(Value::Oid(o), ty), Some((over, part))) if r.own && col == "tableoid" && o == over => Expr::Const(Value::Oid(part), ty),
@@ -1176,6 +1176,10 @@ impl Binder<'_, '_> {
                 });
                 used = u;
                 of_target = r.target;
+                // (A stored text's: a RENAME of the table finds it.)
+                if r.table.is_some() {
+                    hit = Some((r.cols.iter().find_map(|c| c.src).or(r.src), r.alias.clone()));
+                }
                 if recording {
                     let (of, own) = whose(r);
                     *is = Some(Answer::Column(ColumnIs { of: of.map(str::to_string), own, number: Some((0, u.1)), nth: 0, name: None }));
@@ -1304,6 +1308,7 @@ impl Binder<'_, '_> {
         picks: &dyn Fn(&super::ScopeRel) -> bool,
         col: &str,
         loc: i32,
+        printed: bool,
     ) -> Result<Option<(Expr, (u32, i16), &'s super::ScopeRel)>> {
         let sys = crate::exec::scan::SYS_COLS
             .iter()
@@ -1323,8 +1328,8 @@ impl Binder<'_, '_> {
                 (None, Some(o)) => o,
                 _ => continue,
             };
-            // (A materialized view's scan has them too, `sys_table` its oid.)
-            let scanned = r.table.is_some() || r.sys_col.is_some() && col != "tableoid";
+            // (A materialized view's scan has them too, `sys_table` its oid: its tableoid is that, but `printed` its name.)
+            let scanned = r.table.is_some() || r.sys_col.is_some() && (printed || col != "tableoid");
             let e = match (sys, r.sys_col) {
                 (Some(i), Some(p)) if scanned => {
                     Expr::Col(p + i, crate::exec::scan::SYS_COLS[i].1.clone())

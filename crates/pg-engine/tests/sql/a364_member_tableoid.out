@@ -370,7 +370,7 @@ UPDATE mw SET v = 0 | 1 | mt1 1 1 0, mt2 3 7 30
 > CREATE VIEW mw AS SELECT * FROM mt
 -- CREATE VIEW
 
-> CREATE TABLE mu(id int, s oid GENERATED ALWAYS AS (tableoid) VIRTUAL)
+> CREATE TABLE mu(id int)
 -- CREATE TABLE
 
 > CREATE TABLE mu1() INHERITS (mu)
@@ -380,6 +380,18 @@ UPDATE mw SET v = 0 | 1 | mt1 1 1 0, mt2 3 7 30
 -- INSERT 0 1
 
 > INSERT INTO mu1 VALUES (2)
+-- INSERT 0 1
+
+> CREATE TABLE ms(id int, s oid GENERATED ALWAYS AS (tableoid) VIRTUAL)
+-- CREATE TABLE
+
+> CREATE TABLE ms1() INHERITS (ms)
+-- CREATE TABLE
+
+> INSERT INTO ms VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO ms1 VALUES (2)
 -- INSERT 0 1
 
 > CREATE VIEW mv AS SELECT id, tableoid::regclass::text AS p, ctid AS c FROM mu
@@ -394,49 +406,49 @@ UPDATE mw SET v = 0 | 1 | mt1 1 1 0, mt2 3 7 30
 > ALTER TABLE mq ENABLE ROW LEVEL SECURITY
 -- ALTER TABLE
 
-> GRANT ALL ON mq, mu, mv TO regress_mt_ann
+> GRANT ALL ON mq, mu, ms, mv TO regress_mt_ann
 -- GRANT
 
-> SELECT t.* FROM (VALUES ('(SELECT max(id) FROM mu WHERE tableoid = ''mu1''::regclass)'), ('(SELECT max(id) FROM mu WHERE s = ''mu1''::regclass)'), ('(SELECT max(id) FROM mv WHERE p = ''mu1'' AND c IS NOT NULL)'), ('mf() * 2')) x(q),
+> SELECT t.* FROM (VALUES ('(SELECT max(id) FROM mu WHERE tableoid = ''mu1''::regclass)'), ('(SELECT max(id) FROM ms WHERE s = ''ms1''::regclass)'), ('(SELECT max(id) FROM mv WHERE p = ''mu1'' AND c IS NOT NULL)'), ('mf() * 2')) x(q),
 >   (VALUES ('mt'), ('mw')) y(w), mt_try(format('UPDATE %s SET v = %s', w, q), format('UPDATE %s SET v = 0 WHERE id = %s', w, q), format('DELETE FROM %s WHERE id = %s', w, q), format('INSERT INTO %s VALUES (3, %s)', w, q),
 >   format('MERGE INTO %1$s USING (VALUES (1), (5)) n(i) ON n.i = %1$s.id WHEN MATCHED THEN UPDATE SET v = %2$s WHEN NOT MATCHED THEN INSERT VALUES (i, %2$s)', w, q)) t
 what_:text | answer:text | left_:text
-DELETE FROM mt WHERE id = (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass) | 1 | mt 1 10
+DELETE FROM mt WHERE id = (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass) | 1 | mt 1 10
 DELETE FROM mt WHERE id = (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass) | 1 | mt 1 10
 DELETE FROM mt WHERE id = (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL) | 1 | mt 1 10
 DELETE FROM mt WHERE id = mf() * 2 | 1 | mt 1 10
-DELETE FROM mw WHERE id = (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass) | 1 | mt 1 10
+DELETE FROM mw WHERE id = (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass) | 1 | mt 1 10
 DELETE FROM mw WHERE id = (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass) | 1 | mt 1 10
 DELETE FROM mw WHERE id = (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL) | 1 | mt 1 10
 DELETE FROM mw WHERE id = mf() * 2 | 1 | mt 1 10
-INSERT INTO mt VALUES (3, (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass)) | 1 | mt 1 10, mt 2 20, mt 3 2
+INSERT INTO mt VALUES (3, (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass)) | 1 | mt 1 10, mt 2 20, mt 3 2
 INSERT INTO mt VALUES (3, (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass)) | 1 | mt 1 10, mt 2 20, mt 3 2
 INSERT INTO mt VALUES (3, (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL)) | 1 | mt 1 10, mt 2 20, mt 3 2
 INSERT INTO mt VALUES (3, mf() * 2) | 1 | mt 1 10, mt 2 20, mt 3 2
-INSERT INTO mw VALUES (3, (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass)) | 1 | mt 1 10, mt 2 20, mt 3 2
+INSERT INTO mw VALUES (3, (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass)) | 1 | mt 1 10, mt 2 20, mt 3 2
 INSERT INTO mw VALUES (3, (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass)) | 1 | mt 1 10, mt 2 20, mt 3 2
 INSERT INTO mw VALUES (3, (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL)) | 1 | mt 1 10, mt 2 20, mt 3 2
 INSERT INTO mw VALUES (3, mf() * 2) | 1 | mt 1 10, mt 2 20, mt 3 2
-MERGE INTO mt USING (VALUES (1), (5)) n(i) ON n.i = mt.id WHEN MATCHED THEN UPDATE SET v = (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass) WHEN NOT MATCHED THEN INSERT VALUES (i, (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass)) | 2 | mt 1 2, mt 2 20, mt 5 2
+MERGE INTO mt USING (VALUES (1), (5)) n(i) ON n.i = mt.id WHEN MATCHED THEN UPDATE SET v = (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass) WHEN NOT MATCHED THEN INSERT VALUES (i, (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass)) | 2 | mt 1 2, mt 2 20, mt 5 2
 MERGE INTO mt USING (VALUES (1), (5)) n(i) ON n.i = mt.id WHEN MATCHED THEN UPDATE SET v = (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass) WHEN NOT MATCHED THEN INSERT VALUES (i, (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass)) | 2 | mt 1 2, mt 2 20, mt 5 2
 MERGE INTO mt USING (VALUES (1), (5)) n(i) ON n.i = mt.id WHEN MATCHED THEN UPDATE SET v = (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL) WHEN NOT MATCHED THEN INSERT VALUES (i, (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL)) | 2 | mt 1 2, mt 2 20, mt 5 2
 MERGE INTO mt USING (VALUES (1), (5)) n(i) ON n.i = mt.id WHEN MATCHED THEN UPDATE SET v = mf() * 2 WHEN NOT MATCHED THEN INSERT VALUES (i, mf() * 2) | 2 | mt 1 2, mt 2 20, mt 5 2
-MERGE INTO mw USING (VALUES (1), (5)) n(i) ON n.i = mw.id WHEN MATCHED THEN UPDATE SET v = (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass) WHEN NOT MATCHED THEN INSERT VALUES (i, (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass)) | 2 | mt 1 2, mt 2 20, mt 5 2
+MERGE INTO mw USING (VALUES (1), (5)) n(i) ON n.i = mw.id WHEN MATCHED THEN UPDATE SET v = (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass) WHEN NOT MATCHED THEN INSERT VALUES (i, (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass)) | 2 | mt 1 2, mt 2 20, mt 5 2
 MERGE INTO mw USING (VALUES (1), (5)) n(i) ON n.i = mw.id WHEN MATCHED THEN UPDATE SET v = (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass) WHEN NOT MATCHED THEN INSERT VALUES (i, (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass)) | 2 | mt 1 2, mt 2 20, mt 5 2
 MERGE INTO mw USING (VALUES (1), (5)) n(i) ON n.i = mw.id WHEN MATCHED THEN UPDATE SET v = (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL) WHEN NOT MATCHED THEN INSERT VALUES (i, (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL)) | 2 | mt 1 2, mt 2 20, mt 5 2
 MERGE INTO mw USING (VALUES (1), (5)) n(i) ON n.i = mw.id WHEN MATCHED THEN UPDATE SET v = mf() * 2 WHEN NOT MATCHED THEN INSERT VALUES (i, mf() * 2) | 2 | mt 1 2, mt 2 20, mt 5 2
-UPDATE mt SET v = (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass) | 2 | mt 1 2, mt 2 2
+UPDATE mt SET v = (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass) | 2 | mt 1 2, mt 2 2
 UPDATE mt SET v = (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass) | 2 | mt 1 2, mt 2 2
 UPDATE mt SET v = (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL) | 2 | mt 1 2, mt 2 2
-UPDATE mt SET v = 0 WHERE id = (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass) | 1 | mt 1 10, mt 2 0
+UPDATE mt SET v = 0 WHERE id = (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass) | 1 | mt 1 10, mt 2 0
 UPDATE mt SET v = 0 WHERE id = (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass) | 1 | mt 1 10, mt 2 0
 UPDATE mt SET v = 0 WHERE id = (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL) | 1 | mt 1 10, mt 2 0
 UPDATE mt SET v = 0 WHERE id = mf() * 2 | 1 | mt 1 10, mt 2 0
 UPDATE mt SET v = mf() * 2 | 2 | mt 1 2, mt 2 2
-UPDATE mw SET v = (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass) | 2 | mt 1 2, mt 2 2
+UPDATE mw SET v = (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass) | 2 | mt 1 2, mt 2 2
 UPDATE mw SET v = (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass) | 2 | mt 1 2, mt 2 2
 UPDATE mw SET v = (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL) | 2 | mt 1 2, mt 2 2
-UPDATE mw SET v = 0 WHERE id = (SELECT max(id) FROM mu WHERE s = 'mu1'::regclass) | 1 | mt 1 10, mt 2 0
+UPDATE mw SET v = 0 WHERE id = (SELECT max(id) FROM ms WHERE s = 'ms1'::regclass) | 1 | mt 1 10, mt 2 0
 UPDATE mw SET v = 0 WHERE id = (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass) | 1 | mt 1 10, mt 2 0
 UPDATE mw SET v = 0 WHERE id = (SELECT max(id) FROM mv WHERE p = 'mu1' AND c IS NOT NULL) | 1 | mt 1 10, mt 2 0
 UPDATE mw SET v = 0 WHERE id = mf() * 2 | 1 | mt 1 10, mt 2 0
@@ -452,15 +464,20 @@ id:int4 | v:int4 | g:int4
 2 | 1 | NULL
 -- UPDATE 2
 
-> UPDATE mw SET v = (SELECT id FROM mu WHERE s = 'mu1'::regclass) RETURNING *, (SELECT p FROM mv WHERE id = 2)
+> UPDATE mw SET v = (SELECT id FROM ms WHERE s = 'ms1'::regclass) RETURNING *, (SELECT p FROM mv WHERE id = 2)
 id:int4 | v:int4 | g:int4 | p:text
 1 | 2 | NULL | mu1
 2 | 2 | NULL | mu1
 -- UPDATE 2
 
-> DELETE FROM mt WHERE id = 1 RETURNING id, mf(), (SELECT s::regclass FROM mu WHERE id = 2)
+> UPDATE mv SET id = id WHERE p = 'mu1' RETURNING id, (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass), (SELECT count(*) FROM mu WHERE ctid = '(0,1)')
+id:int4 | max:int4 | count:int8
+2 | 2 | 2
+-- UPDATE 1
+
+> DELETE FROM mt WHERE id = 1 RETURNING id, mf(), (SELECT s::regclass FROM ms WHERE id = 2)
 id:int4 | mf:int8 | s:regclass
-1 | 1 | mu1
+1 | 1 | ms1
 -- DELETE 1
 
 > INSERT INTO mt VALUES (3, 3) RETURNING old.id, new.id, mf(), (SELECT p FROM mv WHERE id = 2)
@@ -485,19 +502,26 @@ id:int4 | tableoid:regclass
 > INSERT INTO mw VALUES (2, 20) RETURNING tableoid
 ERROR 42703: column "tableoid" does not exist (at 41)
 
+> INSERT INTO mv (id) VALUES (3) RETURNING tableoid
+ERROR 42703: column "tableoid" does not exist (at 42)
+
+> UPDATE mv SET id = 3 WHERE false RETURNING ctid
+ERROR 42703: column "ctid" does not exist (at 44)
+HINT: Perhaps you meant to reference the column "mv.id".
+
 > INSERT INTO mw VALUES (2, 20)
 -- INSERT 0 1
 
-> SELECT mt.id, (SELECT p FROM mv WHERE mv.id = mt.id), (SELECT s::regclass FROM mu WHERE mu.id = mt.id) FROM mt ORDER BY 1
+> SELECT mt.id, (SELECT p FROM mv WHERE mv.id = mt.id), (SELECT s::regclass FROM ms WHERE ms.id = mt.id) FROM mt ORDER BY 1
 id:int4 | p:text | s:regclass
-1 | mu | mu
-2 | mu1 | mu1
+1 | mu | ms
+2 | mu1 | ms1
 -- SELECT 2
 
-> SELECT mt.id, mu.s::regclass FROM mt JOIN mu USING (id) ORDER BY 1 FOR UPDATE OF mt
+> SELECT mt.id, ms.s::regclass FROM mt JOIN ms USING (id) ORDER BY 1 FOR UPDATE OF mt
 id:int4 | s:regclass
-1 | mu
-2 | mu1
+1 | ms
+2 | ms1
 -- SELECT 2
 
 > EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO mv (id) VALUES (3) RETURNING id, p
@@ -505,7 +529,7 @@ QUERY PLAN:text
 Insert on public.mu
   Output: mu.id, ((mu.tableoid)::regclass)::text
   ->  Result
-        Output: 3, NULL::oid
+        Output: 3
 -- EXPLAIN
 
 > EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO mu VALUES (3) RETURNING tableoid::regclass, old.ctid, new.id
@@ -513,7 +537,7 @@ QUERY PLAN:text
 Insert on public.mu
   Output: (mu.tableoid)::regclass, old.ctid, new.id
   ->  Result
-        Output: 3, NULL::oid
+        Output: 3
 -- EXPLAIN
 
 > CREATE FUNCTION mt_policies(VARIADIC q text[]) RETURNS TABLE (at text, stmt int, got text) LANGUAGE plpgsql AS $$
@@ -535,10 +559,10 @@ Insert on public.mu
 > END $$
 -- CREATE FUNCTION
 
-> SELECT stmt, got, at FROM mt_policies('USING (EXISTS (SELECT FROM mu WHERE mu.tableoid = ''mu1''::regclass AND mu.id = mq.id))', 'USING (true) WITH CHECK (EXISTS (SELECT FROM mu WHERE mu.s = ''mu1''::regclass AND mu.id = mq.id))',
+> SELECT stmt, got, at FROM mt_policies('USING (EXISTS (SELECT FROM mu WHERE mu.tableoid = ''mu1''::regclass AND mu.id = mq.id))', 'USING (true) WITH CHECK (EXISTS (SELECT FROM ms WHERE ms.s = ''ms1''::regclass AND ms.id = mq.id))',
 >   'USING (EXISTS (SELECT FROM mv WHERE p = ''mu1'' AND mv.id = mq.id))', 'USING (mf() = 1 AND id = 2)', 'USING (EXISTS (SELECT FROM mu WHERE mu.ctid = ''(0,1)'' AND mu.id = mq.id) AND tableoid = ''mq''::regclass)')
 stmt:int4 | got:text | at:text
-1 | 42501 new row violates row-level security policy for table "mq" | USING (true) WITH CHECK (EXISTS (SELECT FROM mu WHERE mu.s = 'mu1'::regclass AND mu.id = mq.id))
+1 | 42501 new row violates row-level security policy for table "mq" | USING (true) WITH CHECK (EXISTS (SELECT FROM ms WHERE ms.s = 'ms1'::regclass AND ms.id = mq.id))
 1 | ZZ000 1 | USING (EXISTS (SELECT FROM mu WHERE mu.tableoid = 'mu1'::regclass AND mu.id = mq.id))
 1 | ZZ000 1 | USING (EXISTS (SELECT FROM mv WHERE p = 'mu1' AND mv.id = mq.id))
 1 | ZZ000 1 | USING (mf() = 1 AND id = 2)
@@ -546,24 +570,24 @@ stmt:int4 | got:text | at:text
 2 | 42501 new row violates row-level security policy for table "mq" | USING (EXISTS (SELECT FROM mu WHERE mu.tableoid = 'mu1'::regclass AND mu.id = mq.id))
 2 | 42501 new row violates row-level security policy for table "mq" | USING (EXISTS (SELECT FROM mv WHERE p = 'mu1' AND mv.id = mq.id))
 2 | 42501 new row violates row-level security policy for table "mq" | USING (mf() = 1 AND id = 2)
-2 | 42501 new row violates row-level security policy for table "mq" | USING (true) WITH CHECK (EXISTS (SELECT FROM mu WHERE mu.s = 'mu1'::regclass AND mu.id = mq.id))
+2 | 42501 new row violates row-level security policy for table "mq" | USING (true) WITH CHECK (EXISTS (SELECT FROM ms WHERE ms.s = 'ms1'::regclass AND ms.id = mq.id))
 2 | ZZ000 2 | USING (EXISTS (SELECT FROM mu WHERE mu.ctid = '(0,1)' AND mu.id = mq.id) AND tableoid = 'mq'::regclass)
 3 | 42501 new row violates row-level security policy for table "mq" | USING (EXISTS (SELECT FROM mu WHERE mu.tableoid = 'mu1'::regclass AND mu.id = mq.id))
 3 | 42501 new row violates row-level security policy for table "mq" | USING (EXISTS (SELECT FROM mv WHERE p = 'mu1' AND mv.id = mq.id))
 3 | 42501 new row violates row-level security policy for table "mq" | USING (mf() = 1 AND id = 2)
-3 | 42501 new row violates row-level security policy for table "mq" | USING (true) WITH CHECK (EXISTS (SELECT FROM mu WHERE mu.s = 'mu1'::regclass AND mu.id = mq.id))
+3 | 42501 new row violates row-level security policy for table "mq" | USING (true) WITH CHECK (EXISTS (SELECT FROM ms WHERE ms.s = 'ms1'::regclass AND ms.id = mq.id))
 3 | ZZ000 1 | USING (EXISTS (SELECT FROM mu WHERE mu.ctid = '(0,1)' AND mu.id = mq.id) AND tableoid = 'mq'::regclass)
 4 | ZZ000 1 | USING (EXISTS (SELECT FROM mu WHERE mu.ctid = '(0,1)' AND mu.id = mq.id) AND tableoid = 'mq'::regclass)
 4 | ZZ000 1 | USING (EXISTS (SELECT FROM mu WHERE mu.tableoid = 'mu1'::regclass AND mu.id = mq.id))
 4 | ZZ000 1 | USING (EXISTS (SELECT FROM mv WHERE p = 'mu1' AND mv.id = mq.id))
 4 | ZZ000 1 | USING (mf() = 1 AND id = 2)
-4 | ZZ000 1 | USING (true) WITH CHECK (EXISTS (SELECT FROM mu WHERE mu.s = 'mu1'::regclass AND mu.id = mq.id))
+4 | ZZ000 1 | USING (true) WITH CHECK (EXISTS (SELECT FROM ms WHERE ms.s = 'ms1'::regclass AND ms.id = mq.id))
 5 | ZZ000 1 | USING (EXISTS (SELECT FROM mu WHERE mu.tableoid = 'mu1'::regclass AND mu.id = mq.id))
 5 | ZZ000 1 | USING (EXISTS (SELECT FROM mv WHERE p = 'mu1' AND mv.id = mq.id))
 5 | ZZ000 1 | USING (mf() = 1 AND id = 2)
 5 | ZZ000 2 | USING (EXISTS (SELECT FROM mu WHERE mu.ctid = '(0,1)' AND mu.id = mq.id) AND tableoid = 'mq'::regclass)
-5 | ZZ000 2 | USING (true) WITH CHECK (EXISTS (SELECT FROM mu WHERE mu.s = 'mu1'::regclass AND mu.id = mq.id))
-6 | 42501 new row violates row-level security policy for table "mq" | USING (true) WITH CHECK (EXISTS (SELECT FROM mu WHERE mu.s = 'mu1'::regclass AND mu.id = mq.id))
+5 | ZZ000 2 | USING (true) WITH CHECK (EXISTS (SELECT FROM ms WHERE ms.s = 'ms1'::regclass AND ms.id = mq.id))
+6 | 42501 new row violates row-level security policy for table "mq" | USING (true) WITH CHECK (EXISTS (SELECT FROM ms WHERE ms.s = 'ms1'::regclass AND ms.id = mq.id))
 6 | ZZ000 1 | USING (EXISTS (SELECT FROM mu WHERE mu.tableoid = 'mu1'::regclass AND mu.id = mq.id))
 6 | ZZ000 1 | USING (EXISTS (SELECT FROM mv WHERE p = 'mu1' AND mv.id = mq.id))
 6 | ZZ000 1 | USING (mf() = 1 AND id = 2)
@@ -633,8 +657,47 @@ stmt:int4 | got:text | at:text
 6 | ZZ000 2 | USING (tableoid = 'mq'::regclass AND ctid IS NOT NULL)
 -- SELECT 6
 
-> CREATE VIEW mw2 AS SELECT id, v, (SELECT count(*) FROM mu WHERE mu.tableoid = 'mu1'::regclass AND mu.id = mt.id) AS n FROM mt WHERE id IN (SELECT id FROM mu WHERE s = 'mu1'::regclass) WITH CHECK OPTION
+> CREATE VIEW mw2 AS SELECT id, v, (SELECT count(*) FROM mu WHERE mu.tableoid = 'mu1'::regclass AND mu.id = mt.id) AS n FROM mt WHERE id IN (SELECT id FROM mu WHERE tableoid = 'mu1'::regclass AND ctid = '(0,1)') WITH CHECK OPTION
 -- CREATE VIEW
+
+> CREATE TABLE ml(id int, n bigint)
+-- CREATE TABLE
+
+> CREATE RULE r AS ON UPDATE TO mt WHERE EXISTS (SELECT FROM mu WHERE ctid = '(0,1)' AND tableoid = 'mu1'::regclass) DO ALSO INSERT INTO ml SELECT old.id, (SELECT count(*) FROM mu WHERE tableoid = 'mu1'::regclass)
+-- CREATE RULE
+
+> CREATE VIEW mw3 AS SELECT id, v FROM mt WHERE id IN (SELECT id FROM mu WHERE tableoid = 'mu1'::regclass AND ctid = '(0,1)') WITH CHECK OPTION
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> UPDATE mw3 SET v = v + 5
+-- UPDATE 1
+
+> UPDATE mw3 SET v = v + 1 WHERE id = (SELECT max(id) FROM mu WHERE tableoid = 'mu1'::regclass)
+-- UPDATE 1
+
+> SELECT * FROM ml
+id:int4 | n:int8
+2 | 1
+2 | 1
+-- SELECT 2
+
+> TABLE mt ORDER BY 1
+id:int4 | v:int4 | g:int4
+1 | 10 | NULL
+2 | 26 | NULL
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE r ON mt
+-- DROP RULE
+
+> DROP TABLE ml
+-- DROP TABLE
 
 > BEGIN
 -- BEGIN
@@ -666,7 +729,128 @@ DETAIL: Failing row contains (1, 1, null).
 ERROR 44000: new row violates check option for view "mw2"
 DETAIL: Failing row contains (1, 20, null).
 
-> DROP TABLE mt, mu, mn, mq CASCADE
+> CREATE TABLE mr(q int, id int, g int, v int)
+-- CREATE TABLE
+
+> ALTER TABLE mr DROP q
+-- ALTER TABLE
+
+> CREATE TABLE mr1(z int) INHERITS (mr)
+-- CREATE TABLE
+
+> INSERT INTO mr(id, g, v) VALUES (1, 1, 11), (2, 2, 22)
+-- INSERT 0 2
+
+> INSERT INTO mr1(id, g, v) VALUES (3, 1, 33), (4, 2, 44)
+-- INSERT 0 2
+
+> CREATE TABLE ml(x int)
+-- CREATE TABLE
+
+> CREATE VIEW mr_o AS SELECT id, g, v FROM mr a WHERE a.tableoid <> 'mr1'::regclass AND a.g > 1 WITH CHECK OPTION
+-- CREATE VIEW
+
+> CREATE VIEW mr_c AS SELECT id, g, v FROM mr a WHERE a.ctid IS NOT NULL AND a.g > 1 WITH CHECK OPTION
+-- CREATE VIEW
+
+> CREATE VIEW mr_1 AS SELECT id, g, v FROM mr WHERE tableoid = 'mr1'::regclass WITH CHECK OPTION
+-- CREATE VIEW
+
+> CREATE VIEW mr_b WITH (security_barrier) AS SELECT id, g, v FROM mr WHERE tableoid <> 'mr'::regclass
+-- CREATE VIEW
+
+> CREATE VIEW mr_2 AS SELECT id, v, g FROM mr_1 WHERE g > 1 WITH CHECK OPTION
+-- CREATE VIEW
+
+> CREATE RULE u AS ON UPDATE TO mr DO ALSO INSERT INTO ml VALUES (old.id)
+-- CREATE RULE
+
+> CREATE RULE i AS ON INSERT TO mr DO ALSO INSERT INTO ml VALUES (new.id)
+-- CREATE RULE
+
+> CREATE RULE d AS ON DELETE TO mr DO ALSO INSERT INTO ml VALUES (-old.id)
+-- CREATE RULE
+
+> SELECT w, t.what_, t.answer FROM (VALUES ('mr_o'), ('mr_c'), ('mr_1'), ('mr_b'), ('mr_2')) x(w), LATERAL (SELECT format(q, w) AS q FROM (VALUES ('UPDATE %s SET v = v + 1'), ('UPDATE %s SET g = 5 WHERE id > 2'), ('UPDATE %s SET g = 1'), ('INSERT INTO %s (id, g, v) VALUES (7, 7, 7)'), ('INSERT INTO %s (id, g, v) SELECT 8, 0, 8'), ('DELETE FROM %s WHERE v > 20')) y(q)) z, mt_try(z.q) t
+w:text | what_:text | answer:text
+mr_1 | DELETE FROM mr_1 WHERE v > 20 | 2
+mr_1 | INSERT INTO mr_1 (id, g, v) SELECT 8, 0, 8 | 44000 new row violates check option for view "mr_1"
+mr_1 | INSERT INTO mr_1 (id, g, v) VALUES (7, 7, 7) | 44000 new row violates check option for view "mr_1"
+mr_1 | UPDATE mr_1 SET g = 1 | 2
+mr_1 | UPDATE mr_1 SET g = 5 WHERE id > 2 | 2
+mr_1 | UPDATE mr_1 SET v = v + 1 | 2
+mr_2 | DELETE FROM mr_2 WHERE v > 20 | 1
+mr_2 | INSERT INTO mr_2 (id, g, v) SELECT 8, 0, 8 | 44000 new row violates check option for view "mr_1"
+mr_2 | INSERT INTO mr_2 (id, g, v) VALUES (7, 7, 7) | 44000 new row violates check option for view "mr_1"
+mr_2 | UPDATE mr_2 SET g = 1 | 44000 new row violates check option for view "mr_2"
+mr_2 | UPDATE mr_2 SET g = 5 WHERE id > 2 | 1
+mr_2 | UPDATE mr_2 SET v = v + 1 | 1
+mr_b | DELETE FROM mr_b WHERE v > 20 | 2
+mr_b | INSERT INTO mr_b (id, g, v) SELECT 8, 0, 8 | 1
+mr_b | INSERT INTO mr_b (id, g, v) VALUES (7, 7, 7) | 1
+mr_b | UPDATE mr_b SET g = 1 | 2
+mr_b | UPDATE mr_b SET g = 5 WHERE id > 2 | 2
+mr_b | UPDATE mr_b SET v = v + 1 | 2
+mr_c | DELETE FROM mr_c WHERE v > 20 | 2
+mr_c | INSERT INTO mr_c (id, g, v) SELECT 8, 0, 8 | 44000 new row violates check option for view "mr_c"
+mr_c | INSERT INTO mr_c (id, g, v) VALUES (7, 7, 7) | 1
+mr_c | UPDATE mr_c SET g = 1 | 44000 new row violates check option for view "mr_c"
+mr_c | UPDATE mr_c SET g = 5 WHERE id > 2 | 1
+mr_c | UPDATE mr_c SET v = v + 1 | 2
+mr_o | DELETE FROM mr_o WHERE v > 20 | 1
+mr_o | INSERT INTO mr_o (id, g, v) SELECT 8, 0, 8 | 44000 new row violates check option for view "mr_o"
+mr_o | INSERT INTO mr_o (id, g, v) VALUES (7, 7, 7) | 1
+mr_o | UPDATE mr_o SET g = 1 | 44000 new row violates check option for view "mr_o"
+mr_o | UPDATE mr_o SET g = 5 WHERE id > 2 | 0
+mr_o | UPDATE mr_o SET v = v + 1 | 1
+-- SELECT 30
+
+> BEGIN
+-- BEGIN
+
+> UPDATE mr_o SET v = v + 1 RETURNING *
+id:int4 | g:int4 | v:int4
+2 | 2 | 23
+-- UPDATE 1
+
+> UPDATE mr_1 SET v = v + 1 WHERE id IN (SELECT id FROM mu WHERE tableoid = 'mu1'::regclass) OR id = 3 RETURNING id, v
+id:int4 | v:int4
+3 | 34
+-- UPDATE 1
+
+> UPDATE mr_b SET v = 0
+-- UPDATE 2
+
+> UPDATE mr_2 SET v = v + 1
+-- UPDATE 1
+
+> DELETE FROM mr_c WHERE id = 4
+-- DELETE 1
+
+> SELECT tableoid::regclass, id, g, v FROM mr ORDER BY id
+tableoid:regclass | id:int4 | g:int4 | v:int4
+mr | 1 | 1 | 11
+mr | 2 | 2 | 23
+mr1 | 3 | 1 | 0
+-- SELECT 3
+
+> SELECT * FROM ml
+x:int4
+-4
+2
+3
+3
+4
+4
+-- SELECT 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP TABLE mr, ml CASCADE
+-- DROP TABLE
+
+> DROP TABLE mt, mu, ms, mn, mq CASCADE
 -- DROP TABLE
 
 > DROP FUNCTION mf(), mt_policies(text[]), mt_try(text[])
