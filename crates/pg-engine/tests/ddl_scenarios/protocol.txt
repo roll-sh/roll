@@ -779,3 +779,100 @@ s1: ROLLBACK TO b
 s1: \execute p
 s1: \sync
 s1: COMMIT
+== what writes to a partitioned table is bound, then another session attaches the partition its row goes to
+s2: CREATE TABLE p2(id int, a int)
+s1: \parse s INSERT INTO pt VALUES (25, 1) RETURNING tableoid::regclass, *
+s1: \bind s
+s2: ALTER TABLE pt ATTACH PARTITION p2 FOR VALUES FROM (20) TO (30)
+s1: \execute
+s1: \sync
+s2: CREATE TABLE p3(id int, a int)
+s1: BEGIN
+s1: INSERT INTO pt VALUES (3, 3)
+s1: \parse u UPDATE pt SET id = id + 32 WHERE id = 3 RETURNING tableoid::regclass, *
+s1: \bind u
+s2: ALTER TABLE pt ATTACH PARTITION p3 FOR VALUES FROM (30) TO (40)
+s1: \execute
+s1: \sync
+s1: COMMIT
+s1: SELECT tableoid::regclass, * FROM pt ORDER BY id
+== a portal's tables are in use by it, bound or run, a partitioned parent isn't: REPEATABLE READ
+s1: BEGIN ISOLATION LEVEL REPEATABLE READ
+s1: \parse s SELECT * FROM pt
+s1: \bind s p
+s1: \sync
+s1: SAVEPOINT a
+s1: TRUNCATE p1
+s1: ROLLBACK TO a
+s1: ALTER TABLE pt ADD z int
+s1: ROLLBACK TO a
+s1: CREATE TABLE p2 PARTITION OF pt FOR VALUES FROM (20) TO (30)
+s1: \execute p
+s1: \sync
+s1: TRUNCATE p1
+s1: ROLLBACK
+== a portal's tables are in use by it, only those its plan reads
+s1: BEGIN
+s1: \parse s SELECT * FROM pt WHERE id = 3
+s1: \bind s p
+s1: \sync
+s1: TRUNCATE p1
+s1: SAVEPOINT a
+s1: DROP TABLE p0
+s1: ROLLBACK TO a
+s1: \parse d TRUNCATE t
+s1: \bind d
+s1: \execute
+s1: \sync
+s1: COMMIT
+== what is wrong with a select list is said once the FROM is locked
+s2: BEGIN
+s2: LOCK TABLE t
+s1: SELECT (SELECT max(c) FROM gone), t.* FROM t
+s2: COMMIT
+s2: BEGIN
+s2: LOCK TABLE t
+s1: WITH g AS (SELECT * FROM gone) SELECT * FROM t, g
+s1: SELECT 1
+s2: COMMIT
+== a driver's SELECT, then DDL on its table in the same transaction
+s1: BEGIN
+s1: \all SELECT * FROM t
+s1: ALTER TABLE t ADD c int
+s1: \all SELECT * FROM t;;ALTER TABLE t ADD d int;;SELECT * FROM t
+s1: \parse n SELECT * FROM t
+s1: \bind n
+s1: \execute
+s1: \sync
+s1: TRUNCATE t
+s1: \parse i INSERT INTO t VALUES (5, 5) RETURNING id
+s1: \bind i p
+s1: \execute p
+s1: \sync
+s1: ALTER TABLE t DROP COLUMN d
+s1: SAVEPOINT a
+s1: \parse m SELECT * FROM t
+s1: \bind m q
+s1: \execute q
+s1: \sync
+s1: ROLLBACK TO a
+s1: ALTER TABLE t DROP COLUMN c
+s1: SELECT * FROM t
+s1: COMMIT
+== a savepoint released: the portal bound in it still reads its table
+s1: BEGIN
+s1: SAVEPOINT a
+s1: \parse m SELECT * FROM t
+s1: \bind m q
+s1: \execute q
+s1: \sync
+s1: RELEASE a
+s1: ALTER TABLE t ADD c int
+s1: ROLLBACK
+== a parent's DDL beside a SELECT on one partition
+s1: BEGIN
+s1: \parse s SELECT * FROM p1
+s1: \bind s p
+s1: \sync
+s1: ALTER TABLE pt ADD z int
+s1: ROLLBACK

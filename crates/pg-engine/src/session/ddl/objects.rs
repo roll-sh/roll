@@ -392,6 +392,9 @@ impl Ddl<'_, '_> {
         }
         let t = self.cat.tables.get(&t.oid).cloned().unwrap_or(t);
         self.not_in_use(t.oid, "CREATE INDEX", &t.name)?;
+        if rv.inh && t.partkey.is_some() {
+            self.members_not_in_use(t.oid, "CREATE INDEX")?;
+        }
         // ProcessUtilitySlow checks the whole partition tree first.
         if rv.inh && t.partkey.is_some() && (s.unique || s.primary) {
             let foreign = self
@@ -1754,6 +1757,7 @@ impl Ddl<'_, '_> {
             self.cat
                 .alloc_oids(3 + if storage.needs_toast() { 2 } else { 0 });
         }
+        self.not_in_use(v.oid, "REFRESH MATERIALIZED VIEW", &v.name)?;
         self.refresh_fill(s, v, storage, bixs)
     }
 
@@ -5971,10 +5975,16 @@ impl Ddl<'_, '_> {
             }
         }
         // heap_drop_with_catalog's CheckTableNotInUse (an open cursor reads the table, say).
-        if kind == O::ObjectTable {
+        // (It says TABLE of all of them. A table's partitions go with it.)
+        if matches!(kind, O::ObjectTable | O::ObjectMatview | O::ObjectSequence) {
             for r in &roots {
                 if let Some(t) = self.cat.tables.get(&r.1).cloned() {
-                    self.ctx.sess.check_not_in_use(t.oid, "DROP TABLE", &t.name)?;
+                    self.ctx.sess.check_not_in_use(t.oid, t.partkey.is_some(), "DROP TABLE", &t.name)?;
+                    if t.partkey.is_some() {
+                        self.members_not_in_use(t.oid, "DROP TABLE")?;
+                    }
+                } else if let Some(name) = self.cat.views.get(&r.1).map(|v| &v.name).or_else(|| self.cat.sequences.get(&r.1).map(|s| &s.name)) {
+                    self.ctx.sess.check_not_in_use(r.1, false, "DROP TABLE", name)?;
                 }
             }
         }
@@ -6668,7 +6678,7 @@ impl Ddl<'_, '_> {
             // heap_drop_with_catalog's CheckTableNotInUse (an open cursor reads the table, say).
             for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0) {
                 if let Some(t) = cat.tables.get(&t.obj.1) {
-                    self.ctx.sess.check_not_in_use(t.oid, "DROP TABLE", &t.name)?;
+                    self.ctx.sess.check_not_in_use(t.oid, t.partkey.is_some(), "DROP TABLE", &t.name)?;
                 }
             }
         } else {
