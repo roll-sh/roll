@@ -213,3 +213,92 @@ x1_k_key | t
 x1_ab | t
 -- SELECT 16
 
+> create table gm(a int, k int) partition by list(a)
+-- CREATE TABLE
+
+> create unique index gm_u on gm(a, k ab_ops)
+-- CREATE INDEX
+
+> create table gms partition of gm for values in (1) partition by list(k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "gms" lacks column "k" which is part of the partition key.
+
+> create table gmc(a int, k int) partition by list(k)
+-- CREATE TABLE
+
+> alter table gm attach partition gmc for values in (1)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "gmc" lacks column "k" which is part of the partition key.
+
+> create table gml(like gm including all) partition by list(k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "gml" lacks column "k" which is part of the partition key.
+
+> create table gmh partition of gm for values in (2) partition by hash(a)
+-- CREATE TABLE
+
+> insert into gm values (2, 5), (2, -5)
+ERROR 23514: no partition of relation "gmh" found for row
+DETAIL: Partition key of the failing row contains (a) = (2).
+OBJECTS: schema=public table=gmh
+
+> create table gn(a int, k text) partition by list(a)
+-- CREATE TABLE
+
+> create unique index gn_u on gn(a, k collate ci)
+-- CREATE INDEX
+
+> create table gns partition of gn for values in (1) partition by list(k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "gns" lacks column "k" which is part of the partition key.
+
+> create table gnc(a int, k text) partition by list(k)
+-- CREATE TABLE
+
+> alter table gn attach partition gnc for values in (1)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "gnc" lacks column "k" which is part of the partition key.
+
+> create table gnl(like gn including all) partition by list(k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: UNIQUE constraint on table "gnl" lacks column "k" which is part of the partition key.
+
+> create table gnh partition of gn for values in (2) partition by hash(a)
+-- CREATE TABLE
+
+> insert into gn values (2, 'a'), (2, 'A')
+ERROR 23514: no partition of relation "gnh" found for row
+DETAIL: Partition key of the failing row contains (a) = (2).
+OBJECTS: schema=public table=gnh
+
+> create table go(a int, k int, primary key(a, k)) partition by list(a)
+-- CREATE TABLE
+
+> create table gos partition of go for values in (1) partition by list(k)
+-- CREATE TABLE
+
+> create table gp(a int, k int, primary key(a)) partition by list(a)
+-- CREATE TABLE
+
+> create table gps partition of gp for values in (1) partition by list(k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: PRIMARY KEY constraint on table "gps" lacks column "k" which is part of the partition key.
+
+> create table gpl(like gp including all) partition by hash(k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: PRIMARY KEY constraint on table "gpl" lacks column "k" which is part of the partition key.
+
+> create table gq(a int, r int4range, k int, exclude using gist(a with =, r with &&)) partition by list(a)
+-- CREATE TABLE
+
+> create table gqs partition of gq for values in (1) partition by list(k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "gqs" lacks column "k" which is part of the partition key.
+
+> create table gql(like gq including all) partition by list(k)
+ERROR 0A000: unique constraint on partitioned table must include all partitioning columns
+DETAIL: EXCLUDE constraint on table "gql" lacks column "k" which is part of the partition key.
+
+> create table gqm(like gq including all) partition by list(a)
+-- CREATE TABLE
+
