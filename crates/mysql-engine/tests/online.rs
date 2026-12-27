@@ -497,14 +497,16 @@ async fn a_snapshot_from_before_an_alter() {
     }
 }
 
-/// Loading a database and reading from it writes nothing, whatever is looked for at its beginning.
+/// Loading a database and reading from it writes nothing, whatever is looked for at its beginning. (The first time
+/// what was counted of the new rows may still be stored.)
 #[tokio::test]
 async fn a_wake_that_only_reads_writes_nothing() {
     let mut s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
     table(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b VARCHAR(20))").await;
     c.0.end().await;
-    for _ in 0..2 {
+    let mut puts = Vec::new();
+    for _ in 0..4 {
         s = s.restart().await;
         let before = s.log.stats();
         let mut c = s.connect(Some("test")).await;
@@ -512,7 +514,9 @@ async fn a_wake_that_only_reads_writes_nothing() {
         c.0.end().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         s = s.restart().await;
-        println!("{before:?}\n{:?}", s.log.stats());
-        assert_eq!(s.log.stats().puts, before.puts);
+        let after = s.log.stats();
+        println!("{} puts, {} gets", after.puts - before.puts, after.gets - before.gets);
+        puts.push(after.puts - before.puts);
     }
+    assert_eq!(puts[1..], [0, 0, 0], "{puts:?}");
 }
