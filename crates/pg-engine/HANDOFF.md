@@ -50224,5 +50224,6 @@ Each a missed rw-conflict on every run, right on 18.6, found by comparing predic
   the way; a write goes over those that ended after its snapshot. Their memory (3 to 4 MB for 6,000) stays: open. 18.6 summarizes old ones and then refuses much more.
 - A transaction kept every row it added to a GIN, GiST, SP-GiST or BRIN index (20 MB for 60,000, rv-a374-2): past `MAX_ROWS` an index it has added to the whole index, and any scan of it meets it (it may refuse once too often then).
 - pg_stat_activity shows IPC / SafeSnapshot while a DEFERRABLE reader waits.
-The farm has an area `serializable` (`tools/serializable-stress.py`). Its shape `orders` is rv-a374-2's check: three transactions interleaved through 12 kinds of reads, and every serial order tried on a model; a short form with a fixed seed is
-`random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.
+The farm has the areas `serializable` (`tools/serializable-stress.py`, real threads) and `orders` (`tools/random-serializable.py`, after rv-a374-2's oracle: random transactions one statement at a time, with savepoints, READ ONLY, DEFERRABLE and two-phase
+commit, and every serial order tried on a model). The second runs 90 seconds in the full suite for each head. On 1e65821db9 it played 108,791 interleavings (sequential, B-tree and hash scans) and found none without a serial order; on a build of 2026-12-25 one in 93 had none. A short form
+with a fixed seed is `random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.

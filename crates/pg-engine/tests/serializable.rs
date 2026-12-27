@@ -521,7 +521,7 @@ impl Step {
 /// Three transactions of a few statements on eight rows, one statement at a time in a random order,
 /// through each kind of index: some order of the committed ones, one after the other, gives each what
 /// it read and the table as it is. (No threads: the lists are the same everywhere. The long form:
-/// `tools/serializable-stress.py --shape orders`.)
+/// `tools/random-serializable.py`.)
 #[test]
 fn random_orders_have_a_serial_one() {
     let dir = tempfile::tempdir().unwrap();
