@@ -99,6 +99,15 @@ fn bound_distinct(prev: &[RangeDatum], b: &[RangeDatum]) -> bool {
     false
 }
 
+/// What `Ddl::check_unique_partkey` asks of an index's columns.
+pub(super) fn partkey_columns(columns: &[crate::catalog::IndexColumn]) -> Vec<(usize, u32, Option<String>)> {
+    let of = |c: &crate::catalog::IndexColumn| match c.key {
+        crate::catalog::IndexKey::Column(i) => Some((i, c.opclass, c.collation.clone())),
+        _ => None,
+    };
+    columns.iter().filter_map(of).collect()
+}
+
 impl Ddl<'_, '_> {
     /// PARTITION BY: the key of a new partitioned table (ComputePartitionAttrs).
     pub(super) fn partition_spec(
@@ -1928,13 +1937,7 @@ impl Ddl<'_, '_> {
                 if part.partkey.is_some() && c.period.is_none() {
                     match &c.kind {
                         ConstraintKind::PrimaryKey { .. } | ConstraintKind::Unique { .. } => {
-                            let cols: Vec<usize> = columns
-                                .iter()
-                                .filter_map(|k| match k.key {
-                                    crate::catalog::IndexKey::Column(i) => Some(i),
-                                    _ => None,
-                                })
-                                .collect();
+                            let cols = partkey_columns(&columns);
                             self.check_unique_partkey(
                                 &part,
                                 &cols,
@@ -2072,9 +2075,29 @@ impl Ddl<'_, '_> {
         Ok(part)
     }
 
-    /// A unique index or constraint on a partitioned table must contain the partition key.
-    pub(super) fn check_unique_partkey(&self, t: &Table, cols: &[usize], what: &str) -> Result<()> {
+    /// The equality operator of a column by operator class `class` (0: `ty`'s default) of access method `am`.
+    fn class_equality(&self, am: u32, class: u32, ty: &DataType) -> u32 {
+        let class = if class == 0 { self.cat.default_opclass(am, ty) } else { class };
+        let equal = if am == 405 { 1 } else { 3 };
+        self.cat.opclass_info(class).map_or(0, |c| self.cat.opfamily_member(c.family, c.intype, c.intype, equal))
+    }
+
+    /// A unique index or constraint on a partitioned table must contain the partition key, each column (of `cols`: its number,
+    /// operator class and collation) compared as the partition key compares it: else equal keys lie in two partitions.
+    pub(super) fn check_unique_partkey(&self, t: &Table, cols: &[(usize, u32, Option<String>)], what: &str) -> Result<()> {
         let Some(key) = &t.partkey else { return Ok(()) };
+        let am = if key.strategy == PartStrategy::Hash { 405 } else { 403 };
+        let coll = |given: &Option<String>, i: usize| given.clone().or_else(|| t.columns[i].collation.clone()).unwrap_or_else(|| "default".into());
+        let covers = |k: &crate::catalog::partition::PartKeyCol, i: usize, (c, class, given): &(usize, u32, Option<String>)| {
+            let ty = &t.columns[i].ty;
+            // (By its name alone the oldest made class is meant: `btree_support_function`.)
+            let by = k.opclass.as_ref().map_or(0, |n| {
+                let made = self.cat.opclasses.values().find(|c| c.method == am && &c.name == n).map(|c| c.oid);
+                made.or_else(|| crate::catalog::system::OPCLASSES.iter().find(|c| c.1 == am && c.2 == n).map(|c| c.0)).unwrap_or(0)
+            });
+            let eq = self.class_equality(am, by, ty);
+            *c == i && (eq == 0 || eq == self.class_equality(403, *class, ty)) && (!ty.collatable() || coll(&k.collation, i) == coll(given, i))
+        };
         for k in &key.cols {
             match k.col {
                 None => {
@@ -2086,7 +2109,7 @@ impl Ddl<'_, '_> {
                         "{what} constraints cannot be used when partition keys include expressions."
                     )));
                 }
-                Some(i) if !cols.contains(&i) => {
+                Some(i) if !cols.iter().any(|c| covers(k, i, c)) => {
                     return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "unique constraint on partitioned table must include all partitioning columns")
                         .detail(format!("{what} constraint on table \"{}\" lacks column \"{}\" which is part of the partition key.", t.name, t.columns[i].name)));
                 }
