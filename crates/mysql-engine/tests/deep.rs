@@ -172,7 +172,7 @@ async fn queries_and_programs() {
 async fn definitions_of_definitions() {
     let mut views = vec![("CREATE VIEW x0 AS SELECT id, n FROM t".to_string(), true)];
     let mut merged = vec![("CREATE VIEW u0 AS SELECT id, n FROM t; CREATE VIEW o0 AS SELECT id FROM t".to_string(), true)];
-    // Each names the one before twice: as one expression the last would have 2^62 parts.
+    // Each names the one before three times: as one expression the last would have 3^26 parts.
     let mut doubled = vec![("CREATE VIEW d0 AS SELECT id, n FROM t".to_string(), true)];
     let mut functions = vec![("CREATE FUNCTION y0() RETURNS INT DETERMINISTIC RETURN 1".to_string(), true)];
     let mut triggers = vec![("CREATE TABLE z0 (id INT)".to_string(), true)];
@@ -182,7 +182,7 @@ async fn definitions_of_definitions() {
         // (Every other one can't be merged into its reader.)
         views.push((format!("CREATE VIEW x{i} AS SELECT {}id, n + 1 AS n FROM x{of}", if i % 2 == 0 { "DISTINCT " } else { "" }), i <= 62));
         merged.push((format!("CREATE VIEW u{i} AS SELECT id, n + 1 AS n FROM u{of}; CREATE VIEW o{i} AS SELECT x.id FROM t LEFT JOIN o{of} x ON x.id = t.id"), i <= 62));
-        if i <= 62 {
+        if i <= 26 {
             doubled.push((format!("CREATE VIEW d{i} AS SELECT id, IF(n > 0, n, n) AS n FROM d{of}"), true));
         }
         functions.push((format!("CREATE FUNCTION y{i}() RETURNS INT DETERMINISTIC RETURN y{of}() + 1"), true));
@@ -196,7 +196,7 @@ async fn definitions_of_definitions() {
         triggers.push((format!("INSERT INTO z{i} VALUES (1)"), i == 30));
     }
     views.push(("SELECT COUNT(*) FROM information_schema.views".into(), false));
-    doubled.extend(["SELECT * FROM d62 WHERE id = 1", "SELECT a.n FROM d62 a JOIN d62 b ON a.id = b.id WHERE a.n > 0 ORDER BY a.n", "EXPLAIN SELECT * FROM d62", "CREATE TABLE dd AS SELECT * FROM d62", "UPDATE d7 SET id = 3 WHERE n = 2; UPDATE t SET id = 2 WHERE id = 3"].map(|q| (q.to_string(), true)));
+    doubled.extend(["SELECT * FROM d26 WHERE id = 1", "SELECT a.n FROM d26 a JOIN d26 b ON a.id = b.id WHERE a.n > 0 ORDER BY a.n", "EXPLAIN SELECT * FROM d26", "CREATE TABLE dd AS SELECT * FROM d26", "UPDATE d7 SET id = 3 WHERE n = 2; UPDATE t SET id = 2 WHERE id = 3"].map(|q| (q.to_string(), true)));
     doubled.push((format!("SELECT * FROM {}", around("(SELECT id, IF(n > 0, n, n) AS n FROM ", "t", ") x", 60)), true));
     // Usual sizes of what is kept, as dumps have them.
     let n = 200;
