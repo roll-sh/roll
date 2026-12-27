@@ -61,7 +61,7 @@ fn col_reordered(cat: &super::Catalog, t: &super::Table, i: usize) -> bool {
         let name = key_collation(t, k);
         return type_order_of(f) && k.ty.collatable() && name != "default" && !(by_bytes(&name) && by_bytes("default"));
     }
-    let default = || k.opclass.as_ref().is_some_and(|n| cat.opclasses.values().any(|c| c.method == 403 && &c.name == n && c.default));
+    let default = || cat.opclasses.get(&k.class_in(cat, PartStrategy::Range)).is_some_and(|c| c.default);
     let by_bytes = || cat.db_locale.as_ref().is_none_or(|d| d.collation.bytewise());
     f.language == "c" && !default() && !(f.body == "citext_pattern_cmp" && citext(&k.ty) && by_bytes())
 }
@@ -420,6 +420,11 @@ impl PartStrategy {
         }
     }
 
+    /// The access method the key's operator classes are of.
+    pub fn class_method(self) -> u32 {
+        if self == PartStrategy::Hash { 405 } else { 403 }
+    }
+
     pub fn lower(self) -> &'static str {
         match self {
             PartStrategy::List => "list",
@@ -427,6 +432,10 @@ impl PartStrategy {
             PartStrategy::Hash => "hash",
         }
     }
+}
+
+fn no_class(class: &u32) -> bool {
+    *class == 0
 }
 
 /// One column of a partition key.
@@ -440,8 +449,25 @@ pub struct PartKeyCol {
     pub ty: DataType,
     /// Explicit COLLATE.
     pub collation: Option<String>,
-    /// Explicit operator class.
+    /// Its operator class by name, when it isn't Postgres's default one for the type: what builds before `class` go by,
+    /// kept as the class is called now.
     pub opclass: Option<String>,
+    /// That class (0: the type's default, or a table's from before, whose class is the one `opclass` names:
+    /// `PartKeyCol::class_in`). (Not stored as 0: a table's record is then what the build before wrote, which a transaction
+    /// that one prepared compares with.)
+    #[serde(default, skip_serializing_if = "no_class")]
+    pub class: u32,
+}
+
+impl PartKeyCol {
+    /// The operator class of a key column that names one (0: the type's default one). By its name alone builds before
+    /// `class` took the oldest made one of the access method, whatever its schema, and so do their tables here.
+    pub fn class_in(&self, cat: &super::Catalog, strategy: PartStrategy) -> u32 {
+        let (0, Some(name)) = (self.class, &self.opclass) else { return self.class };
+        let am = strategy.class_method();
+        let made = cat.opclasses.values().filter(|c| c.method == am && &c.name == name).map(|c| c.oid).min();
+        made.unwrap_or_else(|| super::system::opclass_oid(am, name).unwrap_or(0))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

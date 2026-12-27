@@ -50259,7 +50259,6 @@ Open, plan text only: an index condition on another table's varchar column print
 Nothing but the function says which values are equal, so grouping keeps the first value of each group in the function's order (`KeyNorm::Class`); such a type isn't hashable to the planner (`Catalog::type_hashable`).
 A foreign key compares by the class's function too (`collation::equality`). Golden `a370_sort_by_class`.
 An index over a type that holds one inside (a composite, an array) refuses duplicates by the class but gives no order: a sort where 18.6 reads it. EXPLAIN shows a DISTINCT by such a type as Group, 18.6 as Unique.
-Open: partitions by such a type without a class named, and ranges over one, still go by the values' own order.
 
 ## What compares by bytes in a database whose default collation is ICU's (agent 371, cand/a371-22, 2026-12-27)
 
@@ -50281,3 +50280,8 @@ A citext key by a made class over bttextcmp or bttext_pattern_cmp compares the v
 Also different since 53402a8fe5, not marked: an expression index over a hash function of a composite, array or range, or over a geometric distance, holds what the build that wrote it computed (REINDEX).
 The same in a database whose default collation isn't by bytes for what was computed with `~<~` and its like: an expression index, a partial index's predicate (REINDEX), a stored generated column, a materialized view.
 An older build says "unknown record tag 108" where it finds the mark in a transaction this one prepared, instead of naming the format.
+Open: ranges over such a type still go by the values' own order.
+**A partition key's operator class** (a370-22, 2026-12-27) was kept by its bare name: ALTER OPERATOR CLASS .. RENAME gave the table the type's order (new rows went elsewhere, old ones weren't found), one of two classes with a name could be the wrong one, DROP didn't see
+the table after a rename, and pg_get_partkeydef wrote neither the schema nor left out a default class. `PartKeyCol::class` is its oid. No new catalog format: `opclass` stays, as the class is called now (`rename_in_partition_keys`), and builds before go by it as they did.
+A table from before has no oid: `PartKeyCol::class_in` takes the class those builds took, the oldest with the name; the first login after an upgrade writes it down and warns where several or none have it (`Catalog::pin_partition_classes`), and so does a rename.
+A type's made default class (json) is written down too when the table is made, by name and oid. Golden `a370_partition_classes`.
