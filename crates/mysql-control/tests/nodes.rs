@@ -848,3 +848,26 @@ async fn a_client_of_a_node_that_stands_still_is_told() {
     eprintln!("STILL: a new client is served after {new:?} ({tries} tries); the one that was connected: {old:?}");
     assert!(old.is_ok(), "20 s later the client that was connected still waits; new ones are served since {new:?}");
 }
+
+/// A client that takes long over the rows it has, and said so (`net_write_timeout`; Connector/J sets 600
+/// for every result it streams). Two minutes and more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn a_slow_reader_has_as_long_as_it_asked_for() {
+    let (_w, all, id, url) = pair("mysql_slow_reader").await;
+    let at = owner(&all, &id).await;
+    let mut c = all[at].node.connect(&url).await.unwrap();
+    c.query_drop("SET net_write_timeout = 600, cte_max_recursion_depth = 100000").await.unwrap();
+    let mut rows = c.query_iter("WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000) SELECT i, REPEAT('x', 1000) FROM n").await.unwrap();
+    assert!(rows.next().await.unwrap().is_some());
+    sleep(MS * 135_000).await;
+    let mut n = 1;
+    let end = loop {
+        match rows.next().await {
+            Ok(Some(_)) => n += 1,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    assert!(end.is_ok() && n == 60_000, "after {n} of 60,000 rows: {end:?}");
+}

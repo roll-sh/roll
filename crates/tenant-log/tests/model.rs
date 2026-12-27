@@ -460,7 +460,8 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
             // A node stands still, longer than a fence of its log may be there, and goes on. Where writes arrive
             // late that is most of what makes them late.
             11 if w.late && w.below(2) == 0 || w.below(30) == 0 => {
-                node.bucket.hold(Some("dblog/"));
+                // At any request that writes or lists, or between the two lists of a takeover.
+                node.bucket.hold(Some(["dblog/", "dblog/seg", "dblog/idx"][w.below(3)]));
                 w.count("paused");
                 let w3 = w.clone();
                 spawn_local(async move {

@@ -63,17 +63,12 @@ impl Hop {
     }
 }
 
-/// Notice within two minutes that the other end vanished without a word: while nothing is said, and also
-/// while something said isn't acknowledged, which the kernel would send again for a quarter of an hour.
-/// (That is so too for an end that takes nothing for so long.)
+/// Notice within two minutes that the other end vanished without a word. (Not by `TCP_USER_TIMEOUT` when
+/// something is on its way: that also ends a connection whose client reads slowly, for whom the owner's
+/// answers wait here. The product has to look whether the other node still is.)
 fn keep_alive(tcp: &TcpStream) {
     let often = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(4);
-    let tcp = socket2::SockRef::from(tcp);
-    #[cfg(target_os = "linux")]
-    let unheard = tcp.set_tcp_user_timeout(Some(Duration::from_secs(120)));
-    #[cfg(not(target_os = "linux"))]
-    let unheard = Ok(());
-    if let Err(e) = tcp.set_tcp_keepalive(&often).and(unheard) {
+    if let Err(e) = socket2::SockRef::from(tcp).set_tcp_keepalive(&often) {
         debug!(error = %e, "splice: a hop has no keepalive");
     }
 }
