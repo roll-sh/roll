@@ -532,6 +532,49 @@ async fn a_close_doesnt_wait_for_a_neighbours_upload() {
     assert!(puts[0] > 0 && puts[1..] == [0, 0], "writes of three wakes that only read: {puts:?}");
 }
 
+/// How large an open database is: right after a commit, once it's in tables, and after a drop, near what is stored
+/// in the end; and nobody has to be asked.
+#[tokio::test]
+async fn an_open_database_knows_its_size() {
+    let bucket = Bucket::new(1, Faults::default());
+    let (log, store) = node(&bucket, StoreOptions::default()).await;
+    store.create("mysql/a", Duration::ZERO).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    assert_eq!(db.size_now(), 0);
+    // 500 KB in small rows, and 400 KB in large values.
+    fill(&db, 5000).await;
+    let tx = begin(&db);
+    for n in 0..4 {
+        tx.load(key(100_000 + n), Some(noise(n, 100_000))).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let gets = log.stats();
+    let near = |n: u64| (850_000..1_050_000).contains(&n);
+    assert!(near(db.size_now()), "in memory: {}", db.size_now());
+    // Another table that is dropped before it was ever written out.
+    let tx = begin(&db);
+    for n in 0..1000u32 {
+        tx.load([&[2u8][..], &n.to_be_bytes()].concat().into(), Some(noise(n, 1000))).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert!(db.size_now() > 1_800_000, "with it: {}", db.size_now());
+    let tx = begin(&db);
+    tx.drop_range(&Span::prefix(vec![2])).unwrap();
+    tx.commit().await.unwrap();
+    assert!(near(db.size_now()), "without it: {}", db.size_now());
+    db.flush().await.unwrap();
+    assert!(near(db.size_now()), "in tables: {}", db.size_now());
+    assert_eq!(log.stats().gets, gets.gets);
+    db.close().await.unwrap();
+    let stored = log.stored_bytes("mysql/a").await.unwrap().0;
+    let db = store.open("mysql/a").await.unwrap();
+    assert!(db.size_now().abs_diff(stored) < 50_000, "{} now, {stored} stored", db.size_now());
+    let tx = begin(&db);
+    tx.drop_range(&index()).unwrap();
+    tx.commit().await.unwrap();
+    assert!(db.size_now() < 20_000, "after a drop: {}", db.size_now());
+}
+
 /// A dropped table's counter goes with it, whoever still counts on; and it stays if that was undone.
 #[tokio::test]
 async fn a_dropped_tables_counter_goes() {

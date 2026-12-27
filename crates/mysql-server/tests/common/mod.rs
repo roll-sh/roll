@@ -313,7 +313,7 @@ impl Session for FakeSession {
 
     fn traffic(&mut self, _: u64, _: u64) {}
 
-    async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
+    async fn query(&mut self, sql: &[u8], _: &Sent, multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
         self.stop.0.store(false, Ordering::SeqCst);
         let sql = String::from_utf8_lossy(sql).into_owned();
         let parts: Vec<&str> = if multi { sql.split(';').filter(|s| !s.trim().is_empty()).collect() } else { vec![&sql] };
@@ -344,7 +344,7 @@ impl Session for FakeSession {
         Ok(Prepared { id: self.last, params: vec![Column::param(); params], columns: vec![column("n"); columns], warnings: 0 })
     }
 
-    async fn execute(&mut self, statement: u32, params: &[Value<'_>], out: &mut Results<'_>) -> Result<(), SqlError> {
+    async fn execute(&mut self, statement: u32, params: &[Value<'_>], _: &Sent, out: &mut Results<'_>) -> Result<(), SqlError> {
         self.stop.0.store(false, Ordering::SeqCst);
         let sql = self.statements[&statement].clone();
         if params.is_empty() {
@@ -461,7 +461,7 @@ pub fn bytes(n: usize) -> budget::Share {
 
 /// Sleep soon, so that tests needn't wait.
 pub fn quick() -> Config {
-    Config { sleep_after: Duration::from_millis(60), unload_after: Duration::from_millis(40), grace: Duration::from_millis(300), spread: Duration::from_millis(50), domain: Some("mysql.localhost".into()), ..Config::default() }
+    Config { turn: Duration::ZERO, sleep_after: Duration::from_millis(60), unload_after: Duration::from_millis(40), grace: Duration::from_millis(300), spread: Duration::from_millis(50), domain: Some("mysql.localhost".into()), ..Config::default() }
 }
 
 pub async fn server(cfg: Config, tls: Option<tokio_rustls::TlsAcceptor>) -> Server {

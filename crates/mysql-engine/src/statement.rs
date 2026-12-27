@@ -46,6 +46,7 @@ impl Session {
                 self.warnings = self.fresh_warnings();
                 self.counts_before = std::mem::take(&mut self.counts_now);
             }
+            let found = self.found_rows;
             self.text = (text.clone(), s.span.start);
             self.count_statement(&s.kind);
             let grown = self.grown.mark();
@@ -56,6 +57,9 @@ impl Session {
             self.grown.back(grown);
             self.text = Default::default();
             self.transaction.in_use = None;
+            if keeps_found_rows(&s.kind) {
+                self.found_rows = found;
+            }
             if let Err(e) = &out {
                 // A program's own statement noted it, and RESIGNAL passes one on.
                 if !matches!(s.kind, S::Call { .. } | S::Signal { .. }) || !self.noted(e) {
@@ -102,6 +106,7 @@ impl Session {
                 // A text of comments alone is this too, of nothing.
                 if !list.is_empty() {
                     apart(|| self.values(list, params)).await?;
+                    self.found_rows = 1;
                 }
                 self.ok(more, sink).await
             }
@@ -543,6 +548,7 @@ impl Session {
         if rows.len() > 1 {
             return Err(Error::new(1172, "Result consisted of more than one row"));
         }
+        self.found_rows = rows.len() as u64;
         let Some(row) = rows.pop() else {
             self.warnings.warn(1329, conditions::NO_DATA);
             return Ok(0);
@@ -760,7 +766,9 @@ impl Session {
         self.open_transaction()?;
         self.transaction.holds = true;
         let mut inner = self.inside(env, family.members.values().any(|m| m.has_triggers));
-        let nested = self.programs.nested.is_some();
+        // Rows of the same statement went in before these (a long INSERT, a file): they read what those read, also
+        // at READ COMMITTED.
+        let nested = self.programs.nested.is_some() || self.rows_before > 0;
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let start = begun(tx, nested);
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
@@ -970,6 +978,9 @@ impl Session {
                 self.user_vars.insert(name.name.to_lowercase(), kept)
             }
             SetItem::Names { charset, collate } => {
+                if let Some(c) = charset {
+                    self.old_charset(&c.name);
+                }
                 let c = match (charset, collate) {
                     (None, _) => Collation::DEFAULT,
                     (Some(c), None) => Collation::default_of(crate::typing::charset(&c.name)?),
@@ -1034,6 +1045,12 @@ impl Session {
                 self.keep_env(env);
                 let now = set?;
                 let name = name.name.to_ascii_lowercase();
+                if let Some((code, message)) = crate::vars::set_warns(&name) {
+                    self.warnings.warn(code, message);
+                }
+                if let (true, Some((Value::Bytes(b), _))) = (name.starts_with("character_set_"), &given) {
+                    self.old_charset(&String::from_utf8_lossy(b));
+                }
                 // Turning autocommit on commits what is open.
                 if name == "autocommit" && !before && self.vars.on("autocommit") {
                     self.commit().await?;
@@ -1041,6 +1058,12 @@ impl Session {
                 changes.push(Change::Variable(name, now.unwrap_or_default()));
                 Ok(())
             }
+        }
+    }
+
+    fn old_charset(&mut self, name: &str) {
+        if let Some((code, message)) = crate::typing::old_charset(name) {
+            self.warnings.warn(code, message);
         }
     }
 
@@ -1151,6 +1174,18 @@ pub(crate) fn undone<T>(tx: &kv_store::Tx, start: kv_store::Savepoint, out: Resu
         }
     }
     out
+}
+
+/// They answer rows, and FOUND_ROWS() is what it was.
+fn keeps_found_rows(s: &S) -> bool {
+    match s {
+        S::Show(show) => {
+            use ast::Show::*;
+            matches!(**show, Warnings(_) | Errors(_) | CreateDatabase { .. } | CreateTable(_) | CreateView(_) | CreateTrigger(_) | CreateRoutine { .. } | CreateEvent(_) | CreateUser(_))
+        }
+        S::Explain(_) | S::TableMaintenance(_) | S::GetDiagnostics(_) => true,
+        _ => false,
+    }
 }
 
 /// Statements about what the one before them warned of: they leave it as it is.
