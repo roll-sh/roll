@@ -1671,5 +1671,7 @@ async fn a_database_that_takes_no_writes() {
     assert!(had.run("DELETE FROM t WHERE id = 4").await.starts_with("1290 "));
     assert_eq!(c.run("INSERT INTO own VALUES (1), (2); SELECT COUNT(*) FROM own").await, "ok 2\n2");
     s.engine.may_write(true);
+    // (Its transaction would keep the table as it is.)
+    assert_eq!(read.run("ROLLBACK").await, "ok 0");
     assert_eq!(c.run("INSERT INTO t VALUES (5, 5); ALTER TABLE t ADD n INT; DROP TABLE t; CREATE USER x").await, "ok 1\nok 0\nok 0\nok 0");
 }
