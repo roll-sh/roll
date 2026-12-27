@@ -23,7 +23,9 @@ def cond(c, how):
     if op == '<@b': return f"p <@ {lit(COLS['b'][1]())}::box"
     if op in ('~~', '~~*'): return f"{c} {op} {lit(r.choice(['%ab%', 'a%', '%abc%', '%', 'A%', '%b_x%']))}{co}"
     if base == 'text' and op != '=' and op != '%' and r.random() < .1: return f"starts_with({c}, {lit(r.choice(T))}{co})"
-    v = x or lit(gen()) + ('::' + base if base not in ('text',) else ''); return r.choice([f"{c} {op} {v}{co}", f"{c} {op} {v}{co}", f"{c} = ANY (ARRAY[{lit(gen())}, {lit(gen())}]::{base}[])" if op == '=' and '[' not in base else f"{c} {op} {v}{co}", f"{c} IS NULL" if r.random() < .2 else f"{c} {op} {v}{co}"])
+    v = x or lit(gen()) + ('::' + base if base not in ('text',) else ''); cq = r.choice([f"{c} {op} {v}{co}", f"{c} {op} {v}{co}", f"{c} = ANY (ARRAY[{lit(gen())}, {lit(gen())}]::{base}[])" if op == '=' and '[' not in base else f"{c} {op} {v}{co}", f"{c} IS NULL" if r.random() < .2 else f"{c} {op} {v}{co}"])
+    return cq if op not in TURN or r.random() < .7 or ' IS NULL' in cq or 'ANY' in cq else f"{v}{co} {TURN[op]} {c}"
+TURN = {'=': '=', '&&': '&&', '@>': '<@', '<@': '@>', '<': '>', '>': '<', '<=': '>=', '>=': '<='}
 for p in (US, PG):
     c = Conn(p); c.q(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)", 60); assert not c.q(f"CREATE DATABASE {DB} TEMPLATE template0 LOCALE 'C'", 60); c.close(); c = C[p] = Conn(p, DB)
     for s in ('btree_gin', 'btree_gist', 'pg_trgm'): c.q(f"CREATE EXTENSION {s}", 60)
