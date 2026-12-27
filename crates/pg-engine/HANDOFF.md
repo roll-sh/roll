@@ -50572,8 +50572,7 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
 - As whom: the current role, through a view too; DDL and maintenance the table's owner (index builds, ANALYZE), or whoever rewrites the table. ADD CHECK,
   ADD COLUMN, ATTACH, VALIDATE and a partial index ask before they look for a row, a domain's CHECK too. What only defines asks nothing.
 - Open: a CHECK, a domain's CHECK or a rule's condition over an SQL function whose body names a schema its maker can't use is refused as it is made;
-  a partition key's operator class outside pg_catalog and an identity's sequence are shown without
-  their schema; EXPLAIN shows "*TARGET*" for the relation under a view that has rules.
+  EXPLAIN shows "*TARGET*" for the relation under a view that has rules.
 - A user's operator or cast asks for EXECUTE on its function too, in every statement (`Binder::require_routine`).
 - The body of a function the current user may not run (`Binder::refused`) isn't read (`bind_user_body`, which every way to a body goes through): its call is a
   `PlCall` in any language, and that asks as it runs (`PlCall::refused`, `FnShow::refused`), so that a kept plan runs for who may. Binding the body and only
@@ -50611,4 +50610,8 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   (`Catalog::takes_changes`, `a369_foreign_updatable`).
 - A partition key keeps its operator class by name: of two made classes with that name the oldest is meant, whatever schema was written, and a renamed one
   is lost (`PartKeyCol::opclass`; its oid belongs there, with the next catalog format). It is shown with its schema now (`a369_small_catalog`).
+- Not as 18.6 on purpose: an identity column's SEQUENCE NAME in another schema, where a table of the same name has that column, is refused at CREATE TABLE; 18.6 makes the table and every
+  INSERT fails.
+- Open: MERGE into pg_class by a superuser is refused, 18.6 lets it (undecided, with a right revoked inside a transaction and another role's prepared plan); CREATE PUBLICATION
+  gives a wal_level warning that 18.6 doesn't.
 Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`, `_planned_away`.
