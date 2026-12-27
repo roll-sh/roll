@@ -1,0 +1,66 @@
+-- EXISTS, NOT EXISTS and IN over a function in FROM, or a sequence, are joins
+CREATE TABLE b (id int, x bigint, a int[]);
+INSERT INTO b SELECT i, nullif(i % 7, 6), ARRAY[i, i + 1] FROM generate_series(1, 60) i;
+CREATE TABLE c (id int, k int);
+INSERT INTO c SELECT i, i % 5 FROM generate_series(1, 20) i;
+ANALYZE b, c;
+CREATE SEQUENCE sq;
+SELECT setval('sq', 21);
+CREATE FUNCTION pl(n int) RETURNS SETOF int LANGUAGE plpgsql ROWS 3 AS $$BEGIN RETURN QUERY SELECT i FROM generate_series(1, n) i; END$$;
+CREATE FUNCTION rs(n int) RETURNS TABLE (p int, q text) LANGUAGE sql STABLE AS $$SELECT id, 'k' || k FROM c WHERE id <= n$$;
+SET max_parallel_workers_per_gather = 0;
+CREATE FUNCTION shown(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$DECLARE l text; BEGIN
+  FOR l IN EXECUTE 'EXPLAIN (COSTS OFF) SELECT id FROM ' || q LOOP RETURN NEXT l; END LOOP;
+  FOR l IN EXECUTE 'SELECT count(*) || '' rows, sum '' || coalesce(sum(id), 0) FROM ' || q LOOP RETURN NEXT l; END LOOP; END$$;
+SELECT shown('b WHERE EXISTS (SELECT 1 FROM sq WHERE last_value = b.id)');
+SELECT shown('b WHERE NOT EXISTS (SELECT 1 FROM sq WHERE last_value = b.id)');
+SELECT shown('b WHERE x IN (SELECT last_value - 20 FROM sq)');
+SELECT shown('b WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) g WHERE g = b.x)');
+SELECT shown('b WHERE NOT EXISTS (SELECT 1 FROM generate_series(1, 3) g WHERE g = b.x)');
+SELECT shown('b WHERE x IN (SELECT g FROM generate_series(1, 3) g)');
+SELECT shown('b WHERE x IN (SELECT g + 1 FROM generate_series(1, 9) g WHERE g < 4)');
+SELECT shown('b WHERE x NOT IN (SELECT g FROM generate_series(1, 3) g)');
+SELECT shown('b WHERE EXISTS (SELECT 1 FROM unnest(b.a) u WHERE u = b.x)');
+SELECT shown('b WHERE id = ANY (SELECT unnest(b.a))');
+SELECT count(*), sum(id) FROM b WHERE id IN (SELECT u FROM unnest(b.a) u);
+SELECT shown('b WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) g JOIN c ON c.k = g WHERE c.id = b.id)');
+SELECT shown('b WHERE EXISTS (SELECT 1 FROM generate_series(1, 9) g LEFT JOIN c ON c.k = g AND c.id > 7 WHERE g = b.id)');
+SELECT shown('b WHERE EXISTS (SELECT 1 FROM c, generate_series(1, c.k) g WHERE c.id = b.id AND g = b.x)');
+SELECT shown('b WHERE EXISTS (SELECT 1 FROM pl(4) p WHERE p = b.x)');
+SELECT shown('b WHERE id IN (SELECT p FROM rs(9) WHERE q <> ''k3'')');
+SELECT shown('b WHERE EXISTS (SELECT 1 FROM generate_series(1, 5) WITH ORDINALITY g(v, o) WHERE v = b.id AND o < b.x)');
+SELECT shown('b WHERE EXISTS (SELECT 1 FROM ROWS FROM (generate_series(1, 5), unnest(ARRAY[3, 2, 1])) g(v, w) WHERE v = b.id AND w IS NOT NULL)');
+SELECT shown('b WHERE id > ALL (SELECT g FROM generate_series(1, 50) g)');
+SELECT shown('b WHERE b.x < ANY (SELECT g FROM generate_series(1, 3) g WHERE g <> b.id)');
+SELECT shown('b LEFT JOIN c USING (id) WHERE EXISTS (SELECT 1 FROM generate_series(2, 4) g WHERE g = c.k)');
+SELECT shown('b, LATERAL (SELECT v FROM generate_series(1, 3) WITH ORDINALITY g(v, o) WHERE v = b.x) s');
+SELECT shown('b, LATERAL (SELECT o, v FROM generate_series(1, 3) WITH ORDINALITY g(v, o) WHERE v = b.x AND o > 1) s');
+SELECT shown('b LEFT JOIN LATERAL (SELECT v FROM generate_series(1, 3) WITH ORDINALITY g(v, o) WHERE v < b.x) s ON true');
+SELECT shown('b LEFT JOIN LATERAL (SELECT is_called FROM sq WHERE last_value > b.id) s ON true');
+SELECT shown('b LEFT JOIN LATERAL (SELECT last_value FROM sq WHERE last_value = b.id) s ON b.x > 0');
+CREATE SEQUENCE s2 START 21;
+SELECT g, nextval('s2'), s.last_value FROM generate_series(1, 4) g LEFT JOIN LATERAL (SELECT last_value FROM s2 WHERE last_value > g) s ON true;
+-- Once for the statement, not for each row
+CREATE SEQUENCE calls;
+SELECT count(*) FROM b WHERE EXISTS (SELECT 1 FROM generate_series(1, nextval('calls') + 2) g WHERE g = b.x);
+SELECT last_value FROM calls;
+-- A volatile WHERE is asked for each row, over a table too: no join; a volatile ON may be one
+CREATE SEQUENCE vs;
+CREATE TABLE f3 (k int);
+INSERT INTO f3 VALUES (1), (2), (3);
+CREATE FUNCTION vol(q text) RETURNS text LANGUAGE plpgsql AS $$DECLARE r text; BEGIN PERFORM setval('vs', 100);
+  EXECUTE 'SELECT string_agg(z::text, '' '' ORDER BY z::text) FROM (' || q || ') z' INTO r; RETURN (pg_sequence_last_value('vs') - 100) || ' calls: ' || coalesce(r, ''); END$$;
+SELECT vol($$SELECT id FROM c WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) v WHERE v = c.k AND nextval('vs') % 2 = 0)$$);
+SELECT vol($$SELECT id FROM c WHERE NOT EXISTS (SELECT 1 FROM unnest(ARRAY[1, 2, 3]) v WHERE v = c.k AND nextval('vs') % 2 = 0)$$);
+SELECT vol($$SELECT id FROM c WHERE EXISTS (SELECT 1 FROM f3 WHERE k = c.k AND nextval('vs') % 2 = 0)$$);
+SELECT vol($$SELECT id FROM c WHERE NOT EXISTS (SELECT 1 FROM f3 JOIN f3 d USING (k) WHERE k = c.k AND nextval('vs') % 2 = 0)$$);
+SELECT vol($$SELECT id FROM c WHERE EXISTS (SELECT 1 FROM f3 WHERE k = c.k AND EXISTS (SELECT 1 FROM f3 d WHERE d.k = f3.k AND nextval('vs') % 2 = 0))$$);
+SELECT vol($$SELECT id FROM c WHERE EXISTS (SELECT 1 FROM f3 JOIN f3 d ON d.k = f3.k AND nextval('vs') % 2 = 0 WHERE f3.k = c.k)$$);
+SELECT vol($$SELECT id FROM c WHERE k IN (SELECT v FROM generate_series(1, 3) v WHERE nextval('vs') % 2 = 0)$$);
+SELECT vol($$SELECT c.id, l.v FROM c LEFT JOIN LATERAL (SELECT v FROM generate_series(1, 3) WITH ORDINALITY z(v, o) WHERE v = c.k AND nextval('vs') % 2 = 0) l ON true$$);
+-- After DML and with locks
+BEGIN;
+DELETE FROM b WHERE x IN (SELECT g FROM generate_series(1, 3) g) AND id < 12 RETURNING id;
+UPDATE b SET x = 0 WHERE EXISTS (SELECT 1 FROM generate_series(20, 23) g WHERE g = b.id) RETURNING id;
+SELECT id FROM b WHERE x IN (SELECT g FROM generate_series(4, 5) g) AND id < 30 ORDER BY 1 FOR UPDATE;
+ROLLBACK;
