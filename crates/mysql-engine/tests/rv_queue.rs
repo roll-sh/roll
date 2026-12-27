@@ -195,5 +195,5 @@ async fn q1_what_a_worker_locks() {
         o > t + 20 && o * 5 > t * 6
     };
     let far: Vec<_> = wrong.iter().filter(far).collect();
-    assert!(far.is_empty() && wrong.len() <= 175, "{} worse, {} by far:\n{far:#?}", wrong.len(), far.len());
+    assert!(far.is_empty() && wrong.len() <= 100, "{} worse, {} by far:\n{far:#?}", wrong.len(), far.len());
 }

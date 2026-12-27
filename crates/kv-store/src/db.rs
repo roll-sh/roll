@@ -897,6 +897,8 @@ impl DbInner {
             state.refs.extend(ahead);
             tenant.advance_kept(state).await
         };
+        // The database ends here, and has to, though tests/lost.rs passes without: if the state was NOT stored, it would
+        // go on with new tables that no stored manifest names, and those may be collected after a day.
         stored.map_err(|e| self.fail(&e.to_string()))?;
         self.ahead.lock().retain(|a| a.0 > levels.covered);
         *done = levels.change;

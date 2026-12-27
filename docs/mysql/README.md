@@ -45,6 +45,9 @@ What `mysql-control` decides:
   `caching_sha2_password` checks a login with, so a lost one is replaced, never read.
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
   today's users.
+- **"the object … is gone"** may end one query, on a branch that keeps no history and whose parent was deleted more than
+  a day ago: what the branch no longer needs of its parent is deleted at once, and a query that ran at that moment was
+  still reading it. Ask again. Nothing that is stored is touched.
 - Ids, the trash, restoring and usage are as [roll sqlite's](../sqlite/README.md#how-its-put-together).
 
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
