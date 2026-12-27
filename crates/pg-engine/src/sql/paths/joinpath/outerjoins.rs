@@ -215,6 +215,15 @@ fn walk(
         };
         let map = |c: usize| if c < nl { off + c } else { roff + (c - nl) };
         let mut moved = Vec::new();
+        // (Inside a LATERAL subquery pulled up, whose join's row is dissolved: a side that is passed a row of its
+        // own by a join in it gets what it reads of that one, further out, in its own too.)
+        let folded = (!frame.is_empty() && !params.is_empty() && crate::exec::reads_enclosing(right, 1)).then(|| {
+            let mut right = (**right).clone();
+            let read = super::super::deepen::folded(&mut right, params.len());
+            let params: Vec<Expr> = params.iter().cloned().chain(read.into_iter().map(|(k, t)| Expr::Outer(1, k, t))).collect();
+            (Arc::new(right), params)
+        });
+        let (right, params) = folded.as_ref().map_or((right, params), |(r, p)| (r, p));
         let (r, ri) = if params.is_empty() {
             walk(right, roff, virt, leaves, joins, laterals, phvs, frame, flat, limit.item(), &mut rjl)
         } else if meta.lateral_flat {

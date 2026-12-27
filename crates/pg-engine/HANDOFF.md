@@ -50137,3 +50137,11 @@ Tests app_concurrency::an_imported_snapshot_sees_its_rows (also `against_referen
 - Area `selfjoins`: self-joins on a key in LATERAL sub-selects (rv-a368-4's latgen.py), a two-column key joined on one column only, and a merged copy that brings a sub-select. On 2ffc12b6ab, before a368-25 to -28, 253 finds in 45 seconds. In the full suite's list.
 - The suite's bar for a shard counts what was asked of both servers: since cand/a368-22 it took the queries without a row, which run.py leaves out, for not compared, and said "did not run".
 Ranges and multiranges had the same fault, made in a query too (a370-20): `range::format_as` writes their bounds by the subtype, and `ArrayValue::elem_as` is the one place that says which type an array's elements have. Golden `a370_range_bounds`.
+
+## A pulled-up sub-select's own LATERAL joins keep the values of its row (agent 368, cand/a368-29, 2026-12-27)
+
+`g JOIN LATERAL (SELECT a2.e z FROM t a2 JOIN (SELECT i.id, g.y m FROM t i) a1 ON a2.id = a1.id JOIN u ON a2.e = a1.m) l ON l.z = g.x` failed (XX000 "outer reference without an outer row"). Inside l, a1 is passed a row of its own (g.y); the condition derived there,
+`g.y = g.x`, reads g.x from the row l was passed. Pulling l up dissolves that row: a1's own values were carried over, g.x wasn't. With two such levels there was a row to read
+from, the wrong one: silent wrong rows (243 of 7,002 in h/folded.py's forms), no self-join needed. `walk` (outerjoins.rs) puts what an item reads of the dissolved row into the item's own (`deepen::folded`), and what is further out comes one row nearer.
+- The proof of a self-join prefers, for a key column, a condition both scans have (speed only: one scan where there were two).
+- Golden `a368_folded_rows`.
