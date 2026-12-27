@@ -209,6 +209,16 @@ pub fn check_row(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()>
     check_row_rls(rules, &rules.rls_checks, row, ctx)
 }
 
+/// `row` as `exprs` read it: with the system columns behind it (`sys`) when one of them does.
+fn with_sys<'a, 'e>(exprs: impl Iterator<Item = &'e Expr>, row: &'a [Value], sys: impl FnOnce() -> Result<[Value; super::scan::NUM_SYS_COLS]>) -> Result<std::borrow::Cow<'a, [Value]>> {
+    let mut wide = false;
+    exprs.for_each(|e| e.walk(&mut |x| wide |= matches!(x, Expr::Col(i, _) if *i >= row.len())));
+    Ok(match wide {
+        true => row.iter().cloned().chain(sys()?).collect::<Vec<_>>().into(),
+        false => row.into(),
+    })
+}
+
 /// Row-level security WITH CHECK options (ExecWithCheckOptions): NULL fails too.
 pub fn check_rls(
     checks: &[crate::sql::plan::RlsCheck],
@@ -219,30 +229,18 @@ pub fn check_rls(
     // A policy reading the new row's system columns (Postgres's slot for it has no TID yet:
     // ctid is (InvalidBlockNumber,0). It is a datum's tuple: where a stored one has xmin and xmax, that has its
     // length, as a varlena's header, and its typmod, -1.)
-    let mut wide = false;
+    let row = with_sys(checks.iter().map(|c| &c.expr), row, || {
+        Ok([
+            Value::Tid(u32::MAX, 0),
+            Value::Oid((super::sizing::row_tuple_len(t, row, ctx) as u32) << 2),
+            Value::Oid(0),
+            Value::Oid(u32::MAX),
+            Value::Oid(0),
+            Value::Oid(t.oid),
+        ])
+    })?;
     for c in checks {
-        c.expr.walk(&mut |x| wide |= matches!(x, crate::sql::expr::Expr::Col(i, _) if *i >= row.len()));
-    }
-    let ext: Vec<Value>;
-    let row = if wide {
-        ext = row
-            .iter()
-            .cloned()
-            .chain([
-                Value::Tid(u32::MAX, 0),
-                Value::Oid((super::sizing::row_tuple_len(t, row, ctx) as u32) << 2),
-                Value::Oid(0),
-                Value::Oid(u32::MAX),
-                Value::Oid(0),
-                Value::Oid(t.oid),
-            ])
-            .collect();
-        &ext[..]
-    } else {
-        row
-    };
-    for c in checks {
-        if !eval_bool(&c.expr, row, ctx)? {
+        if !eval_bool(&c.expr, &row, ctx)? {
             let using = if c.conflict {
                 " (USING expression)"
             } else {
@@ -362,7 +360,7 @@ fn check_row_except(
     // ExecInsert / ExecUpdate's WCO_VIEW_CHECK: `store_inserted`, `update_row_rls`. A
     // foreign table's row is checked here, before the server writes it.)
     if t.foreign.is_some() {
-        return check_view_options(rules, row, ctx);
+        return check_view_options(rules, row, (t.oid, &[]), ctx);
     }
     Ok(())
 }
@@ -394,9 +392,20 @@ fn refuse_unbuilt(rules: &TableRules, old: Option<&[Value]>, new: &[Value], ctx:
 
 /// WITH CHECK OPTION of the views written through (on a row an INSTEAD OF trigger of the
 /// view under them returned, too). They fail on NULL too.
-pub fn check_view_options(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()> {
+/// `at`: the table the row went into, and its key there (none for a foreign table's or a view's), whose system
+/// columns are the ones a condition reads.
+pub fn check_view_options(rules: &TableRules, row: &[Value], at: (u32, &[u8]), ctx: &ExecCtx) -> Result<()> {
+    if rules.view_checks.is_empty() {
+        return Ok(());
+    }
+    let read = with_sys(rules.view_checks.iter().map(|(_, e)| e), row, || {
+        let xid = ctx.txn.borrow_mut().cur_xid();
+        let mut sys = super::scan::sys_values(at.1, xid, 0, at.0);
+        sys[0] = tid_at(at.1, ctx)?.unwrap_or(Value::Null);
+        Ok(sys)
+    })?;
     for (view, expr) in &rules.view_checks {
-        if !eval_bool(expr, row, ctx)? {
+        if !eval_bool(expr, &read, ctx)? {
             return Err(with_failing_row(
             Error::new(
                 code::WITH_CHECK_OPTION_VIOLATION,
@@ -4162,6 +4171,7 @@ pub fn update_row_rls(
         }
     }
     let xid = ctx.txn.borrow_mut().cur_xid();
+    let stored_at = if rules.view_checks.is_empty() { Vec::new() } else { new_key.clone() };
     {
         // (A row kept under its key keeps its unchanged out-of-line values.)
         let txn = &mut ctx.txn.borrow_mut();
@@ -4172,7 +4182,7 @@ pub fn update_row_rls(
         }
     }
     crate::repl::log::update(t, old, &new, ctx)?;
-    check_view_options(rules, &new, ctx)?;
+    check_view_options(rules, &new, (t.oid, &stored_at), ctx)?;
     Ok(new)
 }
 
@@ -4323,7 +4333,7 @@ fn prepare_insert(
         return Ok(Err(
             match trigger::instead(&rules.triggers, t, tt::INSERT, None, Some(row), ctx)? {
                 Some(r) => {
-                    check_view_options(rules, &r, ctx)?;
+                    check_view_options(rules, &r, (t.oid, &[]), ctx)?;
                     Inserted::Stored(r, Vec::new())
                 }
                 None => Inserted::Skipped,
@@ -4439,7 +4449,7 @@ pub fn insert_prepared(
             });
         }
         // (The views' check options, on the row as stored there: ExecWithCheckOptions.)
-        check_view_options(rules, &row, ctx)?;
+        check_view_options(rules, &row, (t.oid, &[]), ctx)?;
         return Ok(Inserted::Stored(row, Vec::new()));
     }
     // Others' index expressions over our in-progress row (check_exclusion_or_unique_
@@ -4836,7 +4846,7 @@ fn store_inserted(
             key: dkey.clone(),
         });
     }
-    check_view_options(rules, &row, ctx)?;
+    check_view_options(rules, &row, (t.oid, &dkey), ctx)?;
     Ok((row, dkey))
 }
 
@@ -5720,7 +5730,7 @@ impl InsertNode {
                     self.last_table = leaf_of(&routing, leaf, ctx).rules.table.oid;
                     self.virtual_slot = same_layout(&leaf_of(&routing, leaf, ctx));
                     // The views written through check the row as the root's.
-                    check_view_options(&self.plan.rules, &row, ctx)?;
+                    check_view_options(&self.plan.rules, &row, (self.last_table, &key), ctx)?;
                     if trigger::has_transition(&self.plan.rules.triggers, tt::INSERT) {
                         self.after.push(AfterRow {
                             event: tt::INSERT | trigger::CAPTURE,
@@ -6325,7 +6335,7 @@ impl InsertNode {
                         let stored = update_row_rls(rules, &[], &c.existing, &existing, new, ctx)?;
                         // (The views written through check the row as the root's.)
                         if !self.plan.rules.view_checks.is_empty() {
-                            check_view_options(&self.plan.rules, &from_leaf(l, &stored), ctx)?;
+                            check_view_options(&self.plan.rules, &from_leaf(l, &stored), (t.oid, &stored_key(t, &stored, &c.existing)), ctx)?;
                         }
                         stored
                     }
@@ -7025,7 +7035,7 @@ pub(super) fn move_row(
     else {
         return Ok(None);
     };
-    check_view_options(rules, &as_mine(&stored), ctx)?;
+    check_view_options(rules, &as_mine(&stored), (leaf_of(routing, leaf, ctx).rules.table.oid, &key), ctx)?;
     // Foreign keys referencing the partitioned table act on the move as an UPDATE of it
     // (ExecCrossPartitionUpdateForeignKey).
     if trigger::any(&rules.triggers, true, false, tt::UPDATE, ctx) {
@@ -7210,7 +7220,7 @@ impl Node for UpdateNode {
                 else {
                     continue;
                 };
-                check_view_options(rules, &stored, ctx)?;
+                check_view_options(rules, &stored, (t.oid, &[]), ctx)?;
                 ctx.processed.set(ctx.processed.get() + 1);
                 if self.plan.returning.is_empty() {
                     continue;
@@ -7403,7 +7413,7 @@ impl Node for UpdateNode {
                     .with_old_new(&t, self.plan.old_new.as_ref(), &exprs);
                 let _back = crate::ext::postgres_fdw::modify::with_back(back);
                 let stored = crate::ext::postgres_fdw::modify::with_set_cols(set_cols, || update_row(rules, &dkey, &old, new, ctx))?;
-                check_view_options(rules, &stored, ctx)?;
+                check_view_options(rules, &stored, (t.oid, &[]), ctx)?;
                 stored
             } else {
                 update_row(rules, &dkey, &old, new, ctx)?

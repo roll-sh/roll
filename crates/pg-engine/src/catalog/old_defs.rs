@@ -58,7 +58,7 @@ enum Shape<'t> {
 impl Shape<'_> {
     /// Whether it has to be immutable.
     fn is_frozen(self) -> bool {
-        matches!(self, Shape::At(Place::Key(_) | Place::Predicate(_) | Place::Generated(..) | Place::Exclude(_)))
+        matches!(self, Shape::At(Place::Key(_) | Place::Predicate(_) | Place::Generated(..) | Place::Virtual(..) | Place::Exclude(_)))
     }
 
     /// Its statement or expression as older builds read it (`binder::pin`), or as this one does.
@@ -570,7 +570,7 @@ impl Upgrade<'_, '_> {
     fn made_of(&self, ty: &DataType, shape: Shape) -> Vec<String> {
         let name = |t: &DataType| self.cat.format_type(t, None, &[]);
         let place = match shape {
-            Shape::At(Place::Default(t, _) | Place::Generated(_, t, _)) => Some(name(t)),
+            Shape::At(Place::Default(t, _) | Place::Generated(_, t, _) | Place::Virtual(_, t, ..)) => Some(name(t)),
             _ => None,
         };
         let ranges: &[&str] = match ty {
