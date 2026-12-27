@@ -10108,7 +10108,7 @@ impl Binder<'_, '_> {
                     ..
                 },
             ) => {
-                let own = super::perms::Perms::new(self.cat.version);
+                let own = super::perms::Perms::new(self.ctx.bound(self.cat.version));
                 let outer = std::mem::replace(&mut self.perms, own);
                 // (What fails to fold in it is the call's to raise, not this statement's.)
                 // (Not where planning evaluates the call: then it is.)
