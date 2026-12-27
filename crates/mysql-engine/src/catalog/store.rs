@@ -346,6 +346,11 @@ impl Change<'_> {
         self.write(keys::unfinished(table, index), there.then_some(&(table, index))).await
     }
 
+    /// One of the two notes is there, whatever this process believes.
+    pub async fn is_marked(&self, key: Vec<u8>) -> Result<bool> {
+        Ok(self.tx.get(&key).await.map_err(from_store)?.is_some())
+    }
+
     /// A table is as good as new to a snapshot from before, whatever changed.
     pub fn made_anew(&mut self, n: Name) {
         self.moved.push(n);

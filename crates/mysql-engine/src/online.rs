@@ -210,7 +210,9 @@ fn needs(old: &Table, x: &Altered, action: &A, a: &ast::AlterTable, checks: bool
 fn repeats(old: &Table, x: &Altered, checks: bool) -> bool {
     let new = |c: &&Column| alter::source(x, old, c).is_none();
     let numbered = x.table.clustered().kind == IndexKind::Hidden && old.clustered().kind != IndexKind::Hidden;
-    !(numbered || checks && !x.new_keys.is_empty() || x.table.columns.iter().filter(new).any(|c| c.auto_increment || matches!(c.default, Some(DefaultValue::Expr(_)))))
+    // NULLs and zeros of a column that becomes AUTO_INCREMENT get numbers, others each time.
+    let counts = x.table.auto_increment().is_some_and(|c| !old.auto_increment().is_some_and(|o| o.id == c.id));
+    !(numbered || counts || checks && !x.new_keys.is_empty() || x.table.columns.iter().filter(new).any(|c| c.auto_increment || matches!(c.default, Some(DefaultValue::Expr(_)))))
 }
 
 pub fn has_new_index(old: &Table, x: &Altered) -> bool {
@@ -723,16 +725,23 @@ impl Session {
         Ok((change, rows))
     }
 
-    /// What was made for an ALTER TABLE that failed: its last commit wasn't. What can't be dropped now is
-    /// swept later.
+    /// What was made for an ALTER TABLE that failed. The catalog says whether it did: the note of what is made
+    /// goes in the commit that makes it the table's, and an error may come after that. What can't be dropped
+    /// now is swept later.
     pub(crate) async fn forget_made(&self, old: &Table, x: &Altered) {
         let forget = async {
             let change = self.engine.catalog.change()?;
             if x.copy {
+                if !change.is_marked(crate::catalog::keys::temporary(x.table.id)).await? {
+                    return Ok(());
+                }
                 change.drop_rows(&x.table).await?;
                 change.mark_temporary(x.table.id, false).await?;
             } else {
                 for i in new_indexes(old, x) {
+                    if !change.is_marked(crate::catalog::keys::unfinished(old.id, i)).await? {
+                        continue;
+                    }
                     change.drop_index(old.id, i)?;
                     change.mark_unfinished(old.id, i, false).await?;
                 }
