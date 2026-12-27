@@ -581,19 +581,14 @@ impl Binder<'_> {
             ast::ExprKind::Column(c) if !local(e) => Some(c.name.name.clone()),
             _ => None,
         };
-        let varies = |e: &ast::Expr| matches!(e.kind, ast::ExprKind::UserVar(_)) || local(e);
         if said(a.0) {
             self.types.literal(a.1, b.1, column(b.0).as_deref(), at)?;
         }
         if said(b.0) {
             self.types.literal(b.1, a.1, column(a.0).as_deref(), at)?;
         }
-        if !varies(a.0) {
-            self.types.as_counted(a.1, b.1);
-        }
-        if !varies(b.0) {
-            self.types.as_counted(b.1, a.1);
-        }
+        self.types.as_counted(a.1, b.1);
+        self.types.as_counted(b.1, a.1);
         Ok(())
     }
 

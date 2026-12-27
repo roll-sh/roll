@@ -392,20 +392,23 @@ impl Typing<'_> {
     }
 
     /// A double that is written beside a column of large numbers is compared as what it is exactly: 9007199254740992e0 is
-    /// one BIGINT and not also the next. (Not a variable. In a list beside a BIGINT the server finds the next too, unless the
-    /// double was sent: that one isn't copied.)
+    /// one BIGINT and not also the next. So is one in a variable. (In a list beside a BIGINT, and for a variable beside a
+    /// column that has no index, the server finds the next too: that isn't copied.)
     pub fn as_counted(self, e: &mut Expr, beside: &Expr) {
         let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..));
         let large = matches!(beside.ty.kind, Kind::Decimal | Kind::BigInt);
         if let (ExprKind::Const(v @ Value::Real(_)), true) = (&e.kind, column && large)
-            && let Some((v, ty)) = self.exactly(v, &e.ty, &beside.ty)
+            && let Some((v, ty)) = self.exactly(v, &e.ty, &beside.ty, false)
         {
             *e = constant(v, ty);
         }
     }
 
     /// A double, a date or a time as the integer or the decimal it is, beside one of `like`; `None` when it is none.
-    pub fn exactly(self, v: &Value, ty: &Type, like: &Type) -> Option<(Value, Type)> {
+    ///
+    /// A double that was `sent` is what its shortest text says, as the server has it: 1234567890123456768 is …800 then, also
+    /// beside a BIGINT. One that is written there is its own value.
+    pub fn exactly(self, v: &Value, ty: &Type, like: &Type, sent: bool) -> Option<(Value, Type)> {
         let d = match v {
             Value::Real(r) => mysql_types::Decimal::from_f64(*r)?,
             Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => {
@@ -416,12 +419,17 @@ impl Typing<'_> {
             _ => return None,
         };
         let whole = |unsigned| Type { length: 21, ..Type::int(Kind::BigInt, unsigned) };
-        if like.is_integer() && let Some(n) = d.truncate(0).ok().filter(|t| *t == d).and_then(|t| t.to_i128()) {
+        let its = match v {
+            Value::Real(r) if !sent => (r.fract() == 0.0 && r.abs() < 1e38).then_some(*r as i128),
+            _ => d.truncate(0).ok().filter(|t| *t == d).and_then(|t| t.to_i128()),
+        };
+        if like.is_integer() && let Some(n) = its {
             return match (i64::try_from(n), u64::try_from(n)) {
                 (_, Ok(n)) if like.unsigned => Some((Value::UInt(n), whole(true))),
                 (Ok(n), _) => Some((Value::Int(n), whole(false))),
                 (_, Ok(n)) => Some((Value::UInt(n), whole(true))),
-                _ => None,
+                // No integer of a column is the same, though one may be the same double.
+                _ => Some((Value::Decimal(mysql_types::Decimal::from_i128(n, 0)), Type::decimal(65, 0))),
             };
         }
         // (No integer: as a double it is beside the same ones.)

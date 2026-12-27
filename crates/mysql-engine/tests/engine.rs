@@ -2278,7 +2278,7 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
     for (at, with, theirs) in [
         ("b = 9007199254740992e0", "", "6"), ("n = 9007199254740992e0", "", "6"), ("u = 9007199254740992e0", "", "6"), ("d = 9007199254740992e0", "", "6"), ("b > 9007199254740992e0", "", "5"), ("n > 9007199254740992e0", "", "5"), ("n < 9007199254740993e0", "", "1 7"), ("d > 9007199254740992e0", "", "5"),
         ("n IN (9007199254740992e0, 1)", "", "1 6"), ("d IN (9007199254740992e0, 1)", "", "1 6"), ("n BETWEEN 9007199254740992e0 AND 9007199254740992e0", "", "6"), ("d BETWEEN 9007199254740992e0 AND 9007199254740992e0", "", "6"), ("n + 0 = 9007199254740992e0", "", "5 6"), ("n <=> 9007199254740992e0", "", "6"), ("d = 0.1e0", "", "8"),
-        ("n = @r", "", "5 6"), ("b = ?", "@r", "6"), ("b > ?", "@r", "5"), ("d = ?", "@r", "6"), ("b IN (?, 1)", "@r", "1 6"), ("d = ?", "@half", "7"), ("b > ?", "@half", "5 6 7"), ("b = ?", "@half", ""),
+        ("n = @r", "", "6"), ("b = ?", "@r", "6"), ("b > ?", "@r", "5"), ("d = ?", "@r", "6"), ("b IN (?, 1)", "@r", "1 6"), ("d = ?", "@half", "7"), ("b > ?", "@half", "5 6 7"), ("b = ?", "@half", ""),
         ("dt <=> ?", "@x", ""), ("NOT dt <=> ?", "@x", "1 5 6 7 8"), ("NOT dt = ?", "@x", ""), ("dt <> ?", "@x", ""), ("dt IN (?, '2024-01-01')", "@x", "1"), ("da <=> ?", "@x", ""), ("ti <=> ?", "@x", ""), ("NOT ti <=> ?", "@x", "1 5 6 7 8"), ("ti = ?", "@x", ""), ("ti > ?", "@x", ""), ("dt <=> ?", "@nothing", "6 8"),
         ("dt = NULL", "", ""), ("dt <=> NULL", "", "6 8"), ("b <=> NULL", "", "8"),
     ] {
@@ -2324,6 +2324,20 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
     if !time.lines().any(|l| l == "8") {
         wrong += &format!("ti = '2abc': {time}\n");
     }
+    // Past 17 digits a double's shortest text is another number: one that is written, or in a variable, is its own value, and
+    // one that is sent is that text's, as there. What no column can hold equals nothing.
+    c.run("CREATE TABLE g (id INT PRIMARY KEY, b BIGINT, KEY (b), u BIGINT UNSIGNED, KEY (u), f DECIMAL(30,0)); INSERT INTO g VALUES (1, 1234567890123456768, 9223372036854775808, 1234567890123456768), (2, 1234567890123456800, 18446744073709551615, 1234567890123456800), (3, 1234567890123456769, 9223372036854775809, 1234567890123456769), (4, 9223372036854775807, 1, 9223372036854775807), (5, -9223372036854775808, 0, 5); SET @id = 1234567890123456768e0, @p63 = 9223372036854775808e0, @p64 = 18446744073709551616e0").await;
+    for (at, with, theirs) in [
+        ("b = 1234567890123456768e0", "", "1"), ("b > 1234567890123456768e0", "", "2 3 4"), ("b <= 1234567890123456768e0", "", "1 5"), ("b = @id", "", "1"), ("b = ?", "@id", "2"), ("b > ?", "@id", "4"), ("b = 9223372036854775808e0", "", ""), ("b <= 9223372036854775808e0", "", "1 2 3 4 5"), ("b = -9223372036854775808e0", "", "5"),
+        ("u = 9223372036854775808e0", "", "1"), ("u > 9223372036854775808e0", "", "2 3"), ("u = @p63", "", "1"), ("u = 18446744073709551616e0", "", ""), ("u = @p64", "", ""), ("u = ?", "@p64", ""), ("u <= ?", "@p64", "1 2 3 4 5"), ("u > ?", "@p63", "2"), ("f = 1234567890123456768e0", "", "2"), ("f > 1234567890123456768e0", "", "4"),
+    ] {
+        let sql = format!("SELECT id FROM g WHERE {at} ORDER BY id");
+        let said = if with.is_empty() { c.run(&sql).await } else { c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING {with}")).await };
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
+    }
     // A date among other things beside a text is the text it is.
     c.run("CREATE TABLE v (id INT PRIMARY KEY, v VARCHAR(30)); INSERT INTO v VALUES (1, '1'), (2, '2024-01-02'), (3, '2024-01-02 00:00:00'), (4, '20240102'), (6, 'x'), (7, NULL), (8, '2024-1-2'); SET @d = TIMESTAMP'2024-01-02 00:00:00', @a = DATE'2024-01-02'").await;
     for (at, with, theirs) in [
@@ -2368,7 +2382,7 @@ async fn a_chosen_enum_is_its_position_beside_a_number() {
 /// A worker's change doesn't wait for a job of another queue that somebody has locked, though it is the first in the order
 /// asked for: 8.4.13 goes by the index of the queue. (Its SELECT ... FOR UPDATE goes in order there, and waits.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_doesnt_wait_for_a_job_of_another_queue() {
+async fn a_worker_doesnt_wait_for_a_job_of_another_queue() {
     let s = Server::start().await;
     let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
     let mut wrong = String::new();
@@ -2382,6 +2396,19 @@ async fn a_change_doesnt_wait_for_a_job_of_another_queue() {
                 if !said.ends_with("ok 1") {
                     wrong += &format!("one of {of}, {level}: {sql}: {said}\n");
                 }
+            }
+        }
+        c.run("ROLLBACK; DROP TABLE j").await;
+    }
+    // Nor does a query of a small table; with 2,000 rows it does there, by some indexes.
+    for key in ["KEY (q, state, at)", "KEY (q, state)", "KEY (q)", "KEY (q), KEY (at)"] {
+        c.run(&format!("CREATE TABLE j (id INT PRIMARY KEY, q VARCHAR(9), state VARCHAR(9), at INT, {key}); INSERT INTO j SELECT n, IF(n % 2 = 1, 'a', 'b'), 'new', n FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n + 1 FROM s WHERE n < 21) SELECT n FROM s) d; ANALYZE TABLE j")).await;
+        c.run("BEGIN; SELECT id FROM j WHERE id = 1 FOR UPDATE").await;
+        for level in ["REPEATABLE READ", "READ COMMITTED"] {
+            let said = other.run(&format!("SET innodb_lock_wait_timeout = 1; SET SESSION TRANSACTION ISOLATION LEVEL {level}; BEGIN; SELECT id FROM j WHERE state = 'new' AND q = 'b' ORDER BY id LIMIT 1 FOR UPDATE")).await;
+            other.run("ROLLBACK").await;
+            if said.lines().last() != Some("2") {
+                wrong += &format!("{key}, {level}: {said}\n");
             }
         }
         c.run("ROLLBACK; DROP TABLE j").await;
