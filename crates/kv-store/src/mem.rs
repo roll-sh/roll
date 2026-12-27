@@ -109,6 +109,7 @@ impl Mem {
 
     /// How many rows a range has now, and about their bytes. More than `most` entries aren't looked at: guessed then, between
     /// what was seen and all there is in here, other tables too.
+    /// Rows of the tables below that were changed or deleted in here are counted there as well: only reading them would tell.
     pub fn estimate(&self, from: &Bytes, to: &Bytes, most: usize) -> (u64, u64) {
         if from >= to {
             return (0, 0);

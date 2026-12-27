@@ -358,9 +358,9 @@ impl Db {
     }
 
     /// How much `range` holds, by the indexes, without reading it: for the planner. What isn't written out yet is counted,
-    /// which takes some milliseconds when it is much.
+    /// up to an amount that takes some milliseconds and makes a good guess of the rest.
     pub async fn estimate(&self, range: &KeyRange) -> Result<Estimate> {
-        self.estimate_within(range, usize::MAX).await
+        self.estimate_within(range, 100_000).await
     }
 
     /// The same for one who asks with each statement: of what isn't written out at most `most` entries are looked at.
