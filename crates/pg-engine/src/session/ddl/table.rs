@@ -6365,6 +6365,21 @@ impl Ddl<'_, '_> {
                                 done.push(t.constraints[k].oid);
                             }
                         }
+                        // (Its partitions' too, whose rows were read with it: the partitioned ones come before theirs.)
+                        for p in self.cat.inheritors(t.oid).into_iter().skip(1).filter(|_| t.partkey.is_some()) {
+                            let Some(mut part) = self.cat.tables.get(&p).map(|p| (**p).clone()) else { continue };
+                            let mut changed = false;
+                            for c in &mut part.constraints {
+                                if done.contains(&c.parent) {
+                                    changed |= !c.validated;
+                                    c.validated = true;
+                                    done.push(c.oid);
+                                }
+                            }
+                            if changed {
+                                self.cat.put_table(part);
+                            }
+                        }
                     }
                 }
             }
