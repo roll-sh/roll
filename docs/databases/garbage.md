@@ -6,6 +6,9 @@ documentation, "What has to agree") **leaves alone what that may concern**, and 
 after it: a tenant's objects and those of whatever it was branched from, or a node's log. Everything
 else is collected as usual.
 
+A log whose node is gone keeps a small object or a few (fences) for thirty days after everything else in it
+went. That is meant to be: the node may only be suspended, and has to find them when it wakes up.
+
 ## How you hear of it
 
 - An error in the log of the node that did it, once for each and pass: `garbage of roll sqlite or
