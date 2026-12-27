@@ -1,0 +1,106 @@
+> SELECT overlay('1010'::bit(4) placing '11'::bit(2) from 3 for 2147483647)
+ERROR 22003: integer out of range
+
+> SELECT overlay('1010'::bit(4) placing '11'::bit(2) from 2147483647)
+ERROR 22003: integer out of range
+
+> SELECT overlay('1010'::bit(4) placing '11'::bit(2) from 0)
+ERROR 22011: negative substring length not allowed
+
+> SELECT overlay('1010'::text placing '11' from 3 for 2147483647)
+ERROR 22003: integer out of range
+
+> SELECT overlay('\x1010'::bytea placing '\x11' from 3 for 2147483647)
+ERROR 22003: integer out of range
+
+> SELECT overlay('\x1010'::bytea placing '\x11' from 0)
+ERROR 22011: negative substring length not allowed
+
+> SELECT '0/1'::pg_lsn + 'NaN'::numeric
+ERROR 0A000: cannot add NaN to pg_lsn
+
+> SELECT '0/1'::pg_lsn - 'NaN'::numeric
+ERROR 0A000: cannot subtract NaN from pg_lsn
+
+> SELECT '0/1'::pg_lsn + 'Infinity'::numeric
+ERROR 0A000: cannot convert infinity to pg_lsn
+
+> SELECT '0/1'::pg_lsn - '-Infinity'::numeric
+ERROR 0A000: cannot convert infinity to pg_lsn
+
+> SELECT '0/1'::pg_lsn + 1e30
+ERROR 22023: pg_lsn out of range
+
+> SELECT '0/1'::pg_lsn - 5
+ERROR 22023: pg_lsn out of range
+
+> SELECT 'NaN'::numeric::money
+ERROR 0A000: cannot convert NaN to bigint
+
+> SELECT 'Infinity'::numeric::money
+ERROR 0A000: cannot convert infinity to bigint
+
+> SELECT '-Infinity'::numeric::money
+ERROR 0A000: cannot convert infinity to bigint
+
+> SELECT 1e30::numeric::money
+ERROR 22003: bigint out of range
+
+> SELECT 'NaN'::numeric::int8
+ERROR 0A000: cannot convert NaN to bigint
+
+> SELECT 'Infinity'::numeric::int4
+ERROR 0A000: cannot convert infinity to integer
+
+> SELECT 'NaN'::numeric::int2
+ERROR 0A000: cannot convert NaN to smallint
+
+> SELECT 'NaN'::numeric::numeric(4,2)
+numeric:numeric
+NaN
+-- SELECT 1
+
+> SELECT 'NaN'::float8::int8
+ERROR 22003: bigint out of range
+
+> SELECT substring('1010'::bit(4) from 2 for 2147483647)
+substring:bit
+010
+-- SELECT 1
+
+> SELECT substring('1010'::bit(4) from 2 for -1)
+ERROR 22011: negative substring length not allowed
+
+> SELECT set_bit('1010'::bit(4), 9, 1)
+ERROR 2202E: bit index 9 out of valid range (0..3)
+
+> SELECT jsonb_insert('5'::jsonb, '{"a b",a}', '1')
+ERROR 22023: cannot set path in scalar
+
+> SELECT jsonb_insert('[1]'::jsonb, '{"a b",a}', '1')
+ERROR 22P02: path element at position 1 is not an integer: "a b"
+
+> SELECT json_to_tsvector('[]'::json, '[{"a": 1}]'::jsonb)
+ERROR XX000: unexpected end of flag array
+
+> SELECT jsonb_to_tsvector('"a"'::jsonb, '[{"a": 1}, {"a": 2}]'::jsonb)
+ERROR XX000: unexpected end of flag array
+
+> SELECT jsonb_to_tsvector('"a"', '[["string"]]')
+ERROR XX000: unexpected end of flag array
+
+> SELECT jsonb_to_tsvector('"a"', '{"a": "string"}')
+ERROR 22023: wrong flag type, only arrays and scalars are allowed
+
+> SELECT jsonb_to_tsvector('"a"', '["strin"]')
+ERROR 22023: wrong flag in flag array: "strin"
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> SELECT jsonb_to_tsvector('"a"', '[1]')
+ERROR 22023: flag array element is not a string
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+
+> SELECT jsonb_to_tsvector('"a"', '"text"')
+ERROR 22023: wrong flag in flag array: "text"
+HINT: Possible values are: "string", "numeric", "boolean", "key", and "all".
+

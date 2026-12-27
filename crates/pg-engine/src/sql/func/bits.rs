@@ -148,9 +148,12 @@ fn overlay(t1: &[bool], t2: &[bool], s: i64, l: i64) -> Result<Value> {
     if s <= 0 {
         bail!(SUBSTRING_ERROR, "negative substring length not allowed");
     }
+    if s + l > i32::MAX as i64 || s + l < i32::MIN as i64 {
+        bail!(NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range");
+    }
     let mut out = substr(t1, 1, Some(s - 1))?;
     out.extend_from_slice(t2);
-    out.extend(substr(t1, s.saturating_add(l), None)?);
+    out.extend(substr(t1, s + l, None)?);
     Ok(bits_value(&out))
 }
 
