@@ -193,7 +193,7 @@ fn ranking_name(f: ast::WindowFunc) -> &'static str {
     }
 }
 
-fn has_window(e: &Expr) -> bool {
+pub(super) fn has_window(e: &Expr) -> bool {
     e.any(&mut |e| matches!(e.kind, ExprKind::Slot(n) if n >= WINDOW_SLOTS))
 }
 
