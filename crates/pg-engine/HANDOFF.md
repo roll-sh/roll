@@ -50709,3 +50709,9 @@ that is how cand/a368-29's fault was silent through a cursor, on checked builds 
 
 `CREATE VIEW v AS SELECT (f(1)).*` was 42809 "type record is not composite", `(f(1)).p` 42703, for a function with OUT parameters or RETURNS TABLE, and so was a SQL function with it in its body; run by themselves the same queries answer. A query bound for storing (`Binder::deparse`) gave the call its declared
 type, record, where the other path makes a row of the OUT parameters (get_expr_result_type): `user_call`. Golden `a368_stored_row_calls`.
+
+## ALL and an ordering ANY over values of the queries around read their rows once for each row there (agent 368, cand/a368-42, 2026-12-27)
+
+`o.total > ALL (SELECT f.v FROM f WHERE f.user_id = u.id)`, inside a sub-select of u, read f for each o. 18.6 puts a Material on a sub-select that takes nothing of its own level's row (build_subplan, no parParam), so f is read once for each u. `ExecCtx::any_kept` (it was `any_hashed`, a368-37) keeps the rows of every ANY and ALL of
+that kind, as a set where the operator and type allow it, else as they are; several columns and numeric too. Not under EXPLAIN ANALYZE, which counts the runs. **Open**: the rows are read to the end where 18.6's Material reads as far as the first that decides (a division by zero in a later row is raised by ours only). Golden
+`a368_all_around`.

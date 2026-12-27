@@ -843,7 +843,7 @@ pub struct ExecCtx<'a> {
     /// convertible).
     exists_hash: RefCell<HashMap<usize, Option<Rc<ExistsHash>>>>,
     /// Uncorrelated `= ANY (subquery)`s run as set lookups (by subquery id; None: not).
-    any_hash: RefCell<HashMap<usize, Option<Rc<AnyHash>>>>,
+    any_kept: RefCell<HashMap<usize, Option<Rc<AnyKept>>>>,
     /// Correlated scalar subqueries over a sequentially scanned table, run as hashed
     /// lookups of its rows by the correlated columns.
     scalar_hash: RefCell<HashMap<usize, Option<Rc<ScalarHash>>>>,
@@ -920,16 +920,20 @@ pub struct ExistsHash {
     keys: std::collections::HashSet<Vec<Value>>,
 }
 
-/// An `x = ANY (subquery)` that takes nothing of its own level, of a type whose `=` is equality of
-/// the values, as a hashed SubPlan runs it (ExecHashSubPlan): the subquery's values in a set,
-/// whether one of them is NULL, and whether there are none.
-pub struct AnyHash {
-    set: std::collections::HashSet<Value>,
-    null: bool,
-    empty: bool,
+/// What an ANY or ALL sub-select that takes nothing of its own level answered.
+pub struct AnyKept {
+    rows: AnyRows,
     /// What it was made for, when it takes values of the queries around (its chgParam): their rows
     /// (kept alive, told apart by address), and its parameters where nothing else decides its rows.
     of: Option<(Vec<Rc<Row>>, Option<Vec<Value>>)>,
+}
+
+enum AnyRows {
+    /// Of an `x = ANY`, of a type whose `=` is equality of the values, as a hashed SubPlan runs it
+    /// (ExecHashSubPlan): the values, whether one of them is NULL, and whether there are none.
+    Set { set: std::collections::HashSet<Value>, null: bool, empty: bool },
+    /// Of any other, as the Material build_subplan puts on it: the rows, compared one by one.
+    Rows(Rc<Vec<Row>>),
 }
 
 /// EXPLAIN ANALYZE's counters for one plan node.
@@ -1183,7 +1187,7 @@ pub struct Run {
     cte_plans: HashMap<usize, Rc<crate::sql::explain::CtePlan>>,
     work: HashMap<usize, Rc<Vec<Row>>>,
     exists_hash: HashMap<usize, Option<Rc<ExistsHash>>>,
-    any_hash: HashMap<usize, Option<Rc<AnyHash>>>,
+    any_kept: HashMap<usize, Option<Rc<AnyKept>>>,
     scalar_hash: HashMap<usize, Option<Rc<ScalarHash>>>,
     moved: std::collections::HashSet<Vec<u8>>,
     sys_rescans: HashMap<u32, Rc<nodes::SysRescan>>,
@@ -1507,7 +1511,7 @@ impl<'a> ExecCtx<'a> {
             estimates: RefCell::default(),
             agg_estimates: RefCell::default(),
             exists_hash: RefCell::default(),
-            any_hash: RefCell::default(),
+            any_kept: RefCell::default(),
             scalar_hash: RefCell::default(),
             sys_cols: RefCell::default(),
             closed_asked: RefCell::default(),
@@ -1623,7 +1627,7 @@ impl<'a> ExecCtx<'a> {
             && self.cte_plans.borrow().is_empty()
             && self.work.borrow().is_empty()
             && self.exists_hash.borrow().is_empty()
-            && self.any_hash.borrow().is_empty()
+            && self.any_kept.borrow().is_empty()
             && self.scalar_hash.borrow().is_empty()
             && self.moved.borrow().is_empty()
             && self.sys_rescans.borrow().is_empty()
@@ -1649,7 +1653,7 @@ impl<'a> ExecCtx<'a> {
         std::mem::swap(&mut *self.cte_plans.borrow_mut(), &mut run.cte_plans);
         std::mem::swap(&mut *self.work.borrow_mut(), &mut run.work);
         std::mem::swap(&mut *self.exists_hash.borrow_mut(), &mut run.exists_hash);
-        std::mem::swap(&mut *self.any_hash.borrow_mut(), &mut run.any_hash);
+        std::mem::swap(&mut *self.any_kept.borrow_mut(), &mut run.any_kept);
         std::mem::swap(&mut *self.scalar_hash.borrow_mut(), &mut run.scalar_hash);
         std::mem::swap(&mut *self.moved.borrow_mut(), &mut run.moved);
         std::mem::swap(&mut *self.sys_rescans.borrow_mut(), &mut run.sys_rescans);
@@ -1734,7 +1738,7 @@ impl<'a> ExecCtx<'a> {
             estimates: RefCell::default(),
             agg_estimates: RefCell::default(),
             exists_hash: RefCell::default(),
-            any_hash: RefCell::default(),
+            any_kept: RefCell::default(),
             scalar_hash: RefCell::default(),
             sys_cols: RefCell::default(),
             closed_asked: RefCell::default(),
@@ -2391,11 +2395,11 @@ impl<'a> ExecCtx<'a> {
         Ok(out)
     }
 
-    /// An `x = ANY (subquery)` that takes nothing of its own level's row, whose `=` compares equal
-    /// values of one type exactly (`hashable_type`): its values in a set, read once, or once for
-    /// each row of the queries around that it takes values of.
-    fn any_hashed(&self, s: &Subquery, row: &[Value]) -> Result<Option<Rc<AnyHash>>> {
-        let got = self.any_hash.borrow().get(&s.id).cloned();
+    /// The rows of an ANY or ALL sub-select that takes nothing of its own level's row (no parParam):
+    /// read once, or once for each row of the queries around that it takes values of. An `x = ANY`
+    /// whose `=` compares equal values of one type exactly (`hashable_type`) has them in a set.
+    fn any_kept(&self, s: &Subquery, row: &[Value]) -> Result<Option<Rc<AnyKept>>> {
+        let got = self.any_kept.borrow().get(&s.id).cloned();
         let frames_same = |frames: &[Rc<Row>]| {
             let outer = self.outer.borrow();
             frames.len() == outer.len() && frames.iter().zip(outer.iter()).all(|(a, b)| Rc::ptr_eq(a, b))
@@ -2413,15 +2417,14 @@ impl<'a> ExecCtx<'a> {
         }
         let op = &s.ops[0];
         let t = s.left[0].ty().without_typmod();
-        let ok = s.kind == SubqueryKind::Any
+        let ok = matches!(s.kind, SubqueryKind::Any | SubqueryKind::All) && s.params.iter().all(outer_only) && !self.instrumented();
+        let hashed = s.kind == SubqueryKind::Any
             && s.left.len() == 1
-            && s.params.iter().all(outer_only)
             && op.name == "="
             && op.args.len() == 2
             && op.args.iter().all(|a| a.without_typmod() == t)
             && crate::sql::binder::optimize::hashable_type(&t)
-            && op.coll.as_ref().is_none_or(|c| c.deterministic)
-            && !self.instrumented();
+            && op.coll.as_ref().is_none_or(|c| c.deterministic);
         let made = if ok {
             let around = !self.outer.borrow().is_empty() && (!s.params.is_empty() || reads_enclosing(&s.plan, 0) || reads_cte(&s.plan));
             // (The parameters alone: a plan that reads the same rows for the same values, no other row around.)
@@ -2429,21 +2432,26 @@ impl<'a> ExecCtx<'a> {
             let params = if by_value { Some(params_now()?) } else { None };
             let of = around.then(|| (self.outer.borrow().clone(), params));
             let rows = self.subquery_rows(s, row, None)?;
-            let mut set = std::collections::HashSet::with_capacity(rows.len());
-            let mut null = false;
-            for r in rows.iter() {
-                match r.first() {
-                    Some(Value::Null) | None => null = true,
-                    Some(v) => {
-                        set.insert(v.clone());
+            let rows = if hashed {
+                let mut set = std::collections::HashSet::with_capacity(rows.len());
+                let mut null = false;
+                for r in rows.iter() {
+                    match r.first() {
+                        Some(Value::Null) | None => null = true,
+                        Some(v) => {
+                            set.insert(v.clone());
+                        }
                     }
                 }
-            }
-            Some(Rc::new(AnyHash { set, null, empty: rows.is_empty(), of }))
+                AnyRows::Set { set, null, empty: rows.is_empty() }
+            } else {
+                AnyRows::Rows(rows)
+            };
+            Some(Rc::new(AnyKept { rows, of }))
         } else {
             None
         };
-        self.any_hash.borrow_mut().insert(s.id, made.clone());
+        self.any_kept.borrow_mut().insert(s.id, made.clone());
         Ok(made)
     }
 
@@ -2632,20 +2640,18 @@ impl<'a> ExecCtx<'a> {
                 } else {
                     None
                 };
-                if one.is_none()
-                    && !all
-                    && let Some(h) = self.any_hashed(s, row)?
-                {
+                let kept = if one.is_none() { self.any_kept(s, row)? } else { None };
+                if let Some(AnyRows::Set { set, null, empty }) = kept.as_deref().map(|k| &k.rows) {
                     // (array_op's answers over rows: a NULL, NULL; a match, true. Over none the left side isn't evaluated.)
-                    if h.empty {
+                    if *empty {
                         return Ok(Value::Bool(false));
                     }
                     let x = eval(&s.left[0], row, self)?;
                     return Ok(if x.is_null() {
                         Value::Null
-                    } else if h.set.contains(&x) {
+                    } else if set.contains(&x) {
                         Value::Bool(true)
-                    } else if h.null {
+                    } else if *null {
                         Value::Null
                     } else {
                         Value::Bool(false)
@@ -2654,9 +2660,10 @@ impl<'a> ExecCtx<'a> {
                 // The subquery's rows first: over none the left side is never evaluated
                 // (ExecHashSubPlan's empty table, ExecScanSubPlan's no row to test), so what
                 // fails in it doesn't fail the comparison.
-                let rows = match one {
-                    Some(rows) => rows,
-                    None => self.subquery_rows(s, row, None)?,
+                let rows = match (one, kept.as_deref().map(|k| &k.rows)) {
+                    (Some(rows), _) => rows,
+                    (None, Some(AnyRows::Rows(rows))) => rows.clone(),
+                    _ => self.subquery_rows(s, row, None)?,
                 };
                 if rows.is_empty() {
                     return Ok(Value::Bool(all));
@@ -2666,8 +2673,7 @@ impl<'a> ExecCtx<'a> {
                     left.push(eval(l, row, self)?);
                 }
                 if s.left.len() == 1 {
-                    let items: Vec<Value> = rows.iter().map(|r| r[0].clone()).collect();
-                    return array_op(&left[0], &items, &s.ops[0], &s.left[0].ty(), all, self);
+                    return array_op(&left[0], rows.iter().map(|r| &r[0]), &s.ops[0], &s.left[0].ty(), all, self);
                 }
                 // Row comparison: (a, b) IN (SELECT x, y ...); `<>` is true where any column
                 // differs, an ordering operator compares the rows column by column

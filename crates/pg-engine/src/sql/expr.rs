@@ -2074,15 +2074,16 @@ pub fn eval_true(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<bool> {
 }
 
 /// `x op ANY/ALL (items)` with SQL null semantics.
-pub fn array_op(
+pub fn array_op<'v>(
     x: &Value,
-    items: &[Value],
+    items: impl IntoIterator<Item = &'v Value>,
     op: &FuncDef,
     ty: &DataType,
     all: bool,
     ctx: &ExecCtx,
 ) -> Result<Value> {
-    if items.is_empty() {
+    let mut items = items.into_iter().peekable();
+    if items.peek().is_none() {
         return Ok(Value::Bool(all));
     }
     if x.is_null() {
