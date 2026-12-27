@@ -655,7 +655,9 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             }
             drop(as_owner);
             let input = opened?;
-            let whole = ran.as_ref().is_some_and(|p| p.modifies());
+            // (One that gives no set stops at its first row, but for a void one's, which isn't used.)
+            let set = *scan && custom.as_ref().is_some_and(|c| c.func.returns_set || c.func.ret == crate::types::DataType::Void);
+            let whole = ran.as_ref().filter(|p| set || p.modifies()).map(|p| crate::sql::paths::analyzejoins::col_types(p));
             let explain = match (explain.take(), ran) {
                 (Some((run, instr)), Some(plan)) => {
                     let params = custom.as_ref().map_or_else(Vec::new, |c| {
@@ -1032,7 +1034,18 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             nright,
             meta,
         } => {
-            if let Some((left, right, meta)) = merge_as_parallel_hash(plan, ctx)
+            if *kind == JoinKind::Inner
+                && matches!(**left, Plan::One)
+                && *nleft == 0
+                && cond.is_none()
+                && hash.is_none()
+                && params.is_empty()
+                && !ctx.instrumented()
+            {
+                // (Beside the one row of no columns, a set-returning function's body put in place of its call, say: that
+                // alone, its rows made as they are asked for.)
+                return open_need(right, need.map(<[bool]>::to_vec), ctx);
+            } else if let Some((left, right, meta)) = merge_as_parallel_hash(plan, ctx)
                 && let Some((lk, rk)) = hash
             {
                 // A Merge Join PostgreSQL runs as a Parallel Hash Join under its Gather: the
@@ -4269,7 +4282,70 @@ struct ProjectSetNode {
     exprs: Vec<Expr>,
     srfs: Vec<SrfCall>,
     /// The current input row and its running SRFs.
-    cur: Option<(Row, Vec<Option<SrfIter>>)>,
+    cur: Option<(Row, Vec<Set>)>,
+}
+
+/// A set-returning call of a select list over one input row.
+enum Set {
+    /// Not called yet: each is as its first row is computed (ExecMakeFunctionResultSet), after the ones before it gave
+    /// theirs.
+    New,
+    Iter(SrfIter),
+    /// A SQL function's last statement, a SELECT: run as far as its rows are asked for (fmgr_sql's lazyEval). With its
+    /// arguments.
+    Lazy(BoxNode, Rc<Row>),
+    Done,
+}
+
+impl Set {
+    fn next(&mut self, call: &SrfCall, row: &[Value], ctx: &ExecCtx) -> Result<Option<Row>> {
+        if matches!(self, Set::New) {
+            *self = match lazy_body(call) {
+                Some(body) => {
+                    let args = eval_all(&call.args, row, ctx)?;
+                    if call.func.strict && args.iter().any(Value::is_null) {
+                        Set::Done
+                    } else {
+                        let args = Rc::new(args);
+                        let _frame = crate::stack::FnFrame::hold(crate::stack::PG_PROJECTSET_FRAME);
+                        Set::Lazy(ctx.with_outer(args.clone(), || open(body, ctx))?, args)
+                    }
+                }
+                None => Set::Iter(start_srf(call, row, false, ctx)?),
+            };
+        }
+        let r = match self {
+            Set::Iter(i) => i.next().transpose()?,
+            Set::Lazy(node, args) => {
+                let _frame = crate::stack::FnFrame::hold(crate::stack::PG_PROJECTSET_FRAME);
+                ctx.with_outer(args.clone(), || node.next(ctx))?
+            }
+            Set::New | Set::Done => None,
+        };
+        if r.is_none() {
+            *self = Set::Done;
+        }
+        Ok(r)
+    }
+}
+
+/// Whether it runs a CREATE FUNCTION function (not one whose body is in its place): it may raise a notice.
+fn calls_user(e: &Expr) -> bool {
+    let mut calls = false;
+    e.walk(&mut |x| calls |= matches!(x, Expr::Subquery(s) if s.func.is_some() && s.call.as_ref().is_none_or(|c| !c.inline)));
+    calls
+}
+
+/// The body of a set-returning call that is one statement run row by row.
+fn lazy_body(call: &SrfCall) -> Option<&Arc<Plan>> {
+    fn statement(p: &Plan) -> bool {
+        match p {
+            Plan::Context { .. } => true,
+            Plan::Project { input, .. } => statement(input),
+            _ => false,
+        }
+    }
+    call.body.as_ref().filter(|b| statement(b))
 }
 
 impl Node for ProjectSetNode {
@@ -4279,41 +4355,26 @@ impl Node for ProjectSetNode {
                 let Some(row) = self.input.next(ctx)? else {
                     return Ok(None);
                 };
-                let iters = self
-                    .srfs
-                    .iter()
-                    .map(|s| start_srf(s, &row, false, ctx).map(Some))
-                    .collect::<Result<Vec<_>>>()?;
-                self.cur = Some((row, iters));
+                let sets = self.srfs.iter().map(|_| Set::New).collect();
+                self.cur = Some((row, sets));
             }
-            let (row, iters) = self.cur.as_mut().unwrap();
+            let (row, sets) = self.cur.as_mut().unwrap();
             let mut any = false;
-            let mut vals = Vec::with_capacity(iters.len());
-            for (it, call) in iters.iter_mut().zip(&self.srfs) {
-                let v = match it {
-                    Some(i) => match i.next() {
-                        Some(r) => {
-                            any = true;
-                            let r = r?;
-                            if call.ncols > 1 && r.len() > 1 {
-                                Value::Record(Arc::new(r))
-                            } else {
-                                r.into_iter().next().unwrap_or(Value::Null)
-                            }
-                        }
-                        None => {
-                            *it = None;
-                            Value::Null
-                        }
-                    },
+            let mut vals = Vec::with_capacity(sets.len());
+            for (set, call) in sets.iter_mut().zip(&self.srfs) {
+                vals.push(match set.next(call, row, ctx)? {
+                    Some(r) => {
+                        any = true;
+                        if call.ncols > 1 && r.len() > 1 { Value::Record(Arc::new(r)) } else { r.into_iter().next().unwrap_or(Value::Null) }
+                    }
                     None => Value::Null,
-                };
-                vals.push(v);
+                });
             }
             if !any {
                 // (ExecProjectSRF finds the sets at their end while it computes a row: the columns
                 // beside them are computed once more.)
-                let beside = |e: &&Expr| crate::sql::paths::expr_volatile_deep(e) && e.columns().iter().all(|&c| c < row.len());
+                // (Seen where one is volatile, or calls a function of the user's.)
+                let beside = |e: &&Expr| (crate::sql::paths::expr_volatile_deep(e) || calls_user(e)) && e.columns().iter().all(|&c| c < row.len());
                 for e in self.exprs.iter().filter(beside) {
                     eval(e, row, ctx)?;
                 }
@@ -11952,11 +12013,18 @@ struct ContextNode {
     /// auto_explain's nested statement, logged when its rows are done.
     explain: Option<Box<NestedExplain>>,
     definer: Option<u32>,
-    /// The statement writes: it runs to its end once its first row is asked for (init_execution_state's
-    /// lazyEval, of a SELECT only).
-    whole: bool,
+    /// The statement runs to its end once its first row is asked for, its rows of these types kept: one that
+    /// writes (init_execution_state's lazyEval is a SELECT's only), and any of a SETOF one in FROM
+    /// (ExecMakeTableFunctionResult's tuplestore).
+    whole: Option<Vec<crate::types::DataType>>,
     /// Its rows not given yet, once it ran.
-    rest: Option<std::vec::IntoIter<Row>>,
+    rest: Option<Rest>,
+}
+
+enum Rest {
+    Mem(std::vec::IntoIter<Row>),
+    /// (Past work_mem.)
+    Disk(Box<super::tuplestore::Tuplestore>, usize),
 }
 
 struct NestedExplain {
@@ -11992,17 +12060,24 @@ fn sql_fn_frame(scan: bool) -> usize {
 
 impl Node for ContextNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
-        if !self.whole {
-            return self.step(ctx);
-        }
-        if self.rest.is_none() {
-            let mut all = Vec::new();
+        if let Some(types) = self.whole.take() {
+            let mut store = super::tuplestore::Tuplestore::new(types, false, ctx);
             while let Some(r) = self.step(ctx)? {
-                all.push(r);
+                store.put(r, None, ctx)?;
             }
-            self.rest = Some(all.into_iter());
+            self.rest = Some(match store.take_rows() {
+                Some(rows) => Rest::Mem(rows.into_iter()),
+                None => {
+                    let slot = store.reader();
+                    Rest::Disk(Box::new(store), slot)
+                }
+            });
         }
-        Ok(self.rest.as_mut().and_then(Iterator::next))
+        match &mut self.rest {
+            None => self.step(ctx),
+            Some(Rest::Mem(rows)) => Ok(rows.next()),
+            Some(Rest::Disk(store, slot)) => store.read(*slot, ctx),
+        }
     }
 }
 

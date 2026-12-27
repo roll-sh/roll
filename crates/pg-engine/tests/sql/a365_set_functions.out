@@ -1,0 +1,962 @@
+> CREATE SCHEMA a365_sf
+-- CREATE SCHEMA
+
+> SET search_path = a365_sf
+-- SET
+
+> SET client_min_messages = notice
+-- SET
+
+> CREATE TABLE t(i int)
+-- CREATE TABLE
+
+> CREATE SEQUENCE sq
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION w(k int) RETURNS int LANGUAGE plpgsql AS $$BEGIN INSERT INTO t VALUES (k); RETURN k; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n() RETURNS text LANGUAGE sql AS $$WITH d AS (DELETE FROM a365_sf.t RETURNING 1) SELECT count(*) || ' written' FROM d$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vs(n int) RETURNS SETOF int LANGUAGE sql AS $$SELECT w(g) FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ss(n int) RETURNS SETOF int LANGUAGE sql STABLE AS $$SELECT w(g) FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vt(n int) RETURNS TABLE(a int, b int) LANGUAGE sql AS $$SELECT w(g), g FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v1(n int) RETURNS int LANGUAGE sql AS $$SELECT w(g) FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s1(n int) RETURNS int LANGUAGE sql STABLE AS $$SELECT w(g) FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v2(n int) RETURNS SETOF int LANGUAGE sql AS $$SELECT w(0); SELECT w(g) FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v12(n int) RETURNS int LANGUAGE sql AS $$SELECT w(0); SELECT w(g) FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vi(n int) RETURNS SETOF int LANGUAGE sql AS $$INSERT INTO t SELECT generate_series(1,n) RETURNING i$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vi1(n int) RETURNS int LANGUAGE sql AS $$INSERT INTO t SELECT generate_series(1,n) RETURNING i$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vv(n int) RETURNS void LANGUAGE sql AS $$SELECT w(g) FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vd(n int) RETURNS SETOF int LANGUAGE sql SECURITY DEFINER AS $$SELECT w(g) FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vb(n int) RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC SELECT w(g) FROM generate_series(1,n) g; END
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ve(n int) RETURNS SETOF int LANGUAGE sql AS $$SELECT 10 / (g - 3) FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION e1(n int) RETURNS int LANGUAGE sql AS $$SELECT 10 / (g - 3) FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ps(n int) RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN FOR i IN 1..n LOOP RETURN NEXT w(i); END LOOP; END$$
+-- CREATE FUNCTION
+
+> SELECT * FROM vs(5) LIMIT 1
+vs:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT * FROM ss(5) LIMIT 1
+ss:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT * FROM vt(5) LIMIT 1
+a:int4 | b:int4
+1 | 1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT * FROM v2(5) LIMIT 1
+v2:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+6 written
+-- SELECT 1
+
+> SELECT * FROM vi(5) LIMIT 1
+vi:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT * FROM vd(5) LIMIT 1
+vd:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT * FROM vb(5) LIMIT 1
+vb:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT * FROM ps(5) LIMIT 1
+ps:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT * FROM ve(5) LIMIT 1
+ERROR 22012: division by zero
+CONTEXT: SQL function "ve" statement 1
+
+> SELECT * FROM v1(5)
+v1:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT * FROM s1(5)
+s1:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT * FROM vi1(5)
+vi1:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT * FROM vv(5)
+vv:void
+NULL
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT * FROM e1(5)
+e1:int4
+-5
+-- SELECT 1
+
+> SELECT * FROM vs(5) WITH ORDINALITY LIMIT 1
+vs:int4 | ordinality:int8
+1 | 1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT EXISTS (SELECT * FROM vs(5))
+exists:bool
+t
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT 1 IN (SELECT * FROM vs(5))
+?column?:bool
+t
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT (SELECT * FROM vs(5) LIMIT 1) AS one
+one:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT * FROM generate_series(1,2) g, LATERAL vs(g + 2) LIMIT 1
+g:int4 | vs:int4
+1 | 1
+-- SELECT 1
+
+> SELECT n()
+n:text
+3 written
+-- SELECT 1
+
+> SELECT * FROM generate_series(1,2) g, vs(3) LIMIT 1
+g:int4 | vs:int4
+1 | 1
+-- SELECT 1
+
+> SELECT n()
+n:text
+3 written
+-- SELECT 1
+
+> SELECT * FROM vs(3) a JOIN vs(4) b ON a = b LIMIT 1
+a:int4 | b:int4
+1 | 1
+-- SELECT 1
+
+> SELECT n()
+n:text
+7 written
+-- SELECT 1
+
+> SELECT * FROM vs(2) UNION ALL SELECT * FROM vs(3) LIMIT 1
+vs:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+2 written
+-- SELECT 1
+
+> SELECT * FROM vs(0)
+vs:int4
+-- SELECT 0
+
+> SELECT * FROM vs(5) LIMIT 0
+vs:int4
+-- SELECT 0
+
+> SELECT n()
+n:text
+0 written
+-- SELECT 1
+
+> SELECT * FROM (SELECT * FROM vs(5) OFFSET 0) x LIMIT 1
+vs:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> WITH q AS MATERIALIZED (SELECT * FROM vs(5)) SELECT * FROM q LIMIT 1
+vs:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT * FROM vs(5)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+vs:int4
+1
+2
+-- FETCH 2
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> FETCH ALL FROM c
+vs:int4
+3
+4
+5
+-- FETCH 3
+
+> SELECT n()
+n:text
+0 written
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT vs(5) LIMIT 1
+vs:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT ss(5) LIMIT 1
+ss:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT vt(5) LIMIT 1
+vt:record
+(1,1)
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT vi(5) LIMIT 1
+vi:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT vd(5) LIMIT 1
+vd:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT vb(5) LIMIT 1
+vb:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT ps(5) LIMIT 1
+ps:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT ve(5) LIMIT 1
+ve:int4
+-5
+-- SELECT 1
+
+> SELECT ve(5) LIMIT 2
+ve:int4
+-10
+-5
+-- SELECT 2
+
+> SELECT ve(5) LIMIT 3
+ERROR 22012: division by zero
+CONTEXT: SQL function "ve" statement 1
+
+> SELECT vs(5), vs(2) LIMIT 1
+vs:int4 | vs:int4
+1 | 1
+-- SELECT 1
+
+> SELECT n()
+n:text
+2 written
+-- SELECT 1
+
+> SELECT vs(3), ps(3) LIMIT 2
+vs:int4 | ps:int4
+1 | 1
+2 | 2
+-- SELECT 2
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT vs(vs(3)) LIMIT 2
+vs:int4
+1
+1
+-- SELECT 2
+
+> SELECT n()
+n:text
+4 written
+-- SELECT 1
+
+> SELECT vs(5) + 1 LIMIT 2
+?column?:int4
+2
+3
+-- SELECT 2
+
+> SELECT n()
+n:text
+2 written
+-- SELECT 1
+
+> SELECT vs(3) FROM generate_series(1,2) LIMIT 4
+vs:int4
+1
+1
+2
+3
+-- SELECT 4
+
+> SELECT n()
+n:text
+4 written
+-- SELECT 1
+
+> SELECT EXISTS (SELECT vs(5))
+exists:bool
+t
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT (SELECT vs(5) LIMIT 1)
+vs:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT vs(3), generate_series(1,2)
+vs:int4 | generate_series:int4
+1 | 1
+2 | 2
+3 | NULL
+-- SELECT 3
+
+> SELECT n()
+n:text
+3 written
+-- SELECT 1
+
+> SELECT vs(2), n()
+vs:int4 | n:text
+1 | 1 written
+2 | 1 written
+-- SELECT 2
+
+> SELECT n()
+n:text
+0 written
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT vs(5)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+vs:int4
+1
+2
+-- FETCH 2
+
+> SELECT n()
+n:text
+2 written
+-- SELECT 1
+
+> FETCH ALL FROM c
+vs:int4
+3
+4
+5
+-- FETCH 3
+
+> SELECT n()
+n:text
+3 written
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT vi(5)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+vi:int4
+1
+2
+-- FETCH 2
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> FETCH ALL FROM c
+vi:int4
+3
+4
+5
+-- FETCH 3
+
+> SELECT n()
+n:text
+0 written
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT v1(5)
+v1:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT s1(5)
+s1:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT vi1(5)
+vi1:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT e1(5)
+e1:int4
+-5
+-- SELECT 1
+
+> SELECT v1(0)
+v1:int4
+NULL
+-- SELECT 1
+
+> SELECT n()
+n:text
+0 written
+-- SELECT 1
+
+> SELECT v1(5) FROM generate_series(1,3)
+v1:int4
+1
+1
+1
+-- SELECT 3
+
+> SELECT n()
+n:text
+3 written
+-- SELECT 1
+
+> SELECT 1 WHERE v1(5) = 1
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> SELECT coalesce(v1(5), 1)
+coalesce:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> CREATE FUNCTION inner_l() RETURNS int LANGUAGE sql AS $$SELECT * FROM vs(5) LIMIT 1$$
+-- CREATE FUNCTION
+
+> SELECT inner_l()
+inner_l:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> CREATE FUNCTION inner_s() RETURNS int LANGUAGE sql AS $$SELECT vs(5)$$
+-- CREATE FUNCTION
+
+> SELECT inner_s()
+inner_s:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+1 written
+-- SELECT 1
+
+> CREATE FUNCTION chain(n int) RETURNS SETOF int LANGUAGE sql AS $$SELECT * FROM vs(n)$$
+-- CREATE FUNCTION
+
+> SELECT * FROM chain(5) LIMIT 1
+chain:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> SELECT chain(5) LIMIT 1
+chain:int4
+1
+-- SELECT 1
+
+> SELECT n()
+n:text
+5 written
+-- SELECT 1
+
+> CREATE FUNCTION st(k int) RETURNS SETOF int LANGUAGE sql STRICT AS $$SELECT w(g) FROM generate_series(1,k) g$$
+-- CREATE FUNCTION
+
+> SELECT vs(2), ps(2)
+vs:int4 | ps:int4
+1 | 1
+2 | 2
+-- SELECT 2
+
+> SELECT i FROM t
+i:int4
+1
+1
+2
+2
+-- SELECT 4
+
+> SELECT n()
+n:text
+4 written
+-- SELECT 1
+
+> SELECT ps(2), vs(2)
+ps:int4 | vs:int4
+1 | 1
+2 | 2
+-- SELECT 2
+
+> SELECT i FROM t
+i:int4
+1
+1
+2
+2
+-- SELECT 4
+
+> SELECT n()
+n:text
+4 written
+-- SELECT 1
+
+> SELECT st(NULL), 1
+st:int4 | ?column?:int4
+-- SELECT 0
+
+> SELECT st(NULL), generate_series(1,2)
+st:int4 | generate_series:int4
+NULL | 1
+NULL | 2
+-- SELECT 2
+
+> SELECT * FROM st(NULL)
+st:int4
+-- SELECT 0
+
+> SELECT n()
+n:text
+0 written
+-- SELECT 1
+
+> SELECT vs(g) FROM generate_series(0,3) g
+vs:int4
+1
+1
+1
+2
+2
+3
+-- SELECT 6
+
+> SELECT n()
+n:text
+6 written
+-- SELECT 1
+
+> SELECT g, vs(g) FROM generate_series(1,3) g LIMIT 2
+g:int4 | vs:int4
+1 | 1
+2 | 1
+-- SELECT 2
+
+> SELECT n()
+n:text
+2 written
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT vs(3) FROM generate_series(1,2)) x
+count:int8
+6
+-- SELECT 1
+
+> SELECT n()
+n:text
+6 written
+-- SELECT 1
+
+> SELECT x FROM (SELECT vs(3) x) q WHERE x = 2
+x:int4
+2
+-- SELECT 1
+
+> SELECT n()
+n:text
+3 written
+-- SELECT 1
+
+> SELECT vs(3) ORDER BY 1 DESC LIMIT 1
+vs:int4
+3
+-- SELECT 1
+
+> SELECT n()
+n:text
+3 written
+-- SELECT 1
+
+> SELECT DISTINCT vs(3) % 2 LIMIT 1
+?column?:int4
+0
+-- SELECT 1
+
+> SELECT n()
+n:text
+3 written
+-- SELECT 1
+
+> INSERT INTO t SELECT vs(2)
+-- INSERT 0 2
+
+> SELECT i FROM t
+i:int4
+1
+1
+2
+2
+-- SELECT 4
+
+> SELECT n()
+n:text
+4 written
+-- SELECT 1
+
+> CREATE TABLE ct AS SELECT vs(2) x, ps(1) y
+-- SELECT 2
+
+> SELECT * FROM ct
+x:int4 | y:int4
+1 | 1
+2 | NULL
+-- SELECT 2
+
+> SELECT n()
+n:text
+3 written
+-- SELECT 1
+
+> CREATE FUNCTION told(k int) RETURNS int LANGUAGE plpgsql STABLE AS $$BEGIN RAISE NOTICE 'told %', k; RETURN k; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION plain(k int) RETURNS int LANGUAGE sql STABLE AS $$SELECT $1 + 1$$
+-- CREATE FUNCTION
+
+> SELECT told(g), generate_series(1,2) FROM generate_series(1,2) g
+NOTICE 00000: told 1
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 1
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 1
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+told:int4 | generate_series:int4
+1 | 1
+1 | 2
+2 | 1
+2 | 2
+-- SELECT 4
+
+> SELECT told(g) + 1, vs(1), plain(g) FROM generate_series(1,2) g
+NOTICE 00000: told 1
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 1
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+?column?:int4 | vs:int4 | plain:int4
+2 | 1 | 2
+3 | 1 | 3
+-- SELECT 2
+
+> SELECT n()
+n:text
+2 written
+-- SELECT 1
+
+> SELECT told(g), generate_series(1,0) FROM generate_series(1,2) g
+NOTICE 00000: told 1
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+told:int4 | generate_series:int4
+-- SELECT 0
+
+> SELECT told(7), generate_series(1,2)
+NOTICE 00000: told 7
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 7
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 7
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+told:int4 | generate_series:int4
+7 | 1
+7 | 2
+-- SELECT 2
+
+> SET work_mem = '64kB'
+-- SET
+
+> CREATE FUNCTION many(n int) RETURNS TABLE(a int, b text) LANGUAGE sql AS $$SELECT g, repeat('x', 100) || g FROM generate_series(1,n) g$$
+-- CREATE FUNCTION
+
+> SELECT count(*), sum(a), max(length(b)) FROM many(5000)
+count:int8 | sum:int8 | max:int4
+5000 | 12502500 | 104
+-- SELECT 1
+
+> SELECT * FROM many(5000) OFFSET 4999
+a:int4 | b:text
+5000 | xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx5000
+-- SELECT 1
+
+> SELECT count(*) FROM many(3000) x JOIN many(3000) y USING (a)
+count:int8
+3000
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_sf CASCADE
+-- DROP SCHEMA
+
