@@ -545,6 +545,8 @@ struct P<'a> {
     named: &'a [(String, V)],
     /// `FROM` subqueries around the command being parsed.
     subqueries: usize,
+    /// Nesting of the expression being parsed ([`P::nest`]).
+    depth: usize,
 }
 
 /// `ExpressionBuilder.MAX_EXPRESSION_DEPTH` (and `EsqlParser`'s pre-scan). Parsing recurses
@@ -594,11 +596,16 @@ impl<'a> P<'a> {
         Ok(e)
     }
 
-    /// Parses one nesting level deeper (on a fresh stack segment when this one runs low; the
-    /// pre-scan bounds how deep).
+    /// Parses one nesting level deeper (on a fresh stack segment when this one runs low), and no
+    /// deeper than an operand inside as many parentheses as the pre-scan lets through.
     fn nest(&mut self, f: impl FnOnce(&mut Self) -> EsResult<Expr>) -> EsResult<Expr> {
-        let e = crate::stack::maybe_grow(|| f(self))?;
-        self.tall(e)
+        if self.depth > MAX_EXPRESSION_DEPTH {
+            return Err(too_deep_at(self.src, self.peek().start));
+        }
+        self.depth += 1;
+        let e = crate::stack::maybe_grow(|| f(self));
+        self.depth -= 1;
+        self.tall(e?)
     }
 
     fn peek(&self) -> &Token {
@@ -1688,7 +1695,7 @@ fn parse_tokens(src: &str, all: &[(Option<String>, Param)]) -> EsResult<Query> {
     let named = named_values;
     let params = &positional[..];
     let named = &named[..];
-    let mut p = P { src, toks, i: 0, params, named, subqueries: 0 };
+    let mut p = P { src, toks, i: 0, params, named, subqueries: 0, depth: 0 };
     let mut settings = Settings::default();
     // Settings are validated once the whole query parses (syntax errors come first).
     let mut sets: Vec<(usize, String, SetValue)> = Vec::new();

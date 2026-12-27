@@ -1503,6 +1503,9 @@ impl Simple<'_, '_> {
             height += 1;
             branch = arc(BooleanQuery::new().add(Occur::MustNot, branch).add(Occur::Should, arc(search_index::query::MatchAllQuery)));
         }
+        if height > MAX_GROUP_DEPTH {
+            return Err(too_deep_simple(&self.s.query));
+        }
         match st.top.take() {
             None => (st.top, st.height) = (Some(SqTree::One(branch)), height),
             Some(top) => {

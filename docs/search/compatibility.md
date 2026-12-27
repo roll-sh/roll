@@ -3549,23 +3549,27 @@ the rest are skipped by the tests' own prerequisites.
 
 - Query languages nest only so deep, because a stack overflow aborts a node every tenant
   shares:
-  - **ES|QL, SQL and EQL:** Elasticsearch's own limits and messages, counted as it counts them.
-    Before parsing, parentheses (every `(`, `FORK`'s included) plus each run of `NOT`s and
-    signs may nest 300, 250 and 250 levels. ES|QL also bounds the expression tree's height at
-    300 (an operator chain is as tall as it is long).
+  - **ES|QL, SQL and EQL:** counted as Elasticsearch counts them, with its messages. Before
+    parsing, parentheses (every `(`, `FORK`'s included) plus each run of `NOT`s and signs may
+    nest 300 levels in ES|QL (Elasticsearch's own limit), 150 in SQL and 50 in EQL
+    (Elasticsearch allows 250 in both). Whatever else nests in an expression is held to the
+    same number as it parses. ES|QL also bounds the expression tree's height at 300 (an
+    operator chain is as tall as it is long).
   - **SQL and EQL operator chains:** Elasticsearch doesn't bound these. roll allows trees up to
     1,000 levels (SQL) and 1,000 chained operators in one expression (EQL), because the trees
     are walked and dropped recursively.
   - **ES|QL subqueries and views:** these nest at most 16 levels, and one query splices at
     most 1,000 views (roll's own).
-  - **PPL:** the same pre-scan with 300 levels, and 1,000 chained operators per expression
-    (roll's own).
+  - **PPL:** the same count with 50 levels, 1,000 chained operators per expression, 1,000 terms
+    after `search`, and searches in brackets 16 levels deep (roll's own).
   - **KQL and PromQL:** 300 levels (roll's own; Elasticsearch and OpenSearch fail with a
     `StackOverflowError` somewhere deeper).
   - **`query_string` and `simple_query_string`:** 50 levels of groups. In `simple_query_string`
     every change between `+` and `|` is a level too (roll's own). A list of words joined by one
     operator is one level, however long it is.
   - **`intervals`:** rules nest 40 levels (roll's own).
+  - **Text and `intervals` queries stored deeper than that:** a percolator query is passed over,
+    and a search through an alias or a role with such a filter is a 400.
 - **Painless memory per execution.** One Painless execution may hold at most the node's
   `--search-script-memory-mb` (`ROLL_SEARCH_SCRIPT_MEMORY_MB`, 64 MiB on roll's hosted
   nodes; 0 turns it off). It's an operator setting, and no cluster or index setting can raise

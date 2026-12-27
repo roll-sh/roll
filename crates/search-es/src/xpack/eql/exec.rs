@@ -585,12 +585,29 @@ struct Cond {
 }
 
 fn contains_mem(n: &Node) -> bool {
-    match n {
-        Node::And(a, b) | Node::Or(a, b) => contains_mem(a) || contains_mem(b),
-        Node::Not(x) => contains_mem(x),
-        Node::Mem(_) => true,
-        Node::Dsl(_) | Node::Const(_) => false,
+    let mut todo = vec![n];
+    while let Some(n) = todo.pop() {
+        match n {
+            Node::And(a, b) | Node::Or(a, b) => todo.extend([&**b, &**a]),
+            Node::Not(x) => todo.push(x),
+            Node::Mem(_) => return true,
+            Node::Dsl(_) | Node::Const(_) => {}
+        }
     }
+    false
+}
+
+/// The operands of a chain of `and`s (or of `or`s), in order.
+fn operands(n: &Node, and: bool) -> Vec<&Node> {
+    let (mut out, mut todo) = (Vec::new(), vec![n]);
+    while let Some(n) = todo.pop() {
+        match n {
+            Node::And(a, b) if and => todo.extend([&**b, &**a]),
+            Node::Or(a, b) if !and => todo.extend([&**b, &**a]),
+            _ => out.push(n),
+        }
+    }
+    out
 }
 
 impl Cond {
@@ -598,11 +615,17 @@ impl Cond {
         contains_mem(&self.root)
     }
 
-    /// The exact query (no evaluated leaves below `n`).
+    /// The exact query (no evaluated leaves below `n`). Recurses once per level of `n` (bounded
+    /// by the parser's expression depth), never along a chain.
     fn exact_query(&self, n: &Node) -> Value {
+        crate::stack::maybe_grow(|| self.exact_query_at(n))
+    }
+
+    fn exact_query_at(&self, n: &Node) -> Value {
+        let all = |and| Value::Arr(operands(n, and).into_iter().map(|x| self.exact_query(x)).collect());
         match n {
-            Node::And(a, b) => obj! { "bool" => obj! { "filter" => crate::arr![self.exact_query(a), self.exact_query(b)] } },
-            Node::Or(a, b) => obj! { "bool" => obj! { "should" => crate::arr![self.exact_query(a), self.exact_query(b)], "minimum_should_match" => 1 } },
+            Node::And(..) => obj! { "bool" => obj! { "filter" => all(true) } },
+            Node::Or(..) => obj! { "bool" => obj! { "should" => all(false), "minimum_should_match" => 1 } },
             Node::Not(x) => obj! { "bool" => obj! { "must_not" => crate::arr![self.exact_query(x)] } },
             Node::Dsl(i) => self.leaves[*i].clone(),
             Node::Const(true) | Node::Mem(_) => obj! { "match_all" => obj! {} },
@@ -611,16 +634,20 @@ impl Cond {
     }
 
     /// A query matching at least every event the condition matches (`None`: all of them).
+    /// Recurses as [`Cond::exact_query`] does.
     fn superset(&self, n: &Node) -> Option<Value> {
+        crate::stack::maybe_grow(|| self.superset_at(n))
+    }
+
+    fn superset_at(&self, n: &Node) -> Option<Value> {
         match n {
-            Node::And(a, b) => match (self.superset(a), self.superset(b)) {
-                (Some(x), Some(y)) => Some(obj! { "bool" => obj! { "filter" => crate::arr![x, y] } }),
-                (Some(x), None) | (None, Some(x)) => Some(x),
-                (None, None) => None,
-            },
-            Node::Or(a, b) => {
-                let (x, y) = (self.superset(a)?, self.superset(b)?);
-                Some(obj! { "bool" => obj! { "should" => crate::arr![x, y], "minimum_should_match" => 1 } })
+            Node::And(..) => {
+                let mut qs: Vec<Value> = operands(n, true).into_iter().filter_map(|x| self.superset(x)).collect();
+                if qs.len() > 1 { Some(obj! { "bool" => obj! { "filter" => Value::Arr(qs) } }) } else { qs.pop() }
+            }
+            Node::Or(..) => {
+                let qs = operands(n, false).into_iter().map(|x| self.superset(x)).collect::<Option<Vec<_>>>()?;
+                Some(obj! { "bool" => obj! { "should" => Value::Arr(qs), "minimum_should_match" => 1 } })
             }
             Node::Not(x) => {
                 if contains_mem(x) {
