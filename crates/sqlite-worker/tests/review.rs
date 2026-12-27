@@ -19,7 +19,10 @@ async fn a_connection_made_during_a_close_answers_nothing() {
     for ms in 0..40 {
         let store = common::database().await;
         let first = Db::open(&pool, store.clone(), |_| {}).unwrap();
-        first.connect().await.unwrap().sequence("CREATE TABLE t(n); INSERT INTO t VALUES (1)".into(), BOUNDS).await.unwrap();
+        let mut c = first.connect().await.unwrap();
+        c.sequence("CREATE TABLE t(n); INSERT INTO t VALUES (1)".into(), BOUNDS).await.unwrap();
+        c.settle().await.unwrap();
+        drop(c);
         store.settled().await;
         first.close();
         // (As sqlite-control has it after a pause: open, and without a process.)
@@ -41,6 +44,7 @@ async fn a_connection_made_during_a_close_answers_nothing() {
                 let later = c.execute(Statement::new("SELECT max(n) FROM t", vec![]), BOUNDS).await.map(|a| a.rows);
                 wrong.push(format!("closed after {ms} ms ({closed:?}): {:?}, half a second later {later:?}", a.rows));
             }
+            Err(Error::Sql(e)) => wrong.push(format!("closed after {ms} ms ({closed:?}): SQLite's {e:?}")),
             Err(e) => {
                 println!("close: after {ms} ms: {e}");
                 lost += 1;

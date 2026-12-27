@@ -80,7 +80,6 @@ async fn settings_stay_with_who_made_them() {
     let mut wrong = vec![];
     // On a pooled connection.
     let (_node, at) = common::start(|_| {}).await;
-    one(at, "PRAGMA encoding").await;
     post(at, "/query", json!({ "sql": "PRAGMA encoding = 'UTF-16le'" })).await;
     post(at, "/query", json!({ "sql": "CREATE TABLE t(n)" })).await;
     let encoding = one(at, "PRAGMA encoding").await;
@@ -99,7 +98,6 @@ async fn settings_stay_with_who_made_them() {
     }
     // Of a token that may only read, on a connection that one with all rights has next.
     let (_node, at) = common::start(|_| {}).await;
-    one(at, "PRAGMA encoding").await;
     let (status, a) = post_as("reader", at, "/query", json!({ "sql": "PRAGMA encoding = 'UTF-16le'" })).await;
     println!("settings: a reader sets the encoding: {status} {a}");
     post(at, "/query", json!({ "sql": "CREATE TABLE t(n)" })).await;
@@ -140,7 +138,7 @@ async fn a_made_up_baton_is_worth_nothing() {
         let before = node.a.written.load(Relaxed);
         let (status, a) = pipeline(at, &json!(baton), &["INSERT INTO t VALUES (1), (2)", "SELECT total_changes(), changes(), last_insert_rowid()"]).await;
         let billed = node.a.written.load(Relaxed) - before;
-        println!("made up: {baton}: {status} {} {}, billed {billed}", a["results"][0]["type"], a["results"][1]["response"]["result"]["rows"]);
+        println!("made up: {baton}: {status} {} {}, billed {billed}", a["results"][0]["error"], a["results"][1]["response"]["result"]["rows"]);
         if billed < 2 || a["results"][0]["type"] != "ok" {
             wrong.push(baton);
         }
