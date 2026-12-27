@@ -49,7 +49,7 @@ fn checkable_index(c: &FnCtx, v: &Value, am: &str) -> Result<Arc<Index>> {
     }
     if cat.tables.get(&ix.table).is_some_and(|t| t.temporary)
         && !cat
-            .schema_by_name("pg_temp")
+            .schema_unchecked("pg_temp")
             .is_some_and(|s| cat.tables.get(&ix.table).is_some_and(|t| t.schema == s.oid))
     {
         return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "cannot access temporary tables of other sessions")

@@ -91,14 +91,10 @@ impl Ddl<'_, '_> {
             .unwrap_or(DataType::Unknown)
     }
 
-    fn agg_candidates(&self, parts: &[String], nargs: usize) -> Vec<Cand> {
+    fn agg_candidates(&self, parts: &[String], nargs: usize) -> Result<Vec<Cand>> {
         let name = parts.last().cloned().unwrap_or_default();
         let schemas: Vec<u32> = match parts {
-            [.., sc, _] => self
-                .cat
-                .schema_by_name(sc)
-                .map(|s| vec![s.oid])
-                .unwrap_or_default(),
+            [.., sc, _] => vec![self.schema_to_look_in(sc)?],
             _ => self.cat.effective_path(self.search_path()),
         };
         let mut out = Vec::new();
@@ -129,7 +125,7 @@ impl Ddl<'_, '_> {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// IsBinaryCoercible (domains, and the binary-coercible implicit casts).
@@ -202,7 +198,7 @@ impl Ddl<'_, '_> {
             let t: Vec<String> = ts.iter().map(|t| self.type_text(crate::catalog::system::type_oid(&self.cat, t))).collect();
             format!("{}({})", parts.join("."), t.join(", "))
         };
-        let cands = self.agg_candidates(parts, args.len());
+        let cands = self.agg_candidates(parts, args.len())?;
         // An exact match first, else one the arguments convert to (func_get_detail).
         let exact = cands
             .iter()
@@ -276,12 +272,7 @@ impl Ddl<'_, '_> {
     pub(super) fn create_aggregate(&mut self, s: &pb::DefineStmt) -> Result<String> {
         const TAG: &str = "CREATE AGGREGATE";
         let parts = names(&s.defnames);
-        let (schema, name) = match parts.as_slice() {
-            [.., sc, n] => (self.cat.schema_oid(sc)?, n.clone()),
-            [n] => (self.creation_schema()?, n.clone()),
-            [] => return Err(crate::error::internal("aggregate name")),
-        };
-        self.require_schema_create(schema)?;
+        let (schema, name) = self.creation_target(&parts)?;
         // The arguments, their modes, and the number of direct ones (-1: not ordered-set).
         let mut args: Vec<(Option<String>, DataType)> = Vec::new();
         let mut modes: Vec<char> = Vec::new();

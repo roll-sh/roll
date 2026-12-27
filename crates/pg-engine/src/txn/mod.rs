@@ -653,22 +653,52 @@ impl Database {
     pub fn recover_prepared(self: &Arc<Self>, reset: &[u32]) -> Result<usize> {
         let records = twophase::verified_records(self)?;
         let tp = self.twophase();
-        let n = records.len();
+        let mut n = 0;
         let reset: std::collections::HashSet<u32> = reset.iter().copied().collect();
         // (A key's first 4 bytes are its relation's oid, as `index_prefix` writes it.)
         let dropped = |k: &[u8]| k.get(..4).is_some_and(|o| reset.contains(&u32::from_be_bytes(o.try_into().expect("4 bytes"))));
+        // (Which ids are its own is known of every one before anything else is read: one that can't be is an error of the
+        // server's start.)
+        let mut ids = Vec::new();
+        let next = self.xids().next();
+        for (info, v) in &records {
+            ids.push((info.clone(), twophase::sub_ids(info, v, next)?));
+        }
+        // (Those a ROLLBACK PREPARED is about, before one that can't be read ends the open: with their record in the change
+        // stream, if they were in it.)
+        for (info, v) in records.iter().filter(|r| tp.discarding(&r.0.gid)) {
+            let mut txn = twophase::recover(self, info, &twophase::emptied(v)?)?;
+            crate::repl::log::recovered(self, &mut txn, &info.gid, true)?;
+            crate::repl::log::rollback_prepared(self, &txn, info.removals().collect())?;
+            txn.rollback();
+            tp.remove(&info.gid);
+            ids.retain(|x| x.0.gid != info.gid);
+            tracing::warn!(database = %self.name, gid = %info.gid, xid = info.xid, "rolled back a prepared transaction without reading it");
+        }
         for (info, mut v) in records {
-            if !reset.is_empty() && let Some(f) = twophase::without_writes(&v, dropped)? {
-                v = f.into();
+            if !ids.iter().any(|x| x.0.gid == info.gid) {
+                continue;
+            }
+            n += 1;
+            let left = if reset.is_empty() { Ok(None) } else { twophase::without_writes(&v, dropped) };
+            if let Ok(Some(f)) = &left {
+                v = Bytes::copy_from_slice(f);
                 self.store.commit(vec![(twophase::record_key(&info.gid), Some(v.clone()))], |_| Ok(()))?;
             }
-            let mut txn = twophase::recover(self, &info, &v).map_err(|mut e| {
-                e.message = format!("prepared transaction \"{}\" of database \"{}\" can't be read: {}", info.gid, self.name, e.message);
-                e
-            })?;
-            crate::repl::log::recovered(self, &mut txn, &info.gid)?;
+            let mut txn = match left.and_then(|_| twophase::recover(self, &info, &v)) {
+                Ok(txn) => txn,
+                Err(e) => {
+                    let e = Error::new(code::DATA_CORRUPTED, format!("prepared transaction \"{}\" of database \"{}\" can't be read: {}", info.gid, self.name, e.message))
+                        .detail("The database stays closed, and its prepared transactions stay, until the server starts with a build that can read them.")
+                        .hint(format!("Start the server with a build that can read it, the one that prepared it, to finish it there. Or give up what it did: ROLLBACK PREPARED '{}' by a superuser connected to another database.", info.gid.replace('\'', "''")));
+                    tp.shut(self.oid, ids, &e, self.xids());
+                    return Err(e);
+                }
+            };
+            crate::repl::log::recovered(self, &mut txn, &info.gid, false)?;
             tp.recovered(info, txn);
         }
+        tp.opened(self.oid);
         Ok(n)
     }
 
@@ -1282,6 +1312,20 @@ impl std::ops::DerefMut for Txn {
     }
 }
 
+/// `Txn::watch_exclusion`.
+pub struct WatchedEntries {
+    db: Arc<Database>,
+    con: u32,
+    /// How many entries had been made then.
+    pub seen: u64,
+}
+
+impl Drop for WatchedEntries {
+    fn drop(&mut self) {
+        self.db.locks.unwatch_excl(self.con, self.seen);
+    }
+}
+
 #[derive(Default)]
 struct StorageChanges {
     /// Each enclosing replacement still needs cleanup on an outer abort.
@@ -1710,7 +1754,8 @@ impl TxnState {
     /// PredicateLockRelation / PredicateLockTID: record an SIRead lock on a relation, or on
     /// one tuple of it, coarsening as Postgres does: a covered lock isn't taken, more than
     /// max_pred_locks_per_page (2) tuple locks on a page become a page lock, more than
-    /// max_pred_locks_per_relation (-2: 64 / 2) page or tuple locks a relation lock.
+    /// MaxPredicateChildLocks (max_pred_locks_per_relation -2: 64 / 2 - 1) page or tuple locks a
+    /// relation lock.
     pub fn predicate_lock(&mut self, rel: u32, tid: Option<(u32, u16)>) {
         let locks = &mut self.si_locks;
         if locks.iter().any(|l| l.0 == rel && l.1.is_none()) {
@@ -1756,7 +1801,7 @@ impl TxnState {
     }
 
     fn coarsen_relation(locks: &mut Vec<(u32, Option<u32>, Option<u16>)>, rel: u32) {
-        if locks.iter().filter(|l| l.0 == rel).count() > 32 {
+        if locks.iter().filter(|l| l.0 == rel).count() > 31 {
             locks.retain(|l| l.0 != rel);
             locks.push((rel, None, None));
         }
@@ -4958,6 +5003,27 @@ impl TxnState {
         row: Arc<Vec<crate::types::Value>>,
         token: Option<u32>,
     ) -> Result<()> {
+        let (key, kh) = self.exclusion_entry(con, row_key, row, token)?;
+        self.db.locks.add_excl_entry(con, &key, row_key, self.id, kh);
+        Ok(())
+    }
+
+    /// `hold_exclusion_entry`, unless other transactions made entries since there were `seen`: those, and how many there
+    /// are now (`LockManager::add_excl_entry_after`).
+    #[allow(clippy::type_complexity)]
+    pub fn hold_exclusion_entry_after(
+        &mut self,
+        con: u32,
+        row_key: &[u8],
+        row: Arc<Vec<crate::types::Value>>,
+        seen: u64,
+    ) -> Result<Option<(u64, Vec<(Vec<u8>, locks::KeyHolder)>)>> {
+        let (key, kh) = self.exclusion_entry(con, row_key, row, None)?;
+        Ok(self.db.locks.add_excl_entry_after(con, &key, row_key, self.id, kh, seen))
+    }
+
+    /// The lock that stands for row `row_key`'s entry in `con`, taken, and what others wait for by it.
+    fn exclusion_entry(&mut self, con: u32, row_key: &[u8], row: Arc<Vec<crate::types::Value>>, token: Option<u32>) -> Result<(Vec<u8>, locks::KeyHolder)> {
         let key = locks::excl_entry_key(con, row_key);
         self.lock(&key, LockMode::Exclusive, WaitPolicy::Block, &String::new)?;
         let holder = self.holder();
@@ -4968,10 +5034,15 @@ impl TxnState {
                 self.xact_locks.push(holder);
             }
         }
-        let kh = locks::KeyHolder { holder, xid, token, row: Some(row), stored: None, row_key: Some(row_key.to_vec()) };
         self.table_used = true;
-        self.db.locks.add_excl_entry(con, &key, row_key, self.id, kh);
-        Ok(())
+        Ok((key, locks::KeyHolder { holder, xid, token, row: Some(row), stored: None, row_key: Some(row_key.to_vec()) }))
+    }
+
+    /// `exclusion_entries`; while the guard lives, those made after them stay known to `hold_exclusion_entry_after` when they
+    /// end. (Not to be held while waiting: what others enter meanwhile would pile up.)
+    pub fn watch_exclusion(&self, con: u32) -> (WatchedEntries, Vec<(Vec<u8>, locks::KeyHolder)>) {
+        let (seen, entries) = self.db.locks.watch_excl(con, self.id);
+        (WatchedEntries { db: self.db.clone(), con, seen }, entries)
     }
 
     /// The speculative insertion that put row `row_key`'s entry into exclusion constraint
@@ -4983,7 +5054,7 @@ impl TxnState {
     /// The entries of exclusion constraint `con` other transactions are writing: (row key,
     /// writer).
     pub fn exclusion_entries(&self, con: u32) -> Vec<(Vec<u8>, locks::KeyHolder)> {
-        self.db.locks.excl_entries(con, self.id)
+        self.db.locks.excl_entries(con, self.id).1
     }
 
     /// Wait for the writer of an in-progress index entry: its speculative insertion to

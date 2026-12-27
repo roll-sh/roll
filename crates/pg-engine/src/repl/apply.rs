@@ -1743,7 +1743,7 @@ impl Worker<'_> {
         let final_lsn = t.final_lsn;
         let cat = self.sess.state.db.catalog();
         let table = cat
-            .schema_by_name(&rel.nsp)
+            .schema_unchecked(&rel.nsp)
             .and_then(|s| cat.relation_in(s.oid, &rel.name))
             .and_then(|r| match r {
                 crate::catalog::Relation::Table(t) => Some(t),

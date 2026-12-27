@@ -1,0 +1,466 @@
+> create role a369z_us
+-- CREATE ROLE
+
+> create schema priv
+-- CREATE SCHEMA
+
+> create schema app
+-- CREATE SCHEMA
+
+> grant usage on schema app to a369z_us
+-- GRANT
+
+> create type priv.en as enum ('a')
+-- CREATE TYPE
+
+> create function priv.pf(int) returns int language plpgsql immutable as 'begin return $1; end'
+-- CREATE FUNCTION
+
+> create function priv.f(int) returns int language sql immutable as 'select $1'
+-- CREATE FUNCTION
+
+> create function priv.b(int) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create table priv.log(a int, k priv.en)
+-- CREATE TABLE
+
+> create table priv.other(x int)
+-- CREATE TABLE
+
+> create view priv.w as select 1 as a
+-- CREATE VIEW
+
+> create operator priv.=== (leftarg = int, rightarg = int, function = int4eq)
+-- CREATE OPERATOR
+
+> create collation priv.cl from "C"
+-- CREATE COLLATION
+
+> create function priv.trg() returns trigger language plpgsql as 'begin return new; end'
+-- CREATE FUNCTION
+
+> create table app.t(id int primary key check (priv.b(id)), n int default priv.f(1), g int generated always as (priv.f(id)) stored, s text collate priv.cl)
+-- CREATE TABLE
+
+> create index i1 on app.t (priv.f(n)) where priv.b(n)
+-- CREATE INDEX
+
+> create rule r1 as on delete to app.t do also insert into priv.log values (old.id, 'a')
+-- CREATE RULE
+
+> create rule r2 as on update to app.t where priv.b(new.id) do also delete from priv.log where a = priv.f(old.id)
+-- CREATE RULE
+
+> create rule r3 as on insert to app.t do also update priv.log set a = new.id from priv.other o where o.x = new.id
+-- CREATE RULE
+
+> create rule r4 as on insert to app.t do also select priv.f(q.a) from priv.log q, priv.w
+-- CREATE RULE
+
+> create view app.v as select t.id, priv.f(t.id) as f, 'a'::priv.en as e, 1 operator(priv.===) 2 as o, (select max(q.a) from priv.log q) as m from app.t left join priv.log l on l.a = t.id where exists (select from priv.w) union select 1, 2, z.k, true, z.a from priv.log z
+-- CREATE VIEW
+
+> create trigger tr before update on app.t for each row when (priv.b(new.id)) execute function priv.trg()
+-- CREATE TRIGGER
+
+> create policy po on app.t using (priv.b(id)) with check (id in (select q.a from priv.log q))
+-- CREATE POLICY
+
+> create statistics app.st on (priv.f(n)), id from app.t
+-- CREATE STATISTICS
+
+> create function app.at(priv.en default 'a') returns setof priv.log language sql begin atomic select * from priv.log where a = priv.f(1); end
+-- CREATE FUNCTION
+
+> create domain app.d as int check (priv.b(value))
+-- CREATE DOMAIN
+
+> create table app.p(a int, b int) partition by range (priv.pf(a))
+-- CREATE TABLE
+
+> create table app.p1 partition of app.p for values from (1) to (2)
+-- CREATE TABLE
+
+> create procedure app.pr(inout priv.en) language sql as 'select $1'
+-- CREATE PROCEDURE
+
+> create aggregate app.ag(int) (sfunc = int4pl, stype = int, finalfunc = priv.f)
+-- CREATE AGGREGATE
+
+> create materialized view app.m as select priv.f(1) as a
+-- SELECT 1
+
+> create table app.c(x int references app.t)
+-- CREATE TABLE
+
+> create sequence app.s owned by app.t.n
+-- CREATE SEQUENCE
+
+> create extension if not exists pg_trgm schema priv
+-- CREATE EXTENSION
+
+> create index i2 on app.t using gin (s priv.gin_trgm_ops)
+-- CREATE INDEX
+
+> set role a369z_us
+-- SET
+
+> select rulename, pg_get_ruledef(oid) from pg_rewrite where ev_class in ('app.t'::regclass, 'app.v'::regclass) order by 1
+rulename:name | pg_get_ruledef:text
+_RETURN | CREATE RULE "_RETURN" AS
+    ON SELECT TO app.v DO INSTEAD  SELECT t.id,
+    priv.f(t.id) AS f,
+    'a'::priv.en AS e,
+    (1 OPERATOR(priv.===) 2) AS o,
+    ( SELECT max(q.a) AS max
+           FROM priv.log q) AS m
+   FROM (app.t
+     LEFT JOIN priv.log l ON ((l.a = t.id)))
+  WHERE (EXISTS ( SELECT
+           FROM priv.w))
+UNION
+ SELECT 1 AS id,
+    2 AS f,
+    z.k AS e,
+    true AS o,
+    z.a AS m
+   FROM priv.log z;
+r1 | CREATE RULE r1 AS
+    ON DELETE TO app.t DO  INSERT INTO priv.log (a, k)
+  VALUES (old.id, 'a'::priv.en);
+r2 | CREATE RULE r2 AS
+    ON UPDATE TO app.t
+   WHERE priv.b(new.id) DO  DELETE FROM priv.log
+  WHERE (log.a = priv.f(old.id));
+r3 | CREATE RULE r3 AS
+    ON INSERT TO app.t DO  UPDATE priv.log SET a = new.id
+   FROM priv.other o
+  WHERE (o.x = new.id);
+r4 | CREATE RULE r4 AS
+    ON INSERT TO app.t DO  SELECT priv.f(q.a) AS f
+   FROM priv.log q,
+    priv.w;
+-- SELECT 5
+
+> select rulename, pg_get_ruledef(oid, true) from pg_rewrite where ev_class = 'app.t'::regclass order by 1
+rulename:name | pg_get_ruledef:text
+r1 | CREATE RULE r1 AS
+    ON DELETE TO app.t DO  INSERT INTO priv.log (a, k)
+  VALUES (old.id, 'a'::priv.en);
+r2 | CREATE RULE r2 AS
+    ON UPDATE TO app.t
+   WHERE priv.b(new.id) DO  DELETE FROM priv.log
+  WHERE log.a = priv.f(old.id);
+r3 | CREATE RULE r3 AS
+    ON INSERT TO app.t DO  UPDATE priv.log SET a = new.id
+   FROM priv.other o
+  WHERE o.x = new.id;
+r4 | CREATE RULE r4 AS
+    ON INSERT TO app.t DO  SELECT priv.f(q.a) AS f
+   FROM priv.log q,
+    priv.w;
+-- SELECT 4
+
+> select definition from pg_rules where schemaname = 'app' order by 1
+definition:text
+CREATE RULE r1 AS
+    ON DELETE TO app.t DO  INSERT INTO priv.log (a, k)
+  VALUES (old.id, 'a'::priv.en);
+CREATE RULE r2 AS
+    ON UPDATE TO app.t
+   WHERE priv.b(new.id) DO  DELETE FROM priv.log
+  WHERE (log.a = priv.f(old.id));
+CREATE RULE r3 AS
+    ON INSERT TO app.t DO  UPDATE priv.log SET a = new.id
+   FROM priv.other o
+  WHERE (o.x = new.id);
+CREATE RULE r4 AS
+    ON INSERT TO app.t DO  SELECT priv.f(q.a) AS f
+   FROM priv.log q,
+    priv.w;
+-- SELECT 4
+
+> select pg_get_viewdef('app.v'::regclass)
+pg_get_viewdef:text
+ SELECT t.id,
+    priv.f(t.id) AS f,
+    'a'::priv.en AS e,
+    (1 OPERATOR(priv.===) 2) AS o,
+    ( SELECT max(q.a) AS max
+           FROM priv.log q) AS m
+   FROM (app.t
+     LEFT JOIN priv.log l ON ((l.a = t.id)))
+  WHERE (EXISTS ( SELECT
+           FROM priv.w))
+UNION
+ SELECT 1 AS id,
+    2 AS f,
+    z.k AS e,
+    true AS o,
+    z.a AS m
+   FROM priv.log z;
+-- SELECT 1
+
+> select pg_get_viewdef('app.v'::regclass, true)
+pg_get_viewdef:text
+ SELECT t.id,
+    priv.f(t.id) AS f,
+    'a'::priv.en AS e,
+    1 OPERATOR(priv.===) 2 AS o,
+    ( SELECT max(q.a) AS max
+           FROM priv.log q) AS m
+   FROM app.t
+     LEFT JOIN priv.log l ON l.a = t.id
+  WHERE (EXISTS ( SELECT
+           FROM priv.w))
+UNION
+ SELECT 1 AS id,
+    2 AS f,
+    z.k AS e,
+    true AS o,
+    z.a AS m
+   FROM priv.log z;
+-- SELECT 1
+
+> select definition from pg_views where schemaname = 'app'
+definition:text
+ SELECT t.id,
+    priv.f(t.id) AS f,
+    'a'::priv.en AS e,
+    (1 OPERATOR(priv.===) 2) AS o,
+    ( SELECT max(q.a) AS max
+           FROM priv.log q) AS m
+   FROM (app.t
+     LEFT JOIN priv.log l ON ((l.a = t.id)))
+  WHERE (EXISTS ( SELECT
+           FROM priv.w))
+UNION
+ SELECT 1 AS id,
+    2 AS f,
+    z.k AS e,
+    true AS o,
+    z.a AS m
+   FROM priv.log z;
+-- SELECT 1
+
+> select definition from pg_matviews where schemaname = 'app'
+definition:text
+ SELECT priv.f(1) AS a;
+-- SELECT 1
+
+> select pg_get_indexdef(indexrelid) from pg_index where indrelid = 'app.t'::regclass order by 1
+pg_get_indexdef:text
+CREATE INDEX i1 ON app.t USING btree (priv.f(n)) WHERE priv.b(n)
+CREATE INDEX i2 ON app.t USING gin (s priv.gin_trgm_ops)
+CREATE UNIQUE INDEX t_pkey ON app.t USING btree (id)
+-- SELECT 3
+
+> select pg_get_indexdef(indexrelid, 1, true) from pg_index where indrelid = 'app.t'::regclass order by 1
+pg_get_indexdef:text
+id
+priv.f(n)
+s
+-- SELECT 3
+
+> select indexdef from pg_indexes where schemaname = 'app' order by 1
+indexdef:text
+CREATE INDEX i1 ON app.t USING btree (priv.f(n)) WHERE priv.b(n)
+CREATE INDEX i2 ON app.t USING gin (s priv.gin_trgm_ops)
+CREATE UNIQUE INDEX t_pkey ON app.t USING btree (id)
+-- SELECT 3
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'app.t'::regclass or contypid <> 0 order by 1
+conname:name | pg_get_constraintdef:text
+cardinal_number_domain_check | CHECK ((VALUE >= 0))
+d_check | CHECK (priv.b(VALUE))
+t_id_check | CHECK (priv.b(id))
+t_id_not_null | NOT NULL id
+t_pkey | PRIMARY KEY (id)
+yes_or_no_check | CHECK (((VALUE)::text = ANY ((ARRAY['YES'::character varying, 'NO'::character varying])::text[])))
+-- SELECT 6
+
+> select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'app.t'::regclass order by 1
+pg_get_expr:text
+priv.f(1)
+priv.f(id)
+-- SELECT 2
+
+> select pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid) from pg_policy
+pg_get_expr:text | pg_get_expr:text
+priv.b(id) | (id IN ( SELECT q.a
+   FROM priv.log q))
+-- SELECT 1
+
+> select qual, with_check from pg_policies
+qual:text | with_check:text
+priv.b(id) | (id IN ( SELECT q.a
+   FROM priv.log q))
+-- SELECT 1
+
+> select pg_get_triggerdef(oid) from pg_trigger where not tgisinternal
+pg_get_triggerdef:text
+CREATE TRIGGER tr BEFORE UPDATE ON app.t FOR EACH ROW WHEN (priv.b(new.id)) EXECUTE FUNCTION priv.trg()
+-- SELECT 1
+
+> select action_statement, action_condition from information_schema.triggers
+action_statement:varchar | action_condition:varchar
+-- SELECT 0
+
+> select pg_get_statisticsobjdef(oid), pg_get_statisticsobjdef_expressions(oid) from pg_statistic_ext
+pg_get_statisticsobjdef:text | pg_get_statisticsobjdef_expressions:text[]
+CREATE STATISTICS app.st ON id, priv.f(n) FROM app.t | {priv.f(n)}
+-- SELECT 1
+
+> select pg_get_functiondef('app.at'::regproc), pg_get_function_arguments('app.at'::regproc), pg_get_function_result('app.at'::regproc), pg_get_function_identity_arguments('app.at'::regproc), pg_get_function_sqlbody('app.at'::regproc)
+pg_get_functiondef:text | pg_get_function_arguments:text | pg_get_function_result:text | pg_get_function_identity_arguments:text | pg_get_function_sqlbody:text
+CREATE OR REPLACE FUNCTION app.at(priv.en DEFAULT 'a'::priv.en)
+ RETURNS SETOF priv.log
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT log.a,
+     log.k
+    FROM priv.log
+   WHERE (log.a = priv.f(1));
+END
+ | priv.en DEFAULT 'a'::priv.en | SETOF priv.log | priv.en | BEGIN ATOMIC
+ SELECT log.a,
+     log.k
+    FROM priv.log
+   WHERE (log.a = priv.f(1));
+END
+-- SELECT 1
+
+> select pg_get_partkeydef('app.p'::regclass), pg_get_partition_constraintdef('app.p1'::regclass)
+pg_get_partkeydef:text | pg_get_partition_constraintdef:text
+RANGE (priv.pf(a)) | ((priv.pf(a) IS NOT NULL) AND (priv.pf(a) >= 1) AND (priv.pf(a) < 2))
+-- SELECT 1
+
+> select pg_get_functiondef('app.pr'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE PROCEDURE app.pr(INOUT priv.en)
+ LANGUAGE sql
+AS $procedure$select $1$procedure$
+
+-- SELECT 1
+
+> select format_type(atttypid, atttypmod) from pg_attribute where attrelid = 'app.t'::regclass and attnum > 0 order by attnum
+format_type:text
+integer
+integer
+integer
+text
+-- SELECT 4
+
+> select typname, oid::regtype from pg_type where typnamespace = (select oid from pg_namespace where nspname = 'priv') and typname in ('en', 'log') order by 1
+typname:name | oid:regtype
+en | priv.en
+log | priv.log
+-- SELECT 2
+
+> select oid::regprocedure from pg_proc where proname in ('f', 'trg') order by 1
+oid:2202
+priv.f(integer)
+priv.trg()
+-- SELECT 2
+
+> select oid::regclass from pg_class where relname in ('log', 'w') order by 1
+oid:regclass
+priv.log
+priv.w
+-- SELECT 2
+
+> select view_definition from information_schema.views where table_schema = 'app'
+view_definition:varchar
+-- SELECT 0
+
+> select pg_describe_object(classid, objid, objsubid) from pg_depend where refobjid = 'app.t'::regclass and classid <> 'pg_class'::regclass order by 1
+pg_describe_object:text
+constraint c_x_fkey on table app.c
+constraint t_id_check on table app.t
+constraint t_id_check on table app.t
+constraint t_id_not_null on table app.t
+constraint t_pkey on table app.t
+default value for column g of table app.t
+default value for column g of table app.t
+default value for column n of table app.t
+policy po on table app.t
+policy po on table app.t
+policy po on table app.t
+rule _RETURN on view app.v
+rule r1 on table app.t
+rule r1 on table app.t
+rule r2 on table app.t
+rule r2 on table app.t
+rule r2 on table app.t
+rule r3 on table app.t
+rule r3 on table app.t
+rule r4 on table app.t
+rule r4 on table app.t
+statistics object app.st
+statistics object app.st
+trigger tr on table app.t
+trigger tr on table app.t
+type app.t
+-- SELECT 26
+
+> select * from pg_identify_object('pg_proc'::regclass, (select oid from pg_proc where proname = 'trg'), 0)
+type:text | schema:text | name:text | identity:text
+function | priv | NULL | priv.trg()
+-- SELECT 1
+
+> select obj_description('app.t'::regclass)
+obj_description:text
+NULL
+-- SELECT 1
+
+> select pg_get_serial_sequence('app.t', 'n')
+pg_get_serial_sequence:text
+app.s
+-- SELECT 1
+
+> select pg_get_keywords() is not null limit 1
+?column?:bool
+t
+-- SELECT 1
+
+> select has_table_privilege((select oid from pg_class where relname = 'log'), 'select')
+has_table_privilege:bool
+f
+-- SELECT 1
+
+> select pg_get_viewdef((select oid from pg_class where relname = 'w' and relkind = 'v'))
+pg_get_viewdef:text
+ SELECT 1 AS a;
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> drop schema app, priv cascade
+NOTICE 00000: drop cascades to 20 other objects
+DETAIL: drop cascades to type priv.en
+DETAIL: drop cascades to function priv.pf(integer)
+DETAIL: drop cascades to function priv.f(integer)
+DETAIL: drop cascades to function priv.b(integer)
+DETAIL: drop cascades to table priv.log
+DETAIL: drop cascades to table priv.other
+DETAIL: drop cascades to view priv.w
+DETAIL: drop cascades to operator priv.===(integer,integer)
+DETAIL: drop cascades to collation priv.cl
+DETAIL: drop cascades to function priv.trg()
+DETAIL: drop cascades to extension pg_trgm
+DETAIL: drop cascades to table app.t
+DETAIL: drop cascades to view app.v
+DETAIL: drop cascades to function app.at(priv.en)
+DETAIL: drop cascades to type app.d
+DETAIL: drop cascades to table app.p
+DETAIL: drop cascades to function app.pr(priv.en)
+DETAIL: drop cascades to function app.ag(integer)
+DETAIL: drop cascades to materialized view app.m
+DETAIL: drop cascades to table app.c
+-- DROP SCHEMA
+
+> drop role a369z_us
+-- DROP ROLE
+

@@ -417,7 +417,7 @@ struct Text<'x> {
     log: &'x RefLog,
     before: &'x Catalog,
     after: &'x Catalog,
-    search_path: &'x [String],
+    search_path: &'x crate::catalog::names::SearchPath,
 }
 
 impl Text<'_> {
@@ -543,7 +543,7 @@ impl Text<'_> {
             && self
                 .after
                 .find(None, &new.1, self.search_path)
-                .is_some_and(|r| r.oid() == oid);
+                .is_ok_and(|r| r.is_some_and(|r| r.oid() == oid));
         for r in self.log.rels.iter().filter(|r| r.oid == oid) {
             let Some(e) = self.rename_chain(r.loc, &old.1, &new.0, &new.1, bare) else {
                 continue;
@@ -1055,12 +1055,12 @@ fn pair_targets(
 /// What a regtype or a regprocedure of `oid` prints (`show`) where only pg_catalog is on the path: the types in it with
 /// their schemas.
 fn with_schemas(cat: &Catalog, oid: u32, show: fn(&dyn NameResolver, u32) -> Option<String>) -> Option<String> {
-    show(&crate::catalog::names::CatalogNames::new(Arc::new(cat.clone()), Arc::from(["pg_catalog".to_string()])), oid)
+    show(&crate::catalog::names::CatalogNames::new(Arc::new(cat.clone()), crate::catalog::names::SearchPath::engine(["pg_catalog".to_string()])), oid)
 }
 
 /// `text` with the names `log` recorded that have no schema qualified (relations,
 /// functions, types, reg* literals). None: nothing to qualify.
-fn qualify_text(text: &str, log: &RefLog, cat: &Arc<Catalog>, search_path: &[String]) -> Option<String> {
+fn qualify_text(text: &str, log: &RefLog, cat: &Arc<Catalog>, search_path: &crate::catalog::names::SearchPath) -> Option<String> {
     let t = Text {
         text,
         base: 0,
@@ -1237,7 +1237,7 @@ fn join_rec<'l>(
 
 /// A binder recording what the names of one text resolve to, over `cat`.
 fn recorder<'b, 'a>(ctx: &'b crate::exec::ExecCtx<'a>, cat: &Arc<Catalog>) -> Binder<'b, 'a> {
-    let mut b = Binder::new(ctx, Vec::new());
+    let mut b = Binder::of_bound(ctx, Vec::new());
     b.cat = cat.clone();
     b.deparse = true;
     b.unplanned = true;
@@ -1402,7 +1402,7 @@ impl Ddl<'_, '_> {
             // (Or its own names stay, which still bind: they only show otherwise.)
             let ctx = self.over(&after);
             let binds = |query: &str| {
-                let mut b = Binder::new(&ctx, Vec::new());
+                let mut b = Binder::of_bound(&ctx, Vec::new());
                 b.cat = after.clone();
                 b.bind_view_query(&crate::catalog::ViewDef { query: query.to_string(), ..tmp.clone() }).is_ok()
             };
@@ -2116,7 +2116,7 @@ impl Ddl<'_, '_> {
             return Ok(text);
         }
         // The same columns …
-        let mut b = Binder::new(&ctx, Vec::new());
+        let mut b = Binder::of_bound(&ctx, Vec::new());
         b.cat = cat.clone();
         b.unplanned = true;
         let bound = b.bind_statement(&ast::parse_stmt(&text)?).map_err(Error::without_position)?;
@@ -2137,7 +2137,7 @@ impl Ddl<'_, '_> {
     /// Whether two texts of a query give the same columns of the same relations.
     fn reads_alike(&self, ctx: &crate::exec::ExecCtx, cat: &Arc<Catalog>, a: &str, b: &str) -> bool {
         let read = |text: &str| -> Option<Vec<(String, u32, i16, String)>> {
-            let mut b = Binder::new(ctx, Vec::new());
+            let mut b = Binder::of_bound(ctx, Vec::new());
             b.cat = cat.clone();
             b.unplanned = true;
             let q = b.bind_statement(&ast::parse_stmt(text).ok()?).ok()?;

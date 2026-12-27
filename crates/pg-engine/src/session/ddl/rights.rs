@@ -233,11 +233,11 @@ impl Ddl<'_, '_> {
 
     /// LookupCreationNamespace. (0: the session's own temporary schema, not made yet, which nothing moves to.)
     pub(super) fn schema_to_create_in(&self, name: &str) -> Result<u32> {
-        if name == "pg_temp" && self.cat.schema_by_name(name).is_none_or(|s| !self.own_temp(s.oid)) {
+        if name == "pg_temp" && self.cat.schema_unchecked(name).is_none_or(|s| !self.own_temp(s.oid)) {
             self.require_temp()?;
             return Ok(0);
         }
-        let schema = self.cat.schema_oid(name)?;
+        let schema = self.schema_named(name)?;
         self.require_schema_create(schema)?;
         Ok(schema)
     }
