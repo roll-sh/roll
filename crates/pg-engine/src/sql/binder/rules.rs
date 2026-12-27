@@ -101,15 +101,28 @@ pub(crate) struct Piece {
 }
 
 /// The statement's WITH, which came into the action's `plan` with its rows, around the whole of it: what it writes and
-/// nothing reads is written after the action has (ExecPostprocessPlan), not once the action has read its rows.
+/// nothing reads is written after the action has (ExecPostprocessPlan), not once the action has read its rows. Where the
+/// action has a WITH of its own the statement's queries go to the end of that (rewriteRuleAction), so that they are
+/// written before the action's own, the last one first.
 fn with_around(plan: &mut Plan) {
+    /// (Over the statement's rows; the action's own is over what the action writes.)
+    fn of_statement(p: &Plan) -> bool {
+        matches!(p, Plan::With { ctes, body, .. } if ctes.iter().any(|c| c.1.modifies()) && !over_write(body))
+    }
+    fn over_write(p: &Plan) -> bool {
+        match p {
+            Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
+            Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::With { body: input, .. } => over_write(input),
+            _ => false,
+        }
+    }
     fn out(p: &mut Plan) -> Option<Plan> {
         for input in crate::sql::explain::plan_inputs_mut(p) {
             if !input.modifies() {
                 continue;
             }
             let i = Arc::make_mut(input);
-            if matches!(i, Plan::With { ctes, .. } if ctes.iter().any(|c| c.1.modifies())) {
+            if of_statement(i) {
                 let mut with = std::mem::replace(i, Plan::One);
                 if let Plan::With { body, .. } = &mut with {
                     *i = Arc::try_unwrap(std::mem::replace(body, Arc::new(Plan::One))).unwrap_or_else(|b| (*b).clone());
@@ -122,12 +135,23 @@ fn with_around(plan: &mut Plan) {
         }
         None
     }
-    if let Some(mut with) = out(plan) {
-        if let Plan::With { body, .. } = &mut with {
-            *body = Arc::new(std::mem::replace(plan, Plan::One));
+    /// The action's own, below what makes the statement's RETURNING.
+    fn own(p: &mut Plan) -> Option<(&mut Vec<(usize, Arc<Plan>)>, &mut Vec<String>)> {
+        match p {
+            Plan::With { ctes, names, .. } => Some((ctes, names)),
+            Plan::Project { input, .. } | Plan::Filter { input, .. } => own(Arc::make_mut(input)),
+            _ => None,
         }
-        *plan = with;
     }
+    let Some(mut with) = out(plan) else { return };
+    let Plan::With { ctes, body, names } = &mut with else { return };
+    if let Some((own_ctes, own_names)) = own(plan) {
+        own_ctes.append(ctes);
+        own_names.append(names);
+        return;
+    }
+    *body = Arc::new(std::mem::replace(plan, Plan::One));
+    *plan = with;
 }
 
 /// The FROM item standing for the statement's rows.
