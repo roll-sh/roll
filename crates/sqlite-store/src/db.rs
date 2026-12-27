@@ -498,6 +498,8 @@ impl Core {
     /// database, except [`Error::Closed`]. What was committed stays in the log, and that decides what its clients hear.
     pub async fn publish(&self, edit: &(dyn Fn(&Stack) -> Stack + Send + Sync)) -> Result<()> {
         let _one = self.publishing.lock().await;
+        // The one before may have ended this: what is here now may name what was let go of.
+        self.usable_for_writer()?;
         let (next, pending) = {
             let i = self.inner.lock();
             (edit(&i.stack), i.pending.clone())
