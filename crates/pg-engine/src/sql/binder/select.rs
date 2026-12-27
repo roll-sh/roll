@@ -5516,16 +5516,31 @@ impl Binder<'_, '_> {
             Relation::Sequence(s) => {
                 self.require_rel(s.oid, crate::catalog::acl::SELECT);
                 self.note_rel_ref(rv.location, s.oid, super::refs::RelUse::From, rv.alias.is_some());
-                // SELECT * FROM seq: last_value, log_cnt, is_called.
-                let (last, called, log_cnt) = self.ctx.txn.borrow().seq_state(&s)?;
-                let row = vec![
-                    Expr::Const(Value::Int8(last), DataType::Int8),
-                    Expr::Const(Value::Int8(log_cnt), DataType::Int8),
-                    Expr::Const(Value::Bool(called), DataType::Bool),
-                ];
+                // (CheckValidRowMarkRel, when the query runs: of every relation of a level that locks any.)
+                if !self.deparse && locking.is_some() {
+                    return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("cannot lock rows in sequence \"{}\"", s.name)));
+                }
+                // SELECT * FROM seq: last_value, log_cnt, is_called, read as the plan runs: nextval changes them while it
+                // does, and a kept plan runs again.
+                let out = [("last_value", DataType::Int8), ("log_cnt", DataType::Int8), ("is_called", DataType::Bool)];
+                let func = FuncDef {
+                    name: crate::sql::func::admin::SEQUENCE_ROW,
+                    srf: Some(crate::sql::func::admin::sequence_row),
+                    out_cols: out.to_vec(),
+                    volatility: 's',
+                    ..(*crate::sql::func::candidate_def(0, vec![DataType::Oid], DataType::Record)).clone()
+                };
+                let call = SrfCall {
+                    func: Arc::new(func),
+                    args: vec![Expr::Const(Value::Oid(s.oid), DataType::Oid)],
+                    ty: DataType::row(out.iter().map(|(n, t)| (n.to_string(), t.clone())).collect()),
+                    ncols: 3,
+                    body: None,
+                    domains: Vec::new(),
+                };
                 // (The sequence's own columns: RowDescription names them, sqlc reads their
                 // attnotnull.)
-                let cols: Vec<OutCol> = [("last_value", DataType::Int8), ("log_cnt", DataType::Int8), ("is_called", DataType::Bool)]
+                let cols: Vec<OutCol> = out
                     .into_iter()
                     .enumerate()
                     .map(|(i, (n, t))| {
@@ -5537,9 +5552,11 @@ impl Binder<'_, '_> {
                     .collect();
                 let rel = derived_rel(alias.as_deref().unwrap_or(&s.name), &cols, 0);
                 Ok((
-                    Plan::Values {
-                        rows: vec![row],
-                        ncols: 3,
+                    Plan::FunctionScan {
+                        calls: vec![call],
+                        ordinality: false,
+                        alias: alias.clone().unwrap_or_else(|| s.name.clone()),
+                        cols: rel.cols.iter().map(|c| c.name.clone()).collect(),
                         rti: self.next_rti(),
                     },
                     rel,

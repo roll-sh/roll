@@ -7040,7 +7040,15 @@ impl Builder<'_, '_> {
                     .get(&key)
                     .cloned()
                     .unwrap_or_else(|| alias.clone());
-                let mut n = ExNode::new("Function Scan");
+                // (A sequence's one row, which 18.6 reads as a table's.)
+                let sequence = match &calls[..] {
+                    [c] if c.func.oid == 0 && c.func.name == crate::sql::func::admin::SEQUENCE_ROW => match c.args[..] {
+                        [Expr::Const(Value::Oid(o), _)] => self.ctx.catalog().sequences.get(&o).cloned(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let mut n = ExNode::new(if sequence.is_some() { "Seq Scan" } else { "Function Scan" });
                 // (An expression that isn't a function's call (a constant the planner
                 // folded it to, a COALESCE): only the alias shows.)
                 let object = (calls.len() == 1 && !(calls[0].func.oid == 0 && calls[0].func.name == "?column?"))
@@ -7054,20 +7062,20 @@ impl Builder<'_, '_> {
                         .and_then(|c| cat.functions.get(&c.func.oid))
                         .map_or("pg_catalog".to_string(), |f| cat.schema_name(f.schema).to_string())
                 };
-                self.target(
-                    &mut n,
-                    object.map(|_| "Function Name"),
-                    object,
-                    Some(&schema),
-                    &refname,
-                );
+                match &sequence {
+                    Some(s) => {
+                        let schema = self.ctx.catalog().schema_name(s.schema).to_string();
+                        self.target(&mut n, Some("Relation Name"), Some(&s.name), Some(&schema), &refname);
+                    }
+                    None => self.target(&mut n, object.map(|_| "Function Name"), object, Some(&schema), &refname),
+                }
                 let names: Vec<Name> = cols.iter().map(|c| Name::col(&refname, c)).collect();
                 // (A row of several columns: its whole row is the function RTE's Var.)
                 if cols.len() > 1 {
                     self.whole_vars.insert(quote_ident(&refname), cols.len());
                 }
                 // (ROWS FROM's calls in one list.)
-                if self.o.verbose && !calls.is_empty() {
+                if self.o.verbose && !calls.is_empty() && sequence.is_none() {
                     let t: Vec<String> = calls
                         .iter()
                         .map(|c| {
@@ -7110,6 +7118,10 @@ impl Builder<'_, '_> {
                 n.rows = rows;
                 n.startup_cost = startup;
                 n.total_cost = n.startup_cost + n.rows * costs::CPU_TUPLE_COST;
+                // (cost_seqscan: its one page.)
+                if sequence.is_some() {
+                    (n.rows, n.startup_cost, n.total_cost) = (1.0, 0.0, 1.0 + costs::CPU_TUPLE_COST);
+                }
                 // Its columns' widths: each call's value (a call returning a row: its
                 // columns), then WITH ORDINALITY's bigint; only those used above count (its
                 // reltarget).
@@ -7140,7 +7152,7 @@ impl Builder<'_, '_> {
                 };
                 // (A worker can run it when its calls are parallel safe:
                 // set_rel_consider_parallel.)
-                n.par_safe = {
+                n.par_safe = sequence.is_some() || {
                     let cat = self.ctx.catalog();
                     calls.iter().all(|c| {
                         let call = Expr::Call(c.func.clone(), c.args.clone(), c.ty.clone());
