@@ -123,7 +123,7 @@ pub fn c_ctype_variant(def: &super::FuncDef) -> Option<super::FuncDef> {
     }
     let second_text = def.args.get(1).is_some_and(|t| t.is_string());
     let mut d = def.clone();
-    match def.name {
+    match super::opfuncs::operator(def.name) {
         "lower" => d.imp = lower_c,
         "upper" => d.imp = upper_c,
         // casefold has nothing but the lowercase mapping in C.
