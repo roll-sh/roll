@@ -218,7 +218,11 @@ pub fn varstr_cmp(a: &[u8], b: &[u8]) -> i32 {
     if let Some(c) = crate::types::collation::default_unless_bytewise()
         && let (Ok(x), Ok(y)) = (std::str::from_utf8(a), std::str::from_utf8(b))
     {
-        return c.cmp(x, y) as i32;
+        // (The collator's -1, 0 or 1; strings it takes for equal by their bytes.)
+        return match c.strcoll(x, y) {
+            Ordering::Equal => memcmp(a, b),
+            o => o as i32,
+        };
     }
     memcmp(a, b)
 }
