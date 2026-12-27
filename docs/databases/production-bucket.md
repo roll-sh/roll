@@ -6,7 +6,8 @@ fleet's `DataBucket` (`deploy/cloud/aws/roll-cloud.yaml`). The bucket is version
 
 ## What the 35 days are worth
 
-An object that garbage collection deletes by mistake can be brought back from its old version for 35 days.
+An object that garbage collection deletes by mistake can be brought back from its old version for 35 days
+([how](garbage.md#bringing-an-object-back)).
 On 2026-12-26 a review proved that `tenant-log`'s collector could delete a segment a manifest still named.
 In a bucket without old versions that is a customer's data gone for good.
 
