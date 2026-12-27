@@ -50380,3 +50380,8 @@ ALTER EXTENSION ... ADD / DROP takes a collation, a server, a foreign-data wrapp
 **Open, older.** ALTER EXTENSION ... ADD / DROP doesn't ask who owns the object, for tables, functions and most kinds (18.6: 42501 "must be owner of .."); the kinds added here do. Array types of enums, domains, ranges and composites, and tables' row types,
 aren't members here (18.6 records them): only a count of pg_depend shows it.
 Tests: `an_extension_has_only_what_its_script_made` (tests/ddl_merge.rs), isolation spec roll-create-extension, golden a375_extension_members.
+
+## `(expr).*` in a view is written back column by column (agent 368, cand/a368-40, 2026-12-27)
+
+`pg_get_viewdef` of `CREATE VIEW v AS SELECT (t).* FROM t`, `(b.c).*` of a composite column, `(f(1)).*` of a function that returns a row: one column, `SELECT c AS u`, and the names of those after it shifted, without an error, so pg_dump restored another view. (The view itself answered right: it is run from what was
+written.) `ruleutils::bind_select` had `*` and `rel.*` only. Rules and BEGIN ATOMIC bodies too. Golden `a368_row_star_stored` makes each view again from its text. **Open**: `INSERT INTO l VALUES ((new.c).*)` in a rule is refused, 42804.
