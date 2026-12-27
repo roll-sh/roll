@@ -115,17 +115,16 @@ pub fn child_columns(parent: &Table, child: &Table, with_key: bool, sys: bool) -
     out
 }
 
-/// An expression over the parent's row as one over the child's.
+/// An expression over the parent's row as one over the child's. What is behind the columns, the system columns, is
+/// behind the child's, of which there may be more or fewer.
 pub fn to_child(e: Expr, parent: &Table, child: &Table) -> Expr {
     if parent.oid == child.oid {
         return e;
     }
-    e.remap_cols(&|i| {
-        parent
-            .columns
-            .get(i)
-            .and_then(|c| child.column_index(&c.name))
-            .unwrap_or(i)
+    let n = parent.columns.len();
+    e.remap_cols(&|i| match parent.columns.get(i) {
+        Some(c) => child.column_index(&c.name).unwrap_or(i),
+        None => child.columns.len() + i - n,
     })
 }
 

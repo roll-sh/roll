@@ -1797,14 +1797,14 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// A table's virtual generated columns read as their expressions over its row (as the
     /// Postgres rewriter expands them), so a scan of a parent computes them its own way.
-    pub(crate) fn virtual_columns(&mut self, t: &Arc<Table>, rel: &mut ScopeRel) -> Result<()> {
+    /// (`sys`: where the system columns are in that row, else `tableoid` is `t`'s.)
+    pub(crate) fn virtual_columns(&mut self, t: &Arc<Table>, rel: &mut ScopeRel, sys: Option<usize>) -> Result<()> {
         if self.deparse {
             return Ok(());
         }
         for (i, c) in t.columns.iter().enumerate() {
             if let (true, false, Some(sql)) = (c.virtual_gen, c.dropped, &c.generated) {
-                let n = ast::parse_expr(sql)?;
-                let e = self.as_bound(|b| b.bind_over_table(t, &n, Clause::Generated))?;
+                let e = self.bind_generated(t, sql, sys)?;
                 let e = self.coerce_assign(e, &c.ty, &c.name)?;
                 // The column reads with its own collation, whatever the expression derives.
                 rel.cols[i].expr = match &c.collation {
@@ -1816,6 +1816,23 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
         }
         Ok(())
+    }
+
+    /// Bind a generated column's expression over `t`'s row, whose system columns are at `sys` (None: `tableoid` is `t`'s own).
+    fn bind_generated(&mut self, t: &Arc<Table>, sql: &str, sys: Option<usize>) -> Result<Expr> {
+        let n = ast::parse_expr(sql)?;
+        let mut own = table_rel(t, &t.name, None);
+        own.sys_col = sys;
+        self.as_bound(|b| b.apart(Scope { rels: vec![own] }, |b| b.in_clause(Clause::Generated, |b| b.bind_expr(&n))))
+    }
+
+    /// Whether a virtual generated column of `t` reads `tableoid` while `t` has members, whose rows have their own:
+    /// the scan has to carry it.
+    pub(crate) fn virtual_reads_tableoid(&self, t: &Table) -> bool {
+        (t.partkey.is_some() || !self.cat.children(t.oid).is_empty())
+            && t.columns.iter().filter(|c| c.virtual_gen && !c.dropped).filter_map(|c| c.generated.as_ref()).any(|q| {
+                ast::parse_expr(q).is_ok_and(|n| mentions_sys_column(&n, Some(q.len())))
+            })
     }
 
     /// Put what the statement being bound has in reach aside, to bind a text that isn't its own: a view's query, a

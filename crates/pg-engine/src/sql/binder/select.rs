@@ -5129,7 +5129,8 @@ impl Binder<'_, '_> {
                         implicit_schema.clone()
                     },
                 );
-                self.virtual_columns(&t, &mut rel)?;
+                self.want_sys |= self.virtual_reads_tableoid(&t);
+                self.virtual_columns(&t, &mut rel, self.want_sys.then_some(t.columns.len()))?;
                 rel.src = Some(rv.location);
                 if implicit {
                     rel.shown = Some(written.clone().unwrap_or_else(|| t.name.clone()));

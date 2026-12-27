@@ -294,8 +294,8 @@ impl Binder<'_, '_> {
         let mut old = table_rel(t, "old", None);
         let mut new = table_rel(t, "new", None);
         if firing {
-            self.virtual_columns(t, &mut old)?;
-            self.virtual_columns(t, &mut new)?;
+            self.virtual_columns(t, &mut old, None)?;
+            self.virtual_columns(t, &mut new, None)?;
         }
         let new = Scope {
             rels: vec![new],
@@ -748,6 +748,9 @@ impl Binder<'_, '_> {
             .find(|r| !r.anonymous && r.alias == alias)
             .cloned();
         let nrels = self.scope().rels.len();
+        let nsys = crate::exec::scan::NUM_SYS_COLS;
+        let block = ncols + nsys;
+        let (has_sys, sys) = (self.want_sys, start + ncols + (width != block) as usize);
         // A virtual generated column reads as its expression over the row, as the rewriter
         // expands it (computing it can fail: the row written has NULL there).
         let at = self.scope().rels.iter().position(|r| !r.anonymous && r.alias == alias);
@@ -757,13 +760,13 @@ impl Binder<'_, '_> {
             && let Some(t) = b.table.clone().filter(|t| t.columns.iter().any(|c| c.virtual_gen && !c.dropped))
         {
             let mut vr = super::table_rel(&t, &t.name, None);
-            self.virtual_columns(&t, &mut vr)?;
+            self.virtual_columns(&t, &mut vr, has_sys.then_some(ncols))?;
             for c in b.cols.iter_mut().filter(|c| c.table == t.oid && c.attnum > 0) {
                 let i = c.attnum as usize - 1;
                 if t.columns.get(i).is_some_and(|x| x.virtual_gen && !x.dropped)
                     && let Some(v) = vr.cols.iter().find(|v| v.attnum == c.attnum)
                 {
-                    c.expr = v.expr.clone().shift_cols(start as isize);
+                    c.expr = v.expr.clone().remap_cols(&|i| if i < ncols { start + i } else { sys + i - ncols });
                 }
             }
             self.level().scope.rels[at] = b.clone();
@@ -773,8 +776,13 @@ impl Binder<'_, '_> {
             crate::sql::func::intern(new.as_deref().unwrap_or("new")),
         );
         if let Some(base) = &base {
-            // Each row carries its system columns too.
-            let block = ncols + crate::exec::scan::NUM_SYS_COLS;
+            // Each row carries its system columns too. (The statement's row has them behind its columns, after
+            // the key when it was read: a view's columns may read them.)
+            let placed = |i: usize| match i {
+                i if (start..start + ncols).contains(&i) => Some(i - start),
+                i if has_sys && (sys..sys + nsys).contains(&i) => Some(i - sys + ncols),
+                _ => None,
+            };
             for (name, at) in [(old, width), (new, width + block + 1)] {
                 let Some(name) = name else { continue };
                 let mut r = base.clone();
@@ -783,14 +791,9 @@ impl Binder<'_, '_> {
                 r.key_col = None;
                 r.sys_col = Some(at + ncols);
                 // Only the table's own columns: old / new rows carry no system columns.
-                r.cols.retain(|c| {
-                    c.expr
-                        .columns()
-                        .iter()
-                        .all(|&i| (start..start + ncols).contains(&i))
-                });
+                r.cols.retain(|c| c.expr.columns().iter().all(|i| placed(*i).is_some()));
                 for c in &mut r.cols {
-                    c.expr = c.expr.clone().shift_cols(at as isize - start as isize);
+                    c.expr = c.expr.clone().remap_cols(&|i| at + placed(i).unwrap_or(i));
                     // A view's expression columns: NULL too when there is no such row.
                     if !matches!(c.expr, Expr::Col(..)) {
                         let ty = c.expr.ty();
@@ -897,10 +900,13 @@ impl Binder<'_, '_> {
         let mut checks = view.map_or_else(Vec::new, |v| v.checks());
         let above = self.written_through.checks();
         for (name, cond) in above.iter().rev() {
-            let rel = match view {
+            let mut rel = match view {
                 Some(v) => v.scope_rel(super::rules::TARGET_NAME),
                 None => table_rel(t, super::rules::TARGET_NAME, None),
             };
+            if view.is_none() && self.cat.tables.contains_key(&t.oid) {
+                rel.sys_col = Some(t.columns.len());
+            }
             checks.push((name.clone(), self.view_condition(rel, cond)?));
         }
         Ok(checks)
@@ -1215,6 +1221,7 @@ impl Binder<'_, '_> {
                 self.note_target_cols(idx, &target, true);
             }
         }
+        self.want_sys |= view.as_ref().is_some_and(|v| v.reads_sys()) || view.is_none() && self.virtual_reads_tableoid(&t);
         // ON CONFLICT and RETURNING see the target table (or view) under its alias.
         let mut rel = match &view {
             Some(v) => v.scope_rel(&alias),
@@ -1561,7 +1568,14 @@ impl Binder<'_, '_> {
         // EXCLUDED: the proposed row (through a view: the view's columns over it).
         let excluded = Scope {
             rels: vec![match view {
-                Some(v) => v.scope_rel("excluded"),
+                Some(v) => {
+                    // (It has no system columns.)
+                    let mut r = v.scope_rel("excluded");
+                    for c in r.cols.iter_mut().filter(|c| c.expr.columns().iter().any(|i| *i >= n)) {
+                        c.expr = Expr::null(c.expr.ty());
+                    }
+                    r
+                }
                 None => table_rel(t, "excluded", None),
             }],
         }
@@ -1601,6 +1615,9 @@ impl Binder<'_, '_> {
                 let mut existing = rel.clone();
                 if self.want_sys && view.is_none() {
                     existing.sys_col = Some(2 * n);
+                }
+                if let Some(v) = view.and_then(|v| v.at(2 * n)) {
+                    existing.cols = v.scope_rel(&rel.alias).cols;
                 }
                 let scope = Scope {
                     rels: vec![existing, excluded],
@@ -2603,13 +2620,17 @@ impl Binder<'_, '_> {
         if let Some(v) = updatable {
             self.hidden_rtes += v.layers.len();
         }
+        // (A statement on a view can't name them, the view does.)
+        let placed = updatable.and_then(|v| v.at(n + 1));
+        let updatable = placed.as_ref().or(updatable);
         if view.is_some() || updatable.is_some() {
-            self.want_sys = false;
+            self.want_sys = placed.is_some();
         }
         // (For its policies; a statement on a view can't name them.)
         if view.is_none() && !self.want_sys && self.policies_read_sys(t) && self.as_target_role(updatable, |b| b.rls_enabled(t))? {
             self.want_sys = true;
         }
+        self.want_sys |= view.is_none() && self.virtual_reads_tableoid(t);
         let mut rel = match updatable {
             Some(v) => v.scope_rel(alias),
             None => table_rel(t, alias, None),
@@ -2975,8 +2996,11 @@ impl Binder<'_, '_> {
 
         // The target, with its storage key (a constant for a view with INSTEAD OF triggers).
         let tview = self.cat.views.get(&t.oid).cloned();
+        // (A statement on a view can't name system columns, the view does.)
+        let moved = view.and_then(|v| v.at(n + 1));
+        let placed = moved.as_ref().or(view);
         if tview.is_some() || view.is_some() {
-            self.want_sys = false;
+            self.want_sys = moved.is_some();
         }
         // A parent's rows come from its children too, which tableoid tells apart.
         // Through a view, whether its own FROM said ONLY.
@@ -2990,7 +3014,7 @@ impl Binder<'_, '_> {
         {
             self.want_sys = true;
         }
-        let mut trel = match view {
+        let mut trel = match placed {
             Some(v) => v.scope_rel(alias),
             None => table_rel(t, alias, None),
         };
@@ -3070,8 +3094,8 @@ impl Binder<'_, '_> {
                 }
             }
         };
-        let mut visible = view.and_then(|v| v.filter());
-        if let Some(v) = view {
+        let mut visible = placed.and_then(|v| v.filter());
+        if let Some(v) = placed {
             let (secure, plain) = v.filters_by_security();
             tp = match &tview {
                 Some(_) => super::optimize::add_view_barriers(&self.cat, tp, secure),

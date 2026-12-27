@@ -180,7 +180,7 @@ impl MergeNode {
                                 ..Default::default()
                             });
                         }
-                        crate::exec::dml::check_view_options(rules, &stored, ctx)?;
+                        crate::exec::dml::check_view_options(rules, &stored, (super::dml::leaf_of(&routing, leaf, ctx).rules.table.oid, &key), ctx)?;
                         ctx.processed.set(ctx.processed.get() + 1);
                         return self.returning(
                             row,
@@ -230,7 +230,7 @@ impl MergeNode {
                     return Ok(None);
                 };
                 if update {
-                    super::dml::check_view_options(rules, &stored, ctx)?;
+                    super::dml::check_view_options(rules, &stored, (t.oid, &[]), ctx)?;
                 }
                 ctx.processed.set(ctx.processed.get() + 1);
                 return self.returning(

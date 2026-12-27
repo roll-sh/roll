@@ -108,6 +108,27 @@ impl ViewBase {
         rel
     }
 
+    /// This one with the base table's system columns at `sys` in the row its columns and conditions are read from.
+    /// (As it was bound they are right behind the columns, where a check option finds them.) None: it reads none.
+    pub fn at(&self, sys: usize) -> Option<ViewBase> {
+        if !self.reads_sys() {
+            return None;
+        }
+        let n = self.base.columns.len();
+        let mut v = self.clone();
+        let put = |e: &mut Expr| *e = std::mem::replace(e, Expr::bool(true)).remap_cols(&|i| if i < n { i } else { i - n + sys });
+        v.cols.iter_mut().for_each(|c| put(&mut c.expr));
+        v.conds.iter_mut().for_each(|c| put(&mut c.1));
+        Some(v)
+    }
+
+    /// Whether a column or a condition of the views reads a system column of the base table: its scan has to
+    /// have them. (`tableoid` tells a parent's members apart.)
+    pub fn reads_sys(&self) -> bool {
+        let n = self.base.columns.len();
+        self.cols.iter().map(|c| &c.expr).chain(self.conds.iter().map(|c| &c.1)).any(|e| e.columns().iter().any(|i| *i >= n))
+    }
+
     /// `view_cols_are_auto_updatable` view by view, outermost first: the first of the
     /// `required` top-level columns a view doesn't have as a plain column of the relation
     /// under it (in its column order): the view, its column, and why.
@@ -162,32 +183,23 @@ impl ViewBase {
 
 /// Whether a select-list item names a system column of the base relation (`t`'s, when it
 /// has no user column of that name).
-fn system_column_ref(n: &pb::Node, t: &Table, alias: &str) -> Option<crate::types::DataType> {
+fn system_column_ref(n: &pb::Node, t: &Table, alias: &str) -> bool {
     let Some(NodeEnum::ResTarget(rt)) = inner(n) else {
-        return None;
+        return false;
     };
     let Some(NodeEnum::ColumnRef(c)) = rt.val.as_deref().and_then(inner) else {
-        return None;
+        return false;
     };
     let names: Vec<&str> = c.fields.iter().filter_map(ast::sval).collect();
     if names.len() != c.fields.len() {
-        return None;
+        return false;
     }
     let col = match names.as_slice() {
         [col] => *col,
         [q, col] if *q == alias => *col,
-        _ => return None,
+        _ => return false,
     };
-    if t.column_index(col).is_some() {
-        return None;
-    }
-    if col == "tableoid" {
-        return Some(crate::types::DataType::Oid);
-    }
-    crate::exec::scan::SYS_COLS
-        .iter()
-        .find(|(n, _)| *n == col)
-        .map(|(_, ty)| ty.clone())
+    t.column_index(col).is_none() && crate::exec::scan::SYS_COLS.iter().any(|(n, _)| *n == col)
 }
 
 impl Binder<'_, '_> {
@@ -312,9 +324,12 @@ impl Binder<'_, '_> {
                 Some(self.cat.schema_name(of).to_string())
             }
         };
-        // Select-list items naming a system column of the base table stand in as NULLs:
-        // they read, but can't be written.
-        let mut targets_list = s.target_list.clone();
+        // (The base table's system columns are behind its own: `ViewBase::at`.)
+        if inner_view.is_none() && self.cat.tables.contains_key(&base.oid) {
+            rel.sys_col = Some(base.columns.len());
+        }
+        // Select-list items naming a system column of the base table can't be written.
+        let targets_list = s.target_list.clone();
         let mut sys_cols: Vec<usize> = Vec::new();
         // Over a view: which of its columns each item names (a plain reference).
         let mut names_under: Vec<Option<usize>> = Vec::new();
@@ -333,7 +348,7 @@ impl Binder<'_, '_> {
                 |n: &str| under_names.iter().position(|x| x.as_deref() == Some(n));
             let live = under_names.iter().filter(|c| c.is_some()).count();
             let mut pos = 0;
-            for t in &mut targets_list {
+            for t in &targets_list {
                 let star = matches!(inner(t), Some(NodeEnum::ResTarget(rt))
                     if matches!(rt.val.as_deref().and_then(inner), Some(NodeEnum::ColumnRef(c))
                         if matches!(c.fields.last().and_then(inner), Some(NodeEnum::AStar(_)))));
@@ -361,14 +376,8 @@ impl Binder<'_, '_> {
                     _ => None,
                 });
                 if inner_view.is_none()
-                    && system_column_ref(t, &base, &alias).is_some()
-                    && let Some(NodeEnum::ResTarget(rt)) = t.node.as_mut()
+                    && system_column_ref(t, &base, &alias)
                 {
-                    rt.val = Some(Box::new(ast::mk(NodeEnum::AConst(pb::AConst {
-                        isnull: true,
-                        location: -1,
-                        val: None,
-                    }))));
                     sys_cols.push(pos);
                 }
                 pos += 1;
@@ -443,16 +452,7 @@ impl Binder<'_, '_> {
             .into_iter()
             .zip(&v.columns)
             .enumerate()
-            .map(|(k, ((t, needs), (name, ty)))| {
-                if sys_cols.contains(&k) {
-                    return ViewCol {
-                        name: name.clone(),
-                        expr: Expr::null(ty.clone()),
-                        base: None,
-                        why: SYSTEM_COLUMN,
-                        needs,
-                    };
-                }
+            .map(|(k, ((t, needs), (name, _)))| {
                 let base_col = match &t.expr {
                     Expr::Col(c, _) if *c < n => Some(*c),
                     _ => None,
@@ -461,7 +461,7 @@ impl Binder<'_, '_> {
                     name: name.clone(),
                     expr: t.expr,
                     base: base_col,
-                    why: NON_COLUMN,
+                    why: if sys_cols.contains(&k) { SYSTEM_COLUMN } else { NON_COLUMN },
                     needs,
                 }
             })

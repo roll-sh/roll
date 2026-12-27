@@ -49692,6 +49692,17 @@ refused every UPDATE).
 OPEN: EXPLAIN ANALYZE's LockRows line counts rows a recheck dropped; a row its own transaction wrote before isn't checked by a foreign key again (RI_FKey_fk_upd_check_required); FOR UPDATE beside `IN (SELECT f())`,
 which stays a SubPlan here.
 
+**`tableoid` is the row's own table's** (a364-71, 2026-12-27). An expression over a parent that reads a member's row has the system columns behind
+the parent's columns; the member's are behind its own, of which there may be more or fewer. `inherit::to_child` moves them too now: before, a policy's WITH
+CHECK read 0, or one of the member's columns, where a partition had another number of columns (dropped ones), and let rows pass. Views: the conditions
+and columns of an updatable view are bound with the base table's system columns behind its own (`view_update_layer`), `ViewBase::at` puts them where
+the statement's row has them, `check_view_options` reads those of the row as stored. They had been the parent's constant: a write through a view with
+`WHERE tableoid <> 'part'::regclass` changed rows it doesn't show, and its check option let them in. A virtual generated column of `tableoid` likewise
+(`virtual_reads_tableoid`). **Whoever reads a member's row by the parent's expression maps it with `to_child`; whoever binds an expression over a table
+with members gives the scope a `sys_col`, or `tableoid` is a constant.** Tests: sql/a364_member_tableoid.sql. OPEN: WHEN (OLD.ctid ..) of a trigger and OLD.tableoid in a
+rule are refused (18.6 takes them); xmin and xmax of a row routed to a partition are answered in a policy or check option (18.6: 0A000); FOR UPDATE beside
+VALUES costs 16% more in a prepared `t LEFT JOIN (VALUES ..) .. WHERE t.id = $1` (a custom plan is a new object each time, `KeptCopies` never finds it).
+
 **A row is what it is once its lock is held** (a364-68, 2026-12-26; since the first version). Foreign keys' actions read the referencing rows, locked
 each and waited, and wrote back the copy from before the wait: other sessions' committed updates were lost, rows that had moved to another parent went
 with the old one. **To change a row, take it from `scan::lock_current`** (it is the newest version, rechecked); for a query of a foreign key that locks
