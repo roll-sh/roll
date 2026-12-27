@@ -74,6 +74,14 @@
 //! before it began isn't acknowledged, and the log and all its tenants are given up. The other quarter
 //! is what the clocks of two nodes may differ.
 //!
+//! That is the first net. A machine that was suspended may wake up with both clocks wrong. So a fence that
+//! no index covers stays for thirty quarantines: until then the writer finds it at `k`, whatever it
+//! believes the time to be. (One that an index covers it has met: it writes the index.)
+//!
+//! *One case rests on the clocks alone.* A manifest that is stored later than a quarantine after it was
+//! built, by a machine whose two clocks both don't say so, and that nobody else wrote meanwhile, may name
+//! an object that is gone. It takes a suspension of more than a day in the middle of that one write.
+//!
 //! *A lost answer.* An owner that finds another's mark in the manifest may have written before that one
 //! without hearing of it. So every manifest has the last mark of each of the eight owners before: if
 //! its own last write is there, the commit is stored and the next owner has it; if not, and there
@@ -83,6 +91,12 @@
 //! *A takeover is short.* It reads the indexes since the segment the manifest names, so an owner whose
 //! manifest names one far back writes it anew ([`Tuning::reach`]), also if the tenant is only read
 //! from: that is noticed when the log finishes an index, and costs nothing on a node that is quiet.
+//!
+//! *Standing still is no danger to a reader, whatever its clocks say.* It lists the indexes and then the
+//! segments, and may be suspended in between, or before its fence arrives, until numbers it took for the
+//! end of the log were used and collected. But of what a manifest leads to a segment goes only once an index covers it,
+//! and that index stays as long as the manifest leads there. So the last thing a reader does is to ask for
+//! indexes once more: is there a new one, it reads again, and a fence it put before that is none.
 //!
 //! *Every reader sees the same end.* The first fence in a log that names the tenant with a later epoch than
 //! a run of frames ends that run, for every reader, always the same. If B dies before it wrote a
@@ -115,8 +129,8 @@
 //! those keys then that no manifest of the tenant or of what was branched from it names. It looks at
 //! nothing else, so tenants that sleep cost it nothing.
 //! - *Nothing needed is deleted.* A key that left a tenant's state never comes back to it. A branch
-//!   may take it from a manifest it read before, but gives up when it takes longer than half the
-//!   quarantine; and a manifest is stored within a quarter of it after its note, or the note is
+//!   may take it from a manifest it read before: once it's stored, it looks whether its parent names
+//!   that still, and begins again if not. A manifest is stored within a quarter of it after its note, or the note is
 //!   written again. If the manifest was never stored the key is still named, and stays.
 //! - *What nobody ever named* (a product's or the log's object whose manifest wasn't stored) is noted
 //!   when the handle goes. If the process dies: the next owner of a tenant whose manifest names a log
@@ -192,6 +206,7 @@ mod tuning;
 mod writer;
 
 use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt};
 use manifest::{Known, Manifest, now_ms};
 use segment::Note;
 use serde::{Deserialize, Serialize};
@@ -199,7 +214,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tenant::{Held, Shared, Spare, Step};
-use tuning::{Moment, tuning};
+use tuning::{HashSet, Moment, tuning};
 
 #[doc(hidden)]
 pub use tuning::Tuning;
@@ -474,36 +489,66 @@ impl Log {
     /// After an [`Error::Storage`] it may be there all the same: delete it, or try another name.
     pub async fn branch(self: &Arc<Self>, from: &str, to: &str, at: At, retention: Duration) -> Result<()> {
         manifest::check_id(to)?;
-        let began = Moment::now();
+        let (key, note) = (manifest::manifest_key(to), manifest::child_key(from, to));
+        let spare = Spare::new(self, to);
+        let mut stored = None;
+        for _ in 0..20 {
+            let m = match self.branched(from, to, at, retention, &spare).await {
+                Ok(m) => m,
+                Err(e) => {
+                    // Nobody knows of it yet.
+                    if stored.is_some() {
+                        self.objects().delete(&key).await?;
+                    }
+                    return Err(e);
+                }
+            };
+            // In this order: whoever collects garbage looks for branches where the manifest says there are.
+            self.objects().put(&note, Bytes::new()).await?;
+            let Some(version) = self.objects().put_if(&key, m.json()?, stored.as_ref()).await? else { return Err(Error::Exists(to.into())) };
+            // One of the same name that went just now took its note along.
+            if !self.objects().exists(&note).await? {
+                self.objects().put(&note, Bytes::new()).await?;
+            }
+            // From here on a pass knows what the branch needs. What the parent names still was never free to go
+            // before that, however long this took: what it lets go of it never names again.
+            let shared = m.keys().into_iter().filter(|k| manifest::parse_key(k).is_none_or(|k| k.0 != to)).collect();
+            if self.leads_to(from, shared).await? {
+                spare.named(m.keys());
+                return Ok(());
+            }
+            stored = Some(version);
+        }
+        self.objects().delete(&key).await?;
+        Err(Error::Storage(anyhow::anyhow!("{from} changes faster than a branch can be made")))
+    }
+
+    /// Whether the manifest of `id` names all of `keys`, or lists of the log's own that it names do.
+    async fn leads_to(&self, id: &str, mut keys: HashSet<String>) -> Result<bool> {
+        let mut next = manifest::read_any(self.objects(), id).await?.map_or(Vec::new(), |m| m.0.keys());
+        while !keys.is_empty() && !next.is_empty() {
+            next.iter().for_each(|k| _ = keys.remove(k));
+            if keys.is_empty() {
+                break;
+            }
+            let lists = futures::stream::iter(next.into_iter().filter(|k| manifest::lists(k))).map(|k| async move { anyhow::Ok(match self.objects().get(&k).await? { Some(raw) => manifest::keys_in(&k, &raw)?, None => Vec::new() }) });
+            next = lists.buffer_unordered(16).try_collect::<Vec<_>>().await?.concat();
+        }
+        Ok(keys.is_empty())
+    }
+
+    /// The manifest of a branch `to`, from what `from` is now. `from` says from here on that it has some.
+    async fn branched(self: &Arc<Self>, from: &str, to: &str, at: At, retention: Duration, spare: &Spare) -> Result<Manifest> {
         let parent = self.look(from).await?;
         let (state, state_ms, pieces) = parent.at(self.objects(), from, at).await?;
         let mut m = Manifest::new(state, state_ms, retention.as_millis() as i64);
         (m.pieces, m.parent) = (pieces, Some(from.into()));
-        let spare = Spare::new(self, to);
         m.stored = spare.keys.clone();
         m.settle(self.objects(), to, Lsn::MAX).await?;
-        // In this order: whoever collects garbage looks for branches where the manifest says there are.
         if !parent.branched {
             self.edit(from, |m| m.branched = true).await?;
         }
-        self.objects().put(&manifest::child_key(from, to), Bytes::new()).await?;
-        let key = manifest::manifest_key(to);
-        if self.objects().put_new(&key, m.json()?).await?.is_none() {
-            return Err(Error::Exists(to.into()));
-        }
-        // One of the same name that went just now took its note along.
-        let note = manifest::child_key(from, to);
-        if !self.objects().exists(&note).await? {
-            self.objects().put(&note, Bytes::new()).await?;
-        }
-        let quarantine = self.config().quarantine;
-        if !quarantine.is_zero() && began.elapsed() > quarantine / 2 {
-            // What it shares may be gone by now.
-            self.objects().delete(&key).await?;
-            return Err(Error::Storage(anyhow::anyhow!("branching {from} took too long")));
-        }
-        spare.named(m.keys());
-        Ok(())
+        Ok(m)
     }
 
     /// The oldest moment [`Log::branch`] can go back to (Unix ms).
