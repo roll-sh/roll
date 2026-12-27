@@ -1708,7 +1708,7 @@ async fn an_index_finds_numbers_of_every_type() {
             c.run(&format!("SET @v = {v}")).await;
             let ops = ["=", "<=>", "<", "<=", ">", ">="].map(|op| format!("a {op} #"));
             for cond in ops.into_iter().chain(["a IN (#, 1)", "a IN (3e0, #, 3)", "a BETWEEN # AND 126.5e0", "a BETWEEN 0.5 AND #", "a > # AND a < 9007199254740993"].map(String::from)) {
-                for v in if cond.len() == 5 { &[v, "@v"][..] } else { &[v] } {
+                for v in [v, "@v"].into_iter().take(if cond.len() == 5 { 2 } else { 1 }) {
                     let cond = cond.replace('#', v);
                     let mut found = Vec::new();
                     for (hint, first) in [("IGNORE INDEX (a, d, b)", ""), ("FORCE INDEX (a)", ""), ("FORCE INDEX (d)", ""), ("FORCE INDEX (b)", "one = 1e0 AND ")] {
