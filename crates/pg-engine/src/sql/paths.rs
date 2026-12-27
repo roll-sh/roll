@@ -7414,7 +7414,7 @@ impl Planner<'_, '_> {
             return None;
         }
         let name = crate::sql::binder::optimize::output_collation(x, j)?;
-        let c = crate::exec::agg::string_order(&self.cat, Some(&name), ty)?;
+        let c = crate::types::collation::by_name(&self.cat, &name).filter(|c| !c.bytewise())?;
         let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
         Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
     }
