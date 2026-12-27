@@ -101,7 +101,7 @@ async fn play(url: &str, statements: &[Statement]) -> Vec<Reply> {
                 };
                 let s = s.clone();
                 tokio::spawn(async move {
-                    let reply = session.run(&s.sql, &s.volatile, s.ordered).await;
+                    let reply = session.run(&s.sql, &s.volatile, s.ordered, s.unasked).await;
                     (session, reply)
                 })
             }
