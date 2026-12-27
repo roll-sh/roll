@@ -630,25 +630,35 @@ impl Planner<'_, '_> {
             e.walk(&mut |x| any |= matches!(x, Expr::Col(..)));
             any
         };
-        let filter = |s: &ScanPlan, off: usize| {
+        // Everything below compares by what is written, so all of it is read where the kept scan's conditions
+        // are first: `s = n.y` inside a join that passes a row and `s = n.x` outside it are one text. (Both
+        // scans' conditions over their own rows, and the clauses of the group.)
+        let inside = |q: Expr| if passed { crate::sql::binder::optimize::enclosed(q) } else { q };
+        let conditions = |s: &ScanPlan| {
             let mut v = Vec::new();
             if let Some(f) = &s.filter {
                 conjuncts(f.clone(), &mut v);
             }
-            v.into_iter()
-                .map(|q| q.shift_cols(off as isize))
-                .collect::<Vec<_>>()
+            v
         };
+        let rq: Vec<Expr> = conditions(rs).into_iter().map(inside).collect();
+        let kq = conditions(ks);
+        let clauses: Vec<std::borrow::Cow<Expr>> = clauses
+            .iter()
+            .filter(|(_, outer)| !outer)
+            .map(|(e, _)| if passed { std::borrow::Cow::Owned(inside(e.clone())) } else { std::borrow::Cow::Borrowed(e) })
+            .collect();
+        let at = |v: &[Expr], off: usize| v.iter().map(|q| q.clone().shift_cols(off as isize)).collect::<Vec<_>>();
         // Equivalence classes (their members in the order they came in) of the
         // equalities: the removed scan's own, the join's, the kept scan's own. (Not an outer
         // join's ON clauses: they don't equate the columns of its sides' rows, which
         // `t7 CROSS JOIN t8 LEFT JOIN t9 ON t8.id = t9.a AND t7.id = t9.a` keeps unequal.)
         // (The members read where they are: no clause is copied to look at it.)
         let mut ecs: Vec<Vec<&Expr>> = Vec::new();
-        let (rf, kf) = (filter(rs, ro), filter(ks, ko));
+        let (rf, kf) = (at(&rq, ro), at(&kq, ko));
         let quals = rf
             .iter()
-            .chain(clauses.iter().filter(|(_, outer)| !outer).map(|(e, _)| e))
+            .chain(clauses.iter().map(|e| &**e))
             .chain(kf.iter());
         for q in quals {
             let Some((a, b)) = equality(q) else { continue };
@@ -688,14 +698,12 @@ impl Planner<'_, '_> {
             return false;
         }
         // The kept scan's restrictions count as well, when the removed one has them too.
-        let (rq, kq) = (filter(rs, 0), filter(ks, 0));
         for q in &kq {
             restrictions(q, &mut cands);
         }
         let Some(extra) = unique_index_ext(self.ctx, &ks.table, &cands) else {
             return false;
         };
-        let rq: Vec<Expr> = if passed { rq.into_iter().map(crate::sql::binder::optimize::enclosed).collect() } else { rq };
         extra.iter().all(|q| rq.iter().any(|x| same_qual(x, q)))
     }
 

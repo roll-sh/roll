@@ -49,5 +49,18 @@ SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_n n JOIN LATERAL (SELECT q.id i, q.s
 SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_n n JOIN LATERAL (SELECT q.id i, q.s, e.x FROM rn_m m JOIN LATERAL (SELECT * FROM rn_k e WHERE e.id = m.id AND e.s = n.y AND (SELECT count(*) FROM rn_m b WHERE b.id <> e.id AND b.z <= n.y + 5) > 0) e ON true JOIN rn_k q ON q.id = e.id AND q.s = n.y) l ON true) z ORDER BY 1, 2, 3, 4, 5;
 SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_n n JOIN LATERAL (SELECT q.id i, q.s, m.z FROM rn_k q RIGHT JOIN rn_m m ON m.id = q.id WHERE EXISTS (SELECT 1 FROM rn_m WHERE 99 > n.x) AND q.s = n.x AND EXISTS (SELECT 1 FROM rn_k e WHERE e.id = q.id AND e.s = m.z AND 10 <= q.x + 99 AND (SELECT count(*) FROM rn_m b WHERE b.id <> e.id) > 0)) l ON true) z ORDER BY 1, 2, 3, 4, 5;
 SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_n n JOIN LATERAL (SELECT q.id i, q.s, m.z FROM rn_k q RIGHT JOIN rn_m m ON m.id = q.id WHERE EXISTS (SELECT 1 FROM rn_m WHERE 99 > n.x) AND q.s = n.y AND EXISTS (SELECT 1 FROM rn_k e WHERE e.id = q.id AND e.s = m.z AND 10 <= q.x + 99 AND (SELECT count(*) FROM rn_m b WHERE b.id <> e.id) > 0)) l ON true) z ORDER BY 1, 2, 3, 4, 5;
-DROP TABLE rn_n, rn_b, rn_r, rn_m, rn_k;
+-- The same where the key's second column is compared with an expression over the scan's own row and one of the row around: equal as text,
+-- they made one class of the two scans' columns.
+CREATE TABLE rn_w (id int, s int, x int, w int, PRIMARY KEY (id, s));
+INSERT INTO rn_w SELECT i, j, i + j, i + 2 FROM generate_series(1, 4) i, generate_series(1, 4) j;
+CREATE TABLE rn_c (id int PRIMARY KEY, z int);
+INSERT INTO rn_c SELECT i, i FROM generate_series(1, 4) i;
+CREATE TABLE rn_v (x int, y int);
+INSERT INTO rn_v VALUES (1, 2), (2, 2), (3, 1), (2, 3);
+ANALYZE rn_w, rn_c, rn_v;
+SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_v n JOIN LATERAL (SELECT e.id, e.s, q.s qs, m.id mid FROM rn_c m JOIN LATERAL (SELECT * FROM rn_w e WHERE e.id = m.id AND e.s = e.w - n.x AND (SELECT count(*) FROM rn_c b WHERE b.id <> e.id AND b.z <= n.y + 5) > 0) e ON true JOIN rn_c m2 ON m2.id = e.s JOIN rn_w q ON q.id = e.id AND q.s = e.w - n.y) l ON true ORDER BY 1, 2, 3, 4, 5, 6) z ORDER BY 1, 2, 3, 4, 5, 6;
+SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_v n JOIN LATERAL (SELECT e.id, e.s, q.s qs, m.id mid FROM rn_c m2, rn_c m JOIN LATERAL (SELECT * FROM rn_w e WHERE e.id = m.id AND e.s = e.w - n.x AND (SELECT count(*) FROM rn_c b WHERE b.id <> e.id AND b.z <= n.y + 5) > 0) e ON true JOIN rn_w q ON q.id = e.id AND q.s = e.w - n.y WHERE e.s = m2.id) l ON true ORDER BY 1, 2, 3, 4, 5, 6) z ORDER BY 1, 2, 3, 4, 5, 6;
+SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_v n JOIN LATERAL (SELECT e.id, e.s, q.s qs, m.id mid FROM rn_c m JOIN LATERAL (SELECT * FROM rn_w e WHERE e.id = m.id AND e.w - n.x = e.s AND (SELECT count(*) FROM rn_c b WHERE b.id <> e.id AND b.z <= n.y + 5) > 0) e ON true JOIN rn_c m2 ON m2.id = e.s JOIN rn_w q ON q.id = e.id AND e.w - n.y = q.s) l ON true ORDER BY 1, 2, 3, 4, 5, 6) z ORDER BY 1, 2, 3, 4, 5, 6;
+SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_v n JOIN LATERAL (SELECT e.id, e.s, q.s qs, m.id mid FROM rn_c m JOIN LATERAL (SELECT * FROM rn_w e WHERE e.id = m.id AND e.s + n.x = e.w AND (SELECT count(*) FROM rn_c b WHERE b.id <> e.id AND b.z <= n.y + 5) > 0) e ON true JOIN rn_c m2 ON m2.id = e.s JOIN rn_w q ON q.id = e.id AND e.w = q.s + n.y) l ON true ORDER BY 1, 2, 3, 4, 5, 6) z ORDER BY 1, 2, 3, 4, 5, 6;
+DROP TABLE rn_n, rn_b, rn_r, rn_m, rn_k, rn_w, rn_c, rn_v;
 DROP FUNCTION rn_vf(int);

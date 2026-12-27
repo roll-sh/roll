@@ -530,7 +530,92 @@ x:int4 | y:int4 | i:int4 | s:int4 | z:int4
 3 | 2 | 9 | 2 | 1
 -- SELECT 22
 
-> DROP TABLE rn_n, rn_b, rn_r, rn_m, rn_k
+> CREATE TABLE rn_w (id int, s int, x int, w int, PRIMARY KEY (id, s))
+-- CREATE TABLE
+
+> INSERT INTO rn_w SELECT i, j, i + j, i + 2 FROM generate_series(1, 4) i, generate_series(1, 4) j
+-- INSERT 0 16
+
+> CREATE TABLE rn_c (id int PRIMARY KEY, z int)
+-- CREATE TABLE
+
+> INSERT INTO rn_c SELECT i, i FROM generate_series(1, 4) i
+-- INSERT 0 4
+
+> CREATE TABLE rn_v (x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO rn_v VALUES (1, 2), (2, 2), (3, 1), (2, 3)
+-- INSERT 0 4
+
+> ANALYZE rn_w, rn_c, rn_v
+-- ANALYZE
+
+> SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_v n JOIN LATERAL (SELECT e.id, e.s, q.s qs, m.id mid FROM rn_c m JOIN LATERAL (SELECT * FROM rn_w e WHERE e.id = m.id AND e.s = e.w - n.x AND (SELECT count(*) FROM rn_c b WHERE b.id <> e.id AND b.z <= n.y + 5) > 0) e ON true JOIN rn_c m2 ON m2.id = e.s JOIN rn_w q ON q.id = e.id AND q.s = e.w - n.y) l ON true ORDER BY 1, 2, 3, 4, 5, 6) z ORDER BY 1, 2, 3, 4, 5, 6
+x:int4 | y:int4 | id:int4 | s:int4 | qs:int4 | mid:int4
+1 | 2 | 1 | 2 | 1 | 1
+1 | 2 | 2 | 3 | 2 | 2
+1 | 2 | 3 | 4 | 3 | 3
+2 | 2 | 1 | 1 | 1 | 1
+2 | 2 | 2 | 2 | 2 | 2
+2 | 2 | 3 | 3 | 3 | 3
+2 | 2 | 4 | 4 | 4 | 4
+2 | 3 | 2 | 2 | 1 | 2
+2 | 3 | 3 | 3 | 2 | 3
+2 | 3 | 4 | 4 | 3 | 4
+3 | 1 | 2 | 1 | 3 | 2
+3 | 1 | 3 | 2 | 4 | 3
+-- SELECT 12
+
+> SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_v n JOIN LATERAL (SELECT e.id, e.s, q.s qs, m.id mid FROM rn_c m2, rn_c m JOIN LATERAL (SELECT * FROM rn_w e WHERE e.id = m.id AND e.s = e.w - n.x AND (SELECT count(*) FROM rn_c b WHERE b.id <> e.id AND b.z <= n.y + 5) > 0) e ON true JOIN rn_w q ON q.id = e.id AND q.s = e.w - n.y WHERE e.s = m2.id) l ON true ORDER BY 1, 2, 3, 4, 5, 6) z ORDER BY 1, 2, 3, 4, 5, 6
+x:int4 | y:int4 | id:int4 | s:int4 | qs:int4 | mid:int4
+1 | 2 | 1 | 2 | 1 | 1
+1 | 2 | 2 | 3 | 2 | 2
+1 | 2 | 3 | 4 | 3 | 3
+2 | 2 | 1 | 1 | 1 | 1
+2 | 2 | 2 | 2 | 2 | 2
+2 | 2 | 3 | 3 | 3 | 3
+2 | 2 | 4 | 4 | 4 | 4
+2 | 3 | 2 | 2 | 1 | 2
+2 | 3 | 3 | 3 | 2 | 3
+2 | 3 | 4 | 4 | 3 | 4
+3 | 1 | 2 | 1 | 3 | 2
+3 | 1 | 3 | 2 | 4 | 3
+-- SELECT 12
+
+> SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_v n JOIN LATERAL (SELECT e.id, e.s, q.s qs, m.id mid FROM rn_c m JOIN LATERAL (SELECT * FROM rn_w e WHERE e.id = m.id AND e.w - n.x = e.s AND (SELECT count(*) FROM rn_c b WHERE b.id <> e.id AND b.z <= n.y + 5) > 0) e ON true JOIN rn_c m2 ON m2.id = e.s JOIN rn_w q ON q.id = e.id AND e.w - n.y = q.s) l ON true ORDER BY 1, 2, 3, 4, 5, 6) z ORDER BY 1, 2, 3, 4, 5, 6
+x:int4 | y:int4 | id:int4 | s:int4 | qs:int4 | mid:int4
+1 | 2 | 1 | 2 | 1 | 1
+1 | 2 | 2 | 3 | 2 | 2
+1 | 2 | 3 | 4 | 3 | 3
+2 | 2 | 1 | 1 | 1 | 1
+2 | 2 | 2 | 2 | 2 | 2
+2 | 2 | 3 | 3 | 3 | 3
+2 | 2 | 4 | 4 | 4 | 4
+2 | 3 | 2 | 2 | 1 | 2
+2 | 3 | 3 | 3 | 2 | 3
+2 | 3 | 4 | 4 | 3 | 4
+3 | 1 | 2 | 1 | 3 | 2
+3 | 1 | 3 | 2 | 4 | 3
+-- SELECT 12
+
+> SELECT * FROM (SELECT n.x, n.y, l.* FROM rn_v n JOIN LATERAL (SELECT e.id, e.s, q.s qs, m.id mid FROM rn_c m JOIN LATERAL (SELECT * FROM rn_w e WHERE e.id = m.id AND e.s + n.x = e.w AND (SELECT count(*) FROM rn_c b WHERE b.id <> e.id AND b.z <= n.y + 5) > 0) e ON true JOIN rn_c m2 ON m2.id = e.s JOIN rn_w q ON q.id = e.id AND e.w = q.s + n.y) l ON true ORDER BY 1, 2, 3, 4, 5, 6) z ORDER BY 1, 2, 3, 4, 5, 6
+x:int4 | y:int4 | id:int4 | s:int4 | qs:int4 | mid:int4
+1 | 2 | 1 | 2 | 1 | 1
+1 | 2 | 2 | 3 | 2 | 2
+1 | 2 | 3 | 4 | 3 | 3
+2 | 2 | 1 | 1 | 1 | 1
+2 | 2 | 2 | 2 | 2 | 2
+2 | 2 | 3 | 3 | 3 | 3
+2 | 2 | 4 | 4 | 4 | 4
+2 | 3 | 2 | 2 | 1 | 2
+2 | 3 | 3 | 3 | 2 | 3
+2 | 3 | 4 | 4 | 3 | 4
+3 | 1 | 2 | 1 | 3 | 2
+3 | 1 | 3 | 2 | 4 | 3
+-- SELECT 12
+
+> DROP TABLE rn_n, rn_b, rn_r, rn_m, rn_k, rn_w, rn_c, rn_v
 -- DROP TABLE
 
 > DROP FUNCTION rn_vf(int)

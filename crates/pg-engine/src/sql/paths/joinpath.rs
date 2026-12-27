@@ -10695,9 +10695,13 @@ impl Planner<'_, '_> {
                     ],
                     rt.clone(),
                 );
-                // (Into a LATERAL item, which its join's values enclose.)
+                // (Into a LATERAL item, which its join's values enclose. Not met with a value of the queries
+                // around in it so far: checked builds tell of one.)
                 let q = match laterals.iter().any(|(li, _)| *li == l) {
-                    true => crate::sql::binder::optimize::enclosed(q),
+                    true => {
+                        debug_assert!(!q.has_outer_refs(), "a LATERAL item's equal members read a value of the queries around: {q:?}");
+                        crate::sql::binder::optimize::enclosed(q)
+                    }
                     false => q,
                 };
                 // (Unless the item has it already: a partition join's partitions, their
