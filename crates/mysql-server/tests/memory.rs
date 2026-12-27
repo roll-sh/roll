@@ -9,6 +9,7 @@ use mysql_proto::{Writer, cap};
 use futures::future::BoxFuture;
 use mysql_server::{Catalog, Config, Known, Node, Owner, Refused, Tenure};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -1044,6 +1045,41 @@ mod turns {
                 assert!(p.first() == Some(&0), "{size} MB, with {} held: {:?}", memory.held(), error(&p));
             }
             until("nothing is held", || memory.held() < 1 << 20).await;
+        });
+    }
+
+    /// The same of the real engine: 150 connections that each send 1 MB of text, to be stored or to be looked at, where
+    /// a database has 96 MB. Packets wait for their turn, statements for their place, and nobody is refused.
+    #[test]
+    fn statements_of_many_connections_are_all_answered() {
+        alone(async {
+            let memory = Budget::new(bytes(96 << 20));
+            let addr = real(Config { memory: memory.clone(), turn: Duration::from_secs(25), sleep_after: Duration::from_secs(60), ..quick() }).await;
+            let mut c = Client::connect(addr, "app.my-1").await;
+            for sql in ["CREATE DATABASE d", "CREATE TABLE d.f (id INT AUTO_INCREMENT PRIMARY KEY, n INT, b LONGTEXT)"] {
+                c.query(sql).await.unwrap();
+            }
+            let began = std::time::Instant::now();
+            let all: Vec<_> = (0..150).map(|n| tokio::spawn(async move {
+                let text = char::from(b'a' + n % 26).to_string().repeat(1 << 20);
+                let mut c = Client::connect(addr, "app.my-1").await;
+                c.query(&if n % 2 == 0 { format!("INSERT INTO d.f (n, b) VALUES ({n}, '{text}')") } else { format!("SELECT LENGTH(CONCAT(UPPER('{text}'), {n}))") }).await
+            })).collect();
+            let (mut held, mut refused) = (0, BTreeMap::new());
+            while !all.iter().all(|t| t.is_finished()) {
+                held = held.max(memory.held());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for (n, t) in all.into_iter().enumerate() {
+                match t.await.unwrap() {
+                    Ok(said) if n % 2 == 0 => assert!(said.is_empty()),
+                    Ok(said) => assert_eq!(said, [((1 << 20) + n.to_string().len()).to_string()]),
+                    Err(e) => *refused.entry(e).or_insert(0) += 1,
+                }
+            }
+            println!("150 of 1 MB in 96 MB: {:.1?}, {} MB counted at most, refused: {refused:?}", began.elapsed(), held >> 20);
+            assert!(refused.is_empty(), "{refused:?}");
+            assert_eq!(c.query("SELECT COUNT(*), COUNT(DISTINCT n), MIN(LENGTH(b)) FROM d.f").await.unwrap(), ["75", "75", "1048576"]);
         });
     }
 
