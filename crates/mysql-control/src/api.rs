@@ -1,7 +1,7 @@
 //! `/v1/mysql` (docs/mysql/http-api.md), beside what [`tenant_control::api::routes`] serves.
 
 use crate::sql::{Answer, Params as SqlParams, Query, QueryBody, Rows, Statement, Value as Sql};
-use crate::users::{Access, MAX_USERS, NewUser, User, Users, no_such};
+use crate::users::{Access, Login, MAX_USERS, NewUser, User, Users, no_such};
 use crate::{Address, Mysql, SCHEMA, USER};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
