@@ -13,6 +13,11 @@ pub const IMAGES: [(u32, &str); 3] = [
 pub struct Config {
     /// Root for state (`state.db`), the local data cache and the WAL spool.
     pub home: PathBuf,
+    /// Where the catalog is: the system database, shared by a cluster's nodes. `None`: `state.db`
+    /// under `home`.
+    pub database: Option<(code_sql::Target, code_sql::PgOptions)>,
+    /// Only roll's admins may make projects: a product being tried out, before it's everyone's.
+    pub trial: bool,
     /// Computes run this `roll-engine` (`crates/pg-engine`), a process each on this node, with
     /// their data in `storage` ([`crate::engine`]). `None`: PostgreSQL in Docker, from `image`.
     pub engine: Option<PathBuf>,
@@ -119,6 +124,8 @@ impl Config {
         Self {
             storage: StorageConfig::Local(home.join("objects")),
             home,
+            database: None,
+            trial: false,
             engine: None,
             image: String::new(),
             learn_answers_at_start: true,

@@ -26,6 +26,8 @@ const TICK: Duration = Duration::from_secs(5);
 const STORAGE_EVERY: u32 = 12;
 const MAINTENANCE_EVERY: u32 = 12;
 const GC_EVERY: u32 = 720;
+/// How often an engine's storage is measured: a branch that runs is listed each time.
+const ENGINE_STORAGE_EVERY: u32 = 720;
 
 pub fn next_step(cu: f64, up: bool, min: f64, max: f64) -> f64 {
     let next = if up {
@@ -37,7 +39,8 @@ pub fn next_step(cu: f64, up: bool, min: f64, max: f64) -> f64 {
 }
 
 /// Bring the store in line with what is actually running (after a daemon restart),
-/// and re-attach safekeepers to primaries that kept running.
+/// and re-attach safekeepers to primaries that kept running. Not on a cluster's node: what the
+/// store says runs elsewhere (`crate::cluster`).
 pub async fn recover(control: &Arc<Control>) -> anyhow::Result<()> {
     for ep in control.store.all_endpoints()? {
         let running = control.driver.running(&ep.id, control.config.pooler.is_some()).await;
@@ -70,6 +73,7 @@ pub async fn run(control: Arc<Control>) {
     let mut low: HashMap<String, u32> = HashMap::new();
     let mut tick = 0u32;
     let mut interval = tokio::time::interval(TICK);
+    let storage_every = if control.driver.engine().is_some() { ENGINE_STORAGE_EVERY } else { STORAGE_EVERY };
     loop {
         interval.tick().await;
         if let Err(e) = scale(&control, &mut low).await {
@@ -84,7 +88,12 @@ pub async fn run(control: Arc<Control>) {
                 }
             });
         }
-        if tick.is_multiple_of(STORAGE_EVERY)
+        if tick.is_multiple_of(MAINTENANCE_EVERY)
+            && let Err(e) = control.adopt_strays().await
+        {
+            warn!(error = %e, "looking for projects whose node is gone failed");
+        }
+        if tick.is_multiple_of(storage_every)
             && let Err(e) = meter_storage(&control).await
         {
             warn!(error = %e, "storage metering failed");
@@ -95,7 +104,7 @@ pub async fn run(control: Arc<Control>) {
 
 pub async fn scale(control: &Arc<Control>, low: &mut HashMap<String, u32>) -> anyhow::Result<()> {
     control.settle_ended().await?;
-    let endpoints = control.store.all_endpoints()?;
+    let endpoints = control.local_endpoints()?;
     let running: Vec<_> = endpoints.iter().filter(|e| e.state == EndpointState::Running).collect();
 
     // Scale to zero.
@@ -118,7 +127,7 @@ pub async fn scale(control: &Arc<Control>, low: &mut HashMap<String, u32>) -> an
         return Ok(());
     }
     let usage = control.driver.cpu_usage().await?;
-    for ep in control.store.all_endpoints()?.iter().filter(|e| e.state == EndpointState::Running) {
+    for ep in control.local_endpoints()?.iter().filter(|e| e.state == EndpointState::Running) {
         let Some(cores) = usage.get(&ep.id) else { continue };
         let cpu = cores / ep.cu;
         let mem = match control.driver.memory_in_use(&ep.id).await {
@@ -222,6 +231,9 @@ pub async fn maintenance(control: &Arc<Control>, gc: bool) -> anyhow::Result<()>
 }
 
 pub async fn meter_storage(control: &Arc<Control>) -> anyhow::Result<()> {
+    if !control.singleton("pg:storage").await {
+        return Ok(());
+    }
     for branch in control.store.all_branches()? {
         let mut local = 0;
         if branch.local_state == LocalState::Local && control.driver.engine().is_none() {

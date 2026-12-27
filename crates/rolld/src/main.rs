@@ -101,6 +101,15 @@ struct Args {
     /// branch's own role and the proxy refuses the superuser's logins.
     #[arg(long, env = "ROLL_POSTGRES_TENANT_SUPERUSER", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
     postgres_tenant_superuser: Option<bool>,
+    /// Run Postgres on roll's own engine: the path of a built `roll-engine` (`crates/pg-engine`).
+    /// Each compute is a process of this node, with its data in object storage; without it,
+    /// computes are PostgreSQL in Docker. A cluster needs it.
+    #[arg(long, env = "ROLL_PG_ENGINE")]
+    pg_engine: Option<PathBuf>,
+    /// Postgres is being tried out: only roll's admins may make projects, and the dashboard shows
+    /// it to nobody else.
+    #[arg(long, env = "ROLL_PG_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
+    pg_trial: bool,
     /// The IPv4 range Postgres projects' networks take a /26 each from (1,024 projects in a /16).
     /// It must be one the host doesn't route (docs/cloud/README.md, "Postgres computes' networks").
     #[arg(long, env = "ROLL_PG_COMPUTE_NETWORKS", default_value = "10.251.0.0/16")]
@@ -636,6 +645,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     };
     if let Some(r) = &redis {
         r.join(&cluster);
+    }
+    if let Some(p) = &postgres {
+        p.join(&cluster)?;
     }
     // roll nosql: same object storage; in a cluster its databases follow their leases.
     let nosql = match on.on(Product::Nosql) {
@@ -1449,7 +1461,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // 404 without CORS reads in a browser as rolld being unreachable.
     let router = router.fallback(|| async { axum::http::StatusCode::NOT_FOUND });
     let router = on
-        .info_route(cluster.node_id().to_string())
+        .info_route(cluster.node_id().to_string(), args.pg_trial.then_some(Product::Postgres))
         .merge(on.off_routes())
         .merge(roll_access::oauth::public_router(access.clone()))
         .merge(auth.gate("api", router));
@@ -1700,7 +1712,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                     }
                 };
                 let (finished, (), ()) = tokio::join!(finish_requests(api, &close, grace), close_clients, finish_storage);
-                if postgres.is_some() {
+                if postgres.as_ref().is_some_and(|p| p.control.driver.engine().is_none()) {
                     info!("computes keep running and are adopted on next start");
                 }
                 (Some(asked), finished.map_err(anyhow::Error::from))
@@ -1729,6 +1741,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let control = n.control.clone();
         again.push(("nosql", async move { control.storage.shipper.flush().await }.boxed()));
         flushes.push(("nosql", async move { n.shutdown().await }.boxed()));
+    }
+    if let Some(p) = postgres {
+        // (Computes in Docker outlive this process; an engine's don't.)
+        flushes.push(("postgres", async move { p.control.stop_engines().await }.map(Ok).boxed()));
     }
     if let Some(s) = streams {
         flushes.push(("streams", async move { s.broker.sync_all().await }.map(Ok).boxed()));
@@ -1778,6 +1794,28 @@ struct Postgres {
     proxy: std::sync::Arc<Proxy<pg_control::control::ProxyRouter>>,
 }
 
+impl Postgres {
+    /// Run projects while this node holds their leases (a cluster node; nothing on the memory
+    /// backend, which owns everything).
+    fn join(&self, cluster: &std::sync::Arc<roll_cluster::Cluster>) -> anyhow::Result<()> {
+        if cluster.backend_name() == "memory" {
+            return Ok(());
+        }
+        let signer = roll_edge::splice::Signer::new(&String::from_utf8_lossy(&cluster.config().secret))?;
+        self.control.join(
+            cluster.clone(),
+            std::sync::Arc::new(move |to: pg_control::cluster::HopTo| {
+                let signer = signer.clone();
+                Box::pin(async move {
+                    let hop = roll_edge::splice::Hop { product: pg_control::cluster::PRODUCT.into(), tenant: to.host, client: to.client, sni: None, login: None, hops: 0 };
+                    let io = roll_edge::splice::connect(&to.node, &signer, &hop).await?;
+                    Ok(Box::new(io) as Box<dyn pg_proxy::Io>)
+                })
+            }),
+        )
+    }
+}
+
 async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageConfig) -> anyhow::Result<Postgres> {
     let mut config = Config::local(home.to_path_buf());
     config.public_host = args.public_host.clone();
@@ -1790,6 +1828,17 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
         false => String::new(),
     });
     config.storage = storage.clone();
+    config.engine = args.pg_engine.clone().filter(|p| !p.as_os_str().is_empty());
+    config.trial = args.pg_trial;
+    let clustered = redis::Redis::clustered(args);
+    if clustered {
+        anyhow::ensure!(config.engine.is_some(), "Postgres in a cluster needs roll's engine (ROLL_PG_ENGINE): Docker's PostgreSQL keeps its data on one node");
+        anyhow::ensure!(matches!(storage, StorageConfig::S3 { .. }), "Postgres in a cluster needs S3 (--s3-bucket): the other nodes can't read a local directory");
+        let url = args.code.cluster.system_database.clone().or_else(|| args.code.code_database.clone()).filter(|u| !u.is_empty());
+        let url = url.ok_or_else(|| anyhow::anyhow!("Postgres in a cluster needs the system database (ROLL_SYSTEM_DATABASE): every node must see the same catalog"))?;
+        let options = code_sql::PgOptions { max_connections: args.db_budget()?.postgres, ca: args.code.code_db_ca.clone(), ..Default::default() };
+        config.database = Some((code_sql::Target::Postgres { url, schema: pg_control::store::PG_SCHEMA.into() }, options));
+    }
     config.tenant_superuser = args.postgres_tenant_superuser.unwrap_or_else(|| !auth::edge());
     config.compute_networks = args.pg_compute_networks;
     config.learn_answers_at_start = args.pg_learn_at_start;
@@ -1806,7 +1855,9 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     }
     let control = Control::new(config).await?;
     info!(storage = %control.objects.description, "durable storage");
-    reconciler::recover(&control).await?;
+    if !clustered {
+        reconciler::recover(&control).await?;
+    }
     let proxy = std::sync::Arc::new(Proxy::new(api::proxy_router(control.clone()), ProxyConfig { listen: args.proxy, default_endpoint: args.default_endpoint.clone() }));
     Ok(Postgres { control, proxy })
 }

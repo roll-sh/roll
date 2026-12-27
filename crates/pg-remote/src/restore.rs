@@ -71,12 +71,11 @@ impl Loaded {
         let checkpoints = numbered(objects, prefix, "ckpt").await?;
         // From the newest checkpoint that counts; else from the log's start.
         for (base, key) in checkpoints.iter().rev().map(|(n, k)| (*n, Some(k))).chain([(0, None)]) {
-            let after: Vec<(u64, String)> = log.iter().filter(|(n, _)| *n > base).cloned().collect();
-            for (i, (n, _)) in after.iter().enumerate() {
-                ensure!(*n == base + 1 + i as u64, "{prefix}: record {} of the log is missing", base + 1 + i as u64);
-            }
-            let mut records: Vec<(u64, Record)> = futures::stream::iter(after)
-                .map(|(n, key)| async move { anyhow::Ok((n, fetch(objects, &key).await?)) })
+            // Up to the last one listed, each by its number: a listing isn't one moment's, so
+            // while the owner before goes on writing it can have a record and not one before it.
+            let last = log.last().map_or(base, |(n, _)| *n);
+            let mut records: Vec<(u64, Record)> = futures::stream::iter(base + 1..=last)
+                .map(|n| async move { anyhow::Ok((n, fetch(objects, &log_key(prefix, n)).await?)) })
                 .buffered(RECORDS)
                 .try_collect()
                 .await?;

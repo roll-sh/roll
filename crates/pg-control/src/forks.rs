@@ -115,14 +115,21 @@ impl Control {
     /// connection starts them.
     pub(crate) async fn settle_ended(&self) -> Result<()> {
         let Some(engine) = self.driver.engine() else { return Ok(()) };
-        for ep in self.store.all_endpoints()?.into_iter().filter(|e| e.state == EndpointState::Running && engine.ports(&e.id).is_none()) {
-            let lock = self.lock(&ep.id);
-            let _held = lock.lock().await;
-            if engine.ports(&ep.id).is_none() && self.store.endpoint(&ep.id)?.is_some_and(|e| e.state == EndpointState::Running) {
-                warn!(endpoint = %ep.id, "its engine ended by itself");
-                self.store.set_endpoint_state(&ep.id, EndpointState::Suspended, None)?;
-                self.store.close_segment(&ep.id)?;
-            }
+        for ep in self.local_endpoints()?.into_iter().filter(|e| e.state == EndpointState::Running && engine.ports(&e.id).is_none()) {
+            self.settle_one(&ep.id).await?;
+        }
+        Ok(())
+    }
+
+    /// `endpoint` isn't running, if this node's engine doesn't run it.
+    pub(crate) async fn settle_one(&self, endpoint_id: &str) -> Result<()> {
+        let Some(engine) = self.driver.engine() else { return Ok(()) };
+        let lock = self.lock(endpoint_id);
+        let _held = lock.lock().await;
+        if engine.ports(endpoint_id).is_none() && self.store.endpoint(endpoint_id)?.is_some_and(|e| e.state != EndpointState::Suspended) {
+            warn!(endpoint = endpoint_id, "its engine ended by itself");
+            self.store.set_endpoint_state(endpoint_id, EndpointState::Suspended, None)?;
+            self.store.close_segment(endpoint_id)?;
         }
         Ok(())
     }

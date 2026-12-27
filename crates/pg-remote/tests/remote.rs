@@ -1,6 +1,7 @@
 //! A made-up engine over the socket, with real files: what it was told is safe must be there for
 //! the next owner, whatever happened to this one.
 
+use futures::StreamExt;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
 use object_store::{
@@ -32,6 +33,8 @@ struct Flaky {
     /// Writes of checkpoints wait while this is set.
     hold_checkpoints: AtomicBool,
     down: AtomicBool,
+    /// Listings leave out the record before the last, as one taken while they were written may.
+    torn_lists: AtomicBool,
 }
 
 impl std::fmt::Display for Flaky {
@@ -68,7 +71,18 @@ impl ObjectStore for Flaky {
         self.inner.delete_stream(at)
     }
     fn list(&self, prefix: Option<&ObjPath>) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let all = self.inner.list(prefix);
+        if !self.torn_lists.load(Ordering::Relaxed) || prefix.is_none_or(|p| !p.as_ref().ends_with("log")) {
+            return all;
+        }
+        futures::stream::once(async move {
+            let mut all: Vec<_> = all.collect().await;
+            all.sort_by_key(|o| o.as_ref().map(|o| o.location.to_string()).ok());
+            drop(all.remove(all.len().saturating_sub(2)));
+            futures::stream::iter(all)
+        })
+        .flatten()
+        .boxed()
     }
     async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> object_store::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
@@ -351,6 +365,22 @@ async fn a_checkpoint_finished_after_a_takeover_does_not_count() {
     assert_eq!(std::fs::read(third.root.join("wal")).unwrap(), b"kept");
     assert!(third.root.join("other").exists());
     assert!(tokio::time::timeout(Duration::from_secs(5), old.remote.failed()).await.unwrap().contains("another server"));
+}
+
+/// A database is taken over while its owner still writes: the listing of its log can have a record
+/// and not the one before it, which is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_with_a_hole_is_no_hole_in_the_log() {
+    let bucket = Bucket::new();
+    let mut old = Engine::start(&bucket, options()).await;
+    old.create("wal");
+    for i in 0..5 {
+        old.write("wal", i, b"x");
+        old.sync("wal");
+    }
+    bucket.0.torn_lists.store(true, Ordering::Relaxed);
+    let new = Engine::start(&bucket, options()).await;
+    assert_eq!(std::fs::read(new.root.join("wal")).unwrap(), b"xxxxx");
 }
 
 /// Object storage gone for a moment holds a commit up; gone for good, it fails it and everything

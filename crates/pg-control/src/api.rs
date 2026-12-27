@@ -25,6 +25,7 @@ impl IntoResponse for ControlError {
             ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
             ControlError::Conflict(_) => StatusCode::CONFLICT,
             ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
+            ControlError::Elsewhere(_) => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(json!({ "error": self.to_string() }))).into_response()
@@ -57,7 +58,8 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/endpoints/{id}/query", post(query))
         .route("/v1/endpoints/{id}/extensions", post(create_extension))
         .route("/v1/endpoints/{id}/slow-queries", get(slow_queries))
-        .route("/v1/endpoints/{id}/activity", get(activity));
+        .route("/v1/endpoints/{id}/activity", get(activity))
+        .layer(axum::middleware::from_fn_with_state(control.clone(), crate::cluster::route));
     public.route("/internal/wal/{branch}/{file}", get(internal_wal)).with_state(control)
 }
 
@@ -181,6 +183,9 @@ struct CreateProject {
 }
 
 async fn create_project(State(c): State<AppState>, ext: axum::http::Extensions, Json(body): Json<CreateProject>) -> Result<Response, ControlError> {
+    if c.config.trial && person(&ext) {
+        return Err(ControlError::Forbidden("Postgres isn't available yet".into()));
+    }
     let project = c.create_project(&body.name, body.pg_version).await?;
     let password = project.password.clone();
     let su = superuser(&c, &ext);

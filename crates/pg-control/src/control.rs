@@ -37,6 +37,9 @@ pub enum ControlError {
     Conflict(String),
     #[error("{0}")]
     Forbidden(String),
+    /// Another node's to do, or nobody's right now ([`crate::cluster`]).
+    #[error("{0}")]
+    Elsewhere(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -79,6 +82,7 @@ pub struct Control {
     /// Whether a project is at home in a workspace project ([`Control::set_homed`]): there its
     /// owner role is a member's to hold, so the operator's SQL never runs as the superuser.
     homed: std::sync::OnceLock<HomedFn>,
+    pub(crate) fleet: crate::cluster::Fleet,
 }
 
 /// [`Control::set_homed`]'s answer: whether project `id` is at home in a workspace project (an
@@ -143,7 +147,10 @@ impl Control {
                 }
             };
         }
-        let store = Store::open(&config.home.join("state.db"))?;
+        let store = match &config.database {
+            Some((target, options)) => Store::open(target, options.clone())?,
+            None => Store::on(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(config.home.join("state.db")), "postgres")?)?,
+        };
         // (An engine's commits are only as safe as a write to a local directory here is.)
         let objects = match config.engine {
             Some(_) => Objects::new_durable(&config.storage)?,
@@ -159,6 +166,7 @@ impl Control {
             image_pools: Mutex::default(),
             sizes: Mutex::default(),
             homed: std::sync::OnceLock::new(),
+            fleet: Default::default(),
             config,
             store,
             driver,
@@ -423,6 +431,7 @@ impl Control {
 
     /// Ensure the endpoint's compute is running and return its address.
     pub async fn ensure_running(self: &Arc<Self>, endpoint_id: &str) -> Result<SocketAddr> {
+        let held = self.hold(&self.endpoint_or_404(endpoint_id)?.project_id).await?;
         let lock = self.lock(endpoint_id);
         let _held = lock.lock().await;
         let ep = self.endpoint_or_404(endpoint_id)?;
@@ -520,6 +529,12 @@ impl Control {
         match result {
             Ok((ports, cu)) => {
                 let port = ports.direct;
+                if let Some(guard) = held {
+                    self.reside(&ep.project_id, endpoint_id, guard);
+                    if !self.runs(&ep.project_id) {
+                        return Err(ControlError::Elsewhere(format!("project {} moved to another node meanwhile; try again", ep.project_id)));
+                    }
+                }
                 self.store.set_endpoint_state(endpoint_id, EndpointState::Running, Some(ports))?;
                 self.store.set_endpoint_cu(endpoint_id, cu)?;
                 self.store.open_segment(endpoint_id, &ep.project_id, cu)?;
@@ -557,6 +572,19 @@ impl Control {
         self.store.close_segment(endpoint_id)?;
         info!(endpoint = endpoint_id, "compute suspended");
         Ok(())
+    }
+
+    /// Stop every engine of this node, whole: it's going away.
+    pub async fn stop_engines(&self) {
+        let Some(engine) = self.driver.engine() else { return };
+        for ep in self.local_endpoints().unwrap_or_default() {
+            if engine.ports(&ep.id).is_some()
+                && let Err(e) = self.suspend(&ep.id).await
+            {
+                warn!(endpoint = %ep.id, error = %e, "stopping a compute failed");
+            }
+        }
+        engine.stop_all().await;
     }
 
     /// Live resize of a running compute (autoscaler and API): CPU and memory, no restart.
@@ -624,7 +652,7 @@ impl Control {
             return Err(ControlError::Invalid(format!("pg_version must be one of {:?}", self.versions())));
         }
         let project = Project {
-            id: new_id("prj"),
+            id: self.new_project_id(),
             name: name.into(),
             pg_version,
             region: "local".into(),
@@ -840,6 +868,7 @@ impl Control {
         }
         self.store.delete_project(project_id)?;
         self.driver.drop_network(project_id).await;
+        self.retire(project_id);
         Ok(())
     }
 
@@ -1952,6 +1981,14 @@ pub struct QueryOutput {
 pub struct ProxyRouter(pub Arc<Control>);
 
 impl Router for ProxyRouter {
+    async fn locate(&self, endpoint: &str, host: &str, peer: Option<SocketAddr>, spliced: bool) -> pg_proxy::Located {
+        self.0.locate(endpoint, host, peer, spliced).await
+    }
+
+    async fn others(&self) -> Vec<Box<dyn pg_proxy::Io>> {
+        self.0.others().await
+    }
+
     async fn wake(&self, endpoint: &str, path: Path) -> std::result::Result<SocketAddr, RouteError> {
         let woken = match path {
             Path::Direct => self.0.ensure_running(endpoint).await.map(Some),

@@ -16,7 +16,7 @@ bytes.workspace = true
 hex.workspace = true
 pg-proxy.workspace = true
 postgres-protocol.workspace = true
-rusqlite.workspace = true
+code-sql.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -29,6 +29,7 @@ libc.workspace = true
 pg-remote.workspace = true
 pg-storage.workspace = true
 roll-auth.workspace = true
+roll-cluster.workspace = true
 url.workspace = true
 tracing.workspace = true
 
