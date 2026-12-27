@@ -2509,7 +2509,50 @@ impl<'a> ExecCtx<'a> {
         crate::stack::guard(|| self.eval_subquery_here(s, row))
     }
 
+    /// What `s` does when it is one call of a PL/pgSQL function in an expression, over its parameters as they are and once for each
+    /// evaluation (`Binder::scalar_fn_body`): the function, how many of the parameters are its arguments, the call's
+    /// collation and the value made of its row. No plan has to
+    /// be opened for it. (Not one a scan or a gate keeps the value of, `subquery_rows_here`, nor under EXPLAIN ANALYZE.)
+    fn called_directly<'s>(&self, s: &'s Subquery) -> Option<(&'s Arc<crate::catalog::Function>, usize, Option<&'s str>, &'s Expr)> {
+        use crate::sql::plan::CallRow;
+        let volatility = s.func?;
+        let Plan::Project { input, exprs } = &*s.plan else { return None };
+        let call = match &**input {
+            Plan::Limit { input, limit: Some(Expr::Const(Value::Int8(1), _)), offset: None, .. } => &**input,
+            call => call,
+        };
+        let (Plan::PlCall { func, args, coll, scan: false, row: CallRow::Columns | CallRow::OrNone, .. }, [value]) = (call, &exprs[..]) else { return None };
+        // (An IMMUTABLE call over constants has one value, a STABLE one a scan bound that one.)
+        let anew = match volatility {
+            'v' => args.len() <= s.params.len(),
+            _ => args.len() == s.params.len() && s.params.iter().any(|p| !matches!(p, Expr::Const(..))) && !(volatility == 's' && self.bound_calls.borrow().contains_key(&s.id)),
+        };
+        let direct = anew
+            && !func.returns_set
+            && func.language == "plpgsql"
+            && args.iter().enumerate().all(|(i, a)| matches!(a, Expr::Outer(1, k, _) if *k == i))
+            && s.call.as_ref().is_none_or(|c| c.gates.get().is_none() && c.pgss.is_none())
+            && !self.instrumented();
+        direct.then_some((func, args.len(), coll.as_deref(), value))
+    }
+
     fn eval_subquery_here(&self, s: &Subquery, row: &[Value]) -> Result<Value> {
+        if s.kind == SubqueryKind::Scalar
+            && let Some((func, nargs, coll, value)) = self.called_directly(s)
+        {
+            let mut args = eval_all(&s.params, row, self)?;
+            args.truncate(nargs);
+            // (No row and an empty one are a NULL result.)
+            let rows = match func.strict && args.iter().any(Value::is_null) {
+                true => Vec::new(),
+                false => crate::stack::guard(|| crate::plpgsql::call_function_coll(self, func, args, coll))?,
+            };
+            return match (rows.into_iter().next().filter(|r| !r.is_empty()), value) {
+                (None, _) => Ok(Value::Null),
+                (Some(mut r), Expr::Col(0, _)) => Ok(r.swap_remove(0)),
+                (Some(r), value) => eval(value, &r, self),
+            };
+        }
         match s.kind {
             SubqueryKind::Scalar => {
                 let hashed = if !s.params.is_empty() && !self.instrumented() {
