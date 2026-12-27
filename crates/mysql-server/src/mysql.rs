@@ -195,6 +195,7 @@ impl engine::Session for Session {
         let seconds = |name, otherwise| Duration::from_secs(self.number(name).unwrap_or(otherwise));
         Settings {
             wait_timeout: seconds("wait_timeout", 28_800),
+            net_read_timeout: seconds("net_read_timeout", 30),
             net_write_timeout: seconds("net_write_timeout", 60),
             max_allowed_packet: self.number("max_allowed_packet").unwrap_or(64 << 20) as usize,
             status: bits(self.0.status()),
