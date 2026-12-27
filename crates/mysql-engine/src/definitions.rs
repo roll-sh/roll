@@ -285,7 +285,7 @@ impl Session {
             return Ok(0);
         }
         let now_ms = now_micros() / 1000;
-        let mut table = match &like {
+        let table = match &like {
             Some(n) => {
                 let t = match self.temporary.table(n) {
                     Some(t) => t.clone(),

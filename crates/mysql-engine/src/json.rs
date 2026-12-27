@@ -141,7 +141,7 @@ fn rows(path: &Path, columns: &[JsonColumn], doc: &Json, base: &Row, out: &mut V
         let before = out.len();
         for c in columns {
             if let JsonColumn::Nested(p, inner) = c {
-                rows(p, inner, at, &row, out, env, charge)?;
+                crate::walk::deeper(|| rows(p, inner, at, &row, out, env, charge))?;
             }
         }
         if out.len() == before {
