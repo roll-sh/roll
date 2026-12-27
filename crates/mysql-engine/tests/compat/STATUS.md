@@ -120,7 +120,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'spatial types' | basic/defaults: `CREATE TABLE types (a INTEGER(11), b INT(5) ZEROFILL, c REAL, d NUMERIC, e DOUBLE PRECISION, f BOOL, g CHAR, h` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'the table mysql.nope' | txn/locks: `SELECT * FROM mysql.nope` |
 | 0 | 1 | 1 | 1265 01000 Data truncated for column '…' at row 2 | types/strict: `INSERT INTO s (ts) VALUES ('2024-01-01 10:20:30.4567'), ('2024-01-01T10:20:30Z')` |
-| 0 | 1 | 1 | 1406 22001 Data too long for column '…' at row 1 | ddl/alter: `ALTER TABLE t CHANGE b bb VARCHAR(2)` |
 | 0 | 1 | 1 | 1539 HY000 Unknown event '…' | ddl/programs: `DROP EVENT e` |
 | 0 | 1 | 1 | 3143 42000 Invalid JSON path expression. The error is around character position 0. | types/json: `SELECT JSON_EXTRACT('{"a":1}', 'a')` |
 | 0 | 1 | 1 | 3667 42000 Every table function must have an alias. | types/json_table: `SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$'))` |
@@ -153,7 +152,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: length of var_string, no no_default_value, type long is longlong | meta/show: `SHOW CHARACTER SET LIKE 'utf8%'` |
 | 0 | 1 | 1 | column definitions: length of var_string, table | query/joins: `SELECT * FROM a, LATERAL (SELECT y FROM b WHERE b.a_id = a.id ORDER BY y DESC LIMIT 1) l` |
 | 0 | 1 | 1 | column definitions: no binary | types/json_table: `SELECT JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY)` |
-| 0 | 1 | 1 | column definitions: no not_null | basic/prepared: `SELECT 'a' \|\| 'b'` |
 | 0 | 1 | 1 | column definitions: type long is longlong, type long_blob is blob | ddl/handlers: `CALL diag()` |
 | 0 | 1 | 1 | column definitions: type long_blob is null | basic/prepared: `SELECT @a, @b, @c, @nope, @n := @n + 1` |
 | 0 | 1 | 1 | column definitions: type longlong is long | basic/prepared: `SELECT @a := id FROM t ORDER BY id` |
@@ -167,7 +165,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2783 of 2870 answers right (371 of them with other column definitions). Areas: 2111 of 2189 answers right (165 of them with other column definitions).
+Applications: 2783 of 2870 answers right (371 of them with other column definitions). Areas: 2112 of 2189 answers right (164 of them with other column definitions).
 
 ### The programs themselves, on roll mysql
 
@@ -240,11 +238,11 @@ Not to be compared with the runs before, whose queries were others: 238 of 6,647
 | basic/auto_increment | 40 | 40 | 0 |
 | basic/defaults | 37 | 40 | 1 |
 | basic/keys | 28 | 29 | 1 |
-| basic/prepared | 34 | 38 | 5 |
+| basic/prepared | 34 | 38 | 4 |
 | basic/tables | 49 | 49 | 1 |
 | basic/temporary | 44 | 47 | 3 |
 | basic/writes | 46 | 50 | 0 |
-| ddl/alter | 30 | 32 | 0 |
+| ddl/alter | 31 | 32 | 0 |
 | ddl/foreign_keys | 34 | 34 | 0 |
 | ddl/fulltext | 27 | 30 | 1 |
 | ddl/handlers | 81 | 81 | 5 |
