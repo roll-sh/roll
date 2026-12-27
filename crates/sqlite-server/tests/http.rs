@@ -162,6 +162,7 @@ async fn a_client_that_pauses_goes_on() {
         left(&["SAVEPOINT a"]).await,
         left(&["PRAGMA foreign_keys = OFF"]).await,
         left(&["PRAGMA case_sensitive_like(1)", "SELECT 1"]).await,
+        left(&["PRAGMA auto_vacuum = FULL"]).await,
         left(&["CREATE TEMP TABLE mine(n)"]).await,
         left(&["CREATE TEMP VIEW mine AS SELECT 1"]).await,
         left(&["CREATE TEMP TRIGGER mine AFTER INSERT ON t BEGIN SELECT 1; END"]).await,
@@ -207,6 +208,34 @@ async fn a_socket_that_pauses_goes_on() {
         }
     }
     assert_eq!(query(at, json!({ "sql": "SELECT count(*) FROM t" })).await[0]["rows"], json!([[2]]));
+}
+
+/// A baton that was used is worth a stream beside the one it was, which keeps its transaction. One from within a transaction, and
+/// what nobody was given, is worth nothing.
+#[tokio::test]
+async fn an_old_or_made_up_baton_reaches_no_stream() {
+    let (node, at) = start(|_| {}).await;
+    let first = pipeline(at, &J::Null, json!([execute("CREATE TABLE t(n)")])).await;
+    let second = pipeline(at, &first["baton"], json!([execute("BEGIN"), execute("INSERT INTO t VALUES (1)")])).await;
+    let a = pipeline(at, &first["baton"], json!([execute("SELECT count(*) FROM t"), execute("ROLLBACK")])).await;
+    assert_eq!((&a["results"][0]["response"]["result"]["rows"][0][0]["value"], &a["results"][1]["type"]), (&json!("0"), &json!("error")));
+    let third = pipeline(at, &second["baton"], json!([execute("INSERT INTO t VALUES (2)")])).await;
+    let refused = async |token: &str, baton: &J| {
+        let (status, e) = post(at, "/v3/pipeline", token, json!({ "baton": baton, "requests": [execute("COMMIT")] })).await;
+        assert_eq!((status, &e["code"]), (400, &json!("STREAM_EXPIRED")), "{token} {baton}: {e}");
+    };
+    refused("full", &second["baton"]).await;
+    refused("other", &third["baton"]).await;
+    refused("reader", &third["baton"]).await;
+    for made_up in ["", ".", "x", "x.1.2", "x.1.2.3.4", "x.a.b.c", "x.1.2.99999999999999999999", "x.5.-3.7", "x.0.2.1", "x.0.0.9223372036854775807", "x.0.0.-9223372036854775808"] {
+        refused("full", &json!(made_up)).await;
+    }
+    pipeline(at, &third["baton"], json!([execute("COMMIT")])).await;
+    // (The largest that is one. What is written is counted all the same.)
+    let before = node.a.written.load(Relaxed);
+    pipeline(at, &json!("x.9223372036854775807.1.9007199254740991"), json!([execute("INSERT INTO t VALUES (3), (4)")])).await;
+    assert_eq!(node.a.written.load(Relaxed) - before, 2);
+    assert_eq!(query(at, json!({ "sql": "SELECT group_concat(n) FROM t" })).await[0]["rows"], json!([["1,2,3,4"]]));
 }
 
 #[tokio::test]
@@ -314,6 +343,30 @@ async fn ask(ws: &mut Socket, id: i32, request: J) -> J {
     let a = hear(ws).await;
     assert_eq!(a["request_id"], id, "{a}");
     a
+}
+
+/// What a batch read is told only under the lease it was read under, also if it broke off and its stream has no connection any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_breaks_off_is_not_told_after_a_move() {
+    let (node, at) = start(|c| c.answer_bytes = 64 << 10).await;
+    query(at, json!({ "sql": "CREATE TABLE t(n)" })).await;
+    let step = |sql: &str| json!({ "stmt": { "sql": sql } });
+    let slow = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 4000000) SELECT count(*) FROM s";
+    // It ends as it should, has more to say than there is room for, or loses its connection.
+    for (what, then) in [("whole", vec![]), ("too much", vec![step("SELECT 1"); 1000]), ("lost", vec![step("SELECT roll_probe('')")])] {
+        node.a.lease.store(1, Relaxed);
+        let batch = json!({ "type": "batch", "stream_id": 1, "batch": { "steps": [vec![step("SELECT count(*) FROM t"), step(slow)], then].concat() } });
+        let mut ws = socket(at, "full").await;
+        hear(&mut ws).await;
+        ask(&mut ws, 1, json!({ "type": "open_stream", "stream_id": 1 })).await;
+        let (http, on_ws, ()) = tokio::join!(post(at, "/v3/pipeline", "full", json!({ "baton": null, "requests": [batch.clone(), { "type": "close" }] })), ask(&mut ws, 2, batch.clone()), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Another node had the database in between, and may have changed it.
+            node.a.lease.store(2, Relaxed);
+        });
+        assert_eq!((http.0, &http.1["code"]), (500, &json!("uncertain")), "{what}: {}", http.1);
+        assert_eq!(on_ws["error"]["code"], "uncertain", "{what}, on a WebSocket: {on_ws}");
+    }
 }
 
 #[tokio::test]

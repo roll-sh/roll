@@ -194,11 +194,12 @@ fn name(stream: &Stream, known: bool) -> String {
     format!("{random}.{}.{}.{}", c.last_insert_rowid, c.changes, c.total_changes)
 }
 
-/// What a stream goes on from whose own is gone; `None`: it can't.
+/// What a stream goes on from whose own is gone; `None`: it can't, or no stream of ours came to that.
 fn renewed(baton: &str) -> Option<Counts> {
     let mut parts = baton.split('.').skip(1).map(|n| n.parse().ok());
     let counts = Counts { last_insert_rowid: parts.next()??, changes: parts.next()??, total_changes: parts.next()?? };
-    parts.next().is_none().then_some(counts)
+    let real = 0 <= counts.changes && counts.changes <= counts.total_changes && counts.total_changes < 1 << 53;
+    (parts.next().is_none() && real).then_some(counts)
 }
 
 impl Server {
