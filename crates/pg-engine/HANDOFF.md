@@ -1651,8 +1651,10 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     `<data>/replslots.json` (temp file + rename; fsynced on create / drop / advance; confirmed
     positions written as they move), temporary slots dropped with their session or at its
     next error (PostgresMain's ReplicationSlotCleanup). PostgreSQL's errors, limits and array
-    order (a new slot takes the first free place). Creation waits for the transactions running
-    when it starts (as SnapBuild's consistent point does), then takes the consistent point
+    order (a new slot takes the first free place). Creation waits for every transaction with an
+    id when it starts (`Xids::all_running`; a snapshot's `xip` leaves out those past its xmax, the
+    newest), on their locks (`wait_running`: lock_timeout, a cancel or a deadlock ends it and the
+    slot goes; until it is made pg_replication_slots doesn't show it, 18.6's does), then takes the consistent point
     under the database's commit lock (`Store::with_commit_lock`): every later commit of the
     database has a later position, and a snapshot at that store state (SNAPSHOT 'use' /
     'export') holds exactly the earlier ones.
@@ -1673,6 +1675,11 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     the records and a PREPARE record (two-phase decoding), COMMIT / ROLLBACK PREPARED their own;
     a recovered prepared transaction keeps logging (`log::recovered`). What every slot of a
     database confirmed is removed (`Repl::gc`).
+    A transaction without an id hasn't decided yet: `log::logs_inserts` says no for it, so a
+    path that skips the hooks (`StoredInsert`: rows copied as stored) asks as its first row
+    goes in, with the id taken (`StoredInsert::logged`); before a371-19 a transaction whose
+    first write was INSERT .. SELECT into a table without indexes was not in the stream at all.
+    TRUNCATE takes an id with or without a slot, so that a new slot waits for it.
   - **Decoding** (`repl/decode.rs`, `repl/plugin.rs`): commit records in position order, each
     transaction's records with their positions, driving the plugin as logical.c does: BEGIN /
     changes / COMMIT, streaming blocks once a transaction outgrows logical_decoding_work_mem

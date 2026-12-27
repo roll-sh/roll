@@ -468,6 +468,18 @@ impl Xids {
         s.running.first().copied().unwrap_or(s.next)
     }
 
+    /// Every id running now, subtransactions' too: the newest ones as well, which a snapshot's
+    /// `xip` doesn't list (they are past its xmax).
+    pub fn all_running(&self) -> Vec<u64> {
+        self.state.lock().running.iter().copied().collect()
+    }
+
+    /// Leave in `ids` those still running.
+    pub fn keep_running(&self, ids: &mut Vec<u64>) {
+        let s = self.state.lock();
+        ids.retain(|x| s.running.contains(x));
+    }
+
     /// How many transaction ends there have been (`completions`). A transaction's writes are
     /// in the store before its end counts here, and its locks go after: a unique key locked
     /// while the count stands was written by no transaction that ended meanwhile.

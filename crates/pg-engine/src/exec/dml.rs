@@ -4926,6 +4926,8 @@ struct StoredInsert {
     /// No column is virtual or dropped (`stored_tuple_len`'s mask).
     none: Vec<bool>,
     not_null: Vec<bool>,
+    /// The change stream logs the rows (`logged`).
+    logged: std::cell::OnceCell<bool>,
 }
 
 impl StoredInsert {
@@ -4946,7 +4948,19 @@ impl StoredInsert {
             types: t.columns.iter().map(|c| c.ty.clone()).collect(),
             none: vec![false; n],
             not_null: t.columns.iter().map(|c| c.not_null).collect(),
+            logged: Default::default(),
         }
+    }
+
+    /// Whether the change stream logs what goes into `t`, asked as the statement's first row
+    /// goes in: a transaction decides it as it takes its id, which it takes now if it has none
+    /// (`copies_stored` finds it undecided in one that hasn't written).
+    #[inline]
+    fn logged(&self, t: &Table, ctx: &ExecCtx) -> bool {
+        *self.logged.get_or_init(|| {
+            ctx.txn.borrow_mut().cur_xid();
+            crate::repl::log::logs_inserts(t, ctx)
+        })
     }
 
     /// A row's stored values (its bytes after the header, none out of line) in
@@ -4968,7 +4982,7 @@ impl StoredInsert {
         let Some(len) = crate::storage::row::stored_tuple_len_with(data, &self.types, &self.none, fits) else {
             return Ok(false);
         };
-        if len > super::sizing::TOAST_THRESHOLD {
+        if len > super::sizing::TOAST_THRESHOLD || self.logged(t, ctx) {
             return Ok(false);
         }
         // A modelled target places the row in its model as `plain_row` would (`inserted_with`),
@@ -5028,7 +5042,7 @@ impl StoredInsert {
     /// An INSERT … SELECT's stored row (its bytes as the source stored them) staged to go in
     /// with the rows staged before it (`flush`): false when it can't go in as stored, for the
     /// caller to insert decoded once the staged rows are in.
-    fn stage(&self, bytes: &[u8], staged: &mut Staged) -> Result<bool> {
+    fn stage(&self, t: &Table, bytes: &[u8], staged: &mut Staged, ctx: &ExecCtx) -> Result<bool> {
         if crate::storage::toast::has_external(bytes) {
             return Ok(false);
         }
@@ -5036,6 +5050,9 @@ impl StoredInsert {
         let Some(len) = self.stored_len(data)? else {
             return Ok(false);
         };
+        if self.logged(t, ctx) {
+            return Ok(false);
+        }
         staged.data.extend_from_slice(data);
         staged.rows.push((staged.data.len() as u32, len as u32));
         Ok(true)
@@ -5095,8 +5112,11 @@ impl StoredInsert {
         (off <= super::sizing::TOAST_THRESHOLD).then_some(off)
     }
 
-    fn stage_values(&self, row: &[Value], staged: &mut Staged) -> Result<bool> {
+    fn stage_values(&self, t: &Table, row: &[Value], staged: &mut Staged, ctx: &ExecCtx) -> Result<bool> {
         let Some(len) = self.projected_len(row) else { return Ok(false) };
+        if self.logged(t, ctx) {
+            return Ok(false);
+        }
         let start = staged.data.len();
         crate::storage::row::encode_row_into(&mut staged.data, row);
         debug_assert_eq!(self.stored_len(&staged.data[start..])?, Some(len));
@@ -5236,6 +5256,7 @@ fn projected_lengths_match_stored_rows() {
         none: vec![false; types.len()],
         not_null: vec![false; types.len()],
         types,
+        logged: Default::default(),
     };
     let check = |si: &StoredInsert, row: &[V]| {
         let bytes = crate::storage::row::encode_row(row);
@@ -5791,11 +5812,11 @@ impl InsertNode {
             }
             match s {
                 super::Stored::Bytes(b) => {
-                    if !si.stage(b, &mut staged)? {
+                    if !si.stage(&plan.rules.table, b, &mut staged, ctx)? {
                         return Ok(false);
                     }
                 }
-                super::Stored::Row(ref r) if generated && si.stage_values(r, &mut staged)? => {}
+                super::Stored::Row(ref r) if generated && si.stage_values(&plan.rules.table, r, &mut staged, ctx)? => {}
                 super::Stored::Cols(..) => return Ok(false),
                 super::Stored::Row(r) => {
                     si.flush(plan, &mut staged, plain_counts, ctx)?;
