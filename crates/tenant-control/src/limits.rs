@@ -53,14 +53,18 @@ const WITH_TRASH: i64 = 3;
 const HARD: i64 = 2;
 
 /// What an account's databases may do, by what they store.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Room {
-    #[default]
-    Free,
-    /// They don't grow: what is there is read, changed in place and deleted.
-    Full,
-    /// Nothing is written. A transaction that has written already goes on to its end.
-    Stopped,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// If not, what is there is still read, changed in place and deleted.
+    pub grows: bool,
+    /// If not, no write begins. A transaction that has written already goes on to its end, as far as it may grow.
+    pub writes: bool,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self { grows: true, writes: true }
+    }
 }
 
 impl Limits {
@@ -180,11 +184,9 @@ impl Allowance {
     }
 
     pub fn room(&self, held: Held) -> Room {
-        match self.limits {
-            Some(l) if held.all_bytes >= l.hard_bytes() => Room::Stopped,
-            Some(l) if held.stored_bytes >= l.stored_bytes => Room::Full,
-            _ if self.capped => Room::Full,
-            _ => Room::Free,
+        Room {
+            grows: !self.capped && self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes),
+            writes: self.limits.is_none_or(|l| held.all_bytes < l.hard_bytes()),
         }
     }
 
@@ -306,7 +308,7 @@ mod tests {
         let (free, none) = (of("free"), of("enterprise"));
         let one_more = |held, adds| free.one_more(PRODUCT, held, adds);
         let held = |databases, deleted, stored_bytes| Held { databases, deleted, stored_bytes, bare_bytes: stored_bytes, all_bytes: stored_bytes };
-        assert!(one_more(held(99, 100, 499 * MB), Adds::Database).is_ok() && free.room(held(0, 0, 499 * MB)) == Room::Free);
+        assert!(one_more(held(99, 100, 499 * MB), Adds::Database).is_ok() && free.room(held(0, 0, 499 * MB)) == Room::default());
         for (has, adds, says) in [
             (held(100, 0, 0), Adds::Database, "has 100 roll sqlite databases, and this account has 100"),
             (held(99, 201, 0), Adds::Database, "201 deleted roll sqlite databases"),
@@ -318,18 +320,18 @@ mod tests {
         }
         // A restore of an account that has all its databases makes none, and one that is full may go back.
         assert!(one_more(held(100, 0, 600 * MB), Adds::Copy).is_ok() && one_more(held(99, 300, 600 * MB), Adds::Undeleted).is_ok());
-        assert!(free.room(held(0, 0, 500 * MB)) == Room::Full);
+        assert!(free.room(held(0, 0, 500 * MB)) == Room { grows: false, writes: true });
         // Deleting helps at once, up to a point: history and the trash are there for some days more, and then nothing new is
         // made. What is there grows all the same, up to twice as much: then nothing is written.
         let with = |bare_bytes, all_bytes| Held { bare_bytes, all_bytes, ..held(1, 1, 0) };
-        assert!(one_more(with(0, 1_499 * MB), Adds::Database).is_ok() && free.room(with(0, 2_999 * MB)) == Room::Free && free.room(with(0, 3_000 * MB)) == Room::Stopped);
+        assert!(one_more(with(0, 1_499 * MB), Adds::Database).is_ok() && free.room(with(0, 2_999 * MB)) == Room::default() && free.room(with(0, 3_000 * MB)) == Room { grows: true, writes: false });
         assert!(one_more(with(0, 1_500 * MB), Adds::Database).unwrap_err().to_string().contains("store 1.5 GB with their history and the deleted ones"));
         assert!(one_more(with(1_500 * MB, 1_500 * MB), Adds::Copy).is_ok());
         assert!(free.crowded(with(0, 1_500 * MB)) && !free.crowded(with(0, 1_499 * MB)) && !of("pro").crowded(with(0, 499 * GB)));
-        assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.room(held(0, 0, i64::MAX)) == Room::Free);
+        assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.room(held(0, 0, i64::MAX)) == Room::default());
         // At the spend cap nothing is made and nothing grows, whatever the plan. Going back stays a way out.
         let capped = Allowance { capped: true, ..none };
-        assert!(matches!(capped.one_more(PRODUCT, held(0, 0, 0), Adds::Database), Err(Error::SpendCap)) && capped.room(held(0, 0, 0)) == Room::Full);
+        assert!(matches!(capped.one_more(PRODUCT, held(0, 0, 0), Adds::Database), Err(Error::SpendCap)) && capped.room(held(0, 0, 0)) == Room { grows: false, writes: true });
         assert!(capped.one_more(PRODUCT, held(0, 0, 0), Adds::Copy).is_ok());
         // roll mysql has its own.
         assert_eq!(Limits::of(Product { name: "mysql", id_prefix: "my-" }, "free").unwrap().databases, 10);

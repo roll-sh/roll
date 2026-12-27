@@ -80,8 +80,8 @@ impl Engine {
 
 /// What a database may do from now on.
 fn tell(db: &mysql_engine::Engine, room: Room) {
-    db.may_grow(room == Room::Free);
-    db.may_write(room != Room::Stopped);
+    db.may_grow(room.grows);
+    db.may_write(room.writes);
 }
 
 /// Who may connect: the control plane's users, and those made in SQL.

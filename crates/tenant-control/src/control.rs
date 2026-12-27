@@ -217,7 +217,7 @@ impl Control {
     pub fn room(&self, account: &str) -> Room {
         const KNOWN: Duration = Duration::from_secs(60);
         if self.allowances.get().is_none() {
-            return Room::Free;
+            return Room::default();
         }
         let now = Instant::now();
         if let Some((room, _)) = self.rooms.lock().get(account).filter(|r| r.1 > now) {
@@ -231,11 +231,11 @@ impl Control {
                 }
                 a.room(held)
             }
-            None => Room::Free,
+            None => Room::default(),
         });
         let room = ask().unwrap_or_else(|e| {
             tracing::warn!(account, error = %e, "what an account's databases may do can't be told: they may do everything");
-            Room::Free
+            Room::default()
         });
         self.rooms.lock().insert(account.to_string(), (room, now + KNOWN));
         room

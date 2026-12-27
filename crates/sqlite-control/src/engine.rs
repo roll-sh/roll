@@ -380,8 +380,8 @@ impl Engine {
 
 /// What a database may do from now on.
 fn tell(db: &Db, room: Room) {
-    db.may_grow(room == Room::Free);
-    db.may_write(room != Room::Stopped);
+    db.may_grow(room.grows);
+    db.may_write(room.writes);
 }
 
 fn who(id: &str, payer: &Payer) -> Who {

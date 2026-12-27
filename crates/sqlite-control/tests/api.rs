@@ -757,6 +757,9 @@ async fn an_account_that_rewrites_without_end_is_stopped() {
     // And so does deleting one for good, while its being in the trash doesn't.
     fill(&b).await;
     n.ok("DELETE", &format!("{all}/{b}"), Value::Null).await;
+    // (One that wasn't used meanwhile hears of it within a minute.)
+    sql(&a, "SELECT 1").await;
+    c.usage.flush().await;
     assert_eq!(sql(&a, rewrite).await.0, StatusCode::BAD_REQUEST);
     let (status, no) = n.call("DELETE", &format!("{all}/{a}/trash"), Value::Null).await;
     assert_eq!((status, &no["code"]), (StatusCode::CONFLICT, &json!("not_deleted")));
