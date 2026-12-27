@@ -847,7 +847,7 @@ pub(crate) struct Idps {
 }
 
 pub(crate) async fn put_idps(axum::extract::State(a): S, ext: axum::http::Extensions, axum::Json(b): axum::Json<Idps>) -> crate::Result<axum::Json<Value>> {
-    crate::api::operator_only(&a, &ext, "choose which identity providers roll trusts")?;
+    crate::api::operator_lately(&a, &ext, "choose which identity providers roll trusts")?;
     // A provider tied to an SSO connection is that connection's: same issuer.
     for i in b.idps.iter().filter(|i| i.sso.is_some()) {
         let id = i.sso.as_deref().unwrap_or_default();
@@ -878,7 +878,7 @@ pub(crate) struct NewApp {
 }
 
 pub(crate) async fn add_app(axum::extract::State(a): S, ext: axum::http::Extensions, axum::Json(b): axum::Json<NewApp>) -> crate::Result<(axum::http::StatusCode, axum::Json<Value>)> {
-    crate::api::operator_only(&a, &ext, "register enterprise apps")?;
+    crate::api::operator_lately(&a, &ext, "register enterprise apps")?;
     let (app, secret) = tokio::task::spawn_blocking(move || a.add_app(&b.name, b.rules, b.public_jwk, b.metadata, b.issuers)).await.map_err(|e| Error::Internal(e.to_string()))??;
     let mut out = view(&app);
     if let Some(s) = secret {
@@ -898,7 +898,7 @@ pub(crate) struct AppChange {
 
 /// `PATCH /v1/access/enterprise/apps/{id}` `{name?, rules?}`: its people's connections take new rules at once.
 pub(crate) async fn update_app(axum::extract::State(a): S, ext: axum::http::Extensions, axum::extract::Path(id): axum::extract::Path<String>, axum::Json(b): axum::Json<AppChange>) -> crate::Result<axum::Json<Value>> {
-    crate::api::operator_only(&a, &ext, "change enterprise apps")?;
+    crate::api::operator_lately(&a, &ext, "change enterprise apps")?;
     let app = tokio::task::spawn_blocking(move || a.update_app(&id, b.name.as_deref(), b.rules)).await.map_err(|e| Error::Internal(e.to_string()))??;
     Ok(axum::Json(view(&app)))
 }
@@ -915,7 +915,7 @@ pub(crate) struct AppRotate {
 /// `POST /v1/access/enterprise/apps/{id}/rotate` `{public_jwk?, keep_old_for_s?}`: a new key, or a
 /// new secret answered once; the old secret works that much longer (at most a week) or stops now.
 pub(crate) async fn rotate_app(axum::extract::State(a): S, ext: axum::http::Extensions, axum::extract::Path(id): axum::extract::Path<String>, body: axum::body::Bytes) -> crate::Result<axum::Json<Value>> {
-    crate::api::operator_only(&a, &ext, "rotate enterprise apps")?;
+    crate::api::operator_lately(&a, &ext, "rotate enterprise apps")?;
     let b: AppRotate = if body.iter().all(u8::is_ascii_whitespace) { AppRotate::default() } else { serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))? };
     if b.keep_old_for_s.is_some_and(|s| !(0..=crate::store::MAX_KEEP_OLD_MS / 1000).contains(&s)) {
         return Err(Error::BadRequest("keep_old_for_s is 0 to 604800 (a week)".into()));
@@ -1128,6 +1128,7 @@ pub(crate) async fn ema_consent(a: &Arc<Access>, ext: &axum::http::Extensions, c
     if !matches!(crate::api::who(a, ext)?, crate::api::Who::Operator) {
         return Err(Error::Forbidden("only roll's admins set up Claude's auto-connect".into()));
     }
+    crate::api::lately(ext, "set up Claude's auto-connect")?;
     if !matches!(c.client_id.as_str(), CLAUDE_CLIENT | CLAUDE_CONFIDENTIAL) || c.redirect_uri != CLAUDE_CALLBACK {
         return Err(Error::BadRequest(format!("{EMA_SCOPE} is Claude's only, returning to {CLAUDE_CALLBACK}")));
     }

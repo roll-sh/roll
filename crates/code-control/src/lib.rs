@@ -53,6 +53,7 @@ pub mod queue;
 mod reads;
 mod reseal;
 mod render;
+mod render_room;
 mod revert;
 pub mod review;
 mod service;

@@ -7,7 +7,7 @@ use search_analysis::Analyzer;
 
 use crate::error::Result;
 use crate::highlight::breaks::{Boundaries, Bounded, BreakIter, Content, DONE};
-use crate::highlight::{BoundaryScanner, HighlightOptions, HighlightTerms, HlMatch, analyze, find_matches};
+use crate::highlight::{BoundaryScanner, HighlightOptions, HighlightTerms, HlMatch, Steps, analyze, find_matches};
 
 /// A passage being built.
 #[derive(Clone, Debug, Default)]
@@ -82,9 +82,10 @@ pub fn highlight_sources(values: &[&str], sources: &[(Option<&Analyzer>, &Highli
         return Ok(Vec::new());
     }
     let mut matches: Vec<HlMatch> = Vec::new();
+    let mut steps = Steps::new(opts);
     for (i, (analyzer, q)) in sources.iter().enumerate() {
         let tokens = analyze(values, *analyzer, opts.max_analyzed_offset, opts.tokenized);
-        for mut m in find_matches(&tokens, q, opts.weight_matches, !opts.offsets_indexed) {
+        for mut m in find_matches(&tokens, q, opts.weight_matches, !opts.offsets_indexed, &mut steps) {
             if i > 0 {
                 // Keys of different fields stay apart (a phrase key is per field).
                 let mut k = vec![0u8, 1, i as u8];
@@ -94,6 +95,7 @@ pub fn highlight_sources(values: &[&str], sources: &[(Option<&Analyzer>, &Highli
             matches.push(m);
         }
     }
+    steps.check(opts)?;
     if sources.len() > 1 {
         matches.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
         matches.dedup_by(|a, b| a.start == b.start && a.end == b.end);

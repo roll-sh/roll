@@ -255,6 +255,11 @@ impl Tasks {
         }
     }
 
+    /// At the daemon's start: `run` of `child` ended before it, so it's no news to its parent.
+    pub(crate) fn ended_before(&self, child: &ThreadId, run: RunId) {
+        self.state.lock().unwrap().seen.insert(child.clone(), run);
+    }
+
     /// Stops `thread`'s tasks from the worker, outside whatever lock the caller holds (a bot's
     /// run ended).
     pub(crate) fn stop_later(&self, thread: &ThreadId) {

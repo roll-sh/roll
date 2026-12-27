@@ -14315,6 +14315,32 @@ async fn past_its_window_a_deleted_project_ends_its_log_at_a_signed_digest_then_
     assert_eq!(api.call(Method::POST, &recover, None).await.0, StatusCode::NOT_FOUND);
 }
 
+/// A recovery that stopped halfway: its workspace project is back, its secrets aren't yet. Past the
+/// window the sweep finishes it, and closes nothing while the workspace can't be read.
+#[tokio::test]
+async fn a_project_whose_recovery_stopped_halfway_keeps_its_secrets_while_the_workspace_cant_be_read() {
+    let api = Api::new().await;
+    api.set("production", "STRIPE_KEY", "sk_live_kept").await;
+    assert_eq!(delete_project(&api, "?confirm=shop", None).await.0, StatusCode::NO_CONTENT);
+    api.ws.restore(&api.project).unwrap();
+    let p = api.project.clone();
+    api.db.write(move |c| c.execute("UPDATE projects SET purge_at = 0 WHERE project_id = ?", [p.as_str()])).unwrap();
+    let state = || {
+        let p = api.project.clone();
+        api.db.read(move |c| c.query_row("SELECT forgotten_at IS NOT NULL, closed_at IS NOT NULL FROM projects WHERE project_id = ?", [p.as_str()], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))).unwrap()
+    };
+
+    api.ws_db.write(|c| c.execute_batch("ALTER TABLE projects RENAME TO projects_away")).unwrap();
+    // What else a pass does may fail without the workspace.
+    let _ = api.secrets.sweep_local();
+    api.ws_db.write(|c| c.execute_batch("ALTER TABLE projects_away RENAME TO projects")).unwrap();
+    assert_eq!(state(), (true, false), "still deleted, and not closed");
+
+    api.secrets.sweep_local().unwrap();
+    assert_eq!(state(), (false, false), "recovered");
+    assert_eq!(api.values("production", "/").await["values"]["STRIPE_KEY"], "sk_live_kept");
+}
+
 #[tokio::test]
 async fn a_deleted_environment_reads_as_gone_comes_back_within_its_window_and_is_purged_after_it() {
     let api = Api::new().await;

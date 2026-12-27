@@ -566,7 +566,9 @@ impl Code {
             lines += a.additions + a.deletions;
         }
         let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-        let codeowned = paths.iter().filter(|p| cfg.codeowners.rule_for(p).is_some_and(|x| !x.owners.is_empty())).count();
+        // Owners that take too long to work out count as owners.
+        let owned = cfg.codeowners.owned(&paths, &mut { crate::review::rules::FEW_STEPS });
+        let codeowned = owned.map_or(paths.len(), |o| o.iter().map(|(_, p)| p.len()).sum());
         let (symbols, _) = changed_symbols(files);
         // Not from a first build that's still going: it can't look names up yet.
         let fanout = self.with_index(&r.id, move |idx| Ok(idx.head()?.map_or(0, |_| symbols.iter().filter_map(|s| idx.reference_count(s).ok()).max().unwrap_or(0))));

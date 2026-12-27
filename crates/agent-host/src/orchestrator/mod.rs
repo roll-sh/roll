@@ -498,10 +498,13 @@ impl Host {
             self.store.list(EntityKind::Request)?.into_iter().filter_map(|e| if let Entity::Request(r) = e { Some(r) } else { None }).collect();
         let pending = |run: &RunId| requests.iter().filter(|r| &r.run == run && r.status == RequestStatus::Pending).count() as u32;
         let mut parked = std::collections::HashSet::new();
+        let mut newest: HashMap<ThreadId, (u32, RunId)> = HashMap::new();
         for entity in self.store.list(EntityKind::Run)? {
-            if let Entity::Run(mut run) = entity
-                && !run.status.is_terminal()
-            {
+            let Entity::Run(mut run) = entity else { continue };
+            if newest.get(&run.thread).is_none_or(|(ordinal, _)| *ordinal < run.ordinal) {
+                newest.insert(run.thread.clone(), (run.ordinal, run.id.clone()));
+            }
+            if !run.status.is_terminal() {
                 if run.status == RunStatus::Waiting && pending(&run.id) > 0 {
                     parked.insert(run.id.clone());
                     continue;
@@ -536,6 +539,13 @@ impl Host {
         }
         for entity in self.store.list(EntityKind::Thread)? {
             let Entity::Thread(mut thread) = entity else { continue };
+            // Opening a sub-agent that ended before this start doesn't wake its parent with the old
+            // result. One that waits on its user still does once it ends.
+            if thread.lineage.as_ref().is_some_and(|l| l.relation == Relation::Subagent)
+                && let Some((_, run)) = newest.remove(&thread.id).filter(|(_, run)| !parked.contains(run))
+            {
+                self.tasks.ended_before(&thread.id, run);
+            }
             if let Some(run) = thread.active_run.clone().filter(|r| parked.contains(r)) {
                 let waiting = pending(&run);
                 if (thread.status, thread.pending_requests) != (ThreadStatus::Waiting, waiting) {

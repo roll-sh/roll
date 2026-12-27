@@ -3448,7 +3448,8 @@ A link is `{kind, ref, field, mode, options}`:
     retention cuts it. Nothing is written after it (`audit` refuses a closed log). A head that
     isn't roll's isn't signed, so such a project isn't closed or purged: it's logged for the
     operator and asked again hourly. A project whose workspace project is back (a recovery that
-    stopped halfway) is recovered instead. Once every audit sink has taken both rows, every row
+    stopped halfway) is recovered instead, and while the workspace can't be read nothing is
+    closed: the next sweep asks again. Once every audit sink has taken both rows, every row
     goes, then the project's data key and registries (its gateways too, their tokens revoked) once
     nothing it issued waits. Through the window a sink keeps delivering, the closing digest too,
     while whoever set it up managed the project when it was deleted (the only use of the kept

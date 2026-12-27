@@ -35,6 +35,77 @@ async fn rows(s: &mut Session, cql: &str) -> Vec<Vec<String>> {
     fmt_rows(&ok(s, cql).await)
 }
 
+#[test]
+fn a_mask_that_hides_what_two_hide() {
+    for (a, b, both) in [
+        ("mask_null()", "mask_default()", "mask_null()"),
+        ("mask_replace('x')", "mask_default()", "mask_replace('x')"),
+        ("mask_replace('x')", "mask_replace('x')", "mask_replace('x')"),
+        ("mask_default()", "mask_inner(1, 1)", "mask_default()"),
+        ("mask_null()", "mask_outer(5, 5)", "mask_null()"),
+        ("mask_inner(1, 1)", "mask_inner(2, 1)", "mask_inner(1, 1)"),
+        ("mask_outer(2, 1)", "mask_outer(1, 1)", "mask_outer(2, 1)"),
+        // One shows more at the start, the other at the end.
+        ("mask_inner(2, 0)", "mask_inner(0, 2)", "mask_inner(0, 0)"),
+        ("mask_outer(2, 0)", "mask_outer(null, 2)", "mask_outer(2, 2)"),
+        // The ends, or what's between them: together that's all of the value.
+        ("mask_inner(1, 1)", "mask_outer(1, 1)", "mask_default()"),
+        ("mask_inner(1, 1)", "mask_outer(0, 0)", "mask_default()"),
+        // One whose numbers can't be read.
+        ("mask_inner('x', 1)", "mask_inner(1, 1)", "mask_default()"),
+    ] {
+        let [a, b, both] = [a, b, both].map(|m| MaskCall::parse(m).unwrap());
+        assert_eq!(a.hiding_both(&b), both, "{a}, {b}");
+        assert_eq!(b.hiding_both(&a), both, "{b}, {a}");
+        // Once more with either changes nothing.
+        assert_eq!(both.hiding_both(&a), both);
+        assert_eq!(both.hiding_both(&b), both);
+    }
+    // One's own stays as it was written, and so does its padding.
+    let both = |a: &str, b: &str| {
+        let [a, b] = [a, b].map(|m| MaskCall::parse(m).unwrap());
+        a.hiding_both(&b).to_string()
+    };
+    assert_eq!(both("mask_inner(null, 1)", "mask_inner(1, 1, '#')"), "mask_inner(NULL, 1)");
+    assert_eq!(both("mask_inner(3, 1, '#')", "mask_inner(1, 2)"), "mask_inner(1, 1, '#')");
+    assert_eq!(both("mask_null()", "mask_replace('x')"), "mask_null()");
+}
+
+/// An entry of the policy for a view of its own, or for a change log, and the table's: what both
+/// hide is hidden, whichever of the two hides more.
+#[tokio::test]
+async fn a_views_own_entry_shows_no_more_than_its_tables() {
+    for d in BOTH {
+        let mut cfg = auth_config("db", d);
+        cfg.settings.materialized_views_enabled = true;
+        cfg.masking = policy(&[
+            ("ks", "t", "a", "mask_null()"),
+            ("ks", "v", "a", "mask_inner(1, 0)"),
+            ("ks", "t", "b", "mask_inner(1, 0)"),
+            ("ks", "v", "b", "mask_null()"),
+            ("ks", "t", "c", "mask_inner(1, 1)"),
+            ("ks", "v", "c", "mask_outer(1, 1)"),
+            ("ks", "t_scylla_cdc_log", "a", "mask_inner(1, 0)"),
+        ]);
+        let (db, _store) = open(cfg).await;
+        let mut su = login(&db, "cassandra", "cassandra").await;
+        ok(&mut su, KS).await;
+        let cdc = if d.is_scylla() {
+            " WITH cdc = {'enabled': true}"
+        } else {
+            ""
+        };
+        ok(&mut su, &format!("CREATE TABLE ks.t (pk int PRIMARY KEY, a text, b text, c text){cdc}")).await;
+        ok(&mut su, "CREATE MATERIALIZED VIEW ks.v AS SELECT * FROM ks.t WHERE pk IS NOT NULL PRIMARY KEY (pk)").await;
+        ok(&mut su, "INSERT INTO ks.t (pk, a, b, c) VALUES (1, 'anna', 'bela', 'cili')").await;
+        assert_eq!(rows(&mut su, "SELECT a, b, c FROM ks.t").await, table(&[&["null", "b***", "c**i"]]), "{d}");
+        assert_eq!(rows(&mut su, "SELECT a, b, c FROM ks.v").await, table(&[&["null", "null", "****"]]), "{d}");
+        if d.is_scylla() {
+            assert_eq!(rows(&mut su, "SELECT a FROM ks.t_scylla_cdc_log").await, table(&[&["null"]]));
+        }
+    }
+}
+
 /// A Cassandra database with masking enabled (no auth).
 async fn enabled() -> H {
     let store = nosql_storage::store::Store::start(

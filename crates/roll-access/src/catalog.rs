@@ -1532,53 +1532,109 @@ pub fn view(r: &Row) -> RowView {
 
 // ── body-decided actions ──
 
-/// Statement text without comments (`--`, `//` and `/* */`), so a comment can't hide what runs.
-fn uncommented(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut quote: Option<char> = None;
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            out.push(c);
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        match (c, chars.peek()) {
-            ('\'', _) | ('"', _) => {
-                quote = Some(c);
-                out.push(c);
-            }
-            ('-', Some('-')) | ('/', Some('/')) => {
-                for n in chars.by_ref() {
-                    if n == '\n' {
-                        break;
-                    }
-                }
-                out.push(' ');
-            }
-            ('/', Some('*')) => {
-                chars.next();
-                let mut prev = ' ';
-                for n in chars.by_ref() {
-                    if prev == '*' && n == '/' {
-                        break;
-                    }
-                    prev = n;
-                }
-                out.push(' ');
-            }
-            _ => out.push(c),
-        }
+/// Whose comments and strings a statement has.
+#[derive(Clone, Copy, PartialEq)]
+enum Lang {
+    /// Postgres': tagged dollar quotes, `E'…'`, nested block comments.
+    Sql { backslashes: bool },
+    /// Cassandra's: `$$…$$`, and `//` is a comment too.
+    Cql,
+}
+
+/// A statement without its comments, as its database reads it, so nothing that only looks like a
+/// comment hides what runs after it. What's inside a dollar quote is a function's own text, so its
+/// comments go too. `None` when dollar quotes are nested deeper than anyone writes them: what runs
+/// then can't be told.
+fn uncommented(text: &str, lang: Lang) -> Option<String> {
+    without_comments(text, lang, 0)
+}
+
+/// Dollar quotes inside each other, at most (a function that runs text that makes a function is 3).
+const DOLLAR_DEPTH: usize = 8;
+
+fn without_comments(text: &str, lang: Lang, depth: usize) -> Option<String> {
+    if depth > DOLLAR_DEPTH {
+        return None;
     }
-    out
+    let (b, sql) = (text.as_bytes(), lang != Lang::Cql);
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || (sql && c == b'$') || c >= 0x80;
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    // The last word was `E`, right before this byte: a quote here has backslash escapes. So has the
+    // next piece of such a string, with only spaces and comments between them (`continued`).
+    let (mut escaped, mut continued) = (false, false);
+    while i < b.len() {
+        let rest = &b[i..];
+        let after_e = std::mem::take(&mut escaped);
+        let line = rest.starts_with(b"--") || (!sql && rest.starts_with(b"//"));
+        let len = if line {
+            rest.iter().position(|c| matches!(c, b'\n' | b'\r')).unwrap_or(rest.len())
+        } else if rest.starts_with(b"/*") {
+            let (mut open, mut n) = (1, 2);
+            while open > 0 && n < rest.len() {
+                match &rest[n..] {
+                    [b'*', b'/', ..] => (open, n) = (open - 1, n + 2),
+                    [b'/', b'*', ..] if sql => (open, n) = (open + 1, n + 2),
+                    _ => n += 1,
+                }
+            }
+            n
+        } else if let Some(tag) = dollar_tag(rest, sql) {
+            let body = &rest[tag..];
+            continued = false;
+            let len = body.windows(tag).position(|w| w == &rest[..tag]).unwrap_or(body.len());
+            out.push(b' ');
+            out.extend_from_slice(without_comments(&String::from_utf8_lossy(&body[..len]), lang, depth + 1)?.as_bytes());
+            (tag + len + tag).min(rest.len())
+        } else {
+            let len = match rest[0] {
+                q @ (b'\'' | b'"') => {
+                    continued = q == b'\'' && (after_e || continued);
+                    let escapes = continued || (q == b'\'' && lang == Lang::Sql { backslashes: true });
+                    let mut n = 1;
+                    while n < rest.len() && rest[n] != q {
+                        n += if escapes && rest[n] == b'\\' { 2 } else { 1 };
+                    }
+                    (n + 1).min(rest.len())
+                }
+                c if word(c) && !c.is_ascii_digit() && c != b'$' => {
+                    let n = rest.iter().position(|c| !word(*c)).unwrap_or(rest.len());
+                    (escaped, continued) = (sql && rest[..n].eq_ignore_ascii_case(b"e"), false);
+                    n
+                }
+                c => {
+                    continued &= c.is_ascii_whitespace() || c == 0x0b;
+                    1
+                }
+            };
+            out.extend_from_slice(&rest[..len]);
+            i += len;
+            continue;
+        };
+        out.push(b' ');
+        i += len;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The length of the dollar quote `b` starts with (`$$`, and in SQL `$tag$`).
+fn dollar_tag(b: &[u8], tags: bool) -> Option<usize> {
+    let name = b.strip_prefix(b"$")?;
+    let n = name.iter().position(|c| *c == b'$')?;
+    let named = |t: &[u8]| tags && !t[0].is_ascii_digit() && t.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c >= 0x80);
+    (n == 0 || named(&name[..n])).then_some(n + 2)
+}
+
+/// [`grants_access`] of Postgres SQL. Whether a plain string has backslash escapes is the
+/// database's own setting (`standard_conforming_strings`), which the gate doesn't know: both ways.
+fn sql_grants_access(sql: &str) -> bool {
+    [false, true].into_iter().any(|backslashes| uncommented(sql, Lang::Sql { backslashes }).is_none_or(|t| grants_access(&t)))
 }
 
 /// Statements that make or change database credentials and privileges: `admin`, whatever else
-/// the body does (a login made in SQL would outlive the token and skip `reveal`).
+/// the body does (a login made in SQL would outlive the token and skip `reveal`). `text` is
+/// without its comments, which its language reads.
 fn grants_access(text: &str) -> bool {
-    let t = uncommented(text).to_ascii_lowercase();
+    let t = text.to_ascii_lowercase();
     let words: Vec<&str> = t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
     words.windows(2).any(|w| matches!(w[0], "create" | "alter" | "drop") && matches!(w[1], "role" | "user"))
         || words.iter().any(|w| matches!(*w, "grant" | "revoke" | "superuser"))
@@ -1590,7 +1646,7 @@ fn sql_action(b: &Value) -> Action {
     let sql = b.get("sql").and_then(Value::as_str).unwrap_or("");
     if b.get("read_only").and_then(Value::as_bool) == Some(true) {
         Action::Read
-    } else if grants_access(sql) {
+    } else if sql_grants_access(sql) {
         Action::Admin
     } else {
         Action::Write
@@ -1702,24 +1758,23 @@ fn redis_also(b: &[u8]) -> Option<Action> {
 /// body with several statements is the strongest of them.
 fn cql_action(b: &Value) -> Action {
     let raw = cql_text(b);
-    if grants_access(raw) {
+    let Some(text) = uncommented(raw, Lang::Cql) else { return Action::Admin };
+    if cql_grants_access(&text) || reads_roles(&text, b.get("keyspace").and_then(Value::as_str)) {
         return Action::Admin;
     }
-    cql_statements(raw).into_iter().max().unwrap_or(Action::Write)
+    cql_statements(&text).into_iter().max().unwrap_or(Action::Write)
 }
 
 fn cql_text(b: &Value) -> &str {
     b.get("query").or_else(|| b.get("cql")).or_else(|| b.get("statement")).and_then(Value::as_str).unwrap_or("")
 }
 
-/// Each statement's own action.
-fn cql_statements(raw: &str) -> Vec<Action> {
-    let text = uncommented(raw);
-    let first = |s: &str| s.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+/// Each statement's own action, of CQL without its comments.
+fn cql_statements(text: &str) -> Vec<Action> {
     text.split(';')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| match first(s).as_str() {
+        .map(|s| match cql_word(s).0.as_str() {
             "SELECT" | "DESCRIBE" | "DESC" | "USE" => Action::Read,
             "LIST" => Action::Admin,
             "DROP" | "TRUNCATE" => Action::Delete,
@@ -1728,11 +1783,41 @@ fn cql_statements(raw: &str) -> Vec<Action> {
         .collect()
 }
 
+/// A statement's first word, and what's after it. A quoted name may follow it with no space between.
+fn cql_word(s: &str) -> (String, &str) {
+    let s = s.trim_start();
+    let (word, rest) = s.split_at(s.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(s.len()));
+    (word.to_ascii_uppercase(), rest)
+}
+
+/// [`grants_access`] of CQL without its comments: an identity (a client certificate's name) signs in
+/// as the role it's added to.
+fn cql_grants_access(text: &str) -> bool {
+    let identity = |s: &str| {
+        let (first, rest) = cql_word(s);
+        matches!(first.as_str(), "ADD" | "DROP") && cql_word(rest).0 == "IDENTITY"
+    };
+    grants_access(text) || text.split(';').any(identity)
+}
+
 /// `write` when one of its statements writes, a grant among them ([`Row::raises`]).
 fn cql_also(b: &[u8]) -> Option<Action> {
     let body: Value = serde_json::from_slice(b).ok()?;
-    let raw = cql_text(&body);
-    (cql_statements(raw).contains(&Action::Write) || grants_access(raw)).then_some(Action::Write)
+    let text = uncommented(cql_text(&body), Lang::Cql)?;
+    (cql_statements(&text).contains(&Action::Write) || cql_grants_access(&text)).then_some(Action::Write)
+}
+
+/// CQL (without its comments) that names a database's roles tables, or describes them.
+fn reads_roles(text: &str, keyspace: Option<&str>) -> bool {
+    let t = text.to_ascii_lowercase();
+    let words: Vec<&str> = t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').map(|w| w.trim_end_matches('_')).filter(|w| !w.is_empty()).collect();
+    let table = |w: &str| matches!(w, "roles" | "role_members" | "role_permissions" | "role_attributes" | "service_levels_v2");
+    let system = keyspace.is_some_and(|k| k.eq_ignore_ascii_case("system"));
+    keyspace.is_some_and(|k| k.eq_ignore_ascii_case("system_auth"))
+        || words.contains(&"system_auth")
+        || words.windows(2).any(|w| w[0] == "system" && table(w[1]))
+        || system && words.iter().any(|w| table(w))
+        || words.first().is_some_and(|w| matches!(*w, "describe" | "desc")) && words.contains(&"schema") && words.iter().any(|w| matches!(*w, "internals" | "passwords"))
 }
 
 /// A change that also deletes is a change still ([`Row::raises`]).
@@ -4461,10 +4546,43 @@ mod tests {
         assert_eq!(cql_action(&serde_json::json!({ "query": "/* x */ DROP TABLE t" })), Action::Delete);
         assert_eq!(cql_action(&serde_json::json!({ "query": "-- hi\nTRUNCATE t" })), Action::Delete);
         assert_eq!(cql_action(&serde_json::json!({ "query": "SELECT '--' FROM t" })), Action::Read);
+        assert_eq!(cql_action(&serde_json::json!({ "query": "-- hi\rTRUNCATE t /*\nSELECT 1 */" })), Action::Delete, "a line ends as the database ends it");
+        assert_eq!(cql_action(&serde_json::json!({ "query": "TRUNCATE\"t\"" })), Action::Delete, "a quoted name needs no space");
+        assert_eq!(cql_action(&serde_json::json!({ "query": "SELECT*FROM t" })), Action::Read);
+        for q in ["ADD IDENTITY 'spiffe://a' TO ROLE 'b'", "drop identity'spiffe://a'"] {
+            assert_eq!(cql_action(&serde_json::json!({ "query": q })), Action::Admin, "{q}");
+        }
+        assert_eq!(cql_action(&serde_json::json!({ "query": "ALTER TABLE t ADD identity text" })), Action::Write);
+        // The roles, however they're named.
+        for q in ["SELECT * FROM system_auth.roles", "SELECT * FROM \"system\" . /* x */ \"roles\"", "SELECT DISTINCT$$--$$, role FROM system_auth.roles", "DESC SCHEMA WITH INTERNALS AND PASSWORDS"] {
+            assert_eq!(cql_action(&serde_json::json!({ "query": q })), Action::Admin, "{q}");
+        }
+        assert_eq!(cql_action(&serde_json::json!({ "query": "SELECT * FROM roles", "keyspace": "system" })), Action::Admin);
+        assert_eq!(cql_action(&serde_json::json!({ "query": "SELECT * FROM app.roles" })), Action::Read);
         assert_eq!(cql_action(&serde_json::json!({ "query": "CREATE ROLE x WITH SUPERUSER = true AND LOGIN = true" })), Action::Admin);
         assert_eq!(redis_action(&serde_json::json!({ "command": ["EVAL", "return redis.call('FLUSHALL')", "0"] })), Action::Delete);
         assert_eq!(sql_action(&serde_json::json!({ "sql": "CREATE ROLE x LOGIN SUPERUSER PASSWORD 'p'" })), Action::Admin);
         assert_eq!(sql_action(&serde_json::json!({ "sql": "insert into grants_log values (1)" })), Action::Write);
+        // What only looks like a comment hides nothing after it, and a real one says nothing.
+        for sql in [
+            "select $$--$$; create role x",
+            "select $a$ -- $$ $a$; create /* a */ role x",
+            "select 1$$--$$; create role x",
+            "select '\\'--'; create role x",
+            "select E'\\'--'; create role x",
+            "select '\\' || '/*' || E'a'\n'\\'--'; create role x",
+            "select 1 // 2; create role x",
+            "/* /* */ ' */ create /* ' */ role x",
+            "do $$ begin -- it's\n create -- a\n role x; end $$",
+            "select a$$--$$, 1;\n create role x",
+        ] {
+            assert_eq!(sql_action(&serde_json::json!({ "sql": sql })), Action::Admin, "{sql}");
+        }
+        for sql in ["-- create role x\nselect 1", "select $$ é $$ /* /* grant */ revoke */", "select $", "select $$", "select '", "/*", "select E'\\"] {
+            assert_eq!(sql_action(&serde_json::json!({ "sql": sql })), Action::Write, "{sql}");
+        }
+        let nested: String = (0..5000).map(|i| format!("$t{i}$")).collect();
+        assert_eq!(sql_action(&serde_json::json!({ "sql": nested })), Action::Admin, "nested past telling");
         // A push is read from its commands: the default branch ships, a deleted ref deletes.
         let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
         let (z, a) = ("0".repeat(40), "a".repeat(40));

@@ -2252,6 +2252,7 @@ dependencies = [
  "futures",
  "gh-scaleset",
  "hex",
+ "html5ever",
  "http-body 1.1.0",
  "http-body-util",
  "hyper 1.12.0",

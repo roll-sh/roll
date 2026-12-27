@@ -930,6 +930,9 @@ pub const URI_MAX: usize = 2048;
 /// `{#frag}`). Never more than the template reaches: a read of a template's resource is about a
 /// URI it names.
 pub fn template_matches(template: &str, uri: &str) -> bool {
+    if template.len() > URI_MAX || uri.len() > URI_MAX {
+        return false;
+    }
     // The template as literal parts and the expressions between them.
     enum Part<'a> {
         Text(&'a str),
@@ -945,25 +948,29 @@ pub fn template_matches(template: &str, uri: &str) -> bool {
         rest = &rest[open + close + 1..];
     }
     parts.push(Part::Text(rest));
-    fn walk(parts: &[Part<'_>], uri: &str) -> bool {
-        match parts.split_first() {
-            None => uri.is_empty(),
-            Some((Part::Text(t), more)) => uri.strip_prefix(t).is_some_and(|u| walk(more, u)),
-            Some((Part::Expr(reserved), more)) => {
-                // Each length the expression could take, shortest first (templates are short).
-                for (end, c) in uri.char_indices().chain(std::iter::once((uri.len(), '\0'))) {
-                    if walk(more, &uri[end..]) {
-                        return true;
-                    }
-                    if end == uri.len() || (!reserved && matches!(c, '/' | '?' | '#')) {
-                        return false;
+    let uri = uri.as_bytes();
+    // Where in the URI the parts read so far can end: each part goes over it once.
+    let mut ends = vec![false; uri.len() + 1];
+    ends[0] = true;
+    for part in &parts {
+        match part {
+            Part::Text(t) => {
+                let t = t.as_bytes();
+                ends = (0..=uri.len()).map(|i| i.checked_sub(t.len()).is_some_and(|from| ends[from] && uri[from..i] == *t)).collect();
+            }
+            Part::Expr(reserved) => {
+                let mut inside = false;
+                for (i, end) in ends.iter_mut().enumerate() {
+                    inside |= *end;
+                    *end = inside;
+                    if !reserved && matches!(uri.get(i), Some(b'/' | b'?' | b'#')) {
+                        inside = false;
                     }
                 }
-                false
             }
         }
     }
-    walk(&parts, uri)
+    ends[uri.len()]
 }
 
 /// A change to a pinned prompt's or resource's curation: `None` leaves a field as it is.
@@ -2418,6 +2425,8 @@ mod tests {
         // A template's read names a URI it stands for, and nothing past it.
         assert!(template_matches("gh://{owner}/{repo}", "gh://acme/site") && template_matches("file:///{+path}", "file:///a/b.md"));
         assert!(!template_matches("gh://{owner}/{repo}", "gh://acme/site/x") && !template_matches("gh://{owner}", "https://acme") && !template_matches("gh://{owner", "gh://a"));
+        assert!(template_matches("a://{x}{+y}.md", "a://b/c.md.md") && template_matches("a://b{x}", "a://b") && template_matches("a://é{x}", "a://éà"));
+        assert!(!template_matches("a://{x}.md{y}", "a://b/c.md") && !template_matches("a://b{x}", "a://") && !template_matches("a://{+x}z", "a://zy"));
     }
 }
 

@@ -360,7 +360,7 @@ items) are the built-in `code` trigger's (docs/code/automations.md).
 | `github.comment` | Comment on an issue or pull request (the event's by default). Made once per run and step. |
 | `github.label` | Add or remove labels (one that isn't there is fine). |
 | `github.status` | Set a commit status (`pending`, `success`, `failure`, `error`; context `roll/automation` by default). |
-| `github.pr` | Open a pull request from a roll change, for example `steps.publish.change`. It pushes the change's head as its branch (or `roll/change-<n>`), opens the pull request into the default branch (or finds the open one), and links the change to it so its webhook finds the change. |
+| `github.pr` | Open a pull request from a roll change, for example `steps.publish.change`. It pushes the change's head as its branch (or `roll/change-<n>`), opens the pull request into the default branch (or finds the open one), and links the change to it so its webhook finds the change. A branch that's the default one on GitHub is never pushed over: the step fails and says so. |
 
 **Notifications** ("waiting on you", "failed", "done") are automations too: trigger
 `agent {events: [thread.waiting, thread.failed, thread.done]}`, then `slack.notify {to: "U…"}`.

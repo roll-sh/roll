@@ -14,7 +14,9 @@ are listed in [architecture.md](architecture.md#http-api-v1code).
 - Every answer carries `Cache-Control: private, no-cache` unless its route says otherwise: a CDN in
   front caches by a URL's extension and keys on no cookie, so nothing a session reads may be a
   shared cache's. A public repo's blob at a full changeset id is `public, max-age=31536000,
-  immutable` (a private repo's `private, …`).
+  s-maxage=60, proxy-revalidate, immutable`: a browser that read it may keep it, a shared cache asks
+  again after a minute, so one made private is closed there too (a private repo's `private,
+  max-age=31536000, immutable`).
 
 ## Info and names
 

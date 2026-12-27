@@ -48,6 +48,8 @@ flate2.workspace = true
 tar.workspace = true
 zip.workspace = true
 hex.workspace = true
+# How much HTML a README is, measured before it's cleaned (ammonia's own parser).
+html5ever.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 # The gateway's public address: HTTP/1.1 to the gateway over a relay-forwarded stream.

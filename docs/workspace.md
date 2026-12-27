@@ -276,7 +276,7 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
   costing where nobody in the project finds it. Each product is asked whether its thing is there, and
   a 503 says that one couldn't answer, or doesn't run on this node. Apps are the project's own list in
   roll apps; a deleted one that could still be restored doesn't count, and isn't restored once its
-  project is gone. What has no home anywhere (an admin's create that names no project gives none, and a bucket, a queues host
+  project is gone. Nor does a roll sqlite or roll mysql database in the trash. What has no home anywhere (an admin's create that names no project gives none, and a bucket, a queues host
   or a Tasks server can't have one) counts for the only canvas it's on; the refusal says that taking it off the canvas is a way out for who can neither
   delete nor move it. A repo doesn't
   count: it's its owner's; nor does a person's own search cluster that's only on the canvas. What gets

@@ -479,7 +479,16 @@ impl Secrets {
             for project in due {
                 // Its workspace project is back (a recovery that stopped between its two steps):
                 // that recovery is finished, not the project closed.
-                if self.workspace.get(roll_workspace::Scope::All, &project).is_ok() {
+                let back = match self.workspace.get(roll_workspace::Scope::All, &project) {
+                    Ok(_) => true,
+                    Err(roll_workspace::Error::NotFound(_)) => false,
+                    // Not known isn't gone, and a close is for good: the next sweep asks again.
+                    Err(e) => {
+                        tracing::warn!(%project, "not closing a deleted project whose window ended, since the workspace can't say whether it's back: {e}");
+                        continue;
+                    }
+                };
+                if back {
                     let roll = Caller::consumer("roll:sweeper");
                     self.db.write(|c| {
                         if c.execute("UPDATE projects SET forgotten_at = NULL, purge_at = NULL, forgotten_by = NULL WHERE project_id = ? AND forgotten_at IS NOT NULL AND closed_at IS NULL", [&project])? == 1 {

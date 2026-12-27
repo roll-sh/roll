@@ -5065,6 +5065,73 @@ async fn a_spent_bootstrap_token_or_machine_credential_ends_its_chain() {
     }
 }
 
+/// An admin who signed in hours ago confirms it's them before changing who signs people in, what
+/// decides about tokens or where the audit log goes, and nothing changes until then. The operator's
+/// token has no session and isn't asked; ending an app isn't either.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_confirms_its_them_to_change_how_people_get_in() {
+    let d = Daemon::new(50);
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
+    let idps = |domain: &str| json!({ "idps": [{ "issuer": "https://acme.okta.example", "domains": [domain] }] });
+    let policy = |days: i64| json!({ "max_days": days });
+    let chat = |who: &str| json!({ "chat": { "install": "chi_a", "channel": "C9", "approvers": [who] } });
+    let app = |name: &str| json!({ "name": name, "rules": rules });
+    for (method, path, body) in [(Method::PUT, "enterprise/idps", idps("acme.test")), (Method::PUT, "policy", policy(30)), (Method::PUT, "notify", chat("U1"))] {
+        assert_eq!(d.call(OPERATOR, method, &format!("/v1/access/{path}"), Some(body)).await.0, StatusCode::OK, "{path}");
+    }
+    let (s, made) = d.call(OPERATOR, Method::POST, "/v1/access/enterprise/apps", Some(app("Okta's"))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["client_id"].as_str().unwrap();
+    let consent = json!({
+        "client_id": "https://claude.ai/oauth/mcp-oauth-client-metadata", "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+        "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "ema_domains": ["acme.test"], "rules": rules,
+    });
+    let changes = [
+        (Method::PUT, "enterprise/idps".to_string(), idps("elsewhere.test")),
+        (Method::POST, "enterprise/apps".into(), app("another")),
+        (Method::PATCH, format!("enterprise/apps/{id}"), json!({ "name": "renamed" })),
+        (Method::POST, format!("enterprise/apps/{id}/rotate"), json!({})),
+        (Method::POST, "oauth/authorize".into(), consent),
+        (Method::PUT, "policy".into(), policy(90)),
+        (Method::PUT, "notify".into(), chat("U2")),
+    ];
+    // Refused before the sink is looked at: there's none here.
+    let sinks = [
+        (Method::POST, "audit/sinks".to_string(), json!({ "url": "http://siem.example" })),
+        (Method::POST, "audit/sinks/snk_none/skip".into(), json!({})),
+        (Method::DELETE, "audit/sinks/snk_none".into(), json!({})),
+    ];
+    let now = async || {
+        let mut all = vec![];
+        for path in ["enterprise", "policy", "notify"] {
+            all.push(d.call(OPERATOR, Method::GET, &format!("/v1/access/{path}"), None).await.1);
+        }
+        // An app's secret isn't listed; the hash is what a rotation would change.
+        (all, d.access.enterprise().unwrap().apps[0].secret_hash.clone())
+    };
+    let before = now().await;
+    d.people.3.lock().unwrap().insert("usr_root".into());
+    for (method, path, body) in changes.iter().chain(&sinks) {
+        let (s, e) = d.as_user("usr_root", method.clone(), &format!("/v1/access/{path}"), Some(body.clone())).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{path}: {e}");
+    }
+    assert_eq!(now().await, before, "nothing changed");
+    // Once they've confirmed it, each goes through.
+    d.people.3.lock().unwrap().clear();
+    for (method, path, body) in changes {
+        let (s, e) = d.as_user("usr_root", method, &format!("/v1/access/{path}"), Some(body)).await;
+        assert!(s.is_success(), "{path}: {s} {e}");
+    }
+    for (method, path, body) in sinks {
+        let (_, e) = d.as_user("usr_root", method, &format!("/v1/access/{path}"), Some(body)).await;
+        assert_ne!(e["code"], "reauth_required", "{path}: {e}");
+    }
+    d.people.3.lock().unwrap().insert("usr_root".into());
+    assert_eq!(d.as_user("usr_root", Method::DELETE, &format!("/v1/access/enterprise/apps/{id}"), None).await.0, StatusCode::OK, "ending one isn't asked");
+}
+
 /// A company's identity provider signs a person in to an app (SEP-990, the ID-JAG grant): the app
 /// authenticates, the provider's assertion names the person, and the token acts as them within
 /// the app's rules. Replays, another client's assertion, another audience and an unknown person
@@ -8648,6 +8715,15 @@ async fn a_bots_turn_grant_acts_within_its_person_and_ends_with_its_turn() {
     assert!(s == StatusCode::FORBIDDEN && ended["error"].as_str().is_some_and(|e| e.contains("has ended")), "{ended}");
     let new = roll_access::store::NewGrant { name: "bot @rev · btn_m".into(), rules: rules(true), ..Default::default() };
     assert!(d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", None, Some(&narrow.id)).await.is_err(), "no turn within a token that ended");
+    // A list holds what the token that asked reads of it: one database of hers, not all of them.
+    let reads = |resources: Value| serde_json::from_value::<roll_auth::scope::Scope>(json!([{ "product": "postgres", "resources": resources, "actions": { "read": "allow" } }])).unwrap();
+    let (one, _) = d.access.store.create(&roll_access::store::NewGrant { name: "one database".into(), rules: reads(json!([{ "id": "pa" }])), ..Default::default() }, roll_auth::GrantKind::Token, "usr_ana", None, Some("usr_ana")).unwrap();
+    for (asked, want) in [(Some(one.id.as_str()), vec!["pa"]), (None, vec!["pa", "pb"])] {
+        let new = roll_access::store::NewGrant { name: "bot @rev · btn_o".into(), rules: reads(json!("*")), ..Default::default() };
+        let (_, t) = d.access.mint_turn(new, until, Some("usr_ana"), "bot_rev", Some("usr_ana"), asked).await.unwrap();
+        let (s, list) = tool_call(&d, &t, Method::GET, "/v1/projects", None, &[]).await;
+        assert_eq!((s, ids(&list)), (StatusCode::OK, want), "{list}");
+    }
     // What such a turn holds open is asked about the same way: by both, as each is then.
     let (wide, _) = d.access.store.create(&roll_access::store::NewGrant { name: "her other client".into(), rules: rules(true), ..Default::default() }, roll_auth::GrantKind::Token, "usr_ana", None, Some("usr_ana")).unwrap();
     let new = roll_access::store::NewGrant { name: "bot @rev · btn_w".into(), rules: rules(true), ..Default::default() };

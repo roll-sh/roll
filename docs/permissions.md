@@ -834,9 +834,11 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `CLIENT`, `SLOWLOG`, `BGSAVE`, `CLUSTER`, `RESTORE` and the like), are `admin`; the rest `write`.
 - roll sqlite and roll mysql SQL: `read_only: true` is `read` (the database itself refuses to
   write); a statement with the word `DROP` anywhere in it is `delete`, and for MySQL `TRUNCATE`,
-  `PREPARE`, `EXECUTE`, `CALL` or a comment it runs (`/*!`) too; the rest `write`. Neither has users
-  or roles in SQL. A token or user with full access needs `write` beside `reveal` to make.
-- NoSQL CQL: `SELECT` is `read`, `DROP` and `TRUNCATE` are `delete`, the rest `write`.
+  `PREPARE`, `EXECUTE`, `CALL` or a comment it runs (`/*!`) too; the rest `write`. Making or changing
+  MySQL's users and their privileges is `admin` too, which the database asks for itself (SQLite has
+  none). A token or user with full access needs `write` beside `reveal` to make.
+- NoSQL CQL: `SELECT` is `read`, `DROP` and `TRUNCATE` are `delete`, the rest `write`; making or
+  reading its roles is `admin`.
 - roll code: creating a repo is `write`, but connecting a GitHub repository (`source: {github}`)
   is `admin` (GitHub installations span tenants, so listing them is admin too). Landing is
   `deploy`; `bypass: true` (over the required reviews, the merge queue and a secret-leak
@@ -1063,7 +1065,8 @@ Routes that aren't about one resource:
   one project sees only that project's databases, and items that would only `ask` are left out
   (a list is never held for a person). A person's token on a member product (docs/members.md)
   always has its lists filtered, whatever its rules say: an item stays when its rules and its
-  person's session both allow it.
+  person's session both allow it. So has a bot's turn asked with a token: that token must allow the
+  item too.
 - **Creates** (`POST /v1/projects`) need the action on the product with `"*"` or a `{project}`
   selector. With a `{project}` selector the request must name the project (`X-Roll-Project:
   prj_…`); the new resource is put in it, in the same request, before the answer returns. A token
@@ -1790,7 +1793,8 @@ its person's own (`user`), so the gate holds it within their session now as it d
 token, and within the grant that asked the turn (`asked_within`: a person's token or connection,
 `rlt_`/`rlo_`): that grant, read as it is on every request, decides each request too and the weaker
 wins, one that ended refuses (`Store::asked_within`), so a turn is never wider than what asked it
-(an admin's narrow token gets no operator's reach through its turn). A turn asked in person or by
+(an admin's narrow token gets no operator's reach through its turn), in what it's answered too: a
+list holds only what that grant reads. A turn asked in person or by
 the operator has none; one asked with a roll code token (`rlc_`) gets no grant at all. It's a
 workload grant (out of the token list, the checkup and the caps, making no token,
 asking for no access, changed only narrowed by roll code: `Store::narrow_turn`), it meets the

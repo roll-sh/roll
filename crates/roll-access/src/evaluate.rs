@@ -1501,6 +1501,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // What it lends (the repo a service builds from, even behind a route any grant may call: a
     // plan's, an import's) is weighed by that grant too.
     let mut asked_allows = true;
+    let mut asked_scope: Option<Arc<Scope>> = None;
     // The request's own actions that grant doesn't allow outright.
     let mut asked_needs: Vec<Action> = Vec::new();
     if crate::turns::is_turn(&ctx.grant.created_by) && (!matches!(row.target, Tgt::AnyGrant) || row.lends.is_some()) {
@@ -1563,6 +1564,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     }
                     beside.extend(c.asks);
                 }
+                asked_scope = Some(Arc::new(rules));
             }
             Err(_) => return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "access is unavailable; try again".into(), json!({})),
         }
@@ -2239,9 +2241,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // does less.
     // `held`: a person's token on a member product is held to their session in what it's answered
     // too (below), as the request itself was: what the token's rules say of it, its person has to
-    // reach themselves.
-    let held = within_scope.clone().filter(|_| roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product) && !own_create);
-    let theirs = |a: Action| held.as_ref().is_none_or(|w| w.outcome(&target, a) == Outcome::Allow);
+    // reach themselves. So is a bot's turn to the token that asked it. `bounds`: both, for what
+    // the product asks about more than the request named.
+    let bounds: Vec<Arc<Scope>> = within_scope.iter().chain(&asked_scope).cloned().collect();
+    let held: Vec<Arc<Scope>> = within_scope.iter().filter(|_| roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product) && !own_create).chain(&asked_scope).cloned().collect();
+    let theirs = |a: Action| held.iter().all(|w| w.outcome(&target, a) == Outcome::Allow);
     // Nor what a guardrail refuses, or the policy has agents ask a person about.
     let env = match &target {
         Target::One(r) => r.environment.clone(),
@@ -2268,7 +2272,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && let Target::One(r) = &target
     {
         let approved_ask = outcome == Outcome::Ask && (!decided_before || approved_before);
-        let reach = scope.indices_reaching_within(within_scope.as_deref(), r, action, approved_ask);
+        let reach = scope.indices_reaching_within(bounds.iter().map(|w| &**w), r, action, approved_ask);
         parts.extensions.insert(roll_auth::IndexScope(reach));
     }
     // What the guardrails keep of secrets it finds out itself: a backup's environments, a value's
@@ -2302,7 +2306,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if let Target::One(r) = &target
         && r.id.is_some()
     {
-        let (r, s, w, p, product, g) = (r.clone(), scope.clone(), within_scope.clone(), policy.clone(), row.product, guard.clone());
+        let (r, s, w, p, product, g) = (r.clone(), scope.clone(), bounds.clone(), policy.clone(), row.product, guard.clone());
         parts.extensions.insert(roll_auth::OtherIndex(Arc::new(move |index: &str, act: Action| {
             if agent && p.agent_asks(product, act, r.environment.as_deref(), Some(now)) {
                 return false;
@@ -2311,7 +2315,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             if !g.keeps(&t, act) {
                 return false;
             }
-            s.outcome(&t, act) == Outcome::Allow && w.as_ref().is_none_or(|w| w.outcome(&t, act) == Outcome::Allow)
+            s.outcome(&t, act) == Outcome::Allow && w.iter().all(|w| w.outcome(&t, act) == Outcome::Allow)
         })));
     }
     // A person's request: the product may ask this same decision about its other resources (a
@@ -2324,7 +2328,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             Tgt::List { kind, .. } => kind.unwrap_or(own_kind),
             _ => own_kind,
         };
-        let (a, s, w, product, g) = (access.clone(), scope.clone(), within_scope, row.product, guard.clone());
+        let (a, s, w, product, g) = (access.clone(), scope.clone(), bounds, row.product, guard.clone());
         // The route's own resource as the gate decided it, its indices included: the gate let the
         // request do what it needs there (allowed or approved), so the product sees it, and any
         // other action on it is decided on the same indices. A token limited to some indices of a
@@ -2342,7 +2346,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 None => a.resource_with(true, product, kind, id, &mut memo.lock().unwrap_or_else(|e| e.into_inner())),
             };
             let t = Target::One(r);
-            g.keeps(&t, act) && s.outcome(&t, act) == Outcome::Allow && w.as_ref().is_none_or(|w| w.outcome(&t, act) == Outcome::Allow)
+            g.keeps(&t, act) && s.outcome(&t, act) == Outcome::Allow && w.iter().all(|w| w.outcome(&t, act) == Outcome::Allow)
         })));
     }
     // A create in a project: the one the gate decided it by, for the product (never the header
@@ -2353,8 +2357,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // A list filtered, an answer's credentials redacted, a create placed: the answer is read.
     // A guardrail about the product takes its items out of a list, and its credentials out of an
     // answer, as a narrower rule would.
-    // So does a person's session for a token of theirs, whatever its rules say (every resource).
-    let filter_list = matches!(row.target, Tgt::List { .. }) && (quiet_list || held.is_some() || narrowed(&scope, row.product, action) || guard.about(row.product, action));
+    // So does what holds it (`held`), whatever its own rules say (every resource).
+    let filter_list = matches!(row.target, Tgt::List { .. }) && (quiet_list || !held.is_empty() || narrowed(&scope, row.product, action) || guard.about(row.product, action));
     // A bot's turn's grant never sees a credential in an answer, whatever it may reveal
     // (crate::turns, docs/code/bots.md §5.14): `reveal` is what lets it lend one to a service in
     // process (`apps_link`), and the turn's answers are kept in its work log.
@@ -2365,7 +2369,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let redact_items = !redact_fields
         && !row.reveals.is_empty()
         && matches!(row.target, Tgt::List { .. })
-        && (held.is_some() || scope.outcome(&Target::Product { product: row.product.to_string() }, Action::Reveal) != Outcome::Allow || guard.about(row.product, Action::Reveal));
+        && (!held.is_empty() || scope.outcome(&Target::Product { product: row.product.to_string() }, Action::Reveal) != Outcome::Allow || guard.about(row.product, Action::Reveal));
     let place = match (&row.target, &target) {
         (Tgt::Create { place: Some(kind), id_field, .. }, Target::Create { project: Some(p), .. }) => Some((*kind, *id_field, p.clone())),
         _ => None,
@@ -3505,7 +3509,7 @@ async fn post_process(
     row: &Row,
     action: Action,
     scope: &Arc<Scope>,
-    held: Option<Arc<Scope>>,
+    held: Vec<Arc<Scope>>,
     guard: &crate::guardrails::Guard,
     resp: Response,
     filter_list: bool,
@@ -3571,8 +3575,8 @@ async fn post_process(
                 // development environment): its name is how a person names it (`roll run -p shop`).
                 Some(if product == "workspace" { Resource { project: Some(id.into()), filters_itself: true, ..Resource::new("workspace", id) } } else { a.resource_with(person, product, kind, id, &mut memo.borrow_mut()) })
             };
-            // By the token's rules, and by its person's session (`held`): the weaker of the two.
-            let allows = |t: &Target, act: Action| s.outcome(t, act) == Outcome::Allow && held.as_ref().is_none_or(|w| w.outcome(t, act) == Outcome::Allow);
+            // By the token's rules, and by what holds it (`held`): the weakest of them.
+            let allows = |t: &Target, act: Action| s.outcome(t, act) == Outcome::Allow && held.iter().all(|w| w.outcome(t, act) == Outcome::Allow);
             let may = |item: &Value, act: Action| resource(item).is_some_and(|r| g.keeps(&Target::One(r.clone()), act) && allows(&Target::One(r), act));
             if filter_list {
                 // Where the product answers only what the grant reaches of each item (an upstream's

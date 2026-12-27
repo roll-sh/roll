@@ -891,6 +891,8 @@ impl Code {
                 continue;
             };
             let c = self.change_view(c)?;
+            // A blocker throws it out, so this doesn't leave anything to try again.
+            self.prepare_review_fully(&r, &c).await;
             if let Err(blockers) = self.mergeable(&r, &c).await
                 && blockers.iter().any(|b| !queue_wide(&b.kind))
             {

@@ -326,6 +326,11 @@ impl Shipper {
         Ok(())
     }
 
+    /// Whether frames of `db` wait to ship.
+    pub(crate) fn holds(&self, db: &str) -> bool {
+        self.pending.lock().dbs.contains_key(db)
+    }
+
     /// Ask for an early flush.
     pub fn kick(&self) {
         self.kick.notify_one();

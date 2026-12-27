@@ -280,6 +280,25 @@ pub(crate) fn operator_only(access: &Access, ext: &Extensions, what: &str) -> cr
     }
 }
 
+/// [`operator_only`] for a change to who gets in, what decides about tokens or where the record
+/// goes: an admin's session makes it only while it proved who it is lately ([`lately`]).
+pub(crate) fn operator_lately(access: &Access, ext: &Extensions, what: &str) -> crate::Result<()> {
+    operator_only(access, ext, what)?;
+    lately(ext, what)
+}
+
+/// Sudo mode (docs/accounts.md) for a session: 403 `reauth_required` unless it proved who it is in
+/// the last two hours (`SignedIn::fresh_until`, read by the gate together with the session). The
+/// operator's token has no session and passes.
+pub(crate) fn lately(ext: &Extensions, what: &str) -> crate::Result<()> {
+    match ext.get::<roll_auth::SignedIn>() {
+        Some(u) if !u.fresh_at(code_sql::now_ms()) => {
+            Err(Error::ReauthRequired(format!("confirm it's you first (on your account page, or GET /v1/accounts/me/reauth): to {what}, sign in or confirm it's you in the last two hours")))
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn me(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     Ok(Json(match who(&a, &ext)? {
         // A signed-in admin acts as the operator, and is still who they are (what they approved).
@@ -1933,7 +1952,7 @@ async fn notify(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
 }
 
 async fn set_notify(State(a): S, ext: Extensions, Json(v): Json<Value>) -> crate::Result<Json<Value>> {
-    operator_only(&a, &ext, "choose where approvals go")?;
+    operator_lately(&a, &ext, "choose where approvals go")?;
     let chat = &v["chat"];
     let short = |v: &Value| v.as_str().is_some_and(|i| i.len() <= 64 && !i.is_empty());
     let id = |v: &Value| short(v) && v.as_str().is_some_and(|i| i.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)));
@@ -1983,7 +2002,7 @@ async fn sinks(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
 }
 
 async fn create_sink(State(a): S, ext: Extensions, body: axum::body::Bytes) -> crate::Result<Response> {
-    operator_only(&a, &ext, "send the audit log somewhere")?;
+    operator_lately(&a, &ext, "send the audit log somewhere")?;
     let n: crate::sinks::NewSink = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let by = actor(&ext);
     let (sink, secret) = blocking(a, move |a| a.create_sink(n, &by)).await?;
@@ -1999,13 +2018,13 @@ async fn retry_sink(State(a): S, ext: Extensions, Path(id): Path<String>) -> cra
 /// An admin skips the batch a failed sink holds (a receiver that refuses it for good): it never
 /// gets those rows. The operator's alone, and audited as a change (`skip_sink_batch`).
 async fn skip_sink(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
-    operator_only(&a, &ext, "skip an audit sink's batch")?;
+    operator_lately(&a, &ext, "skip an audit sink's batch")?;
     let skipped = blocking(a, move |a| a.skip_sink(&id)).await?;
     Ok(Json(json!({ "skipped": skipped })))
 }
 
 async fn delete_sink(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<StatusCode> {
-    operator_only(&a, &ext, "stop sending the audit log")?;
+    operator_lately(&a, &ext, "stop sending the audit log")?;
     blocking(a, move |a| a.delete_sink(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2016,7 +2035,7 @@ async fn policy(State(a): S) -> crate::Result<Json<Value>> {
 }
 
 async fn set_policy(State(a): S, ext: Extensions, Json(mut p): Json<crate::Policy>) -> crate::Result<Json<Value>> {
-    operator_only(&a, &ext, "set roll's token policy")?;
+    operator_lately(&a, &ext, "set roll's token policy")?;
     if let Some(problem) = p.problems() {
         return Err(Error::BadRequest(problem));
     }
