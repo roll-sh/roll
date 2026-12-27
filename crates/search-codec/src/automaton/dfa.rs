@@ -22,6 +22,7 @@ use super::FxBuild;
 use super::cp::CpDfa;
 use super::nfa::{MAX_CP, Nfa, ascii_case_variants};
 use super::room::{Held, Meter};
+use super::steps::{self, NODE, STATE};
 use super::{Automaton, DEAD};
 
 /// Lucene's default determinize work limit (`Operations.DEFAULT_DETERMINIZE_WORK_LIMIT`), which
@@ -326,6 +327,9 @@ impl Dfa {
                         }
                     }
                 }
+            }
+            if !steps::take(STATE + trie.len() * NODE) {
+                return None;
             }
             let before = edges.len();
             let root = resolve(0, &trie, &mut edges, &mut accept, &mut shared);
