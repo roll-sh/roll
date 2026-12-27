@@ -113,6 +113,16 @@ fn account_of(ws: &Workspace, project: &str) -> Result<Option<String>, String> {
     })
 }
 
+/// Who hears of what an account's databases do: the person, or the org's owners and admins who can sign in.
+fn people_of(ws: &Workspace, account: &str) -> Result<Vec<String>, String> {
+    use roll_workspace::{Actor, orgs::OrgRole};
+    if !account.starts_with(roll_auth::roles::ORG_PREFIX) {
+        return Ok(vec![account.to_string()]);
+    }
+    let members = ws.org_members(&Actor::operator(), account).map_err(|e| e.to_string())?;
+    Ok(members.into_iter().filter(|m| m.role != OrgRole::Member && !m.inactive).map(|m| m.user).collect())
+}
+
 fn usage(i: tenant_control::Item) -> roll_billing::Usage {
     roll_billing::Usage {
         key: i.key,
@@ -309,6 +319,33 @@ impl Databases {
                     Err(e) => return Err(e.to_string()),
                 };
                 Ok(Some(Allowance { account, plan, limits, capped }))
+            }));
+        }
+    }
+
+    /// Who pays is mailed before their databases can't be written any more: a person, or an org's owners and admins. Without a
+    /// mailer nobody is, and their pages say it.
+    pub fn mailed_by(&self, workspace: &Arc<Workspace>, accounts: &Arc<roll_accounts::Accounts>, web_url: &str) {
+        if !accounts.mail_available() {
+            return;
+        }
+        for (_, control) in self.controls() {
+            let (ws, accounts) = (workspace.clone(), accounts.clone());
+            let page = format!("{}/dashboard/{}", web_url.trim_end_matches('/'), control.product().name);
+            control.notifies(page, Box::new(move |account, mail| {
+                let (ws, accounts, account) = (ws.clone(), accounts.clone(), account.to_string());
+                Box::pin(async move {
+                    let people = tokio::task::spawn_blocking(move || people_of(&ws, &account)).await.map_err(|e| e.to_string())??;
+                    let mut said = Err("it has nobody to mail".to_string());
+                    for user in people {
+                        match accounts.mail_user(&user, &mail.subject, &mail.text).await {
+                            Ok(()) => said = Ok(()),
+                            Err(e) if said.is_err() => said = Err(e.to_string()),
+                            Err(e) => tracing::warn!(user, error = %e, "one of an account's people wasn't mailed"),
+                        }
+                    }
+                    said
+                })
             }));
         }
     }

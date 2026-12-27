@@ -1,0 +1,68 @@
+//! What a failure of object storage was, for whoever logs it.
+
+/// Why storage failed, without anything of a row or a key, and without a credential.
+pub fn for_the_log(e: &anyhow::Error) -> String {
+    let mut out = String::new();
+    for cause in e.chain() {
+        let mut said = match cause.downcast_ref::<serde_json::Error>() {
+            // It quotes what it can't read, in a damaged manifest a table's first key, say.
+            Some(j) => format!("JSON that can't be read ({:?}, line {}, column {})", j.classify(), j.line(), j.column()),
+            None => cause.to_string(),
+        };
+        // `object_store` has storage's whole answer in its error, and S3 repeats a token there that it refuses.
+        if let Some((before, answer)) = said.split_once("Server returned ") {
+            let status = answer.split_once("status code: ").map_or("an error", |(_, s)| s.split(':').next().unwrap_or_default());
+            let code = answer.split_once("<Code>").and_then(|(_, c)| c.split_once("</Code>")).map_or("", |(c, _)| c);
+            said = format!("{before}storage answered {status} {code}").trim_end().into();
+        }
+        // (Most of what has a cause says that one too.)
+        if !out.contains(&said) {
+            out += if out.is_empty() { "" } else { ": " };
+            out += &said;
+        }
+    }
+    out
+}
+
+/// Whether what is stored isn't what it was (an object is missing, a manifest can't be read, the log has a gap), and not only that
+/// storage didn't answer. Then trying again doesn't help, and somebody has to look.
+pub fn is_damage(e: &anyhow::Error) -> bool {
+    use object_store::Error as E;
+    let answered = |e: &E| matches!(e, E::NotFound { .. } | E::AlreadyExists { .. } | E::Precondition { .. } | E::NotModified { .. });
+    !e.chain().any(|c| c.downcast_ref::<E>().is_some_and(|e| !answered(e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn roll_s_log_has_no_keys_and_no_credentials() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Table {
+            #[allow(dead_code)]
+            rows: u64,
+        }
+        let quoted = serde_json::from_str::<Table>(r#"{"rows": "a customer's key"}"#).unwrap_err();
+        assert!(quoted.to_string().contains("a customer's key"), "{quoted}");
+        let said = for_the_log(&Err::<(), _>(quoted).context("the database's manifest").unwrap_err());
+        assert_eq!(said, "the database's manifest: JSON that can't be read (Data, line 1, column 27)");
+
+        // As object_store 0.14 says it, with S3's answer to an old session.
+        let s3 = "Generic S3 error: Error performing GET https://s3.eu-central-1.amazonaws.com/bucket/dblog/t/mysql/b/o/table-1 in 12ms - Server returned non-2xx status code: 400 Bad Request: <?xml version=\"1.0\"?><Error><Code>ExpiredToken</Code><Message>The provided token has expired.</Message><Token-0>FwoGZXIvYXdzEJr</Token-0></Error>";
+        let said = for_the_log(&anyhow::anyhow!(s3).context("a block of dblog/t/mysql/b/o/table-1"));
+        assert_eq!(said, "a block of dblog/t/mysql/b/o/table-1: Generic S3 error: Error performing GET https://s3.eu-central-1.amazonaws.com/bucket/dblog/t/mysql/b/o/table-1 in 12ms - storage answered 400 Bad Request ExpiredToken");
+        assert_eq!(for_the_log(&anyhow::anyhow!("Server returned error response: <Error><Code>SlowDown</Code></Error>")), "storage answered an error SlowDown");
+        assert_eq!(for_the_log(&anyhow::anyhow!("the object dblog/t/mysql/a/o/table-2 is gone")), "the object dblog/t/mysql/a/o/table-2 is gone");
+    }
+
+    #[test]
+    fn storage_that_is_away_isnt_damage() {
+        let away = object_store::Error::Generic { store: "S3", source: "503 Slow Down".into() };
+        assert!(!is_damage(&Err::<(), _>(away).context("reading a manifest").unwrap_err()));
+        assert!(is_damage(&anyhow::anyhow!("dblog/t/sqlite/a/o/layer-1 is missing")));
+        assert!(is_damage(&object_store::Error::NotFound { path: "a".into(), source: "404".into() }.into()));
+        assert!(is_damage(&serde_json::from_str::<u8>("{").unwrap_err().into()));
+    }
+}

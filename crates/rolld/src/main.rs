@@ -713,6 +713,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // Workspace projects: always on (docs/workspace.md); roll apps places its services there.
     let workspace = workspace::open(&args, &home)?;
+    workspace.not_yet(workspace::not_yet(on));
     // A branch is at home in its parent's workspace project, as search's are.
     if let Some(r) = &redis {
         let follow = databases::branch_follows(workspace.clone(), roll_workspace::Kind::Redis);
@@ -843,6 +844,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     auth.sessions(sessions.clone(), &accounts.config().api_url);
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
+    if let Some(d) = &databases {
+        d.mailed_by(&workspace, &accounts, &args.web_url);
+    }
     // roll code emails people what their inbox says (their settings choose), through their account.
     if let Some(c) = &code {
         c.code.set_mailbox(std::sync::Arc::new(code::AccountsMail(accounts.clone())));

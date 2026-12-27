@@ -265,7 +265,7 @@ impl Engine {
         let opening = async {
             // (The place is held here, so this looks it up.)
             let payer = self.payer(id);
-            let store = self.store.open_claiming(&d.tenant, guard.as_ref().is_some_and(|g| !g.unheld())).await.map_err(stored)?;
+            let store = self.store.open_claiming(&d.tenant, guard.as_ref().is_some_and(|g| !g.unheld())).await.map_err(|e| unopened(id, e))?;
             if let Some(g) = &guard {
                 g.settle();
             }
@@ -393,6 +393,16 @@ fn who(id: &str, payer: &Payer) -> Who {
 
 fn awake(db: &Arc<Db>) -> Result<Awake> {
     db.awake().map_err(|e| Error::Busy(e.to_string()))
+}
+
+/// Database `id` couldn't be opened, so whoever asked for something has had nothing done.
+fn unopened(id: &str, e: sqlite_store::Error) -> Error {
+    use sqlite_store::Error as E;
+    match e {
+        E::Storage(why) => tenant_control::unopened(id, &why),
+        E::Unknown => stored(E::Fenced),
+        e => stored(e),
+    }
 }
 
 fn stored(e: sqlite_store::Error) -> Error {

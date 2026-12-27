@@ -198,6 +198,7 @@
 //! open has no trace in memory.
 
 mod count;
+mod failure;
 mod gc;
 mod manifest;
 mod ranges;
@@ -219,6 +220,7 @@ use tenant::{Held, Shared, Spare, Step};
 use tuning::{HashSet, Moment, tuning};
 
 #[doc(hidden)]
+pub use failure::{for_the_log, is_damage};
 pub use tuning::Tuning;
 pub use writer::Log;
 
