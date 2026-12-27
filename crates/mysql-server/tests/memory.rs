@@ -836,6 +836,20 @@ mod large {
         }
     }
 
+    /// [`real`] whose large transactions have a place on disk, as rolld's have.
+    async fn spilling(cfg: Config, dir: &std::path::Path) -> std::net::SocketAddr {
+        let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
+        let log = tenant_log::Log::start("node", bucket, Default::default()).await.unwrap();
+        let store = kv_store::Store::new(log, kv_store::StoreOptions { spill_dir: Some(dir.into()), ..Default::default() }).unwrap();
+        store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
+        let users = Arc::new(Users::default());
+        let node = Node::new(cfg, users.clone(), mysql(store, &users));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(node.serve_listener(listener, None));
+        addr
+    }
+
     /// `run`, and the most that was counted meanwhile in MB.
     async fn counted<T>(memory: &Arc<Budget>, run: impl Future<Output = T>) -> (T, usize) {
         let (memory, over) = (memory.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
@@ -857,8 +871,8 @@ mod large {
     #[test]
     fn a_file_of_16_mb_goes_in() {
         alone(async {
-            let memory = Budget::new(bytes(96 << 20));
-            let addr = real(Config { memory: memory.clone(), ..quick() }).await;
+            let (memory, dir) = (Budget::new(bytes(96 << 20)), tempfile::tempdir().unwrap());
+            let addr = spilling(Config { memory: memory.clone(), ..quick() }, dir.path()).await;
             let mut c = Client::connect(addr, "app.my-1").await;
             for sql in ["CREATE DATABASE d", "USE d", "CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, b LONGBLOB)"] {
                 c.query(sql).await.unwrap();
