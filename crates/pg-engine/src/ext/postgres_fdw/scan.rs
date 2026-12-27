@@ -83,7 +83,10 @@ pub fn spec_with(s: &ScanPlan, need: Option<&[bool]>, cat: &Catalog, fmt: &crate
         Some(l) => order = crate::sql::binder::optimize::order_restrictions(cat, Some(l), order),
         None => crate::sql::binder::optimize::order_by_cost(&mut order),
     }
-    let remote: Vec<Expr> = order.into_iter().filter(|c| d.shippable(c)).collect();
+    // (A clause from outside a security barrier or a policy that could tell of a row stays here, for UPDATE and
+    // DELETE as for SELECT.)
+    let secured = s.secured.as_deref().map(Vec::as_slice);
+    let remote: Vec<Expr> = order.into_iter().filter(|c| d.shippable(c) && !crate::sql::binder::optimize::kept_here(cat, secured, c)).collect();
     let local: Vec<Expr> = filter.into_iter().filter(|c| !remote.iter().any(|r| r.same_as(c))).collect();
     let n = t.columns.len();
     let wholerow = s.fdw.as_ref().is_some_and(|f| f.wholerow || f.copy_mark);

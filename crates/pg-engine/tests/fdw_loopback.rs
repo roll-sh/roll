@@ -471,3 +471,73 @@ fn analyzed_foreign_table_estimates() {
         assert!(p.contains(want), "{q}: {p}");
     }
 }
+
+/// A condition from outside a security barrier view, or beside a policy, that could tell of a row isn't sent to the other
+/// server, which would ask it in an order of its own: it is asked here, of the rows the barrier or the policy lets through.
+/// SELECT, UPDATE and DELETE, joins among them. (`1 / n` fails on the hidden row; with that row shown each statement fails.)
+#[test]
+fn conditions_over_a_barrier_stay_here() {
+    let (_data, engine) = loopback();
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    for q in [
+        "CREATE TABLE r (id int PRIMARY KEY, w text, n int); INSERT INTO r VALUES (1, 'a', 0), (2, 'b', 1)",
+        "CREATE TABLE r2 (k int, m int); INSERT INTO r2 VALUES (1, 1), (2, 1)",
+        "CREATE FOREIGN TABLE ft (id int, w text, n int) SERVER loopback OPTIONS (table_name 'r')",
+        "CREATE FOREIGN TABLE ft2 (k int, m int) SERVER loopback OPTIONS (table_name 'r2')",
+        "CREATE TABLE perm (a bool); INSERT INTO perm VALUES (false); CREATE TABLE l (k int); INSERT INTO l VALUES (1), (2)",
+        // The parent's policy is its foreign partition's.
+        "CREATE TABLE rp (id int, w text, n int); INSERT INTO rp TABLE r; CREATE TABLE par (id int, w text, n int) PARTITION BY RANGE (id)",
+        "CREATE FOREIGN TABLE part PARTITION OF par FOR VALUES FROM (0) TO (10) SERVER loopback OPTIONS (table_name 'rp')",
+        "ALTER TABLE par ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON par USING (w = (SELECT CASE WHEN a THEN 'a' ELSE 'b' END FROM perm))",
+        "CREATE ROLE reader; GRANT ALL ON ft, ft2, par, perm, l TO reader",
+        // Conditions that are sent, that can't be, that read no column, and two levels.
+        "CREATE VIEW v0 WITH (security_barrier) AS SELECT * FROM ft WHERE w = 'b'",
+        "CREATE VIEW v1 WITH (security_barrier) AS SELECT * FROM ft WHERE upper(w) = 'B'",
+        "CREATE VIEW v2 WITH (security_barrier) AS SELECT * FROM ft WHERE w = (SELECT CASE WHEN a THEN 'a' ELSE 'b' END FROM perm)",
+        "CREATE VIEW v3 WITH (security_barrier) AS SELECT * FROM ft WHERE (SELECT a FROM perm)",
+        "CREATE VIEW v4 WITH (security_barrier) AS SELECT * FROM v3 WHERE id + 0 > 0",
+        "GRANT ALL ON v0, v1, v2, v3, v4 TO reader",
+    ] {
+        run(&mut s, q);
+    }
+    let mut statements = Vec::new();
+    for t in ["v0", "v1", "v2", "v3", "v4", "par"] {
+        for q in [
+            "SELECT id FROM {} WHERE 1 / n > -1",
+            "SELECT count(*) FROM {} WHERE 1 / n > -1",
+            "SELECT id FROM {} WHERE 1 / n > -1 ORDER BY id LIMIT 1",
+            "SELECT id FROM {} AS t JOIN ft2 ON k = id WHERE 1 / n > -1",
+            "SELECT id FROM {} AS t JOIN ft2 ON k = id AND 1 / n = m",
+            "SELECT k FROM ft2 LEFT JOIN {} AS t ON k = id AND 1 / n = m",
+            "SELECT k FROM ft2 WHERE EXISTS (SELECT FROM {} AS t WHERE k = id AND 1 / n = m)",
+            "SELECT id FROM {} AS t JOIN l ON k = id AND 1 / n = k - 1",
+            "UPDATE {} SET w = w WHERE 1 / n > -1",
+            "DELETE FROM {} WHERE 1 / n > -1",
+            "UPDATE {} AS t SET w = w FROM ft2 WHERE k = id AND 1 / n = m",
+            "DELETE FROM {} AS t USING ft2 WHERE k = id AND 1 / n = m",
+            "DELETE FROM {} AS t USING l WHERE k = id AND 1 / n > -1",
+        ] {
+            statements.push((t, q.replace("{}", t)));
+        }
+    }
+    run(&mut s, "SET ROLE reader");
+    for (_, q) in &statements {
+        run(&mut s, "BEGIN");
+        s.query(q).unwrap_or_else(|e| panic!("a hidden row was asked by {q}: {e:?}"));
+        run(&mut s, "ROLLBACK");
+        let plan = run(&mut s, &format!("EXPLAIN (VERBOSE, COSTS OFF) {q}")).join("\n");
+        assert!(!plan.lines().any(|l| l.contains("Remote SQL") && l.contains("1 / ")), "sent by {q}:\n{plan}");
+    }
+    // (The hidden row shown: to the views that ask `perm`, and the policy; then to those that ask for its w.)
+    for (change, shown) in [("UPDATE perm SET a = true", vec!["v2", "v3", "v4", "par"]), ("UPDATE r SET w = 'b'", vec!["v0", "v1"])] {
+        run(&mut s, "RESET ROLE");
+        run(&mut s, change);
+        run(&mut s, "SET ROLE reader");
+        for (_, q) in statements.iter().filter(|(t, _)| shown.contains(t)) {
+            run(&mut s, "BEGIN");
+            let read = s.query(q).is_err_and(|e| format!("{e:?}").contains("division by zero"));
+            assert!(read, "the row wasn't read, now that it is shown, by {q}: it says nothing of a hidden one");
+            run(&mut s, "ROLLBACK");
+        }
+    }
+}

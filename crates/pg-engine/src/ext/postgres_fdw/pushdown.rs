@@ -394,7 +394,7 @@ fn absorb_filters(cat: &Catalog, fmt: &crate::types::text::FormatCtx, p: &mut Pl
         let mut info = (*js.info).clone();
         for c in &parts {
             let c = map(c);
-            if info.local_conds.is_empty() && q.shippable(&info, &c) {
+            if info.local_conds.is_empty() && q.shippable(&info, &c) && !(info.guarded && crate::sql::binder::optimize::may_tell(cat, &c)) {
                 info.remote_conds.push(c);
             } else {
                 info.local_conds.push(c);

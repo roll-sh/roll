@@ -47,6 +47,7 @@ impl Search<'_, '_, '_> {
                 user: s.check_as,
                 remote_conds: spec.remote.iter().map(shift).collect(),
                 local_conds: spec.local.iter().map(shift).collect(),
+                guarded: s.secured.is_some(),
                 reltarget,
                 rows: r.rows,
                 tuples: r.size.tuples,
@@ -202,7 +203,8 @@ impl Search<'_, '_, '_> {
         let relation_index = self.fdw_rt_len() + (ri + 1 - self.leaves.len()) as u32;
         let info = {
             let q = crate::ext::postgres_fdw::joinsql::Sql::new(&cat, &fmt, &bases);
-            let ship = |e: &Expr| !has_phv(e) && q.shippable(&scope, e);
+            let guarded = o.guarded || i.guarded;
+            let ship = |e: &Expr| !has_phv(e) && q.shippable(&scope, e) && !(guarded && crate::sql::binder::optimize::may_tell(&cat, e));
             let jin = pj::JoinIn {
                 jt: kind,
                 outer: &o,

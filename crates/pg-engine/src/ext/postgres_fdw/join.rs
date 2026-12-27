@@ -117,6 +117,8 @@ pub struct RelInfo {
     pub relids: u64,
     pub remote_conds: Vec<Expr>,
     pub local_conds: Vec<Expr>,
+    /// A relation in it is under a security barrier or a policy: a clause that could tell of its rows isn't sent.
+    pub guarded: bool,
     /// Relations deparsed into a subquery below (lower_subquery_rels) and those a semi
     /// join hides in its EXISTS (hidden_subquery_rels).
     pub lower_subquery: u64,
@@ -351,6 +353,7 @@ pub fn join_ok(j: &JoinIn) -> Option<RelInfo> {
         relids: o.relids | i.relids,
         remote_conds: remote,
         local_conds: local,
+        guarded: o.guarded || i.guarded,
         lower_subquery: lower,
         hidden_subquery: hidden,
         relation_index: j.relation_index,
@@ -415,6 +418,7 @@ pub struct BaseIn<'a> {
     pub user: Option<u32>,
     pub remote_conds: Vec<Expr>,
     pub local_conds: Vec<Expr>,
+    pub guarded: bool,
     pub reltarget: Vec<usize>,
     pub rows: f64,
     pub tuples: f64,
@@ -434,6 +438,7 @@ pub fn plain_base(cat: &Catalog, s: &ScanPlan, remote_conds: Vec<Expr>) -> RelIn
         relids: 1,
         remote_conds,
         local_conds: Vec::new(),
+        guarded: s.secured.is_some(),
         lower_subquery: 0,
         hidden_subquery: 0,
         relation_index: s.rtindex.0,
@@ -459,6 +464,7 @@ pub fn base_info(cat: &Catalog, b: &BaseIn) -> Option<RelInfo> {
         relids: 1u64 << b.base,
         remote_conds: b.remote_conds.clone(),
         local_conds: b.local_conds.clone(),
+        guarded: b.guarded,
         lower_subquery: 0,
         hidden_subquery: 0,
         relation_index: b.rtindex,

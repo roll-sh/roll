@@ -253,6 +253,18 @@ pub(crate) fn promotable(cat: &Catalog, first: &[Expr], q: &Expr) -> bool {
     whole || known(q) || !leaks_but(cat, q, false, false)
 }
 
+/// Whether clause `q` on a scan with the security levels `secured` has to be asked here, after the
+/// lowest level's: it isn't one of them, and could tell of a row. (Another server asks the clauses it is
+/// sent in an order of its own, so such a one is never sent, whichever of the others are.)
+pub(crate) fn kept_here(cat: &Catalog, secured: Option<&[Vec<Expr>]>, q: &Expr) -> bool {
+    secured.is_some_and(|l| !l.first().is_some_and(|f| f.iter().any(|x| x.same_as(q))) && may_tell(cat, q))
+}
+
+/// Whether `q` could tell of the rows it is asked of (`leaks`).
+pub(crate) fn may_tell(cat: &Catalog, q: &Expr) -> bool {
+    leaks(cat, q)
+}
+
 /// Add row-level security quals over `plan`, a level each: on a scan they go ahead of the quals already
 /// there (the statement's own), as a SELECT's do (security level 0 vs 1).
 pub fn add_security_filter(cat: &Catalog, plan: Plan, levels: Vec<Expr>) -> Plan {

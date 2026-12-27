@@ -42302,6 +42302,13 @@ A list of conditions on a row ends at the first that isn't true, a NULL as well 
 conditions itself (`session/cursor.rs` `step_qual`) stops there too now, and so do policies' and view's checks of a written row, MERGE's, a partial index's predicate as it is built, and a foreign table's local conditions. **Whatever
 decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a CHECK constraint, an aggregate's FILTER, a publication's row filter, PL/pgSQL's conditions. Test: object_rights `a_policy_that_is_null_hides_its_row_from_a_cursor`.
 
+## What a foreign table's server is asked under a barrier or a policy (agent 365, cand/a365-50, 2026-12-27)
+
+A condition from outside a security barrier, or beside a policy (a foreign partition's, of its parent), that could tell of a row (not leakproof) isn't sent by postgres_fdw: the other server asks what it is sent in an order of its own. It is
+asked here, of the rows the lowest level's conditions let through, those sent or not (`optimize::kept_here`, asked by `scan::spec` for SELECT, UPDATE and DELETE alike; so such a statement isn't sent whole). A pushed join carries
+`RelInfo::guarded` when a relation in it is under one: a join clause or a filter above it that could tell isn't sent either, and an outer join on such a clause isn't pushed. What is computed of the rows that pass (a select list, an ORDER BY,
+SET, aggregates) is sent as before. Test: `fdw_loopback` `conditions_over_a_barrier_stay_here`.
+
 ## Rules: the levels of the views above, and whose rights a condition reads with (agent 365, cand/a365-48, 2026-12-27)
 
 - **Through security barrier views to a view with rules, or with INSTEAD OF triggers**: the rows the rules' actions read (`modified_rows`) and the target's own (`bind_target`, MERGE's) come from that view's query, not a scan, and only a
