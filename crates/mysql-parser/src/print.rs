@@ -772,14 +772,14 @@ impl Printer<'_> {
         let text = match &ty.kind {
             TypeKind::Int { size, width, unsigned, zerofill } => {
                 let name = match size {
-                    IntSize::Tiny => "tinyint",
+                    IntSize::Bool | IntSize::Tiny => "tinyint",
                     IntSize::Small => "smallint",
                     IntSize::Medium => "mediumint",
                     IntSize::Int => "int",
                     IntSize::Big => "bigint",
                 };
                 // The width of integers is gone, but for `tinyint(1)` and ZEROFILL.
-                let shown = width.filter(|w| *zerofill || *size == IntSize::Tiny && *w == 1 && !unsigned);
+                let shown = width.filter(|w| *zerofill || matches!(size, IntSize::Bool | IntSize::Tiny) && *w == 1 && !unsigned);
                 format!("{name}{}{}", n32(&shown), sign(unsigned, zerofill))
             }
             TypeKind::Decimal { precision, scale, unsigned, zerofill } => {

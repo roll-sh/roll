@@ -474,6 +474,23 @@ fn pattern(c: &Call, a: &[Value], env: &mut Env) -> Result<Like> {
     Like::new_in(&p, escape, c.collation, &mut env.work)
 }
 
+impl Call {
+    /// Of LIKE: what every text that matches begins with, in the call's collation, whatever the text is
+    /// (`args[0]` isn't looked at). `None`: nothing matches, as the pattern is NULL. Of any other function nothing.
+    pub fn begins(&self, args: &[Value], env: &mut Env) -> Result<Option<Vec<u8>>> {
+        if self.def.name != "like" {
+            return Ok(Some(Vec::new()));
+        }
+        if args[1..].iter().any(Value::is_null) {
+            return Ok(None);
+        }
+        Ok(Some(match self.data::<Like>() {
+            Some(p) => p.prefix().0,
+            None => pattern(self, args, env)?.prefix().0,
+        }))
+    }
+}
+
 fn like(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let s = cast::to_collation(&a[0], c.arg(0), c.collation, env)?;
     Ok(Value::bool(match c.data::<Like>() {

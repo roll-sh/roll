@@ -60,8 +60,11 @@ impl Session {
             S::AlterView(v) => self.create_view(v, true).await?,
             S::AlterTable(a) => {
                 let copied = deep(self.alter_table(a)).await?;
+                if a.actions.iter().any(|a| matches!(a, ast::AlterAction::EnableKeys | ast::AlterAction::DisableKeys)) {
+                    self.remark(1031, format!("Table storage engine for '{}' doesn't have this option", a.name.name.name));
+                }
                 let info = match &a.actions[..] {
-                    [ast::AlterAction::ExchangePartition { .. } | ast::AlterAction::Partitions { what: ast::PartitionTask::Truncate, .. }] => String::new(),
+                    [ast::AlterAction::EnableKeys | ast::AlterAction::DisableKeys | ast::AlterAction::ExchangePartition { .. } | ast::AlterAction::Partitions { what: ast::PartitionTask::Truncate, .. }] => String::new(),
                     _ => format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count),
                 };
                 return Ok(Done { affected_rows: copied, info, ..self.done(more) });
@@ -163,11 +166,18 @@ impl Session {
             self.remark(e.code, e.message);
             return Ok(1);
         }
-        let collation = database_collation(options)?.unwrap_or(self.vars.collation("collation_server"));
+        let collation = self.database_collation(options)?.unwrap_or(self.vars.collation("collation_server"));
         let mut c = self.engine.catalog.change()?;
         c.put_schema(Schema { name: name.into(), collation: collation.id(), read_only: false }).await?;
         c.commit().await?;
         Ok(1)
+    }
+
+    fn database_collation(&mut self, options: &[DatabaseOption]) -> Result<Option<Collation>> {
+        let mut env = self.env();
+        let c = database_collation(options, &mut env);
+        self.keep_env(env);
+        c
     }
 
     async fn alter_schema(&mut self, name: Option<&ast::Ident>, options: &[DatabaseOption]) -> Result<u64> {
@@ -181,7 +191,7 @@ impl Session {
         if options.iter().any(|o| matches!(o, DatabaseOption::ReadOnly(Some(true)))) {
             return Err(Error::unsupported("READ ONLY = 1"));
         }
-        if let Some(c) = database_collation(options)? {
+        if let Some(c) = self.database_collation(options)? {
             s.collation = c.id();
         }
         let mut c = self.engine.catalog.change()?;
@@ -672,7 +682,7 @@ impl Session {
         let made = if beside {
             deep(self.make_beside(&engine, &name, &old, &mut x, &rules, way.lock, &mut env, &mut held)).await
         } else {
-            self.make_alone(&engine, &old, &mut x, &rules, &mut env).await
+            deep(self.make_alone(&engine, &old, &mut x, &rules, &mut env)).await
         };
         self.keep_env(env);
         let (change, copied) = made?;
@@ -894,13 +904,13 @@ impl Session {
     }
 }
 
-fn database_collation(options: &[DatabaseOption]) -> Result<Option<Collation>> {
+fn database_collation(options: &[DatabaseOption], env: &mut Env) -> Result<Option<Collation>> {
     let mut charset = None;
     let mut collate = None;
     for o in options {
         match o {
-            DatabaseOption::Charset(c) => charset = Some(crate::typing::charset(&c.name)?),
-            DatabaseOption::Collate(c) => collate = Some(Collation::by_name(&c.name)?),
+            DatabaseOption::Charset(c) => charset = Some(crate::typing::defined_charset(&c.name, env)?),
+            DatabaseOption::Collate(c) => collate = Some(crate::typing::collation(&c.name, env)?),
             // Everything is encrypted where it's stored, whatever is said here.
             DatabaseOption::Encryption(_) | DatabaseOption::ReadOnly(_) => {}
         }

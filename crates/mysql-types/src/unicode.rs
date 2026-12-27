@@ -1,16 +1,19 @@
 //! Unicode's collation tables (UCA 4.0.0, 5.2.0 and 9.0.0), case data and the tables of 8-bit
 //! character sets, unpacked on first use.
 //!
+//! `tools/languages.py` makes what each language changes of a table from CLDR's rules, checked the same way.
+//!
 //! `tools/uca.py` makes the data from Unicode's `allkeys.txt` and `UnicodeData.txt` (Unicode-3.0),
 //! the 8-bit ones from what a server answers (`tools/bytes.sh`). Checked against every code point
 //! up to 0x30d40 of a MySQL 8.4.13.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// A collation element's primary, secondary and tertiary weight.
 pub type Ce = [u16; 3];
 
 /// Code point to `u32` in pages of 256; pages without an entry share the first.
+#[derive(Debug)]
 struct Pages {
     index: Vec<u16>,
     blocks: Vec<[u32; 256]>,
@@ -30,6 +33,12 @@ impl Pages {
             self.blocks.push([NONE; 256]);
         }
         self.blocks[*page as usize][(c & 255) as usize] = v;
+    }
+
+    /// The code points that have an entry.
+    fn set_ones(&self) -> impl Iterator<Item = u32> {
+        let pages = (0u32..).zip(&self.index).filter(|(_, block)| **block != 0);
+        pages.flat_map(|(page, _)| page << 8..(page + 1) << 8).filter(|c| self.get(*c) != NONE)
     }
 
     fn get(&self, c: u32) -> u32 {
@@ -67,15 +76,74 @@ pub enum Version {
     V400,
     V520,
     V900,
+    /// One of these with a language's own letters.
+    Of(&'static Language),
 }
 
+/// What a language changes of a table. Its collations are the old one's `_ci` for utf8mb4 and utf8mb3, or
+/// 9.0's `_ai_ci` and `_as_cs`.
+#[derive(Debug)]
+pub struct Language {
+    pub name: String,
+    pub base: Version,
+    pub ids: [u16; 2],
+    /// Capital letters come before small ones, where nothing else differs.
+    upper_first: bool,
+    /// Where a script comes before others: primary weights from one to another move by so much.
+    moves: Vec<(u16, u16, i16)>,
+    /// By code point.
+    changed: Vec<(u32, Vec<Ce>)>,
+    /// Letters of several characters, `ch`.
+    several: Vec<(Vec<u32>, Vec<Ce>)>,
+    uca: OnceLock<Uca>,
+}
+
+impl PartialEq for Language {
+    fn eq(&self, o: &Language) -> bool {
+        self.ids == o.ids
+    }
+}
+
+impl Eq for Language {}
+
+/// A kilobyte or so. The tables are made when one is used.
+pub static LANGUAGES: LazyLock<Vec<Language>> = LazyLock::new(|| {
+    let mut r = Reader(unpack(include_bytes!("data/languages.z")), 0);
+    (0..r.u8()).map(|_| {
+        let name = (0..r.u8()).map(|_| r.u8() as char).collect();
+        let base = if r.u16() == 900 { Version::V900 } else { Version::V400 };
+        let ids = [r.u16(), r.u16()];
+        let upper_first = r.u8() == 1;
+        let moves = (0..r.u8()).map(|_| (r.u16(), r.u16(), r.u16() as i16)).collect();
+        let ces = |r: &mut Reader| (0..r.u8()).map(|_| [r.u16(), r.u16(), r.u16()]).collect();
+        let changed = (0..r.u16()).map(|_| (r.u32(), ces(&mut r))).collect();
+        let several = (0..r.u16()).map(|_| ((0..r.u8()).map(|_| r.u32()).collect(), ces(&mut r))).collect();
+        Language { name, base, ids, upper_first, moves, changed, several, uca: OnceLock::new() }
+    }).collect()
+});
+
+/// In [`Uca::ascii`]: it has more weights than one.
+pub const SEVERAL: u16 = u16::MAX;
+
+#[derive(Debug)]
 pub struct Uca {
-    version: Version,
+    pub version: Version,
     /// `offset << 8 | count` into `ces`.
     single: Pages,
     ces: Vec<Ce>,
     /// Primary weights of ASCII, for the fast paths.
     pub ascii: [u16; 128],
+    of: Option<Own>,
+}
+
+/// Of a language: whose table its changes are of, and where they are in [`Uca::ces`].
+#[derive(Debug)]
+struct Own {
+    base: &'static Uca,
+    upper_first: bool,
+    changed: Vec<(u32, u32)>,
+    /// The longest first.
+    several: Vec<(&'static [u32], u32)>,
 }
 
 static UCA400: LazyLock<Uca> = LazyLock::new(|| Uca::load(Version::V400, include_bytes!("data/uca400.z")));
@@ -104,12 +172,50 @@ impl Uca {
             Version::V400 => &UCA400,
             Version::V520 => &UCA520,
             Version::V900 => &UCA900,
+            Version::Of(l) => l.uca.get_or_init(|| Uca::with(l)),
         }
+    }
+
+    fn with(l: &'static Language) -> Uca {
+        let base = Uca::get(l.base);
+        let mut u = Uca { version: l.base, single: Pages { index: vec![], blocks: vec![] }, ces: Vec::new(), ascii: base.ascii, of: None };
+        let put = |u: &mut Uca, ces: &[Ce]| {
+            u.ces.extend(ces);
+            ((u.ces.len() - ces.len()) as u32) << 8 | ces.len() as u32
+        };
+        let mut all: Vec<(u32, Vec<Ce>)> = l.changed.clone();
+        if !l.moves.is_empty() {
+            let by = |p: u16| l.moves.iter().find(|m| (m.0..=m.1).contains(&p)).map(|m| m.2);
+            for c in base.single.set_ones().filter(|c| l.changed.binary_search_by_key(c, |o| o.0).is_err()) {
+                let its = base.at(base.single.get(c));
+                if its.iter().any(|e| by(e[0]).is_some()) {
+                    all.push((c, its.iter().map(|e| [e[0].wrapping_add_signed(by(e[0]).unwrap_or(0)), e[1], e[2]]).collect()));
+                }
+            }
+            all.sort_by_key(|o| o.0);
+        }
+        let mut changed = Vec::with_capacity(all.len());
+        for (c, ces) in &all {
+            changed.push((*c, put(&mut u, ces)));
+            if let Some(a) = u.ascii.get_mut(*c as usize) {
+                let mut its = ces.iter().map(|e| e[0]).filter(|&p| p != 0);
+                *a = match (its.next(), its.next()) {
+                    (one, None) => one.unwrap_or(0),
+                    _ => SEVERAL,
+                };
+            }
+        }
+        let mut several: Vec<_> = l.several.iter().map(|(s, ces)| (&s[..], put(&mut u, ces))).collect();
+        several.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        // (They all begin with one of ASCII's.)
+        several.iter().for_each(|(s, _)| u.ascii[s[0] as usize] = SEVERAL);
+        u.of = Some(Own { base, upper_first: l.upper_first, changed, several });
+        u
     }
 
     fn load(version: Version, z: &[u8]) -> Uca {
         let mut r = Reader(unpack(z), 0);
-        let mut u = Uca { version, single: Pages::new(), ces: Vec::new(), ascii: [0; 128] };
+        let mut u = Uca { version, single: Pages::new(), ces: Vec::new(), ascii: [0; 128], of: None };
         for _ in 0..r.u32() {
             let c = r.u32();
             let at = u.ces.len() as u32;
@@ -137,7 +243,34 @@ impl Uca {
         &self.ces[from..from + (place & 255) as usize]
     }
 
+    /// A third weight as this table has it.
+    pub fn third(&self, weight: u16) -> u16 {
+        match &self.of {
+            // (Those the language changed have it already.)
+            Some(own) if own.upper_first && weight < 0x100 => weight | if matches!(weight, 8..=12 | 14 | 17 | 18 | 29) { 0x100 } else { 0x300 },
+            _ => weight,
+        }
+    }
+
+    /// The letters of several characters.
+    pub fn several(&self) -> impl Iterator<Item = &'static [u32]> {
+        self.of.iter().flat_map(|o| o.several.iter().map(|s| s.0))
+    }
+
+    /// The letter that `c` begins with what comes next: its elements, and how many of those it takes.
+    pub fn letter(&self, c: u32, mut next: impl FnMut(usize) -> Option<u32>) -> Option<(Elements<'_>, usize)> {
+        let own = self.of.as_ref().filter(|o| !o.several.is_empty())?;
+        let (s, place) = own.several.iter().find(|(s, _)| s[0] == c && s[1..].iter().enumerate().all(|(n, x)| next(n) == Some(*x)))?;
+        Some((Elements::Table(self.at(*place)), s.len() - 1))
+    }
+
     pub fn elements(&self, c: u32) -> Elements<'_> {
+        if let Some(own) = &self.of {
+            return match own.changed.binary_search_by_key(&c, |o| o.0) {
+                Ok(i) => Elements::Table(self.at(own.changed[i].1)),
+                Err(_) => own.base.elements(c),
+            };
+        }
         // The oldest table's collations know only the first plane.
         if self.version == Version::V400 && c > 0xffff {
             return Elements::Made([[0xfffd, 0, 0], [0; 3], [0; 3]], 1);
@@ -186,17 +319,31 @@ impl Uca {
     }
 }
 
-/// Which Unicode a collation's case mapping is: 9.0 for the `_0900_` ones, 3.0 for the others.
+/// Which Unicode a collation's case mapping is: 9.0 for the `_0900_` ones, 5.2 for the `_520_`, 3.0 for the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaseVersion {
     V3,
+    /// With the Turks' two letters: the I without a dot and the İ with one.
+    Turkish,
+    V5,
     V9,
+}
+
+impl CaseVersion {
+    /// Where a row of [`Case`] has its upper case; the lower one is beside it.
+    fn place(self) -> usize {
+        match self {
+            CaseVersion::V9 => 0,
+            CaseVersion::V3 | CaseVersion::Turkish => 2,
+            CaseVersion::V5 => 4,
+        }
+    }
 }
 
 struct Case {
     pages: Pages,
-    /// Upper and lower case in 9.0, in 3.0, and `general_ci`'s weight.
-    rows: Vec<[u32; 5]>,
+    /// Upper and lower case in 9.0, in 3.0, in 5.2, and `general_ci`'s weight.
+    rows: Vec<[u32; 7]>,
 }
 
 static CASE: LazyLock<Case> = LazyLock::new(|| {
@@ -218,17 +365,23 @@ fn case_row(c: char, which: usize) -> u32 {
 }
 
 pub fn upper(c: char, v: CaseVersion) -> char {
+    if c == 'i' && v == CaseVersion::Turkish {
+        return '\u{130}';
+    }
     if c.is_ascii() {
         return c.to_ascii_uppercase();
     }
-    char::from_u32(case_row(c, if v == CaseVersion::V9 { 0 } else { 2 })).unwrap_or(c)
+    char::from_u32(case_row(c, v.place())).unwrap_or(c)
 }
 
 pub fn lower(c: char, v: CaseVersion) -> char {
+    if c == 'I' && v == CaseVersion::Turkish {
+        return '\u{131}';
+    }
     if c.is_ascii() {
         return c.to_ascii_lowercase();
     }
-    char::from_u32(case_row(c, if v == CaseVersion::V9 { 1 } else { 3 })).unwrap_or(c)
+    char::from_u32(case_row(c, v.place() + 1)).unwrap_or(c)
 }
 
 /// `general_ci`'s weight.
@@ -236,7 +389,7 @@ pub fn general(c: char) -> u32 {
     match c as u32 {
         u if u < 128 => c.to_ascii_uppercase() as u32,
         u if u > 0xffff => 0xfffd,
-        _ => case_row(c, 4),
+        _ => case_row(c, 6),
     }
 }
 

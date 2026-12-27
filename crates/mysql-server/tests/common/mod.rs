@@ -461,7 +461,7 @@ pub fn bytes(n: usize) -> budget::Share {
 
 /// Sleep soon, so that tests needn't wait.
 pub fn quick() -> Config {
-    Config { sleep_after: Duration::from_millis(60), unload_after: Duration::from_millis(40), grace: Duration::from_millis(300), spread: Duration::from_millis(50), domain: Some("mysql.localhost".into()), ..Config::default() }
+    Config { turn: Duration::ZERO, sleep_after: Duration::from_millis(60), unload_after: Duration::from_millis(40), grace: Duration::from_millis(300), spread: Duration::from_millis(50), domain: Some("mysql.localhost".into()), ..Config::default() }
 }
 
 pub async fn server(cfg: Config, tls: Option<tokio_rustls::TlsAcceptor>) -> Server {
