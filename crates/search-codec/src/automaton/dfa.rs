@@ -65,8 +65,9 @@ pub struct Budget {
 impl Budget {
     /// No bound: an automaton whose size its caller has bounded already.
     pub const NONE: Budget = Budget { states: usize::MAX, transitions: usize::MAX, table_bytes: usize::MAX };
-    /// A query's regular expression: [`super::regexp::MAX_STATES`] NFA states.
-    pub const QUERY: Budget = Budget { states: super::regexp::MAX_STATES, transitions: usize::MAX, table_bytes: usize::MAX };
+    /// A query's regular expression: [`super::regexp::MAX_STATES`] NFA states and four
+    /// transitions for each.
+    pub const QUERY: Budget = Budget { states: super::regexp::MAX_STATES, transitions: 4 * super::regexp::MAX_STATES, table_bytes: usize::MAX };
 
     /// Most states an automaton may have for its table to fit: each costs four bytes a byte
     /// class, and there is at least one class.

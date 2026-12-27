@@ -2751,6 +2751,10 @@ Checked against Elasticsearch 9.5.5 (captures in
   64-bit hash never answer for each other, the second is evaluated. (The filter cache compared
   two fixed 64-bit hashes before; the second, foldhash at a public seed, is no obstacle to
   someone choosing both filters.)
+- The `include` and `exclude` patterns of a search's aggregations are compiled once for all its
+  shards and together take the size and the work one pattern may: past those the shards fail
+  with `too_complex_to_determinize_exception`. A pattern longer than that many states is refused
+  with it as it's read.
 - The shard request cache charges each entry what it holds (its aggregations and key) until it
   goes, and the cluster's entries together hold at most `indices.requests.cache.size` (1% of the
   node's budget), the least recently used going first. Searches on a point in time don't use
