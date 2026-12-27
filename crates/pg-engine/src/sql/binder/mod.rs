@@ -943,6 +943,8 @@ pub struct Binder<'b, 'a> {
     bound_before: bool,
     /// Binding a function's body as it is made: a parse tree's names are asked for now, and not again.
     pub creating: bool,
+    /// Reading that body itself (not one it calls): its literals are read here, and nowhere again.
+    new_body: bool,
     bound_names: std::cell::OnceCell<Box<BoundNames>>,
     pub cat: Arc<Catalog>,
     pub params: Vec<DataType>,
@@ -1357,6 +1359,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             ctx,
             bound_before: false,
             creating: false,
+            new_body: false,
             bound_names: std::cell::OnceCell::new(),
             params,
             unknown_params: Vec::new(),

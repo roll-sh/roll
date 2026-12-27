@@ -3691,16 +3691,19 @@ impl Ddl<'_, '_> {
                     }
                     match fp.defexpr.as_deref() {
                         Some(d) => {
-                            let mut b = self.binder();
-                            let e = b.bind_scalar(d, Clause::Default)?;
-                            b.coerce_assign(e, &ty, &fp.name)?;
+                            // (An array of a domain is read, and shown, as that.)
+                            let bind = |b: &mut crate::sql::binder::Binder| {
+                                let e = b.bind_scalar(d, Clause::Default)?;
+                                let lit = e.clone();
+                                let e = b.coerce_assign(e, &ty, &fp.name)?;
+                                b.literal_domain_check(&lit, e, domain)
+                            };
+                            bind(&mut self.binder())?;
                             // Kept as Postgres prints the stored expression (coerced to the
                             // parameter's type), else as written.
                             let mut b = self.binder();
                             b.deparse = true;
-                            let shown = b
-                                .bind_scalar(d, Clause::Default)
-                                .and_then(|e| b.coerce_assign(e, &ty, &fp.name))
+                            let shown = bind(&mut b)
                                 .ok()
                                 .and_then(|e| crate::sql::ruleutils::deparse(&e, &[], self.ctx, false));
                             let shown = shown.map_or(Written::Tree(d), Written::Printed);

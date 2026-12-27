@@ -1,0 +1,227 @@
+> create schema a369d_s
+-- CREATE SCHEMA
+
+> set search_path = a369d_s
+-- SET
+
+> create function chk(int) returns bool language plpgsql as 'begin return $1 > 0; end'
+-- CREATE FUNCTION
+
+> create domain dom as int check (chk(value))
+-- CREATE DOMAIN
+
+> create type comp as (a dom, b text)
+-- CREATE TYPE
+
+> create type deep as (c comp, d dom[])
+-- CREATE TYPE
+
+> create domain plain as int check (value > 0)
+-- CREATE DOMAIN
+
+> create type pcomp as (a plain)
+-- CREATE TYPE
+
+> create function arr() returns dom[] language sql stable as $$ select '{5,6}'::dom[] $$
+-- CREATE FUNCTION
+
+> create function com() returns comp language sql stable as $$ select '(5,x)'::comp $$
+-- CREATE FUNCTION
+
+> create function dee() returns deep language sql as $$ select '("(5,x)",{7})'::deep $$
+-- CREATE FUNCTION
+
+> create function one() returns int language sql as $$ select '5'::dom::int $$
+-- CREATE FUNCTION
+
+> create function two() returns dom[] language sql as $$ select 1; select '{8}'::dom[] $$
+-- CREATE FUNCTION
+
+> create function coms() returns comp[] language sql as $$ select '{"(5,x)"}'::comp[] $$
+-- CREATE FUNCTION
+
+> select arr(), com(), dee(), one(), two(), coms()
+arr:user | com:user | dee:user | one:int4 | two:user | coms:user
+{5,6} | (5,x) | ("(5,x)",{7}) | 5 | {8} | {"(5,x)"}
+-- SELECT 1
+
+> create function arr_bad() returns dom[] language sql as $$ select '{5,-6}'::dom[] $$
+ERROR 23514: value for domain dom violates check constraint "dom_check" (at 67)
+OBJECTS: schema=a369d_s datatype=dom constraint=dom_check
+
+> create function com_bad() returns comp language sql as $$ select '(-5,x)'::comp $$
+ERROR 23514: value for domain dom violates check constraint "dom_check" (at 66)
+OBJECTS: schema=a369d_s datatype=dom constraint=dom_check
+
+> create function dee_bad() returns deep language sql as $$ select '("(5,x)",{-7})'::deep $$
+ERROR 23514: value for domain dom violates check constraint "dom_check" (at 66)
+OBJECTS: schema=a369d_s datatype=dom constraint=dom_check
+
+> create function one_bad() returns int language sql as $$ select '-5'::dom::int $$
+-- CREATE FUNCTION
+
+> create function p_bad() returns plain[] language sql as $$ select '{-1}'::plain[] $$
+ERROR 23514: value for domain plain violates check constraint "plain_check" (at 67)
+OBJECTS: schema=a369d_s datatype=plain constraint=plain_check
+
+> create function pc_bad() returns pcomp language sql as $$ select '(-1)'::pcomp $$
+ERROR 23514: value for domain plain violates check constraint "plain_check" (at 66)
+OBJECTS: schema=a369d_s datatype=plain constraint=plain_check
+
+> select one_bad()
+ERROR 23514: value for domain dom violates check constraint "dom_check"
+OBJECTS: schema=a369d_s datatype=dom constraint=dom_check
+
+> create function atom() returns dom[] language sql begin atomic select '{5}'::dom[]; end
+-- CREATE FUNCTION
+
+> create function atomc() returns comp language sql begin atomic select '(5,x)'::comp; end
+-- CREATE FUNCTION
+
+> select atom(), atomc()
+atom:user | atomc:user
+{5} | (5,x)
+-- SELECT 1
+
+> select pg_get_functiondef('atom'::regproc), pg_get_functiondef('atomc'::regproc)
+pg_get_functiondef:text | pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION a369d_s.atom()
+ RETURNS dom[]
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT '{5}'::dom[] AS dom;
+END
+ | CREATE OR REPLACE FUNCTION a369d_s.atomc()
+ RETURNS comp
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT '(5,x)'::comp AS comp;
+END
+
+-- SELECT 1
+
+> create function def(a dom[] default '{5}', b comp default '(6,y)') returns text language sql as 'select $1::text || $2::text'
+-- CREATE FUNCTION
+
+> select def()
+def:text
+{5}(6,y)
+-- SELECT 1
+
+> select pg_get_function_arguments('def'::regproc)
+pg_get_function_arguments:text
+a dom[] DEFAULT '{5}'::dom[], b comp DEFAULT '(6,y)'::comp
+-- SELECT 1
+
+> create function def_bad(a dom[] default '{5,-5}') returns int language sql as 'select 1'
+ERROR 23514: value for domain dom violates check constraint "dom_check" (at 41)
+OBJECTS: schema=a369d_s datatype=dom constraint=dom_check
+
+> create function def_bad(a comp default '(-5,x)') returns int language sql as 'select 1'
+ERROR 23514: value for domain dom violates check constraint "dom_check" (at 40)
+OBJECTS: schema=a369d_s datatype=dom constraint=dom_check
+
+> create function def_one(a dom default '-5', b plain[] default array[1]) returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> select pg_get_function_arguments('def_one'::regproc)
+pg_get_function_arguments:text
+a dom DEFAULT '-5'::integer, b plain[] DEFAULT ARRAY[1]
+-- SELECT 1
+
+> select def_one()
+def_one:int4
+1
+-- SELECT 1
+
+> create view v as select '{5}'::dom[] as a, '(5,x)'::comp as c
+-- CREATE VIEW
+
+> select * from v
+a:user | c:user
+{5} | (5,x)
+-- SELECT 1
+
+> select pg_get_viewdef('v')
+pg_get_viewdef:text
+ SELECT '{5}'::dom[] AS a,
+    '(5,x)'::comp AS c;
+-- SELECT 1
+
+> create table t (i int, a dom[] default '{9}', c comp default '(9,z)')
+-- CREATE TABLE
+
+> insert into t values (1)
+-- INSERT 0 1
+
+> select * from t
+i:int4 | a:user | c:user
+1 | {9} | (9,z)
+-- SELECT 1
+
+> create function calls() returns dom[] language sql as 'select arr()'
+-- CREATE FUNCTION
+
+> select calls()
+calls:user
+{5,6}
+-- SELECT 1
+
+> alter function chk(int) rename to chk2
+-- ALTER FUNCTION
+
+> select pg_get_functiondef('atom'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION a369d_s.atom()
+ RETURNS dom[]
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT '{5}'::dom[] AS dom;
+END
+
+-- SELECT 1
+
+> select arr(), atom(), def()
+arr:user | atom:user | def:text
+{5,6} | {5} | {5}(6,y)
+-- SELECT 1
+
+> create role a369d_u
+-- CREATE ROLE
+
+> revoke execute on function chk2(int) from public
+-- REVOKE
+
+> grant usage, create on schema a369d_s to a369d_u
+-- GRANT
+
+> set role a369d_u
+-- SET
+
+> create function u_arr() returns dom[] language sql as $$ select '{5}'::dom[] $$
+ERROR 42501: permission denied for function chk2 (at 65)
+
+> create function u_com() returns comp language sql as $$ select '(5,x)'::comp $$
+ERROR 42501: permission denied for function chk2 (at 64)
+
+> create function u_one() returns int language sql as $$ select '5'::dom::int $$
+-- CREATE FUNCTION
+
+> select u_one()
+ERROR 42501: permission denied for function chk2
+
+> reset role
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> reset search_path
+-- RESET
+
+> drop schema a369d_s cascade
+-- DROP SCHEMA
+
+> drop role a369d_u
+-- DROP ROLE
+

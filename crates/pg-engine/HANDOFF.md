@@ -50614,4 +50614,8 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   INSERT fails.
 - Open: MERGE into pg_class by a superuser is refused, 18.6 lets it (undecided, with a right revoked inside a transaction and another role's prepared plan); CREATE PUBLICATION
   gives a wal_level warning that 18.6 doesn't.
+- A literal of an array or a composite with a domain in it is read once, as a function's body, a parameter's default or a view is made: with the calls its check
+  really makes, in the maker's rights (`Binder::check_literal`; a binder with `deparse` has calls that are only shown, XX000 when one ran). Whoever binds the stored
+  text again checks nothing. Golden `a369_domain_literal_body`. **Open**: a NOTICE raised by such a check has no position in the statement, and what a function
+  returned is checked again against its array's or composite's domains, which 18.6 doesn't do.
 Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`, `_planned_away`.
