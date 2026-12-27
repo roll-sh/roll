@@ -874,7 +874,9 @@ impl Session {
             self.killer.place().no_way_back();
         }
         let mut inner = self.inside(env, fires);
-        let nested = self.programs.nested.is_some();
+        // Rows of the same statement went in before these (a long INSERT, a file): they read what those read, also
+        // at READ COMMITTED.
+        let nested = self.programs.nested.is_some() || self.rows_before > 0;
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let start = begun(tx, nested);
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);

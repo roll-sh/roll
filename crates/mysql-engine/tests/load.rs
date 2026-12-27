@@ -78,3 +78,41 @@ async fn a_clients_file_becomes_rows() {
     assert!(load(&mut c, "", "LOAD DATA INFILE '/x' INTO TABLE t").await.starts_with("1045 "));
     assert_eq!(rows(&mut c, "SELECT id, name FROM t WHERE id > 6").await, ["7|seven", "8|"]);
 }
+
+/// What a trigger reads is of one moment for all rows of a statement, however many pieces it goes in by, while
+/// others commit: at READ COMMITTED too, where each statement has its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_in_pieces_reads_one_moment() {
+    let server = ours::Server::start().await;
+    let mut c = Conn::new(Opts::from_url(&server.url).unwrap()).await.unwrap();
+    for sql in [
+        "CREATE DATABASE o", "USE o", "CREATE TABLE now_ (id INT PRIMARY KEY, v INT)", "INSERT INTO now_ VALUES (1, 0)", "CREATE TABLE t (id INT PRIMARY KEY, v INT, s VARCHAR(4000))",
+        "CREATE TRIGGER b BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE x INT; SELECT v INTO x FROM now_ WHERE id = 1; SET NEW.v = x; END",
+        "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let mut other = Conn::new(Opts::from_url(&server.url).unwrap()).await.unwrap();
+    let writer = tokio::spawn(async move {
+        loop {
+            other.query_drop("UPDATE o.now_ SET v = v + 1").await.unwrap();
+        }
+    });
+    let line = "x".repeat(150);
+    let rows_of = |n: usize| (1..=n).map(|i| format!("({i},0,'{line}')")).collect::<Vec<_>>().join(",");
+    c.query_drop(format!("INSERT INTO t VALUES {}", rows_of(1000))).await.unwrap();
+    assert_eq!(rows(&mut c, "SELECT COUNT(*), COUNT(DISTINCT v) FROM t").await, ["1000|1"]);
+    c.query_drop("DELETE FROM t").await.unwrap();
+    // A file of 4.5 MB: it goes in by 2 MB.
+    let line = "x".repeat(3000);
+    let file: &'static str = Box::leak((1..=1500).map(|i| format!("{i}\t0\t{line}\n")).collect::<String>().into_boxed_str());
+    let pieces: Vec<_> = file.as_bytes().chunks(64 << 10).map(|b| Ok(b.to_vec().into())).collect();
+    c.set_infile_handler(async move { Ok(futures::stream::iter(pieces).boxed()) });
+    c.query_drop("LOAD DATA LOCAL INFILE 'x' INTO TABLE t").await.unwrap();
+    assert_eq!(rows(&mut c, "SELECT COUNT(*), COUNT(DISTINCT v) FROM t").await, ["1500|1"]);
+    // The next statement has a moment of its own.
+    c.query_drop("INSERT INTO t VALUES (0, 0, '')").await.unwrap();
+    assert_eq!(rows(&mut c, "SELECT COUNT(DISTINCT v) FROM t").await, ["2"]);
+    assert!(!writer.is_finished());
+    writer.abort();
+}
