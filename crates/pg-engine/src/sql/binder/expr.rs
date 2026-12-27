@@ -1943,9 +1943,15 @@ impl Binder<'_, '_> {
             .get(&(s.as_ptr() as usize))
             .copied()
             .unwrap_or(-1);
-        let Some(dc) = self.domain_coerce(d)? else {
+        let (dc, called) = self.noting(|b| b.domain_coerce(d))?;
+        let Some(dc) = dc else {
             return Ok(out);
         };
+        // (Read by the array type's input function: domain_in asks for EXECUTE on what the checks call.)
+        if !self.bound_before {
+            super::perms::may_call(&called, self.ctx).map_err(|e| with_pos(e, loc))?;
+        }
+        self.perms.funcs.extend(called);
         dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
         Ok(Expr::CoerceToDomain(Box::new(out), dc))
     }
@@ -2859,6 +2865,8 @@ impl Binder<'_, '_> {
         {
             deps.push((2617, o.oid));
         }
+        // (An operator is a call of its function: EXECUTE is asked for, ExecInitFunc.)
+        self.require_routine(o.func);
         if schema.is_none() && self.op_scope == super::OpScope::Path {
             self.note_oper_ref(loc, o.oid);
         }

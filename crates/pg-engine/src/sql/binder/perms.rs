@@ -452,6 +452,18 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// EXECUTE on the function `oid` that an operator or a cast calls: a user's, or a built-in one not everybody may.
+    /// (Not where dependencies are collected: an expression depends on the operator, not on its function.)
+    pub(crate) fn require_routine(&mut self, oid: u32) {
+        if self.deps.is_some() {
+            return;
+        }
+        match self.cat.functions.contains_key(&oid) {
+            true => self.require_function(oid),
+            false => self.note_builtin_call(oid),
+        }
+    }
+
     /// `require_function` for the call being bound.
     pub(crate) fn require_call(&mut self, oid: u32) {
         if !self.perms.funcs.contains(&oid) {
@@ -922,6 +934,41 @@ fn recheck_child(planned: &crate::catalog::Catalog, oid: u32, perms: &Perms, ctx
         }
     }
     Ok(())
+}
+
+/// EXECUTE on the functions `calls` of the stored expression `of` (an object, and which of its expressions), of the
+/// current user, who is about to compute it (ExecInitFunc): asked once for a catalog.
+#[inline]
+pub(crate) fn may_compute(of: (u32, char), calls: &crate::sql::plan::Calls, ctx: &ExecCtx) -> Result<()> {
+    match calls {
+        None => Ok(()),
+        Some(calls) => ask_to_compute(of, calls, ctx),
+    }
+}
+
+#[cold]
+fn ask_to_compute(of: (u32, char), calls: &[u32], ctx: &ExecCtx) -> Result<()> {
+    let state = (ctx.catalog_version(), ctx.current_user());
+    {
+        let mut may = ctx.sess.may_compute.borrow_mut();
+        if may.0 != state {
+            *may = (state, Vec::new());
+        }
+        if may.1.contains(&of) {
+            return Ok(());
+        }
+    }
+    may_call(calls, ctx)?;
+    ctx.sess.may_compute.borrow_mut().1.push(of);
+    Ok(())
+}
+
+/// EXECUTE on each of `calls`, of the current user.
+pub(crate) fn may_call(calls: &[u32], ctx: &ExecCtx) -> Result<()> {
+    if calls.is_empty() {
+        return Ok(());
+    }
+    check_privileges(&Perms { funcs: calls.to_vec(), ..Perms::default() }, &ctx.catalog(), ctx)
 }
 
 /// EXECUTE on function `oid`, of the current user.

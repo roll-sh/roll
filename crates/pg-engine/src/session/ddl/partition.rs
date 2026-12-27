@@ -777,7 +777,8 @@ impl Ddl<'_, '_> {
                 continue;
             }
             let mut b = self.binder();
-            let exprs = b.partition_key(parent, &leaf)?;
+            let (exprs, calls) = b.partition_key_calls(parent, &leaf)?;
+            b.perms.funcs.extend(calls.iter().flat_map(|c| c.iter()));
             b.note_calls(&exprs);
             b.check_perms()?;
             // (ATRewriteTable checks over the latest snapshot: rows a writer it waited
@@ -1021,6 +1022,9 @@ impl Ddl<'_, '_> {
         let Some(levels) = b.partition_levels(parent, None)? else {
             return Ok(None);
         };
+        for l in levels.iter() {
+            crate::sql::binder::perms::may_compute((l.parent.oid, 'r'), &l.calls, self.ctx)?;
+        }
         // The levels are over the parent's row; read the attached table's rows as the parent's.
         for (_, row) in self.table_rows(t)? {
             let prow: Vec<Value> = parent
@@ -1031,8 +1035,8 @@ impl Ddl<'_, '_> {
                         .map_or(Value::Null, |j| row[j].clone())
                 })
                 .collect();
-            let ok = crate::sql::binder::partition::check_levels(&levels, &mut |key| {
-                key.iter().map(|e| eval(e, &prow, self.ctx)).collect()
+            let ok = crate::sql::binder::partition::check_levels(&levels, &mut |l| {
+                l.key.iter().map(|e| eval(e, &prow, self.ctx)).collect()
             })?;
             if !ok {
                 return Ok(Some(t.name.clone()));

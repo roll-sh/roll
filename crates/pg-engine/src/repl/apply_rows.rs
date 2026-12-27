@@ -382,8 +382,9 @@ pub fn update(lr: &LocalRel, rel: &RemoteRel, old: Option<&[Col]>, new: &[Col], 
     if let (Some(routing), Some(k)) = (&lr.target.route, p.leaf)
         && let leaf = crate::exec::dml::leaf_of(routing, k, ctx)
         && let Some(levels) = &leaf.check
-        && !crate::sql::binder::partition::check_levels(levels, &mut |key| {
-            key.iter().map(|e| crate::sql::expr::eval(e, &new_row, ctx)).collect()
+        && !crate::sql::binder::partition::check_levels(levels, &mut |l| {
+            crate::sql::binder::perms::may_compute((l.parent.oid, 'r'), &l.calls, ctx)?;
+            l.key.iter().map(|e| crate::sql::expr::eval(e, &new_row, ctx)).collect()
         })?
     {
         xr::delete(&p.rules, &dkey, old_row, ctx)?;

@@ -161,7 +161,8 @@ impl Ddl<'_, '_> {
 
     /// Every stored value of the domain passes `check`.
     fn domain_check_values(&self, d: &Domain, check: &crate::catalog::Def) -> Result<()> {
-        let e = self.binder().bind_def_at(Place::Domain(&d.base), check)?;
+        let (e, calls) = self.binder().noting(|b| b.bind_def_at(Place::Domain(&d.base), check))?;
+        crate::sql::binder::perms::may_call(&calls, self.ctx)?;
         for (t, i) in self.domain_columns(d)? {
             for (_, r) in self.table_rows_at(&t, true)? {
                 if crate::sql::expr::eval(&e, std::slice::from_ref(&r[i]), self.ctx)?

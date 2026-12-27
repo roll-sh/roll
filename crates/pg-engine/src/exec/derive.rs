@@ -88,7 +88,9 @@ fn judge(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Judged> {
         let mut cat = (*b.cat).clone();
         cat.put_index(only);
         b.cat = Arc::new(cat);
-        let bix = b.bound_index(&t, ix.oid).ok()??;
+        let mut bix = b.bound_index(&t, ix.oid).ok()??;
+        // (PostgreSQL's reader computes nothing here, so nobody asks for its rights.)
+        (bix.key_calls, bix.predicate_calls) = (None, None);
         j.form = {
             use std::hash::Hasher;
             let mut h = std::hash::DefaultHasher::new();
@@ -278,6 +280,8 @@ fn sized_by(cat: &Catalog, t: &Table, mut bound: impl FnMut(&Arc<Index>) -> Opti
             by_class: None,
             col_list: std::sync::OnceLock::new(),
             as_owner: false,
+            key_calls: None,
+            predicate_calls: None,
             index: ix,
         })
     };

@@ -636,7 +636,8 @@ impl Binder<'_, '_> {
         let cat = self.cat.clone();
         for d in view.into_iter().flat_map(|v| v.defaults(&cat)) {
             if let Some(i) = d.base.filter(|i| !(over_user && rules.table.columns[*i].identity.is_some()) && !std::mem::replace(&mut done[*i], true)) {
-                rules.defaults[i] = Some(self.bind_def_at(super::place::Place::Default(&d.ty, &d.name), &d.def)?);
+                let (e, calls) = self.noting(|b| b.bind_def_at(super::place::Place::Default(&d.ty, &d.name), &d.def))?;
+                rules.put_default(i, e, calls);
             }
         }
         Ok(())
@@ -668,7 +669,8 @@ impl Binder<'_, '_> {
             };
             takes_a_value(&rules.table.columns[i], over_system || over_user)?;
             if !(over_user && rules.table.columns[i].identity.is_some()) {
-                rules.defaults[i] = Some(self.bind_expr(&value)?);
+                let (e, calls) = self.noting(|b| b.bind_expr(&value))?;
+                rules.put_default(i, e, calls);
             }
         }
         Ok(())

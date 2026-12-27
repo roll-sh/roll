@@ -67,7 +67,7 @@ impl Binder<'_, '_> {
         {
             return Ok(None);
         }
-        let raw = self.partition_key_values(p, over)?;
+        let (raw, _) = self.partition_key_values(p, over)?;
         let mut hash = Vec::new();
         for (i, e) in raw.iter().enumerate() {
             hash.push(self.hash_call(p, i, Expr::Col(0, e.ty()))?);
@@ -123,21 +123,21 @@ impl Binder<'_, '_> {
 
     /// A partitioned table's key over the row of `over` (the table itself or a descendant).
     /// A hash key column whose operator class has a made support function is its hash
-    /// (`support(key, seed)`, as compute_partition_hash_value calls it).
-    pub(crate) fn partition_key(&mut self, p: &Arc<Table>, over: &Table) -> Result<Vec<Expr>> {
-        let mut out = self.partition_key_values(p, over)?;
+    /// (`support(key, seed)`, as compute_partition_hash_value calls it). With the functions it calls.
+    pub(crate) fn partition_key_calls(&mut self, p: &Arc<Table>, over: &Table) -> Result<(Vec<Expr>, crate::sql::plan::Calls)> {
+        let (mut out, calls) = self.partition_key_values(p, over)?;
         for (i, e) in out.iter_mut().enumerate() {
             if let Some(h) = self.hash_call(p, i, e.clone())? {
                 *e = h;
             }
         }
-        Ok(out)
+        Ok((out, calls))
     }
 
     /// A partitioned table's key over the row of `over`, as values.
-    fn partition_key_values(&mut self, p: &Arc<Table>, over: &Table) -> Result<Vec<Expr>> {
+    fn partition_key_values(&mut self, p: &Arc<Table>, over: &Table) -> Result<(Vec<Expr>, crate::sql::plan::Calls)> {
         let Some(key) = &p.partkey else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
         let saved = std::mem::take(&mut self.perms);
         let mut out = Vec::new();
@@ -165,8 +165,8 @@ impl Binder<'_, '_> {
                 _ => {}
             }
         }
-        self.perms = saved;
-        r.map(|_| out)
+        let calls = std::mem::replace(&mut self.perms, saved).funcs;
+        r.map(|_| (out, super::dml::calls(calls)))
     }
 
     /// The partition constraint levels of `t` over its row, from its own bound up to the
@@ -208,9 +208,11 @@ impl Binder<'_, '_> {
             .filter_map(|o| self.cat.table(o).and_then(|s| s.partbound.clone()))
             .collect();
         let colls = crate::catalog::partition::key_collations(&self.cat, parent);
+        let (exprs, calls) = self.partition_key_calls(parent, t)?;
         Ok(Some(PartLevel {
             strategy: key.strategy,
-            key: self.partition_key(parent, t)?,
+            key: exprs,
+            calls,
             types: self.partition_types(parent),
             bound,
             siblings,
@@ -316,12 +318,13 @@ impl Binder<'_, '_> {
             parts.push((bound, target));
         }
         // (FormPartitionKeyDatum sets the key's expressions up for the rows it routes.)
-        let exprs = self.partition_key(p, root)?;
+        let (exprs, calls) = self.partition_key_calls(p, root)?;
         self.note_calls(&exprs);
         Ok(PartRouter {
             table: p.clone(),
             strategy: key.strategy,
             key: exprs,
+            calls,
             key_names,
             types: self.partition_types(p),
             parts,
@@ -578,10 +581,10 @@ pub fn pruned_at(
 /// Whether a key passes every level of a partition constraint.
 pub fn check_levels(
     levels: &[PartLevel],
-    key_of: &mut dyn FnMut(&[Expr]) -> Result<Vec<Value>>,
+    key_of: &mut dyn FnMut(&PartLevel) -> Result<Vec<Value>>,
 ) -> Result<bool> {
     for l in levels {
-        let key = key_of(&l.key)?;
+        let key = key_of(l)?;
         crate::catalog::partition::check_hashable(&l.unhashable, &key)?;
         let _g = crate::catalog::partition::under(l.colls.clone());
         if !crate::catalog::partition::compared(Ok(crate::catalog::partition::fits(&l.bound, &l.siblings, &key, &l.types)))? {

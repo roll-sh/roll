@@ -1240,6 +1240,11 @@ impl Session {
                     && t.columns[i].generated.is_none()
                 {
                     crate::sql::binder::check_folds(d, ctx)?;
+                    // (An omitted column's domain with it: its default is coerced to it.)
+                    if let Some(calls) = rules.column_calls.as_ref().map(|c| &c[i]) {
+                        crate::sql::binder::perms::may_call(&calls.default, ctx)?;
+                        crate::sql::binder::perms::may_call(if target.contains(&i) { &[] } else { &calls.domain }, ctx)?;
+                    }
                 }
             }
             let copy = Arc::new(crate::sql::plan::CopyLines {
@@ -1573,6 +1578,7 @@ impl CopyReader<'_> {
         let target = &c.target;
         let mut kept = Vec::with_capacity(rows.len());
         let mut kept_lines = Vec::with_capacity(lines.len());
+        let mut asked = vec![false; target.len()];
         for (row, line) in rows.into_iter().zip(lines) {
             let (mut row, mut skipped) = match row {
                 CopyRow::Exprs(e) => (e, None),
@@ -1595,6 +1601,17 @@ impl CopyReader<'_> {
                     else {
                         continue;
                     };
+                    // (The domain's input function asks for EXECUTE on what its checks call: domain_in.)
+                    let calls = match (&rules.column_calls, asked[k]) {
+                        (Some(c), false) => &c[col].domain[..],
+                        _ => &[],
+                    };
+                    asked[k] = true;
+                    if let Err(err) = crate::sql::binder::perms::may_call(calls, ctx) {
+                        let shown = copy_field_text(line.1.as_str(), k, f, fmt.server_encoding).map_or(String::new(), |t| format!(": \"{t}\""));
+                        let at = format!("COPY {}, line {}, column {}{shown}", t.name, line.0, t.columns[col].name);
+                        return Ok((kept, kept_lines, Some(err.context(at))));
+                    }
                     if let Err(err) = d.check(v, ctx) {
                         let colname = &t.columns[col].name;
                         let mut context = format!("COPY {}, line {}, column {colname}", t.name, line.0);
