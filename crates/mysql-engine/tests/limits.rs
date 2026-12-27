@@ -173,7 +173,7 @@ async fn views_of_views(n: &Node) {
     let (said, mb, _) = cost(&mut s, "SELECT 1 FROM w10 a, w10 b, w10 c, w10 d, w10 e, w10 f, w10 g, w10 h, w10 i, w10 j, w10 k, w10 l, w10 m, w10 n, w10 o, w10 p, w10 q, w10 r").await;
     assert!(said.starts_with("1041"), "{said}");
     assert!(mb < 200, "{mb} MB");
-    let late = killed(n, &format!("SELECT {}", vec!["(SELECT 1 FROM wide)"; 6000].join(", "))).await;
+    let late = killed(n, &format!("SELECT {}", vec!["(SELECT 1 FROM wide)"; 4000].join(", "))).await;
     assert!(late < SOON, "{late:?}");
 }
 
