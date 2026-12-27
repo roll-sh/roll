@@ -276,3 +276,70 @@ async fn an_account_that_rewrites_without_end_is_stopped() {
     w.query_drop("DELETE FROM t").await.unwrap();
     assert_eq!(n.console(&id, "SELECT a FROM u ORDER BY a").await, json!([[1], [3]]));
 }
+
+/// mysql2 for Node sends every number of `execute()` as a double: the row it names is found by the primary key and by
+/// an index, and no other is locked. (8.4.13 locks as many.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_double_locks_the_rows_it_names() {
+    let shared = Shared::new("mysql_doubles");
+    let n = shared.node("test", None).await;
+    let (_, url) = n.create("shop").await;
+    let (mut a, mut b) = (n.connect(&url).await.unwrap(), n.connect(&url).await.unwrap());
+    a.query_drop("CREATE TABLE i (id INT PRIMARY KEY, o INT, big BIGINT, price DECIMAL(20,2), n INT, KEY (o), KEY (big, o), KEY (price))").await.unwrap();
+    a.query_drop("INSERT INTO i WITH RECURSIVE x AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM x WHERE n < 500) SELECT n, n % 100, n % 100, n % 100 + 0.5, n FROM x").await.unwrap();
+    for (cond, params, rows) in [
+        ("id = ?", vec![3.0], 1), ("id <=> ?", vec![3.0], 1), ("id IN (?, ?)", vec![3.0, 7.0], 2), ("id > ?", vec![495.0], 5), ("id >= ?", vec![495.5], 5), ("id < ?", vec![4.0], 3), ("id BETWEEN ? AND ?", vec![3.0, 5.0], 3), ("o = ?", vec![3.0], 5),
+        ("big = ?", vec![3.0], 5), ("big = ? AND o = ?", vec![3.0, 3.0], 5), ("price = ?", vec![3.5], 5), ("id = ?", vec![3.5], 0), ("big = ?", vec![9007199254740994.0], 0),
+    ] {
+        for q in ["SELECT id FROM i WHERE # FOR UPDATE", "UPDATE i SET n = 0 WHERE #", "DELETE FROM i WHERE #"] {
+            let q = q.replace('#', cond);
+            a.query_drop("BEGIN").await.unwrap();
+            let given: Vec<mysql_async::Value> = params.iter().map(|p| mysql_async::Value::Double(*p)).collect();
+            let found = a.exec::<mysql_async::Row, _, _>(&q, given).await.unwrap().len().max(a.affected_rows() as usize);
+            let free: Vec<i64> = b.query("SELECT id FROM i FOR UPDATE SKIP LOCKED").await.unwrap();
+            a.query_drop("ROLLBACK").await.unwrap();
+            assert_eq!(found, rows, "{q} {params:?}");
+            // A range may lock the row behind it.
+            assert!((rows..=rows + 1).contains(&(500 - free.len())), "{q} {params:?}: {} locked", 500 - free.len());
+        }
+    }
+}
+
+/// What mysql2 for Node sends: numbers as doubles, in LIMIT too, and texts in the connection's collation, which isn't the
+/// default of its character set. (As 8.4.13; its own EXECUTE takes neither in a LIMIT.)
+#[tokio::test(flavor = "multi_thread")]
+async fn parameters_as_drivers_send_them() {
+    use mysql_async::Value::{Bytes, Double, NULL};
+    let shared = Shared::new("mysql_parameters");
+    let n = shared.node("test", None).await;
+    let (_, url) = n.create("shop").await;
+    let mut c = n.connect(&url).await.unwrap();
+    c.query_drop("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20)); INSERT INTO t VALUES (1, 'abc'), (2, 'ABD'), (3, 'x'), (4, 'y'), (5, NULL)").await.unwrap();
+    let text = |s: &str| Bytes(s.into());
+    let q = "SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?";
+    for (limit, offset, found) in [(Double(2.0), Double(1.0), vec![2, 3]), (text("2"), text("1"), vec![2, 3]), (text("2.5"), text("x"), vec![1, 2]), (NULL, Double(0.0), vec![])] {
+        assert_eq!(c.exec::<i64, _, _>(q, (&limit, &offset)).await.unwrap(), found, "{limit:?} {offset:?}");
+    }
+    for bad in [Double(2.5), Double(-1.0), Double(1e20), Double(f64::NAN)] {
+        let e = c.exec_drop(q, (&bad, 0)).await.unwrap_err();
+        assert!(e.to_string().contains("Incorrect arguments to mysqld_stmt_execute"), "{bad:?}: {e}");
+    }
+    c.exec_drop("UPDATE t SET s = 'z' ORDER BY id DESC LIMIT ?", (Double(1.0),)).await.unwrap();
+    assert_eq!(c.affected_rows(), 1);
+    assert_eq!(c.exec_first::<i64, _, _>("SELECT MAX(n) FROM (SELECT NTILE(?) OVER (ORDER BY id) n FROM t) x", (Double(2.0),)).await.unwrap(), Some(2));
+    assert_eq!(c.exec_first::<i64, _, _>("SELECT MAX(n) FROM (SELECT COUNT(*) OVER (ORDER BY id ROWS ? PRECEDING) n FROM t) x", (Double(1.0),)).await.unwrap(), Some(2));
+    c.query_drop("PREPARE p FROM 'SELECT id FROM t LIMIT ?'; SET @a = '2'").await.unwrap();
+    assert_eq!(code(c.query_drop("EXECUTE p USING @a").await.unwrap_err()), 1210);
+
+    for names in ["utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_0900_ai_ci"] {
+        c.query_drop(format!("SET NAMES utf8mb4 COLLATE {names}")).await.unwrap();
+        assert_eq!(c.exec::<i64, _, _>("SELECT id FROM t WHERE s LIKE CONCAT('%', ?, '%') ORDER BY id", ("ab",)).await.unwrap(), [1, 2], "{names}");
+        assert_eq!(c.exec_first::<(String, i64, i64), _, _>("SELECT COLLATION(?), COERCIBILITY(?), ? = 'É'", ("a", "a", "é")).await.unwrap(), Some((names.into(), 4, 1)));
+    }
+    c.query_drop("SET NAMES utf8mb4 COLLATE utf8mb4_bin").await.unwrap();
+    assert_eq!(c.exec_first::<i64, _, _>("SELECT ? = ?", ("É", "é")).await.unwrap(), Some(0));
+    c.query_drop("SET collation_connection = latin1_swedish_ci").await.unwrap();
+    assert_eq!(c.exec_first::<(String, i64), _, _>("SELECT HEX(?), CHAR_LENGTH(?)", ("é", "é")).await.unwrap(), Some(("E9".into(), 1)));
+    // Not a number equals no row, by an index or without one.
+    assert_eq!(c.exec::<i64, _, _>("SELECT id FROM t WHERE id = ? OR id IN (?, 3) OR id + 0 = ?", (f64::NAN, f64::NAN, f64::NAN)).await.unwrap(), [3]);
+}
