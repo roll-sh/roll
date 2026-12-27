@@ -50442,3 +50442,12 @@ So does whatever the server drops with CASCADE by itself: a temporary table's ro
 (a session's end, DISCARD, what a killed server left) leaves extensions alone (`ddl::keeping_extensions`, PERFORM_DELETION_SKIP_EXTENSIONS), and a temporary object that is a member goes without being refused (DISCARD TEMP was 2BP01). ON COMMIT DROP does
 take the extension, in 18.6 too. A new DROP of the server's own has to choose. Built-in operators are found, and refused with 42501 (a superuser: 0A000). "cannot add schema .. because the schema contains the extension" is 55000. An upgrade back to a build before this forgets row types as members, nothing else.
 Open, older: the owner of an enum isn't taken for its array type's (CREATE CAST (en[] AS ..) is 42501; 18.6 takes it). DROP TYPE and COMMENT ON TYPE don't find a table's row type (42704), nor COMMENT ON OPERATOR a built-in one. ALTER EXTENSION ... SET SCHEMA was 0A000 with a table and row types as members (18.6 moves them). Golden a375_extension_rowtype; tests/data/object_rights.sql; `a_sessions_end_leaves_the_extension_its_temporary_objects_are_in` (tests/ddl_merge.rs).
+
+## PL/pgSQL assignments convert as exec_cast_value does (agent 374, cand/a374-7, 2026-12-27)
+
+A constant too long for a varchar(n), char(n), bit(n) or varbit(n) variable was cut without an error, also in a trigger's NEW: a failed assignment cast was tried again as an explicit one.
+- Only an assignment binds its conversion into the expression (`coerce_pl`; `Compiled::Query::through_text` where the types have no assignment cast). A DEFAULT, a condition, a loop bound, RETURN and a composite value are evaluated in their own type and converted then
+  (`eval_as`, `Interp::cast`, `exec_cast_value`): through text where there is no assignment cast, read without the type's modifier, which is applied after (5 is `00:00:05` for an interval, nothing for an `interval day`).
+- A condition's name catches every code it has (`string_data_right_truncation` is 22001 and 01004) and names errors alone, as plerrcodes.h does. For a release note: a stored function with `WHEN no_data` or `WHEN warning` fails when it is called (42704), as in 18.6; it was accepted.
+- cand/a365-47 and -54 change the same struct (`Compiled::Query`: `one_snapshot`, `cols` as an Arc) and the functions around it. Whoever lands second type-checks on the first.
+Golden `plpgsql_values_that_do_not_fit`.
