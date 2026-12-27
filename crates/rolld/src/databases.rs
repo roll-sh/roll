@@ -154,7 +154,7 @@ impl Databases {
                 statement_disk: disk / 4,
                 ..mysql_engine::WorkOptions::new(&scratch)
             })?;
-            let options = kv_store::StoreOptions { spill_bytes: disk / 2, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache / 2, work_bytes: room.work, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
+            let options = kv_store::StoreOptions { spill_bytes: disk / 4, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache / 2, work_bytes: room.work, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
             let store = kv_store::Store::new(log.clone(), options)?;
             let address = match domain("mysql") {
                 Some(d) => mysql_control::Address::Domain(d),
@@ -268,6 +268,25 @@ impl Databases {
         match &self.sqlite {
             Some(s) if s.control.cluster().is_some() => router.merge(sqlite_control::data::internal_router(s.clone())),
             _ => router,
+        }
+    }
+
+    /// While rolld's API finishes its requests: a client whose socket just breaks can't know whether its last
+    /// commit was stored, and some send it again.
+    pub async fn drain(&self, most: Duration) {
+        if let Some(s) = &self.sqlite
+            && tokio::time::timeout(most, s.drain()).await.is_err()
+        {
+            tracing::warn!(most_s = most.as_secs(), "roll sqlite: statements over WebSockets are cut: they take longer than this node has to stop");
+        }
+    }
+
+    /// What whoever runs roll has to hear of (docs/databases/README.md, "What to watch"). Asks the catalog.
+    pub fn signals(&self) -> impl Fn() -> crate::logs::DatabaseSignals + Send + Sync + 'static {
+        let (log, controls) = (self.log.clone(), self.controls());
+        move || crate::logs::DatabaseSignals {
+            store_wait: log.waiting_for().unwrap_or_default(),
+            garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),
         }
     }
 

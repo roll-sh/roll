@@ -759,7 +759,7 @@ async fn nobody_is_told_what_isnt_so_by_a_node_that_freezes() {
     storms(10, 11, &[2, 2, 2]).await
 }
 
-// -- a review's reproductions: each says what should hold
+// -- the query route: "try again" is only said of what isn't stored
 
 /// `POST …/query`, sent on the owner, whose uploads hang: what it was told, and whether the row is there
 /// in the end. `moves`: its database is handed over meanwhile.
@@ -790,18 +790,18 @@ async fn query_that_hangs(name: &str, moves: bool) -> (axum::http::StatusCode, s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "`/query` still says it"]
 async fn a_query_whose_database_moves_isnt_told_to_try_again() {
     let (status, said, stored) = query_that_hangs("mysql_query_moves", true).await;
     assert!(!stored || status.is_success() || said["code"] == "uncertain", "the row is stored, and the answer was {status} {said}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "`/query` still says it"]
 async fn a_query_that_takes_too_long_isnt_told_that_it_was_interrupted() {
     let (status, said, stored) = query_that_hangs("mysql_query_long", false).await;
     assert!(!stored || status.is_success() || said["code"] == "uncertain", "the row is stored, and the answer was {status} {said}");
 }
+
+// -- connections that only pass through a node
 
 /// A node that leaves, and through which a client of another node's database is connected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -665,6 +665,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     // roll sqlite and roll mysql: one log between them, on the node's cluster.
     let mut databases = databases::Databases::start(&args, &home, &storage, &cluster, on).await?;
+    if let Some(d) = &databases {
+        logs::watch_databases(cluster.node_id().to_string(), d.signals());
+    }
     // roll nosql: same object storage; in a cluster its databases follow their leases.
     let nosql = match on.on(Product::Nosql) {
         true => Some(nosql::Nosql::start(&home, args.nosql.clone(), &args.public_host, &args.node, &storage, Some(&cluster), args.code.cluster.system_database.as_deref(), args.db_budget()?.nosql, edge::Public::of(&args).as_ref()).await?),
@@ -1715,7 +1718,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                     q.close_clients(if clustered { grace } else { std::time::Duration::from_secs(2) }).await;
                 }
             };
-            let (finished, ()) = tokio::join!(finish_requests(api, &close, grace), close_clients);
+            let close_sockets = async {
+                if let Some(d) = &databases {
+                    d.drain(grace).await;
+                }
+            };
+            let (finished, (), ()) = tokio::join!(finish_requests(api, &close, grace), close_clients, close_sockets);
             finished?;
             if postgres.is_some() {
                 info!("computes keep running and are adopted on next start");

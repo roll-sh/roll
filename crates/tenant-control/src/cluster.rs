@@ -60,7 +60,10 @@ where
         }
         send(&cluster, &key, req, local).await
     };
-    // The cluster's answer is for nodes; a client gets the contract's.
+    // The cluster's answers are for nodes; a client gets the contract's.
+    if resp.headers().contains_key(roll_cluster::FORWARD_FAILED) {
+        return crate::Error::Uncertain("the node that has the database didn't answer to the end: what was asked for may have been done or not, so look before you send it again".into()).into_response();
+    }
     if nothing_ran(&resp) {
         return crate::Error::Busy("the database is moving to another node; try again in a second".into()).into_response();
     }
@@ -115,7 +118,9 @@ pub(crate) async fn follow_leases(control: Weak<Control>, mut events: tokio::syn
         let Some(control) = control.upgrade() else { return };
         let prefix = format!("{}:db:", control.product().name);
         match event {
-            // (The first holder of a lease has the epoch 1: nobody was there before.)
+            // (With the epoch 1 there was no lease: nobody ever had it, or it was given back, which only happens to a
+            // database that was let go here. What that left in a log, if storing its last state failed, stays until it's
+            // next used.)
             Ownership::Acquired { key, epoch } if epoch > 1 => {
                 if let Some(id) = key.strip_prefix(&prefix) {
                     let _ = inherited.send(id.to_string());
