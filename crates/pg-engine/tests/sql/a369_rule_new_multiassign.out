@@ -1,0 +1,186 @@
+> create table a369w_lg (id int, a int, b int, w text)
+-- CREATE TABLE
+
+> create table a369w_s (x int, y int)
+-- CREATE TABLE
+
+> insert into a369w_s values (11, 12)
+-- INSERT 0 1
+
+> create table a369w_t (id int primary key, a int, b int, c text)
+-- CREATE TABLE
+
+> insert into a369w_t values (1, 1, 1, 'x'), (2, 2, 2, 'y')
+-- INSERT 0 2
+
+> create view a369w_v as select id as i, b as bb, a as aa, c from a369w_t
+-- CREATE VIEW
+
+> create rule r as on update to a369w_t do also insert into a369w_lg values (old.id, new.a, 0, 'a')
+-- CREATE RULE
+
+> update a369w_t set (a, b) = (select x, y from a369w_s) where id = 1
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> update a369w_t set (b, c) = (select y, 'q' from a369w_s) where id = 1
+-- UPDATE 1
+
+> update a369w_t set (a, b) = (3, 4) where id = 1
+-- UPDATE 1
+
+> update a369w_t set (a, b) = row(5, 6) where id = 1
+-- UPDATE 1
+
+> update a369w_t set a = (select x from a369w_s) where id = 1
+-- UPDATE 1
+
+> update a369w_v set (aa, bb) = (select x, y from a369w_s) where i = 2
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> update a369w_v set (bb, c) = (select y, 'z' from a369w_s) where i = 2
+-- UPDATE 1
+
+> update a369w_t set (a) = (select x from a369w_s) where id = 1
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> select * from a369w_lg
+id:int4 | a:int4 | b:int4 | w:text
+1 | 1 | 0 | a
+1 | 11 | 0 | a
+1 | 3 | 0 | a
+1 | 5 | 0 | a
+2 | 2 | 0 | a
+-- SELECT 5
+
+> select * from a369w_t order by id
+id:int4 | a:int4 | b:int4 | c:text
+1 | 11 | 6 | q
+2 | 2 | 12 | z
+-- SELECT 2
+
+> delete from a369w_lg
+-- DELETE 5
+
+> drop rule r on a369w_t
+-- DROP RULE
+
+> create rule r as on update to a369w_t where new.b > 3 do also insert into a369w_lg values (old.id, old.a, old.b, 'cond')
+-- CREATE RULE
+
+> update a369w_t set (a, b) = (select x, y from a369w_s) where id = 1
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> update a369w_t set (a, c) = (select x, 'k' from a369w_s) where id = 1
+-- UPDATE 1
+
+> select * from a369w_lg
+id:int4 | a:int4 | b:int4 | w:text
+1 | 11 | 6 | cond
+-- SELECT 1
+
+> delete from a369w_lg
+-- DELETE 1
+
+> drop rule r on a369w_t
+-- DROP RULE
+
+> create rule r as on update to a369w_t do also insert into a369w_lg select old.*
+-- CREATE RULE
+
+> create rule r2 as on update to a369w_t do also insert into a369w_lg(id) values (old.b)
+-- CREATE RULE
+
+> update a369w_t set (a, b) = (select 21, 22) where id = 1
+-- UPDATE 1
+
+> select * from a369w_lg
+id:int4 | a:int4 | b:int4 | w:text
+1 | 11 | 6 | k
+6 | NULL | NULL | NULL
+-- SELECT 2
+
+> delete from a369w_lg
+-- DELETE 2
+
+> drop rule r on a369w_t
+-- DROP RULE
+
+> drop rule r2 on a369w_t
+-- DROP RULE
+
+> create rule r as on update to a369w_t do also insert into a369w_lg values (new.*)
+-- CREATE RULE
+
+> update a369w_t set (a, b) = (select 31, 32) where id = 1
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> update a369w_t set (a, b) = (31, 32) where id = 1
+-- UPDATE 1
+
+> select * from a369w_lg
+id:int4 | a:int4 | b:int4 | w:text
+1 | 31 | 32 | k
+-- SELECT 1
+
+> delete from a369w_lg
+-- DELETE 1
+
+> drop rule r on a369w_t
+-- DROP RULE
+
+> create rule r as on update to a369w_t where new.a = 7 do instead nothing
+-- CREATE RULE
+
+> update a369w_t set (a, b) = (select 7, 8)
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> update a369w_t set (b, c) = (select 8, 'n')
+-- UPDATE 2
+
+> drop rule r on a369w_t
+-- DROP RULE
+
+> create rule r as on update to a369w_t do instead nothing
+-- CREATE RULE
+
+> update a369w_t set (a, b) = (select 7, 8)
+-- UPDATE 0
+
+> drop rule r on a369w_t
+-- DROP RULE
+
+> prepare q as update a369w_t set (a, b) = (select x, y from a369w_s)
+-- PREPARE
+
+> execute q
+-- UPDATE 2
+
+> create rule r as on update to a369w_t do also insert into a369w_lg(a) values (new.a)
+-- CREATE RULE
+
+> execute q
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> explain (costs off) update a369w_t set (a, b) = (select x, y from a369w_s)
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> deallocate q
+-- DEALLOCATE
+
+> select * from a369w_t order by id
+id:int4 | a:int4 | b:int4 | c:text
+1 | 11 | 12 | n
+2 | 11 | 12 | n
+-- SELECT 2
+
+> select * from a369w_lg
+id:int4 | a:int4 | b:int4 | w:text
+-- SELECT 0
+
+> drop table a369w_t cascade
+NOTICE 00000: drop cascades to view a369w_v
+-- DROP TABLE
+
+> drop table a369w_lg, a369w_s
+-- DROP TABLE
+

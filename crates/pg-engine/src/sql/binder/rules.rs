@@ -240,6 +240,40 @@ pub(crate) fn expand_old_new_star(n: &mut Node, t: &Table) {
     }
 }
 
+/// The columns an UPDATE assigns from a sub-select together, `(a, b) = (SELECT ..)`.
+fn assigned_from_query(targets: &[Node]) -> Vec<String> {
+    let names = targets.iter().filter_map(|t| match inner(t) {
+        Some(NodeEnum::ResTarget(rt)) => match rt.val.as_deref().and_then(inner) {
+            Some(NodeEnum::MultiAssignRef(m)) if matches!(m.source.as_deref().and_then(inner), Some(NodeEnum::SubLink(_))) => {
+                Some(rt.name.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    names.collect()
+}
+
+/// ReplaceVarFromTargetList's refusal: a rule reads as NEW one of `columns`, which `assigned_from_query` gives.
+fn new_from_query(n: &mut Node, columns: &[String]) -> Result<()> {
+    let mut reads = false;
+    crate::sql::nodewalk::node(n, &mut |n| {
+        if let Some(NodeEnum::ColumnRef(c)) = &n.node
+            && let [q, col, ..] = c.fields.as_slice()
+            && ast::sval(q) == Some("new")
+        {
+            reads |= ast::sval(col).is_none_or(|col| columns.iter().any(|c| c == col));
+        }
+    });
+    match reads {
+        true => Err(Error::new(
+            code::FEATURE_NOT_SUPPORTED,
+            "NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command",
+        )),
+        false => Ok(()),
+    }
+}
+
 /// A top-level VALUES action (`DO ALSO VALUES (...)`) as `SELECT * FROM *RULE*, LATERAL
 /// (VALUES ...)`.
 fn values_as_select(n: &Node) -> Option<Node> {
@@ -928,6 +962,10 @@ impl Binder<'_, '_> {
             }),
             _ => false,
         };
+        let from_query = match inner(n) {
+            Some(NodeEnum::UpdateStmt(s)) => assigned_from_query(&s.target_list),
+            _ => Vec::new(),
+        };
         let mut pieces: Vec<Piece> = Vec::new();
         let mut instead = false;
         let mut quals: Vec<Arc<Rule>> = Vec::new();
@@ -946,10 +984,18 @@ impl Binder<'_, '_> {
                 if qsrc == QSrc::QualInstead {
                     quals.push(r.clone());
                 }
+                if !from_query.is_empty()
+                    && let Some(q) = &r.qual
+                {
+                    new_from_query(&mut q.look_expr()?.apart().0.clone(), &from_query)?;
+                }
                 for a in &r.actions {
                     let (tree, mode) = a.look()?.apart();
                     let mut node = tree.clone();
                     expand_old_new_star(&mut node, &table);
+                    if !from_query.is_empty() {
+                        new_from_query(&mut node, &from_query)?;
+                    }
                     let (uses_old, uses_new) = old_new_refs(&a.sql);
                     let needed = match tg.event {
                         '3' => uses_new || insert_rte || r.qual.is_some(),
