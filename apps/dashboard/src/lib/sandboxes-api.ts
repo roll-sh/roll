@@ -169,11 +169,15 @@ export interface SandboxUsage {
   totals: SandboxCharges;
 }
 
+/** `null` when the server doesn't say. */
+const maybeInt = withDefault(nullable(int), () => null);
+const maybeStr = withDefault(nullable(str), () => null);
+
 export const planLimitD = obj<PlanLimit>({
   code: str,
-  limit: withDefault(nullable(str), () => null),
-  account: withDefault(nullable(str), () => null),
-  retry_after: withDefault(nullable(int), () => null),
+  limit: maybeStr,
+  account: maybeStr,
+  retry_after: maybeInt,
 });
 
 const sizeD = obj<SandboxSize>({ name: str, cpu: int, memory_gb: int, disk_gb: int, tier: sandboxTierD });
@@ -191,18 +195,18 @@ export const sandboxD = obj<Sandbox>({
   image_failed: withDefault(bool, () => false),
   desired: literal("running", "stopped", "asleep", "deleted"),
   stopped_reason: withDefault(nullable(literal("idle", "owner")), () => null),
-  error: withDefault(nullable(str), () => null),
+  error: maybeStr,
   created_at: int,
   updated_at: int,
-  last_active_at: withDefault(nullable(int), () => null),
-  disk_max_gb: withDefault(nullable(int), () => null),
-  disk_limit_gb: withDefault(nullable(int), () => null),
-  idle_minutes: withDefault(nullable(int), () => null),
-  expires_at: withDefault(nullable(int), () => null),
-  project: withDefault(nullable(str), () => null),
-  account: withDefault(nullable(str), () => null),
+  last_active_at: maybeInt,
+  disk_max_gb: maybeInt,
+  disk_limit_gb: maybeInt,
+  idle_minutes: maybeInt,
+  expires_at: maybeInt,
+  project: maybeStr,
+  account: maybeStr,
   plan_limit: withDefault(nullable(planLimitD), () => null),
-  copy_of: withDefault(nullable(str), () => null),
+  copy_of: maybeStr,
 });
 
 export const sandboxListD = obj<SandboxList>({
@@ -210,7 +214,7 @@ export const sandboxListD = obj<SandboxList>({
   sizes: array(offerD),
   max: int,
   unlimited: withDefault(bool, () => false),
-  asleep_free_gb: withDefault(nullable(int), () => null),
+  asleep_free_gb: maybeInt,
   enabled: withDefault(bool, () => false),
   local: withDefault(bool, () => false),
   copies: withDefault(bool, () => false),
@@ -229,7 +233,7 @@ const charges = {
 export const sandboxUsageD = obj<SandboxUsage>({
   owner: str,
   month: str,
-  sandboxes: array(obj<SandboxUsageRow>({ sandbox: str, name: withDefault(nullable(str), () => null), size: str, ...charges })),
+  sandboxes: array(obj<SandboxUsageRow>({ sandbox: str, name: maybeStr, size: str, ...charges })),
   totals: obj<SandboxCharges>(charges),
 });
 
