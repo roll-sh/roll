@@ -2811,6 +2811,8 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/sqlite/databases/{id}", "sqlite", W, one(PG, "sqlite-database")).admin_if_field(&["protected"]),
     row("DELETE", "/v1/sqlite/databases/{id}", "sqlite", D, one(PG, "sqlite-database")),
     row("POST", "/v1/sqlite/databases/{id}/undelete", "sqlite", W, one(PG, "sqlite-database")),
+    // Nobody can bring it back then.
+    row("DELETE", "/v1/sqlite/databases/{id}/trash", "sqlite", ADMIN, one(PG, "sqlite-database")),
     row("GET", "/v1/sqlite/databases/{id}/branches", "sqlite", R, one(PG, "sqlite-database")),
     row("POST", "/v1/sqlite/databases/{id}/branches", "sqlite", W, one(PG, "sqlite-database")).reveals(SQLITE_SECRETS),
     row("POST", "/v1/sqlite/databases/{id}/restore", "sqlite", D, one(PG, "sqlite-database")),
@@ -2835,6 +2837,7 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/mysql/databases/{id}", "mysql", W, one(PG, "mysql-database")).admin_if_field(&["protected"]),
     row("DELETE", "/v1/mysql/databases/{id}", "mysql", D, one(PG, "mysql-database")),
     row("POST", "/v1/mysql/databases/{id}/undelete", "mysql", W, one(PG, "mysql-database")),
+    row("DELETE", "/v1/mysql/databases/{id}/trash", "mysql", ADMIN, one(PG, "mysql-database")),
     row("GET", "/v1/mysql/databases/{id}/branches", "mysql", R, one(PG, "mysql-database")),
     row("POST", "/v1/mysql/databases/{id}/branches", "mysql", W, one(PG, "mysql-database")).reveals(MYSQL_SECRETS),
     row("POST", "/v1/mysql/databases/{id}/restore", "mysql", D, one(PG, "mysql-database")),

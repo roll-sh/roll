@@ -12,7 +12,7 @@
 //! manifest is, and cleared after the manifest keeps everything again: a run that dies in between leaves it set. Every run
 //! looks at all databases that have it, whoever pays for them by now, and compares with the manifest itself.
 //!
-//! Accounts at their bound are found where their bytes are added up anyway ([`Control::may_grow`]), so nothing looks for them.
+//! Accounts at their bound are found where their bytes are added up anyway ([`Control::room`]), so nothing looks for them.
 
 use crate::limits::For;
 use crate::{Catalog, Control, DAY_MS, Database, Result};
@@ -282,14 +282,6 @@ impl Control {
             }
         }
         Err(crate::Error::Busy(format!("{} changes all the time", d.id)))
-    }
-
-    /// After a collection of garbage: what the databases store whose history was shortened.
-    pub(crate) async fn weigh_shortened(&self) -> Result<()> {
-        for d in self.catalog.shortened()? {
-            self.weigh_asleep(&d).await?;
-        }
-        Ok(())
     }
 
     /// Tell the catalog what `d` stores now. One that sleeps says it by itself only when it's next used; one in use, on whichever

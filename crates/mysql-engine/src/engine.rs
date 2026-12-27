@@ -204,6 +204,11 @@ impl Engine {
         self.db.stored_bytes()
     }
 
+    /// What it needs of its own making by now, with so much history ([`kv_store::Db::own_now`]).
+    pub fn own_now(&self, history: std::time::Duration) -> Option<u64> {
+        self.db.own_now(history)
+    }
+
     /// About what it stores while it is open ([`kv_store::Db::size_now`]).
     pub fn size_now(&self) -> u64 {
         self.db.size_now()
