@@ -41,7 +41,9 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> Serve
     let internal = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", internal.local_addr().unwrap());
     let backend = Box::new(Memory::new(store.clone()));
-    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()))).await.unwrap().unwrap();
+    // (What the second node took isn't handed back in the middle of a test, though it belongs on the first.)
+    let cfg = ClusterConfig { rebalance_every: Duration::from_secs(3600), ..ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()) };
+    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     node.sqlite.control.join(cluster.clone());
     let api = sqlite_control::api::router(node.sqlite.clone());
     let forwarded = api.clone().layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded)).merge(sqlite_control::data::internal_router(node.sqlite.clone()));
