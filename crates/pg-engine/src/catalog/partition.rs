@@ -145,6 +145,26 @@ pub fn pattern_keys(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Option
     key.cols.iter().enumerate().map(of).collect()
 }
 
+/// For each key column of `t` by a made btree class whose operators aren't simply `<`, `<=`, `=`, `>=`, `>` of its type: which they are,
+/// by strategy, each by its oid and its function's (a call names that). Empty where every column goes by those names.
+pub fn class_operators(cat: &super::Catalog, t: &super::Table) -> Vec<Option<[(u32, u32); 5]>> {
+    const NAMES: [&str; 5] = ["<", "<=", "=", ">=", ">"];
+    let Some(key) = t.partkey.as_ref().filter(|k| k.strategy != PartStrategy::Hash) else { return Vec::new() };
+    let of = |k: &PartKeyCol| {
+        let class = cat.opclasses.get(&k.class_in(cat, key.strategy))?;
+        let ops: [u32; 5] = std::array::from_fn(|i| cat.opfamily_member(class.family, class.intype, class.intype, i as i16 + 1));
+        let usual = |i: usize| match (cat.operators.get(&ops[i]), crate::sql::func::operator_by_oid(ops[i])) {
+            // (An operator of a user's over a built-in type has a name that type's own may have.)
+            (Some(o), _) => o.name == NAMES[i] && matches!(o.right, DataType::Base(_)),
+            (_, Some(o)) => o.name == NAMES[i],
+            _ => false,
+        };
+        (!(0..5).all(usual)).then(|| ops.map(|o| (o, cat.operators.get(&o).map_or(0, |x| x.func))))
+    };
+    let v: Vec<_> = key.cols.iter().map(of).collect();
+    if v.iter().any(Option::is_some) { v } else { Vec::new() }
+}
+
 /// Whether made comparison function `f` is Postgres's own of a string type under another name: the order of a class
 /// that has it is the type's, under the key's collation.
 fn type_order_of(f: &super::Function) -> bool {
