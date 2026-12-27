@@ -3219,13 +3219,12 @@ fn simple_batch(
                 s.on_error();
                 Err(end.error)
             }
-            None => streamed(c, s, &[], true, |s| s.execute(p)),
+            // (Its portal takes the place of the unnamed one that was bound before it runs: what that read isn't in use any more.)
+            None => match s.drop_unnamed_portal() {
+                Ok(()) => streamed(c, s, &[], true, |s| s.execute(p)),
+                Err(e) => Err(e),
+            },
         };
-        if out.is_ok()
-            && let Err(e) = s.drop_unnamed_portal()
-        {
-            out = Err(e);
-        }
         // Like Postgres, a statement's rows go out before its transaction commits (what streamed has gone).
         if let Ok(Outcome::Done(r)) = &mut out
             && let Some(cols) = &r.cols

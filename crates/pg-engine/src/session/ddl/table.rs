@@ -9709,13 +9709,22 @@ impl Ddl<'_, '_> {
     /// constraint's recheck of a row is one (unique_key_recheck): what the statement does to
     /// the rows would leave it nothing to look at.
     pub(super) fn not_in_use(&self, oid: u32, stmt: &str, name: &str) -> Result<()> {
-        self.ctx.sess.check_not_in_use(oid, stmt, name)?;
+        let parted = self.cat.table(oid).is_some_and(|t| t.partkey.is_some());
+        self.ctx.sess.check_not_in_use(oid, parted, stmt, name)?;
         let txn = self.ctx.txn.borrow();
         if txn.deferred_triggers.iter().any(|d| d.table == oid) || txn.deferred.iter().any(|d| d.table == oid && d.recheck.is_some()) {
             return Err(Error::new(
                 code::OBJECT_IN_USE,
                 format!("cannot {stmt} \"{name}\" because it has pending trigger events"),
             ));
+        }
+        Ok(())
+    }
+
+    /// `not_in_use` of the members of table `oid`, which a command on it goes on to.
+    pub(super) fn members_not_in_use(&self, oid: u32, stmt: &str) -> Result<()> {
+        for t in self.cat.inheritors(oid).iter().skip(1).filter_map(|o| self.cat.table(*o)) {
+            self.not_in_use(t.oid, stmt, &t.name)?;
         }
         Ok(())
     }

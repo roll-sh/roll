@@ -376,6 +376,8 @@ pub struct Portal {
     planned: Option<BindPlan>,
     /// A SELECT not run yet, READ COMMITTED: the snapshot it reads by, its Bind's (`TxnState::bind_snapshot`).
     snapshot: Option<(u64, u64)>,
+    /// A SELECT, whether it has run or not (`SessionState::portal_reads`).
+    reads: Option<Arc<BoundQuery>>,
     /// The savepoint level it was bound at, as a cursor's (`Cursor::subxact`).
     subxact: usize,
 }
@@ -438,6 +440,16 @@ impl Portals {
         for p in self.unnamed.iter_mut().chain(self.named.values_mut()) {
             p.subxact = p.subxact.min(depth);
         }
+    }
+
+    /// Whether a SELECT is bound and waits for its Execute (`Portal::snapshot`).
+    fn waits(&self) -> bool {
+        self.unnamed.as_ref().is_some_and(|p| p.snapshot.is_some()) || !self.named.is_empty() && self.named.values().any(|p| p.snapshot.is_some())
+    }
+
+    /// Whether one is a SELECT (`Portal::reads`).
+    fn some_read(&self) -> bool {
+        self.unnamed.as_ref().is_some_and(|p| p.reads.is_some()) || !self.named.is_empty() && self.named.values().any(|p| p.reads.is_some())
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Portal> {
@@ -905,7 +917,8 @@ impl Session {
     /// When a session waiting for a message before the Sync (no ReadyForQuery since the last) times out: with its transaction.
     /// (The session isn't idle: no idle timeout runs.)
     pub fn message_timeout(&self) -> Option<(std::time::Instant, Error)> {
-        let d = self.txn.as_ref()?.borrow().txn_deadline?;
+        self.txn.as_ref()?;
+        let d = self.state.settings.borrow().limits().deadline()?;
         Some((d, crate::txn::locks::transaction_timeout()))
     }
 
@@ -1820,14 +1833,13 @@ impl Session {
             self.state.pgss.borrow_mut().level += 1;
         }
         // (The portal that runs isn't in `portals`.)
-        let waiting = self.portals.values().any(|p| p.snapshot.is_some()).then(|| {
-            let of = |p: &Portal| p.planned.as_ref().filter(|_| p.snapshot.is_some()).map(|(bq, _)| bq.clone());
-            let rels = self.portals.values().filter_map(of).flat_map(|bq| bq.perms.rels.iter().map(|r| r.oid).collect::<Vec<_>>()).collect();
-            self.state.bound_rels.replace(rels)
+        let others = self.portals.some_read().then(|| {
+            let reads = self.portals.values().filter_map(|p| p.reads.clone()).collect();
+            self.state.portal_reads.replace(reads)
         });
         let r = self.execute_with_inner(p, params, max_rows);
-        if let Some(was) = waiting {
-            self.state.bound_rels.replace(was);
+        if let Some(was) = others {
+            self.state.portal_reads.replace(was);
         }
         if counted {
             self.state.pgss.borrow_mut().level -= 1;
@@ -2897,7 +2909,8 @@ impl Session {
         // simple query takes a new one once it holds them (PortalStart's
         // GetTransactionSnapshot), and so does an EXECUTE whose plan writes, which the executor starts
         // only when it is run. (A portal's SELECT has its Bind's.)
-        let keep_snapshot = std::mem::take(&mut self.sql_execute) || self.portal_snapshot.is_some();
+        let bound_snapshot = self.portal_snapshot.is_some();
+        let keep_snapshot = std::mem::take(&mut self.sql_execute);
         // pg_stat_statements' execution time starts once the locks are held (the executor's).
         let timed = self.pgss_tracked.is_some();
         let mut locked_at = None;
@@ -2943,8 +2956,10 @@ impl Session {
             let mut ran = None;
             let r = self.with_ctx(params, |ctx| {
                 if fused {
-                    // (Its own transaction changed the catalog since the Bind: it is bound again, or refused.)
-                    if bind_took.is_some() && bq.perms.own_since(ctx) {
+                    // Its own transaction changed the catalog since the Bind: it is bound again, or refused. And what writes finds
+                    // its relations as they are now, which 18.6 looks up as it starts, at the Execute: another session may have
+                    // attached a partition, for which the Bind's locks don't make it wait.
+                    if bind_took.is_some() && (bq.perms.own_since(ctx) || !bq.perms.over_this(ctx) && bq.plan.writes()) {
                         return Ok(None);
                     }
                     // (A portal's plan is locked since its Bind, and no lock since has let in another catalog.)
@@ -2958,7 +2973,7 @@ impl Session {
                     // snapshot, when a transaction ended while they were taken. Its xmin is
                     // the backend's from then on.)
                     let mut t = ctx.txn.borrow_mut();
-                    if !(keep_snapshot && !bq.plan.writes()) && (t.snapshot_behind() || t.xmin_stale()) {
+                    if !(bound_snapshot || keep_snapshot && !bq.plan.writes()) && (t.snapshot_behind() || t.xmin_stale()) {
                         let was = t.snapshot_xmin();
                         t.begin_statement(needs_snapshot)?;
                         if let Some(x) = t.snapshot_xmin().filter(|x| Some(*x) != was) {
@@ -3837,13 +3852,6 @@ impl Session {
             return Err(Error::new(code::PROTOCOL_VIOLATION, "invalid message format"));
         }
         self.generic_failed = false;
-        // (RevalidateCachedQuery: what the statement names is locked, then it is looked at again.)
-        if p.is_query() {
-            let bound = p.bound.lock().as_ref().map(|b| b.3.clone());
-            if let Some(bq) = bound {
-                self.hold_named(&bq)?;
-            }
-        }
         let cols = self.describe(&p)?;
         let generic_failed = std::mem::take(&mut self.generic_failed);
         // PortalSetResultFormat's count check (after GetCachedPlan and PortalStart: an error
@@ -3875,7 +3883,9 @@ impl Session {
             && let Some(stmt) = p.stmt.as_ref()
             && !changes_a_catalog(stmt)
         {
-            let started = crate::ext::pg_stat_statements::track_planning(&self.state).then(std::time::Instant::now);
+            // (Asked for only where the extension is loaded: the setting is looked up by its name.)
+            let timed = self.state.cluster.statements().is_some() && crate::ext::pg_stat_statements::track_planning(&self.state);
+            let started = timed.then(std::time::Instant::now);
             self.ensure_txn();
             let mut bq = self.planned(&p, stmt, &values)?.0;
             let mut rounds = Rounds::default();
@@ -3914,12 +3924,12 @@ impl Session {
             self.close_portal(portal)?;
         }
         // (PORTAL_ONE_SELECT is started here; what writes takes its snapshot when it runs.)
-        let snapshot = match &planned {
-            Some((bq, _)) if !bq.plan.writes() && matches!(p.stmt.as_ref().and_then(inner), Some(NodeEnum::SelectStmt(_))) => {
-                let alone = !self.portals.values().any(|p| p.snapshot.is_some());
-                self.txn.as_ref().and_then(|t| t.borrow_mut().bind_snapshot(alone))
+        let (snapshot, reads) = match &planned {
+            Some((bq, _)) if matches!(p.stmt.as_ref().and_then(inner), Some(NodeEnum::SelectStmt(_))) && !bq.plan.writes() => {
+                let alone = !self.portals.waits();
+                (self.txn.as_ref().and_then(|t| t.borrow_mut().bind_snapshot(alone)), Some(bq.clone()))
             }
-            _ => None,
+            _ => (None, None),
         };
         self.portals.insert(
             portal.to_string(),
@@ -3933,6 +3943,7 @@ impl Session {
                 lazy: None,
                 planned,
                 snapshot,
+                reads,
                 subxact: self.txn.as_ref().map_or(0, |t| t.borrow().subtxn_depth()),
             },
         );
@@ -4040,11 +4051,8 @@ impl Session {
         };
         pt.params = params;
         self.portal_plan = None;
-        if self.portal_snapshot.take().is_some()
-            && let Some(t) = &self.txn
-            && !self.portals.values().any(|p| p.snapshot.is_some())
-        {
-            t.borrow_mut().bound_run();
+        if self.portal_snapshot.take().is_some() {
+            self.bound_gone();
         }
         self.fetch_limit = 0;
         pt.lazy = self.suspended.take();
@@ -4276,9 +4284,19 @@ impl Session {
         self.prepared_listed = false;
     }
 
+    /// A bound SELECT was run or closed: its snapshot isn't kept any longer, unless another waits.
+    fn bound_gone(&self) {
+        if !self.portals.waits() && let Some(t) = &self.txn {
+            t.borrow_mut().bound_run();
+        }
+    }
+
     /// Close message on a portal: a bound one, or a cursor.
     pub fn close_portal(&mut self, name: &str) -> Result<()> {
         if let Some(mut pt) = self.portals.remove(name) {
+            if pt.snapshot.is_some() {
+                self.bound_gone();
+            }
             if self.status != TxnStatus::Failed && let Some(lazy) = &mut pt.lazy {
                 lazy.close()?;
             }
@@ -4290,7 +4308,7 @@ impl Session {
         Ok(())
     }
 
-    /// A simple query's statement ran: it did in the unnamed portal, replacing the one bound
+    /// A simple query's statement is about to run: it does in the unnamed portal, replacing the one bound
     /// (exec_simple_query's CreatePortal and PortalDrop).
     #[inline]
     pub fn drop_unnamed_portal(&mut self) -> Result<()> {

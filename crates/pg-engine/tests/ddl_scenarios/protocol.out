@@ -1541,3 +1541,198 @@ s1: \sync
 s1: COMMIT
   s1 <- ok
 F19= 1|1 ; 3|1
+== what writes to a partitioned table is bound, then another session attaches the partition its row goes to
+s2: CREATE TABLE p2(id int, a int)
+  s2 <- ok
+s1: \parse s INSERT INTO pt VALUES (25, 1) RETURNING tableoid::regclass, *
+  s1 <- ok
+s1: \bind s
+  s1 <- ok
+s2: ALTER TABLE pt ATTACH PARTITION p2 FOR VALUES FROM (20) TO (30)
+  s2 <- ok
+s1: \execute
+  s1 <- p2|25|1
+s1: \sync
+  s1 <- ok
+s2: CREATE TABLE p3(id int, a int)
+  s2 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: INSERT INTO pt VALUES (3, 3)
+  s1 <- ok
+s1: \parse u UPDATE pt SET id = id + 32 WHERE id = 3 RETURNING tableoid::regclass, *
+  s1 <- ok
+s1: \bind u
+  s1 <- ok
+s2: ALTER TABLE pt ATTACH PARTITION p3 FOR VALUES FROM (30) TO (40)
+  s2 <- ok
+s1: \execute
+  s1 <- p3|35|3
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+s1: SELECT tableoid::regclass, * FROM pt ORDER BY id
+  s1 <- p2|25|1 ; p3|35|3
+F1
+== a portal's tables are in use by it, bound or run, a partitioned parent isn't: REPEATABLE READ
+s1: BEGIN ISOLATION LEVEL REPEATABLE READ
+  s1 <- ok
+s1: \parse s SELECT * FROM pt
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SAVEPOINT a
+  s1 <- ok
+s1: TRUNCATE p1
+  s1 <- ERR 55006 cannot TRUNCATE "p1" because it is being used by active queries in this session
+s1: ROLLBACK TO a
+  s1 <- ok
+s1: ALTER TABLE pt ADD z int
+  s1 <- ERR 55006 cannot ALTER TABLE "p0" because it is being used by active queries in this session
+s1: ROLLBACK TO a
+  s1 <- ok
+s1: CREATE TABLE p2 PARTITION OF pt FOR VALUES FROM (20) TO (30)
+  s1 <- ok
+s1: \execute p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: TRUNCATE p1
+  s1 <- ERR 55006 cannot TRUNCATE "p1" because it is being used by active queries in this session
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a portal's tables are in use by it, only those its plan reads
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM pt WHERE id = 3
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: TRUNCATE p1
+  s1 <- ok
+s1: SAVEPOINT a
+  s1 <- ok
+s1: DROP TABLE p0
+  s1 <- ERR 55006 cannot DROP TABLE "p0" because it is being used by active queries in this session
+s1: ROLLBACK TO a
+  s1 <- ok
+s1: \parse d TRUNCATE t
+  s1 <- ok
+s1: \bind d
+  s1 <- ok
+s1: \execute
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+F11
+== what is wrong with a select list is said once the FROM is locked
+s2: BEGIN
+  s2 <- ok
+s2: LOCK TABLE t
+  s2 <- ok
+s1: SELECT (SELECT max(c) FROM gone), t.* FROM t
+  s1 waits
+s2: COMMIT
+  s1 <- ERR 42P01 relation "gone" does not exist
+  s2 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: LOCK TABLE t
+  s2 <- ok
+s1: WITH g AS (SELECT * FROM gone) SELECT * FROM t, g
+  s1 <- ERR 42P01 relation "gone" does not exist
+s1: SELECT 1
+  s1 <- 1
+s2: COMMIT
+  s2 <- ok
+F1
+== a driver's SELECT, then DDL on its table in the same transaction
+s1: BEGIN
+  s1 <- ok
+s1: \all SELECT * FROM t
+  s1 <- 1|1
+s1: ALTER TABLE t ADD c int
+  s1 <- ok
+s1: \all SELECT * FROM t;;ALTER TABLE t ADD d int;;SELECT * FROM t
+  s1 <- 1|1|NULL ; 1|1|NULL|NULL
+s1: \parse n SELECT * FROM t
+  s1 <- ok
+s1: \bind n
+  s1 <- ok
+s1: \execute
+  s1 <- 1|1|NULL|NULL
+s1: \sync
+  s1 <- ok
+s1: TRUNCATE t
+  s1 <- ok
+s1: \parse i INSERT INTO t VALUES (5, 5) RETURNING id
+  s1 <- ok
+s1: \bind i p
+  s1 <- ok
+s1: \execute p
+  s1 <- 5
+s1: \sync
+  s1 <- ok
+s1: ALTER TABLE t DROP COLUMN d
+  s1 <- ok
+s1: SAVEPOINT a
+  s1 <- ok
+s1: \parse m SELECT * FROM t
+  s1 <- ok
+s1: \bind m q
+  s1 <- ok
+s1: \execute q
+  s1 <- 5|5|NULL
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK TO a
+  s1 <- ok
+s1: ALTER TABLE t DROP COLUMN c
+  s1 <- ok
+s1: SELECT * FROM t
+  s1 <- 5|5
+s1: COMMIT
+  s1 <- ok
+F20= 5|5
+== a savepoint released: the portal bound in it still reads its table
+s1: BEGIN
+  s1 <- ok
+s1: SAVEPOINT a
+  s1 <- ok
+s1: \parse m SELECT * FROM t
+  s1 <- ok
+s1: \bind m q
+  s1 <- ok
+s1: \execute q
+  s1 <- 1|1
+s1: \sync
+  s1 <- ok
+s1: RELEASE a
+  s1 <- ok
+s1: ALTER TABLE t ADD c int
+  s1 <- ERR 55006 cannot ALTER TABLE "t" because it is being used by active queries in this session
+s1: ROLLBACK
+  s1 <- ok
+F1
+== a parent's DDL beside a SELECT on one partition
+s1: BEGIN
+  s1 <- ok
+s1: \parse s SELECT * FROM p1
+  s1 <- ok
+s1: \bind s p
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: ALTER TABLE pt ADD z int
+  s1 <- ERR 55006 cannot ALTER TABLE "p1" because it is being used by active queries in this session
+s1: ROLLBACK
+  s1 <- ok
+F1
