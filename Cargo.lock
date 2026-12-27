@@ -6294,6 +6294,7 @@ dependencies = [
  "tempfile",
  "tenant-log",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
