@@ -99,8 +99,8 @@ async fn row(n: usize, every: u64, slow: usize) {
     *b.faults.lock() = Faults { slow: slow as f64 / 100.0, ..s3() };
     if every == 0 {
         // Until what the node had to spare is spent: this is about hours.
-        let end = Instant::now() + Duration::from_secs(60);
-        futures::future::join_all(open.iter().map(|t| async move {
+        let end = Instant::now() + Duration::from_secs(270);
+        futures::future::join_all(open.iter().take(2).map(|t| async move {
             while Instant::now() < end {
                 t.durable(t.append(&[&[7; 200]]).unwrap()).await.unwrap();
             }
@@ -139,7 +139,7 @@ async fn row(n: usize, every: u64, slow: usize) {
 
 /// Clients that wait for each commit before the next, on a node that was quiet: a migration, a seed.
 async fn in_a_row() {
-    for (n, commits) in [(1, 100), (1, 500), (1, 5000), (10, 500), (100, 500)] {
+    for (n, commits) in [(1, 100), (1, 500), (1, 5000), (1, 10_000), (100, 500)] {
         let b = Bucket::new(10, s3());
         let log = Log::start("n", b.objects(), LogConfig::default()).await.unwrap();
         let mut open = Vec::new();

@@ -129,14 +129,14 @@ async fn who_writes_alone_goes_at_the_speed_of_storage_until_its_share_is_spent(
     let (began, before) = (Instant::now(), log.stats().puts);
     let (n, worst) = one_by_one(&a, Duration::from_secs(5)).await;
     assert!(n > 170 && worst < Duration::from_millis(40), "{n} commits, the slowest {worst:?}");
-    // For hours, though, a node uploads as often as the gap allows: this is a minute of it.
-    one_by_one(&a, Duration::from_secs(55)).await;
+    // For hours, though, a node uploads as often as the gap allows: this is ten minutes of it.
+    one_by_one(&a, Duration::from_secs(600)).await;
     let (n, _) = one_by_one(&a, Duration::from_secs(10)).await;
     assert!((190..=205).contains(&n), "{n}");
     // And it hasn't spent what others have.
-    let (n, worst) = one_by_one(&b, Duration::from_secs(5)).await;
-    assert!(n > 170 && worst < Duration::from_millis(40), "{n} commits, the slowest {worst:?}");
-    let (puts, most) = (log.stats().puts - before, 500 + began.elapsed().as_millis() as u64 / 50 + 6);
+    let (n, worst) = one_by_one(&b, Duration::from_secs(60)).await;
+    assert!(n > 2000 && worst < Duration::from_millis(40), "{n} commits, the slowest {worst:?}");
+    let (puts, most) = (log.stats().puts - before, 5000 + began.elapsed().as_millis() as u64 / 50 + 6);
     assert!(puts <= most, "{puts} uploads, {most} at most");
 }
 

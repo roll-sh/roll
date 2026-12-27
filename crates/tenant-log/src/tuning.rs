@@ -75,7 +75,7 @@ impl Tuning {
         clock: || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
         random: rand::random,
         window: 4,
-        burst: (500.0, 250.0),
+        burst: (5000.0, 2500.0),
         patience: Duration::from_millis(100),
         answer: Duration::from_secs(5),
         swaps: 2,

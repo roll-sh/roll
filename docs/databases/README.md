@@ -171,7 +171,7 @@ every open tenant, and uploads what came while the previous upload ran as one zs
 create-only. There is no fixed interval: the first commit after a pause goes up at once, and
 `min_gap` spaces uploads under load, which bounds their price whatever the traffic. A segment holds
 about `flush_bytes`, filled by the tenants in turns, so one that loads much doesn't hold the others up.
-The gap holds on average: a node that was quiet has up to 500 uploads to spare, 250 of them for one
+The gap holds on average: a node that was quiet has up to 5,000 uploads to spare, 2,500 of them for one
 tenant, and spends them only when everybody who was in the last upload waits again, since then
 waiting gathers nobody. So a client that commits row after row goes at the speed of storage for a while.
 
@@ -474,6 +474,23 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
 
 S3 Standard asks $0.005 per 1,000 PUTs and $0.0004 per 1,000 GETs (us-east-1). A node that commits
 without a break uploads at most `1000 / min_gap` times a second; every commit of the gap shares it.
+
+The most a node can spend on its log, whatever its tenants do, with `min_gap` at 50 ms:
+
+| In | Uploads | |
+| --- | ---: | ---: |
+| an hour | 72,000 and the 5,000 to spare | $0.39 |
+| a month (30 days) | 51,840,000 and the 5,000 | $259.23 |
+
+Not in that, because they go by what tenants do and not by time: one upload for every 4 MB when more
+than that waits (`flush_bytes`: $1.31 for a TB), the manifest once or twice in a wake that commits,
+again when it enters and leaves the log and with every state, and the products' own objects.
+
+One tenant that writes for hours keeps the node from getting its uploads back, but never takes the
+last 2,500: whoever comes then still has a full share. Two such tenants at once do take them all. The
+others are then gathered every 50 ms, as everybody was before, until one of the two pauses: a node
+gets back 20 uploads for every second that nobody uploads.
+
 The products must report their requests to object storage (`Log::stats`), and the benchmarks print
 dollars per million commits at 1, 100 and 10,000 active databases.
 

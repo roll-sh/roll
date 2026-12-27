@@ -254,7 +254,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Clone, Debug)]
 pub struct LogConfig {
     /// The least time between the starts of two uploads while commits keep coming, on average: a node
-    /// that wrote less for a while goes faster for some hundred uploads, where waiting would bring
+    /// that wrote less for a while goes faster for some thousand uploads, where waiting would bring
     /// no more commits together.
     pub min_gap: Duration,
     /// Upload before the gap is over once this much waits. Also what a segment holds, about.
