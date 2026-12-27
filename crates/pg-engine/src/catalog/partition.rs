@@ -239,8 +239,13 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
             return (!old_order).then(|| crate::types::collation::for_type(cat, &k.ty)).flatten();
         }
         // (No collation of its own: the database default's.)
-        // (An expression's hash stays by the default one: a new table has it written down.)
-        let name = if before || key.strategy == PartStrategy::Hash { written_collation(t, k) } else { key_collation(t, k) };
+        // (An expression's hash stays by the default one: a new table has it written down. A citext's order is under the default one
+        // whatever the key's: so its rows have always been placed. 18.6 takes the key's.)
+        let name = match () {
+            _ if citext(&k.ty) => "default".into(),
+            _ if before || key.strategy == PartStrategy::Hash => written_collation(t, k),
+            _ => key_collation(t, k),
+        };
         let c = crate::types::collation::by_name(cat, &name)?;
         match &k.ty {
             // (bpchar without its trailing spaces; a hash key's hash drops them itself.)
