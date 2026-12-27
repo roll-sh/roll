@@ -144,7 +144,7 @@ pub async fn races(run: &Run) -> Result<()> {
 pub async fn lists_and_ranges(run: &Run) -> Result<()> {
     let o = run.objects("lists")?;
     // More than a page of 1,000, and names whose order is by bytes.
-    let keys: BTreeSet<String> = (0..1100).map(|i| format!("many/{:x}-{i:05}", i % 7)).chain(["many/Z", "many/a!", "many/a-", "many/a.b", "many/a~"].map(String::from)).collect();
+    let keys: BTreeSet<String> = (0..1100).map(|i| format!("many/{:x}-{i:05}", i % 7)).chain(["many/Z", "many/a!", "many/a-", "many/a.b", "many/a_"].map(String::from)).collect();
     futures::stream::iter(keys.iter().map(|k| o.put(k, Bytes::new()))).buffer_unordered(32).try_collect::<Vec<_>>().await?;
     let listed: Vec<String> = o.list("many/").await?.into_iter().map(|k| k.0).collect();
     run.expect(listed.iter().eq(keys.iter()), format!("{} keys listed right after they were written, in the order of their bytes ({} came)", keys.len(), listed.len()));
