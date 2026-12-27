@@ -49585,6 +49585,13 @@ again (`RelFiles::unlaid`; not remembered over a restart whose estimate was kept
 statement. ANALYZE and REINDEX fail as 18.6's do. User functions still run for other rows in a writer's statement, which 18.6's never do: a369-0g3 reads
 the stored entries instead. Test `tests/index_functions.rs`.
 
+**A prepared transaction's catalog records** (a364-73, 2026-12-27). Its state record has the records it changed and what they were (`twophase::catalog_records`).
+Not every one is JSON: a member of a set (`persist.rs`, `sets:`; class_has_triggers ..) is a key with an empty value. `catmerge::recovered` read them all as
+JSON: after a prepared DROP TABLE of a table with a trigger the server didn't start. Read a stored record by `persist::stored_json`, which knows each tag's
+form from the table of fields. **A new map or set needs a line in `twophase::tests::KINDS`** (a statement that writes it), else the test fails and names it.
+A prepared transaction that can't be read shuts its own database: the server starts, that database's logins get the error with the transaction's name, and
+pg_prepared_xacts doesn't list it. It holds nothing meanwhile: a role it refers to can be dropped from another database (COMMIT PREPARED then refuses it, 40001).
+
 **A right comes from the owner, through whomever, or falls** (a364-70, 2026-12-26; catalog/acl.rs). A grantee could give their grant option back to
 themselves, or in a ring (bob to car to bob): the owner's REVOKE .. CASCADE then left both reading. `acl_update` refuses it as 18.6 does (0LP01,
 `check_circularity`; for a column only its own list counts, not the table's option). `recursive_revoke` counts options held through a membership, as

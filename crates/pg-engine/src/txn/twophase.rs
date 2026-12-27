@@ -1206,7 +1206,7 @@ mod tests {
             let open = |d: &std::path::Path| Engine::open(EngineOptions { data_dir: d.into(), max_prepared_transactions: 200, settings: vec![("wal_level".into(), "logical".into())], ..Default::default() }).unwrap();
             let e = open(dir.path());
             let mut s = connect(&e, 1);
-            run(&mut s, "CREATE ROLE r; CREATE SCHEMA other; CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new END'; CREATE FUNCTION ef() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'");
+            run(&mut s, "CREATE ROLE r; CREATE SCHEMA other; CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new;END'; CREATE FUNCTION ef() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'");
             run(&mut s, "SET allow_in_place_tablespaces = on; CREATE TABLESPACE one LOCATION ''; CREATE TABLESPACE two LOCATION ''; CREATE TABLESPACE spare LOCATION ''");
             for i in 0..2 {
                 run(&mut s, &format!("CREATE TYPE rowt{i} AS (a int); CREATE FUNCTION asrow{i}(rowt{i}) RETURNS text LANGUAGE sql AS 'SELECT 1::text'"));
@@ -1295,10 +1295,10 @@ mod tests {
         s.query("CREATE TABLE t (i int); BEGIN; DROP TABLE t; PREPARE TRANSACTION 'broken'").unwrap();
         let store = s.state.db.store.clone();
         let b = store.get(&record_key("broken"), store.visible_ts()).unwrap().unwrap();
-        // (Its last catalog record's JSON cut open.)
+        // (Its last catalog record that is an object: no JSON any more.)
         let mut b = b.to_vec();
-        let at = b.windows(8).rposition(|w| w == b"\"columns").unwrap();
-        b[at] = b'!';
+        let at = b.windows(2).rposition(|w| w == b"\":").unwrap();
+        b[at + 1] = b'!';
         store.commit(vec![(record_key("broken"), Some(b.into()))], |_| Ok(())).unwrap();
         drop((s, store));
         e.shutdown();
@@ -1308,6 +1308,8 @@ mod tests {
         assert!(err.message.starts_with("prepared transaction \"broken\" of database \"postgres\" can't be read: "), "{}", err.message);
         let mut other = e.connect(2, "template1", "postgres", "t").unwrap();
         assert_eq!(get(&mut other, "SELECT count(*) FROM pg_prepared_xacts"), "0");
+        // (The way out without a build that can read it.)
+        assert_eq!(code_of(&mut other, "DROP DATABASE postgres"), "");
         drop(other);
         e.shutdown();
     }
