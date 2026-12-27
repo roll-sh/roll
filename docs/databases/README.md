@@ -200,6 +200,8 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
   only after it lost it. So does one that ran out, and one whose taking wasn't answered. The first open that
   succeeded settles it for as long as the node keeps the lease; a close that failed unsettles it again. Such a
   lease is given back only after 10 minutes without use, not 30 seconds (`tenant-control/src/cluster.rs` has why).
+  A claim isn't absolute: a node that stands still in the middle of an open can still claim after its lease ran out, and
+  throw the rightful owner out once. No acknowledged commit is lost, and the owner claims again at its next open.
   Without a cluster nothing is claimed. If roll runs on a single node that is killed and started again at
   once, no acknowledged commit is lost, but one whose client got no answer, or `uncertain`, can appear a
   moment after a read that didn't show it.
@@ -572,10 +574,13 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - **Stored** is their data as it is now, so deleting data helps at once too. Neither their history counts, which is
   there for days whatever is deleted, nor what a branch shares with where it came from. It is known when a database
   closes; while it is open, what it has grown by since then counts.
-- **All of it together** (history, and the trash) may be ten times as much stored (proposed): whoever writes and deletes
-  without end fills nothing. What was just written is stored twice until it's merged, and a small database that is
-  updated all the time has a long history. An account at that bound is as full as one at the limit until some of it is
-  over; fewer days of history bring that nearer.
+- **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past
+  that **history gets shorter from its old end**, for all of the account's databases alike: 14 days, 7, 5, 3, 2, 1, then
+  hours, the first with which it fits (`crates/tenant-control/src/history.rs`). Nothing is refused for it, and it gets
+  longer again when there is room. Housekeeping does it, every hour; the space is free after a collection of garbage. The
+  database says `history_ms`, and its page how far back it goes now and why.
+- What is in the trash stays for all of its days. Where it alone is past that bound, new databases and branches are
+  refused until some of it is over, and nothing else.
 - SQLite keeps the pages of what was deleted for what comes next, and is as large as before: the same database goes on
   in them. `VACUUM` gives them back to the account's others.
 - Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which

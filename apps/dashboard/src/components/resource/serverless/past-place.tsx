@@ -17,6 +17,8 @@ import "../postgres/backups.css";
 
 const when = (s: number) => `${dateAt(s)}, ${clockAt(s)}`;
 
+const full = "this account's databases store all that its plan gives with their history.";
+
 /** The database as it was: opened as a branch beside it, or brought back to it. And its branches. */
 export function Past() {
   const { db, draft, setDraft, all, can } = usePage();
@@ -24,17 +26,20 @@ export function Past() {
   const now = Date.now() / 1000;
   const reads = db.restorable_from_ms === undefined;
   // What it still goes back to in a minute: somebody has to read the question first.
-  const start = Math.ceil(Math.max(db.created_ms / 1000, (db.restorable_from_ms ?? 0) / 1000, now + 60 - db.history_days * 86_400));
+  const start = Math.ceil(Math.max(db.created_ms / 1000, (db.restorable_from_ms ?? 0) / 1000, now + 60 - (db.history_ms ?? db.history_days * 86_400_000) / 1000));
   return (
     <div className="rd-place">
       <PlaceTools of={<BranchMenu />}>
         <button className="rp-place" onClick={() => go({ place: "settings", item: "history" })}>
-          {db.history_days ? `Goes back ${days(db.history_days)}` : "No history kept"}
+          {!db.history_days ? "No history kept" : db.history_ms == null ? `Goes back ${days(db.history_days)}` : db.history_ms ? `Goes back to ${when(start)}` : "No history for now"}
         </button>
       </PlaceTools>
       <div className="rd-past pg-back">
+        {!!db.history_ms && <p className="rd-quiet sv-shorter">{`Less than the ${days(db.history_days)} it is set to: ${full} It goes back further again when there is room.`}</p>}
         {!db.history_days ? (
           <Say title="Its history isn't kept">{`${db.name} can't go back to an earlier moment. Settings has how long its history is kept.`}</Say>
+        ) : db.history_ms === 0 ? (
+          <Say title="Its history isn't kept just now">{`${full[0].toUpperCase()}${full.slice(1)} New history is kept again when there is room.`}</Say>
         ) : reads ? null : db.restorable_from_ms === null ? (
           <Say title="Its history can't be read just now">This page tries again by itself.</Say>
         ) : now - start < 60 ? (

@@ -71,11 +71,11 @@ What `mysql-control` decides:
 - **A database whose connections all sleep has no lease**, and wakes on whichever node its next command
   comes to. So a new password, or a deleted user, ends the connections in use at once, and one that sleeps
   at its next command.
-- **A client that vanished** without closing its connection is noticed within about two minutes, and its locks are
+- **A client that vanished** without closing its connection is noticed within about two and a half minutes, and its locks are
   let go. While nothing is on its way to it, TCP keepalive finds that out (after 60 quiet seconds). With an answer on
   its way keepalive is silent, and TCP goes on trying for a quarter of an hour; so a session that holds something (a
   transaction, a lock) looks at what TCP knows, from 10 seconds after its last command and then about once a second: something unacknowledged, and nothing heard for
-  over two minutes (`mysql_server::Link`). Who only reads slowly answers TCP, and isn't cut. A session that holds
+  over two and a half minutes (`mysql_server::Link`; a client that is there may be silent for 121 seconds). Who only reads slowly answers TCP, and isn't cut. A session that holds
   nothing isn't looked at.
 - **When a node dies that only passed connections on**, the owner ends them too: it looks at the list of members every
   2 seconds, once for each node that clients came by. A node that says nothing more is gone from the list after 5
