@@ -422,7 +422,7 @@ impl Planner<'_, '_> {
 }
 
 /// The same qual, or the same equality commuted.
-pub(super) fn same_qual(a: &Expr, b: &Expr) -> bool {
+pub(crate) fn same_qual(a: &Expr, b: &Expr) -> bool {
     a.same_as(b) || commuted_equality(a, b)
 }
 

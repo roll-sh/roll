@@ -796,18 +796,31 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 merged.extend(parts);
                 by_cost(merged)
             };
-            // (Policies of several levels came one after the other, not lowest level first.)
-            let mut all = match &s.secured {
-                Some(l) if first_out_of_level(cat, l, &all).is_some() => order_restrictions(cat, Some(l), all),
-                _ => all,
-            };
+            let mut all = all;
             // restriction_is_always_true / _false: IS [NOT] NULL of a NOT NULL column.
             let not_null = |x: &Expr| {
                 matches!(x, Expr::Col(c, _) if s.table.known_not_null(*c))
             };
             let qual_false = all.iter().find(|q| super::refute::always_false(q)).cloned();
             reduce_null_tests(&mut all, &not_null);
-            ec_scan_constants(&mut all);
+            if let Some(l) = &mut s.secured {
+                // (Always true: asked no more, and missed by nothing.)
+                Arc::make_mut(l).iter_mut().for_each(|l| {
+                    l.retain(|f| {
+                        let mut f = vec![f.clone()];
+                        reduce_null_tests(&mut f, &not_null);
+                        !f.is_empty()
+                    })
+                });
+            }
+            ec_scan_constants(cat, &mut all, &mut s.secured);
+            // (After the last step that puts in, takes out or replaces a condition: policies of several
+            // levels came one after the other, not lowest level first, and a class's clauses come last.)
+            if let Some(l) = &s.secured
+                && !in_level_order(cat, l, &all)
+            {
+                all = order_restrictions(cat, Some(l), all);
+            }
             // Constraint exclusion: the filter contradicts the table's constraints (or
             // itself, equating a column with two constants).
             // (A constant false qual: a dummy rel, its columns still named.)
@@ -2704,6 +2717,12 @@ fn replace_restriction(cat: &Catalog, p: &mut Plan, old: &Expr, new: &Expr) -> b
         Plan::Scan(s) => {
             let Some(f) = s.filter.as_ref().and_then(swap) else { return false };
             s.filter = Some(f);
+            if let Some(l) = &mut s.secured
+                && l.iter().flatten().any(|q| q.same_as(old))
+                && let Some(q) = Arc::make_mut(l).iter_mut().flatten().find(|q| q.same_as(old))
+            {
+                *q = new.clone();
+            }
             if !matches!(s.access, crate::sql::plan::Access::Index { ordered: true, .. }) {
                 s.access = crate::sql::plan::Access::Unplanned;
                 choose_index(cat, s);
@@ -3009,7 +3028,17 @@ pub fn scans_mut(p: &mut Plan, f: &mut dyn FnMut(&mut ScanPlan)) {
 /// generate_base_implied_equalities_const over one table's quals: columns equated with
 /// each other and with one constant are each compared with the constant instead (in the
 /// order the class met them), the column = column clauses dropped.
-fn ec_scan_constants(all: &mut Vec<Expr>) {
+///
+/// `secured`: the scan's security levels. As process_equivalence, a clause above the lowest level that isn't
+/// leakproof is no source of a class; as process_implied_equality with ec_min_security, a class's clauses are of the
+/// lowest level of its sources, a policy's among them or not (`tenant = 7` of a policy's and `tenant = o` or
+/// `tenant = 7` of the user's); as select_equality_operator, with a source above the lowest level (ec_max_security)
+/// only by a leakproof operator.
+fn ec_scan_constants(cat: &Catalog, all: &mut Vec<Expr>, secured: &mut Option<Arc<Vec<Vec<Expr>>>>) {
+    let levels: Vec<usize> = match secured {
+        Some(l) => levels_of(l, all).0,
+        None => vec![0; all.len()],
+    };
     // (column, column) and (column, constant) equalities of one type.
     let pair = |e: &Expr| -> Option<(usize, Result<usize, Expr>, Arc<crate::sql::func::FuncDef>)> {
         let Expr::Call(def, args, _) = e else {
@@ -3048,7 +3077,7 @@ fn ec_scan_constants(all: &mut Vec<Expr>) {
             _ => None,
         }
     };
-    let found: Vec<Option<_>> = all.iter().map(pair).collect();
+    let found: Vec<Option<_>> = all.iter().zip(&levels).map(|(e, l)| pair(e).filter(|_| *l == 0 || !leaks(cat, e))).collect();
     if found.iter().flatten().all(|(_, b, _)| b.is_err()) {
         // (Constants only: a class needs a column two clauses equate to one constant.)
         let cols: Vec<usize> = found.iter().flatten().map(|(a, _, _)| *a).collect();
@@ -3167,6 +3196,11 @@ fn ec_scan_constants(all: &mut Vec<Expr>) {
         let Some(defs) = defs else {
             continue;
         };
+        let of = || found.iter().zip(&levels).filter(|(f, _)| f.as_ref().is_some_and(|(a, _, _)| in_class(*a))).map(|(_, l)| *l);
+        let lowest = of().min().unwrap_or(0);
+        if of().max() > Some(0) && members.iter().zip(&types).zip(&defs).any(|((m, t), d)| !leakproof_call(cat, d, &[&Expr::Col(*m, t.clone()), &k])) {
+            continue;
+        }
         for (i, f) in found.iter().enumerate() {
             if let Some((a, _, _)) = f
                 && in_class(*a)
@@ -3175,22 +3209,35 @@ fn ec_scan_constants(all: &mut Vec<Expr>) {
             }
         }
         for ((m, t), def) in members.into_iter().zip(types).zip(defs) {
-            derived.push(Expr::Call(
-                def,
-                vec![Expr::Col(m, t), k.clone()],
-                crate::types::DataType::Bool,
-            ));
+            let e = Expr::Call(def, vec![Expr::Col(m, t), k.clone()], crate::types::DataType::Bool);
+            derived.push((lowest, e));
         }
     }
     if derived.is_empty() {
         return;
+    }
+    if let Some(l) = secured {
+        let l = Arc::make_mut(l);
+        for ((e, &level), _) in all.iter().zip(&levels).zip(&drop).filter(|(_, d)| **d) {
+            if let Some(l) = l.get_mut(level)
+                && let Some(i) = l.iter().position(|f| f.same_as(e)).or_else(|| l.iter().position(|f| same_clause(f, e)))
+            {
+                l.remove(i);
+            }
+        }
+        for (level, e) in &derived {
+            if let Some(l) = l.get_mut(*level) {
+                l.push(e.clone());
+                LEVEL0_QUALS.with_borrow_mut(|q| q.push(e.clone()));
+            }
+        }
     }
     let mut i = 0;
     all.retain(|_| {
         i += 1;
         !drop[i - 1]
     });
-    all.extend(derived);
+    all.extend(derived.into_iter().map(|(_, e)| e));
 }
 
 /// generate_base_implied_equalities_const in the sub-selects that stay SubPlans: the outer
@@ -3287,10 +3334,21 @@ fn rewrite_level_scan(cat: &Catalog, p: &mut Plan) -> bool {
             conjuncts(f, &mut cs);
             // (In the order baserestrictinfo holds them, which the classes met them in.)
             cs.sort_by_key(|q| s.written.iter().position(|w| w.same_as(q)).unwrap_or(usize::MAX));
-            let Some(mut all) = outer_value_classes(cs) else { return false };
-            // (A policy's equality one of the classes replaces: left as it is, its level known.)
-            if s.secured.iter().flat_map(|l| l.iter().flatten()).any(|f| !all.iter().any(|q| q.same_as(f))) {
-                return false;
+            let (levels, missing) = match &s.secured {
+                Some(l) => levels_of(l, &cs),
+                None => (vec![0; cs.len()], Vec::new()),
+            };
+            let Some((mut all, levels)) = outer_value_classes(cat, cs, &levels) else { return false };
+            // (The levels' quals, with those the classes gave.)
+            if let Some(l) = s.secured.as_ref().filter(|l| !l.is_empty()) {
+                let mut new: Vec<Vec<Expr>> = vec![Vec::new(); l.len()];
+                for (e, level) in all.iter().zip(&levels) {
+                    if let Some(l) = new.get_mut(*level) {
+                        l.push(e.clone());
+                    }
+                }
+                missing.into_iter().for_each(|(level, f)| new[level].push(f));
+                s.secured = Some(Arc::new(new));
             }
             let mut written: Vec<Expr> = s
                 .written
@@ -3317,8 +3375,9 @@ fn rewrite_level_scan(cat: &Catalog, p: &mut Plan) -> bool {
 
 /// The restrictions `cs` (in the order the classes met them) with the classes holding an
 /// outer value made (`subplan_classes`): the other quals, then each class's equalities with
-/// its constant. None when there is no such class.
-fn outer_value_classes(cs: Vec<Expr>) -> Option<Vec<Expr>> {
+/// its constant. None when there is no such class. `levels`: the security level of each; those of the
+/// clauses returned come with them, as in `ec_scan_constants`.
+fn outer_value_classes(cat: &Catalog, cs: Vec<Expr>, levels: &[usize]) -> Option<(Vec<Expr>, Vec<usize>)> {
     let konst = |x: &Expr| {
         let mut sub = false;
         x.walk(&mut |y| sub |= matches!(y, Expr::Subquery(_)));
@@ -3338,7 +3397,7 @@ fn outer_value_classes(cs: Vec<Expr>) -> Option<Vec<Expr>> {
         let ok = (col(&args[0]) || konst(&args[0])) && (col(&args[1]) || konst(&args[1]));
         (ok && (col(&args[0]) || col(&args[1]))).then(|| (args[0].clone(), args[1].clone(), def.clone()))
     };
-    let found: Vec<_> = cs.iter().map(pair).collect();
+    let found: Vec<_> = cs.iter().zip(levels).map(|(e, l)| pair(e).filter(|_| *l == 0 || !leaks(cat, e))).collect();
     let mut members: Vec<Expr> = Vec::new();
     let mut parent: Vec<usize> = Vec::new();
     fn root(parent: &mut [usize], mut x: usize) -> usize {
@@ -3396,21 +3455,25 @@ fn outer_value_classes(cs: Vec<Expr>) -> Option<Vec<Expr>> {
             .find(|&i| matches!(members[i], Expr::Const(..)))
             .or(konsts.last().copied())
             .unwrap();
+        if sources.iter().any(|&q| levels[q] > 0) && !leakproof_call(cat, &def, &[&members[k], &members[class[0]]]) {
+            continue;
+        }
+        let lowest = sources.iter().map(|&q| levels[q]).min().unwrap_or(0);
         for &q in &sources {
             drop[q] = true;
         }
         for &m in &class {
             if m != k {
-                derived.push(Expr::Call(def.clone(), vec![members[m].clone(), members[k].clone()], DataType::Bool));
+                derived.push((Expr::Call(def.clone(), vec![members[m].clone(), members[k].clone()], DataType::Bool), lowest));
             }
         }
     }
     if derived.is_empty() {
         return None;
     }
-    let mut out: Vec<Expr> = cs.into_iter().zip(drop).filter(|(_, d)| !d).map(|(q, _)| q).collect();
+    let mut out: Vec<(Expr, usize)> = cs.into_iter().zip(levels.iter().copied()).zip(drop).filter(|(_, d)| !d).map(|(q, _)| q).collect();
     out.extend(derived);
-    Some(out)
+    Some(out.into_iter().unzip())
 }
 
 /// generate_base_implied_equalities_no_const for a scan's restriction equating a
@@ -3537,10 +3600,35 @@ fn ec_clause(e: &Expr) -> bool {
     sortable(&args[0].ty()) && sortable(&args[1].ty()) && (reads_column(&args[0]) || reads_column(&args[1]))
 }
 
-/// The security level (`secured`, a scan's levels, `ScanPlan::secured`) qual `e` is of: the statement's
-/// own are above all of them.
-fn level_of(secured: &[Vec<Expr>], e: &Expr) -> usize {
-    secured.iter().position(|l| l.iter().any(|f| f.same_as(e))).unwrap_or(secured.len())
+/// The same clause (its sub-selects by what they ask: a pass may have made them anew), or the same equality
+/// the other way round.
+fn same_clause(a: &Expr, b: &Expr) -> bool {
+    crate::sql::paths::analyzejoins::same_qual(a, b) || a.same_query_as(b)
+}
+
+/// The security level each of a scan's `quals` is of (`secured`: its levels, `ScanPlan::secured`), the
+/// statement's own above all of them; and the levels' quals that aren't there, with their level. Each of a
+/// level's quals is one of `quals`, the lowest level's the first of several that say the same: a view's
+/// `may(id)` over a policy's, or the user's own copy, is not the policy's.
+fn levels_of(secured: &[Vec<Expr>], quals: &[Expr]) -> (Vec<usize>, Vec<(usize, Expr)>) {
+    let mut of = vec![None; quals.len()];
+    let mut missing = Vec::new();
+    for (level, l) in secured.iter().enumerate() {
+        for f in l {
+            let free = |same: &dyn Fn(&Expr) -> bool| (0..quals.len()).find(|&i| of[i].is_none() && same(&quals[i]));
+            match free(&|q| q.same_as(f)).or_else(|| free(&|q| same_clause(q, f))) {
+                Some(i) => of[i] = Some(level),
+                None => missing.push((level, f.clone())),
+            }
+        }
+    }
+    (of.into_iter().map(|l| l.unwrap_or(secured.len())).collect(), missing)
+}
+
+/// Whether `quals` have all of the levels' quals and none that can leak ahead of one of a lower level.
+fn in_level_order(cat: &Catalog, secured: &[Vec<Expr>], quals: &[Expr]) -> bool {
+    let (levels, missing) = levels_of(secured, quals);
+    missing.is_empty() && first_out_of_level(cat, &levels, quals).is_none()
 }
 
 /// A relation's restriction clauses in the order its scan checks them (order_qual_clauses): by
@@ -3549,26 +3637,32 @@ fn level_of(secured: &[Vec<Expr>], e: &Expr) -> usize {
 /// cost; stable. Quals of several levels are ordered here, never by cost alone: a condition of the
 /// statement's checked ahead of a policy tells of the row the policy hides by its error.
 ///
-/// A level's qual that isn't in `quals` as it was put there was rewritten: which of them it is now
-/// isn't known, and they stay in the order given, which has each scan's own order in it.
+/// A level's qual that isn't in `quals` as it was put there was rewritten or taken out, and what stands for
+/// it now, if anything, isn't known to be the policy's: it is put back, and asked in its place. (No level
+/// known, `Some` of none: the order given stays.)
 pub(crate) fn order_restrictions(cat: &Catalog, secured: Option<&[Vec<Expr>]>, quals: Vec<Expr>) -> Vec<Expr> {
-    if quals.len() < 2 {
+    if quals.len() < 2 && secured.is_none() {
         return quals;
     }
-    let levels = secured.unwrap_or_default();
-    if secured.is_some() && (levels.is_empty() || levels.iter().flatten().any(|f| !quals.iter().any(|q| q.same_as(f)))) {
+    if secured.is_some_and(|l| l.is_empty()) {
         return quals;
     }
     let by_level = secured.is_some() || QUERY_RLS.get();
+    let (mut levels, missing) = match secured {
+        Some(l) => levels_of(l, &quals),
+        None => (vec![usize::from(by_level); quals.len()], Vec::new()),
+    };
+    let mut quals = quals;
+    for (level, f) in missing {
+        levels.push(level);
+        quals.push(f);
+    }
     let mut keyed: Vec<_> = quals
         .into_iter()
-        .map(|e| {
+        .zip(levels)
+        .map(|(e, level)| {
             let cost = if pseudo_constant(&e) { 0.0 } else { full_qual_cost(cat, &e) };
-            let level = match by_level {
-                false => 0,
-                true if cost < 10.0 && !leaks(cat, &e) => 0,
-                true => level_of(levels, &e).max(usize::from(secured.is_none())),
-            };
+            let level = if by_level && cost < 10.0 && !leaks(cat, &e) { 0 } else { level };
             (level, cost, ec_order_clause(&e), e)
         })
         .collect();
@@ -3576,13 +3670,12 @@ pub(crate) fn order_restrictions(cat: &Catalog, secured: Option<&[Vec<Expr>]>, q
     keyed.into_iter().map(|k| k.3).collect()
 }
 
-/// The first of a scan's quals (in the order it checks them) that can leak and comes ahead of one of a
-/// lower security level.
-fn first_out_of_level<'e>(cat: &Catalog, secured: &[Vec<Expr>], quals: &'e [Expr]) -> Option<&'e Expr> {
-    let levels: Vec<usize> = quals.iter().map(|q| level_of(secured, q)).collect();
+/// The first of a scan's quals (in the order it checks them, `levels` their security levels) that can leak
+/// and comes ahead of one of a lower level.
+fn first_out_of_level<'e>(cat: &Catalog, levels: &[usize], quals: &'e [Expr]) -> Option<&'e Expr> {
     let mut lowest = usize::MAX;
     let mut found = None;
-    for (q, &l) in quals.iter().zip(&levels).rev() {
+    for (q, &l) in quals.iter().zip(levels).rev() {
         if l > lowest && leaks(cat, q) {
             found = Some(q);
         }
@@ -3592,7 +3685,7 @@ fn first_out_of_level<'e>(cat: &Catalog, secured: &[Vec<Expr>], quals: &'e [Expr
 }
 
 /// Whether scan `s` lets no condition see a row before the quals of the lower security levels passed it:
-/// the levels in its filter ascend but for leakproof quals, and what finds its rows (an index's
+/// it has every level's quals, they ascend but for leakproof ones, and what finds its rows (an index's
 /// conditions, a bitmap's) is of the lowest level or leakproof. Checked of every scan opened in a
 /// build with debug assertions.
 #[cfg(debug_assertions)]
@@ -3604,7 +3697,21 @@ pub(crate) fn check_security_order(cat: &Catalog, s: &ScanPlan) -> crate::error:
         conjuncts(f.clone(), &mut quals);
     }
     let fail = |q: &Expr| Err(crate::error::Error::new("XX000", format!("a condition of {} comes before its row security: {q:?}", s.table.name)));
-    if let Some(q) = first_out_of_level(cat, secured, &quals) {
+    let (levels, missing) = levels_of(secured, &quals);
+    if let Some(q) = first_out_of_level(cat, &levels, &quals) {
+        return fail(q);
+    }
+    // (A policy's qual that isn't asked as it was given: what stands for it isn't known here, nor its place.)
+    // (One with a sub-select may have been planned in the filter alone since.)
+    let subs = |q: &Expr| {
+        let mut any = false;
+        q.walk(&mut |x| any |= matches!(x, Expr::Subquery(_)));
+        any
+    };
+    if let Some((_, q)) = missing.iter().find(|(_, q)| !subs(q)) {
+        return Err(crate::error::Error::new("XX000", format!("a row security condition of {} isn't in its scan's filter: {q:?}", s.table.name)));
+    }
+    if secured.is_empty() && let Some(q) = quals.iter().find(|q| leaks(cat, q)) {
         return fail(q);
     }
     // (An arm of a policy's OR is of the policy's level.)

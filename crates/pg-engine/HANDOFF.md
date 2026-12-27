@@ -50007,3 +50007,15 @@ Three ways two SERIALIZABLE transactions passed each other without a rw-conflict
   locks; and `write` checked the page locks before the entry was there. `wrote_entry` / `wrote_row` record and check at once; the reader keeps its entry ranges, which hold wherever the pages split.
 Deliberately not as 18.6: the foreign key check takes no SIRead lock (18.6 refuses an UPDATE of another column of the parent beside it; no result can tell); a TID range scan does (18.6 takes none and misses the conflict).
 `tools/serializable-stress.py <port>`: random transactions whose results alone prove a cycle, for the engine and 18.6, six shapes, no false finds from timing. Tests: tests/serializable.rs, spec roll-serializable-index-writes.
+
+## A policy's equality stays asked first when it makes a class with the user's (agent 368, cand/a368-27, 2026-12-27)
+
+Under `USING (tenant = 7)`, `SELECT .. WHERE tenant = 7 AND 1 / (id - 15) > -9` ran the user's second condition on hidden rows, by default, without a join; so did `WHERE tenant = o AND ..`, two policies with one equality, and a view's condition over
+a policy's. `ec_scan_constants` makes one `column = constant` of the equalities of a class: it took the policy's out and put the derived ones behind the user's conditions, after the order by security level was made.
+- As in equivclass.c: a clause above the lowest level that isn't leakproof enters no class; derived clauses are of the lowest level of the class's sources (ec_min_security); a class with a source above it takes leakproof operators only (ec_max_security).
+  The classes with values of the row around (`outer_value_classes`) do the same.
+- The order is made after the last step that changes a scan's conditions (`in_level_order`), not before.
+- Levels are counted, not looked up: of several conditions that say the same, the lowest level's is one, the first (`levels_of`). A policy's condition that isn't in the filter as it was given is put back in its place, instead of leaving the order as it is.
+- Checked builds also refuse a scan whose filter hasn't each level's conditions (`check_security_order`).
+- Golden `a368_policy_repeated`; the random area `leaks` repeats policies' conditions, whole and in part.
+- NEXT: a condition that carries its level with it, as RestrictInfo.security_level, instead of lists beside the filter. OPEN, speed: under a policy `g = id` 18.6 reaches a row by the index on id, ours reads the table.

@@ -21,8 +21,10 @@ TWO = ["1 / (CASE WHEN r.id > 100 THEN 0 ELSE {b} + 1 END) >= 0", "r.id + 214748
        "(r.id::rq_le) <> {b} + 1000", "r.n::numeric(3,0) <> {b} + 5000", "('a' || {b}) ~ r.p", "r.t::int % 50 = {b}", "r.t::int IN ({b}, 1, r.id)", "{b} NOT IN (r.t::int + 1000, -5)", "greatest(r.t::int, {b}) > 0", "nullif({b}, r.t::int) IS DISTINCT FROM -1",
        "(SELECT count(*) FROM m WHERE m.id = 10 / (r.id - 150) + {b}) >= 0"] + ["told(r.id) = {b}", "ARRAY[told(r.id)] @> ARRAY[{b}]", "told(r.id) < {b}", "told(r.id) = ANY (ARRAY[{b}, 3])"] * 2
 FINE = ["r.id > 0", "r.d < 60", "r.s < 't'", "coalesce(r.d, 1) >= 0", "r.s IS NOT NULL", "abs(r.d) >= 0", "r.d IN (SELECT i FROM generate_series(0, 49) i)", "r.id <> {b} - 1000"]
+# What a policy says and the user may say again, the same way or another (v is 7 and w too where a row is visible, 8 and 9 else).
+SAME = ["v = 7", "7 = v", "v = length(current_setting('rq.seven'))", "v IN (7)", "v = 7 AND w = 7", "w = 7", "v = w"]
 # Policies' and views' conditions. The last ones read no column: every row is hidden then.
-SAFE = ["pol(id)", "id <= 100", "id IN (SELECT id FROM m)", "EXISTS (SELECT 1 FROM m WHERE m.id = {t}.id)", "id <= (SELECT max(id) FROM m)", "pol(id) AND d >= 0", "abs(id) <= 100 AND current_setting('work_mem') <> ''"]
+SAFE = ["pol(id)", "id <= 100", "id IN (SELECT id FROM m)", "EXISTS (SELECT 1 FROM m WHERE m.id = {t}.id)", "id <= (SELECT max(id) FROM m)", "pol(id) AND d >= 0", "abs(id) <= 100 AND current_setting('work_mem') <> ''"] + SAME * 2 + ["pol(id) AND v = 7"]
 NONE = ["EXISTS (SELECT 1 FROM m WHERE id = 1000)", "current_user = 'nobody'", "chk()", "chkv()"]
 
 # (A FOR UPDATE too: run.py runs what is no write through a scrollable cursor as well.)
@@ -43,10 +45,10 @@ class Schema:
               "CREATE FUNCTION body(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT 10 / ($1 - 150) + $2 IS NOT NULL OR $1 IS NULL'",
               "CREATE FUNCTION told(int) RETURNS int LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS 'BEGIN IF $1 > 100 AND current_setting(''rq.tell'', true) = ''yes'' THEN RAISE EXCEPTION ''LEAK %'', $1; END IF; RETURN $1; END'",
               "CREATE OPERATOR <<~ (LEFTARG = int, RIGHTARG = int, FUNCTION = peek)", "CREATE TABLE f (id int PRIMARY KEY, d int, s text)", f"INSERT INTO f SELECT i, i, 's' || i % 7 FROM generate_series(1, {r.choice([4, 12, 40])}) i"]
-        cols = "id int, d int, s text, n numeric, k int, t text, p text, l text, j text, x text"
+        cols = "id int, d int, s text, n numeric, k int, t text, p text, l text, j text, x text, v int, w int"
         n = r.choice([200, 200, 200, 2000])
         row = lambda lo: (f"SELECT i, i % 50, 's' || i % 7, i * 9.9, i * 327, CASE WHEN i > 100 THEN 'x' ELSE i::text END, CASE WHEN i > 100 THEN '(' ELSE 'a' END, CASE WHEN i > 100 THEN 'a\\' ELSE 'a%' END, "
-                          f"CASE WHEN i > 100 THEN '{{' ELSE '{{\"a\":1}}' END, CASE WHEN i > 100 THEN '<' ELSE 'a' END FROM generate_series({lo}, {n}) i")
+                          f"CASE WHEN i > 100 THEN '{{' ELSE '{{\"a\":1}}' END, CASE WHEN i > 100 THEN '<' ELSE 'a' END, CASE WHEN i > 100 THEN 8 ELSE 7 END, CASE WHEN i > 100 THEN 9 ELSE 7 END FROM generate_series({lo}, {n}) i")
         for k in range(4):
             none = r.random() < .3
             t, kind = f"r{k}", r.choice(["plain", "plain", "range", "hash", "inh"])
@@ -90,7 +92,7 @@ class Schema:
         o += [f"ALTER VIEW v{k} OWNER TO {ROLE}" for k in range(4) if any("security_invoker" in q and f"VIEW v{k} " in q for q in o)]
         if r.random() < .8:
             o.append("VACUUM ANALYZE")
-        o.append(f"DO $$BEGIN EXECUTE format('ALTER DATABASE %I SET role = {ROLE}', current_database()); EXECUTE format('ALTER DATABASE %I SET rq.tell = yes', current_database()); END$$")
+        o.append(f"DO $$BEGIN EXECUTE format('ALTER DATABASE %I SET role = {ROLE}', current_database()); EXECUTE format('ALTER DATABASE %I SET rq.tell = yes', current_database()); EXECUTE format('ALTER DATABASE %I SET rq.seven = ''sevenxx''', current_database()); END$$")
 
     def ddl(s):
         return s.out
@@ -102,7 +104,8 @@ class G:
 
     def where(s, b):
         r = s.r
-        ps = [r.choice(TWO if b and r.random() < .7 else ONE)] + [r.choice(ONE)] * (r.random() < .25) + r.choices(FINE, k=r.choice([0, 0, 1, 1, 2, 3]))
+        again = r.choices(["r.v = 7", "7 = r.v", "r.v = length(current_setting('rq.seven'))", "r.v IN (7)", "r.w = 7", "r.v = r.w", "r.w = r.v AND r.v = 7", "pol(r.id)", "r.id <= 100"], k=r.choice([0, 1, 1, 2]))
+        ps = again + [r.choice(TWO if b and r.random() < .7 else ONE)] + [r.choice(ONE)] * (r.random() < .25) + r.choices(FINE, k=r.choice([0, 0, 1, 1, 2, 3]))
         r.shuffle(ps)
         return " AND ".join(ps).replace("{b}", b or "1")
 
@@ -125,7 +128,7 @@ class G:
             "semi": f"SELECT count(*), sum(f.id) FROM f WHERE EXISTS (SELECT 1 FROM {t} r WHERE {on} AND {w})", "anti": f"SELECT count(*), sum(f.id) FROM f WHERE NOT EXISTS (SELECT 1 FROM {t} r WHERE {on} AND {w})",
             "in": f"SELECT count(*), sum(f.id) FROM f WHERE f.d {r.choice(['IN', 'NOT IN'])} (SELECT r.d FROM {t} r WHERE {w})", "lateral": f"SELECT {agg} FROM f, LATERAL (SELECT * FROM {t} r WHERE {on} AND {w}) r",
             "lateral0": f"SELECT {agg} FROM f, LATERAL (SELECT * FROM {t} r WHERE {on} AND {w} OFFSET 0) r", "three": f"SELECT {agg} FROM f JOIN {t} r ON {on} JOIN m ON m.id = r.d WHERE {w} AND m.id < 60",
-            "having": f"SELECT r.id, count(*) FROM {t} r GROUP BY r.id, r.d, r.s, r.n, r.k, r.t, r.p, r.l, r.j, r.x HAVING {one}", "window": f"SELECT {agg} FROM (SELECT r.*, row_number() OVER (PARTITION BY r.id) w FROM {t} r) r WHERE {one}",
+            "having": f"SELECT r.id, count(*) FROM {t} r GROUP BY r.id, r.d, r.s, r.n, r.k, r.t, r.p, r.l, r.j, r.x, r.v, r.w HAVING {one}", "window": f"SELECT {agg} FROM (SELECT r.*, row_number() OVER (PARTITION BY r.id) w FROM {t} r) r WHERE {one}",
             "distinct": f"SELECT {agg} FROM (SELECT DISTINCT * FROM {t}) r WHERE {one}", "cte": f"WITH r AS {r.choice(['', 'MATERIALIZED '])}(SELECT * FROM {t}) SELECT {agg} FROM f JOIN r ON {on} WHERE {w}",
             "union": f"SELECT {agg} FROM (SELECT * FROM {t} UNION ALL SELECT * FROM {r.choice(s.sc.rels)[0]}) r WHERE {one}", "scalar": f"SELECT f.id, (SELECT count(*) FROM {t} r WHERE {on} AND {w}) FROM f",
             "self": f"SELECT {agg} FROM {t} r JOIN {t} f ON {on} WHERE {w}", "selfkey": f"SELECT {agg}, count(f.s) FROM {t} r JOIN {t} f ON r.id = f.id WHERE {w}",
