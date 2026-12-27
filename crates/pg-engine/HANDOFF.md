@@ -50411,3 +50411,5 @@ what was refused).
 **A range type's own SUBTYPE_DIFF** (a369-0r, 2026-12-27). `RangeDef::subdiff_fn` keeps the function's oid (`subdiff_function`): ANALYZE runs that one and
 pg_range shows it. A type made before has a name only: a function of the type's owner or a superuser is taken for it if no second one could be meant, else
 its length statistics are made without one, as for a type that has none. Golden `a369_range_subdiff`. A function is never to be found by its name alone.
+
+**A volatile SQL function in FROM of a sub-select runs once** (a373-15a, 2026-12-27; wrong rows): `DELETE FROM b WHERE EXISTS (SELECT 1 FROM f() v WHERE v = b.x)`, f reading b, deleted 10 rows for 18.6's 20: f was run again for each row, without the rows already gone. A FunctionScan reads its tuplestore again (`exec/kept.rs` keeps a node whose run can be seen, `plan_observable`); a call of an SQL function is a join with `from_call`, whose volatility nothing asked. Golden `a373_function_once`.

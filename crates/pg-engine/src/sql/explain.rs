@@ -22270,6 +22270,8 @@ pub fn plan_observable(p: &Plan) -> bool {
             _ if es.iter().any(|e| expr(e)) => true,
             Plan::FunctionScan { calls, .. } | Plan::ProjectSet { srfs: calls, .. } if user(calls) => true,
             Plan::PlCall { .. } | Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
+            // (A volatile SQL function: its body sees what the statement around it has changed since.)
+            Plan::Join { meta, .. } if meta.from_call.as_ref().is_some_and(|c| c.def.volatility == 'v') => true,
             _ => plan_inputs(p).iter().any(|c| plan(c)),
         }
     }
