@@ -1877,6 +1877,8 @@ pub struct TriggerCall<'t> {
     pub args: &'t [String],
     pub new: Option<Row>,
     pub old: Option<Row>,
+    /// Set where the function returns NEW without having assigned to it.
+    pub as_given: Option<&'t std::cell::Cell<bool>>,
 }
 
 thread_local! {
@@ -1950,8 +1952,11 @@ fn run_trigger(
         _ => table_row_type(t.table),
     };
     let rec = |r: Option<Row>| r.map(|r| Value::Record(Arc::new(r))).unwrap_or(Value::Null);
+    let new = rec(t.new);
+    // (Held where it's asked: an assignment to NEW then makes another record of it.)
+    let given = t.as_given.map(|as_given| (as_given, new.clone()));
     // NEW / OLD always have the table's row type; the one that doesn't apply is NULL.
-    it.push_var("new", row_ty.clone(), rec(t.new));
+    it.push_var("new", row_ty.clone(), new);
     it.push_var("old", row_ty, rec(t.old));
     it.push_var("tg_name", DataType::Name, text(t.name));
     it.push_var("tg_when", DataType::Text, text(t.when));
@@ -1995,6 +2000,9 @@ fn run_trigger(
                     "Number of returned columns ({}) does not match expected column count ({n}).",
                     r.len()
                 )));
+            }
+            if let Some((as_given, Value::Record(new))) = &given {
+                as_given.set(Arc::ptr_eq(new, &r));
             }
             Ok(Some(r.to_vec()))
         }
