@@ -306,3 +306,21 @@ async fn users_made_in_sql_log_in_as_their_account() {
     let mut c = Client::with(client, CAPS, "app.my-1", None).await.unwrap();
     assert_eq!(c.query("SELECT USER()").await.unwrap(), ["app@10.1.2.3"]);
 }
+
+/// How many warnings an answer says there are: a driver asks for them until there are none.
+#[tokio::test]
+async fn what_shows_the_warnings_has_none_itself() {
+    let (_node, _log, addr) = node().await;
+    let mut c = Client::connect(addr, "app.my-1").await;
+    let mut count = async |sql: &str| {
+        c.command(&[b"\x03", sql.as_bytes()].concat()).await;
+        let end = c.result().await.pop().unwrap();
+        // An OK in an EOF's place: nothing affected, no id, the status, the count. Or an EOF: the count, the status.
+        assert_eq!(end[0], 0xfe);
+        if end.len() == 5 { end[1] } else { end[5] }
+    };
+    assert_eq!(count("SELECT 1 / 0").await, 1);
+    for sql in ["SHOW WARNINGS", "SHOW ERRORS", "SHOW COUNT(*) WARNINGS", "SHOW WARNINGS"] {
+        assert_eq!(count(sql).await, 0, "{sql}");
+    }
+}

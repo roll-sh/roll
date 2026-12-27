@@ -538,11 +538,84 @@ database that sleeps costs nothing for it: no request and no timer; its bill has
 changes. It's the same in roll sqlite and roll mysql, whose stores both keep their objects by `tenant-log`'s
 manifests.
 
+## What an account may have
+
+Its plan's, for each product by itself: a full roll mysql is in nobody's way in roll sqlite
+(`crates/tenant-control/src/limits.rs`).
+
+| plan | roll sqlite: databases | stored | roll mysql: databases | stored |
+| --- | --- | --- | --- | --- |
+| free | 100 | 500 MB | 10 | 500 MB |
+| pro | 1,000 | 50 GB | 100 | 50 GB |
+| team | 10,000 | 500 GB | 1,000 | 500 GB |
+| scale | 100,000 | 5 TB | 10,000 | 5 TB |
+| enterprise | by contract | by contract | by contract | by contract |
+
+**roll sqlite's are decided** (by the user, 2026-12-27). **roll mysql's are proposed**: fewer databases, as nobody makes
+one there for each of their agents or users, and the same storage, as it costs the same.
+
+roll's own accounts have no limit, and neither has a rolld without billing.
+
+- **Both count databases that aren't deleted**, so deleting one helps at once. With those in the trash there may be
+  three times as many (proposed).
+- **Stored** is their data as it is now, so deleting data helps at once too. Neither their history counts, which is
+  there for days whatever is deleted, nor what a branch shares with where it came from. It is known when a database
+  closes; while it is open, what it has grown by since then counts.
+- **All of it together** (history, and the trash) may be ten times as much stored (proposed): whoever writes and deletes
+  without end fills nothing. What was just written is stored twice until it's merged, and a small database that is
+  updated all the time has a long history. An account at that bound is as full as one at the limit until some of it is
+  over; fewer days of history bring that nearer.
+- SQLite keeps the pages of what was deleted for what comes next, and is as large as before: the same database goes on
+  in them. `VACUUM` gives them back to the account's others.
+- Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which
+  plan. A restore makes no database that counts, and going back to before what filled a database is a way out: only
+  the trash, where it puts what was there, can refuse it.
+- Past the storage, the account's databases **don't grow**: roll sqlite answers `SQLITE_FULL`, "the database may not
+  grow any further", MySQL 1114, "The table is full". Reads, deletes and drops go on, and so does everything after enough was deleted. An
+  open database learns it within a minute. A statement that is running goes on to its end, so one long one can go
+  past the limit.
+
+## Bills and the spend cap
+
+**Nothing is charged, and no spend cap holds for these databases, while there are no prices.** They are one table,
+`PRICES` in `crates/tenant-control/src/billing.rs`, and it is empty: no answer, page or bill says what anything costs.
+What an account may have (above) is what bounds it until then.
+
+**What everybody uses is recorded from the first day**, so that it can be said later what a price would have brought in.
+The record is `usage_days` in each product's catalog: a database has a row for a day on which it did something, or on
+which what it stores or who pays for it changed. A row holds until the next one, so a database that sleeps has none, and
+costs nothing for it.
+
+- **What**: queries, rows read, rows written, commits, wakes, and the bytes on its bill (above). While a database is open,
+  what it grew by is an estimate, and its next close says the number.
+- **Who paid**: the account when the day ended. A database that goes to another project is on that one's bill from that
+  day on, also while it sleeps. When a whole project goes to somebody else, it's seen at the database's next use, or by
+  the next daily pass.
+- **One that is gone for good** stays on the bills of its days: its rows are kept for 400 days, with nothing stored from
+  the day it went.
+- `Catalog::used_on(day)` adds up a day by account. That is one query, and any day that is recorded can be asked for.
+
+Once there are prices, housekeeping writes each day that ended to billing, from the day they came (never what was used
+before): an account's stored bytes, rows read and rows written, one line each, whose key makes a second try harmless
+(`Control::bill`, once a day on one node, asking the catalog and never object storage). They are at list price then, on
+the summary and the statements beside every other product's ([docs/billing.md](../billing.md)).
+
+**At its spend cap** an account's databases have, from then on:
+
+- No new database and no branch: 402 `spend_cap_reached`, as everywhere in roll.
+- No growth: writes that need room are refused as they are past the storage limit, with the same error.
+- Everything else goes on: reads, exports, deletes and going back to an earlier moment. **That reads go on is
+  proposed**, so that nobody is locked out of their own data. It costs roll something, which is bounded by an account's
+  share of a node. The other way is to stop them as machines sleep at the cap.
+- Nothing is deleted, and what is used beyond the cap isn't charged that month: overage stops at the cap. Raising it, or
+  a new month, opens everything within a minute.
+
+Not there yet: the page of a database doesn't say that its account is at the cap, and an account's page of usage has these
+two products only once there are prices.
+
 ## What it costs, and proposed prices
 
-**The prices are proposed, not decided.** They are `tenant_control::PRICING`, and every answer that
-carries them says `"proposed": true`. Nothing is billed yet: the products count usage by database and
-day, and don't report it to billing.
+**The prices are proposed, not decided**, and are here only: the code has none, and nothing is charged (above).
 
 | | Proposed | What roll pays for it (us-east-1, list) |
 | --- | --- | --- |

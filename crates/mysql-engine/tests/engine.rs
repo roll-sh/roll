@@ -1385,18 +1385,25 @@ async fn calls_stop_where_the_answer_is_known() {
         (format!("CASE WHEN {one} THEN 1 WHEN {two} THEN 2 END"), "1"), (format!("{null} AND {two}"), many), (format!("0 AND {two}"), "0"), (format!("{one} OR {two}"), "1"), (format!("ELT({one} - 4, {one}, {two})"), "5"), (format!("ELT(9, {one}, {two})"), "NULL"),
         (format!("CONCAT({null}, {two})"), "NULL"), (format!("{null} + {two}"), many), (format!("{null} = {two}"), "NULL"), (format!("GREATEST({null}, {two})"), "NULL"), (format!("REPLACE({null}, {two}, 'a')"), "NULL"), (format!("{null} LIKE {two}"), "NULL"),
         (format!("{null} XOR {two}"), "NULL"), (format!("JSON_ARRAY({null}, {two})"), many), (format!("COALESCE({null}, {two}, {one})"), many), (format!("IF('x', {two}, 7)"), "7"),
+        (format!("NULLIF({null}, {two})"), "NULL"), (format!("NULLIF({one}, {two})"), many), (format!("NULLIF({one}, {null})"), "5"), (format!("FIELD(5, {one}, {two})"), "1"), (format!("FIELD({null}, {two})"), "0"), (format!("FIELD(1, {one}, {two})"), many),
+        (format!("INTERVAL({one}, 9, {two})"), "0"), (format!("INTERVAL({one}, 1, {null}, 9, {two})"), "2"), (format!("INTERVAL({null}, {two})"), "-1"), (format!("INTERVAL({one}, {two})"), many),
+        (format!("MAKE_SET(1, {one}, {two})"), "5"), (format!("MAKE_SET({null}, {two})"), "NULL"), (format!("MAKE_SET(3, {one}, {two})"), many), (format!("MAKE_SET(5, {null}, {two}, {one})"), "5"),
     ] {
         assert_eq!(c.run(&format!("SELECT {call}")).await, is, "{call}");
     }
     for (call, wrote) in [
         ("COALESCE((SELECT w(1)), (SELECT w(2)))", "1"), ("COALESCE(w(1), w(2))", "1"), ("COALESCE((SELECT NULL FROM one), (SELECT w(2)), (SELECT w(3)))", "2"), ("IF(1, (SELECT w(1)), (SELECT w(2)))", "1"), ("ELT(1, w(1), w(2))", "1"),
         ("CONCAT((SELECT NULL FROM one), (SELECT w(2)))", "NULL"), ("(SELECT NULL FROM one) + (SELECT w(2))", "2"), ("(SELECT w(0)) AND (SELECT w(2))", "0"), ("(SELECT w(1)) + (SELECT w(2)) + (SELECT w(3))", "1,2,3"),
+        ("FIELD(w(5), w(1), w(5), w(2))", "1,5,5"), ("FIELD('a', w(1), w(2))", "1,2"), ("INTERVAL(w(5), w(1), w(2), w(9), w(10))", "1,2,5,9"), ("INTERVAL(5, 1, 2, 3, 4, 5, 6, 7, 8, w(9))", "NULL"), ("INTERVAL(w(5), w(6))", "5,6"),
+        ("MAKE_SET(w(2), w(1), w(2), w(3))", "2,2"), ("MAKE_SET(5, w(1), w(2), w(3))", "1,3"), ("MAKE_SET(0, w(1))", "NULL"), ("NULLIF(NULL, w(2))", "NULL"),
     ] {
         c.run(&format!("TRUNCATE seen; SELECT {call}")).await;
         assert_eq!(c.run("SELECT GROUP_CONCAT(n ORDER BY n) FROM seen").await, wrote, "{call}");
     }
     assert_eq!(c.run("SELECT IF('x', 1, 2)").await, "2");
     assert_eq!(c.run("SHOW WARNINGS").await, "Warning|1292|Truncated incorrect DOUBLE value: 'x'");
+    // Seen once, however often it was looked at.
+    assert_eq!(c.run("SELECT FIELD('x', 1, w(2), w(3)); SHOW COUNT(*) WARNINGS").await, "0\n1");
 }
 
 /// Storage that an account may not have more of: what would take more says so, and all that reads or makes room
@@ -1425,4 +1432,30 @@ async fn a_full_database_reads_and_makes_room() {
     }
     s.engine.may_grow(true);
     assert_eq!(c.run("INSERT INTO fresh VALUES (1); CREATE INDEX i ON fresh (id)").await, "ok 1\nok 0");
+}
+
+/// A language's order is an index's too: with it the same rows are found, in the same order, as without. (That
+/// the order is MySQL's is mysql-types' to know: `tests/orders.rs`.)
+#[tokio::test]
+async fn an_index_has_its_languages_order() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let words = ["a", "ä", "ae", "az", "å", "æ", "b", "i", "I", "ı", "İ", "in", "ıs", "l", "ł", "lz", "n", "ñ", "nz", "ña", "o", "ö", "oe", "ø", "s", "ß", "ss", "š", "ü", "ue", "y", "z", "ž", "ż", "za", "zz", "ơ", "ô", "ố", "á", "c", "ch", "cH", "cz", "h", "ccs", "cs", "dz", "dzs", "ж", "я"];
+    let rows: Vec<String> = words.iter().enumerate().map(|(n, w)| format!("({n}, '{w}'), ({}, '{w}x')", n + 100)).collect();
+    for collation in ["utf8mb4_german2_ci", "utf8mb4_spanish_ci", "utf8mb4_swedish_ci", "utf8mb4_turkish_ci", "utf8mb4_polish_ci", "utf8mb3_estonian_ci", "utf8mb4_de_pb_0900_ai_ci", "utf8mb4_tr_0900_as_cs", "utf8mb4_sv_0900_as_cs", "utf8mb4_vi_0900_ai_ci", "utf8mb4_lt_0900_as_cs", "utf8mb4_czech_ci", "utf8mb4_hu_0900_as_cs", "utf8mb4_ru_0900_ai_ci"] {
+        c.run(&format!("DROP TABLE IF EXISTS t; CREATE TABLE t (id INT PRIMARY KEY, w VARCHAR(9) COLLATE {collation}, KEY w (w)); INSERT INTO t VALUES {}", rows.join(", "))).await;
+        let mut asked = vec!["SELECT id FROM t {} ORDER BY w, id".to_string(), "SELECT MIN(id), COUNT(*) FROM t {} GROUP BY w ORDER BY MIN(id)".to_string(), "SELECT COUNT(DISTINCT w) FROM t {}".to_string()];
+        for w in words {
+            for of in ["= '{w}'", "LIKE '{w}%'", "> '{w}'", "BETWEEN '{w}' AND 'öx'", "IN ('{w}', 'zx')"] {
+                asked.push(format!("SELECT GROUP_CONCAT(id ORDER BY id) FROM t {{}} WHERE w {}", of.replace("{w}", w)));
+            }
+        }
+        for q in asked {
+            let (with, without) = (c.run(&q.replace("{}", "FORCE INDEX (w)")).await, c.run(&q.replace("{}", "IGNORE INDEX (w)")).await);
+            assert_eq!(with, without, "{collation}: {q}");
+        }
+    }
+    c.run("CREATE TABLE u (w VARCHAR(9) COLLATE utf8mb4_german2_ci UNIQUE); INSERT INTO u VALUES ('ä')").await;
+    assert_eq!(c.run("INSERT INTO u VALUES ('AE')").await, "1062 Duplicate entry 'AE' for key 'u.w'");
+    assert_eq!(c.run("INSERT INTO u VALUES ('a')").await, "ok 1");
 }

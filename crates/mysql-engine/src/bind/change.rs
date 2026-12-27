@@ -158,8 +158,10 @@ impl Binder<'_> {
                 // `VALUES (…) AS new`: the second row by a name of its own.
                 let alias = i.row_alias.as_ref().map_or_else(|| NEW_ROW.to_string(), |a| a.name.name.clone());
                 self.add_table(&table, alias, None)?;
+                let (asks, called) = (self.block().tables[0].asks.clone(), self.block().tables[0].columns.clone());
                 let new = self.block().tables.last_mut().unwrap();
                 new.named_as(&names);
+                (new.asks, new.asks_by) = (asks, Some(called));
                 match &i.row_alias {
                     None => new.joined = (0..new.columns.len()).collect(),
                     Some(a) if a.columns.is_empty() => {}
@@ -433,12 +435,15 @@ impl Binder<'_> {
 
     /// `VALUES(column)`: the row that would have been, in ON DUPLICATE KEY UPDATE.
     pub(super) fn new_row(&mut self, name: &ast::ColumnName) -> Bound<Expr> {
-        let b = self.block();
         // Whatever the new row's alias calls it: the table's name for it.
+        let b = self.blocks.last().expect("the statement's");
         let its = |t: &Table| t.columns.iter().position(|c| same_name(&c.name, &name.name.name));
-        let found = b.tables.get(1).and_then(|t| its(&b.tables[0]).map(|c| (t.first_slot + c, t.columns[c].ty.clone())));
+        let found = b.tables.get(1).and_then(|t| its(&b.tables[0]).map(|c| (t.first_slot + c, t.columns[c].ty.clone(), c)));
         match found {
-            Some((slot, ty)) => Ok(typing::column(slot, ty, true)),
+            Some((slot, ty, c)) => {
+                self.may_read(&b.tables[1], c)?;
+                Ok(typing::column(slot, ty, true))
+            }
             None => Err(unknown_column(name, "field list").into()),
         }
     }

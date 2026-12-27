@@ -245,7 +245,7 @@ impl Binder<'_> {
         let tables = first..b.tables.len();
         let (columns, exprs) = columns.into_iter().unzip();
         b.tables.push(Table {
-            of: None, asks: None, schema: Some(name.schema.clone()), alias: alias.into(), columns: Columns::new(columns, held), joined: BTreeSet::new(), first_slot: usize::MAX, optional: false, hidden: false,
+            of: None, asks: None, asks_by: None, schema: Some(name.schema.clone()), alias: alias.into(), columns: Columns::new(columns, held), joined: BTreeSet::new(), first_slot: usize::MAX, optional: false, hidden: false,
             merged: Some(Merged { exprs, tables, items: first_item..items.len(), updatable, check, all, name: name.clone(), rights: inside.settings.reader.rights.clone() }),
         });
         Ok(true)

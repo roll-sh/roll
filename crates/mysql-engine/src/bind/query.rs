@@ -161,7 +161,7 @@ impl Binder<'_> {
         let columns = q.columns.clone();
         let inner_reads = !matches!(q.root.op, Op::Set { .. });
         let mut b = Block { width, ..Block::default() };
-        b.tables.push(Table { of: None, asks: None, schema: None, alias: String::new(), columns: Columns::new(columns.iter().map(Column::of).collect(), Default::default()), joined: BTreeSet::new(), first_slot: 0, optional: false, hidden: false, merged: None });
+        b.tables.push(Table { of: None, asks: None, asks_by: None, schema: None, alias: String::new(), columns: Columns::new(columns.iter().map(Column::of).collect(), Default::default()), joined: BTreeSet::new(), first_slot: 0, optional: false, hidden: false, merged: None });
         self.blocks.push(b);
         let bound = (|| -> Bound<_> {
             let mut by = Vec::new();
@@ -932,7 +932,7 @@ impl Binder<'_> {
         let b = self.block();
         let slots = b.width..b.width + columns.len();
         b.width = slots.end;
-        b.tables.push(Table { of: None, asks: None, schema, alias, columns, joined: BTreeSet::new(), first_slot: slots.start, optional: false, hidden: false, merged: None });
+        b.tables.push(Table { of: None, asks: None, asks_by: None, schema, alias, columns, joined: BTreeSet::new(), first_slot: slots.start, optional: false, hidden: false, merged: None });
         Ok(slots)
     }
 }

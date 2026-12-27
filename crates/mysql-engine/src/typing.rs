@@ -73,6 +73,34 @@ pub fn charset(name: &str) -> Result<Charset> {
     Charset::by_name(name)
 }
 
+/// What the server warns of where a statement names this character set.
+pub fn old_charset(name: &str) -> Option<(u16, &'static str)> {
+    if name.eq_ignore_ascii_case("utf8") {
+        return Some((3719, "'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous."));
+    }
+    name.eq_ignore_ascii_case("utf8mb3").then_some((1287, "'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead"))
+}
+
+/// And of `NCHAR` and `N'text'`.
+pub const NATIONAL: (u16, &str) = (3720, "NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.");
+
+/// A collation by the name a definition gives it.
+pub fn collation(name: &str, env: &mut Env) -> Result<Collation> {
+    let c = Collation::by_name(name)?;
+    if c.charset() == Charset::Utf8mb3 {
+        env.warn(3778, format!("'{}' is a collation of the deprecated character set UTF8MB3. Please consider using UTF8MB4 with an appropriate collation instead.", c.name()));
+    }
+    Ok(c)
+}
+
+/// And a character set.
+pub fn defined_charset(name: &str, env: &mut Env) -> Result<Charset> {
+    if let Some((code, message)) = old_charset(name) {
+        env.warn(code, message);
+    }
+    charset(name)
+}
+
 /// A constant that can't be written in the character set of what it is put beside.
 fn lost(e: &Expr, c: Collation) -> bool {
     match &e.kind {

@@ -35,6 +35,8 @@ pub struct Config {
     /// How often a database that is in use without a break is asked whether it still is where it was opened
     /// ([`Engine::is_current`]), and who pays for it. Others are when somebody opens them.
     pub look_again: Duration,
+    /// How long a large command waits for its turn among its database's, before it's read.
+    pub turn: Duration,
     /// The longest a connection whose session can't sleep may stay without a command, whatever its
     /// `wait_timeout` says (Rails asks for 25 days): it holds a lock, and with it the database loaded.
     pub max_wait: Duration,
@@ -79,6 +81,7 @@ impl Default for Config {
             sleep_after: Duration::from_secs(10),
             unload_after: Duration::from_secs(5),
             look_again: Duration::from_secs(30),
+            turn: Duration::from_secs(10),
             max_wait: Duration::from_secs(86_400),
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
