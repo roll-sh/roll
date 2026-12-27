@@ -15,6 +15,15 @@ pub struct ArrayValue {
 }
 
 impl ArrayValue {
+    /// The elements' type in an array of type `ty`: what `ty` says, where it says something. (A stored array knows
+    /// the fixed types only: of a composite or a made range its own `elem` is text.)
+    pub fn elem_as<'a>(&'a self, ty: &'a DataType) -> &'a DataType {
+        match ty {
+            DataType::Array(e) if !matches!(**e, DataType::Record | DataType::Unknown | DataType::AnyElement) => e,
+            _ => &self.elem,
+        }
+    }
+
     pub fn empty(elem: DataType) -> Self {
         ArrayValue {
             elem,
