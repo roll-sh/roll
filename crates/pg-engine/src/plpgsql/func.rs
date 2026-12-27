@@ -1,0 +1,286 @@
+//! A PL/pgSQL function as this session has compiled it (PLpgSQL_function): its body, the settings
+//! that hold from then on, and the types it declares. It is compiled when it is validated (CREATE
+//! FUNCTION) or first called, and anew once its pg_proc row is another one.
+
+use super::parse::{Block, DeclKind, Stmt, StmtKind, TypeSpec};
+use super::{compile_spec, compile_spec_warned, parse, parsed, resolve_spec};
+use crate::catalog::names::SearchPath;
+use crate::catalog::{Catalog, FIRST_USER_OID, Function};
+use crate::error::{Error, Result, code};
+use crate::exec::ExecCtx;
+use crate::sql::binder::VarConflict;
+use crate::types::DataType;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub struct PlFn {
+    instance: u64,
+    /// The pg_proc row it was compiled from (unset: by its validator, not called yet).
+    row: OnceLock<Arc<Function>>,
+    /// The argument types it was compiled for, where the function is polymorphic.
+    args: Option<Vec<DataType>>,
+    pub block: Arc<Block>,
+    /// Its signature as CONTEXT lines show it (`fn_signature`), under the search path of then.
+    pub sig: String,
+    /// Its body, for keys; and that hashed.
+    pub body_key: String,
+    pub body_hash: u64,
+    /// `#variable_conflict` and `#print_strict_params`, else the settings of then.
+    pub conflict: VarConflict,
+    pub strict_params: bool,
+    /// The types it declares, by the place of their `TypeSpec` in `block`: not those that name a
+    /// variable of it.
+    types: Mutex<HashMap<usize, Declared>>,
+}
+
+/// A declared type as it was resolved (PLpgSQL_type), and the catalog version it was looked at in.
+struct Declared {
+    ty: DataType,
+    domain: Option<u32>,
+    /// The table whose row it is, for an anonymous row type.
+    rel: Option<u32>,
+    version: u64,
+}
+
+/// Functions a validator compiled, by (database, schema, name, argument types, body).
+pub type Validated = HashMap<(u64, u32, String, Vec<DataType>, String), Arc<PlFn>>;
+
+/// The most functions a session keeps compiled.
+const MAX: usize = 1024;
+
+/// Whether a call's input collation is none, as the validator compiles with.
+fn no_input_collation(f: &Function) -> bool {
+    f.ret != DataType::Trigger && f.args.iter().all(|(_, t)| !t.collatable())
+}
+
+fn arg_types(f: &Function) -> Vec<DataType> {
+    f.args.iter().map(|(_, t)| t.clone()).collect()
+}
+
+fn validated_key(ctx: &ExecCtx, f: &Function) -> (u64, u32, String, Vec<DataType>, String) {
+    (ctx.sess.db.instance, f.schema, f.name.clone(), arg_types(f), f.body.clone())
+}
+
+impl PlFn {
+    /// `body` compiled now; `f`: the function it is of (None: a DO block).
+    pub(super) fn new(ctx: &ExecCtx, f: Option<&Function>, body: &str) -> Result<PlFn> {
+        use std::hash::{Hash, Hasher};
+        let block = parsed(body, f.map_or("inline_code_block", |f| &f.name))?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut h);
+        let body_hash = h.finish();
+        let cat = ctx.catalog();
+        // As declared (format_procedure): a polymorphic function's call has its argument types
+        // resolved.
+        let declared = f.map(|f| cat.functions.get(&f.oid).map_or(f, |g| &**g));
+        let sig = match declared {
+            Some(f) => {
+                let path = ctx.session_path();
+                format!("{}({})", cat.function_name(f, &path), cat.param_type_names(f, &path).join(","))
+            }
+            None => "inline_code_block".into(),
+        };
+        let settings = ctx.sess.settings.borrow();
+        let conflict = parse::variable_conflict(body)
+            .or_else(|| settings.get_str("plpgsql.variable_conflict").and_then(VarConflict::parse))
+            .unwrap_or(VarConflict::Error);
+        let strict_params = parse::print_strict_params(body).unwrap_or_else(|| settings.get_str("plpgsql.print_strict_params") == Some("on"));
+        let mut types = HashMap::new();
+        block_types(&block, &mut |t| {
+            if let Ok((ty, domain, rel)) = resolve_spec(&cat, &ctx.search_path, t) {
+                types.insert(t as *const TypeSpec as usize, Declared { ty, domain, rel, version: cat.version });
+            }
+        });
+        Ok(PlFn {
+            instance: ctx.sess.db.instance,
+            row: OnceLock::new(),
+            args: declared.zip(f).filter(|(d, _)| d.args.iter().any(|(_, t)| t.is_polymorphic())).map(|(_, f)| arg_types(f)),
+            block,
+            sig,
+            body_key: format!("{body_hash:x}:{}", body.len()),
+            body_hash,
+            conflict,
+            strict_params,
+            types: Mutex::new(types),
+        })
+    }
+
+    /// Declared type `t` of its body (and the domain, or array of one, it names).
+    pub(super) fn declared(&self, ctx: &ExecCtx, t: &TypeSpec) -> Result<(DataType, Option<u32>)> {
+        let mut types = self.types.lock().unwrap();
+        let Some(d) = types.get_mut(&(t as *const TypeSpec as usize)) else {
+            return resolve_spec(&ctx.catalog(), &ctx.search_path, t).map(|(ty, domain, _)| (ty, domain));
+        };
+        if ctx.with_catalog(|c| c.version) != d.version {
+            d.follow(&ctx.catalog(), &ctx.search_path, t)?;
+        }
+        Ok((d.ty.clone(), d.domain))
+    }
+
+    /// Whether it is what `f`, whose pg_proc row is `row`, runs.
+    fn runs(&self, ctx: &ExecCtx, f: &Function, row: &Arc<Function>) -> bool {
+        self.instance == ctx.sess.db.instance
+            && self.row.get().is_some_and(|r| Arc::ptr_eq(r, row))
+            && self.args.as_ref().is_none_or(|a| a.iter().eq(f.args.iter().map(|(_, t)| t)))
+    }
+}
+
+impl Declared {
+    /// It in catalog `cat`, another than it was looked at in. Its oid stands, whatever has the name
+    /// now (a type renamed is followed, one dropped isn't there); a composite type that changed is
+    /// looked up by its name again (revalidate_rectypeid).
+    fn follow(&mut self, cat: &Catalog, path: &SearchPath, t: &TypeSpec) -> Result<()> {
+        let gone = |oid: u32| Error::new(code::INTERNAL_ERROR, format!("cache lookup failed for type {oid}"));
+        if let DataType::Row(row) = &self.ty {
+            let now = match self.rel {
+                Some(rel) if rel < FIRST_USER_OID => Some(self.ty.clone()),
+                Some(rel) => super::table_row(cat, rel),
+                None => cat.user_data_type(row.oid).or_else(|| cat.any_data_type(row.oid)),
+            };
+            let there = self.domain.is_none_or(|d| cat.domain_type(d).is_some());
+            if now.as_ref() != Some(&self.ty) || !there {
+                // (A column's type has no name to look up.)
+                match (t, now) {
+                    (TypeSpec::TypeOf(_), Some(now)) => self.ty = now,
+                    (TypeSpec::TypeOf(_), None) => return Err(gone(row.oid)),
+                    _ => (self.ty, self.domain, self.rel) = resolve_spec(cat, path, t)?,
+                }
+            }
+        } else if let Some(d) = self.domain {
+            let (domain, array) = cat.domain_type(d).ok_or_else(|| gone(d))?;
+            self.ty = if array { DataType::array_of(domain.base.clone()) } else { domain.base.clone() };
+        } else if self.ty.oid() >= FIRST_USER_OID {
+            let now = cat.any_data_type(self.ty.oid()).ok_or_else(|| gone(self.ty.oid()))?;
+            self.ty = match (&self.ty, &now) {
+                (DataType::Base(was), DataType::Base(b)) => DataType::base_with_typmod(b, was.typmod),
+                _ => now,
+            };
+        }
+        self.version = cat.version;
+        Ok(())
+    }
+}
+
+/// `f` compiled for a call (plpgsql_compile): an error has the body as its internal query and says
+/// how far compiling got.
+pub(super) fn compiled(ctx: &ExecCtx, f: &Function) -> Result<Arc<PlFn>> {
+    // A call passing an `anyarray` statistics column keeps that pseudo-type: compiled
+    // apart (and failing), not from the validated or cached compile.
+    if f.args.iter().any(|a| a.1 == DataType::AnyArray) {
+        compile_spec(ctx, f, true)?;
+        return PlFn::new(ctx, Some(f), &f.body).map(Arc::new);
+    }
+    let kept = ctx.with_catalog(|c| {
+        let row = c.functions.get(&f.oid)?;
+        ctx.sess.pl_fns.borrow().get(&f.oid).filter(|p| p.runs(ctx, f, row)).cloned()
+    });
+    if let Some(p) = kept {
+        return Ok(p);
+    }
+    // What the validator compiled is the cached function (`cached_function_compile`).
+    let validated = if no_input_collation(f) { ctx.sess.pl_validated.borrow_mut().remove(&validated_key(ctx, f)) } else { None };
+    let p = match validated {
+        Some(p) => p,
+        None => {
+            compile_once(ctx, f)?;
+            Arc::new(PlFn::new(ctx, Some(f), &f.body)?)
+        }
+    };
+    if let Some(row) = ctx.with_catalog(|c| c.functions.get(&f.oid).cloned()) {
+        let _ = p.row.set(row);
+        let mut kept = ctx.sess.pl_fns.borrow_mut();
+        if kept.len() >= MAX && !kept.contains_key(&f.oid) {
+            kept.clear();
+        }
+        kept.insert(f.oid, p.clone());
+    }
+    Ok(p)
+}
+
+/// The validator has compiled `f`: its first call takes that, when it compiles alike. (Not a
+/// polymorphic function's: that compiles for the argument types of its call.)
+pub(super) fn validated(ctx: &ExecCtx, f: &Function) -> Result<()> {
+    if !no_input_collation(f) || f.args.iter().any(|(_, t)| t.is_polymorphic()) {
+        return Ok(());
+    }
+    let p = Arc::new(PlFn::new(ctx, Some(f), &f.body)?);
+    let mut v = ctx.sess.pl_validated.borrow_mut();
+    if v.len() > 256 {
+        v.clear();
+    }
+    v.insert(validated_key(ctx, f), p);
+    Ok(())
+}
+
+/// Functions (database, catalog version, role, oid, argument types, search path, scanner settings, body) whose
+/// compile for a call succeeded without warnings, in any session: another session's first
+/// call of one would compile it alike, so it needn't (`compile_once`).
+static COMPILED_CLEAN: crate::lru::Shared<String, ()> =
+    crate::lru::Shared::new("PL/pgSQL functions compiled", crate::lru::PLAN_CACHE_BYTES / 9);
+
+/// The footprint of `COMPILED_CLEAN` (`lru::footprints`).
+pub(crate) fn compiled_footprint() -> (&'static str, crate::lru::Footprint) {
+    COMPILED_CLEAN.footprint()
+}
+
+/// `COMPILED_CLEAN`'s bound (`lru::set_plan_cache_bytes`).
+pub(crate) fn set_compiled_bytes(bytes: usize) {
+    drop(COMPILED_CLEAN.set_capacity(bytes));
+}
+
+/// `f`'s body checked as it compiles, its scanner's warnings given. A compile that succeeded
+/// without a warning over this catalog, search path and scanner settings does so in every session:
+/// only its first is done. (A session's temporary schema that doesn't exist yet finds nothing: one
+/// entry for all. Of one role: its declarations name types and tables, whose schemas another may
+/// not use.)
+fn compile_once(ctx: &ExecCtx, f: &Function) -> Result<()> {
+    let cat = ctx.catalog();
+    let path: Vec<&str> =
+        ctx.search_path.iter().map(|s| if s.starts_with("pg_temp_") && cat.schema_unchecked(s).is_none() { "pg_temp" } else { s.as_str() }).collect();
+    let args: Vec<u32> = f.args.iter().map(|(_, t)| t.oid()).collect();
+    let role = ctx.sess.current_role(&cat);
+    let clean = format!("{}#{}#{role}#{}#{args:?}#{path:?}#{:?}#{}", ctx.sess.db.instance, cat.version, f.oid, crate::sql::scs::opts(), f.body);
+    drop(cat);
+    if COMPILED_CLEAN.get(&clean).is_none() && !compile_spec_warned(ctx, f, false)? {
+        let bytes = clean.len() + 64;
+        COMPILED_CLEAN.insert(clean, (), bytes);
+    }
+    Ok(())
+}
+
+/// Every type `b` and the blocks in it declare (of `t[]` the `t`).
+fn block_types(b: &Block, f: &mut dyn FnMut(&TypeSpec)) {
+    fn one(mut t: &TypeSpec, f: &mut dyn FnMut(&TypeSpec)) {
+        while let TypeSpec::ArrayOf(inner) = t {
+            t = inner;
+        }
+        f(t);
+    }
+    fn stmts(list: &[Stmt], f: &mut dyn FnMut(&TypeSpec)) {
+        for s in list {
+            match &s.kind {
+                StmtKind::Block(b) => block_types(b, f),
+                StmtKind::If { branches: arms, else_ } | StmtKind::Case { whens: arms, else_, .. } => {
+                    arms.iter().for_each(|(_, body)| stmts(body, f));
+                    stmts(else_.as_deref().unwrap_or_default(), f);
+                }
+                StmtKind::Loop { body, .. }
+                | StmtKind::While { body, .. }
+                | StmtKind::ForInt { body, .. }
+                | StmtKind::ForQuery { body, .. }
+                | StmtKind::ForEach { body, .. }
+                | StmtKind::ForCursor { body, .. } => stmts(body, f),
+                _ => {}
+            }
+        }
+    }
+    for d in &b.decls {
+        match &d.kind {
+            DeclKind::Var { ty, .. } => one(ty, f),
+            DeclKind::Cursor { args, .. } => args.iter().for_each(|(_, t)| one(t, f)),
+            DeclKind::Alias(_) => {}
+        }
+    }
+    stmts(&b.body, f);
+    b.handlers.iter().for_each(|h| stmts(&h.body, f));
+}
