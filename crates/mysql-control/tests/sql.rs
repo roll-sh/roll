@@ -169,10 +169,10 @@ async fn the_api_changes_users_made_in_sql_where_they_are() {
 
     let before = code_sql::now_ms();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    admin.query_drop("CREATE USER app@'127.%' IDENTIFIED BY 'Tr1cky-enough-words'").await.unwrap();
+    admin.query_drop("CREATE USER late@'127.%' IDENTIFIED BY 'Tr1cky-enough-words'").await.unwrap();
     drop((admin, clerk));
     n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": before })).await;
-    n.ok("DELETE", &format!("{one}/users/app@127.%25"), Value::Null).await;
-    assert_eq!(n.call("DELETE", &format!("{one}/users/app@127.%25"), Value::Null).await.0.as_u16(), 404);
+    n.ok("DELETE", &format!("{one}/users/late@127.%25"), Value::Null).await;
+    assert_eq!(n.call("DELETE", &format!("{one}/users/late@127.%25"), Value::Null).await.0.as_u16(), 404);
     n.connect(&url).await.unwrap().query_drop("SELECT 1").await.unwrap();
 }
