@@ -196,7 +196,7 @@ async fn definitions_of_definitions() {
         triggers.push((format!("INSERT INTO z{i} VALUES (1)"), i == 30));
     }
     views.push(("SELECT COUNT(*) FROM information_schema.views".into(), false));
-    doubled.extend(["SELECT * FROM d62 WHERE id = 1", "SELECT a.n FROM d62 a JOIN d62 b ON a.id = b.id WHERE a.n > 0 ORDER BY a.n", "EXPLAIN SELECT * FROM d62", "CREATE TABLE dd AS SELECT * FROM d62", "UPDATE d11 SET id = 3 WHERE n = 2; UPDATE t SET id = 2 WHERE id = 3"].map(|q| (q.to_string(), true)));
+    doubled.extend(["SELECT * FROM d62 WHERE id = 1", "SELECT a.n FROM d62 a JOIN d62 b ON a.id = b.id WHERE a.n > 0 ORDER BY a.n", "EXPLAIN SELECT * FROM d62", "CREATE TABLE dd AS SELECT * FROM d62", "UPDATE d7 SET id = 3 WHERE n = 2; UPDATE t SET id = 2 WHERE id = 3"].map(|q| (q.to_string(), true)));
     doubled.push((format!("SELECT * FROM {}", around("(SELECT id, IF(n > 0, n, n) AS n FROM ", "t", ") x", 60)), true));
     // Usual sizes of what is kept, as dumps have them.
     let n = 200;
