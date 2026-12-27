@@ -42320,6 +42320,15 @@ already (heap_delete's TM_SelfModified, `self_modified`); the one that defers it
 Open: through a view with an INSTEAD rule the statement's WITH runs before the rule's action, in 18.6 after it: where both write one row, the other one wins (`WITH q AS (UPDATE b ..) DELETE FROM v WHERE ..`).
 Golden a365_with_order.
 
+## Views over views don't double what planning takes (agent 365, cand/a365-56, 2026-12-27)
+
+- **A chain of views, each with the one below in an IN sub-select, took twice the memory with every view**: 20 of them ended the process, whatever statement_timeout said. An estimated plan (`ExNode`) of a join, a set operation or a grouping has its
+  other paths beside it (`alt`, `partial`, `partials`, `presort`, `safe_alt`), each with all that is below it, and theirs. Once such a node is made, the other paths three nodes below it and deeper go (`ExNode::decided_below`): what is above them has chosen.
+  A new field of `ExNode` that holds a node belongs in there.
+- Open: CREATE VIEW plans the whole of a chain (18.6 only analyzes it): joins cost seconds from the 20th on, GROUP BY over a join 1.7 times as much with each; a timeout ends it. Older: EXPLAIN names an outer semi join's key of a chain of three `a_1` for `a_2`, and
+  doesn't show the Subquery Scan over a view's HashAggregate under a Hash.
+Golden a365_view_chains.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:

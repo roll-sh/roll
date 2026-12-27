@@ -1,0 +1,154 @@
+> CREATE SCHEMA a365_vc
+-- CREATE SCHEMA
+
+> SET search_path = a365_vc
+-- SET
+
+> SET client_min_messages = warning
+-- SET
+
+> CREATE TABLE a (k int, j int)
+-- CREATE TABLE
+
+> INSERT INTO a SELECT g, g % 3 FROM generate_series(1, 5) g
+-- INSERT 0 5
+
+> ANALYZE a
+-- ANALYZE
+
+> CREATE FUNCTION chain(name text, body text, n int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+>  EXECUTE format('CREATE VIEW %s0 AS SELECT k, j FROM a', name);
+>  FOR i IN 1..n LOOP EXECUTE format('CREATE VIEW %s%s AS %s', name, i, replace(body, 'below', name || i - 1)); END LOOP; END $$
+-- CREATE FUNCTION
+
+> SET statement_timeout = '60s'
+-- SET
+
+> SELECT chain('ins', 'SELECT k, j FROM a WHERE k IN (SELECT k FROM below)', 24)
+chain:void
+
+-- SELECT 1
+
+> SELECT * FROM ins24 ORDER BY k
+k:int4 | j:int4
+1 | 1
+2 | 2
+3 | 0
+4 | 1
+5 | 2
+-- SELECT 5
+
+> SELECT chain('anys', 'SELECT k, j FROM a WHERE k = ANY (SELECT k FROM below) AND j IN (SELECT j FROM a b)', 20)
+chain:void
+
+-- SELECT 1
+
+> SELECT * FROM anys20 ORDER BY k
+k:int4 | j:int4
+1 | 1
+2 | 2
+3 | 0
+4 | 1
+5 | 2
+-- SELECT 5
+
+> SELECT chain('ex', 'SELECT k, j FROM a WHERE EXISTS (SELECT 1 FROM below x WHERE x.k = a.k)', 20)
+chain:void
+
+-- SELECT 1
+
+> SELECT * FROM ex20 ORDER BY k
+k:int4 | j:int4
+1 | 1
+2 | 2
+3 | 0
+4 | 1
+5 | 2
+-- SELECT 5
+
+> SELECT chain('joins', 'SELECT a.k, x.j FROM a JOIN below x ON x.k = a.k', 14)
+chain:void
+
+-- SELECT 1
+
+> SELECT * FROM joins14 ORDER BY k
+k:int4 | j:int4
+1 | 1
+2 | 2
+3 | 0
+4 | 1
+5 | 2
+-- SELECT 5
+
+> SELECT chain('sames', 'SELECT k, j FROM a INTERSECT SELECT k, j FROM below', 16)
+chain:void
+
+-- SELECT 1
+
+> SELECT * FROM sames16 ORDER BY k
+k:int4 | j:int4
+1 | 1
+2 | 2
+3 | 0
+4 | 1
+5 | 2
+-- SELECT 5
+
+> SELECT chain('groups', 'SELECT a.k, max(x.j) AS j FROM a JOIN below x ON x.k = a.k GROUP BY a.k', 9)
+chain:void
+
+-- SELECT 1
+
+> SELECT * FROM groups9 ORDER BY k
+k:int4 | j:int4
+1 | 1
+2 | 2
+3 | 0
+4 | 1
+5 | 2
+-- SELECT 5
+
+> EXPLAIN (COSTS OFF) SELECT * FROM sames3
+QUERY PLAN:text
+HashSetOp Intersect
+  ->  Seq Scan on a
+  ->  HashSetOp Intersect
+        ->  Seq Scan on a a_1
+        ->  HashSetOp Intersect
+              ->  Seq Scan on a a_2
+              ->  Seq Scan on a a_3
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM joins4 ORDER BY k
+QUERY PLAN:text
+Merge Join
+  Merge Cond: (a_3.k = a_4.k)
+  ->  Merge Join
+        Merge Cond: (a_2.k = a_3.k)
+        ->  Merge Join
+              Merge Cond: (a_1.k = a_2.k)
+              ->  Merge Join
+                    Merge Cond: (a.k = a_1.k)
+                    ->  Sort
+                          Sort Key: a.k
+                          ->  Seq Scan on a
+                    ->  Sort
+                          Sort Key: a_1.k
+                          ->  Seq Scan on a a_1
+              ->  Sort
+                    Sort Key: a_2.k
+                    ->  Seq Scan on a a_2
+        ->  Sort
+              Sort Key: a_3.k
+              ->  Seq Scan on a a_3
+  ->  Sort
+        Sort Key: a_4.k
+        ->  Seq Scan on a a_4
+-- EXPLAIN
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_vc CASCADE
+-- DROP SCHEMA
+
