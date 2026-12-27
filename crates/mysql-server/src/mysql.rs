@@ -547,7 +547,7 @@ mod tests {
 
     #[test]
     fn a_parameter_is_a_value_or_refused() {
-        let p = |v| param(v, Collation::DEFAULT).map(|p| p.value);
+        let p = |v| param(v, Collation::DEFAULT, &Sent::default()).map(|p| p.value);
         assert_eq!(p(Wire::Decimal(b"12.50")), Ok(Value::Decimal(Decimal::parse(b"12.50").unwrap().0)));
         assert_eq!(p(Wire::Time { negative: true, hours: 145, minutes: 2, seconds: 3, micros: 0 }), Ok(Value::Time(Time::new(true, 145, 2, 3, 0))));
         // 100 days are the end of TIME, as MySQL answers.
