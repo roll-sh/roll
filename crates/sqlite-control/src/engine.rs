@@ -557,7 +557,7 @@ mod tests {
         for (now, later, percent, asked) in [(25, false, 50, 0), (25, true, 25, 1), (25, false, 25, 1), (0, true, 25, 2), (100, true, 100, 3)] {
             plan.0.store(now, Relaxed);
             if later {
-                s.engine.look(&d.id, |o| Some(o.payer_until = Instant::now())).unwrap();
+                s.engine.look(&d.id, |o| Some(std::mem::replace(&mut o.payer_until, Instant::now()))).unwrap();
             }
             for _ in 0..3 {
                 assert_eq!((s.engine.who(&d.id).percent, found.who().percent), (percent, percent), "{now}, {later}");
