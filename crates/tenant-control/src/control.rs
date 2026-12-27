@@ -181,7 +181,7 @@ impl Control {
         let _ = self.allowances.set(f);
     }
 
-    fn allowance(&self, of: For<'_>) -> Result<Option<Allowance>> {
+    pub(crate) fn allowance(&self, of: For<'_>) -> Result<Option<Allowance>> {
         let found = self.allowances.get().map_or(Ok(None), |f| f(of));
         found.map_err(|e| Error::Internal(anyhow::anyhow!("finding what an account may have: {e}")))
     }
