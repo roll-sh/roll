@@ -7518,14 +7518,15 @@ impl Ddl<'_, '_> {
         // The column's indexes are made anew over the new type before any row converts
         // (ATPostAlterTypeCleanup in ATRewriteCatalogs, ahead of ATRewriteTables): one whose
         // access method has no default operator class for it fails first.
+        let (was, now) = (Arc::new(old.clone()), Arc::new(t.clone()));
         for ixo in t.indexes.iter().chain(t.pkey_index.iter()) {
             let Some(ix) = self.cat.index(*ixo).cloned() else { continue };
-            if let Some(classes) = self.classes_of_new_type(&ix, idx, &from, &ty)? {
+            if let Some(classes) = self.classes_of_new_type(&ix, idx, &was, &now)? {
                 let mut nix = (*ix).clone();
                 nix.columns.iter_mut().zip(classes).for_each(|(c, o)| c.opclass = o);
                 self.cat.put_index(nix);
             }
-            self.exclusion_of_new_type(&t, &ix, idx, &from)?;
+            self.exclusion_of_new_type(&now, &ix, idx, &was)?;
         }
         // Converted with the statement's others, in one rewrite at its end.
         if let Some((_, convs)) = &mut self.combined_types {
@@ -9824,16 +9825,28 @@ impl Ddl<'_, '_> {
         }
     }
 
-    /// The operator classes of index `ix`'s columns as column `idx` turns from type `from` into `to` (None: as they are).
+    /// The types of index column `c`'s key before and after column `idx` of `old` got the type it has in `new`, where they differ. An
+    /// expression's too: `(i + 0)` is a bigint once `i` is.
+    fn key_types(&self, c: &crate::catalog::IndexColumn, idx: usize, old: &Arc<Table>, new: &Arc<Table>) -> Option<(DataType, DataType)> {
+        let (from, to) = match &c.key {
+            IndexKey::Column(k) if *k == idx => (old.columns[idx].ty.clone(), new.columns[idx].ty.clone()),
+            IndexKey::Expr(e) if view_mentions(e, &old.columns[idx].name) => {
+                let ty = |t| crate::sql::ruleutils::stored_expr_type(self.ctx, t, e, crate::sql::ruleutils::Stored::Plain);
+                (ty(old)?, ty(new)?)
+            }
+            _ => return None,
+        };
+        (from != to || matches!(c.key, IndexKey::Column(_))).then_some((from, to))
+    }
+
+    /// The operator classes of index `ix`'s columns as column `idx` turns from its type in `old` into the one in `new` (None: as they are).
     /// The index is made again from its definition, which names no class that is its type's default one (get_opclass_name):
     /// that becomes the new type's default. A class it names must take the new type (ComputeIndexAttrs).
-    fn classes_of_new_type(&self, ix: &crate::catalog::Index, idx: usize, from: &DataType, to: &DataType) -> Result<Option<Vec<u32>>> {
+    fn classes_of_new_type(&self, ix: &crate::catalog::Index, idx: usize, old: &Arc<Table>, new: &Arc<Table>) -> Result<Option<Vec<u32>>> {
         let am = self.cat.access_method_by_name(&ix.method).map_or_else(|| system::access_method_oid(&ix.method), |a| a.oid);
         let mut out: Vec<u32> = ix.columns.iter().map(|c| c.opclass).collect();
         for (c, o) in ix.columns.iter().zip(&mut out) {
-            if !matches!(c.key, IndexKey::Column(k) if k == idx) {
-                continue;
-            }
+            let Some((from, to)) = &self.key_types(c, idx, old, new) else { continue };
             let shown = self.cat.format_type(&to.without_typmod(), None, &self.ctx.search_path);
             let was = self.cat.default_opclass(am, from);
             let class = if c.opclass != 0 { c.opclass } else { was };
@@ -9862,28 +9875,26 @@ impl Ddl<'_, '_> {
         Ok((!out.iter().eq(ix.columns.iter().map(|c| &c.opclass))).then_some(out))
     }
 
-    /// The exclusion constraint of index `was`, if it is one's, now that column `idx` of `t`, of type `from` before, has
+    /// The exclusion constraint of index `was`, if it is one's, now that column `idx` of `t`, which was `before`, has
     /// another type: made anew from how it is written, its operator is the one of that name for the new type. `was`: the
     /// index before its classes followed the type.
-    fn exclusion_of_new_type(&self, t: &Table, was: &crate::catalog::Index, idx: usize, from: &DataType) -> Result<()> {
+    fn exclusion_of_new_type(&self, t: &Arc<Table>, was: &crate::catalog::Index, idx: usize, before: &Arc<Table>) -> Result<()> {
         let of = |c: &&crate::catalog::Constraint| c.period.is_none() && c.kind.index() == Some(was.oid);
         let (Some(ConstraintKind::Exclusion { ops, .. }), Some(ix)) = (t.constraints.iter().find(of).map(|c| &c.kind), self.cat.index(was.oid)) else {
             return Ok(());
         };
         let path = &self.ctx.search_path;
         for ((c, old), op) in ix.columns.iter().zip(&was.columns).zip(ops) {
-            if !matches!(c.key, IndexKey::Column(k) if k == idx) {
-                continue;
-            }
+            let Some((from, to)) = &self.key_types(c, idx, before, t) else { continue };
             let own = self.cat.exclusion_operator(&ix.method, old.opclass, from, op);
             let schema = (self.cat.exclusion_op_shown(own.as_deref(), op, from, path) != *op)
                 .then(|| self.cat.schema_name(own.map_or(crate::catalog::PG_CATALOG_OID, |o| o.schema)));
             // (CheckIndexCompatible asks first where the table isn't written anew, under the caller's search_path. 18.6
             // doesn't write it for text to citext, a cast without a function; this engine does.)
-            let (a, b) = (system::type_oid(&self.cat, from), system::type_oid(&self.cat, &t.columns[idx].ty));
+            let (a, b) = (system::type_oid(&self.cat, from), system::type_oid(&self.cat, to));
             let alike = self.cat.casts_all().iter().any(|k| (k.source, k.target, k.method) == (a, b, 'b'));
             let named: &[String] = if self.rewrites.contains(&t.oid) && !alike { &[] } else { path };
-            self.exclusion_operator_fits(&ix.method, c.opclass, &t.columns[idx].ty, op, schema, named)?;
+            self.exclusion_operator_fits(&ix.method, c.opclass, to, op, schema, named)?;
         }
         Ok(())
     }
@@ -9975,13 +9986,12 @@ impl Ddl<'_, '_> {
                     // (Made anew by DefineIndex's recursion: no comment comes along.)
                     self.cat.drop_comments(cnew);
                     self.cat.drop_comments(old.oid);
-                    let con_kind = (ct.constraints.iter())
-                        .find(|c| c.kind.index() == Some(cnew))
-                        .map(|c| c.kind.clone());
+                    let con = ct.constraints.iter().find(|c| c.kind.index() == Some(cnew));
+                    let (con_kind, primary) = (con.map(|c| c.kind.clone()), con.is_some_and(|c| c.period == Some('p')));
                     let refs = super::partition::index_name_parts(ct, &old);
                     let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
                     let base = match &con_kind {
-                        Some(ConstraintKind::PrimaryKey { .. }) => {
+                        Some(k) if primary || matches!(k, ConstraintKind::PrimaryKey { .. }) => {
                             Catalog::object_name(&ct.name, &[], "pkey")
                         }
                         Some(ConstraintKind::Exclusion { .. }) => {
