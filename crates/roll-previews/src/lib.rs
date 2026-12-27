@@ -567,6 +567,10 @@ pub struct Preview {
     /// Its recent requests replayed against main's preview, at its head (see [`Replay`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<Replay>,
+    /// Columns the project's rules show more of than their database does (a NoSQL database's own
+    /// masks): what the database hides is hidden in its branches too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masks_kept: Vec<MaskKept>,
     /// Columns its branches were masked with by default (they look like people's data, and no
     /// rule names them): a rule, or `keep`, says otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1894,6 +1898,14 @@ pub struct Rehearsal {
     /// What it failed with (one line, masked).
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// A column whose rule shows more of it than its database does: the branch hides what both hide.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct MaskKept {
+    /// `kind:parent`.
+    pub resource: String,
+    pub column: String,
 }
 
 /// A column a branch was masked with by default: it looks like people's data and its parent's

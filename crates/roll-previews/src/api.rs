@@ -2422,7 +2422,8 @@ async fn seed_base(AxState(e): S, Path(project): Path<String>) -> crate::Result<
 }
 
 /// The rules with `patch` on top: answered as `GET` answers them, with `warnings` when the patch
-/// named a check rule by its old name under `github` as well as under `checks` (which is kept).
+/// named a check rule by its old name under `github` as well as under `checks` (which is kept), or
+/// a mask that shows more of a column than its database does (what that hides stays hidden).
 async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<Value>> {
     let mut patch: Value = body(&b)?;
     // roll's own, answered beside the rules: a form that sends it back changes nothing.
@@ -2438,7 +2439,7 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
         Ok((old, new))
     })
     .await?;
-    e.check_masks(&old, &new).await?;
+    let kept_masks = e.check_masks(&old, &new).await?;
     // Whoever this save names to sign off is one of the project's own people (those named before
     // stay: the form sends every rule back, and who they are is read again when they're asked).
     e.check_sign_off_people(&project, new.sign_off_people.iter().filter(|h| !old.sign_off_people.contains(h)).cloned().collect()).await?;
@@ -2452,9 +2453,13 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     if let Some(u) = new.unkept(&can).into_iter().find(|u| !before.contains(u)) {
         return Err(Error::BadRequest(format!("{}: {}", u.rule, u.why)));
     }
-    // The forks' default isn't refused: said, so nobody waits for a fork's preview here.
-    let mut warnings = warnings;
-    warnings.extend(new.unkept_forks(&can));
+    // The forks' default isn't refused: said, so nobody waits for a fork's preview here, by the
+    // save that names it or makes it so (the form stays open on what's said).
+    let mut warnings = [warnings, kept_masks].concat();
+    let forks = new.unkept_forks(&can);
+    if patch.get("egress_forks").is_some() || forks != old.unkept_forks(&can) {
+        warnings.extend(forks);
+    }
     // A reference to an environment other than the one the previews follow routes its values into
     // code whoever pushes a branch controls: a new or changed one needs its writer's reveal there.
     let who = crate::ports::Asker::of(&ext);

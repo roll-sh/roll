@@ -3118,6 +3118,10 @@ impl Apps {
                 let kept: Value = serde_json::from_str(&m.kept).unwrap_or_default();
                 let masked = store::branch_masked(&m.kept, self.deps.resources.mask_digest(&svc.project, *k, rr).as_deref());
                 let mut b = serde_json::json!({ "kind": k.as_str(), "ref": rr, "masked": masked });
+                // Columns whose database hides more than the previews' rules: that stayed hidden.
+                if let Some(columns) = kept["masked"].get("kept") {
+                    b["masks_kept"] = columns.clone();
+                }
                 for f in ["id", "name"] {
                     if let Some(v) = kept.get(f).and_then(Value::as_str) {
                         b[if f == "id" { "branch" } else { "name" }] = Value::from(v);

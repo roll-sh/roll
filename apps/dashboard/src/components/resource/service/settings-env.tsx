@@ -95,7 +95,8 @@ function Data({ s: { env, service, may, desk } }: Props) {
     const same = (x: { kind: string; ref: string }) => x.kind === l.kind && x.ref === l.ref;
     const [copy, failed, out] = [it.find(same), data.failed.find(same), data.left_out.find(same)];
     if (copy?.empty) return ["Its own, and it started empty: Production's is protected"];
-    if (copy) return [copy.masked ? "A copy, with people's data masked" : "A copy of everything in it"];
+    const kept = copy?.masks_kept?.length ? `Hidden as in the database itself: ${copy.masks_kept.join(", ")}.` : undefined;
+    if (copy) return [copy.masked ? "A copy, with people's data masked" : "A copy of everything in it", false, kept];
     if (failed) return ["It has no copy", true, sentence(failed.error)];
     if (out) return ["Left out here", false, sentence(out.why)];
     return [COPIES.includes(l.kind) ? "Copied with the next deploy" : "Can't be copied, so it isn't here"];

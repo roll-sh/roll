@@ -65,6 +65,18 @@ it("sends only the rules that were changed", async () => {
   expect(vi.mocked(previewsApi.putSettings).mock.calls).toEqual([["prj_1", { ttl_hours: 240, checks: { openapi: "/openapi.json" } }]]);
 });
 
+/** What roll says of rules it saved (a mask that shows more than the database's own, which stays)
+ * is read before the form closes. */
+it("stays open on what roll said of the saved rules", async () => {
+  vi.mocked(previewsApi.putSettings).mockReset().mockResolvedValue({ ...settings, warnings: ["masking: nosql:shop: that stays hidden: app.users.email"] });
+  const onClose = vi.fn();
+  render(<PreviewSettingsDialog projectId="prj_1" resources={[]} names={new Map()} settings={settings} open onClose={onClose} onSaved={() => {}} />);
+  fireEvent.change(screen.getByRole("spinbutton", { name: /^Delete after/ }), { target: { value: "240" } });
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect((await screen.findByRole("status")).textContent).toContain("that stays hidden: app.users.email");
+  expect(onClose).not.toHaveBeenCalled();
+});
+
 /** What a spent budget does is chosen beside the budget: nothing to choose with no budget, and
  * "Put previews to sleep" saves `budget_action: "sleep"` with it, saying what stops. */
 it("saves what a spent budget does beside the budget", async () => {
