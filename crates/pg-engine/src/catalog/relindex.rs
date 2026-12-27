@@ -27,7 +27,7 @@ pub struct RelRows {
     pub live: i64,
     /// information_schema.tables: tables and (not materialized) views.
     pub listed: i64,
-    /// Temporary tables (a crashed server's sessions' left: `Database::temp_leftovers`).
+    /// Temporary tables (`depend::members`).
     /// -1: not counted (a header stored before the count), counted again at the open.
     #[serde(default = "uncounted")]
     pub temporary: i64,

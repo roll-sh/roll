@@ -420,6 +420,8 @@ pub struct SessionState {
     /// `pg_temp_N` in the catalog is a former backend's, and asking for the path makes it
     /// again (`current_schema`).
     pub temp_ns: std::cell::Cell<bool>,
+    /// The temporary schema was found empty as the session began (`Session::own_empty_schema`).
+    pub temp_was_empty: std::cell::Cell<bool>,
     /// The search path less the schemas a role may not use (`exec::usable_path`), for the
     /// catalog version, role, database owner and path it was worked out for.
     pub usable_path_memo: std::cell::RefCell<Option<UsablePath>>,
@@ -627,6 +629,7 @@ impl SessionState {
             temp: Arc::default(),
             temp_used: std::cell::Cell::new(false),
             temp_ns: std::cell::Cell::new(false),
+            temp_was_empty: std::cell::Cell::new(false),
             usable_path_memo: Default::default(),
             row_copies: Default::default(),
             commit_on_error: std::cell::Cell::new(false),
@@ -992,6 +995,7 @@ impl SessionState {
             self.db.catalog_generation(),
             self.settings.borrow().generation(),
             self.definer.borrow().last().copied(),
+            self.proc.number(),
         );
         if let Some((k, path)) = &*self.path_memo.borrow()
             && *k == key
@@ -1004,7 +1008,7 @@ impl SessionState {
             let user = cat.roles.get(&oid).map_or(self.user.as_str(), |r| r.name.as_str());
             self.settings
                 .borrow()
-                .session_search_path(user, self.pid, || self.temp_schema())
+                .session_search_path(user, self.proc.number(), || self.temp_schema())
         });
         *self.path_memo.borrow_mut() = Some((key, path.clone()));
         path
@@ -1068,8 +1072,9 @@ impl Drop for Acting<'_> {
     }
 }
 
-/// `SessionState::path_memo`'s key: (catalog generation, settings generation, definer).
-type PathKey = (u64, u64, Option<u32>);
+/// `SessionState::path_memo`'s key: (catalog generation, settings generation, definer, proc array slot:
+/// the temporary schema is the slot's).
+type PathKey = (u64, u64, Option<u32>, i32);
 
 /// `SessionState::usable_path_memo`: (catalog version, role, database owner, path, usable part).
 pub type UsablePath = (u64, u32, u32, crate::catalog::names::RawPath, crate::catalog::names::SearchPath);

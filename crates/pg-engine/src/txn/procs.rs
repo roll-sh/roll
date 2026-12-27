@@ -10,7 +10,7 @@
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// Which free list a backend's slot comes from (InitProcess's choice).
@@ -47,6 +47,8 @@ struct Slot {
     owner: AtomicU64,
     /// The last transaction's local id (what an error raised in it is logged with).
     last_lxid: AtomicU32,
+    /// The backend's transactions have changed the catalog (`Proc::note_ddl`).
+    ddl: AtomicBool,
     /// PGPROC subxid count (low 7 bits) and sticky overflow (bit 7), published together.
     subxacts: AtomicU32,
 }
@@ -144,6 +146,7 @@ impl Procs {
 
     fn take(self: &Arc<Self>, slot: Arc<Slot>, kind: ProcKind, pid: i32) -> Arc<Proc> {
         slot.pid.store(pid, Relaxed);
+        slot.ddl.store(false, Relaxed);
         let p = Proc { slot, kind, procs: Arc::downgrade(self) };
         p.begin();
         Arc::new(p)
@@ -187,6 +190,7 @@ impl Slot {
             lxid: AtomicU32::new(0),
             owner: AtomicU64::new(0),
             last_lxid: AtomicU32::new(0),
+            ddl: AtomicBool::new(false),
             subxacts: AtomicU32::new(0),
         }
     }
@@ -208,6 +212,20 @@ pub struct Proc {
 impl Proc {
     pub fn number(&self) -> i32 {
         self.slot.number
+    }
+
+    /// A transaction of the backend changes the catalog: only then can it have made anything
+    /// (`Session::end_temp`).
+    pub fn note_ddl(&self) {
+        self.slot.ddl.store(true, Relaxed);
+    }
+
+    pub fn made_ddl(&self) -> bool {
+        self.slot.ddl.load(Relaxed)
+    }
+
+    pub fn kind(&self) -> ProcKind {
+        self.kind
     }
 
     pub fn subxacts(&self) -> (usize, bool) {

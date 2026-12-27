@@ -47461,9 +47461,7 @@ way, both PostgreSQL's order:
   PostgreSQL's socket). Checked: 300 rounds of create a temp table, Terminate, read to EOF, then
   another session's `pg_class` (relpersistence 't') and `pg_stat_activity` counts: 0 of 300
   found either.
-- A session whose temporary objects outlast its 20 cleanup tries now sets the database's
-  `temp_leftovers`, so the next session in its slot drops them before it uses pg_temp_N
-  (InitTempTableNamespace's RemoveTempRelations); they were that session's own tables before.
+- (What a session couldn't remove was left to the next one in its slot, by a DROP that could fail for the same reason: see "Temporary objects go with their session".)
 - `tools/quick-check.sh` keeps a failing regress run's report and engine log
   (`$QC_DIR/kept/regress-<time>/`), so the next once-only difference keeps its error text.
 
@@ -50359,3 +50357,17 @@ Golden a371_copy_commit; logical_apply's test of CopyDone.
 **GRANT and REVOKE on the system schemas** (a369-0y, 2026-12-27). On information_schema and pg_catalog both start from initdb's rights (`acl::initial_acl`):
 PUBLIC's USAGE stays until it is revoked, and a revoke takes effect. A database where USAGE on one of them was granted to a role before this has stored that
 schema's rights without PUBLIC's: GRANT USAGE .. TO PUBLIC puts them back (golden `a369_system_schemas`).
+
+## Temporary objects go with their session, and nobody has another's (agent 374, cand/a374-9, 2026-12-27)
+
+A session's temporary schema is its proc array slot's, `pg_temp_N`, and every lookup finds it by that name. What a session had left in it was the next one's: `SELECT * FROM secret` read the rows of an ended session's table (same role, or a superuser; table rights hold).
+- Objects were removed by DROP statements of the ending session. A role's or database's `default_transaction_read_only = on` refused them, for the next session in the slot as well, whose failure was ignored. Now `Session::remove_temp_alone` (session/temp.rs) deletes through
+  `Ddl::drop_objects` in a transaction with options of its own: no statement, so no read-only check, timeout, event trigger or notice (RemoveTempRelations).
+- ON COMMIT DELETE ROWS and DROP go the same way (`Session::as_server`): as statements they failed in a read-only transaction, at the COMMIT of every one in a session that had such a table, and an event trigger could refuse them.
+- The first statement of a transaction arms its waits from the settings (`waits_armed`): a limit set on the transaction before that is lost.
+- Only tables, views, sequences and functions made a session clean up: one with nothing but a type left it (42710 "already exists" for later sessions, over restarts too). `depend::members` lists every kind a schema can hold: a new kind of object with a schema goes in there.
+- No session gets a slot whose schema isn't known to be empty (`Session::own_empty_schema`, before the role's settings and the first message): `Database::temp_empty` has the slots left empty by their last session; any other is looked at, emptied if nobody has a lock there,
+  else the session takes another slot. The engine's own sessions (`internal_session`) don't remove anything, but take no such slot either. So a crashed server's objects, or some a superuser is reading, are never somebody's own. 18.6 empties the schema at a session's first temporary object, and doesn't know `pg_temp` before.
+- What is kept with a temporary schema's name in it is kept by the slot, not by the backend's pid (`SessionState::path_memo`, `Settings::session_search_path`): a session may change its slot as it connects.
+- A session whose transactions never changed the catalog (`Proc::made_ddl`) doesn't look: going through a big catalog's objects at every disconnect costs.
+Tests: tests/temp_objects.rs.
