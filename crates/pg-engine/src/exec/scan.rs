@@ -2206,6 +2206,7 @@ impl Node for Reordered {
         if let Some(mut n) = self.inner.take() {
             let mut all = Vec::new();
             while let Some(r) = n.next(ctx)? {
+                ctx.check()?;
                 all.push(r);
             }
             let mut sorted = super::nodes::sort_rows(all, &self.keys, ctx)?;
@@ -2298,6 +2299,7 @@ impl Node for Backward {
         if let Some(mut n) = self.inner.take() {
             let before = ctx.instr.borrow().as_ref().and_then(|i| i.get(self.key)).map_or(0, |s| s.fetches);
             while let Some(r) = n.next(ctx)? {
+                ctx.check()?;
                 self.rows.push(r);
             }
             if ctx.instrumented() {
@@ -2813,6 +2815,7 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
         }
         let it = entries.as_mut().expect("made above");
         loop {
+            ctx.check()?;
             // (An entry's value is its row's data key.)
             let kept = it.next_value(|k| match &mut set {
                 Some(s) => s.push(k),
@@ -5070,6 +5073,7 @@ impl ScanNode {
         // nothing more.)
         let mut more: Vec<(Vec<u8>, bytes::Bytes)> = Vec::new();
         loop {
+            ctx.check()?;
             match self.next_entry(ctx)? {
                 Some(e) if self.one_run || e.0 == prefix => more.push((e.1, e.2)),
                 Some(e) => {
@@ -5256,6 +5260,7 @@ impl ScanNode {
         }
         // (The next entry with a visible row: the others are passed unseen.)
         loop {
+            ctx.check()?;
             while self.erow.get(self.epos).is_some_and(|&r| r == NO_ROW) {
                 self.epos += 1;
             }
@@ -5324,6 +5329,7 @@ impl ScanNode {
                     self.fetch_entries(ctx)?;
                     self.owned = true;
                     loop {
+                        ctx.check()?;
                         match self.next_entry(ctx)? {
                             Some(e) if self.one_run || e.0 == prefix => run.push((e.1, e.2)),
                             Some(e) => {
@@ -5484,6 +5490,7 @@ impl ScanNode {
         }
         // (The next entry with a visible row: the others are passed unseen.)
         loop {
+            ctx.check()?;
             while self.erow.get(self.epos).is_some_and(|&r| r == NO_ROW) {
                 self.epos += 1;
             }
@@ -5559,6 +5566,7 @@ impl ScanNode {
                     self.fetch_entries(ctx)?;
                     self.owned = true;
                     loop {
+                        ctx.check()?;
                         match self.next_entry(ctx)? {
                             Some(e) if self.one_run || e.0 == prefix => run.push((e.1, e.2)),
                             Some(e) => {
@@ -5768,6 +5776,7 @@ impl ScanNode {
             }
             let Some(am) = &mut self.am else { unreachable!() };
             loop {
+                ctx.check()?;
                 while let Some((check, k, row)) = am.pending.pop_front() {
                     let Some(row) = row else { continue };
                     if am.lock_rows {
@@ -6245,6 +6254,7 @@ impl ScanNode {
                     let ranks = std::mem::take(ranks);
                     let (mut next, mut met) = (None, Vec::new());
                     while self.next_plain(ctx)? {
+                        ctx.check()?;
                         at += 1;
                         if !is_set(&bits, at - 1) {
                             let t = ranks.get(at - 1).copied().or_else(|| self.rb.peek().and_then(|(_, v)| tid(v)));

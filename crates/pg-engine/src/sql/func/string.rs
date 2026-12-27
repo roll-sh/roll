@@ -331,7 +331,17 @@ fn replace(a: &[Value], c: &FnCtx) -> Result<Value> {
     if let Some(coll) = c.coll.filter(|k| !k.deterministic) {
         return Ok(text(coll.split(s(&a[0]), from).join(s(&a[2]))));
     }
-    Ok(text(s(&a[0]).replace(from, s(&a[2]))))
+    // (str::replace, with replace_text's CHECK_FOR_INTERRUPTS.)
+    let (st, to) = (s(&a[0]), s(&a[2]));
+    let (mut out, mut last) = (String::with_capacity(st.len()), 0);
+    for (i, m) in st.match_indices(from) {
+        c.exec.check()?;
+        out.push_str(&st[last..i]);
+        out.push_str(to);
+        last = i + m.len();
+    }
+    out.push_str(&st[last..]);
+    Ok(text(out))
 }
 fn repeat(a: &[Value], _: &FnCtx) -> Result<Value> {
     let n = int_arg(&a[1]).max(0) as usize;
@@ -432,7 +442,8 @@ fn string_to_array(a: &[Value], c: &FnCtx) -> Result<Value> {
     } else if let Some(coll) = nd {
         coll.split(st, s(&a[1])).into_iter().map(text).collect()
     } else {
-        st.split(s(&a[1])).map(text).collect()
+        // (split_text's CHECK_FOR_INTERRUPTS.)
+        st.split(s(&a[1])).map(|x| c.exec.check().map(|()| text(x))).collect::<Result<_>>()?
     };
     let items = items
         .into_iter()
@@ -1442,7 +1453,7 @@ fn op_not_re_ci_body<const C: bool>(a: &[Value], c: &FnCtx) -> Result<Value> {
 fn rx_scope<T>(c: &FnCtx, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let i = rx::Interrupts {
         cancel: Some(c.exec.txn.borrow().cancel.clone()),
-        deadline: c.exec.deadline,
+        deadline: c.exec.deadline(),
     };
     rx::with_interrupts(i, f)
 }

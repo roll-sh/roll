@@ -185,6 +185,7 @@ pub trait Node {
     fn skip_rows(&mut self, n: u64, ctx: &ExecCtx) -> Result<u64> {
         let mut k = 0;
         while k < n && self.next(ctx)?.is_some() {
+            ctx.check()?;
             k += 1;
         }
         Ok(k)
@@ -733,7 +734,7 @@ pub struct ExecCtx<'a> {
     stmt_time: i64,
     /// Rows processed by the statement (the command tag's count).
     pub processed: Cell<u64>,
-    pub deadline: Option<Instant>,
+    deadline: Option<Instant>,
     /// Notices raised and not yet sent (shared with `LIVE_NOTICES`, which a lock wait
     /// sends them from).
     pub notices: Rc<RefCell<Vec<Error>>>,
@@ -1953,20 +1954,64 @@ impl<'a> ExecCtx<'a> {
         self.check_now()
     }
 
+    /// `check` where a plan starts for an outer row, a rescan of it too, or a statement within
+    /// a running one: it counts as 16 rows. (A sub-plan that gives no row, and reads few, went
+    /// from start to start with no node of it reaching `check`, for as long as the outer rows
+    /// lasted; one of them may be thousands of times a row's work.)
+    #[inline]
+    pub(crate) fn check_start(&self) -> Result<()> {
+        let t = self.ticks.get();
+        self.ticks.set(t.wrapping_add(16));
+        if t % 256 < 240 {
+            return Ok(());
+        }
+        self.check_now()
+    }
+
     /// `check`'s look at cancellation and the deadline, every 256th call.
     #[cold]
     #[inline(never)]
     pub(crate) fn check_now(&self) -> Result<()> {
-        self.txn.borrow().check_cancel()?;
-        if let Some(d) = self.deadline
-            && Instant::now() > d
-        {
-            return Err(Error::new(
-                code::QUERY_CANCELED,
-                "canceling statement due to statement timeout",
-            ));
+        // (Borrowed for a write: what writes looks for itself, `watch`.)
+        if let Ok(txn) = self.txn.try_borrow() {
+            txn.check_cancel()?;
         }
-        Ok(())
+        timed_out(self.deadline())
+    }
+
+    /// When statement_timeout ends the statement (None: never, or it has fired and was caught).
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline.filter(|d| self.sess.caught_timeout.get() != Some(*d))
+    }
+
+    /// A handler caught a cancel or a timeout: it is over, and what the handler does runs on. False: the
+    /// session is to end (pg_terminate_backend), which nothing catches.
+    pub(crate) fn cancel_caught(&self) -> bool {
+        let mut txn = self.txn.borrow_mut();
+        txn.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        if self.sess.cluster.terminated(self.sess.pid) {
+            txn.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            return false;
+        }
+        if self.deadline.is_some_and(|d| Instant::now() > d) {
+            self.sess.caught_timeout.set(self.deadline);
+            txn.deadline = None;
+        }
+        true
+    }
+
+    /// `check_now` for a loop that holds the transaction borrowed for its writes: the look, apart
+    /// from the context.
+    pub(crate) fn watch(&self) -> impl Fn() -> Result<()> + use<> {
+        let (cancel, txn_deadline) = {
+            let txn = self.txn.borrow();
+            (txn.cancel.clone(), txn.txn_deadline)
+        };
+        let deadline = self.deadline();
+        move || {
+            crate::txn::TxnState::cancelled(&cancel, txn_deadline)?;
+            timed_out(deadline)
+        }
     }
 
     pub fn param(&self, i: usize) -> Result<Value> {
@@ -2260,6 +2305,13 @@ impl<'a> ExecCtx<'a> {
         self.est_error.borrow_mut().get_or_insert_with(e);
     }
 
+    /// Whether the planning is over: a cancel or a timeout met on the way is kept (`fail_estimate`), and whoever
+    /// plans on only tries what fails again (it took ten times as long as the planning would have). A user's
+    /// function that raises such an error for an estimate is none: what is left unplanned would be run.
+    pub(crate) fn planning_ended(&self) -> bool {
+        self.est_error.borrow().as_ref().is_some_and(|e| e.code.starts_with("57") || e.code == code::TRANSACTION_TIMEOUT) && self.check_now().is_err()
+    }
+
     /// The error a user function's call raised while the planner ran it for an estimate
     /// (`estimate_call`), taken: the statement's planning fails with it.
     pub fn take_estimate_error(&self) -> Option<Error> {
@@ -2306,6 +2358,8 @@ impl<'a> ExecCtx<'a> {
         }) else {
             return collect(&s.plan, self, limit);
         };
+        // (Counted here: `collect` counts its own.)
+        self.check_start()?;
         let kept = self.subplans().trees.remove(&s.id);
         let rescanned = match kept {
             Some(mut k) if Arc::ptr_eq(&k.plan, &s.plan) && Rc::ptr_eq(&k.snap, &snap) => k.node.rescan(self)?.then_some(k.node),
@@ -2351,6 +2405,7 @@ impl<'a> ExecCtx<'a> {
             let mut set = std::collections::HashSet::with_capacity(rows.len());
             let mut null = false;
             for r in rows.iter() {
+                self.check()?;
                 match r.first() {
                     Some(Value::Null) | None => null = true,
                     Some(v) => {
@@ -2659,17 +2714,28 @@ pub fn rows_collected_for_test() -> usize {
     COLLECTED.with(|n| n.get())
 }
 
+/// statement_timeout's error past its end.
+fn timed_out(deadline: Option<Instant>) -> Result<()> {
+    match deadline {
+        Some(d) if Instant::now() > d => Err(Error::new(code::QUERY_CANCELED, "canceling statement due to statement timeout")),
+        _ => Ok(()),
+    }
+}
+
 /// Run a plan to completion (as a statement of its own when none runs in `ctx`).
 pub fn collect(plan: &Arc<Plan>, ctx: &ExecCtx, limit: Option<usize>) -> Result<Vec<Row>> {
     let run = || ctx.statement(|| {
         let mut node = nodes::open_bounded(plan, limit, ctx)?;
         let mut out = Vec::new();
         while let Some(r) = node.next(ctx)? {
+            ctx.check()?;
             out.push(r);
             if limit.is_some_and(|l| out.len() >= l) {
                 // A data-modifying query runs to completion all the same.
                 if plan.modifies() {
-                    while node.next(ctx)?.is_some() {}
+                    while node.next(ctx)?.is_some() {
+                        ctx.check()?;
+                    }
                 }
                 break;
             }
@@ -2702,7 +2768,9 @@ pub fn for_rows(plan: &Arc<Plan>, ctx: &ExecCtx, f: impl FnOnce(&mut BoxNode) ->
 pub fn run_discard(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<()> {
     let run = || ctx.statement(|| {
         let mut node = nodes::open_bounded(plan, None, ctx)?;
-        while node.next(ctx)?.is_some() {}
+        while node.next(ctx)?.is_some() {
+            ctx.check()?;
+        }
         Ok(())
     });
     if let crate::sql::plan::Plan::Context { frame, .. } = plan.as_ref() {
@@ -2723,6 +2791,7 @@ pub fn collect_kept(plan: &Arc<Plan>, kept: Option<BoxNode>, ctx: &ExecCtx) -> R
         let mut node = reopen(plan, kept, ctx)?;
         let mut out = Vec::new();
         while let Some(r) = node.next(ctx)? {
+            ctx.check()?;
             out.push(r);
         }
         Ok((out, keep(node, ctx)))
@@ -2734,6 +2803,7 @@ pub fn run_each_kept(plan: &Arc<Plan>, kept: Option<BoxNode>, ctx: &ExecCtx, mut
     ctx.temp_cleanup.run(|| ctx.statement(|| {
         let mut node = reopen(plan, kept, ctx)?;
         while let Some(r) = node.next(ctx)? {
+            ctx.check()?;
             f(r)?;
         }
         Ok(keep(node, ctx))
@@ -2750,6 +2820,7 @@ pub fn run_each_kept_picked(plan: &Arc<Plan>, kept: Option<BoxNode>, ctx: &ExecC
         // directly.)
         if node.each_picked(&mut f, ctx)?.is_none() {
             while let Some(r) = node.next(ctx)? {
+                ctx.check()?;
                 f(Stored::Row(r))?;
             }
         }
@@ -2777,6 +2848,7 @@ pub fn collect_need(plan: &Arc<Plan>, need: Option<Vec<bool>>, ctx: &ExecCtx, mu
         node.read_whole(ctx);
         let mut out = Vec::new();
         while let Some(r) = node.next(ctx)? {
+            ctx.check()?;
             out.push(f(r));
         }
         Ok(out)
@@ -2789,6 +2861,7 @@ pub fn run_each(plan: &Arc<Plan>, ctx: &ExecCtx, mut f: impl FnMut(Row) -> Resul
     ctx.temp_cleanup.run(|| ctx.statement(|| {
         let mut node = nodes::open(plan, ctx)?;
         while let Some(r) = node.next(ctx)? {
+            ctx.check()?;
             f(r)?;
         }
         Ok(())
@@ -2804,6 +2877,7 @@ pub fn run_each_stored(plan: &Arc<Plan>, ctx: &ExecCtx, f: &mut dyn FnMut(Stored
             return Ok(());
         }
         while let Some(r) = node.next(ctx)? {
+            ctx.check()?;
             f(Stored::Row(r))?;
         }
         Ok(())
@@ -2827,6 +2901,7 @@ impl ExecCtx<'_> {
     /// its caller's), so it sees what earlier commands wrote and nothing it writes itself.
     /// Within a statement already running in this context, `f` just runs.
     pub fn statement<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check_start()?;
         if self.snap.borrow().is_some() {
             return f();
         }

@@ -7,7 +7,8 @@
 //! sort runs from the rows as they were, comparing their bytes (the same comparisons'
 //! outcomes as comparing the values: the same order).
 
-use super::Row;
+use super::{ExecCtx, Row};
+use crate::error::Result;
 use crate::sql::plan::SortKey;
 use crate::types::Value;
 use std::cmp::Ordering;
@@ -490,64 +491,90 @@ impl Packer {
 /// The order of items by their packed keys `k` (`Packer::key`'s numbers), as `order_with`
 /// gives it: sorted, items of one key in PostgreSQL's sort's order where they differ
 /// (`same`: two items are the same in every way).
-pub(super) fn order_keys(k: Vec<u128>, same: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+pub(super) fn order_keys(k: Vec<u128>, same: impl Fn(usize, usize) -> bool, ctx: &ExecCtx) -> Result<Vec<usize>> {
     // A stored int4 and its NULL marker use at most 40 bits. Put
     // the position in the low bits so the sort moves one word per
     // item and orders equal keys just as sorting (key, position) does.
     const SLOTS: usize = 1 << 24;
     if k.len() > SLOTS || k.iter().any(|&x| x >= 1 << 40) {
-        return order_packed(k, same, None);
+        return order_packed(k, same, None, ctx);
     }
     let mut pairs: Vec<u64> = k.iter().enumerate().map(|(i, &x)| ((x as u64) << 24) | i as u64).collect();
-    pairs.sort_unstable();
+    sort_parts(&mut pairs, &Ord::cmp, ctx)?;
     let pos = |p: u64| (p as usize) & (SLOTS - 1);
     if pairs.windows(2).any(|p| p[0] >> 24 == p[1] >> 24 && !same(pos(p[0]), pos(p[1]))) {
         drop(pairs);
-        return order_ties(&k, None);
+        return order_ties(&k, None, ctx);
     }
-    pairs.into_iter().map(pos).collect()
+    Ok(pairs.into_iter().map(pos).collect())
+}
+
+/// `v.sort_unstable_by(by)`, which nothing can stop on its way: a long one sorts runs, then merges them two by
+/// two (`sort_by` finds the two in what it is given), with a look at the statement's cancel and timeouts before each. It
+/// compares about as often as one sort. (Equal items may lie otherwise than in one sort: `by` tells all apart whose
+/// order is seen.)
+fn sort_parts<T>(v: &mut [T], by: &impl Fn(&T, &T) -> Ordering, ctx: &ExecCtx) -> Result<()> {
+    const RUN: usize = 1 << 19;
+    if v.len() <= RUN {
+        v.sort_unstable_by(by);
+        return Ok(());
+    }
+    for run in v.chunks_mut(RUN) {
+        ctx.check_now()?;
+        run.sort_unstable_by(by);
+    }
+    let mut width = RUN;
+    while width < v.len() {
+        for two in v.chunks_mut(2 * width).filter(|t| t.len() > width) {
+            ctx.check_now()?;
+            two.sort_by(by);
+        }
+        width *= 2;
+    }
+    Ok(())
 }
 
 /// `order_with`'s sort and tie check over items' packed keys `k` (numbers ordering as the
 /// items' encoded bytes: `pack`), the item's index beside each: Rust's sort of the pairs,
 /// no bytes reached through an index for a comparison. As the bytes' path below.
-fn order_packed<K: Ord + Copy>(k: Vec<K>, same: impl Fn(usize, usize) -> bool, bound: Option<usize>) -> Vec<usize> {
+fn order_packed<K: Ord + Copy>(k: Vec<K>, same: impl Fn(usize, usize) -> bool, bound: Option<usize>, ctx: &ExecCtx) -> Result<Vec<usize>> {
     let n = k.len();
     let mut pairs: Vec<(K, u32)> = k.iter().copied().zip(0..n as u32).collect();
     let want = match bound {
         Some(b) if b < n => {
             if b == 0 {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             pairs.select_nth_unstable(b);
             // (A tie across the cut: which of the tied rows are kept can be seen.)
             let cut = pairs[b].0;
             pairs.truncate(b);
-            pairs.sort_unstable();
+            sort_parts(&mut pairs, &Ord::cmp, ctx)?;
             if pairs[b - 1].0 == cut { None } else { Some(b) }
         }
         _ => {
-            pairs.sort_unstable();
+            sort_parts(&mut pairs, &Ord::cmp, ctx)?;
             Some(n)
         }
     };
     if let Some(want) = want
         && !pairs[..want].windows(2).any(|w| w[0].0 == w[1].0 && !same(w[0].1 as usize, w[1].1 as usize))
     {
-        return pairs.into_iter().map(|p| p.1 as usize).collect();
+        return Ok(pairs.into_iter().map(|p| p.1 as usize).collect());
     }
     drop(pairs);
-    order_ties(&k, bound)
+    order_ties(&k, bound, ctx)
 }
 
 /// Rows with equal keys that differ. Run PostgreSQL's sort from the
 /// original row order, comparing packed keys as the values compare.
-fn order_ties<K: Ord>(k: &[K], bound: Option<usize>) -> Vec<usize> {
+fn order_ties<K: Ord>(k: &[K], bound: Option<usize>, ctx: &ExecCtx) -> Result<Vec<usize>> {
     let n = k.len();
     let mut f = |a: &u32, b: &u32| Ok(k[*a as usize].cmp(&k[*b as usize]));
-    let mut cmp = super::pgsort::Cmp::new(&mut f);
+    let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
     let sorted = super::pgsort::tuplesort((0..n as u32).collect(), bound, &mut cmp);
-    sorted.into_iter().map(|i| i as usize).collect()
+    cmp.err.map_or(Ok(()), Err)?;
+    Ok(sorted.into_iter().map(|i| i as usize).collect())
 }
 
 /// Two values the same in every way (not just comparing equal: 1.0 and 1.00 differ).
@@ -586,8 +613,9 @@ pub fn order<'a>(
     key: impl Fn(usize, usize) -> &'a Value,
     row: impl Fn(usize) -> &'a [Value],
     bound: Option<usize>,
-) -> Option<Vec<usize>> {
-    order_with(n, keys, key, |a, b| same_row(row(a), row(b)), bound)
+    ctx: &ExecCtx,
+) -> Result<Option<Vec<usize>>> {
+    order_with(n, keys, key, |a, b| same_row(row(a), row(b)), bound, ctx)
 }
 
 /// The bytes of a single text column are the entire row, so ties
@@ -599,7 +627,8 @@ pub(super) fn text_datums<'a>(
     desc: bool,
     nulls_first: bool,
     text: impl Fn(usize) -> Option<&'a [u8]>,
-) -> Vec<usize> {
+    ctx: &ExecCtx,
+) -> Result<Vec<usize>> {
     let mut keys = Vec::with_capacity(n);
     let mut nulls = Vec::new();
     for i in 0..n {
@@ -617,7 +646,7 @@ pub(super) fn text_datums<'a>(
         };
         keys.push((u64::from_be_bytes(prefix), i));
     }
-    keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| text(a.1).cmp(&text(b.1))));
+    sort_parts(&mut keys, &|a: &(u64, usize), b: &(u64, usize)| a.0.cmp(&b.0).then_with(|| text(a.1).cmp(&text(b.1))), ctx)?;
     if desc {
         keys.reverse();
     }
@@ -627,7 +656,7 @@ pub(super) fn text_datums<'a>(
     }
     order.extend(keys.into_iter().map(|(_, i)| i));
     order.append(&mut nulls);
-    order
+    Ok(order)
 }
 
 /// `order`, with `same(i, j)` telling whether items i and j are the same in every way (so
@@ -638,13 +667,14 @@ pub fn order_with<'a>(
     key: impl Fn(usize, usize) -> &'a Value,
     same: impl Fn(usize, usize) -> bool,
     bound: Option<usize>,
-) -> Option<Vec<usize>> {
+    ctx: &ExecCtx,
+) -> Result<Option<Vec<usize>>> {
     // (A bpchar key's values encoded without trailing spaces: a copy of its own, the usual one
     // as it was.)
     if keys.iter().any(|k| k.expr.is_bpchar()) {
-        return order_bpchar(n, keys, key, same, bound);
+        return order_bpchar(n, keys, key, same, bound, ctx);
     }
-    order_as::<false>(n, keys, key, same, bound)
+    order_as::<false>(n, keys, key, same, bound, ctx)
 }
 
 /// `order_with` where a key is of type bpchar (a char(n)'s sort is no rare one: not cold).
@@ -655,8 +685,9 @@ fn order_bpchar<'a>(
     key: impl Fn(usize, usize) -> &'a Value,
     same: impl Fn(usize, usize) -> bool,
     bound: Option<usize>,
-) -> Option<Vec<usize>> {
-    order_as::<true>(n, keys, key, same, bound)
+    ctx: &ExecCtx,
+) -> Result<Option<Vec<usize>>> {
+    order_as::<true>(n, keys, key, same, bound, ctx)
 }
 
 /// `order_with`; `BPCHAR`: some key is of type bpchar (`encode_bpchar` for its values).
@@ -667,9 +698,10 @@ fn order_as<'a, const BPCHAR: bool>(
     key: impl Fn(usize, usize) -> &'a Value,
     same: impl Fn(usize, usize) -> bool,
     bound: Option<usize>,
-) -> Option<Vec<usize>> {
+    ctx: &ExecCtx,
+) -> Result<Option<Vec<usize>>> {
     if n < 2 || n > u32::MAX as usize || keys.is_empty() || keys.iter().any(|k| k.using.is_some()) {
-        return None;
+        return Ok(None);
     }
     // Every key's non-NULL values of one class that encodes; where the class is of fixed
     // widths, its values' widest (`fixed`: None once a key's isn't), and whether it has NULLs.
@@ -683,9 +715,9 @@ fn order_as<'a, const BPCHAR: bool>(
                 nulls = true;
                 continue;
             }
-            let vc = class(v)?;
+            let Some(vc) = class(v) else { return Ok(None) };
             if c.is_some_and(|c| c != vc) {
-                return None;
+                return Ok(None);
             }
             c = Some(vc);
         }
@@ -712,10 +744,10 @@ fn order_as<'a, const BPCHAR: bool>(
     // through their indexes.)
     if let Some((fields, total)) = fixed.as_deref().and_then(packing) {
         let packed = |i: usize| pack(i, keys, &fields, &key);
-        return Some(match total <= 8 {
-            true => order_packed((0..n).map(|i| packed(i) as u64).collect(), same, bound),
-            false => order_packed((0..n).map(packed).collect::<Vec<u128>>(), same, bound),
-        });
+        return Ok(Some(match total <= 8 {
+            true => order_packed((0..n).map(|i| packed(i) as u64).collect(), same, bound, ctx)?,
+            false => order_packed((0..n).map(packed).collect::<Vec<u128>>(), same, bound, ctx)?,
+        }));
     }
     let mut buf: Vec<u8> = Vec::with_capacity(n * 10 * keys.len());
     let mut ends: Vec<usize> = Vec::with_capacity(n);
@@ -739,17 +771,17 @@ fn order_as<'a, const BPCHAR: bool>(
     let want = match bound {
         Some(b) if b < n => {
             if b == 0 {
-                return Some(Vec::new());
+                return Ok(Some(Vec::new()));
             }
             idx.select_nth_unstable_by(b, by);
             // (A tie across the cut: which of the tied rows are kept can be seen.)
             let cut = idx[b];
             idx.truncate(b);
-            idx.sort_unstable_by(by);
+            sort_parts(&mut idx, &by, ctx)?;
             if bytes(idx[b - 1]) == bytes(cut) { None } else { Some(b) }
         }
         _ => {
-            idx.sort_unstable_by(by);
+            sort_parts(&mut idx, &by, ctx)?;
             Some(n)
         }
     };
@@ -761,14 +793,15 @@ fn order_as<'a, const BPCHAR: bool>(
     if let Some(want) = want
         && !ties(&idx, want)
     {
-        return Some(idx.into_iter().map(|i| i as usize).collect());
+        return Ok(Some(idx.into_iter().map(|i| i as usize).collect()));
     }
     // Rows with equal keys that differ: Postgres's sort, from the rows' order, comparing
     // their bytes.
     let mut f = |a: &u32, b: &u32| Ok(bytes(*a).cmp(bytes(*b)));
-    let mut cmp = super::pgsort::Cmp::new(&mut f);
+    let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
     let sorted = super::pgsort::tuplesort((0..n as u32).collect(), bound, &mut cmp);
-    Some(sorted.into_iter().map(|i| i as usize).collect())
+    cmp.err.map_or(Ok(()), Err)?;
+    Ok(Some(sorted.into_iter().map(|i| i as usize).collect()))
 }
 
 /// `rows` put in `order` (a permutation, or its first places).
@@ -780,6 +813,7 @@ pub fn permute(rows: Vec<Row>, order: &[usize]) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::storedrow::tests::with_ctx;
 
     /// `compare_values` without a USING operator.
     fn compare(a: &Value, b: &Value, desc: bool, nulls_first: bool) -> Ordering {
@@ -800,19 +834,21 @@ mod tests {
 
     #[test]
     fn text_prefixes_break_ties_with_the_full_value() {
-        let rows: Vec<Row> = ["12345678b", "é", "12345678", "12345678a", "", "12345678b", "1234567", "1234567é"]
-            .into_iter().map(|s| vec![Value::text(s)]).chain([vec![Value::Null]]).collect();
-        for desc in [false, true] {
-            for nulls_first in [false, true] {
-                let order = text_datums(rows.len(), desc, nulls_first, |i| match &rows[i][0] {
-                    Value::Text(s) => Some(s.as_bytes()),
-                    _ => None,
-                });
-                let mut expected = rows.clone();
-                expected.sort_by(|x, y| compare(&x[0], &y[0], desc, nulls_first));
-                assert_eq!(permute(rows.clone(), &order), expected);
+        with_ctx(|ctx| {
+            let rows: Vec<Row> = ["12345678b", "é", "12345678", "12345678a", "", "12345678b", "1234567", "1234567é"]
+                .into_iter().map(|s| vec![Value::text(s)]).chain([vec![Value::Null]]).collect();
+            for desc in [false, true] {
+                for nulls_first in [false, true] {
+                    let order = text_datums(rows.len(), desc, nulls_first, |i| match &rows[i][0] {
+                        Value::Text(s) => Some(s.as_bytes()),
+                        _ => None,
+                    }, ctx).unwrap();
+                    let mut expected = rows.clone();
+                    expected.sort_by(|x, y| compare(&x[0], &y[0], desc, nulls_first));
+                    assert_eq!(permute(rows.clone(), &order), expected);
+                }
             }
-        }
+        });
     }
 
     /// A numeric's packed key (`numeric_bits`, through `Packer::key_numeric` where
@@ -1020,53 +1056,84 @@ mod tests {
 
     #[test]
     fn stored_positions_preserve_wide_keys_and_visible_ties() {
-        for high in [(1u128 << 40) - 1, 1 << 40, u128::MAX] {
-            let keys: Vec<u128> = (0..4096).map(|i| if i % 11 == 0 { high } else { i % 17 }).collect();
-            for identical in [true, false] {
-                let got = order_keys(keys.clone(), |_, _| identical);
-                assert_eq!(got, order_packed(keys.clone(), |_, _| identical, None));
+        with_ctx(|ctx| {
+            for high in [(1u128 << 40) - 1, 1 << 40, u128::MAX] {
+                let keys: Vec<u128> = (0..4096).map(|i| if i % 11 == 0 { high } else { i % 17 }).collect();
+                for identical in [true, false] {
+                    let got = order_keys(keys.clone(), |_, _| identical, ctx).unwrap();
+                    assert_eq!(got, order_packed(keys.clone(), |_, _| identical, None, ctx).unwrap());
+                }
             }
-        }
+        });
     }
 
     #[test]
     fn ties_between_different_rows_are_left_to_postgres_order() {
-        let key = |desc| SortKey {
-            expr: crate::sql::expr::Expr::Col(0, crate::types::DataType::Int4),
-            desc,
-            nulls_first: false,
-            using: None,
-        };
-        let rows: Vec<Row> = vec![
-            vec![Value::Int4(2), Value::text("x")],
-            vec![Value::Int4(1), Value::text("y")],
-            vec![Value::Int4(2), Value::text("x")],
-        ];
-        // Equal keys, the same rows: sorted here.
-        let o = order(3, &[key(false)], |i, _| &rows[i][0], |i| &rows[i], None).unwrap();
-        assert_eq!(o[0], 1);
-        // Equal keys, different rows: Postgres's order (its sort over the bytes, which is
-        // its sort over the values).
-        let mut rows2 = rows.clone();
-        rows2[2][1] = Value::text("z");
-        let pg = |keys: &[SortKey], rows: &[Row], bound: Option<usize>| -> Vec<usize> {
-            let mut f = |a: &usize, b: &usize| {
-                let k = &keys[0];
-                let o = rows[*a][0].cmp_total(&rows[*b][0]);
-                Ok(if k.desc { o.reverse() } else { o })
+        with_ctx(|ctx| {
+            let key = |desc| SortKey {
+                expr: crate::sql::expr::Expr::Col(0, crate::types::DataType::Int4),
+                desc,
+                nulls_first: false,
+                using: None,
             };
-            let mut c = super::super::pgsort::Cmp::new(&mut f);
-            super::super::pgsort::tuplesort((0..rows.len()).collect(), bound, &mut c)
-        };
-        for (desc, bound) in [(false, None), (true, Some(1)), (true, Some(2)), (false, Some(2))] {
-            let k = [key(desc)];
-            assert_eq!(
-                order(3, &k, |i, _| &rows2[i][0], |i| &rows2[i], bound).unwrap(),
-                pg(&k, &rows2, bound),
-                "desc={desc} bound={bound:?}"
-            );
-        }
-        let o = order(3, &[key(false)], |i, _| &rows2[i][0], |i| &rows2[i], Some(1)).unwrap();
-        assert_eq!(o, vec![1]);
+            let rows: Vec<Row> = vec![
+                vec![Value::Int4(2), Value::text("x")],
+                vec![Value::Int4(1), Value::text("y")],
+                vec![Value::Int4(2), Value::text("x")],
+            ];
+            // Equal keys, the same rows: sorted here.
+            let o = order(3, &[key(false)], |i, _| &rows[i][0], |i| &rows[i], None, ctx).unwrap().unwrap();
+            assert_eq!(o[0], 1);
+            // Equal keys, different rows: Postgres's order (its sort over the bytes, which is
+            // its sort over the values).
+            let mut rows2 = rows.clone();
+            rows2[2][1] = Value::text("z");
+            let pg = |keys: &[SortKey], rows: &[Row], bound: Option<usize>| -> Vec<usize> {
+                let mut f = |a: &usize, b: &usize| {
+                    let k = &keys[0];
+                    let o = rows[*a][0].cmp_total(&rows[*b][0]);
+                    Ok(if k.desc { o.reverse() } else { o })
+                };
+                let mut c = super::super::pgsort::Cmp::new(&mut f);
+                super::super::pgsort::tuplesort((0..rows.len()).collect(), bound, &mut c)
+            };
+            for (desc, bound) in [(false, None), (true, Some(1)), (true, Some(2)), (false, Some(2))] {
+                let k = [key(desc)];
+                assert_eq!(
+                    order(3, &k, |i, _| &rows2[i][0], |i| &rows2[i], bound, ctx).unwrap().unwrap(),
+                    pg(&k, &rows2, bound),
+                    "desc={desc} bound={bound:?}"
+                );
+            }
+            let o = order(3, &[key(false)], |i, _| &rows2[i][0], |i| &rows2[i], Some(1), ctx).unwrap().unwrap();
+            assert_eq!(o, vec![1]);
+        });
+    }
+
+    /// A sort long enough to be cut in parts gives the order of one sort, and ends when the statement is told to.
+    #[test]
+    fn a_sort_in_parts_is_the_sort_and_ends_when_told() {
+        with_ctx(|ctx| {
+            let n = 2_700_000u32; // (Six runs: a merge of two, and one of what is left over.)
+            let mix = |i: u32| (i.wrapping_mul(2_654_435_761) >> 7) as u128;
+            for keys in [(0..n).map(mix).collect::<Vec<_>>(), (0..n).map(|i| mix(i % 5)).collect(), (0..n).map(|i| (n - i) as u128).collect()] {
+                let mut want: Vec<usize> = (0..n as usize).collect();
+                want.sort_by_key(|&i| keys[i]);
+                assert!(order_keys(keys, |_, _| true, ctx).unwrap() == want);
+            }
+            let keys: Vec<u128> = (0..n).map(mix).collect();
+            let rows: Vec<u32> = (0..n).collect();
+            ctx.txn.borrow().cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(order_keys(keys.clone(), |_, _| true, ctx).is_err());
+            let mut asked = 0u64;
+            let mut f = |a: &u32, b: &u32| {
+                asked += 1;
+                Ok(keys[*a as usize].cmp(&keys[*b as usize]))
+            };
+            let mut cmp = crate::exec::pgsort::Cmp::new(&mut f).stops(ctx);
+            crate::exec::pgsort::tuplesort(rows, None, &mut cmp);
+            assert!(cmp.err.is_some());
+            assert!(asked < 10_000, "{asked} comparisons after the cancel");
+        });
     }
 }

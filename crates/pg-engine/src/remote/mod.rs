@@ -35,7 +35,7 @@ pub fn interrupts<'a>(ctx: &'a ExecCtx<'_>) -> impl Fn() -> Result<()> + 'a {
         if let Ok(t) = ctx.txn.try_borrow() {
             t.check_cancel()?;
         }
-        if let Some(d) = ctx.deadline
+        if let Some(d) = ctx.deadline()
             && std::time::Instant::now() > d
         {
             return Err(Error::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"));

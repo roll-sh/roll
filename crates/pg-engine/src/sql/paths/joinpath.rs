@@ -730,6 +730,9 @@ fn cheapest_of(list: &[Rc<JP>], startup: bool) -> Option<&Rc<JP>> {
     best
 }
 
+/// What leaves a search that a cancel has ended (`Search::make_join_rel`, caught in `Search::run`).
+struct Ended;
+
 struct Search<'s, 'c, 'a> {
     pl: &'s Planner<'c, 'a>,
     g: JoinGucs,
@@ -807,6 +810,8 @@ struct Search<'s, 'c, 'a> {
     /// selectivity as an inner join's (`clause_sel`; RestrictInfo's norm_selec). Empty
     /// outside `run`.
     memo: SearchMemo,
+    /// A cancel has ended the search (`make_join_rel`).
+    ended: bool,
     /// `rels` by their relation sets (`rel_index`).
     rel_map: hashbrown::HashMap<u32, usize>,
     /// The genetic optimizer is making the join relations (`geqo`): a class's clause is
@@ -4654,8 +4659,17 @@ impl Search<'_, '_, '_> {
         a & self.direct_lateral_relids(b) != 0 || b & self.direct_lateral_relids(a) != 0
     }
 
-    /// make_join_rel.
+    /// make_join_rel. (It looks for a cancel itself: the genetic optimizer comes here without `join_search`'s looks.
+    /// Nothing is joined then, and the planning fails with what `go_on` kept. `join_search` ends there; who comes a
+    /// second time is the genetic optimizer, which would try its failing orders to the last, for minutes: it is left,
+    /// to `run`.)
     fn make_join_rel(&mut self, r1: usize, r2: usize) {
+        if self.go_on().is_none() {
+            if std::mem::replace(&mut self.ended, true) {
+                std::panic::resume_unwind(Box::new(Ended));
+            }
+            return;
+        }
         let (mut r1, mut r2) = (r1, r2);
         let mut unique_only = false;
         let jt = if self.general {
@@ -7005,7 +7019,10 @@ impl Search<'_, '_, '_> {
     /// standard_join_search's levels (join_search_one_level).
     fn run(&mut self) -> Option<(JP, bool)> {
         self.memo.set(true);
-        let r = self.search();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.search())).unwrap_or_else(|p| match p.is::<Ended>() {
+            true => None,
+            false => std::panic::resume_unwind(p),
+        });
         self.memo.set(false);
         r
     }
@@ -9859,7 +9876,7 @@ impl Planner<'_, '_> {
         order: Option<&Order>,
         sort_exprs: &[Expr],
     ) -> Option<bool> {
-        if !matches!(&*p, Plan::Join { .. }) {
+        if !matches!(&*p, Plan::Join { .. }) || self.ctx.planning_ended() {
             return None;
         }
         // A subquery's computed outputs that need no PlaceHolderVar are evaluated above
@@ -10253,6 +10270,7 @@ impl Planner<'_, '_> {
             cur_sj: None,
             reduced_semi_classes: false,
             memo: SearchMemo::default(),
+            ended: false,
             rel_map: Default::default(),
             in_geqo: false,
             lateral_supplied: Default::default(),

@@ -3662,6 +3662,9 @@ impl<'c, 'a> Interp<'c, 'a> {
         else {
             return Err(e);
         };
+        if e.code == code::QUERY_CANCELED && !self.cx().cancel_caught() {
+            return Err(e);
+        }
         // Caught: its CONTEXT is where it was raised (as RAISE; rethrows it).
         let e = e.in_frames(&self.cx().sess.frames.borrow());
         let ns = self.scope.len();

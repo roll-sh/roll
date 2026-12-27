@@ -2880,6 +2880,7 @@ pub fn finish(call: &AggCall, mut st: AggState, ctx: &ExecCtx) -> Result<Value> 
                     && call.args.iter().all(|a| call.order_by.iter().any(|k| k.expr.same_as(a)));
                 let mut prev: Option<Vec<Value>> = None;
                 while let Some(mut r) = rows.next(ctx)? {
+                    ctx.check()?;
                     let keys: Vec<Value> = if runs { kcols.iter().map(|&c| r[c].clone()).collect() } else { Vec::new() };
                     r.truncate(n);
                     match &mut distinct {
@@ -2967,7 +2968,7 @@ fn finish_rows(call: &AggCall, st: &mut AggState, mut buf: Vec<(Vec<Value>, Vec<
             Some(k) => super::nodes::compare_values(&a.0[0], &b.0[0], k, ctx),
             None => Ok(a.0[0].cmp_total(&b.0[0])),
         };
-        let mut cmp = super::pgsort::Cmp::new(&mut f);
+        let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
         super::pgsort::pg_qsort(&mut buf, &mut cmp);
         if let Some(e) = cmp.err {
             return Err(e);
@@ -2976,7 +2977,7 @@ fn finish_rows(call: &AggCall, st: &mut AggState, mut buf: Vec<(Vec<Value>, Vec<
         let mut f = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| {
             compare_keys(&a.1, &b.1, &call.order_by, ctx)
         };
-        let mut cmp = super::pgsort::Cmp::new(&mut f);
+        let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
         super::pgsort::pg_qsort(&mut buf, &mut cmp);
         if let Some(e) = cmp.err {
             return Err(e);
@@ -2987,8 +2988,9 @@ fn finish_rows(call: &AggCall, st: &mut AggState, mut buf: Vec<(Vec<Value>, Vec<
         let mut d = Distinct::new(&call.args, ctx);
         if call.order_by.is_empty() {
             let mut f = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| Ok(d.cmp(&a.0, &b.0));
-            let mut c = super::pgsort::Cmp::new(&mut f);
+            let mut c = super::pgsort::Cmp::new(&mut f).stops(ctx);
             super::pgsort::pg_qsort(&mut buf, &mut c);
+            c.err.map_or(Ok(()), Err)?;
         }
         for (args, _) in buf {
             d.feed(args, &mut *st.acc, ctx)?;
@@ -3243,7 +3245,7 @@ impl AggNode {
             // Sort node's rows): the quicksort's order below, without `compare_values` for
             // each of its comparisons. No two groups are told the same: with keys that
             // compare equal the quicksort itself runs there, over the bytes.)
-            if let Some(order) = super::fastsort::order_with(n, &sk, |i, k| &keys[i].0[k], |_, _| false, None) {
+            if let Some(order) = super::fastsort::order_with(n, &sk, |i, k| &keys[i].0[k], |_, _| false, None, ctx)? {
                 return Ok(order);
             }
             let mut idx: Vec<usize> = (0..n).collect();
@@ -3256,7 +3258,7 @@ impl AggNode {
                 }
                 Ok(Ordering::Equal)
             };
-            let mut cmp = super::pgsort::Cmp::new(&mut f);
+            let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
             super::pgsort::pg_qsort(&mut idx, &mut cmp);
             if let Some(e) = cmp.err {
                 return Err(e);
@@ -3316,7 +3318,7 @@ impl AggNode {
             // q10's 40,162 groups by (c_custkey, n_name) cost 0.11 G through `compare_values`,
             // 2.5% of the query.)
             let by: Vec<SortKey> = sk.iter().map(|(_, k)| k.clone()).collect();
-            if let Some(order) = super::fastsort::order_with(n, &by, |g, k| &keys[g].0[sk[k].0], |_, _| false, None) {
+            if let Some(order) = super::fastsort::order_with(n, &by, |g, k| &keys[g].0[sk[k].0], |_, _| false, None, ctx)? {
                 return Ok(order);
             }
             let mut f = |a: &usize, b: &usize| -> Result<Ordering> {
@@ -3328,7 +3330,7 @@ impl AggNode {
                 }
                 Ok(Ordering::Equal)
             };
-            let mut cmp = super::pgsort::Cmp::new(&mut f);
+            let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
             super::pgsort::pg_qsort(&mut idx, &mut cmp);
             if let Some(e) = cmp.err {
                 return Err(e);
@@ -4590,7 +4592,7 @@ impl AggNode {
                 }
                 Ok(Ordering::Equal)
             };
-            let mut cmp = super::pgsort::Cmp::new(&mut f);
+            let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
             super::pgsort::pg_qsort(&mut items, &mut cmp);
             if let Some(e) = cmp.err {
                 return Err(e);

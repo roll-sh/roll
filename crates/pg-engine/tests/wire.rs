@@ -4577,6 +4577,166 @@ fn a_join_search_can_be_cancelled() {
     assert_eq!(c.sync(), ["E 57014"]);
     assert!(start.elapsed() < Duration::from_secs(10), "cancelled after {:?}", start.elapsed());
     assert_eq!(c.query("SELECT 1"), ["T ?column?:23/-1", "D 1", "C SELECT 1"]);
+    // The genetic optimizer (geqo, on by default from twelve relations): it looked at nothing. It tries orders
+    // that fail to its last one, so a chain with an outer join and a LATERAL item, few of whose orders are legal, is the long case.
+    for sql in ["CREATE TABLE search_g (id int PRIMARY KEY, a int, b int, c int)", "INSERT INTO search_g SELECT i, i % 7, i % 5, i % 3 FROM generate_series(1, 50) i", "CREATE INDEX ON search_g (a, b); CREATE INDEX ON search_g (b)", "ANALYZE search_g", "RESET geqo"] {
+        c.query(sql);
+    }
+    let (mut from, mut on) = ("search_g r0 LEFT JOIN search_g r1 ON r0.b < r1.c".to_string(), Vec::new());
+    for i in 2..14usize {
+        from += &match i {
+            6 => " CROSS JOIN LATERAL (SELECT * FROM search_g x WHERE x.a = r5.b LIMIT 3) r6".to_string(),
+            _ => format!(" CROSS JOIN search_g r{i}"),
+        };
+        on.push(format!("r{}.{} = r{i}.{}", i - 1, ["a", "b", "c"][i % 3], ["b", "c", "a"][i % 3]));
+    }
+    let chain = format!("SELECT count(*) FROM {from} WHERE {}", on.join(" AND "));
+    let star: Vec<String> = (0..14).map(|i| format!("search_g t{i}")).collect();
+    let same: Vec<String> = (1..14).map(|i| format!("t0.a = t{i}.a")).collect();
+    let star = format!("SELECT count(*) FROM {} WHERE {} AND EXISTS (SELECT 1 FROM search_g y WHERE y.a = t3.a)", star.join(", "), same.join(" AND "));
+    for ms in [100, 170, 300] {
+        c.query(&format!("SET statement_timeout = {ms}"));
+        for sql in [&chain, &star] {
+            let start = Instant::now();
+            assert_eq!(c.query(&format!("EXPLAIN {sql}")), ["E 57014"], "{ms} ms: {sql}");
+            assert!(start.elapsed() < Duration::from_secs(3), "{ms} ms: ended after {:?}: {sql}", start.elapsed());
+        }
+    }
+    c.query("SET statement_timeout = 0");
+    s.engine.shutdown();
+}
+
+/// A sub-select run for each of 10^9 outer rows whose hash join has no outer row. The join builds its table
+/// first, and drops an error of the build when the outer side then is empty (PostgreSQL wouldn't have built
+/// it): it dropped the cancel too, and neither statement_timeout nor a CancelRequest nor
+/// pg_terminate_backend ended the statement. An error of the build itself is still dropped.
+#[test]
+fn a_statement_of_empty_sub_selects_can_be_cancelled() {
+    let s = server(AuthMethod::Trust);
+    let mut c = raw::Raw::connect(&s.addr, "postgres");
+    for sql in [
+        "CREATE TABLE few (id int, a int, b int)",
+        "INSERT INTO few SELECT i, i % 4, i % 3 FROM generate_series(1, 60) i",
+        "ANALYZE few",
+        "SET max_parallel_workers_per_gather = 0; SET enable_nestloop = off; SET enable_mergejoin = off",
+    ] {
+        c.query(sql);
+    }
+    let rows = "generate_series(1, 1000) g, generate_series(1, 1000) h, generate_series(1, 1000) i";
+    let grouped = "SELECT max(x.a + g * 0 + h * 0 + i * 0) AS m FROM few x JOIN few y ON x.a = y.b GROUP BY y.b";
+    let sub = format!("SELECT q.m FROM ({grouped}) q JOIN few z ON q.m = z.id WHERE z.a = 9 AND z.b = h");
+    let long = [
+        format!("SELECT count(*) FROM {rows} WHERE g < ANY ({sub})"),
+        format!("SELECT count(*) FROM {rows} WHERE EXISTS ({sub})"),
+        format!("SELECT count(({sub})) FROM {rows}"),
+    ];
+    let plan = c.query(&format!("EXPLAIN {}", long[0])).join("\n");
+    assert!(plan.contains("Hash Cond: (z.id = q.m)"), "another join than the one meant:\n{plan}");
+    let fails = long[1].replace("1000) g, generate_series(1, 1000) h, generate_series(1, 1000) i", "2) g, generate_series(1, 2) h, generate_series(1, 2) i");
+    let fails = fails.replace("max(x.a", "max(x.a / (x.a - x.a)");
+    assert_eq!(c.query(&fails), ["T count:20/-1", "D 0", "C SELECT 1"], "the build's own error");
+    c.query("SET statement_timeout = '100ms'");
+    for sql in &long {
+        let start = Instant::now();
+        assert_eq!(c.query(sql).last().map(String::as_str), Some("E 57014"), "{sql}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{sql}: ended after {:?}", start.elapsed());
+    }
+    c.query("SET statement_timeout = 0");
+    let start_long = |c: &mut raw::Raw| {
+        c.parse("", &long[0]);
+        c.bind("", "");
+        c.execute("", 0);
+        std::thread::sleep(Duration::from_millis(200));
+        Instant::now()
+    };
+    let start = start_long(&mut c);
+    c.cancel(&s.addr);
+    assert_eq!(c.sync(), ["E 57014"]);
+    assert!(start.elapsed() < Duration::from_secs(5), "cancelled after {:?}", start.elapsed());
+    let mut other = raw::Raw::connect(&s.addr, "postgres");
+    let start = start_long(&mut c);
+    let ended = other.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%z.a = 9%' AND pid <> pg_backend_pid()");
+    assert_eq!(ended.get(1).map(String::as_str), Some("D t"), "{ended:?}");
+    while other.query("SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%z.a = 9%' AND pid <> pg_backend_pid()")[1] != "D 0" {
+        assert!(start.elapsed() < Duration::from_secs(5), "the session went on after pg_terminate_backend");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    s.engine.shutdown();
+}
+
+/// A cancel or a statement_timeout that WHEN query_canceled caught is used up (PostgreSQL 18.6: the timer fires
+/// once): what the handler does runs on, long or short, and the next statement is timed again. transaction_timeout
+/// and pg_terminate_backend still end it, a second cancel too, and WHEN OTHERS doesn't catch a cancel.
+#[test]
+fn a_caught_cancel_is_used_up() {
+    let s = server(AuthMethod::Trust);
+    let mut c = raw::Raw::connect(&s.addr, "postgres");
+    for sql in [
+        "CREATE TABLE lg (a bigint); CREATE TABLE sm AS SELECT i a, i v FROM generate_series(1, 150) i; CREATE TABLE pk (a int PRIMARY KEY); INSERT INTO pk SELECT generate_series(1, 2000)",
+        "ANALYZE",
+        "CREATE FUNCTION vf(x int) RETURNS int LANGUAGE sql VOLATILE AS 'SELECT count(*)::int FROM sm WHERE a < x'",
+        "SET join_collapse_limit = 20; SET from_collapse_limit = 20; SET plan_cache_mode = force_custom_plan",
+    ] {
+        c.query(sql);
+    }
+    let tables: Vec<String> = (1..14).map(|i| format!("pk x{i}")).collect();
+    let on: Vec<String> = (1..13).map(|i| format!("x{i}.a = x{}.a", i + 1)).collect();
+    let handlers = [
+        "INSERT INTO lg SELECT vf(s.a) FROM sm s WHERE s.a <= 8;".to_string(),
+        "UPDATE sm SET v = v + 1; INSERT INTO lg VALUES (1);".to_string(),
+        "INSERT INTO lg SELECT count(*) FROM generate_series(1, 300000); PERFORM pg_sleep(0.2); INSERT INTO lg SELECT count(*) FROM sm s WHERE EXISTS (SELECT 1 FROM sm b WHERE b.a = s.a OFFSET 0);".to_string(),
+        format!("INSERT INTO lg SELECT x1.a FROM {} WHERE {} AND x1.a = 5;", tables.join(", "), on.join(" AND ")),
+    ];
+    let caught = |what: &str, handler: &str| format!("DO $$ BEGIN BEGIN PERFORM {what}; EXCEPTION WHEN query_canceled THEN {handler} END; END $$");
+    let run = |c: &mut raw::Raw, sql: &str| {
+        c.parse("", sql);
+        c.bind("", "");
+        c.execute("", 0);
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    for h in &handlers {
+        for what in ["count(*) FROM generate_series(1, 2000000000) g", "pg_sleep(60)"] {
+            c.query("TRUNCATE lg; SET statement_timeout = '40ms'");
+            assert_eq!(c.query(&caught(what, h)), ["C DO"], "timeout: {h}");
+            c.query("SET statement_timeout = 0");
+            assert_ne!(c.query("SELECT count(*) FROM lg")[1], "D 0", "timeout: {h}");
+            run(&mut c, &caught(what, h));
+            c.cancel(&s.addr);
+            assert!(c.sync().iter().all(|m| !m.starts_with("E ")), "cancel: {h}");
+        }
+    }
+    // Timed again: the next statement, and one that isn't caught by OTHERS.
+    c.query("SET statement_timeout = '40ms'");
+    assert_eq!(c.query("SELECT pg_sleep(60)").last().map(String::as_str), Some("E 57014"));
+    assert_eq!(c.query("DO $$ BEGIN PERFORM pg_sleep(60); EXCEPTION WHEN OTHERS THEN NULL; END $$"), ["E 57014"]);
+    c.query("SET statement_timeout = 0");
+    // A second cancel ends the handler.
+    run(&mut c, &caught("pg_sleep(60)", "PERFORM pg_sleep(61);"));
+    c.cancel(&s.addr);
+    std::thread::sleep(Duration::from_millis(150));
+    let start = Instant::now();
+    c.cancel(&s.addr);
+    assert_eq!(c.sync(), ["E 57014"]);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    // A termination isn't caught, nor is transaction_timeout.
+    let mut other = raw::Raw::connect(&s.addr, "postgres");
+    let there = "FROM pg_stat_activity WHERE query LIKE 'DO %LOOP%' AND pid <> pg_backend_pid()";
+    let endless = "DO $$ BEGIN LOOP BEGIN PERFORM pg_sleep(60); EXCEPTION WHEN query_canceled OR admin_shutdown OR transaction_timeout THEN NULL; END; END LOOP; END $$";
+    for by_timeout in [false, true] {
+        let mut c = raw::Raw::connect(&s.addr, "postgres");
+        if by_timeout {
+            c.query("SET transaction_timeout = '200ms'");
+        }
+        run(&mut c, endless);
+        if !by_timeout {
+            assert_eq!(other.query(&format!("SELECT pg_terminate_backend(pid) {there}"))[1], "D t");
+        }
+        let begin = Instant::now();
+        while other.query(&format!("SELECT count(*) {there}"))[1] != "D 0" {
+            assert!(begin.elapsed() < Duration::from_secs(5), "a handler kept a session that was to end (by transaction_timeout: {by_timeout})");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     s.engine.shutdown();
 }
 

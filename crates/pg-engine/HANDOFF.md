@@ -50049,3 +50049,18 @@ a policy's. `ec_scan_constants` makes one `column = constant` of the equalities 
 - (cand/a368-27b) `merge_self_join` keeps each condition's level through the merge; of two equal ones, whichever way round, the lower one's stays, asked once. A scroll cursor asks the scan's conditions itself (`split_qual`): the scan is none under row
   security then, which checked builds took for a policy gone. Golden `a368_policy_cursors`.
 - NEXT: a condition that carries its level with it, as RestrictInfo.security_level, instead of lists beside the filter. OPEN, speed: under a policy `g = id` 18.6 reaches a row by the index on id, ours reads the table.
+
+## Statements that couldn't be cancelled (agent 372, cand/a372-5, 2026-12-26)
+
+- A hash join builds its table first; when the build fails it asks whether the outer side is empty (18.6 would then not have built it) and dropped the error if so (`outer_empty_or`). It dropped a cancel and a timeout too: a
+  sub-plan without an outer row began anew for each row of the query around it, to its end. No wrong rows: an empty outer side gives none.
+- `ExecCtx::check` looks at every 256th call. Nodes that turn without giving a row call it now (43 loops); `check_start`, where a sub-plan or a statement within one starts, counts as 16.
+- A sort in memory looked at nothing once its rows were read (2 million rows: 3 s and more). `pgsort` asks in each round of 1,000 items and more (`Cmp::stops`), `fastsort::sort_parts` sorts runs of 512 K items with Rust's
+  sort and merges them two by two; the index build asks before and after its sort and in its merge (`ExecCtx::watch`: for who holds the transaction borrowed); `replace` and `string_to_array` ask as 18.6's do.
+- The genetic join search (`geqo`, on by default from twelve relations) looked at nothing: `make_join_rel` does now. And who plans around a search that was ended stops too (`planning_ended`): every other level of the query was planned with
+  searches that failed at once, and their fallbacks took ten times what the whole planning takes (0.7 s for 36 ms).
+- `random-queries/obey.py`: every area's queries and long join searches, told to end after 50 ms by a timeout, a CancelRequest, pg_cancel_backend or pg_terminate_backend; what goes on for a second is written down.
+  `random-queries/steps.py`: single long steps over 2 million rows, ended in each phase of their run (the sorts were found there, not by obey.py).
+- A cancel or a statement_timeout that WHEN query_canceled caught is used up, as in 18.6 (`ExecCtx::cancel_caught`, `deadline()`): it fired again in the handler, which the looks above made short ones feel. pg_terminate_backend isn't caught.
+- Whether a statement hangs depends on where the first look after its timeout falls: one that obeys once proves nothing. Repeat it with a dozen timeouts.
+- OPEN: one call of md5 or of the jsonb input over hundreds of megabytes isn't ended before it is done (3 s for 900 MB); 18.6's isn't either.

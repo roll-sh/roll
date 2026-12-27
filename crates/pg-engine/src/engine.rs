@@ -3762,6 +3762,10 @@ impl Cluster for Engine {
         db.map(|db| crate::exec::pgstat::db_entry(&db))
     }
 
+    fn terminated(&self, pid: i32) -> bool {
+        self.backends.lock().get(&pid).is_some_and(|b| b.terminated.load(Ordering::SeqCst))
+    }
+
     fn other_databases(&self, current: u32, look: &mut dyn FnMut(u32, &str, Option<&Arc<Database>>)) {
         let entries = self.registry.lock().databases.clone();
         // (Not one that a DROP DATABASE didn't finish.)

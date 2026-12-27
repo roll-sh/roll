@@ -5819,6 +5819,9 @@ impl Planner<'_, '_> {
     }
 
     fn walk(&self, p: &mut Plan, needed: &[bool], lim: Option<(f64, f64)>) {
+        if self.ctx.planning_ended() {
+            return;
+        }
         if !matches!(p, Plan::Limit { sorted: true, .. }) {
             return self.walk_node(p, needed, lim);
         }
@@ -8187,6 +8190,10 @@ fn plan_level_ordered(
     lim: Option<(f64, f64)>,
     dirs: Option<GroupDirs>,
 ) -> usize {
+    // (The plan stays as it is bound: nobody runs or shows it.)
+    if ctx.planning_ended() {
+        return 0;
+    }
     if left_out(plan) {
         sorts_again(plan);
     }

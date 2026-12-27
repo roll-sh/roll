@@ -6148,13 +6148,18 @@ impl TxnState {
 
     /// CHECK_FOR_INTERRUPTS: a cancel, or the transaction's timeout (which ends the session).
     pub fn check_cancel(&self) -> Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
+        Self::cancelled(&self.cancel, self.txn_deadline)
+    }
+
+    /// `check_cancel` for who holds the flag and transaction_timeout's end themselves.
+    pub(crate) fn cancelled(cancel: &AtomicBool, txn_deadline: Option<Instant>) -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
             return Err(Error::new(
                 code::QUERY_CANCELED,
                 "canceling statement due to user request",
             ));
         }
-        if self.txn_deadline.is_some_and(|d| Instant::now() >= d) {
+        if txn_deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(locks::transaction_timeout());
         }
         Ok(())
