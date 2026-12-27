@@ -10893,7 +10893,7 @@ pub fn after_lock(t: &Table, key: &[u8], mode: RowLockMode, oper: Xltw, later: b
 struct Searched {
     t: Arc<Table>,
     bix: crate::sql::plan::BoundIndex,
-    conds: Vec<(usize, &'static str, Value)>,
+    conds: super::search::Conds,
     snap: u64,
 }
 
@@ -10989,21 +10989,12 @@ fn point_keys(s: &Searched, quals: &[crate::sql::plan::IndexQual], ctx: &ExecCtx
     Ok(Some(out))
 }
 
-/// An index scan's conditions as the search structures take them: (index column,
-/// operator, argument). None: an argument fails to evaluate (reading the rows raises it).
-fn search_conds(quals: &[crate::sql::plan::IndexQual], ctx: &ExecCtx) -> Option<Vec<(usize, &'static str, Value)>> {
-    let mut conds = Vec::new();
+/// An index scan's conditions as the search structures take them. None: an argument fails to
+/// evaluate (reading the rows raises it).
+fn search_conds(quals: &[crate::sql::plan::IndexQual], ctx: &ExecCtx) -> Option<super::search::Conds> {
+    let mut conds = super::search::Conds::new();
     for q in quals {
-        if let crate::sql::expr::Expr::Call(def, args, _) = &q.expr
-            && args.len() == 2
-        {
-            // (Equal under a nondeterministic collation isn't equal bytes: it narrows nothing.)
-            if def.coll.as_ref().is_some_and(|c| !c.deterministic) {
-                continue;
-            }
-            let Ok(v) = eval(&args[1], &[], ctx) else { return None };
-            conds.push((q.col, def.name, v));
-        }
+        conds.add(q.col, &q.expr, |a| eval(a, &[], ctx)).ok()?;
     }
     Some(conds)
 }
