@@ -19,7 +19,7 @@ mod view;
 mod window;
 pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
-pub(crate) use query::limit_of;
+pub(crate) use query::counts;
 pub use grown::Grown;
 
 use crate::access::account::Known;
@@ -177,6 +177,8 @@ pub struct Binder<'a> {
     pub shared: bool,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
     varying: usize,
+    /// Where the statement's first SELECT stands: the only one that may have SQL_CALC_FOUND_ROWS.
+    first: Option<(u32, u32)>,
     /// It has given a user variable a value.
     pub assigns: bool,
     pub naming: Naming,
@@ -326,7 +328,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, first: None, assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {

@@ -604,10 +604,15 @@ impl Session {
         cx.inner = inner.as_deref_mut();
         // Rows it locked stay so: the transaction isn't to be forgotten.
         self.transaction.holds |= cx.lock_reads && !self.transaction.names.is_empty();
-        let rows = cx.first(&plan, enough).await;
+        let rows = match plan.counts {
+            None => cx.first(&plan, enough).await.map(|r| (r.0, None)),
+            Some((skip, limit)) => cx.counted(&plan, skip, limit.min(enough as u64)).await.map(|(rows, all)| (rows, Some(all))),
+        };
         let rows = undone(tx, start, rows);
         self.outside(inner);
-        Ok((rows?.0, plan.columns))
+        let (rows, all) = rows?;
+        self.found_rows = all.unwrap_or(self.found_rows);
+        Ok((rows, plan.columns))
     }
 
     /// `SELECT … INTO`: how many rows there were, one or none.
@@ -624,7 +629,9 @@ impl Session {
         if rows.len() > 1 {
             return Err(Error::new(1172, "Result consisted of more than one row"));
         }
-        self.found_rows = rows.len() as u64;
+        if !crate::bind::counts(&q.body) {
+            self.found_rows = rows.len() as u64;
+        }
         let Some(row) = rows.pop() else {
             self.warnings.warn(1329, conditions::NO_DATA);
             return Ok(0);
@@ -762,23 +769,9 @@ impl Session {
         if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
             self.may_write()?;
         }
-        // SQL_CALC_FOUND_ROWS: all rows are made, and those of the LIMIT are sent.
-        let mut whole = None;
-        let mut window = Window { skip: 0, limit: u64::MAX, count_all: false };
-        if let ast::QueryBody::Select(s) = &q.body && s.options.calc_found_rows {
-            let mut all = q.clone();
-            if let ast::QueryBody::Select(s) = &mut all.body {
-                s.options.calc_found_rows = false;
-            }
-            if let Some(l) = all.limit.take() {
-                window.skip = l.offset.as_ref().map_or(Ok(0), |e| constant(e, params, self.executes))?;
-                window.limit = constant(&l.count, params, self.executes)?;
-            }
-            window.count_all = true;
-            self.warnings.warn(1287, "SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.");
-            whole = Some(all);
-        }
-        let plan = self.bind(env, params, Mode::Use, What::Query(whole.as_ref().unwrap_or(q))).await?.query();
+        let plan = self.bind(env, params, Mode::Use, What::Query(q)).await?.query();
+        let (skip, limit) = plan.counts.unwrap_or((0, u64::MAX));
+        let mut window = Window { skip, limit, count_all: plan.counts.is_some() };
         self.open_transaction()?;
         // It is for a SELECT that has no LIMIT of its own.
         if q.limit.is_none() {
@@ -1013,7 +1006,11 @@ impl Session {
 
     /// A query's plan.
     pub(crate) async fn bind_query(&mut self, env: &Env, q: &ast::Query) -> Result<Query> {
-        Ok(self.bind(env, &[], Mode::Use, What::Query(q)).await?.query())
+        let q = self.bind(env, &[], Mode::Use, What::Query(q)).await?.query();
+        if q.counts.is_some() {
+            return Err(Error::unsupported("SQL_CALC_FOUND_ROWS here"));
+        }
+        Ok(q)
     }
 
     /// A view's columns, and what its names are.
@@ -1301,15 +1298,6 @@ struct Window {
     limit: u64,
     /// The others are counted too.
     count_all: bool,
-}
-
-/// A LIMIT's number.
-fn constant(e: &ast::Expr, params: &Params, by: &str) -> Result<u64> {
-    match &e.kind {
-        ast::ExprKind::Literal(ast::Literal::Int(n)) => Ok(*n),
-        ast::ExprKind::Param(p) => crate::bind::limit_of(params.get(*p as usize).map_or(&Value::Null, |(v, _)| v), by),
-        _ => Err(Error::new(1210, "Incorrect arguments to LIMIT")),
-    }
 }
 
 /// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are.

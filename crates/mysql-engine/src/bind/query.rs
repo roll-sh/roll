@@ -33,7 +33,23 @@ pub(super) const LARGE: usize = 8 * LARGEST;
 impl Binder<'_> {
     /// A statement's own query. [`Fail::Missing`] when relations are to be loaded first.
     pub fn query(&mut self, q: &ast::Query) -> Bound<Query> {
-        let out = self.nested(q).map(|(q, _)| q);
+        let counting = match first(&q.body) {
+            Some((s, true)) if s.options.calc_found_rows => return Err(Error::unsupported("SQL_CALC_FOUND_ROWS in parentheses with a LIMIT of their own").into()),
+            Some((s, _)) if s.options.calc_found_rows => Some(s.span),
+            _ => None,
+        };
+        let out = match counting {
+            None => self.nested(q).map(|(q, _)| q),
+            // All its rows are asked for.
+            Some(at) => {
+                self.first = Some(Resolved::key(at));
+                let window = match q.limit.as_ref().map(|l| self.limit(l)).transpose()? {
+                    None => (0, u64::MAX),
+                    Some(l) => (l.offset.as_ref().map_or(Ok(0), number)?, number(&l.count)?),
+                };
+                self.nested(&ast::Query { limit: None, ..q.clone() }).map(|(q, _)| Query { counts: Some(window), ..q })
+            }
+        };
         match std::mem::take(&mut self.missing) {
             names if names.is_empty() => out,
             names => Err(Fail::Missing(names)),
@@ -236,7 +252,10 @@ impl Binder<'_> {
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
         let varying = self.varying;
         if s.options.calc_found_rows {
-            return Err(Error::unsupported("SQL_CALC_FOUND_ROWS").into());
+            if self.first != Some(Resolved::key(s.span)) {
+                return Err(Error::new(1234, "Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'").into());
+            }
+            self.note(s.span, 1287, "SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.");
         }
         let mut from = From::default();
         let star = self.tables_of(&s.from, &mut from)?;
@@ -1087,12 +1106,36 @@ pub(super) fn whole(v: &Value, by: &str) -> Result<Value, Error> {
 }
 
 /// The number of a LIMIT that is a parameter.
-pub(crate) fn limit_of(v: &Value, by: &str) -> Result<u64, Error> {
+fn limit_of(v: &Value, by: &str) -> Result<u64, Error> {
     match whole(v, by)? {
         Value::Null => Ok(0),
         Value::UInt(n) => Ok(n),
         Value::Int(n) => u64::try_from(n).map_err(|_| Error::new(1690, format!("unsigned integer value is out of range in '{by}'"))),
         _ => unreachable!("an integer"),
+    }
+}
+
+/// A bound LIMIT's number.
+fn number(e: &Expr) -> Result<u64, Error> {
+    match e.kind {
+        ExprKind::Const(Value::Int(n)) => Ok(n.max(0) as u64),
+        ExprKind::Const(Value::UInt(n)) => Ok(n),
+        _ => Err(Error::unsupported("this expression in LIMIT")),
+    }
+}
+
+/// Whether FOUND_ROWS() is all there are without the LIMIT.
+pub(crate) fn counts(b: &QueryBody) -> bool {
+    first(b).is_some_and(|(s, _)| s.options.calc_found_rows)
+}
+
+/// The first SELECT of a query, and whether it stands in parentheses that have clauses of their own.
+fn first(b: &QueryBody) -> Option<(&ast::Select, bool)> {
+    match b {
+        QueryBody::Select(s) => Some((s, false)),
+        QueryBody::SetOperation(s) => first(&s.first),
+        QueryBody::Nested(q) => first(&q.body).map(|(s, _)| (s, true)),
+        QueryBody::Values(_) | QueryBody::Table(_) => None,
     }
 }
 
