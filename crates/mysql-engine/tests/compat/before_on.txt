@@ -3,6 +3,7 @@
 # nothing else hangs on its script; one that was decided to stay as it is goes to docs/mysql or random.txt.
 apps/hibernate | information_schema.KEYWORDS, which Connector/J asks for: without it Hibernate doesn't start, so no Spring Boot application with JPA
 session/parameters_exact | numbers that arrive as texts (PHP's, Node's decimals and large ids) are calculated with as floating point: WRONG DATA is stored past 15 digits, and ROUND('2.5') is 2
+session/parameters_dates | a parameter beside a date that is no date ('', '0') becomes NULL: d NOT IN (?, ?) finds nothing, d <=> ? finds the rows with NULL
 session/prepared_forms | SQL_CALC_FOUND_ROWS can't be prepared; LAG(x, ?, ?) and NTH_VALUE(x, ?) refuse an offset that arrives as a text, as from PHP
 session/prepared_makes_tables | CREATE TABLE ... SELECT with parameters: they were NULL (silently wrong tables)
 query/any_value | ANY_VALUE(column) with GROUP BY: how applications live with ONLY_FULL_GROUP_BY
