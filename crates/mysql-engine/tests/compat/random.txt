@@ -29,3 +29,6 @@ Known, and left as they are (whoever finds them again needn't report them):
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
   - NULLIF(f(), x) calls f twice there when the two differ, once here.
+  - A range over an index of a column's first characters, in a collation that tells accents or case apart: MySQL misses rows with the index
+    ('az' for a > 'áb' with KEY (a(1))), ours answers as MySQL does without it.
+  - A Japanese text that begins with one of the marks ー ゝ ゞ ヽ ヾ: MySQL takes the text's last character for the one before the mark.
