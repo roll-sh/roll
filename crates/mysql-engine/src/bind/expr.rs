@@ -578,7 +578,13 @@ impl Binder<'_> {
     }
 
     fn function(&mut self, name: &ast::ObjectName, written: &[ast::Expr]) -> Bound<Expr> {
-        let args = self.exprs(written)?;
+        // Any row's of the group will do, whatever ONLY_FULL_GROUP_BY says of its columns.
+        let any = name.schema.is_none() && name.name.name.eq_ignore_ascii_case("any_value");
+        let strict = self.settings.only_full_group_by;
+        self.settings.only_full_group_by = strict && !any;
+        let args = self.exprs(written);
+        self.settings.only_full_group_by = strict;
+        let args = args?;
         if let Some(d) = &self.definition {
             d.calls(name)?;
         }

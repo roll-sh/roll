@@ -1799,6 +1799,24 @@ async fn no_statement_loses_its_parameters() {
     assert!(c.run("SET @n = 11; EXECUTE s USING @n").await.contains("const"));
 }
 
+/// ORDER BY a window's result by its name beside DISTINCT, and ANY_VALUE of a column that isn't grouped. (As 8.4.13.)
+#[tokio::test]
+async fn named_windows_and_any_value() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, v VARCHAR(5)); INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'a'), (3, 2, 'b'), (4, 2, 'b'), (5, 2, 'b')").await;
+    for (q, said) in [
+        ("SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY id) r FROM t ORDER BY r DESC LIMIT 2", "5\n4"), ("SELECT DISTINCT v, COUNT(*) OVER (PARTITION BY v) c FROM t ORDER BY c DESC, v", "b|3\na|2"),
+        ("SELECT v, COUNT(*) OVER (PARTITION BY v) c FROM t ORDER BY c DESC, id LIMIT 1", "b|3"), ("SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY n", "1|a\n2|b"),
+        ("SELECT COUNT(*), ANY_VALUE(n > 0) FROM t", "5|1"), ("SELECT n FROM t GROUP BY n ORDER BY ANY_VALUE(v) DESC", "2\n1"), ("SELECT n, CONCAT(ANY_VALUE(v), MAX(v)) FROM t GROUP BY n ORDER BY n", "1|aa\n2|bb"),
+        ("SELECT ANY_VALUE(v) FROM t WHERE id = 3", "b"),
+    ] {
+        assert_eq!(c.run(q).await, said, "{q}");
+    }
+    assert!(c.run("SELECT n, v FROM t GROUP BY n").await.starts_with("1055 "));
+    assert!(c.run("SELECT n, ANY_VALUE(v), v FROM t GROUP BY n").await.starts_with("1055 "));
+}
+
 /// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)
 #[tokio::test]
 async fn exists_evaluates_no_select_list() {
