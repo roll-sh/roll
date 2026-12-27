@@ -191,7 +191,12 @@ impl Store {
 
     /// Take the database over from whoever had it. Open it once: the caller keeps the [`Db`].
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Db> {
-        Db::open(self.clone(), id).await
+        self.open_claiming(id, false).await
+    }
+
+    /// The same. `claim`: whoever had it may still have it open ([`Log::open_claiming`]).
+    pub async fn open_claiming(self: &Arc<Self>, id: &str, claim: bool) -> Result<Db> {
+        Db::open(self.clone(), id, claim).await
     }
 
     /// A new database `to` that is `from` at a moment; no page is copied. `from` may be in use.

@@ -461,7 +461,7 @@ pub fn bytes(n: usize) -> budget::Share {
 
 /// Sleep soon, so that tests needn't wait.
 pub fn quick() -> Config {
-    Config { turn: Duration::ZERO, sleep_after: Duration::from_millis(60), unload_after: Duration::from_millis(40), grace: Duration::from_millis(300), spread: Duration::from_millis(50), domain: Some("mysql.localhost".into()), ..Config::default() }
+    Config { sleep_after: Duration::from_millis(60), unload_after: Duration::from_millis(40), grace: Duration::from_millis(300), spread: Duration::from_millis(50), domain: Some("mysql.localhost".into()), ..Config::default() }
 }
 
 pub async fn server(cfg: Config, tls: Option<tokio_rustls::TlsAcceptor>) -> Server {
@@ -486,6 +486,32 @@ pub async fn until(what: &str, f: impl Fn() -> bool) {
 }
 
 pub const CAPS: u32 = cap::SERVER & !(cap::COMPRESS | cap::ZSTD | cap::QUERY_ATTRIBUTES | cap::CONNECT_WITH_DB);
+
+/// TLS for the server, and for clients that trust it.
+pub fn tls_ends() -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
+    use tokio_rustls::rustls;
+    let ck = rcgen::generate_simple_self_signed(vec!["*.mysql.localhost".into()]).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ck.cert.der().clone()).unwrap();
+    let provider = roll_tls::provider(rustls::crypto::ring::default_provider);
+    let client = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+    (mysql_server::tls_acceptor(ck.cert.pem().as_bytes(), ck.signing_key.serialize_pem().as_bytes()).unwrap(), tokio_rustls::TlsConnector::from(Arc::new(client)))
+}
+
+/// Log in over TLS as `user`, a name with its database's.
+pub async fn with_tls<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(io: S, connector: tokio_rustls::TlsConnector, user: &str, schema: Option<&str>) -> Client<tokio_rustls::client::TlsStream<S>> {
+    // The SSLRequest, by hand.
+    let mut c = Client { io, seq: 0, id: 0, caps: CAPS | cap::SSL };
+    let (id, nonce) = greeting(&c.recv().await.unwrap());
+    let login = login(c.caps, user, &scramble(PASSWORD, &nonce), schema, "caching_sha2_password");
+    c.send(&login[..32]).await;
+    let host = format!("{}.mysql.localhost", user.rsplit_once('.').unwrap().1);
+    let io = connector.connect(host.try_into().unwrap(), c.io).await.unwrap();
+    let mut c = Client { io, seq: c.seq, id, caps: c.caps };
+    c.send(&login).await;
+    assert_eq!((c.recv().await.unwrap(), c.recv().await.unwrap()[0]), (vec![1, 3], 0));
+    c
+}
 
 /// A client by hand.
 pub struct Client<S = TcpStream> {

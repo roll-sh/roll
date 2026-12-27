@@ -50,6 +50,8 @@ pub struct Budget {
     small: usize,
     /// What any database may have, whatever its owner's plan.
     least: usize,
+    /// So many wait at a time, and so many of one owner's. More are refused at once.
+    waiting: (usize, usize),
     held: Mutex<Held>,
 }
 
@@ -101,13 +103,22 @@ impl Budget {
 
     /// One that is given away in parts of about this size: an owner with one of them holds next to nothing.
     pub fn of_parts(share: Share, part: usize) -> Arc<Self> {
-        Arc::new(Budget { share, small: part.max(1), least: share.database, held: Mutex::default() })
+        Self::make(share, part, share.database, (WAITING, WAITING_EACH))
+    }
+
+    /// The same for one database alone, for which `waiting` may wait at a time.
+    pub fn of_one(size: usize, waiting: usize) -> Arc<Self> {
+        Self::make(Share { node: size, owner: size, database: size }, 1, size, (waiting, waiting))
     }
 
     /// One in which an owner's percentage counts for each of their databases too, but no database has less
     /// than `least`: what the largest thing takes that everybody may ask for.
     pub fn for_plans(share: Share, least: usize) -> Arc<Self> {
-        Arc::new(Budget { share, small: (share.owner / 256).max(1), least: least.min(share.database), held: Mutex::default() })
+        Self::make(share, share.owner / 256, least.min(share.database), (WAITING, WAITING_EACH))
+    }
+
+    fn make(share: Share, small: usize, least: usize, waiting: (usize, usize)) -> Arc<Self> {
+        Arc::new(Budget { share, small: small.max(1), least, waiting, held: Mutex::default() })
     }
 
     /// `n` of it, now or not at all.
@@ -125,10 +136,13 @@ impl Budget {
                 return Ok(self.hold(who, n));
             }
             let (to, got) = oneshot::channel();
+            let (all, each) = self.waiting;
             let theirs = || h.waiting.iter().filter(|w| w.who.owner == who.owner && !w.to.is_closed()).count();
-            if h.waiting.len() < WAITING && until > Instant::now() && theirs() < WAITING_EACH {
-                h.waiting.push_back(Waiting { who: who.clone(), n, to });
+            // (Who doesn't get in line mustn't cost a walk along it.)
+            if h.waiting.len() >= all || until <= Instant::now() || theirs() >= each {
+                return self.add(&mut h, who, n).map(|()| self.hold(who, n));
             }
+            h.waiting.push_back(Waiting { who: who.clone(), n, to });
             got
         };
         self.grant();

@@ -192,6 +192,17 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
   are only as current as the node's lease: the product answers, reads and commits alike, only while
   it still holds it** (`tenant-control/src/cluster.rs`). `Log::fence` takes a tenant from whoever has
   it without a lease to go by.
+- **A node that takes a database over claims it** (`Log::open_claiming`): one write of the manifest, after
+  which it's the node before that is refused, not this one. It does so unless nobody had the database, so an
+  ordinary wake still writes nothing.
+  **"Nobody had it" is said by the lease** (`Guard::unheld`): there was none when this node took it, which means that the
+  node before had closed the database and given it up. A lease that was handed over says less, as the old holder closes
+  only after it lost it. So does one that ran out, and one whose taking wasn't answered. The first open that
+  succeeded settles it for as long as the node keeps the lease; a close that failed unsettles it again. Such a
+  lease is given back only after 10 minutes without use, not 30 seconds (`tenant-control/src/cluster.rs` has why).
+  Without a cluster nothing is claimed. If roll runs on a single node that is killed and started again at
+  once, no acknowledged commit is lost, but one whose client got no answer, or `uncertain`, can appear a
+  moment after a read that didn't show it.
 - **The first two commits of a wake** are written into the manifest, one PUT each; from the third on
   the manifest names the node's log and frames go there. A tenant of a dead node whose manifest names
   a log is fenced in it: an object at the log's next number names the tenant, the old owner drops it

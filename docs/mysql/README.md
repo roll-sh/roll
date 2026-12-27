@@ -71,8 +71,16 @@ What `mysql-control` decides:
 - **A database whose connections all sleep has no lease**, and wakes on whichever node its next command
   comes to. So a new password, or a deleted user, ends the connections in use at once, and one that sleeps
   at its next command.
-- A client that vanished is noticed within two minutes (TCP keepalive after 60 quiet seconds), and its
-  locks are let go.
+- **A client that vanished** without closing its connection is noticed within about two minutes, and its locks are
+  let go. While nothing is on its way to it, TCP keepalive finds that out (after 60 quiet seconds). With an answer on
+  its way keepalive is silent, and TCP goes on trying for a quarter of an hour; so a session that holds something (a
+  transaction, a lock) looks at what TCP knows, from 10 seconds after its last command and then about once a second: something unacknowledged, and nothing heard for
+  over two minutes (`mysql_server::Link`). Who only reads slowly answers TCP, and isn't cut. A session that holds
+  nothing isn't looked at.
+- **When a node dies that only passed connections on**, the owner ends them too: it looks at the list of members every
+  2 seconds, once for each node that clients came by. A node that says nothing more is gone from the list after 5
+  seconds, and its connections 5 to 7 seconds later, so its clients, back by another node, don't wait long for their
+  own old locks. (One whose process dies closes its connections, and they end at once.) And the node that passes a connection on looks after the client, since the owner can't see it.
 - **Going to sleep**: a session with nothing open is put away 10 seconds after its last command, and a
   database is let go 5 seconds after its last session was (`mysql_server::Config`, `sleep_after` and
   `unload_after`). There is no process of its own. Usage is written once a minute: a node that crashes
@@ -142,9 +150,9 @@ dump. What becomes of the statements in it that aren't about a table's rows:
 time, as one statement: a megabyte of `(1,0,0,1,…)` takes a few megabytes of memory. With anything else among its
 values, `1 + 1` or `NOW()`, all of its rows are in memory at once, some hundred bytes for each value.
 
-**One large value** is in memory several times on its way in: in the command, in the statement and in the row. With 96 MB for
-a database a single literal can have about 19 MB; a larger one is error 1041, and `--hex-blob` doubles what a value takes in
-the text.
+**One large value** is in memory more than once on its way in: in the command, of which the statement's literal is a part,
+and in the row. With 96 MB for a database a value can have 40 MB, as a string or as a prepared statement's parameter; as hex
+(`--hex-blob`), which takes twice the text, 20 MB. A larger one is error 1041.
 
 **A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
 more. Load it in one transaction for each table: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
@@ -329,7 +337,7 @@ one budget holds everything that clients make the node keep in memory:
 
 | What | Counted |
 | --- | --- |
-| A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room |
+| A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, and a client that stops or is slow keeps no place for the rest |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
@@ -368,6 +376,20 @@ counts for both, down to 32 MB, which any database has.
 - A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
   is what is held.
 - Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
+
+### How deep a statement may go
+
+A thread's stack that ends would end the whole of rolld, so depth is bounded where a tree is made, and every walk through
+one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
+
+- Queries in one another, by subquery, derived or common table or view, are 64 at most with the outermost one. More is
+  error 1473, as in MySQL.
+- Anything else nests 256 levels: error 1436 beyond. MySQL takes thousands of an expression's. Conditions with `AND` and
+  `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
+- Stored programs call one another 300 levels deep (1436), cascades are 15 (3008), JSON documents 100 (3157).
+
+Whoever writes a walk through a tree gives it such a call on each level. What a call asks for is twice what is used until
+the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half of that, and one that needs more ends there.
 
 ## What a statement costs
 
@@ -490,4 +512,7 @@ The engine's are in `mysql-engine/tests/`:
 - `answers.rs`: an answer is the same by an index and without, in one snapshot, and while others write and alter.
 - `online.rs`: ALTER TABLE beside writers, what its clauses may ask for, and an ALTER that never ended.
 - `node.rs`: what one statement takes of the node's memory and threads. In a release build, one test at a time.
+- `deep.rs`: everything that nests, as deep as it goes and beyond, in every statement that computes, keeps or explains it.
+  The gate runs it and others a second time with `ROLL_STACK=tight`. Never give the tests larger stacks
+  (`RUST_MIN_STACK`): that hides what they look for.
 - `compat.rs`: the answers recorded from the real server. `engine.rs`, `programs.rs`, `partitions.rs`, `load.rs`: the rest.

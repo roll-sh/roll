@@ -78,9 +78,11 @@
 //! no index covers stays for thirty quarantines: until then the writer finds it at `k`, whatever it
 //! believes the time to be. (One that an index covers it has met: it writes the index.)
 //!
-//! *One case rests on the clocks alone.* A manifest that is stored later than a quarantine after it was
-//! built, by a machine whose two clocks both don't say so, and that nobody else wrote meanwhile, may name
-//! an object that is gone. It takes a suspension of more than a day in the middle of that one write.
+//! *One case rests on the clocks alone.* A manifest is stored later than a quarantine after it was built, by
+//! a machine whose two clocks both don't say so, and nobody else wrote it meanwhile. It may name an object
+//! that is gone. If it is the one that names the log, segments behind the number it names may be gone too:
+//! what is acknowledged in the log after that can be lost, since the next owner takes the first gap for the end. It takes a
+//! suspension of more than a day in the middle of that one write, and a wall clock that is still wrong after it.
 //!
 //! *A lost answer.* An owner that finds another's mark in the manifest may have written before that one
 //! without hearing of it. So every manifest has the last mark of each of the eight owners before: if
@@ -358,7 +360,8 @@ impl Log {
 
     /// Open a tenant. The owner is whoever writes first ([`Tenant`]); if the last one didn't close it
     /// in good order, this takes it over at once: every write of another node's fails from here on.
-    /// If it's open in this process, that handle is fenced.
+    /// If it's open in this process, that handle is fenced. [`Error::Fenced`] if another node takes it over at
+    /// the same time, a moment later: that one has it.
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Opened> {
         self.open_with(id, |_| {}).await
     }
@@ -370,8 +373,17 @@ impl Log {
         self.take(id, false, found).await
     }
 
-    /// `claim`: also one that names no log of another's is written, so that whoever opened it before, on
-    /// any node, can't write it any more.
+    /// Like [`Log::open_with`]. `claim`: once this returns, whoever opened the tenant before the claim was stored,
+    /// on any node, can't write it any more, also if none of them wrote to a log yet. (Without it the first to
+    /// write goes on, and that may be a node that lost its lease and doesn't know it yet. The same holds for
+    /// one that opens it without a claim after this one's was stored, even before this returns.)
+    /// One write of the manifest more: for a node that takes over from one that may still have it open, not
+    /// for a tenant that nobody had.
+    pub async fn open_claiming(self: &Arc<Self>, id: &str, claim: bool, found: impl FnOnce(&State)) -> Result<Opened> {
+        self.take(id, claim, found).await
+    }
+
+    /// `claim`: also one that names no log of another's is written.
     async fn take(self: &Arc<Self>, id: &str, claim: bool, found: impl FnOnce(&State)) -> Result<Opened> {
         manifest::check_id(id)?;
         self.evict(id, None);
@@ -419,6 +431,12 @@ impl Log {
             // That may have taken any time. If someone else had the tenant meanwhile and stored a state, what
             // it had in the log may be gone, and what was read there be too little.
             if self.objects().version(&manifest::manifest_key(id)).await?.as_ref() != Some(&version) {
+                // Whoever took it after this open did goes on, or the two would take it from each other for ever.
+                // (The owner before is refused by now, in its log too.)
+                if claimed && manifest::read_any(self.objects(), id).await?.is_some_and(|(now, _)| now.wrote != mark) {
+                    new?;
+                    return Err(Error::Fenced(id.into()));
+                }
                 tries += 1;
                 if tries >= 100 {
                     return Err(Error::Storage(anyhow::anyhow!("{id} is being opened over and over")));
@@ -446,7 +464,12 @@ impl Log {
     /// Take a tenant from whoever has it open, without opening it: from here on no write of theirs
     /// succeeds. Opening alone does that only to an owner that writes to a log.
     pub async fn fence(self: &Arc<Self>, id: &str) -> Result<()> {
-        let tenant = self.take(id, true, |_| {}).await?.tenant;
+        let tenant = match self.take(id, true, |_| {}).await {
+            Ok(o) => o.tenant,
+            // Someone else did it too, a moment later.
+            Err(Error::Fenced(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         // That is done, whatever becomes of this: whoever has it now opened it later. But it should name
         // no log that nobody writes to.
         if let Err(e) = tenant.close().await {
