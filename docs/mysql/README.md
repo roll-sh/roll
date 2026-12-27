@@ -197,6 +197,28 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
   in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
 
+## Collations
+
+`utf8mb4` and `utf8mb3` have MySQL's collations but for those below, with its names, numbers and padding. A language's own
+(`utf8mb4_german2_ci`, `utf8mb4_sv_0900_ai_ci`) are the common table and what the language changes of it: rules in the
+syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 7 KB of data. A language's
+table is made when one of its collations is first used, once for the node, and is a few kilobytes.
+
+`mysql-types/tests/orders.rs` holds each of them against MySQL 8.4.13 over 2,500 words: their order, weights, `=`, `LIKE`,
+`LOCATE`, `REPLACE` and both cases.
+
+**An order doesn't change once it is out**, as indexes are kept in it: `tests/orders/keys.txt` has a sum of each
+collation's keys, and a test fails when one is another. Whoever has to change one gives its keys a version, which an
+index has from when it was made (none is the first), and makes the older ones anew.
+
+Where two or three characters are one letter (`ch` in Czech, `dzs` in Hungarian), texts are ordered by the letter, and LIKE
+goes by the characters, as in MySQL: `'ch' LIKE 'c%'` holds. A script that comes first (Cyrillic in Russian) is moved in front
+of the others.
+
+Not there yet, and refused with 1235: Japanese (`ja_0900`) and Chinese (`zh_0900`), `utf8mb3_general_mysql500_ci` and
+`utf8mb3_tolower_ci`; the languages' collations of ucs2, utf16 and utf32; and the character sets big5, cp932, eucjpms, euckr,
+gb18030, gb2312, gbk, sjis, swe7, tis620 and ujis.
+
 ## Transactions nobody uses
 
 An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets
@@ -307,7 +329,7 @@ one budget holds everything that clients make the node keep in memory:
 
 | What | Counted |
 | --- | --- |
-| A command | from its first byte until its statement is over |
+| A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |

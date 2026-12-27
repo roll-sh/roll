@@ -5,7 +5,7 @@ use mysql_proto::compress::{self, Algorithm};
 use mysql_proto::{Error, MAX_PAYLOAD, Packets, Writer};
 use crate::node::Tenure;
 use crate::peers::Counted;
-use budget::Full;
+use budget::{Full, Hold};
 use std::sync::Weak;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -53,8 +53,19 @@ pub(crate) struct Input {
     /// The size of the buffer that `raw` is a part of, and of that `plain` is: what was taken from
     /// their fronts is there until all of it goes.
     whole: [usize; 2],
-    /// What came that the database wasn't told of ([`crate::engine::Database::traffic`]).
+    /// The command that is read had its turn among its database's large ones ([`Input::turn`]), and its place
+    /// there until it is over.
+    turned: bool,
+    place: Option<Hold>,
+    /// Counted for the packet that comes, before it's here: what was let in finds its room.
+    promised: usize,
+    /// What came that the database wasn't told of ([`crate::engine::Session::traffic`]).
     pub came: u64,
+}
+
+/// A packet's, by its header.
+fn length(header: &[u8]) -> usize {
+    u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize
 }
 
 impl Input {
@@ -71,8 +82,19 @@ impl Input {
             n
         } else {
             // (Growing doubles it: a small command that comes in pieces shouldn't.)
-            if into.capacity() - into.len() < READ / 4 {
-                into.reserve(READ);
+            let free = into.capacity() - into.len();
+            if free < READ / 4 {
+                // The last time only by what is missing of the packet: whoever has it has all of its buffer.
+                let missing = into.get(..4).filter(|_| self.compression.is_none()).map(|h| (4 + length(h)).saturating_sub(into.len()));
+                match missing.filter(|m| *m > 0 && *m <= into.capacity() + READ) {
+                    Some(m) if m <= free => {}
+                    Some(m) if into.capacity() > KEEP => {
+                        let mut exact = BytesMut::with_capacity(into.len() + m);
+                        exact.extend_from_slice(into);
+                        *into = exact;
+                    }
+                    _ => into.reserve(READ),
+                }
             }
             self.r.read_buf(into).await
         };
@@ -96,6 +118,7 @@ impl Input {
     /// Count the buffers and `more`, unless they are small: every connection may have small ones.
     fn count(&mut self, more: usize) -> Result<(), Broken> {
         let n = self.raw.capacity() + self.plain.capacity() + self.packets.held() + self.taken + self.runs + more;
+        let n = n.max(self.promised);
         // Every awake connection has room for one read.
         self.share.as_mut().map_or(Ok(()), |s| s.set(if n <= READ + 4096 { 0 } else { n })).map_err(Broken::Full)
     }
@@ -105,8 +128,25 @@ impl Input {
         !self.plain.is_empty() || !self.raw.is_empty()
     }
 
-    /// The next payload, of at most `max` bytes, whole by `until`.
-    pub async fn recv(&mut self, max: usize, until: Instant) -> Result<Bytes, Broken> {
+    /// A large command isn't read on until it is its turn, and there is room for all of it. The packets of a
+    /// database's statements together have a quarter of its memory, so that the rest comes free again for what
+    /// their statements work with: else each of many held its packet and waited for the others'. One that is larger
+    /// goes alone. After `patience` it goes on without a place, if there is room: those before it may be waiting for
+    /// something else than memory.
+    async fn turn(&mut self, n: usize, patience: Option<Duration>) -> Result<(), Broken> {
+        let (Some(patience), Some(share), false, true) = (patience, &mut self.share, self.turned, n > KEEP) else { return Ok(()) };
+        self.turned = true;
+        let until = Instant::now() + patience;
+        // One this long goes on in the next packet, and nobody knows how far.
+        self.place = share.turn(if n < MAX_PAYLOAD { n } else { usize::MAX }, until).await;
+        share.wait(n + READ, until).await.map_err(Broken::Full)?;
+        self.promised = n + READ;
+        Ok(())
+    }
+
+    /// The next payload, of at most `max` bytes, whole by `until`. `patience`: for a command, how long it may wait
+    /// for its [`Input::turn`], which `until` doesn't count.
+    pub async fn recv(&mut self, max: usize, mut until: Instant, patience: Option<Duration>) -> Result<Bytes, Broken> {
         loop {
             if self.compression.is_some()
                 && let Some(seq) = self.plain.get(3)
@@ -136,14 +176,22 @@ impl Input {
                 let _ = self.count(0);
                 return Ok(payload);
             }
+            // The buffer of a packet that was one of several would be filled again otherwise, all 16 MB of it.
+            self.tidy();
+            let began = Instant::now();
+            if let Some(n) = self.plain.get(..4).map(length) {
+                self.turn(n, patience).await?;
+            }
             if let Some(algorithm) = self.compression {
                 if let Some(size) = compress::next_size(&self.raw) {
+                    self.turn(size, patience).await?;
                     self.count(size)?;
                 }
                 if compress::decode(algorithm, &mut self.frames, &mut self.raw, &mut self.plain).map_err(Broken::Protocol)? {
                     continue;
                 }
             }
+            until += began.elapsed();
             if !tokio::time::timeout_at(until, self.more(false)).await.map_err(|_| Broken::Gone)?? {
                 return Err(Broken::Gone);
             }
@@ -159,7 +207,8 @@ impl Input {
     /// A new command begins: numbers start again. (Not the frames', if it came in the last one's frame.)
     pub fn restart(&mut self) {
         self.packets.seq = 0;
-        (self.taken, self.runs) = (0, 0);
+        (self.taken, self.runs, self.promised) = (0, 0, 0);
+        (self.turned, self.place) = (false, None);
         if self.plain.is_empty() {
             self.frames = 0;
         }
@@ -280,7 +329,7 @@ impl Wire {
     pub fn new(io: Io, close: CancellationToken) -> Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
-            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], came: 0 }),
+            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], turned: false, place: None, promised: 0, came: 0 }),
             output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
         }
     }
@@ -321,7 +370,7 @@ impl Wire {
         input.packets.seq = self.output.packets.seq;
         input.frames = self.output.frames;
         let payload = tokio::select! {
-            p = input.recv(max, Instant::now() + Duration::from_secs(30)) => p?,
+            p = input.recv(max, Instant::now() + Duration::from_secs(30), None) => p?,
             _ = self.output.close.cancelled() => return Err(Broken::Gone),
         };
         self.output.answer(input.packets.seq, input.frames);

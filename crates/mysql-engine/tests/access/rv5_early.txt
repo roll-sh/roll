@@ -1,0 +1,103 @@
+# An argument that isn't evaluated is asked for all the same.
+root: create database app
+root: create table app.t (id int primary key, a varchar(20), secret varchar(20))
+root: insert into app.t values (1, 'x', 'red'), (2, null, 'blue')
+root: create table app.hidden (id int primary key, v varchar(20))
+root: insert into app.hidden values (1, 'h')
+root: create function app.f() returns int deterministic return 1
+root: create function app.g() returns varchar(20) reads sql data sql security invoker return (select v from app.hidden limit 1)
+root: create user u, w
+root: grant select (id, a) on app.t to u
+root: grant execute on function app.g to u
+root: grant select (id, a), update (a), insert (id, a) on app.t to w
+u: select coalesce(1, secret) from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select ifnull(id, secret) from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select if(1, id, secret) from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select if(0, secret, id) from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select elt(1, id, secret) from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select concat(null, secret) from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select 0 and secret = 'red' from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select 1 or secret = 'red' from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select null = secret from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select null like secret from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select case when 1 then id else secret end from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select null in (secret) from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select null between secret and secret from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select greatest(null, secret) from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select nullif(id, secret) from app.t
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select id from app.t where 1 or secret = 'red'
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select id from app.t where 0 and secret = 'red'
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select id from app.t order by if(1, id, secret)
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select count(*) from app.t having coalesce(1, max(secret))
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select coalesce(1, (select v from app.hidden))
+  ! 1142 42000 SELECT command denied to user 'u'@'localhost' for table 'hidden'
+u: select coalesce(1, (select secret from app.t limit 1))
+  ! 1143 42000 SELECT command denied to user 'u'@'localhost' for column 'secret' in table 't'
+u: select if(1, 1, exists(select * from app.hidden))
+  ! 1142 42000 SELECT command denied to user 'u'@'localhost' for table 'hidden'
+u: select 0 and exists(select * from app.nothere)
+  ! 1142 42000 SELECT command denied to user 'u'@'localhost' for table 'nothere'
+u: select 1 or 1 in (select id from app.hidden)
+  ! 1142 42000 SELECT command denied to user 'u'@'localhost' for table 'hidden'
+u: select null = (select v from app.hidden)
+  ! 1142 42000 SELECT command denied to user 'u'@'localhost' for table 'hidden'
+u: select coalesce(1, app.f())
+  ! 1370 42000 execute command denied to user 'u'@'%' for routine 'app.f'
+u: select if(1, 1, app.f())
+  ! 1370 42000 execute command denied to user 'u'@'%' for routine 'app.f'
+u: select 0 and app.f()
+  ! 1370 42000 execute command denied to user 'u'@'%' for routine 'app.f'
+u: select 1 or app.f()
+  ! 1370 42000 execute command denied to user 'u'@'%' for routine 'app.f'
+u: select concat(null, app.f())
+  ! 1370 42000 execute command denied to user 'u'@'%' for routine 'app.f'
+u: select null = app.f()
+  ! 1370 42000 execute command denied to user 'u'@'%' for routine 'app.f'
+u: select app.g()
+  ! 1142 42000 SELECT command denied to user 'u'@'localhost' for table 'hidden'
+u: select coalesce(1, app.g())
+  | 1
+u: select concat(null, app.g())
+  | NULL
+u: do coalesce(1, app.f())
+  ! 1370 42000 execute command denied to user 'u'@'%' for routine 'app.f'
+u: set @x = if(1, 1, (select v from app.hidden))
+  ! 1142 42000 SELECT command denied to user 'u'@'localhost' for table 'hidden'
+u: select coalesce(1, app.nothere())
+  ! 1370 42000 execute command denied to user 'u'@'%' for routine 'app.nothere'
+w: update app.t set a = coalesce('n', secret)
+  ! 1143 42000 SELECT command denied to user 'w'@'localhost' for column 'secret' in table 't'
+w: update app.t set a = if(1, 'n', (select v from app.hidden)) where id = 1
+  ! 1142 42000 SELECT command denied to user 'w'@'localhost' for table 'hidden'
+w: update app.t set a = 'n' where 1 or secret = 'red'
+  ! 1143 42000 SELECT command denied to user 'w'@'localhost' for column 'secret' in table 't'
+w: insert into app.t (id, a) values (9, coalesce('n', (select v from app.hidden)))
+  ! 1142 42000 SELECT command denied to user 'w'@'localhost' for table 'hidden'
+w: insert into app.t (id, a) values (1, 'z') on duplicate key update a = coalesce('n', secret)
+  ! 1143 42000 SELECT command denied to user 'w'@'localhost' for column 'secret' in table 't'
+w: insert into app.t (id, a) values (1, 'z') on duplicate key update a = coalesce('n', values(secret))
+  ! 1143 42000 SELECT command denied to user 'w'@'localhost' for column 'secret' in table 't'
+w: update app.t set a = coalesce('n', app.f())
+  ! 1370 42000 execute command denied to user 'w'@'%' for routine 'app.f'
+root: select id, a from app.t order by id
+  | 1 | x
+  | 2 | NULL
