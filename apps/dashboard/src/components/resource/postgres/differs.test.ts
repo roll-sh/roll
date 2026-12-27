@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import type { Tables } from "../sql/host";
-import { tablesOf } from "./dialect";
 import { differs } from "./differs";
+import { tablesOf } from "./tables";
 
 const of = (all: Record<string, string[]>, total = Object.keys(all).length): Tables => ({
   tables: tablesOf(Object.entries(all).map(([name, columns], i) => ({ id: String(i), schema: "public", name, kind: "table", rows: 0, bytes: 0, columns: columns.map((name) => ({ name, type: "text", nullable: true })), column_count: columns.length, key: [] }) as never)),

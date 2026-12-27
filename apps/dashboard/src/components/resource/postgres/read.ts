@@ -3,8 +3,8 @@ import { api, type Branch, type BranchHistory } from "@/lib/roll-api";
 import { useOpenCard } from "../open";
 import type { Tables } from "../sql/host";
 import { branchPath, useDb } from "./data";
-import { tablesOf } from "./dialect";
 import { sleeping } from "./run";
+import { tablesOf } from "./tables";
 
 /** The compute SQL runs on, and whether it would have to wake for it. One that's on its way up can't be asked yet either. */
 export function useCompute(of?: Branch) {
