@@ -851,6 +851,8 @@ impl crate::txn::TxnState {
         // backend supplies its own settings.
         self.commit_delay = Default::default();
         self.prepared = true;
+        // (Its changes aren't the session's to read any more.)
+        self.undo_own_versions(None);
         if let Some(new) = self.seq_new.get_mut() {
             new.files.clear();
             new.undo.clear();

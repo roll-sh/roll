@@ -792,6 +792,8 @@ impl Database {
             catalog: None,
             catalog_base: None,
             catalog_base_cat: None,
+            own_versions: None,
+            undone: Default::default(),
             relcache: Vec::new(),
             read_catalog: None,
             locked_at: 0,
@@ -1409,6 +1411,10 @@ pub struct TxnState {
     catalog_base: Option<u64>,
     /// That catalog (what a commit after other DDL merges from: `catmerge`).
     catalog_base_cat: Option<Arc<Catalog>>,
+    /// The versions its own catalogs have had: above the first, up to the second.
+    own_versions: Option<(u64, u64)>,
+    /// Those of the session's that were taken back.
+    pub undone: Arc<crate::sql::binder::perms::Undone>,
     /// The tables whose relcache entry this transaction's DDL invalidated
     /// (`catalog::relcache_changes`): each session's insertion target for them is forgotten
     /// when it commits, this session's at once and when it ends either way.
@@ -2389,6 +2395,12 @@ impl TxnState {
         }
     }
 
+    /// What a statement bound now over the catalog of `version` is bound over.
+    #[inline]
+    pub fn bound(&self, version: u64) -> crate::sql::binder::perms::Bound {
+        crate::sql::binder::perms::Bound { version, own: self.catalog.is_some() }
+    }
+
     /// `catalog().version`.
     pub fn catalog_version(&self) -> u64 {
         self.with_catalog(|c| c.version)
@@ -2431,7 +2443,7 @@ impl TxnState {
         // (A stand-in: the commit writes the records of what changed, `catalog_writes`.)
         self.buffer(CATALOG_KEY.to_vec(), Some(Bytes::new()));
         c.freeze();
-        self.catalog = Some(Arc::new(c));
+        self.own_catalog(c);
         Ok(())
     }
 
@@ -2474,10 +2486,29 @@ impl TxnState {
         let mut next = catmerge::advance(base, own, &cur)?;
         next.bump_from(own);
         next.freeze();
-        self.catalog = Some(Arc::new(next));
+        self.own_catalog(next);
         self.catalog_base = Some(cur.version);
         self.catalog_base_cat = Some(cur);
         Ok(())
+    }
+
+    /// Its catalog is `c` now, of a version of its own.
+    fn own_catalog(&mut self, c: Catalog) {
+        let above = self.catalog_base.unwrap_or(c.version).min(c.version - 1);
+        self.own_versions.get_or_insert((above, c.version)).1 = c.version;
+        self.catalog = Some(Arc::new(c));
+    }
+
+    /// The versions of its own above `to` (None: all) are taken back.
+    pub(super) fn undo_own_versions(&mut self, to: Option<u64>) {
+        let Some((above, last)) = self.own_versions else { return };
+        let above = to.unwrap_or(above);
+        if above < last {
+            self.undone.add(above, last);
+        }
+        if to.is_none() {
+            self.own_versions = None;
+        }
     }
 
     /// Replace the catalog by in-place updates (plain VACUUM's statistics), which give the
@@ -2488,7 +2519,7 @@ impl TxnState {
         self.record(CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
         self.wrote = true;
         c.freeze();
-        self.catalog = Some(Arc::new(c));
+        self.own_catalog(c);
         Ok(())
     }
 
@@ -2553,7 +2584,7 @@ impl TxnState {
             },
         );
         c.freeze();
-        self.catalog = Some(Arc::new(c));
+        self.own_catalog(c);
         Ok(())
     }
 
@@ -3075,6 +3106,10 @@ impl TxnState {
 
     /// Record how the transaction ended (its subtransactions' ids end with it).
     fn finish_xid(&mut self, committed: bool) {
+        match committed {
+            true => self.own_versions = None,
+            false => self.undo_own_versions(None),
+        }
         self.subxid_cache.clear();
         self.subxid_overflowed = false;
         self.report_subxacts();
@@ -5432,6 +5467,7 @@ impl TxnState {
         // (With the catalog it was made from, which moved on since.)
         self.catalog_base = catalog.as_ref().map(|c| c.1.version);
         (self.catalog, self.catalog_base_cat) = catalog.unzip();
+        self.undo_own_versions(self.catalog.as_ref().map(|c| c.version));
         // (Its versions are older ones again.)
         self.locked_at = self.locked_at.min(self.catalog_version());
         // Locks taken after the savepoint are released, as Postgres does for subtransactions:

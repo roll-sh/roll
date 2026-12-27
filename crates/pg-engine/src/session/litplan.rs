@@ -290,13 +290,15 @@ impl Session {
             return false;
         }
         let Some(txn) = self.txn.as_ref() else { return false };
-        let cat = txn.borrow().next_catalog();
-        if cat.version != now.version || !reads.hold(&cat) {
+        let (cat, bound) = (txn.borrow().next_catalog(), txn.borrow().bound(now.version));
+        // (Not over the transaction's own changes: what is marked as standing on those, `Bound::own`, may be another
+        // session's plan too, `SHARED`.)
+        if bound.own || cat.version != now.version || !reads.hold(&cat) {
             return false;
         }
         was.version = now.version;
-        bq.perms.bound_over(now.version);
-        *u = u.as_ref().map(|u| Arc::new(u.over(&cat)));
+        bq.perms.bound_over(bound);
+        *u = u.as_ref().map(|u| Arc::new(u.over(&cat, bound)));
         self.passed_over += 1;
         true
     }
@@ -311,10 +313,11 @@ impl Session {
         if !self.env_stands(&mut was, env, &bq, &mut u) {
             return false;
         }
+        let Some(bound) = self.txn.as_ref().map(|t| t.borrow().bound(env.version)) else { return false };
         let Some(e) = self.param_entry(sql, oids) else { return false };
         (e.env, e.unplanned) = (was, u);
         if let Some(k) = &e.kept {
-            k.bq.perms.bound_over(env.version);
+            k.bq.perms.bound_over(bound);
         }
         true
     }
@@ -686,12 +689,17 @@ impl Session {
     }
 
     /// What a plan kept now may be shared under (`SHARED`): None in a session with
-    /// temporary objects, which its plans may name where another session's would name its own.
+    /// temporary objects, which its plans may name where another session's would name its own, and
+    /// in a transaction with changes of the catalog, which may be undone (`perms::Bound::own`).
     fn shared_env(&self, env: &Env) -> Option<SharedEnv> {
         if !self.reads_every_index() {
             return None;
         }
-        let cat = self.txn.as_ref()?.borrow().next_catalog();
+        let txn = self.txn.as_ref()?.borrow();
+        if txn.bound(env.version).own {
+            return None;
+        }
+        let cat = txn.next_catalog();
         if cat.schema_unchecked(&self.state.temp_schema()).is_some() {
             return None;
         }
@@ -845,6 +853,14 @@ impl Session {
     /// values (`Analyzed::rechosen`).
     pub fn rechosen_custom_uses(&self) -> u64 {
         self.param_plans.rechosen
+    }
+
+    /// What is kept for statement `p`, by its text or its template, goes.
+    pub(super) fn forget_plans(&mut self, p: &Prepared) {
+        self.param_plans.map.remove(&*p.sql);
+        if let Some(l) = p.lit.as_deref() {
+            self.lit_plans.map.remove(&l.scan.shape);
+        }
     }
 
     fn param_entry(&mut self, sql: &str, oids: &[u32]) -> Option<&mut ParamEntry> {
