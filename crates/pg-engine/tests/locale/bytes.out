@@ -1,0 +1,289 @@
+> CREATE DATABASE locale_bytes TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_bytes
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE k (id int, t text, c text COLLATE "C", e text COLLATE "en-x-icu", b bpchar(6), y bytea, v tsvector, j jsonb)
+-- CREATE TABLE
+
+> INSERT INTO k SELECT o, x, x, x, x, convert_to(x, 'UTF8'), to_tsvector('simple', x), to_jsonb(x) FROM unnest(ARRAY['é', E'e\u0301', 'e', 'E', 'a', 'B', 'A', 'b', '~', '-', '', 'a-b', 'ab', 'a b', 'ß', 'ss', 'z', 'Z', 'aa', 'BB', E'E\u0301', 'É', 'x', 'Y', '1', '_', E'a\u0301', 'á', 'w1', 'W1']) WITH ORDINALITY u(x, o)
+-- INSERT 0 30
+
+> ANALYZE k
+-- ANALYZE
+
+> SELECT x, y, bttextcmp(x, y), sign(bttextcmp(x COLLATE "C", y)), bttextcmp(x COLLATE "en-x-icu", y), sign(bttext_pattern_cmp(x, y)), sign(bpcharcmp(x::bpchar COLLATE "C", y::bpchar)), bpcharcmp(x::bpchar, y::bpchar), sign(btbpchar_pattern_cmp(x::bpchar, y::bpchar)), sign(byteacmp(convert_to(x, 'UTF8'), convert_to(y, 'UTF8'))), convert_to(x, 'UTF8') < convert_to(y, 'UTF8'), btnamecmp(x::name, y::name) > 0, sign(btnametextcmp(x::name, y)), sign(bttextnamecmp(x, y::name)), text_larger(x, y), text_smaller(x COLLATE "C", y), bytea_larger(convert_to(x, 'UTF8'), convert_to(y, 'UTF8')) FROM (VALUES ('é', E'e\u0301'), (E'e\u0301', 'é'), ('a', 'B'), ('~', 'a'), ('-', 'a'), ('E', 'e'), ('ab', 'a-b'), ('ss', 'ß'), ('a', 'a')) p(x, y)
+x:text | y:text | bttextcmp:int4 | sign:float8 | bttextcmp:int4 | sign:float8 | sign:float8 | bpcharcmp:int4 | sign:float8 | sign:float8 | ?column?:bool | ?column?:bool | sign:float8 | sign:float8 | text_larger:text | text_smaller:text | bytea_larger:bytea
+- | a | -1 | -1 | -1 | -1 | -1 | -1 | -1 | -1 | t | f | -1 | -1 | a | - | \x61
+E | e | 1 | -1 | 1 | -1 | -1 | 1 | -1 | -1 | t | t | 1 | 1 | E | E | \x65
+a | B | -1 | 1 | -1 | 1 | 1 | -1 | 1 | 1 | f | f | -1 | -1 | B | B | \x61
+a | a | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | f | f | 0 | 0 | a | a | \x61
+ab | a-b | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | f | t | 1 | 1 | ab | a-b | \x6162
+é | é | -94 | -1 | -94 | -1 | -1 | -94 | -1 | -1 | t | f | -1 | -1 | é | é | \xc3a9
+ss | ß | -1 | -1 | -1 | -1 | -1 | -1 | -1 | -1 | t | f | -1 | -1 | ß | ss | \xc39f
+~ | a | -1 | 1 | -1 | 1 | 1 | -1 | 1 | 1 | f | f | -1 | -1 | a | a | \x7e
+é | é | 94 | 1 | 94 | 1 | 1 | 94 | 1 | 1 | f | t | 1 | 1 | é | é | \xc3a9
+-- SELECT 9
+
+> SET enable_indexscan = off
+-- SET
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY t) q
+string_agg:text
+11,26,10,9,25,5,7,27,28,14,12,19,13,8,6,20,3,4,2,1,21,22,16,15,29,30,23,24,17,18
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY c) q
+string_agg:text
+11,10,25,7,6,20,4,21,30,24,18,26,5,14,12,19,13,27,8,3,2,16,29,23,17,9,22,15,28,1
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY e) q
+string_agg:text
+11,26,10,9,25,5,7,27,28,14,12,19,13,8,6,20,3,4,2,1,21,22,16,15,29,30,23,24,17,18
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY b, id) q
+string_agg:text
+11,26,10,9,25,5,7,27,28,14,12,19,13,8,6,20,3,4,2,1,21,22,16,15,29,30,23,24,17,18
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY y) q
+string_agg:text
+11,10,25,7,6,20,4,21,30,24,18,26,5,14,12,19,13,27,8,3,2,16,29,23,17,9,22,15,28,1
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY v, id) q
+string_agg:text
+9,10,11,26,25,5,7,19,13,6,8,20,3,4,16,29,30,23,24,17,18,15,28,1,22,27,2,21,14,12
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY j) q
+string_agg:text
+11,26,10,9,25,5,7,27,28,14,12,19,13,8,6,20,3,4,2,1,21,22,16,15,29,30,23,24,17,18
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY t USING ~<~) q
+string_agg:text
+11,10,25,7,6,20,4,21,30,24,18,26,5,14,12,19,13,27,8,3,2,16,29,23,17,9,22,15,28,1
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY e USING ~>~) q
+string_agg:text
+1,28,15,22,9,17,23,29,16,2,3,8,27,13,19,12,14,5,26,18,24,30,21,4,20,6,7,25,10,11
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY t COLLATE "C") q
+string_agg:text
+11,10,25,7,6,20,4,21,30,24,18,26,5,14,12,19,13,27,8,3,2,16,29,23,17,9,22,15,28,1
+-- SELECT 1
+
+> CREATE INDEX kt ON k (t)
+-- CREATE INDEX
+
+> CREATE INDEX kc ON k (c)
+-- CREATE INDEX
+
+> CREATE INDEX ke ON k (e)
+-- CREATE INDEX
+
+> CREATE INDEX kb ON k (b, id)
+-- CREATE INDEX
+
+> CREATE INDEX ky ON k (y)
+-- CREATE INDEX
+
+> CREATE INDEX kv ON k (v, id)
+-- CREATE INDEX
+
+> CREATE INDEX kj ON k (j)
+-- CREATE INDEX
+
+> CREATE INDEX kp ON k (t text_pattern_ops)
+-- CREATE INDEX
+
+> CREATE INDEX ktc ON k (t COLLATE "C")
+-- CREATE INDEX
+
+> CREATE INDEX kep ON k (e text_pattern_ops)
+-- CREATE INDEX
+
+> RESET enable_indexscan
+-- RESET
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY t) q
+string_agg:text
+11,26,10,9,25,5,7,27,28,14,12,19,13,8,6,20,3,4,2,1,21,22,16,15,29,30,23,24,17,18
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY c) q
+string_agg:text
+11,10,25,7,6,20,4,21,30,24,18,26,5,14,12,19,13,27,8,3,2,16,29,23,17,9,22,15,28,1
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY e) q
+string_agg:text
+11,26,10,9,25,5,7,27,28,14,12,19,13,8,6,20,3,4,2,1,21,22,16,15,29,30,23,24,17,18
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY b, id) q
+string_agg:text
+11,26,10,9,25,5,7,27,28,14,12,19,13,8,6,20,3,4,2,1,21,22,16,15,29,30,23,24,17,18
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY y) q
+string_agg:text
+11,10,25,7,6,20,4,21,30,24,18,26,5,14,12,19,13,27,8,3,2,16,29,23,17,9,22,15,28,1
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY v, id) q
+string_agg:text
+9,10,11,26,25,5,7,19,13,6,8,20,3,4,16,29,30,23,24,17,18,15,28,1,22,27,2,21,14,12
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY j) q
+string_agg:text
+11,26,10,9,25,5,7,27,28,14,12,19,13,8,6,20,3,4,2,1,21,22,16,15,29,30,23,24,17,18
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY t USING ~<~) q
+string_agg:text
+11,10,25,7,6,20,4,21,30,24,18,26,5,14,12,19,13,27,8,3,2,16,29,23,17,9,22,15,28,1
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY e USING ~>~) q
+string_agg:text
+1,28,15,22,9,17,23,29,16,2,3,8,27,13,19,12,14,5,26,18,24,30,21,4,20,6,7,25,10,11
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',') FROM (SELECT id FROM k ORDER BY t COLLATE "C") q
+string_agg:text
+11,10,25,7,6,20,4,21,30,24,18,26,5,14,12,19,13,27,8,3,2,16,29,23,17,9,22,15,28,1
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SELECT min(t), max(t), min(c), max(c), min(e), max(e), min(b), max(b), min(t COLLATE "C"), max(t COLLATE "C"), min(y), max(y) FROM k
+min:text | max:text | min:text | max:text | min:text | max:text | min:bpchar | max:bpchar | min:text | max:text | min:bytea | max:bytea
+ | Z |  | é |  | Z |        | Z      |  | é | \x | \xc3a9
+-- SELECT 1
+
+> SELECT string_agg(id || ':' || r, ',' ORDER BY id) FROM (SELECT id, rank() OVER (ORDER BY t) r FROM k) q
+string_agg:text
+1:20,2:19,3:17,4:18,5:6,6:15,7:7,8:14,9:4,10:3,11:1,12:11,13:13,14:10,15:24,16:23,17:29,18:30,19:12,20:16,21:21,22:22,23:27,24:28,25:5,26:2,27:8,28:9,29:25,30:26
+-- SELECT 1
+
+> SELECT string_agg(id || ':' || r, ',' ORDER BY id) FROM (SELECT id, dense_rank() OVER (ORDER BY t USING ~<~) r FROM k) q
+string_agg:text
+1:30,2:21,3:20,4:7,5:13,6:5,7:4,8:19,9:26,10:2,11:1,12:15,13:17,14:14,15:28,16:22,17:25,18:11,19:16,20:6,21:8,22:27,23:24,24:10,25:3,26:12,27:18,28:29,29:23,30:9
+-- SELECT 1
+
+> SELECT count(DISTINCT t), count(DISTINCT e), count(DISTINCT t COLLATE ci), count(DISTINCT b) FROM k
+count:int8 | count:int8 | count:int8 | count:int8
+30 | 30 | 21 | 30
+-- SELECT 1
+
+> SELECT string_agg(x, ',') FROM (SELECT DISTINCT ON (t COLLATE "C") t x FROM k ORDER BY t COLLATE "C") q
+string_agg:text
+,-,1,A,B,BB,E,É,W1,Y,Z,_,a,a b,a-b,aa,ab,á,b,e,é,ss,w1,x,z,~,É,ß,á,é
+-- SELECT 1
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SELECT count(*), sum(p.id) FROM k p JOIN k q ON p.t = q.t
+count:int8 | sum:int8
+30 | 465
+-- SELECT 1
+
+> SELECT count(*), sum(p.id) FROM k p JOIN k q ON p.t = q.e COLLATE "en-x-icu"
+count:int8 | sum:int8
+30 | 465
+-- SELECT 1
+
+> SELECT count(*), sum(p.id) FROM k p JOIN k q ON p.y = q.y
+count:int8 | sum:int8
+30 | 465
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SELECT '{"a":1}'::jsonb < '{"B":1}', '{"b":1,"B":2,"aa":3,"~":4,"é":5}'::jsonb, '"a"'::jsonb < '"B"', jsonb_cmp('"a"', '"B"'), jsonb_cmp('["é"]', E'["e\u0301"]'), jsonb_cmp('{"a":1}', '{"B":1}'), '{"B":1,"a":1}'::jsonb = '{"a":1,"B":1}'
+?column?:bool | jsonb:jsonb | ?column?:bool | jsonb_cmp:int4 | jsonb_cmp:int4 | jsonb_cmp:int4 | ?column?:bool
+t | {"B": 2, "b": 1, "~": 4, "aa": 3, "é": 5} | t | -1 | 94 | -1 | t
+-- SELECT 1
+
+> SELECT to_tsvector('simple', E'b B a A ab aB é e\u0301 z ~x a-b'), 'b B a ab'::tsvector, 'z aa B a'::tsvector || 'b:1 A:2'::tsvector, sign(tsvector_cmp('a', 'B')), sign(tsvector_cmp('é', E'e\u0301'))
+to_tsvector:3614 | tsvector:3614 | ?column?:3614 | sign:float8 | sign:float8
+'a':3,4,12 'a-b':11 'ab':5,6 'b':1,2,13 'é':8 'x':10 'z':9 'é':7 | 'B' 'a' 'ab' 'b' | 'A':2 'B' 'a' 'aa' 'b':1 'z' | 1 | -1
+-- SELECT 1
+
+> CREATE INDEX kg ON k USING gin (v)
+-- CREATE INDEX
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT string_agg(id::text, ',' ORDER BY id) FROM k WHERE v @@ 'a:*'
+string_agg:text
+5,7,12,13,14,19,27
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',' ORDER BY id) FROM k WHERE v @@ 'b:* | w:*'
+string_agg:text
+6,8,12,14,20,29,30
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',' ORDER BY id) FROM k WHERE v @@ 'é:*'
+string_agg:text
+1,22
+-- SELECT 1
+
+> SELECT string_agg(id::text, ',' ORDER BY id) FROM k WHERE j @> '"a"'
+string_agg:text
+5
+-- SELECT 1
+
+> SELECT sign(gin_cmp_tslexeme('a', 'B')), sign(gin_compare_jsonb('a', 'B'))
+sign:float8 | sign:float8
+1 | 1
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SELECT ARRAY['a'] < ARRAY['B'], ARRAY['a' COLLATE "C"] < ARRAY['B'], ROW('a') < ROW('B'), ROW('a' COLLATE "C") < ROW('B'), ROW('a'::text) ~<~ ROW('B'::text), ROW('a'::text, 'x'::text) ~<~ ROW('B'::text, 'x'::text), greatest('a', 'B'), greatest('a' COLLATE "C", 'B'), 'a' BETWEEN 'A' AND 'B', 'a' ~<~ ANY (ARRAY['B', 'c']), 'a'::text ~<~ ALL (ARRAY['B', 'c'])
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | greatest:text | greatest:text | ?column?:bool | ?column?:bool | ?column?:bool
+t | f | t | f | f | f | B | a | f | t | f
+-- SELECT 1
+
+> SELECT 'a'::text ~<~ 'B', 'a'::bpchar ~<~ 'B', 'a'::varchar ~>~ 'B', 'a'::name < 'B', 'a'::name::text < 'B'
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+f | f | t | f | f
+-- SELECT 1
+
+> \c postgres
+
+> DROP DATABASE locale_bytes
+-- DROP DATABASE
+
