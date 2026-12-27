@@ -366,7 +366,7 @@ impl Cursor {
         nested(async move {
             cx.step().await?;
             if let State::New = self.state {
-                self.state = self.start(cx, block).await?;
+                self.state = self.begin(cx, block).await?;
             }
             let out = self.step(cx, block).await?;
             self.enough = self.enough.saturating_sub(out.as_ref().map_or(0, |r| r.len() as u64));
@@ -375,6 +375,12 @@ impl Cursor {
             }
             Ok(out)
         })
+    }
+
+    /// Many kinds of nodes begin in there: once for each, in a frame and with a stack of its own.
+    #[inline(never)]
+    fn begin<'s>(&'s mut self, cx: &'s mut Cx<'_>, block: &'s mut Block) -> Deep<'s, Result<State>> {
+        nested(self.start(cx, block))
     }
 
     async fn start(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<State> {

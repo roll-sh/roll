@@ -4,6 +4,7 @@
 //! wait for each other.
 
 use crate::access::rights::new_name;
+use crate::statement::apart;
 use crate::walk::deep;
 use crate::api::Done;
 use crate::catalog::{Event, IndexKind, ProgramKind, Relation, Routine, Schema, StoredType, Table, View};
@@ -31,35 +32,35 @@ const OWN: [&str; 4] = ["information_schema", "performance_schema", "mysql", "sy
 impl Session {
     pub(crate) async fn define(&mut self, s: &ast::Statement, text: &[u8], more: bool) -> Result<Done> {
         let affected = match &s.kind {
-            S::CreateDatabase { if_not_exists, name, options } => self.create_schema(&name.name, options, *if_not_exists).await?,
-            S::AlterDatabase { name, options } => self.alter_schema(name.as_ref(), options).await?,
-            S::DropDatabase { if_exists, name } => self.drop_schema(&name.name, *if_exists).await?,
+            S::CreateDatabase { if_not_exists, name, options } => apart(|| self.create_schema(&name.name, options, *if_not_exists)).await?,
+            S::AlterDatabase { name, options } => apart(|| self.alter_schema(name.as_ref(), options)).await?,
+            S::DropDatabase { if_exists, name } => apart(|| self.drop_schema(&name.name, *if_exists)).await?,
             S::CreateTable(c) => {
-                let rows = deep(self.create_table(c)).await?;
+                let rows = apart(|| self.create_table(c)).await?;
                 let info = if c.query.is_some() { format!("Records: {rows}  Duplicates: 0  Warnings: {}", self.warnings.count) } else { String::new() };
                 return Ok(Done { affected_rows: rows, info, ..self.done(more) });
             }
-            S::DropTable { temporary, if_exists, names, .. } => self.drop_relations(names, *if_exists, *temporary, false).await?,
-            S::DropView { if_exists, names, .. } => self.drop_relations(names, *if_exists, false, true).await?,
-            S::TruncateTable(name) => self.truncate(name).await?,
-            S::RenameTable(pairs) => self.rename(pairs).await?,
+            S::DropTable { temporary, if_exists, names, .. } => apart(|| self.drop_relations(names, *if_exists, *temporary, false)).await?,
+            S::DropView { if_exists, names, .. } => apart(|| self.drop_relations(names, *if_exists, false, true)).await?,
+            S::TruncateTable(name) => apart(|| self.truncate(name)).await?,
+            S::RenameTable(pairs) => apart(|| self.rename(pairs)).await?,
             S::CreateIndex(_) | S::DropIndex { .. } => {
                 let copied = match &s.kind {
-                    S::CreateIndex(c) => deep(self.alter_index(&c.table, ast::AlterAction::AddIndex(c.index.clone()), c.algorithm, c.lock)).await?,
+                    S::CreateIndex(c) => apart(|| self.alter_index(&c.table, ast::AlterAction::AddIndex(c.index.clone()), c.algorithm, c.lock)).await?,
                     S::DropIndex { name, table, algorithm, lock } => {
                         let primary = name.name.eq_ignore_ascii_case("PRIMARY");
                         let action = if primary { ast::AlterAction::DropPrimaryKey } else { ast::AlterAction::DropIndex(name.clone()) };
-                        deep(self.alter_index(table, action, *algorithm, *lock)).await?
+                        apart(|| self.alter_index(table, action, *algorithm, *lock)).await?
                     }
                     _ => unreachable!("matched above"),
                 };
                 let info = format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count);
                 return Ok(Done { affected_rows: copied, info, ..self.done(more) });
             }
-            S::CreateView(v) => self.create_view(v, false).await?,
-            S::AlterView(v) => self.create_view(v, true).await?,
+            S::CreateView(v) => apart(|| self.create_view(v, false)).await?,
+            S::AlterView(v) => apart(|| self.create_view(v, true)).await?,
             S::AlterTable(a) => {
-                let copied = deep(self.alter_table(a)).await?;
+                let copied = apart(|| self.alter_table(a)).await?;
                 if a.actions.iter().any(|a| matches!(a, ast::AlterAction::EnableKeys | ast::AlterAction::DisableKeys)) {
                     self.remark(1031, format!("Table storage engine for '{}' doesn't have this option", a.name.name.name));
                 }
@@ -70,7 +71,7 @@ impl Session {
                 return Ok(Done { affected_rows: copied, info, ..self.done(more) });
             }
             _ => {
-                self.define_program(s, text).await?;
+                apart(|| self.define_program(s, text)).await?;
                 0
             }
         };
@@ -307,7 +308,7 @@ impl Session {
                 // `CREATE TABLE … SELECT`: what the query answers are columns too.
                 let answers = match &c.query {
                     Some(q) => {
-                        let columns = self.bind_view(&env, q, crate::bind::Naming::Read).await?.0;
+                        let columns = apart(|| self.bind_view(&env, q, crate::bind::Naming::Read)).await?.0;
                         self.statement_ended(&Ok(())).await?;
                         columns
                     }
@@ -322,7 +323,7 @@ impl Session {
                     self.warn_of_twin(&made, i, &made.indexes[..n]);
                 }
                 match &c.partitioning {
-                    Some(p) => self.partitioned(made, p).await?,
+                    Some(p) => apart(|| self.partitioned(made, p)).await?,
                     None => made,
                 }
             }
@@ -331,28 +332,28 @@ impl Session {
             return Err(Error::new(3750, "Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting."));
         }
         self.asked_about(&name, &table.foreign_keys)?;
-        self.check_parents(&table, None).await?;
+        apart(|| self.check_parents(&table, None)).await?;
         let mut table = table;
-        self.define_rules(&mut table).await?;
+        apart(|| self.define_rules(&mut table)).await?;
         // What the query names is what there was before.
         let plan = match &c.query {
             Some(q) => {
                 self.engine.has_room(&table.name)?;
                 let mut env = self.env();
                 env.writing = true;
-                Some(self.bind_query(&env, q).await?)
+                Some(apart(|| self.bind_query(&env, q)).await?)
             }
             None => None,
         };
         if c.temporary {
-            let table = self.add_temporary(name.clone(), table).await?;
+            let table = apart(|| self.add_temporary(name.clone(), table)).await?;
             self.start_counter(&table, c).await?;
             let Some(plan) = &plan else { return Ok(0) };
             // Its rows are the session's transaction's, and so is what they are read from.
             self.open_transaction()?;
             let tx = self.transaction.tx.take().expect("just opened");
             let start = tx.statement();
-            let filled = self.fill_table(&tx, &table, plan).await;
+            let filled = apart(|| self.fill_table(&tx, &table, plan)).await;
             let filled = crate::statement::undone(&tx, start, filled);
             self.transaction.tx = Some(tx);
             self.statement_ended(&filled).await?;
@@ -365,7 +366,7 @@ impl Session {
         let mut change = engine.catalog.change()?;
         table.id = change.new_table_id().await?;
         let rows = match &plan {
-            Some(plan) => self.fill_table(&change.tx, &table, plan).await?,
+            Some(plan) => apart(|| self.fill_table(&change.tx, &table, plan)).await?,
             None => 0,
         };
         change.put_table(table.clone(), None).await?;
@@ -585,7 +586,8 @@ impl Session {
     /// CREATE INDEX and DROP INDEX are ALTER TABLE with another name.
     async fn alter_index(&mut self, table: &ast::ObjectName, action: ast::AlterAction, algorithm: Option<ast::AlterAlgorithm>, lock: Option<ast::AlterLock>) -> Result<u64> {
         let name = self.full_name(table)?;
-        self.alter(name, None, &ast::AlterTable { name: table.clone(), actions: vec![action], algorithm, lock, validation: None }).await
+        let a = ast::AlterTable { name: table.clone(), actions: vec![action], algorithm, lock, validation: None };
+        apart(|| self.alter(name, None, &a)).await
     }
 
     // -- ALTER TABLE
@@ -594,7 +596,7 @@ impl Session {
     async fn alter_table(&mut self, a: &ast::AlterTable) -> Result<u64> {
         let name = self.full_name(&a.name)?;
         let to = new_name(a).map(|n| self.full_name(n)).transpose()?.filter(|to| *to != name);
-        deep(self.alter(name, to, a)).await
+        apart(|| self.alter(name, to, a)).await
     }
 
     /// `name` as `a` says, and with the name `to`.
