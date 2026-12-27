@@ -817,7 +817,21 @@ impl Ddl<'_, '_> {
         let cascade = cmd.behavior == pb::DropBehavior::DropCascade as i32;
         match A::try_from(cmd.subtype).unwrap_or(A::Undefined) {
             A::AtAddColumn if recurse && t.columns.len() > before.columns.len() => {
-                self.add_column_children(before, t, cmd)?
+                self.add_column_children(before, t, cmd)?;
+                // A partitioned table's new column with a foreign key: `apply_pending` made the key before the partitions had
+                // the column, which it needs there.
+                for c in t.constraints.iter().filter(|c| c.parent == 0 && !before.constraints.iter().any(|b| b.oid == c.oid)) {
+                    if t.partkey.is_none() || !matches!(c.kind, ConstraintKind::ForeignKey { .. }) {
+                        continue;
+                    }
+                    for p in self.cat.partitions(t.oid) {
+                        let Some(mut part) = self.cat.tables.get(&p).map(|p| (**p).clone()) else {
+                            continue;
+                        };
+                        self.clone_fk(t, c, &mut part, true)?;
+                        self.cat.put_table(part);
+                    }
+                }
             }
             // (ALTER COLUMN SET / RESET ( options ) and SET COMPRESSION never recurse.)
             A::AtAlterColumnType
