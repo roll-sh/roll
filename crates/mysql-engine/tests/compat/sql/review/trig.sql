@@ -1,0 +1,44 @@
+-- A trigger, or what it calls, changes the user variable that the statement reads.
+CREATE TABLE t (id INT PRIMARY KEY, n INT, d INT, KEY n (n));
+CREATE TABLE u (id INT PRIMARY KEY, d INT);
+CREATE TABLE log (x INT);
+INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0);
+CREATE TRIGGER ti BEFORE INSERT ON u FOR EACH ROW SET @a = @a + 1;
+SET @a = 10;
+INSERT INTO u SELECT id, @a FROM t ORDER BY id;
+SELECT * FROM u ORDER BY id;
+SET @a = 10;
+INSERT INTO u VALUES (11, @a), (12, @a), (13, @a);
+SELECT * FROM u WHERE id > 10 ORDER BY id;
+SET @a = 10;
+INSERT INTO u VALUES (1, 5), (2, 5), (14, 5) ON DUPLICATE KEY UPDATE d = @a;
+SELECT * FROM u ORDER BY id;
+SET @a = 10;
+REPLACE INTO u SELECT id, @a FROM t WHERE id < 4 ORDER BY id;
+SELECT * FROM u ORDER BY id;
+CREATE TRIGGER td AFTER DELETE ON t FOR EACH ROW SET @a = @a + 1;
+SET @a = 1;
+DELETE FROM t WHERE n = @a ORDER BY id;
+SELECT @a;
+SELECT id FROM t ORDER BY id;
+CREATE TRIGGER tu AFTER UPDATE ON t FOR EACH ROW SET @a = @a + 100;
+SET @a = 1;
+UPDATE t SET d = @a ORDER BY id;
+SELECT id, d FROM t ORDER BY id;
+SET @a = 1;
+UPDATE t, u SET t.d = @a WHERE t.id = u.id;
+SELECT id, d FROM t ORDER BY id;
+DROP TRIGGER tu;
+CREATE FUNCTION f(x INT) RETURNS INT NO SQL SET @a = @a + x;
+DELIMITER //
+CREATE FUNCTION g(x INT) RETURNS INT NO SQL BEGIN SET @a = @a + x; RETURN x; END //
+DELIMITER ;
+CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW SET NEW.n = g(1);
+SET @a = 1;
+UPDATE t SET d = @a ORDER BY id;
+SELECT id, d FROM t ORDER BY id;
+CREATE VIEW v AS SELECT id, n, d FROM t;
+SET @a = 1;
+UPDATE v SET d = @a ORDER BY id;
+SELECT id, d FROM t ORDER BY id;
+CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT (g(2)));

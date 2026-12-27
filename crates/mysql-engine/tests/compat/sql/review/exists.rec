@@ -1,0 +1,341 @@
+>>> 5aa8dc9a s1 CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(20), KEY n (n))
+  ok 0
+>>> 7094ddb3 s1 INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 2, 'c'), (4, NULL, 'd'), (5, 9, '1x')
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> a908f32c s1 CREATE TABLE e (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> 54b80b1e s1 SELECT EXISTS (SELECT 1 FROM t), EXISTS (SELECT 1 FROM e), NOT EXISTS (SELECT * FROM e)
+# EXISTS (SELECT 1 FROM t) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT 1 FROM e) longlong(1) charset 63 not_null binary
+# NOT EXISTS (SELECT * FROM e) longlong(1) charset 63 not_null binary
+  = EXISTS (SELECT 1 FROM t) | EXISTS (SELECT 1 FROM e) | NOT EXISTS (SELECT * FROM e)
+  1 | 0 | 1
+  rows 1
+>>> eb8e8eb6 s1 SELECT EXISTS (SELECT 1 FROM t LIMIT 0), EXISTS (SELECT 1 FROM t LIMIT 1), EXISTS (SELECT 1 FROM t O
+# EXISTS (SELECT 1 FROM t LIMIT 0) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT 1 FROM t LIMIT 1) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT 1 FROM t ORDER BY id LIMIT 0) longlong(1) charset 63 not_null binary
+  = EXISTS (SELECT 1 FROM t LIMIT 0) | EXISTS (SELECT 1 FROM t LIMIT 1) | EXISTS (SELECT 1 FROM t ORDER BY id LIMIT 0)
+  0 | 1 | 0
+  rows 1
+>>> 6b89c996 s1 SELECT EXISTS (SELECT 1 FROM t LIMIT 1 OFFSET 4), EXISTS (SELECT 1 FROM t LIMIT 1 OFFSET 5), EXISTS 
+# EXISTS (SELECT 1 FROM t LIMIT 1 OFFSET 4) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT 1 FROM t LIMIT 1 OFFSET 5) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT 1 FROM t LIMIT 5, 1) longlong(1) charset 63 not_null binary
+  = EXISTS (SELECT 1 FROM t LIMIT 1 OFFSET 4) | EXISTS (SELECT 1 FROM t LIMIT 1 OFFSET 5) | EXISTS (SELECT 1 FROM t LIMIT 5, 1)
+  1 | 0 | 0
+  rows 1
+>>> 1c35484b s1 SELECT EXISTS (SELECT id FROM t ORDER BY s LIMIT 3 OFFSET 4), EXISTS (SELECT id FROM t ORDER BY s LI
+# EXISTS (SELECT id FROM t ORDER BY s LIMIT 3 OFFSET 4) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT id FROM t ORDER BY s LIMIT 3 OFFSET 5) longlong(1) charset 63 not_null binary
+  = EXISTS (SELECT id FROM t ORDER BY s LIMIT 3 OFFSET 4) | EXISTS (SELECT id FROM t ORDER BY s LIMIT 3 OFFSET 5)
+  1 | 0
+  rows 1
+>>> dd704008 s1 SELECT EXISTS (SELECT COUNT(*) FROM e), EXISTS (SELECT COUNT(*) FROM e HAVING COUNT(*) > 0), EXISTS 
+# EXISTS (SELECT COUNT(*) FROM e) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT COUNT(*) FROM e HAVING COUNT(*) > 0) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT MAX(n) FROM e) longlong(1) charset 63 binary
+  = EXISTS (SELECT COUNT(*) FROM e) | EXISTS (SELECT COUNT(*) FROM e HAVING COUNT(*) > 0) | EXISTS (SELECT MAX(n) FROM e)
+  1 | 0 | 1
+  rows 1
+>>> 03851a31 s1 SELECT EXISTS (SELECT n FROM e GROUP BY n), EXISTS (SELECT n FROM t GROUP BY n HAVING COUNT(*) > 1),
+# EXISTS (SELECT n FROM e GROUP BY n) longlong(1) charset 63 binary
+# EXISTS (SELECT n FROM t GROUP BY n HAVING COUNT(*) > 1) longlong(1) charset 63 binary
+# EXISTS (SELECT n FROM t GROUP BY n HAVING COUNT(*) > 2) longlong(1) charset 63 binary
+  = EXISTS (SELECT n FROM e GROUP BY n) | EXISTS (SELECT n FROM t GROUP BY n HAVING COUNT(*) > 1) | EXISTS (SELECT n FROM t GROUP BY n HAVING COUNT(*) > 2)
+  0 | 1 | 0
+  rows 1
+>>> 22ec061c s1 SELECT EXISTS (SELECT n, COUNT(*) FROM e GROUP BY n WITH ROLLUP), EXISTS (SELECT n AS z FROM t HAVIN
+# EXISTS (SELECT n, COUNT(*) FROM e GROUP BY n WITH ROLLUP) longlong(1) charset 63 binary
+# EXISTS (SELECT n AS z FROM t HAVING z > 5) longlong(1) charset 63 binary
+# EXISTS (SELECT n AS z FROM t HAVING z > 50) longlong(1) charset 63 binary
+  = EXISTS (SELECT n, COUNT(*) FROM e GROUP BY n WITH ROLLUP) | EXISTS (SELECT n AS z FROM t HAVING z > 5) | EXISTS (SELECT n AS z FROM t HAVING z > 50)
+  0 | 1 | 0
+  rows 1
+>>> c6cb26ee s1 SELECT EXISTS (SELECT n + 1 AS z FROM t HAVING z = 10), EXISTS (SELECT n + 1 AS z FROM t HAVING z = 
+# EXISTS (SELECT n + 1 AS z FROM t HAVING z = 10) longlong(1) charset 63 binary
+# EXISTS (SELECT n + 1 AS z FROM t HAVING z = 11) longlong(1) charset 63 binary
+# EXISTS (SELECT COUNT(*) AS c FROM t GROUP BY n HAVING c = 2) longlong(1) charset 63 not_null binary
+  = EXISTS (SELECT n + 1 AS z FROM t HAVING z = 10) | EXISTS (SELECT n + 1 AS z FROM t HAVING z = 11) | EXISTS (SELECT COUNT(*) AS c FROM t GROUP BY n HAVING c = 2)
+  1 | 0 | 1
+  rows 1
+>>> faeb3b0b s1 SELECT EXISTS (SELECT 1 FROM e UNION SELECT 1 FROM t), EXISTS (SELECT 1 FROM e UNION ALL SELECT 1 FR
+# EXISTS (SELECT 1 FROM e UNION SELECT 1 FROM t) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT 1 FROM e UNION ALL SELECT 1 FROM e) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT 1 FROM t EXCEPT SELECT 1 FROM t) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT 1 FROM t INTERSECT SELECT 2 FROM t) longlong(1) charset 63 not_null binary
+  = EXISTS (SELECT 1 FROM e UNION SELECT 1 FROM t) | EXISTS (SELECT 1 FROM e UNION ALL SELECT 1 FROM e) | EXISTS (SELECT 1 FROM t EXCEPT SELECT 1 FROM t) | EXISTS (SELECT 1 FROM t INTERSECT SELECT 2 FROM t)
+  1 | 0 | 0 | 0
+  rows 1
+>>> 6e5d5132 s1 SELECT EXISTS ((SELECT 1 FROM t LIMIT 0) UNION ALL (SELECT 2 FROM t LIMIT 0)), EXISTS (VALUES ROW(1)
+# EXISTS ((SELECT 1 FROM t LIMIT 0) UNION ALL (SELECT 2 FROM t LIMIT 0)) longlong(1) charset 63 not_null binary
+# EXISTS (VALUES ROW(1), ROW(2)) longlong(1) charset 63 not_null binary
+# EXISTS (TABLE e) longlong(1) charset 63 not_null binary
+  = EXISTS ((SELECT 1 FROM t LIMIT 0) UNION ALL (SELECT 2 FROM t LIMIT 0)) | EXISTS (VALUES ROW(1), ROW(2)) | EXISTS (TABLE e)
+  0 | 1 | 0
+  rows 1
+>>> 5e626c1e s1 SELECT EXISTS (SELECT SUM(n) OVER () FROM e), EXISTS (SELECT ROW_NUMBER() OVER (ORDER BY id) AS r FR
+# EXISTS (SELECT SUM(n) OVER () FROM e) longlong(1) charset 63 binary
+# EXISTS (SELECT ROW_NUMBER() OVER (ORDER BY id) AS r FROM t) longlong(1) charset 63 not_null binary
+# EXISTS (SELECT * FROM (SELECT ROW_NUMBER() OVER (ORDER BY id) AS r FROM t) x WHERE r > 5) longlong(1) charset 63 not_null binary
+  = EXISTS (SELECT SUM(n) OVER () FROM e) | EXISTS (SELECT ROW_NUMBER() OVER (ORDER BY id) AS r FROM t) | EXISTS (SELECT * FROM (SELECT ROW_NUMBER() OVER (ORDER BY id) AS r FROM t) x WHERE r > 5)
+  0 | 1 | 0
+  rows 1
+>>> 44e1aa6d s1 SELECT id FROM t WHERE EXISTS (SELECT x.s + 1 FROM t x WHERE x.n = t.n AND x.id <> t.id) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  rows 2
+>>> eca2d397 s1 SELECT id FROM t WHERE EXISTS (SELECT DISTINCT x.n FROM t x WHERE x.n = t.n AND x.id <> t.id ORDER B
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  rows 2
+>>> 052cd1f1 s1 SELECT id FROM t WHERE EXISTS (SELECT x.n FROM t x WHERE x.n = t.n ORDER BY x.id LIMIT 1 OFFSET 1) O
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  rows 2
+>>> efe2e1c5 s1 SELECT id FROM t WHERE EXISTS (SELECT DISTINCT x.n FROM t x WHERE x.n = t.n LIMIT 1 OFFSET 1) ORDER 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  rows 2
+>>> 5d979be2 s1 SELECT id FROM t WHERE NOT EXISTS (SELECT COUNT(*) FROM t x WHERE x.n = t.n HAVING COUNT(*) > 1) ORD
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  4
+  5
+  rows 3
+>>> 24694e07 s1 SELECT id FROM t WHERE EXISTS (SELECT MAX(x.id) AS m FROM t x WHERE x.n = t.n HAVING m > t.id) ORDER
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> 2b4dd667 s1 SELECT id FROM t WHERE EXISTS (SELECT x.id + t.id AS z FROM t x HAVING z = 9) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  5
+  rows 2
+>>> 6ae9b224 s1 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM e RIGHT JOIN t x ON e.id = x.id WHERE x.id = t.id AND e
+# id long(11) charset 63 not_null no_default_value from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> 14c8548d s1 SELECT id FROM t WHERE EXISTS (SELECT (SELECT y.id FROM t y WHERE y.id = x.id) FROM t x WHERE x.id =
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  rows 3
+>>> ef4cf029 s1 SELECT EXISTS (SELECT (SELECT id FROM t) FROM t)
+# EXISTS (SELECT (SELECT id FROM t) FROM t) longlong(1) charset 63 binary
+  = EXISTS (SELECT (SELECT id FROM t) FROM t)
+  1
+  rows 1
+>>> 092f6c2b s1 SELECT EXISTS (SELECT 1 / 0 FROM t), EXISTS (SELECT CAST(s AS SIGNED) FROM t)
+# EXISTS (SELECT 1 / 0 FROM t) longlong(1) charset 63 binary
+# EXISTS (SELECT CAST(s AS SIGNED) FROM t) longlong(1) charset 63 binary
+  = EXISTS (SELECT 1 / 0 FROM t) | EXISTS (SELECT CAST(s AS SIGNED) FROM t)
+  1 | 1
+  rows 1
+>>> 3b0ba904 s1 SELECT EXISTS (SELECT EXP(1000) FROM t)
+# EXISTS (SELECT EXP(1000) FROM t) longlong(1) charset 63 binary
+  = EXISTS (SELECT EXP(1000) FROM t)
+  1
+  rows 1
+>>> 7c52e406 s1 SET @k = 0
+  ok 0
+>>> 55020d4a s1 SELECT EXISTS (SELECT @k := @k + 1 FROM t)
+# EXISTS (SELECT @k := @k + 1 FROM t) longlong(1) charset 63 binary
+  = EXISTS (SELECT @k := @k + 1 FROM t)
+  1
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> f5c8be6d s1 SELECT @k
+# @k longlong(21) charset 63 binary
+  = @k
+  0
+  rows 1
+>>> da34476d s1 SELECT id, EXISTS (SELECT * FROM e WHERE e.id = t.id) AS x FROM t ORDER BY x, id LIMIT 2
+# id long(11) charset 63 not_null no_default_value from test.t
+# x long(1) charset 63 not_null
+  = id | x
+  1 | 0
+  2 | 0
+  rows 2
+>>> a0f04703 s1 SELECT EXISTS (SELECT 1 FROM t WHERE n > 100) + 1, IF(EXISTS (SELECT s FROM t WHERE n = 9), 'yes', '
+# EXISTS (SELECT 1 FROM t WHERE n > 100) + 1 longlong(3) charset 63 not_null binary
+# IF(EXISTS (SELECT s FROM t WHERE n = 9), 'yes', 'no') var_string(12,31) charset 255 not_null
+  = EXISTS (SELECT 1 FROM t WHERE n > 100) + 1 | IF(EXISTS (SELECT s FROM t WHERE n = 9), 'yes', 'no')
+  1 | yes
+  rows 1
+>>> 531fb0f9 s1 UPDATE e SET n = 1 WHERE EXISTS (SELECT 1 FROM t ORDER BY s)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 75010823 s1 DELETE FROM t WHERE EXISTS (SELECT DISTINCT 1 FROM e)
+  ok 0
+>>> 97b2165c s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  5
+  rows 1
+>>> 977ee9fc s1 PREPARE l FROM 'SELECT id FROM t ORDER BY id LIMIT ?'
+  ok 0 Statement prepared
+>>> 136f6237 s1 SET @n = 2
+  ok 0
+>>> ff272493 s1 EXECUTE l USING @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 709ec5ad s1 SET @n = 0
+  ok 0
+>>> fe272300 s1 EXECUTE l USING @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8aba996a s1 SET @n = NULL
+  ok 0
+>>> 012727b9 s1 EXECUTE l USING @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 5788254b s1 SET @n = '2'
+  ok 0
+>>> 00272626 s1 EXECUTE l USING @n
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> e930d7b1 s1 SET @n = 2.0
+  ok 0
+>>> 03272adf s1 EXECUTE l USING @n
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> 05061f15 s1 SET @n = -1
+  ok 0
+>>> 0227294c s1 EXECUTE l USING @n
+  error 1690 22003 unsigned integer value is out of range in 'EXECUTE'
+>>> 9591d97e s1 SET @n = 18446744073709551615
+  ok 0
+>>> 05272e05 s1 EXECUTE l USING @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  4
+  5
+  rows 5
+>>> 5792f7e0 s1 PREPARE l FROM 'SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?'
+  ok 0 Statement prepared
+>>> ee425408 s1 SET @n = 2, @o = 3
+  ok 0
+>>> 03f2e986 s1 EXECUTE l USING @n, @o
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  5
+  rows 2
+>>> 171cbc36 s1 SET @o = -3
+  ok 0
+>>> 04f2eb19 s1 EXECUTE l USING @n, @o
+  error 1690 22003 unsigned integer value is out of range in 'EXECUTE'
+>>> 348399eb s1 PREPARE l FROM 'SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT ?'
+  ok 0 Statement prepared
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> f1b7ada2 s1 SET @n = 1
+  ok 0
+>>> 04272c72 s1 EXECUTE l USING @n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> dfb944e3 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  5
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> ba8bd1a1 s1 PREPARE l FROM 'SELECT id, NTILE(?) OVER (ORDER BY id) AS x FROM t ORDER BY id'
+  ok 0 Statement prepared
+>>> 126f60a4 s1 SET @n = 2
+  ok 0
+>>> 0727312b s1 EXECUTE l USING @n
+# id long(11) charset 63 not_null no_default_value from test.t
+# x longlong(21) charset 63 not_null unsigned
+  = id | x
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 2
+  5 | 2
+  rows 5
+>>> 568823b8 s1 SET @n = '2'
+  ok 0
+>>> 06272f98 s1 EXECUTE l USING @n
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> 8bba9afd s1 SET @n = NULL
+  ok 0
+>>> 479c6490 s1 EXECUTE l USING @n
+  error 1210 HY000 Incorrect arguments to ntile
+>>> 47822453 s1 PREPARE l FROM 'SELECT id, SUM(id) OVER (ORDER BY id ROWS BETWEEN ? PRECEDING AND CURRENT ROW) AS x 
+  ok 0 Statement prepared
+>>> f2b7af35 s1 SET @n = 1
+  ok 0
+>>> 489c6623 s1 EXECUTE l USING @n
+# id long(11) charset 63 not_null no_default_value from test.t
+# x newdecimal(33) charset 63
+  = id | x
+  1 | 1
+  2 | 3
+  3 | 5
+  4 | 7
+  5 | 9
+  rows 5
+>>> 04061d82 s1 SET @n = -1
+  ok 0
+>>> 499c67b6 s1 EXECUTE l USING @n
+  error 3586 HY000 Window '<unnamed window>': frame start or end is negative, NULL or of non-integral type
+>>> 49af2e8b s1 SET @n = 1.5
+  ok 0
+>>> 4a9c6949 s1 EXECUTE l USING @n
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> f6de54ad s1 PREPARE l FROM 'UPDATE t SET n = 0 ORDER BY id LIMIT ?'
+  ok 0 Statement prepared
+>>> 156f655d s1 SET @n = 2
+  ok 0
+>>> 4b9c6adc s1 EXECUTE l USING @n
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 3f9107e5 s1 SELECT id, n FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n long(11) charset 63 multiple_key part_key from test.t
+  = id | n
+  1 | 0
+  2 | 0
+  3 | 2
+  4 | \N
+  5 | 9
+  rows 5
+>>> 5d80dd06 s1 PREPARE l FROM 'DELETE FROM t ORDER BY id LIMIT ?'
+  ok 0 Statement prepared
+>>> efb7aa7c s1 SET @n = 1
+  ok 0
+>>> 4c9c6c6f s1 EXECUTE l USING @n
+  ok 1
+>>> 744b24d5 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  4
+  5
+  rows 4

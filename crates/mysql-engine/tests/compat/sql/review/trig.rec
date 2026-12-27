@@ -1,0 +1,157 @@
+>>> a5a41182 s1 CREATE TABLE t (id INT PRIMARY KEY, n INT, d INT, KEY n (n))
+  ok 0
+>>> cb764f22 s1 CREATE TABLE u (id INT PRIMARY KEY, d INT)
+  ok 0
+>>> 536c96f2 s1 CREATE TABLE log (x INT)
+  ok 0
+>>> e39cf744 s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> f5fa0fcc s1 CREATE TRIGGER ti BEFORE INSERT ON u FOR EACH ROW SET @a = @a + 1
+  ok 0
+>>> 1b6da4e9 s1 SET @a = 10
+  ok 0
+>>> ccbb09be s1 INSERT INTO u SELECT id, @a FROM t ORDER BY id
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 5492613b s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# d long(11) charset 63 from test.u
+  = id | d
+  1 | 10
+  2 | 11
+  3 | 12
+  4 | 13
+  5 | 14
+  rows 5
+>>> 1a6da356 s1 SET @a = 10
+  ok 0
+>>> 63d41775 s1 INSERT INTO u VALUES (11, @a), (12, @a), (13, @a)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ee84efb8 s1 SELECT * FROM u WHERE id > 10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# d long(11) charset 63 from test.u
+  = id | d
+  11 | 10
+  12 | 11
+  13 | 12
+  rows 3
+>>> 196da1c3 s1 SET @a = 10
+  ok 0
+>>> 6872a4ce s1 INSERT INTO u VALUES (1, 5), (2, 5), (14, 5) ON DUPLICATE KEY UPDATE d = @a
+  ok 5 Records: 3  Duplicates: 2  Warnings: 0
+>>> 53925fa8 s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# d long(11) charset 63 from test.u
+  = id | d
+  1 | 11
+  2 | 12
+  3 | 12
+  4 | 13
+  5 | 14
+  11 | 10
+  12 | 11
+  13 | 12
+  14 | 5
+  rows 9
+>>> 186da030 s1 SET @a = 10
+  ok 0
+>>> 31cdcb8d s1 REPLACE INTO u SELECT id, @a FROM t WHERE id < 4 ORDER BY id
+  ok 5 Records: 3  Duplicates: 2  Warnings: 0
+>>> 56926461 s1 SELECT * FROM u ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
+# d long(11) charset 63 from test.u
+  = id | d
+  1 | 10
+  2 | 11
+  3 | 12
+  4 | 13
+  5 | 14
+  11 | 10
+  12 | 11
+  13 | 12
+  14 | 5
+  rows 9
+>>> 076ea2af s1 CREATE TRIGGER td AFTER DELETE ON t FOR EACH ROW SET @a = @a + 1
+  ok 0
+>>> e6547ce3 s1 SET @a = 1
+  ok 0
+>>> 4fb72bbc s1 DELETE FROM t WHERE n = @a ORDER BY id
+  ok 1
+>>> 6f30f22f s1 SELECT @a
+# @a longlong(21) charset 63 binary
+  = @a
+  2
+  rows 1
+>>> 744b24d5 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  3
+  4
+  5
+  rows 4
+>>> 75d62578 s1 CREATE TRIGGER tu AFTER UPDATE ON t FOR EACH ROW SET @a = @a + 100
+  ok 0
+>>> e5547b50 s1 SET @a = 1
+  ok 0
+>>> f4fceaff s1 UPDATE t SET d = @a ORDER BY id
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> bdb463a7 s1 SELECT id, d FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# d long(11) charset 63 from test.t
+  = id | d
+  2 | 1
+  3 | 101
+  4 | 201
+  5 | 301
+  rows 4
+>>> e8548009 s1 SET @a = 1
+  ok 0
+>>> e68b9a51 s1 UPDATE t, u SET t.d = @a WHERE t.id = u.id
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> bcb46214 s1 SELECT id, d FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# d long(11) charset 63 from test.t
+  = id | d
+  2 | 1
+  3 | 101
+  4 | 201
+  5 | 301
+  rows 4
+>>> 9336c5f4 s1 DROP TRIGGER tu
+  ok 0
+>>> eba51b79 s1 CREATE FUNCTION f(x INT) RETURNS INT NO SQL SET @a = @a + x
+  error 1320 42000 No RETURN found in FUNCTION test.f
+>>> 3b971b86 s1 CREATE FUNCTION g(x INT) RETURNS INT NO SQL BEGIN SET @a = @a + x; RETURN x; END
+  ok 0
+>>> 2958d966 s1 CREATE TRIGGER tu BEFORE UPDATE ON t FOR EACH ROW SET NEW.n = g(1)
+  ok 0
+>>> e7547e76 s1 SET @a = 1
+  ok 0
+>>> f3fce96c s1 UPDATE t SET d = @a ORDER BY id
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> bfb466cd s1 SELECT id, d FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# d long(11) charset 63 from test.t
+  = id | d
+  2 | 1
+  3 | 2
+  4 | 3
+  5 | 4
+  rows 4
+>>> afaaad16 s1 CREATE VIEW v AS SELECT id, n, d FROM t
+  ok 0
+>>> ea54832f s1 SET @a = 1
+  ok 0
+>>> fc70da09 s1 UPDATE v SET d = @a ORDER BY id
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> beb4653a s1 SELECT id, d FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# d long(11) charset 63 from test.t
+  = id | d
+  2 | 1
+  3 | 2
+  4 | 3
+  5 | 4
+  rows 4
+>>> bcb6fbf8 s1 CREATE TABLE c (id INT PRIMARY KEY, x INT DEFAULT (g(2)))
+  error 3770 HY000 Default value expression of column 'x' contains a disallowed function: `g`.
