@@ -1700,6 +1700,15 @@ async fn an_empty_queue_locks_nobodys_rows() {
                 wrong += &format!("{level}: {q}: {} locked, not {most}\n", all - free);
             }
         }
+        for (all, left, q, most) in [(300, 0, "UPDATE q SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1", 0), (300, 0, "DELETE FROM q WHERE state = 'new' ORDER BY id LIMIT 1", 0), (300, 0, "SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", 0), (300, 1, "UPDATE q SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1", 1), (300, 3, "DELETE FROM q WHERE state = 'new' ORDER BY id LIMIT 1", 3)] {
+            c.run(&format!("UPDATE q SET state = 'new' WHERE id > {}", 300 - left)).await;
+            c.run(&format!("BEGIN; {q}")).await;
+            let free = other.run("SELECT id FROM q FOR UPDATE SKIP LOCKED").await.lines().count();
+            c.run("ROLLBACK; UPDATE q SET state = 'done'").await;
+            if all - free > most {
+                wrong += &format!("{level}: {left} left: {q}: {} locked, not {most}\n", all - free);
+            }
+        }
         // Nor is a new job kept out.
         c.run("BEGIN; SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE").await;
         let said = other.run("SET innodb_lock_wait_timeout = 1; INSERT INTO q VALUES (1000, 'later'); DELETE FROM q WHERE id = 1000").await;

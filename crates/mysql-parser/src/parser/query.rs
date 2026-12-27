@@ -804,7 +804,7 @@ fn misplaced_into() -> ParseError {
     ParseError::new(3954, "HY000", message)
 }
 
-/// How many characters of an expression's text name its column.
+/// How many bytes of an expression's text name its column.
 const LONGEST_NAME: usize = 255;
 
 /// Puts tables and joins together: those that come before the `until`th table was read. A join with
