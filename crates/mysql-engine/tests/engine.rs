@@ -1197,3 +1197,115 @@ async fn a_savepoint_from_before_the_first_read() {
     c.run("BEGIN; SAVEPOINT s; UPDATE u SET v = 2 WHERE id = 1; ROLLBACK TO s").await;
     assert_eq!(other.run("SELECT v FROM u WHERE id = 1 FOR UPDATE NOWAIT").await, "1");
 }
+/// Rows of a megabyte go from a query into a table a few at a time, however many there are.
+#[tokio::test]
+async fn large_rows_are_inserted_from_a_query() {
+    // A sixth of what one may have, as on the fleet, and then a list goes to disk.
+    let s = Server::with(|o| (o.statement_most, o.statement_memory) = (32 << 20, 5 << 20)).await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, b LONGTEXT)").await;
+    let rows = "WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 100)";
+    assert_eq!(c.run(&format!("INSERT INTO t {rows} SELECT n, REPEAT(CHAR(65 + n % 26), 1000000) FROM q")).await, "ok 100");
+    assert_eq!(c.run("SELECT COUNT(*), SUM(LENGTH(b)) FROM t").await, "100|100000000");
+}
+
+/// Somebody changes an indexed column of a row after a transaction's snapshot, and the transaction another one of
+/// it: it has the row as it is now, by every index, and no row twice.
+#[tokio::test]
+async fn a_row_changed_by_two_is_found_by_every_index() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, v INT, x INT, KEY v (v), UNIQUE KEY vx (id, v), KEY x (x))").await;
+    let mine = ["UPDATE t SET x = 9 WHERE id = 1", "UPDATE t SET x = x + 5", "INSERT INTO t VALUES (1, 0, 0) ON DUPLICATE KEY UPDATE x = 9", "UPDATE t SET x = 9 WHERE id = 1; UPDATE t SET x = 8 WHERE id = 1", "UPDATE t SET v = v + 1, x = 9 WHERE id = 1"];
+    for theirs in ["UPDATE t SET v = 2 WHERE id = 1", "UPDATE t SET v = v + 1", "DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (1, 3, 1)", "UPDATE t SET v = 2 WHERE id = 1; UPDATE t SET v = 1 WHERE id = 1", "INSERT INTO t VALUES (3, 7, 7)", "DELETE FROM t WHERE id = 2"] {
+        for mine in mine {
+            b.run("DELETE FROM t; INSERT INTO t VALUES (1, 1, 1), (2, 5, 5)").await;
+            a.run("BEGIN; SELECT * FROM t").await;
+            b.run(theirs).await;
+            a.run(mine).await;
+            let by = |index: &str| format!("SELECT * FROM t FORCE INDEX ({index}) WHERE id > 0 ORDER BY id");
+            let rows = a.run(&by("PRIMARY")).await;
+            for index in ["v", "vx", "x"] {
+                let column = &index[..1];
+                let sql = by(index).replace("id > 0", &format!("id > 0 AND {column} > -1"));
+                assert_eq!(a.run(&sql).await, rows, "{theirs} | {mine} | by {index}");
+            }
+            assert_eq!(a.run("SELECT COUNT(*) FROM t").await, rows.lines().count().to_string(), "{theirs} | {mine}");
+            a.run("COMMIT").await;
+        }
+    }
+}
+
+/// As in MySQL: in a circle with LOCK TABLES or an ALTER it is the transaction that loses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_tables_comes_through_beside_writers() {
+    let s = std::sync::Arc::new(Server::start().await);
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, v INT); CREATE TABLE s (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4); INSERT INTO s SELECT * FROM t").await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (1..=4).map(|id| {
+        let (s, stop) = (s.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut w = s.connect(Some("test")).await;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let said = w.run(&format!("BEGIN; UPDATE t SET v = v + 1 WHERE id = {id}; UPDATE s SET v = v + 1 WHERE id = {id}")).await;
+                w.run(if said.contains("1213") { "ROLLBACK" } else { "COMMIT" }).await;
+            }
+        })
+    }).collect();
+    for n in 0..30 {
+        let sql = ["LOCK TABLES t READ, s READ", "LOCK TABLES s WRITE, t WRITE", "LOCK TABLES s READ, t WRITE"][n % 3];
+        assert_eq!(c.run(sql).await, "ok 0", "{sql}");
+        assert_eq!(c.run("SELECT SUM(v) FROM t").await, c.run("SELECT SUM(v) FROM s").await);
+        c.run("UNLOCK TABLES").await;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in writers {
+        w.await.unwrap();
+    }
+}
+
+/// Rows of a table without a key are kept under numbers. Wherever rows go to a table of another id, its next number
+/// comes after theirs, and so does AUTO_INCREMENT's: or a new row would be one that is there.
+#[tokio::test]
+async fn numbers_of_rows_go_on_after_a_copy() {
+    let mut s = Server::start().await;
+    let part = "PARTITION BY RANGE (v) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (200))";
+    for (make, move_rows) in [
+        ("CREATE TABLE t (v INT, w INT)", "ALTER TABLE t MODIFY w BIGINT"),
+        ("CREATE TABLE t (v INT, w INT)", "ALTER TABLE t MODIFY w BIGINT, LOCK=EXCLUSIVE; ALTER TABLE t ENGINE=InnoDB, ALGORITHM=COPY"),
+        ("CREATE TABLE t (v INT, w INT, id INT AUTO_INCREMENT, KEY (id))", "ALTER TABLE t MODIFY w BIGINT"),
+        ("CREATE TABLE t (v INT, w INT, id INT PRIMARY KEY AUTO_INCREMENT)", "ALTER TABLE t DROP PRIMARY KEY, ADD KEY (id); ALTER TABLE t MODIFY w BIGINT"),
+        ("CREATE TABLE t (v INT, w INT)", &*format!("ALTER TABLE t {part}; ALTER TABLE t MODIFY w BIGINT; ALTER TABLE t REMOVE PARTITIONING")),
+        ("CREATE TABLE t (v INT, w INT)", "CREATE TABLE u SELECT * FROM t; DROP TABLE t; RENAME TABLE u TO t"),
+    ] {
+        let mut c = s.connect(Some("test")).await;
+        for sql in ["DROP TABLE IF EXISTS t", make, "INSERT INTO t (v, w) VALUES (1, 1), (2, 2), (3, 3)", "DELETE FROM t WHERE v = 3"] {
+            assert!(!c.run(sql).await.contains("doesn't"), "{sql}");
+        }
+        let moved = c.run(move_rows).await;
+        assert!(moved.lines().all(|l| l.starts_with("ok")), "{move_rows}: {moved}");
+        c.0.end().await;
+        s = s.restart().await;
+        let mut c = s.connect(Some("test")).await;
+        for sql in ["INSERT INTO t (v, w) VALUES (4, 4)", "INSERT IGNORE INTO t (v, w) VALUES (5, 5)", "REPLACE INTO t (v, w) VALUES (6, 6)"] {
+            let said = c.run(sql).await;
+            assert!(said.starts_with("ok 1"), "{move_rows} | {sql}: {said}");
+        }
+        assert_eq!(c.run("SELECT v FROM t ORDER BY v").await, "1\n2\n4\n5\n6", "{move_rows}");
+        if make.contains("AUTO") {
+            assert_eq!(c.run("SELECT MIN(id) FROM t WHERE v > 3").await, "4", "{move_rows}: a deleted row's number is given again");
+        }
+        c.0.end().await;
+    }
+    // Two tables that change places, and a temporary one.
+    let mut c = s.connect(Some("test")).await;
+    c.run(&format!("DROP TABLE t; CREATE TABLE t (v INT, w INT) {part}; CREATE TABLE o (v INT, w INT); INSERT INTO t VALUES (1, 1), (2, 2), (150, 3); INSERT INTO o VALUES (10, 1), (11, 2), (12, 3), (13, 4), (14, 5)")).await;
+    assert_eq!(c.run("ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE o").await, "ok 0");
+    for sql in ["INSERT INTO t VALUES (20, 0), (21, 0), (22, 0)", "INSERT INTO o VALUES (30, 0), (31, 0), (32, 0)"] {
+        assert_eq!(c.run(sql).await, "ok 3", "{sql}");
+    }
+    assert_eq!(c.run("SELECT COUNT(*) FROM t; SELECT COUNT(*) FROM o").await, "9\n5");
+    c.run("CREATE TEMPORARY TABLE x (v INT, w INT); INSERT INTO x VALUES (1, 1), (2, 2); ALTER TABLE x MODIFY w BIGINT").await;
+    assert_eq!(c.run("REPLACE INTO x VALUES (3, 3); SELECT v FROM x ORDER BY v").await, "ok 1\n1\n2\n3");
+}
