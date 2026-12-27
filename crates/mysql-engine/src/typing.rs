@@ -371,7 +371,9 @@ impl Typing<'_> {
         {
             list.iter_mut().for_each(|e| self.year(e, &a));
         }
-        let dates = self.all_as_stored(if list.len() > 1 { list.iter_mut().collect() } else { vec![] }, &a);
+        // (Among texts and dates a number isn't one, whatever it says.)
+        let numbers = list.iter().all(|e| e.ty.is_numeric());
+        let dates = list.len() == 1 || numbers && self.all_as_stored(list.iter_mut().collect(), &a);
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
         let c = self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
         let list: Vec<_> = list.into_iter().map(|b| {
