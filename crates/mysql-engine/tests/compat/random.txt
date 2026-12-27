@@ -38,3 +38,7 @@ Known, and left as they are (whoever finds them again needn't report them):
   - x = ALL (SELECT CAST(...) ...) where no row passes the subquery's WHERE: 1264 there for a row that never gets through, here ALL of nothing.
   - EXISTS (SELECT DISTINCT c ... LIMIT 1 OFFSET 2), and the same with GROUP BY c: MySQL drops the DISTINCT or the GROUP BY and finds a third row
     where there are only two groups. Here there is none.
+  - A job queue with exactly one job left (WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE): while a worker holds it, another connection's
+    INSERT of a job waits here. There it depends on the index that the statistics choose: with KEY (state, prio) it waits too.
+  - A prepared statement that is executed again with a value of another type: MySQL keeps the type of the first execution (SELECT ? with 10, then
+    with 'x', is 0), here each execution has its own.
