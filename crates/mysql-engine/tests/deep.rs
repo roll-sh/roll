@@ -63,13 +63,18 @@ fn around(open: &str, middle: &str, close: &str, depth: usize) -> String {
 async fn wrong(s: &Server, of: String, statements: Vec<(String, bool)>) -> Vec<String> {
     let mut c = s.connect(Some("test")).await;
     let mut out = Vec::new();
+    // What could be made can be used, however high it is.
+    let mut made = false;
     for (sql, works) in statements {
         if std::env::var_os("ROLL_STACK").is_some() {
             // What was running when the process ended is what one wants to know.
             eprintln!("{of}: {}", sql.chars().take(90).collect::<String>());
         }
         let said = c.run(&sql).await;
-        let broke = said.lines().any(|l| l.starts_with("1105 "));
+        let broke = said.lines().any(|l| l.starts_with("1105 ") || made && !sql.starts_with("CREATE") && l.starts_with("1436 "));
+        if sql.starts_with("CREATE") {
+            made = said.lines().all(|l| l.starts_with("ok"));
+        }
         if broke || works && said.lines().any(|l| l.split(' ').next().is_some_and(|n| n.len() == 4 && n.parse::<u16>().is_ok())) {
             out.push(format!("{of}: {}: {said}", sql.chars().take(90).collect::<String>()));
         }
@@ -167,6 +172,8 @@ async fn queries_and_programs() {
 async fn definitions_of_definitions() {
     let mut views = vec![("CREATE VIEW x0 AS SELECT id, n FROM t".to_string(), true)];
     let mut merged = vec![("CREATE VIEW u0 AS SELECT id, n FROM t; CREATE VIEW o0 AS SELECT id FROM t".to_string(), true)];
+    // Each names the one before twice: as one expression the last would have 2^62 parts.
+    let mut doubled = vec![("CREATE VIEW d0 AS SELECT id, n FROM t".to_string(), true)];
     let mut functions = vec![("CREATE FUNCTION y0() RETURNS INT DETERMINISTIC RETURN 1".to_string(), true)];
     let mut triggers = vec![("CREATE TABLE z0 (id INT)".to_string(), true)];
     let mut generated = vec!["c0 INT".to_string()];
@@ -175,6 +182,9 @@ async fn definitions_of_definitions() {
         // (Every other one can't be merged into its reader.)
         views.push((format!("CREATE VIEW x{i} AS SELECT {}id, n + 1 AS n FROM x{of}", if i % 2 == 0 { "DISTINCT " } else { "" }), i <= 62));
         merged.push((format!("CREATE VIEW u{i} AS SELECT id, n + 1 AS n FROM u{of}; CREATE VIEW o{i} AS SELECT x.id FROM t LEFT JOIN o{of} x ON x.id = t.id"), i <= 62));
+        if i <= 62 {
+            doubled.push((format!("CREATE VIEW d{i} AS SELECT id, IF(n > 0, n, n) AS n FROM d{of}"), true));
+        }
         functions.push((format!("CREATE FUNCTION y{i}() RETURNS INT DETERMINISTIC RETURN y{of}() + 1"), true));
         triggers.push((format!("CREATE TABLE z{i} (id INT); CREATE TRIGGER zz{i} AFTER INSERT ON z{i} FOR EACH ROW INSERT INTO z{of} VALUES (NEW.id)"), true));
         generated.push(format!("c{i} INT AS (c{of} + 1)"));
@@ -186,6 +196,18 @@ async fn definitions_of_definitions() {
         triggers.push((format!("INSERT INTO z{i} VALUES (1)"), i == 30));
     }
     views.push(("SELECT COUNT(*) FROM information_schema.views".into(), false));
+    doubled.extend(["SELECT * FROM d62 WHERE id = 1", "SELECT a.n FROM d62 a JOIN d62 b ON a.id = b.id WHERE a.n > 0 ORDER BY a.n", "EXPLAIN SELECT * FROM d62", "CREATE TABLE dd AS SELECT * FROM d62", "UPDATE d11 SET id = 3 WHERE n = 2; UPDATE t SET id = 2 WHERE id = 3"].map(|q| (q.to_string(), true)));
+    doubled.push((format!("SELECT * FROM {}", around("(SELECT id, IF(n > 0, n, n) AS n FROM ", "t", ") x", 60)), true));
+    // Usual sizes of what is kept, as dumps have them.
+    let n = 200;
+    let (sum, ors) = (vec!["n"; n].join(" + "), format!("{}n = 0{}", "(".repeat(n), (1..=n).map(|i| format!(" OR n = {i})")).collect::<String>()));
+    let (ifs, case) = (around("IF(n = 9, 1, ", "0", ")", n), format!("CASE {} END", (0..2_500).map(|i| format!("WHEN n = {} THEN {i}", i + 5)).collect::<Vec<_>>().join(" ")));
+    let usual = [
+        format!("CREATE VIEW e1 AS SELECT id, {sum} AS a, {ifs} AS b, {case} AS c FROM t WHERE {ors}"), "SELECT a, b, c FROM e1 WHERE id = 1; SHOW CREATE VIEW e1".into(), "CREATE VIEW e2 AS SELECT id, a + a AS a FROM e1".into(), "SELECT a FROM e2".into(),
+        format!("CREATE PROCEDURE e3(n INT) BEGIN IF {ors} THEN SELECT {sum}, {ifs}; END IF; END"), "CALL e3(1)".into(), format!("CREATE FUNCTION e4(n INT) RETURNS INT DETERMINISTIC RETURN {sum} + {ifs}"), "SELECT e4(1)".into(),
+        format!("CREATE TABLE e5 (id INT PRIMARY KEY, n INT, a INT AS ({sum}) STORED, b INT AS ({ifs}), CHECK ({ors} OR n > 0))"), "INSERT INTO e5 (id, n) VALUES (1, 1); SELECT a, b FROM e5; SHOW CREATE TABLE e5".into(),
+        format!("CREATE TRIGGER e6 BEFORE INSERT ON e5 FOR EACH ROW SET NEW.n = (SELECT {} FROM t WHERE id = 1)", sum.replace('n', "t.n")), "INSERT INTO e5 (id, n) VALUES (2, 1); SELECT n FROM e5 WHERE id = 2".into(),
+    ].map(|q| (q, true)).to_vec();
     // As many as in MySQL, and what it says of more.
     views.push(("SELECT SUM(n) FROM x62".into(), true));
     let s = Server::start().await;
@@ -204,5 +226,5 @@ async fn definitions_of_definitions() {
     // One that would name itself can't be made: what it names is gone while it is.
     assert_eq!(c.run("CREATE VIEW c1 AS SELECT 1 AS a; CREATE VIEW c2 AS SELECT a FROM c1; ALTER VIEW c1 AS SELECT a FROM c2").await.lines().last().unwrap(), "1146 Table 'test.c1' doesn't exist");
     let generated = vec![(format!("CREATE TABLE gg ({}); INSERT INTO gg (c0) VALUES (1); SELECT c319 FROM gg; UPDATE gg SET c0 = 2", generated.join(", ")), false)];
-    all(vec![("views of views".into(), views), ("views that are taken into their readers".into(), merged), ("functions that call functions".into(), functions), ("triggers that fire triggers".into(), triggers), ("columns of columns".into(), generated)]).await;
+    all(vec![("views of views".into(), views), ("views that are taken into their readers".into(), merged), ("views that name the one before twice".into(), doubled), ("usual lengths in what is kept".into(), usual), ("functions that call functions".into(), functions), ("triggers that fire triggers".into(), triggers), ("columns of columns".into(), generated)]).await;
 }
