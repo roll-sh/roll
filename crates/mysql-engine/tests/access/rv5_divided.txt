@@ -1,0 +1,45 @@
+# What a table may be divided by: the same expressions as MySQL's, no more and no fewer.
+root: create database app
+root: create table app.a1 (d date) partition by hash (extract(week from d)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.a2 (d date) partition by hash (extract(quarter from d)) partitions 3
+root: create table app.a3 (d date) partition by hash (extract(day_hour from d)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.a4 (d datetime) partition by hash (extract(day_hour from d)) partitions 3
+root: create table app.a5 (d date) partition by hash (extract(hour from d)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.a6 (d time) partition by hash (extract(minute_second from d)) partitions 3
+root: create table app.a7 (d date) partition by hash (extract(year_month from d)) partitions 3
+root: create table app.a8 (d time) partition by hash (extract(day_minute from d)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.b1 (d date) partition by hash (datediff(d, '2020-01-01')) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.b2 (d date) partition by hash (to_days(d) - to_days('2020-01-01')) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.b3 (d date) partition by hash (yearweek(d, 1)) partitions 3
+root: create table app.b4 (d date) partition by hash (yearweek(d)) partitions 3
+root: create table app.b5 (d date) partition by hash (year(d) * 100 + month(d)) partitions 3
+root: create table app.b6 (d date) partition by hash (mod(to_days(d), 7)) partitions 3
+root: create table app.b7 (d date, e datetime) partition by hash (abs(datediff(d, e))) partitions 3
+root: create table app.b8 (n int) partition by hash (to_days(n + 1)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.b9 (n int, m int) partition by hash (datediff('2020-01-01', '2020-01-02') + n) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.c1 (d time) partition by hash (microsecond(d)) partitions 3
+root: create table app.c2 (d date) partition by hash (time_to_sec(d)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.c3 (d time) partition by hash (d div 100) partitions 3
+root: create table app.c4 (d timestamp) partition by hash (unix_timestamp(d) div 3600) partitions 3
+root: create table app.c5 (d timestamp) partition by hash (d div 100) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.c6 (d year) partition by hash (year(d)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.c7 (d year) partition by hash (d) partitions 3
+root: create table app.c8 (d date) partition by hash (unix_timestamp(d)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.c9 (d timestamp) partition by key (d) partitions 3
+root: create table app.d1 (c varchar(9)) partition by hash (c div 2) partitions 3
+  ! 1564 HY000 This partition function is not allowed
+root: create table app.d2 (c decimal(9,2)) partition by hash (floor(c)) partitions 3
+root: create table app.d3 (c varchar(9)) partition by hash (hour(c)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed

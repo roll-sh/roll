@@ -46,7 +46,17 @@ impl Binder<'_> {
             return Ok(key);
         }
         Ok(match &e.kind {
-            A::Literal(l) => self.literal(l)?,
+            A::Literal(l) => {
+                if let Literal::String { charset: Some(c), .. } = l && c.name == "utf8mb3" {
+                    // `N`, `_utf8` or its own name: that is where the parser has it from.
+                    let (code, message) = match c.span.end - c.span.start {
+                        1 => typing::NATIONAL,
+                        n => typing::old_charset(if n == 5 { "utf8" } else { "utf8mb3" }).expect("both are old"),
+                    };
+                    self.note(e.span, code, message);
+                }
+                self.literal(l)?
+            }
             A::Param(n) => match self.params.get(*n as usize) {
                 Some((v, ty)) => typing::constant(v.clone(), ty.clone()),
                 None => typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)),
@@ -73,6 +83,9 @@ impl Binder<'_> {
             }
             A::SystemVar { scope, base, name } => {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
+                if let Some(message) = crate::vars::deprecated(&full) {
+                    self.note(e.span, 1287, message);
+                }
                 let (value, ty) = (self.settings.system)(*scope, &full)?;
                 let mut e = typing::constant(value, ty);
                 // How the server describes them: 21 digits, or one for ON and OFF.
@@ -195,10 +208,16 @@ impl Binder<'_> {
                 if text.get(e.span.start.saturating_sub(from) as usize..).is_some_and(|t| t.len() > 6 && t[..6].eq_ignore_ascii_case(b"binary")) {
                     self.note(e.span, 1287, "'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead");
                 }
+                match ty {
+                    ast::CastType::Char { charset: Some(ast::Charset::Short("utf8mb3")), .. } => self.note(e.span, typing::NATIONAL.0, typing::NATIONAL.1),
+                    ast::CastType::Char { charset: Some(ast::Charset::Named(c)), .. } => self.old_name(e.span, &c.name),
+                    _ => {}
+                }
                 let a = self.expr(expr)?;
                 self.types.cast(a, self.types.cast_type(ty)?)?
             }
             A::ConvertUsing { expr, charset } => {
+                self.old_name(e.span, &charset.name);
                 let a = self.expr(expr)?;
                 let cs = typing::charset(&charset.name)?;
                 self.types.convert(a, Collation::default_of(cs))?
@@ -240,6 +259,9 @@ impl Binder<'_> {
                 }, args)?
             }
             A::Char { args, charset } => {
+                if let Some(c) = charset {
+                    self.old_name(e.span, &c.name);
+                }
                 let args = self.exprs(args)?;
                 let made = self.types.call("char", args)?;
                 match charset {

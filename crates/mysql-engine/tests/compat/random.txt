@@ -1,15 +1,22 @@
-2026-12-27, engine of 4fc45df5c1: 6,103 statements over random schemas (seeds from 91000 and 92000 as customers write them, 93000 and five
-older ones anything the grammar allows), 822 of them writes. 2,044 queries answered rows, 84,250 in all. MySQL has its binary log on.
-8 differ (0.1%); 5 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
+2026-12-27, engine of cdd293dbdd: 22,267 statements over random schemas (seeds from 111000 and 112000 as customers write them, 113000 anything
+the grammar allows), 3,150 of them writes. 8,383 queries answered rows, 526,545 in all. MySQL has its binary log on.
+106 differ (0.5%); 31 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
 After every write all tables are compared, and each index of ours with its table: no index disagreed. Ours without its secondary indexes never
-answered differently.
+answered differently. A fifth of the conditions on texts are LIKE, mostly ranges of an index: none of them differs.
 
-  0  wrong rows, but for the one with a BIT inside CONCAT_WS, which UNION takes for another text
-  2  how many decimals IF and CASE show
-  1  DELETE IGNORE stops at 1292, which IGNORE makes a warning
-  1  1267 is missing
-  1  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
-  2  known or not determined: a BIT in CASE, which of 'e' and 'é' stands for their group
+  2  WRONG ROWS: BETWEEN with 0 or a malformed date below and a number with a time above
+ 75  collations, nearly all in what no customer writes: which of 1267, 1270 and 1271 is said, or none here
+  9  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
+  8  how many decimals IF, CASE and NULLIF show, and a BIT in them
+  4  1265 for a date with something behind it, where MySQL says 1292
+  3  which of two errors comes first; a malformed constant in a list, where MySQL's answer changes with an index
+  3  1140 is missing or comes before another error
+  2  known: a DELETE of two tables, a trigger's cascade that takes rows of the statement (docs/mysql, "Better on purpose")
+
+Words in the languages' collations (random/words.rs), the same engine: 16,086 statements over 100 collations, 1,891 of them writes; 12,010
+answered rows, 251,279 in all. 38 differ, 20 more aren't counted. No index disagreed with its table.
+
+ 38  FIND_IN_SET finds '' where the list has ' ', in the collations that otherwise don't count spaces at the end
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
@@ -18,3 +25,8 @@ Known, and left as they are (whoever finds them again needn't report them):
     row is read by its key.
   - c IN (1, 100, n) and CASE c WHEN n with c = -1 and an unsigned n = 18446744073709551615: true there, false here and in every other form.
   - An integer key beside 0.5 in an outer join (0.5 = t.id) finds the row 1 there.
+  - A constant that is no number in a list (i IN (1, NULL, 'x')) of a statement that changes rows: which rows get as far as it, and so the error
+    1292, seems to change with an index there. Here it's the same with and without one.
+  - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
+  - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
+  - NULLIF(f(), x) calls f twice there when the two differ, once here.

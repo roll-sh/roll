@@ -1,10 +1,10 @@
 //! A node: which databases are loaded here, for as long as somebody needs them.
 
 use crate::engine::{Database, Engine};
-use crate::io::Io;
 use crate::logins::Logins;
 use crate::peers::{Budgets, ByDatabase, Why, shrink};
 use crate::scratch::{BLOCK, Scratch};
+use crate::socket::Socket;
 use budget::{Budget, Share, Who};
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -35,6 +35,8 @@ pub struct Config {
     /// How often a database that is in use without a break is asked whether it still is where it was opened
     /// ([`Engine::is_current`]), and who pays for it. Others are when somebody opens them.
     pub look_again: Duration,
+    /// How long a large command waits for its turn among its database's, before it's read.
+    pub turn: Duration,
     /// The longest a connection whose session can't sleep may stay without a command, whatever its
     /// `wait_timeout` says (Rails asks for 25 days): it holds a lock, and with it the database loaded.
     pub max_wait: Duration,
@@ -79,6 +81,7 @@ impl Default for Config {
             sleep_after: Duration::from_secs(10),
             unload_after: Duration::from_secs(5),
             look_again: Duration::from_secs(30),
+            turn: Duration::from_secs(10),
             max_wait: Duration::from_secs(86_400),
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
@@ -571,12 +574,11 @@ impl<E: Engine> Node<E> {
                 },
                 _ = self.stopping.cancelled() => return Ok(()),
             };
-            prepare_socket(&socket);
             let (node, tls) = (self.clone(), tls.clone());
             tokio::spawn(async move {
-                let io: Io = Box::new(socket);
-                if let Some((io, resume)) = node.accept(io, peer, tls.as_ref()).await {
-                    node.serve(io, resume).await;
+                let (socket, link) = Socket::new(socket);
+                if let Some((io, resume)) = node.accept(Box::new(socket), peer, tls.as_ref()).await {
+                    node.serve(io, resume, link).await;
                 }
             });
         }
@@ -585,7 +587,7 @@ impl<E: Engine> Node<E> {
 
 /// How a client's socket is set up: answers go out at once, and a client that vanished without a word
 /// (its machine or network gone) is noticed within two minutes, so that its locks and its transaction
-/// don't stay until `wait_timeout`.
+/// don't stay until `wait_timeout`. (While an answer is on its way: by [`crate::Link`].)
 pub fn prepare_socket(socket: &tokio::net::TcpStream) {
     let _ = socket.set_nodelay(true);
     let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(4);

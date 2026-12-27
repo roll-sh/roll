@@ -3,7 +3,7 @@
 use super::work::{Charge, row_size};
 use super::{BATCH, Block, Cx};
 use crate::error::from_store;
-use crate::plan::{self, Access, Scan, Wait};
+use crate::plan::{self, Access, ExprKind, Scan, Wait};
 use crate::rows::{Rows, Wanted};
 use bytes::Bytes;
 use kv_store::{Cursor, Direction, Isolation, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
@@ -30,6 +30,8 @@ pub struct ScanCursor {
     others: Option<Others>,
     /// The rows given last, if they are many bytes.
     flight: Option<Charge>,
+    /// So many rows are asked for at most.
+    pub(super) enough: usize,
 }
 
 /// A batch of more bytes is counted.
@@ -67,7 +69,7 @@ impl ScanCursor {
             }
         }
         let Some(head) = heads.first().cloned() else {
-            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), others: None, open: None, lock: None });
+            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), others: None, open: None, lock: None, enough: usize::MAX });
         };
         let parts = &e.parts[scan.partitions.is_some() as usize..];
         let mut ranges = Vec::new();
@@ -90,6 +92,16 @@ impl ScanCursor {
                 for r in list {
                     let values = block.values(cx, &r.prefix, &base).await?;
                     let Some(k) = prefix(&head, parts, &values, &r.prefix, &r.null_safe, cx.env)? else { continue };
+                    if let (Some(like), Some((_, part))) = (&r.like, parts.get(r.prefix.len())) {
+                        let ExprKind::Call { function, args } = &like.kind else { unreachable!("a LIKE") };
+                        // Not the column, which is what is looked for.
+                        let mut given = vec![Value::Null];
+                        given.extend(block.values(cx, &args[1..], &base).await?);
+                        if let Some(text) = function.0.begins(&given, cx.env)? {
+                            ranges.push(beginning(k, part, &text).into());
+                        }
+                        continue;
+                    }
                     let mut bounds = [None, None];
                     for (out, b) in bounds.iter_mut().zip([&r.low, &r.high]) {
                         if let Bound::Included(x) | Bound::Excluded(x) = b {
@@ -111,7 +123,7 @@ impl ScanCursor {
             ranges.reverse();
         }
         let lock = scan.lock.or(cx.lock_reads.then_some(plan::Lock { exclusive: false, wait: Wait::Yes }));
-        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None })
+        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None, enough: usize::MAX })
     }
 
     /// The next rows, at least one; `None` at the end.
@@ -205,6 +217,9 @@ impl ScanCursor {
             }
             if block.all_hold(cx, &self.scan.filter, &row).await? {
                 out.push(row);
+                if out.len() >= self.enough {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -224,8 +239,9 @@ impl ScanCursor {
         let lock = self.lock.expect("a locking scan");
         let mut out = Vec::new();
         let mut bytes = 0;
-        while out.len() < BATCH && bytes < super::BATCH_BYTES {
+        while out.len() < BATCH.min(self.enough) && bytes < super::BATCH_BYTES {
             let Some(Open::Locked(c)) = &mut self.open else { unreachable!("a locking scan") };
+            cx.killer.place().rest();
             let Some(entry) = cx.killer.guard(std::pin::pin!(c.next())).await?.map_err(from_store)? else {
                 self.open = None;
                 break;
@@ -367,6 +383,25 @@ fn prefix(head: &[u8], parts: &[(usize, KeyPart)], values: &[Value], exprs: &[pl
         encode_key(&v, part, &mut key)?;
     }
     Ok(Some(key))
+}
+
+/// The entries under `prefix` whose next part, a text, begins with this one.
+fn beginning(prefix: Vec<u8>, part: &KeyPart, text: &[u8]) -> kv_store::Span {
+    let text = part.prefix.map_or(text, |n| &text[..part.ty.charset().offset(text, n as usize)]);
+    let mut own = Vec::new();
+    part.ty.collation.prefix_key(text, &mut own);
+    // As `encode_key` has a text: not NULL, a zero followed by 255, and all of it the other way round if it descends.
+    let mut key = vec![1];
+    for x in own {
+        key.push(x);
+        if x == 0 {
+            key.push(0xff);
+        }
+    }
+    if part.desc {
+        key.iter_mut().for_each(|b| *b = !*b);
+    }
+    kv_store::Span::prefix([prefix, key].concat())
 }
 
 /// The range of the entries that begin with `from`, for those that begin with `to`.

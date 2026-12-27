@@ -300,9 +300,89 @@ async fn users_made_in_sql_log_in_as_their_account() {
     let its = node.clone();
     tokio::spawn(async move {
         if let Some((io, resume)) = its.accept(Box::new(server), "[::ffff:10.1.2.3]:1000".parse().unwrap(), None).await {
-            its.serve(io, resume).await;
+            its.serve(io, resume, Default::default()).await;
         }
     });
     let mut c = Client::with(client, CAPS, "app.my-1", None).await.unwrap();
     assert_eq!(c.query("SELECT USER()").await.unwrap(), ["app@10.1.2.3"]);
+}
+
+/// How many warnings an answer says there are: a driver asks for them until there are none.
+#[tokio::test]
+async fn what_shows_the_warnings_has_none_itself() {
+    let (_node, _log, addr) = node().await;
+    let mut c = Client::connect(addr, "app.my-1").await;
+    let mut count = async |sql: &str| {
+        c.command(&[b"\x03", sql.as_bytes()].concat()).await;
+        let end = c.result().await.pop().unwrap();
+        // An OK in an EOF's place: nothing affected, no id, the status, the count. Or an EOF: the count, the status.
+        assert_eq!(end[0], 0xfe);
+        if end.len() == 5 { end[1] } else { end[5] }
+    };
+    assert_eq!(count("SELECT 1 / 0").await, 1);
+    for sql in ["SHOW WARNINGS", "SHOW ERRORS", "SHOW COUNT(*) WARNINGS", "SHOW WARNINGS"] {
+        assert_eq!(count(sql).await, 0, "{sql}");
+    }
+}
+
+/// A client whose network is gone with an answer on its way to it, on a real kernel: its row is free after two minutes
+/// (and TCP goes on for a quarter of an hour). Run the test's binary in a network of its own:
+/// `unshare -Urn <binary> --ignored a_client_whose_network_is_gone`. gVisor doesn't tell what this needs.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn a_client_whose_network_is_gone_leaves_no_locks() {
+    fn ip(args: &str) {
+        assert!(std::process::Command::new("ip").args(args.split(' ')).status().unwrap().success(), "ip {args}");
+    }
+    let (node, _log, addr) = node().await;
+    ip("link set lo up");
+    ip("link add va type veth peer name vb address 02:00:00:00:00:02");
+    let ((connected, its), (cut, cuts)) = (tokio::sync::oneshot::channel(), std::sync::mpsc::channel::<()>());
+    let (here, there) = std::sync::mpsc::channel();
+    // The client's side: a thread in another network.
+    std::thread::spawn(move || {
+        // SAFETY: it changes this thread's network, and nothing in memory.
+        let tid = unsafe {
+            assert_eq!(libc::unshare(libc::CLONE_NEWNET), 0);
+            libc::syscall(libc::SYS_gettid)
+        };
+        let (ready, listens) = std::sync::mpsc::channel();
+        here.send((tid, ready)).unwrap();
+        let port: u16 = listens.recv().unwrap();
+        ip("addr add 10.9.0.2/24 dev vb");
+        ip("link set vb up");
+        connected.send(std::net::TcpStream::connect(("10.9.0.1", port)).unwrap()).unwrap();
+        cuts.recv().unwrap();
+        ip("addr del 10.9.0.2/24 dev vb");
+        // (The network goes with its last thread, and the socket's end with it.)
+        std::thread::sleep(Duration::from_secs(1000));
+    });
+    let (tid, ready) = tokio::task::spawn_blocking(move || there.recv().unwrap()).await.unwrap();
+    ip(&format!("link set vb netns {tid}"));
+    ip("addr add 10.9.0.1/24 dev va");
+    ip("link set va up");
+    // Or it is the router that finds it gone, after a while.
+    ip("neigh replace 10.9.0.2 dev va lladdr 02:00:00:00:00:02 nud permanent");
+    let listener = TcpListener::bind("10.9.0.1:0").await.unwrap();
+    ready.send(listener.local_addr().unwrap().port()).unwrap();
+    tokio::spawn(node.clone().serve_listener(listener, None));
+    let far = its.await.unwrap();
+    far.set_nonblocking(true).unwrap();
+    let mut far = Client::with(TcpStream::from_std(far).unwrap(), CAPS, "app.my-1", None).await.unwrap();
+    let mut near = Client::connect(addr, "app.my-1").await;
+    near.query("CREATE DATABASE d").await.unwrap();
+    near.query("CREATE TABLE d.t (a INT PRIMARY KEY)").await.unwrap();
+    near.query("SET innodb_lock_wait_timeout = 1").await.unwrap();
+    far.query("BEGIN").await.unwrap();
+    far.query("INSERT INTO d.t VALUES (1)").await.unwrap();
+    far.command(b"\x03SELECT SLEEP(1)").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cut.send(()).unwrap();
+    let began = std::time::Instant::now();
+    while let Err((code, _)) = near.query("INSERT INTO d.t VALUES (1)").await {
+        assert!(code == 1205 && began.elapsed() < Duration::from_secs(200), "{code} after {:?}", began.elapsed());
+    }
+    eprintln!("the row was free after {:?}", began.elapsed());
+    assert!(began.elapsed() > Duration::from_secs(100), "something else ended it");
 }
