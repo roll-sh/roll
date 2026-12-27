@@ -56,7 +56,7 @@ async fn node(memory: &Arc<Budget>, sleep_after: Duration, spill: &std::path::Pa
     }
     let users = Users::default();
     let engine = mysql(store, &users);
-    let node = Node::new(Config { memory: memory.clone(), sleep_after, ..quick() }, Arc::new(Two(users)), engine);
+    let node = Node::new(Config { memory: memory.clone(), sleep_after, turn: Config::default().turn, ..quick() }, Arc::new(Two(users)), engine);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.serve_listener(listener, None));
@@ -180,4 +180,267 @@ async fn rows_that_are_gone_arent_counted_however_they_went() {
         worst.push((how, left));
     }
     assert!(worst.iter().all(|w| w.1 < 200_000), "{worst:?}");
+}
+
+/// What comes until nothing more does.
+async fn all_of(c: &mut Client) -> Vec<Vec<u8>> {
+    let mut all = vec![];
+    while let Ok(Some(p)) = tokio::time::timeout(Duration::from_millis(if all.is_empty() { 15_000 } else { 400 }), c.recv()).await {
+        all.push(p);
+    }
+    all
+}
+
+async fn prepare(c: &mut Client, sql: &str) -> u32 {
+    c.command(&[b"\x16", sql.as_bytes()].concat()).await;
+    let all = all_of(c).await;
+    assert_eq!(all[0][0], 0, "{sql}: {:?}", error(&all[0]));
+    u32::from_le_bytes(all[0][1..5].try_into().unwrap())
+}
+
+/// COM_STMT_EXECUTE with these texts, but for those that were sent ahead.
+fn execute(id: u32, cursor: bool, params: &[Option<&[u8]>]) -> Vec<u8> {
+    let mut body = [&[0x17][..], &id.to_le_bytes(), &[cursor as u8, 1, 0, 0, 0, 0, 1]].concat();
+    params.iter().for_each(|_| body.extend([0xfd, 0]));
+    params.iter().flatten().for_each(|p| mysql_proto::wire::put_lenenc_bytes(&mut body, p));
+    body
+}
+
+async fn ahead(c: &mut Client, id: u32, param: u16, value: &[u8]) {
+    for piece in value.chunks(MB) {
+        c.command(&[&[0x18][..], &id.to_le_bytes(), &param.to_le_bytes(), piece].concat()).await;
+    }
+}
+
+/// As on a node of 8 GB.
+fn eight() -> Arc<Budget> {
+    Budget::new(Share { node: 512 * MB, owner: 128 * MB, database: 96 * MB })
+}
+
+/// Large values in many connections: all of it is given back, however it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_values_are_given_back_however_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = eight();
+    let addr = node(&memory, Duration::from_secs(60), dir.path()).await;
+    let mut admin = Client::connect(addr, "app.my-1").await;
+    admin.query("SELECT 1").await.unwrap();
+    let value = vec![b'x'; 6 * MB];
+    let mut kept = vec![];
+    for early in [false, true] {
+        for how in ["error", "refused", "kill", "leave", "reset", "close", "reset connection", "leave in a packet", "kill in a packet"] {
+            let (held, before) = (memory.held(), LIVE.load(SeqCst));
+            let mut all = vec![];
+            for _ in 0..4 {
+                let mut c = Client::connect(addr, "app.my-1").await;
+                let id = prepare(&mut c, if how == "error" { "SELECT LENGTH(?), (SELECT 1 UNION SELECT 2)" } else { "SELECT SLEEP(20), LENGTH(?)" }).await;
+                if early {
+                    ahead(&mut c, id, 0, &value).await;
+                }
+                let run = execute(if how == "refused" { id + 9 } else { id }, false, &[(!early).then_some(&value[..])]);
+                match how {
+                    "error" | "refused" | "kill" | "leave" => c.command(&run).await,
+                    "leave in a packet" | "kill in a packet" => {
+                        let half = [&(run.len().max(6 * MB) as u32).to_le_bytes()[..3], &[0], &value[..3 * MB]].concat();
+                        tokio::io::AsyncWriteExt::write_all(&mut c.io, &half).await.unwrap();
+                    }
+                    "reset" => c.command(&[&[0x1a][..], &id.to_le_bytes()].concat()).await,
+                    "close" => c.command(&[&[0x19][..], &id.to_le_bytes()].concat()).await,
+                    _ => c.command(b"\x1f").await,
+                }
+                all.push(c);
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let most = memory.held() / MB;
+            for c in &mut all {
+                match how {
+                    "error" | "refused" => assert!(all_of(c).await.iter().any(|p| p[0] == 0xff)),
+                    "kill" | "kill in a packet" => drop(admin.query(&format!("KILL {}", c.id)).await.unwrap()),
+                    _ => {}
+                }
+            }
+            // (What was sent ahead for a statement stays until it runs or goes.)
+            if how.starts_with("leave") || (early && how == "refused") {
+                all.clear();
+            }
+            let mut left = (0, 0);
+            for _ in 0..60 {
+                left = (memory.held() as isize - held as isize, LIVE.load(SeqCst) - before);
+                if left.0 < MB as isize && left.1 < 2 * MB as isize {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            println!("ahead: {early}, {how}: {most} MB counted, {} KB and {} KB there afterwards", left.0 >> 10, left.1 >> 10);
+            if left.0 >= MB as isize || left.1 >= 2 * MB as isize {
+                kept.push((early, how, left));
+            }
+        }
+    }
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// What outlives an EXECUTE has a few bytes of it, not its packet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_of_an_execute_keeps_its_packet() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = eight();
+    let addr = node(&memory, Duration::from_secs(60), dir.path()).await;
+    let mut c = Client::connect(addr, "app.my-1").await;
+    for sql in ["CREATE DATABASE d", "USE d", "CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, s VARCHAR(100), n INT)", "CREATE TEMPORARY TABLE u (s VARCHAR(100), n INT)", "CREATE PROCEDURE p(x TEXT, y LONGTEXT) SET @p = x, @q = LENGTH(y)"] {
+        c.query(sql).await.unwrap();
+    }
+    let large = vec![b'x'; 15 * MB];
+    let mut kept = vec![];
+    for early in [false, true] {
+        for (sql, cursor) in [
+            ("SET @a = ?, @n = LENGTH(?)", false), ("CALL p(?, ?)", false), ("SELECT GET_LOCK(?, 0), LENGTH(?)", false), ("INSERT INTO u VALUES (?, LENGTH(?))", false),
+            ("SELECT s, ?, LENGTH(?) FROM t", true), ("SELECT ?, LEFT(?, 5)", true), ("BEGIN", false), ("INSERT INTO t (s, n) VALUES (?, LENGTH(?))", false), ("INSERT INTO t (s, n) VALUES (LEFT(?, 3), LENGTH(?))", false),
+            ("UPDATE t SET s = ? WHERE s <> ?", false), ("SELECT * FROM t WHERE s = ? OR s = ? FOR UPDATE", false),
+        ] {
+            if sql == "BEGIN" {
+                c.query(sql).await.unwrap();
+                continue;
+            }
+            let id = prepare(&mut c, sql).await;
+            let (held, before) = (memory.held(), LIVE.load(SeqCst));
+            if early {
+                ahead(&mut c, id, 1, &large).await;
+            }
+            c.command(&execute(id, cursor, &[Some(b"small"), (!early).then_some(&large[..])])).await;
+            let said = all_of(&mut c).await;
+            assert!(!said.is_empty() && said.iter().all(|p| p.first() != Some(&0xff)), "{sql}: {:?}", said.iter().find(|p| p[0] == 0xff).map(|p| error(p)));
+            let (counted, there) = (memory.held() as isize - held as isize, LIVE.load(SeqCst) - before);
+            println!("ahead: {early}, {sql}: {} KB there, {} KB counted", there >> 10, counted >> 10);
+            if there > 2 * MB as isize {
+                kept.push((early, sql, there >> 20, counted >> 20));
+            }
+        }
+        c.query("ROLLBACK").await.unwrap();
+    }
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// Clients that say a large packet comes, and send next to nothing of it: how long others of the database wait.
+async fn stopped(clients: usize, says: u32, trickle: bool) -> (Duration, Duration, Result<Vec<String>, (u16, String)>, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = eight();
+    let addr = node(&memory, Duration::from_secs(60), dir.path()).await;
+    let (mut own, mut other) = (Client::connect(addr, "app.my-1").await, Client::connect(addr, "app.my-2").await);
+    let large = format!("SELECT LENGTH('{}')", "x".repeat(100 << 10));
+    for c in [&mut own, &mut other] {
+        c.query(&large).await.unwrap();
+    }
+    let mut stay = vec![];
+    for _ in 0..clients {
+        let mut c = Client::connect(addr, "app.my-1").await;
+        let header = [&says.to_le_bytes()[..3], &[0, 3]].concat();
+        tokio::io::AsyncWriteExt::write_all(&mut c.io, &header).await.unwrap();
+        stay.push(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if trickle && tokio::io::AsyncWriteExt::write_all(&mut c.io, b"x").await.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let counted = memory.held() / MB;
+    let began = std::time::Instant::now();
+    let said = own.query(&large).await;
+    let its = began.elapsed();
+    // Each of them, not only the first.
+    let again = std::time::Instant::now();
+    own.query(&large).await.unwrap();
+    println!("and the next one {:?}", again.elapsed());
+    let began = std::time::Instant::now();
+    other.query(&large).await.unwrap();
+    let others = began.elapsed();
+    println!("{clients} clients say {says} bytes come (trickling: {trickle}): {counted} MB counted; their database's 100 KB took {its:?} ({said:?}), another customer's {others:?}");
+    stay.iter().for_each(|t| t.abort());
+    (its, others, said, counted)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_stops_in_a_packet_doesnt_hold_up_the_others() {
+    let (its, others, said, _) = stopped(1, 0xff_ffff, false).await;
+    assert!(others < Duration::from_secs(1), "another customer waited {others:?}");
+    assert!(said.is_ok() && its < Duration::from_secs(2), "{its:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_sends_a_byte_now_and_then_doesnt_hold_up_the_others() {
+    let (its, others, said, _) = stopped(1, 0xff_ffff, true).await;
+    assert!(others < Duration::from_secs(1), "another customer waited {others:?}");
+    assert!(said.is_ok() && its < Duration::from_secs(2), "{its:?}");
+}
+
+/// Headers aren't memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn headers_dont_use_up_the_databases_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = eight();
+    let addr = node(&memory, Duration::from_secs(60), dir.path()).await;
+    let (mut own, mut other) = (Client::connect(addr, "app.my-1").await, Client::connect(addr, "app.my-2").await);
+    for sql in ["CREATE DATABASE d", "CREATE TABLE d.t (id INT AUTO_INCREMENT PRIMARY KEY, s TEXT)"] {
+        own.query(sql).await.unwrap();
+    }
+    let mut stay = vec![];
+    for n in 0..24 {
+        let mut c = Client::connect(addr, "app.my-1").await;
+        let says: &[u8] = if n < 5 { &[0xf0, 0xff, 0xff, 0, 3] } else { &[0, 0, 15, 0, 3] };
+        tokio::io::AsyncWriteExt::write_all(&mut c.io, says).await.unwrap();
+        stay.push(c);
+    }
+    let mut said = vec![];
+    for at in [1u64, 11, 14] {
+        tokio::time::sleep(Duration::from_secs(at) - Duration::from_secs(said.last().map_or(0, |s: &(u64, _, _, _)| s.0))).await;
+        let small = own.query("INSERT INTO d.t (s) SELECT 'a'").await.and(own.query("SELECT LENGTH(REPEAT('x', 3000000))").await).err();
+        said.push((at, memory.held() / MB, small, other.query("SELECT 1").await.is_ok()));
+    }
+    println!("24 clients sent 5 bytes each. After s, MB counted, a small INSERT and a SELECT of 3 MB fail with, another customer goes on: {said:#?}");
+    assert!(said.iter().all(|s| s.1 < 24 && s.2.is_none() && s.3), "{said:?}");
+}
+
+/// User and system time of this process in ms.
+fn cpu() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let of: Vec<&str> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+    (of[11].parse::<u64>().unwrap() + of[12].parse::<u64>().unwrap()) * 10
+}
+
+/// As many connections as a database may have wait for their turn, for five bytes each: what that costs the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_that_wait_for_their_turn_cost_next_to_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = eight();
+    let addr = node(&memory, Duration::from_secs(60), dir.path()).await;
+    let mut other = Client::connect(addr, "app.my-2").await;
+    let mut took = vec![];
+    for clients in [150, 850] {
+        let mut stay = vec![];
+        for _ in 0..clients {
+            stay.push(Client::connect(addr, "app.my-1").await);
+        }
+        let (idle, began) = (cpu(), std::time::Instant::now());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let idle = (cpu() - idle) as f64 / began.elapsed().as_millis() as f64;
+        for (n, c) in stay.iter_mut().enumerate() {
+            let says: &[u8] = if n == 0 { &[0xff, 0xff, 0xff, 0, 3] } else { &[0, 0, 2, 0, 3] };
+            tokio::io::AsyncWriteExt::write_all(&mut c.io, says).await.unwrap();
+        }
+        let (busy, began, mut slowest) = (cpu(), std::time::Instant::now(), Duration::ZERO);
+        while began.elapsed() < Duration::from_secs(6) {
+            let asked = std::time::Instant::now();
+            other.query("SELECT 1 + 1").await.unwrap();
+            slowest = slowest.max(asked.elapsed());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        took.push((clients, idle, (cpu() - busy) as f64 / began.elapsed().as_millis() as f64, slowest));
+        drop(stay);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    println!("connections, cores while they are silent, cores while they wait, another customer's slowest SELECT: {took:#?}");
+    assert!(took.iter().all(|t| t.2 < 0.3), "{took:?}");
 }
