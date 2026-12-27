@@ -397,6 +397,7 @@ impl Binder<'_> {
         let alone = alone && exprs.iter().chain(from.conditions()).all(|e| e.height() <= MERGED);
         let plain = (simple && alone && !self.rereads).then(|| Arc::new(Plain { from: from.clone(), exprs: exprs.clone() }));
 
+        self.may_look(&mut from);
         let planner::Planned { mut node, ordered } = planner::join(from);
         if first && ordered {
             let one = Limit { offset: None, count: typing::constant(Value::UInt(1), Type::int(Kind::BigInt, true)) };
@@ -907,6 +908,13 @@ impl Binder<'_> {
     fn held(&self, columns: Vec<Column>) -> Result<Arc<Columns>, Error> {
         let size = columns.iter().map(|c| 3 * c.name.len() + size_of::<Column>() + 72).sum();
         Ok(Columns::new(columns, self.settings.grown.hold(size)?))
+    }
+
+    /// The planner may ask how much there is of what a read locks up to its LIMIT.
+    pub(super) fn may_look(&self, f: &mut From) {
+        if f.limit.is_some() && f.items.iter().any(|i| matches!(i, Item::Table { lock: Some(_), .. })) {
+            f.looks = Some((self.settings.looks.clone(), self.settings.env.clone()));
+        }
     }
 
     /// A new table of the block, and its slots.

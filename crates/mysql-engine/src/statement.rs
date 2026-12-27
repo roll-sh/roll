@@ -374,7 +374,12 @@ impl Session {
         // Nor does LOCK TABLES say anything of what one is made of: `SHOW FIELDS FROM v` with `v` locked.
         let unlocked = TableLocks::default();
         let grown = self.grown.mark();
+        let (looks, mut looked) = (Arc::<crate::planner::Looks>::default(), false);
         loop {
+            for ranges in looks.wanted() {
+                let rows = self.engine.catalog.look(&ranges).await?;
+                looks.found(ranges, rows);
+            }
             self.grown.again(grown);
             if self.text.0.len() > LONG_WORK {
                 crate::exec::turns::hand_on();
@@ -404,10 +409,16 @@ impl Session {
                     functions: &functions,
                     user: None,
                     grown: &self.grown,
+                    looks: &looks,
                 };
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
                 match roomy(self.text.0.len(), || what.bind(&mut b)) {
+                    // It is planned once more with what it wanted to know.
+                    Ok(_) if !looked && !looks.wanted().is_empty() => {
+                        looked = true;
+                        vec![]
+                    }
                     Ok(out) => {
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;

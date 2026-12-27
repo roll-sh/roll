@@ -13,7 +13,36 @@ use mysql_types::compare::As;
 use mysql_types::{Kind, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// How many entries some ranges of indexes have. The planner can't look itself: it notes what it wants to know, and is
+/// asked again once somebody has looked ([`Looks::wanted`]). Only for reads that lock and end at a LIMIT, where a
+/// guess could lock a whole table.
+#[derive(Default)]
+pub struct Looks(Mutex<Vec<(Vec<kv_store::KeyRange>, Option<f64>)>>);
+
+impl Looks {
+    /// So many; `None` the first time.
+    fn rows(&self, of: Vec<kv_store::KeyRange>) -> Option<f64> {
+        let mut all = self.0.lock().unwrap();
+        match all.iter().find(|(r, _)| *r == of) {
+            Some((_, n)) => *n,
+            None => {
+                all.push((of, None));
+                None
+            }
+        }
+    }
+
+    /// What nobody has looked at yet.
+    pub fn wanted(&self) -> Vec<Vec<kv_store::KeyRange>> {
+        self.0.lock().unwrap().iter().filter(|(_, n)| n.is_none()).map(|(r, _)| r.clone()).collect()
+    }
+
+    pub fn found(&self, of: Vec<kv_store::KeyRange>, rows: f64) {
+        self.0.lock().unwrap().iter_mut().filter(|(r, _)| *r == of).for_each(|(_, n)| *n = Some(rows));
+    }
+}
 
 /// A block's FROM and WHERE, bound.
 #[derive(Clone, Default)]
@@ -36,6 +65,8 @@ pub struct From {
     pub straight: bool,
     /// The session's time zone puts its clock back now and then.
     pub local: bool,
+    /// Where to ask how much there is, for a read that locks.
+    pub looks: Option<(Arc<Looks>, mysql_types::Env)>,
 }
 
 /// What a name in FROM is.
@@ -717,10 +748,22 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
             // Rows that are read to be locked are locked one and all, so the way that locks the fewest is taken: a
             // condition that an index can ask for, or the order that a LIMIT ends early (the next job of a queue), if
             // so few rows are passed on the way there. And nobody waits for rows it isn't about.
-            let about = choices.iter().filter(|c| !matches!(c.access, Access::Full)).map(|c| c.reads).fold(f64::INFINITY, f64::min);
-            let locks = |c: &Choice| match f.limit.filter(|_| c.stops) {
-                Some(l) => (c.reads * l / about.min(c.reads).max(1.0)).min(c.reads),
-                None => c.reads,
+            // How many there are is looked up, not guessed: where fewer than the LIMIT wants, the order is read to its end.
+            let mut about = None;
+            if let (Some(_), Some((looks, env)), true) = (lock, &f.looks, choices.iter().any(|c| c.stops)) {
+                let mut env = env.clone();
+                for c in &mut choices {
+                    if let Some(n) = crate::exec::scan::constant_ranges(table, c.index, &c.access, &mut env).and_then(|r| looks.rows(r)) {
+                        c.reads = n;
+                        about = Some(about.map_or(n, |a: f64| a.min(n)));
+                    }
+                }
+            }
+            let narrow = choices.iter().any(|c| !matches!(c.access, Access::Full));
+            let locks = |c: &Choice| match (f.limit.filter(|_| c.stops), about) {
+                (Some(l), Some(about)) if about >= l => (c.reads * l / about).min(c.reads),
+                (Some(l), None) if !narrow => l.min(c.reads),
+                _ => c.reads,
             };
             let key = |c: &Choice| if lock.is_some() { (locks(c), matches!(c.access, Access::Full) && !c.stops, c.cost) } else { (0.0, false, c.cost) };
             let mut best = choices.into_iter().reduce(|a, b| if key(&b) < key(&a) { b } else { a });

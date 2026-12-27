@@ -1675,3 +1675,38 @@ async fn a_database_that_takes_no_writes() {
     assert_eq!(read.run("ROLLBACK").await, "ok 0");
     assert_eq!(c.run("INSERT INTO t VALUES (5, 5); ALTER TABLE t ADD n INT; DROP TABLE t; CREATE USER x").await, "ok 1\nok 0\nok 0\nok 0");
 }
+
+/// What a locking read with a LIMIT keeps from others: never more than what its narrowest condition finds, however the
+/// rows are ordered, and nothing of a queue that has no job left. How many 8.4.13 locks is the last number; fewer is as good.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_queue_locks_nobodys_rows() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE j (id INT PRIMARY KEY, state VARCHAR(9), prio INT, run INT, note INT, KEY (state, prio), KEY (prio), KEY (run)); INSERT INTO j SELECT n, IF(n % 4 = 0, 'done', 'new'), n % 5, n * 3 % 31, n FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n + 1 FROM s WHERE n < 40) SELECT n FROM s) d; ANALYZE TABLE j").await;
+    // Jobs that were done leave deleted entries behind.
+    c.run("CREATE TABLE q (id INT PRIMARY KEY, state VARCHAR(9), KEY (state)); INSERT INTO q SELECT n, 'new' FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n + 1 FROM s WHERE n < 300) SELECT n FROM s) d; ANALYZE TABLE q; UPDATE q SET state = 'done'").await;
+    let mut wrong = String::new();
+    for level in ["REPEATABLE READ", "READ COMMITTED"] {
+        c.run(&format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}")).await;
+        for (table, all, q, most) in [
+            ("j", 40, "WHERE state = 'none' ORDER BY id LIMIT 1", 0), ("j", 40, "WHERE state = 'none' ORDER BY run, id LIMIT 2", 0), ("j", 40, "WHERE prio BETWEEN 3 AND 1 ORDER BY id LIMIT 1", 0), ("j", 40, "WHERE prio BETWEEN 3 AND 1 ORDER BY run, id LIMIT 2", 0),
+            ("j", 40, "WHERE id <= 3 ORDER BY prio, id LIMIT 2", 3), ("j", 40, "WHERE id <= 3 ORDER BY prio DESC, id DESC LIMIT 2", 3), ("j", 40, "WHERE id <= 3 ORDER BY run, id LIMIT 1", 3), ("j", 40, "WHERE state = 'new' ORDER BY id LIMIT 1", 1), ("q", 300, "WHERE state = 'new' ORDER BY id LIMIT 1", 0),
+            ("q", 300, "WHERE state = 'done' ORDER BY id LIMIT 1", 1),
+        ] {
+            c.run(&format!("BEGIN; SELECT id FROM {table} {q} FOR UPDATE")).await;
+            let free = other.run(&format!("SELECT id FROM {table} FOR UPDATE SKIP LOCKED")).await.lines().count();
+            c.run("ROLLBACK").await;
+            if all - free > most {
+                wrong += &format!("{level}: {q}: {} locked, not {most}\n", all - free);
+            }
+        }
+        // Nor is a new job kept out.
+        c.run("BEGIN; SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE").await;
+        let said = other.run("SET innodb_lock_wait_timeout = 1; INSERT INTO q VALUES (1000, 'later'); DELETE FROM q WHERE id = 1000").await;
+        c.run("ROLLBACK").await;
+        if said != "ok 0\nok 1\nok 1" {
+            wrong += &format!("{level}: {said}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
