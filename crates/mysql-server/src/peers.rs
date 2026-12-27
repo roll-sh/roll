@@ -2,7 +2,7 @@
 //! while these sleep.
 
 use crate::engine::{Interrupt, SqlError};
-use budget::{Budget, Full, Hold, Share, Who};
+use budget::{Budget, Full, Hold, Who};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -109,7 +109,7 @@ pub(crate) struct Counted {
 }
 
 /// Only so many wait in a budget's queue, and one more is refused at once: it asks again after this long.
-const AGAIN: Duration = Duration::from_millis(50);
+const AGAIN: Duration = Duration::from_millis(250);
 
 impl Counted {
     /// `n` bytes at least, as soon as there is room for them.
@@ -134,20 +134,15 @@ impl Counted {
         Ok(())
     }
 
-    /// A place among the packets of the database's large commands. `None`: it didn't come free.
-    pub async fn turn(&self, n: usize, until: Until) -> Option<Hold> {
+    /// A place among the packets of the database's large commands: of no size if it didn't come free.
+    pub async fn turn(&self, n: usize, until: Until) -> Hold {
         let all = self.of.packets.get_or_init(|| {
             let quarter = (self.of.hold().of_database().0 / 4).max(1);
-            Budget::of_parts(Share { node: quarter, owner: quarter, database: quarter }, 1)
+            // (Each of its connections may wait.)
+            Budget::of_one(quarter, self.of.budgets.connections.share().database)
         });
         let who = Who::new(&self.of.db, &self.of.db);
-        loop {
-            match all.wait(&who, n.min(all.share().database), until).await {
-                Ok(place) => return Some(place),
-                Err(_) if Until::now() < until => tokio::time::sleep(AGAIN).await,
-                Err(_) => return None,
-            }
-        }
+        all.wait(&who, n.min(all.share().database), until).await.unwrap_or_else(|_| all.nothing(&who))
     }
 
     /// It is `n` bytes now, or stays what it was if there is no room for so many.

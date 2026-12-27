@@ -276,6 +276,11 @@ impl Gen<'_> {
     fn simple(&mut self, alias: &str, table: usize) -> String {
         let (name, kind) = self.column_of(table, &[Int, Dec, Str, Date, Time]).unwrap();
         let c = format!("{alias}.{name}");
+        // (What begins with something is a range of an index.)
+        if kind == Str && self.r.pct(22) {
+            let like = self.r.word("'B%'|'bo%'|'Ann%'|'ann %'|'A_n%'|'o%'|'Ro%e'|'1%'|'a1%'|'pa%'|'n%'|'%'|''|'Bob'|'M%'|'Z%'|'a\\_%'|'\\%%'|'Ann Lee%'|'PAID%'");
+            return format!("{c} {}LIKE {like}", self.r.word("||||NOT "));
+        }
         match self.r.below(10) {
             0..=3 => format!("{c} {} {}", self.r.word("=|=|<|>=|>|<=|<>|<=>"), self.literal(kind)),
             4 => format!("{c} {}BETWEEN {} AND {}", self.r.word("|||NOT "), self.literal(kind), self.literal(kind)),

@@ -53,6 +53,16 @@ struct Db {
     tenant: Tenant,
     /// Every frame, from the first.
     content: RefCell<Vec<String>>,
+    /// Those who wait for commits hear of them one after the other: tokio's `watch` wakes them in an order that no
+    /// seed decides.
+    hearing: tokio::sync::Mutex<()>,
+}
+
+impl Db {
+    async fn durable(&self, lsn: Lsn) -> Result<()> {
+        let _turn = self.hearing.lock().await;
+        self.tenant.durable(lsn).await
+    }
 }
 
 struct Node {
@@ -188,7 +198,10 @@ impl World {
     async fn open(&self, node: Rc<Node>, id: String) -> Option<Rc<Db>> {
         let before = self.truth.borrow()[&id].stored.clone();
         drop(node.open.borrow_mut().remove(&id));
-        let mut o = match node.log.open(&id).await {
+        // It takes over from a node that may still have it, in half of the cases.
+        let claim = self.chance(0.5);
+        let had = if claim { self.whoever_has(&id) } else { Vec::new() };
+        let mut o = match node.log.open_claiming(&id, claim, |_| {}).await {
             Ok(o) => o,
             Err(e) => {
                 expected("open", &e);
@@ -227,14 +240,13 @@ impl World {
         for (lsn, what) in &before {
             assert_eq!(content.get(*lsn as usize - 1), Some(what), "{LOST}: {id}: opened without frame {lsn}, which was acknowledged; has {}", content.len());
         }
-        let mut truth = self.truth.borrow_mut();
-        let t = truth.get_mut(&id).unwrap();
         for (i, what) in content.iter().enumerate() {
-            t.store(&id, i as u64 + 1, what);
+            self.truth.borrow_mut().get_mut(&id).unwrap().store(&id, i as u64 + 1, what);
         }
-        self.count("open");
-        let db = Rc::new(Db { id: id.clone(), tenant: o.tenant, content: RefCell::new(content) });
-        node.open.borrow_mut().insert(id, db.clone());
+        self.count(if claim { "claim" } else { "open" });
+        let db = Rc::new(Db { id: id.clone(), tenant: o.tenant, content: RefCell::new(content), hearing: Default::default() });
+        node.open.borrow_mut().insert(id.clone(), db.clone());
+        self.are_refused(&id, had, "a claim").await;
         Some(db)
     }
 
@@ -253,7 +265,7 @@ impl World {
             db.content.borrow_mut().push(what);
             last = lsn;
         }
-        match db.tenant.durable(last).await {
+        match db.durable(last).await {
             Ok(()) => {
                 self.count("commit");
                 let content = db.content.borrow()[..last as usize].to_vec();
@@ -282,6 +294,7 @@ impl World {
         if node.log.objects().put(&key, content.into()).await.is_err() {
             return;
         }
+        let _ = db.durable(covered as u64).await;
         match db.tenant.advance(state(covered as u64, &[&key])).await {
             Ok(()) => self.count("advance"),
             Err(Error::Storage(e)) if format!("{e}").contains("a state up to") => {}
@@ -331,23 +344,31 @@ impl World {
         }
     }
 
+    /// Those who have it open now, wherever they are.
+    fn whoever_has(&self, id: &str) -> Vec<Rc<Db>> {
+        self.nodes.borrow().iter().filter_map(|n| n.open.borrow().get(id).cloned()).collect()
+    }
+
+    async fn are_refused(&self, id: &str, had: Vec<Rc<Db>>, after: &str) {
+        for db in had {
+            let lsn = db.content.borrow().len() as u64 + 1;
+            let what = format!("after {after} {}", self.below(1 << 30));
+            self.truth.borrow_mut().get_mut(id).unwrap().tried.entry(lsn).or_default().insert(what.clone());
+            if db.tenant.append(&[what.as_bytes()]).is_ok() {
+                db.content.borrow_mut().push(what);
+                assert!(db.durable(lsn).await.is_err(), "{LOST}: {id}: {lsn} was acknowledged after {after}");
+            }
+        }
+    }
+
     async fn fence(&self, node: Rc<Node>, id: String) {
         let before = self.truth.borrow()[&id].stored.clone();
-        // Those who have it now, wherever they are.
-        let had: Vec<Rc<Db>> = self.nodes.borrow().iter().filter_map(|n| n.open.borrow().get(&id).cloned()).collect();
+        let had = self.whoever_has(&id);
         match node.log.fence(&id).await {
             Ok(()) => self.count("fence"),
             Err(e) => return expected("fence", &e),
         }
-        for db in had {
-            let lsn = db.content.borrow().len() as u64 + 1;
-            let what = format!("after a fence {}", self.below(1 << 30));
-            self.truth.borrow_mut().get_mut(&id).unwrap().tried.entry(lsn).or_default().insert(what.clone());
-            if db.tenant.append(&[what.as_bytes()]).is_ok() {
-                db.content.borrow_mut().push(what);
-                assert!(db.tenant.durable(lsn).await.is_err(), "{LOST}: {id}: {lsn} was acknowledged after the tenant was fenced");
-            }
-        }
+        self.are_refused(&id, had, "a fence").await;
         // It takes nothing from the tenant.
         let truth = self.truth.borrow();
         assert!(before.iter().all(|(l, what)| truth[&id].stored.get(l) == Some(what)), "{LOST}: {id}: by a fence");

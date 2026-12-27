@@ -251,6 +251,7 @@ impl Scope<'_> {
                     };
                     match function.1 {
                         Takes::ToNull if v.is_null() => return Ok(Value::Null),
+                        Takes::Given if n == 0 && v.is_null() => return Ok(Value::Null),
                         Takes::ToValue if !v.is_null() => {
                             values.push(v);
                             values.resize(args.len(), Value::Null);

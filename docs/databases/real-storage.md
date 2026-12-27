@@ -8,8 +8,8 @@ production uses. Everything else that tests them runs on a model in memory or a 
 | Check | What it looks at |
 | --- | --- |
 | `rules` | `If-None-Match`, `If-Match`, 404, one ETag everywhere; how `pg_storage::Objects` reads each answer |
-| `races` | 16 writers of one key: one wins. A large and a small create at once. A segment sent twice at once. Deletes in between |
-| `lists` | 1,105 keys listed right after they were written, from a key on, after deletes; ranges; reads after overwrites |
+| `races` | 16 writers of one key: one wins. A large and a small create at once, and a large and a small replace. A segment sent twice at once. Deletes in between |
+| `lists` | 1,105 keys listed right after they were written, from a key on, after deletes; an index listed once the segment deleted after it is gone; ranges; reads after overwrites |
 | `large` | 48 MB in one request and in parts |
 | `trouble` | 15 databases commit while writes are answered 503 or 409, stored without an answer, or sent twice |
 | `contest` | two processes take one database from each other for 15 seconds; every answer is checked |
@@ -38,8 +38,8 @@ under `dblog-test/` (so not while another run is at work). In a bucket with vers
 
 ```sh
 cargo run --release -p s3-server --example serve -- --port 59100 --dir /tmp/roll-s3 &
-curl --aws-sigv4 aws:amz:us-east-1:s3 --user rollmain:rollmainsecret0123456789 -X PUT http://127.0.0.1:59100/b   # once
-ROLL_E2E_S3_BUCKET=b ROLL_E2E_S3_ENDPOINT=http://127.0.0.1:59100 \
+curl --aws-sigv4 aws:amz:us-east-1:s3 --user rollmain:rollmainsecret0123456789 -X PUT http://127.0.0.1:59100/roll-check   # once
+ROLL_E2E_S3_BUCKET=roll-check ROLL_E2E_S3_ENDPOINT=http://127.0.0.1:59100 \
 AWS_ACCESS_KEY_ID=rollmain AWS_SECRET_ACCESS_KEY=rollmainsecret0123456789 \
   cargo run --release -p storage-check
 ```
@@ -82,6 +82,18 @@ its history back out of the shared segments. Beyond that each commit costs a GET
 had written 100 MB of pages that don't pack took 254 GETs each to close, $0.40 for a million commits: five times what
 the commits themselves cost, which shared their uploads. Rows that fit (64 mysql databases, some 250 small commits each) took
 0.7.
+
+Nothing changes for that now (decided 2026-12-27). Both products store their state before a close, so what is read back is
+only for the history. **Calculated** from the numbers above, for commits of 6.2 KB, not measured:
+
+- *What it is worth.* $0.40 once for a million such commits, whose history costs $0.14 to store, every month.
+- *If it ever shows on a bill:* write history out early, once the 16 MB are full. One PUT costs as much as 12.5 GETs. With 64 busy
+  databases on a node it would hold some 40 commits: $0.12 a million. From about 200 on it holds 13 or fewer and gains
+  nothing, so there it has to stay as it is.
+- *Not worth it:* one ranged read for neighbours in a segment (a database usually has one piece in each), and
+  closing the databases of a segment together ($0.006 a million, but only when a node shuts down). Leaving the
+  commits in the shared segments would cost no request, but then databases that sleep are no longer free for the
+  collection of garbage, and the rules that keep acknowledged commits would need a new proof.
 
 ## Against AWS
 

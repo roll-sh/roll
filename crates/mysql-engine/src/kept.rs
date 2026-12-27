@@ -2,6 +2,8 @@
 //! may hold together. What a statement can make as large as it likes (variables, prepared statements,
 //! names of locks, savepoints) has to find room before it is kept; the rest is counted afterwards.
 
+use crate::api::Killer;
+use crate::exec::place::All;
 use budget::{Full, Hold, Who};
 use bytes::Bytes;
 use mysql_types::{Error, Result, Type, Value};
@@ -26,11 +28,33 @@ pub struct Kept {
     /// `None`: nobody limits it.
     hold: Option<Hold>,
     bytes: usize,
+    /// How much it was to be when there was no room for it.
+    refused: usize,
+    /// It is a part of what the statement holds.
+    place: Option<(Killer, All)>,
 }
+
+/// So much is counted whether there is room or not: a name, a number, a short text. A session isn't refused them
+/// because others' statements have the memory for a moment.
+const LITTLE: usize = 4 << 10;
 
 impl Kept {
     pub fn new(room: Option<Arc<dyn Room>>) -> Kept {
-        Kept { hold: room.map(|r| r.hold()), bytes: 0 }
+        Kept { hold: room.map(|r| r.hold()), bytes: 0, refused: 0, place: None }
+    }
+
+    /// Of the statement that the killer ends: a place that is kept for that is kept for this too, and others know that
+    /// it goes when the statement does.
+    pub(crate) fn of(engine: &crate::engine::Engine, killer: &Killer) -> Kept {
+        let mut k = Kept::new(engine.room.clone());
+        k.place = Some((killer.clone(), engine.held.clone()));
+        k
+    }
+
+    /// There was no room for it: it holds nothing now, and wanted this.
+    pub(crate) fn give_up(&mut self) -> usize {
+        self.is(0);
+        std::mem::take(&mut self.refused)
     }
 
     pub fn bytes(&self) -> usize {
@@ -40,7 +64,18 @@ impl Kept {
     /// It is to be `bytes`. 1041 if there is no room for them, and nothing changed.
     pub fn set(&mut self, bytes: usize) -> Result<()> {
         if let (Some(h), true) = (&mut self.hold, bytes > self.bytes) {
-            h.grow(bytes - self.bytes).map_err(no_memory)?;
+            let n = bytes - self.bytes;
+            let grown = match &self.place {
+                Some((killer, all)) => killer.place().grow(h, n, Some(all)),
+                None => h.grow(n),
+            };
+            if let Err(full) = grown {
+                if bytes > LITTLE || self.place.is_some() {
+                    self.refused = bytes;
+                    return Err(no_memory(full));
+                }
+                h.must_grow(n);
+            }
         }
         self.is(bytes);
         Ok(())
@@ -53,8 +88,20 @@ impl Kept {
             match bytes.checked_sub(h.size()) {
                 Some(0) => {}
                 Some(more) => h.must_grow(more),
-                None => h.shrink_to(bytes),
+                None => match &self.place {
+                    Some((killer, all)) => killer.place().give(h, h.size() - bytes, Some(all)),
+                    None => h.shrink_to(bytes),
+                },
             }
+        }
+    }
+}
+
+/// The place has it back.
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if self.place.is_some() {
+            self.is(0);
         }
     }
 }
@@ -158,24 +205,24 @@ mod tests {
 
     #[test]
     fn a_variable_is_kept_only_if_there_is_room_and_gives_it_back() {
-        let room = Arc::new(Of(Budget::new(Share { node: 3000, owner: 3000, database: 3000 })));
+        let room = Arc::new(Of(Budget::new(Share { node: 30_000, owner: 30_000, database: 30_000 })));
         let mut vars = UserVars::new(Some(room.clone()));
         let text = |n: usize| (Value::bytes(vec![b'x'; n]), Type::double());
-        vars.insert("a".into(), text(2000)).unwrap();
-        assert_eq!(vars.insert("b".into(), text(1000)).unwrap_err().code, 1041);
-        assert_eq!((vars.len(), room.0.held()), (1, 2001 + ENTRY));
+        vars.insert("a".into(), text(20_000)).unwrap();
+        assert_eq!(vars.insert("b".into(), text(10_000)).unwrap_err().code, 1041);
+        assert_eq!((vars.len(), room.0.held()), (1, 20_001 + ENTRY));
         // Another value in its place needs only the difference.
-        vars.insert("a".into(), text(2500)).unwrap();
+        vars.insert("a".into(), text(25_000)).unwrap();
         vars.insert("a".into(), text(10)).unwrap();
-        vars.insert("b".into(), text(1000)).unwrap();
+        vars.insert("b".into(), text(10_000)).unwrap();
         // A part of a long text doesn't keep the text.
-        let long = bytes::Bytes::from(vec![b'x'; 5000]);
+        let long = bytes::Bytes::from(vec![b'x'; 50_000]);
         vars.insert("b".into(), (Value::Bytes(long.slice(..9)), Type::double())).unwrap();
         assert!(long.is_unique());
-        vars.insert("b".into(), text(1000)).unwrap();
+        vars.insert("b".into(), text(10_000)).unwrap();
         // What woke is there already.
-        let woken = UserVars::wake([("c".to_string(), text(9000))].into(), Some(room.clone()));
-        assert_eq!(vars.insert("a".into(), text(11)).unwrap_err().code, 1041);
+        let woken = UserVars::wake([("c".to_string(), text(90_000))].into(), Some(room.clone()));
+        assert_eq!(vars.insert("a".into(), text(5000)).unwrap_err().code, 1041);
         drop((vars, woken));
         assert_eq!(room.0.held(), 0);
     }

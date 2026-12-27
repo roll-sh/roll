@@ -43,7 +43,7 @@ impl Session {
         let whole = i.on_duplicate.iter().any(|a| walk::any(&a.value, &mut |e: &Expr| {
             matches!(e.kind, ExprKind::Subquery(_) | ExprKind::Exists(_) | ExprKind::InQuery { .. } | ExprKind::Quantified { .. })
         }));
-        let rows = Rows { text: text.0.slice(its), at: 0, most: if whole { usize::MAX } else { SOME }, tree: Kept::new(self.engine.room.clone()) };
+        let rows = Rows { text: text.0.slice(its), at: 0, most: if whole { usize::MAX } else { SOME }, tree: Kept::of(&self.engine, &self.killer) };
         let some = Insert { source: InsertSource::Values(vec![]), ..i.clone() };
         let around = (self.rows_before, self.among.replace(Among::default()));
         let out = self.insert_some(some, rows, params, env).await;
