@@ -1964,6 +1964,8 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
 
 /// Whether a row passes the quals `e`: conjunct by conjunct up to the first that isn't true. A NULL ends
 /// it as false does, and what follows isn't evaluated (ExecQual), as it is of an AND's value.
+/// (**Whatever decides on a row asks this, never `eval` for true**: a policy's condition stands before the
+/// statement's own. What is one expression to PostgreSQL isn't a list: a CHECK, a FILTER, a publication's.)
 pub fn eval_bool(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<bool> {
     if let Expr::And(quals) = e {
         for q in quals {

@@ -42296,6 +42296,12 @@ Open: a SQL function's DELETE on a relation with a DO ALSO rule is refused ("DO 
   function declared IMMUTABLE that isn't is folded again for each planning.
 Golden a365_calls.
 
+## A row's conditions stop at the first that isn't true (agent 365, cand/a365-49, 2026-12-27)
+
+A list of conditions on a row ends at the first that isn't true, a NULL as well as a false one, and what follows isn't evaluated (ExecQual): `expr::eval_bool`. The value of an AND goes on after a NULL. A cursor that runs its scan's
+conditions itself (`session/cursor.rs` `step_qual`) stops there too now, and so do policies' and view's checks of a written row, MERGE's, a partial index's predicate as it is built, and a foreign table's local conditions. **Whatever
+decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a CHECK constraint, an aggregate's FILTER, a publication's row filter, PL/pgSQL's conditions. Test: object_rights `a_policy_that_is_null_hides_its_row_from_a_cursor`.
+
 ## Each call of a SQL function is a run of its own (agent 365, cand/a365-45, 2026-12-27)
 
 **The same number given out again, an account taken below zero.** The statement of a SQL function that isn't inlined (`Plan::Context`) runs in the context of the statement that calls it, and that keeps things by what the

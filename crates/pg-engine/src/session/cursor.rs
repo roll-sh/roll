@@ -1011,10 +1011,8 @@ impl Cursor {
                     return Ok(None);
                 }
             }
-            if matches!(
-                crate::sql::expr::eval(qual, &self.rows[self.pos - 1], ctx)?,
-                Value::Bool(true)
-            ) {
+            // (As a scan checks them: the first that isn't true ends it, a NULL too.)
+            if crate::sql::expr::eval_bool(qual, &self.rows[self.pos - 1], ctx)? {
                 break;
             }
         }

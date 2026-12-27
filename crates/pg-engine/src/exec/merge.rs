@@ -578,7 +578,7 @@ fn project(map: &[Option<usize>], child: &[Value]) -> Row {
 /// row that fails is an error, not skipped.
 fn check_target_rls(checks: &[RlsCheck], row: Row, ctx: &ExecCtx) -> Result<()> {
     for c in checks {
-        if eval(&c.expr, &row, ctx)? != Value::Bool(true) {
+        if !eval_bool(&c.expr, &row, ctx)? {
             let msg = match &c.policy {
                 Some(p) => format!(
                     "target row violates row-level security policy \"{p}\" (USING expression) for table \"{}\"",

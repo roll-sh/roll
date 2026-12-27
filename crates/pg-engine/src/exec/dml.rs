@@ -242,7 +242,7 @@ pub fn check_rls(
         row
     };
     for c in checks {
-        if eval(&c.expr, row, ctx)? != Value::Bool(true) {
+        if !eval_bool(&c.expr, row, ctx)? {
             let using = if c.conflict {
                 " (USING expression)"
             } else {
@@ -396,7 +396,7 @@ fn refuse_unbuilt(rules: &TableRules, old: Option<&[Value]>, new: &[Value], ctx:
 /// view under them returned, too). They fail on NULL too.
 pub fn check_view_options(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()> {
     for (view, expr) in &rules.view_checks {
-        if eval(expr, row, ctx)? != Value::Bool(true) {
+        if !eval_bool(expr, row, ctx)? {
             return Err(with_failing_row(
             Error::new(
                 code::WITH_CHECK_OPTION_VIOLATION,

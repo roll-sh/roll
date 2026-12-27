@@ -1743,7 +1743,7 @@ impl Ddl<'_, '_> {
             && p.columns().is_empty()
             && !p.has_outer_refs()
             && p.is_immutable()
-            && crate::sql::expr::eval(p, &[], self.ctx)? == Value::Bool(true)
+            && crate::sql::expr::eval_bool(p, &[], self.ctx)?
         {
             ix.predicate = None;
             return Ok(concurrent_key(&ix));
