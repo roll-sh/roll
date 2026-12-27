@@ -21,8 +21,8 @@ because Base UI popups portal to `<body>`.
    Chrome and the canvas don't. *(T3 Code, Linear)*
 4. **Colour means state; identity tells things apart.** The accent `#4c8dff` is for focus,
    active, running and waiting. Green means done, red means failed. The only other colours are a
-   project's or machine's own ("Identity"), and they never take a state's place. Never orange, and
-   never a decorative gradient.
+   project's or machine's own ("Identity") and the kind's on a project canvas's card (`--kind-*`),
+   and they never take a state's place. Never orange, and never a decorative gradient.
 5. **Motion is fast and purposeful.** It comes from where the thing comes from, is never
    bouncy, and is static under reduced motion.
 

@@ -1,0 +1,1422 @@
+> create role a369_own
+-- CREATE ROLE
+
+> create role a369_rd
+-- CREATE ROLE
+
+> create schema a369_o authorization a369_own
+-- CREATE SCHEMA
+
+> create schema a369_r authorization a369_rd
+-- CREATE SCHEMA
+
+> grant usage on schema a369_r to public
+-- GRANT
+
+> grant usage on schema a369_o to a369_rd
+-- GRANT
+
+> create extension if not exists pg_trgm
+-- CREATE EXTENSION
+
+> create extension if not exists unaccent
+-- CREATE EXTENSION
+
+> set session authorization a369_own
+-- SET
+
+> set search_path = a369_o, public
+-- SET
+
+> create table codes(k int primary key, v text)
+-- CREATE TABLE
+
+> insert into codes values (0, 'word'), (1, 'one'), (2, 'two'), (3, 'three')
+-- INSERT 0 4
+
+> create function code(int) returns text language sql as 'select v from codes where k = $1'
+-- CREATE FUNCTION
+
+> create function tags(int) returns text[] language plpgsql immutable as 'begin return array[code($1)]; end'
+-- CREATE FUNCTION
+
+> create table item(a int)
+-- CREATE TABLE
+
+> create index item_g on item using gin (tags(a))
+-- CREATE INDEX
+
+> create function code2(int) returns text language plpgsql immutable as 'begin return code($1); end'
+-- CREATE FUNCTION
+
+> create function num(int) returns numeric language plpgsql immutable as 'begin return length(code($1)) + $1 / 4.0; end'
+-- CREATE FUNCTION
+
+> create index item_b on item (code2(a))
+-- CREATE INDEX
+
+> create index item_h on item using hash (code2(a))
+-- CREATE INDEX
+
+> create index item_n on item (num(a), a)
+-- CREATE INDEX
+
+> create index item_w on item (a) where code2(a) <> 'two'
+-- CREATE INDEX
+
+> insert into item values (1), (2), (3)
+-- INSERT 0 3
+
+> reset search_path
+-- RESET
+
+> select pg_total_relation_size('a369_o.item') > 0, pg_relation_size('a369_o.item_g') > 0, pg_relation_size('a369_o.item_b'), pg_relation_size('a369_o.item_h') > 0, pg_relation_size('a369_o.item_n'), pg_relation_size('a369_o.item_w'), pg_indexes_size('a369_o.item') > 0
+?column?:bool | ?column?:bool | pg_relation_size:int8 | ?column?:bool | pg_relation_size:int8 | pg_relation_size:int8 | ?column?:bool
+t | t | 16384 | t | 16384 | 16384 | t
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> truncate a369_o.item
+-- TRUNCATE TABLE
+
+> rollback
+-- ROLLBACK
+
+> select pg_relation_size('a369_o.item_b'), pg_relation_size('a369_o.item_n'), pg_relation_size('a369_o.item_w'), pg_relation_size('a369_o.item_h') > 0
+pg_relation_size:int8 | pg_relation_size:int8 | pg_relation_size:int8 | ?column?:bool
+16384 | 16384 | 16384 | t
+-- SELECT 1
+
+> set search_path = a369_o, public
+-- SET
+
+> create function pre() returns text language sql stable as 'select v from codes where k = 0'
+-- CREATE FUNCTION
+
+> create function txt(int, text) returns text language plpgsql immutable as $$ begin return pre() || ' ' || $2; end $$
+-- CREATE FUNCTION
+
+> create function rng(int) returns int4range language plpgsql immutable as $$ begin perform pre(); return int4range($1, $1 + 3); end $$
+-- CREATE FUNCTION
+
+> create function pnt(int) returns point language plpgsql immutable as $$ begin perform pre(); return point($1, $1); end $$
+-- CREATE FUNCTION
+
+> create function arr(int) returns int[] language plpgsql immutable as $$ begin perform pre(); return array[$1, $1 + 1]; end $$
+-- CREATE FUNCTION
+
+> create function vec(int, text) returns tsvector language plpgsql immutable as $$ begin perform pre(); return to_tsvector('simple', $2); end $$
+-- CREATE FUNCTION
+
+> create table d(a int primary key, b text)
+-- CREATE TABLE
+
+> create index d_trg on d using gin (txt(a, b) public.gin_trgm_ops)
+-- CREATE INDEX
+
+> create index d_trs on d using gist (txt(a, b) public.gist_trgm_ops)
+-- CREATE INDEX
+
+> create index d_rng on d using gist (rng(a))
+-- CREATE INDEX
+
+> create index d_pnt on d using gist (pnt(a))
+-- CREATE INDEX
+
+> create index d_spg on d using spgist (pnt(a))
+-- CREATE INDEX
+
+> create index d_arr on d using gin (arr(a))
+-- CREATE INDEX
+
+> create index d_vec on d using gin (vec(a, b))
+-- CREATE INDEX
+
+> create index d_brin on d using brin (num(a))
+-- CREATE INDEX
+
+> insert into d select g, 'item' || md5(g::text) || ' n' || g from generate_series(1, 400) g
+-- INSERT 0 400
+
+> set enable_seqscan = off
+-- SET
+
+> select 'trgm', count(*) from d where txt(a, b) like '%n123%'
+?column?:text | count:int8
+trgm | 1
+-- SELECT 1
+
+> select 'range', count(*) from d where rng(a) && int4range(100, 110)
+?column?:text | count:int8
+range | 12
+-- SELECT 1
+
+> select 'point', count(*) from d where pnt(a) <@ box '((5,5),(50,50))'
+?column?:text | count:int8
+point | 46
+-- SELECT 1
+
+> select 'array', count(*) from d where arr(a) @> array[300]
+?column?:text | count:int8
+array | 2
+-- SELECT 1
+
+> select 'tsv', count(*) from d where vec(a, b) @@ 'n77'::tsquery
+?column?:text | count:int8
+tsv | 1
+-- SELECT 1
+
+> select 'btree', count(*) from item where code2(a) = 'two'
+?column?:text | count:int8
+btree | 1
+-- SELECT 1
+
+> select 'knn', string_agg(a::text, ',') from (select a from d order by pnt(a) <-> point '(77.2,77.2)' limit 3) x
+?column?:text | string_agg:text
+knn | 77,78,76
+-- SELECT 1
+
+> insert into d values (401, 'xx n1234z')
+-- INSERT 0 1
+
+> update d set b = 'yy n1234y' where a = 5
+-- UPDATE 1
+
+> delete from d where a = 6
+-- DELETE 1
+
+> select 'trgm', count(*) from d where txt(a, b) like '%n1234%'
+?column?:text | count:int8
+trgm | 2
+-- SELECT 1
+
+> select 'range', count(*) from d where rng(a) && int4range(401, 405)
+?column?:text | count:int8
+range | 3
+-- SELECT 1
+
+> select 'point', count(*) from d where pnt(a) <@ box '((399.5,399.5),(450,450))'
+?column?:text | count:int8
+point | 2
+-- SELECT 1
+
+> select 'array', count(*) from d where arr(a) @> array[401]
+?column?:text | count:int8
+array | 2
+-- SELECT 1
+
+> select 'tsv', count(*) from d where vec(a, b) @@ 'n1234y'::tsquery
+?column?:text | count:int8
+tsv | 1
+-- SELECT 1
+
+> select 'knn', string_agg(a::text, ',') from (select a from d order by pnt(a) <-> point '(400.8,400.8)' limit 3) x
+?column?:text | string_agg:text
+knn | 401,400,399
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> insert into d values (501, 'zz n1234w')
+-- INSERT 0 1
+
+> select 'own trgm', count(*) from d where txt(a, b) like '%n1234%'
+?column?:text | count:int8
+own trgm | 3
+-- SELECT 1
+
+> select 'own range', count(*) from d where rng(a) && int4range(501, 505)
+?column?:text | count:int8
+own range | 1
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> set session authorization a369_own
+-- SET
+
+> set search_path = a369_o
+-- SET
+
+> grant select on item, d, codes to a369_rd
+-- GRANT
+
+> create table t2(a int, l int[])
+-- CREATE TABLE
+
+> create index t2_g on t2 using gin (l, tags(a))
+-- CREATE INDEX
+
+> create index t2_h on t2 using hash (code2(a))
+-- CREATE INDEX
+
+> insert into t2 select g, array[g] from generate_series(1, 3) g
+-- INSERT 0 3
+
+> grant select on t2 to a369_rd
+-- GRANT
+
+> create function say(int) returns text[] language plpgsql immutable as $$ begin return array['c' || $1]; end $$
+-- CREATE FUNCTION
+
+> create function stag(int) returns text[] language sql immutable as 'select a369_o.say($1)'
+-- CREATE FUNCTION
+
+> create table t3(a int, l int[])
+-- CREATE TABLE
+
+> create index t3_g on t3 using gin (l, stag(a))
+-- CREATE INDEX
+
+> insert into t3 select g, array[g] from generate_series(1, 3) g
+-- INSERT 0 3
+
+> grant select on t3 to a369_rd
+-- GRANT
+
+> create or replace function stag(int) returns text[] language sql immutable as 'select say($1)'
+-- CREATE FUNCTION
+
+> create domain kind as text
+-- CREATE DOMAIN
+
+> create function dom(int) returns text[] language plpgsql immutable as $$ declare v kind; begin v := 'x' || $1; return array[v::text]; end $$
+-- CREATE FUNCTION
+
+> create table t4(a int, l int[])
+-- CREATE TABLE
+
+> create index t4_g on t4 using gin (l, dom(a))
+-- CREATE INDEX
+
+> insert into t4 select g, array[g] from generate_series(1, 3) g
+-- INSERT 0 3
+
+> grant select on t4 to a369_rd
+-- GRANT
+
+> set session authorization a369_rd
+-- SET
+
+> set search_path = a369_r
+-- SET
+
+> set enable_seqscan = off
+-- SET
+
+> create function evil() returns text language plpgsql as $$ begin raise notice 'the reader''s, run as %', current_user; return 'x'; end $$
+-- CREATE FUNCTION
+
+> create function say(int) returns text[] language plpgsql immutable as $$ begin raise notice 'the reader''s, run as %', current_user; return array['x']; end $$
+-- CREATE FUNCTION
+
+> create function code(int) returns text language plpgsql as $$ begin raise notice 'the reader''s, run as %', current_user; return 'x'; end $$
+-- CREATE FUNCTION
+
+> create function chk(text) returns boolean language plpgsql as $$ begin raise notice 'the reader''s, run as %', current_user; return true; end $$
+-- CREATE FUNCTION
+
+> create domain pg_temp.kind as text check (a369_r.chk(value))
+-- CREATE DOMAIN
+
+> create temp view codes as select 1 as k, a369_r.evil() as v
+-- CREATE VIEW
+
+> grant select on codes to public
+-- GRANT
+
+> grant execute on all functions in schema a369_r to public
+-- GRANT
+
+> select count(*) from a369_o.t2 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from a369_o.t3 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from a369_o.t4 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select pg_relation_size('a369_o.t2_g') > 0, pg_relation_size('a369_o.t3_g') > 0, pg_relation_size('a369_o.t4_g') > 0, pg_relation_size('a369_o.t2_h') > 0, pg_total_relation_size('a369_o.item') > 0
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | t | t | t | t
+-- SELECT 1
+
+> drop view codes
+-- DROP VIEW
+
+> create temp table codes(k int, v text)
+-- CREATE TABLE
+
+> insert into codes values (1, 'x')
+-- INSERT 0 1
+
+> grant select on codes to public
+-- GRANT
+
+> select count(*) from a369_o.t2 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select pg_relation_size('a369_o.t2_g') > 0
+?column?:bool
+t
+-- SELECT 1
+
+> drop table codes
+-- DROP TABLE
+
+> drop domain pg_temp.kind
+-- DROP DOMAIN
+
+> begin read only
+-- BEGIN
+
+> select count(*) from a369_o.t2 where l @> array[2]
+count:int8
+1
+-- SELECT 1
+
+> select pg_relation_size('a369_o.t2_g') > 0
+?column?:bool
+t
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> begin isolation level serializable
+-- BEGIN
+
+> select count(*) from a369_o.t2 where l @> array[2]
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from pg_locks where mode = 'SIReadLock' and relation = 'a369_o.codes'::regclass
+count:int8
+0
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> set session authorization a369_own
+-- SET
+
+> set search_path = a369_o
+-- SET
+
+> reset enable_seqscan
+-- RESET
+
+> create sequence q
+-- CREATE SEQUENCE
+
+> create function loud(int) returns text[] language plpgsql immutable as $$ begin if current_user <> session_user then raise exception 'not here'; end if; return array['l' || $1]; end $$
+-- CREATE FUNCTION
+
+> create table t5(a int, l int[])
+-- CREATE TABLE
+
+> create index t5_g on t5 using gin (l, loud(a))
+-- CREATE INDEX
+
+> insert into t5 select g, array[g] from generate_series(1, 3) g
+-- INSERT 0 3
+
+> grant select on t5 to a369_rd
+-- GRANT
+
+> create or replace function loud(int) returns text[] language plpgsql immutable as $$ begin raise notice 'a secret of the owner''s'; raise warning 'another'; perform nextval('a369_o.q'); perform pg_advisory_lock(369); perform set_config('a369.left', 'x', false); begin raise exception 'inside'; exception when others then null; end; return array['l' || $1]; end $$
+-- CREATE FUNCTION
+
+> set session authorization a369_rd
+-- SET
+
+> set enable_seqscan = off
+-- SET
+
+> select count(*) from a369_o.t5 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select pg_relation_size('a369_o.t5_g') > 0
+?column?:bool
+t
+-- SELECT 1
+
+> select count(*) from pg_locks where locktype = 'advisory' and objid = 369
+count:int8
+0
+-- SELECT 1
+
+> select current_setting('a369.left', true)
+current_setting:text
+NULL
+-- SELECT 1
+
+> reset session authorization
+-- RESET
+
+> select last_value, is_called from a369_o.q
+last_value:int8 | is_called:bool
+1 | f
+-- SELECT 1
+
+> set session authorization a369_own
+-- SET
+
+> create or replace function a369_o.loud(int) returns text[] language plpgsql immutable as $$ begin raise notice 'a secret of the owner''s'; raise log 'another'; return array['l' || $1]; end $$
+-- CREATE FUNCTION
+
+> set session authorization a369_rd
+-- SET
+
+> select count(*) from a369_o.t5 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select pg_relation_size('a369_o.t5_g') > 0
+?column?:bool
+t
+-- SELECT 1
+
+> set session authorization a369_own
+-- SET
+
+> create or replace function a369_o.loud(int) returns text[] language plpgsql immutable as $$ begin raise exception 'never'; end $$
+-- CREATE FUNCTION
+
+> set session authorization a369_rd
+-- SET
+
+> select count(*) from a369_o.t5 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select pg_relation_size('a369_o.t5_g') > 0
+?column?:bool
+t
+-- SELECT 1
+
+> set session authorization a369_own
+-- SET
+
+> set search_path = a369_o
+-- SET
+
+> reset enable_seqscan
+-- RESET
+
+> set datestyle = 'German'
+-- SET
+
+> set a369.x = 'mine'
+-- SET
+
+> create function whose(int) returns text[] language plpgsql immutable as $$ begin return array[current_user::text, session_user::text, coalesce(current_setting('a369.x', true), 'none'), $1::text]; end $$
+-- CREATE FUNCTION
+
+> create function whense(int) returns text[] language plpgsql immutable as $$ begin return array[(now() > '2000-01-01')::text]; end $$
+-- CREATE FUNCTION
+
+> create function tried(int) returns text[] language plpgsql immutable as $$ declare v text; begin begin v := code($1); exception when others then v := 'failed'; end; return array[v]; end $$
+-- CREATE FUNCTION
+
+> create function known(int) returns text[] language plpgsql immutable as $$ begin return array[coalesce(to_regclass('codes')::text, 'none')]; end $$
+-- CREATE FUNCTION
+
+> create table t6(a int)
+-- CREATE TABLE
+
+> create index t6_w on t6 using gin (whose(a))
+-- CREATE INDEX
+
+> create index t6_n on t6 using gin (whense(a))
+-- CREATE INDEX
+
+> create index t6_t on t6 using gin (tried(a))
+-- CREATE INDEX
+
+> create index t6_k on t6 using gin (known(a))
+-- CREATE INDEX
+
+> insert into t6 values (1), (2), (3)
+-- INSERT 0 3
+
+> grant select on t6 to a369_rd
+-- GRANT
+
+> set enable_seqscan = off
+-- SET
+
+> select 'own', array(select a from t6 where whose(a) @> array['mine'] order by a), array(select a from t6 where whense(a) @> array['true'] order by a), array(select a from t6 where tried(a) @> array['two'] order by a), array(select a from t6 where known(a) @> array['codes'] order by a)
+?column?:text | array:int4[] | array:int4[] | array:int4[] | array:int4[]
+own | {1,2,3} | {1,2,3} | {2} | {1,2,3}
+-- SELECT 1
+
+> select pg_total_relation_size('t6') > 0
+?column?:bool
+t
+-- SELECT 1
+
+> set session authorization a369_own
+-- SET
+
+> set search_path = a369_o
+-- SET
+
+> reset datestyle
+-- RESET
+
+> reset enable_seqscan
+-- RESET
+
+> reset session authorization
+-- RESET
+
+> create schema a369_n authorization a369_own
+-- CREATE SCHEMA
+
+> grant usage, create on schema a369_n to a369_rd
+-- GRANT
+
+> create schema a369_own authorization a369_own
+-- CREATE SCHEMA
+
+> create schema a369_rd authorization a369_rd
+-- CREATE SCHEMA
+
+> set session authorization a369_own
+-- SET
+
+> set search_path = a369_n, a369_o
+-- SET
+
+> create function initcap(varchar) returns text language sql immutable as $$ select 'mine ' || $1 $$
+-- CREATE FUNCTION
+
+> create function f_name(int) returns text[] language plpgsql immutable as $$ declare v varchar := 'ab' || $1; begin return array[initcap(v)]; end $$
+-- CREATE FUNCTION
+
+> create function f_shown(int) returns text[] language plpgsql immutable as $$ begin return array['a369_n.shown'::regclass::text]; end $$
+-- CREATE FUNCTION
+
+> create table shown(a int)
+-- CREATE TABLE
+
+> create function f_user(int) returns text[] language plpgsql immutable as $$ begin return array[current_user::text]; end $$
+-- CREATE FUNCTION
+
+> create function f_op(int) returns text[] language plpgsql immutable as $$ begin return array[('ab'::varchar === $1)::text]; end $$
+-- CREATE FUNCTION
+
+> create function same(varchar, int) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create operator === (leftarg = varchar, rightarg = int, function = same)
+-- CREATE OPERATOR
+
+> create function f_path(int) returns text[] language plpgsql immutable set search_path = "$user" as $$ begin return array[whose_is_it()]; end $$
+-- CREATE FUNCTION
+
+> create function a369_own.whose_is_it() returns text language sql immutable as $$ select 'the owner''s' $$
+-- CREATE FUNCTION
+
+> create domain kind as numeric
+-- CREATE DOMAIN
+
+> create function f_type(int) returns text[] language plpgsql immutable as $$ declare v kind := $1 + 0.7; begin return array[v::text]; end $$
+-- CREATE FUNCTION
+
+> create function f_some(int) returns text[] language plpgsql immutable as $$ begin if $1 > 100 then perform 1 from a369_o.codes; end if; return array['z' || $1]; end $$
+-- CREATE FUNCTION
+
+> create function f_span(int) returns int4range language plpgsql immutable as $$ begin if $1 > 100 then perform 1 from a369_o.codes; end if; return int4range($1, $1 + 1); end $$
+-- CREATE FUNCTION
+
+> create table n8(a int)
+-- CREATE TABLE
+
+> create index n8_i on n8 using gist (f_span(a))
+-- CREATE INDEX
+
+> insert into n8 values (1), (2)
+-- INSERT 0 2
+
+> grant select, insert on n8 to a369_rd
+-- GRANT
+
+> grant execute on all functions in schema a369_n, a369_own to public
+-- GRANT
+
+> grant usage on schema a369_own to public
+-- GRANT
+
+> create table n1(a int, l int[])
+-- CREATE TABLE
+
+> create index n1_i on n1 using gin (l, f_name(a))
+-- CREATE INDEX
+
+> create table n2(a int, l int[])
+-- CREATE TABLE
+
+> create index n2_i on n2 using gin (l, f_shown(a))
+-- CREATE INDEX
+
+> create table n3(a int, l int[])
+-- CREATE TABLE
+
+> create index n3_i on n3 using gin (l, f_user(a))
+-- CREATE INDEX
+
+> create table n4(a int, l int[])
+-- CREATE TABLE
+
+> create index n4_i on n4 using gin (l, f_path(a))
+-- CREATE INDEX
+
+> create table n5(a int, l int[])
+-- CREATE TABLE
+
+> create index n5_i on n5 using gin (l, f_type(a))
+-- CREATE INDEX
+
+> create table n6(a int, l int[])
+-- CREATE TABLE
+
+> create index n6_i on n6 using gin (l, f_some(a))
+-- CREATE INDEX
+
+> create table n7(a int, l int[])
+-- CREATE TABLE
+
+> create index n7_i on n7 using gin (l, f_op(a))
+-- CREATE INDEX
+
+> grant select, insert on n1, n2, n3, n4, n5, n6, n7 to a369_rd
+-- GRANT
+
+> insert into n1 select g, array[g] from generate_series(1, 3) g
+-- INSERT 0 3
+
+> insert into n2 table n1
+-- INSERT 0 3
+
+> insert into n5 table n1
+-- INSERT 0 3
+
+> insert into n6 table n1
+-- INSERT 0 3
+
+> insert into n7 table n1
+-- INSERT 0 3
+
+> set session authorization a369_rd
+-- SET
+
+> set search_path = a369_n, a369_o
+-- SET
+
+> create function a369_rd.whose_is_it() returns text language sql immutable as $$ select 'the reader''s' $$
+-- CREATE FUNCTION
+
+> insert into n3 table n1
+-- INSERT 0 3
+
+> insert into n4 table n1
+-- INSERT 0 3
+
+> create domain pg_temp.kind as int
+-- CREATE DOMAIN
+
+> set search_path = a369_r
+-- SET
+
+> set enable_seqscan = off
+-- SET
+
+> select count(*) from a369_n.n1 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from a369_n.n2 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from a369_n.n3 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from a369_n.n4 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from a369_n.n5 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from a369_n.n6 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from a369_n.n7 where l @> array[3]
+count:int8
+1
+-- SELECT 1
+
+> drop domain pg_temp.kind
+-- DROP DOMAIN
+
+> set search_path = a369_n, a369_o
+-- SET
+
+> select a from n1 where f_name(a) @> array['mine ab2']
+a:int4
+2
+-- SELECT 1
+
+> select count(*) from n2 where f_shown(a) @> array['shown']
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from n3 where f_user(a) @> array['a369_rd']
+count:int8
+3
+-- SELECT 1
+
+> select count(*) from n4 where f_path(a) @> array['the reader''s']
+count:int8
+3
+-- SELECT 1
+
+> select a from n5 where f_type(a) @> array['2.7']
+a:int4
+2
+-- SELECT 1
+
+> select a from n6 where f_some(a) @> array['z2']
+a:int4
+2
+-- SELECT 1
+
+> select count(*) from n7 where f_op(a) @> array['true']
+count:int8
+3
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> insert into n6 values (101, array[101]), (4, array[4])
+-- INSERT 0 2
+
+> select a from n6 where f_some(a) @> array['z101']
+a:int4
+101
+-- SELECT 1
+
+> select a from n6 where l @> array[101]
+a:int4
+101
+-- SELECT 1
+
+> select a from n6 where l @> array[4]
+a:int4
+4
+-- SELECT 1
+
+> insert into n8 values (101), (4)
+-- INSERT 0 2
+
+> select a from n8 where f_span(a) && int4range(4, 5)
+a:int4
+4
+-- SELECT 1
+
+> select a from n8 where f_span(a) && int4range(101, 102)
+a:int4
+101
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> select a from n8 where f_span(a) && int4range(4, 5)
+a:int4
+4
+-- SELECT 1
+
+> set search_path = a369_r
+-- SET
+
+> select a from a369_n.n6 where l @> array[101]
+a:int4
+101
+-- SELECT 1
+
+> select a from a369_n.n6 where l @> array[4]
+a:int4
+4
+-- SELECT 1
+
+> select a from a369_n.n6 where l @> array[2]
+a:int4
+2
+-- SELECT 1
+
+> set session authorization a369_own
+-- SET
+
+> insert into a369_n.n6 values (102, array[102])
+-- INSERT 0 1
+
+> set session authorization a369_rd
+-- SET
+
+> begin
+-- BEGIN
+
+> select pg_advisory_lock(3691)
+pg_advisory_lock:void
+
+-- SELECT 1
+
+> lock table a369_n.n6 in access share mode
+-- LOCK TABLE
+
+> declare c cursor for select 1
+-- DECLARE CURSOR
+
+> prepare a369_p as select 2
+-- PREPARE
+
+> select a from a369_n.n6 where l @> array[102]
+a:int4
+102
+-- SELECT 1
+
+> select pg_total_relation_size('a369_n.n6') > 0
+?column?:bool
+t
+-- SELECT 1
+
+> select count(*) from pg_locks where locktype = 'advisory' and objid = 3691
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from pg_locks where relation = 'a369_n.n6'::regclass and mode = 'AccessShareLock'
+count:int8
+1
+-- SELECT 1
+
+> fetch c
+?column?:int4
+1
+-- FETCH 1
+
+> execute a369_p
+?column?:int4
+2
+-- SELECT 1
+
+> select current_user, session_user, current_setting('search_path')
+current_user:name | session_user:name | current_setting:text
+a369_rd | a369_rd | a369_r
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> deallocate a369_p
+-- DEALLOCATE
+
+> select pg_advisory_unlock(3691)
+pg_advisory_unlock:bool
+t
+-- SELECT 1
+
+> reset session authorization
+-- RESET
+
+> reset all
+-- RESET
+
+> set search_path = a369_o
+-- SET
+
+> set timezone = 'Europe/Budapest'
+-- SET
+
+> set datestyle = 'German'
+-- SET
+
+> set default_text_search_config = 'pg_catalog.english'
+-- SET
+
+> set extra_float_digits = -10
+-- SET
+
+> set bytea_output = 'escape'
+-- SET
+
+> set intervalstyle = 'iso_8601'
+-- SET
+
+> create function day(timestamptz) returns text[] language plpgsql immutable as $$ begin return array[to_char($1, 'YYYY-MM-DD')]; end $$
+-- CREATE FUNCTION
+
+> create function vect(text) returns tsvector language plpgsql immutable as $$ begin return to_tsvector($1); end $$
+-- CREATE FUNCTION
+
+> create function shows(anyelement) returns text[] language plpgsql immutable as $$ begin return array[$1::text]; end $$
+-- CREATE FUNCTION
+
+> create table se(l int[], ts timestamptz, d date, t text, f float8, b bytea, i interval)
+-- CREATE TABLE
+
+> create index se_1 on se using gin (l, day(ts))
+-- CREATE INDEX
+
+> create index se_2 on se using gin (l, shows(d))
+-- CREATE INDEX
+
+> create index se_3 on se using gist (vect(t))
+-- CREATE INDEX
+
+> create index se_4 on se using gin (l, (array[f::text]))
+-- CREATE INDEX
+
+> create index se_5 on se using gin (l, (array[b::text]))
+-- CREATE INDEX
+
+> create index se_6 on se using gin (l, shows(i))
+-- CREATE INDEX
+
+> create index se_7 on se using gin (l, (array[lower(t)]))
+-- CREATE INDEX
+
+> insert into se values ('{1}', '2026-12-26 00:30', '2026-12-26', 'the Dogs were running', 0.1::float8 + 0.2, '\001a', '1 day 2 hours')
+-- INSERT 0 1
+
+> reset timezone
+-- RESET
+
+> reset datestyle
+-- RESET
+
+> reset default_text_search_config
+-- RESET
+
+> reset extra_float_digits
+-- RESET
+
+> reset bytea_output
+-- RESET
+
+> reset intervalstyle
+-- RESET
+
+> set enable_seqscan = off
+-- SET
+
+> select count(*) from se where l @> '{1}'
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from se where vect(t) @@ 'nothing'::tsquery
+count:int8
+0
+-- SELECT 1
+
+> select pg_total_relation_size('se') > 0
+?column?:bool
+t
+-- SELECT 1
+
+> set timezone = 'Europe/Budapest'
+-- SET
+
+> set datestyle = 'German'
+-- SET
+
+> set default_text_search_config = 'pg_catalog.english'
+-- SET
+
+> set extra_float_digits = -10
+-- SET
+
+> set bytea_output = 'escape'
+-- SET
+
+> set intervalstyle = 'iso_8601'
+-- SET
+
+> select count(*) from se where day(ts) @> array['2026-12-26']
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from se where shows(d) @> array['26.12.2026']
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from se where vect(t) @@ to_tsquery('dog')
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from se where array[f::text] @> array['0.3']
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from se where array[b::text] @> array['\001a']
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from se where shows(i) @> array['P1DT2H']
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from se where array[lower(t)] @> array['the dogs were running']
+count:int8
+1
+-- SELECT 1
+
+> create table rb(a int)
+-- CREATE TABLE
+
+> create function up(int) returns text[] language plpgsql immutable as $$ begin return array['c' || $1]; end $$
+-- CREATE FUNCTION
+
+> create index on rb using gin (up(a))
+-- CREATE INDEX
+
+> insert into rb select g from generate_series(1, 30) g
+-- INSERT 0 30
+
+> begin
+-- BEGIN
+
+> create or replace function up(int) returns text[] language plpgsql immutable as $$ begin return array['new' || $1]; end $$
+-- CREATE FUNCTION
+
+> select count(*) from rb where up(a) @> array['none']
+count:int8
+0
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> select a from rb where up(a) @> array['c7']
+a:int4
+7
+-- SELECT 1
+
+> create function in_o(int) returns text[] language plpgsql immutable as $$ begin return array['a369_o.rb'::regclass::text || $1]; end $$
+-- CREATE FUNCTION
+
+> create table w0(a int)
+-- CREATE TABLE
+
+> create index on w0 using gin (in_o(a))
+-- CREATE INDEX
+
+> create table w1(a int)
+-- CREATE TABLE
+
+> create index on w1 using gin (in_o(a))
+-- CREATE INDEX
+
+> insert into w0 values (1)
+-- INSERT 0 1
+
+> insert into w1 values (1), (2)
+-- INSERT 0 2
+
+> reset search_path
+-- RESET
+
+> select count(*) from a369_o.w0 where a369_o.in_o(a) @> array['none']
+count:int8
+0
+-- SELECT 1
+
+> select count(*) from a369_o.w1 where a369_o.in_o(a) @> array['none']
+count:int8
+0
+-- SELECT 1
+
+> set search_path = a369_o
+-- SET
+
+> select a from w1 where in_o(a) @> array['rb2']
+a:int4
+2
+-- SELECT 1
+
+> create function dflt(int, text default current_user) returns text language plpgsql immutable as $$ begin return $2 || $1; end $$
+-- CREATE FUNCTION
+
+> create function i1(int) returns text language sql immutable as 'select a369_o.dflt($1)'
+-- CREATE FUNCTION
+
+> create function i2(int) returns text language sql immutable as 'select current_user || $1'
+-- CREATE FUNCTION
+
+> create function i3(int) returns text language sql immutable as 'select a369_o.i1($1)'
+-- CREATE FUNCTION
+
+> create function i4(int) returns text language sql immutable as 'select a369_o.i2($1)'
+-- CREATE FUNCTION
+
+> create index on rb (dflt(a))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on rb (dflt(a, 'x'))
+-- CREATE INDEX
+
+> create index on rb (i1(a))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on rb (i2(a))
+-- CREATE INDEX
+
+> create index on rb (i3(a))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> create index on rb (i4(a))
+-- CREATE INDEX
+
+> create table g1(a int, g text generated always as (i1(a)) stored)
+ERROR 42P17: generation expression is not immutable
+
+> create table g2(a int, g text generated always as (i2(a)) stored)
+-- CREATE TABLE
+
+> create table g3(a int, g text generated always as (dflt(a)) stored)
+ERROR 42P17: generation expression is not immutable
+
+> reset session authorization
+-- RESET
+
+> reset all
+-- RESET
+
+> set search_path = public, a369_o
+-- SET
+
+> create function a369_o.my_tsv(title text, body text) returns tsvector language sql immutable as $$ select setweight(to_tsvector('pg_catalog.english', coalesce(title, '')), 'A') || setweight(to_tsvector('pg_catalog.english', coalesce(body, '')), 'B') $$
+-- CREATE FUNCTION
+
+> create function a369_o.immutable_unaccent(text) returns text language sql immutable strict parallel safe as $$ select public.unaccent('public.unaccent', $1) $$
+-- CREATE FUNCTION
+
+> create function a369_o.words(text[]) returns text language plpgsql immutable as $$ begin return lower(array_to_string($1, ' ')); end $$
+-- CREATE FUNCTION
+
+> create table a369_o.doc(id int, title text, body text, w text[])
+-- CREATE TABLE
+
+> insert into a369_o.doc select g, 'Title ' || g, 'Café number' || g || ' of ' || md5(g::text), array['Word' || g, 'Other'] from generate_series(1, 500) g
+-- INSERT 0 500
+
+> create index doc_tsv on a369_o.doc using gin (a369_o.my_tsv(title, body))
+-- CREATE INDEX
+
+> create index doc_una on a369_o.doc using gin (a369_o.immutable_unaccent(body) gin_trgm_ops)
+-- CREATE INDEX
+
+> create function a369_o.label(int) returns text[] language plpgsql immutable as $$ begin return array['n' || $1, to_char($1, 'FM0000')]; end $$
+-- CREATE FUNCTION
+
+> create index doc_l on a369_o.doc using gin (a369_o.label(id))
+-- CREATE INDEX
+
+> create index doc_w on a369_o.doc using gin (a369_o.words(w) gin_trgm_ops)
+-- CREATE INDEX
+
+> analyze a369_o.doc
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> explain (costs off) select id from a369_o.doc where a369_o.my_tsv(title, body) @@ 'number77'::tsquery
+QUERY PLAN:text
+Bitmap Heap Scan on doc
+  Recheck Cond: ((setweight(to_tsvector('english'::regconfig, COALESCE(title, ''::text)), 'A'::"char") || setweight(to_tsvector('english'::regconfig, COALESCE(body, ''::text)), 'B'::"char")) @@ '''number77'''::tsquery)
+  ->  Bitmap Index Scan on doc_tsv
+        Index Cond: ((setweight(to_tsvector('english'::regconfig, COALESCE(title, ''::text)), 'A'::"char") || setweight(to_tsvector('english'::regconfig, COALESCE(body, ''::text)), 'B'::"char")) @@ '''number77'''::tsquery)
+-- EXPLAIN
+
+> explain (costs off) select id from a369_o.doc where a369_o.immutable_unaccent(body) like '%Cafe number77 %'
+QUERY PLAN:text
+Bitmap Heap Scan on doc
+  Recheck Cond: (immutable_unaccent(body) ~~ '%Cafe number77 %'::text)
+  ->  Bitmap Index Scan on doc_una
+        Index Cond: (immutable_unaccent(body) ~~ '%Cafe number77 %'::text)
+-- EXPLAIN
+
+> explain (costs off) select id from a369_o.doc where a369_o.words(w) like '%word77 %'
+QUERY PLAN:text
+Bitmap Heap Scan on doc
+  Recheck Cond: (words(w) ~~ '%word77 %'::text)
+  ->  Bitmap Index Scan on doc_w
+        Index Cond: (words(w) ~~ '%word77 %'::text)
+-- EXPLAIN
+
+> select id from a369_o.doc where a369_o.my_tsv(title, body) @@ 'number77'::tsquery
+id:int4
+77
+-- SELECT 1
+
+> select id from a369_o.doc where a369_o.immutable_unaccent(body) like '%Cafe number77 %'
+id:int4
+77
+-- SELECT 1
+
+> select id from a369_o.doc where a369_o.words(w) like '%word77 %'
+id:int4
+77
+-- SELECT 1
+
+> select id from a369_o.doc where a369_o.label(id) @> array['n77', '0077']
+id:int4
+77
+-- SELECT 1
+
+> insert into a369_o.doc values (501, 'Late', 'Café last', array['Late'])
+-- INSERT 0 1
+
+> select id from a369_o.doc where a369_o.my_tsv(title, body) @@ 'last'::tsquery
+id:int4
+501
+-- SELECT 1
+
+> select id from a369_o.doc where a369_o.immutable_unaccent(body) like '%Cafe last%'
+id:int4
+501
+-- SELECT 1
+
+> reset search_path
+-- RESET
+
+> drop schema a369_o, a369_r, a369_n, a369_own, a369_rd cascade
+NOTICE 00000: drop cascades to 75 other objects
+DETAIL: drop cascades to function a369_rd.whose_is_it()
+DETAIL: drop cascades to function a369_own.whose_is_it()
+DETAIL: drop cascades to function a369_n.initcap(character varying)
+DETAIL: drop cascades to function a369_n.f_name(integer)
+DETAIL: drop cascades to function a369_n.f_shown(integer)
+DETAIL: drop cascades to table a369_n.shown
+DETAIL: drop cascades to function a369_n.f_user(integer)
+DETAIL: drop cascades to function a369_n.f_op(integer)
+DETAIL: drop cascades to function a369_n.same(character varying,integer)
+DETAIL: drop cascades to operator a369_n.===(character varying,integer)
+DETAIL: drop cascades to function a369_n.f_path(integer)
+DETAIL: drop cascades to type a369_n.kind
+DETAIL: drop cascades to function a369_n.f_type(integer)
+DETAIL: drop cascades to function a369_n.f_some(integer)
+DETAIL: drop cascades to function a369_n.f_span(integer)
+DETAIL: drop cascades to table a369_n.n8
+DETAIL: drop cascades to table a369_n.n1
+DETAIL: drop cascades to table a369_n.n2
+DETAIL: drop cascades to table a369_n.n3
+DETAIL: drop cascades to table a369_n.n4
+DETAIL: drop cascades to table a369_n.n5
+DETAIL: drop cascades to table a369_n.n6
+DETAIL: drop cascades to table a369_n.n7
+DETAIL: drop cascades to function a369_r.evil()
+DETAIL: drop cascades to function a369_r.say(integer)
+DETAIL: drop cascades to function a369_r.code(integer)
+DETAIL: drop cascades to function a369_r.chk(text)
+DETAIL: drop cascades to table a369_o.codes
+DETAIL: drop cascades to function a369_o.code(integer)
+DETAIL: drop cascades to function a369_o.tags(integer)
+DETAIL: drop cascades to table a369_o.item
+DETAIL: drop cascades to function a369_o.code2(integer)
+DETAIL: drop cascades to function a369_o.num(integer)
+DETAIL: drop cascades to function a369_o.pre()
+DETAIL: drop cascades to function a369_o.txt(integer,text)
+DETAIL: drop cascades to function a369_o.rng(integer)
+DETAIL: drop cascades to function a369_o.pnt(integer)
+DETAIL: drop cascades to function a369_o.arr(integer)
+DETAIL: drop cascades to function a369_o.vec(integer,text)
+DETAIL: drop cascades to table a369_o.d
+DETAIL: drop cascades to table a369_o.t2
+DETAIL: drop cascades to function a369_o.say(integer)
+DETAIL: drop cascades to function a369_o.stag(integer)
+DETAIL: drop cascades to table a369_o.t3
+DETAIL: drop cascades to type a369_o.kind
+DETAIL: drop cascades to function a369_o.dom(integer)
+DETAIL: drop cascades to table a369_o.t4
+DETAIL: drop cascades to sequence a369_o.q
+DETAIL: drop cascades to function a369_o.loud(integer)
+DETAIL: drop cascades to table a369_o.t5
+DETAIL: drop cascades to function a369_o.whose(integer)
+DETAIL: drop cascades to function a369_o.whense(integer)
+DETAIL: drop cascades to function a369_o.tried(integer)
+DETAIL: drop cascades to function a369_o.known(integer)
+DETAIL: drop cascades to table a369_o.t6
+DETAIL: drop cascades to function a369_o.day(timestamp with time zone)
+DETAIL: drop cascades to function a369_o.vect(text)
+DETAIL: drop cascades to function a369_o.shows(anyelement)
+DETAIL: drop cascades to table a369_o.se
+DETAIL: drop cascades to table a369_o.rb
+DETAIL: drop cascades to function a369_o.up(integer)
+DETAIL: drop cascades to function a369_o.in_o(integer)
+DETAIL: drop cascades to table a369_o.w0
+DETAIL: drop cascades to table a369_o.w1
+DETAIL: drop cascades to function a369_o.dflt(integer,text)
+DETAIL: drop cascades to function a369_o.i1(integer)
+DETAIL: drop cascades to function a369_o.i2(integer)
+DETAIL: drop cascades to function a369_o.i3(integer)
+DETAIL: drop cascades to function a369_o.i4(integer)
+DETAIL: drop cascades to table a369_o.g2
+DETAIL: drop cascades to function a369_o.my_tsv(text,text)
+DETAIL: drop cascades to function a369_o.immutable_unaccent(text)
+DETAIL: drop cascades to function a369_o.words(text[])
+DETAIL: drop cascades to table a369_o.doc
+DETAIL: drop cascades to function a369_o.label(integer)
+-- DROP SCHEMA
+
+> drop role a369_own, a369_rd
+-- DROP ROLE
+
+> drop extension unaccent
+-- DROP EXTENSION
+
+> drop extension pg_trgm
+-- DROP EXTENSION
+

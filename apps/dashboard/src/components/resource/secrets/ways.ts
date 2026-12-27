@@ -20,10 +20,11 @@ export type At = {
   commit?: string | null;
 };
 /** A line of what to do. `code` in several versions is a choice between them. */
-export type Step = { say: string; code?: string | readonly (readonly [name: string, code: string])[]; /** Let something in here: with its own sign-in, with a key roll makes, or one that only looks for leaks. */ sign?: SignId | "token" | "scan"; /** What it needs isn't to be had anywhere but in roll's repository. */ source?: { folder: string; says: string }; /** What isn't seen from the code. */ note?: string };
-export type Mark = "github" | "gitlab" | "kubernetes" | "docker" | "node" | "python" | "go" | "java" | "dotnet" | "ruby" | "terminal" | "file" | "server" | "cloud" | "globe" | "key" | "shield" | "code" | "webhook"
+export type Step = { say: string; code?: string | readonly (readonly [name: string, code: string])[]; /** Let something in here: with its own sign-in, with a key roll makes, or one that only looks for leaks. */ sign?: SignId | "token" | "scan"; /** What it needs isn't published, and is in this folder of roll's repository. */ source?: string; /** What isn't seen from the code. */ note?: string };
+export type Mark = "github" | "gitlab" | "kubernetes" | "docker" | "node" | "python" | "go" | "java" | "dotnet" | "ruby" | "terminal" | "file" | "server" | "globe" | "key" | "shield" | "code" | "webhook"
   | "vercel" | "netlify" | "render" | "fly" | "railway" | "digitalocean" | "cloudflare" | "supabase" | "vault" | "terraform" | "circleci" | "bitbucket" | "google"
-  | "database" | "people" | "service" | "postgres" | "mysql" | "redis" | "mongodb" | "rabbitmq" | "clickhouse" | "elasticsearch" | "opensearch" | "cassandra" | "snowflake" | "auth0" | "databricks" | "datadog" | "jenkins" | "okta" | "paddle" | "sonarqube" | "prismacloud";
+  | "database" | "people" | "postgres" | "mysql" | "redis" | "mongodb" | "rabbitmq" | "clickhouse" | "elasticsearch" | "opensearch" | "cassandra" | "snowflake" | "auth0" | "databricks" | "datadog" | "jenkins" | "okta" | "paddle" | "sonarqube" | "prismacloud" | "stripe" | "ansible" | "aws" | "lambda" | "openai" | "heroku" | "azure" | "pipelines"
+  | "git" | "openid" | "windows" | "sqlserver" | "salesforce" | "sendgrid" | "twilio" | "confluent" | "entra";
 export type Way = { id: string; name: string; mark: Mark; group: Group; /** What else somebody would type to find it. */ also?: string; steps: (at: At) => readonly Step[] };
 export const groups = ["Your computer", "CI", "Servers", "From code"] as const;
 export type Group = (typeof groups)[number];
@@ -57,7 +58,7 @@ const ask = (at: At, token = "$(cat /run/roll/agent-token)") => `curl -sH "X-Rol
 /** CI's lines, made where today's are (`lib/secrets-ci.ts`), for one that isn't let in yet too. */
 const ci = (at: At, issuer: string) => ciSnippets(at.who ?? { id: NOBODY, issuer, audience: at.api }, { api: at.api, env: at.env, install: at.install, commit: at.commit });
 
-function fromCode(name: string, mark: Mark, also: string, reads: (key: string) => string, start: string, client: (at: At) => string, folder: string, says: string): Way {
+function fromCode(name: string, mark: Mark, also: string, reads: (key: string) => string, start: string, client: (at: At) => string, folder: string): Way {
   return {
     id: mark,
     name,
@@ -67,7 +68,7 @@ function fromCode(name: string, mark: Mark, also: string, reads: (key: string) =
     steps: (at) => [
       { say: "Start it with them", code: run(at, start) },
       { say: "Read one", code: reads(at.key) },
-      { say: "Or read them while it runs", code: client(at), source: { folder, says } },
+      { say: "Or read them while it runs", code: client(at), source: folder },
       { say: "That needs a key", sign: "token" },
       { say: "Give it these", code: `ROLL_API_URL=${at.api}\nROLL_PROJECT=${word(at.project)}\nROLL_TOKEN=…` },
     ],
@@ -138,7 +139,7 @@ export const ways: readonly Way[] = [
   {
     id: "azure",
     name: "Azure Pipelines",
-    mark: "cloud",
+    mark: "pipelines",
     group: "CI",
     also: "devops microsoft",
     steps: (at) => [
@@ -161,7 +162,7 @@ export const ways: readonly Way[] = [
   {
     id: "oidc",
     name: "Anything with OIDC",
-    mark: "shield",
+    mark: "openid",
     group: "CI",
     also: "openid circleci bitbucket terraform cloud buildkite keycloak entra token issuer",
     steps: (at) => [
@@ -172,7 +173,7 @@ export const ways: readonly Way[] = [
   {
     id: "hook",
     name: "Git server",
-    mark: "shield",
+    mark: "git",
     group: "CI",
     also: "pre-receive hook scan leak github enterprise gitlab push",
     steps: (at) => [
@@ -227,7 +228,7 @@ export const ways: readonly Way[] = [
   {
     id: "aws",
     name: "AWS",
-    mark: "cloud",
+    mark: "aws",
     group: "Servers",
     also: "ec2 ecs fargate eks irsa role amazon",
     steps: (at) => [
@@ -238,7 +239,7 @@ export const ways: readonly Way[] = [
   {
     id: "lambda",
     name: "AWS Lambda",
-    mark: "cloud",
+    mark: "lambda",
     group: "Servers",
     also: "function serverless extension layer amazon",
     steps: (at) => [
@@ -265,7 +266,7 @@ export const ways: readonly Way[] = [
   {
     id: "azure-vm",
     name: "Azure",
-    mark: "cloud",
+    mark: "azure",
     group: "Servers",
     also: "vm microsoft entra managed identity",
     steps: (at) => [
@@ -289,7 +290,7 @@ export const ways: readonly Way[] = [
   {
     id: "windows",
     name: "Windows server",
-    mark: "server",
+    mark: "windows",
     group: "Servers",
     also: "iis powershell service",
     steps: (at) => [
@@ -308,13 +309,13 @@ export const ways: readonly Way[] = [
     steps: (at) => [
       { say: "Make it a key", sign: "token" },
       { say: "Its settings", code: `export ROLL_API_URL=${at.api} ROLL_PROJECT=${word(at.project)}\nexport ROLL_TOKEN=…` },
-      { say: "Read them, and leave none in the state", code: `ephemeral "roll_secrets_values" "${at.env.replaceAll("-", "_")}" {\n  environment = "${at.env}"${at.path === "/" ? "" : `\n  path        = "${at.path}"`}\n}`, source: { folder: "sdk/terraform-provider-roll", says: "Not in Terraform's registry yet" } },
+      { say: "Read them, and leave none in the state", code: `ephemeral "roll_secrets_values" "${at.env.replaceAll("-", "_")}" {\n  environment = "${at.env}"${at.path === "/" ? "" : `\n  path        = "${at.path}"`}\n}`, source: "sdk/terraform-provider-roll" },
     ],
   },
   {
     id: "ansible",
     name: "Ansible",
-    mark: "code",
+    mark: "ansible",
     group: "Servers",
     also: "playbook lookup",
     steps: (at) => [
@@ -324,12 +325,12 @@ export const ways: readonly Way[] = [
       { say: "In a playbook", code: `value: "{{ lookup('roll.secrets.secret', '${at.key}', environment='${at.env}'${at.path === "/" ? "" : `, path='${at.path}'`}) }}"\nno_log: true` },
     ],
   },
-  fromCode("Node.js", "node", "javascript typescript next express", (k) => `process.env.${k}`, "node server.js", (at) => `import { fromEnv } from "@roll/secrets";\n\nconst secrets = await fromEnv();\nconst { values } = await secrets.values("${at.env}"${at.path === "/" ? "" : `, { path: "${at.path}" }`});\nvalues.${at.key};`, "packages/secrets", "Not on npm yet"),
-  fromCode("Python", "python", "django flask fastapi", (k) => `os.environ["${k}"]`, "python app.py", (at) => `import roll_secrets\n\nsecrets = roll_secrets.from_env()\nv = secrets.values("${at.env}"${at.path === "/" ? "" : `, path="${at.path}"`})\nv.values["${at.key}"]`, "sdk/python/roll_secrets", "Not on PyPI yet"),
-  fromCode("Go", "go", "golang", (k) => `os.Getenv("${k}")`, "go run .", (at) => `c, err := secrets.FromEnv(ctx)\nv, err := c.Values(ctx, "${at.env}", "${at.path === "/" ? "" : at.path}")\nv.Values["${at.key}"]`, "sdk/go/secrets", "Not released yet"),
-  fromCode("Java", "java", "kotlin spring jvm", (k) => `System.getenv("${k}")`, "java -jar app.jar", (at) => `RollSecrets c = RollSecrets.builder().build();\nValues v = c.values("${at.env}", "${at.path === "/" ? "" : at.path}");\nv.get("${at.key}");`, "sdk/java/secrets", "Not on Maven Central yet"),
-  fromCode(".NET", "dotnet", "csharp c# asp", (k) => `Environment.GetEnvironmentVariable("${k}")`, "dotnet run", (at) => `using var c = new RollSecretsClient();\nvar v = await c.ValuesAsync("${at.env}"${at.path === "/" ? "" : `, new ValuesOptions { Path = "${at.path}" }`});\nvar value = v["${at.key}"];`, "sdk/dotnet/secrets", "Not on NuGet yet"),
-  fromCode("Ruby", "ruby", "rails", (k) => `ENV["${k}"]`, "bin/rails server", (at) => `require "roll_secrets"\n\nc = RollSecrets.from_env\nv = c.values("${at.env}"${at.path === "/" ? "" : `, path: "${at.path}"`})\nv.values["${at.key}"]`, "sdk/ruby/roll_secrets", "Not on RubyGems yet"),
+  fromCode("Node.js", "node", "javascript typescript next express", (k) => `process.env.${k}`, "node server.js", (at) => `import { fromEnv } from "@roll/secrets";\n\nconst secrets = await fromEnv();\nconst { values } = await secrets.values("${at.env}"${at.path === "/" ? "" : `, { path: "${at.path}" }`});\nvalues.${at.key};`, "packages/secrets"),
+  fromCode("Python", "python", "django flask fastapi", (k) => `os.environ["${k}"]`, "python app.py", (at) => `import roll_secrets\n\nsecrets = roll_secrets.from_env()\nv = secrets.values("${at.env}"${at.path === "/" ? "" : `, path="${at.path}"`})\nv.values["${at.key}"]`, "sdk/python/roll_secrets"),
+  fromCode("Go", "go", "golang", (k) => `os.Getenv("${k}")`, "go run .", (at) => `c, err := secrets.FromEnv(ctx)\nv, err := c.Values(ctx, "${at.env}", "${at.path === "/" ? "" : at.path}")\nv.Values["${at.key}"]`, "sdk/go/secrets"),
+  fromCode("Java", "java", "kotlin spring jvm", (k) => `System.getenv("${k}")`, "java -jar app.jar", (at) => `RollSecrets c = RollSecrets.builder().build();\nValues v = c.values("${at.env}", "${at.path === "/" ? "" : at.path}");\nv.get("${at.key}");`, "sdk/java/secrets"),
+  fromCode(".NET", "dotnet", "csharp c# asp", (k) => `Environment.GetEnvironmentVariable("${k}")`, "dotnet run", (at) => `using var c = new RollSecretsClient();\nvar v = await c.ValuesAsync("${at.env}"${at.path === "/" ? "" : `, new ValuesOptions { Path = "${at.path}" }`});\nvar value = v["${at.key}"];`, "sdk/dotnet/secrets"),
+  fromCode("Ruby", "ruby", "rails", (k) => `ENV["${k}"]`, "bin/rails server", (at) => `require "roll_secrets"\n\nc = RollSecrets.from_env\nv = c.values("${at.env}"${at.path === "/" ? "" : `, path: "${at.path}"`})\nv.values["${at.key}"]`, "sdk/ruby/roll_secrets"),
 ];
 
 /** Only this computer gets there. */
@@ -357,4 +358,3 @@ export function find(query: string) {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   return ways.filter((w) => words.every((q) => `${w.name} ${w.also ?? ""} ${w.group}`.toLowerCase().includes(q)));
 }
-export const sourceOf = (folder: string) => `${SOURCE}/tree/main/${folder}`;

@@ -699,7 +699,8 @@ impl Database {
     }
 
     /// Background maintenance (Redis' serverCron): active expiry and incremental rehashing,
-    /// `hz` times a second. Stops when the database is closed and dropped.
+    /// `hz` times a second. Rests while the database is closed (an unload that fails opens it again)
+    /// and stops when it's dropped.
     pub fn start_cron(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         crate::cores::pool().spawn(crate::cores::Place::Core(self.home), async move {
@@ -712,7 +713,7 @@ impl Database {
                 ticks += 1;
                 let Some(db) = weak.upgrade() else { return };
                 if db.closed.load(Ordering::Relaxed) {
-                    return;
+                    continue;
                 }
                 if db.cron_may_sleep() {
                     // Sleep without holding the database (it may be unloaded meanwhile): woken by

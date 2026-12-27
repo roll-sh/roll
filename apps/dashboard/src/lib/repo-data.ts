@@ -138,6 +138,20 @@ export async function changeset(repo: Repo, id: string) {
   return loadChangeset({ data: { repo: repo.full_name, id } });
 }
 
+/** A changeset's and a compare's files again, whole: what a large one's page left for later
+ *  (`lib/diff-later.ts`), read as whoever is looking. */
+export const changesetFiles = (repo: string, id: string) => filesOf((code) => code.changeset(repo, id));
+export const compareFiles = (repo: string, base: string, head: string) => filesOf((code) => code.compare(repo, base, head));
+async function filesOf<T>(ask: (code: CodeApi) => Promise<{ files: T }>): Promise<T> {
+  try {
+    return (await ask(viewerCode())).files;
+  } catch (e) {
+    // A token that stopped working reads as nobody, as it did for the page (`findRepo`).
+    if (!(e instanceof ApiError && e.status === 401)) throw e;
+    return (await ask(createCodeApi(ROLL_API))).files;
+  }
+}
+
 export async function changes(repo: Repo, tab: read.ChangeTab, page: { before?: number; page?: number; q?: string } = {}) {
   // `@me` is the viewer: only their own session can say who that is (the route loads it here).
   // Signed out, it's nobody: nothing matches (never an error page).

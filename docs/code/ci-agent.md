@@ -1292,31 +1292,8 @@ What the table doesn't say:
 
 ### 7.6 What roll charges for a hosted check
 
-- **List price, no markup.** A hosted runner is a machine in the owner's billing account. Billing
-  charges it from machines' usage feed at list price, as it charges a sandbox. Awake time is
-  charged at the `vm` rate and asleep time at the disk rate. As for sandboxes
-  ([agents.md](agents.md), "Metering"), a markup on the machines backend is a config error:
-  `ROLL_CODE_RUNNER_MARKUP_PERCENT` doesn't apply to hosted runners, and setting it for them
-  stops rolld from starting.
-- **Each run shows its share and is not charged again.** A run on a hosted runner records:
-  - `runner: {class: "roll", id, hosted: true}`;
-  - `cost.share_nanos`: its own `cpus` and `memory` at the `vm` rate, times its preparing and
-    running time, to the millisecond;
-  - `cost.billed_as: "machine"`, naming the runner's machine.
-
-  Usage per repo and check sums the shares. The runner's own row shows its awake idle time (awake
-  minus the jobs' shares) and its asleep disk time, so that shares, idle time and disk add up to
-  what billing charged the machine. H5 tests that the sum matches.
-- **Free kinds** ([ci-runs.md](ci-runs.md#metering)). `not_run`, `own_runner` and the rest keep
-  their meaning. A run on a hosted runner is never "free": its time is in the machine's bill. A run
-  roll couldn't do still shows its share as roll's (`charged_to: "roll"`). Billing can't credit
-  yet, so the account still pays that machine time (open question 4).
-- **Who pays for a sleeping runner's disk.** The owner's account, at $0.073 a GB-month, shown on
-  the runner. Runners asleep for 24 hours are deleted, so the most a key's unused runner costs is
-  one day of disk ($0.077 at 32 GB).
-- **The spend cap.** When billing suspends the account, machines puts its runners to sleep, and
-  none wakes. Jobs wait, then end as the account's limit, named on the check, like a sandbox's
-  `plan_limit`. They are not roll's failure.
+As built, a check pays for its own time at its own size, at one price ([billing.md](../billing.md#ci-prices)).
+The machine it ran on, its starts, its idle time and its disk are roll's, and never on a bill.
 
 ### 7.7 Phases to build it
 

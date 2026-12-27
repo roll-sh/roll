@@ -494,7 +494,8 @@ impl Builder<'_, '_> {
             scans_in(members[0], &mut scans);
             scans.iter().any(|s| {
                 s.part.as_ref().and_then(|l| l.last()).is_some_and(|lv| {
-                    !lv.key.is_empty()
+                    !lv.old_order
+                        && !lv.key.is_empty()
                         && lv.key.iter().enumerate().all(|(ki, k)| match strip(k) {
                             Expr::Col(j, _) => origins.iter().any(|(os, oc, gc)| {
                                 std::ptr::eq(*os, *s) && oc == j && *gc == key_coll(lv, ki)
@@ -512,7 +513,8 @@ impl Builder<'_, '_> {
                 Plan::Project { exprs, input } if matches!(&**input, Plan::Scan(_)) => Some(exprs),
                 _ => None,
             };
-            !level.key.is_empty()
+            !level.old_order
+                && !level.key.is_empty()
                 && level.key.iter().enumerate().all(|(ki, k)| {
                     let pcoll = key_coll(level, ki);
                     let kcol = match k {

@@ -1,7 +1,4 @@
 /* Snapshots: the lists are models.css, one of them is connectors.css */
-.se-snaps > div {
-  gap: 34px;
-}
 .se-snaps section {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -27,7 +24,6 @@
 }
 .se-snaps li > button {
   grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.25fr) minmax(0, 0.8fr) 14px;
-  min-height: 54px;
 }
 .se-models.se-snaps li > button > span:nth-child(2) {
   white-space: normal;
@@ -36,9 +32,6 @@
   .se-snaps li > button {
     grid-template-columns: minmax(0, 1fr) 14px;
   }
-}
-.se-snaps strong {
-  font-size: 13.5px;
 }
 .se-snaps .ns-follow {
   justify-self: start;

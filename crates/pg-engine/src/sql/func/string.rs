@@ -359,6 +359,9 @@ fn right(a: &[Value], _: &FnCtx) -> Result<Value> {
     let n = int_arg(&a[1]);
     let k = if n >= 0 {
         (n as usize).min(st.len())
+    } else if n == i32::MIN as i64 {
+        // (text_right negates it into itself: nothing is cut off.)
+        st.len()
     } else {
         st.len().saturating_sub((-n) as usize)
     };
@@ -723,6 +726,9 @@ fn overlay(a: &[Value], _: &FnCtx) -> Result<Value> {
     let count = a.get(3).map(int_arg).unwrap_or(repl.chars().count() as i64);
     if start < 1 {
         bail!(SUBSTRING_ERROR, "negative substring length not allowed");
+    }
+    if i32::try_from(start + count).is_err() {
+        bail!(NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range");
     }
     let head: String = st.iter().take((start - 1) as usize).collect();
     let tail: String = st
@@ -2752,6 +2758,13 @@ pub fn register(r: &mut Registry) {
     }
     r.func("like_escape", vec![Text, Text], Text, like_escape);
     r.func("similar_to_escape", vec![Text], Text, similar_to_escape);
+    // (Not strict: a NULL escape is the default one.)
+    r.func("similar_escape", vec![Text, Text], Text, |a, c| match (&a[0], &a[1]) {
+        (Value::Null, _) => Ok(Value::Null),
+        (_, Value::Null) => similar_to_escape(&a[..1], c),
+        _ => similar_to_escape(a, c),
+    })
+    .non_strict();
     r.func(
         "similar_to_escape",
         vec![Text, Text],

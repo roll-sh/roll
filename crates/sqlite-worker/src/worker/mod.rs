@@ -274,8 +274,8 @@ fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, running: Ar
             Err(e) => (Err(e.clone()), State { session: true, autocommit: true, ..State::default() }, Default::default()),
             Ok(sql) => {
                 let result = match request {
-                    ToWorker::Execute { statement, bounds, fresh } => sql.execute(&statement, &bounds, fresh),
-                    ToWorker::Sequence { sql: text, bounds, fresh } => sql.sequence(&text, &bounds, fresh),
+                    ToWorker::Execute { statement, bounds, fresh, most } => sql.execute(&statement, &bounds, fresh, most),
+                    ToWorker::Sequence { sql: text, bounds, fresh, most } => sql.sequence(&text, &bounds, fresh, most),
                     ToWorker::Describe { sql: text, fresh } => sql.describe(&text, fresh),
                     _ => break,
                 };

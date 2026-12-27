@@ -21,6 +21,9 @@ const BOOK: &str = "dblog/gc/book.zst";
 /// It may unpack to this much.
 const MAX_BOOK: u64 = 1 << 30;
 const AT_ONCE: usize = 64;
+/// A fence that no index covers stays for so many quarantines: the log's writer may be suspended, and is to
+/// meet it when it goes on, whatever its clocks say then. One that an index covers it has met.
+const FENCES: i64 = 30;
 
 /// Sorted, so that a pass that changes nothing writes nothing.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -53,6 +56,9 @@ struct LogBook {
     indexes: Side,
     /// Blocks whose index was deleted, and with it or before all segments in them.
     gone: Ranges,
+    /// Segments with a fence that no index covers, and when a pass first saw them.
+    #[serde(default)]
+    fences: BTreeMap<u64, i64>,
 }
 
 /// Objects of a log that are there.
@@ -134,7 +140,8 @@ impl Book {
         let dropped = self.dropped.values().flat_map(|k| k.values()).map(|at| at + quarantine);
         let sides = self.logs.values().flat_map(|l| [&l.segments, &l.indexes]);
         let sides = sides.flat_map(|s| s.unneeded.keys().map(|at| at + quarantine / 2).chain(s.settled.keys().map(|at| (at + quarantine).max(now + 1))));
-        look.chain(dropped).chain(sides).min()
+        let fences = self.logs.values().flat_map(|l| l.fences.values()).map(|at| at + FENCES * quarantine).filter(|at| *at > now);
+        look.chain(dropped).chain(sides).chain(fences).min()
     }
 
     /// What the keys it remembers take, about.
@@ -448,6 +455,7 @@ impl Reader<'_> {
         // What no index describes: the end of the log, and what is there of blocks whose index went (a pass
         // died just then, or an upload that was given up arrived days late).
         let (mut bare, mut lost) = (open.after(indexed), None);
+        mine.fences.retain(|s, _| *s > indexed && segments.contains(*s));
         for s in open.iter().take_while(|s| *s <= indexed).filter(|s| !indexes.contains((s - 1) / block + 1)) {
             if mine.gone.contains((s - 1) / block + 1) { bare.add(s, s) } else { lost = lost.or(Some(s)) }
         }
@@ -481,6 +489,9 @@ impl Reader<'_> {
             let entries: Vec<_> = header.entries.into_iter().map(|e| (seq, e)).collect();
             let fences: Vec<_> = header.fences.into_iter().map(|f| (seq, f)).collect();
             self.judge(log, &entries, &fences, &mut needs).await?;
+            if !fences.is_empty() && seq > indexed && *mine.fences.entry(seq).or_insert(now) > now - FENCES * quarantine {
+                needs.segments.add(seq, seq);
+            }
             if !mine.segments.read.contains(seq) && (header.notes.is_empty() || self.room()) {
                 self.bytes += book.take(header.notes, quarantine);
                 mine.segments.read.add(seq, seq);
@@ -712,8 +723,13 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     }
 
 
-    let wrong: Vec<(String, String)> = manifests.read.iter().filter_map(|(id, m)| Some((id, m.as_ref()?.0.keys().into_iter().find(|k| doomed.keys.contains(k))?))).map(|(id, k)| (id.clone(), k)).collect();
+    let read = manifests.read.iter().filter_map(|(id, m)| Some((id, m.as_ref()?.0.keys())));
+    let wrong: Vec<(String, String)> = read.flat_map(|(id, keys)| keys.into_iter().filter(|k| doomed.keys.contains(k)).map(|k| (id.clone(), k))).collect();
     for (id, k) in wrong {
+        // The object stays only if its owner's do.
+        if let Some((owner, ..)) = parse_key(&k).filter(|k| k.0 != id) {
+            manifests.held.tenant(owner, format!("{id} needs {k}, which this doesn't know"));
+        }
         manifests.held.tenant(&id, format!("it needs {k}, which its owner doesn't know"));
     }
     // After that: this may forget manifests.

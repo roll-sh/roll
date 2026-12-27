@@ -4,22 +4,24 @@
 //! was decided and why, how it ended, how it ran, its timings, where its log is and what it cost.
 //!
 //! - Rows are written as the work goes: created when decided (one write for a head's settled
-//!   checks), started, finished with the run's usage in the same transaction. Write closures only
-//!   touch the database.
+//!   checks), started, finished with the run's usage in the same transaction. Runs that write at
+//!   the same moment share one (`ci/writes.rs`).
 //! - Kept per repo: the newest [`RunsConfig::keep_runs`] rows, none older than
 //!   [`RunsConfig::keep_days`], pruned in the background with their logs. Usage
 //!   (`ci_usage`) isn't pruned with them: it's what the owner is charged.
 //! - Nothing here reads history or the tree: the lander never waits on it.
 
 use super::logs::{LogProgress, RunLog};
+use super::writes::{End, Write, Wrote};
 use crate::db::{Db, now};
 use crate::model::{CheckStatus, DecisionKind};
-use crate::pricing::{self, Markup};
+use crate::pricing;
 use crate::{Code, Result};
 use code_sql::{OptionalExtension, params};
+use code_store::ChangesetId;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -97,6 +99,7 @@ CREATE TABLE IF NOT EXISTS ci_usage (
     free_no_rates INTEGER NOT NULL DEFAULT 0,
     free_roll INTEGER NOT NULL DEFAULT 0,
     free_probe INTEGER NOT NULL DEFAULT 0,
+    free_audit INTEGER NOT NULL DEFAULT 0,
     free_unrunnable INTEGER NOT NULL DEFAULT 0,
     free_stopped INTEGER NOT NULL DEFAULT 0,
     free_own_runner INTEGER NOT NULL DEFAULT 0,
@@ -109,24 +112,36 @@ CREATE TABLE IF NOT EXISTS ci_usage (
     PRIMARY KEY (owner_id, repo_id, check_name, month)
 );
 CREATE INDEX IF NOT EXISTS ci_usage_month ON ci_usage (owner_id, month);
+-- What roll billing is told (`ci/bill.rs`): a repo's charged time in blocks, never a row per run.
+CREATE TABLE IF NOT EXISTS ci_blocks (
+    at_ms INTEGER NOT NULL,
+    owner_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    repo_name TEXT NOT NULL,
+    -- Thousandths of a vCPU x milliseconds.
+    millicpu_ms INTEGER NOT NULL,
+    PRIMARY KEY (at_ms, owner_id, repo_id)
+);
+CREATE INDEX IF NOT EXISTS ci_blocks_owner ON ci_blocks (owner_id, at_ms);
 "#;
 
 /// How roll CI keeps and charges runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunsConfig {
-    /// roll's markup on what a run's provider charges (`ROLL_CODE_RUNNER_MARKUP_PERCENT`, 20).
-    pub markup: Markup,
     /// Rows a repo keeps (its newest).
     pub keep_runs: i64,
     /// Rows older than this go, however few.
     pub keep_days: i64,
     /// The most of a run's output kept, in bytes: past it the log says where it was cut.
     pub log_cap: u64,
+    /// One in this many runs that a pass's files would have stood for runs anyway, at roll's
+    /// cost, to check that they should have; 0: none (docs/code/proofs.md).
+    pub audit_one_in: u64,
 }
 
 impl Default for RunsConfig {
     fn default() -> Self {
-        RunsConfig { markup: Markup::default(), keep_runs: 10_000, keep_days: 90, log_cap: 16 << 20 }
+        RunsConfig { keep_runs: 10_000, keep_days: 90, log_cap: 16 << 20, audit_one_in: 50 }
     }
 }
 
@@ -141,6 +156,8 @@ pub enum RunStage {
     Main,
     /// roll asking whether a check runs at all now (the base a batch failed against): roll's cost.
     Probe,
+    /// A second look at a change ([`super::look`]): a tree made for it.
+    Look,
 }
 
 impl RunStage {
@@ -150,6 +167,7 @@ impl RunStage {
             RunStage::Queue => "queue",
             RunStage::Main => "main",
             RunStage::Probe => "probe",
+            RunStage::Look => "look",
         }
     }
 }
@@ -207,9 +225,11 @@ pub struct Finished {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Charge {
     pub billed_ms: i64,
-    /// What its provider charged for it (nano-dollars).
+    /// The size it's charged as, in thousandths of a vCPU.
+    pub millicpus: i64,
+    /// What its machine cost roll (nano-dollars): kept, never shown.
     pub cost: i64,
-    /// What the owner is charged: the cost plus roll's markup; zero when it isn't theirs.
+    /// What the owner is charged, at roll's list price; zero when it isn't theirs.
     pub price: i64,
     /// `owner`, `roll` (its own failure, or a probe roll asked for), or `none`.
     pub to: &'static str,
@@ -233,6 +253,8 @@ pub enum Free {
     Roll,
     /// roll ran it on the base to decide a batch's failure: roll's cost.
     Probe,
+    /// A pass would have stood for it, and roll ran it to check that: roll's cost.
+    Audit,
     /// What its roll.toml asks for can't run (no such image, a size beyond the node…): nothing ran.
     Unrunnable,
     /// Stopped or cancelled before its job started.
@@ -251,6 +273,7 @@ impl Free {
             Free::NoRates => "no_rates",
             Free::Roll => "roll",
             Free::Probe => "probe",
+            Free::Audit => "audit",
             Free::Unrunnable => "unrunnable",
             Free::Stopped => "stopped",
             Free::NotRun => "not_run",
@@ -264,24 +287,82 @@ impl Free {
 #[derive(Default)]
 pub struct Live {
     runs: Mutex<HashMap<(String, i64), LiveRun>>,
+    /// The checks running here whose pass would stand for the same inputs: (repo, check, inputs).
+    /// Each closes when its run ended and its pass is kept.
+    claims: Arc<Mutex<Claims>>,
     /// When each repo was last pruned here.
     pruned: Mutex<HashMap<String, std::time::Instant>>,
+}
+
+type Claims = HashMap<(String, String, String), watch::Sender<()>>;
+
+/// A check's inputs, claimed by the run going for them ([`Live::claim`]) until this is dropped.
+pub(crate) struct Claim {
+    claims: Arc<Mutex<Claims>>,
+    of: (String, String, String),
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.claims.lock().remove(&self.of);
+    }
+}
+
+/// The change's head a run is for, and what it runs there.
+#[derive(Clone)]
+pub(crate) struct RunOf {
+    pub change: String,
+    pub head: ChangesetId,
+    pub check: String,
+    /// Its inputs, when its pass would stand for them.
+    pub key: Option<String>,
 }
 
 #[derive(Clone)]
 struct LiveRun {
     log: RunLog,
+    /// A change's own run (not the queue's, nor the default branch's).
+    of: Option<RunOf>,
     stop: watch::Sender<Option<String>>,
-    /// Only a change's runs may be stopped by a person: the queue's and the default branch's
-    /// stop with the queue, or not at all.
-    stoppable: bool,
 }
 
+/// What stopped a run whose head isn't its change's any more, in a person's place.
+const NEWER_PUSH: &str = "a newer push";
+const CLOSED: &str = "closing the change";
+
 impl Live {
-    pub(crate) fn add(&self, repo: &str, number: i64, log: RunLog, stoppable: bool) -> watch::Receiver<Option<String>> {
+    pub(crate) fn add(&self, repo: &str, number: i64, log: RunLog, of: Option<RunOf>) -> watch::Receiver<Option<String>> {
         let (stop, rx) = watch::channel(None);
-        self.runs.lock().insert((repo.to_string(), number), LiveRun { log, stop, stoppable });
+        self.runs.lock().insert((repo.to_string(), number), LiveRun { log, of, stop });
         rx
+    }
+
+    /// Say that `check` runs on these inputs now; when it already does here, what closes once that
+    /// run ended and its pass, if it passed, is kept.
+    pub(crate) fn claim(&self, repo: &str, check: &str, inputs: &str) -> std::result::Result<Claim, watch::Receiver<()>> {
+        let of = (repo.to_string(), check.to_string(), inputs.to_string());
+        let mut claims = self.claims.lock();
+        if let Some(going) = claims.get(&of) {
+            return Err(going.subscribe());
+        }
+        claims.insert(of.clone(), watch::Sender::new(()));
+        Ok(Claim { claims: self.claims.clone(), of })
+    }
+
+    /// A change is at `head` now (or closed: none): its runs for another one stop, but for those
+    /// whose pass this head waits for (`wanted`: check and inputs).
+    pub(crate) fn moved_on(&self, repo: &str, change: &str, head: Option<&ChangesetId>, wanted: &HashSet<(&str, &str)>) {
+        let by = if head.is_some() { NEWER_PUSH } else { CLOSED };
+        for ((of_repo, _), r) in self.runs.lock().iter() {
+            let Some(of) = r.of.as_ref().filter(|of| of_repo == repo && of.change == change && Some(&of.head) != head) else { continue };
+            if !of.key.as_deref().is_some_and(|k| wanted.contains(&(of.check.as_str(), k))) {
+                r.stop.send_if_modified(|stopped| {
+                    let first = stopped.is_none();
+                    stopped.get_or_insert_with(|| by.to_string());
+                    first
+                });
+            }
+        }
     }
 
     /// Whether a repo is due a prune (and it's now taken).
@@ -310,7 +391,8 @@ impl Live {
     pub(crate) fn stop(&self, repo: &str, number: i64, by: &str) -> std::result::Result<Option<watch::Receiver<Option<String>>>, &'static str> {
         let runs = self.runs.lock();
         let Some(r) = runs.get(&(repo.to_string(), number)) else { return Ok(None) };
-        if !r.stoppable {
+        // The queue's and the default branch's stop with the queue, or not at all.
+        if r.of.is_none() {
             return Err("only a change's runs can be cancelled: the merge queue's stop when it's paused or the change is dequeued, and the default branch's run to their end");
         }
         r.stop.send_replace(Some(by.to_string()));
@@ -456,6 +538,8 @@ pub struct RunFilter {
 pub(crate) struct UsageAdd<'a> {
     pub owner_id: &'a str,
     pub repo_name: &'a str,
+    /// roll billing is on: what's charged is told to it (`ci/bill.rs`).
+    pub billed: bool,
 }
 
 pub(crate) fn month_of(t: i64) -> String {
@@ -469,78 +553,15 @@ impl Db {
         if runs.is_empty() {
             return Ok(Vec::new());
         }
-        let t = now();
-        let month = month_of(t);
-        Ok(self.sql().write(|c| {
-            let first: i64 = c.query_row(
-                "INSERT INTO ci_run_numbers (repo_id, next) VALUES (?, ?) ON CONFLICT (repo_id) DO UPDATE SET next = ci_run_numbers.next + ? RETURNING next",
-                params![repo_id, runs.len() as i64 + 1, runs.len() as i64],
-                |r| r.get::<_, i64>(0),
-            )? - runs.len() as i64;
-            let mut numbers = Vec::with_capacity(runs.len());
-            for (i, n) in runs.iter().enumerate() {
-                let number = first + i as i64;
-                let settled = n.status != CheckStatus::Queued;
-                c.execute(
-                    "INSERT INTO ci_runs (repo_id, number, check_name, stage, change_id, changes, changeset, tree, trusted, decision, reason, from_changeset, from_stage, from_run, \
-                     retry_of, rerun_by, status, outcome, summary, charged_to, free_why, free_kind, process, created_at, finished_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    params![
-                        repo_id,
-                        number,
-                        n.check,
-                        n.stage.as_str(),
-                        n.change_id,
-                        serde_json::to_string(&n.changes).unwrap_or_else(|_| "[]".into()),
-                        n.changeset,
-                        n.tree,
-                        n.trusted as i64,
-                        n.decision.as_str(),
-                        n.reason,
-                        n.from_changeset,
-                        n.from_stage,
-                        n.from_run,
-                        n.retry_of,
-                        n.rerun_by,
-                        n.status.as_str(),
-                        settled.then_some("not_run"),
-                        n.summary,
-                        settled.then_some("none"),
-                        settled.then(|| format!("it didn't run ({})", n.decision.as_str())),
-                        settled.then_some(Free::NotRun.as_str()),
-                        PROCESS.as_str(),
-                        t,
-                        settled.then_some(t),
-                    ],
-                )?;
-                if settled {
-                    c.execute(
-                        "INSERT INTO ci_usage (owner_id, repo_id, check_name, month, repo_name, not_run) VALUES (?, ?, ?, ?, ?, 1) \
-                         ON CONFLICT (owner_id, repo_id, check_name, month) DO UPDATE SET not_run = ci_usage.not_run + 1, repo_name = excluded.repo_name",
-                        params![usage.owner_id, repo_id, n.check, month, usage.repo_name],
-                    )?;
-                }
-                numbers.push(number);
-            }
-            Ok::<_, code_sql::Error>(numbers)
-        })?)
-    }
-
-    /// A record's decision changed before it ran (blocked by a need).
-    pub(crate) fn redecide_ci_run(&self, repo_id: &str, number: i64, decision: Option<(&str, &str)>) -> Result<()> {
-        if let Some((kind, reason)) = decision {
-            self.sql().execute("UPDATE ci_runs SET decision = ?, reason = ? WHERE repo_id = ? AND number = ?", params![kind, reason, repo_id, number])?;
+        match self.ci.write(self.sql(), Write::Create { repo: repo_id.into(), payer: usage.into(), runs: runs.to_vec() })? {
+            Wrote::Numbers(n) => Ok(n),
+            _ => Ok(Vec::new()),
         }
-        Ok(())
     }
 
     /// Whether the run may start: its record was still queued (a person can cancel it before).
     pub(crate) fn start_ci_run(&self, repo_id: &str, number: i64, node: &str) -> Result<bool> {
-        let n = self.sql().execute(
-            "UPDATE ci_runs SET status = 'running', started_at = ?, node = ?, process = ? WHERE repo_id = ? AND number = ? AND status = 'queued'",
-            params![now(), node, PROCESS.as_str(), repo_id, number],
-        )?;
-        Ok(n > 0)
+        Ok(matches!(self.ci.write(self.sql(), Write::Start { repo: repo_id.into(), number, node: node.into() })?, Wrote::Started(true)))
     }
 
     /// Cancel a change's run that hasn't started: it never will, and costs nothing. Whether it was
@@ -556,92 +577,21 @@ impl Db {
 
     /// A run ended: its record and, when it's charged, the owner's usage, in one transaction.
     pub(crate) fn finish_ci_run(&self, repo_id: &str, number: i64, check: &str, f: &Finished, usage: &UsageAdd<'_>) -> Result<()> {
-        let t = now();
-        let month = month_of(t);
-        let status = f.status.map(|s| s.as_str()).unwrap_or("failure");
-        Ok(self.sql().write(|c| {
-            c.execute(
-                "UPDATE ci_runs SET status = ?, outcome = ?, exit_code = ?, whose = ?, about = ?, summary = COALESCE(?, summary), warm = ?, warm_why = ?, cpus = ?, memory_mb = ?, \
-                 queued_ms = ?, preparing_ms = ?, running_ms = ?, first_output_ms = ?, log_bytes = ?, log_cut = ?, log_incomplete = ?, log_short_why = ?, billed_ms = ?, cost_nanos = ?, price_nanos = ?, \
-                 charged_to = ?, free_why = ?, free_kind = ?, stopped_by = ?, runner = ?, runner_name = ?, finished_at = ? WHERE repo_id = ? AND number = ?",
-                params![
-                    status,
-                    f.outcome,
-                    f.exit_code.map(i64::from),
-                    f.whose,
-                    f.about,
-                    f.summary,
-                    f.warm.as_ref().map(|w| w.0 as i64),
-                    f.warm.as_ref().map(|w| w.1.clone()),
-                    f.cpus,
-                    f.memory_mb.map(i64::from),
-                    f.queued_ms,
-                    f.preparing_ms,
-                    f.running_ms,
-                    f.first_output_ms,
-                    f.log.bytes as i64,
-                    f.log.cut as i64,
-                    f.log.incomplete as i64,
-                    f.log_short,
-                    f.charge.billed_ms,
-                    f.charge.cost,
-                    f.charge.price,
-                    f.charge.to,
-                    f.charge.free.as_ref().map(|(_, why)| why.clone()),
-                    f.charge.free.as_ref().map(|(kind, _)| kind.as_str()),
-                    f.stopped_by,
-                    f.runner.as_ref().map(|r| r.id.clone()),
-                    f.runner.as_ref().map(|r| r.name.clone()),
-                    t,
-                    repo_id,
-                    number,
-                ],
-            )?;
-            // Charged to the owner, decided without running (a need blocked it), or ran or was
-            // tried at no charge to the owner (roll's failure, a probe, cancelled).
-            let owner = f.charge.to == "owner";
-            let not_run = f.outcome == "not_run";
-            let (charged, unrun, free) = (owner as i64, not_run as i64, (!owner && !not_run) as i64);
-            // A free run is counted once more under its reason.
-            let kind = f.charge.free.as_ref().map(|(k, _)| *k).filter(|_| free == 1);
-            let is = |k: Free| (kind == Some(k)) as i64;
-            c.execute(
-                "INSERT INTO ci_usage (owner_id, repo_id, check_name, month, repo_name, runs, not_run, free_runs, free_no_rates, free_roll, free_probe, free_unrunnable, free_stopped, \
-                 free_own_runner, preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (owner_id, repo_id, check_name, month) DO UPDATE SET repo_name = excluded.repo_name, runs = ci_usage.runs + excluded.runs, \
-                 not_run = ci_usage.not_run + excluded.not_run, free_runs = ci_usage.free_runs + excluded.free_runs, \
-                 free_no_rates = ci_usage.free_no_rates + excluded.free_no_rates, free_roll = ci_usage.free_roll + excluded.free_roll, \
-                 free_probe = ci_usage.free_probe + excluded.free_probe, free_unrunnable = ci_usage.free_unrunnable + excluded.free_unrunnable, \
-                 free_stopped = ci_usage.free_stopped + excluded.free_stopped, free_own_runner = ci_usage.free_own_runner + excluded.free_own_runner, preparing_ms = ci_usage.preparing_ms + excluded.preparing_ms, \
-                 running_ms = ci_usage.running_ms + excluded.running_ms, billed_ms = ci_usage.billed_ms + excluded.billed_ms, \
-                 cost_nanos = ci_usage.cost_nanos + excluded.cost_nanos, price_nanos = ci_usage.price_nanos + excluded.price_nanos, \
-                 roll_cost_nanos = ci_usage.roll_cost_nanos + excluded.roll_cost_nanos",
-                params![
-                    usage.owner_id,
-                    repo_id,
-                    check,
-                    month,
-                    usage.repo_name,
-                    charged,
-                    unrun,
-                    free,
-                    is(Free::NoRates),
-                    is(Free::Roll),
-                    is(Free::Probe),
-                    is(Free::Unrunnable),
-                    is(Free::Stopped),
-                    is(Free::OwnRunner),
-                    if owner { f.preparing_ms.unwrap_or(0) } else { 0 },
-                    if owner { f.running_ms.unwrap_or(0) } else { 0 },
-                    if owner { f.charge.billed_ms } else { 0 },
-                    if owner { f.charge.cost } else { 0 },
-                    if owner { f.charge.price } else { 0 },
-                    if f.charge.to == "roll" { f.charge.cost } else { 0 },
-                ],
-            )?;
-            Ok::<_, code_sql::Error>(())
-        })?)
+        self.end_ci_run(repo_id, number, check, None, f, usage)
+    }
+
+    /// [`Db::finish_ci_run`], for one whose decision (its kind and reason) changed before it ran.
+    pub(crate) fn end_ci_run(&self, repo_id: &str, number: i64, check: &str, decision: Option<(&str, &str)>, f: &Finished, usage: &UsageAdd<'_>) -> Result<()> {
+        let end = End {
+            repo: repo_id.into(),
+            number,
+            check: check.into(),
+            decision: decision.map(|(kind, why)| (kind.into(), why.into())),
+            how: f.clone(),
+            payer: usage.into(),
+        };
+        self.ci.write(self.sql(), Write::End(Box::new(end)))?;
+        Ok(())
     }
 
     pub fn ci_run(&self, repo_id: &str, number: i64) -> Result<Option<RunRow>> {
@@ -741,13 +691,21 @@ impl Db {
     pub(crate) fn delete_repo_ci_runs(c: &code_sql::Conn<'_>, repo_id: &str) -> code_sql::Result<()> {
         c.execute("DELETE FROM ci_runs WHERE repo_id = ?", [repo_id])?;
         c.execute("DELETE FROM ci_run_numbers WHERE repo_id = ?", [repo_id])?;
+        c.execute("DELETE FROM ci_proofs WHERE repo_id = ?", [repo_id])?;
+        Db::delete_looks(c, repo_id)?;
         Ok(())
+    }
+
+    /// What a repo's charged runs cost altogether, and their running time (ms), when both are known.
+    pub(crate) fn ci_price(&self, repo_id: &str) -> Result<Option<(i64, i64)>> {
+        let (nanos, ms) = self.sql().query_row("SELECT COALESCE(SUM(price_nanos), 0), COALESCE(SUM(running_ms), 0) FROM ci_usage WHERE repo_id = ?", [repo_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok((nanos > 0 && ms > 0).then_some((nanos, ms)))
     }
 
     /// An owner's usage in `month`, a row per repo and check (`repo_id` narrows it to one repo).
     pub(crate) fn ci_usage(&self, owner_id: &str, month: &str, repo_id: Option<&str>) -> Result<Vec<UsageRow>> {
         let cols = "repo_id, repo_name, check_name, runs, not_run, free_runs, preparing_ms, running_ms, billed_ms, cost_nanos, price_nanos, roll_cost_nanos, \
-            free_no_rates, free_roll, free_probe, free_unrunnable, free_stopped, free_own_runner";
+            free_no_rates, free_roll, free_probe, free_unrunnable, free_stopped, free_own_runner, free_audit";
         let map = |r: &code_sql::Row<'_>| {
             Ok(UsageRow {
                 repo_id: r.get(0)?,
@@ -768,6 +726,7 @@ impl Db {
                 free_unrunnable: r.get(15)?,
                 free_stopped: r.get(16)?,
                 free_own_runner: r.get(17)?,
+                free_audit: r.get(18)?,
             })
         };
         Ok(match repo_id {
@@ -800,18 +759,12 @@ pub struct UsageRow {
     pub free_unrunnable: i64,
     pub free_stopped: i64,
     pub free_own_runner: i64,
+    pub free_audit: i64,
 }
 
 /// Nano-dollars as the API shows them: the exact integer, and dollars to the micro-dollar.
-pub fn money(cost: i64, price: i64) -> Value {
-    json!({
-        "cost_nanos": cost,
-        "markup_nanos": price - cost,
-        "price_nanos": price,
-        "cost_usd": pricing::usd(cost),
-        "markup_usd": pricing::usd(price - cost),
-        "price_usd": pricing::usd(price),
-    })
+pub fn money(price: i64) -> Value {
+    json!({ "price_nanos": price, "price_usd": pricing::usd(price) })
 }
 
 impl RunRow {
@@ -819,6 +772,7 @@ impl RunRow {
     /// node while the run goes.
     pub fn view(&self, repo: &str, change_number: Option<u64>, live: Option<(LogProgress, Option<String>)>) -> Value {
         let ended = self.finished_at.is_some();
+        let waits_for = live.as_ref().and_then(|(p, _)| p.waits).filter(|_| !ended);
         let log = match live {
             Some((p, why)) if !ended => json!({ "bytes": p.bytes, "cut": p.cut, "incomplete": p.incomplete, "short_why": why, "live": true }),
             _ => json!({ "bytes": self.log_bytes, "cut": self.log_cut, "incomplete": self.log_incomplete, "short_why": self.log_short_why, "live": false }),
@@ -830,7 +784,7 @@ impl RunRow {
             json!({ "queued_ms": self.queued_ms, "preparing_ms": self.preparing_ms, "running_ms": self.running_ms, "first_output_ms": self.first_output_ms })
         });
         let cost = self.charged_to.as_ref().map(|to| {
-            let mut m = money(self.cost_nanos.unwrap_or(0), self.price_nanos.unwrap_or(0));
+            let mut m = money(self.price_nanos.unwrap_or(0));
             m["billed_ms"] = json!(self.billed_ms.unwrap_or(0));
             m["charged_to"] = json!(to);
             m["free"] = json!(self.free_why);
@@ -858,6 +812,7 @@ impl RunRow {
                 "rerun_by": self.rerun_by,
             },
             "status": self.status,
+            "waits_for": waits_for,
             "outcome": outcome,
             "summary": self.summary,
             "warm": self.warm.map(|w| json!({ "warm": w, "why": self.warm_why })),
@@ -926,6 +881,10 @@ impl Code {
             loop {
                 let Some(code) = me.upgrade() else { return };
                 let cutoff = now() - code.config.ci_runs.keep_days * 86_400;
+                if after.is_empty() {
+                    let c = code.clone();
+                    let _ = tokio::task::spawn_blocking(move || c.ci_prune_blocks()).await;
+                }
                 const PAGE: i64 = 1000;
                 let (c, from) = (code.clone(), after.clone());
                 match tokio::task::spawn_blocking(move || c.db.repos_with_old_ci_runs(cutoff, &from, PAGE)).await {
@@ -950,6 +909,9 @@ impl Code {
     /// lost, with whatever of their logs reached object storage. A run another node is still
     /// finishing writes its own end over this.
     pub async fn ci_runs_lost(&self, repo_id: Option<&str>) {
+        if let Err(e) = self.db.lose_looks(repo_id) {
+            tracing::warn!(error = %e, "ending second looks left going");
+        }
         let rows = match self.db.ci_runs_going(repo_id) {
             Ok(rows) => rows,
             Err(e) => return tracing::warn!(error = %e, "listing CI runs left going"),

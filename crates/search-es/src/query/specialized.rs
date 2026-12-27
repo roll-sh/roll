@@ -310,6 +310,8 @@ impl ScriptQuery {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wrapper {
     pub source: Vec<u8>,
+    /// The queries around it, which count for the depth of the one inside.
+    pub depth: usize,
     pub common: Common,
 }
 
@@ -341,7 +343,7 @@ impl Wrapper {
             p.jackson_error_at(at, "json_parse_exception", &format!("Failed to decode VALUE_STRING as base64 (MIME-NO-LINEFEEDS): {detail}"))
         })?;
         p.next_token();
-        Ok(Wrapper { source, common: Common::default() })
+        Ok(Wrapper { source, depth: p.depth.saturating_sub(1), common: Common::default() })
     }
 
     /// The wrapped query, parsed (Elasticsearch does this when rewriting).
@@ -350,6 +352,7 @@ impl Wrapper {
             .map_err(|e| EsError::x_content_parse(e.line, e.column, e.full_message()))?
             .unwrap_or(Value::Null);
         let mut p = XParser::new(&v, Some(&self.source), Vec::new());
+        p.depth = self.depth;
         parse_inner(&mut p)
     }
 

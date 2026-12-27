@@ -426,6 +426,12 @@ async fn the_policy_simulator_decides_as_requests_are_decided() {
     let mut cross = with_rp.clone();
     cross.push(("ResourceOwner".into(), "arn:aws:iam::999999999999:root".into()));
     assert_eq!(one(run(&e, &root, &cross).await.1)["EvalDecision"], "implicitDeny");
+    // `s3:authType` in any case, in the policy and in the context.
+    let links = json!({"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Action": "s3:GetObject", "Resource": "*", "Condition": {"StringEquals": {"s3:authType": "REST-query-string"}}}]}).to_string();
+    for value in ["REST-query-string", "REST-QUERY-STRING"] {
+        let by_link = owned(&[("Action", "SimulateCustomPolicy"), ("PolicyInputList.member.1", &links), ("ActionNames.member.1", "s3:GetObject"), ("ResourceArns.member.1", "arn:aws:s3:::sim/k"), ("ContextEntries.member.1.ContextKeyName", "s3:AuthType"), ("ContextEntries.member.1.ContextKeyType", "string"), ("ContextEntries.member.1.ContextKeyValues.member.1", value)]);
+        assert_eq!(one(run(&e, &root, &by_link).await.1)["EvalDecision"], "explicitDeny", "{value}");
+    }
     // Context keys a policy needs.
     let body = root.ok(&e, &[("Action", "GetContextKeysForCustomPolicy"), ("PolicyInputList.member.1", custom)]).await;
     let mut keys = list(&result(&body, "GetContextKeysForCustomPolicy")["ContextKeyNames"]);

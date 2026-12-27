@@ -5,7 +5,7 @@
 use super::ri::{self, Asked, Does, Query};
 use super::scan::{
     Locked, NUM_SYS_COLS, data_key, decode_table_row, index_entry_key,
-    index_value_prefix, lock_row, lock_row_mode, sys_values, Xltw,
+    index_value_prefix, lock_current, sys_values, Xltw,
 };
 use super::trigger::{self, AfterRow};
 use super::{BoxNode, ExecCtx, Node, Row, eval_all};
@@ -364,6 +364,31 @@ fn check_row_except(
     Ok(())
 }
 
+/// Refuses a new row, or an update (of `old`) of a column that a unique or exclusion index reads which
+/// an index key upgrade couldn't rebuild: it has no entries to find a row in conflict by, and a
+/// duplicate would go in unseen. What doesn't touch it goes on: other updates, deletes, reads.
+fn refuse_unbuilt(rules: &TableRules, old: Option<&[Value]>, new: &[Value], ctx: &ExecCtx) -> Result<()> {
+    for (ix, cols) in &rules.unbuilt {
+        let same = |old: &[Value]| cols.iter().all(|&c| old.get(c).zip(new.get(c)).is_some_and(|(a, b)| same_image(Some(a), Some(b))));
+        if old.is_some_and(same) {
+            continue;
+        }
+        let cat = ctx.catalog();
+        let t = &rules.table;
+        let schema = cat.schema_name(t.schema);
+        let name = format!("{}.{}", crate::catalog::quote_ident(schema), crate::catalog::quote_ident(&ix.name));
+        let why = cat.unbuilt_indexes.get(&ix.oid).cloned().unwrap_or_default();
+        return Err(Error::new(
+            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("cannot check the new row of \"{}\" against index \"{}\", which could not be rebuilt", t.name, ix.name),
+        )
+        .detail(format!("The upgrade of the index keys failed for it: {why}"))
+        .hint(format!("Mend what the error names, then REINDEX INDEX {name}, or drop the index."))
+        .table(schema, &t.name));
+    }
+    Ok(())
+}
+
 /// WITH CHECK OPTION of the views written through (on a row an INSTEAD OF trigger of the
 /// view under them returned, too). They fail on NULL too.
 pub fn check_view_options(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()> {
@@ -485,9 +510,10 @@ pub fn route_row(routing: &PartRouting, row: &[Value], ctx: &ExecCtx) -> Result<
     loop {
         let r = &*at;
         let key: Vec<Value> = r.key.iter().map(|e| eval(e, row, ctx)).collect::<Result<_>>()?;
+        crate::catalog::partition::check_hashable(&r.unhashable, &key)?;
         let found = {
             let _g = crate::catalog::partition::under(r.colls.clone());
-            crate::catalog::partition::route(r.parts.iter().map(|(b, _)| b), &key, &r.types)
+            crate::catalog::partition::compared(Ok(crate::catalog::partition::route(r.parts.iter().map(|(b, _)| b), &key, &r.types)))?
         };
         let Some(i) = found else { return Err(no_partition(r, &key, ctx)) };
         let (bound, target) = &r.parts[i];
@@ -802,7 +828,7 @@ fn recheck_default_partition(routing: &PartRouting, r: &PartRouter, key: &[Value
     let cat = ctx.catalog();
     let _g = under(r.colls.clone());
     let mut siblings = cat.children(r.table.oid).iter().filter(|o| **o != part).filter_map(|o| cat.tables.get(o)?.partbound.as_ref());
-    if !siblings.any(|b| !matches!(b, PartBound::Default) && accepts(b, key, &r.types)) {
+    if !crate::catalog::partition::compared(Ok(siblings.any(|b| !matches!(b, PartBound::Default) && accepts(b, key, &r.types))))? {
         return Ok(());
     }
     let Some(now) = cat.tables.get(&part) else { return Ok(()) };
@@ -1043,7 +1069,11 @@ fn find_conflict(
                 continue;
             }
             if let Some(e) = entering {
-                // Free, but others are queued for it: wait in line.
+                // Free, but others are queued for it: wait in line. (A check that doesn't wait can't
+                // enter the key either. A speculative insertion would only ask again at once.)
+                if dirty == Dirty::Partial && e.token.is_none() {
+                    return Ok(Some(Vec::new()));
+                }
                 taken = ctx.txn.borrow_mut().lock_unique_key_as(
                     lock_key,
                     e.token,
@@ -1147,6 +1177,41 @@ pub(crate) fn row_tid(t: &Table, key: &[u8], ctx: &ExecCtx) -> (u32, u16) {
     }
 }
 
+/// How many rows of `leaf` the bounds of the partition of `parent` it is in (or is) don't hold,
+/// as the key's type compares: for the index key format 5 upgrade
+/// (`Engine::check_partition_order`), as `parent`'s owner, whose expressions its key is.
+pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> Result<u64> {
+    let Some(level) = crate::sql::binder::Binder::new(ctx, Vec::new()).partition_level_in(leaf, parent)? else {
+        return Ok(0);
+    };
+    let start = index_prefix(leaf.oid, 0);
+    let mut n = 0;
+    let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+    for r in rows {
+        ctx.check()?;
+        let row = decode_table_row(leaf, &r?.1)?;
+        let fits = crate::sql::binder::partition::check_levels(std::slice::from_ref(&level), &mut |key| {
+            key.iter().map(|e| crate::sql::expr::eval(e, &row, ctx)).collect()
+        })?;
+        n += u64::from(!fits);
+    }
+    Ok(n)
+}
+
+/// Whether none of `tables` has a row, as far as can be told: not of a foreign one.
+pub(crate) fn hold_no_row<'t>(mut tables: impl Iterator<Item = &'t Arc<Table>>, ctx: &ExecCtx) -> Result<bool> {
+    let any = |t: &Arc<Table>| -> Result<bool> {
+        let start = index_prefix(t.oid, 0);
+        Ok(t.foreign.is_some() || ctx.txn.borrow().scan(&start, &prefix_end(&start)).next().transpose()?.is_some())
+    };
+    while let Some(t) = tables.next() {
+        if any(t)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// A committed row (or one this transaction wrote) other than `own` with the unique key.
 pub(crate) fn committed_conflict(
     t: &Table,
@@ -1214,6 +1279,9 @@ fn index_prefix_conflict(
     // record_image_ops columns (pg_opclass 10036) compare images: equal keys under the
     // encoding's record equality may still be distinct entries.
     let image = bix.index.columns.iter().any(|c| c.opclass == RECORD_IMAGE_OPS);
+    // An index being built concurrently still has entries of rows as its build read them,
+    // until its validation: the row found has to have the value now.
+    let unvalidated = !bix.index.valid;
     let end = prefix_end(prefix);
     // (A table a CLUSTER kept as our snapshot sees it: its rows gone since don't conflict,
     // the newer ones the commit puts in do, `RewriteView`.)
@@ -1224,6 +1292,14 @@ fn index_prefix_conflict(
             let (_, dkey) = e?;
             if own == Some(dkey.as_ref()) || (view && ctx.txn.borrow().rewrite_gone(&dkey).is_some()) {
                 continue;
+            }
+            if unvalidated {
+                let latest = ctx.txn.borrow().get_latest(&dkey)?;
+                let Some((_, Some(bytes))) = latest else { continue };
+                let other = index_values(bix, &decode_table_row(t, &bytes)?, ctx)?;
+                if other.is_none_or(|o| index_value_prefix(t, &bix.index, &o, &bix.colls) != prefix) {
+                    continue;
+                }
             }
             if image {
                 let latest = ctx.txn.borrow().get_latest(&dkey)?;
@@ -1260,7 +1336,7 @@ fn index_prefix_conflict(
     }
     // The first entry, read without a merging scan, when it answers: it isn't `own`'s, and
     // no image comparison could pass over it.
-    if !image {
+    if !image && !unvalidated {
         let first = ctx.txn.borrow().first_latest(prefix, &end)?;
         match first {
             Some(None) => return Ok(None),
@@ -1698,19 +1774,31 @@ pub fn check_statement_rechecks(ctx: &ExecCtx) -> Result<()> {
 /// validate_index's insertion of row `dkey`'s entry in index `bix` (its key values `vals`),
 /// when the index lacks it (`Ddl::validate_index`): a row the build's snapshot didn't see,
 /// written by a transaction that began before the index was ready. A unique index checks
-/// the key as an insertion does (_bt_check_unique). Whether an entry went in.
-pub(crate) fn validate_entry(t: &Table, bix: &BoundIndex, vals: &[Value], dkey: &[u8], ctx: &ExecCtx) -> Result<bool> {
+/// the key as an insertion does (_bt_check_unique), and takes its lock, which stands for the
+/// entry until the commit: a writer adding the same key either sees it or is seen. Without
+/// `wait` (this transaction holds such locks, which a writer may be waiting for), whatever
+/// would have to be waited for is false: nothing is done, try again.
+pub(crate) fn validate_entry(t: &Table, bix: &BoundIndex, vals: &[Value], dkey: &[u8], wait: bool, ctx: &ExecCtx) -> Result<bool> {
     let k = index_entry_key(t, &bix.index, vals, dkey, &bix.colls);
     if ctx.txn.borrow().get(&k)?.is_some() {
-        return Ok(false);
+        return Ok(true);
     }
+    let entering = Entering { token: None, row: None, key: Some(dkey), fresh: None };
+    let dirty = if wait { Dirty::Wait } else { Dirty::Partial };
     if bix.index.unique
         && (bix.index.nulls_not_distinct || !vals.iter().any(Value::is_null))
-        && let Some((_, other)) = index_conflict(t, bix, vals, Some(dkey), None, Dirty::Wait, false, ctx)?
+        && let Some((_, other)) = index_conflict(t, bix, vals, Some(dkey), Some(&entering), dirty, false, ctx)?
     {
+        // (The row gave the value up since: a writer that maintains the index took it out.)
+        if ctx.txn.borrow().changed_since_snapshot(&k)? {
+            return Ok(true);
+        }
+        if !wait {
+            return Ok(false);
+        }
         return Err(index_violation(t, bix, vals, other.as_deref(), ctx));
     }
-    ctx.txn.borrow_mut().put(k, dkey.to_vec())?;
+    ctx.txn.borrow_mut().patch_entry(k, Some(dkey.to_vec()));
     Ok(true)
 }
 
@@ -1911,7 +1999,7 @@ pub fn spgist_vacuumed(table: u32, db: &crate::txn::Database) {
 /// aminsert for an index of a native access method (`ext::index_am`): whether `bix` is one.
 /// Its entries are the method's own; a deleted row's stay until VACUUM, as in PostgreSQL.
 /// (`update`: an UPDATE gave the row's key a new value: its older entries no longer hold it.)
-fn am_insert(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, dkey: &[u8], update: bool, ctx: &ExecCtx) -> Result<bool> {
+pub(crate) fn am_insert(t: &Table, bix: &BoundIndex, vals: Option<&[Value]>, dkey: &[u8], update: bool, ctx: &ExecCtx) -> Result<bool> {
     quad_insert_check(t, bix, vals, ctx)?;
     if crate::ext::index_am::builtin_method(&bix.index.method) {
         return Ok(false);
@@ -2330,7 +2418,7 @@ fn period_agg(
     parent: &Arc<Table>,
     cols: &[usize],
     vals: &[Value],
-    from: &[DataType],
+    from: &[&DataType],
     period: &Value,
     ctx: &ExecCtx,
 ) -> Result<Option<Vec<crate::types::range::Range>>> {
@@ -2346,32 +2434,23 @@ fn period_agg(
     let Some(rt) = cols.last().and_then(|c| period_type(&parent.columns[*c].ty)) else {
         return Ok(None);
     };
-    let _coll = crate::types::range::under(rt.coll());
+    let _coll = crate::types::range::under(crate::types::collation::for_type(&ctx.catalog(), &parent.columns[*cols.last().unwrap_or(&0)].ty));
     let mut all = Vec::new();
     let mut any = false;
     for (leaf, lcols, rows) in scan_tree(parent, cols, &key, &types, ctx, false)? {
-        for (dkey, _) in rows {
-            let xact_ctx = super::scan::xltw_context(Xltw::Lock, &leaf.name, &dkey, ctx);
-            let got = ctx
-                .txn
-                .borrow_mut()
-                .lock_row(leaf.oid, &dkey, RowLockMode::KeyShare, WaitPolicy::Block, &|| {
-                    leaf.name.clone()
-                }, &xact_ctx)?;
-            if !got {
-                continue;
-            }
-            let Some((_, Some(bytes))) = ctx.txn.borrow().get_latest(&dkey)? else {
-                continue;
+        for (dkey, read) in rows {
+            let still = |row: &Row| {
+                let p = &row[lcols[n - 1]];
+                Ok(!p.is_null() && period_overlaps(p, period) && has_key(&leaf, &lcols, &key, &types, row, ctx)?)
             };
-            super::sizing::row_locked(&leaf, &dkey, RowLockMode::KeyShare, ctx)?;
-            let row = decode_table_row(&leaf, &bytes)?;
-            let p = &row[lcols[n - 1]];
-            if p.is_null() || !period_overlaps(p, period) {
+            // (Another period of the key isn't locked.)
+            if !still(&read)? {
                 continue;
             }
-            any = true;
-            all.extend(period_ranges(p));
+            if let Some(row) = share_row(&leaf, &dkey, still, ctx)? {
+                any = true;
+                all.extend(period_ranges(&row[lcols[n - 1]]));
+            }
         }
     }
     if !any {
@@ -2449,7 +2528,7 @@ fn fk_parent_period(
     let Some(rt) = period_type(&t.columns[ref_columns[n - 1]].ty) else {
         return Ok(());
     };
-    let _coll = crate::types::range::under(rt.coll());
+    let _coll = crate::types::range::under(crate::types::collation::for_type(&cat, &t.columns[ref_columns[n - 1]].ty));
     let old_period = &oldvals[n - 1];
     let from = column_types(t, ref_columns);
     let mut replacement = None;
@@ -2457,12 +2536,17 @@ fn fk_parent_period(
     let query = |cat: &crate::catalog::Catalog| ri_restrict_period_query(cat, t, child, columns, ref_columns);
     let owner = ri::as_owner(Asked(con.oid, Query::Referenced), child, columns, Does::Lock, query, ctx)?;
     ri::require(Asked(con.oid, Query::Covered), child.owner, t, ref_columns, Does::Lock, query, ctx)?;
-    for (_, lcols, rows) in scan_tree(child, columns, &oldvals[..n - 1], &from, ctx, false)? {
-        for (_, crow) in rows {
-            let p = &crow[lcols[n - 1]];
-            if p.is_null() || !period_overlaps(old_period, p) {
+    for (leaf, lcols, rows) in scan_tree(child, columns, &oldvals[..n - 1], &from, ctx, false)? {
+        for (dkey, read) in rows {
+            let still = |row: &Row| {
+                let p = &row[lcols[n - 1]];
+                Ok(!p.is_null() && period_overlaps(old_period, p) && has_key(&leaf, &lcols, &oldvals[..n - 1], &from, row, ctx)?)
+            };
+            if !still(&read)? {
                 continue;
             }
+            let Some(crow) = share_row(&leaf, &dkey, still, ctx)? else { continue };
+            let p = &crow[lcols[n - 1]];
             if replacement.is_none() {
                 replacement = Some(period_agg(&parent, ref_columns, oldvals, &from, old_period, ctx)?);
             }
@@ -2612,7 +2696,7 @@ fn fk_parents(parent: &Arc<Table>, cols: &[usize], vals: &[Value], same: bool, c
         let parts: Vec<Arc<Table>> = cat.partitions(at.oid).into_iter().filter_map(|o| cat.tables.get(&o).cloned()).collect();
         let found = {
             let _g = crate::catalog::partition::under(crate::catalog::partition::key_collations(&cat, &at));
-            crate::catalog::partition::route(parts.iter().filter_map(|p| p.partbound.as_ref()), &key, &types)
+            crate::catalog::partition::compared(Ok(crate::catalog::partition::route(parts.iter().filter_map(|p| p.partbound.as_ref()), &key, &types)))?
         };
         let Some(i) = found else { return Ok(Vec::new()) };
         lock(&parts[i])?;
@@ -2623,7 +2707,7 @@ fn fk_parents(parent: &Arc<Table>, cols: &[usize], vals: &[Value], same: bool, c
 }
 
 /// find_parent over a partitioned table's partitions.
-fn find_parent_tree(parent: &Arc<Table>, cols: &[usize], vals: &[Value], from: &[DataType], xact_snapshot: bool, ctx: &ExecCtx) -> Result<bool> {
+fn find_parent_tree(parent: &Arc<Table>, cols: &[usize], vals: &[Value], from: &[&DataType], xact_snapshot: bool, ctx: &ExecCtx) -> Result<bool> {
     for (leaf, lcols) in fk_leaves(parent, cols, ctx) {
         if find_parent(&leaf, &lcols, vals, from, xact_snapshot, ctx)? {
             return Ok(true);
@@ -2638,7 +2722,7 @@ fn scan_tree(
     t: &Arc<Table>,
     cols: &[usize],
     vals: &[Value],
-    from: &[DataType],
+    from: &[&DataType],
     ctx: &ExecCtx,
     first_only: bool,
 ) -> Result<Vec<(Arc<Table>, Vec<usize>, Vec<(Vec<u8>, Row)>)>> {
@@ -2655,6 +2739,80 @@ fn scan_tree(
     Ok(out)
 }
 
+/// `SELECT ... FOR KEY SHARE` of one row, as the queries of foreign keys lock the rows they find, over the latest
+/// committed state: the row as it is under the lock, when `still` holds for it. None: it is gone, or another.
+fn share_row(t: &Table, dkey: &[u8], still: impl FnOnce(&Row) -> Result<bool>, ctx: &ExecCtx) -> Result<Option<Row>> {
+    // (The version the latest snapshot sees, before any wait.)
+    let seen = ctx.txn.borrow().get_latest(dkey)?;
+    let xact_ctx = super::scan::xltw_context(Xltw::Lock, &t.name, dkey, ctx);
+    let got = ctx.txn.borrow_mut().lock_row(t.oid, dkey, RowLockMode::KeyShare, WaitPolicy::Block, &|| t.name.clone(), &xact_ctx)?;
+    if !got {
+        return Ok(None);
+    }
+    let latest = ctx.txn.borrow().get_latest(dkey)?;
+    let row = match &latest {
+        Some((_, Some(b))) => Some(decode_table_row(t, b)?),
+        _ => None,
+    };
+    if row.is_some() {
+        super::sizing::row_locked(t, dkey, RowLockMode::KeyShare, ctx)?;
+    }
+    let ts = |v: &Option<(u64, Option<bytes::Bytes>)>| v.as_ref().map(|v| v.0);
+    if ts(&latest) != ts(&seen) {
+        let txn = ctx.txn.borrow();
+        // REPEATABLE READ: a row deleted, or a key of it changed, by the transaction the lock waited for is
+        // ExecLockRows's serialization failure, not a missing row.
+        if txn.isolation.txn_snapshot() {
+            let kept = match (&seen, &row) {
+                (Some((_, Some(old))), Some(new)) => {
+                    let old = decode_table_row(t, old)?;
+                    !super::scan::any_key_column(t, &txn.catalog(), |i| old.get(i) != new.get(i))
+                }
+                _ => false,
+            };
+            if !kept {
+                return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
+            }
+        }
+        // Moved to another partition by the update it waited for: heap_lock_tuple's error (EvalPlanQual can't
+        // follow it).
+        if let Some((at, None)) = &latest
+            && txn.moved_at(dkey, *at)
+        {
+            return Err(Error::new(code::SERIALIZATION_FAILURE, super::scan::MOVED_TO_PARTITION));
+        }
+    }
+    match row {
+        // (The newest version, rechecked: EvalPlanQual.)
+        Some(row) => Ok(still(&row)?.then_some(row)),
+        None => Ok(None),
+    }
+}
+
+/// Whether `row` of `t` has the key `vals`, of types `from`, in its columns `cols`, as the RI queries compare it.
+fn has_key(t: &Table, cols: &[usize], vals: &[Value], from: &[&DataType], row: &Row, ctx: &ExecCtx) -> Result<bool> {
+    has_key_under(ri_colls(t, cols, ctx).as_deref(), t, cols, vals, from, row, ctx)
+}
+
+/// `has_key`, the columns' nondeterministic collations looked up (`ri_colls`).
+fn has_key_under(
+    nondet: Option<&[Option<Arc<crate::types::collation::Collation>>]>,
+    t: &Table,
+    cols: &[usize],
+    vals: &[Value],
+    from: &[&DataType],
+    row: &Row,
+    ctx: &ExecCtx,
+) -> Result<bool> {
+    for (i, (c, v)) in cols.iter().zip(vals).enumerate() {
+        let coll = nondet.and_then(|n| n[i].as_deref());
+        if !keys_equal(coll, from[i], v, &t.columns[*c].ty, &row[*c], ctx)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Find (and share-lock) the parent row with `cols = vals`, as RI_FKey_check's
 /// `SELECT 1 FROM ONLY pk WHERE ... FOR KEY SHARE` does. `xact_snapshot`: it runs over the
 /// transaction snapshot (REPEATABLE READ / SERIALIZABLE, a referenced table that isn't
@@ -2664,15 +2822,15 @@ fn find_parent(
     parent: &Table,
     cols: &[usize],
     vals: &[Value],
-    from: &[DataType],
+    from: &[&DataType],
     xact_snapshot: bool,
     ctx: &ExecCtx,
 ) -> Result<bool> {
     let cat = ctx.catalog();
     // The values of the referenced columns' types that are equal to these, so that keys encode
     // alike: with none, no row has the key (5000000000 in a smallint, 10:00 in a date).
-    let types: Vec<DataType> = cols.iter().map(|c| parent.columns[*c].ty.clone()).collect();
-    let mut keys = Vec::with_capacity(vals.len());
+    let types = column_types(parent, cols);
+    let mut keys = smallvec::SmallVec::<[Value; 4]>::new();
     for ((v, f), t) in vals.iter().zip(from).zip(&types) {
         match referenced_value(v, f, t, ctx)? {
             Some(k) => keys.push(k),
@@ -2688,12 +2846,17 @@ fn find_parent(
             if ctx.txn.borrow().get(dkey)?.is_none() {
                 return Ok(false);
             }
-            return match super::scan::lock_row_mode(parent, dkey, RowLockMode::KeyShare, Wait::Block, Xltw::Lock, ctx) {
+            // (The check is a command of its own in 18.6, after the statement and the actions of its other keys: a
+            // row an action wrote just now, of a table that references itself, is there for it. `later`: false.)
+            return match super::scan::lock_row_with(parent, dkey, RowLockMode::KeyShare, Wait::Block, Xltw::Lock, false, ctx) {
                 Ok(Locked::Same) => {
                     super::sizing::row_locked(parent, dkey, RowLockMode::KeyShare, ctx)?;
                     Ok(true)
                 }
-                Ok(_) => Ok(false),
+                // (Not over a transaction's snapshot: what another one did since is the error below.)
+                Ok(Locked::Gone | Locked::Skipped | Locked::Later | Locked::Newer(_)) => {
+                    Err(crate::error::internal("a referenced row changed under the transaction's snapshot"))
+                }
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => Err(Error::new(
                     code::SERIALIZATION_FAILURE,
                     "could not serialize access due to concurrent update",
@@ -2701,60 +2864,10 @@ fn find_parent(
                 Err(e) => Err(e),
             };
         }
-        // (The version the latest snapshot sees, before any wait.)
-        let seen = ctx.txn.borrow().get_latest(dkey)?.map(|(ts, _)| ts);
-        let xact_ctx = super::scan::xltw_context(Xltw::Lock, &parent.name, dkey, ctx);
-        let got = ctx
-            .txn
-            .borrow_mut()
-            .lock_row(parent.oid, dkey, RowLockMode::KeyShare, WaitPolicy::Block, &|| {
-                parent.name.clone()
-            }, &xact_ctx)?;
-        if !got {
-            return Ok(false);
-        }
-        let present = matches!(ctx.txn.borrow().get_latest(dkey)?, Some((_, Some(_))));
-        if present {
-            super::sizing::row_locked(parent, dkey, RowLockMode::KeyShare, ctx)?;
-        }
-        let txn = ctx.txn.borrow();
-        let latest = txn.get_latest(dkey)?;
-        let key_matches = |bytes: &[u8]| -> Result<bool> {
-            if nondet {
-                return Ok(true);
-            }
-            let row = decode_table_row(parent, bytes)?;
-            Ok(cols
-                .iter()
-                .zip(&vals)
-                .all(|(c, v)| row.get(*c).is_some_and(|r| ri_equal(None, &parent.columns[*c].ty, r, v))))
+        let has_key = |row: &Row| {
+            Ok(nondet || cols.iter().zip(&vals).all(|(c, v)| row.get(*c).is_some_and(|r| ri_equal(None, &parent.columns[*c].ty, r, v))))
         };
-        // REPEATABLE READ (a partitioned referenced table, read over the latest snapshot):
-        // a row deleted, or its key changed, by the transaction the lock waited for is
-        // ExecLockRows's serialization failure, not a missing row.
-        if txn.isolation.txn_snapshot() && latest.as_ref().map(|(ts, _)| *ts) != seen {
-            let gone = match &latest {
-                Some((_, Some(b))) => !key_matches(b)?,
-                _ => true,
-            };
-            if gone {
-                return Err(Error::new(
-                    code::SERIALIZATION_FAILURE,
-                    "could not serialize access due to concurrent update",
-                ));
-            }
-        }
-        match latest {
-            // Moved to another partition by the update it waited for: heap_lock_tuple's
-            // error (EvalPlanQual can't follow it).
-            Some((ts, None)) if txn.moved_at(dkey, ts) => Err(Error::new(
-                code::SERIALIZATION_FAILURE,
-                super::scan::MOVED_TO_PARTITION,
-            )),
-            // The newest version, rechecked against the key (EvalPlanQual).
-            Some((_, Some(bytes))) => key_matches(&bytes),
-            _ => Ok(false),
-        }
+        Ok(share_row(parent, dkey, has_key, ctx)?.is_some())
     };
     // Keys under a nondeterministic collation match more than their bytes: scan.
     if nondet {
@@ -2819,8 +2932,9 @@ fn find_parent(
     Ok(false)
 }
 
-fn column_types(t: &Table, cols: &[usize]) -> Vec<DataType> {
-    cols.iter().map(|c| t.columns[*c].ty.clone()).collect()
+/// The types of `cols` (for each row a foreign key is checked for: not copied).
+fn column_types<'t>(t: &'t Table, cols: &[usize]) -> smallvec::SmallVec<[&'t DataType; 4]> {
+    cols.iter().map(|c| &t.columns[*c].ty).collect()
 }
 
 /// `v` cast to `to`, as an implicit or assignment cast does it; None where `to` has no such value.
@@ -2919,16 +3033,11 @@ fn ri_colls(
     ctx: &ExecCtx,
 ) -> Option<Vec<Option<Arc<crate::types::collation::Collation>>>> {
     let cat = ctx.catalog();
-    if cat.collations.values().all(|d| d.deterministic) {
+    let own = |c: &usize| t.columns.get(*c).is_some_and(|c| c.ty.own_order());
+    if cat.collations.values().all(|d| d.deterministic) && !cols.iter().any(own) {
         return None;
     }
-    let v: Vec<_> = cols
-        .iter()
-        .map(|c| {
-            let name = t.columns.get(*c)?.collation.clone()?;
-            crate::types::collation::by_name(&cat, &name).filter(|k| !k.deterministic)
-        })
-        .collect();
+    let v: Vec<_> = cols.iter().map(|c| crate::types::collation::equality(&cat, t.columns.get(*c)?)).collect();
     v.iter().any(Option::is_some).then_some(v)
 }
 
@@ -2954,24 +3063,16 @@ fn scan_matching(
     t: &Table,
     cols: &[usize],
     vals: &[Value],
-    from: &[DataType],
+    from: &[&DataType],
     ctx: &ExecCtx,
     first_only: bool,
 ) -> Result<Vec<(Vec<u8>, Row)>> {
     let cat = ctx.catalog();
     let mut out = Vec::new();
     let nondet = ri_colls(t, cols, ctx);
-    let matches = |row: &Row| -> Result<bool> {
-        for (i, (c, v)) in cols.iter().zip(vals).enumerate() {
-            let coll = nondet.as_ref().and_then(|n| n[i].as_deref());
-            if !keys_equal(coll, &from[i], v, &t.columns[*c].ty, &row[*c], ctx)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
+    let matches = |row: &Row| has_key_under(nondet.as_deref(), t, cols, vals, from, row, ctx);
     // The key as `t`'s columns hold it, for an index on them (None: no index finds it).
-    let mut key = Some(Vec::with_capacity(vals.len()));
+    let mut key = Some(smallvec::SmallVec::<[Value; 4]>::new());
     for ((v, f), c) in vals.iter().zip(from).zip(cols) {
         match referencing(v, f, &t.columns[*c].ty, ctx)? {
             Referencing::Key(v) => {
@@ -3123,7 +3224,16 @@ fn fk_parent_action(
         }
         let query = |cat: &crate::catalog::Catalog| ri_query(cat, t, child, columns, ref_columns, action, true, &[]);
         let _owner = ri::as_owner(Asked(con.oid, Query::Referenced), child, columns, Does::Lock, query, ctx)?;
-        Ok(!scan_tree(child, columns, &oldvals, &from, ctx, true)?.is_empty())
+        // (Mostly the first row found is the answer. One that another transaction was taking away references the key
+        // no longer once its lock is held: then the next, if there is one.)
+        while let Some((leaf, lcols, rows)) = scan_tree(child, columns, &oldvals, &from, ctx, true)?.pop() {
+            for (dkey, _) in rows {
+                if share_row(&leaf, &dkey, |row| has_key(&leaf, &lcols, &oldvals, &from, row, ctx), ctx)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     };
     if matches!(action, FkAction::NoAction | FkAction::Restrict) {
         if !referenced(child, action)? {
@@ -3162,7 +3272,9 @@ fn fk_parent_action(
     // The query runs (its statement triggers fire) even when no row references the key.
     ctx.sess.framed(
         query(&cat),
-        |_| {
+        |_| ctx.as_command(|| {
+            // (RI_FKey_cascade_del and the like are triggers: the child's run one level below.)
+            let _depth = crate::plpgsql::TriggerDepth::enter();
             // The referential action runs like its own DELETE / UPDATE on the child, so the
             // child's triggers fire around it: its BEFORE STATEMENT ones once per statement, its
             // AFTER ones queued after the events queued so far (the query runs without firing
@@ -3216,16 +3328,25 @@ fn fk_parent_action(
                     Vec::new()
                 };
                 let mut queue = Vec::new();
-                let oper = if ev == tt::UPDATE { Xltw::Update } else { Xltw::Delete };
-                for (dkey, crow) in children {
-                    if let Locked::Skip = lock_row(&leaf, &dkey, RowMark::Update, Wait::Block, oper, ctx)?
-                    {
+                let (oper, mark) = match ev {
+                    tt::UPDATE => (Xltw::Update, RowMark::NoKeyUpdate),
+                    _ => (Xltw::Delete, RowMark::Update),
+                };
+                let before = trigger::any(&rules.triggers, true, true, ev, ctx);
+                // (A row that a trigger run for an earlier one changed, or its own BEFORE trigger.)
+                let untouched = |dkey: &[u8], what: &str| match self_modified(dkey, ctx) {
+                    SelfModified::No => Ok(true),
+                    SelfModified::ByThis => Ok(false),
+                    SelfModified::ByLater => Err(triggered_change(what)),
+                };
+                for (dkey, read) in children {
+                    if !untouched(&dkey, if ev == tt::UPDATE || before { "updated" } else { "deleted" })? {
                         continue;
                     }
+                    let still = |row: &Row| has_key(&leaf, columns, &oldvals, &from, row, ctx);
+                    let Some(crow) = lock_current(&leaf, &dkey, read, mark, oper, still, ctx)? else { continue };
                     if ev == tt::DELETE {
-                        if trigger::any(&rules.triggers, true, true, tt::DELETE, ctx)
-                            && !trigger::before_delete(&rules.triggers, &leaf, &crow, ctx)?
-                        {
+                        if before && (!trigger::before_delete(&rules.triggers, &leaf, &crow, ctx)? || !untouched(&dkey, "deleted")?) {
                             continue;
                         }
                         delete_row(&leaf, &rules.indexes, &dkey, &crow, ctx)?;
@@ -3252,7 +3373,7 @@ fn fk_parent_action(
                             _ => Value::Null,
                         };
                     }
-                    if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
+                    if before {
                         match trigger::before_row(
                             &rules.triggers,
                             &leaf,
@@ -3265,6 +3386,14 @@ fn fk_parent_action(
                             Some(r) => nrow = r,
                             None => continue,
                         }
+                        if !untouched(&dkey, "updated")? {
+                            continue;
+                        }
+                    }
+                    let keys = ctx.with_catalog(|cat| super::scan::any_key_column(&leaf, cat, |i| crow.get(i) != nrow.get(i)));
+                    super::sizing::note_update_keys(keys);
+                    if keys {
+                        super::scan::lock_row_key(&leaf, &dkey, ctx)?;
                     }
                     if let Some(routing) = &routing {
                         for (i, g) in rules.generated.iter().enumerate() {
@@ -3309,7 +3438,7 @@ fn fk_parent_action(
                 )?;
             }
             Ok(())
-        },
+        }),
     )?;
     drop(owner);
     // SET DEFAULT may have set a row back to the very key that went: ri_set then runs the
@@ -3440,6 +3569,13 @@ fn ri_casts(pk: &crate::catalog::Column, fk: &crate::catalog::Column) -> (String
         T::Text | T::Varchar(_) | T::Name => 4,
         t => t.oid(),
     };
+    // (The usual key: its operator is of its types. The text is made for every row, an error or not.)
+    let plain = |c: &crate::catalog::Column| {
+        c.domain.is_none() && !matches!(c.ty, T::Varchar(_) | T::Cidr | T::Enum(..) | T::Array(_) | T::Range(_) | T::Multirange(_) | T::Row(_))
+    };
+    if plain(pk) && plain(fk) && family(&pk.ty) == family(&fk.ty) {
+        return (String::new(), String::new());
+    }
     // (The type the operator class is declared for.)
     let operand = |t: &T| match t {
         T::Varchar(_) => "text".to_string(),
@@ -3709,6 +3845,7 @@ pub fn update_row_rls(
         check_partition(rules, &new, ctx)?;
     }
     check_row_rls(rules, rls, &new, ctx)?;
+    refuse_unbuilt(rules, Some(old), &new, ctx)?;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
     }
@@ -4016,6 +4153,7 @@ fn prepare_insert(
         }
     }
     check_row_except(rules, rls, &row, if checked { target } else { &[] }, ctx)?;
+    refuse_unbuilt(rules, None, &row, ctx)?;
     // (ExecInsert checks a foreign partition's row by its server only.)
     if t.foreign.is_none() {
         check_partition(rules, &row, ctx)?;
@@ -4742,6 +4880,7 @@ pub(crate) fn copies_stored(t: &Table, rules: &TableRules, target: &[usize], ctx
     t.has_rowid()
         && !t.temporary
         && rules.indexes.is_empty()
+        && rules.unbuilt.is_empty()
         && rules.triggers.is_empty()
         && rules.checks.is_empty()
         && rules.domain_checks.iter().all(Option::is_none)
@@ -5688,6 +5827,7 @@ impl InsertNode {
         // ExecConstraints does in CopyFrom: the buffer's rows before it never go in.)
         let (row, checked) = new_row_checked(rules, &plan.target, src, Given::of(plan), ctx)?;
         check_row_except(rules, RowRls::of(&[]), &row, if checked { &plan.target } else { &[] }, ctx)?;
+        refuse_unbuilt(rules, None, &row, ctx)?;
         // Opening the sink assigns the XID. Defaults and CHECKs on the
         // first row can still see an unassigned XID until the write.
         if let Some(sink) = open {
@@ -6583,6 +6723,8 @@ pub(super) fn move_row(
         ));
     };
     let me = &*leaf_of(routing, mi, ctx);
+    // (It is a DELETE there, whatever columns change: heap_delete's lock.)
+    super::scan::lock_row_key(t, dkey, ctx)?;
     // (The RLS UPDATE check, `rls` over this partition's row, and the views' check options look at the
     // row as the destination partition's BEFORE INSERT triggers leave it.)
     // ExecCrossPartitionUpdateForeignKey: a foreign key of its own pointing at an ancestor
@@ -6890,7 +7032,8 @@ impl Node for UpdateNode {
             // (A later command's write was looked for just now: nothing ran since.)
             let mode = super::scan::lock_mode(RowMark::NoKeyUpdate);
             let old: Row = match super::scan::lock_row_with(&t, &dkey, mode, Wait::Block, Xltw::Update, false, ctx)? {
-                Locked::Skip => continue,
+                Locked::Gone | Locked::Skipped => continue,
+                Locked::Later => return Err(triggered_change("updated")),
                 Locked::Same => match map {
                     Some(map) => member_row(&t, map, &src, &dkey, ctx)?,
                     None => src[..n].to_vec(),
@@ -6951,7 +7094,7 @@ impl Node for UpdateNode {
             // (What the heap model's xmax for it says: HEAP_KEYS_UPDATED.)
             super::sizing::note_update_keys(keys);
             if keys {
-                lock_row_mode(&t, &dkey, RowLockMode::Update, Wait::Block, Xltw::Update, ctx)?;
+                super::scan::lock_row_key(&t, &dkey, ctx)?;
             }
             // A row leaving its partition moves through the partitioned table updated. (Not
             // a foreign partition's: the remote server updates it in place, ExecForeignUpdate.)
@@ -7814,7 +7957,8 @@ impl DeleteNode {
                     break;
                 };
                 match locked {
-                    Locked::Skip => {}
+                    Locked::Gone | Locked::Skipped => {}
+                    Locked::Later => return Err(triggered_change("deleted")),
                     Locked::Same => {
                         gone.push(i);
                         compact.push(placed.get(i - from).copied().filter(|_| i < upto));
@@ -8002,7 +8146,8 @@ impl DeleteNode {
         }
         let mode = super::scan::lock_mode(RowMark::Update);
         let old: Row = match super::scan::lock_row_with(&t, &dkey, mode, Wait::Block, Xltw::Delete, !self.defer_entries, ctx)? {
-            Locked::Skip => return Ok(None),
+            Locked::Gone | Locked::Skipped => return Ok(None),
+            Locked::Later => return Err(triggered_change("deleted")),
             Locked::Same => match map {
                 Some(map) => member_row(&t, map, &src, &dkey, ctx)?,
                 None => src[..n].to_vec(),

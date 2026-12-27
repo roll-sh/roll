@@ -207,6 +207,116 @@ async fn patch_settings_live_and_errors() {
     }
 }
 
+/// Holds a database that's being loaded where it is: the node asks its fleet for the database
+/// after it has read the settings and before it opens it.
+#[derive(Default)]
+struct Hold {
+    on: std::sync::atomic::AtomicBool,
+    loading: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+struct Stays;
+
+impl nosql_server::Residence for Stays {
+    fn ending(&self) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+impl nosql_server::Fleet for Hold {
+    fn locate<'a>(&'a self, _: &'a str) -> futures::future::BoxFuture<'a, nosql_server::Located> {
+        Box::pin(async move {
+            if self.on.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.loading.notify_one();
+                self.go.notified().await;
+            }
+            nosql_server::Located::Here(Box::new(Stays))
+        })
+    }
+
+    fn hand_over(
+        &self,
+        _: String,
+        _: String,
+        _: Box<dyn nosql_server::conn::Io>,
+        _: std::net::SocketAddr,
+        _: Option<String>,
+        _: bytes::Bytes,
+        _: usize,
+    ) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// What's changed while clients wake the database holds from the first answer they get, through CQL
+/// and through the HTTP API, also when whoever changed it has hung up; and after its next sleep.
+#[tokio::test]
+async fn a_change_during_a_load_holds_from_the_first_answer() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let e = Arc::new(env().await);
+    let db = e.post("/v1/nosql/databases", json!({"name": "a"})).await;
+    let id = id(&db);
+    let path = format!("/v1/nosql/databases/{id}");
+    let c = e.connect(&db).await;
+    keyspace(&c, "ks").await;
+    exec(&c, "INSERT INTO ks.t (k, v) VALUES (1, 'secret')").await;
+    drop(c);
+    let hold = Arc::new(Hold::default());
+    e.control.node.set_fleet(hold.clone());
+    let read = || async { e.post(&format!("{path}/cql"), json!({"query": "SELECT v FROM ks.t WHERE k = 1"})).await["rows"].to_string() };
+    let write = || async { e.post(&format!("{path}/cql"), json!({"query": "INSERT INTO ks.t (k, v) VALUES (2, 'x')"})).await["error"].to_string() };
+
+    // Hidden and read-only, the same with nobody left to be answered, and both taken off again.
+    for (on, hangs_up, threshold) in [(true, false, 7), (true, true, 8), (false, false, 9)] {
+        let (masking, was) = (json!({"ks.t.v": "mask_inner(1, 0)"}), json!({}));
+        let (to, from) = if on { (masking, was) } else { (was, masking) };
+        e.patch(&path, json!({"masking": from, "read_only": !on})).await;
+        e.control.node.evict(&id).await.unwrap();
+        hold.on.store(true, Ordering::SeqCst);
+        let (e2, path2) = (e.clone(), path.clone());
+        let http = tokio::spawn(async move { e2.post(&format!("{path2}/cql"), json!({"query": "SELECT v FROM ks.t WHERE k = 1"})).await });
+        hold.loading.notified().await;
+        let (e2, db2) = (e.clone(), db.clone());
+        let cql = tokio::spawn(async move { texts(&e2.connect(&db2).await, "SELECT v FROM ks.t WHERE k = 1").await });
+
+        let (e2, id2) = (e.clone(), id.clone());
+        let change = json!({"masking": to, "read_only": on, "settings": {"tombstone_warn_threshold": threshold}});
+        let change = tokio::spawn(async move { e2.control.update(&id2, serde_json::from_value(change).unwrap()).await.unwrap() });
+        while e.control.get(&id).unwrap().read_only != on {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if hangs_up {
+            change.abort();
+        }
+        hold.go.notify_one();
+
+        let shown = if on { "s*****" } else { "secret" };
+        let rows = http.await.unwrap()["rows"].to_string();
+        assert!(rows.contains(shown) && (!on || !rows.contains("secret")), "over HTTP: {rows}");
+        assert_eq!(cql.await.unwrap(), [shown], "over CQL");
+        assert_eq!(write().await.contains("read-only"), on);
+        if !hangs_up {
+            change.await.unwrap();
+        }
+        // Once it's answered; with nobody there to be answered, a moment later.
+        let set = || e.control.node.get_loaded(&id).unwrap().db.settings().tombstone_warn_threshold;
+        for _ in 0..500 {
+            if !hangs_up || set() == threshold {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(set(), threshold);
+
+        e.control.node.evict(&id).await.unwrap();
+        assert!(read().await.contains(shown), "after a sleep");
+        assert_eq!(write().await.contains("read-only"), on, "after a sleep");
+    }
+}
+
 #[tokio::test]
 async fn console_schema_activity_usage() {
     let e = env().await;

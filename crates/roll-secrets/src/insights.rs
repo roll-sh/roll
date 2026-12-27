@@ -92,7 +92,7 @@ impl Secrets {
         }
         let entries = self.view(project, slug, &path, caller, false, Action::Read)?;
         // Open leaks in this folder nobody dismissed (a dismissal holds for the value that leaked).
-        let leaks: HashMap<String, crate::leak_alerts::Leak> = self.db.read(|c| {
+        let open: Vec<crate::leak_alerts::Open> = self.db.read(|c| {
             let dismissed = crate::dismissals::of(c, project)?;
             let leaked = crate::health::Issue::Leaked.as_str();
             Ok::<_, crate::Error>(
@@ -100,10 +100,14 @@ impl Secrets {
                     .into_iter()
                     .filter(|a| a.env_id == env.id && a.path == path)
                     .filter(|a| dismissed.get(&(leaked.clone(), slug.to_string(), a.path.clone(), a.key.clone())).is_none_or(|(mark, _)| *mark != a.mark))
-                    .map(|a| (a.key, a.leak))
                     .collect(),
             )
         })?;
+        let mut leaks: HashMap<String, crate::leak_alerts::Leak> = HashMap::new();
+        for mut a in open {
+            a.leak.rotatable &= !self.went_elsewhere(project, &a.mark)?;
+            leaks.insert(a.key, a.leak);
+        }
         // Newest first: the first row naming a key is its last read.
         let rows: Vec<(i64, String, String)> = self.db.read(|c| {
             c.query(

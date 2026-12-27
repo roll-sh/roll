@@ -50,14 +50,27 @@ fn length_of(x: &Value) -> Value {
 }
 
 fn cut_key(k: &str) -> String {
-    if k.len() <= MAX_KEY {
-        return k.to_string();
+    cut(k, MAX_KEY)
+}
+
+fn cut(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
     }
-    let mut end = MAX_KEY;
-    while !k.is_char_boundary(end) {
+    let mut end = max;
+    while !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &k[..end])
+    format!("{}…", &s[..end])
+}
+
+/// A name of the row's own product ([`Row::names_own`]) is kept to this many bytes: more than any
+/// that exists has.
+const MAX_NAMED: usize = 200;
+
+/// What a request is about, as the log keeps it: a name a body gave can be as long as the body.
+pub(crate) fn resource(row: Option<&Row>, r: String) -> String {
+    if r.len() > MAX_NAMED && row.is_some_and(Row::names_own) { cut(&r, MAX_NAMED) } else { r }
 }
 
 fn length_of_value(x: &Value) -> Value {
@@ -125,6 +138,45 @@ pub fn outward(method: &str, route: &str, path: &str, args: &mut Value) {
     if !found.row.redacts_body.is_empty() {
         *args = value_hiding(args, found.row.product, found.row.redacts_body);
     }
+}
+
+/// Whether arguments as they leave roll ([`outward`]) say less than the request does: a length,
+/// `[redacted]`, something cut, a list or an object that may have lost its end ([`MAX_ITEMS`]), or a
+/// body that isn't JSON (its size alone).
+pub(crate) fn is_partial(v: &Value) -> bool {
+    let size = v.as_object().is_some_and(|o| o.len() == 1 && o.get("bytes").is_some_and(Value::is_number));
+    size || lost(v)
+}
+
+fn lost(v: &Value) -> bool {
+    let cut = |s: &str| s.contains('…') || s == REDACTED || s.starts_with("[redacted, ");
+    match v {
+        Value::String(s) => cut(s) || s.contains(":redacted@"),
+        Value::Array(a) => a.len() >= MAX_ITEMS || a.iter().any(lost),
+        Value::Object(o) => o.len() >= MAX_ITEMS || o.iter().any(|(k, x)| cut(k) || lost(x)),
+        _ => false,
+    }
+}
+
+/// What a chat card has room for of a request's arguments, as Slack counts them.
+const CARD_ARGS: usize = 1500;
+
+/// What it has room for of the request in all: Slack and Discord cut its detail at 3000. The rest is
+/// for the link and who approved so far.
+const CARD_ALL: usize = 2400;
+
+/// Whether arguments fit on a card whole, beside the `rest` it shows of the request: Slack writes `&`,
+/// `<`, `>` and a backtick longer.
+pub(crate) fn fits_a_card(v: &Value, rest: &[&str]) -> bool {
+    let room = |s: &str| s.chars().map(|c| if matches!(c, '&' | '<' | '>' | '`') { 5 } else { 1 }).sum::<usize>();
+    let args = room(&serde_json::to_string_pretty(v).unwrap_or_default());
+    args <= CARD_ARGS && args + rest.iter().map(|s| room(s)).sum::<usize>() <= CARD_ALL
+}
+
+/// Whether a request's path holds names only, so a card can show it: no value a caller put in it.
+pub(crate) fn path_of_names(path: &str) -> bool {
+    let name = |p: &str| p.len() <= 128 && p.contains(|c: char| c.is_ascii_alphabetic()) && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'$')) && roll_auth::credentials::kind_in(p).is_none();
+    path.split('/').all(|p| p.is_empty() || name(p) || p.len() < 10 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// One line for the person deciding: "delete postgres prj_x (DELETE /v1/projects/{id}, tool postgres_delete_project)".

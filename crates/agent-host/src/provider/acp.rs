@@ -287,7 +287,12 @@ impl Provider for Acp {
     }
 
     async fn start(&self, cfg: SessionConfig) -> anyhow::Result<(Box<dyn Session>, mpsc::Receiver<ProviderEvent>)> {
-        let (rpc, inbound, process) = self.spawn(&cfg.env, Some(&cfg.cwd))?;
+        let mut env = cfg.env.clone();
+        if cfg.no_memory {
+            // Grok's switch (its settings reference: it goes over the config file's).
+            env.push(("GROK_MEMORY".into(), "0".into()));
+        }
+        let (rpc, inbound, process) = self.spawn(&env, Some(&cfg.cwd))?;
         let opened = tokio::time::timeout(START_TIMEOUT, session::open(rpc, process, inbound, &cfg, self.flavor())).await;
         let result = match opened {
             Ok(Ok((session, events))) => Ok((Box::new(session) as Box<dyn Session>, events)),
