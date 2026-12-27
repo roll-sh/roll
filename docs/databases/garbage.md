@@ -9,6 +9,10 @@ else is collected as usual.
 A log whose node is gone keeps a small object or a few (fences) for thirty days after everything else in it
 went. That is meant to be: the node may only be suspended, and has to find them when it wakes up.
 
+**A machine that was suspended for more than a day should get its time before roll goes on there**, or be
+started anew. If both its clocks are wrong and it was just writing a database's manifest, that database can
+lose commits, acknowledged ones too (the crate's documentation, "One case rests on the clocks alone").
+
 ## How you hear of it
 
 - An error in the log of the node that did it, once for each and pass: `garbage of roll sqlite or
