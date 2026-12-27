@@ -340,6 +340,19 @@ async fn parameters_as_drivers_send_them() {
     assert_eq!(c.exec_first::<i64, _, _>("SELECT ? = ?", ("É", "é")).await.unwrap(), Some(0));
     c.query_drop("SET collation_connection = latin1_swedish_ci").await.unwrap();
     assert_eq!(c.exec_first::<(String, i64), _, _>("SELECT HEX(?), CHAR_LENGTH(?)", ("é", "é")).await.unwrap(), Some(("E9".into(), 1)));
+    c.query_drop("SET NAMES utf8mb4").await.unwrap();
+    c.exec_drop("CREATE TABLE made SELECT id, ? w FROM t WHERE id = ? OR s = ?", ("abc", 2.0, "x")).await.unwrap();
+    assert_eq!(c.query::<(i64, String), _>("SELECT * FROM made ORDER BY id").await.unwrap(), [(2, "abc".into()), (3, "abc".into())]);
+    // A client that counts the rows it found is told of one that was as it is to be.
+    let same = "INSERT INTO t VALUES (?, 'x') ON DUPLICATE KEY UPDATE s = 'x'";
+    c.exec_drop(same, (3,)).await.unwrap();
+    assert_eq!(c.affected_rows(), 0);
+    let mut found = mysql_async::Conn::new(mysql_async::OptsBuilder::from_opts(mysql_async::Opts::from_url(&url).unwrap()).tcp_port(n.port).prefer_socket(false).client_found_rows(true)).await.unwrap();
+    for (id, told) in [(3, 1), (4, 2), (40, 1)] {
+        found.exec_drop(same, (id,)).await.unwrap();
+        assert_eq!(found.affected_rows(), told, "{id}");
+    }
+    c.query_drop("DELETE FROM t WHERE id = 40").await.unwrap();
     // Not a number equals no row, by an index or without one.
     assert_eq!(c.exec::<i64, _, _>("SELECT id FROM t WHERE id = ? OR id IN (?, 3) OR id + 0 = ?", (f64::NAN, f64::NAN, f64::NAN)).await.unwrap(), [3]);
 }
