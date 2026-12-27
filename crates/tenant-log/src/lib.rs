@@ -580,6 +580,20 @@ impl Log {
         Ok((w.0, w.1))
     }
 
+    /// What [`Log::stored_bytes`] would say of its own making with a history of each of `retentions`, once the rest of it
+    /// is gone ([`Log::set_retention`]). One GET.
+    pub async fn weigh(&self, id: &str, retentions: &[Duration]) -> Result<Vec<u64>> {
+        let m = manifest::read(self.objects(), id).await?.0;
+        let now = now_ms();
+        let with = |r: &Duration| {
+            let mut m = m.clone();
+            m.retention_ms = r.as_millis() as i64;
+            m.trim(now);
+            Ok(m.weight(id)?.0)
+        };
+        retentions.iter().map(with).collect()
+    }
+
     /// Its objects go with a later [`Log::collect_garbage`], those a branch needs stay. Ok also if there is
     /// no such tenant, or it is deleted already: then nothing that was asked for before and arrives late
     /// can make it either, for a quarantine.

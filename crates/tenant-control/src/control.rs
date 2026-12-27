@@ -201,7 +201,13 @@ impl Control {
             return *yes;
         }
         let ask = || Ok::<_, Error>(match self.allowance(For::Account(account))? {
-            Some(a) => a.may_grow(self.catalog.held(account)?),
+            Some(a) => {
+                let held = self.catalog.held(account)?;
+                if a.crowded(held) {
+                    self.catalog.crowd(account)?;
+                }
+                a.may_grow(held)
+            }
             None => true,
         });
         let yes = ask().unwrap_or_else(|e| {
@@ -320,6 +326,7 @@ impl Control {
             last_used_ms: None,
             deleted_ms: None,
             purge_ms: None,
+            history_ms: None,
         }
     }
 
@@ -421,14 +428,16 @@ impl Control {
         d.history_days = s.history_days.unwrap_or(d.history_days);
         d.protected = s.protected.unwrap_or(d.protected);
         self.check(&d)?;
+        // (No longer than its account has room for.)
+        let kept = |d: &Database| history(d.history_days).min(Duration::from_millis(d.history_ms.unwrap_or(i64::MAX) as u64));
         if d.history_days != old.history_days {
-            self.log.set_retention(&d.tenant, history(d.history_days)).await?;
+            self.log.set_retention(&d.tenant, kept(&d)).await?;
         }
         self.catalog.update(&d)?;
         // A restore may have put its data elsewhere meanwhile, with the history it had.
         let now = self.catalog.live(id)?;
         if now.tenant != d.tenant {
-            self.log.set_retention(&now.tenant, history(d.history_days)).await?;
+            self.log.set_retention(&now.tenant, kept(&now)).await?;
         }
         Ok(d)
     }
@@ -486,6 +495,7 @@ impl Control {
                 break;
             }
         }
+        self.shorten().await?;
         if self.catalog.garbage_due()? {
             let began = code_sql::now_ms();
             let done = self.log.collect_garbage().await;
@@ -499,6 +509,7 @@ impl Control {
             // (If it can't be written, the collection isn't over, and is done again in an hour.)
             self.catalog.keep(&c.kept)?;
             self.catalog.collected(began, c.next_ms, c.held.is_empty())?;
+            self.weigh_shortened().await?;
             tracing::info!(product = self.product().name, objects = c.gone, held = c.held.len(), "garbage collected");
             return Ok(c.kept);
         }

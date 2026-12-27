@@ -17,6 +17,7 @@ mod catalog;
 mod cluster;
 mod control;
 mod error;
+mod history;
 mod limits;
 pub mod sql;
 mod usage;
