@@ -629,10 +629,10 @@ impl Catalog {
 
     /// The schema a qualified name's schema part names (None: unqualified), and the bare
     /// name; `missing` says the schema doesn't exist.
-    fn split_name<'n>(&self, parts: &'n [String]) -> Result<(Option<Option<u32>>, &'n str)> {
+    fn split_name<'n>(&self, parts: &'n [String], path: &super::names::SearchPath) -> Result<(Option<Option<u32>>, &'n str)> {
         match parts {
             [n] => Ok((None, n.as_str())),
-            [s, n] | [_, s, n] => Ok((Some(self.schema_by_name(s).map(|x| x.oid)), n.as_str())),
+            [s, n] | [_, s, n] => Ok((Some(path.namespace(self, s)?), n.as_str())),
             _ => Err(Error::new(
                 code::SYNTAX_ERROR,
                 format!(
@@ -650,9 +650,9 @@ impl Catalog {
         &self,
         am: u32,
         parts: &[String],
-        search_path: &[String],
+        search_path: &super::names::SearchPath,
     ) -> Result<Option<FamilyInfo>> {
-        let (schema, name) = self.split_name(parts)?;
+        let (schema, name) = self.split_name(parts, search_path)?;
         let all = self.opfamilies_all();
         let find = |s: u32| {
             all.iter()
@@ -677,9 +677,9 @@ impl Catalog {
         &self,
         am: u32,
         parts: &[String],
-        search_path: &[String],
+        search_path: &super::names::SearchPath,
     ) -> Result<Option<ClassInfo>> {
-        let (schema, name) = self.split_name(parts)?;
+        let (schema, name) = self.split_name(parts, search_path)?;
         let all = self.opclasses_all();
         let find = |s: u32| {
             all.iter()
@@ -811,6 +811,41 @@ impl Catalog {
         self.functions.contains_key(&m.object).then_some(m.object)
     }
 
+    /// The comparison function (FUNCTION 1 for its input type) of made btree operator class `class`, when it is
+    /// a made one in a language of users: values it finds equal needn't have the same index key. (An extension's in C
+    /// is its type's order, or has keys of its own; one that names an internal function, as isn's do, is Postgres's.)
+    pub fn made_order(&self, class: u32) -> Option<u32> {
+        let c = self.opclasses.get(&class).filter(|c| c.method == 403)?;
+        let m = self.opmembers.values().find(|m| {
+            m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype
+        })?;
+        self.functions.get(&m.object).filter(|f| !matches!(f.language.as_str(), "c" | "internal")).map(|_| m.object)
+    }
+
+    /// `made_order` of an index column of type `ty`. (A key made before its class was written down, on a type
+    /// without a class of its own, has the type's default one.)
+    pub fn index_made_order(&self, c: &super::IndexColumn, ty: &crate::types::DataType) -> Option<u32> {
+        match c.opclass {
+            _ if self.opclasses.is_empty() => None,
+            0 if super::system::default_opclass(403, ty) == 0 => self.made_order(self.default_opclass(403, ty)),
+            class => self.made_order(class),
+        }
+    }
+
+    /// Table `table`'s unique indexes by a made operator class, whose writers' entries others look for by its function.
+    /// (Of an expression without a class: perhaps by its type's made default one.)
+    pub fn class_unique_indexes(&self, table: u32) -> impl Iterator<Item = u32> + '_ {
+        let t = self.tables.get(&table);
+        let by_class = move |ix: &super::Index| {
+            (ix.unique || ix.primary)
+                && ix.columns.iter().any(|c| match (&c.key, t) {
+                    (super::IndexKey::Column(i), Some(t)) => t.columns.get(*i).is_some_and(|x| self.index_made_order(c, &x.ty).is_some()),
+                    _ => c.opclass == 0 || self.made_order(c.opclass).is_some(),
+                })
+        };
+        t.into_iter().flat_map(|t| t.indexes.iter().chain(&t.pkey_index)).filter_map(|o| self.indexes.get(o)).filter(move |ix| by_class(ix)).map(|ix| ix.oid)
+    }
+
     /// The hash support function (FUNCTION 2 for the class's input type) of hash partition
     /// key column `k` when its operator class is a made one: a made or a built-in function.
     pub fn hash_support_oid(&self, t: &super::Table, k: usize) -> Option<u32> {
@@ -877,8 +912,8 @@ impl Catalog {
     }
 
     /// FindConversionByName.
-    pub fn find_conversion(&self, parts: &[String], search_path: &[String]) -> Result<Option<Conversion>> {
-        let (schema, name) = self.split_name(parts)?;
+    pub fn find_conversion(&self, parts: &[String], search_path: &super::names::SearchPath) -> Result<Option<Conversion>> {
+        let (schema, name) = self.split_name(parts, search_path)?;
         let all = self.conversions_all();
         let find = |s: u32| all.iter().find(|c| c.schema == s && c.name == name).cloned();
         match schema {

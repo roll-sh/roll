@@ -245,7 +245,7 @@ impl Ddl<'_, '_> {
         let parts = names(&s.funcname);
         let fname = parts.last().cloned().unwrap_or_default();
         let schema = if parts.len() > 1 {
-            Some(self.cat.schema_oid(&parts[parts.len() - 2])?)
+            Some(self.schema_to_look_in(&parts[parts.len() - 2])?)
         } else {
             None
         };
@@ -254,7 +254,7 @@ impl Ddl<'_, '_> {
             None => self
                 .search_path()
                 .iter()
-                .filter_map(|n| self.cat.schema_by_name(n).map(|s| s.oid))
+                .filter_map(|n| self.cat.schema_unchecked(n).map(|s| s.oid))
                 .collect(),
         };
         let builtin = if schema.is_none_or(|s| s == crate::catalog::PG_CATALOG_OID) {

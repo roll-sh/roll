@@ -742,6 +742,8 @@ pub struct AggEstimate {
     /// The plan's grouping reads an Incremental Sort: how many of `sorted`'s keys its input
     /// comes sorted on already (0: no such sort).
     pub incr: usize,
+    /// The plan's DISTINCT is a Unique over rows in order.
+    pub unique: bool,
     /// The node is right under a LIMIT (`note_limit_grouping`, `note_limit_distinct`): its
     /// input is read only as far as the rows the LIMIT takes need.
     pub under_limit: bool,
@@ -825,6 +827,7 @@ pub fn note_order_grouping(
         chain.push(std::sync::Arc::as_ptr(q) as usize);
         match &**q {
             Plan::Agg { sets: None, groups, .. } if !groups.is_empty() => break q,
+            Plan::Distinct { .. } => break q,
             // (A set operation too: `setop_order` reads the note.)
             Plan::SetOp { kind, all, .. } if !(*all && *kind == crate::sql::plan::SetOpKind::Union) => break q,
             Plan::Project { input, .. } | Plan::Filter { input, .. } => q = input,
@@ -953,6 +956,7 @@ pub fn note_limit_distinct(
         input_width: e.input_width as f64,
         presort: (e.input_type == "Sort").then(|| sorted.clone()),
         incr: if e.input_type == "Incremental Sort" { e.input_presorted } else { 0 },
+        unique: true,
         sorted: Some(sorted),
         under_limit: true,
         sort_tuples: Default::default(),
@@ -982,6 +986,7 @@ fn agg_estimate_of(
             if s.input_type == "Sort" { s.group_sort.clone() } else { None }
         },
         incr: if e.input_type == "Incremental Sort" { e.input_presorted } else { 0 },
+        unique: e.unique_keys.is_some(),
         under_limit: false,
         sort_tuples: Default::default(),
     }

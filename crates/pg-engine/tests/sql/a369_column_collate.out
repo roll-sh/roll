@@ -1,0 +1,195 @@
+> create role a369y_us
+-- CREATE ROLE
+
+> create schema hid
+-- CREATE SCHEMA
+
+> create collation hid.cl from "C"
+-- CREATE COLLATION
+
+> create collation public.cl2 from "C"
+-- CREATE COLLATION
+
+> create domain dt as text collate "C"
+-- CREATE DOMAIN
+
+> create function hid.f(int) returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create schema pub
+-- CREATE SCHEMA
+
+> grant all on schema pub to a369y_us
+-- GRANT
+
+> grant usage on type dt to a369y_us
+-- GRANT
+
+> set role a369y_us
+-- SET
+
+> create type pub.x as (a text collate hid.cl)
+ERROR 42501: permission denied for schema hid
+
+> create type pub.x as (a text collate nosuch)
+ERROR 42704: collation "nosuch" for encoding "UTF8" does not exist
+
+> create type pub.x as (a int collate "C")
+ERROR 42804: collations are not supported by type integer
+
+> create table pub.x (a text collate hid.cl)
+ERROR 42501: permission denied for schema hid (at 28)
+
+> create table pub.x (a text collate nosuch)
+ERROR 42704: collation "nosuch" for encoding "UTF8" does not exist (at 28)
+
+> create table pub.x (a int collate "C")
+ERROR 42804: collations are not supported by type integer (at 27)
+
+> create domain pub.x as text collate hid.cl
+ERROR 42501: permission denied for schema hid
+
+> create domain pub.x as int default nosuch(1)
+ERROR 42883: function nosuch(integer) does not exist (at 36)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> create type pub.c as (a int, z dt)
+-- CREATE TYPE
+
+> alter type pub.c add attribute h text collate public.cl2, add attribute i dt, add attribute j text
+-- ALTER TYPE
+
+> alter type pub.c add attribute k int collate "C"
+ERROR 42804: collations are not supported by type integer (at 38)
+
+> alter type pub.c add attribute k text collate hid.cl
+ERROR 42501: permission denied for schema hid (at 39)
+
+> alter type pub.c add attribute k text collate nosuch
+ERROR 42704: collation "nosuch" for encoding "UTF8" does not exist (at 39)
+
+> alter type pub.c alter attribute a type int collate "C"
+ERROR 42804: collations are not supported by type integer (at 45)
+
+> alter type pub.c alter attribute a type text collate hid.cl
+ERROR 42501: permission denied for schema hid (at 46)
+
+> alter type pub.c alter attribute a type text collate nosuch
+ERROR 42704: collation "nosuch" for encoding "UTF8" does not exist (at 46)
+
+> alter type pub.c alter attribute a type text collate public.cl2
+-- ALTER TYPE
+
+> select attname, attcollation::regcollation from pg_attribute where attrelid = 'pub.c'::regclass and attnum > 0 order by attnum
+attname:name | attcollation:4191
+a | cl2
+z | "C"
+h | cl2
+i | "C"
+j | "default"
+-- SELECT 5
+
+> alter type pub.c alter attribute a type text, alter attribute h type dt, alter attribute i type text, alter attribute j type int
+-- ALTER TYPE
+
+> select attname, attcollation::regcollation from pg_attribute where attrelid = 'pub.c'::regclass and attnum > 0 order by attnum
+attname:name | attcollation:4191
+a | "default"
+z | "C"
+h | "C"
+i | "default"
+j | -
+-- SELECT 5
+
+> create domain pub.d as int
+-- CREATE DOMAIN
+
+> alter domain pub.d set default nosuch
+ERROR 0A000: cannot use column reference in DEFAULT expression
+
+> alter domain pub.d set default 'x'
+ERROR 22P02: invalid input syntax for type integer: "x"
+
+> alter domain pub.d set default (select 1)
+ERROR 0A000: cannot use subquery in DEFAULT expression
+
+> alter domain pub.d set default true
+ERROR 42804: column "d" is of type integer but default expression is of type boolean
+HINT: You will need to rewrite or cast the expression.
+
+> alter domain pub.d set default hid.f(1)
+ERROR 42501: permission denied for schema hid
+
+> create table pub.t(a int, e text)
+-- CREATE TABLE
+
+> alter table pub.t add column b int default true
+ERROR 42804: column "b" is of type integer but default expression is of type boolean
+HINT: You will need to rewrite or cast the expression.
+
+> alter table pub.t add column b int default 'x'
+ERROR 22P02: invalid input syntax for type integer: "x"
+
+> alter table pub.t add column b int default sum(1)
+ERROR 42803: aggregate functions are not allowed in DEFAULT expressions
+
+> alter table pub.t add column b int default nosuch
+ERROR 0A000: cannot use column reference in DEFAULT expression
+
+> alter table pub.t add column b int default hid.f(1)
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t add column b int default 1 default 2
+ERROR 42601: multiple default values specified for column "b" of table "t" (at 46)
+
+> alter table pub.t add column b serial default 2
+ERROR 42601: multiple default values specified for column "b" of table "t"
+
+> create table pub.u(b int default 1 default 2)
+ERROR 42601: multiple default values specified for column "b" of table "u" (at 36)
+
+> create table pub.u(b int default nosuch(1))
+ERROR 42883: function nosuch(integer) does not exist (at 34)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> create table pub.u of pub.c (a with options default nosuch(1))
+ERROR 42883: function nosuch(integer) does not exist (at 53)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> create table pub.u of pub.c (j with options default true)
+ERROR 42804: column "j" is of type integer but default expression is of type boolean
+HINT: You will need to rewrite or cast the expression.
+
+> alter table pub.t alter column e type text collate hid.cl
+ERROR 42501: permission denied for schema hid (at 44)
+
+> alter table pub.t alter column e type text collate nosuch
+ERROR 42704: collation "nosuch" for encoding "UTF8" does not exist (at 44)
+
+> alter table pub.t alter column e type int using 1 collate "C"
+ERROR 42804: collations are not supported by type integer (at 51)
+
+> alter table pub.t alter column a type int collate "C"
+ERROR 42804: collations are not supported by type integer (at 43)
+
+> reset role
+-- RESET
+
+> drop schema pub, hid cascade
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to collation hid.cl
+DETAIL: drop cascades to function hid.f(integer)
+DETAIL: drop cascades to type pub.c
+DETAIL: drop cascades to type pub.d
+DETAIL: drop cascades to table pub.t
+-- DROP SCHEMA
+
+> drop domain dt
+-- DROP DOMAIN
+
+> drop collation public.cl2
+-- DROP COLLATION
+
+> drop role a369y_us
+-- DROP ROLE
+

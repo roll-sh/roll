@@ -1,0 +1,753 @@
+> create schema co
+-- CREATE SCHEMA
+
+> set search_path = co
+-- SET
+
+> create table p(id int, n int, k int) partition by range (id)
+-- CREATE TABLE
+
+> create table p1 partition of p for values from (0) to (10)
+-- CREATE TABLE
+
+> create table p2 partition of p for values from (10) to (20) partition by list (n)
+-- CREATE TABLE
+
+> create table p2a partition of p2 for values in (5)
+-- CREATE TABLE
+
+> create table p2b partition of p2 for values in (6)
+-- CREATE TABLE
+
+> insert into p select i, 5 + i % 2 * (i / 10), 0 from generate_series(1, 15) i
+-- INSERT 0 15
+
+> create table h(id int, k int)
+-- CREATE TABLE
+
+> create table h1() inherits (h)
+-- CREATE TABLE
+
+> create table h2() inherits (h1)
+-- CREATE TABLE
+
+> insert into h values (1, 0)
+-- INSERT 0 1
+
+> insert into h1 values (2, 0)
+-- INSERT 0 1
+
+> insert into h2 values (3, 0)
+-- INSERT 0 1
+
+> create table o(id int primary key, v int)
+-- CREATE TABLE
+
+> insert into o select i, i from generate_series(1, 20) i
+-- INSERT 0 20
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+1
+-- UPDATE 1
+
+> fetch 10 from c
+id:int4
+10
+12
+2
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 10
+
+> update p set k = 1 where current of c returning id
+id:int4
+12
+-- UPDATE 1
+
+> delete from p where current of c returning id
+id:int4
+12
+-- DELETE 1
+
+> fetch 1 from c
+id:int4
+14
+-- FETCH 1
+
+> delete from p where current of c returning id
+id:int4
+14
+-- DELETE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p where id > 12 for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+14
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+ERROR 24000: cursor "c" does not have a FOR UPDATE/SHARE reference to table "p1"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p where id > 12 for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+14
+-- FETCH 1
+
+> update p2 set k = 1 where current of c returning id
+id:int4
+14
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p where id < 5 for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p1 set k = 1 where current of c returning id
+id:int4
+1
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p where id > 12 for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+14
+-- FETCH 1
+
+> update p set k = 1 where current of c and id > 12 returning id
+ERROR 42601: syntax error at or near "and" (at 39)
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from h for update
+-- DECLARE CURSOR
+
+> fetch 3 from c
+id:int4
+1
+2
+3
+-- FETCH 3
+
+> update h set k = 1 where current of c returning id
+id:int4
+3
+-- UPDATE 1
+
+> update only h set k = 2 where current of c returning id
+id:int4
+-- UPDATE 0
+
+> update h1 set k = 3 where current of c returning id
+id:int4
+3
+-- UPDATE 1
+
+> update h2 set k = 4 where current of c returning id
+id:int4
+3
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from only h for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update h set k = 1 where current of c returning id
+ERROR 24000: cursor "c" does not have a FOR UPDATE/SHARE reference to table "h1"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from h1 for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+2
+-- FETCH 1
+
+> update h set k = 1 where current of c returning id
+ERROR 24000: cursor "c" does not have a FOR UPDATE/SHARE reference to table "h"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from h1 for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+2
+-- FETCH 1
+
+> update h1 set k = 1 where current of c returning id
+id:int4
+2
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p1 set k = 1 where current of c returning id
+id:int4
+1
+-- UPDATE 1
+
+> update p2b set k = 1 where current of c returning id
+id:int4
+-- UPDATE 0
+
+> update o set v = 1 where current of c returning id
+ERROR 24000: cursor "c" does not have a FOR UPDATE/SHARE reference to table "o"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p set id = 14 where id = 1 returning id
+id:int4
+14
+-- UPDATE 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+-- UPDATE 0
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p set id = 14 where current of c returning id, tableoid::regclass
+id:int4 | tableoid:regclass
+14 | p2a
+-- UPDATE 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+-- UPDATE 0
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select p.id, v from p join o using (id) for update of p
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4 | v:int4
+1 | 1
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+1
+-- UPDATE 1
+
+> update o set v = 0 where current of c returning id
+ERROR 24000: cursor "c" does not have a FOR UPDATE/SHARE reference to table "o"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select p.id, v from p join o on o.id = p.id + 3 for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4 | v:int4
+1 | 4
+-- FETCH 1
+
+> update p set k = 1 where current of c returning tableoid::regclass, id, n
+tableoid:regclass | id:int4 | n:int4
+p1 | 1 | 5
+-- UPDATE 1
+
+> update o set v = 0 where current of c returning tableoid::regclass, id
+tableoid:regclass | id:int4
+o | 4
+-- UPDATE 1
+
+> select * from o where v = 0
+id:int4 | v:int4
+4 | 0
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select a.id from p a join p b using (id) for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+ERROR 24000: cursor "c" has multiple FOR UPDATE/SHARE references to table "p1"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select a.id from p a join p b using (id) for update of a
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+1
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select a.id from p1 a join p b using (id) for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+ERROR 24000: cursor "c" has multiple FOR UPDATE/SHARE references to table "p1"
+
+> update p2 set k = 1 where current of c returning id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select o.id, p.id from o left join p using (id) where o.id > 14 for update of o
+-- DECLARE CURSOR
+
+> fetch 2 from c
+id:int4 | id:int4
+15 | 15
+20 | NULL
+-- FETCH 2
+
+> update o set v = 1 where current of c returning id
+id:int4
+20
+-- UPDATE 1
+
+> update p set k = 1 where current of c returning id
+ERROR 24000: cursor "c" does not have a FOR UPDATE/SHARE reference to table "p1"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p for update nowait
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+1
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p for no key update skip locked
+-- DECLARE CURSOR
+
+> fetch 12 from c
+id:int4
+1
+10
+12
+14
+2
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 12
+
+> update p set k = 1 where current of c returning id
+id:int4
+14
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p for key share
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> delete from p where current of c returning id
+id:int4
+1
+-- DELETE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+1
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p for update
+-- DECLARE CURSOR
+
+> update p set k = 1 where current of c returning id
+ERROR 24000: cursor "c" is not positioned on a row
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p for update
+-- DECLARE CURSOR
+
+> move all in c
+-- MOVE 15
+
+> update p set k = 1 where current of c returning id
+ERROR 24000: cursor "c" is not positioned on a row
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p order by id desc for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+15
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+15
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p order by id limit 12 for update
+-- DECLARE CURSOR
+
+> fetch 12 from c
+id:int4
+1
+10
+11
+12
+2
+3
+4
+5
+6
+7
+8
+9
+-- FETCH 12
+
+> update p set k = 1 where current of c returning id
+id:int4
+12
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p order by id
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+ERROR 24000: cursor "c" is not a simply updatable scan of table "p1"
+
+> rollback
+-- ROLLBACK
+
+> create view pv as select id, k from p
+-- CREATE VIEW
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from pv for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+1
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+1
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p where id > (select 12) for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+14
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+14
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p where id > (select 12)
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+14
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+14
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> create function f() returns setof text language plpgsql as $$ declare c cursor for select id from p for update; r record; begin for r in c loop update p set k = r.id where current of c; end loop; open c; loop fetch c into r; exit when not found; if r.id % 3 = 0 then delete from p where current of c; end if; end loop; close c; return query select tableoid::regclass || ':' || id || ':' || k from p order by id; end $$
+-- CREATE FUNCTION
+
+> select string_agg(f, ' ') from f()
+string_agg:text
+p1:1:1 p1:2:2 p1:4:4 p1:5:5 p1:7:7 p1:8:8 p2a:10:10 p2b:11:11 p2b:13:13 p2a:14:14
+-- SELECT 1
+
+> create function g() returns setof text language plpgsql as $$ declare c cursor for select id from p; r record; begin for r in c loop update p set k = r.id + 100 where current of c; end loop; return query select tableoid::regclass || ':' || id || ':' || k from p order by id; end $$
+-- CREATE FUNCTION
+
+> select string_agg(g, ' ') from g()
+string_agg:text
+p1:1:101 p1:2:102 p1:4:104 p1:5:105 p1:7:107 p1:8:108 p2a:10:110 p2b:11:111 p2b:13:113 p2a:14:114
+-- SELECT 1
+
+> set enable_partition_pruning = off
+-- SET
+
+> begin
+-- BEGIN
+
+> declare c cursor for select id from p where id > 12 for update
+-- DECLARE CURSOR
+
+> fetch 1 from c
+id:int4
+14
+-- FETCH 1
+
+> update p set k = 1 where current of c returning id
+id:int4
+14
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> drop schema co cascade
+NOTICE 00000: drop cascades to 8 other objects
+DETAIL: drop cascades to table p
+DETAIL: drop cascades to table h
+DETAIL: drop cascades to table h1
+DETAIL: drop cascades to table h2
+DETAIL: drop cascades to table o
+DETAIL: drop cascades to view pv
+DETAIL: drop cascades to function f()
+DETAIL: drop cascades to function g()
+-- DROP SCHEMA
+

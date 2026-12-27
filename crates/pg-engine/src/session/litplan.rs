@@ -240,7 +240,7 @@ struct Bound {
 pub(super) struct Env {
     version: u64,
     settings: u64,
-    path: crate::catalog::names::SearchPath,
+    path: crate::catalog::names::RawPath,
     who: (u32, bool),
 }
 
@@ -380,7 +380,7 @@ impl Session {
 
     /// Bind `generic` (a template with parameters of `types`), and what the planner read
     /// (None when it failed, or read a column's data).
-    fn lit_bind(&mut self, generic: &Node, types: Vec<DataType>, path: &crate::catalog::names::SearchPath) -> (Option<Bound>, Vec<SizeRead>) {
+    fn lit_bind(&mut self, generic: &Node, types: Vec<DataType>, path: &crate::catalog::names::RawPath) -> (Option<Bound>, Vec<SizeRead>) {
         let (bound, reads) = crate::sql::literals::recording(|| {
             self.with_ctx_path(&[], Some(path.clone()), |ctx| {
                 let (bq, unplanned) = analyzed_bound(Binder::new(ctx, types).analyze_statement(generic)?, ctx)?;
@@ -391,7 +391,7 @@ impl Session {
     }
 
     /// `u`'s statement planned again, and what the planner read.
-    fn lit_replan(&mut self, u: &Analyzed, path: &crate::catalog::names::SearchPath) -> (Option<BoundQuery>, Vec<SizeRead>) {
+    fn lit_replan(&mut self, u: &Analyzed, path: &crate::catalog::names::RawPath) -> (Option<BoundQuery>, Vec<SizeRead>) {
         let (bound, reads) =
             crate::sql::literals::recording(|| self.with_ctx_path(&[], Some(path.clone()), |ctx| u.plan(ctx)));
         let mut bound = bound.ok().filter(|_| !reads.contains(&SizeRead::Data));
@@ -630,7 +630,7 @@ impl Session {
             return None;
         }
         let cat = self.txn.as_ref()?.borrow().next_catalog();
-        if cat.schema_oid(&self.state.temp_schema()).is_ok() {
+        if cat.schema_unchecked(&self.state.temp_schema()).is_some() {
             return None;
         }
         Some(SharedEnv {
@@ -658,7 +658,7 @@ struct SharedEnv {
     db: u64,
     version: u64,
     values: Arc<crate::session::settings::ValuesKey>,
-    path: crate::catalog::names::SearchPath,
+    path: crate::catalog::names::RawPath,
     who: (u32, bool),
 }
 
@@ -841,7 +841,7 @@ impl Session {
     /// What a Parse of `sql` with `oids` found before, with the binding's catalog version,
     /// search_path and role, when binding it now would find the same; and whether its custom
     /// plans are that binding.
-    pub(super) fn param_parsed(&mut self, sql: &str, oids: &[u32]) -> Option<(Parsed, u64, crate::catalog::names::SearchPath, (u32, bool), bool)> {
+    pub(super) fn param_parsed(&mut self, sql: &str, oids: &[u32]) -> Option<(Parsed, u64, crate::catalog::names::RawPath, (u32, bool), bool)> {
         self.param_plans.map.get(sql)?;
         let env = self.lit_env()?;
         let e = self.param_entry(sql, oids)?;

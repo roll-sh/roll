@@ -272,7 +272,7 @@ pub(super) fn view_query(
     rowtypes: Option<std::sync::Arc<Vec<(u32, i16, String, DataType)>>>,
 ) -> Option<String> {
     let node = ast::parse_stmt(sql).ok()?;
-    let mut b = Binder::new(ctx, vec![]);
+    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     b.view_rowtypes = rowtypes;
     b.level().barrier = true;
@@ -299,7 +299,7 @@ pub(super) fn stored_expr_query(
     node: &pb::Node,
     pretty: bool,
 ) -> Option<String> {
-    let mut b = Binder::new(ctx, vec![]);
+    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     let mut lvl = Level::new();
     lvl.barrier = true;
@@ -1657,6 +1657,15 @@ fn bind_spec(b: &mut Binder, w: &pb::WindowDef) -> Option<Spec> {
     })
 }
 
+/// The relation a stored definition names: PostgreSQL stored its oid, and whoever is shown the definition
+/// isn't asked for USAGE on its schema.
+fn bound_relation(ctx: &ExecCtx, rv: &pb::RangeVar) -> Option<u32> {
+    let names = ctx.fmt().names.clone()?;
+    let name = quote_ident(&rv.relname);
+    let full = if rv.schemaname.is_empty() { name } else { format!("{}.{name}", quote_ident(&rv.schemaname)) };
+    names.as_bound().unwrap_or(names).rel_oid(&full).ok()
+}
+
 impl Deparser<'_, '_> {
     /// A view's sublink (`get_sublink_expr`).
     pub(super) fn sublink(&mut self, sq: &Subquery) -> Option<()> {
@@ -2118,17 +2127,8 @@ impl Deparser<'_, '_> {
     /// A relation's name and alias (`get_rte_alias`): the alias shows when one was written,
     /// the range-table name differs from the relation's, or column aliases follow (`aliased`).
     fn relation(&mut self, rv: &pb::RangeVar, refname: &str, aliased: bool) -> Option<u32> {
-        let full = if rv.schemaname.is_empty() {
-            quote_ident(&rv.relname)
-        } else {
-            format!(
-                "{}.{}",
-                quote_ident(&rv.schemaname),
-                quote_ident(&rv.relname)
-            )
-        };
         let names = self.ctx.fmt().names.clone()?;
-        let oid = names.rel_oid(&full).ok()?;
+        let oid = bound_relation(self.ctx, rv)?;
         if !rv.inh {
             self.buf.push_str("ONLY ");
         }
@@ -2169,16 +2169,7 @@ impl Deparser<'_, '_> {
 
     /// The live columns' names of the relation `rv` names.
     fn rel_column_names(&self, rv: &pb::RangeVar) -> Option<Vec<String>> {
-        let full = if rv.schemaname.is_empty() {
-            quote_ident(&rv.relname)
-        } else {
-            format!(
-                "{}.{}",
-                quote_ident(&rv.schemaname),
-                quote_ident(&rv.relname)
-            )
-        };
-        let oid = self.ctx.fmt().names.clone()?.rel_oid(&full).ok()?;
+        let oid = bound_relation(self.ctx, rv)?;
         self.cat
             .tables
             .get(&oid)
@@ -2475,7 +2466,7 @@ impl Deparser<'_, '_> {
                             for d in defs {
                                 let (t, _) = crate::sql::binder::resolve_type_name(
                                     self.cat,
-                                    &self.ctx.search_path,
+                                    &self.ctx.search_path.as_bound(),
                                     d.type_name.as_ref()?,
                                 )
                                 .ok()?;

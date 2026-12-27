@@ -212,7 +212,7 @@ impl Ddl<'_, '_> {
         missing_ok: bool,
     ) -> Result<Option<u32>> {
         if let [.., sc, _] = parts {
-            if self.cat.schema_by_name(sc).is_none() {
+            if self.cat.schema_unchecked(sc).is_none() {
                 if missing_ok {
                     self.notice(format!("schema \"{sc}\" does not exist, skipping"));
                     return Ok(None);
@@ -222,7 +222,6 @@ impl Ddl<'_, '_> {
                     format!("schema \"{sc}\" does not exist"),
                 ));
             }
-            self.require_schema_usage(sc)?;
         }
         match self.cat.ts_lookup(kind, parts, self.search_path(), true)? {
             Some(oid) => Ok(Some(oid)),
@@ -238,25 +237,6 @@ impl Ddl<'_, '_> {
                 code::UNDEFINED_OBJECT,
                 format!("{} \"{}\" does not exist", kind.noun(), parts.join(".")),
             )),
-        }
-    }
-
-    /// `QualifiedNameGetCreationNamespace`: schema and name of a new object.
-    fn ts_target(&mut self, parts: &[String]) -> Result<(u32, String)> {
-        match parts {
-            [.., sc, n] => {
-                let schema = if sc == "pg_temp" {
-                    self.temp_schema()?
-                } else {
-                    self.cat.schema_oid(sc)?
-                };
-                Ok((schema, crate::catalog::truncate_ident(n)))
-            }
-            [n] => Ok((
-                self.creation_schema()?,
-                crate::catalog::truncate_ident(n),
-            )),
-            [] => Err(crate::error::internal("empty name")),
         }
     }
 
@@ -326,8 +306,7 @@ impl Ddl<'_, '_> {
     }
 
     fn create_ts_dictionary(&mut self, parts: &[String], defs: &[&pb::DefElem]) -> Result<String> {
-        let (namespace, name) = self.ts_target(parts)?;
-        self.require_schema_create(namespace)?;
+        let (namespace, name) = self.creation_target(parts)?;
         let mut template = 0;
         let mut options = Vec::new();
         for d in defs {
@@ -368,8 +347,7 @@ impl Ddl<'_, '_> {
         parts: &[String],
         defs: &[&pb::DefElem],
     ) -> Result<String> {
-        let (namespace, name) = self.ts_target(parts)?;
-        self.require_schema_create(namespace)?;
+        let (namespace, name) = self.creation_target(parts)?;
         let (mut parser, mut source) = (0, 0);
         for d in defs {
             match d.defname.as_str() {
@@ -453,8 +431,7 @@ impl Ddl<'_, '_> {
             }
         };
         if let Some(s) = schema {
-            self.cat.schema_oid(s)?;
-            self.require_schema_usage(s)?;
+            self.schema_to_look_in(s)?;
         }
         let builtin = schema.is_none_or(|s| s == "pg_catalog");
         let found = TS_FUNCS
@@ -464,7 +441,7 @@ impl Ddl<'_, '_> {
             // A function made by CREATE FUNCTION (an extension's C template functions):
             // LookupFuncName by name and argument types, through the search path.
             let path: Vec<u32> = match schema {
-                Some(s) => vec![self.cat.schema_oid(s)?],
+                Some(s) => vec![self.schema_to_look_in(s)?],
                 None => self.cat.routine_path(self.search_path()),
             };
             let user = path.iter().find_map(|sc| {
@@ -504,7 +481,7 @@ impl Ddl<'_, '_> {
                 "must be superuser to create text search parsers",
             ));
         }
-        let (namespace, name) = self.ts_target(parts)?;
+        let (namespace, name) = self.creation_target_unchecked(parts)?;
         let mut p = TsParserDef {
             oid: 0,
             name,
@@ -571,7 +548,7 @@ impl Ddl<'_, '_> {
                 "must be superuser to create text search templates",
             ));
         }
-        let (namespace, name) = self.ts_target(parts)?;
+        let (namespace, name) = self.creation_target_unchecked(parts)?;
         let mut t = TsTemplateDef {
             oid: 0,
             name,
@@ -649,9 +626,6 @@ impl Ddl<'_, '_> {
         s: &pb::AlterTsConfigurationStmt,
     ) -> Result<String> {
         let parts = names(&s.cfgname);
-        if let [.., sc, _] = parts.as_slice() {
-            self.require_schema_usage(sc)?;
-        }
         let Some(oid) = self
             .cat
             .ts_lookup(TsKind::Config, &parts, self.search_path(), true)?

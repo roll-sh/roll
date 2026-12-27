@@ -311,7 +311,7 @@ impl Ddl<'_, '_> {
     /// one ANALYZE handles, the current user allowed to MAINTAIN its table; its table (and it)
     /// ShareUpdateExclusiveLock'ed.
     fn stats_target(&self, schema: &str, name: &str) -> Result<Target> {
-        let soid = self.cat.schema_oid(schema)?;
+        let soid = self.schema_to_look_in(schema)?;
         let rel = self
             .cat
             .relation_in(soid, name)

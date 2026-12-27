@@ -1,0 +1,456 @@
+> CREATE ROLE a365ww_own
+-- CREATE ROLE
+
+> CREATE ROLE a365ww_usr
+-- CREATE ROLE
+
+> CREATE SCHEMA a365ww
+-- CREATE SCHEMA
+
+> GRANT CREATE, USAGE ON SCHEMA a365ww TO a365ww_own, a365ww_usr
+-- GRANT
+
+> SET search_path = a365ww
+-- SET
+
+> SET client_min_messages = notice
+-- SET
+
+> SET ROLE a365ww_own
+-- SET
+
+> CREATE TABLE base (id int, w text, n int)
+-- CREATE TABLE
+
+> INSERT INTO base VALUES (1, 'bo', 0), (2, 'bm', 5), (3, 'BM', 5)
+-- INSERT 0 3
+
+> CREATE TABLE lg (t text)
+-- CREATE TABLE
+
+> CREATE TABLE sec (id int, n int)
+-- CREATE TABLE
+
+> INSERT INTO sec VALUES (1, 1)
+-- INSERT 0 1
+
+> CREATE TABLE own (id int, w text, n int)
+-- CREATE TABLE
+
+> INSERT INTO own TABLE base
+-- INSERT 0 3
+
+> ALTER TABLE own ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON own USING (w = current_setting('a365.w')) WITH CHECK (w = current_setting('a365.w'))
+-- CREATE POLICY
+
+> GRANT ALL ON own TO a365ww_usr
+-- GRANT
+
+> CREATE VIEW ruled AS SELECT * FROM base
+-- CREATE VIEW
+
+> CREATE RULE u AS ON UPDATE TO ruled DO INSTEAD INSERT INTO lg VALUES ('upd ' || old.id)
+-- CREATE RULE
+
+> CREATE RULE d AS ON DELETE TO ruled DO INSTEAD INSERT INTO lg VALUES ('del ' || old.id)
+-- CREATE RULE
+
+> CREATE VIEW plain AS SELECT * FROM ruled
+-- CREATE VIEW
+
+> CREATE VIEW barred WITH (security_barrier) AS SELECT * FROM ruled WHERE lower(w) = 'bm'
+-- CREATE VIEW
+
+> CREATE VIEW twice WITH (security_barrier) AS SELECT * FROM barred WHERE n = 5
+-- CREATE VIEW
+
+> CREATE VIEW checked AS SELECT * FROM ruled WHERE n = 5 WITH CASCADED CHECK OPTION
+-- CREATE VIEW
+
+> CREATE VIEW ownv AS SELECT * FROM own WHERE n = 5 WITH CHECK OPTION
+-- CREATE VIEW
+
+> GRANT ALL ON ruled, plain, barred, twice, checked TO a365ww_usr
+-- GRANT
+
+> CREATE FUNCTION state(logged bool) RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = a365ww AS $$ SELECT 'left: ' || coalesce((SELECT string_agg(id || w || n, ' ' ORDER BY id, n) FROM own), 'none') || CASE WHEN logged THEN '; log: ' || coalesce((SELECT string_agg(t, ', ' ORDER BY t) FROM lg), 'none') ELSE '' END $$
+-- CREATE FUNCTION
+
+> RESET ROLE
+-- RESET
+
+> SET ROLE a365ww_usr
+-- SET
+
+> CREATE FUNCTION try(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE s text; n int; BEGIN BEGIN EXECUTE q; GET DIAGNOSTICS n = ROW_COUNT; s := n || ' rows; ' || state(q !~ 'barred|twice'); RAISE EXCEPTION USING errcode = 'P9999', message = s; EXCEPTION WHEN sqlstate 'P9999' THEN RETURN sqlerrm; WHEN others THEN RETURN sqlstate || ' ' || sqlerrm; END; END $$
+-- CREATE FUNCTION
+
+> CREATE TABLE asks (n serial, q text)
+-- CREATE TABLE
+
+> INSERT INTO asks (q) SELECT format(s, v) FROM unnest(ARRAY['ruled', 'plain', 'barred', 'twice', 'checked']) WITH ORDINALITY a(v, i), unnest(ARRAY[
+>   'WITH q AS (DELETE FROM own RETURNING id) UPDATE %s v SET n = 5 FROM q WHERE q.id = v.id',
+>   'WITH q AS (DELETE FROM own) DELETE FROM %s',
+>   'WITH q AS (UPDATE own SET n = 7 RETURNING id) DELETE FROM %s v USING q WHERE q.id = v.id',
+>   'WITH q AS (UPDATE own SET n = n + 1 WHERE id = 1 RETURNING *) UPDATE %s v SET n = 5 WHERE EXISTS (SELECT FROM q)',
+>   'WITH q AS (INSERT INTO own VALUES (9, ''zz'', 1) RETURNING id) UPDATE %s SET n = 5 FROM q',
+>   'WITH q AS (INSERT INTO own SELECT id + 10, w, n FROM base_ids()) UPDATE %s SET n = 5',
+>   'WITH q AS (MERGE INTO own USING generate_series(1, 4) g ON g = id WHEN MATCHED AND g < 3 THEN DELETE WHEN MATCHED THEN UPDATE SET n = 0 WHEN NOT MATCHED THEN DO NOTHING RETURNING id) UPDATE %s v SET n = 5 FROM q WHERE q.id = v.id',
+>   'WITH q AS (SELECT id FROM own) UPDATE %s v SET n = 5 FROM q WHERE q.id = v.id',
+>   'WITH p AS (DELETE FROM own WHERE id = 1 RETURNING id), q AS (UPDATE own SET n = 8 WHERE id = 2 RETURNING id) DELETE FROM %s v USING p, q WHERE v.id IN (p.id, q.id)',
+>   'WITH q AS (DELETE FROM sec RETURNING id) UPDATE %s v SET n = 5 FROM q WHERE q.id = v.id',
+>   'WITH q AS (SELECT id FROM sec) DELETE FROM %s v USING q WHERE q.id = v.id']) WITH ORDINALITY b(s, j) ORDER BY i, j
+-- INSERT 0 55
+
+> RESET ROLE
+-- RESET
+
+> SET ROLE a365ww_own
+-- SET
+
+> CREATE FUNCTION base_ids() RETURNS TABLE (id int, w text, n int) LANGUAGE sql SECURITY DEFINER SET search_path = a365ww AS 'SELECT * FROM base'
+-- CREATE FUNCTION
+
+> RESET ROLE
+-- RESET
+
+> SET ROLE a365ww_usr
+-- SET
+
+> SET a365.w = 'none'
+-- SET
+
+> SELECT q FROM asks WHERE n < 12 ORDER BY n
+q:text
+WITH q AS (DELETE FROM own RETURNING id) UPDATE ruled v SET n = 5 FROM q WHERE q.id = v.id
+WITH q AS (DELETE FROM own) DELETE FROM ruled
+WITH q AS (UPDATE own SET n = 7 RETURNING id) DELETE FROM ruled v USING q WHERE q.id = v.id
+WITH q AS (UPDATE own SET n = n + 1 WHERE id = 1 RETURNING *) UPDATE ruled v SET n = 5 WHERE EXISTS (SELECT FROM q)
+WITH q AS (INSERT INTO own VALUES (9, 'zz', 1) RETURNING id) UPDATE ruled SET n = 5 FROM q
+WITH q AS (INSERT INTO own SELECT id + 10, w, n FROM base_ids()) UPDATE ruled SET n = 5
+WITH q AS (MERGE INTO own USING generate_series(1, 4) g ON g = id WHEN MATCHED AND g < 3 THEN DELETE WHEN MATCHED THEN UPDATE SET n = 0 WHEN NOT MATCHED THEN DO NOTHING RETURNING id) UPDATE ruled v SET n = 5 FROM q WHERE q.id = v.id
+WITH q AS (SELECT id FROM own) UPDATE ruled v SET n = 5 FROM q WHERE q.id = v.id
+WITH p AS (DELETE FROM own WHERE id = 1 RETURNING id), q AS (UPDATE own SET n = 8 WHERE id = 2 RETURNING id) DELETE FROM ruled v USING p, q WHERE v.id IN (p.id, q.id)
+WITH q AS (DELETE FROM sec RETURNING id) UPDATE ruled v SET n = 5 FROM q WHERE q.id = v.id
+WITH q AS (SELECT id FROM sec) DELETE FROM ruled v USING q WHERE q.id = v.id
+-- SELECT 11
+
+> SELECT n, try(q) FROM asks ORDER BY n
+n:int4 | try:text
+1 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+2 | 0 rows; left: 1bo0 2bm5 3BM5; log: del 1, del 2, del 3
+3 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+4 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+5 | 42501 new row violates row-level security policy for table "own"
+6 | 42501 new row violates row-level security policy for table "own"
+7 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+8 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+9 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+10 | 42501 permission denied for table sec
+11 | 42501 permission denied for table sec
+12 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+13 | 0 rows; left: 1bo0 2bm5 3BM5; log: del 1, del 2, del 3
+14 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+15 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+16 | 42501 new row violates row-level security policy for table "own"
+17 | 42501 new row violates row-level security policy for table "own"
+18 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+19 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+20 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+21 | 42501 permission denied for table sec
+22 | 42501 permission denied for table sec
+23 | 0 rows; left: 1bo0 2bm5 3BM5
+24 | 0 rows; left: 1bo0 2bm5 3BM5
+25 | 0 rows; left: 1bo0 2bm5 3BM5
+26 | 0 rows; left: 1bo0 2bm5 3BM5
+27 | 42501 new row violates row-level security policy for table "own"
+28 | 42501 new row violates row-level security policy for table "own"
+29 | 0 rows; left: 1bo0 2bm5 3BM5
+30 | 0 rows; left: 1bo0 2bm5 3BM5
+31 | 0 rows; left: 1bo0 2bm5 3BM5
+32 | 42501 permission denied for table sec
+33 | 42501 permission denied for table sec
+34 | 0 rows; left: 1bo0 2bm5 3BM5
+35 | 0 rows; left: 1bo0 2bm5 3BM5
+36 | 0 rows; left: 1bo0 2bm5 3BM5
+37 | 0 rows; left: 1bo0 2bm5 3BM5
+38 | 42501 new row violates row-level security policy for table "own"
+39 | 42501 new row violates row-level security policy for table "own"
+40 | 0 rows; left: 1bo0 2bm5 3BM5
+41 | 0 rows; left: 1bo0 2bm5 3BM5
+42 | 0 rows; left: 1bo0 2bm5 3BM5
+43 | 42501 permission denied for table sec
+44 | 42501 permission denied for table sec
+45 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+46 | 0 rows; left: 1bo0 2bm5 3BM5; log: del 2, del 3
+47 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+48 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+49 | 42501 new row violates row-level security policy for table "own"
+50 | 42501 new row violates row-level security policy for table "own"
+51 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+52 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+53 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+54 | 42501 permission denied for table sec
+55 | 42501 permission denied for table sec
+-- SELECT 55
+
+> SET a365.w = 'bm'
+-- SET
+
+> SELECT n, try(q) FROM asks ORDER BY n
+n:int4 | try:text
+1 | 0 rows; left: 1bo0 3BM5; log: upd 2
+2 | 0 rows; left: 1bo0 3BM5; log: del 1, del 2, del 3
+3 | 0 rows; left: 1bo0 2bm7 3BM5; log: del 2
+4 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+5 | 42501 new row violates row-level security policy for table "own"
+6 | 42501 new row violates row-level security policy for table "own"
+7 | 0 rows; left: 1bo0 3BM5; log: upd 2
+8 | 0 rows; left: 1bo0 2bm5 3BM5; log: upd 2
+9 | 0 rows; left: 1bo0 2bm8 3BM5; log: none
+10 | 42501 permission denied for table sec
+11 | 42501 permission denied for table sec
+12 | 0 rows; left: 1bo0 3BM5; log: upd 2
+13 | 0 rows; left: 1bo0 3BM5; log: del 1, del 2, del 3
+14 | 0 rows; left: 1bo0 2bm7 3BM5; log: del 2
+15 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+16 | 42501 new row violates row-level security policy for table "own"
+17 | 42501 new row violates row-level security policy for table "own"
+18 | 0 rows; left: 1bo0 3BM5; log: upd 2
+19 | 0 rows; left: 1bo0 2bm5 3BM5; log: upd 2
+20 | 0 rows; left: 1bo0 2bm8 3BM5; log: none
+21 | 42501 permission denied for table sec
+22 | 42501 permission denied for table sec
+23 | 0 rows; left: 1bo0 3BM5
+24 | 0 rows; left: 1bo0 3BM5
+25 | 0 rows; left: 1bo0 2bm7 3BM5
+26 | 0 rows; left: 1bo0 2bm5 3BM5
+27 | 42501 new row violates row-level security policy for table "own"
+28 | 42501 new row violates row-level security policy for table "own"
+29 | 0 rows; left: 1bo0 3BM5
+30 | 0 rows; left: 1bo0 2bm5 3BM5
+31 | 0 rows; left: 1bo0 2bm8 3BM5
+32 | 42501 permission denied for table sec
+33 | 42501 permission denied for table sec
+34 | 0 rows; left: 1bo0 3BM5
+35 | 0 rows; left: 1bo0 3BM5
+36 | 0 rows; left: 1bo0 2bm7 3BM5
+37 | 0 rows; left: 1bo0 2bm5 3BM5
+38 | 42501 new row violates row-level security policy for table "own"
+39 | 42501 new row violates row-level security policy for table "own"
+40 | 0 rows; left: 1bo0 3BM5
+41 | 0 rows; left: 1bo0 2bm5 3BM5
+42 | 0 rows; left: 1bo0 2bm8 3BM5
+43 | 42501 permission denied for table sec
+44 | 42501 permission denied for table sec
+45 | 0 rows; left: 1bo0 3BM5; log: upd 2
+46 | 0 rows; left: 1bo0 3BM5; log: del 2, del 3
+47 | 0 rows; left: 1bo0 2bm7 3BM5; log: del 2
+48 | 0 rows; left: 1bo0 2bm5 3BM5; log: none
+49 | 42501 new row violates row-level security policy for table "own"
+50 | 42501 new row violates row-level security policy for table "own"
+51 | 0 rows; left: 1bo0 3BM5; log: upd 2
+52 | 0 rows; left: 1bo0 2bm5 3BM5; log: upd 2
+53 | 0 rows; left: 1bo0 2bm8 3BM5; log: none
+54 | 42501 permission denied for table sec
+55 | 42501 permission denied for table sec
+-- SELECT 55
+
+> RESET ROLE
+-- RESET
+
+> SET ROLE a365ww_own
+-- SET
+
+> ALTER POLICY p ON own USING (true) WITH CHECK (true)
+-- ALTER POLICY
+
+> RESET ROLE
+-- RESET
+
+> SET ROLE a365ww_usr
+-- SET
+
+> SELECT n, try(q) FROM asks ORDER BY n
+n:int4 | try:text
+1 | 0 rows; left: none; log: upd 1, upd 2, upd 3
+2 | 0 rows; left: none; log: del 1, del 2, del 3
+3 | 0 rows; left: 1bo7 2bm7 3BM7; log: del 1, del 2, del 3
+4 | 0 rows; left: 1bo1 2bm5 3BM5; log: upd 1, upd 2, upd 3
+5 | 0 rows; left: 1bo0 2bm5 3BM5 9zz1; log: upd 1, upd 2, upd 3
+6 | 0 rows; left: 1bo0 2bm5 3BM5 11bo0 12bm5 13BM5; log: upd 1, upd 2, upd 3
+7 | 0 rows; left: 3BM0; log: upd 1, upd 2, upd 3
+8 | 0 rows; left: 1bo0 2bm5 3BM5; log: upd 1, upd 2, upd 3
+9 | 0 rows; left: 2bm8 3BM5; log: del 1, del 2
+10 | 42501 permission denied for table sec
+11 | 42501 permission denied for table sec
+12 | 0 rows; left: none; log: upd 1, upd 2, upd 3
+13 | 0 rows; left: none; log: del 1, del 2, del 3
+14 | 0 rows; left: 1bo7 2bm7 3BM7; log: del 1, del 2, del 3
+15 | 0 rows; left: 1bo1 2bm5 3BM5; log: upd 1, upd 2, upd 3
+16 | 0 rows; left: 1bo0 2bm5 3BM5 9zz1; log: upd 1, upd 2, upd 3
+17 | 0 rows; left: 1bo0 2bm5 3BM5 11bo0 12bm5 13BM5; log: upd 1, upd 2, upd 3
+18 | 0 rows; left: 3BM0; log: upd 1, upd 2, upd 3
+19 | 0 rows; left: 1bo0 2bm5 3BM5; log: upd 1, upd 2, upd 3
+20 | 0 rows; left: 2bm8 3BM5; log: del 1, del 2
+21 | 42501 permission denied for table sec
+22 | 42501 permission denied for table sec
+23 | 0 rows; left: none
+24 | 0 rows; left: none
+25 | 0 rows; left: 1bo7 2bm7 3BM7
+26 | 0 rows; left: 1bo1 2bm5 3BM5
+27 | 0 rows; left: 1bo0 2bm5 3BM5 9zz1
+28 | 0 rows; left: 1bo0 2bm5 3BM5 11bo0 12bm5 13BM5
+29 | 0 rows; left: 3BM0
+30 | 0 rows; left: 1bo0 2bm5 3BM5
+31 | 0 rows; left: 2bm8 3BM5
+32 | 42501 permission denied for table sec
+33 | 42501 permission denied for table sec
+34 | 0 rows; left: none
+35 | 0 rows; left: none
+36 | 0 rows; left: 1bo7 2bm7 3BM7
+37 | 0 rows; left: 1bo1 2bm5 3BM5
+38 | 0 rows; left: 1bo0 2bm5 3BM5 9zz1
+39 | 0 rows; left: 1bo0 2bm5 3BM5 11bo0 12bm5 13BM5
+40 | 0 rows; left: 3BM0
+41 | 0 rows; left: 1bo0 2bm5 3BM5
+42 | 0 rows; left: 2bm8 3BM5
+43 | 42501 permission denied for table sec
+44 | 42501 permission denied for table sec
+45 | 0 rows; left: none; log: upd 2, upd 3
+46 | 0 rows; left: none; log: del 2, del 3
+47 | 0 rows; left: 1bo7 2bm7 3BM7; log: del 2, del 3
+48 | 0 rows; left: 1bo1 2bm5 3BM5; log: upd 2, upd 3
+49 | 0 rows; left: 1bo0 2bm5 3BM5 9zz1; log: upd 2, upd 3
+50 | 0 rows; left: 1bo0 2bm5 3BM5 11bo0 12bm5 13BM5; log: upd 2, upd 3
+51 | 0 rows; left: 3BM0; log: upd 2, upd 3
+52 | 0 rows; left: 1bo0 2bm5 3BM5; log: upd 2, upd 3
+53 | 0 rows; left: 2bm8 3BM5; log: del 2
+54 | 42501 permission denied for table sec
+55 | 42501 permission denied for table sec
+-- SELECT 55
+
+> RESET ROLE
+-- RESET
+
+> SET ROLE a365ww_own
+-- SET
+
+> GRANT ALL ON ownv TO a365ww_usr
+-- GRANT
+
+> RESET ROLE
+-- RESET
+
+> SET ROLE a365ww_usr
+-- SET
+
+> SELECT v, try(format('WITH q AS (UPDATE ownv SET n = 6 WHERE id = 2 RETURNING id) UPDATE %s v SET n = 5 FROM q WHERE q.id = v.id', v)), try(format('WITH q AS (DELETE FROM ownv RETURNING id) UPDATE %s v SET n = 5 FROM q WHERE q.id = v.id', v)), try(format('WITH q AS (INSERT INTO ownv VALUES (8, ''x'', 5) RETURNING id) DELETE FROM %s', v)) FROM unnest(ARRAY['ruled', 'plain', 'barred', 'twice', 'checked']) v
+v:text | try:text | try:text | try:text
+barred | 44000 new row violates check option for view "ownv" | 0 rows; left: 1bo0 | 0 rows; left: 1bo0 2bm5 3BM5 8x5
+checked | 44000 new row violates check option for view "ownv" | 0 rows; left: 1bo0; log: upd 2, upd 3 | 0 rows; left: 1bo0 2bm5 3BM5 8x5; log: del 2, del 3
+plain | 44000 new row violates check option for view "ownv" | 0 rows; left: 1bo0; log: upd 2, upd 3 | 0 rows; left: 1bo0 2bm5 3BM5 8x5; log: del 1, del 2, del 3
+ruled | 44000 new row violates check option for view "ownv" | 0 rows; left: 1bo0; log: upd 2, upd 3 | 0 rows; left: 1bo0 2bm5 3BM5 8x5; log: del 1, del 2, del 3
+twice | 44000 new row violates check option for view "ownv" | 0 rows; left: 1bo0 | 0 rows; left: 1bo0 2bm5 3BM5 8x5
+-- SELECT 5
+
+> RESET ROLE
+-- RESET
+
+> SET ROLE a365ww_own
+-- SET
+
+> ALTER POLICY p ON own USING (w = 'bm') WITH CHECK (w = 'bm')
+-- ALTER POLICY
+
+> RESET ROLE
+-- RESET
+
+> SET ROLE a365ww_usr
+-- SET
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> PREPARE s(int) AS WITH q AS (DELETE FROM own WHERE id >= $1 RETURNING id) UPDATE barred v SET n = 5 FROM q WHERE q.id = v.id
+-- PREPARE
+
+> BEGIN
+-- BEGIN
+
+> EXECUTE s(1)
+-- UPDATE 0
+
+> SELECT state(false)
+state:text
+left: 1bo0 3BM5
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> EXECUTE s(3)
+-- UPDATE 0
+
+> SELECT state(false)
+state:text
+left: 1bo0 2bm5 3BM5
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE FUNCTION f(a int) RETURNS bigint LANGUAGE sql AS 'WITH q AS (DELETE FROM own WHERE id >= a RETURNING id) UPDATE barred v SET n = 5 FROM q WHERE q.id = v.id; SELECT count(*) FROM own'
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> SELECT f(1)
+f:int8
+0
+-- SELECT 1
+
+> SELECT state(false)
+state:text
+left: 1bo0 3BM5
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE FUNCTION g(a int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN WITH q AS (UPDATE own SET n = 9 WHERE id >= a RETURNING id) DELETE FROM twice v USING q WHERE q.id = v.id; RETURN state(false); END $$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> SELECT g(1)
+g:text
+left: 1bo0 2bm9 3BM5
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> RESET ROLE
+-- RESET
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365ww CASCADE
+-- DROP SCHEMA
+
+> DROP ROLE a365ww_own
+-- DROP ROLE
+
+> DROP ROLE a365ww_usr
+-- DROP ROLE
+
