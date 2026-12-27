@@ -227,7 +227,7 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
 | Requests being served, until their answer is read | 4,096 | 256 | 128 | `sqlite_server::Config::requests` |
 | Streams of Hrana over HTTP, those between two requests too | 8,192 | 1,024 | 1,024 | `streams` |
 | WebSockets | 50,000 | 5,000 | 5,000 | `sockets` |
-| WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each; one more ends the oldest |
+| WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each, for 10 s; one more ends the oldest |
 
 - **A few owners don't fill a node.** The more an owner holds, the less of the node is open to them. Who holds
   more than a sixteenth of their share can fill it to one half, who holds more than a 256th to three quarters,
@@ -266,11 +266,17 @@ only said of what didn't run:
 - A stream asks `sqlite_server::Database::lease` just before each answer, or piece of a cursor's, goes out: if this node didn't
   have the same lease since the stream's first connection, it says `uncertain`, and a WebSocket is closed (1012).
 - A WebSocket that roll ends, for whatever reason, answers first what was asked for on it (`hrana/ws.rs`, `End`).
-  So do all of them when rolld stops: `Server::close_sockets` goes before anything that ends the program.
+  So do all of them when rolld stops: `Server::close_sockets` goes before anything that ends the program. It has
+  5 to 10 seconds there, less than a statement may take: a longer one is cut, and its client hears nothing of it.
+- A WebSocket whose database another node has by now, because it said nothing for a while, is closed (1012) at its
+  next request, of which nothing ran.
+- What a database was before a restore answers nobody, also on a node that still has it open and believes it may:
+  every request reads in the catalog where the data is (`sqlite_control::engine`, `One`).
 - An answer that breaks off looks broken: its last piece is never sent as the last one.
 
 **The owner is who pays**: the account (a person or an org) whose project is the database's home, asked when the
-database is opened (`tenant_control::Control::payer`). So a thousand databases of one account share one part of the
+database is opened (`tenant_control::Control::payer`), and about every minute while it's in
+use. So a thousand databases of one account share one part of the
 node. The account's plan gives it a quarter of the owner's column (`free`), half (`pro`) or all of it, and never less
 than one database may have. A database that no account pays for, such as the operator's, is its own owner.
 

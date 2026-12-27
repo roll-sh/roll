@@ -54,6 +54,13 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> Serve
 async fn two(name: &str) -> (Served, Served, impl AsyncFn() -> (String, String), Shared) {
     let (shared, store) = (Shared::new(name), MemoryStore::new());
     let (a, b) = (join(&shared, &store, "node-a").await, join(&shared, &store, "node-b").await);
+    // (Until each knows of the other, every database belongs on it, and moves later.)
+    let both = async {
+        while a.cluster.nodes().len() < 2 || b.cluster.nodes().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), both).await.expect("they find each other");
     let (control, cluster) = (a.node.sqlite.clone(), a.cluster.clone());
     let make = async move || loop {
         let d = control.control.create(tenant_control::Settings { name: Some("d".into()), ..Default::default() }).await.unwrap();
@@ -74,6 +81,33 @@ fn head(path: &str, token: &str, kind: &str, length: Option<usize>) -> String {
 /// A piece of its body.
 fn piece(of: &[u8], chunked: bool) -> Vec<u8> {
     if chunked { [format!("{:x}\r\n", of.len()).as_bytes(), of, b"\r\n"].concat() } else { of.to_vec() }
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+fn request(id: i32, r: Value) -> Message {
+    Message::text(json!({ "type": "request", "request_id": id, "request": r }).to_string())
+}
+
+/// On the stream that `socket` opened.
+fn statement(id: i32, sql: &str) -> Message {
+    request(id, json!({ "type": "execute", "stream_id": 1, "stmt": { "sql": sql } }))
+}
+
+/// A WebSocket with a stream on which `sql` was answered.
+async fn socket(at: SocketAddr, token: &str, sql: &str) -> Ws {
+    let mut r = format!("ws://{at}/").into_client_request().unwrap();
+    r.headers_mut().insert("sec-websocket-protocol", "hrana3".parse().unwrap());
+    r.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let mut ws = tokio_tungstenite::connect_async(r).await.unwrap().0;
+    ws.send(Message::text(json!({ "type": "hello", "jwt": token }).to_string())).await.unwrap();
+    ws.send(request(1, json!({ "type": "open_stream", "stream_id": 1 }))).await.unwrap();
+    ws.send(statement(2, sql)).await.unwrap();
+    for _ in 0..3 {
+        let m = ws.next().await.unwrap().unwrap();
+        assert!(m.to_text().unwrap().contains("ok"), "{m:?}");
+    }
+    ws
 }
 
 /// An answer, or nothing within `time`.
@@ -155,6 +189,75 @@ async fn a_slow_import_is_waited_for_on_every_way_in() {
     }
 }
 
+/// Whoever knows only a database's address, which is no secret, takes nothing that its clients need: neither with bodies that never
+/// come, nor with WebSockets that don't say who they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_takes_nothing_of_a_database() {
+    let shared = Shared::new("sqlite_stranger");
+    let address = sqlite_control::Address::Domain("sqlite.r1.roll.test".into());
+    let node = shared.node_at("n", sqlite_control::engine::IDLE, sqlite_worker::Config::new(sqlite_worker::Program::test()), address).await;
+    let d = node.sqlite.control.create(tenant_control::Settings { name: Some("shop".into()), ..Default::default() }).await.unwrap();
+    let token = node.sqlite.tokens().create(&d.id, Default::default()).unwrap().token;
+    let at = serve(sqlite_control::data::router(node.sqlite.clone())).await;
+    let host = format!("host: {}.sqlite.r1.roll.test\r\n", d.id);
+    let socket = "connection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for (what, asks, said) in [
+        ("a body", format!("POST /query HTTP/1.1\r\n{host}content-length: 10\r\n\r\n{{"), "401"),
+        ("a body, as a WebSocket", format!("POST /query HTTP/1.1\r\n{host}{socket}content-length: 10\r\n\r\n{{"), "401"),
+        ("a WebSocket with a body", format!("GET / HTTP/1.1\r\n{host}{socket}content-length: 10\r\n\r\n{{"), "401"),
+        ("a WebSocket elsewhere", format!("GET /dump HTTP/1.1\r\n{host}{socket}\r\n"), "401"),
+        ("a WebSocket", format!("GET / HTTP/1.1\r\n{host}{socket}\r\n"), "101"),
+    ] {
+        let mut kept = vec![];
+        for _ in 0..200 {
+            let mut s = TcpStream::connect(at).await.unwrap();
+            s.write_all(asks.as_bytes()).await.unwrap();
+            kept.push(s);
+        }
+        for s in &mut kept {
+            let answer = answer(s, Duration::from_secs(5)).await;
+            assert!(answer.as_ref().is_some_and(|a| a.starts_with(&format!("HTTP/1.1 {said}"))), "{what}: {answer:?}");
+        }
+        let body = r#"{"sql":"SELECT 1"}"#;
+        let mut owner = TcpStream::connect(at).await.unwrap();
+        owner.write_all(format!("POST /query HTTP/1.1\r\n{host}authorization: Bearer {token}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        let heard = answer(&mut owner, Duration::from_secs(10)).await;
+        assert!(heard.as_ref().is_some_and(|a| a.starts_with("HTTP/1.1 200")), "after 200 times {what} the owner hears {heard:?}");
+    }
+}
+
+/// A WebSocket that said nothing for so long that its database went to another node is closed when it asks for something, so that
+/// its client connects there. (Here it would only ever hear that the database is busy.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_socket_is_sent_to_its_database() {
+    let (a, b, make, _shared) = two("sqlite_silent").await;
+    let (id, token) = make().await;
+    let key = tenant_control::lease_key(sqlite_control::PRODUCT, &id);
+    let mut ws = socket(a.data, &token, "SELECT 1").await;
+    // Its stream gives its connection back, the database sleeps, and its lease goes; then the other node has it.
+    let asleep = async {
+        while a.node.sqlite.engine.open_now() > 0 || !(a.cluster.release_if_idle(&key, Duration::ZERO, || true) || !a.cluster.owns(&key)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), asleep).await.expect("it sleeps");
+    let theirs = async {
+        while !b.cluster.owns(&key) {
+            let _ = b.cluster.acquire(&key);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), theirs).await.expect("the other node takes it");
+    assert_eq!(b.node.data(&token, "SELECT 1").await.0, 200);
+    ws.send(statement(3, "SELECT 1")).await.unwrap();
+    let mut said = vec![];
+    while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(20), ws.next()).await {
+        said.push(m);
+    }
+    assert!(said[0].to_text().is_ok_and(|t| t.contains("response_error") && t.contains("busy")), "nothing ran: {said:?}");
+    assert!(matches!(said.last(), Some(Message::Close(Some(c))) if u16::from(c.code) == 1012), "{said:?}");
+}
+
 /// The lease runs out while clients still read: nobody tells this node, it can't reach the others. Neither what a cursor still has
 /// to say, nor the next answer on a WebSocket, is told as if it were true.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -163,20 +266,7 @@ async fn nothing_is_told_once_the_lease_ran_out() {
     let (id, token) = make().await;
     let key = tenant_control::lease_key(sqlite_control::PRODUCT, &id);
     assert_eq!(a.node.data(&token, "CREATE TABLE t (a)").await.0, 200);
-    // A WebSocket with a transaction open.
-    let mut r = format!("ws://{}/", a.data).into_client_request().unwrap();
-    r.headers_mut().insert("sec-websocket-protocol", "hrana3".parse().unwrap());
-    r.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
-    let mut ws = tokio_tungstenite::connect_async(r).await.unwrap().0;
-    let on = |id: i32, r: Value| Message::text(json!({ "type": "request", "request_id": id, "request": r }).to_string());
-    let sql = |id: i32, sql: &str| on(id, json!({ "type": "execute", "stream_id": 1, "stmt": { "sql": sql } }));
-    ws.send(Message::text(json!({ "type": "hello", "jwt": token }).to_string())).await.unwrap();
-    ws.send(on(1, json!({ "type": "open_stream", "stream_id": 1 }))).await.unwrap();
-    ws.send(sql(2, "SELECT count(*) FROM t")).await.unwrap();
-    for _ in 0..3 {
-        let m = ws.next().await.unwrap().unwrap();
-        assert!(m.to_text().unwrap().contains("ok"), "{m:?}");
-    }
+    let mut ws = socket(a.data, &token, "SELECT count(*) FROM t").await;
     // A cursor whose client has read a little of it. (Large rows: most of them are read after that.)
     let rows = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT zeroblob(1000000) FROM s";
     let body = json!({ "baton": null, "batch": { "steps": [{ "stmt": { "sql": rows } }] } }).to_string();
@@ -186,7 +276,7 @@ async fn nothing_is_told_once_the_lease_ran_out() {
     let mut heard = vec![0; 100_000];
     cursor.read_exact(&mut heard).await.unwrap();
     // A statement that is running then.
-    ws.send(sql(3, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 30000000) SELECT count(*) FROM s")).await.unwrap();
+    ws.send(statement(3, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 30000000) SELECT count(*) FROM s")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     a.cluster.fault_db(true);
