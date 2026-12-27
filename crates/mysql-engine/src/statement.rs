@@ -4,7 +4,7 @@ use crate::walk::{Deep, deep, roomy, owning};
 use crate::api::{Change, Column, ColumnFlags, Done, Sink};
 use crate::bind::change::{Insert, Target};
 use crate::bind::rules::Rules;
-use crate::bind::{Binder, Bound, Fail, Naming, Reader, Relations, Resolved, Settings};
+use crate::bind::{Binder, Bound, Fail, Naming, Reader, Relations, Resolved, Settings, PREPARE};
 use crate::catalog::{Relation, Table};
 use crate::dml::{self, Changed, OnDuplicate};
 use crate::error::from_store;
@@ -287,7 +287,7 @@ impl Session {
                     _defines = Some(self.lock_name(definitions(), Mode::Write).await?);
                     _writes = Some(self.lock_name(everything(), Mode::Write).await?);
                 }
-                let done = apart(|| self.define(s, text, more)).await?;
+                let done = apart(|| self.define(s, text, params, more)).await?;
                 self.defined(&s.kind).await?;
                 self.row_count = done.affected_rows as i64;
                 sink.done(&done).await
@@ -404,8 +404,9 @@ impl Session {
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     executes: self.executes,
-                    // (A function may give one a value.)
-                    given: !assigns && functions.is_empty(),
+                    // (A function may give one a value, and so may a trigger: of any table that a change names. A
+                    // cascade fires none. Whatever is still unknown is bound once more.)
+                    given: !assigns && functions.is_empty() && (matches!(what, What::Query(_)) || !relations.values().flatten().any(|r| matches!(&**r, Relation::Table(t) if !t.triggers.is_empty()))),
                     system: &system,
                     locked: if own { &unlocked } else { &self.locked },
                     temporary: &self.temporary,
@@ -823,7 +824,9 @@ impl Session {
         if let S::Query(q) = &parsed.statement.kind {
             let env = self.env();
             let grown = self.grown.mark();
+            let around = std::mem::replace(&mut self.executes, PREPARE);
             let plan = self.bind(&env, &[], Mode::Use, What::Query(q)).await;
+            self.executes = around;
             self.grown.back(grown);
             // The definitions it looked at are nobody's again: each run looks anew.
             self.statement_ended(&plan).await?;
@@ -879,7 +882,11 @@ impl Session {
             }
             _ => String::new(),
         };
-        let affected = if matches!(s.kind, S::Update(_)) && self.login.options.found_rows { c.found } else { c.affected };
+        let affected = match s.kind {
+            S::Update(_) if self.login.options.found_rows => c.found,
+            _ if self.login.options.found_rows => c.affected + c.left,
+            _ => c.affected,
+        };
         Ok(Done { affected_rows: affected, last_insert_id: c.made_id.or(said).or(c.given_id.filter(|_| c.affected > 0)).unwrap_or(0), info, ..self.done(more) })
     }
 
@@ -1012,13 +1019,13 @@ impl Session {
     }
 
     /// A query's plan.
-    pub(crate) async fn bind_query(&mut self, env: &Env, q: &ast::Query) -> Result<Query> {
-        Ok(self.bind(env, &[], Mode::Use, What::Query(q)).await?.query())
+    pub(crate) async fn bind_query(&mut self, env: &Env, params: &Params, q: &ast::Query) -> Result<Query> {
+        Ok(self.bind(env, params, Mode::Use, What::Query(q)).await?.query())
     }
 
     /// A view's columns, and what its names are.
-    pub(crate) async fn bind_view(&mut self, env: &Env, q: &ast::Query, naming: Naming) -> Result<(Vec<Output>, Resolved)> {
-        match self.bind(env, &[], Mode::Use, What::View(q, naming)).await? {
+    pub(crate) async fn bind_view(&mut self, env: &Env, params: &Params, q: &ast::Query, naming: Naming) -> Result<(Vec<Output>, Resolved)> {
+        match self.bind(env, params, Mode::Use, What::View(q, naming)).await? {
             Meant::View(columns, found) => Ok((columns, found)),
             _ => unreachable!("a view was bound"),
         }
@@ -1307,7 +1314,7 @@ struct Window {
 fn constant(e: &ast::Expr, params: &Params, by: &str) -> Result<u64> {
     match &e.kind {
         ast::ExprKind::Literal(ast::Literal::Int(n)) => Ok(*n),
-        ast::ExprKind::Param(p) => crate::bind::limit_of(params.get(*p as usize).map_or(&Value::Null, |(v, _)| v), by),
+        ast::ExprKind::Param(p) => crate::bind::limit_of(&params.get(*p as usize).ok_or_else(|| crate::bind::unbound(by))?.0, by),
         _ => Err(Error::new(1210, "Incorrect arguments to LIMIT")),
     }
 }

@@ -26,6 +26,9 @@ const BRANCH: &str = "dblog/t/mysql/b/";
 const TRIES: usize = 6;
 
 static AHEAD: AtomicI64 = AtomicI64::new(0);
+/// The clock is everybody's. A day that passes in the middle of another test's write is a machine that slept that long:
+/// its log gives up all open databases, as it should.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn now() -> i64 {
     (Tuning::DEFAULT.clock)() + AHEAD.load(SeqCst)
@@ -332,6 +335,7 @@ async fn a_merge_whose_answer_is_lost(deleted: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn a_state_whose_answer_was_lost_doesnt_cost_what_it_let_go_of() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     a_merge_whose_answer_is_lost(false).await;
     a_merge_whose_answer_is_lost(true).await;
 }
@@ -378,6 +382,7 @@ async fn a_life(lose: Lose) -> [usize; 2] {
 
 #[tokio::test(start_paused = true)]
 async fn no_write_whose_answer_was_lost_costs_anything() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let [manifests, tables] = a_life(Lose::Nobodys).await;
     println!("{manifests} manifests, {tables} tables and large values");
     assert!(manifests > 40 && tables > 30, "{manifests}, {tables}");

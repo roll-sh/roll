@@ -682,8 +682,8 @@ def journey_ship_from_github():
     text = " ".join(c.get("text", "") for c in steps.get("content", []))
     if steps.get("isError") or "apps_link" not in text:
         return [f"journey ship_from_github: roll_find_tools didn't answer its steps: {text[:200]}"]
-    def step(name, args):
-        if not re.search(rf"\b{name}\b", text):
+    def step(name, args, named=True):
+        if named and not re.search(rf"\b{name}\b", text):
             jfails.append(f"journey ship_from_github calls {name}, which its playbook doesn't name")
         r = call_once(name, args)
         if r is None:
@@ -712,8 +712,9 @@ def journey_ship_from_github():
     pg_id = (pgm or {}).get("id") or ((pgm or {}).get("project") or {}).get("id")
     rd_id = (rd or {}).get("id") or ((rd or {}).get("database") or {}).get("id")
     links = [{"kind": "redis", "ref": rd_id}] + ([{"kind": "postgres", "ref": pg_id}] if pg_id else [])
+    # (The playbook is for Postgres and Redis. That a service links to these two as well is seen here along the way.)
     for prod in ("sqlite", "mysql"):
-        db = step(f"{prod}_create_database", {"name": "journey", "workspace_project": pid})
+        db = step(f"{prod}_create_database", {"name": "journey", "workspace_project": pid}, named=False)
         links.append({"kind": prod, "ref": (db or {}).get("id"), "prefix": f"{prod.upper()}_"})
     sv = step("apps_create_service", {"project": pid, "name": "journey", "source": {"kind": "image", "image": "registry.invalid/journey:1"}, "links": links}) or {}
     sid = sv.get("id") or (sv.get("service") or {}).get("id")

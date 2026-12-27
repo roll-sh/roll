@@ -23,20 +23,20 @@ use crate::session::{Session, now_micros, unknown_database};
 use kv_store::{Isolation, LockMode, ScanOptions};
 use mysql_parser::ast::{self, DatabaseOption, StatementKind as S};
 use crate::exec::Cx;
-use mysql_types::{Collation, Env, Error, Kind, Result, Value, cast};
+use mysql_types::{Collation, Env, Error, Kind, Result, Type, Value, cast};
 use std::sync::Arc;
 
 /// Schemas the server has of its own.
 const OWN: [&str; 4] = ["information_schema", "performance_schema", "mysql", "sys"];
 
 impl Session {
-    pub(crate) async fn define(&mut self, s: &ast::Statement, text: &[u8], more: bool) -> Result<Done> {
+    pub(crate) async fn define(&mut self, s: &ast::Statement, text: &[u8], params: &[(Value, Type)], more: bool) -> Result<Done> {
         let affected = match &s.kind {
             S::CreateDatabase { if_not_exists, name, options } => apart(|| self.create_schema(&name.name, options, *if_not_exists)).await?,
             S::AlterDatabase { name, options } => apart(|| self.alter_schema(name.as_ref(), options)).await?,
             S::DropDatabase { if_exists, name } => apart(|| self.drop_schema(&name.name, *if_exists)).await?,
             S::CreateTable(c) => {
-                let rows = apart(|| self.create_table(c)).await?;
+                let rows = apart(|| self.create_table(c, params)).await?;
                 let info = if c.query.is_some() { format!("Records: {rows}  Duplicates: 0  Warnings: {}", self.warnings.count) } else { String::new() };
                 return Ok(Done { affected_rows: rows, info, ..self.done(more) });
             }
@@ -244,7 +244,7 @@ impl Session {
 
     // -- tables
 
-    async fn create_table(&mut self, c: &ast::CreateTable) -> Result<u64> {
+    async fn create_table(&mut self, c: &ast::CreateTable, params: &[(Value, Type)]) -> Result<u64> {
         if c.duplicates.is_some() {
             return Err(Error::unsupported("CREATE TABLE ... IGNORE or REPLACE SELECT"));
         }
@@ -308,7 +308,7 @@ impl Session {
                 // `CREATE TABLE … SELECT`: what the query answers are columns too.
                 let answers = match &c.query {
                     Some(q) => {
-                        let columns = apart(|| self.bind_view(&env, q, crate::bind::Naming::Read)).await?.0;
+                        let columns = apart(|| self.bind_view(&env, params, q, crate::bind::Naming::Read)).await?.0;
                         self.statement_ended(&Ok(())).await?;
                         columns
                     }
@@ -341,7 +341,7 @@ impl Session {
                 self.engine.has_room(&table.name)?;
                 let mut env = self.env();
                 env.writing = true;
-                Some(apart(|| self.bind_query(&env, q)).await?)
+                Some(apart(|| self.bind_query(&env, params, q)).await?)
             }
             None => None,
         };
