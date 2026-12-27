@@ -25,7 +25,7 @@ use mysql_parser::ast::{self, SetItem, StatementKind as S};
 use mysql_types::types::NOT_FIXED;
 use crate::rows::Rows;
 use std::sync::Arc;
-use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value, Warnings, value};
+use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value, value};
 
 /// Where the numbers of rows without a key are counted, beside the AUTO_INCREMENT counters.
 pub(crate) const HIDDEN: u64 = 1 << 32;
@@ -43,7 +43,8 @@ impl Session {
     pub(crate) fn run<'s>(&'s mut self, s: &'s ast::Statement, text: Bytes, params: &'s Params, more: bool, sink: &'s mut dyn Sink) -> Deep<'s, Result<()>> {
         deep(async move {
             if !asks_about_the_last(&s.kind) {
-                self.warnings = Warnings { max: self.vars.number("max_error_count") as usize, ..Warnings::default() };
+                self.warnings = self.fresh_warnings();
+                self.counts_before = std::mem::take(&mut self.counts_now);
             }
             self.text = (text.clone(), s.span.start);
             self.count_statement(&s.kind);
@@ -61,6 +62,9 @@ impl Session {
                     self.note(e);
                 }
                 self.row_count = -1;
+            } else {
+                // What a procedure's last statement warned of is shown, and counted once it was.
+                self.counts_now = if matches!(s.kind, S::Call { .. }) { (0, 0) } else { self.counts() };
             }
             out
         })
@@ -352,8 +356,8 @@ impl Session {
                 let accounts = &self.accounts.settings;
                 let system = |scope, name: &str| match name.to_ascii_lowercase().as_str() {
                     name if crate::access::is_setting(name) && scope != Some(ast::Scope::Session) => Ok(accounts.value(name)),
-                    "warning_count" => Ok(count(self.warnings.count)),
-                    "error_count" => Ok(count(self.warnings.kept.iter().filter(|w| w.level == mysql_types::error::Level::Error).count() as u64)),
+                    "warning_count" => Ok(count(self.counts_before.0)),
+                    "error_count" => Ok(count(self.counts_before.1)),
                     "last_insert_id" | "identity" => Ok(count(self.last_insert_id)),
                     "pseudo_thread_id" => Ok(count(self.login.connection_id as u64)),
                     _ => vars.value(scope, name),
@@ -697,7 +701,7 @@ impl Session {
             _ => String::new(),
         };
         let affected = if matches!(s.kind, S::Update(_)) && self.login.options.found_rows { c.found } else { c.affected };
-        Ok(Done { affected_rows: affected, last_insert_id: c.made_id.or(said).or(c.given_id).unwrap_or(0), info, ..self.done(more) })
+        Ok(Done { affected_rows: affected, last_insert_id: c.made_id.or(said).or(c.given_id.filter(|_| c.affected > 0)).unwrap_or(0), info, ..self.done(more) })
     }
 
     /// Bind it and run it in the transaction; undo all of it when it fails.
@@ -729,6 +733,17 @@ impl Session {
             }
             if i.table.clustered().kind == crate::catalog::IndexKind::Hidden {
                 counters.1 = Some(self.counter(id | HIDDEN).await?);
+            }
+        }
+        // UPDATE may give a row a number too.
+        let mut numbered = Vec::new();
+        if let Meant::Target(t) = &meant {
+            for (n, c) in t.tables.iter().enumerate() {
+                let set = |at| family.members[&c.table.id].has_triggers || t.set.iter().any(|(side, column, _)| (*side, *column) == (n, at));
+                numbered.push(match c.table.columns.iter().position(|c| c.auto_increment).filter(|at| set(*at)) {
+                    Some(at) => Some((at, self.counter(c.table.id as u64).await?)),
+                    None => None,
+                });
             }
         }
         let numbering = dml::Numbering {
@@ -767,7 +782,7 @@ impl Session {
                 };
                 deep(dml::insert(&mut cx, b, &family, &family.members[&b.table.id], counters.0, counters.1, mode, numbering, self.among.as_mut())).await
             }
-            (Meant::Target(t), S::Update(u)) => deep(dml::update(&mut cx, t, &family, u.ignore)).await,
+            (Meant::Target(t), S::Update(u)) => deep(dml::update(&mut cx, t, &family, &numbered, u.ignore)).await,
             (Meant::Target(t), S::Delete(d)) => deep(dml::delete(&mut cx, t, &family, d.ignore)).await,
             _ => unreachable!("bound as what it is"),
         };

@@ -78,8 +78,6 @@ apps/jdbc 768060af columns
 apps/jdbc 8a3be752 columns
 apps/jdbc 8b3be8e5 columns
 apps/jdbc 9351c971 columns
-apps/jdbc 9b5f9bb2 columns
-apps/jdbc 9c5f9d45 columns
 apps/jdbc a470e063 columns
 apps/jdbc aac4e32c columns
 apps/jdbc ab90e2a5 columns
@@ -187,7 +185,6 @@ apps/pma 416d0343 columns
 apps/pma 41d2e150 columns
 apps/pma 44b995b6 columns
 apps/pma 44fc7a3c columns
-apps/pma 479eec89 columns
 apps/pma 5162483d answer
 apps/pma 55714cb3 columns
 apps/pma 56b7f00d answer
@@ -197,7 +194,6 @@ apps/pma 69028c1a columns
 apps/pma 6d8e5ef1 columns
 apps/pma 6e017845 columns
 apps/pma 707c47dd columns
-apps/pma 772f7037 columns
 apps/pma 821673c0 columns
 apps/pma 84d5af66 answer
 apps/pma 85d5b0f9 answer
@@ -239,14 +235,12 @@ apps/pma f51e250b columns
 apps/pma faaf05a1 columns
 apps/pma fdd6d934 columns
 apps/prisma 02f79f0e columns
-apps/prisma 245c8b47 columns
 apps/prisma 2b80d10d columns
 apps/prisma 3bc1a710 columns
 apps/prisma 46eb8477 columns
 apps/prisma 51de866a columns
 apps/prisma 53558c0f columns
 apps/prisma 63edda5c columns
-apps/prisma 6b793e75 columns
 apps/prisma 760c0365 columns
 apps/prisma 78a3791e columns
 apps/prisma 944d6ce6 columns
@@ -263,7 +257,6 @@ apps/prisma c95cb9ca columns
 apps/prisma f501f753 columns
 apps/rails 047db97b answer
 apps/rails 12cb01e4 columns
-apps/rails 2621ed02 columns
 apps/rails 343dd146 columns
 apps/rails 3854dab5 columns
 apps/rails 3a5e7e0c columns
@@ -282,13 +275,11 @@ apps/rails aaab8f4e columns
 apps/rails abab90e1 columns
 apps/rails bbd1b571 columns
 apps/rails dd84ebc4 answer
-apps/rails e2537724 columns
 apps/sqlalchemy 07744baf columns
 apps/sqlalchemy 08744d42 columns
 apps/sqlalchemy 3148caae columns
 apps/sqlalchemy 3248cc41 columns
 apps/sqlalchemy 538643f9 answer
-apps/sqlalchemy 7f5c7ee2 columns
 apps/sqlalchemy 9ab5e83f columns
 apps/sqlalchemy 9bb5e9d2 columns
 apps/sqlalchemy 9e8270e3 columns
@@ -624,6 +615,11 @@ session/client_collations a93f3a2a columns
 session/client_collations d2186e37 columns
 session/client_collations d5193c18 answer
 session/client_collations dc6cea05 columns
+session/counts 58b15776 columns
+session/counts 59b15909 columns
+session/counts 895b5ad8 columns
+session/counts 9a9f22a4 columns
+session/counts bee8b3d7 columns
 session/locked_programs 5207a2fb columns
 session/locked_programs a85e7173 columns
 session/locked_programs ac2e55bc answer
@@ -644,7 +640,6 @@ txn/implicit e91ca350 answer
 txn/locks 129f59de answer
 txn/snapshots 02d945af answer
 txn/snapshots 393c712d columns
-txn/snapshots 5bcfb9ea columns
 txn/snapshots 619fc381 columns
 txn/snapshots 7d9a78fe columns
 txn/snapshots 7e9a7a91 columns
