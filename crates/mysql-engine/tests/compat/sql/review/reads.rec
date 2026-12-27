@@ -1,0 +1,298 @@
+>>> 3a783893 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> e39cf744 s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 85859dfa s1 CREATE TABLE o (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> fa93fc1f s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6363a981 s1 CREATE TABLE big (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> 072acbeb s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 491e1a72 s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 4e48e030 s2 BEGIN
+  ok 0
+>>> c636282e s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  60
+  rows 1
+>>> 92851cfd s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 3ac510d1 s1 INSERT INTO o VALUES (4, 40)
+  ok 1
+>>> d15126a0 s1 DELETE FROM o WHERE id = 1
+  ok 1
+>>> c73629c1 s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  60
+  rows 1
+>>> e1c20506 s2 INSERT INTO big SELECT 1, SUM(v) FROM o
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 37d31efc s2 REPLACE INTO big SELECT 2, COUNT(*) FROM o
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a7520b29 s2 INSERT INTO big VALUES (3, (SELECT MAX(v) FROM o))
+  ok 1
+>>> e16e5270 s2 UPDATE t SET w = (SELECT SUM(v) FROM o) WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 450119a1 s2 UPDATE t SET w = 9 WHERE id IN (SELECT id FROM o)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 703f40ac s2 UPDATE t, (SELECT SUM(v) AS n FROM o) x SET w = n WHERE id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f36b51b6 s2 DELETE FROM t WHERE NOT EXISTS (SELECT * FROM o WHERE o.id = t.id) AND id < 3
+  ok 1
+>>> 15548429 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  2 | 2 | 9
+  3 | 3 | 9
+  4 | 4 | 9
+  5 | 5 | 92
+  rows 4
+>>> ea0301d7 s2 SELECT * FROM big ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.big
+# n long(11) charset 63 from test.big
+  = id | n
+  1 | 92
+  2 | 3
+  3 | 40
+  rows 3
+>>> 369c4e21 s2 SET @a = (SELECT SUM(v) FROM o)
+  ok 0
+>>> 7a048272 s2 SELECT @a
+# @a newdecimal(67,30) charset 63 binary
+  = @a
+  92
+  rows 1
+>>> 237c0d32 s2 SELECT SUM(v) FROM o FOR SHARE
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  92
+  rows 1
+>>> c4362508 s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  60
+  rows 1
+>>> 80f318b6 s2 COMMIT
+  ok 0
+>>> 4f48e1c3 s2 BEGIN
+  ok 0
+>>> 53cc3cf4 s2 INSERT INTO big SELECT 10, SUM(v) FROM o
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a1009c5d s1 UPDATE o SET v = 0 WHERE id = 2
+  waits
+>>> 81f31a49 s2 COMMIT
+  ok 0
+>>> 9c33eb80 s1 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5048e356 s2 BEGIN
+  ok 0
+>>> 1d09845c s2 UPDATE t SET w = (SELECT SUM(v) FROM o) WHERE id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6ac765c8 s1 INSERT INTO o VALUES (9, 9)
+  waits
+>>> 7ef31590 s2 COMMIT
+  ok 0
+>>> 9d33ed13 s1 
+  ok 1
+>>> 39463a32 s1 SELECT * FROM big ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.big
+# n long(11) charset 63 from test.big
+  = id | n
+  1 | 92
+  2 | 3
+  3 | 40
+  10 | 92
+  rows 4
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  2 | 2 | 9
+  3 | 3 | 9
+  4 | 4 | 9
+  5 | 5 | 71
+  rows 4
+>>> b0786a54 s1 DROP TABLE t, o, big
+  ok 0
+>>> 39783700 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> e49cf8d7 s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 86859f8d s1 CREATE TABLE o (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> f993fa8c s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6263a7ee s1 CREATE TABLE big (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> 9a9bfedc s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 4adbb90f s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 5148e4e9 s2 BEGIN
+  ok 0
+>>> c536269b s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  60
+  rows 1
+>>> 91851b6a s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 39c50f3e s1 INSERT INTO o VALUES (4, 40)
+  ok 1
+>>> d2512833 s1 DELETE FROM o WHERE id = 1
+  ok 1
+>>> ca362e7a s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  92
+  rows 1
+>>> e2c20699 s2 INSERT INTO big SELECT 1, SUM(v) FROM o
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 38d3208f s2 REPLACE INTO big SELECT 2, COUNT(*) FROM o
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a6520996 s2 INSERT INTO big VALUES (3, (SELECT MAX(v) FROM o))
+  ok 1
+>>> e26e5403 s2 UPDATE t SET w = (SELECT SUM(v) FROM o) WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4401180e s2 UPDATE t SET w = 9 WHERE id IN (SELECT id FROM o)
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 713f423f s2 UPDATE t, (SELECT SUM(v) AS n FROM o) x SET w = n WHERE id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f46b5349 s2 DELETE FROM t WHERE NOT EXISTS (SELECT * FROM o WHERE o.id = t.id) AND id < 3
+  ok 1
+>>> 14548296 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  2 | 2 | 9
+  3 | 3 | 9
+  4 | 4 | 9
+  5 | 5 | 92
+  rows 4
+>>> e9030044 s2 SELECT * FROM big ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.big
+# n long(11) charset 63 from test.big
+  = id | n
+  1 | 92
+  2 | 3
+  3 | 40
+  rows 3
+>>> 359c4c8e s2 SET @a = (SELECT SUM(v) FROM o)
+  ok 0
+>>> 7b048405 s2 SELECT @a
+# @a newdecimal(67,30) charset 63 binary
+  = @a
+  92
+  rows 1
+>>> 247c0ec5 s2 SELECT SUM(v) FROM o FOR SHARE
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  92
+  rows 1
+>>> cb36300d s2 SELECT SUM(v) FROM o
+# SUM(v) newdecimal(33) charset 63 binary
+  = SUM(v)
+  92
+  rows 1
+>>> 7ff31723 s2 COMMIT
+  ok 0
+>>> 5248e67c s2 BEGIN
+  ok 0
+>>> 54cc3e87 s2 INSERT INTO big SELECT 10, SUM(v) FROM o
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 750c4e6a s1 UPDATE o SET v = 0 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 84f31f02 s2 COMMIT
+  ok 0
+>>> 5348e80f s2 BEGIN
+  ok 0
+>>> 1e0985ef s2 UPDATE t SET w = (SELECT SUM(v) FROM o) WHERE id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3231fe1f s1 INSERT INTO o VALUES (9, 9)
+  ok 1
+>>> 85f32095 s2 COMMIT
+  ok 0
+>>> 3a463bc5 s1 SELECT * FROM big ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.big
+# n long(11) charset 63 from test.big
+  = id | n
+  1 | 92
+  2 | 3
+  3 | 40
+  10 | 92
+  rows 4
+>>> 67dc0f3b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  2 | 2 | 9
+  3 | 3 | 9
+  4 | 4 | 9
+  5 | 5 | 71
+  rows 4
+>>> b1786be7 s1 DROP TABLE t, o, big
+  ok 0
+>>> 83859ad4 s1 CREATE TABLE o (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 6163a65b s1 CREATE TABLE big (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> f548abc2 s1 INSERT INTO o VALUES (1, 10), (2, 20)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5ade3a9b s1 INSERT INTO big VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 121682e5 s1 SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> d1affa12 s2 SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 5448e9a2 s2 BEGIN
+  ok 0
+>>> 0855badb s1 INSERT INTO big SELECT 10, SUM(v) FROM o
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f25a71ff s2 INSERT INTO o SELECT 10, SUM(n) FROM big
+  waits
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 8b7079fd s2 
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 82f31bdc s2 COMMIT
+  ok 0
+>>> 851f1ec5 s1 SELECT * FROM o ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# v long(11) charset 63 from test.o
+  = id | v
+  1 | 10
+  2 | 20
+  10 | 33
+  rows 3
+>>> 3746370c s1 SELECT * FROM big ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.big
+# n long(11) charset 63 from test.big
+  = id | n
+  1 | 1
+  2 | 2
+  10 | 30
+  rows 3
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 42fd7b66 s1 UPDATE big SET n = (SELECT COUNT(*) FROM o) WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 28c1c09f s2 INSERT INTO o VALUES (50, 50)
+  waits
+>>> 073a6256 s1 COMMIT
+  ok 0
+>>> 8a70786a s2 
+  ok 1
+>>> 7f8c90ea s1 DROP TABLE o, big
+  ok 0

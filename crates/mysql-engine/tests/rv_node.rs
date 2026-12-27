@@ -472,3 +472,228 @@ async fn n13_nothing_panics() {
     let after = run(&mut s, "SELECT * FROM t").await;
     assert!(bad.is_empty(), "{}\nafterwards: {after}", bad.join("\n"));
 }
+
+// -- second look: a thread is everybody's
+
+/// What each of these keeps its thread for without a pause. A tenth of a second is the aim.
+async fn pauses(n: &Node, all: Vec<(&'static str, String)>) -> Vec<(String, Duration)> {
+    let mut late = Vec::new();
+    for (what, q) in all {
+        let (took, longest, said) = silence(n, &q).await;
+        println!("   ^ {what}");
+        // (One that failed measured nothing.)
+        let wrong = said.starts_with(|c: char| c.is_ascii_digit()) && !said.contains("rows");
+        if wrong || longest > Duration::from_millis(100) {
+            late.push((format!("{what} ({took:.1?} in all{})", if wrong { format!(": {said}") } else { String::new() }), longest));
+        }
+    }
+    late
+}
+
+#[tokio::test]
+async fn s1_operators() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    for q in [
+        "SET cte_max_recursion_depth = 1000000".to_string(),
+        "CREATE TABLE t (id INT PRIMARY KEY, k INT, g INT, s VARCHAR(100), KEY k (k))".into(),
+        format!("INSERT INTO t {} SELECT n, n * 7919 % 200003, n % 10, CONCAT('Some text of row ', n * 7919 % 200003) FROM q", numbers(200_000)),
+        "CREATE TABLE b (id INT PRIMARY KEY, b LONGTEXT)".into(),
+        format!("INSERT INTO b {} SELECT n, REPEAT(CHAR(65 + n % 26), 200000) FROM q", numbers(256)),
+        "CREATE TABLE p (id INT PRIMARY KEY)".into(), "CREATE TABLE c (id INT PRIMARY KEY, p INT, KEY p (p), FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE)".into(),
+        "INSERT INTO p VALUES (1)".into(), "INSERT INTO c SELECT id, 1 FROM t WHERE id <= 50000".into(),
+    ] {
+        let said = run(&mut s, &q).await;
+        assert!(said.ends_with("rows"), "{q}: {said}");
+    }
+    let rest = |q: &str| q.to_string();
+    let late = pauses(&n, vec![
+        ("sort", rest("SELECT s FROM t ORDER BY s")),
+        ("sort of two keys, and few wanted", rest("SELECT s FROM t ORDER BY g, s DESC LIMIT 5")),
+        ("groups", rest("SELECT s, COUNT(*) FROM t GROUP BY s")),
+        ("groups and their sums", rest("SELECT g, s, COUNT(*) FROM t GROUP BY g, s WITH ROLLUP")),
+        ("a list in order", rest("SET group_concat_max_len = 100000000; SELECT LENGTH(GROUP_CONCAT(s ORDER BY s)) FROM t")),
+        ("an array", rest("SELECT JSON_LENGTH(JSON_ARRAYAGG(s)) FROM t")),
+        ("an object", rest("SELECT JSON_LENGTH(JSON_OBJECTAGG(s, id)) FROM t")),
+        ("distinct values", rest("SELECT COUNT(DISTINCT s), COUNT(DISTINCT k) FROM t")),
+        ("distinct rows", rest("SELECT COUNT(*) FROM (SELECT DISTINCT s, k FROM t) x")),
+        ("a window over all", rest("SELECT MAX(r) FROM (SELECT ROW_NUMBER() OVER (ORDER BY s) AS r FROM t) x")),
+        ("a window that slides", rest("SELECT MAX(r) FROM (SELECT SUM(k) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 500 PRECEDING AND CURRENT ROW) AS r FROM t) x")),
+        ("texts of a window", rest("SELECT MAX(LENGTH(r)) FROM (SELECT GROUP_CONCAT(id) OVER (ORDER BY id ROWS BETWEEN 5000 PRECEDING AND CURRENT ROW) AS r FROM t WHERE id < 5000) x")),
+        ("a join by a hash", rest("SELECT COUNT(*) FROM t a JOIN t b ON a.s = b.s")),
+        ("a join of one key", rest("SELECT COUNT(*) FROM t a JOIN t b ON a.g = b.g WHERE a.id < 200")),
+        ("a join without a match", rest("SELECT COUNT(*) FROM t a JOIN t b ON a.g = b.g AND a.k + b.k = -1 WHERE a.id < 100")),
+        ("rows that are looked up", rest("SELECT COUNT(*) FROM t a JOIN t b ON a.k = b.id WHERE a.s LIKE '%9%'")),
+        ("a subquery for each row", rest("SELECT COUNT(*) FROM t a WHERE (SELECT COUNT(*) FROM t b WHERE b.k BETWEEN a.k AND a.k + 3) > 100 AND a.id < 20000")),
+        ("a set of a subquery", rest("SELECT COUNT(*) FROM t WHERE s IN (SELECT s FROM t WHERE g = 3)")),
+        ("EXCEPT and INTERSECT", rest("SELECT COUNT(*) FROM (SELECT s FROM t EXCEPT SELECT s FROM t WHERE g = 1 INTERSECT SELECT s FROM t WHERE k > 7) x")),
+        ("recursion", format!("SET cte_max_recursion_depth = 1000000; {} SELECT MAX(n) FROM q", numbers(100_000))),
+        ("recursion, all at once", rest("WITH RECURSIVE r AS (SELECT id AS n, 0 AS d FROM t UNION DISTINCT SELECT n + 1000000, d + 1 FROM r WHERE d < 2) SELECT COUNT(*) FROM r")),
+        ("a hash of each long text", rest("SELECT SUM(LENGTH(SHA2(CONCAT(b, id), 256))) FROM b")),
+        ("a search in each long text", rest("SELECT COUNT(*) FROM b WHERE LOWER(b) LIKE '%needle%'")),
+        ("a pattern in each long text", rest("SELECT COUNT(*) FROM b WHERE b REGEXP 'x[yz]+w'")),
+        ("each long text compressed", rest("SELECT SUM(LENGTH(COMPRESS(b))) FROM b")),
+        ("a table of a document", format!("SELECT COUNT(*) FROM JSON_TABLE(CONCAT('[', REPEAT('{{\"a\":1,\"b\":\"x\"}},', 100000), '1]'), '$[*]' COLUMNS (a INT PATH '$.a', b VARCHAR(5) PATH '$.b')) j")),
+        ("changes", rest("UPDATE t SET k = k + 1")),
+        ("a cascade", rest("DELETE FROM p WHERE id = 1")),
+        ("a copy", rest("CREATE TABLE t2 AS SELECT * FROM t")),
+        ("a change of nothing", rest("UPDATE t SET k = k")),
+        ("DELETE", rest("DELETE FROM t2")),
+        ("ANALYZE", rest("ANALYZE TABLE t")),
+        ("CHECK", rest("CHECK TABLE t")),
+    ]).await;
+    assert!(late.is_empty(), "{late:#?}");
+}
+
+#[tokio::test]
+async fn s2_alter() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    for q in [
+        "SET cte_max_recursion_depth = 1000000".to_string(),
+        "CREATE TABLE t (id INT PRIMARY KEY, k INT, s TEXT, j JSON)".into(),
+        format!("INSERT INTO t {} SELECT n, n * 7919 % 100003, REPEAT(CONCAT('Some text of row ', n), 30), JSON_OBJECT('a', n, 'b', REPEAT('x', 100)) FROM q", numbers(60_000)),
+        "CREATE TABLE par (id BIGINT PRIMARY KEY)".into(), format!("INSERT INTO par {} SELECT n - 1 FROM q", numbers(100_010)), "CREATE TABLE u (id INT PRIMARY KEY, k BIGINT, KEY k (k))".into(), "INSERT INTO u SELECT id, id FROM par WHERE id < 100000".into(),
+    ] {
+        let said = run(&mut s, &q).await;
+        assert!(said.ends_with("rows"), "{q}: {said}");
+    }
+    let rest = |q: &str| q.to_string();
+    let late = pauses(&n, vec![
+        ("an index", rest("ALTER TABLE t ADD KEY k (k)")),
+        ("a unique one", rest("ALTER TABLE t ADD UNIQUE KEY u (k)")),
+        ("an index of an expression", rest("ALTER TABLE t ADD KEY e ((MD5(LOWER(s))))")),
+        ("an index of a pattern", rest("ALTER TABLE t ADD KEY r ((s REGEXP 'z(x|y)+[a-c]{2,}w'))")),
+        ("a copy", rest("ALTER TABLE t MODIFY k BIGINT")),
+        ("a copy with a CHECK", rest("ALTER TABLE t ADD CHECK (s NOT REGEXP 'z(x|y)+[a-c]{2,}w')")),
+        ("a copy with a computed column", rest("ALTER TABLE t ADD g CHAR(64) AS (SHA2(UPPER(s), 256)) STORED")),
+        ("words", rest("ALTER TABLE t ADD FULLTEXT KEY f (s)")),
+        ("a unique one that fails", rest("ALTER TABLE t ADD v INT AS (IF(id < 59000, id, 59000)) STORED, ADD UNIQUE KEY v (v)")),
+        ("a foreign key", rest("ALTER TABLE t ADD FOREIGN KEY (k) REFERENCES par (id)")),
+        ("partitions", rest("ALTER TABLE u PARTITION BY HASH (id) PARTITIONS 16")),
+        ("fewer partitions", rest("ALTER TABLE u COALESCE PARTITION 4")),
+        ("a partition rebuilt", rest("ALTER TABLE u REBUILD PARTITION ALL")),
+        ("a small table beside others", rest("ALTER TABLE u REMOVE PARTITIONING")),
+    ]).await;
+    // (1062 is the answer that is wanted.)
+    let late: Vec<_> = late.into_iter().filter(|(w, l)| !w.contains(": 1062 ") || *l > Duration::from_millis(100)).collect();
+    assert!(late.is_empty(), "{late:#?}");
+}
+
+/// One call may take minutes, and asks now and then whether it was killed: does its thread serve anybody else?
+#[tokio::test]
+async fn s3_one_call() {
+    let n = Node::start().await;
+    let list = |k: &str, n: usize| format!("CONCAT('[', REPEAT('{{\"{k}\":1}},', {n}), '1]')");
+    let mut late = pauses(&n, vec![
+        ("LIKE with _", "SELECT REPEAT('a', 1000000) LIKE CONCAT('%', REPEAT('a', 3000), '_b%')".to_string()),
+        ("JSON_OVERLAPS", format!("SELECT JSON_OVERLAPS({}, {})", list("a", 12_000), list("b", 12_000).replace(",'1]'", ",'2]'"))),
+        ("a search that finds nothing", "SELECT LOCATE('needle', REPEAT('some text ', 6000000))".into()),
+        ("REPLACE", "SELECT LENGTH(REPLACE(REPEAT('some text ', 1000000), 'e', 'E'))".into()),
+        ("SHA2", "SELECT SHA2(REPEAT('some text ', 6000000), 512)".into()),
+        ("COMPRESS", "SELECT LENGTH(COMPRESS(REPEAT('some text ', 6000000)))".into()),
+        ("a key of many rounds", "SELECT HEX(AES_ENCRYPT('a', 'b', NULL, 'pbkdf2_hmac', 'salt', '65535'))".into()),
+        ("REGEXP", "SELECT REPEAT('ab', 1000000) REGEXP '(a|b)*c(a|b){50}d'".into()),
+        ("a document that is read", format!("SELECT JSON_LENGTH({})", list("a", 300_000))),
+        ("a long constant in the planner", format!("EXPLAIN SELECT 1 FROM DUAL WHERE JSON_LENGTH({}) = 3", list("a", 300_000))),
+    ]).await;
+    late.sort_by_key(|l| std::cmp::Reverse(l.1));
+    assert!(late.is_empty(), "{late:#?}");
+}
+
+/// One tenant's calls on each of the node's threads: another connection, a time limit and KILL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s4_calls_on_every_thread() {
+    let n = Arc::new(Node::start().await);
+    // About ten seconds each, were nothing to end them.
+    let q = "SELECT REPEAT('a', 1000000) LIKE CONCAT('%', REPEAT('a', 10000), '_b%')";
+    let mut busy = Vec::new();
+    for _ in 0..2 {
+        let n = n.clone();
+        busy.push(tokio::spawn(async move {
+            let mut s = n.session(Some("test")).await;
+            let began = Instant::now();
+            let said = run(&mut s, &format!("SET max_execution_time = 300; {q}")).await;
+            (began.elapsed(), said)
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let asked = Instant::now();
+    let other = tokio::spawn(async move { asked.elapsed() });
+    let waited = other.await.unwrap();
+    let mut took = Vec::new();
+    for b in busy {
+        took.push(b.await.unwrap());
+    }
+    println!("another connection gets a thread after {waited:?}; the statements, which may take 300 ms: {took:?}");
+    assert!(waited < Duration::from_millis(500), "nobody is served for {waited:?}");
+    assert!(took.iter().all(|(t, said)| *t < Duration::from_secs(1) && said.starts_with("3024")), "a time limit of 300 ms: {took:?}");
+}
+
+/// Statements that take long to plan: how long without a pause, and whether KILL ends them.
+#[tokio::test]
+async fn s5_planning() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let columns: Vec<String> = (0..60).map(|c| format!("c{c} INT, KEY (c{c})")).collect();
+    run(&mut s, &format!("CREATE TABLE a (id INT PRIMARY KEY, {})", columns.join(", "))).await;
+    run(&mut s, "CREATE TABLE e (id INT PRIMARY KEY, s VARCHAR(50), i INT, KEY f1 ((LOWER(s))), KEY f2 ((i + 1)), KEY f3 ((UPPER(s))), KEY f4 ((i * 2)), KEY f5 ((i % 7)))").await;
+    let list = |n: usize, f: &dyn Fn(usize) -> String, by: &str| (0..n).map(f).collect::<Vec<_>>().join(by);
+    let mut late = pauses(&n, vec![
+        ("a long IN", format!("EXPLAIN SELECT 1 FROM a WHERE c1 IN ({})", list(100_000, &|n| n.to_string(), ","))),
+        ("a long IN of an expression", format!("EXPLAIN SELECT 1 FROM e WHERE LOWER(s) IN ({})", list(50_000, &|n| format!("'v{n}'"), ","))),
+        ("a long IN beside another", format!("EXPLAIN SELECT 1 FROM a WHERE c1 IN ({0}) AND c2 IN ({0}) AND c3 IN ({0})", list(999, &|n| n.to_string(), ","))),
+        ("rows in a list", format!("EXPLAIN SELECT 1 FROM a WHERE (c1, c2) IN ({})", list(20_000, &|n| format!("({n}, {n})"), ","))),
+        ("many ORs", format!("EXPLAIN SELECT 1 FROM a WHERE {}", list(20_000, &|n| format!("c{} = {n}", n % 60), " OR "))),
+        ("many ORs of expressions", format!("EXPLAIN SELECT 1 FROM e WHERE {}", list(10_000, &|n| format!("i % 7 = {n}"), " OR "))),
+        ("many ANDs", format!("EXPLAIN SELECT 1 FROM a WHERE {}", list(5_000, &|n| format!("c{} <> {n}", n % 60), " AND "))),
+        ("many equal columns", format!("EXPLAIN SELECT 1 FROM a x JOIN a y ON {}", list(1_700, &|n| format!("x.c{} = y.c{}", n % 60, n / 60), " AND "))),
+        ("a join of 61", format!("EXPLAIN SELECT 1 FROM a t0 {}", list(60, &|n| format!("JOIN a t{} ON t{}.c{} = t{}.c{} AND t{}.c3 = t0.c4", n + 1, n + 1, n % 60, n, (n + 7) % 60, n + 1), " "))),
+        ("a join of 61 without conditions", format!("EXPLAIN SELECT 1 FROM {}", list(61, &|n| format!("a t{n}"), ", "))),
+        ("a join of 61 stars", format!("EXPLAIN SELECT 1 FROM a t0 {}", list(60, &|n| format!("JOIN a t{} ON t{}.id = t0.c{n}", n + 1, n + 1), " "))),
+        ("outer joins", format!("EXPLAIN SELECT 1 FROM a t0 {}", list(60, &|n| format!("LEFT JOIN a t{} ON t{}.id = t{}.c{n}", n + 1, n + 1, n), " "))),
+        ("subqueries", format!("EXPLAIN SELECT {} FROM a", list(2_000, &|n| format!("(SELECT MAX(c1) FROM a b WHERE b.c{} = a.c2)", n % 60), ", "))),
+        ("unions", format!("EXPLAIN {}", list(1_000, &|n| format!("SELECT c{} FROM a WHERE c1 = {n}", n % 60), " UNION ALL "))),
+        ("many columns", format!("EXPLAIN SELECT {} FROM a", list(4_000, &|n| format!("c{} + {n} AS x{n}", n % 60), ", "))),
+        ("groups of many keys", format!("EXPLAIN SELECT COUNT(*) FROM a GROUP BY {}", list(3_000, &|n| format!("c{} + {n}", n % 60), ", "))),
+        ("many rows", format!("INSERT INTO e (id, s, i) VALUES {}", list(60_000, &|n| format!("({n}, 'V{n}', {n})"), ", "))),
+        ("a deep expression", format!("SELECT {}1{}", "(".repeat(900), " + 1)".repeat(900))),
+        ("CASE of many", format!("SELECT CASE id {} END FROM a", list(20_000, &|n| format!("WHEN {n} THEN 'x{n}'"), " "))),
+    ]).await;
+    late.sort_by_key(|l| std::cmp::Reverse(l.1));
+    assert!(late.is_empty(), "{late:#?}");
+}
+
+/// Ordinary statements over long texts and documents, one row of which fits many times: none needs more
+/// memory than some rows take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s6_long_rows() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    for q in [
+        "SET cte_max_recursion_depth = 100000", "CREATE TABLE t (id INT PRIMARY KEY, b LONGTEXT)", "CREATE TABLE j (id INT PRIMARY KEY, j JSON)", "CREATE TABLE t2 (id INT PRIMARY KEY, b LONGTEXT)", "CREATE TABLE one (n INT)",
+    ] {
+        assert_eq!(run(&mut s, q).await, "0 rows", "{q}");
+    }
+    for from in 0..15 {
+        let some = |last: usize| format!("WITH RECURSIVE q AS (SELECT {} AS n UNION ALL SELECT n + 1 FROM q WHERE n < {})", from * last + 1, (from + 1) * last);
+        let said = run(&mut s, &format!("INSERT INTO t {} SELECT n, REPEAT(CHAR(97 + n % 26), 500000) FROM q", some(20))).await;
+        assert_eq!(said, "0 rows");
+        // 100 kB of text each, of numbers, as measurements are.
+        let said = run(&mut s, &format!("INSERT INTO j {} SELECT n, CONCAT('[', REPEAT('1,', 50000), n, ']') FROM q", some(20))).await;
+        assert_eq!(said, "0 rows");
+    }
+    let mut wrong = Vec::new();
+    for q in [
+        "SELECT id, b FROM t", "SELECT id, UPPER(b) FROM t", "SELECT id, CONCAT(b, '.') FROM t", "SELECT SUM(LENGTH(REPLACE(b, 'a', 'bc'))) FROM t", "INSERT INTO t2 SELECT id, CONCAT(b, 'x') FROM t",
+        "UPDATE t SET b = CONCAT(b, 'y')", "SELECT id, UPPER(b) FROM t ORDER BY b DESC", "SELECT MAX(LENGTH(LOWER(b))) FROM t GROUP BY id % 7", "ALTER TABLE t2 ADD KEY m ((MD5(UPPER(b))))",
+        "SELECT id, j FROM j", "SELECT id, JSON_LENGTH(j) FROM j", "SELECT id, j->'$[5]' FROM j", "SELECT id, JSON_SET(j, '$[1]', 'x') FROM j", "UPDATE j SET j = JSON_ARRAY_APPEND(j, '$', id)", "SELECT id, j FROM j ORDER BY id DESC", "SELECT COUNT(DISTINCT j) FROM j",
+        "SELECT id, CAST(j AS CHAR) FROM j", "ALTER TABLE j ADD l INT AS (JSON_LENGTH(j)) STORED",
+    ] {
+        let (most, counted, said) = peak(&n, q).await;
+        if !said.ends_with("rows") || most > MOST {
+            wrong.push(format!("{q}: {said} ({most} MB allocated, {counted} MB counted)"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

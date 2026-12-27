@@ -1,0 +1,2691 @@
+>>> 3a783893 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> e39cf744 s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 072acbeb s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 491e1a72 s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> ac6c9db3 s1 UPDATE t SET v = 20 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 915aa64c s2 UPDATE t SET w = v + 100 WHERE id < 4 AND v < 4
+  waits
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 8b7079fd s2 
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 101
+  2 | 20 | 0
+  3 | 3 | 103
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 5
+>>> 8ee73e13 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  3 | 3
+  4 | 4
+  5 | 5
+  20 | 2
+  rows 5
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 0d95ace6 s1 UPDATE t SET v = 2 WHERE id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c2d04d6c s2 UPDATE t SET w = v + 200 WHERE id >= 3
+  waits
+>>> 073a6256 s1 COMMIT
+  ok 0
+>>> 8a70786a s2 
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 67dc0f3b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 101
+  2 | 20 | 0
+  3 | 3 | 203
+  4 | 4 | 204
+  5 | 2 | 202
+  rows 5
+>>> 8de73c80 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  2 | 5
+  3 | 3
+  4 | 4
+  20 | 2
+  rows 5
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 0c288f92 s1 UPDATE t SET id = 50 WHERE id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 19372d84 s2 UPDATE t SET w = 300 WHERE id = 5
+  waits
+>>> 063a60c3 s1 COMMIT
+  ok 0
+>>> 897076d7 s2 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 68dc10ce s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 101
+  2 | 20 | 0
+  3 | 3 | 203
+  4 | 4 | 204
+  50 | 2 | 202
+  rows 5
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 1c7c7728 s1 DELETE FROM t WHERE id = 4
+  ok 1
+>>> fc2b5b66 s1 INSERT INTO t VALUES (4, 44, 44)
+  ok 1
+>>> c2ece21a s2 UPDATE t SET w = v WHERE id = 4
+  waits
+>>> 053a5f30 s1 COMMIT
+  ok 0
+>>> 88707544 s2 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 69dc1261 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 101
+  2 | 20 | 0
+  3 | 3 | 203
+  4 | 44 | 44
+  50 | 2 | 202
+  rows 5
+>>> 90e74139 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  2 | 50
+  3 | 3
+  20 | 2
+  44 | 4
+  rows 5
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> a561083c s1 UPDATE t SET v = 0 WHERE id = 50
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f0b71ae6 s2 DELETE FROM t WHERE id >= 4 ORDER BY v DESC LIMIT 1
+  waits
+>>> 0c3a6a35 s1 COMMIT
+  ok 0
+>>> 877073b1 s2 
+  ok 1
+>>> 6adc13f4 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 101
+  2 | 20 | 0
+  3 | 3 | 203
+  50 | 0 | 202
+  rows 4
+>>> 8fe73fa6 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  0 | 50
+  1 | 1
+  3 | 3
+  20 | 2
+  rows 4
+>>> ed40c009 s1 DROP TABLE t
+  ok 0
+>>> 39783700 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> e49cf8d7 s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 9a9bfedc s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 4adbb90f s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> ab6c9c20 s1 UPDATE t SET v = 20 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 925aa7df s2 UPDATE t SET w = v + 100 WHERE id < 4 AND v < 4
+  waits
+>>> 0b3a68a2 s1 COMMIT
+  ok 0
+>>> 8670721e s2 
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 6bdc1587 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 101
+  2 | 20 | 0
+  3 | 3 | 103
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 5
+>>> 92e7445f s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  3 | 3
+  4 | 4
+  5 | 5
+  20 | 2
+  rows 5
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> 0e95ae79 s1 UPDATE t SET v = 2 WHERE id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c3d04eff s2 UPDATE t SET w = v + 200 WHERE id >= 3
+  waits
+>>> 0a3a670f s1 COMMIT
+  ok 0
+>>> 8570708b s2 
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 6cdc171a s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 101
+  2 | 20 | 0
+  3 | 3 | 203
+  4 | 4 | 204
+  5 | 2 | 202
+  rows 5
+>>> 91e742cc s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  2 | 5
+  3 | 3
+  4 | 4
+  20 | 2
+  rows 5
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> 0d289125 s1 UPDATE t SET id = 50 WHERE id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1a372f17 s2 UPDATE t SET w = 300 WHERE id = 5
+  waits
+>>> 093a657c s1 COMMIT
+  ok 0
+>>> 84706ef8 s2 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6ddc18ad s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 101
+  2 | 20 | 0
+  3 | 3 | 203
+  4 | 4 | 204
+  50 | 2 | 202
+  rows 5
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> 1d7c78bb s1 DELETE FROM t WHERE id = 4
+  ok 1
+>>> fd2b5cf9 s1 INSERT INTO t VALUES (4, 44, 44)
+  ok 1
+>>> c3ece3ad s2 UPDATE t SET w = v WHERE id = 4
+  waits
+>>> 103a7081 s1 COMMIT
+  ok 0
+>>> 83706d65 s2 
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5edc0110 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 101
+  2 | 20 | 0
+  3 | 3 | 203
+  4 | 44 | 44
+  50 | 2 | 202
+  rows 5
+>>> 94e74785 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  2 | 50
+  3 | 3
+  20 | 2
+  44 | 4
+  rows 5
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> a66109cf s1 UPDATE t SET v = 0 WHERE id = 50
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f1b71c79 s2 DELETE FROM t WHERE id >= 4 ORDER BY v DESC LIMIT 1
+  waits
+>>> 0f3a6eee s1 COMMIT
+  ok 0
+>>> 82706bd2 s2 
+  ok 1
+>>> 5fdc02a3 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 101
+  2 | 20 | 0
+  3 | 3 | 203
+  50 | 0 | 202
+  rows 4
+>>> 93e745f2 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  0 | 50
+  1 | 1
+  3 | 3
+  20 | 2
+  rows 4
+>>> ec40be76 s1 DROP TABLE t
+  ok 0
+>>> 3c783bb9 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> 223d2ded s1 CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, what VARCHAR(100))
+  ok 0
+>>> e59cfa6a s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 0af47b47 s1 CREATE TRIGGER b BEFORE UPDATE ON t FOR EACH ROW BEGIN INSERT INTO log (what) VALUES (CONCAT_WS(',',
+  ok 0
+>>> 967543f0 s1 CREATE TRIGGER a AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO log (what) SELECT CONCAT_WS(',', '
+  ok 0
+>>> 85859dfa s1 CREATE TABLE o (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> fa93fc1f s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 062aca58 s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 4a1e1c05 s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> ae6ca0d9 s1 UPDATE t SET v = 20 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 294860ec s2 UPDATE t SET w = v + 100 WHERE id BETWEEN 1 AND 3
+  waits
+>>> 92851cfd s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> c6e8e692 s1 COMMIT
+  ok 0
+>>> 490d75ae s2 
+  error 1213 40001 Deadlock found when trying to get lock; try restarting transaction
+>>> 8a6bae51 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 0
+  2 | 20 | 1000
+  3 | 3 | 0
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 5
+>>> 96e74aab s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  3 | 3
+  4 | 4
+  5 | 5
+  20 | 2
+  rows 5
+>>> 1fce8483 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  2,2,0,20,0
+  after,2,20
+  rows 2
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> 35e413ca s1 DELETE FROM t WHERE id = 2
+  ok 1
+>>> 3c285215 s2 UPDATE t SET v = v + 1 WHERE id BETWEEN 1 AND 3
+  waits
+>>> c7e8e825 s1 COMMIT
+  ok 0
+>>> 4a0d7741 s2 
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 896bacbe s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 2 | 1000
+  3 | 4 | 1000
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 4
+>>> 95e74918 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  2 | 1
+  4 | 3
+  4 | 4
+  5 | 5
+  rows 4
+>>> 1ece82f0 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  2,2,0,20,0
+  after,2,20
+  1,1,0,2,0
+  after,1,11
+  3,3,0,4,0
+  after,3,31
+  rows 6
+>>> 520da3be s1 DROP TABLE t, log, o
+  ok 0
+>>> 3b783a26 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> 213d2c5a s1 CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, what VARCHAR(100))
+  ok 0
+>>> e69cfbfd s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 09f479b4 s1 CREATE TRIGGER b BEFORE UPDATE ON t FOR EACH ROW BEGIN INSERT INTO log (what) VALUES (CONCAT_WS(',',
+  ok 0
+>>> 97754583 s1 CREATE TRIGGER a AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO log (what) SELECT CONCAT_WS(',', '
+  ok 0
+>>> 86859f8d s1 CREATE TABLE o (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> f993fa8c s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9b9c006f s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 49dbb77c s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> ad6c9f46 s1 UPDATE t SET v = 20 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2a48627f s2 UPDATE t SET w = v + 100 WHERE id BETWEEN 1 AND 3
+  waits
+>>> 91851b6a s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> c4e8e36c s1 COMMIT
+  ok 0
+>>> 470d7288 s2 
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 886bab2b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 1101
+  2 | 20 | 1120
+  3 | 3 | 1103
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 5
+>>> 13048910 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  3 | 3
+  4 | 4
+  5 | 5
+  20 | 2
+  rows 5
+>>> 21ce87a9 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  2,2,0,20,0
+  after,2,20
+  1,1,0,1,101
+  after,1,10
+  2,20,1000,20,120
+  after,2,20
+  3,3,0,3,103
+  after,3,30
+  rows 8
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> 36e4155d s1 DELETE FROM t WHERE id = 2
+  ok 1
+>>> 3b285082 s2 UPDATE t SET v = v + 1 WHERE id BETWEEN 1 AND 3
+  waits
+>>> c5e8e4ff s1 COMMIT
+  ok 0
+>>> 480d741b s2 
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 876ba998 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 2 | 2101
+  3 | 4 | 2103
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 4
+>>> 14048aa3 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  2 | 1
+  4 | 3
+  4 | 4
+  5 | 5
+  rows 4
+>>> 20ce8616 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  2,2,0,20,0
+  after,2,20
+  1,1,0,1,101
+  after,1,10
+  2,20,1000,20,120
+  after,2,20
+  3,3,0,3,103
+  after,3,30
+  1,1,1101,2,1101
+  after,1,11
+  3,3,1103,4,1103
+  after,3,31
+  rows 12
+>>> 530da551 s1 DROP TABLE t, log, o
+  ok 0
+>>> 3e783edf s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> df9cf0f8 s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 83859ad4 s1 CREATE TABLE o (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> fc93ff45 s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 092acf11 s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 471e174c s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 4e48e030 s2 BEGIN
+  ok 0
+>>> 4ee756d0 s2 SELECT COUNT(*) FROM t, o
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  15
+  rows 1
+>>> 908519d7 s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 6cd74e74 s1 UPDATE t SET v = v + 10
+  ok 5 Rows matched: 5  Changed: 5  Warnings: 0
+>>> 3ac510d1 s1 INSERT INTO o VALUES (4, 40)
+  ok 1
+>>> 1b186858 s1 INSERT INTO t VALUES (6, 6, 6)
+  ok 1
+>>> 15548429 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 0
+  2 | 2 | 0
+  3 | 3 | 0
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 5
+>>> d9d2a04c s2 SELECT * FROM o ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# v long(11) charset 63 from test.o
+  = id | v
+  1 | 10
+  2 | 20
+  3 | 30
+  rows 3
+>>> f784f291 s2 UPDATE t SET w = (SELECT v FROM o WHERE o.id = t.id)
+  ok 6 Rows matched: 6  Changed: 6  Warnings: 0
+>>> 14548296 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 11 | 11
+  2 | 12 | 21
+  3 | 13 | 31
+  4 | 14 | 40
+  5 | 15 | \N
+  6 | 6 | \N
+  rows 6
+>>> 43c308f7 s2 UPDATE t JOIN o ON o.id = t.id SET t.w = o.v * 10, t.v = t.v + 1
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 13548103 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 110
+  2 | 13 | 210
+  3 | 14 | 310
+  4 | 15 | 400
+  5 | 15 | \N
+  6 | 6 | \N
+  rows 6
+>>> 0ae121d2 s2 UPDATE t SET w = -1 WHERE v IN (SELECT v - 27 FROM o)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 12547f70 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 110
+  2 | 13 | -1
+  3 | 14 | 310
+  4 | 15 | 400
+  5 | 15 | \N
+  6 | 6 | \N
+  rows 6
+>>> e21a53b6 s2 INSERT INTO t SELECT id + 100, v, 0 FROM o
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 19548a75 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 110
+  2 | 13 | -1
+  3 | 14 | 310
+  4 | 15 | 400
+  5 | 15 | \N
+  6 | 6 | \N
+  101 | 11 | 0
+  102 | 21 | 0
+  103 | 31 | 0
+  104 | 40 | 0
+  rows 10
+>>> 5be34cc7 s2 DELETE t FROM t JOIN o ON o.id = t.id WHERE o.v > 30
+  ok 2
+>>> 185488e2 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 110
+  2 | 13 | -1
+  5 | 15 | \N
+  6 | 6 | \N
+  101 | 11 | 0
+  102 | 21 | 0
+  103 | 31 | 0
+  104 | 40 | 0
+  rows 8
+>>> d1c261a0 s2 SELECT * FROM o ORDER BY id FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# v long(11) charset 63 from test.o
+  = id | v
+  1 | 11
+  2 | 21
+  3 | 31
+  4 | 40
+  rows 4
+>>> dad2a1df s2 SELECT * FROM o ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# v long(11) charset 63 from test.o
+  = id | v
+  1 | 10
+  2 | 20
+  3 | 30
+  rows 3
+>>> 80f318b6 s2 COMMIT
+  ok 0
+>>> 8e6bb49d s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 110
+  2 | 13 | -1
+  5 | 15 | \N
+  6 | 6 | \N
+  101 | 11 | 0
+  102 | 21 | 0
+  103 | 31 | 0
+  104 | 40 | 0
+  rows 8
+>>> 15048c36 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  6 | 6
+  11 | 101
+  12 | 1
+  13 | 2
+  15 | 5
+  21 | 102
+  31 | 103
+  40 | 104
+  rows 8
+>>> 61ac585e s1 DROP TABLE t, o
+  ok 0
+>>> 3d783d4c s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> e09cf28b s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 84859c67 s1 CREATE TABLE o (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> fb93fdb2 s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9c9c0202 s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 4cdbbc35 s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 4f48e1c3 s2 BEGIN
+  ok 0
+>>> 4fe75863 s2 SELECT COUNT(*) FROM t, o
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  15
+  rows 1
+>>> 8f851844 s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 6dd75007 s1 UPDATE t SET v = v + 10
+  ok 5 Rows matched: 5  Changed: 5  Warnings: 0
+>>> 39c50f3e s1 INSERT INTO o VALUES (4, 40)
+  ok 1
+>>> 1c1869eb s1 INSERT INTO t VALUES (6, 6, 6)
+  ok 1
+>>> 1754874f s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 11 | 0
+  2 | 12 | 0
+  3 | 13 | 0
+  4 | 14 | 0
+  5 | 15 | 0
+  6 | 6 | 6
+  rows 6
+>>> dbd2a372 s2 SELECT * FROM o ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# v long(11) charset 63 from test.o
+  = id | v
+  1 | 11
+  2 | 21
+  3 | 31
+  4 | 40
+  rows 4
+>>> f684f0fe s2 UPDATE t SET w = (SELECT v FROM o WHERE o.id = t.id)
+  ok 6 Rows matched: 6  Changed: 6  Warnings: 0
+>>> 165485bc s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 11 | 11
+  2 | 12 | 21
+  3 | 13 | 31
+  4 | 14 | 40
+  5 | 15 | \N
+  6 | 6 | \N
+  rows 6
+>>> 42c30764 s2 UPDATE t JOIN o ON o.id = t.id SET t.w = o.v * 10, t.v = t.v + 1
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 1d5490c1 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 110
+  2 | 13 | 210
+  3 | 14 | 310
+  4 | 15 | 400
+  5 | 15 | \N
+  6 | 6 | \N
+  rows 6
+>>> 0be12365 s2 UPDATE t SET w = -1 WHERE v IN (SELECT v - 27 FROM o)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1c548f2e s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 110
+  2 | 13 | -1
+  3 | 14 | 310
+  4 | 15 | 400
+  5 | 15 | \N
+  6 | 6 | \N
+  rows 6
+>>> e31a5549 s2 INSERT INTO t SELECT id + 100, v, 0 FROM o
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> a709ab52 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 110
+  2 | 13 | -1
+  3 | 14 | 310
+  4 | 15 | 400
+  5 | 15 | \N
+  6 | 6 | \N
+  101 | 11 | 0
+  102 | 21 | 0
+  103 | 31 | 0
+  104 | 40 | 0
+  rows 10
+>>> 5ae34b34 s2 DELETE t FROM t JOIN o ON o.id = t.id WHERE o.v > 30
+  ok 2
+>>> a809ace5 s2 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 110
+  2 | 13 | -1
+  5 | 15 | \N
+  6 | 6 | \N
+  101 | 11 | 0
+  102 | 21 | 0
+  103 | 31 | 0
+  104 | 40 | 0
+  rows 8
+>>> d2c26333 s2 SELECT * FROM o ORDER BY id FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# v long(11) charset 63 from test.o
+  = id | v
+  1 | 11
+  2 | 21
+  3 | 31
+  4 | 40
+  rows 4
+>>> dcd2a505 s2 SELECT * FROM o ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# v long(11) charset 63 from test.o
+  = id | v
+  1 | 11
+  2 | 21
+  3 | 31
+  4 | 40
+  rows 4
+>>> 81f31a49 s2 COMMIT
+  ok 0
+>>> 8d6bb30a s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 110
+  2 | 13 | -1
+  5 | 15 | \N
+  6 | 6 | \N
+  101 | 11 | 0
+  102 | 21 | 0
+  103 | 31 | 0
+  104 | 40 | 0
+  rows 8
+>>> 16048dc9 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  6 | 6
+  11 | 101
+  12 | 1
+  13 | 2
+  15 | 5
+  21 | 102
+  31 | 103
+  40 | 104
+  rows 8
+>>> 62ac59f1 s1 DROP TABLE t, o
+  ok 0
+>>> 40784205 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> 818597ae s1 CREATE TABLE o (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 203d2ac7 s1 CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, what VARCHAR(100))
+  ok 0
+>>> f693f5d3 s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5ab36441 s1 SET GLOBAL log_bin_trust_function_creators = 1
+  ok 0
+  warning 1287 '@@log_bin_trust_function_creators' is deprecated and will be removed in a future release.
+>>> e3fd26c0 s1 CREATE FUNCTION f() RETURNS VARCHAR(50) READS SQL DATA BEGIN DECLARE a, b INT; SELECT v INTO a FROM 
+  ok 0
+>>> 2b5a2914 s1 CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE a, b INT; SELECT v INTO a FROM o WHE
+  ok 0
+>>> 082acd7e s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 481e18df s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 6d553733 s2 SELECT f()
+  waits
+>>> 8e8516b1 s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 4d0d7bfa s2 
+# f() var_string(200) charset 255
+  = f()
+  10,10
+  rows 1
+>>> f4ff45fc s2 SELECT f(), (SELECT v FROM o WHERE id = 1), f()
+  waits
+>>> 8d85151e s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 4e0d7d8d s2 
+# f() var_string(200) charset 255
+# (SELECT v FROM o WHERE id = 1) long(11) charset 63 binary
+# f() var_string(200) charset 255
+  = f() | (SELECT v FROM o WHERE id = 1) | f()
+  11,11 | 11 | 11,11
+  rows 1
+>>> 078e5738 s2 INSERT INTO t (id) VALUES (1), (2)
+  waits
+>>> 8c85138b s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 4b0d78d4 s2 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8c6bb177 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 12
+  2 | 12 | 12
+  rows 2
+>>> 6e143ad4 s2 UPDATE t SET w = f()
+  waits
+>>> 8b8511f8 s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 4c0d7a67 s2 
+  error 1265 01000 Data truncated for column 'w' at row 1
+>>> 8b6bafe4 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 12
+  2 | 12 | 12
+  rows 2
+>>> 5048e356 s2 BEGIN
+  ok 0
+>>> b28b9b52 s2 SELECT v FROM o WHERE id = 1
+# v long(11) charset 63 from test.o
+  = v
+  14
+  rows 1
+>>> 8a851065 s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b38b9ce5 s2 SELECT v FROM o WHERE id = 1
+# v long(11) charset 63 from test.o
+  = v
+  14
+  rows 1
+>>> b0c0c7d0 s2 DELETE FROM t
+  ok 2
+>>> 4eac2836 s2 INSERT INTO t (id) VALUES (3)
+  ok 1
+>>> ef5907ff s2 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  3 | 14 | 14
+  rows 1
+>>> 7ef31590 s2 COMMIT
+  ok 0
+>>> 5a504498 s1 DROP TABLE t, o, log
+  ok 0
+>>> 3b4307e5 s1 DROP FUNCTION f
+  ok 0
+>>> 3f784072 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> 82859941 s1 CREATE TABLE o (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> 1f3d2934 s1 CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, what VARCHAR(100))
+  ok 0
+>>> f593f440 s1 INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 59b362ae s1 SET GLOBAL log_bin_trust_function_creators = 1
+  ok 0
+  warning 1287 '@@log_bin_trust_function_creators' is deprecated and will be removed in a future release.
+>>> e4fd2853 s1 CREATE FUNCTION f() RETURNS VARCHAR(50) READS SQL DATA BEGIN DECLARE a, b INT; SELECT v INTO a FROM 
+  ok 0
+>>> 2c5a2aa7 s1 CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE a, b INT; SELECT v INTO a FROM o WHE
+  ok 0
+>>> 9d9c0395 s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 4bdbbaa2 s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 6c5535a0 s2 SELECT f()
+  waits
+>>> 89850ed2 s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 410d6916 s2 
+# f() var_string(200) charset 255
+  = f()
+  10,10
+  rows 1
+>>> f5ff478f s2 SELECT f(), (SELECT v FROM o WHERE id = 1), f()
+  waits
+>>> 6e8a0eae s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 420d6aa9 s2 
+# f() var_string(200) charset 255
+# (SELECT v FROM o WHERE id = 1) long(11) charset 63 binary
+# f() var_string(200) charset 255
+  = f() | (SELECT v FROM o WHERE id = 1) | f()
+  11,11 | 11 | 11,11
+  rows 1
+>>> 088e58cb s2 INSERT INTO t (id) VALUES (1), (2)
+  waits
+>>> 6f8a1041 s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 430b2da5 s2 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 826ba1b9 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 12
+  2 | 12 | 12
+  rows 2
+>>> 6f143c67 s2 UPDATE t SET w = f()
+  waits
+>>> 6c8a0b88 s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 420b2c12 s2 
+  error 1265 01000 Data truncated for column 'w' at row 1
+>>> 816ba026 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 12 | 12
+  2 | 12 | 12
+  rows 2
+>>> 5148e4e9 s2 BEGIN
+  ok 0
+>>> b08b982c s2 SELECT v FROM o WHERE id = 1
+# v long(11) charset 63 from test.o
+  = v
+  14
+  rows 1
+>>> 6d8a0d1b s1 UPDATE o SET v = v + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b18b99bf s2 SELECT v FROM o WHERE id = 1
+# v long(11) charset 63 from test.o
+  = v
+  15
+  rows 1
+>>> b1c0c963 s2 DELETE FROM t
+  ok 2
+>>> 4fac29c9 s2 INSERT INTO t (id) VALUES (3)
+  ok 1
+>>> ee59066c s2 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  3 | 15 | 15
+  rows 1
+>>> 7ff31723 s2 COMMIT
+  ok 0
+>>> 5b50462b s1 DROP TABLE t, o, log
+  ok 0
+>>> 3a430652 s1 DROP FUNCTION f
+  ok 0
+>>> 5965980b s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, UNIQUE v (v))
+  ok 0
+>>> e19cf41e s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 0b2ad237 s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 451e1426 s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> 89041d74 s1 UPDATE t SET w = 5 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d5e9e9b9 s2 INSERT INTO t VALUES (1, 1, 0) ON DUPLICATE KEY UPDATE w = t.w + 1
+  waits
+>>> c2e8e046 s1 COMMIT
+  ok 0
+>>> 410b2a7f s2 
+  ok 2
+>>> 106ebfda s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 unique_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 6
+  2 | 2 | 0
+  3 | 3 | 0
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 5
+>>> fa71dd71 s1 BEGIN
+  ok 0
+>>> 079b0e4f s1 UPDATE t SET v = 30 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b33307e1 s2 INSERT INTO t VALUES (13, 3, 1) ON DUPLICATE KEY UPDATE w = t.w + 1
+  waits
+>>> c3e8e1d9 s1 COMMIT
+  ok 0
+>>> 400b28ec s2 
+  ok 1
+>>> 116ec16d s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 unique_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 6
+  2 | 2 | 0
+  3 | 30 | 0
+  4 | 4 | 0
+  5 | 5 | 0
+  13 | 3 | 1
+  rows 6
+>>> f771d8b8 s1 BEGIN
+  ok 0
+>>> 57ae7a78 s1 UPDATE t SET v = 40, w = 9 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ee0bc934 s2 REPLACE INTO t VALUES (4, 4, 1)
+  waits
+>>> c0e8dd20 s1 COMMIT
+  ok 0
+>>> 3f0b2759 s2 
+  ok 2
+>>> 0e6ebcb4 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 unique_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 6
+  2 | 2 | 0
+  3 | 30 | 0
+  4 | 4 | 1
+  5 | 5 | 0
+  13 | 3 | 1
+  rows 6
+>>> f871da4b s1 BEGIN
+  ok 0
+>>> 7c012d93 s1 DELETE FROM t WHERE id = 5
+  ok 1
+>>> babd1dd7 s2 INSERT IGNORE INTO t VALUES (5, 5, 1)
+  waits
+>>> c1e8deb3 s1 COMMIT
+  ok 0
+>>> 3e0b25c6 s2 
+  ok 1
+>>> 0f6ebe47 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 unique_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 6
+  2 | 2 | 0
+  3 | 30 | 0
+  4 | 4 | 1
+  5 | 5 | 1
+  13 | 3 | 1
+  rows 6
+>>> 17048f5c s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 unique_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  2 | 2
+  3 | 13
+  4 | 4
+  5 | 5
+  30 | 3
+  rows 6
+>>> eb40bce3 s1 DROP TABLE t
+  ok 0
+>>> 58659678 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, UNIQUE v (v))
+  ok 0
+>>> e29cf5b1 s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 969bf890 s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 46dbb2c3 s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> f571d592 s1 BEGIN
+  ok 0
+>>> 8a041f07 s1 UPDATE t SET w = 5 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d4e9e826 s2 INSERT INTO t VALUES (1, 1, 0) ON DUPLICATE KEY UPDATE w = t.w + 1
+  waits
+>>> cee8f32a s1 COMMIT
+  ok 0
+>>> 3d0b2433 s2 
+  ok 2
+>>> 0c6eb98e s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 unique_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 6
+  2 | 2 | 0
+  3 | 3 | 0
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 5
+>>> f671d725 s1 BEGIN
+  ok 0
+>>> 069b0cbc s1 UPDATE t SET v = 30 WHERE id = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b233064e s2 INSERT INTO t VALUES (13, 3, 1) ON DUPLICATE KEY UPDATE w = t.w + 1
+  waits
+>>> cfe8f4bd s1 COMMIT
+  ok 0
+>>> 3c0b22a0 s2 
+  ok 1
+>>> 0d6ebb21 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 unique_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 6
+  2 | 2 | 0
+  3 | 30 | 0
+  4 | 4 | 0
+  5 | 5 | 0
+  13 | 3 | 1
+  rows 6
+>>> f76f9a21 s1 BEGIN
+  ok 0
+>>> 58ae7c0b s1 UPDATE t SET v = 40, w = 9 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ef0bcac7 s2 REPLACE INTO t VALUES (4, 4, 1)
+  waits
+>>> c0e69e89 s1 COMMIT
+  ok 0
+>>> 4b0b3a3d s2 
+  ok 2
+>>> 0a6eb668 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 unique_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 6
+  2 | 2 | 0
+  3 | 30 | 0
+  4 | 4 | 1
+  5 | 5 | 0
+  13 | 3 | 1
+  rows 6
+>>> f66f988e s1 BEGIN
+  ok 0
+>>> 7b012c00 s1 DELETE FROM t WHERE id = 5
+  ok 1
+>>> b9bd1c44 s2 INSERT IGNORE INTO t VALUES (5, 5, 1)
+  waits
+>>> bfe69cf6 s1 COMMIT
+  ok 0
+>>> 4a0b38aa s2 
+  ok 1
+>>> 0b6eb7fb s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 unique_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 6
+  2 | 2 | 0
+  3 | 30 | 0
+  4 | 4 | 1
+  5 | 5 | 1
+  13 | 3 | 1
+  rows 6
+>>> 180490ef s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 unique_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  2 | 2
+  3 | 13
+  4 | 4
+  5 | 5
+  30 | 3
+  rows 6
+>>> ea40bb50 s1 DROP TABLE t
+  ok 0
+>>> 43f86743 s1 CREATE TABLE p (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> 32787729 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v), FOREIGN KEY (v) REFERENCES p (id) ON DE
+  ok 0
+>>> af548c44 s1 INSERT INTO p VALUES (1, 0), (2, 0), (3, 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 80f86162 s1 INSERT INTO t VALUES (10, 1, 0), (11, 1, 0), (20, 2, 0), (30, 3, 0)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0a2ad0a4 s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 461e15b9 s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> f56f96fb s1 BEGIN
+  ok 0
+>>> cb0c50a6 s1 UPDATE t SET v = 2 WHERE id = 10
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d9376bcd s2 DELETE FROM p WHERE id = 1
+  waits
+>>> bee69b63 s1 COMMIT
+  ok 0
+>>> 3d08e59c s2 
+  ok 1
+>>> 086eb342 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 2 | 0
+  20 | 2 | 0
+  30 | 3 | 0
+  rows 3
+>>> 19049282 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  2 | 10
+  2 | 20
+  3 | 30
+  rows 3
+>>> 637e8c2a s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  2 | 0
+  3 | 0
+  rows 2
+>>> f46f9568 s1 BEGIN
+  ok 0
+>>> 32364571 s1 INSERT INTO t VALUES (31, 3, 0)
+  ok 1
+>>> 526ac6bf s2 UPDATE p SET id = 33 WHERE id = 3
+  waits
+>>> bde699d0 s1 COMMIT
+  ok 0
+>>> 3e08e72f s2 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 096eb4d5 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 2 | 0
+  20 | 2 | 0
+  30 | 33 | 0
+  31 | 33 | 0
+  rows 4
+>>> 1a049415 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  2 | 10
+  2 | 20
+  33 | 30
+  33 | 31
+  rows 4
+>>> fb6fa06d s1 BEGIN
+  ok 0
+>>> 0fe93dd9 s1 UPDATE t SET w = 7 WHERE id = 20
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fc831f8c s2 DELETE FROM p WHERE id = 2
+  waits
+>>> c4e6a4d5 s1 COMMIT
+  ok 0
+>>> 3f08e8c2 s2 
+  ok 1
+>>> f670d583 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  30 | 33 | 0
+  31 | 33 | 0
+  rows 2
+>>> 1b0495a8 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  33 | 30
+  33 | 31
+  rows 2
+>>> 647e8dbd s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  33 | 0
+  rows 1
+>>> 94f77257 s1 DROP TABLE t, p
+  ok 0
+>>> 42f865b0 s1 CREATE TABLE p (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> 31787596 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v), FOREIGN KEY (v) REFERENCES p (id) ON DE
+  ok 0
+>>> b0548dd7 s1 INSERT INTO p VALUES (1, 0), (2, 0), (3, 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 81f862f5 s1 INSERT INTO t VALUES (10, 1, 0), (11, 1, 0), (20, 2, 0), (30, 3, 0)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 979bfa23 s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 45dbb130 s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> fa6f9eda s1 BEGIN
+  ok 0
+>>> cc0c5239 s1 UPDATE t SET v = 2 WHERE id = 10
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d8376a3a s2 DELETE FROM p WHERE id = 1
+  waits
+>>> c3e6a342 s1 COMMIT
+  ok 0
+>>> 4008ea55 s2 
+  ok 1
+>>> f570d3f0 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 2 | 0
+  20 | 2 | 0
+  30 | 3 | 0
+  rows 3
+>>> 1c04973b s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  2 | 10
+  2 | 20
+  3 | 30
+  rows 3
+>>> 617e8904 s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  2 | 0
+  3 | 0
+  rows 2
+>>> f96f9d47 s1 BEGIN
+  ok 0
+>>> 313643de s1 INSERT INTO t VALUES (31, 3, 0)
+  ok 1
+>>> 516ac52c s2 UPDATE p SET id = 33 WHERE id = 3
+  waits
+>>> c2e6a1af s1 COMMIT
+  ok 0
+>>> 3908df50 s2 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f870d8a9 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 2 | 0
+  20 | 2 | 0
+  30 | 33 | 0
+  31 | 33 | 0
+  rows 4
+>>> 250b612b s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  2 | 10
+  2 | 20
+  33 | 30
+  33 | 31
+  rows 4
+>>> f86f9bb4 s1 BEGIN
+  ok 0
+>>> 0ee93c46 s1 UPDATE t SET w = 7 WHERE id = 20
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fd83211f s2 DELETE FROM p WHERE id = 2
+  waits
+>>> c1e6a01c s1 COMMIT
+  ok 0
+>>> 3a08e0e3 s2 
+  ok 1
+>>> f770d716 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  30 | 33 | 0
+  31 | 33 | 0
+  rows 2
+>>> 240b5f98 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  33 | 30
+  33 | 31
+  rows 2
+>>> 627e8a97 s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  33 | 0
+  rows 1
+>>> 93f770c4 s1 DROP TABLE t, p
+  ok 0
+>>> 45f86a69 s1 CREATE TABLE p (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> d672308f s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v), FOREIGN KEY (v) REFERENCES p (id) ON DE
+  ok 0
+>>> b1548f6a s1 INSERT INTO p VALUES (1, 0), (2, 0), (3, 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7ef85e3c s1 INSERT INTO t VALUES (10, 1, 0), (11, 1, 0), (20, 2, 0), (30, 3, 0)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0d2ad55d s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 431e1100 s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> ef6f8d89 s1 BEGIN
+  ok 0
+>>> c90c4d80 s1 UPDATE t SET v = 2 WHERE id = 10
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d73768a7 s2 DELETE FROM p WHERE id = 1
+  waits
+>>> c8e6ab21 s1 COMMIT
+  ok 0
+>>> 3b08e276 s2 
+  ok 1
+>>> fa70dbcf s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 2 | 0
+  11 | \N | 0
+  20 | 2 | 0
+  30 | 3 | 0
+  rows 4
+>>> 270b6451 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  \N | 11
+  2 | 10
+  2 | 20
+  3 | 30
+  rows 4
+>>> 5f7e85de s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  2 | 0
+  3 | 0
+  rows 2
+>>> ee6f8bf6 s1 BEGIN
+  ok 0
+>>> 3036424b s1 INSERT INTO t VALUES (31, 3, 0)
+  ok 1
+>>> 546ac9e5 s2 UPDATE p SET id = 33 WHERE id = 3
+  waits
+>>> c7e6a98e s1 COMMIT
+  ok 0
+>>> 3c08e409 s2 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f970da3c s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 2 | 0
+  11 | \N | 0
+  20 | 2 | 0
+  30 | \N | 0
+  31 | \N | 0
+  rows 5
+>>> 260b62be s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  \N | 11
+  \N | 30
+  \N | 31
+  2 | 10
+  2 | 20
+  rows 5
+>>> 716c8898 s1 BEGIN
+  ok 0
+>>> 0de93ab3 s1 UPDATE t SET w = 7 WHERE id = 20
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fe8322b2 s2 DELETE FROM p WHERE id = 2
+  waits
+>>> 3ae38d00 s1 COMMIT
+  ok 0
+>>> 4508f234 s2 
+  ok 1
+>>> fc70def5 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | \N | 0
+  11 | \N | 0
+  20 | \N | 7
+  30 | \N | 0
+  31 | \N | 0
+  rows 5
+>>> 290b6777 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  \N | 10
+  \N | 11
+  \N | 20
+  \N | 30
+  \N | 31
+  rows 5
+>>> 607e8771 s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  33 | 0
+  rows 1
+>>> 96f7757d s1 DROP TABLE t, p
+  ok 0
+>>> 44f868d6 s1 CREATE TABLE p (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> d5722efc s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v), FOREIGN KEY (v) REFERENCES p (id) ON DE
+  ok 0
+>>> b25490fd s1 INSERT INTO p VALUES (1, 0), (2, 0), (3, 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7ff85fcf s1 INSERT INTO t VALUES (10, 1, 0), (11, 1, 0), (20, 2, 0), (30, 3, 0)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 989bfbb6 s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 48dbb5e9 s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 726c8a2b s1 BEGIN
+  ok 0
+>>> ca0c4f13 s1 UPDATE t SET v = 2 WHERE id = 10
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d6376714 s2 DELETE FROM p WHERE id = 1
+  waits
+>>> 3be38e93 s1 COMMIT
+  ok 0
+>>> 4608f3c7 s2 
+  ok 1
+>>> fb70dd62 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 2 | 0
+  11 | \N | 0
+  20 | 2 | 0
+  30 | 3 | 0
+  rows 4
+>>> 280b65e4 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  \N | 11
+  2 | 10
+  2 | 20
+  3 | 30
+  rows 4
+>>> 5d7e82b8 s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  2 | 0
+  3 | 0
+  rows 2
+>>> 736c8bbe s1 BEGIN
+  ok 0
+>>> 2f3640b8 s1 INSERT INTO t VALUES (31, 3, 0)
+  ok 1
+>>> 536ac852 s2 UPDATE p SET id = 33 WHERE id = 3
+  waits
+>>> 3ce39026 s1 COMMIT
+  ok 0
+>>> b705d413 s2 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fe70e21b s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 2 | 0
+  11 | \N | 0
+  20 | 2 | 0
+  30 | \N | 0
+  31 | \N | 0
+  rows 5
+>>> 2b0b6a9d s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  \N | 11
+  \N | 30
+  \N | 31
+  2 | 10
+  2 | 20
+  rows 5
+>>> 746c8d51 s1 BEGIN
+  ok 0
+>>> 0ce93920 s1 UPDATE t SET w = 7 WHERE id = 20
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ff832445 s2 DELETE FROM p WHERE id = 2
+  waits
+>>> 3de391b9 s1 COMMIT
+  ok 0
+>>> b605d280 s2 
+  ok 1
+>>> fd70e088 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | \N | 0
+  11 | \N | 0
+  20 | \N | 7
+  30 | \N | 0
+  31 | \N | 0
+  rows 5
+>>> 2a0b690a s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  \N | 10
+  \N | 11
+  \N | 20
+  \N | 30
+  \N | 31
+  rows 5
+>>> 5e7e844b s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  33 | 0
+  rows 1
+>>> 95f773ea s1 DROP TABLE t, p
+  ok 0
+>>> 47f86d8f s1 CREATE TABLE p (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> 30787403 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v), FOREIGN KEY (v) REFERENCES p (id) ON DE
+  ok 0
+>>> 1e3d27a1 s1 CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, what VARCHAR(100))
+  ok 0
+>>> ab5485f8 s1 INSERT INTO p VALUES (1, 0), (2, 0), (3, 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7cf85b16 s1 INSERT INTO t VALUES (10, 1, 0), (11, 1, 0), (20, 2, 0), (30, 3, 0)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0e684919 s1 CREATE TRIGGER bu BEFORE UPDATE ON t FOR EACH ROW BEGIN INSERT INTO log (what) VALUES (CONCAT_WS(','
+  ok 0
+>>> e090ed56 s1 CREATE TRIGGER au AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO log (what) VALUES (CONCAT_WS(',',
+  ok 0
+>>> 5185d116 s1 CREATE TRIGGER bd BEFORE DELETE ON t FOR EACH ROW BEGIN INSERT INTO log (what) VALUES (CONCAT_WS(','
+  ok 0
+>>> 6da56ef7 s1 CREATE TRIGGER ad AFTER DELETE ON t FOR EACH ROW BEGIN INSERT INTO log (what) VALUES (CONCAT_WS(',',
+  ok 0
+>>> 0c2ad3ca s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 441e1293 s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 0b8203bc s1 UPDATE t SET w = w + 1 WHERE id = 10
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fc731d8c s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 1
+  11 | 101 | 0
+  20 | 2 | 0
+  30 | 3 | 0
+  rows 4
+>>> 1d0b5493 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  2 | 20
+  3 | 30
+  101 | 10
+  101 | 11
+  rows 4
+>>> 23ce8acf s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  before,10,1,0,1,1
+  after,10,1,0,1,1
+  rows 2
+>>> a558523c s1 UPDATE t SET w = w + 1
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> fd731f1f s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 2
+  11 | 101 | 1
+  20 | 102 | 1
+  30 | 103 | 1
+  rows 4
+>>> 1c0b5300 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  101 | 10
+  101 | 11
+  102 | 20
+  103 | 30
+  rows 4
+>>> 22ce893c s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  before,10,1,0,1,1
+  after,10,1,0,1,1
+  before,10,101,1,101,2
+  after,10,101,1,101,2
+  before,11,101,0,101,1
+  after,11,101,0,101,1
+  before,20,2,0,2,1
+  after,20,2,0,2,1
+  before,30,3,0,3,1
+  after,30,3,0,3,1
+  rows 10
+>>> c7e51462 s1 UPDATE t SET v = 101 WHERE id = 30
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fe7320b2 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 2
+  11 | 101 | 1
+  20 | 102 | 1
+  30 | 101 | 1
+  rows 4
+>>> 1f091922 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  101 | 10
+  101 | 11
+  101 | 30
+  102 | 20
+  rows 4
+>>> 5b7e7f92 s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  101 | 0
+  102 | 0
+  103 | 0
+  rows 3
+>>> 9bd625c6 s1 INSERT INTO p VALUES (7, 0), (8, 0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 84b3207d s1 INSERT INTO t VALUES (70, 7, 0), (71, 7, 0), (80, 8, 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 22aacf11 s1 INSERT INTO t VALUES (70, 8, 1) ON DUPLICATE KEY UPDATE w = 5
+  ok 2
+>>> ff732245 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 2
+  11 | 101 | 1
+  20 | 102 | 1
+  30 | 101 | 1
+  70 | 107 | 5
+  71 | 107 | 0
+  80 | 8 | 0
+  rows 7
+>>> 20091ab5 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  8 | 80
+  101 | 10
+  101 | 11
+  101 | 30
+  102 | 20
+  107 | 70
+  107 | 71
+  rows 7
+>>> 5d823f04 s1 DELETE FROM t WHERE id = 80
+  ok 1
+>>> f8731740 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 2
+  11 | 101 | 1
+  20 | 102 | 1
+  30 | 101 | 1
+  70 | 107 | 5
+  71 | 107 | 0
+  rows 6
+>>> 1d0915fc s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  101 | 10
+  101 | 11
+  101 | 30
+  102 | 20
+  107 | 70
+  107 | 71
+  rows 6
+>>> 5c7e8125 s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  101 | 0
+  102 | 0
+  103 | 0
+  107 | 0
+  rows 4
+>>> 25ce8df5 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  before,10,1,0,1,1
+  after,10,1,0,1,1
+  before,10,101,1,101,2
+  after,10,101,1,101,2
+  before,11,101,0,101,1
+  after,11,101,0,101,1
+  before,20,2,0,2,1
+  after,20,2,0,2,1
+  before,30,3,0,3,1
+  after,30,3,0,3,1
+  before,30,103,1,101,1
+  after,30,103,1,101,1
+  before,70,7,0,7,5
+  after,70,7,0,7,5
+  goes,80,8,0
+  gone,80,8,0
+  rows 16
+>>> 055d44f7 s1 DELETE FROM t WHERE id >= 70
+  ok 1
+>>> f97318d3 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 2
+  11 | 101 | 1
+  20 | 102 | 1
+  30 | 101 | 1
+  rows 4
+>>> 1e09178f s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  101 | 10
+  101 | 11
+  101 | 30
+  102 | 20
+  rows 4
+>>> c038d4f7 s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  101 | 0
+  102 | 0
+  103 | 0
+  rows 3
+>>> 24ce8c62 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  before,10,1,0,1,1
+  after,10,1,0,1,1
+  before,10,101,1,101,2
+  after,10,101,1,101,2
+  before,11,101,0,101,1
+  after,11,101,0,101,1
+  before,20,2,0,2,1
+  after,20,2,0,2,1
+  before,30,3,0,3,1
+  after,30,3,0,3,1
+  before,30,103,1,101,1
+  after,30,103,1,101,1
+  before,70,7,0,7,5
+  after,70,7,0,7,5
+  goes,80,8,0
+  gone,80,8,0
+  goes,70,107,5
+  gone,70,107,5
+  rows 18
+>>> dae61f18 s1 REPLACE INTO t VALUES (10, 102, 9)
+  ok 2
+>>> fa731a66 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 102 | 9
+  20 | 102 | 1
+  rows 2
+>>> 1b0912d6 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  102 | 10
+  102 | 20
+  rows 2
+>>> bf38d364 s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  102 | 0
+  103 | 0
+  rows 2
+>>> 27ce911b s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  before,10,1,0,1,1
+  after,10,1,0,1,1
+  before,10,101,1,101,2
+  after,10,101,1,101,2
+  before,11,101,0,101,1
+  after,11,101,0,101,1
+  before,20,2,0,2,1
+  after,20,2,0,2,1
+  before,30,3,0,3,1
+  after,30,3,0,3,1
+  before,30,103,1,101,1
+  after,30,103,1,101,1
+  before,70,7,0,7,5
+  after,70,7,0,7,5
+  goes,80,8,0
+  gone,80,8,0
+  goes,70,107,5
+  gone,70,107,5
+  goes,10,101,2
+  gone,10,101,2
+  rows 20
+>>> 5413e653 s1 DROP TABLE t, p, log
+  ok 0
+>>> 46f86bfc s1 CREATE TABLE p (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> 2f787270 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v), FOREIGN KEY (v) REFERENCES p (id) ON DE
+  ok 0
+>>> 1d3d260e s1 CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, what VARCHAR(100))
+  ok 0
+>>> ac54878b s1 INSERT INTO p VALUES (1, 0), (2, 0), (3, 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7df85ca9 s1 INSERT INTO t VALUES (10, 1, 0), (11, 1, 0), (20, 2, 0), (30, 3, 0)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0d684786 s1 CREATE TRIGGER bu BEFORE UPDATE ON t FOR EACH ROW BEGIN INSERT INTO log (what) VALUES (CONCAT_WS(','
+  ok 0
+>>> e190eee9 s1 CREATE TRIGGER au AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO log (what) VALUES (CONCAT_WS(',',
+  ok 0
+>>> 5285d2a9 s1 CREATE TRIGGER bd BEFORE DELETE ON t FOR EACH ROW BEGIN INSERT INTO log (what) VALUES (CONCAT_WS(','
+  ok 0
+>>> 6ca56d64 s1 CREATE TRIGGER ad AFTER DELETE ON t FOR EACH ROW BEGIN INSERT INTO log (what) VALUES (CONCAT_WS(',',
+  ok 0
+>>> 999bfd49 s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 47dbb456 s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 0c82054f s1 UPDATE t SET w = w + 1 WHERE id = 10
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fb731bf9 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 1
+  11 | 101 | 0
+  20 | 2 | 0
+  30 | 3 | 0
+  rows 4
+>>> 1c091469 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  2 | 20
+  3 | 30
+  101 | 10
+  101 | 11
+  rows 4
+>>> 26ce8f88 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  before,10,1,0,1,1
+  after,10,1,0,1,1
+  rows 2
+>>> a65853cf s1 UPDATE t SET w = w + 1
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 04732a24 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 2
+  11 | 101 | 1
+  20 | 102 | 1
+  30 | 103 | 1
+  rows 4
+>>> 19090fb0 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  101 | 10
+  101 | 11
+  102 | 20
+  103 | 30
+  rows 4
+>>> 3f17d440 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  before,10,1,0,1,1
+  after,10,1,0,1,1
+  before,10,101,1,101,2
+  after,10,101,1,101,2
+  before,11,101,0,101,1
+  after,11,101,0,101,1
+  before,20,2,0,2,1
+  after,20,2,0,2,1
+  before,30,3,0,3,1
+  after,30,3,0,3,1
+  rows 10
+>>> c8e515f5 s1 UPDATE t SET v = 101 WHERE id = 30
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 05732bb7 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 2
+  11 | 101 | 1
+  20 | 102 | 1
+  30 | 101 | 1
+  rows 4
+>>> 1a091143 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  101 | 10
+  101 | 11
+  101 | 30
+  102 | 20
+  rows 4
+>>> c238d81d s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  101 | 0
+  102 | 0
+  103 | 0
+  rows 3
+>>> 9cd62759 s1 INSERT INTO p VALUES (7, 0), (8, 0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 83b31eea s1 INSERT INTO t VALUES (70, 7, 0), (71, 7, 0), (80, 8, 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 21aacd7e s1 INSERT INTO t VALUES (70, 8, 1) ON DUPLICATE KEY UPDATE w = 5
+  ok 2
+>>> 82762f15 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 2
+  11 | 101 | 1
+  20 | 102 | 1
+  30 | 101 | 1
+  70 | 107 | 5
+  71 | 107 | 0
+  80 | 8 | 0
+  rows 7
+>>> 270925ba s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  8 | 80
+  101 | 10
+  101 | 11
+  101 | 30
+  102 | 20
+  107 | 70
+  107 | 71
+  rows 7
+>>> 5e824097 s1 DELETE FROM t WHERE id = 80
+  ok 1
+>>> 81762d82 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 2
+  11 | 101 | 1
+  20 | 102 | 1
+  30 | 101 | 1
+  70 | 107 | 5
+  71 | 107 | 0
+  rows 6
+>>> 2809274d s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  101 | 10
+  101 | 11
+  101 | 30
+  102 | 20
+  107 | 70
+  107 | 71
+  rows 6
+>>> c138d68a s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  101 | 0
+  102 | 0
+  103 | 0
+  107 | 0
+  rows 4
+>>> 4017d5d3 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  before,10,1,0,1,1
+  after,10,1,0,1,1
+  before,10,101,1,101,2
+  after,10,101,1,101,2
+  before,11,101,0,101,1
+  after,11,101,0,101,1
+  before,20,2,0,2,1
+  after,20,2,0,2,1
+  before,30,3,0,3,1
+  after,30,3,0,3,1
+  before,30,103,1,101,1
+  after,30,103,1,101,1
+  before,70,7,0,7,5
+  after,70,7,0,7,5
+  goes,80,8,0
+  gone,80,8,0
+  rows 16
+>>> 045d4364 s1 DELETE FROM t WHERE id >= 70
+  ok 1
+>>> 80762bef s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 101 | 2
+  11 | 101 | 1
+  20 | 102 | 1
+  30 | 101 | 1
+  rows 4
+>>> b110babd s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  101 | 10
+  101 | 11
+  101 | 30
+  102 | 20
+  rows 4
+>>> bc38ceab s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  101 | 0
+  102 | 0
+  103 | 0
+  rows 3
+>>> 4117d766 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  before,10,1,0,1,1
+  after,10,1,0,1,1
+  before,10,101,1,101,2
+  after,10,101,1,101,2
+  before,11,101,0,101,1
+  after,11,101,0,101,1
+  before,20,2,0,2,1
+  after,20,2,0,2,1
+  before,30,3,0,3,1
+  after,30,3,0,3,1
+  before,30,103,1,101,1
+  after,30,103,1,101,1
+  before,70,7,0,7,5
+  after,70,7,0,7,5
+  goes,80,8,0
+  gone,80,8,0
+  goes,70,107,5
+  gone,70,107,5
+  rows 18
+>>> dbe620ab s1 REPLACE INTO t VALUES (10, 102, 9)
+  ok 2
+>>> 7f762a5c s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  10 | 102 | 9
+  20 | 102 | 1
+  rows 2
+>>> b010b92a s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  102 | 10
+  102 | 20
+  rows 2
+>>> bb38cd18 s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  102 | 0
+  103 | 0
+  rows 2
+>>> 4217d8f9 s1 SELECT what FROM log ORDER BY n
+# what var_string(400) charset 255 from test.log
+  = what
+  before,10,1,0,1,1
+  after,10,1,0,1,1
+  before,10,101,1,101,2
+  after,10,101,1,101,2
+  before,11,101,0,101,1
+  after,11,101,0,101,1
+  before,20,2,0,2,1
+  after,20,2,0,2,1
+  before,30,3,0,3,1
+  after,30,3,0,3,1
+  before,30,103,1,101,1
+  after,30,103,1,101,1
+  before,70,7,0,7,5
+  after,70,7,0,7,5
+  goes,80,8,0
+  gone,80,8,0
+  goes,70,107,5
+  gone,70,107,5
+  goes,10,101,2
+  gone,10,101,2
+  rows 20
+>>> 5313e4c0 s1 DROP TABLE t, p, log
+  ok 0
+>>> 593d6b91 s1 CREATE TABLE a (id INT PRIMARY KEY)
+  ok 0
+>>> 8677d378 s1 CREATE TABLE b (id INT PRIMARY KEY, a INT, UNIQUE (a), FOREIGN KEY (a) REFERENCES a (id) ON DELETE S
+  ok 0
+>>> 393b3ec0 s1 CREATE TABLE c (id INT PRIMARY KEY, b INT, KEY (b), FOREIGN KEY (b) REFERENCES b (a) ON UPDATE CASCA
+  ok 0
+>>> 622c0bf1 s1 CREATE TABLE s (id INT PRIMARY KEY, up INT, KEY (up), FOREIGN KEY (up) REFERENCES s (id) ON DELETE S
+  ok 0
+>>> c1692ef7 s1 INSERT INTO a VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 82ed7873 s1 INSERT INTO b VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2f1638c0 s1 INSERT INTO c VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ed0f7e6b s1 INSERT INTO s VALUES (1, NULL), (2, 1), (3, 2), (4, 2), (5, 5)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> ff2abf53 s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 511e270a s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> f3a0045e s1 DELETE FROM a WHERE id = 1
+  ok 1
+>>> 2eb5a1d6 s1 SELECT * FROM b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# a long(11) charset 63 unique_key part_key from test.b
+  = id | a
+  1 | \N
+  2 | 2
+  rows 2
+>>> 487895b9 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# b long(11) charset 63 multiple_key part_key from test.c
+  = id | b
+  1 | \N
+  2 | 2
+  rows 2
+>>> 7e6eb0b4 s1 UPDATE a SET id = 9 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2fb5a369 s1 SELECT * FROM b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# a long(11) charset 63 unique_key part_key from test.b
+  = id | a
+  1 | \N
+  2 | 9
+  rows 2
+>>> 47789426 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# b long(11) charset 63 multiple_key part_key from test.c
+  = id | b
+  1 | \N
+  2 | 9
+  rows 2
+>>> f8984b44 s1 DELETE FROM s WHERE id = 1
+  ok 1
+>>> 2f266ec9 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  2 | \N
+  3 | 2
+  4 | 2
+  5 | 5
+  rows 4
+>>> 67402e15 s1 UPDATE s SET id = 20 WHERE id = 2
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`) ON DELETE SET NULL ON UPDATE CASCADE)
+>>> 2e266d36 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  2 | \N
+  3 | 2
+  4 | 2
+  5 | 5
+  rows 4
+>>> 43cee621 s1 UPDATE s SET id = 50 WHERE id = 5
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`) ON DELETE SET NULL ON UPDATE CASCADE)
+>>> 6e1d77bd s1 UPDATE s SET id = 40 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b54c6525 s1 DELETE FROM s WHERE id = 2
+  ok 1
+>>> 2d266ba3 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  3 | \N
+  5 | 5
+  40 | \N
+  rows 3
+>>> ecd8f97c s1 DELETE FROM s
+  ok 3
+>>> 63f8d9df s1 SELECT * FROM s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  rows 0
+>>> a2178efa s1 DROP TABLE c, b, a, s
+  ok 0
+>>> 583d69fe s1 CREATE TABLE a (id INT PRIMARY KEY)
+  ok 0
+>>> 8777d50b s1 CREATE TABLE b (id INT PRIMARY KEY, a INT, UNIQUE (a), FOREIGN KEY (a) REFERENCES a (id) ON DELETE S
+  ok 0
+>>> 3a3b4053 s1 CREATE TABLE c (id INT PRIMARY KEY, b INT, KEY (b), FOREIGN KEY (b) REFERENCES b (a) ON UPDATE CASCA
+  ok 0
+>>> 612c0a5e s1 CREATE TABLE s (id INT PRIMARY KEY, up INT, KEY (up), FOREIGN KEY (up) REFERENCES s (id) ON DELETE S
+  ok 0
+>>> c0692d64 s1 INSERT INTO a VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 81ed76e0 s1 INSERT INTO b VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 30163a53 s1 INSERT INTO c VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ec0f7cd8 s1 INSERT INTO s VALUES (1, NULL), (2, 1), (3, 2), (4, 2), (5, 5)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> a29c0b74 s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 52dbc5a7 s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> f4a005f1 s1 DELETE FROM a WHERE id = 1
+  ok 1
+>>> 2cb59eb0 s1 SELECT * FROM b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# a long(11) charset 63 unique_key part_key from test.b
+  = id | a
+  1 | \N
+  2 | 2
+  rows 2
+>>> 46789293 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# b long(11) charset 63 multiple_key part_key from test.c
+  = id | b
+  1 | \N
+  2 | 2
+  rows 2
+>>> 7f6eb247 s1 UPDATE a SET id = 9 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2db5a043 s1 SELECT * FROM b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# a long(11) charset 63 unique_key part_key from test.b
+  = id | a
+  1 | \N
+  2 | 9
+  rows 2
+>>> 45789100 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# b long(11) charset 63 multiple_key part_key from test.c
+  = id | b
+  1 | \N
+  2 | 9
+  rows 2
+>>> f9984cd7 s1 DELETE FROM s WHERE id = 1
+  ok 1
+>>> 2c266a10 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  2 | \N
+  3 | 2
+  4 | 2
+  5 | 5
+  rows 4
+>>> 66402c82 s1 UPDATE s SET id = 20 WHERE id = 2
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`) ON DELETE SET NULL ON UPDATE CASCADE)
+>>> 33267515 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  2 | \N
+  3 | 2
+  4 | 2
+  5 | 5
+  rows 4
+>>> 42cee48e s1 UPDATE s SET id = 50 WHERE id = 5
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`) ON DELETE SET NULL ON UPDATE CASCADE)
+>>> 6d1d762a s1 UPDATE s SET id = 40 WHERE id = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b44c6392 s1 DELETE FROM s WHERE id = 2
+  ok 1
+>>> 32267382 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  3 | \N
+  5 | 5
+  40 | \N
+  rows 3
+>>> edd8fb0f s1 DELETE FROM s
+  ok 3
+>>> 62f8d84c s1 SELECT * FROM s
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  rows 0
+>>> a317908d s1 DROP TABLE c, b, a, s
+  ok 0
+>>> 49f870b5 s1 CREATE TABLE p (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> 4278452b s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> ad54891e s1 INSERT INTO p VALUES (1, 0), (2, 0), (3, 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> db9ceaac s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> fe2abdc0 s1 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 521e289d s2 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  ok 0
+>>> 756c8ee4 s1 BEGIN
+  ok 0
+>>> 6c2027e6 s1 UPDATE t SET v = 7 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ebc6c7ab s2 UPDATE p JOIN t ON t.id = p.id SET p.n = t.v, t.w = t.v + p.n
+  waits
+>>> 3ee3934c s1 COMMIT
+  ok 0
+>>> b905d739 s2 
+  ok 6 Rows matched: 6  Changed: 6  Warnings: 0
+>>> 7e7628c9 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 2
+  2 | 7 | 14
+  3 | 3 | 6
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 5
+>>> be38d1d1 s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  1 | 1
+  2 | 7
+  3 | 3
+  rows 3
+>>> af10b797 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  3 | 3
+  4 | 4
+  5 | 5
+  7 | 2
+  rows 5
+>>> 766c9077 s1 BEGIN
+  ok 0
+>>> 94caf975 s1 DELETE FROM t WHERE id = 3
+  ok 1
+>>> ff62df99 s2 DELETE p, t FROM p JOIN t ON t.id = p.id WHERE t.v < 7
+  waits
+>>> 3fe394df s1 COMMIT
+  ok 0
+>>> b805d5a6 s2 
+  ok 2
+>>> 7d762736 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  2 | 7 | 14
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 3
+>>> bd38d03e s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  2 | 7
+  3 | 3
+  rows 2
+>>> ae10b604 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  4 | 4
+  5 | 5
+  7 | 2
+  rows 3
+>>> 90f76c0b s1 DROP TABLE t, p
+  ok 0
+>>> 48f86f22 s1 CREATE TABLE p (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> 41784398 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, w INT, KEY v (v))
+  ok 0
+>>> ae548ab1 s1 INSERT INTO p VALUES (1, 0), (2, 0), (3, 0)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> dc9cec3f s1 INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0), (5, 5, 0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> a39c0d07 s1 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 51dbc414 s2 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED
+  ok 0
+>>> 776c920a s1 BEGIN
+  ok 0
+>>> 6d202979 s1 UPDATE t SET v = 7 WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> eac6c618 s2 UPDATE p JOIN t ON t.id = p.id SET p.n = t.v, t.w = t.v + p.n
+  waits
+>>> 40e39672 s1 COMMIT
+  ok 0
+>>> bb05da5f s2 
+  ok 6 Rows matched: 6  Changed: 6  Warnings: 0
+>>> 7c7625a3 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  1 | 1 | 2
+  2 | 7 | 14
+  3 | 3 | 6
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 5
+>>> b838c85f s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  1 | 1
+  2 | 7
+  3 | 3
+  rows 3
+>>> ad10b471 s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  1 | 1
+  3 | 3
+  4 | 4
+  5 | 5
+  7 | 2
+  rows 5
+>>> 786c939d s1 BEGIN
+  ok 0
+>>> 93caf7e2 s1 DELETE FROM t WHERE id = 3
+  ok 1
+>>> fe62de06 s2 DELETE p, t FROM p JOIN t ON t.id = p.id WHERE t.v < 7
+  waits
+>>> 41e39805 s1 COMMIT
+  ok 0
+>>> ba05d8cc s2 
+  ok 2
+>>> 7b762410 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# v long(11) charset 63 multiple_key part_key from test.t
+# w long(11) charset 63 from test.t
+  = id | v | w
+  2 | 7 | 14
+  4 | 4 | 0
+  5 | 5 | 0
+  rows 3
+>>> b738c6cc s1 SELECT * FROM p
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n long(11) charset 63 from test.p
+  = id | n
+  2 | 7
+  3 | 3
+  rows 2
+>>> ac10b2de s1 SELECT v, id FROM t FORCE INDEX (v) ORDER BY v, id
+# v long(11) charset 63 multiple_key part_key from test.t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = v | id
+  4 | 4
+  5 | 5
+  7 | 2
+  rows 3
+>>> 8ff76a78 s1 DROP TABLE t, p
+  ok 0
