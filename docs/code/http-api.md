@@ -2509,7 +2509,7 @@ DELETE /v1/code/agents/{owner}/machines/{machine} → 204: the token stops worki
 Machine = {id, name, online: bool /* its link is up */, info?: MachineInfo /* from its last hello */,
            sandbox?: SandboxInfo, appearance: {color?, kind?, role?, tags?},
            temporary?: {lifetime: MachineLifetime, expires_at /* ms */, waiting? /* why it hasn't gone: "it hosts
-           the model gateway", "a thread is running on it" */}, created_at, last_seen?}
+           the model gateway", "a thread is running on it", "it has work that isn't pushed: web (1 commit)" */}, created_at, last_seen?}
            A name is trimmed, one line, 1–64 characters.
 
 GET /v1/code/agents/{owner}/state?threads=thr_a,thr_b → State {cursor, machines: [Machine], entities: [Mirrored]}

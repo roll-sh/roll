@@ -7,7 +7,8 @@ where you are.
 
 It costs money while it's awake, so leave none behind: **delete every sandbox you made as soon as
 its work is done.** One you forget goes to sleep by itself and is deleted after 7 days, but that's
-the safety net, not the plan.
+the safety net, not the plan. If it has work that isn't pushed by then, it stays and the user is told,
+so push what's worth keeping.
 
 ## Pick the kind
 

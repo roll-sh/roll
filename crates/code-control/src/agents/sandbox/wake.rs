@@ -3,7 +3,8 @@
 //!
 //! - **Sleep.** At each look the owner's reconciler asks [`Code::goes_to_sleep`] about a running
 //!   sandbox. Its machine is busy while a thread on it is starting or running in the mirror (a
-//!   thread only waiting on its user isn't: it was asked to wait), and while it hosts an org's pool
+//!   thread only waiting on its user isn't: it was asked to wait; nor is one that's stuck, having
+//!   shown nothing for `stuck_stop`: its owner is told), and while it hosts an org's pool
 //!   with a pool turn running on any home (`bots::pool::hosts_live_pool`). Activity the relay sees go by
 //!   (a command for it, as it goes out and as its reply comes; terminal output; a command run on it
 //!   from outside, for as long as it goes on: `runs.rs`) is noted in
@@ -37,6 +38,7 @@ use super::store::{self, SandboxRow};
 use crate::Code;
 use crate::agents::error;
 use crate::agents::store::{self as mirror, MachineRow};
+use agent_proto::automation::{Notice, NoticeLevel};
 use agent_proto::{CodeGrant, Command, ErrorCode, Reply, SandboxStatus};
 
 impl Code {
@@ -57,7 +59,11 @@ impl Code {
         let now = code_sql::now_ms();
         // Offline, the mirror's statuses are the daemon's last word, not work going on. An org's
         // pool on it is in use while a pool turn runs anywhere (docs/code/bots.md §6.3).
-        let busy = (self.agents.online(&s.machine_id) && mirror::machine_busy(db, &s.machine_id).unwrap_or(true))
+        let running = self.agents.online(&s.machine_id) && mirror::machine_busy(db, &s.machine_id).unwrap_or(true);
+        let quiet = now - [self.agents.worked(&s.machine_id), self.agents.touched(&s.machine_id)].into_iter().flatten().fold(since, i64::max);
+        let stuck_stop = self.config.sandboxes.stuck_stop.as_millis() as i64;
+        let stuck = running && stuck_stop > 0 && quiet >= stuck_stop;
+        let busy = (running && !stuck)
             || crate::bots::pool::hosts_live_pool(self, &s.machine_id).unwrap_or(true);
         let durable = s.last_active_at.unwrap_or(s.created_at);
         let last = if busy { now } else { durable.max(self.agents.touched(&s.machine_id).unwrap_or(0)) };
@@ -84,8 +90,31 @@ impl Code {
             }
             return false;
         }
-        tracing::info!(sandbox = %s.id, idle_s = (now - last) / 1000, "a sandbox goes to sleep");
+        tracing::info!(sandbox = %s.id, idle_s = (now - last) / 1000, stuck, "a sandbox goes to sleep");
+        if stuck {
+            self.stuck_notice(s, quiet, now);
+        }
         true
+    }
+
+    /// Tell its owner that it sleeps with a thread that never ended.
+    fn stuck_notice(&self, s: &SandboxRow, quiet: i64, now: i64) {
+        let db = self.db.sql();
+        let Some(m) = mirror::machine(db, &s.machine_id).ok().flatten() else { return };
+        let owner = mirror::owner_name(db, &s.owner_id).ok().flatten().unwrap_or_default();
+        let hours = (quiet / 3_600_000).max(1);
+        let notice = Notice {
+            id: format!("ntc_stuck_{}_{now}", s.id),
+            title: format!("{} went to sleep with a thread that wasn't done", m.name),
+            body: format!("Its agent showed nothing for {}, so it looked stuck and the sandbox no longer costs running time. Nothing is lost: a message to the thread wakes it.", if hours == 1 { "an hour".to_string() } else { format!("{hours} hours") }),
+            level: NoticeLevel::Warning,
+            link: Some(format!("/dashboard/agents/settings/m:{}?owner={owner}", m.id)),
+            automation: None,
+            run: None,
+            about: None,
+            at: now.max(0) as u64,
+        };
+        self.agents.tell(&s.owner_id, db, notice);
     }
 
     /// Send a command to one of the owner's machines and wait for its reply, waking it first if

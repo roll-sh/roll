@@ -1333,7 +1333,7 @@ sandboxes … full coverage"). Types: `agent-proto/src/identity.rs` (`MachineRol
   marked at most once a minute, or one that runs on it from outside ("Running commands"). The owner
   gets a notice a day before when it lives two days or more, else an hour before, and none at all for
   one that lives an hour or two (a one-time run's); at the end a sandbox is
-  deleted as Remove does (anything not pushed on it goes; the notice says so), and the person's own
+  deleted as Remove does, and the person's own
   machine is only unlinked (its token revoked; nothing on its disk is touched). A sandbox that
   hosts the gateway or runs threads waits instead and says why (`waiting`, and a notice once per
   reason); Keep or a new lifetime ends the wait. It runs on the owner's lease (`agents:<owner>`):
@@ -1341,6 +1341,15 @@ sandboxes … full coverage"). Types: `agent-proto/src/identity.rs` (`MachineRol
   which claims each step in a write (`store::claim_expiry`: warned once per end, waited once per
   reason, expired once, recorded in the row) and only then acts, so a restart or a takeover never
   repeats or skips one. Once expired, the lifetime can't be changed (409).
+- **Work that isn't pushed keeps it** (`sandbox/unpushed.rs`). Before a sandbox past its end is
+  deleted, roll wakes it, looks in the repositories in its home for changed files, commits no remote
+  has and stashes, and puts it back to sleep at once. With any, it stays asleep: `waiting` and a
+  notice say where ("it has work that isn't pushed: web (2 changed files, 1 commit)"). It's looked at
+  again once it was used. A push by address (roll's own, on publishing) is noted under
+  `refs/roll/pushed`. The look isn't a use: the lifetime doesn't start again. One that can't be
+  looked at (an older roll on it, or no answer three times, an hour apart) stays and says so. Not
+  looked at: one made for an hour or two, one that failed, and one that never connected. Files
+  outside a repository don't count.
 
 ## Settling
 
@@ -2072,6 +2081,10 @@ on the server meanwhile.
   the sandbox's durable `last_active_at` at each look; a busy look, a wake and an owner's start
   set it too, and so does coming up (its status becoming `running`), so the window starts once
   it's running however long it took to start.
+- **A stuck thread** doesn't keep it up for good. When a thread says it runs and its machine has shown
+  nothing for `ROLL_SANDBOX_STUCK_STOP` (2 h; `0`: never) - no record, no output, under 5% CPU, no
+  command run from outside - it stops counting, and the sandbox sleeps an idle window later. Its owner
+  gets a notice; a message to the thread wakes it.
 - **Sleeping**: the owner's reconciler stops a running sandbox once nothing happened for
   `ROLL_SANDBOX_IDLE_STOP` (30 min; `0` turns sleeping off), or its own `idle_minutes`. Its desired state becomes `asleep`
   (`Sandbox.status` `stopped`, `stopped_reason: idle`), apart from the owner's stop (`stopped`,

@@ -2686,3 +2686,103 @@ async fn a_page_left_open_lets_its_sandbox_sleep() {
         _ = w.until(&id, "woken", |s| s["desired"] == "running") => {}
     }
 }
+
+/// A thread that says it runs and shows nothing for long no longer keeps its sandbox up, and its
+/// owner is told; one whose agent still says things does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stuck_threads_sandbox_sleeps_and_its_owner_is_told() {
+    let w = world(|c| (c.idle_stop, c.stuck_stop) = (IDLE, IDLE * 2)).await;
+    let (id, _, token) = w.running().await;
+    let (mut d, _) = Daemon::connect(&w.url, &token).await;
+    d.upsert(vec![Stamped { seq: 1, entity: thread_record("thr_1", "running") }]).await;
+    let using = |cpu| DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu, memory: None, disk: None, cleared: None, ports: Vec::new(), runs: 0 } };
+    for _ in 0..16 {
+        d.send(&using(40)).await;
+        tokio::time::sleep(IDLE / 4).await;
+    }
+    assert_eq!(w.sandbox(&id).await.unwrap()["status"], "running", "up while it works");
+    let mut usage = tokio::time::interval(IDLE / 4);
+    let asleep = w.until(&id, "asleep", |s| s["stopped_reason"] == "idle");
+    tokio::pin!(asleep);
+    loop {
+        tokio::select! {
+            _ = &mut asleep => break,
+            _ = usage.tick() => {
+                d.try_send(&using(1)).await;
+            }
+        }
+    }
+    let (_, notices) = w.req("GET", "/v1/code/agents/acme/automations/notices", None).await;
+    assert_eq!(notices[0]["title"], "box went to sleep with a thread that wasn't done", "{notices}");
+}
+
+/// The sandbox's runs service, answering every command with `out` as it is then: its port, and how
+/// many commands it was asked to run.
+async fn answers(out: Arc<parking_lot::Mutex<&'static str>>) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::routing::{get, post};
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let run = |status: &str| json!({ "id": "srn_0123456789abcdef", "command": "look", "cwd": "/", "status": status, "exit_code": 0, "timeout_s": 120, "started_at": 1 });
+    let (n, started, ended) = (asked.clone(), run("running"), run("exited"));
+    let app = axum::Router::new()
+        .route("/runs", post(move || async move { n.fetch_add(1, std::sync::atomic::Ordering::SeqCst); axum::Json(started) }))
+        .route("/runs/{id}", get(move || async move { axum::Json(json!({ "run": ended, "output": [{ "stream": "stdout", "text": *out.lock() }], "next": 1 })) }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (port, asked)
+}
+
+/// A sandbox past its end is looked at first: woken for it and stopped again, kept while it has
+/// work that isn't pushed (looked at once, its owner told), deleted once it has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_temporary_sandbox_with_work_that_isnt_pushed_stays() {
+    let w = world(|_| {}).await;
+    w.a.code.set_expiry_every(Duration::from_millis(50));
+    let (id, machine, token) = w.running().await;
+    let out = Arc::new(parking_lot::Mutex::new("web\t2\t1\t0\nroll:done\n"));
+    let (service, asked) = answers(out.clone()).await;
+    let (d, _) = Daemon::connect(&w.url, &token).await;
+    let link = tokio::spawn(opens_ports(d, service));
+    w.wait_online(&machine, true).await;
+    w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/stop"), None).await;
+    w.until(&id, "stopped", status_is("stopped")).await;
+    link.abort();
+    w.wait_online(&machine, false).await;
+
+    let path = format!("/v1/code/agents/acme/machines/{machine}");
+    let ends = |ms: i64| json!({ "temporary": { "at": code_sql::now_ms() + ms } });
+    let (s, v) = w.req("PATCH", &path, Some(ends(300))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    w.until(&id, "woken for a look", |s| s["desired"] == "running").await;
+    w.instance_is(&id, "running").await;
+    let (d, _) = Daemon::connect(&w.url, &token).await;
+    let link = tokio::spawn(opens_ports(d, service));
+    let s = w.until(&id, "stopped again", |s| s["status"] == "stopped" && s["desired"] == "stopped").await;
+    assert_eq!(s["stopped_reason"], "owner", "{s}");
+    link.abort();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let waiting = loop {
+        let m = w.machine(&machine).await.expect("it stays");
+        if let Some(why) = m["temporary"]["waiting"].as_str() {
+            break why.to_string();
+        }
+        assert!(Instant::now() < deadline, "never waited: {m}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    assert_eq!(waiting, "it has work that isn't pushed: web (2 changed files, 1 commit)");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "looked at once");
+    assert_eq!(w.sandbox(&id).await.unwrap()["status"], "stopped");
+    let (_, notices) = w.req("GET", "/v1/code/agents/acme/automations/notices", None).await;
+    assert!(notices.as_array().unwrap().iter().any(|n| n["title"] == "box is past its lifetime" && n["body"].as_str().unwrap().contains("web (2 changed files, 1 commit)")), "{notices}");
+
+    // Pushed, and past another end.
+    *out.lock() = "roll:done\n";
+    w.wait_online(&machine, false).await;
+    assert_eq!(w.req("PATCH", &path, Some(ends(300))).await.0, StatusCode::OK);
+    w.until(&id, "woken again", |s| s["desired"] == "running").await;
+    w.instance_is(&id, "running").await;
+    let (d, _) = Daemon::connect(&w.url, &token).await;
+    tokio::spawn(opens_ports(d, service));
+    w.until(&id, "deleted", |s| s.is_null() || s["status"] == "deleting").await;
+}

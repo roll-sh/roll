@@ -11,11 +11,13 @@
 //! agents (`agents:<owner id>`), under [`Code::while_owner`], and a node that doesn't hold it asks
 //! the one that does (`kick_owner`, whose `resume_repo` runs [`Code::expire_machines`]). Every
 //! step is claimed in one write before it acts (`store::claim_expiry`): a warning ahead ([`warn_ms`]),
-//! once per end; a wait (it hosts the gateway, or threads are running on it), once per reason;
+//! once per end; a wait (it hosts the gateway, threads are running on it, or it has work that isn't
+//! pushed: `sandbox/unpushed.rs`), once per reason;
 //! the expiry, once, and handed out again until the machine is gone, so a restart between the
 //! claim and the act repeats the act. Expiring is revoking the machine: a sandbox's reconciler
 //! then deletes the sandbox (as Remove does), and a computer is only unlinked, its disk untouched.
 
+use super::sandbox::unpushed::{Unpushed, is_reason};
 use super::store::{self, Claim, MachineRow};
 use crate::Code;
 use agent_proto::automation::{Notice, NoticeLevel};
@@ -180,7 +182,24 @@ impl Code {
         };
         for m in machines {
             let now = code_sql::now_ms();
-            let claim = match store::claim_expiry(self.db.sql(), &m.id, now, &warn_ms, &blocked) {
+            // Past its end with nothing going on: first, is there work on it that's nowhere else?
+            // What's in its way now holds for this look, even if it ends before the claim.
+            let mut waits = None;
+            if m.temporary.as_ref().is_some_and(|t| now >= t.ends()) {
+                waits = match self.db.sql().read(|c| blocked(c, &m)) {
+                    Ok(None) => match self.unpushed(&m, now) {
+                        Unpushed::Looking => continue,
+                        Unpushed::Nothing => None,
+                        Unpushed::Waits(why) => Some(why),
+                    },
+                    Ok(why) => why,
+                    Err(e) => {
+                        tracing::warn!(machine = %m.id, error = %e, "machine expiry: reading what it does");
+                        continue;
+                    }
+                };
+            }
+            let claim = match store::claim_expiry(self.db.sql(), &m.id, now, &warn_ms, &|c, m| Ok(blocked(c, m)?.or_else(|| waits.clone()))) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(machine = %m.id, error = %e, "machine expiry: claiming");
@@ -198,6 +217,7 @@ impl Code {
                 Claim::Expire(m) => match super::api::revoke(self, owner_id, &m.id).await {
                     Ok(true) => {
                         tracing::info!(machine = %m.id, sandbox = m.sandbox.is_some(), "a temporary machine's lifetime ended");
+                        self.agents.unpushed.forget(&m.id);
                         self.expiry_notice(&m, "gone");
                     }
                     Ok(false) => {}
@@ -230,16 +250,17 @@ impl Code {
                 format!(
                     "It's temporary: it's {what} {}.{} Keep it from its card or its settings.",
                     lifetime_words(t.lifetime),
-                    if sandbox { " Work in it that isn't committed and pushed goes with it." } else { "" }
+                    if sandbox { " It stays if there's work on it that isn't pushed." } else { "" }
                 ),
                 NoticeLevel::Warning,
             ),
             "wait" => (
                 format!("{} is past its lifetime", m.name),
                 format!(
-                    "It wasn't {}: {}. It waits until that's over. Keep it, or remove it from its settings.",
+                    "It wasn't {}: {}. {}",
                     if sandbox { "deleted" } else { "unlinked" },
-                    t.waiting.as_deref().unwrap_or("it's in use")
+                    t.waiting.as_deref().unwrap_or("it's in use"),
+                    if t.waiting.as_deref().is_some_and(is_reason) { "It sleeps until you push the work, keep the sandbox or remove it from its settings." } else { "It waits until that's over. Keep it, or remove it from its settings." }
                 ),
                 NoticeLevel::Warning,
             ),
@@ -248,14 +269,25 @@ impl Code {
         let owner = store::owner_name(self.db.sql(), &m.owner_id).ok().flatten().unwrap_or_default();
         let link = (step != "gone").then(|| format!("/dashboard/agents/settings/m:{}?owner={owner}", m.id));
         let id = match step {
-            "wait" => format!("ntc_exp_{}_{ends}_wait_{}", m.id, if t.waiting.as_deref() == Some(HOSTS_GATEWAY) { "gateway" } else { "threads" }),
+            "wait" => format!("ntc_exp_{}_{ends}_wait_{}", m.id, match t.waiting.as_deref() {
+                Some(HOSTS_GATEWAY) => "gateway",
+                Some(w) if is_reason(w) => "work",
+                _ => "threads",
+            }),
             s => format!("ntc_exp_{}_{ends}_{s}", m.id),
         };
         let notice = Notice { id, title, body, level, link, automation: None, run: None, about: None, at: code_sql::now_ms().max(0) as u64 };
-        if let Err(e) = super::automations::store::keep_notice(self.db.sql(), &m.owner_id, &notice) {
-            tracing::warn!(machine = %m.id, error = %e, "machine expiry: keeping the notice");
+        self.agents.tell(&m.owner_id, self.db.sql(), notice);
+    }
+}
+
+impl super::Agents {
+    /// A notice about one of the owner's machines: kept, and on the stream.
+    pub(super) fn tell(&self, owner_id: &str, db: &code_sql::Db, notice: Notice) {
+        if let Err(e) = super::automations::store::keep_notice(db, owner_id, &notice) {
+            tracing::warn!(owner = %owner_id, notice = %notice.id, error = %e, "keeping a machine's notice");
         }
-        let _ = self.agents.hub(&m.owner_id).events.send(Arc::new(StreamEvent::Notice { notice }));
+        let _ = self.hub(owner_id).events.send(Arc::new(StreamEvent::Notice { notice }));
     }
 }
 
