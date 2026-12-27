@@ -15,8 +15,8 @@ use std::sync::Arc;
 /// Why an expression has no value yet.
 #[derive(Debug)]
 pub enum Stop {
-    /// The answer of this subquery of the block is missing: run it, then evaluate again.
-    Needs(usize, Want),
+    /// The answers of these subqueries of the block are missing: run them, one after the other, then evaluate again.
+    Needs(Vec<(usize, Want)>),
     /// What this MATCH finds isn't known yet.
     Search(Arc<Search>),
     /// A lock is to be taken or let go of: its answer is added to [`Scope::done`].
@@ -80,6 +80,21 @@ impl Scope<'_> {
             ExprKind::Slot(n) => Ok(row[*n].clone()),
             _ => crate::walk::deeper(|| self.eval_here(e, row)),
         }
+    }
+
+    /// All of a call's arguments are evaluated. Those that come next and are subqueries themselves are run at once
+    /// with the one that is missing, or each of thousands would begin the expression anew. What stands between
+    /// them may set a variable that they read, and ends it.
+    fn and_those_after(&self, mut wanted: Vec<(usize, Want)>, args: &[Expr]) -> Vec<(usize, Want)> {
+        for a in args {
+            match a.kind {
+                ExprKind::Const(_) | ExprKind::Slot(_) => {}
+                ExprKind::Scalar(n) if self.answers[n].is_none() => wanted.push((n, Want::Rows(2))),
+                ExprKind::Scalar(_) => {}
+                _ => break,
+            }
+        }
+        wanted
     }
 
     fn eval_here(&mut self, e: &Expr, row: &[Value]) -> Out {
@@ -163,8 +178,11 @@ impl Scope<'_> {
             ExprKind::Cast(a) => return self.eval_as(a, &e.ty, row),
             ExprKind::Call { function, args } => {
                 let mut values = Vec::with_capacity(args.len());
-                for a in args {
-                    values.push(self.eval(a, row)?);
+                for (n, a) in args.iter().enumerate() {
+                    values.push(match self.eval(a, row) {
+                        Err(Stop::Needs(wanted)) if matches!(a.kind, ExprKind::Scalar(_)) => return Err(Stop::Needs(self.and_those_after(wanted, &args[n + 1..]))),
+                        v => v?,
+                    });
                 }
                 if function.0.volatility() != Volatility::Volatile {
                     return Ok(own(function.0.eval(&values, self.env)?, &values));
@@ -242,7 +260,7 @@ impl Scope<'_> {
                 let (a, by) = &left[0];
                 let v = self.eval(a, row)?;
                 let answers = self.answers;
-                let Some(Answer::Set(set)) = &answers[*query] else { return Err(Stop::Needs(*query, Want::Set(by.clone()))) };
+                let Some(Answer::Set(set)) = &answers[*query] else { return Err(Stop::Needs(vec![(*query, Want::Set(by.clone()))])) };
                 if set.keys.is_empty() && !set.null {
                     return Ok(truth(Some(false)));
                 }
@@ -371,7 +389,7 @@ impl Scope<'_> {
     fn answer(&self, n: usize, rows: usize) -> Out<Arc<[Row]>> {
         match &self.answers[n] {
             Some(Answer::Rows(r, _)) => Ok(r.clone()),
-            _ => Err(Stop::Needs(n, Want::Rows(rows))),
+            _ => Err(Stop::Needs(vec![(n, Want::Rows(rows))])),
         }
     }
 }

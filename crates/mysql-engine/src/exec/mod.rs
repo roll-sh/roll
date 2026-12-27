@@ -221,10 +221,10 @@ impl Block {
             // What is evaluated again warns again.
             let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
             let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0 };
-            let out = match what {
+            let out = crate::walk::ahead(|| match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
-            };
+            });
             let stop = match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
@@ -248,13 +248,13 @@ impl Block {
                     done.push(cx.call(&call, args).await?);
                 }
                 Stop::Search(s) => drop(self.search(cx, &s, row).await?),
-                Stop::Needs(n, want) => {
+                Stop::Needs(wanted) => for (n, want) in wanted {
                     let query = self.subqueries[n].query.clone();
                     cx.outer.push(row.to_vec());
                     let answer = answer(cx, &query, want).await;
                     cx.outer.pop();
                     self.answers[n] = Some(answer?);
-                }
+                },
             }
         }
     }
