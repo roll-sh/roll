@@ -1,0 +1,448 @@
+> CREATE TABLE a371_w (id int PRIMARY KEY, t text, c text COLLATE "C", v varchar(20), n int DEFAULT 0)
+-- CREATE TABLE
+
+> INSERT INTO a371_w SELECT i, CASE WHEN i % 50 = 0 THEN NULL ELSE (ARRAY['w', 'W', 'é', 'wé', ''])[1 + i % 5] || i % 97 END, 'k' || i % 61, 'v' || i % 13 FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> INSERT INTO a371_w VALUES (3000, '', '', ''), (3001, chr(1114111), chr(1114111), 'v'), (3002, 'w9 ', 'k9 ', 'v9 ')
+-- INSERT 0 3
+
+> CREATE INDEX a371_w_t ON a371_w USING spgist (t)
+-- CREATE INDEX
+
+> CREATE INDEX a371_w_c ON a371_w USING spgist (c)
+-- CREATE INDEX
+
+> CREATE INDEX a371_w_v ON a371_w USING spgist (v)
+-- CREATE INDEX
+
+> CREATE INDEX a371_w_p ON a371_w USING spgist (upper(t)) WHERE n = 0
+-- CREATE INDEX
+
+> ANALYZE a371_w
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a371_w WHERE t = 'w1'
+QUERY PLAN:text
+Aggregate
+  ->  Bitmap Heap Scan on a371_w
+        Recheck Cond: (t = 'w1'::text)
+        ->  Bitmap Index Scan on a371_w_t
+              Index Cond: (t = 'w1'::text)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a371_w WHERE c ^@ 'k1'
+QUERY PLAN:text
+Aggregate
+  ->  Bitmap Heap Scan on a371_w
+        Recheck Cond: (c ^@ 'k1'::text)
+        ->  Bitmap Index Scan on a371_w_c
+              Index Cond: (c ^@ 'k1'::text)
+-- EXPLAIN
+
+> CREATE FUNCTION a371_all(OUT q text, OUT n bigint, OUT s bigint) RETURNS SETOF record LANGUAGE plpgsql AS $$
+> DECLARE x text; o text; a text;
+> BEGIN
+>   FOREACH x IN ARRAY ARRAY['t', 'c', 'v'] LOOP
+>     FOREACH o IN ARRAY ARRAY['=', '^@', '<', '<=', '>', '>=', '~<~', '~<=~', '~>~', '~>=~'] LOOP
+>       FOREACH a IN ARRAY ARRAY['w1', 'k13', 'v1', 'é', '', 'zz', 'w9 '] LOOP
+>         q := format('%s %s %L', x, o, a);
+>         EXECUTE format('SELECT count(*), sum(id) FROM a371_w WHERE %I %s %L', x, o, a) INTO n, s;
+>         IF n > 0 THEN RETURN NEXT; END IF;
+>       END LOOP;
+>     END LOOP;
+>   END LOOP;
+> END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM a371_all()
+q:text | n:int8 | s:int8
+c < 'k13' | 165 | 165162
+c < 'v1' | 2002 | 2007002
+c < 'w1' | 2002 | 2007002
+c < 'w9 ' | 2002 | 2007002
+c < 'zz' | 2002 | 2007002
+c < 'é' | 2002 | 2007002
+c <= '' | 1 | 3000
+c <= 'k13' | 198 | 197799
+c <= 'v1' | 2002 | 2007002
+c <= 'w1' | 2002 | 2007002
+c <= 'w9 ' | 2002 | 2007002
+c <= 'zz' | 2002 | 2007002
+c <= 'é' | 2002 | 2007002
+c = '' | 1 | 3000
+c = 'k13' | 33 | 32637
+c > '' | 2002 | 2007003
+c > 'k13' | 1805 | 1812204
+c > 'v1' | 1 | 3001
+c > 'w1' | 1 | 3001
+c > 'w9 ' | 1 | 3001
+c > 'zz' | 1 | 3001
+c > 'é' | 1 | 3001
+c >= '' | 2003 | 2010003
+c >= 'k13' | 1838 | 1844841
+c >= 'v1' | 1 | 3001
+c >= 'w1' | 1 | 3001
+c >= 'w9 ' | 1 | 3001
+c >= 'zz' | 1 | 3001
+c >= 'é' | 1 | 3001
+c ^@ '' | 2003 | 2010003
+c ^@ 'k13' | 33 | 32637
+c ~<=~ '' | 1 | 3000
+c ~<=~ 'k13' | 198 | 197799
+c ~<=~ 'v1' | 2002 | 2007002
+c ~<=~ 'w1' | 2002 | 2007002
+c ~<=~ 'w9 ' | 2002 | 2007002
+c ~<=~ 'zz' | 2002 | 2007002
+c ~<=~ 'é' | 2002 | 2007002
+c ~<~ 'k13' | 165 | 165162
+c ~<~ 'v1' | 2002 | 2007002
+c ~<~ 'w1' | 2002 | 2007002
+c ~<~ 'w9 ' | 2002 | 2007002
+c ~<~ 'zz' | 2002 | 2007002
+c ~<~ 'é' | 2002 | 2007002
+c ~>=~ '' | 2003 | 2010003
+c ~>=~ 'k13' | 1838 | 1844841
+c ~>=~ 'v1' | 1 | 3001
+c ~>=~ 'w1' | 1 | 3001
+c ~>=~ 'w9 ' | 1 | 3001
+c ~>=~ 'zz' | 1 | 3001
+c ~>=~ 'é' | 1 | 3001
+c ~>~ '' | 2002 | 2007003
+c ~>~ 'k13' | 1805 | 1812204
+c ~>~ 'v1' | 1 | 3001
+c ~>~ 'w1' | 1 | 3001
+c ~>~ 'w9 ' | 1 | 3001
+c ~>~ 'zz' | 1 | 3001
+c ~>~ 'é' | 1 | 3001
+t < 'k13' | 801 | 803000
+t < 'v1' | 801 | 803000
+t < 'w1' | 805 | 807850
+t < 'w9 ' | 1135 | 1138370
+t < 'zz' | 1562 | 1566202
+t < 'é' | 1562 | 1566202
+t <= '' | 1 | 3000
+t <= 'k13' | 801 | 803000
+t <= 'v1' | 801 | 803000
+t <= 'w1' | 808 | 809890
+t <= 'w9 ' | 1136 | 1141372
+t <= 'zz' | 1562 | 1566202
+t <= 'é' | 1562 | 1566202
+t = '' | 1 | 3000
+t = 'w1' | 3 | 2040
+t = 'w9 ' | 1 | 3002
+t > '' | 1962 | 1966003
+t > 'k13' | 1162 | 1166003
+t > 'v1' | 1162 | 1166003
+t > 'w1' | 1155 | 1159113
+t > 'w9 ' | 827 | 827631
+t > 'zz' | 401 | 402801
+t > 'é' | 401 | 402801
+t >= '' | 1963 | 1969003
+t >= 'k13' | 1162 | 1166003
+t >= 'v1' | 1162 | 1166003
+t >= 'w1' | 1158 | 1161153
+t >= 'w9 ' | 828 | 830633
+t >= 'zz' | 401 | 402801
+t >= 'é' | 401 | 402801
+t ^@ '' | 1963 | 1969003
+t ^@ 'w1' | 41 | 39935
+t ^@ 'w9 ' | 1 | 3002
+t ^@ 'é' | 400 | 399800
+t ~<=~ '' | 1 | 3000
+t ~<=~ 'k13' | 801 | 803000
+t ~<=~ 'v1' | 801 | 803000
+t ~<=~ 'w1' | 808 | 809890
+t ~<=~ 'w9 ' | 1136 | 1141372
+t ~<=~ 'zz' | 1562 | 1566202
+t ~<=~ 'é' | 1562 | 1566202
+t ~<~ 'k13' | 801 | 803000
+t ~<~ 'v1' | 801 | 803000
+t ~<~ 'w1' | 805 | 807850
+t ~<~ 'w9 ' | 1135 | 1138370
+t ~<~ 'zz' | 1562 | 1566202
+t ~<~ 'é' | 1562 | 1566202
+t ~>=~ '' | 1963 | 1969003
+t ~>=~ 'k13' | 1162 | 1166003
+t ~>=~ 'v1' | 1162 | 1166003
+t ~>=~ 'w1' | 1158 | 1161153
+t ~>=~ 'w9 ' | 828 | 830633
+t ~>=~ 'zz' | 401 | 402801
+t ~>=~ 'é' | 401 | 402801
+t ~>~ '' | 1962 | 1966003
+t ~>~ 'k13' | 1162 | 1166003
+t ~>~ 'v1' | 1162 | 1166003
+t ~>~ 'w1' | 1155 | 1159113
+t ~>~ 'w9 ' | 827 | 827631
+t ~>~ 'zz' | 401 | 402801
+t ~>~ 'é' | 401 | 402801
+v < 'k13' | 1 | 3000
+v < 'v1' | 155 | 159154
+v < 'w1' | 2003 | 2010003
+v < 'w9 ' | 2003 | 2010003
+v < 'zz' | 2003 | 2010003
+v < 'é' | 2003 | 2010003
+v <= '' | 1 | 3000
+v <= 'k13' | 1 | 3000
+v <= 'v1' | 309 | 312461
+v <= 'w1' | 2003 | 2010003
+v <= 'w9 ' | 2003 | 2010003
+v <= 'zz' | 2003 | 2010003
+v <= 'é' | 2003 | 2010003
+v = '' | 1 | 3000
+v = 'v1' | 154 | 153307
+v > '' | 2002 | 2007003
+v > 'k13' | 2002 | 2007003
+v > 'v1' | 1694 | 1697542
+v >= '' | 2003 | 2010003
+v >= 'k13' | 2002 | 2007003
+v >= 'v1' | 1848 | 1850849
+v ^@ '' | 2003 | 2010003
+v ^@ 'v1' | 615 | 615847
+v ~<=~ '' | 1 | 3000
+v ~<=~ 'k13' | 1 | 3000
+v ~<=~ 'v1' | 309 | 312461
+v ~<=~ 'w1' | 2003 | 2010003
+v ~<=~ 'w9 ' | 2003 | 2010003
+v ~<=~ 'zz' | 2003 | 2010003
+v ~<=~ 'é' | 2003 | 2010003
+v ~<~ 'k13' | 1 | 3000
+v ~<~ 'v1' | 155 | 159154
+v ~<~ 'w1' | 2003 | 2010003
+v ~<~ 'w9 ' | 2003 | 2010003
+v ~<~ 'zz' | 2003 | 2010003
+v ~<~ 'é' | 2003 | 2010003
+v ~>=~ '' | 2003 | 2010003
+v ~>=~ 'k13' | 2002 | 2007003
+v ~>=~ 'v1' | 1848 | 1850849
+v ~>~ '' | 2002 | 2007003
+v ~>~ 'k13' | 2002 | 2007003
+v ~>~ 'v1' | 1694 | 1697542
+-- SELECT 161
+
+> UPDATE a371_w SET t = 'w1', c = 'k13', v = 'v1' WHERE id % 40 = 1
+-- UPDATE 51
+
+> UPDATE a371_w SET t = NULL WHERE id % 40 = 2
+-- UPDATE 51
+
+> DELETE FROM a371_w WHERE id % 40 = 3 OR id = 3001
+-- DELETE 51
+
+> UPDATE a371_w SET n = 1 WHERE id % 40 = 4
+-- UPDATE 50
+
+> SELECT * FROM a371_all() WHERE q ~ '= |@'
+q:text | n:int8 | s:int8
+c <= '' | 1 | 3000
+c <= 'k13' | 236 | 233945
+c <= 'v1' | 1952 | 1957852
+c <= 'w1' | 1952 | 1957852
+c <= 'w9 ' | 1952 | 1957852
+c <= 'zz' | 1952 | 1957852
+c <= 'é' | 1952 | 1957852
+c = '' | 1 | 3000
+c = 'k13' | 81 | 78123
+c >= '' | 1952 | 1957852
+c >= 'k13' | 1797 | 1802030
+c ^@ '' | 1952 | 1957852
+c ^@ 'k13' | 81 | 78123
+t <= '' | 1 | 3000
+t <= 'k13' | 751 | 753950
+t <= 'v1' | 751 | 753950
+t <= 'w1' | 808 | 809890
+t <= 'w9 ' | 1135 | 1138370
+t <= 'zz' | 1511 | 1514050
+t <= 'é' | 1511 | 1514050
+t = '' | 1 | 3000
+t = 'w1' | 53 | 51090
+t >= '' | 1861 | 1864750
+t >= 'k13' | 1110 | 1110800
+t >= 'v1' | 1110 | 1110800
+t >= 'w1' | 1106 | 1105950
+t >= 'w9 ' | 726 | 726380
+t >= 'zz' | 350 | 350700
+t >= 'é' | 350 | 350700
+t ^@ '' | 1861 | 1864750
+t ^@ 'w1' | 91 | 88985
+t ^@ 'é' | 350 | 350700
+v <= '' | 1 | 3000
+v <= 'k13' | 1 | 3000
+v <= 'v1' | 344 | 344762
+v <= 'w1' | 1952 | 1957852
+v <= 'w9 ' | 1952 | 1957852
+v <= 'zz' | 1952 | 1957852
+v <= 'é' | 1952 | 1957852
+v = '' | 1 | 3000
+v = 'v1' | 197 | 196344
+v >= '' | 1952 | 1957852
+v >= 'k13' | 1951 | 1954852
+v >= 'v1' | 1805 | 1809434
+v ^@ '' | 1952 | 1957852
+v ^@ 'v1' | 635 | 633477
+-- SELECT 46
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO a371_w VALUES (4000, 'w1', 'k13', 'v1'), (4001, 'w1x', 'k13x', 'v1x')
+-- INSERT 0 2
+
+> DELETE FROM a371_w WHERE t = 'w1' AND id < 500
+-- DELETE 14
+
+> SELECT * FROM a371_all() WHERE q ~ '= |@'
+q:text | n:int8 | s:int8
+c <= '' | 1 | 3000
+c <= 'k13' | 223 | 234617
+c <= 'v1' | 1940 | 1962525
+c <= 'w1' | 1940 | 1962525
+c <= 'w9 ' | 1940 | 1962525
+c <= 'zz' | 1940 | 1962525
+c <= 'é' | 1940 | 1962525
+c = '' | 1 | 3000
+c = 'k13' | 69 | 78990
+c >= '' | 1940 | 1962525
+c >= 'k13' | 1786 | 1806898
+c ^@ '' | 1940 | 1962525
+c ^@ 'k13' | 70 | 82991
+t <= '' | 1 | 3000
+t <= 'k13' | 751 | 753950
+t <= 'v1' | 751 | 753950
+t <= 'w1' | 795 | 810562
+t <= 'w9 ' | 1123 | 1143043
+t <= 'zz' | 1499 | 1518723
+t <= 'é' | 1499 | 1518723
+t = '' | 1 | 3000
+t = 'w1' | 40 | 51762
+t >= '' | 1849 | 1869423
+t >= 'k13' | 1098 | 1115473
+t >= 'v1' | 1098 | 1115473
+t >= 'w1' | 1094 | 1110623
+t >= 'w9 ' | 726 | 726380
+t >= 'zz' | 350 | 350700
+t >= 'é' | 350 | 350700
+t ^@ '' | 1849 | 1869423
+t ^@ 'w1' | 79 | 93658
+t ^@ 'é' | 350 | 350700
+v <= '' | 1 | 3000
+v <= 'k13' | 1 | 3000
+v <= 'v1' | 331 | 345434
+v <= 'w1' | 1940 | 1962525
+v <= 'w9 ' | 1940 | 1962525
+v <= 'zz' | 1940 | 1962525
+v <= 'é' | 1940 | 1962525
+v = '' | 1 | 3000
+v = 'v1' | 185 | 197211
+v >= '' | 1940 | 1962525
+v >= 'k13' | 1939 | 1959525
+v >= 'v1' | 1794 | 1814302
+v ^@ '' | 1940 | 1962525
+v ^@ 'v1' | 624 | 638345
+-- SELECT 46
+
+> SAVEPOINT a
+-- SAVEPOINT
+
+> UPDATE a371_w SET t = 'zz' WHERE t ^@ 'w1'
+-- UPDATE 79
+
+> SELECT count(*) FROM a371_w WHERE t = 'zz'
+count:int8
+79
+-- SELECT 1
+
+> ROLLBACK TO a
+-- ROLLBACK
+
+> SELECT count(*) FROM a371_w WHERE t = 'zz'
+count:int8
+0
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*), sum(id) FROM a371_w WHERE t = 'w1' AND t ^@ 'w' AND c > 'k1'
+count:int8 | sum:int8
+53 | 51090
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a371_w WHERE upper(t) = 'W1' AND n = 0
+count:int8 | sum:int8
+57 | 55944
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a371_w WHERE t LIKE 'w1%'
+count:int8 | sum:int8
+91 | 88985
+-- SELECT 1
+
+> SELECT count(*), sum(a.id) FROM (VALUES ('w1'), ('w2'), (NULL)) x(k) JOIN a371_w a ON a.t = x.k
+count:int8 | sum:int8
+57 | 55560
+-- SELECT 1
+
+> BEGIN ISOLATION LEVEL SERIALIZABLE
+-- BEGIN
+
+> SELECT count(*), sum(id) FROM a371_w WHERE t = 'w1'
+count:int8 | sum:int8
+53 | 51090
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> CREATE COLLATION a371_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE EXTENSION btree_gist
+-- CREATE EXTENSION
+
+> CREATE TABLE a371_ci_w (id int, t text COLLATE a371_ci)
+-- CREATE TABLE
+
+> INSERT INTO a371_ci_w SELECT i, (ARRAY['w', 'W'])[1 + i % 2] || i % 97 FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> CREATE INDEX a371_ci_t ON a371_ci_w USING gist (t)
+-- CREATE INDEX
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(id) FROM a371_ci_w WHERE t = 'w1'
+QUERY PLAN:text
+Aggregate
+  ->  Bitmap Heap Scan on a371_ci_w
+        Recheck Cond: (t = 'w1'::text)
+        ->  Bitmap Index Scan on a371_ci_t
+              Index Cond: (t = 'w1'::text)
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM a371_ci_w WHERE t = 'w1'
+count:int8 | sum:int8
+21 | 20391
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a371_ci_w WHERE t = 'W1' OR t < 'w1'
+count:int8 | sum:int8
+41 | 40761
+-- SELECT 1
+
+> DROP TABLE a371_ci_w
+-- DROP TABLE
+
+> DROP COLLATION a371_ci
+-- DROP COLLATION
+
+> DROP EXTENSION btree_gist
+-- DROP EXTENSION
+
+> DROP TABLE a371_w
+-- DROP TABLE
+
+> DROP FUNCTION a371_all()
+-- DROP FUNCTION
+

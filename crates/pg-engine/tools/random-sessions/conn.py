@@ -12,6 +12,9 @@ class Conn:
         assert not s.busy, f"no answer yet to: {s.sql}"
         s.sql = sql
         sql,_,data=sql.partition(';;'); s.copy=data.replace('\\n','\n').replace('\\t','\t') if _ else None
+        if sql[:1] == '@':  # (Unnamed, by the extended protocol: Parse, Bind, Execute, Sync.)
+            m = lambda t, b: t + struct.pack('!I', len(b) + 4) + b
+            s.k.sendall(m(b'P', b'\0' + sql[1:].encode() + b'\0\0\0') + m(b'B', b'\0' * 8) + m(b'E', b'\0' * 5) + m(b'S', b'')); s.busy = True; s.out = []; return
         b = sql.encode() + b'\0'; s.k.sendall(b'Q' + struct.pack('!I', len(b) + 4) + b); s.busy = True; s.out = []
     def wait(s, t=10):
         end = time.time() + t

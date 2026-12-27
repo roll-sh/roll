@@ -38,10 +38,11 @@
 # Random queries: after the first pass of a head whose build is good, two generators run queries
 # no head has run (their seeds are the time) on PostgreSQL 18.6 and on the checked build, whose own
 # assertions count too: tools/random-joins.py FS_RANDOM_QUERIES (5000; 0: nothing here runs) joins
-# and half as many of its wide shapes, tools/random-queries.py 2 minutes of its own. Six minutes in
+# and half as many of its wide shapes, tools/random-queries.py 2 minutes of its own; then
+# tools/random-sessions.py 90 seconds of index scans and concurrent builds beside writers. Eight minutes in
 # all. Queries that differ are bugs old or new, a different set each time: no candidate is at fault
 # for them, nothing is reverted and the head stays as green as its stages. The first line says
-# "...; random joins: <n> differ (seeds <a>-<b>)" (or wide joins, random queries), the report what
+# "...; random joins: <n> differ (seeds <a>-<b>)" (or wide joins, random queries, random sessions), the report what
 # each gave and how to run them again, and every run is a line of $BT_HOME/random-joins.tsv (when,
 # head, seeds, what it said, which).
 #
@@ -59,7 +60,7 @@
 # Environment: BT_HOME (default ~/.cache/pg-engine-train; its caps file's jobs, threads, pool,
 # crash and refs lines apply), FS_PREFIX (containers, default btf), FS_CPUS (default the build
 # CPUs 0-5,18-23), FS_DRY=1 (judge, push nothing), FS_TRAIN_SCRIPT (another train script, to
-# test this one), FS_RANDOM_TOOL, FS_RANDOM_QUERIES_TOOL (another random-joins.py, random-queries.py, the same), FS_MIN_FREE_MB (default 76800: no head starts with less free disk).
+# test this one), FS_RANDOM_TOOL, FS_RANDOM_QUERIES_TOOL (another random-joins.py, random-queries.py, the same), FS_RANDOM_SESSIONS_TOOL (another random-sessions.py), FS_MIN_FREE_MB (default 76800: no head starts with less free disk).
 set -u
 BRANCH=docs/postgres-architecture-strategy
 H=${BT_HOME:-$HOME/.cache/pg-engine-train}
@@ -381,6 +382,8 @@ random_joins() {
   random_run "random joins" "$a-$b" "tools/random-joins.py <it> $a-$b --n $each" "$J" "$bin" "$a-$b" --n "$each"
   [ -e "$J" ] && random_run "wide joins" "$a" "tools/random-joins.py <it> $a --n $each --shapes wide" "$J" "$bin" "$a" --n "$each" --shapes wide
   [ -e "$Q" ] && random_run "random queries" "$a" "tools/random-queries.py <it> --seed $a --seconds 120" "$Q" "$bin" --seed "$a" --seconds 120
+  R=${FS_RANDOM_SESSIONS_TOOL:-$T/random-sessions.py}
+  [ -e "$R" ] && random_run "random sessions" "$a" "tools/random-sessions.py <it> --seed $a --seconds 90" "$R" "$bin" --seed "$a" --seconds 90
 }
 # Judge origin's head $HEAD_O: $VERDICT.
 judge() {

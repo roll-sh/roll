@@ -8377,7 +8377,7 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
 
 - Areas beside random-joins.py's and gen.py's: `ctes`, `kept` (kept plans with other values), `types` (every common type through 18.6's
   own catalog), `nodes` (what coverage.py says no other area plans); sessions (`random-sessions/run.py`): `ddl`, `beside`, `unique`,
-  `writers`, `policies`. One schedule again: `run.py <port> again <area> <seed> <n>`.
+  `writers`, `indexes`, `rebuilds`, `keptrights`, `parsed`, `policies`. One schedule again: `run.py <port> again <area> <seed> <n>`.
 - `everyday` (random-queries/everyday.py, a371-3): queries as people and ORMs write them, on a small shop's tables, under the default
   settings, very many; two of random-queries.py's default shards. A column a query has already comes up again half of the time, and four of
   ten are one LEFT JOIN with its ON and WHERE over the same three columns: `r LEFT JOIN t ON x = id AND id > a WHERE x = a` had lost
@@ -49929,8 +49929,7 @@ Not a fault of ours: a point with a NaN inserted into a GiST index makes a page 
 Test stored_filters::gist_model_entries_have_their_rows_keys counts the keys compared and those that differ (`GIST_KEYS`).
 A GiST index that has no model (a box, a tsvector, two columns, some range types) says so by what it indexes, before anything is read (`gist_can_be_modelled`): every plan asks, and read the whole table for a "none".
 Open: rolled back insertions leave pages in 18.6's pending list, not in the model; after a VACUUM 18.6 keeps the freed pages (23 where the model has 15);
-a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`); SP-GiST on text has no search structure (5 to 10 ms
-at 20,000 rows, 18.6 0.1).
+a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`). (SP-GiST on text has a search structure since a371-11: below.)
 Three refused transactions on one row with a VACUUM between hung every later statement on the table (`prev_of` went round in circles); cured with it: spec roll-aborted-chain.
 Since cand/a371-15 a failed transaction's snapshot goes at the error too (VACUUM isn't held back, what it exported can't be imported: 55000), and what it did under SERIALIZABLE counts no more (a READ ONLY DEFERRABLE one
 goes on); its versions in the store stay pinned until the ROLLBACK. BEGIN inside a block applies its options after the warning, with SET TRANSACTION's checks (25001 inside a savepoint or after a query). Spec
@@ -50095,3 +50094,33 @@ was taken for a self-join. A row-security policy reads no row but its own table'
 **A table's array of composites** (a370-17, 2026-12-27). A stored array holds its element type by oid, and a composite's isn't one of the fixed types: read back, its elements were written by what the values say. A regclass came out as its number, a cidr
 without its mask, in SELECT, casts to text and COPY (so in dumps: a regclass field restored as whatever has that number there). What is stored was always right. `format_value` goes by the column's type now (`array::format_array_as`). Golden `a370_stored_composite_arrays`.
 Open: a range over a composite, or over cidr, has the same fault, made in the query too (its bounds are written without the subtype).
+
+## How often a call runs: LIMIT, EXISTS, beside a set (agent 371, cand/a371-17, 2026-12-26)
+
+Found by the farm's area `counted` (`random-queries/counted.py`: volatile functions log each call, the log is compared after each statement; `cshape.py <finds>` sorts what it finds).
+- **LIMIT with a volatile expression ran it twice, and by the second value**: `LIMIT nextval('s')` gave 2 rows. The plan asks for LIMIT + OFFSET as it opens, to bound the sort or scan below (`limit_rows`), before the
+  LIMIT itself computes them. It doesn't ask for volatile ones now (18.6 bounds the sort with them too: here the sort is a whole one then).
+- **An EXISTS ran its select list for its first row**: `EXISTS (SELECT 1/(a-a) FROM t)` failed, calls in it had their effect. `fold::exists_stripped` throws away what simplify_EXISTS_query does: the list, DISTINCT,
+  ORDER BY, a GROUP BY without aggregates, a constant LIMIT that isn't 0 (WITH TIES too); nothing of an EXISTS with aggregates, windows, sets, HAVING, grouping sets (`GROUP BY ()`), OFFSET, a set operation or row locks
+  (`fold::exists_query` asks the query as written: its plan no longer tells). Before, only a list of constants went. In a level with GROUP BY or DISTINCT it goes only once the level is bound (`Binder::late_exists`,
+  `fold::strip_late`): grouping keys are compared as they were written, with the values of the row around the list reads.
+- OFFSET is computed before LIMIT (recompute_limits): with one sequence in both the wrong rows came.
+- Beside a set-returning function in the select list the other columns are computed once more as the set ends (ExecProjectSRF): `SELECT nextval('s'), generate_series(1, 3)` leaves the sequence at 4.
+- **A volatile call in a sub-select's column that nobody reads ran with NULL for its arguments** where an index-only scan had the other columns: `SELECT id FROM (SELECT id, f(a) x FROM t) s ORDER BY id`. Such a column
+  is kept (remove_unused_subquery_outputs), but `paths::child_needs` left out what it reads.
+Golden a371_counted.
+OPEN: a SCROLL cursor over a volatile LIMIT / OFFSET computes it once; 18.6 computes it again when the scan starts over after going back. A volatile condition in the ON of an outer join inside an EXISTS that became a semi join
+runs as often as the plan asks (2 rows here, 8 in 18.6).
+
+## SP-GiST and btree_gist on one text column: a sorted map of the strings (agent 371, cand/a371-11, 2026-12-27)
+
+Such an index had no search structure: every scan by it read the whole table. `Words` (`exec/search.rs`) keeps the rows of each string in a map ordered by the strings' bytes, made at the first search and followed like the other
+structures (`structure`, `Placing`). `^@` and `~<~ ~<=~ ~>=~ ~>~` are its ranges; `< <= >= >` only under a collation that orders by bytes, `=` only under a deterministic one; any other condition narrows nothing. A search gives candidates:
+the scan asks every condition of the rows again.
+- 200,000 strings of 33 bytes, one quiet sandbox (18.6 / before / now, ms, one run each): `=` 18.6 / 132 / 3.7, `^@` (740 rows) 12.4 / 131 / 11.4, `<` (753 rows) 20.8 / 131 / 12.0, `>=` 17.0 / 160 / 11.9; after an UPDATE of 49 rows
+  `^@` 3.4 / 240 / 9.7, `=` 1.6 / 143 / 5.5. The structure is made by the first search (0.1 to 0.25 s for 300,000 rows, less than one search took before) and lives in memory only: nothing on disk changes, a restart makes it again.
+  About 175 bytes a row (the process 174 MB instead of 139).
+- Writes: 50,000 rows by one INSERT 320 to 640 ms with it, 374 to 668 without, in three alternating rounds; one-row INSERTs and UPDATEs by four sessions 470 to 890 a second either way, more spread between rounds than between
+  builds (the client was the limit: a small cost wouldn't show).
+- Goldens a371_spgist_text (every operator after each kind of write, a transaction's own rows, a collation where `w1` = `W1`), a371_partial_access (nearest first and DELETE over a partial index).
+- **Session areas** `indexes`, `rebuilds` (the engine alone), `keptrights`, `parsed` (beside 18.6) in random-sessions/run.py and the farm; `tools/random-sessions.py <binary>` runs the first two without 18.6, 90 seconds a head in the full suite.
