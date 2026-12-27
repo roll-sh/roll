@@ -62,7 +62,7 @@ impl AesBlocks {
         #[cfg(not(feature = "fips"))]
         {
             use aes_gcm::aes::cipher::{BlockEncrypt as _, generic_array::GenericArray};
-            for b in data.chunks_exact_mut(BLOCK).map(GenericArray::from_mut_slice) {
+            for b in data.as_chunks_mut::<BLOCK>().0.iter_mut().map(|b| GenericArray::from_mut_slice(b)) {
                 match &self.0 {
                     Inner::Aes128(k) => k.encrypt_block(b),
                     Inner::Aes192(k) => k.encrypt_block(b),
@@ -79,7 +79,7 @@ impl AesBlocks {
         #[cfg(not(feature = "fips"))]
         {
             use aes_gcm::aes::cipher::{BlockDecrypt as _, generic_array::GenericArray};
-            for b in data.chunks_exact_mut(BLOCK).map(GenericArray::from_mut_slice) {
+            for b in data.as_chunks_mut::<BLOCK>().0.iter_mut().map(|b| GenericArray::from_mut_slice(b)) {
                 match &self.0 {
                     Inner::Aes128(k) => k.decrypt_block(b),
                     Inner::Aes192(k) => k.decrypt_block(b),

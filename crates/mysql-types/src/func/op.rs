@@ -195,9 +195,13 @@ fn div(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     }
     let (x, y) = (cast::to_decimal(&a[0], c.arg(0), env)?, cast::to_decimal(&a[1], c.arg(1), env)?);
     // Digits past the type's are kept for what is computed with it: 1/3*3 is 1.0000. The server
-    // keeps them in groups of nine.
-    let digits = |s: u32| s.div_ceil(9) * 9;
-    let scale = digits(digits(x.scale() as u32) + digits(y.scale() as u32) + env.div_precision_increment as u32).clamp(c.ty.scale as u32, MAX_SCALE as u32);
+    // keeps them in groups of nine, and what is free in the operands' last groups counts for the
+    // increment. (Measured: 2,400 pairs of scales and increments.)
+    let groups = |s: u32| s.div_ceil(9) * 9;
+    let (a, b) = (x.scale() as u32, y.scale() as u32);
+    let whole = groups(a) + groups(b);
+    let more = (env.div_precision_increment as u32).saturating_sub(whole - a - b);
+    let scale = (whole + groups(more)).clamp(c.ty.scale as u32, MAX_SCALE as u32);
     match x.div(&y, scale as u8) {
         None => by_zero(env),
         Some(r) => r.map(Value::Decimal).map_err(|_| c.out_of_range("DECIMAL")),
@@ -434,7 +438,7 @@ fn xor(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn not(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     if let Value::Json(j) = &a[0] {
         env.warn(3986, "Evaluating a JSON value in SQL boolean context does an implicit comparison against JSON integer 0; if this is not what you want, consider converting JSON to a SQL numeric type with JSON_VALUE RETURNING");
-        return Ok(Value::bool(**j == crate::json::Json::Int(0)));
+        return Ok(Value::bool(***j == crate::json::Json::Int(0)));
     }
     Ok(Value::bool(cast::to_bool(&a[0], c.arg(0), env)? == Some(false)))
 }
@@ -458,7 +462,7 @@ fn pattern(c: &Call, a: &[Value], env: &mut Env) -> Result<Like> {
     let escape = match c.args.get(2) {
         None => Some('\\'),
         Some(e) => {
-            let s = cast::to_text(&a[2], &e.ty, env);
+            let s = cast::text_of(&a[2], &e.ty, env)?;
             let mut chars = cast::text_collation(&e.ty, env).charset().iter(&s);
             let first = chars.next();
             if chars.next().is_some() {
@@ -467,14 +471,14 @@ fn pattern(c: &Call, a: &[Value], env: &mut Env) -> Result<Like> {
             first
         }
     };
-    Ok(Like::new(&p, escape, c.collation))
+    Like::new_in(&p, escape, c.collation, &mut env.work)
 }
 
 fn like(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let s = cast::to_collation(&a[0], c.arg(0), c.collation, env)?;
     Ok(Value::bool(match c.data::<Like>() {
-        Some(p) => p.matches(&s),
-        None => pattern(c, a, env)?.matches(&s),
+        Some(p) => p.matches_in(&s, &mut env.work)?,
+        None => pattern(c, a, env)?.matches_in(&s, &mut env.work)?,
     }))
 }
 

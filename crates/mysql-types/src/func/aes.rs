@@ -2,7 +2,7 @@
 //! onto the one before it at that place, as the manual's note on key lengths and everybody who reads
 //! such columns outside MySQL have it; with a KDF the key is derived instead.
 
-use super::string::{bytes, int, string, utf8};
+use super::string::{bytes, int, string, word};
 use super::{Call, Def, def};
 use crate::cast;
 use crate::collation::Collation;
@@ -35,7 +35,7 @@ fn crypt(c: &Call, a: &[Value], env: &mut Env, encrypt: bool) -> Result<Value> {
     if a[0].is_null() || a[1].is_null() {
         return Ok(Value::Null);
     }
-    let (data, password) = (bytes(c, a, 0, env), bytes(c, a, 1, env));
+    let (data, password) = (bytes(c, a, 0, env)?, bytes(c, a, 1, env)?);
     let mode = env.block_encryption;
     let key = AesBlocks::new(&key(c, a, env, &password, mode.key)?).expect("a key of the mode's length");
     let mut iv = [0; BLOCK];
@@ -45,14 +45,17 @@ fn crypt(c: &Call, a: &[Value], env: &mut Env, encrypt: bool) -> Result<Value> {
         (BlockMode::Ecb, _) => {}
         (_, false) => return Err(Error::new(1582, format!("Incorrect parameter count in the call to native function '{}'", c.def.name))),
         (_, true) => {
-            let given = if a[2].is_null() { Default::default() } else { bytes(c, a, 2, env) };
+            let given = if a[2].is_null() { Default::default() } else { bytes(c, a, 2, env)? };
             let Some(first) = given.first_chunk::<BLOCK>() else {
                 return Err(Error::new(1882, format!("The initialization vector supplied to {} is too short. Must be at least {BLOCK} bytes long", c.def.name)));
             };
             iv = *first;
         }
     }
-    let mut data = data.to_vec();
+    env.work.build(data.len() + BLOCK)?;
+    let given = data;
+    let mut data = Vec::with_capacity(given.len() + BLOCK);
+    data.extend_from_slice(&given);
     if padded(env) {
         if encrypt {
             let n = BLOCK - data.len() % BLOCK;
@@ -64,13 +67,13 @@ fn crypt(c: &Call, a: &[Value], env: &mut Env, encrypt: bool) -> Result<Value> {
     match mode.mode {
         BlockMode::Ecb if encrypt => key.encrypt(&mut data),
         BlockMode::Ecb => key.decrypt(&mut data),
-        BlockMode::Cbc => for b in data.chunks_exact_mut(BLOCK) {
+        BlockMode::Cbc => for b in data.as_chunks_mut::<BLOCK>().0 {
             if encrypt {
                 xor(b, &iv);
                 key.encrypt(b);
                 iv.copy_from_slice(b);
             } else {
-                let before = std::mem::replace(&mut iv, b.try_into().expect("a block"));
+                let before = std::mem::replace(&mut iv, *b);
                 key.decrypt(b);
                 xor(b, &before);
             }
@@ -85,6 +88,7 @@ fn crypt(c: &Call, a: &[Value], env: &mut Env, encrypt: bool) -> Result<Value> {
             }
         },
         BlockMode::Cfb8 => for b in &mut data {
+            env.work.step(4)?;
             let mut stream = iv;
             key.encrypt(&mut stream);
             let taken = *b;
@@ -93,6 +97,7 @@ fn crypt(c: &Call, a: &[Value], env: &mut Env, encrypt: bool) -> Result<Value> {
             iv[BLOCK - 1] = if encrypt { *b } else { taken };
         },
         BlockMode::Cfb1 => for b in &mut data {
+            env.work.step(32)?;
             let taken = *b;
             for bit in (0..8).rev() {
                 let mut stream = iv;
@@ -126,12 +131,20 @@ fn key(c: &Call, a: &[Value], env: &mut Env, password: &[u8], length: usize) -> 
         password.chunks(length).for_each(|part| xor(&mut key, part));
         return Ok(key);
     }
-    let name = utf8(c, a, 3, env);
-    let option = |i: usize| match a.get(i) {
-        None => Ok(Default::default()),
-        Some(v) if !v.is_null() => Ok(bytes(c, a, i, env)).and_then(|b| if b.len() < 256 { Ok(b) } else { Err(()) }),
-        Some(_) => Err(()),
-    }.map_err(|()| Error::new(3238, "KDF option size is invalid, please provide valid size < 256 bytes and not NULL"));
+    let name = word(c, a, 3, env)?;
+    let mut option = |i: usize| -> Result<_> {
+        match a.get(i) {
+            None => return Ok(Default::default()),
+            Some(v) if !v.is_null() => {
+                let b = bytes(c, a, i, env)?;
+                if b.len() < 256 {
+                    return Ok(b);
+                }
+            }
+            Some(_) => {}
+        }
+        Err(Error::new(3238, "KDF option size is invalid, please provide valid size < 256 bytes and not NULL"))
+    };
     if a[3].is_null() {
         option(3)?;
     }

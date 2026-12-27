@@ -28,6 +28,8 @@ cc.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 futures.workspace = true
+# rolld's allocator: tests/allocator.rs.
+mimalloc.workspace = true
 object_store.workspace = true
 pg-storage.workspace = true
 rand.workspace = true

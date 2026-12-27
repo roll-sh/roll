@@ -4,6 +4,7 @@
 use super::account::{Account, Draft, Grants, Known, ROLL, RoutineGrant, Settings, TableGrant, Verifier, Who};
 use super::privilege::{DYNAMIC, Privileges as P};
 use super::rights::{Rights, needs_one_of};
+use super::named::canonical;
 use super::{named, password};
 use crate::catalog::programs::Kind;
 use crate::catalog::{Relation, same_name};
@@ -83,6 +84,35 @@ fn failed(what: &str, who: &[Who]) -> Result<()> {
         return Ok(());
     }
     Err(Error::new(1396, format!("Operation {what} failed for {}", who.iter().map(Who::quoted).collect::<Vec<_>>().join(","))))
+}
+
+/// Every account that a statement is about, in whichever place.
+fn accounts_in(s: &S) -> Vec<&ast::Account> {
+    fn chosen(c: &RoleChoice) -> &[ast::Account] {
+        match c {
+            RoleChoice::AllExcept(l) | RoleChoice::Roles(l) => l,
+            RoleChoice::Default | RoleChoice::None | RoleChoice::All => &[],
+        }
+    }
+    match s {
+        S::CreateUser(c) => c.users.iter().map(|u| &u.account).chain(&c.default_roles).collect(),
+        S::AlterUser(a) => a.users.iter().map(|u| &u.account).chain(a.default_role.iter().flat_map(chosen)).collect(),
+        S::SetPassword(p) => p.user.iter().collect(),
+        S::DropUser { users: all, .. } | S::CreateRole { roles: all, .. } | S::DropRole { roles: all, .. } => all.iter().collect(),
+        S::RenameUser(pairs) => pairs.iter().flat_map(|(a, b)| [a, b]).collect(),
+        S::SetDefaultRole { roles, users } => users.iter().chain(chosen(roles)).collect(),
+        S::Grant(g) => match &**g {
+            Grant::Privileges { to, as_user, .. } => to.iter().chain(as_user.iter().map(|(a, _)| a)).collect(),
+            Grant::Roles { roles, to, .. } => roles.iter().chain(to).collect(),
+            Grant::Proxy { on, to, .. } => to.iter().chain([on]).collect(),
+        },
+        S::Revoke(r) => match &r.what {
+            RevokeWhat::Roles(roles) => r.from.iter().chain(roles).collect(),
+            RevokeWhat::Proxy(on) => r.from.iter().chain([on]).collect(),
+            RevokeWhat::Privileges { .. } | RevokeWhat::Everything => r.from.iter().collect(),
+        },
+        _ => vec![],
+    }
 }
 
 fn of_roll(what: &str, who: &Who) -> Error {
@@ -231,9 +261,9 @@ fn chosen(known: &Known, a: &Account, choice: &RoleChoice, me: &Who) -> Result<B
 }
 
 impl Rights {
-    /// An account that has SYSTEM_USER is only for others that have it to change.
-    fn over(&self, a: &Account) -> Result<()> {
-        match a.grants.dynamic.contains_key("SYSTEM_USER") && !self.dynamic("SYSTEM_USER") {
+    /// An account that has SYSTEM_USER is only for others that have it to change, and to be anybody's role.
+    fn over(&self, known: &Known, a: &Who) -> Result<()> {
+        match known.has_system_user(a) && !self.dynamic("SYSTEM_USER") {
             true => Err(needs_one_of("SYSTEM_USER")),
             false => Ok(()),
         }
@@ -248,6 +278,21 @@ impl Session {
             let roles = chosen(&self.accounts, self.rights.account(), choice, &me)?;
             self.take_roles(roles);
             return Ok(());
+        }
+        self.may_change_accounts()?;
+        // What roll made runs as its own user, whatever a customer gives and takes.
+        if let Some(who) = accounts_in(s).into_iter().map(|a| named(a, &me)).find(|w| w.user == ROLL) {
+            return Err(Error::new(1396, format!("Operation failed for {}: this user is roll's own", who.quoted())));
+        }
+        if let S::AlterUser(u) = s
+            && u.default_role.is_some()
+            && (u.options != Default::default() || u.users.iter().any(|u| !u.auth.is_empty() || u.discard_old))
+        {
+            // The grammar has one or the other: to do only one of them and say OK would be a lie.
+            let text = String::from_utf8_lossy(&self.text.0).into_owned();
+            let near = text.to_ascii_lowercase().rfind("default").map_or("", |at| text.get(at..).unwrap_or_default());
+            let near: String = near.chars().take(80).collect();
+            return Err(Error::new(1064, format!("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{near}' at line 1")));
         }
         let engine = self.engine.clone();
         let kept = engine.accounts.directory().is_some();
@@ -278,6 +323,7 @@ impl Session {
                     d.login(&who, secret.unwrap_or(Verifier::None));
                 }
                 failed("CREATE USER", &there)?;
+                self.definers(&d, "CREATE USER").await?;
             }
             S::CreateRole { if_not_exists, roles } => {
                 let mut there = vec![];
@@ -289,16 +335,17 @@ impl Session {
                     }
                 }
                 failed("CREATE ROLE", &there)?;
+                self.definers(&d, "CREATE ROLE").await?;
             }
             S::AlterUser(u) => self.alter_users(&mut d, u, &me, kept)?,
             S::SetPassword(p) => {
                 let who = p.user.as_ref().map_or(me.clone(), |u| named(u, &me));
                 let auth = AuthOption { plugin: None, secret: Some(p.password.clone()), replace: p.replace.clone(), retain: p.retain };
+                self.rights.over(&d.new, &who)?;
                 let a = d.get(&who).ok_or_else(|| Error::new(1133, "Can't find any matching row in the user table"))?;
                 if a.managed.is_some() {
                     return Err(of_roll("SET PASSWORD", &who));
                 }
-                self.rights.over(a)?;
                 let secret = verifier(&[auth], &who, kept)?;
                 (a.password_ms, a.expired) = (now_ms(), false);
                 d.login(&who, secret.unwrap_or(Verifier::Unchanged));
@@ -314,15 +361,19 @@ impl Session {
             S::Grant(g) => match &**g {
                 Grant::Privileges { as_user: Some(_), .. } => return Err(Error::unsupported("GRANT ... AS user")),
                 Grant::Privileges { privileges, on, to, with_grant_option, as_user: None } => self.grant(&mut d, privileges, on, &names(to), *with_grant_option).await?,
-                Grant::Roles { roles, to, with_admin_option } => grant_roles(&mut d, &names(roles), &names(to), *with_admin_option)?,
+                Grant::Roles { roles, to, with_admin_option } => {
+                    let roles = names(roles);
+                    roles.iter().try_for_each(|r| self.rights.over(&d.new, r))?;
+                    grant_roles(&mut d, &roles, &names(to), *with_admin_option)?
+                }
                 Grant::Proxy { .. } => return Err(Error::unsupported("proxy users")),
             },
             S::Revoke(r) => self.revoke(&mut d, r, &me)?,
             _ => unreachable!("a statement about accounts"),
         }
-        // Whose connections must go with them.
+        // Whose connections must go with them: a password that is changed may have been in other hands.
         let end: Vec<Who> = d.old.accounts.iter().filter(|(who, a)| {
-            d.new.accounts.get(*who).is_none_or(|n| n.id != a.id || n.locked && !a.locked)
+            d.new.accounts.get(*who).is_none_or(|n| n.id != a.id || n.locked && !a.locked || n.password_ms != a.password_ms)
         }).map(|(who, _)| who.clone()).collect();
         d.commit().await?;
         engine.processes.end(&end, self.login().connection_id);
@@ -359,11 +410,11 @@ impl Session {
                 return Err(Error::unsupported("DISCARD OLD PASSWORD"));
             }
             let secret = verifier(&spec.auth, &who, kept)?;
+            self.rights.over(&d.new, &who)?;
             let Some(a) = d.get(&who) else {
                 self.is_gone(&who, u.if_exists, &mut missing);
                 continue;
             };
-            self.rights.over(a)?;
             if a.managed.is_some() && (secret.is_some() || about_login(&u.options)) {
                 return Err(of_roll("ALTER USER", &who));
             }
@@ -380,7 +431,7 @@ impl Session {
 
     fn default_roles(&mut self, d: &mut Draft<'_>, who: &Who, choice: &RoleChoice, me: &Who) -> Result<()> {
         let a = d.new.get(who).ok_or_else(|| Error::new(1396, format!("Operation SET DEFAULT ROLE failed for {}", who.quoted())))?;
-        self.rights.over(a)?;
+        self.rights.over(&d.new, who)?;
         let roles = chosen(&d.new, a, choice, me)?;
         d.get(who).expect("just seen").default_roles = roles;
         Ok(())
@@ -399,8 +450,11 @@ impl Session {
                     continue;
                 }
                 Some(a) if a.managed.is_some() => return Err(of_roll(what, &who)),
-                Some(a) => self.rights.over(a)?,
+                // DROP ROLE alone is for what nobody logs in as, whatever made it.
+                Some(a) if !a.locked => self.rights.server("CREATE USER")?,
+                Some(_) => {}
             }
+            self.rights.over(&d.new, &who)?;
             d.new.accounts.remove(&who);
             gone.insert(who);
         }
@@ -411,12 +465,11 @@ impl Session {
             a.roles.retain(|(r, _)| !gone.contains(r));
             a.default_roles.retain(|r| !gone.contains(r));
         }
-        self.warn_of_definers(&gone).await
+        self.definers(d, what).await
     }
 
     async fn rename_accounts(&mut self, d: &mut Draft<'_>, pairs: &[(ast::Account, ast::Account)], me: &Who) -> Result<()> {
         let mut wrong = vec![];
-        let mut gone = BTreeSet::new();
         for (from, to) in pairs {
             let (from, to) = (named(from, me), named(to, me));
             check_name(&to)?;
@@ -430,19 +483,21 @@ impl Session {
             if a.managed.is_some() {
                 return Err(of_roll("RENAME USER", &from));
             }
-            self.rights.over(&a)?;
+            self.rights.over(&d.new, &from)?;
             d.new.accounts.remove(&from);
             d.new.accounts.insert(to.clone(), Account { who: to.clone(), ..(*a).clone() }.into());
             d.login(&to, Verifier::Unchanged);
-            gone.insert(from);
         }
         failed("RENAME USER", &wrong)?;
-        self.warn_of_definers(&gone).await
+        self.definers(d, "RENAME USER").await
     }
 
-    /// What runs as an account that is gone doesn't run any more.
-    async fn warn_of_definers(&mut self, gone: &BTreeSet<Who>) -> Result<()> {
-        if gone.is_empty() {
+    /// What runs as an account that goes doesn't run any more, and what ran as one that isn't there
+    /// would run as whoever gets its name. Neither is done without a word, and only by who may.
+    async fn definers(&mut self, d: &Draft<'_>, what: &str) -> Result<()> {
+        let of = |k: &Known| k.accounts.keys().cloned().collect::<BTreeSet<Who>>();
+        let moved: BTreeSet<Who> = of(&d.old).symmetric_difference(&of(&d.new)).cloned().collect();
+        if moved.is_empty() {
             return Ok(());
         }
         let catalog = &self.engine.catalog;
@@ -458,7 +513,10 @@ impl Session {
             found.extend(catalog.routines(&s.name).await?.iter().map(|r| (Who::parse(&r.made.definer), "a stored routine")));
             found.extend(catalog.events(&s.name).await?.iter().map(|e| (Who::parse(&e.made.definer), "an event")));
         }
-        for (who, of) in found.iter().filter(|(who, _)| gone.contains(who)) {
+        for (who, of) in found.iter().filter(|(who, _)| moved.contains(who)) {
+            if !self.rights.has_one_of("ALLOW_NONEXISTENT_DEFINER, SUPER") {
+                return Err(Error::new(4006, format!("Operation {what} failed for {} as it is referenced as a definer account in {of}.", who.quoted())));
+            }
             self.warnings.push(Level::Warning, 4005, format!("User {} is referenced as a definer account in {of}.", who.quoted()));
         }
         Ok(())
@@ -500,16 +558,15 @@ impl Session {
             self.warnings.push(Level::Warning, 1287, "The SUPER privilege identifier is deprecated");
         }
         for who in to {
-            let a = d.get(who).expect("just seen");
-            self.rights.over(a)?;
-            let g = &mut a.grants;
+            self.rights.over(&d.new, who)?;
+            let g = &mut d.get(who).expect("just seen").grants;
             match (on, &at) {
                 (PrivilegeLevel::Global, _) => {
                     // Nobody gives more than they have: a schema that is closed to them stays closed
                     // to those who hadn't got it already.
                     for (s, p) in &self.rights.grants().revoked {
                         let had = g.global - g.revoked.get(s).copied().unwrap_or_default();
-                        let closed = *p & asked.privileges - had;
+                        let closed = *p & (asked.privileges - had);
                         if !closed.is_empty() {
                             *g.revoked.entry(s.clone()).or_default() |= closed;
                         }
@@ -563,7 +620,7 @@ impl Session {
                 let schema = self.database().ok_or_else(|| Error::new(1046, "No database selected"))?;
                 Name { schema: schema.into(), name: String::new() }
             }
-            PrivilegeLevel::Database(s) => Name { schema: s.name.clone(), name: String::new() },
+            PrivilegeLevel::Database(s) => Name { schema: canonical(&s.name).into(), name: String::new() },
             PrivilegeLevel::Table(n) | PrivilegeLevel::Routine(_, n) => self.full_name(n)?,
         };
         if n.schema.eq_ignore_ascii_case("information_schema") {
@@ -576,8 +633,8 @@ impl Session {
         let mut from = Vec::new();
         for who in r.from.iter().map(|a| named(a, me)) {
             match d.new.get(&who) {
-                Some(a) => {
-                    self.rights.over(a)?;
+                Some(_) => {
+                    self.rights.over(&d.new, &who)?;
                     from.push(who);
                 }
                 None if r.ignore_unknown_user => self.warnings.push(Level::Warning, 3162, format!("Authorization ID {} does not exist.", who.user)),
@@ -681,6 +738,7 @@ impl Session {
 
     /// `SET GLOBAL partial_revokes = …` and the others that are about accounts; `None` is DEFAULT.
     pub(crate) async fn set_account_setting(&mut self, name: &str, value: Option<&str>) -> Result<()> {
+        self.may_change_accounts()?;
         let engine = self.engine.clone();
         let mut d = engine.accounts.change().await?;
         let on = || match value.map(str::to_ascii_uppercase).as_deref() {
@@ -688,6 +746,7 @@ impl Session {
             Some("ON" | "1" | "TRUE") => Ok(true),
             Some(_) => Err(Error::new(1231, format!("Variable '{name}' can't be set to the value of '{}'", value.unwrap_or_default()))),
         };
+        let known = d.old.clone();
         let s = &mut d.new.settings;
         match name.to_ascii_lowercase().as_str() {
             "partial_revokes" => {
@@ -699,9 +758,9 @@ impl Session {
             "activate_all_roles_on_login" => s.activate_all_roles_on_login = on()?,
             _ => {
                 let list = value.unwrap_or_default();
-                if Settings::roles(list).is_none() {
-                    return Err(Error::new(1231, format!("Variable 'mandatory_roles' can't be set to the value of '{list}'")));
-                }
+                let roles = Settings::roles(list).filter(|l| l.iter().all(|r| r.user != ROLL));
+                let roles = roles.ok_or_else(|| Error::new(1231, format!("Variable 'mandatory_roles' can't be set to the value of '{list}'")))?;
+                roles.iter().try_for_each(|r| self.rights.over(&known, r))?;
                 s.mandatory_roles = list.into();
             }
         }

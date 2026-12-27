@@ -39,6 +39,9 @@ enum VarKind {
     Clock,
     /// Only the value it has.
     Fixed,
+    /// It takes any and keeps its own: what a dump sets of the binary log of a server, and there is none
+    /// here. So nobody has to take those lines out of a dump by hand.
+    Taken,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -123,6 +126,8 @@ static VARS: &[Var] = &[
     var("generated_random_password_length", "20", Fixed, Both),
     var("group_concat_max_len", "1024", Int(4, BIG), Both),
     var("gtid_mode", "OFF", Fixed, Global),
+    var("gtid_next", "AUTOMATIC", Taken, Session),
+    var("gtid_purged", "", Taken, Global),
     var("have_compress", "YES", Fixed, ReadOnly),
     var("have_dynamic_loading", "YES", Fixed, Global),
     var("have_geometry", "YES", Fixed, ReadOnly),
@@ -154,7 +159,7 @@ static VARS: &[Var] = &[
     var("lc_time_names", "en_US", Fixed, Both),
     // roll's own, not MySQL's GPL. Connector/J asks for it before anything else.
     var("license", "Apache-2.0", Fixed, ReadOnly),
-    var("local_infile", "OFF", Bool, Global),
+    var("local_infile", "ON", Taken, Global),
     var("lock_wait_timeout", "31536000", Int(1, 31536000), Both),
     var("locked_in_memory", "OFF", Fixed, Global),
     var("log_bin", "OFF", Fixed, ReadOnly),
@@ -250,7 +255,7 @@ static VARS: &[Var] = &[
     var("sql_big_selects", "ON", Bool, Both),
     var("sql_buffer_result", "OFF", Bool, Both),
     var("sql_generate_invisible_primary_key", "OFF", Fixed, Both),
-    var("sql_log_bin", "ON", Bool, Session),
+    var("sql_log_bin", "ON", Taken, Session),
     var("sql_log_off", "OFF", Bool, Both),
     var("sql_mode", MODE, SqlMode, Both),
     var("sql_notes", "ON", Bool, Both),
@@ -266,7 +271,7 @@ static VARS: &[Var] = &[
     var("table_definition_cache", "2000", Fixed, Global),
     var("table_open_cache", "4000", Int(1, 524288), Global),
     var("table_open_cache_instances", "16", Fixed, Global),
-    var("terminology_use_previous", "NONE", Fixed, Both),
+    var("terminology_use_previous", "NONE", Taken, Both),
     var("thread_cache_size", "9", Int(0, 16384), Global),
     var("time_zone", "SYSTEM", Zone, Both),
     // Seconds since 1970 that NOW() stands at; 0 lets it go on.
@@ -307,6 +312,11 @@ const RESULTS: &str = "\0results";
 /// 1193 for a name that is no variable's.
 pub fn exists(name: &str) -> Result<()> {
     find(name).map(|_| ())
+}
+
+/// Setting it changes nothing here, whoever does.
+pub fn is_taken(name: &str) -> bool {
+    find(name).is_ok_and(|v| matches!(v.kind, Taken))
 }
 
 /// Variables that a stored program has from when it was made. What it sets of them ends with it; the
@@ -375,11 +385,11 @@ impl Vars {
             return Err(Error::new(1238, format!("Variable '{}' is a GLOBAL variable", v.name)));
         }
         let text = if global { Some(v.default.to_string()) } else { self.of(v) };
-        let varchar = |n: usize| Type::varchar(n as u32, Collation::by_name("utf8mb4_0900_ai_ci").unwrap_or(Collation::DEFAULT));
+        let varchar = |n: usize| Type::varchar(n as u32, Collation::UTF8MB3_GENERAL_CI);
         let Some(text) = text else { return Ok((Value::Null, varchar(0))) };
         let number = matches!(v.kind, Int(..)) || matches!(v.kind, Fixed) && !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
         Ok(match text.as_str() {
-            "ON" | "OFF" if matches!(v.kind, Bool | Fixed) => (Value::Int((text == "ON") as i64), Type::int(Kind::BigInt, false)),
+            "ON" | "OFF" if matches!(v.kind, Bool | Fixed | Taken) => (Value::Int((text == "ON") as i64), Type::int(Kind::BigInt, false)),
             t if number => (Value::UInt(t.parse().unwrap_or(0)), Type::int(Kind::BigInt, true)),
             t => (Value::str(t), varchar(t.chars().count())),
         })
@@ -391,6 +401,9 @@ impl Vars {
         let v = find(name)?;
         if v.scope == ReadOnly {
             return Err(Error::new(1238, format!("Variable '{}' is a read only variable", v.name)));
+        }
+        if matches!(v.kind, Taken) {
+            return Ok(Some(v.default.into()));
         }
         if matches!(scope, Some(Scope::Global | Scope::Persist | Scope::PersistOnly)) {
             return Err(Error::new(1227, "Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation"));
@@ -634,6 +647,7 @@ fn checked(v: &Var, given: Option<String>, ty: &Type, env: &mut Env) -> Result<O
             }
             given
         }
+        Taken => v.default.to_string(),
         Fixed if same(v.default) || flag() == Some(v.default) => v.default.to_string(),
         Fixed => return Err(Error::unsupported(format!("{} = {given}", v.name))),
     }))

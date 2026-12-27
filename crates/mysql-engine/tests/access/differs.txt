@@ -2,11 +2,12 @@
 # On purpose (docs/databases/mysql-users.md):
 # - a weak password is refused (1819), and what of a user's options isn't kept, by name (1235);
 # - what changes of an account is felt at once, by those who are connected too;
-# - who granted what isn't kept, and there are no proxy users.
+# - who granted what isn't kept, and there are no proxy users;
+# - mysql isn't among the databases that are shown, and there is no sys;
+# - a column that isn't one's own to read isn't compared in USING and NATURAL either: the server does;
+# - an account that was granted a role with SYSTEM_USER has it, whether the role is active or not.
 # Not there yet, so that this list gets shorter with them:
-# - stored programs, triggers and events, and grants on them;
-# - changes of rows through a view; mysql, performance_schema and sys among the databases that are shown;
-# - keys of the system's tables in DESCRIBE; EXPLAIN's note; the deprecation of PROCESSLIST.
+# - EXPLAIN's note; anonymous users; CHECKSUM TABLE and HELP; temporary tables made in functions.
 grants root: grant proxy on bob@localhost to alice
   ! 1235 42000 This version of MySQL doesn't yet support 'proxy users'
 grants root: grant proxy on ''@'' to alice with grant option
@@ -79,33 +80,18 @@ columns col: explain select a from app.t
   | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 4 | 100.00 | NULL
 columns col: checksum table app.t
   ! 1235 42000 This version of MySQL doesn't yet support 'CHECKSUM TABLE'
-meta none_: show databases
-  | information_schema
-meta tab: show databases
-  | app
-  | information_schema
-meta sch: show databases
-  | app
-  | information_schema
-meta col: show databases
-  | app
-  | information_schema
-meta exe: show databases
-  | app
-  | information_schema
 meta all_: show databases
   | app
   | information_schema
   | other
+  | performance_schema
   | secret
 meta shw: show databases
   | app
   | information_schema
   | other
+  | performance_schema
   | secret
-meta tab: select schema_name from information_schema.schemata order by 1
-  | app
-  | information_schema
 meta tab: select count(*) > 0 from information_schema.processlist where user = 'root'
   | 1
   ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
@@ -289,8 +275,6 @@ denied nob: set password = ''
   ! 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters
 denied nob: set session max_allowed_packet = 1
   ! 1235 42000 This version of MySQL doesn't yet support 'max_allowed_packet = 1'
-denied nob: show databases
-  | information_schema
 denied nob: show procedure code app.p
   ! 1235 42000 This version of MySQL doesn't yet support 'this SHOW'
 denied nob: explain select 1
@@ -298,7 +282,6 @@ denied nob: explain select 1
 denied nob: explain for connection 1
   ! 1235 42000 This version of MySQL doesn't yet support 'EXPLAIN FOR CONNECTION'
 denied nob: help 'select'
-  ! 1235 42000 This version of MySQL doesn't yet support 'HELP'
 denied nob: shutdown
   ! 1235 42000 This version of MySQL doesn't yet support 'SHUTDOWN'
 denied nob: restart
@@ -325,20 +308,14 @@ denied nob: create resource group rg type = user
   ! 1235 42000 This version of MySQL doesn't yet support 'CREATE RESOURCE GROUP'
 denied nob: import table from 'x'
   ! 1235 42000 This version of MySQL doesn't yet support 'IMPORT TABLE'
-denied nob: lock instance for backup
-  ! 1235 42000 This version of MySQL doesn't yet support 'LOCK INSTANCE FOR BACKUP'
 denied nob: binlog 'x'
   ! 1235 42000 This version of MySQL doesn't yet support 'BINLOG'
 denied nob: cache index app.t in x
   ! 1235 42000 This version of MySQL doesn't yet support 'CACHE INDEX'
-denied nob: select * from information_schema.schemata
-  | def | information_schema | utf8mb3 | utf8mb3_general_ci | NULL | NO
 more ex: explain select * from app.v #3
   | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 2 | 100.00 | NULL
 more root: grant proxy on ex to lone
   ! 1235 42000 This version of MySQL doesn't yet support 'proxy users'
-more pf: show tables from information_schema like 'zzz'
-  ! 1049 42000 Unknown database 'information_schema'
 more pf: select user, host, command from information_schema.processlist
   | pf | localhost | Query
   ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
@@ -346,3 +323,46 @@ more pf: select user, host, command from performance_schema.processlist
   | pf | localhost | Query
 more pf: select * from information_schema.role_table_grants
   | NULL | NULL | r1 | % | def | app | t | Select | NO
+siblings own: show columns from app.secret
+  | a | int | YES |  | NULL |
+siblings own: check table app.secret
+  ! 1142 42000 SELECT command denied to user 'own'@'localhost' for table 'secret'
+siblings own: analyze table app.secret
+  ! 1142 42000 SELECT, INSERT command denied to user 'own'@'localhost' for table 'secret'
+siblings own: create view mine.w as select * from app.secret
+  ! 1352 HY000 View's SELECT refers to a temporary table 'secret'
+siblings own: create index i on app.secret (note)
+  ! 1142 42000 INDEX command denied to user 'own'@'localhost' for table 'secret'
+siblings own: alter table app.secret rename to mine.secret
+  ! 1142 42000 DROP, ALTER command denied to user 'own'@'localhost' for table 'secret'
+siblings own: drop table app.secret
+siblings two: insert into app.filled select * from app.secret
+  ! 1146 42S02 Table 'app.filled' doesn't exist
+siblings head: alter user base account lock
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+siblings head: drop user base
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+siblings head: revoke sys from base
+  ! 1227 42000 Access denied; you need (at least one of) the SYSTEM_USER privilege(s) for this operation
+temporary root: create function app.breaks() returns int deterministic begin create temporary table app.vault (a int); signal sqlstate '45000'; return 1; end
+  ! 1422 HY000 Explicit or implicit commit is not allowed in stored function or trigger.
+temporary root: create function app.drops() returns int deterministic begin drop temporary table app.vault; return 1; end
+  ! 1422 HY000 Explicit or implicit commit is not allowed in stored function or trigger.
+temporary caller: select app.breaks()
+  ! 1305 42000 FUNCTION app.breaks does not exist
+temporary caller: select * from app.vault
+  ! 1142 42000 SELECT command denied to user 'caller'@'localhost' for table 'vault'
+temporary caller: select app.drops()
+  ! 1305 42000 FUNCTION app.drops does not exist
+functions eve: create function mine.one() returns int deterministic return 1
+hidden lim: select 1 from app.pair join (select 77 as secret) x using (secret)
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 'pair'
+hidden lim: select 1 from app.pair natural join (select 77 as secret) x
+  ! 1143 42000 SELECT command denied to user 'lim'@'localhost' for column 'secret' in table 'pair'
+definitions root: create table app.d17 (a int, c varchar(20), b varchar(300) default (json_merge('1', '2')))
+definitions root: create table app.g17 (a int, c varchar(20), b varchar(300) as (json_merge('1', '2')))
+definitions root: create table app.c17 (a int, c varchar(20), b int, check ((json_merge('1', '2')) = 1))
+rv2_more eve: create table mine.inbox (a int) partition by hash (mine.steal(a)) partitions 2
+  ! 1564 HY000 This partition function is not allowed
+rv2_more eve: alter table mine.plain partition by hash (mine.steal(a)) partitions 2
+  ! 1564 HY000 This partition function is not allowed

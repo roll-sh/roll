@@ -6,7 +6,7 @@
 
 use crate::names::{Held, Mode, Name};
 use crate::session::Session;
-use crate::catalog::Relation;
+use crate::catalog::{ProgramKind, Relation};
 use crate::error::from_parser;
 use crate::walk;
 use mysql_parser::ast::{self, StatementKind as S};
@@ -18,6 +18,12 @@ use std::collections::{BTreeMap, HashSet};
 /// waited for, so what is read under the lock is all committed.)
 pub fn everything() -> Name {
     Name { schema: String::new(), name: String::new() }
+}
+
+/// The name of all definitions: who changes one holds it, and `LOCK INSTANCE FOR BACKUP` keeps them out.
+/// Rows go on being written.
+pub fn definitions() -> Name {
+    Name { schema: String::new(), name: "\0definitions".into() }
 }
 
 struct Locked {
@@ -32,11 +38,13 @@ pub struct TableLocks {
     /// One for each table, however many names it has here.
     held: Vec<Held>,
     all: Option<Held>,
+    /// `LOCK INSTANCE FOR BACKUP`'s, until UNLOCK INSTANCE.
+    backup: Option<Held>,
 }
 
 impl TableLocks {
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty() && self.all.is_none()
+        self.tables.is_empty() && self.all.is_none() && self.backup.is_none()
     }
 
     pub fn len(&self) -> usize {
@@ -58,6 +66,11 @@ impl TableLocks {
     /// The session has the table already: a statement needs no lock of its own on it.
     pub fn covers(&self, table: &Name) -> bool {
         self.tables.iter().any(|l| l.table == *table)
+    }
+
+    /// LOCK TABLES … WRITE: whoever used the table is done, and nobody else can.
+    pub fn alone(&self, table: &Name) -> bool {
+        self.tables.iter().any(|l| l.write && l.table == *table)
     }
 
     /// Whether a statement may use a table by this name. 1100 and 1099.
@@ -137,7 +150,8 @@ impl Session {
         }
         self.commit().await?;
         self.locked.release_tables();
-        // A view brings the tables it is made of, by their own names.
+        // A view brings the tables it is made of, by their own names; and a table those that its triggers use.
+        // Theirs may not be there (they fail when they run), and need the lock that is asked of this one.
         let mut names: HashSet<(Name, String)> = wanted.iter().map(|l| (l.table.clone(), l.alias.clone())).collect();
         let mut at = 0;
         while let Some(l) = wanted.get(at) {
@@ -151,8 +165,24 @@ impl Session {
                 continue;
             }
             let Some(relation) = self.engine.catalog.relation(&l.table.schema, &l.table.name).await? else { return Err(missing()) };
-            let Relation::View(v) = &*relation else { continue };
-            for table in tables_of(&v.query)? {
+            let mut uses = Uses::of(&l.table.schema);
+            match &*relation {
+                Relation::View(v) => uses = Uses::view(&v.schema, &v.query)?,
+                Relation::Table(t) if write => {
+                    for t in &t.triggers {
+                        crate::programs::names_of(&t.compiled()?.steps, &mut uses);
+                    }
+                }
+                _ => {}
+            }
+            let mut tables = std::mem::take(&mut uses.tables);
+            let view = matches!(&*relation, Relation::View(_));
+            let from = if view { tables.len() } else { 0 };
+            tables.extend(self.tables_of_functions(uses.functions).await?);
+            for (n, table) in tables.into_iter().enumerate() {
+                if n >= from && self.engine.catalog.relation(&table.schema, &table.name).await?.is_none() {
+                    continue;
+                }
                 let alias = table.name.clone();
                 if names.insert((table.clone(), alias.clone())) {
                     wanted.push(Locked { table, alias, write });
@@ -179,12 +209,22 @@ impl Session {
         Ok(())
     }
 
+    /// `LOCK INSTANCE FOR BACKUP`, and its end.
+    pub(crate) async fn lock_instance(&mut self, lock: bool) -> Result<()> {
+        match lock {
+            true if self.locked.backup.is_none() => self.locked.backup = Some(self.lock_name(definitions(), Mode::Read).await?),
+            true => {}
+            false => self.locked.backup = None,
+        }
+        Ok(())
+    }
+
     pub(crate) async fn unlock_tables(&mut self) -> Result<()> {
         // It ends a transaction only if tables were locked with LOCK TABLES.
         if !self.locked.tables.is_empty() {
             self.commit().await?;
         }
-        self.locked = TableLocks::default();
+        self.locked = TableLocks { backup: self.locked.backup.take(), ..TableLocks::default() };
         Ok(())
     }
 
@@ -261,24 +301,80 @@ impl Session {
     }
 }
 
-/// The tables a view's text names. (It names each in full.)
-fn tables_of(view: &str) -> Result<Vec<Name>> {
-    struct Tables(Vec<Name>);
-    impl walk::Names for Tables {
-        fn column(&mut self, _: &mut ast::ColumnName) {}
-        fn table(&mut self, t: &mut ast::NamedTable) {
-            // One without a schema is a common table expression.
-            if let Some(s) = &t.name.schema {
-                self.0.push(Name { schema: s.name.clone(), name: t.name.name.name.clone() });
+/// The tables and the functions that a text names: a view's query, or a program. A name without a schema is
+/// in the program's.
+struct Uses<'a> {
+    schema: &'a str,
+    /// In a view, a table without a schema is a common table expression.
+    view: bool,
+    tables: Vec<Name>,
+    functions: Vec<Name>,
+}
+
+impl walk::Names for Uses<'_> {
+    fn column(&mut self, _: &mut ast::ColumnName) {}
+    fn table(&mut self, t: &mut ast::NamedTable) {
+        match &t.name.schema {
+            None if self.view => {}
+            s => self.tables.push(Name { schema: s.as_ref().map_or(self.schema, |s| &s.name).into(), name: t.name.name.name.clone() }),
+        }
+    }
+    fn items(&mut self, _: &mut Vec<ast::SelectItem>) {}
+    fn join(&mut self, _: &mut ast::Join) {}
+    fn expression(&mut self, e: &mut ast::Expr) {
+        if let ast::ExprKind::Func { name, .. } = &e.kind {
+            self.functions.push(ProgramKind::Function.name(name.schema.as_ref().map_or(self.schema, |s| &s.name), &name.name.name));
+        }
+    }
+}
+
+impl<'a> Uses<'a> {
+    fn of(schema: &'a str) -> Uses<'a> {
+        Uses { schema, view: false, tables: vec![], functions: vec![] }
+    }
+
+    fn view(schema: &'a str, query: &str) -> Result<Uses<'a>> {
+        let mut parsed = mysql_parser::parse(query.as_bytes(), &Default::default()).map_err(from_parser)?;
+        let mut found = Uses { view: true, ..Uses::of(schema) };
+        if let S::Query(q) = &mut parsed.statement.kind {
+            walk::names(q, &mut found);
+        }
+        Ok(found)
+    }
+}
+
+impl Session {
+    /// The tables that stored functions read and write, and the functions they call.
+    async fn tables_of_functions(&self, mut functions: Vec<Name>) -> Result<Vec<Name>> {
+        let mut tables = Vec::new();
+        let mut at = 0;
+        while let Some(f) = functions.get(at).cloned() {
+            at += 1;
+            // A name that is no stored function's is a built-in one.
+            let Some(r) = self.engine.catalog.routine(&f).await? else { continue };
+            let mut uses = Uses::of(&r.schema);
+            crate::programs::names_of(&r.compiled()?.steps, &mut uses);
+            tables.append(&mut uses.tables);
+            for f in uses.functions {
+                if !functions.contains(&f) {
+                    functions.push(f);
+                }
             }
         }
-        fn items(&mut self, _: &mut Vec<ast::SelectItem>) {}
-        fn join(&mut self, _: &mut ast::Join) {}
+        Ok(tables)
     }
-    let mut parsed = mysql_parser::parse(view.as_bytes(), &Default::default()).map_err(from_parser)?;
-    let mut found = Tables(Vec::new());
-    if let S::Query(q) = &mut parsed.statement.kind {
-        walk::names(q, &mut found);
+
+    /// 1100 for a function whose tables aren't among those locked.
+    pub(crate) async fn may_call(&self, functions: impl Iterator<Item = &Name>) -> Result<()> {
+        if self.locked.tables.is_empty() {
+            return Ok(());
+        }
+        for t in self.tables_of_functions(functions.cloned().collect()).await? {
+            let there = self.locked.covers(&t) || self.temporary.get(&t).is_some() || crate::info::is_system(&t.schema);
+            if !there && self.engine.catalog.relation(&t.schema, &t.name).await?.is_some() {
+                return Err(Error::new(1100, format!("Table '{}' was not locked with LOCK TABLES", t.name)));
+            }
+        }
+        Ok(())
     }
-    Ok(found.0)
 }

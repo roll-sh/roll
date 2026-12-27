@@ -178,8 +178,8 @@ fn round(c: &Call, a: &[Value], env: &mut Env, up: bool) -> Result<Value> {
     let r = if n < 0 {
         d.round_tens(n.unsigned_abs().min(100) as u32, up)
     } else {
-        let scale = n.min(crate::decimal::MAX_SCALE as i64) as u8;
-        // More digits than there are change nothing.
+        // More digits than there are change nothing, but a quotient loses those it doesn't show.
+        let scale = n.min(c.arg(0).scale as i64) as u8;
         if scale >= d.scale() { Ok(d) } else if up { d.round(scale) } else { d.truncate(scale) }
     };
     let r = r.map_err(|_| c.out_of_range("DECIMAL"))?;
@@ -252,7 +252,7 @@ fn bit_count(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn crc32(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    Ok(Value::UInt(crc32fast::hash(&cast::to_text(&a[0], c.arg(0), env)) as u64))
+    Ok(Value::UInt(crc32fast::hash(&cast::text_of(&a[0], c.arg(0), env)?) as u64))
 }
 
 fn scaled(c: &Call, x: f64, units: &[(f64, &str)], whole: &str) -> Value {

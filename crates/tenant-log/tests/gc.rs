@@ -43,7 +43,7 @@ async fn a_tenant_with_a_long_history_keeps_none_of_the_shared_segments() {
         say(&open[0], &format!("long {i}")).await;
         say(&open[1], &format!("none {i}")).await;
     }
-    assert_eq!(log.collect_garbage().await.unwrap(), 0);
+    assert_eq!(log.collect_garbage().await.unwrap().gone, 0);
     for t in &open {
         layer(&log, t, 20).await;
     }
@@ -92,7 +92,8 @@ async fn a_branch_outlives_its_parent_and_pays_for_what_only_it_needs() {
     log.branch("kv/b", "kv/c", At::Now, LONG).await.unwrap();
     for id in ["kv/a", "kv/b", "kv/c"] {
         let (own, all) = log.stored_bytes(id).await.unwrap();
-        assert!(own < 1000 && all > 1000, "{id}: {own} of {all}");
+        // It is whose it was made for, and costs a branch nothing.
+        assert!((own > 1000) == (id == "kv/a") && all > 1000, "{id}: {own} of {all}");
     }
     // The parent goes on without it: two still share it.
     say(&t, "two").await;
@@ -106,7 +107,7 @@ async fn a_branch_outlives_its_parent_and_pays_for_what_only_it_needs() {
     assert!(!log.objects().exists(&own).await.unwrap());
     assert!(matches!(log.open("kv/a").await, Err(Error::NotFound(_))));
     let (own, all) = log.stored_bytes("kv/c").await.unwrap();
-    assert!(own == all && own > 1000);
+    assert!(own < 1000 && all > 1000, "{own} of {all}");
     assert!(log.objects().exists(&shared).await.unwrap());
     log.delete("kv/c").await.unwrap();
     // From the last branch up to where it all came from.
@@ -126,7 +127,7 @@ async fn what_is_dropped_or_not_named_yet_stays_for_the_quarantine() {
     let t = log.open("kv/a").await.unwrap().tenant;
     let early = t.new_key("layer");
     log.objects().put(&early, bytes("x")).await.unwrap();
-    assert_eq!(log.collect_garbage().await.unwrap(), 0);
+    assert_eq!(log.collect_garbage().await.unwrap().gone, 0);
     tokio::time::sleep(Duration::from_millis(300)).await;
     say(&t, "one").await;
     t.advance(state(1, &[&early])).await.unwrap();
@@ -278,4 +279,276 @@ async fn parents_and_branches_deleted_together_leave_nothing_even_if_passes_die(
         log.collect_garbage().await.unwrap();
     }
     assert_eq!(log.objects().list("dblog/t/").await.unwrap(), []);
+}
+
+/// Its manifest names the log from a late segment on, and has a frame in an early one. The index of
+/// the early ones alone says whose that is.
+async fn an_early_segment(quarantine: Duration) {
+    let b = Bucket::new(10, Faults::default());
+    let cfg = LogConfig { quarantine, ..quick() };
+    let log = Log::start("n", b.objects(), cfg).await.unwrap();
+    for id in ["kv/a", "kv/busy"] {
+        log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
+    }
+    let (a, busy) = (log.open("kv/a").await.unwrap().tenant, log.open("kv/busy").await.unwrap().tenant);
+    for s in ["a", "b", "c", "d"] {
+        futures::join!(say(&a, s), say(&busy, s));
+    }
+    // The log goes on past the index of "d"'s segment before `a` stores a state. (Without this the
+    // manifest names the log from the same block on, and that index stays.)
+    for i in 0..300 {
+        say(&busy, &format!("before {i}")).await;
+    }
+    // A frame on its way while the state is stored: the tenant stays in the log.
+    let last = a.append(&[b"e"]).unwrap();
+    a.advance(state(1, &[])).await.unwrap();
+    let manifest = String::from_utf8(log.objects().get("dblog/t/kv/a/manifest.json").await.unwrap().unwrap().to_vec()).unwrap();
+    assert!(manifest.contains("\"segment\""), "it is to have a frame in a segment: {manifest}");
+    a.durable(last).await.unwrap();
+    for i in 0..600 {
+        say(&busy, &i.to_string()).await;
+    }
+    let end = say(&busy, "end").await;
+    busy.advance(state(end, &[])).await.unwrap();
+    for _ in 0..5 {
+        tokio::time::sleep(quarantine * 11 / 10).await;
+        log.collect_garbage().await.unwrap();
+    }
+    // Everything of `a` was acknowledged, and it is still open.
+    drop(a);
+    let next = Log::start("m", b.objects(), LogConfig { quarantine, ..quick() }).await.unwrap();
+    let mut o = next.open("kv/a").await.expect("opened");
+    let mut has = Vec::new();
+    while let Some(f) = futures::StreamExt::next(&mut o.replay).await {
+        has.push(f.map(|f| String::from_utf8(f.payload.to_vec()).unwrap()).map_err(|e| e.to_string()));
+    }
+    let all: Vec<Result<String, String>> = ["b", "c", "d", "e"].map(|s| Ok(s.to_string())).to_vec();
+    assert_eq!(has, all);
+}
+
+#[tokio::test]
+async fn an_acknowledged_frame_in_an_early_segment_stays() {
+    an_early_segment(Duration::ZERO).await;
+}
+
+/// The same with a quarantine that is waited for.
+#[tokio::test]
+async fn an_acknowledged_frame_in_an_early_segment_stays_beyond_the_quarantine() {
+    an_early_segment(Duration::from_secs(2)).await;
+}
+
+/// A day of a node that writes without a break is 1.7 million segments.
+#[tokio::test]
+async fn the_book_stays_small_however_many_segments_wait() {
+    let b = Bucket::new(11, Faults::default());
+    let log = node("n", &b, LONG).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    let mut last = 0;
+    for i in 0..1500 {
+        last = say(&t, &i.to_string()).await;
+    }
+    t.advance(state(last, &[])).await.unwrap();
+    t.close().await.unwrap();
+    for _ in 0..2 {
+        log.collect_garbage().await.unwrap();
+    }
+    assert!(count(&log, "dblog/seg/").await > 1400);
+    let book = log.objects().size("dblog/gc/book.zst").await.unwrap().unwrap();
+    assert!(book < 1000, "{book} bytes");
+}
+
+/// What is left when one of two lists that have to agree is gone can't say who needs what. Nothing goes
+/// that it may concern, and all else does.
+#[tokio::test]
+async fn a_pass_that_finds_something_missing_leaves_what_that_concerns_and_says_so() {
+    let b = Bucket::new(12, Faults::default());
+    let (log, other) = (node("n", &b, Duration::ZERO).await, node("m", &b, Duration::ZERO).await);
+    for id in ["kv/a", "kv/busy", "kv/well"] {
+        log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
+    }
+    let (a, busy, well) = (log.open("kv/a").await.unwrap().tenant, log.open("kv/busy").await.unwrap().tenant, other.open("kv/well").await.unwrap().tenant);
+    for s in ["a", "b", "c", "d"] {
+        futures::join!(say(&a, s), say(&well, s));
+    }
+    let mut last = 0;
+    for i in 0..600 {
+        last = say(&busy, &i.to_string()).await;
+    }
+    let shared = layer(&log, &busy, last).await;
+    log.branch("kv/busy", "kv/branch", At::Now, LONG).await.unwrap();
+    log.flush().await.unwrap();
+    let index = log.objects().list("dblog/idx/").await.unwrap().into_iter().map(|o| o.0).min().unwrap();
+    let segments = async |of: &str| log.objects().list("dblog/seg/").await.unwrap().iter().filter(|o| o.0.contains(of)).count();
+    for (key, said, of_a_log) in [(index, "is gone", true), ("dblog/t/kv/busy/b/kv/branch".to_string(), "doesn't know", false), ("dblog/t/kv/branch/manifest.json".to_string(), "unreadable", false)] {
+        let was = log.objects().get(&key).await.unwrap().unwrap();
+        if said == "unreadable" { log.objects().put(&key, bytes("{")).await.unwrap() } else { log.objects().delete(&key).await.unwrap() }
+        // It is looked at because it changed.
+        if said != "unreadable" {
+            log.set_retention("kv/branch", LONG).await.unwrap();
+        }
+        for _ in 0..2 {
+            layer(&log, &busy, last).await;
+        }
+        let old = layer(&other, &well, 4).await;
+        layer(&other, &well, 4).await;
+        log.flush().await.unwrap();
+        other.flush().await.unwrap();
+        let (mine, theirs) = (segments("/n.").await, count(&log, "dblog/t/kv/busy/o/").await);
+        for _ in 0..4 {
+            let held = log.collect_garbage().await.unwrap().held;
+            assert!(held.iter().any(|h| h.contains(said)), "{said}: {held:?}");
+        }
+        if of_a_log {
+            assert_eq!(segments("/n.").await, mine, "the log without its index");
+        } else {
+            assert_eq!(count(&log, "dblog/t/kv/busy/o/").await, theirs, "the branch's parent: {said}");
+        }
+        assert!(!log.objects().exists(&old).await.unwrap(), "a tenant that has nothing to do with it: {said}");
+        log.objects().put(&key, was).await.unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held = log.collect_garbage().await.unwrap().held;
+        }
+        assert_eq!(held, Vec::<String>::new(), "after {said} was put right");
+    }
+    assert!(log.objects().exists(&shared).await.unwrap(), "the branch needs it");
+    assert_eq!(count(&log, "dblog/t/kv/busy/o/").await, 2, "and its parent has another");
+    drop(a);
+    assert_eq!(texts(&mut node("k", &b, Duration::ZERO).await.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
+}
+
+/// A deleted branch goes with its parent's note of it, and just then another one is made in its name.
+#[tokio::test]
+async fn a_branch_made_while_its_name_is_cleared_is_known_to_its_parent() {
+    let b = Bucket::new(13, Faults::default());
+    let slow = b.another();
+    let (log, other) = (node("n", &b, Duration::ZERO).await, node("m", &slow, Duration::ZERO).await);
+    log.create("kv/p", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/p").await.unwrap().tenant;
+    say(&t, "one").await;
+    let shared = layer(&log, &t, 1).await;
+    log.branch("kv/p", "kv/x", At::Now, LONG).await.unwrap();
+    log.delete("kv/x").await.unwrap();
+    // Its note is there, its manifest is about to be.
+    slow.hold(Some("kv/x/manifest"));
+    let branch = tokio::spawn(async move { other.branch("kv/p", "kv/x", At::Now, LONG).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..4 {
+        log.collect_garbage().await.unwrap();
+    }
+    assert_eq!(count(&log, "dblog/t/kv/x/").await + count(&log, "dblog/t/kv/p/b/").await, 0);
+    slow.hold(None);
+    branch.await.unwrap().unwrap();
+    // The parent doesn't need it any more.
+    say(&t, "two").await;
+    layer(&log, &t, 2).await;
+    for _ in 0..4 {
+        log.collect_garbage().await.unwrap();
+    }
+    assert!(log.objects().exists(&shared).await.unwrap(), "the branch needs it");
+    assert_eq!(log.open("kv/x").await.unwrap().state.refs, [shared]);
+}
+
+/// The sizes a manifest has are those of the objects it needs, whatever became of them since.
+#[tokio::test]
+async fn what_a_tenant_needs_is_known_without_asking_for_it() {
+    let b = Bucket::new(14, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    log.create("kv/a", state(0, &[]), LONG).await.unwrap();
+    let mut t = log.open("kv/a").await.unwrap().tenant;
+    // Layers that stay for one state or for several, some commits too large for the manifest.
+    let mut refs: Vec<String> = Vec::new();
+    for i in 1..=12u64 {
+        let noise: Vec<u8> = (0..if i % 4 == 0 { 60_000 } else { 10 }).map(|_| rand::random()).collect();
+        t.durable(t.append(&[&noise]).unwrap()).await.unwrap();
+        let key = t.new_key("layer");
+        log.objects().put(&key, vec![7; 1000 * i as usize].into()).await.unwrap();
+        refs.push(key);
+        if i % 3 == 0 {
+            refs.remove(0);
+        }
+        let s = state(i, &refs.iter().map(String::as_str).collect::<Vec<_>>());
+        if i % 5 == 0 { t.advance_kept(s).await.unwrap() } else { t.advance(s).await.unwrap() }
+        if i % 4 == 0 {
+            // What isn't needed any more goes, so what is there is what is needed.
+            let told = t.close().await.unwrap();
+            log.flush().await.unwrap();
+            for _ in 0..4 {
+                log.collect_garbage().await.unwrap();
+            }
+            let there: u64 = log.objects().list("dblog/t/kv/a/").await.unwrap().iter().map(|o| o.1).sum();
+            assert_eq!(told, (there, there), "after {i} states");
+            assert_eq!(log.stored_bytes("kv/a").await.unwrap(), told);
+            t = log.open("kv/a").await.unwrap().tenant;
+        }
+    }
+    t.close().await.unwrap();
+    // A branch from a moment before: all of it is its parent's, but for its manifest and what was cut off.
+    log.branch("kv/a", "kv/b", At::Lsn(10), LONG).await.unwrap();
+    let before = log.stats();
+    let (own, all) = log.stored_bytes("kv/b").await.unwrap();
+    let there: u64 = log.objects().list("dblog/t/kv/b/").await.unwrap().iter().map(|o| o.1).sum();
+    assert_eq!(own, there);
+    assert!(all > own + 10_000, "{own} of {all}");
+    let now = log.stats();
+    assert_eq!((now.gets - before.gets, now.lists - before.lists), (1, 1), "one for the sizes, one for this test");
+}
+
+/// A request that was given up may arrive days later, when what it was for is gone.
+#[tokio::test]
+async fn an_upload_that_arrives_after_its_segment_was_collected_is_garbage_like_any() {
+    let b = Bucket::new(15, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    let mut last = 0;
+    for i in 0..300 {
+        last = say(&t, &i.to_string()).await;
+    }
+    let early = log.objects().list("dblog/seg/").await.unwrap().into_iter().map(|o| o.0).min().unwrap();
+    let was = log.objects().get(&early).await.unwrap().unwrap();
+    layer(&log, &t, last).await;
+    for i in 0..300 {
+        last = say(&t, &i.to_string()).await;
+    }
+    layer(&log, &t, last).await;
+    for _ in 0..4 {
+        assert_eq!(log.collect_garbage().await.unwrap().held, Vec::<String>::new());
+    }
+    assert!(!log.objects().exists(&early).await.unwrap());
+    log.objects().put(&early, was).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(log.collect_garbage().await.unwrap().held, Vec::<String>::new());
+    }
+    assert!(!log.objects().exists(&early).await.unwrap());
+    say(&t, "and on").await;
+}
+
+/// Passes have found for long that nobody needs it. Then somebody puts a manifest back that does.
+#[tokio::test]
+async fn a_segment_is_looked_at_once_more_before_it_goes() {
+    let b = Bucket::new(16, Faults::default());
+    let quarantine = Duration::from_secs(1);
+    let log = node("n", &b, quarantine).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    for s in ["a", "b", "c", "d"] {
+        say(&t, s).await;
+    }
+    let key = "dblog/t/kv/a/manifest.json";
+    let was = log.objects().get(key).await.unwrap().unwrap();
+    t.advance(state(4, &[])).await.unwrap();
+    t.close().await.unwrap();
+    let collector = node("m", &b, quarantine).await;
+    for _ in 0..2 {
+        collector.collect_garbage().await.unwrap();
+        tokio::time::sleep(quarantine * 6 / 10).await;
+    }
+    log.objects().put(key, was).await.unwrap();
+    for _ in 0..3 {
+        collector.collect_garbage().await.unwrap();
+        tokio::time::sleep(quarantine * 6 / 10).await;
+    }
+    assert_eq!(texts(&mut collector.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
 }

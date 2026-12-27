@@ -14,7 +14,7 @@ use crate::catalog::{Index, IndexKind, IndexPart, Table, keys};
 use bytes::Bytes;
 use kv_store::Span;
 use mysql_types::codec::{self, KeyPart};
-use mysql_types::{Error, Result, Type, Value};
+use mysql_types::{Error, Result, Type, Value, Work};
 use std::sync::Arc;
 
 /// A table with what reading and writing it needs worked out once.
@@ -25,6 +25,8 @@ pub struct Rows {
     /// By column id, the dropped ones too: how a stored row is laid out.
     stored: Vec<Type>,
     pub indexes: Vec<Entries>,
+    /// Where a writer notes the rows it changes, for an ALTER TABLE at work, and its connection.
+    pub noted: Option<(Arc<crate::online::Notes>, u32)>,
 }
 
 /// One index's entries.
@@ -55,7 +57,14 @@ impl Rows {
             stored[*id as usize] = t.to_type()?;
         }
         let indexes = table.indexes.iter().map(|i| Entries::new(&table, i, &types)).collect::<Result<_>>()?;
-        Ok(Rows { table, types, stored, indexes })
+        Ok(Rows { table, types, stored, indexes, noted: None })
+    }
+
+    /// The row with this clustered key is about to change.
+    pub fn note(&self, key: &[u8]) {
+        if let Some((notes, connection)) = &self.noted {
+            notes.add(*connection, key);
+        }
     }
 
     /// The row as the clustered index stores it.
@@ -80,13 +89,13 @@ impl Rows {
 
     /// Fill `columns` (places in a statement's row, rising) of `row`.
     pub fn decode(&self, stored: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
-        self.fill(stored, &self.wanted(columns), row)
+        self.fill(stored, &self.wanted(columns), row, &mut Work::default())
     }
 
     /// [`Rows::decode`] for one row of many.
-    pub fn fill(&self, stored: &Bytes, wanted: &Wanted, row: &mut [Value]) -> Result<()> {
+    pub fn fill(&self, stored: &Bytes, wanted: &Wanted, row: &mut [Value], work: &mut Work) -> Result<()> {
         let mut values = Vec::with_capacity(wanted.ids.len());
-        codec::decode(stored, &self.stored, &wanted.ids, &mut values)?;
+        codec::decode_with(stored, &self.stored, &wanted.ids, &mut values, work)?;
         for (c, v) in wanted.places.iter().zip(values) {
             row[*c] = match v {
                 Some(v) => v,
@@ -107,27 +116,37 @@ impl Rows {
     /// A row's clustered key. `hidden` numbers the rows of a table that has no key of its own.
     pub fn key(&self, row: &[Value], hidden: Option<u64>) -> Result<Vec<u8>> {
         let e = &self.indexes[0];
-        let mut key = e.span.start.to_vec();
+        let mut key = begun(&e.span.start, 32);
         match hidden {
-            Some(n) if self.table.clustered().kind == IndexKind::Hidden => key.extend_from_slice(&n.to_be_bytes()),
+            Some(n) if self.table.clustered().kind == IndexKind::Hidden => {
+                // A partition's number, or nothing.
+                e.encode_parts(row, &mut key)?;
+                key.extend_from_slice(&n.to_be_bytes());
+            }
             _ => e.encode_parts(row, &mut key)?,
         }
         Ok(key)
+    }
+
+    /// The clustered key of a row that had `before`.
+    pub fn key_again(&self, row: &[Value], before: &[u8]) -> Result<Vec<u8>> {
+        let number = before.last_chunk().filter(|_| self.table.clustered().kind == IndexKind::Hidden);
+        self.key(row, number.map(|n| u64::from_be_bytes(*n)))
     }
 
     /// The entry of the row with the clustered key `key` in a secondary index.
     pub fn entry(&self, index: usize, row: &[Value], key: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         let e = &self.indexes[index];
         let suffix = &key[self.indexes[0].span.start.len()..];
-        let mut k = e.span.start.to_vec();
+        let mut k = begun(&e.span.start, 64 + suffix.len());
         e.encode_parts(row, &mut k)?;
-        let mut v;
+        let mut v = Vec::with_capacity(8 + suffix.len());
         if e.whole_key_is_unique(row) {
-            v = vec![1];
+            v.push(1);
             v.extend_from_slice(&length(suffix.len())?);
             v.extend_from_slice(suffix);
         } else {
-            v = vec![0];
+            v.push(0);
             v.extend_from_slice(&length(k.len())?);
             k.extend_from_slice(suffix);
         }
@@ -145,7 +164,7 @@ impl Rows {
     }
 
     /// Fill `columns` of `row` from an entry that [`covers`] them.
-    pub fn decode_entry(&self, index: usize, key: &[u8], value: &Bytes, columns: &[usize], row: &mut [Value]) -> Result<()> {
+    pub fn decode_entry(&self, index: usize, key: &[u8], value: &Bytes, columns: &[usize], row: &mut [Value], work: &mut Work) -> Result<()> {
         let e = &self.indexes[index];
         let (suffix, kept) = split(key, value)?;
         let mut missing: Vec<usize> = columns.to_vec();
@@ -164,7 +183,7 @@ impl Rows {
         if !e.kept.is_empty() {
             let mut values = Vec::with_capacity(e.kept.len());
             let all: Vec<usize> = (0..e.kept.len()).collect();
-            codec::decode(&value.slice_ref(kept), &e.kept_types, &all, &mut values)?;
+            codec::decode_with(&value.slice_ref(kept), &e.kept_types, &all, &mut values, work)?;
             for (p, v) in e.kept.iter().zip(values) {
                 more = take(e.parts[*p].0, v, row);
             }
@@ -215,6 +234,13 @@ impl Entries {
     }
 }
 
+/// A key that `more` bytes will follow, about: most need no other place then.
+fn begun(start: &[u8], more: usize) -> Vec<u8> {
+    let mut key = Vec::with_capacity(start.len() + more);
+    key.extend_from_slice(start);
+    key
+}
+
 pub(crate) fn length(n: usize) -> Result<[u8; 2]> {
     u16::try_from(n).map(u16::to_be_bytes).map_err(|_| Error::new(1071, "Specified key was too long; max key length is 3072 bytes"))
 }
@@ -254,7 +280,7 @@ mod tests {
             columns: vec![column(1, "b", text.clone()), column(0, "a", Type::new(Kind::Int)), column(2, "c", text)],
             indexes: vec![index(0, IndexKind::Primary, &[(0, false)]), index(1, IndexKind::Unique, &[(1, false)]), index(2, IndexKind::Plain, &[(2, true), (1, false)])],
             foreign_keys: vec![], checks: vec![], triggers: vec![], collation: Collation::DEFAULT.id(), comment: String::new(), options: vec![],
-            next_column: 3, next_index: 3, version: 1, created_ms: 0, dropped: vec![], stats: None,
+            next_column: 3, next_index: 3, version: 1, created_ms: 0, dropped: vec![], stats: None, partitioning: None,
         })).unwrap()
     }
 
@@ -272,7 +298,7 @@ mod tests {
             let columns: &[usize] = if index == 1 { &[0, 1] } else { &[0, 1, 2] };
             assert!(covers(&t.table, index, columns));
             let mut back = vec![Value::Null; 3];
-            t.decode_entry(index, &k, &Bytes::from(v), columns, &mut back).unwrap();
+            t.decode_entry(index, &k, &Bytes::from(v), columns, &mut back, &mut Work::default()).unwrap();
             assert_eq!(back, row);
         }
         assert!(!covers(&t.table, 1, &[2]));

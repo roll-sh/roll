@@ -3,8 +3,9 @@
 
 use crate::Limits;
 
-/// First thing in the nursery: what its workers have from it. False: something of it can't be had, and nothing may run.
-pub fn begin(limits: &Limits) -> bool {
+/// First thing in the nursery: what its workers have from it. An error: something of it can't be had, and nothing may run.
+pub fn begin(limits: &Limits) -> Result<(), String> {
+    let failed = |what: &str| Err(format!("{what}: {}", std::io::Error::last_os_error()));
     unsafe {
         // Whatever rolld left open.
         #[cfg(target_os = "linux")]
@@ -20,9 +21,13 @@ pub fn begin(limits: &Limits) -> bool {
         for signal in [libc::SIGSEGV, libc::SIGBUS] {
             libc::signal(signal, libc::SIG_DFL);
         }
+        // rolld says when they end, by its socket: a signal to everything of its service, or a terminal's, isn't for them.
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::signal(signal, libc::SIG_IGN);
+        }
         // nobody
         if libc::geteuid() == 0 && (libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(65534) != 0 || libc::setuid(65534) != 0 || libc::setuid(0) == 0) {
-            return false;
+            return failed("it can't give up root's rights (that takes CAP_SETUID and CAP_SETGID; or run roll as another user)");
         }
         #[cfg(target_os = "linux")]
         libc::prctl(libc::PR_SET_DUMPABLE, 0);
@@ -31,31 +36,34 @@ pub fn begin(limits: &Limits) -> bool {
         // rolld's own work comes first.
         libc::setpriority(libc::PRIO_PROCESS as _, 0, 5);
         // SQLite keeps to `heap_bytes` by itself. This holds if it doesn't.
-        // (Linux counts the threads' stacks as data, used or not. gVisor doesn't know the limit: only a test on Linux sees it wrong.)
+        // (Linux counts the threads' stacks as data, used or not, and whatever the program around this has reserved before it got
+        // here: an allocator's first arena can be a gigabyte. gVisor doesn't know the limit: only a test on Linux sees it wrong.)
         let stacks = limits.servers() as u64 * super::STACK as u64;
-        let memory = 2 * (limits.heap_bytes + limits.cache_bytes + limits.stage_bytes) + (256 << 20) + stacks;
+        let more = 2 * (limits.heap_bytes + limits.cache_bytes + limits.stage_bytes) + (256 << 20) + stacks;
+        let memory = counted("VmData").unwrap_or(0) + more;
         // (Addresses are also taken by what is only reserved: the stacks, the allocators' arenas.)
-        let space = mapped() + memory + (3 << 30);
+        let space = counted("VmSize").unwrap_or(4 << 30) + more + (3 << 30);
         for (what, most) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_FSIZE, 0), (libc::RLIMIT_NOFILE, 256), (libc::RLIMIT_DATA, memory), (libc::RLIMIT_AS, space)] {
             let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             // (One that is lower already can't be raised, nor needs to be.)
             if libc::getrlimit(what, &mut l) != 0 {
-                return false;
+                return failed("its limits can't be read");
             }
             l.rlim_max = l.rlim_max.min(most as _);
             l.rlim_cur = l.rlim_max;
             if libc::setrlimit(what, &l) != 0 {
-                return false;
+                return failed("its limits can't be set");
             }
         }
     }
-    true
+    Ok(())
 }
 
-/// Bytes of addresses in use: the program itself, mostly.
-fn mapped() -> u64 {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
-    statm.split(' ').next().and_then(|pages| pages.parse::<u64>().ok()).unwrap_or(1 << 20) * 4096
+/// Bytes of this process that the system counts as `what` already.
+fn counted(what: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb = status.lines().find_map(|l| l.strip_prefix(what)?.strip_prefix(':')?.trim().strip_suffix("kB"))?;
+    Some(kb.trim().parse::<u64>().ok()? << 10)
 }
 
 /// First thing in a worker: it ends when the nursery does. False: that has happened already.

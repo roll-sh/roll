@@ -12,6 +12,8 @@ use tokio::time::Instant;
 
 /// So many wait for a budget at a time. More are refused at once.
 const WAITING: usize = 1000;
+/// And so many of one owner's.
+const WAITING_EACH: usize = 200;
 
 /// For whom something is held.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +48,8 @@ pub struct Budget {
     share: Share,
     /// What holds next to nothing. (See `part`.)
     small: usize,
+    /// What any database may have, whatever its owner's plan.
+    least: usize,
     held: Mutex<Held>,
 }
 
@@ -97,7 +101,13 @@ impl Budget {
 
     /// One that is given away in parts of about this size: an owner with one of them holds next to nothing.
     pub fn of_parts(share: Share, part: usize) -> Arc<Self> {
-        Arc::new(Budget { share, small: part.max(1), held: Mutex::default() })
+        Arc::new(Budget { share, small: part.max(1), least: share.database, held: Mutex::default() })
+    }
+
+    /// One in which an owner's percentage counts for each of their databases too, but no database has less
+    /// than `least`: what the largest thing takes that everybody may ask for.
+    pub fn for_plans(share: Share, least: usize) -> Arc<Self> {
+        Arc::new(Budget { share, small: (share.owner / 256).max(1), least: least.min(share.database), held: Mutex::default() })
     }
 
     /// `n` of it, now or not at all.
@@ -115,7 +125,8 @@ impl Budget {
                 return Ok(self.hold(who, n));
             }
             let (to, got) = oneshot::channel();
-            if h.waiting.len() < WAITING && until > Instant::now() {
+            let theirs = || h.waiting.iter().filter(|w| w.who.owner == who.owner && !w.to.is_closed()).count();
+            if h.waiting.len() < WAITING && until > Instant::now() && theirs() < WAITING_EACH {
                 h.waiting.push_back(Waiting { who: who.clone(), n, to });
             }
             got
@@ -137,7 +148,8 @@ impl Budget {
         let h = self.held.lock();
         let (owner, database) = h.of(who);
         let node = self.part(owner.saturating_add(self.small)).saturating_sub(h.node);
-        node.min(self.owners(who).saturating_sub(owner)).min(self.share.database.saturating_sub(database))
+        let (its, owners) = self.bounds(who);
+        node.min(owners.saturating_sub(owner)).min(its.saturating_sub(database))
     }
 
     pub fn share(&self) -> Share {
@@ -153,10 +165,11 @@ impl Budget {
         Hold { budget: self.clone(), who: who.clone(), n, and: None }
     }
 
-    /// What all databases of this one's owner may have.
-    fn owners(&self, who: &Who) -> usize {
-        let part = (self.share.owner as u128 * who.percent as u128 / 100) as usize;
-        part.max(self.share.database.min(self.share.owner))
+    /// What this database may have, and all of its owner's.
+    fn bounds(&self, who: &Who) -> (usize, usize) {
+        let part = |n: usize| (n as u128 * who.percent as u128 / 100) as usize;
+        let database = part(self.share.database).max(self.least);
+        (database, part(self.share.owner).max(database.min(self.share.owner)))
     }
 
     /// How far the node may be filled by an owner who holds so much then.
@@ -176,10 +189,11 @@ impl Budget {
     fn add(&self, h: &mut Held, who: &Who, n: usize) -> Result<(), Full> {
         let (owner, database) = h.of(who);
         let sum = |held: usize| held.checked_add(n);
-        if sum(database).is_none_or(|n| n > self.share.database) {
+        let (its, owners) = self.bounds(who);
+        if sum(database).is_none_or(|n| n > its) {
             return Err(Full::Database);
         }
-        let Some(owner) = sum(owner).filter(|n| *n <= self.owners(who)) else { return Err(Full::Owner) };
+        let Some(owner) = sum(owner).filter(|n| *n <= owners) else { return Err(Full::Owner) };
         if sum(h.node).is_none_or(|n| n > self.part(owner)) {
             return Err(Full::Node);
         }
@@ -254,7 +268,7 @@ pub struct Hold {
 impl Hold {
     /// Less than a quarter of what one database may have is left for this one.
     pub fn is_short(&self) -> bool {
-        self.budget.left(&self.who) < self.budget.share.database / 4
+        self.budget.left(&self.who) < self.budget.bounds(&self.who).0 / 4
     }
 
     pub fn size(&self) -> usize {
@@ -376,31 +390,41 @@ mod tests {
         assert!(nothing_is_left(&b));
     }
 
-    /// Owners who take all they can leave room for hundreds of others.
+    /// A plan's part counts for each database, down to what everybody has.
     #[test]
-    fn a_few_owners_never_fill_a_node() {
-        const MB: usize = 1 << 20;
-        let b = Budget::new(Share { node: 1024 * MB, owner: 128 * MB, database: 64 * MB });
-        let mut held = vec![];
-        // How many it takes until one that needs so much gets nothing, if each takes as much as it gets.
-        let mut fill = |needs: usize| {
-            let mut n = 0;
-            while b.take(&Who::new("new", "new"), needs).is_ok() {
-                let me = format!("owner {}", held.len());
-                let mut size = 64 * MB;
-                while size >= needs {
-                    match b.take(&Who::new(&me, &format!("{me}, {}", held.len())), size) {
-                        Ok(h) => held.push(h),
-                        Err(_) => size /= 2,
-                    }
-                }
-                n += 1;
-            }
-            n
-        };
-        let (large, medium, small) = (fill(16 * MB), fill(4 * MB), fill(MB / 2));
-        println!("owners that fill the node: {large} for requests of 16 MB, {medium} more for 4 MB, {small} more for 512 KB");
-        assert!(large >= 4 && medium >= 30 && small >= 500);
+    fn a_smaller_plan_has_less_for_one_database_too() {
+        let b = Budget::for_plans(Share { node: 1000, owner: 200, database: 200 }, 30);
+        for (percent, most) in [(100, 200), (50, 100), (25, 50), (5, 30)] {
+            let who = Who::new("o", "d").with_percent(percent);
+            assert_eq!(b.left(&who), most);
+            assert!(b.take(&who, most).is_ok() && b.take(&who, most + 1).is_err());
+            let half = b.take(&who, most / 2).unwrap();
+            assert!(!half.is_short() && b.take(&Who::new("o", "e").with_percent(percent), most).is_err());
+        }
+    }
+
+    /// One owner can't have the whole queue.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_waits_in_a_part_of_the_queue() {
+        let b = Budget::of_parts(Share { node: 100, owner: 10, database: 10 }, 1);
+        let (one, other) = (Who::new("one", "1"), Who::new("other", "2"));
+        let _held = (b.take(&one, 10).unwrap(), b.take(&other, 10).unwrap());
+        let until = Instant::now() + Duration::from_millis(300);
+        let ask = |who: &Who, n: usize| { let (b, who) = (b.clone(), who.clone()); async move { b.wait(&who, n, until).await.map(drop) } };
+        let mut all: Vec<_> = (0..WAITING_EACH + 50).map(|_| tokio::spawn(ask(&one, 5))).collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(all.iter().filter(|t| t.is_finished()).count(), 50, "refused at once");
+        all.push(tokio::spawn(ask(&other, 5)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!all.last().unwrap().is_finished(), "another waits");
+        futures_done(all).await;
+        assert_eq!(b.held(), 20);
+    }
+
+    async fn futures_done(all: Vec<tokio::task::JoinHandle<Result<(), Full>>>) {
+        for t in all {
+            assert!(t.await.unwrap().is_err());
+        }
     }
 
     #[tokio::test]

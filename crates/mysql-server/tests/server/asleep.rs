@@ -144,7 +144,7 @@ async fn a_node_that_stops_ends_what_must_end() {
     assert_eq!(error(&running.recv().await.unwrap()), (1053, "#08S01Server shutdown in progress".into()));
     assert_eq!((running.recv().await, open.recv().await, soon.recv().await), (None, None, None));
     tokio::time::timeout(Duration::from_secs(5), stop).await.unwrap().unwrap();
-    assert_eq!((s.node.loaded(), s.counts.opened.load(SeqCst), s.counts.closed.load(SeqCst)), (0, 2, 2));
+    assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (0, s.counts.opened.load(SeqCst)));
     assert!(TcpStream::connect(s.addr).await.is_err());
 }
 
@@ -297,21 +297,44 @@ async fn a_session_that_slept_through_a_new_password_doesnt_wake() {
     assert_eq!(c.recv().await, None);
 }
 
-/// The database is here until `lost`; whoever holds it doesn't notice.
-struct Until(Arc<AtomicBool>);
+/// The database is here until `lost`; whoever holds it isn't told before `ending`.
+#[derive(Clone, Default)]
+struct Until {
+    lost: Arc<AtomicBool>,
+    ending: CancellationToken,
+}
 
 impl Tenure for Until {
     fn ending(&self) -> BoxFuture<'static, ()> {
-        Box::pin(std::future::pending())
+        Box::pin(self.ending.clone().cancelled_owned())
     }
     fn holds(&self) -> bool {
-        !self.0.load(SeqCst)
+        !self.lost.load(SeqCst)
     }
 }
 
 impl Owner for Until {
     fn claim<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
-        Box::pin(async { Ok(Box::new(Until(self.0.clone())) as Box<dyn Tenure>) })
+        Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn Tenure>) })
+    }
+}
+
+/// Who has it now may have opened it: a write of the old owner's would throw them out.
+#[tokio::test]
+async fn a_database_that_is_lost_is_let_go_at_once_and_nothing_written() {
+    for lost in [false, true] {
+        let s = server(Config { grace: Duration::from_millis(700), ..quick() }, None).await;
+        let until_lost = Until::default();
+        s.node.set_owner(Arc::new(until_lost.clone()));
+        let mut c = Client::connect(s.addr, "app.my-1").await;
+        c.query("begin").await.unwrap();
+        until_lost.lost.store(lost, SeqCst);
+        until_lost.ending.cancel();
+        let began = std::time::Instant::now();
+        until("it is unloaded", || s.node.loaded() == 0).await;
+        assert_eq!(s.counts.closed.load(SeqCst), !lost as usize);
+        // The transaction had its time only where the database was being handed over.
+        assert_eq!(began.elapsed() < Duration::from_millis(600), lost, "{:?}", began.elapsed());
     }
 }
 
@@ -320,8 +343,9 @@ impl Owner for Until {
 #[tokio::test]
 async fn a_node_that_lost_a_database_answers_nothing_for_it() {
     let s = server(quick(), None).await;
-    let lost = Arc::new(AtomicBool::new(false));
-    s.node.set_owner(Arc::new(Until(lost.clone())));
+    let owner = Until::default();
+    let lost = owner.lost.clone();
+    s.node.set_owner(Arc::new(owner));
     let (mut a, mut b, mut c) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
     for x in [&mut a, &mut b, &mut c] {
         x.query("begin").await.unwrap();

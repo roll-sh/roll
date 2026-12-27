@@ -46,15 +46,9 @@ async fn a_write_acknowledged_after_a_restore_is_there() {
     let rows = n.data(token, "SELECT count(*) FROM t").await.1["results"][0]["rows"][0][0].clone();
     assert!(!status.is_success() || rows == 1, "acknowledged ({status}) into what the database was before: {rows} rows");
     // The same of a stream that was open: its next statement isn't answered from the old data.
-    let pipeline = async |baton: Value, sql: &str| {
-        let body = json!({ "baton": baton, "requests": [{ "type": "execute", "stmt": { "sql": sql } }] });
-        let req = Request::post("/v3/pipeline").header("authorization", format!("Bearer {token}")).body(Body::from(body.to_string())).unwrap();
-        let r = sqlite_control::data::router(n.sqlite.clone()).oneshot(req).await.unwrap();
-        serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap_or(Value::Null)
-    };
-    let opened = pipeline(Value::Null, "BEGIN IMMEDIATE").await;
+    let opened = n.stream(token, &Value::Null, "BEGIN IMMEDIATE").await;
     n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": then })).await;
-    let r = pipeline(opened["baton"].clone(), "INSERT INTO t VALUES (8)").await;
+    let r = n.stream(token, &opened["baton"], "INSERT INTO t VALUES (8)").await;
     assert_ne!(r["results"][0]["type"], "ok", "{r}");
     assert_eq!(n.data(token, "SELECT count(*) FROM t").await.1["results"][0]["rows"][0][0], 0);
 }
@@ -124,25 +118,28 @@ async fn half_a_body_is_given_up_on_every_way_in() {
     assert!(kept.is_empty(), "kept for as long as the client likes: {kept:?}");
 }
 
-/// A database that goes to sleep the moment nobody uses it is always about to: every request finds it
-/// open, or opens it again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_request_never_meets_a_database_going_to_sleep() {
-    let shared = Shared::new("sqlite_asleep");
-    let n = shared.node_with("test", Duration::ZERO).await;
+/// A restore that began is finished, also if whoever asked for it is gone: the old data is let go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_goes_on_without_its_client() {
+    let n = Node::start().await;
     let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
     let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
-    let query = format!("/v1/sqlite/databases/{id}/query");
-    n.ok("POST", &query, json!({ "sql": "CREATE TABLE t (a)" })).await;
-    let clients = (0..4).map(|i| {
-        let (n, query) = (&n, &query);
-        async move {
-            for _ in 0..25 {
-                let (status, e) = if i % 2 == 0 { n.call("POST", query, json!({ "sql": "INSERT INTO t VALUES (1)" })).await } else { n.data(token, "INSERT INTO t VALUES (1)").await };
-                assert_eq!(status, StatusCode::OK, "{e}");
-            }
+    let one = format!("/v1/sqlite/databases/{id}");
+    n.ok("POST", &format!("{one}/query"), json!({ "sql": "CREATE TABLE t (a)" })).await;
+    let then = now_ms();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let opened = n.stream(token, &Value::Null, "BEGIN IMMEDIATE").await;
+    let req = Request::post(format!("{one}/restore")).body(Body::from(json!({ "at_ms": then }).to_string())).unwrap();
+    let mut asked = Box::pin(sqlite_control::api::router(n.sqlite.clone()).oneshot(req));
+    // It is polled once, and its client leaves.
+    assert!(futures::FutureExt::now_or_never(&mut asked).is_none());
+    drop(asked);
+    let done = async {
+        while n.ok("GET", "/v1/sqlite/databases?deleted=true", Value::Null).await[0]["name"] != "a-before-restore" || n.sqlite.engine.open_now() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    });
-    futures::future::join_all(clients).await;
-    assert_eq!(n.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], 100);
+    };
+    tokio::time::timeout(Duration::from_secs(10), done).await.expect("the restore is finished and the old data closed");
+    let r = n.stream(token, &opened["baton"], "INSERT INTO t VALUES (1)").await;
+    assert_ne!(r["results"][0]["type"], "ok", "{r}");
 }

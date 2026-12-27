@@ -4,11 +4,12 @@ use super::work::{Charge, row_size};
 use super::{BATCH, Block, Cx};
 use crate::error::from_store;
 use crate::plan::{self, Access, Scan, Wait};
-use crate::rows::{Entries, Rows, Wanted};
+use crate::rows::{Rows, Wanted};
 use bytes::Bytes;
-use kv_store::{Cursor, Direction, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
+use kv_store::{Cursor, Direction, Isolation, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
 use mysql_types::codec::{KeyPart, encode_key};
-use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, cast};
+use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, Zone, cast};
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -25,12 +26,21 @@ pub struct ScanCursor {
     ranges: VecDeque<KeyRange>,
     open: Option<Open>,
     lock: Option<plan::Lock>,
+    /// The other partitions, one after the other.
+    others: Option<Others>,
     /// The rows given last, if they are many bytes.
     flight: Option<Charge>,
 }
 
 /// A batch of more bytes is counted.
 const LONG: usize = 256 << 10;
+
+/// The same ranges as in the first partition, for each of these.
+struct Others {
+    first: Vec<u8>,
+    ranges: Vec<KeyRange>,
+    heads: VecDeque<Vec<u8>>,
+}
 
 enum Open {
     Plain(Cursor),
@@ -42,9 +52,27 @@ impl ScanCursor {
         let rows = Rows::new(scan.table.clone())?;
         let base = base.clone();
         let e = &rows.indexes[scan.index];
+        // What the entries begin with: the index, and of a partitioned table then the partition.
+        let mut heads = vec![e.span.start.to_vec()];
+        if let Some(w) = &scan.partitions {
+            let mut given = Vec::new();
+            for x in w.values() {
+                given.push(block.value(cx, x, &base).await?);
+            }
+            let ids = w.ids(Some(given), &rows.types, cx.env);
+            // All of them, one after the other, are the index.
+            let whole = ids.len() == w.chosen.placed.count() && matches!(scan.access, Access::Full);
+            if !whole {
+                heads = ids.iter().map(|id| crate::partitions::prefix(scan.table.id, scan.table.indexes[scan.index].id, *id)).collect();
+            }
+        }
+        let Some(head) = heads.first().cloned() else {
+            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), others: None, open: None, lock: None });
+        };
+        let parts = &e.parts[scan.partitions.is_some() as usize..];
         let mut ranges = Vec::new();
         match &scan.access {
-            Access::Full => ranges.push(KeyRange::from(e.span.clone())),
+            Access::Full => ranges.push(KeyRange::from(kv_store::Span::prefix(head.clone()))),
             Access::Found(search) => {
                 let found = block.search(cx, search, &base).await?;
                 ranges.extend(found.order.iter().map(|k| KeyRange::point(k.to_vec())));
@@ -52,7 +80,7 @@ impl ScanCursor {
             Access::Points(points) => {
                 for p in points {
                     let values = block.values(cx, p, &base).await?;
-                    if let Some(k) = prefix(e, &values, p, &[], cx.env)? {
+                    if let Some(k) = prefix(&head, parts, &values, p, &[], cx.env)? {
                         // A whole unique key is one entry's key: what is behind it is another's.
                         ranges.push(KeyRange::point(k));
                     }
@@ -61,7 +89,7 @@ impl ScanCursor {
             Access::Ranges(list) => {
                 for r in list {
                     let values = block.values(cx, &r.prefix, &base).await?;
-                    let Some(k) = prefix(e, &values, &r.prefix, &r.null_safe, cx.env)? else { continue };
+                    let Some(k) = prefix(&head, parts, &values, &r.prefix, &r.null_safe, cx.env)? else { continue };
                     let mut bounds = [None, None];
                     for (out, b) in bounds.iter_mut().zip([&r.low, &r.high]) {
                         if let Bound::Included(x) | Bound::Excluded(x) = b {
@@ -69,7 +97,7 @@ impl ScanCursor {
                         }
                     }
                     let [low, high] = bounds;
-                    ranges.extend(range(k, e.parts.get(r.prefix.len()).map(|(_, p)| p), low, high, cx.env)?);
+                    ranges.extend(range(k, parts.get(r.prefix.len()).map(|(_, p)| p), low, high, cx.env)?);
                 }
             }
         }
@@ -78,11 +106,12 @@ impl ScanCursor {
             ranges.sort_by(|a, b| a.from.cmp(&b.from));
             ranges.dedup();
         }
+        let others = (heads.len() > 1).then(|| Others { first: head, ranges: ranges.clone(), heads: heads.split_off(1).into() });
         if scan.reverse {
             ranges.reverse();
         }
         let lock = scan.lock.or(cx.lock_reads.then_some(plan::Lock { exclusive: false, wait: Wait::Yes }));
-        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), open: None, lock, flight: None })
+        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None })
     }
 
     /// The next rows, at least one; `None` at the end.
@@ -91,6 +120,10 @@ impl ScanCursor {
             cx.killer.check()?;
             let out = match &mut self.open {
                 None => {
+                    if let (true, Some(o)) = (self.ranges.is_empty(), &mut self.others) {
+                        let Some(next) = o.heads.pop_front() else { return Ok(None) };
+                        self.ranges = o.ranges.iter().map(|r| under(r, &o.first, &next)).collect();
+                    }
                     let Some(range) = self.ranges.pop_front() else { return Ok(None) };
                     self.open = Some(self.begin(range, cx)?);
                     continue;
@@ -139,7 +172,9 @@ impl ScanCursor {
         let mut out = Vec::with_capacity(batch.len());
         // The snapshot still has the entries of rows this transaction changed itself, beside their new
         // ones: then an entry counts only when it is the one its row has now.
-        let own = self.scan.index != 0 && cx.tx.has_writes();
+        // And what others have written is read as it is, an entry before its row or after it.
+        let uncommitted = self.scan.index != 0 && cx.tx.isolation() == Isolation::ReadUncommitted;
+        let own = self.scan.index != 0 && cx.tx.has_writes() || uncommitted;
         let through = own || self.scan.index != 0 && !self.scan.covering;
         let mut found = VecDeque::new();
         // Rows are fetched by a few megabytes at a time, whatever each of them turns out to have.
@@ -159,11 +194,11 @@ impl ScanCursor {
             let mut row = self.base.clone();
             match found.pop_front() {
                 Some(Some(stored)) if own && !self.is_entry(&stored, key, value)? => continue,
-                Some(None) if own => continue,
-                Some(Some(stored)) => self.fill(&stored, &mut row)?,
+                Some(None) if own || uncommitted => continue,
+                Some(Some(stored)) => self.fill(&stored, &mut row, cx)?,
                 // An entry without its row: both are written in one transaction, and read in one snapshot.
                 Some(None) => return Err(Error::new(1712, format!("Index {} is corrupted", self.scan.table.indexes[self.scan.index].name))),
-                None => self.fill_from(key, value, &mut row)?,
+                None => self.fill_from(key, value, &mut row, cx)?,
             }
             if let Some(slot) = self.scan.key_slot {
                 row[slot] = Value::bytes(if self.scan.index == 0 { key.to_vec() } else { self.rows.key_of_entry(key, value)? });
@@ -198,13 +233,13 @@ impl ScanCursor {
             let mut row = self.base.clone();
             let mut row_key = entry.key.clone();
             if self.scan.index == 0 {
-                self.fill(&entry.value, &mut row)?;
+                self.fill(&entry.value, &mut row, cx)?;
             } else {
                 // The entry is locked, and then its row, whatever the index has.
                 let key = self.rows.key_of_entry(&entry.key, &entry.value)?;
                 let found = cx.tx.get_locked(&self.rows.indexes[0].span, &key, mode(lock), on_locked(lock));
                 match cx.killer.guard(std::pin::pin!(found)).await?.map_err(from_store)? {
-                    Some(stored) => self.fill(&stored, &mut row)?,
+                    Some(stored) => self.fill(&stored, &mut row, cx)?,
                     None => continue,
                 }
                 row_key = key.into();
@@ -222,15 +257,15 @@ impl ScanCursor {
         Ok(out)
     }
 
-    fn fill(&self, stored: &Bytes, row: &mut Row) -> Result<()> {
-        self.rows.fill(stored, &self.wanted, &mut row[self.scan.first_slot..])
+    fn fill(&self, stored: &Bytes, row: &mut Row, cx: &mut Cx<'_>) -> Result<()> {
+        self.rows.fill(stored, &self.wanted, &mut row[self.scan.first_slot..], &mut cx.env.work)
     }
 
-    fn fill_from(&self, key: &[u8], value: &Bytes, row: &mut Row) -> Result<()> {
+    fn fill_from(&self, key: &[u8], value: &Bytes, row: &mut Row, cx: &mut Cx<'_>) -> Result<()> {
         let own = &mut row[self.scan.first_slot..];
         match self.scan.index {
-            0 => self.rows.fill(value, &self.wanted, own),
-            n => self.rows.decode_entry(n, key, value, &self.scan.columns, own),
+            0 => self.rows.fill(value, &self.wanted, own, &mut cx.env.work),
+            n => self.rows.decode_entry(n, key, value, &self.scan.columns, own, &mut cx.env.work),
         }
     }
 }
@@ -248,8 +283,10 @@ fn on_locked(l: plan::Lock) -> OnLocked {
 }
 
 /// Where a value lies among those a key part can have.
-enum Place {
+pub enum Place {
     At(Value),
+    /// The part can't have the value itself. This is the one next to it, and whether it is above.
+    Beside(Value, bool),
     /// Under all of them, above all of them.
     Under,
     Over,
@@ -257,7 +294,7 @@ enum Place {
 
 /// A value as the part's type has it. The planner only asks where that keeps the order; what is
 /// left is a value outside of the type's range.
-fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> {
+pub fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> {
     if to.is_integer() {
         let n = cast::to_i128(v, from, env)?;
         let (low, high) = to.int_range();
@@ -271,10 +308,28 @@ fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> {
     Ok(match to.kind {
         Kind::Decimal => {
             let d = cast::to_decimal(v, from, env)?;
-            match d.fits(to.length, to.scale) {
-                true => Place::At(Value::Decimal(d.round(to.scale).unwrap_or(d))),
-                false if d.is_negative() => Place::Under,
-                false => Place::Over,
+            let kept = d.round(to.scale).unwrap_or(d);
+            match kept.cmp(&d) {
+                _ if !kept.fits(to.length, to.scale) => if d.is_negative() { Place::Under } else { Place::Over },
+                Ordering::Equal => Place::At(Value::Decimal(kept)),
+                c => Place::Beside(Value::Decimal(kept), c.is_gt()),
+            }
+        }
+        // With all its digits, and with those the part has.
+        Kind::DateTime | Kind::Timestamp | Kind::Date | Kind::Time if from.is_temporal() => {
+            let kind = if to.kind == Kind::Time { Kind::Time } else { Kind::DateTime };
+            let whole = cast::cast(v, from, &Type::temporal(kind, 6), env)?;
+            let kept = cast::cast(&whole, &Type::temporal(kind, 6), &Type::temporal(kind, to.scale), env)?;
+            let own = cast::cast(&whole, &Type::temporal(kind, 6), to, env)?;
+            let c = match (&kept, &whole) {
+                (Value::DateTime(a), Value::DateTime(b)) => a.cmp(b),
+                (Value::Time(a), Value::Time(b)) => a.cmp(b),
+                _ => Ordering::Equal,
+            };
+            match own {
+                Value::Null => Place::Under,
+                own if c.is_eq() => Place::At(own),
+                own => Place::Beside(own, c.is_gt()),
             }
         }
         _ if to.is_string() => Place::At(Value::Bytes(cast::to_collation(v, from, to.collation, env)?)),
@@ -287,10 +342,20 @@ fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> {
     })
 }
 
+/// A clock that is put back goes through some local times twice: a bound of UTC is as far out as that can
+/// be, and the condition stays.
+fn apart(v: Value, is_low: bool, env: &Env) -> Value {
+    const MOST: i64 = 3 * 3600 * 1_000_000;
+    match (v, &env.zone) {
+        (Value::Timestamp(t), Zone::Named(_)) => Value::Timestamp(if is_low { t - MOST } else { t + MOST }),
+        (v, _) => v,
+    }
+}
+
 /// The key of a range's equal parts; `None` when no entry can have it.
-fn prefix(e: &Entries, values: &[Value], exprs: &[plan::Expr], null_safe: &[bool], env: &mut Env) -> Result<Option<Vec<u8>>> {
-    let mut key = e.span.start.to_vec();
-    for (n, ((v, x), (_, part))) in values.iter().zip(exprs).zip(&e.parts).enumerate() {
+fn prefix(head: &[u8], parts: &[(usize, KeyPart)], values: &[Value], exprs: &[plan::Expr], null_safe: &[bool], env: &mut Env) -> Result<Option<Vec<u8>>> {
+    let mut key = head.to_vec();
+    for (n, ((v, x), (_, part))) in values.iter().zip(exprs).zip(parts).enumerate() {
         let v = match v.is_null() {
             true if null_safe.get(n) == Some(&true) => Value::Null,
             true => return Ok(None),
@@ -302,6 +367,16 @@ fn prefix(e: &Entries, values: &[Value], exprs: &[plan::Expr], null_safe: &[bool
         encode_key(&v, part, &mut key)?;
     }
     Ok(Some(key))
+}
+
+/// The range of the entries that begin with `from`, for those that begin with `to`.
+fn under(r: &KeyRange, from: &[u8], to: &[u8]) -> KeyRange {
+    let side = |k: &Bytes| match k.strip_prefix(from) {
+        Some(rest) => [to, rest].concat().into(),
+        // The end of all of them.
+        None => kv_store::Span::prefix(to.to_vec()).end,
+    };
+    KeyRange { from: side(&r.from), to: side(&r.to) }
 }
 
 /// The entries under `prefix` whose next part is within the bounds: a value, its type, and whether
@@ -317,9 +392,17 @@ fn range(prefix: Vec<u8>, part: Option<&KeyPart>, low: Option<(Value, &Type, boo
         }
         Ok(match place(&v, ty, &part.ty, env)? {
             Place::At(v) => {
+                let v = if part.ty.kind == Kind::Timestamp { apart(v, is_low, env) } else { v };
                 let mut k = prefix.clone();
                 encode_key(&v, part, &mut k)?;
                 Some(Some((k, included)))
+            }
+            // What is above the value begins with the next one, or after the one before.
+            Place::Beside(v, above) => {
+                let v = if part.ty.kind == Kind::Timestamp { apart(v, is_low, env) } else { v };
+                let mut k = prefix.clone();
+                encode_key(&v, part, &mut k)?;
+                Some(Some((k, above == is_low)))
             }
             // Under all: no bound for a lower one, and nothing is left for an upper one.
             Place::Under if is_low => Some(None),

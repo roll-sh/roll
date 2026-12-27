@@ -71,27 +71,20 @@ pub fn is_worker() -> bool {
 /// The nursery: it forks a worker for each database that rolld names, and ends them. It never runs a tenant's SQL. Its workers
 /// share its memory until they write to it, above all what loading a program as large as rolld takes (some 35 MB each otherwise).
 ///
-/// rolld's end of its socket (standard input) is its life line, and it is its workers'.
+/// rolld's end of its socket (standard input) is its life line, and it is its workers'. The first thing it says there is
+/// [`READY`], or why it can't be.
 pub fn worker_main() -> ! {
-    let Some(limits) = std::env::var(crate::MARK).ok().and_then(|v| Limits::parse(&v)) else { std::process::exit(2) };
-    if !confine::begin(&limits) {
-        std::process::exit(5);
-    }
-    // `datetime(…, 'localtime')` is UTC, and needs no file to know it.
-    unsafe {
-        std::env::set_var("TZ", "UTC0");
-        sys::tzset();
-    }
-    if !vfs::register() {
-        std::process::exit(3);
-    }
-    unsafe {
-        sys::soft_heap_limit64((limits.heap_bytes / 4 * 3) as i64);
-        sys::hard_heap_limit64(limits.heap_bytes as i64);
-    }
     let orders = unsafe { UnixStream::from(OwnedFd::from_raw_fd(0)) };
-    let mut workers: HashMap<u64, libc::pid_t> = HashMap::new();
     let me = std::process::id();
+    let limits = match begin(&orders, me) {
+        Ok(limits) => limits,
+        Err(why) => {
+            say(&orders, &why);
+            std::process::exit(1)
+        }
+    };
+    say(&orders, READY);
+    let mut workers: HashMap<u64, libc::pid_t> = HashMap::new();
     while let Ok(order) = control::receive(&orders) {
         match order {
             (Order::Fork { id }, Some(socket)) => match unsafe { libc::fork() } {
@@ -121,13 +114,80 @@ pub fn worker_main() -> ! {
     std::process::exit(0)
 }
 
+/// What the nursery says once it has seen that it can have workers.
+pub const READY: &str = "ready";
+
+/// A line for rolld.
+fn say(to: &UnixStream, line: &str) {
+    let _ = std::io::Write::write_all(&mut &*to, format!("{}\n", line.replace('\n', " ")).as_bytes());
+}
+
+fn begin(orders: &UnixStream, me: u32) -> Result<Limits, String> {
+    let limits = std::env::var(crate::MARK).ok().and_then(|v| Limits::parse(&v)).ok_or("its limits can't be read")?;
+    confine::begin(&limits)?;
+    // `datetime(…, 'localtime')` is UTC, and needs no file to know it.
+    unsafe {
+        std::env::set_var("TZ", "UTC0");
+        sys::tzset();
+    }
+    if !vfs::register() {
+        return Err("SQLite's files can't be set up".into());
+    }
+    unsafe {
+        sys::soft_heap_limit64((limits.heap_bytes / 4 * 3) as i64);
+        sys::hard_heap_limit64(limits.heap_bytes as i64);
+    }
+    // One worker is tried out: that it starts, and has the memory that it's promised. (What the system counts, and against what,
+    // depends on more than this program knows. It must not come out at a tenant's query.)
+    match unsafe { libc::fork() } {
+        0 => {
+            let tried = prepare(&limits, me).and_then(|_jobs| has_memory(&limits));
+            if let Err(why) = &tried {
+                say(orders, why);
+            }
+            unsafe { libc::_exit(tried.is_err() as i32) }
+        }
+        -1 => Err(format!("it can't be forked: {}", std::io::Error::last_os_error())),
+        pid => {
+            let mut status = 0;
+            while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+            match status {
+                0 => Ok(limits),
+                // (It has said why.)
+                status if libc::WIFEXITED(status) => std::process::exit(1),
+                status => Err(format!("it was ended by the signal {} as it started", libc::WTERMSIG(status))),
+            }
+        }
+    }
+}
+
+/// Everything a worker does before it obeys.
+fn prepare(limits: &Limits, nursery: u32) -> Result<mpsc::Sender<Job>, String> {
+    if !confine::end_with(nursery) {
+        return Err("rolld ended".into());
+    }
+    let jobs = threads(limits).map_err(|e| format!("its {} threads can't be made: {e}", limits.servers()))?;
+    if !confine::lock() {
+        return Err(format!("the kernel refused its seccomp filter: {}", std::io::Error::last_os_error()));
+    }
+    Ok(jobs)
+}
+
+/// As much as `Limits` promise, once: SQLite's from libc, and ours from the program's own allocator.
+fn has_memory(limits: &Limits) -> Result<(), String> {
+    let heap = std::hint::black_box(unsafe { libc::malloc(limits.heap_bytes as usize) });
+    let mut own = Vec::<u8>::new();
+    let had = !heap.is_null() && own.try_reserve_exact((limits.cache_bytes + limits.stage_bytes) as usize).is_ok();
+    std::hint::black_box(&own);
+    unsafe { libc::free(heap) };
+    if had { Ok(()) } else { Err(format!("it can't have its {} MB of memory", (limits.heap_bytes + limits.cache_bytes + limits.stage_bytes) >> 20)) }
+}
+
 /// The whole life of a worker.
 fn work(orders: UnixStream, limits: Limits, nursery: u32) -> ! {
-    if confine::end_with(nursery)
-        && let Some(jobs) = threads(&limits)
-        && confine::lock()
-    {
-        obey(orders, limits, jobs);
+    match prepare(&limits, nursery) {
+        Ok(jobs) => obey(orders, limits, jobs),
+        Err(why) => say(&orders, &why),
     }
     unsafe { libc::_exit(0) }
 }
@@ -154,22 +214,21 @@ const STACK: usize = 16 << 20;
 /// All the threads there will ever be: `confine::lock` lets nobody make another. (Not one by one as connections come: whichever
 /// thread could still make them shares its memory with a tenant's code, which would make them through it, without end.) Those
 /// without a connection wait. They cost little but their number, which [`crate::Pool`] keeps within what the system allows.
-fn threads(limits: &Limits) -> Option<mpsc::Sender<Job>> {
+fn threads(limits: &Limits) -> std::io::Result<mpsc::Sender<Job>> {
     let (jobs, todo) = mpsc::channel::<Job>();
     let todo = Arc::new(Mutex::new(todo));
     for _ in 0..limits.servers() {
         let todo = todo.clone();
-        let thread = std::thread::Builder::new().stack_size(STACK).spawn(move || {
+        std::thread::Builder::new().stack_size(STACK).spawn(move || {
             loop {
                 let job = todo.lock().recv();
                 let Ok(job) = job else { return };
                 serve(job.id, Arc::new(job.socket), job.shared, job.running);
                 job.all.lock().remove(&job.id);
             }
-        });
-        thread.ok()?;
+        })?;
     }
-    Some(jobs)
+    Ok(jobs)
 }
 
 /// Take rolld's orders until it's gone.
@@ -217,7 +276,7 @@ fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, running: Ar
                 let result = match request {
                     ToWorker::Execute { statement, bounds, fresh } => sql.execute(&statement, &bounds, fresh),
                     ToWorker::Sequence { sql: text, bounds, fresh } => sql.sequence(&text, &bounds, fresh),
-                    ToWorker::Describe { sql: text } => sql.describe(&text),
+                    ToWorker::Describe { sql: text, fresh } => sql.describe(&text, fresh),
                     _ => break,
                 };
                 (result, sql.state(), std::mem::take(&mut sql.connection().cost))

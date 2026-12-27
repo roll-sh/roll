@@ -3,19 +3,21 @@
 use super::conditions::{NO_DATA, class_of};
 use super::steps::{self, Condition, Place, Step, What};
 use super::{Cursor, Entry, Frame, Handling, Program, Scope, Variable, read};
+use crate::access::privilege::Privileges;
 use crate::api::{Column, Done, Sink};
 use crate::catalog::programs::Kind;
 use crate::catalog::{ParamMode, Routine};
 use crate::ddl;
+use crate::family::name_of;
 use crate::names::Mode;
-use crate::plan::StoredCall;
+use crate::plan::{Output, StoredCall};
 use crate::session::Session;
 use crate::statement::asks_about_the_last;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use mysql_parser::ast::{self, ExprKind, Ident, IntoVar, StatementKind};
 use mysql_types::error::{Level, Warning};
-use mysql_types::{Error, Result, Type, Value, cast};
+use mysql_types::{Coercibility, Error, Result, Row, Type, Value, cast};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -124,11 +126,14 @@ pub fn broken() -> Error {
 enum Target<'a> {
     User(&'a Ident),
     Local(Option<&'a Ident>, &'a Ident),
+    /// `?`: the variable that `EXECUTE … USING` gave for it, or a row of its own for the client.
+    Param(u32),
 }
 
 impl Session {
     /// `CALL name(args)`
     pub(crate) async fn call(&mut self, name: &ast::ObjectName, args: &[ast::Expr], params: &[(Value, Type)], more: bool, sink: &mut dyn Sink) -> Result<()> {
+        let using = self.programs.using.take();
         let n = self.full_name(name)?;
         let key = Kind::Procedure.name(&n.schema, &n.name);
         let held = self.lock_name(key.clone(), Mode::Use).await?;
@@ -143,6 +148,9 @@ impl Session {
             let ty = p.ty.to_type()?;
             if p.mode != ParamMode::In {
                 let target = self.target(a).ok_or_else(|| Error::new(1414, format!("OUT or INOUT argument {} for routine {} is not a variable or NEW pseudo-variable in BEFORE trigger", at + 1, r.full_name())))?;
+                if let (Target::Local(Some(_), column), Some(row)) = (&target, self.programs.locals().and_then(|f| f.row.as_ref())) {
+                    self.rights.shared_column(&name_of(&row.table), &column.name, Privileges::UPDATE)?;
+                }
                 back.push((at, target));
             }
             let value = match p.mode {
@@ -171,13 +179,31 @@ impl Session {
         }
         // What the last statement said of its rows is what CALL says.
         let affected = self.row_count.max(0);
+        let mut for_client = Vec::new();
         for (at, target) in back {
+            let name = frame.scopes[0].variables[at].name.clone();
             let v = &mut frame.scopes[0].variables[at];
             let (value, ty) = (std::mem::replace(&mut v.value, Value::Null), v.ty.clone());
             match target {
                 Target::User(name) => self.give(&IntoVar::User(name.clone()), value, ty)?,
                 Target::Local(base, name) => self.assign(base, name, &value, &ty)?,
+                Target::Param(n) => match using.as_ref().map(|u| u.get(n as usize)) {
+                    Some(v) => self.give(&IntoVar::User(v.ok_or_else(broken)?.clone()), value, ty)?,
+                    None => for_client.push((Output { name, strength: Coercibility::Implicit, ty, nullable: true, source: None }, value)),
+                },
             }
+        }
+        if !for_client.is_empty() {
+            let (titles, mut row): (Vec<Output>, Row) = for_client.into_iter().unzip();
+            let results = self.vars.results();
+            let titles: Vec<_> = titles.iter().map(|o| crate::statement::column(o, results)).collect();
+            let env = self.env();
+            row.iter_mut().zip(&titles).for_each(|(v, c)| crate::statement::shown(v, &c.ty, results.map(|r| r.charset()), &env));
+            sink.columns(&titles).await?;
+            sink.rows(&[row]).await?;
+            let mut done = self.done(true);
+            done.status.out_params = true;
+            sink.done(&done).await?;
         }
         self.row_count = affected;
         sink.done(&Done { affected_rows: affected as u64, ..self.done(more) }).await
@@ -186,6 +212,7 @@ impl Session {
     fn target<'a>(&self, e: &'a ast::Expr) -> Option<Target<'a>> {
         match &e.kind {
             ExprKind::UserVar(name) => Some(Target::User(name)),
+            ExprKind::Param(n) => Some(Target::Param(*n)),
             ExprKind::Column(c) if c.schema.is_none() && self.programs.has(c.table.as_ref(), &c.name) => Some(Target::Local(c.table.as_ref(), &c.name)),
             _ => None,
         }

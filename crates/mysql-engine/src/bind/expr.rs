@@ -8,7 +8,7 @@ use crate::{typing, walk};
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
-use mysql_types::{Charset, Collation, Decimal, Kind, Value};
+use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Value};
 
 impl Binder<'_> {
     /// An expression of no table and no subquery; `None` when it has one.
@@ -28,7 +28,15 @@ impl Binder<'_> {
 
     /// A value: one column. A row is only good for comparisons.
     pub(super) fn expr(&mut self, e: &ast::Expr) -> Bound<Expr> {
-        walk::deeper(|| self.expr_here(e))
+        if let Some(d) = &self.definition {
+            d.takes(&e.kind)?;
+        }
+        let made = walk::deeper(|| self.expr_here(e))?;
+        // (What is in a subquery says so before it does.)
+        if let (Some(d), true) = (&self.definition, rules::is_query(&e.kind)) {
+            return Err(d.nothing_else().into());
+        }
+        Ok(made)
     }
 
     fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
@@ -50,6 +58,7 @@ impl Binder<'_> {
                 let mut ty = self.settings.user_vars.get(&name).map_or(Type::varchar(65_532, Collation::BINARY), |(_, t)| t.clone());
                 match ty.kind {
                     Kind::BigInt => ty.length = 21,
+                    Kind::Decimal => ty = Type::decimal(65, 30),
                     Kind::LongText => ty.length = 50_331_645,
                     _ => {}
                 }
@@ -64,7 +73,12 @@ impl Binder<'_> {
             A::SystemVar { scope, base, name } => {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
                 let (value, ty) = (self.settings.system)(*scope, &full)?;
-                typing::constant(value, ty)
+                let mut e = typing::constant(value, ty);
+                // Weaker than a column and stronger than a literal: it joins with whatever a client speaks.
+                if e.ty.is_string() && e.strength == Coercibility::Literal {
+                    e.strength = Coercibility::System;
+                }
+                e
             }
 
             A::And(list) => logic(ExprKind::And, self.exprs(list)?),
@@ -116,7 +130,7 @@ impl Binder<'_> {
             }
             A::InList { expr, list, not } => {
                 let found = if let A::Row(_) = expr.kind {
-                    let pairs = list.iter().map(|r| self.compare(Compare::Eq, expr, r)).collect::<Bound<Vec<_>>>()?;
+                    let pairs = list.iter().map(|r| self.compare_in(Compare::Eq, expr, r, true)).collect::<Bound<Vec<_>>>()?;
                     if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
                 } else {
                     let (a, list) = (self.expr(expr)?, self.exprs(list)?);
@@ -141,7 +155,7 @@ impl Binder<'_> {
                 if columns.len() != 1 {
                     return Err(one_column().into());
                 }
-                typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true)
+                Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) }
             }
             A::Exists(q) => {
                 let (n, _) = self.subquery(q)?;
@@ -278,6 +292,7 @@ impl Binder<'_> {
         let mut asked = Vec::with_capacity(columns.len());
         for c in columns {
             let (t, n) = find(b, c, clause)?.ok_or_else(|| unknown_column(c, clause))?;
+            self.may_read(&b.tables[t], n)?;
             let source = b.tables[t].columns[n].source.as_ref().filter(|_| at.is_none_or(|a| a == t)).ok_or_else(none)?;
             at = Some(t);
             asked.push(source.table.columns[source.column].id);
@@ -414,6 +429,10 @@ impl Binder<'_> {
 
     /// `a op b`, where both may be rows.
     fn compare(&mut self, op: Compare, a: &ast::Expr, b: &ast::Expr) -> Bound<Expr> {
+        self.compare_in(op, a, b, false)
+    }
+
+    fn compare_in(&mut self, op: Compare, a: &ast::Expr, b: &ast::Expr, listed: bool) -> Bound<Expr> {
         use ast::ExprKind as A;
         match (&a.kind, &b.kind) {
             (A::Row(l), A::Row(r)) => {
@@ -421,7 +440,7 @@ impl Binder<'_> {
                     return Err(Error::new(1241, format!("Operand should contain {} column(s)", l.len())).into());
                 }
                 let pairs = l.iter().zip(r).map(|(x, y)| Ok((self.expr(x)?, self.expr(y)?))).collect::<Bound<Vec<_>>>()?;
-                Ok(self.types.compare_rows(op, pairs)?)
+                Ok(self.types.compare_rows(op, pairs, listed)?)
             }
             // A row beside a subquery of one row: `= ANY` says the same but for two rows (1242).
             (A::Row(l), _) | (_, A::Row(l)) if !matches!((&a.kind, &b.kind), (A::Subquery(_), _) | (_, A::Subquery(_))) => {
@@ -444,7 +463,7 @@ impl Binder<'_> {
         if columns.len() != left.len() {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
         }
-        let right: Vec<Expr> = columns.iter().enumerate().map(|(n, c)| typing::column(n, c.ty.clone(), c.nullable)).collect();
+        let right: Vec<Expr> = columns.iter().enumerate().map(|(n, c)| Expr { strength: c.strength, ..typing::column(n, c.ty.clone(), c.nullable) }).collect();
         Ok(self.types.quantified(op, all, left, &right, query)?)
     }
 
@@ -464,6 +483,9 @@ impl Binder<'_> {
 
     fn function(&mut self, name: &ast::ObjectName, written: &[ast::Expr]) -> Bound<Expr> {
         let args = self.exprs(written)?;
+        if let Some(d) = &self.definition {
+            d.calls(name)?;
+        }
         if name.schema.is_none() {
             if let Some((call, n)) = LockCall::by_name(&name.name.name) {
                 if args.len() != n {
@@ -498,7 +520,7 @@ impl Binder<'_> {
         let routine = match self.settings.functions.get(&key) {
             Some(Some(r)) => r.clone(),
             Some(None) => return Err(Error::new(1305, format!("FUNCTION {}.{} does not exist", n.schema, n.name)).into()),
-            None => return Err(Fail::Missing(vec![key])),
+            None => return Err(Fail::Missing(vec![Called { name: key, shared: false }])),
         };
         if routine.params.len() != args.len() {
             return Err(wrong_arguments(&routine, args.len()).into());
@@ -511,9 +533,49 @@ impl Binder<'_> {
         Ok(typing::of(ExprKind::Stored(Arc::new(StoredCall { routine, text, by: self.settings.user.map(Into::into) }), args), ty, true))
     }
 
+    /// `(SELECT SUM(o.a))` in the select list, HAVING or ORDER BY of a query with `o` sums that query's
+    /// rows: which block's. In its WHERE there are no groups yet, and it is the subquery's own.
+    pub(super) fn outside(&self, a: &ast::Aggregate) -> Option<usize> {
+        let me = self.blocks.len().checked_sub(1).filter(|me| *me > 0)?;
+        let (mut at, mut own) = (None, false);
+        for e in a.args.iter().chain(a.order_by.iter().map(|o| &o.expr)) {
+            walk::any(e, &mut |e| {
+                if let ast::ExprKind::Column(name) = &e.kind {
+                    match (0..=me).rev().find(|b| matches!(find(&self.blocks[*b], name, ""), Ok(Some(_)))) {
+                        Some(b) if b < me => at = at.max(Some(b)),
+                        _ => own = true,
+                    }
+                }
+                false
+            });
+        }
+        let b = &self.blocks[at.filter(|_| !own)?];
+        (b.select && matches!(b.clause, "field list" | "having clause" | "order clause")).then_some(at?)
+    }
+
+    /// It has an aggregate of the block that is bound now.
+    pub(super) fn groups(&self, e: &ast::Expr) -> bool {
+        walk::any(e, &mut |e| matches!(&e.kind, ast::ExprKind::Aggregate(a) if a.over.is_none() && self.outside(a).is_none()))
+    }
+
     fn aggregate(&mut self, a: &ast::Aggregate) -> Bound<Expr> {
         if let Some(over) = &a.over {
             return self.aggregate_over(a, over);
+        }
+        if let Some(at) = self.outside(a) {
+            if self.blocks[at].phase != Phase::Group {
+                if self.blocks[at].clause == "order clause" {
+                    return Err(Error::new(3029, format!("Expression {NTH} contains aggregate function and applies to the result of a non-aggregated query")).into());
+                }
+                self.regroup = Some(at);
+                return Err(Error::new(1111, "Invalid use of group function").into());
+            }
+            let inner = self.blocks.split_off(at + 1);
+            let made = self.aggregate(a);
+            let up = inner.len();
+            self.blocks.extend(inner);
+            self.blocks[at + 1..].iter_mut().for_each(|b| drop(b.reads.insert(at)));
+            return Ok(made?.outer(up)?);
         }
         // Under another aggregate, in WHERE, ON or GROUP BY there are no groups yet.
         if self.block().phase != Phase::Group {
@@ -532,11 +594,6 @@ impl Binder<'_> {
         });
         self.block().collecting = false;
         let (args, order) = bound?;
-        // `(SELECT SUM(outer.a))` sums the outer query's rows, not this one's.
-        let reads = |f: fn(&ExprKind) -> bool| args.iter().any(|a| a.any(&mut |e| f(&e.kind)));
-        if reads(|k| matches!(k, ExprKind::Outer(..))) && !reads(|k| matches!(k, ExprKind::Slot(_))) {
-            return Err(Error::unsupported("an aggregate function of an outer query's columns alone").into());
-        }
         let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
         let (ty, nullable) = (func.ty.clone(), func.nullable);
         let separator = a.separator.clone().unwrap_or_else(|| b",".to_vec());

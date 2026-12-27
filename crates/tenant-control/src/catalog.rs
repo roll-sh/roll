@@ -301,24 +301,49 @@ impl Catalog {
     }
 
     /// Whether garbage may be left to collect: something was written or purged since the last
-    /// collection, or shortly before it (its objects were in quarantine then). Once a day at most, and
-    /// never again once nothing has been written for two days.
+    /// collection, once a day at most; or the last one said that it's time.
     pub(crate) fn garbage_due(&self) -> Result<bool> {
         const EVERY_MS: i64 = DAY_MS;
         let at = |name: &str| Ok::<i64, code_sql::Error>(self.db.query_row("SELECT at_ms FROM jobs WHERE name = ?1", [name], |r| r.get(0)).optional()?.unwrap_or(0));
-        let (written, collected) = (at("written")?, at("garbage")?);
-        Ok(written > 0 && written + 2 * DAY_MS > collected && collected + EVERY_MS < now_ms())
+        let (written, collected, next) = (at("written")?, at("garbage")?, at("garbage_next")?);
+        Ok(written > collected && collected + EVERY_MS < now_ms() || next > 0 && next < now_ms())
     }
 
-    pub(crate) fn mark(&self, job: &str) -> Result<()> {
-        self.db.write(|c| mark(c, job))?;
+    /// A collection that began at `began` ended, and has more to do at `next_ms`. `all`: it left nothing
+    /// alone that it should have looked at.
+    pub(crate) fn collected(&self, began: i64, next_ms: Option<i64>, all: bool) -> Result<()> {
+        self.db.write(|c| {
+            c.execute("DELETE FROM jobs WHERE name = 'garbage_next'", params![])?;
+            if all {
+                c.execute("DELETE FROM jobs WHERE name = 'garbage_stopped'", params![])?;
+            }
+            mark_at(c, "garbage", began)?;
+            next_ms.map_or(Ok(()), |at| mark_at(c, "garbage_next", at.max(began + DAY_MS / 4)))
+        })?;
         Ok(())
     }
+
+    /// It failed, or left something alone until somebody has looked (docs/databases/garbage.md).
+    pub(crate) fn garbage_stopped(&self) -> Result<()> {
+        self.db.execute("INSERT INTO jobs (name, at_ms) VALUES ('garbage_stopped', ?1) ON CONFLICT (name) DO NOTHING", params![now_ms()])?;
+        Ok(())
+    }
+
+    /// Since when some garbage hasn't been collected (Unix ms): for whoever runs roll, until it's put
+    /// right. A failure of storage counts from the first, so an alarm should wait for a day.
+    pub fn garbage_stopped_ms(&self) -> Result<Option<i64>> {
+        Ok(self.db.query_row("SELECT at_ms FROM jobs WHERE name = 'garbage_stopped'", params![], |r| r.get(0)).optional()?)
+    }
+
 }
 
 /// `written`: a database was; `garbage`: it was collected.
 fn mark(c: &code_sql::Conn<'_>, job: &str) -> code_sql::Result<()> {
-    c.execute("INSERT INTO jobs (name, at_ms) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET at_ms = excluded.at_ms", params![job, now_ms()])?;
+    mark_at(c, job, now_ms())
+}
+
+fn mark_at(c: &code_sql::Conn<'_>, job: &str, at_ms: i64) -> code_sql::Result<()> {
+    c.execute("INSERT INTO jobs (name, at_ms) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET at_ms = excluded.at_ms", params![job, at_ms])?;
     Ok(())
 }
 

@@ -6,11 +6,14 @@
 //! rows or a stored program names is only known once it is bound: there the binder asks, with the
 //! same functions ([`Rights::some_of`], [`Rights::column`], [`Rights::routine`]), as
 //! the one whose rights count: the session, or the definer of the view.
+//!
+//! What a name in the statement means is settled here too, and only here ([`super::named`]).
 
 use super::account::{Account, Grants, Known, Who, full};
+use super::named::{Asking, Named};
 use super::privilege::Privileges as P;
 use crate::names::Name;
-use mysql_parser::ast::{self, AlterAction, Flush, MaintenanceTask, PrivilegeLevel, RoutineKind, Scope, SetItem, Show, StatementKind as S, TableElement};
+use mysql_parser::ast::{self, AlterAction, Flush, MaintenanceTask, PartitionTask, PrivilegeLevel, RoutineKind, Scope, SetItem, Show, StatementKind as S, TableElement};
 use mysql_types::{Error, Result};
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
@@ -128,8 +131,12 @@ impl Rights {
 
     /// On one column, by whatever grant.
     pub fn on_column(&self, n: &Name, column: &str) -> P {
+        self.table(n) | self.column_granted(n, column)
+    }
+
+    fn column_granted(&self, n: &Name, column: &str) -> P {
         let its = self.grants.on_table(&n.schema, &n.name).and_then(|t| t.columns.iter().find(|(c, _)| crate::catalog::same_name(c, column)));
-        self.table(n) | its.map_or(P::NONE, |(_, p)| *p)
+        its.map_or(P::NONE, |(_, p)| *p)
     }
 
     pub fn on_routine(&self, function: bool, n: &Name) -> P {
@@ -153,19 +160,24 @@ impl Rights {
         always(name) || !(self.schema(name) & P::OF_SCHEMA).is_empty() || self.grants.tables.contains_key(name) || self.grants.routines.iter().any(|r| r.schema == name)
     }
 
+    /// Lists have the tables of everybody: one's own temporary table shows nothing of another's.
     pub fn sees_table(&self, n: &Name) -> bool {
-        is_open(n) || !((self.table(n) & P::OF_TABLE) | self.some_column(n)).is_empty()
+        is_open(n) || !((self.granted(n) & P::OF_TABLE) | self.some_column(n)).is_empty()
+    }
+
+    pub fn is_own(&self, n: &Name) -> bool {
+        self.own.read().unwrap().contains(n)
     }
 
     /// What `information_schema.columns` and SHOW COLUMNS say one may do with a column; empty for a
     /// column that isn't shown.
     pub fn column_shown(&self, n: &Name, column: &str) -> P {
-        if is_open(n) { P::SELECT } else { self.on_column(n, column) & P::OF_COLUMN }
+        if is_open(n) { P::SELECT } else { (self.granted(n) | self.column_granted(n, column)) & P::OF_COLUMN }
     }
 
     /// Is a view's text shown?
     pub fn sees_view(&self, n: &Name) -> bool {
-        self.table(n).has(P::SHOW_VIEW)
+        self.granted(n).has(P::SHOW_VIEW)
     }
 
     /// Grants, passwords' age and all else in the schema `mysql`: those who may read its tables see
@@ -191,27 +203,38 @@ impl Rights {
         Error::new(1045, format!("Access denied for user {} (using password: YES)", self.who.quoted()))
     }
 
-    /// The whole of a table.
+    /// The whole of a table, which may be the session's own temporary one.
     pub fn on_table(&self, n: &Name, wanted: P) -> Result<()> {
-        let missing = wanted - self.table(n);
+        self.lacks(n, wanted - self.table(n))
+    }
+
+    /// The whole of a table or view that everybody calls so, whatever the session has of that name.
+    pub fn on_shared(&self, n: &Name, wanted: P) -> Result<()> {
+        self.lacks(n, wanted - self.granted(n))
+    }
+
+    fn lacks(&self, n: &Name, missing: P) -> Result<()> {
         match () {
-            _ if missing.is_empty() => Ok(()),
+            _ if missing.is_empty() || missing == P::SELECT && is_open(n) => Ok(()),
             // Nobody has more there than to read it.
             _ if always(&n.schema) => Err(self.no_schema(&n.schema)),
             _ => Err(self.denied(&missing.text(), &n.name)),
         }
     }
 
-    /// The same, of a table that isn't one of the session's own.
-    fn on_granted(&self, n: &Name, wanted: P) -> Result<()> {
-        let missing = wanted - self.granted(n);
-        if missing.is_empty() || is_open(n) { Ok(()) } else { Err(self.denied(&missing.text(), &n.name)) }
-    }
-
     /// A table a statement names, of which it changes or reads some columns. Where the answer hangs
     /// on which ones, it is `Some`: then [`Rights::column`] is asked for each.
     pub fn some_of(&self, n: &Name, wanted: P) -> Result<bool> {
-        let missing = wanted - self.table(n);
+        self.some_beside(n, wanted, self.table(n))
+    }
+
+    /// The same, of a table that everybody calls so.
+    pub fn some_shared(&self, n: &Name, wanted: P) -> Result<()> {
+        self.some_beside(n, wanted, self.granted(n)).map(|_| ())
+    }
+
+    fn some_beside(&self, n: &Name, wanted: P, whole: P) -> Result<bool> {
+        let missing = wanted - whole;
         if missing.is_empty() || wanted == P::SELECT && is_open(n) {
             return Ok(false);
         }
@@ -220,7 +243,15 @@ impl Rights {
     }
 
     pub fn column(&self, n: &Name, column: &str, wanted: P) -> Result<()> {
-        let missing = wanted - self.on_column(n, column);
+        self.lacks_in(n, column, wanted - self.on_column(n, column))
+    }
+
+    /// Of a table that everybody calls so.
+    pub fn shared_column(&self, n: &Name, column: &str, wanted: P) -> Result<()> {
+        self.lacks_in(n, column, wanted - self.granted(n) - self.column_granted(n, column))
+    }
+
+    fn lacks_in(&self, n: &Name, column: &str, missing: P) -> Result<()> {
         if missing.is_empty() {
             return Ok(());
         }
@@ -269,7 +300,7 @@ impl Rights {
         if self.schema(name).has(wanted) { Ok(()) } else { Err(self.no_schema(name)) }
     }
 
-    pub fn into_schema(&self, name: &str) -> Result<()> {
+    pub fn may_enter(&self, name: &str) -> Result<()> {
         if self.enters(name) { Ok(()) } else { Err(self.no_schema(name)) }
     }
 
@@ -297,8 +328,8 @@ impl Rights {
 
     /// SHOW CREATE VIEW, whichever way it was asked.
     pub fn show_view(&self, n: &Name) -> Result<()> {
-        self.on_table(n, P::SELECT)?;
-        self.on_table(n, P::SHOW_VIEW)
+        self.on_shared(n, P::SELECT)?;
+        self.on_shared(n, P::SHOW_VIEW)
     }
 
     /// Of what is made to run as somebody: the maker, or anybody else for those who may choose.
@@ -311,6 +342,9 @@ impl Rights {
             return Ok(who);
         }
         self.server("SUPER or SET_ANY_DEFINER")?;
+        if known.has_system_user(&who) && !self.dynamic("SYSTEM_USER") {
+            return Err(needs_one_of("SYSTEM_USER"));
+        }
         if known.get(&who).is_none() && !self.has_one_of("SUPER, ALLOW_NONEXISTENT_DEFINER") {
             return Err(Error::new(1449, format!("The user specified as a definer ({}) does not exist", who.quoted())));
         }
@@ -322,9 +356,15 @@ impl Rights {
     /// May this session run the statement, as far as it can be told before it is bound? `here` is
     /// the current database. There is no arm for "any other": a kind that is new in the parser
     /// doesn't compile until somebody says here what it needs.
-    pub fn allow(&self, s: &S, here: Option<&str>) -> Result<()> {
-        let full = |n: &ast::ObjectName| full_name(n, here);
-        let schema = |n: Option<&ast::Ident>| schema_name(n, here);
+    ///
+    /// The names it answers are those the statement's own work is done with.
+    pub fn allow(&self, s: &S, here: Option<&str>) -> Result<Named> {
+        let mut a = Asking::new(self, here);
+        self.ask(s, &mut a)?;
+        Ok(a.done())
+    }
+
+    fn ask(&self, s: &S, a: &mut Asking<'_>) -> Result<()> {
         match s {
             // Their tables, columns and functions are asked about where they are bound.
             S::Query(q) => match &q.into {
@@ -337,90 +377,105 @@ impl Rights {
                     return Err(self.no_server());
                 }
                 let more = if l.duplicates == Some(ast::OnDuplicate::Replace) { P::DELETE } else { P::NONE };
-                self.some_of(&full(&l.table)?, P::INSERT | more).map(|_| ())
+                a.some_of(&l.table, P::INSERT | more)
             }
-            S::Call { name, .. } => self.routine(false, &full(name)?, P::EXECUTE),
+            S::Call { name, .. } => a.routine(RoutineKind::Procedure, name, P::EXECUTE),
             S::Handler(h) => match &**h {
-                ast::HandlerStatement::Open { table, .. } => self.on_table(&full(table)?, P::SELECT),
+                ast::HandlerStatement::Open { table, .. } => a.table(table, P::SELECT).map(|_| ()),
                 // They name one that was opened.
                 _ => Ok(()),
             },
 
             S::CreateDatabase { name, .. } => self.on_schema(&name.name, P::CREATE),
-            S::AlterDatabase { name, .. } => self.on_schema(&schema(name.as_ref())?, P::ALTER),
+            S::AlterDatabase { name, .. } => self.on_schema(&a.schema(name.as_ref())?, P::ALTER),
             S::DropDatabase { name, .. } => self.on_schema(&name.name, P::DROP),
             S::CreateTable(c) => {
-                let n = full(&c.name)?;
                 if c.options.iter().any(|o| matches!(o, ast::TableOption::DataDirectory(_) | ast::TableOption::IndexDirectory(_))) && !self.global().has(P::FILE) {
                     return Err(self.no_server());
                 }
-                match (c.temporary, &c.query) {
-                    (true, _) => self.on_schema(&n.schema, P::CREATE_TEMPORARY)?,
-                    (false, Some(_)) => self.on_table(&n, P::CREATE | P::INSERT)?,
-                    (false, None) => self.on_table(&n, P::CREATE)?,
-                }
+                let n = match (c.temporary, &c.query) {
+                    (true, _) => {
+                        let n = a.later(&c.name)?;
+                        self.on_schema(&n.schema, P::CREATE_TEMPORARY)?;
+                        n
+                    }
+                    (false, Some(_)) => a.shared(&c.name, P::CREATE | P::INSERT)?,
+                    (false, None) => a.shared(&c.name, P::CREATE)?,
+                };
                 if let Some(like) = &c.like {
-                    self.on_table(&full(like)?, P::SELECT)?;
+                    a.table(like, P::SELECT)?;
                 }
                 for e in &c.elements {
                     if let TableElement::ForeignKey(f) = e {
-                        self.parent(&full(&f.references.table)?, &n)?;
+                        a.parent(&f.references.table, &n)?;
                     }
                 }
                 Ok(())
             }
-            S::AlterTable(a) => {
-                let n = full(&a.name)?;
-                let new = a.actions.iter().find_map(|a| if let AlterAction::Rename(new) = a { Some(new) } else { None });
-                match new {
-                    Some(new) => self.rename(&n, &full(new)?)?,
-                    None => self.on_table(&n, P::ALTER)?,
-                }
-                for a in &a.actions {
-                    if let AlterAction::AddForeignKey(f) = a {
-                        self.parent(&full(&f.references.table)?, &n)?;
+            S::AlterTable(t) => {
+                let n = match new_name(t) {
+                    Some(new) => a.rename(&t.name, new)?,
+                    None => a.shared(&t.name, P::ALTER)?,
+                };
+                for x in &t.actions {
+                    match x {
+                        AlterAction::AddForeignKey(f) => a.parent(&f.references.table, &n)?,
+                        // Rows go, or change places with another table's.
+                        AlterAction::DropPartitions(_) | AlterAction::Partitions { what: PartitionTask::Truncate, .. } => self.on_shared(&n, P::DROP)?,
+                        AlterAction::Partitions { what: PartitionTask::Check, .. } => self.on_shared(&n, P::SELECT)?,
+                        AlterAction::Partitions { what: PartitionTask::Analyze | PartitionTask::Optimize | PartitionTask::Repair, .. } => self.on_shared(&n, P::SELECT | P::INSERT)?,
+                        AlterAction::ExchangePartition { table, .. } => {
+                            let both = P::ALTER | P::INSERT | P::CREATE | P::DROP;
+                            self.on_shared(&n, both)?;
+                            a.shared(table, both)?;
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())
             }
-            S::RenameTable(pairs) => pairs.iter().try_for_each(|(old, new)| self.rename(&full(old)?, &full(new)?)),
+            S::RenameTable(pairs) => pairs.iter().try_for_each(|(old, new)| a.rename(old, new).map(|_| ())),
             // One's own temporary tables are one's own to drop.
-            S::DropTable { temporary: true, .. } => Ok(()),
-            S::DropTable { names, .. } => names.iter().try_for_each(|n| self.on_table(&full(n)?, P::DROP)),
-            S::DropView { names, .. } => names.iter().try_for_each(|n| self.on_granted(&full(n)?, P::DROP)),
-            S::TruncateTable(n) => self.on_table(&full(n)?, P::DROP),
-            S::CreateIndex(c) => self.on_table(&full(&c.table)?, P::INDEX),
-            S::DropIndex { table, .. } => self.on_table(&full(table)?, P::INDEX),
+            S::DropTable { temporary: true, names, .. } => names.iter().try_for_each(|n| a.later(n).map(|_| ())),
+            // One goes before another of its name does.
+            S::DropTable { names, .. } => names.iter().try_for_each(|n| a.table(n, P::DROP).map(|_| ())),
+            S::DropView { names, .. } => names.iter().try_for_each(|n| a.shared(n, P::DROP).map(|_| ())),
+            S::TruncateTable(n) => a.table(n, P::DROP).map(|_| ()),
+            S::CreateIndex(c) => a.shared(&c.table, P::INDEX).map(|_| ()),
+            S::DropIndex { table, .. } => a.shared(table, P::INDEX).map(|_| ()),
             S::CreateView(v) => {
-                let n = full(&v.name)?;
-                self.on_table(&n, P::CREATE_VIEW)?;
-                if v.or_replace { self.on_table(&n, P::DROP) } else { Ok(()) }
+                let n = a.shared(&v.name, P::CREATE_VIEW)?;
+                if v.or_replace { self.on_shared(&n, P::DROP) } else { Ok(()) }
             }
             S::AlterView(v) => {
-                let n = full(&v.name)?;
-                self.on_table(&n, P::CREATE_VIEW)?;
-                self.on_table(&n, P::DROP)
+                let n = a.shared(&v.name, P::CREATE_VIEW)?;
+                self.on_shared(&n, P::DROP)
             }
-            S::CreateTrigger(t) => self.on_table(&full(&t.table)?, P::TRIGGER),
+            // Its table is where the trigger is said to be, unless it says so itself.
+            S::CreateTrigger(t) => {
+                let schema = a.schema(t.name.schema.as_ref().or(t.table.schema.as_ref()))?;
+                a.shared_in(&schema, &t.table, P::TRIGGER).map(|_| ())
+            }
             // On its table: whoever drops it knows which that is ([`Rights::show_trigger`]).
-            S::DropTrigger { name, .. } => full(name).map(|_| ()),
-            S::CreateRoutine(r) => self.on_schema(&full(&r.name)?.schema, P::CREATE_ROUTINE),
-            S::AlterRoutine { kind, name, .. } | S::DropRoutine { kind, name, .. } => self.routine(*kind == RoutineKind::Function, &full(name)?, P::ALTER_ROUTINE),
-            S::CreateEvent(e) => self.on_schema(&full(&e.name)?.schema, P::EVENT),
+            S::DropTrigger { name, .. } => a.later(name).map(|_| ()),
+            S::CreateRoutine(r) => a.in_schema(&r.name, P::CREATE_ROUTINE),
+            S::AlterRoutine { kind, name, .. } | S::DropRoutine { kind, name, .. } => a.routine(*kind, name, P::ALTER_ROUTINE),
+            S::CreateEvent(e) => a.in_schema(&e.name, P::EVENT),
             S::AlterEvent(e) => {
-                self.on_schema(&full(&e.name)?.schema, P::EVENT)?;
-                e.rename.as_ref().map_or(Ok(()), |to| self.on_schema(&full(to)?.schema, P::EVENT))
+                a.in_schema(&e.name, P::EVENT)?;
+                e.rename.as_ref().map_or(Ok(()), |to| a.in_schema(to, P::EVENT))
             }
-            S::DropEvent { name, .. } => self.on_schema(&full(name)?.schema, P::EVENT),
+            S::DropEvent { name, .. } => a.in_schema(name, P::EVENT),
 
             S::CreateUser(c) => {
                 self.server("CREATE USER")?;
                 if c.default_roles.is_empty() { Ok(()) } else { self.pass_on_roles(&c.default_roles) }
             }
             S::DropUser { .. } | S::RenameUser(_) => self.server("CREATE USER"),
-            S::AlterUser(a) => {
-                let only_password = a.default_role.is_none() && a.options == Default::default() && a.users.iter().all(|u| !u.auth.is_empty() && self.is_me(&u.account));
-                let own_roles = a.default_role.is_some() && a.users.iter().all(|u| self.is_me(&u.account));
+            S::AlterUser(u) => {
+                let mine = u.users.iter().all(|u| self.is_me(&u.account));
+                let only_password = u.default_role.is_none() && u.options == Default::default() && mine && u.users.iter().all(|u| !u.auth.is_empty());
+                let own_roles = u.default_role.is_some() && mine;
                 if only_password || own_roles { Ok(()) } else { self.server("CREATE USER") }
             }
             S::CreateRole { .. } => self.server("CREATE USER, CREATE ROLE"),
@@ -433,12 +488,12 @@ impl Rights {
                 _ => Ok(()),
             },
             S::Grant(g) => match &**g {
-                ast::Grant::Privileges { privileges, on, .. } => self.pass_on(privileges, on, here),
+                ast::Grant::Privileges { privileges, on, .. } => self.pass_on(privileges, on, a),
                 ast::Grant::Roles { roles, .. } => self.pass_on_roles(roles),
                 ast::Grant::Proxy { .. } => self.proxy(),
             },
             S::Revoke(r) => match &r.what {
-                ast::RevokeWhat::Privileges { privileges, on } => self.pass_on(privileges, on, here),
+                ast::RevokeWhat::Privileges { privileges, on } => self.pass_on(privileges, on, a),
                 ast::RevokeWhat::Everything => self.server("CREATE USER"),
                 ast::RevokeWhat::Roles(roles) => self.pass_on_roles(roles),
                 ast::RevokeWhat::Proxy(_) => self.proxy(),
@@ -452,26 +507,26 @@ impl Rights {
                 }
                 _ => Ok(()),
             },
+            S::LockInstance | S::UnlockInstance => self.server("BACKUP_ADMIN"),
             S::LockTables(list) => list.iter().try_for_each(|l| {
-                let n = full(&l.table)?;
-                self.on_schema(&n.schema, P::LOCK_TABLES)?;
-                self.on_granted(&n, P::SELECT)
+                a.in_schema(&l.table, P::LOCK_TABLES)?;
+                a.shared(&l.table, P::SELECT).map(|_| ())
             }),
 
             S::Set(items) => items.iter().try_for_each(|i| match i {
                 SetItem::Variable { scope, base: None, name, .. } => self.set(*scope, &name.name),
                 _ => Ok(()),
             }),
-            S::Use(name) => self.into_schema(&name.name),
+            S::Use(name) => self.may_enter(&name.name),
             // What is prepared is asked about when it runs, and a query when it is prepared too.
             S::Prepare { .. } | S::Execute { .. } | S::Deallocate(_) => Ok(()),
             // Whose connection it is is looked at there.
             S::Kill { .. } => Ok(()),
 
-            S::Show(s) => self.show(s, here),
-            S::Describe { table, .. } => self.describe(&full(table)?),
+            S::Show(s) => self.ask_show(s, a),
+            S::Describe { table, .. } => a.describe(table),
             S::Explain(e) => match &e.what {
-                ast::ExplainWhat::Statement(s) => self.allow(&s.kind, here),
+                ast::ExplainWhat::Statement(s) => self.ask(&s.kind, a),
                 ast::ExplainWhat::Connection(_) => Ok(()),
             },
             S::Help(_) => Ok(()),
@@ -481,7 +536,7 @@ impl Rights {
                     MaintenanceTask::Check(_) | MaintenanceTask::Checksum { .. } => P::SELECT,
                     _ => P::SELECT | P::INSERT,
                 };
-                m.tables.iter().try_for_each(|t| self.some_of(&full(t)?, wanted).map(|_| ()))
+                m.tables.iter().try_for_each(|t| a.some_shared(t, wanted))
             }
             S::Flush { what, .. } => what.iter().try_for_each(|f| match f {
                 Flush::Tables { tables, lock } => {
@@ -490,9 +545,8 @@ impl Rights {
                         return Ok(());
                     }
                     tables.iter().try_for_each(|t| {
-                        let n = full(t)?;
-                        self.on_schema(&n.schema, P::LOCK_TABLES)?;
-                        self.on_table(&n, P::SELECT)
+                        a.in_schema(t, P::LOCK_TABLES)?;
+                        a.shared(t, P::SELECT).map(|_| ())
                     })
                 }
                 Flush::Privileges => self.server("RELOAD or FLUSH_PRIVILEGES"),
@@ -509,32 +563,33 @@ impl Rights {
         }
     }
 
-    fn show(&self, s: &Show, here: Option<&str>) -> Result<()> {
-        let full = |n: &ast::ObjectName| full_name(n, here);
-        let schema = |n: Option<&ast::Ident>| schema_name(n, here);
+    fn ask_show(&self, s: &Show, a: &mut Asking<'_>) -> Result<()> {
         match s {
-            Show::Tables { schema: s, .. } | Show::TableStatus { schema: s, .. } | Show::Triggers { schema: s, .. } => self.into_schema(&schema(s.as_ref())?),
-            Show::Events { schema: s, .. } => self.on_schema(&schema(s.as_ref())?, P::EVENT),
-            Show::Columns { table, .. } | Show::Index { table, .. } => self.describe(&full(table)?),
+            Show::Tables { schema: s, .. } | Show::TableStatus { schema: s, .. } | Show::Triggers { schema: s, .. } => self.may_enter(&a.schema(s.as_ref())?),
+            Show::Events { schema: s, .. } => self.on_schema(&a.schema(s.as_ref())?, P::EVENT),
+            Show::Columns { table, .. } | Show::Index { table, .. } => a.describe(table),
             Show::CreateDatabase { name, .. } => match self.enters(&name.name) {
                 true => Ok(()),
                 false => Err(Error::new(1044, format!("Access denied for user '{}'@'{}' to database '{}'", self.who.user, self.client, name.name))),
             },
             // Of a view more is asked, once it is known to be one ([`Rights::show_view`]).
             Show::CreateTable(n) => {
-                let n = full(n)?;
+                let n = a.later(n)?;
                 match is_open(&n) || !(self.table(&n) & P::OF_TABLE).is_empty() {
                     true => Ok(()),
                     false => Err(self.denied("SHOW", &n.name)),
                 }
             }
-            Show::CreateView(n) => self.show_view(&full(n)?),
-            Show::CreateEvent(n) => self.on_schema(&full(n)?.schema, P::EVENT),
+            Show::CreateView(n) => {
+                let n = a.later(n)?;
+                self.show_view(&n)
+            }
+            Show::CreateEvent(n) => a.in_schema(n, P::EVENT),
             // Found first, and then asked about: `show_trigger`, `sees_routine`.
-            Show::CreateTrigger(n) | Show::CreateRoutine { name: n, .. } | Show::RoutineCode { name: n, .. } => full(n).map(|_| ()),
-            Show::CreateUser(a) => if self.is_me(a) { Ok(()) } else { self.on_schema("mysql", P::SELECT) },
+            Show::CreateTrigger(n) | Show::CreateRoutine { name: n, .. } | Show::RoutineCode { name: n, .. } => a.later(n).map(|_| ()),
+            Show::CreateUser(u) => if self.is_me(u) { Ok(()) } else { self.on_schema("mysql", P::SELECT) },
             Show::Grants { user, .. } => match user {
-                Some(a) if !self.is_me(a) => self.on_table(&Name { schema: "mysql".into(), name: "user".into() }, P::SELECT),
+                Some(u) if !self.is_me(u) => self.on_shared(&Name { schema: "mysql".into(), name: "user".into() }, P::SELECT),
                 _ => Ok(()),
             },
             Show::Engine { .. } => self.server("PROCESS"),
@@ -548,14 +603,9 @@ impl Rights {
         }
     }
 
-    fn rename(&self, old: &Name, new: &Name) -> Result<()> {
-        self.on_table(old, P::ALTER | P::DROP)?;
-        self.on_table(new, P::CREATE | P::INSERT)
-    }
-
     /// A foreign key's parent, but for a table that is its own.
-    fn parent(&self, parent: &Name, child: &Name) -> Result<()> {
-        match parent == child || (self.table(parent) | self.some_column(parent)).has(P::REFERENCES) {
+    pub fn parent(&self, parent: &Name, child: &Name) -> Result<()> {
+        match parent == child || (self.granted(parent) | self.some_column(parent)).has(P::REFERENCES) {
             true => Ok(()),
             false => Err(self.denied("REFERENCES", &format!("{}.{}", parent.schema, parent.name))),
         }
@@ -570,6 +620,8 @@ impl Rights {
             Some(Scope::PersistOnly) if !(self.dynamic("SYSTEM_VARIABLES_ADMIN") && self.dynamic("PERSIST_RO_VARIABLES_ADMIN")) => {
                 Err(Error::new(3630, "Access denied; you need SYSTEM_VARIABLES_ADMIN and PERSIST_RO_VARIABLES_ADMIN privileges for this operation"))
             }
+            // A dump's `SET @@GLOBAL.gtid_purged`, which changes nothing here.
+            Some(Scope::Global) if crate::vars::is_taken(name) && self.dynamic("SESSION_VARIABLES_ADMIN") => Ok(()),
             Some(Scope::Global | Scope::Persist | Scope::PersistOnly) => self.server("SUPER or SYSTEM_VARIABLES_ADMIN"),
             _ => match GUARDED.iter().position(|g| g.eq_ignore_ascii_case(name)) {
                 Some(at) if at < 5 => self.server("SUPER, SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN"),
@@ -591,7 +643,7 @@ impl Rights {
     }
 
     /// One can give, and take back, what one has WITH GRANT OPTION at that level.
-    fn pass_on(&self, privileges: &[ast::Privilege], on: &PrivilegeLevel, here: Option<&str>) -> Result<()> {
+    fn pass_on(&self, privileges: &[ast::Privilege], on: &PrivilegeLevel, a: &mut Asking<'_>) -> Result<()> {
         let asked = super::statements::asked(privileges, on)?;
         let wanted = asked.privileges | P::GRANT;
         match on {
@@ -605,20 +657,20 @@ impl Rights {
                     false => Err(needs_one_of("GRANT OPTION")),
                 }
             }
-            PrivilegeLevel::CurrentDatabase => self.on_schema(&schema_name(None, here)?, wanted),
-            PrivilegeLevel::Database(name) => {
+            // `*` is a pattern as `name.*` is, for the server too.
+            PrivilegeLevel::CurrentDatabase | PrivilegeLevel::Database(_) => {
+                let name = a.schema(if let PrivilegeLevel::Database(n) = on { Some(n) } else { None })?;
                 // What a pattern gives in one schema it gives in others: one's own grant is to be for
                 // all of them.
-                let whole = self.global() | self.grants.schemas.get(&name.name).copied().unwrap_or_default();
-                let has = if !self.literal && super::account::wildness(&name.name) > 0 { whole } else { self.schema(&name.name) };
-                if has.has(wanted) { Ok(()) } else { Err(self.no_schema(&name.name)) }
+                let whole = self.global() | self.grants.schemas.get(&name).copied().unwrap_or_default();
+                let has = if !self.literal && super::account::wildness(&name) > 0 { whole } else { self.schema(&name) };
+                if has.has(wanted) { Ok(()) } else { Err(self.no_schema(&name)) }
             }
             PrivilegeLevel::Table(n) => {
-                let n = full_name(n, here)?;
                 let columns = asked.columns.values().fold(P::NONE, |a, c| a | *c);
-                self.on_table(&n, wanted | columns)
+                a.shared(n, wanted | columns).map(|_| ())
             }
-            PrivilegeLevel::Routine(kind, n) => self.routine(*kind == RoutineKind::Function, &full_name(n, here)?, wanted),
+            PrivilegeLevel::Routine(kind, n) => a.routine(*kind, n, wanted),
         }
     }
 
@@ -634,16 +686,18 @@ impl Rights {
 /// What is shown of stored programs.
 impl Rights {
     pub fn sees_routine(&self, function: bool, n: &Name) -> bool {
-        !(self.on_routine(function, n) & P::OF_ROUTINE).is_empty() || self.schema(&n.schema).has(P::CREATE_ROUTINE) || self.sees_every_body()
+        !(self.on_routine(function, n) & P::OF_ROUTINE).is_empty() || self.schema(&n.schema).has(P::CREATE_ROUTINE) || self.sees_every_body(&n.schema)
     }
 
     /// Is its body shown, which `definer` wrote?
-    pub fn sees_body(&self, definer: &str) -> bool {
-        self.who.plain() == definer || self.sees_every_body()
+    pub fn sees_body(&self, schema: &str, definer: &str) -> bool {
+        self.who.plain() == definer || self.sees_every_body(schema)
     }
 
-    fn sees_every_body(&self) -> bool {
-        self.global().has(P::SELECT) || self.dynamic("SHOW_ROUTINE")
+    /// Who may read everything, but for the schemas that are closed to them.
+    fn sees_every_body(&self, schema: &str) -> bool {
+        let closed = self.grants.revoked.get(schema).copied().unwrap_or_default();
+        (self.global() - closed).has(P::SELECT) || self.dynamic("SHOW_ROUTINE")
     }
 
     pub fn sees_trigger(&self, table: &Name) -> bool {
@@ -678,10 +732,7 @@ fn is_open(n: &Name) -> bool {
     always(&n.schema) || n.schema.eq_ignore_ascii_case("performance_schema") && OPEN.iter().any(|o| o.eq_ignore_ascii_case(&n.name))
 }
 
-fn schema_name(name: Option<&ast::Ident>, here: Option<&str>) -> Result<String> {
-    name.map(|n| n.name.as_str()).or(here).map(Into::into).ok_or_else(|| Error::new(1046, "No database selected"))
-}
-
-fn full_name(n: &ast::ObjectName, here: Option<&str>) -> Result<Name> {
-    Ok(Name { schema: schema_name(n.schema.as_ref(), here)?, name: n.name.name.clone() })
+/// The name ALTER TABLE gives a table: of several RENAMEs the last one counts.
+pub fn new_name(a: &ast::AlterTable) -> Option<&ast::ObjectName> {
+    a.actions.iter().rev().find_map(|x| if let AlterAction::Rename(new) = x { Some(new) } else { None })
 }

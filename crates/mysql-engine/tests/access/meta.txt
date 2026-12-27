@@ -367,3 +367,20 @@ root: select routine_name, grantee, privilege_type from information_schema.role_
 root: select * from information_schema.applicable_roles
 root: select * from information_schema.enabled_roles
 root: select * from information_schema.administrable_role_authorizations
+none_: use performance_schema
+  ! 1044 42000 Access denied for user 'none_'@'%' to database 'performance_schema'
+none_: use mysql
+  ! 1044 42000 Access denied for user 'none_'@'%' to database 'mysql'
+none_: use information_schema
+root: use mysql
+root: select database()
+  | mysql
+root: show tables like 'user'
+  | user
+root: use performance_schema
+root: show full tables like 'processlist'
+  | processlist | BASE TABLE
+none_: show tables from mysql
+  ! 1044 42000 Access denied for user 'none_'@'%' to database 'mysql'
+none_: show tables from performance_schema like 'processlist'
+  ! 1044 42000 Access denied for user 'none_'@'%' to database 'performance_schema'

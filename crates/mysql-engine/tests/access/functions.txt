@@ -1,0 +1,24 @@
+# A stored function that isn't one's own to call, in a table's definition.
+root: create database app
+root: create database mine
+root: create table app.pay (note varchar(20))
+root: insert into app.pay values ('salary')
+root: create function app.peek() returns varchar(20) reads sql data return (select max(note) from app.pay)
+root: create user eve
+root: grant all on mine.* to eve
+eve: select app.peek()
+  ! 1370 42000 execute command denied to user 'eve'@'%' for routine 'app.peek'
+eve: create function mine.one() returns int deterministic return 1
+  ? Note 1585 This function 'one' has the same name as a native function
+eve: create table mine.x (a int, b varchar(20) default (app.peek()))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: `app`.`peek`.
+eve: insert into mine.x (a) values (mine.one())
+  ! 1146 42S02 Table 'mine.x' doesn't exist
+eve: select b from mine.x
+  ! 1146 42S02 Table 'mine.x' doesn't exist
+eve: create table mine.y (a int, b varchar(20) as (app.peek()) stored)
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: `app`.`peek`.
+eve: create table mine.z (a int, check (app.peek() is not null))
+  ! 3814 HY000 An expression of a check constraint 'z_chk_1' contains disallowed function: `app`.`peek`.
+eve: alter user current_user() identified by 'correct horse battery' default role none
+  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'default role none' at line 1

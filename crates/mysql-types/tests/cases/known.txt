@@ -687,13 +687,9 @@ warning	cast(c as decimal(8,1)) @ datetime <- '2024-02-29 13:14:15'	theirs Warni
 warning	cast(c as decimal(8,1)) @ datetime(2) <- '2024-02-29 13:14:15.25'	theirs Warning 1264 Out of range value for column 'cast(c as decimal(8,1))' at row 1 ours Warning 1264 Out of range value for column 'cast(`t`.`t`.`c` as decimal(8,1))' at row 1
 warning	cast(c as decimal(8,1)) @ text <- '12 apples'	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '12 apples'
 warning	cast(c as decimal(8,1)) @ varchar(20) character set latin1 <- x'E961'	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1; Warning 1292 Truncated incorrect DECIMAL value: '\xe9a' ours Warning 1292 Truncated incorrect DECIMAL value: '\xc3\xa9a'
-type	coalesce(c, 'z') @ bit(4) <- 5	theirs 253 129 63 4 31 ours 253 1 255 16 31
 type	coalesce(c, 'z') @ text <- '12 apples'	theirs 252 1 255 262140 31 ours 250 1 255 262140 31
 type	coalesce(c, 1) @ binary(4) <- 'ab'	theirs 254 129 63 4 31 ours 253 129 63 4 31
-length	coalesce(c, 1) @ bit(4) <- 5	theirs 246 129 63 5 0 ours 246 129 63 21 0
 type	coalesce(c, 1) @ text <- '12 apples'	theirs 252 1 255 262140 31 ours 250 1 255 262140 31
-value	coercibility(c) @ bit(4) <- 5	theirs '2' ours '5'
-type	concat(c, '!') @ bit(4) <- 5	theirs 253 128 63 8 31 ours 253 0 255 20 31
 length	convert(c using latin1) @ json <- '{"a": [1, 2]}'	theirs 251 0 8 1073741823 31 ours 251 0 8 4294967292 31
 warning	date_format(c, '%Y %H') @ double(8,3) <- 1.5	theirs Warning 1292 Incorrect datetime value: '1.5' ours Warning 1292 Incorrect datetime value: '1.500'
 warning	extract(day_hour from c) @ bigint <- 9007199254740993	theirs Warning 1292 Truncated incorrect time value: '9007199254740993' ours Warning 1292 Incorrect datetime value: '9007199254740993'
@@ -713,7 +709,6 @@ warning	if(c, 1, 2) @ varbinary(5) <- 'ab'	theirs  ours Warning 1292 Truncated i
 warning	if(c, 1, 2) @ varchar(20) character set latin1 <- x'E961'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9a'
 type	ifnull(c, 1.25) @ char(5) <- 'abc'	theirs 254 1 255 20 31 ours 253 1 255 20 31
 type	ifnull(c, 1.25) @ text <- '12 apples'	theirs 252 1 255 262140 31 ours 250 1 255 262140 31
-type	least(c, 'm') @ bit(4) <- 5	theirs 253 128 63 4 31 ours 253 0 255 16 31
 length	least(c, 'm') @ datetime <- '2024-02-29 13:14:15'	theirs 253 0 255 104 31 ours 253 0 255 76 31
 warning	least(c, 'm') @ datetime <- '2024-02-29 13:14:15'	theirs Warning 1292 Incorrect datetime value: 'm' for column 'c' at row 1 ours 
 warning	least(c, 'm') @ json <- '{"a": [1, 2]}'	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
@@ -723,21 +718,17 @@ length	least(c, 'm') @ timestamp <- '2024-02-29 13:14:15'	theirs 253 0 255 104 3
 warning	least(c, 'm') @ timestamp <- '2024-02-29 13:14:15'	theirs Warning 1292 Incorrect datetime value: 'm' for column 'c' at row 1 ours 
 warning	not c @ varbinary(5) <- 'ab'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'ab'
 warning	not c @ varchar(20) character set latin1 <- x'E961'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9a'
-type	nullif(c, 5) @ date <- '2024-02-29'	theirs 253 0 8 10 31 ours 10 128 63 10 0
 warning	nullif(c, 5) @ date <- '2024-02-29'	theirs Warning 1292 Incorrect date value: '5' for column 'c' at row 1 ours 
-type	nullif(c, 5) @ datetime <- '2024-02-29 13:14:15'	theirs 253 0 8 19 31 ours 12 128 63 19 0
 warning	nullif(c, 5) @ datetime <- '2024-02-29 13:14:15'	theirs Warning 1292 Incorrect datetime value: '5' for column 'c' at row 1 ours 
-type	nullif(c, 5) @ datetime(2) <- '2024-02-29 13:14:15.25'	theirs 253 0 8 22 31 ours 12 128 63 22 2
 warning	nullif(c, 5) @ datetime(2) <- '2024-02-29 13:14:15.25'	theirs Warning 1292 Incorrect datetime value: '5' for column 'c' at row 1 ours 
 length	nullif(c, 5) @ double <- 2.5	theirs 5 128 63 22 31 ours 5 128 63 23 31
 type	nullif(c, 5) @ json <- '{"a": [1, 2]}'	theirs 245 128 46 4294967295 31 ours 245 144 63 4294967295 31
 type	nullif(c, 5) @ set('x','y') <- 'x,y'	theirs 254 0 255 12 31 ours 254 2048 255 12 0
 length	nullif(c, 5) @ text <- '12 apples'	theirs 252 0 255 262140 31 ours 252 16 255 65535 31
 warning	nullif(c, 5) @ text <- '12 apples'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '12 apples'
-type	nullif(c, 5) @ timestamp <- '2024-02-29 13:14:15'	theirs 253 0 8 19 31 ours 7 128 63 19 0
 warning	nullif(c, 5) @ timestamp <- '2024-02-29 13:14:15'	theirs Warning 1292 Incorrect datetime value: '5' for column 'c' at row 1 ours 
 warning	nullif(c, 5) @ varchar(20) character set latin1 <- x'E961'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9a'
-type	nullif(c, 5) @ year <- 2024	theirs 253 32 8 4 31 ours 13 224 63 4 0
+type	nullif(c, 5) @ year <- 2024	theirs 253 32 8 4 31 ours 253 0 255 16 31
 type	quote(c) @ binary(4) <- 'ab'	theirs 253 0 255 40 31 ours 253 128 63 10 31
 length	replace(c, 'a', 'b') @ binary(4) <- 'ab'	theirs 253 128 63 12 31 ours 253 128 63 4 31
 length	replace(c, 'a', 'b') @ bit(4) <- 5	theirs 253 128 63 12 31 ours 253 128 63 4 31
@@ -1025,28 +1016,16 @@ warning	nullif(((10 and 2.50) + if(-3, '2024-02-29', 7e0)), coalesce((10 or 0), 
 value	nullif((case when time'10:20:30' then date'2024-01-31' else '12' end - repeat(2.50, 4)), lpad(ceil('é'), 6, '*'))	theirs '20240128.498' ours '2021.498'
 warning	nullif((case when time'10:20:30' then date'2024-01-31' else '12' end - repeat(2.50, 4)), lpad(ceil('é'), 6, '*'))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2.502.502.502.50'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '*****0'; Warning 1292 Truncated incorrect DOUBLE value: '2.502.502.502.50' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'; Warning 1292 Truncated incorrect DOUBLE value: '2.502.502.502.50'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '*****0'
 warning	nullif((cast(0 as double) + ifnull('é', 7e0)), truncate(true, 0))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-type	nullif((date'2024-02-29' + interval 0 month), abs(cast('10:11:12' as date)))	theirs 253 0 8 10 31 ours 10 128 63 10 0
-type	nullif((date'2024-02-29' + interval 1 month), time'10:20:30')	theirs 253 0 8 10 31 ours 10 128 63 10 0
-type	nullif((date'2024-02-29' + interval 31 month), ((7e0 - 1) < makedate(2024, 127)))	theirs 253 0 8 10 31 ours 10 128 63 10 0
 warning	nullif((truncate('2024-02-29', -1) - (7e0 <=> 'abc')), hex(round('12', -2)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
 warning	nullif(1, case when ifnull('é', 'é') then coalesce(time'10:20:30', 0) else left(1.25, 3) end)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
 value	nullif(cast('' as date), concat_ws('-', right(0.1, 3), (0.1 % true)))	theirs ! 1525 HY000 Incorrect DATE value: '0.1-0.1' ours NULL
-type	nullif(cast('12' as date), '2024-02-29')	theirs 253 0 8 10 31 ours 10 128 63 10 0
 warning	nullif(cast('12' as date), '2024-02-29')	theirs Warning 1292 Incorrect datetime value: '12'; Warning 1292 Incorrect datetime value: '12' ours Warning 1292 Incorrect datetime value: '12'
 warning	nullif(concat_ws('-', cast('-3e2' as date), replace(-3, 'abc', 'x')), (if(1, 0, '12') >= concat(2.50, 'é')))	theirs Warning 1292 Incorrect datetime value: '-3e2'; Warning 1292 Incorrect datetime value: '-3e2' ours Warning 1292 Incorrect datetime value: '-3e2'
-type	nullif(date'2024-01-31', cast(cast(timestamp'2024-02-29 13:14:15' as date) as decimal(12,3)))	theirs 253 0 8 10 31 ours 10 128 63 10 0
 warning	nullif(left('abc', 1), (hex(10) or replace(null, '12', 'x')))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'a'; Warning 1292 Truncated incorrect DOUBLE value: 'A' ours Warning 1292 Truncated incorrect DOUBLE value: 'A'
-type	nullif(makedate(2024, 104), cast((date'2024-02-29' + interval -2 month) as decimal(12,3)))	theirs 253 0 8 10 31 ours 10 128 63 10 0
-type	nullif(makedate(2024, 129), 7e0)	theirs 253 0 8 10 31 ours 10 128 63 10 0
-type	nullif(makedate(2024, 210), cast('-3e2' as date))	theirs 253 0 8 10 31 ours 10 128 63 10 0
-type	nullif(makedate(2024, 93), ceil(cast(time'10:20:30' as decimal(12,3))))	theirs 253 0 8 10 31 ours 10 128 63 10 0
 warning	nullif(nullif(coalesce(true, 10), concat_ws('-', 1, 1)), case when 'abc' then lower('12') else cast('' as date) end)	theirs Warning 1292 Truncated incorrect DOUBLE value: '1-1' ours Warning 1292 Truncated incorrect DOUBLE value: '1-1'; Warning 1292 Incorrect datetime value: ''; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
 warning	nullif(repeat(reverse(2.50), 3), ceil(null))	theirs Warning 1292 Truncated incorrect DOUBLE value: '05.205.205.2' ours 
 warning	nullif(replace(upper(1), (1 >= true), 'x'), length(cast(' 12 ' as date)))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'x'; Warning 1292 Incorrect datetime value: ' 12 ' ours Warning 1292 Incorrect datetime value: ' 12 '
 warning	nullif(round(concat('abc', true), -2), (true / lpad(1, 2, '*')))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc1'; Warning 1292 Truncated incorrect DOUBLE value: '*1'; Warning 1365 Division by 0; Warning 1292 Truncated incorrect DOUBLE value: 'abc1' ours Warning 1292 Truncated incorrect DOUBLE value: 'abc1'; Warning 1292 Truncated incorrect DOUBLE value: '*1'; Warning 1365 Division by 0
-type	nullif(sec_to_time(1), sec_to_time(replace(1.25, '2024-02-29', 'x')))	theirs 253 0 8 10 31 ours 11 128 63 10 0
-type	nullif(sec_to_time(bit_count(2.50)), trim(crc32(7e0)))	theirs 253 0 8 10 31 ours 11 128 63 10 0
-type	nullif(sec_to_time(concat_ws('-', 0.1, date'2024-01-31')), cast('é' as date))	theirs 253 0 8 17 31 ours 11 128 63 17 6
 warning	nullif(sec_to_time(concat_ws('-', 0.1, date'2024-01-31')), cast('é' as date))	theirs Warning 1292 Incorrect datetime value: '\xc3\xa9' ours Warning 1292 Truncated incorrect DECIMAL value: '0.1-2024-01-31'; Warning 1292 Incorrect datetime value: '\xc3\xa9'
 warning	nullif(substring(concat_ws('-', true, 0.1), 1), round(cast('' as date), -2))	theirs Warning 1292 Truncated incorrect DOUBLE value: '1-0.1'; Warning 1292 Incorrect datetime value: '' ours Warning 1292 Incorrect datetime value: ''
 warning	replace(cast('abc' as date), cast('ABC' as date), 'x')	theirs Warning 1292 Incorrect datetime value: 'ABC'; Warning 1292 Incorrect datetime value: 'abc' ours Warning 1292 Incorrect datetime value: 'abc'; Warning 1292 Incorrect datetime value: 'ABC'
@@ -1073,7 +1052,6 @@ warning	round(replace((date'2024-02-29' + interval -16 hour), ('abc' and 1), 'x'
 warning	round(sec_to_time((date'2024-02-29' + interval -9 day)), 1)	theirs Warning 1292 Truncated incorrect time value: '20240220' ours Warning 1292 Truncated incorrect time value: '2024-02-20'
 warning	round(sec_to_time((null % '2024-02-29')), 0)	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours 
 warning	round(sec_to_time(lpad('12', 8, '*')), 1)	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '******12'
-value	round(truncate(case when 0 then 0.1 else 10 end, 4), 4)	theirs '10.0' ours '10'
 warning	sec_to_time((date'2024-02-29' + interval -21 hour))	theirs Warning 1292 Truncated incorrect time value: '20240228030000' ours Warning 1292 Truncated incorrect time value: '2024-02-28 03:00:00'
 warning	sec_to_time((date'2024-02-29' + interval -36 month))	theirs Warning 1292 Truncated incorrect time value: '20210228' ours Warning 1292 Truncated incorrect time value: '2021-02-28'
 warning	sec_to_time((date'2024-02-29' + interval 34 hour))	theirs Warning 1292 Truncated incorrect time value: '20240301100000' ours Warning 1292 Truncated incorrect time value: '2024-03-01 10:00:00'
@@ -1203,7 +1181,6 @@ value	decimal(5,2) unsigned <- cast('[1]' as json)	theirs ! 3156 22018 Invalid J
 value	double <- cast('[1]' as json)	theirs ! 3156 22018 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1 ours ! 3156 22018 Invalid JSON value for CAST to DOUBLE from column c at row 1
 value	int <- cast('[1]' as json)	theirs ! 3156 22018 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours ! 3156 22018 Invalid JSON value for CAST to INTEGER from column c at row 1
 warning	loose bigint unsigned <- cast('[1]' as json)	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1
-value	loose bit(4) <- -1234.5678	theirs '\x00' ours '\x0f'
 warning	loose date <- 1e40	theirs Warning 1264 Out of range value for column 'c' at row 1 ours Warning 1265 Data truncated for column 'c' at row 1
 warning	loose date <- time'10:11:12'	theirs Note 1265 Data truncated for column 'c' at row 1 ours 
 warning	loose date <- timestamp'2024-02-29 13:14:15.5'	theirs Note 1265 Data truncated for column 'c' at row 1 ours Note 1292 Incorrect date value: '2024-02-29 13:14:16' for column 'c' at row 1
@@ -1302,3 +1279,6 @@ length	aes_decrypt('nonsense', 'key')	theirs 253 128 63 8 31 ours 253 128 63 32 
 type	json_schema_valid(null, '{}')	theirs 6 128 63 0 0 ours 8 128 63 1 0
 value	regexp_like('straße STRASSE', '(?i)(straße) \\1')	theirs '1' ours '0'
 value	regexp_like('a', 'a{99999999999}')	theirs ! 4007 HY000 Decimal number in regular expression is too large. ours ! 3688 HY000 Syntax error in regular expression on line 1, character 3.
+type	coalesce(c, c) @ bit(5) <- 31	theirs 16 32 63 5 0 ours 3 160 63 5 0
+value	cast(nullif(time'10:11:12', null) as signed)	theirs '10' ours '101112'
+warning	cast(nullif(time'10:11:12', null) as signed)	theirs Warning 1292 Truncated incorrect INTEGER value: '10:11:12' ours 

@@ -40,14 +40,16 @@ impl Parser<'_> {
             Kw::XA => self.xa(),
             Kw::LOCK => {
                 if self.eat_kw(Kw::INSTANCE) {
-                    return Ok(self.unsupported("LOCK INSTANCE FOR BACKUP"));
+                    self.expect_kw(Kw::FOR)?;
+                    self.expect_kw(Kw::BACKUP)?;
+                    return Ok(StatementKind::LockInstance);
                 }
                 self.expect_any(&[Kw::TABLE, Kw::TABLES])?;
                 Ok(StatementKind::LockTables(self.list(Self::table_lock)?))
             }
             Kw::UNLOCK => {
                 if self.eat_kw(Kw::INSTANCE) {
-                    return Ok(self.unsupported("UNLOCK INSTANCE"));
+                    return Ok(StatementKind::UnlockInstance);
                 }
                 self.expect_any(&[Kw::TABLE, Kw::TABLES])?;
                 Ok(StatementKind::UnlockTables)

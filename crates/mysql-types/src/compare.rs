@@ -6,7 +6,7 @@ use crate::decimal::Decimal;
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::func::Arg;
-use crate::json::Json;
+use crate::json::Doc;
 use crate::types::{Kind, NOT_FIXED, Type};
 use crate::value::{Value, timestamp_local};
 use std::cmp::Ordering;
@@ -275,7 +275,7 @@ fn year_side(v: &Value, t: &Type, env: &mut Env) -> Result<i128> {
     if t.is_temporal() { Ok(cast::to_datetime(v, t, env)?.map_or(0, |d| d.year as i128)) } else { cast::to_i128(v, t, env) }
 }
 
-fn json_side(v: &Value, t: &Type, env: &mut Env) -> Result<std::sync::Arc<Json>> {
+fn json_side(v: &Value, t: &Type, env: &mut Env) -> Result<std::sync::Arc<Doc>> {
     match v {
         Value::Json(j) => Ok(j.clone()),
         _ => cast::to_json_scalar(v, t, env),
@@ -322,7 +322,7 @@ pub fn unify<'a>(types: impl IntoIterator<Item = &'a Type>, collation: Collation
 fn digits(t: &Type) -> (u32, u8) {
     match t.kind {
         Kind::Decimal => (t.length - t.scale as u32, t.scale),
-        Kind::Bit => (20, 0),
+        Kind::Bit => (t.length, 0),
         _ => (t.length.saturating_sub((!t.unsigned) as u32).max(1), 0),
     }
 }
@@ -333,6 +333,9 @@ fn unify2(a: &Type, b: &Type, collation: Collation) -> Type {
     }
     if b.kind == Kind::Null || a == b {
         return a.clone();
+    }
+    if a.kind == Kind::Bit && b.kind == Kind::Bit {
+        return if a.length >= b.length { a.clone() } else { b.clone() };
     }
     let nullless = |k: Kind| -> u8 {
         match k {

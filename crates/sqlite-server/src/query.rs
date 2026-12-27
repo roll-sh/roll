@@ -1,6 +1,7 @@
 //! Plain JSON: one statement, or several as one transaction (docs/sqlite/http-api.md, "Query" and "SQL values").
 
 use crate::room::{self, Counted};
+use crate::split::Splitter;
 use crate::stream::both;
 use crate::{BASE64, Config, Door, Refused, S, out};
 use axum::body::Body;
@@ -260,6 +261,14 @@ pub async fn query(db: &Arc<Db>, q: Query, cfg: &Config) -> Result<QueryAnswer, 
     Ok(QueryAnswer { results: answer?, ms: (start.elapsed().as_secs_f64() * 1e6).round() / 1e3 })
 }
 
+/// Whether SQL is one of the statements that make a transaction or keep what it did. (ROLLBACK keeps nothing.)
+fn begins_or_commits(sql: &str) -> bool {
+    let mut all = Splitter::new();
+    all.push(sql);
+    all.push("\n;");
+    std::iter::from_fn(|| all.next()).any(|p| matches!(p.word.as_str(), "BEGIN" | "COMMIT" | "END"))
+}
+
 async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec<Answer>, QueryError> {
     let last = q.statements.len() - 1;
     let at = |statement: usize| {
@@ -268,7 +277,11 @@ async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec
             e => QueryError::Refused(e.into()),
         }
     };
-    let mut room = cfg.answer_bytes as u64;
+    let own = || Refused::invalid("the statements are one transaction already: leave BEGIN, COMMIT and ROLLBACK out");
+    if q.transaction && q.statements.iter().any(|s| begins_or_commits(&s.sql)) {
+        return Err(own().into());
+    }
+    let mut room = (cfg.answer_bytes as u64).min(c.limits().answer_bytes);
     let until = start + cfg.statement_time;
     let bounds = |room| Bounds { read_only: q.read_only, time_ms: until.saturating_duration_since(Instant::now()).as_millis() as u64, answer_bytes: room, truncate: true };
     let plain = |sql: &str| sqlite_worker::Statement::new(sql, vec![]);
@@ -281,8 +294,13 @@ async fn run(c: &mut Conn, q: Query, cfg: &Config, start: Instant) -> Result<Vec
         let Params(args, named) = s.params;
         let a = c.execute(sqlite_worker::Statement { sql: s.sql, args, named, want_rows: true }, bounds(room)).await.map_err(at(i))?;
         if c.state().autocommit == q.transaction {
-            let says = if q.transaction { "the statements are one transaction already: leave BEGIN, COMMIT and ROLLBACK out" } else { "a transaction doesn't outlive its request: send its statements together, as {\"statements\": […]}" };
-            return Err(Refused::invalid(says).into());
+            // (What isn't committed is rolled back with the connection.)
+            return Err(match c.committed() {
+                Some(_) => Refused::uncertain("a statement ended the transaction, and what came before it may be kept"),
+                None if q.transaction => own(),
+                None => Refused::invalid("a transaction doesn't outlive its request: send its statements together, as {\"statements\": […]}"),
+            }
+            .into());
         }
         room -= room.min(a.hold.as_ref().map_or(0, |h| h.size() as u64));
         results.push(a);

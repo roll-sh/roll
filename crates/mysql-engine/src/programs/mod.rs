@@ -22,7 +22,9 @@ pub mod fire;
 mod listed;
 mod run;
 pub mod steps;
+pub(crate) use define::names_of;
 
+use crate::access::privilege::Privileges;
 use crate::access::rights::Rights;
 use crate::catalog::programs::Kind;
 use crate::catalog::{Made, Routine, Table, same_name};
@@ -61,6 +63,8 @@ pub struct State {
     pub nested: Option<Nested>,
     /// PREPARE's and EXECUTE's text is at work: it sees no variables.
     pub dynamic: bool,
+    /// The variables of `EXECUTE … USING`, for the OUT parameters of the CALL it runs.
+    pub using: Option<Vec<Ident>>,
     /// Relations of the statement that was bound last, when it may run programs.
     used: Vec<Name>,
     /// It calls stored functions.
@@ -190,6 +194,11 @@ impl TriggerRow {
 }
 
 impl Frame {
+    /// The row a trigger is about.
+    pub fn row(&self) -> Option<&TriggerRow> {
+        self.row.as_ref()
+    }
+
     /// The variable of a name, the nearest; or a trigger's `NEW.a`. `None`: the name is something else.
     pub fn value(&self, name: &ColumnName) -> Result<Option<(Value, Type)>> {
         let Some(table) = &name.table else {
@@ -277,7 +286,7 @@ impl State {
     pub fn bound(&mut self, relations: &crate::bind::Relations, functions: &Functions, changes: bool) {
         self.functions = !functions.is_empty();
         if self.functions || changes {
-            self.used = relations.keys().cloned().collect();
+            self.used = relations.keys().map(|c| c.name.clone()).collect();
         }
     }
 
@@ -451,6 +460,7 @@ impl Session {
             return Err(Error::new(1362, "Updating of NEW row is not allowed in after trigger"));
         }
         let (ty, column) = (row.types[at].clone(), row.table.columns[at].name.clone());
+        self.rights.shared_column(&name_of(&row.table), &column, Privileges::UPDATE)?;
         let v = self.converted(v, from, &ty, &column)?;
         if let Some(r) = self.programs.call().frame.row.as_mut().and_then(|r| r.new.as_mut()) {
             r[at] = v;

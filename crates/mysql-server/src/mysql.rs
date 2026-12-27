@@ -5,7 +5,7 @@ use crate::engine::{self, Database, Field, Interrupt, Settings, SqlError, Start}
 use crate::peers::Connections;
 use crate::results::{Gone, Results};
 use futures::future::BoxFuture;
-use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Done, Login, Options, Param, Process, Room, Sink, Sleepers, Status};
+use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Directory, Done, Login, Options, Param, Process, Room, Sink, Sleepers, Status};
 use mysql_proto::response::{self, Column as WireColumn};
 use mysql_proto::{Value as Wire, cap, status, ty, value};
 use mysql_types::{Charset, Collation, DateTime, Decimal, Error, Kind, Time, Type, Value, Zone};
@@ -13,11 +13,16 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The side of its users that a database's engine asks and tells, by the database's id.
+pub type Directories = Box<dyn Fn(&str) -> Arc<dyn Directory> + Send + Sync>;
+
 /// roll mysql's databases, all from one store.
 pub struct Mysql {
     pub store: Arc<kv_store::Store>,
     /// What the statements of all databases work in, in memory and on disk.
     pub work: Arc<mysql_engine::Work>,
+    /// The control plane's side of a database's users.
+    pub directory: Directories,
 }
 
 /// A loaded database; the control plane's own queries go straight to the engine in it.
@@ -33,15 +38,15 @@ impl engine::Engine for Mysql {
     type Database = Served;
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Served> {
-        Served::open(self.store.clone(), self.work.clone(), format!("mysql/{id}"), connections).await
+        Served::open(self.store.clone(), self.work.clone(), format!("mysql/{id}"), connections, (self.directory)(id)).await
     }
 }
 
 impl Served {
     /// Load a tenant of `store`, whose clients' connections here are `connections`.
-    pub async fn open(store: Arc<kv_store::Store>, work: Arc<mysql_engine::Work>, tenant: String, connections: Arc<Connections>) -> anyhow::Result<Served> {
+    pub async fn open(store: Arc<kv_store::Store>, work: Arc<mysql_engine::Work>, tenant: String, connections: Arc<Connections>, directory: Arc<dyn Directory>) -> anyhow::Result<Served> {
         let server = Arc::new(Others(connections));
-        let options = Options { store, tenant, work, directory: None, sleepers: Some(server.clone()), room: Some(server) };
+        let options = Options { store, tenant, work, directory: Some(directory), sleepers: Some(server.clone()), room: Some(server) };
         Ok(Served(mysql_engine::Engine::open(options).await?))
     }
 }
@@ -103,7 +108,7 @@ fn parts(state: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 fn access(start: &Start<'_>) -> Access {
-    if start.read_only { Access::ReadOnly } else { Access::Full }
+    Access::Account { host: start.host.into(), id: start.account }
 }
 
 impl Database for Served {
@@ -148,6 +153,10 @@ impl Database for Served {
     async fn lost(&self) {
         self.0.gone().await
     }
+
+    fn traffic(&self, received: u64, sent: u64) {
+        self.0.traffic(received, sent)
+    }
 }
 
 fn internal(what: &str) -> SqlError {
@@ -176,6 +185,7 @@ fn bits(s: Status) -> u16 {
         | bit(s.more_results, status::MORE_RESULTS)
         | bit(s.no_backslash_escapes, status::NO_BACKSLASH_ESCAPES)
         | bit(s.no_index_used, status::NO_INDEX_USED)
+        | bit(s.out_params, status::PS_OUT_PARAMS)
         | bit(s.no_good_index_used, status::NO_GOOD_INDEX_USED)
 }
 
@@ -512,7 +522,7 @@ mod tests {
             string(Kind::LongText, utf8, "x"),
             (Type::members(Kind::Enum, vec![b"a".to_vec(), b"bcd".to_vec()], utf8), Value::UInt(1)),
             (Type::members(Kind::Set, vec![b"x".to_vec(), b"y".to_vec()], utf8), Value::UInt(3)),
-            (Type::new(Kind::Json), Value::Json(Arc::new(Json::parse(r#"{"a":1}"#).unwrap()))),
+            (Type::new(Kind::Json), Value::Json(Arc::new(Json::parse(r#"{"a":1}"#).unwrap().into()))),
             (Type::new(Kind::Geometry), Value::bytes(point)),
         ];
         let zone = Zone::utc();

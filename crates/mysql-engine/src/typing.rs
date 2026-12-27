@@ -1,6 +1,6 @@
 //! Types of bound expressions: the one place that asks mysql-types' registry of functions.
 
-use crate::plan::{By, Compare, Expr, ExprKind, Function};
+use crate::plan::{By, Compare, Expr, ExprKind, Function, Values};
 use mysql_parser::ast::{self, AggregateFunc, IntervalUnit, TemporalKind};
 use mysql_types::compare::{Comparator, mix};
 use mysql_types::func::{self, Arg, Volatility};
@@ -29,6 +29,11 @@ pub fn column(slot: usize, ty: Type, nullable: bool) -> Expr {
     Expr { kind: ExprKind::Slot(slot), ty, nullable, strength }
 }
 
+/// How much the collation of a column of this type weighs.
+pub fn strength(ty: &Type) -> Coercibility {
+    Arg::of(ty.clone()).coercibility
+}
+
 /// An expression of this type and no more known about it.
 pub fn of(kind: ExprKind, ty: Type, nullable: bool) -> Expr {
     Expr { kind, ..column(0, ty, nullable) }
@@ -42,8 +47,19 @@ pub fn charset(name: &str) -> Result<Charset> {
     Charset::by_name(name)
 }
 
-/// 1267: texts can be joined so (the result has no collation of its own), and not compared.
-fn clash(a: (Collation, Coercibility), b: (Collation, Coercibility), what: &str) -> Error {
+/// A constant that can't be written in the character set of what it is put beside.
+fn lost(e: &Expr, c: Collation) -> bool {
+    match &e.kind {
+        ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !b.is_ascii() && e.ty.charset() != c.charset() && !e.ty.is_binary() && c != Collation::BINARY => {
+            e.ty.charset().convert(b, c.charset()).1
+        }
+        _ => false,
+    }
+}
+
+/// Texts can be joined so (the result has no collation of its own), and not compared: 1267 of two, 1270
+/// of three, 1271 of more.
+fn clash(texts: &[(Collation, Coercibility)], what: &str) -> Error {
     let name = |c: Coercibility| match c {
         Coercibility::Explicit => "EXPLICIT",
         Coercibility::None => "NONE",
@@ -53,7 +69,12 @@ fn clash(a: (Collation, Coercibility), b: (Collation, Coercibility), what: &str)
         Coercibility::Numeric => "NUMERIC",
         Coercibility::Ignorable => "IGNORABLE",
     };
-    Error::new(1267, format!("Illegal mix of collations ({},{}) and ({},{}) for operation '{what}'", a.0.name(), name(a.1), b.0.name(), name(b.1)))
+    let shown: Vec<String> = texts.iter().map(|t| format!("({},{})", t.0.name(), name(t.1))).collect();
+    match &shown[..] {
+        [a, b] => Error::new(1267, format!("Illegal mix of collations {a} and {b} for operation '{what}'")),
+        [_, _, _] => Error::new(1270, format!("Illegal mix of collations {} for operation '{what}'", shown.join(", "))),
+        _ => Error::new(1271, format!("Illegal mix of collations for operation '{what}'")),
+    }
 }
 
 fn arg(e: &Expr) -> Arg {
@@ -68,7 +89,10 @@ fn arg(e: &Expr) -> Arg {
 impl Typing<'_> {
     /// A function or an operator. One of constants alone is a constant, unless it fails: then it
     /// fails (or not) when a row gets there.
-    pub fn call(self, name: &str, args: Vec<Expr>) -> Result<Expr> {
+    pub fn call(self, name: &str, mut args: Vec<Expr>) -> Result<Expr> {
+        if let ("nullif" | "strcmp", [a, b]) = (name, &mut args[..]) {
+            self.years(a, b);
+        }
         let bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
         let constants = args.iter().map(|a| match &a.kind {
             ExprKind::Const(v) => Some(v.clone()),
@@ -78,10 +102,10 @@ impl Typing<'_> {
         if let (Some(values), Volatility::Immutable) = (constants, bound.volatility()) {
             let mut env = self.env.clone();
             env.warnings.clear();
-            if let Ok(v) = bound.eval(&values, &mut env) {
-                if env.warnings.count == 0 {
-                    return Ok(Expr { nullable: v.is_null(), kind: ExprKind::Const(v), ty, strength });
-                }
+            if let Ok(v) = bound.eval(&values, &mut env)
+                && env.warnings.count == 0
+            {
+                return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength });
             }
         }
         Ok(Expr { kind: ExprKind::Call { function: Function(Arc::new(bound)), args }, ty, nullable, strength })
@@ -105,16 +129,19 @@ impl Typing<'_> {
 
     /// The collation texts are compared in. Numbers and dates never clash: only two texts need one.
     fn common(self, all: &[&Expr], what: &str) -> Result<Collation> {
+        let texts: Vec<_> = all.iter().filter(|e| e.strength < Coercibility::Numeric).map(|e| (cast::text_collation(&e.ty, self.env), e.strength)).collect();
         let mut found: Option<(Collation, Coercibility)> = None;
-        for e in all.iter().filter(|e| e.strength < Coercibility::Numeric) {
-            let its = (cast::text_collation(&e.ty, self.env), e.strength);
+        for its in &texts {
             found = Some(match found {
-                None => its,
-                Some(c) => match mix(c, its, what)? {
-                    (_, Coercibility::None) => return Err(clash(c, its, what)),
-                    both => both,
+                None => *its,
+                Some(c) => match mix(c, *its, what) {
+                    Ok(both) if both.1 != Coercibility::None => both,
+                    _ => return Err(clash(&texts, what)),
                 },
             });
+        }
+        if let Some((c, _)) = found && all.iter().any(|e| lost(e, c)) {
+            return Err(clash(&texts, what));
         }
         Ok(found.map_or(self.env.collation, |c| c.0))
     }
@@ -142,9 +169,23 @@ impl Typing<'_> {
         Ok(truth(ExprKind::Compare(op, Box::new(a), Box::new(b), by), nullable))
     }
 
+    /// A constant beside a column of years is a year, `1` as 2001, if it can be.
+    fn year(self, e: &mut Expr, beside: &Expr) {
+        if let (ExprKind::Const(v), ExprKind::Slot(_) | ExprKind::Outer(..), Kind::Year) = (&e.kind, &beside.kind, beside.ty.kind)
+            && let Some(y) = cast::year_beside(v, &e.ty, self.env) {
+                *e = constant(Value::UInt(y), Type::new(Kind::Year));
+            }
+    }
+
+    fn years(self, a: &mut Expr, b: &mut Expr) {
+        self.year(b, a);
+        self.year(a, b);
+    }
+
     /// `date = '2024-01-01'` and `int = '5'`: a text beside a column of dates or integers compares as
     /// what it says, when it says that and nothing else.
-    fn fit(self, e: Expr, beside: &Expr) -> Expr {
+    fn fit(self, mut e: Expr, beside: &Expr) -> Expr {
+        self.year(&mut e, beside);
         let (ExprKind::Const(Value::Bytes(text)), ExprKind::Slot(_)) = (&e.kind, &beside.kind) else { return e };
         if !e.ty.is_string() || !e.ty.charset().is_ascii_based() || !text.is_ascii() {
             return e;
@@ -156,14 +197,18 @@ impl Typing<'_> {
             let ty = if day && ty.kind == Kind::Date { Type::new(Kind::Date) } else { Type::temporal(Kind::DateTime, p.fsp) };
             return constant(Value::DateTime(p.value), ty);
         }
-        if ty.is_integer() && ty.kind != Kind::Year && ty.kind != Kind::Bit {
+        if ty.is_integer() && !matches!(ty.kind, Kind::Year | Kind::Bit) {
             let n = std::str::from_utf8(text).ok().filter(|t| t.len() <= 15).and_then(|t| t.parse::<i64>().ok());
             return n.map_or(e, |n| constant(Value::Int(n), Type::int(Kind::BigInt, false)));
         }
         e
     }
 
-    pub fn compare_rows(self, op: Compare, pairs: Vec<(Expr, Expr)>) -> Result<Expr> {
+    /// `(a, b) op (c, d)`; `listed` when it is one row of an IN's list.
+    pub fn compare_rows(self, op: Compare, mut pairs: Vec<(Expr, Expr)>, listed: bool) -> Result<Expr> {
+        if !listed {
+            pairs.iter_mut().for_each(|(a, b)| self.years(a, b));
+        }
         let nullable = op != Compare::NullSafeEq && pairs.iter().any(|(a, b)| a.nullable || b.nullable);
         let pairs = pairs.into_iter()
             .map(|(a, b)| self.by(&a, &b, op.sql()).map(|by| (a, b, by)))
@@ -171,14 +216,53 @@ impl Typing<'_> {
         Ok(truth(ExprKind::CompareRows(op, pairs), nullable))
     }
 
-    pub fn in_list(self, a: Expr, list: Vec<Expr>) -> Result<Expr> {
+    pub fn in_list(self, a: Expr, mut list: Vec<Expr>) -> Result<Expr> {
+        // Years are found in a list of one, or of constants that are all exact, or all neither exact nor integers.
+        let known = |e: &&Expr| !matches!(e.kind, ExprKind::Const(Value::Null));
+        let all = |f: fn(&Expr) -> bool| list.iter().filter(known).all(f);
+        if list.len() == 1
+            || all(|e| matches!(e.kind, ExprKind::Const(Value::Decimal(_))))
+            || all(|e| matches!(e.kind, ExprKind::Const(_)) && !e.ty.is_integer() && e.ty.kind != Kind::Decimal)
+        {
+            list.iter_mut().for_each(|e| self.year(e, &a));
+        }
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
-        let list = list.into_iter().map(|b| self.by(&a, &b, " IN ").map(|by| (b, by))).collect::<Result<_>>()?;
-        Ok(truth(ExprKind::In(Box::new(a), list), nullable))
+        self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
+        let list: Vec<_> = list.into_iter().map(|b| {
+            // (A list of years is compared by rules of its own.)
+            let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
+            self.by(&a, &b, " IN ").map(|by| (b, by))
+        }).collect::<Result<_>>()?;
+        let values = self.values(&a, &list)?;
+        Ok(truth(ExprKind::In(Box::new(a), list, values), nullable))
+    }
+
+    /// The constants of a long list, when they are all compared alike.
+    fn values(self, a: &Expr, list: &[(Expr, By)]) -> Result<Option<Arc<Values>>> {
+        let alike = |(e, by): &(Expr, By)| {
+            matches!(e.kind, ExprKind::Const(_)) && (matches!(e.ty.kind, Kind::Null) || by.0.by == list[0].1.0.by && crate::exec::hashes(by, &a.ty, &e.ty))
+        };
+        if list.len() < 8 || !list.iter().all(alike) || matches!(list[0].0.ty.kind, Kind::Null) {
+            return Ok(None);
+        }
+        let mut out = Values { by: list[0].1.clone(), keys: Default::default(), null: false };
+        let mut env = self.env.clone();
+        for (e, _) in list {
+            let ExprKind::Const(v) = &e.kind else { unreachable!("just seen") };
+            if v.is_null() {
+                out.null = true;
+                continue;
+            }
+            let mut key = Vec::new();
+            crate::exec::key_part(v, &e.ty, &out.by, &mut env, &mut key)?;
+            out.keys.insert(key);
+        }
+        Ok(Some(Arc::new(out)))
     }
 
     /// `(left…) op ANY or ALL (query)`, whose columns are `right`.
-    pub fn quantified(self, op: Compare, all: bool, left: Vec<Expr>, right: &[Expr], query: usize) -> Result<Expr> {
+    pub fn quantified(self, op: Compare, all: bool, mut left: Vec<Expr>, right: &[Expr], query: usize) -> Result<Expr> {
+        left.iter_mut().zip(right).for_each(|(a, b)| self.year(a, b));
         // An empty answer decides without a value; one that isn't can meet a NULL.
         let nullable = left.iter().chain(right).any(|e| e.nullable);
         let left = left.into_iter().zip(right).map(|(a, b)| self.by(&a, b, op.sql()).map(|by| (a, by))).collect::<Result<_>>()?;
@@ -187,13 +271,14 @@ impl Typing<'_> {
 
     pub fn case(self, operand: Option<Expr>, whens: Vec<(Expr, Expr)>, otherwise: Option<Expr>) -> Result<Expr> {
         let results = || whens.iter().map(|(_, r)| r).chain(&otherwise);
-        let ty = self.unify(results(), "case")?;
+        let ty = self.unify(results(), "case")?.computed();
         let nullable = otherwise.is_none() || results().any(|r| r.nullable);
         let strength = results().map(|r| r.strength).min().unwrap_or(Coercibility::Ignorable);
         let otherwise = otherwise.map(Box::new);
         let kind = match operand {
             None => ExprKind::Case { whens, otherwise },
             Some(o) => {
+                self.common(&std::iter::once(&o).chain(whens.iter().map(|(w, _)| w)).collect::<Vec<_>>(), "case")?;
                 let whens = whens.into_iter().map(|(w, r)| self.by(&o, &w, "case").map(|by| (w, by, r))).collect::<Result<_>>()?;
                 ExprKind::Switch { operand: Box::new(o), whens, otherwise }
             }
@@ -205,6 +290,7 @@ impl Typing<'_> {
     pub fn unify<'e>(self, all: impl Iterator<Item = &'e Expr>, what: &str) -> Result<Type> {
         let mut types = Vec::new();
         let mut collation: Option<(Collation, Coercibility)> = None;
+        let mut texts = Vec::new();
         for e in all {
             if e.ty.is_string() || matches!(e.ty.kind, Kind::Enum | Kind::Set) {
                 let its = (e.ty.collation, e.strength);
@@ -212,8 +298,12 @@ impl Typing<'_> {
                     None => its,
                     Some(c) => mix(c, its, what)?,
                 });
+                texts.push((its, e));
             }
             types.push(&e.ty);
+        }
+        if let Some((c, _)) = collation && texts.iter().any(|(_, e)| lost(e, c)) {
+            return Err(clash(&texts.iter().map(|t| t.0).collect::<Vec<_>>(), what));
         }
         compare::unify(types, collation.map_or(self.env.collation, |c| c.0)).ok_or_else(|| Error::unsupported("an expression without a type"))
     }
@@ -225,6 +315,14 @@ impl Typing<'_> {
         let strength = Arg::of(ty.clone()).coercibility;
         // A text that is no date casts to NULL.
         let nullable = e.nullable || ty.is_temporal() || ty.kind == Kind::Json;
+        // (A time becomes a date today, and a timestamp in the session's zone: not once for all.)
+        if let ExprKind::Const(v) = &e.kind && !matches!(e.ty.kind, Kind::Time | Kind::Timestamp) {
+            let mut env = self.env.clone();
+            env.warnings.clear();
+            if let Ok(v) = cast::cast(v, &e.ty, &ty, &mut env) && env.warnings.count == 0 {
+                return Ok(Expr { nullable, kind: ExprKind::Const(v), ty, strength });
+            }
+        }
         Ok(Expr { kind: ExprKind::Cast(Box::new(e)), ty, nullable, strength })
     }
 
@@ -346,6 +444,11 @@ impl Typing<'_> {
             AggregateFunc::JsonArrayAgg => K::JsonArray,
             AggregateFunc::JsonObjectAgg => K::JsonObject,
         };
+        if let ([a], K::Min | K::Max) = (args, kind) {
+            if a.ty.is_string() && a.strength == Coercibility::None {
+                return Err(clash(&[(a.ty.collation, a.strength); 2], if matches!(func, AggregateFunc::Min) { "min" } else { "max" }));
+            }
+        }
         let args: Vec<Arg> = args.iter().map(arg).collect();
         let separator = separator.map(String::from_utf8_lossy);
         mysql_types::agg::Aggregate::new(kind, &args, separator.as_deref(), self.env)

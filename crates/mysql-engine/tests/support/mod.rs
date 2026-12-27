@@ -41,11 +41,12 @@ impl Server {
         Server::bare(|_| {}, StoreOptions::default(), directory).await
     }
 
-    async fn bare(options: impl FnOnce(&mut WorkOptions), store: StoreOptions, directory: Option<Arc<dyn Directory>>) -> Server {
+    async fn bare(options: impl FnOnce(&mut WorkOptions), mut store: StoreOptions, directory: Option<Arc<dyn Directory>>) -> Server {
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let spill = dir.path().join("spill");
         std::fs::create_dir(&spill).unwrap();
         let mut o = WorkOptions::new(spill);
+        store.spill_dir.get_or_insert_with(|| dir.path().join("changes"));
         options(&mut o);
         let work = Work::new(o).unwrap();
         let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();

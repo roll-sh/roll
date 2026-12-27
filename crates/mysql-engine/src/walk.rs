@@ -3,13 +3,20 @@
 use futures::future::BoxFuture;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, Over, Query, QueryBody, SelectItem, TableRef, TableRefKind, WindowSpec};
+use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, ObjectName, Over, Query, QueryBody, SelectItem, TableRef, TableRefKind, WindowSpec};
 
 /// Calls `f`, which goes one level deeper into something, on more stack if little is left. A tree is at
 /// most 256 levels high (`mysql_parser::Mode::max_depth`), and some of our frames are large.
 pub fn deeper<T>(f: impl FnOnce() -> T) -> T {
     // More than any of our frames takes, unoptimised, with what it calls before it comes here again.
     stacker::maybe_grow(384 << 10, 4 << 20, f)
+}
+
+/// Calls `f`, which goes into the many parts of a long statement one after the other: each of them would
+/// be given a stack of its own by [`deeper`], and the kernel takes its time for that, if this one ends
+/// just where they begin. A short statement isn't worth one.
+pub fn roomy<T>(length: usize, f: impl FnOnce() -> T) -> T {
+    if length > 4 << 10 { stacker::maybe_grow(3 << 19, 8 << 20, f) } else { deeper(f) }
 }
 
 /// Trees higher than this get a stack for all their levels at once ([`tall`]): cloning, comparing and
@@ -139,8 +146,12 @@ pub trait Names {
     fn items(&mut self, items: &mut Vec<SelectItem>);
     /// A join, before its condition is.
     fn join(&mut self, join: &mut Join);
+    /// `TABLE t`
+    fn whole(&mut self, _: &ObjectName) {}
     /// A variable or a parameter.
     fn variable(&mut self) {}
+    /// Any expression, before those under it.
+    fn expression(&mut self, _: &mut Expr) {}
 }
 
 pub fn names(q: &mut Query, f: &mut impl Names) {
@@ -169,7 +180,7 @@ fn body(b: &mut QueryBody, f: &mut impl Names) {
             s.windows.iter_mut().for_each(|(_, w)| window(w, f));
         }
         QueryBody::Values(rows) => rows.iter_mut().flatten().for_each(|e| expr(e, f)),
-        QueryBody::Table(_) => {}
+        QueryBody::Table(n) => f.whole(n),
         QueryBody::SetOperation(s) => {
             body(&mut s.first, f);
             s.rest.iter_mut().for_each(|a| body(&mut a.body, f));
@@ -205,6 +216,7 @@ pub fn expr(e: &mut Expr, f: &mut impl Names) {
 }
 
 fn expr_here(e: &mut Expr, f: &mut impl Names) {
+    f.expression(e);
     match &mut e.kind {
         A::Column(name) | A::Values(name) => f.column(name),
         A::Default(name) => name.iter_mut().for_each(|n| f.column(n)),

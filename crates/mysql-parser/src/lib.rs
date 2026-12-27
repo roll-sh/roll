@@ -70,6 +70,11 @@ pub struct Parsed {
     pub next: Option<usize>,
 }
 
+/// A word of the language's own, reserved or not: the server prints a name like it in quotes in places.
+pub fn is_keyword(word: &str) -> bool {
+    keywords::Kw::find(word.as_bytes()).is_some()
+}
+
 /// Parses the first statement of `sql`. A server that takes several in one text runs this one, then
 /// parses `sql[next..]`: a syntax error stops only the statements from it on.
 pub fn parse(sql: &[u8], mode: &Mode) -> Result<Parsed, ParseError> {

@@ -98,9 +98,10 @@ async fn dump_while(db: &Arc<Db>, format: DumpFormat, cfg: &Config, kept: impl S
                                 return;
                             }
                         }
-                        Err(e) => return out.fail(e).await,
+                        Err(e) => return out.fail(e),
                     }
                 }
+                out.finish().await;
             });
             Ok((headers("application/vnd.sqlite3"), [(header::CONTENT_LENGTH, (count as u64 * PAGE as u64).to_string())], body).into_response())
         }
@@ -114,8 +115,10 @@ async fn dump_while(db: &Arc<Db>, format: DumpFormat, cfg: &Config, kept: impl S
             tokio::spawn(async move {
                 let _kept = kept;
                 let mut w = Writer { out, text: String::new(), held: None };
-                if let Err(Some(e)) = write_sql(&db, &mut c, plan, &mut w).await {
-                    w.out.fail(e).await;
+                match write_sql(&db, &mut c, plan, &mut w).await {
+                    Ok(()) => w.out.finish().await,
+                    Err(Some(e)) => w.out.fail(e),
+                    Err(None) => {}
                 }
             });
             Ok((headers("application/sql; charset=utf-8"), body).into_response())
@@ -306,14 +309,19 @@ pub async fn import(db: &Arc<Db>, content_type: &str, body: Body, cfg: &Config) 
     let kind = content_type.split(';').next().unwrap_or_default().trim();
     // One end for all of it, which nothing that the client does moves. (What is given up then has changed nothing.)
     let late = |time: Duration| Refused::late(&format!("the import took longer than {} s, and nothing was imported. A SQLite file is imported faster than SQL", time.as_secs()));
-    match kind {
+    let pages = match kind {
         "application/vnd.sqlite3" | "application/x-sqlite3" | "application/octet-stream" => {
             let (to, count) = tokio::time::timeout(cfg.copy_time, read_file(db, body)).await.map_err(|_| late(cfg.copy_time))??;
             to.finish(count).await.map_err(unsure)?;
+            count
         }
         "application/sql" | "text/plain" | "text/sql" => {
+            let before = db.store().snapshot().map_err(Error::from)?.pages();
             let mut c = db.connect().await?;
-            let mut done = tokio::time::timeout(cfg.load_time, load_sql(db, &mut c, body, cfg)).await.map_err(|_| late(cfg.load_time))?;
+            let mut done = tokio::time::timeout(cfg.load_time, load_sql(db, &mut c, body, cfg)).await.unwrap_or_else(|_| Err(late(cfg.load_time)));
+            if c.committed().is_some() {
+                return Err(Refused::uncertain("the SQL ended its transaction by itself, and a part of it may be kept: look at the database"));
+            }
             if done.is_ok() {
                 // (Beyond that end: from here on it may be kept, whatever the clock says.)
                 done = match c.sequence("COMMIT".into(), Bounds { read_only: false, time_ms: cfg.statement_time.as_millis() as u64, answer_bytes: 0, truncate: false }).await {
@@ -325,10 +333,12 @@ pub async fn import(db: &Arc<Db>, content_type: &str, body: Body, cfg: &Config) 
             // (Also before an error: it may tell of a row that another connection wrote just now.)
             c.settle().await.map_err(|e| if done.is_ok() { unsure(e) } else { e.into() })?;
             done?;
+            c.committed().unwrap_or(before)
         }
         _ => return Err(Refused::invalid("Content-Type says what it is: application/vnd.sqlite3 for a SQLite file, application/sql for SQL")),
-    }
-    Ok(db.store().snapshot().map_err(Error::from)?.pages() as u64 * PAGE as u64)
+    };
+    // (From the commit itself: the database may be another node's by now, and that is no reason to import it again.)
+    Ok(pages as u64 * PAGE as u64)
 }
 
 /// An import whose end nobody has heard of.

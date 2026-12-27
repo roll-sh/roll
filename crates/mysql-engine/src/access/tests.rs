@@ -6,6 +6,9 @@
 #[allow(clippy::duplicate_mod)]
 mod support;
 
+#[path = "review.rs"]
+mod review;
+
 use super::account::{Account, LoginRecord, Managed, Verifier, Who, root};
 use crate::api::{Access, ClientOptions, Login};
 use crate::session::Session;
@@ -137,6 +140,10 @@ async fn play(name: &str, text: &str) -> Vec<(String, Vec<String>, Vec<String>)>
             }
         }
         let ours = answer(sessions.get_mut(&key).unwrap(), sql).await;
+        // A new password ends the connections of the old one, on purpose. Whoever it was connects again.
+        if let Some((user, _)) = sql.strip_prefix("alter user ").and_then(|s| s.split_once(" identified by ")) {
+            sessions.retain(|k, _| *k == key || k.split('/').next() != Some(user));
+        }
         out.push((format!("{name} {line}"), theirs, ours));
     }
     out
@@ -147,18 +154,21 @@ const HEADER: &str = "\
 # On purpose (docs/databases/mysql-users.md):
 # - a weak password is refused (1819), and what of a user's options isn't kept, by name (1235);
 # - what changes of an account is felt at once, by those who are connected too;
-# - who granted what isn't kept, and there are no proxy users.
+# - who granted what isn't kept, and there are no proxy users;
+# - mysql isn't among the databases that are shown, and there is no sys;
+# - a column that isn't one's own to read isn't compared in USING and NATURAL either: the server does;
+# - an account that was granted a role with SYSTEM_USER has it, whether the role is active or not.
 # Not there yet, so that this list gets shorter with them:
-# - stored programs, triggers and events, and grants on them;
-# - changes of rows through a view; mysql, performance_schema and sys among the databases that are shown;
-# - keys of the system's tables in DESCRIBE; EXPLAIN's note; the deprecation of PROCESSLIST.
+# - EXPLAIN's note; anonymous users; CHECKSUM TABLE and HELP; temporary tables made in functions.
 ";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn users_and_privileges_are_the_servers() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access");
     let mut plays = vec![];
-    for name in ["grants", "users", "roles", "columns", "partial", "meta", "denied", "more"] {
+    for name in [
+        "grants", "users", "roles", "columns", "partial", "meta", "denied", "more", "names", "siblings", "temporary", "triggers", "functions", "hidden", "definers", "definitions", "givers", "patterns", "rv2_same", "rv2_triggers", "rv2_more",
+    ] {
         let text = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap();
         plays.push(tokio::spawn(async move { play(name, &text).await }));
     }
@@ -214,12 +224,12 @@ const EVERY_KIND: &[(&str, Option<u16>)] = &[
     ("CREATE ROLE x", Some(1227)), ("DROP ROLE other", Some(1227)), ("SET ROLE other", Some(3530)), ("SET DEFAULT ROLE NONE TO other", Some(1227)),
     ("SET PASSWORD FOR other = 'x'", Some(1044)), ("GRANT SELECT ON app.t TO nobody", Some(1142)), ("REVOKE SELECT ON app.t FROM other", Some(1142)),
     ("BEGIN", Some(0)), ("COMMIT", Some(0)), ("ROLLBACK", Some(0)), ("SAVEPOINT a", Some(0)), ("ROLLBACK TO a", Some(1305)), ("RELEASE SAVEPOINT a", Some(1305)),
-    ("SET GLOBAL TRANSACTION READ ONLY", Some(1227)), ("SET TRANSACTION READ ONLY", Some(0)), ("XA RECOVER", Some(1401)), ("LOCK TABLES app.t READ", Some(1044)), ("UNLOCK TABLES", Some(0)),
+    ("SET GLOBAL TRANSACTION READ ONLY", Some(1227)), ("SET TRANSACTION READ ONLY", Some(0)), ("XA RECOVER", Some(1401)), ("LOCK TABLES app.t READ", Some(1044)), ("UNLOCK TABLES", Some(0)), ("LOCK INSTANCE FOR BACKUP", Some(1227)), ("UNLOCK INSTANCE", Some(1227)),
     ("SET GLOBAL sql_mode = ''", Some(1227)), ("SET GLOBAL partial_revokes = 1", Some(1227)), ("SET SESSION sql_log_bin = 0", Some(1227)), ("SET @a = 1", Some(0)),
     ("USE app", Some(1044)), ("PREPARE s FROM 'SELECT * FROM app.t'", Some(1142)), ("PREPARE s FROM 'DROP TABLE app.t'", Some(1142)), ("EXECUTE s", Some(1243)),
     ("DEALLOCATE PREPARE s", Some(1243)), ("KILL 1", Some(1095)),
     ("SHOW TABLES FROM app", Some(1044)), ("SHOW CREATE TABLE app.t", Some(1142)), ("SHOW GRANTS FOR other", Some(1142)), ("SHOW CREATE USER other", Some(1044)),
-    ("EXPLAIN SELECT * FROM app.t", Some(1142)), ("DESCRIBE app.t", Some(1142)), ("HELP 'x'", None),
+    ("EXPLAIN SELECT * FROM app.t", Some(1142)), ("DESCRIBE app.t", Some(1142)), ("HELP 'x'", Some(0)),
     ("ANALYZE TABLE app.t", Some(1142)), ("CHECK TABLE app.t", Some(1142)), ("FLUSH PRIVILEGES", Some(1227)), ("FLUSH TABLES", Some(1227)),
     ("SIGNAL SQLSTATE '45000'", Some(1644)), ("GET DIAGNOSTICS @a = NUMBER", Some(0)), ("SHUTDOWN", None), ("INSTALL PLUGIN x SONAME 'x'", None),
 ];
@@ -267,7 +277,9 @@ async fn the_first_user_has_what_a_customer_may_have() {
         // Files, the server itself, replication, and what a managed MySQL keeps too.
         ("SELECT 1 INTO OUTFILE '/tmp/x'", 1227), ("LOAD DATA INFILE '/etc/passwd' INTO TABLE app.t", 1045), ("GRANT FILE ON *.* TO shop", 1045), ("GRANT ALL ON *.* TO shop", 1045),
         ("GRANT SUPER ON *.* TO shop", 1045), ("GRANT SYSTEM_USER ON *.* TO shop", 1227), ("GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO shop", 1227),
-        ("SET GLOBAL max_connections = 5", 1227), ("SET PERSIST sql_mode = ''", 1227), ("SHOW BINARY LOGS", 1227), ("SHOW REPLICA STATUS", 1227),
+        ("SET GLOBAL max_connections = 5", 1227), ("SET PERSIST sql_mode = ''", 1227), ("SHOW BINLOG EVENTS", 1227), ("GRANT REPLICATION SLAVE ON *.* TO shop", 1045),
+        // Backups' tools ask about replicas, and there are none; and they lock the definitions, which are the customer's own.
+        ("SHOW REPLICA STATUS", 0), ("SHOW BINARY LOGS", 1381), ("LOCK INSTANCE FOR BACKUP", 0), ("UNLOCK INSTANCE", 0),
         ("CREATE TABLE app.d (a INT) DATA DIRECTORY = '/tmp'", 1045),
         // Its name and password are the API's.
         ("ALTER USER app IDENTIFIED BY 'correct horse battery'", 1396), ("SET PASSWORD = 'correct horse battery'", 1396), ("DROP USER reader", 1396),

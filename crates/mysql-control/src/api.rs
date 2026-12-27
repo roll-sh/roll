@@ -31,6 +31,7 @@ pub fn router(s: Arc<Mysql>) -> Router {
     let owned = Router::new()
         .route(&format!("{one}/query"), post(query).layer(DefaultBodyLimit::max(MAX_QUERY_BYTES)))
         .route(&format!("{one}/schema"), get(schema))
+        .route(&format!("{one}/users"), post(create_user))
         .route(&format!("{one}/users/{{user}}"), delete(delete_user))
         .route(&format!("{one}/users/{{user}}/password"), post(new_password))
         .route_layer(axum::middleware::from_fn_with_state(s.control.clone(), on_owner));
@@ -38,7 +39,7 @@ pub fn router(s: Arc<Mysql>) -> Router {
         .route("/v1/mysql", get(info))
         .route("/v1/mysql/databases", post(create))
         .route(&format!("{one}/branches"), post(branch))
-        .route(&format!("{one}/users"), get(users).post(create_user))
+        .route(&format!("{one}/users"), get(users))
         .merge(owned)
         .with_state(s.clone())
         .merge(routes(s))
@@ -95,7 +96,9 @@ struct UserBody {
 }
 
 async fn create_user(State(s): Me, Path(id): Path<String>, Body(b): Body<UserBody>) -> Result<(StatusCode, Json<NewUser>)> {
-    Ok((StatusCode::CREATED, Json(s.users.create(&id, &b.name, b.access)?)))
+    let new = s.users.create(&id, &b.name, b.access)?;
+    s.engine.users_changed(&id).await;
+    Ok((StatusCode::CREATED, Json(new)))
 }
 
 /// The answer is a credential: a grant needs `reveal` beside the `admin` the gate asked for, which
@@ -106,19 +109,33 @@ async fn new_password(State(s): Me, Path((id, user)): Path<(String, String)>, ex
         return Err(Error::Forbidden(format!("a new password for {user} is a credential: it needs reveal allowed on the database as well as admin")));
     }
     let new = s.users.rotate(&id, &user)?;
-    s.engine.end_user(&id, &user).await;
+    s.engine.end_user(&id, name_of(&user)).await;
     Ok(Json(new))
 }
 
 async fn delete_user(State(s): Me, Path((id, user)): Path<(String, String)>) -> Result<Json<Value>> {
-    s.users.delete(&id, &user)?;
-    s.engine.end_user(&id, &user).await;
+    if s.users.is_of_sql(&id, &user)? {
+        s.engine.drop_user(&s.control.catalog.live(&id)?, &user).await?;
+    } else {
+        s.users.delete(&id, &user)?;
+        s.engine.users_changed(&id).await;
+    }
+    s.engine.end_user(&id, name_of(&user)).await;
     Ok(Json(json!({ "deleted": user })))
 }
 
-async fn query(State(s): Me, Path(id): Path<String>, Body(b): Body<QueryBody>) -> Result<Json<Answer>> {
+/// What a user logs in as: one made in SQL is called `name@host` here.
+fn name_of(user: &str) -> &str {
+    user.rsplit_once('@').map_or(user, |(name, _)| name)
+}
+
+/// SQL makes users too, with passwords the caller chose, who stay when the caller's token is gone: that
+/// takes `admin`, as it does on the users' own routes. The gate says through `Capable` who has it, and the
+/// engine holds everybody else's session to it.
+async fn query(State(s): Me, Path(id): Path<String>, ext: axum::http::Extensions, Body(b): Body<QueryBody>) -> Result<Json<Answer>> {
     let d = s.control.catalog.live(&id)?;
     let mut q = b.query()?;
+    q.accounts = roll_auth::Grant::on(&ext).is_none() || ext.get::<roll_auth::Capable>().is_some_and(|c| c.has(roll_auth::scope::Action::Admin));
     if q.statements.iter().any(|s| matches!(s.params, SqlParams::Names(_))) {
         return Err(Error::Invalid("params: a list, one value for each ? of the statement".into()));
     }

@@ -1,0 +1,37 @@
+>>> d9c89772 s1 CREATE PROCEDURE p(IN a INT, OUT b INT, INOUT c VARCHAR(20)) BEGIN SET b = a * 2; SET c = CONCAT(c, 
+  ok 0
+>>> 4f543ff4 s1 PREPARE s FROM 'CALL p(?, ?, ?)'
+  ok 0 Statement prepared
+>>> e22f3789 s1 SET @a = 1, @b = 2, @c = 'c'
+  ok 0
+>>> d3a8b922 s1 EXECUTE s USING @a, @b, @c
+# a long(11) charset 63
+  = a
+  1
+  rows 1
+  ok 0
+>>> e92a3134 s1 SELECT @a, @b, @c
+# @a longlong(21) charset 63 binary
+# @b longlong(21) charset 63 binary
+# @c medium_blob(16777215,31) charset 63 binary
+  = @a | @b | @c
+  1 | 2 | cx
+  rows 1
+>>> edef4e0b s1 PREPARE s FROM 'CALL p(1, @z, ?)'
+  ok 0 Statement prepared
+>>> cee70b47 s1 EXECUTE s USING @c
+# a long(11) charset 63
+  = a
+  1
+  rows 1
+  ok 0
+>>> 393a96b3 s1 SELECT @z, @c
+# @z longlong(21) charset 63 binary
+# @c medium_blob(16777215,31) charset 63 binary
+  = @z | @c
+  2 | cxx
+  rows 1
+>>> f4b70a8c s1 PREPARE s FROM 'CALL p(1, ?, 5)'
+  ok 0 Statement prepared
+>>> 4ffff33c s1 EXECUTE s USING @b
+  error 1414 42000 OUT or INOUT argument 3 for routine test.p is not a variable or NEW pseudo-variable in BEFORE trigger

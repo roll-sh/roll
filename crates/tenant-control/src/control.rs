@@ -18,6 +18,10 @@ pub trait Engine: Send + Sync + 'static {
     fn create<'a>(&'a self, tenant: &'a str, keep: Duration) -> Fut<'a, Result<()>>;
     /// Store `to` as `from` was at a moment. `from` may be in use, here or elsewhere.
     fn branch<'a>(&'a self, from: &'a str, to: &'a str, at: At, keep: Duration) -> Fut<'a, Result<()>>;
+    /// `to` was just made from `from`, and nobody uses it yet: what of the product's own rows goes along.
+    fn inherit(&self, _from: &str, _to: &str) -> Result<()> {
+        Ok(())
+    }
     /// Let database `id` go on this node: its requests end, and what it acknowledged is stored.
     /// Nothing if it isn't open here.
     fn close<'a>(&'a self, id: &'a str) -> Fut<'a, anyhow::Result<()>>;
@@ -230,7 +234,12 @@ impl Control {
         b.parent_at_ms = Some(at_ms.unwrap_or(b.created_ms));
         b.size_bytes = d.size_bytes;
         let (tenant, keep) = (b.tenant.clone(), history(b.history_days));
-        self.make(b, async { self.engine.branch(&d.tenant, &tenant, at_ms.map_or(At::Now, At::Ms), keep).await }).await
+        let id = b.id.clone();
+        let copied = async {
+            self.engine.branch(&d.tenant, &tenant, at_ms.map_or(At::Now, At::Ms), keep).await?;
+            self.engine.inherit(&d.id, &id)
+        };
+        self.make(b, copied).await
     }
 
     /// A new database with what `id` held at `at_ms`. No data is copied.
@@ -337,9 +346,17 @@ impl Control {
             }
         }
         if self.catalog.garbage_due()? {
-            let objects = self.log.collect_garbage().await?;
-            self.catalog.mark("garbage")?;
-            tracing::info!(product = self.product().name, objects, "garbage collected");
+            let began = code_sql::now_ms();
+            let done = self.log.collect_garbage().await;
+            if done.as_ref().map_or(true, |c| !c.held.is_empty()) {
+                self.catalog.garbage_stopped()?;
+            }
+            let c = done?;
+            for why in &c.held {
+                tracing::error!(why, "garbage of roll sqlite or roll mysql stays until someone has looked: docs/databases/garbage.md");
+            }
+            self.catalog.collected(began, c.next_ms, c.held.is_empty())?;
+            tracing::info!(product = self.product().name, objects = c.gone, held = c.held.len(), "garbage collected");
         }
         Ok(())
     }

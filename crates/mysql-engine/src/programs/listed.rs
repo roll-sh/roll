@@ -3,9 +3,9 @@
 use crate::access::privilege::Privileges;
 use crate::api::{Column, Sink};
 use crate::catalog::programs::Kind;
-use crate::catalog::{Event, Made, Relation, Routine, Schedule};
+use crate::catalog::{Event, Made, Relation, Routine, Schedule, keys};
 use crate::error::from_parser;
-use crate::info::type_row;
+use crate::info::{Filling, type_row};
 use crate::names::Name;
 use crate::session::Session;
 use crate::show::string;
@@ -131,7 +131,7 @@ impl Session {
         let mut columns = vec![text_column(title, 64), text_column("sql_mode", 117), text_column(&format!("Create {title}"), 1024)];
         columns[2].flags.set(crate::api::ColumnFlags::NOT_NULL, false);
         columns.extend(collation_columns());
-        let text = if self.rights.sees_body(&r.made.definer) { s(r.create()?) } else { Value::Null };
+        let text = if self.rights.sees_body(&r.schema, &r.made.definer) { s(r.create()?) } else { Value::Null };
         let mut row = vec![s(&r.name), s(&r.made.sql_mode), text];
         row.extend(collations(&r.made));
         self.table(&columns, vec![row], more, sink).await
@@ -228,31 +228,41 @@ impl Session {
     // -- information_schema
 
     /// The rows of TRIGGERS, ROUTINES, PARAMETERS and EVENTS.
-    pub(crate) async fn program_rows(&self, table: &str) -> Result<Vec<Row>> {
-        let mut out = Vec::new();
-        for schema in self.engine.catalog.schemas().await? {
+    pub(crate) async fn program_rows(&self, table: &str, rows: &mut Filling) -> Result<()> {
+        let (catalog, mut out) = (&self.engine.catalog, Vec::new());
+        for schema in catalog.schemas().await? {
+            let name = &*schema.name;
             match table {
                 "TRIGGERS" => {
-                    for r in self.engine.catalog.relations(&schema.name).await? {
-                        let Relation::Table(t) = r else { continue };
-                        if self.rights.sees_trigger(&Name { schema: t.schema.clone(), name: t.name.clone() }) {
+                    let mut all = catalog.each(keys::relations(name))?;
+                    while let Some(r) = all.next(&|t| self.rights.sees_trigger(&Name { schema: name.into(), name: t.into() })).await? {
+                        if let Relation::Table(t) = r {
                             triggers(&t, &mut out);
+                            rows.take(&mut out).await?;
                         }
                     }
                 }
-                "EVENTS" if !self.rights.schema(&schema.name).has(Privileges::EVENT) => {}
-                "EVENTS" => out.extend(self.engine.catalog.events(&schema.name).await?.iter().map(event)),
-                _ => {
-                    for r in self.engine.catalog.routines(&schema.name).await? {
-                        if !self.rights.sees_routine(r.kind() == Kind::Function, &Name { schema: r.schema.clone(), name: r.name.clone() }) {
+                "EVENTS" if !self.rights.schema(name).has(Privileges::EVENT) => {}
+                "EVENTS" => {
+                    let mut all = catalog.each(keys::program(&Kind::Event.name(name, "")))?;
+                    while let Some(e) = all.next(&|_| true).await? {
+                        out.push(event(&e));
+                        rows.take(&mut out).await?;
+                    }
+                }
+                _ => for kind in [Kind::Function, Kind::Procedure] {
+                    let mut all = catalog.each::<Routine>(keys::program(&kind.name(name, "")))?;
+                    while let Some(r) = all.next(&|_| true).await? {
+                        if !self.rights.sees_routine(kind == Kind::Function, &Name { schema: r.schema.clone(), name: r.name.clone() }) {
                             continue;
                         }
-                        if table == "ROUTINES" { out.push(routine(&r, self.rights.sees_body(&r.made.definer))?) } else { params(&r, &mut out)? }
+                        if table == "ROUTINES" { out.push(routine(&r, self.rights.sees_body(&r.schema, &r.made.definer))?) } else { params(&r, &mut out)? }
+                        rows.take(&mut out).await?;
                     }
-                }
+                },
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 

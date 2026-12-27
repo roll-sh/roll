@@ -4,9 +4,10 @@ use budget::{Budget, Hold, Share, Who};
 use crate::control::{self, Order};
 use crate::db::Error;
 use crate::wire::{FRAME, MAX_ROW};
+use crate::worker::READY;
 use crate::{Limits, MARK};
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -77,32 +78,55 @@ struct Room {
     /// What clients sent: bodies, their values, messages that wait, SQL that's stored.
     sent: Share,
     /// Answers, until the client has them. An answer has room before it's made: as much as the first of these says before its
-    /// statement starts, and as much as the next says before it grows beyond that. (The last is as large as an answer can be.)
+    /// statement starts, and as much as the next says before it grows beyond that. The last is as large as an answer can be here,
+    /// and an owner has one of them at a time: two clients that read slowly aren't all that a node has room for.
     answers: [(usize, Share); 3],
     /// Bytes on their way between rolld and workers: pages, and copies of SQL.
     moving: Share,
 }
 
 impl Room {
-    /// The smallest node that it's made for has 256 MB: then one owner's largest answers come one at a time.
     fn of(all: Share) -> Self {
         const KB: usize = 1 << 10;
         const MB: usize = 1 << 20;
-        const LARGEST: usize = MAX_ROW + FRAME;
         let eighth = all.node / 8;
         // (Never more than `all` lets an owner or a database have, and an owner never less than a database.)
         let share = |node: usize, owner: usize, database: usize| {
             let database = database.min(all.database).min(node);
             Share { node, owner: owner.max(database).min(all.owner).min(node), database }
         };
-        let largest = (all.node / 4 / LARGEST).max(2);
-        let each = (largest / 4).clamp(1, 2) * LARGEST;
-        let answers = [(128 * KB, share(eighth, eighth / 4, eighth / 4)), (4 * MB, share(eighth, eighth / 4, eighth / 8)), (LARGEST, Share { node: largest * LARGEST, owner: each, database: each })];
+        // (With 666 MB, on a node of 8 GB, a BLOB of the largest size still fits an answer.)
+        let largest = (all.node / 24).clamp(MB, MAX_ROW + FRAME);
+        let places = all.node / 4 / largest;
+        let middle = (4 * MB).min(largest / 2);
+        let answers = [
+            (128 * KB, share(eighth, eighth / 4, eighth / 4)),
+            (middle, share(eighth, eighth / 4, middle.max(eighth / 8))),
+            (largest, Share { node: places * largest, owner: largest, database: largest }),
+        ];
         let moving = share(eighth, eighth / 4, 16 * MB);
-        let sent = all.node.saturating_sub(3 * eighth + largest * LARGEST).max(eighth);
+        let sent = all.node.saturating_sub(3 * eighth + places * largest).max(eighth);
         // (The largest request, with what is made of it, fits a database.)
         Room { sent: share(sent, sent / 4, 64 * MB), answers, moving }
     }
+
+    /// How many answers may wait for a place of this kind at a time. They keep what they have in the one before it meanwhile, and so
+    /// do those that have their place here already, until they're read. At most half of what those leave is for who waits: the rest
+    /// is for answers that are no larger than that, which never wait for large ones.
+    fn waiting(&self, n: usize) -> usize {
+        let Some(before) = n.checked_sub(1).map(|n| self.answers[n]) else { return 1 };
+        let (size, share) = self.answers[n];
+        let have = share.node / (size - before.0);
+        ((before.1.node / before.0).saturating_sub(have) / 2).max(1)
+    }
+}
+
+/// Room for answers up to a size.
+pub(crate) struct Lane {
+    pub size: usize,
+    pub room: Arc<Budget>,
+    /// Answers that have outgrown the lane before this and wait for a place here: see [`Room::waiting`].
+    pub waiting: Arc<Budget>,
 }
 
 /// The node's workers. Holds nothing while no database is in use.
@@ -110,7 +134,7 @@ pub struct Pool {
     pub(crate) cfg: Config,
     workers: Arc<Budget>,
     memory: Arc<Budget>,
-    pub(crate) answers: [(usize, Arc<Budget>); 3],
+    pub(crate) answers: [Lane; 3],
     pub(crate) moving: Arc<Budget>,
     running: Arc<AtomicUsize>,
     nursery: tokio::sync::Mutex<Kept>,
@@ -140,13 +164,24 @@ impl Pool {
             cfg.workers.node = most;
         }
         let room = Room::of(cfg.memory);
-        let answers = room.answers.map(|(size, share)| (size, Budget::of_parts(share, size)));
+        let mut lane = 0..;
+        let answers = room.answers.map(|(size, share)| {
+            let most = lane.next().map_or(1, |n| room.waiting(n));
+            let half = (most / 2).max(1);
+            Lane { size, room: Budget::of_parts(share, size), waiting: Budget::of_parts(Share { node: most, owner: half, database: half }, 1) }
+        });
+        cfg.limits.answer_bytes = cfg.limits.answer_bytes.min((room.answers[2].0 - FRAME) as u64);
         Arc::new(Pool { workers: Budget::new(cfg.workers), memory: Budget::new(room.sent), answers, moving: Budget::new(room.moving), cfg, running: Arc::default(), nursery: Default::default() })
     }
 
     /// How many workers there can be at a time.
     pub fn most_workers(&self) -> usize {
         self.cfg.workers.node
+    }
+
+    /// What a worker may use here. (Less than was asked for, if this node has no room for that.)
+    pub fn limits(&self) -> &Limits {
+        &self.cfg.limits
     }
 
     /// What counts the bytes that rolld holds of what clients sent. Whoever takes some from them counts it here.
@@ -248,11 +283,25 @@ impl Nursery {
     fn start(cfg: &Config, running: Arc<AtomicUsize>) -> io::Result<Self> {
         let (orders, theirs) = pair(Duration::from_secs(2))?;
         let mut command = Command::new(&cfg.program.path);
-        command.args(&cfg.program.args).env_clear().env(MARK, cfg.limits.format()).stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::null());
+        // (mimalloc, which rolld has, maps its first gigabyte at once, and the system counts it whether it's used or not. What the
+        // worker's own code takes out of that would be bounded by nothing.)
+        command.args(&cfg.program.args).env_clear().env(MARK, cfg.limits.format()).env("MIMALLOC_ARENA_EAGER_COMMIT", "0").stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::null());
         std::os::unix::process::CommandExt::arg0(&mut command, "roll-sqlite-workers");
         let child = command.spawn()?;
+        // (It has the other end of the socket: rolld wouldn't see the nursery end.)
+        drop(command);
         running.fetch_add(1, Ordering::Relaxed);
-        Ok(Nursery { orders, pid: child.id(), child: Some(child), running })
+        let mut nursery = Nursery { orders, pid: child.id(), child: Some(child), running };
+        nursery.orders.set_read_timeout(Some(READY_IN))?;
+        let said = line(&nursery.orders).map_err(|e| io::Error::other(format!("it wasn't ready within {} s ({e})", READY_IN.as_secs())))?;
+        match said.as_str() {
+            READY => Ok(nursery),
+            "" => {
+                let ended = nursery.child.as_mut().map(Child::wait).transpose()?;
+                Err(io::Error::other(format!("it ended before it was ready ({})", ended.map_or_else(String::new, |s| s.to_string()))))
+            }
+            why => Err(io::Error::other(why)),
+        }
     }
 
     fn fork(self: Arc<Self>, id: u64) -> io::Result<Worker> {
@@ -262,6 +311,18 @@ impl Nursery {
         self.running.fetch_add(1, Ordering::Relaxed);
         Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None })
     }
+}
+
+/// How long a nursery may take until it has tried out a worker.
+const READY_IN: Duration = Duration::from_secs(20);
+
+/// A line that the nursery or a worker says, or nothing if it ends.
+fn line(mut from: &UnixStream) -> io::Result<String> {
+    let (mut line, mut byte) = (vec![], [0]);
+    while line.len() < 500 && from.read(&mut byte)? == 1 && byte[0] != b'\n' {
+        line.push(byte[0]);
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
 /// Two ends of a socket; what's sent from the first waits for room for so long.
@@ -308,7 +369,17 @@ impl Worker {
 
     /// End it, now. Nothing it says counts any more.
     pub fn kill(&self) {
-        if !self.dead.swap(true, Ordering::Relaxed) && control::send(&self.nursery.orders, Order::End { id: self.id }, None).is_err() {
+        if self.dead.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // (It says something only if it couldn't begin.)
+        if self.orders.set_nonblocking(true).is_ok()
+            && let Ok(why) = line(&self.orders)
+            && !why.is_empty()
+        {
+            tracing::error!(why, "a worker of SQLite's ended before it began");
+        }
+        if control::send(&self.nursery.orders, Order::End { id: self.id }, None).is_err() {
             // The nursery is gone, or as good as: its workers go with it, this one for certain. (It isn't reaped before it's dropped,
             // so the number is still its own.)
             unsafe { libc::kill(self.nursery.pid as libc::pid_t, libc::SIGKILL) };
@@ -331,21 +402,55 @@ impl Drop for Worker {
 mod tests {
     use super::*;
 
+    const MB: usize = 1 << 20;
+
+    /// What rolld gives nodes of 3 (which is less than they need), 4, 8 and 16 GB.
+    fn nodes() -> impl Iterator<Item = (usize, Room)> {
+        [256, 316, 666, 1024].into_iter().map(|node| {
+            let database = (node / 4).max(128);
+            (node, Room::of(Share { node: node * MB, owner: (node / 2).max(database) * MB, database: database * MB }))
+        })
+    }
+
     #[test]
     fn the_parts_are_the_whole() {
-        const MB: usize = 1 << 20;
-        for node in [256, 316, 666, 1024] {
-            let all = Share { node: node * MB, owner: (node / 2).max(128) * MB, database: (node / 4).max(128) * MB };
-            let r = Room::of(all);
+        for (node, r) in nodes() {
             println!("{node} MB: {r:?}");
             let parts = [r.sent, r.moving, r.answers[0].1, r.answers[1].1, r.answers[2].1];
-            // (Two of the largest answers are a little more than a quarter of the smallest.)
-            assert!(parts.iter().map(|s| s.node).sum::<usize>() <= all.node + MB / 4);
-            for s in parts {
-                assert!(s.database <= s.owner && s.owner <= s.node && s.owner <= all.owner, "{s:?}");
-            }
+            assert!(parts.iter().map(|s| s.node).sum::<usize>() <= node * MB);
+            assert!(parts.iter().all(|s| s.database <= s.owner && s.owner <= s.node));
             // The largest request there is, pages of the largest transaction's piece, and an answer of each size.
             assert!(r.sent.database >= 56 * MB && r.moving.database >= 15 * MB && r.answers.iter().all(|(size, s)| s.database >= *size));
+        }
+    }
+
+    /// Owners who take all that they get, one after the other, leave room for many others: on every node, of each kind of bytes.
+    #[test]
+    fn a_few_owners_never_fill_a_node() {
+        // How many it takes until one that needs so much gets nothing. (Each has as many databases as it takes.)
+        let fill = |b: &Arc<Budget>, held: &mut Vec<Hold>, needs: usize| {
+            let mut owners = 0;
+            while b.take(&Who::new("new", "new"), needs).is_ok() {
+                let (me, mut size) = (format!("{needs}, {owners}"), needs.max(64 * MB / needs * needs));
+                while size >= needs {
+                    match b.take(&Who::new(&me, &format!("{me}, {}", held.len())), size) {
+                        Ok(h) => held.push(h),
+                        Err(_) => size = size / 2 / needs * needs,
+                    }
+                }
+                owners += 1;
+            }
+            owners
+        };
+        for (node, r) in nodes().skip(1) {
+            let sent = Budget::new(r.sent);
+            let mut held = vec![];
+            let requests = [16 * MB, MB, 64 << 10].map(|needs| fill(&sent, &mut held, needs));
+            let answers = r.answers.map(|(size, share)| fill(&Budget::of_parts(share, size), &mut vec![], size));
+            let waiting = [1, 2].map(|n| r.waiting(n));
+            println!("{node} MB: {waiting:?} may wait for larger room; owners until one more is refused: requests of 16 MB, then 1 MB, then 64 KB: {requests:?}; answers up to {} KB, {} MB, {} MB: {answers:?}", r.answers[0].0 >> 10, r.answers[1].0 >> 20, r.answers[2].0 >> 20);
+            assert!(requests[0] >= 1 && requests[1] >= 5 && requests[2] >= 100, "{node} MB: {requests:?}");
+            assert!(answers[0] >= 50 && answers[1] >= 5 && answers[2] >= 6, "{node} MB: {answers:?}");
         }
     }
 }

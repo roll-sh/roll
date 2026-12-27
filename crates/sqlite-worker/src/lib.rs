@@ -30,7 +30,7 @@ pub use codes::{code_name, primary_code_name};
 pub use db::{Answer, Awake, Conn, Db, Error, Event, Rewrite, Told, Used};
 #[cfg(unix)]
 pub use process::{Config, Pool, Program};
-pub use wire::{Bounds, Column, Description, Done, PAGE, Ran, SqlError, State, Statement, Value, Version, columns_size, row_size};
+pub use wire::{Bounds, Column, Counts, Description, Done, PAGE, Ran, SqlError, State, Statement, Value, Version, columns_size, row_size};
 #[cfg(unix)]
 pub use worker::{Probe, is_worker, worker_main, worker_main_with};
 
@@ -62,6 +62,9 @@ pub struct Limits {
     pub transaction_bytes: u64,
     /// The longest text or BLOB.
     pub value_bytes: u64,
+    /// The largest answer that is gathered before it's told, and the largest row, as JSON. ([`Pool::new`] makes it less on a small
+    /// node.)
+    pub answer_bytes: u64,
     /// The longest statement.
     pub sql_bytes: u64,
     /// The largest database.
@@ -80,6 +83,7 @@ impl Default for Limits {
             stage_bytes: 8 << 20,
             transaction_bytes: 4 << 30,
             value_bytes: 16 << 20,
+            answer_bytes: wire::MAX_ROW as u64,
             sql_bytes: 4 << 20,
             max_pages: store::MAX_PAGES,
             lock_wait_ms: 5000,
@@ -100,13 +104,13 @@ impl Limits {
 
     fn format(&self) -> String {
         let l = self;
-        [l.connections as u64, l.heap_bytes, l.cache_bytes, l.connection_cache_bytes, l.stage_bytes, l.transaction_bytes, l.value_bytes, l.sql_bytes, l.max_pages as u64, l.lock_wait_ms].map(|n| n.to_string()).join(",")
+        [l.connections as u64, l.heap_bytes, l.cache_bytes, l.connection_cache_bytes, l.stage_bytes, l.transaction_bytes, l.value_bytes, l.answer_bytes, l.sql_bytes, l.max_pages as u64, l.lock_wait_ms].map(|n| n.to_string()).join(",")
     }
 
     fn parse(s: &str) -> Option<Self> {
         let n: Vec<u64> = s.split(',').map(|n| n.parse().ok()).collect::<Option<_>>()?;
-        let [connections, heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, transaction_bytes, value_bytes, sql_bytes, max_pages, lock_wait_ms] = n[..] else { return None };
-        Some(Limits { connections: connections.try_into().ok()?, heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, transaction_bytes, value_bytes, sql_bytes, max_pages: max_pages.try_into().ok()?, lock_wait_ms })
+        let [connections, heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, transaction_bytes, value_bytes, answer_bytes, sql_bytes, max_pages, lock_wait_ms] = n[..] else { return None };
+        Some(Limits { connections: connections.try_into().ok()?, heap_bytes, cache_bytes, connection_cache_bytes, stage_bytes, transaction_bytes, value_bytes, answer_bytes, sql_bytes, max_pages: max_pages.try_into().ok()?, lock_wait_ms })
     }
 }
 

@@ -67,6 +67,9 @@ async fn a_killed_rolld_has_everything_it_acknowledged() {
     assert!(d["url"].as_str().unwrap().ends_with(rolld.data.rsplit(':').next().unwrap()), "{d}: the address it's at");
     rolld.sql(token, "CREATE TABLE t (a)").await;
     rolld.sql(token, "INSERT INTO t VALUES (1), (2)").await;
+    // (All the memory that a worker is promised, in this program: what its allocator reserves counts too, on Linux.)
+    let sort = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT sum(length(b)) FROM (SELECT randomblob(1000000) AS b FROM s ORDER BY b)";
+    assert_eq!(rolld.sql(token, sort).await, json!([[60_000_000]]));
     let (status, m) = rolld.api(Method::POST, ADMIN, "/v1/mysql/databases", json!({ "name": "shop" })).await;
     assert!(status == StatusCode::CREATED && m["user"]["password"].as_str().unwrap().starts_with("rlmy_"), "{m}");
     let mut client = mysql_async::Conn::from_url(m["user"]["url"].as_str().unwrap()).await.unwrap();

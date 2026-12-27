@@ -270,6 +270,12 @@ async fn locked_tables_and_names_are_waited_for() {
     assert_eq!(a.run("SELECT * FROM u").await, "1100 Table 'u' was not locked with LOCK TABLES");
     assert_eq!(b.run("SET lock_wait_timeout = 1; SELECT * FROM t; INSERT INTO t VALUES (1)").await, "ok 0\n1205 Lock wait timeout exceeded; try restarting transaction");
     a.run("UNLOCK TABLES").await;
+    // A backup's lock lets rows change, and no definition.
+    assert_eq!(a.run("LOCK INSTANCE FOR BACKUP; LOCK TABLES t READ; UNLOCK TABLES").await, "ok 0\nok 0\nok 0");
+    assert_eq!(b.run("SET lock_wait_timeout = 1; INSERT INTO t VALUES (77); DELETE FROM t WHERE id = 77").await, "ok 0\nok 1\nok 1");
+    assert!(b.run("CREATE TABLE late (a INT)").await.starts_with("1205 "));
+    assert_eq!(a.run("UNLOCK INSTANCE").await, "ok 0");
+    assert_eq!(b.run("CREATE TABLE late (a INT); DROP TABLE late").await, "ok 0\nok 0");
     assert_eq!(b.run("INSERT INTO t VALUES (1)").await, "ok 1");
 
     assert_eq!(a.run("SELECT GET_LOCK('x', 0), GET_LOCK('X', 0)").await, "1|1");
@@ -320,6 +326,50 @@ async fn a_statement_that_needs_too_much_fails_alone() {
     assert!(c.run(&format!("{rows} SELECT x.n FROM r x, r y WHERE x.n < 100 ORDER BY y.n, x.n")).await.starts_with("1114 "));
     assert_eq!(s.work.used(), (0, 0));
     assert_eq!(c.run(&format!("{rows} SELECT COUNT(*) FROM r")).await, "3000");
+}
+
+/// What functions make counts as their statement's memory, wherever it is evaluated, and goes with it. A
+/// call that takes long ends with its statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_take_from_their_statement() {
+    let s = Server::with(|o| o.statement_most = 8 << 20).await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, j JSON); INSERT INTO t VALUES (1, JSON_ARRAY(1, 2)), (2, JSON_ARRAY(3))").await;
+    let list = |one: &str, n: usize| format!("CONCAT('[', REPEAT('{one},', {n}), '{one}]')");
+    let numbers = list("1", 1_000_000);
+    for sql in [
+        format!("SELECT JSON_LENGTH({numbers})"),
+        format!("SELECT id FROM t WHERE JSON_LENGTH({}) > 0", list("1", 1_000_000).replace("1000000", "id * 1000000")),
+        // Not NULL ON ERROR: it isn't the value that is wrong.
+        format!("SELECT JSON_VALUE({numbers}, '$[0]')"),
+        "SELECT REPEAT('a', 3000000), REPEAT('b', 3000000), REPEAT('c', 3000000)".into(),
+        "SELECT REPEAT(id, 3000000), REPEAT(id + 1, 3000000), REPEAT(id + 2, 3000000) FROM t".into(),
+        "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 900) SELECT SUM(JSON_LENGTH(a)) FROM (SELECT JSON_ARRAYAGG(n) OVER (ORDER BY n) AS a FROM r) x".into(),
+    ] {
+        let said = c.run(&sql).await;
+        assert!(said.starts_with("1041 "), "{sql}: {}", &said[..said.len().min(200)]);
+        assert_eq!(s.work.used(), (0, 0), "{sql}");
+    }
+    // One after the other they fit, and so do parts of one value.
+    assert_eq!(c.run("SELECT LENGTH(REPEAT(id, 3000000)), LENGTH(REPEAT(id + 1, 3000000)), LENGTH(REPEAT(id + 2, 3000000)) FROM t").await, "3000000|3000000|3000000\n3000000|3000000|3000000");
+
+    let objects = |k: &str| list(&format!("{{\"{k}\":1}}"), 15_000);
+    for sql in [
+        format!("SELECT JSON_OVERLAPS({}, {})", objects("a"), objects("b")),
+        // (Each is the last one there.)
+        format!("SELECT COUNT(*) FROM t WHERE JSON_CONTAINS(REPLACE({}, '1}}]', '1}},{{\"b\":1}}]'), {}) + id > 5", objects("a"), objects("b")),
+        "SELECT REPEAT('a', 1000000) LIKE CONCAT('%', REPEAT('a', 30000), '_b%')".into(),
+    ] {
+        let (mut c, asked) = (s.connect(Some("test")).await, sql.clone());
+        let killer = c.0.killer();
+        let running = tokio::spawn(async move { c.run(&asked).await });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!running.is_finished(), "{sql} is over too soon to say anything");
+        let began = std::time::Instant::now();
+        killer.kill_query();
+        assert!(running.await.unwrap().starts_with("1317 "), "{sql}");
+        assert!(began.elapsed().as_secs() < 2, "{sql} went on for {:?}", began.elapsed());
+    }
 }
 
 /// What a dump does: everybody waits while it begins its transaction, and it reads what was there then.
@@ -574,6 +624,67 @@ async fn a_forgotten_transaction_lets_its_database_and_others_go() {
     assert_eq!(a.run("SELECT * FROM t").await, "1|NULL");
 }
 
+/// As the server answers them: `1` beside a column of years is 2001, in most places and not in all.
+#[tokio::test]
+async fn a_constant_beside_a_column_of_years_is_a_year() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (y YEAR, i INT, KEY (y)); INSERT INTO t VALUES (0, 0), (1999, 10), (2001, 1), (2002, 2), (2069, 69)").await;
+    for (which, years) in [
+        ("y = 1", "2001"),
+        ("2 <= y", "2002,2069"),
+        ("y > '1.4'", "2002,2069"),
+        ("y = 0.5", "2001"),
+        ("y = 1.9e0", "2001"),
+        ("y > 100", "1999,2001,2002,2069"),
+        ("y = 0", "0000"),
+        ("y <= '0'", "0000,1999"),
+        ("y = i", "0000"),
+        ("y = CAST('1' AS CHAR)", "2001"),
+        ("y BETWEEN y AND 1", "0000,1999,2001"),
+        ("y BETWEEN i AND 3", "0000,1999,2001,2002"),
+        ("i BETWEEN 1 AND y", "1999,2001,2002,2069"),
+        ("(y, i) = (1, 1)", "2001"),
+        ("(y, i) IN ((1, 1), (2, 2))", "-"),
+        ("y IN (1)", "2001"),
+        ("y IN (1, 2)", "-"),
+        ("y IN ('1', '2', NULL)", "2001,2002"),
+        ("y IN (1.4, 1.5)", "2001,2002"),
+        ("NULLIF(y, 1) IS NULL", "2001"),
+        ("i = 1 AND 0.5 = ANY (SELECT y FROM t)", "2001"),
+        ("CASE y WHEN 1 THEN 1 END", "-"),
+    ] {
+        let got = c.run(&format!("SELECT COALESCE(GROUP_CONCAT(y ORDER BY y), '-') FROM t WHERE {which}")).await;
+        assert_eq!(got, years, "{which}");
+    }
+    assert_eq!(c.run("PREPARE p FROM 'SELECT y FROM t WHERE y = ?'; SET @a = 1; EXECUTE p USING @a").await.lines().last(), Some("2001"));
+}
+
+/// What is computed with a quotient has the digits it doesn't show; a row that is kept hasn't.
+#[tokio::test]
+async fn a_quotient_keeps_its_digits_until_it_is_stored() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT); INSERT INTO t VALUES (1)").await;
+    for (e, value) in [
+        ("6 * CASE WHEN id = 2 THEN 1 ELSE id / 0.75 END", "8.0000"),
+        ("6 * IFNULL(id / 0.75, 1)", "8.0000"),
+        ("6 * MAX(id / 0.75)", "8.0000"),
+        ("6 * (SELECT id / 0.75)", "8.0000"),
+        ("6 * ROUND(id / 0.75, 9)", "7.9998"),
+        ("6 * MAX(id / 0.75) OVER ()", "7.9998"),
+        ("(SELECT 6 * v FROM (SELECT id / 0.75 v FROM t) d)", "8.0000"),
+        ("(SELECT 6 * v FROM (SELECT DISTINCT id / 0.75 v FROM t) d)", "7.9998"),
+        ("(SELECT 6 * v FROM (SELECT id / 0.75 v FROM t UNION ALL SELECT 1) d LIMIT 1)", "7.9998"),
+    ] {
+        assert_eq!(c.run(&format!("SELECT {e} FROM t")).await, value, "{e}");
+    }
+    // Only a query's own results are: a table's columns that UPDATE reads stay as they are.
+    c.run("CREATE TABLE p (id INT, price DECIMAL(10,2), n INT); INSERT INTO p VALUES (1, 1.50, 0); UPDATE p SET n = 1").await;
+    assert_eq!(c.run("SELECT price, n FROM p").await, "1.50|1");
+}
+
+
 /// The newest rows of a join and the ends of an index are read, and no more than that.
 #[tokio::test]
 async fn a_few_rows_in_order_are_read_without_the_others() {
@@ -618,4 +729,217 @@ async fn the_index_that_finds_fewer_rows_is_taken() {
     assert_eq!(key(&mut c, "flag = 1 AND ref = 77").await, "ref");
     c.run("ALTER TABLE t ADD KEY (day)").await;
     assert_eq!(key(&mut c, "flag = 1 AND day = 7 AND ref = 7").await, "day");
+}
+
+/// Rows of other tables aren't made when a query says which it wants: the same rows as without that.
+#[tokio::test]
+async fn a_question_about_one_table_has_the_same_answer_as_about_all() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE DATABASE other; CREATE TABLE a (id INT PRIMARY KEY, b INT, KEY (b)); CREATE TABLE B (id INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES a (id)); CREATE TABLE other.a (x INT PRIMARY KEY); CREATE VIEW v AS SELECT id AS i FROM a; CREATE TABLE one (n INT); INSERT INTO one VALUES (1); CREATE VIEW all_columns AS SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA IN ('test', 'other')").await;
+    let mut asked = 0;
+    for (q, rows) in [
+        ("SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'a'", 2),
+        ("SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS c WHERE c.table_name IN ('a', 'A', 'v') AND DATABASE() = TABLE_SCHEMA", 3),
+        ("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'INFORMATION_SCHEMA' AND TABLE_NAME = 'tables'", 1),
+        ("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'other' OR TABLE_NAME = 'B'", 2),
+        ("SELECT t.TABLE_NAME, c.COLUMN_NAME FROM information_schema.TABLES t LEFT JOIN information_schema.COLUMNS c ON c.TABLE_NAME = t.TABLE_NAME AND c.TABLE_SCHEMA = 'other' WHERE t.TABLE_SCHEMA = 'test'", 5),
+        ("SELECT t.TABLE_NAME FROM information_schema.TABLES t LEFT JOIN information_schema.COLUMNS c ON c.TABLE_NAME = t.TABLE_NAME WHERE t.TABLE_SCHEMA = 'other' AND c.TABLE_SCHEMA IS NULL", 0),
+        ("SELECT a.INDEX_NAME, b.INDEX_NAME AS other FROM information_schema.STATISTICS a JOIN information_schema.STATISTICS b ON a.TABLE_NAME = b.TABLE_NAME WHERE a.TABLE_SCHEMA = 'test' AND b.TABLE_SCHEMA = 'other'", 2),
+        ("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND EXISTS (SELECT 1 FROM information_schema.TABLES x WHERE x.TABLE_SCHEMA = 'other' AND x.TABLE_NAME = TABLES.TABLE_NAME)", 1),
+        ("SELECT TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'B' UNION SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_NAME = 'one'", 2),
+    ] {
+        let sorted = |text: String| {
+            let mut l: Vec<String> = text.lines().map(str::to_string).collect();
+            l.sort();
+            l
+        };
+        let is = sorted(c.run(q).await);
+        // A table that isn't information_schema's: then nothing is left out beforehand.
+        assert_eq!(is, sorted(c.run(&format!("SELECT q.* FROM ({q}) q JOIN one")).await), "{q}");
+        assert_eq!(is.len(), rows, "{q}: {is:?}");
+        asked += 1;
+    }
+    assert_eq!(asked, 9);
+    assert_eq!(c.run("SELECT x.c, COUNT(y.COLUMN_NAME) FROM all_columns x JOIN information_schema.COLUMNS y ON y.COLUMN_NAME = x.c WHERE x.t = 'v' AND y.TABLE_SCHEMA = 'test' GROUP BY x.c").await, "i|1");
+}
+
+/// What 8.4.13 answers: an aggregate of an outer query's columns alone is that query's.
+#[tokio::test]
+async fn aggregates_belong_to_the_query_of_their_columns() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE o (id INT PRIMARY KEY, a INT, g INT); CREATE TABLE i (id INT PRIMARY KEY, b INT); INSERT INTO o VALUES (1,10,1),(2,20,1),(3,30,2),(4,NULL,2); INSERT INTO i VALUES (1,1),(2,2)").await;
+    for (q, is) in [
+        ("SELECT (SELECT SUM(o.a)) FROM o", "60"),
+        ("SELECT (SELECT SUM(o.a) FROM i LIMIT 1) FROM o", "60"),
+        ("SELECT g, (SELECT SUM(o.a) FROM i LIMIT 1) s FROM o GROUP BY g", "1|30\n2|30"),
+        ("SELECT g, (SELECT MAX(o.a) + COUNT(*) FROM i) s FROM o GROUP BY g", "1|22\n2|32"),
+        ("SELECT id FROM o WHERE a IN (SELECT MIN(o.a) FROM i)", "1\n2\n3"),
+        ("SELECT id FROM o WHERE EXISTS (SELECT 1 FROM i HAVING MAX(o.a) > 15)", "2\n3"),
+        ("SELECT g FROM o GROUP BY g HAVING (SELECT SUM(o.a) FROM i LIMIT 1) > 25", "1\n2"),
+        ("SELECT (SELECT (SELECT SUM(o.a) FROM i LIMIT 1) FROM i LIMIT 1) FROM o", "60"),
+        ("SELECT (SELECT GROUP_CONCAT(o.id ORDER BY o.id DESC)) FROM o", "4,3,2,1"),
+        ("SELECT (SELECT i.b FROM i WHERE i.id = COUNT(o.g) - 2) x FROM o", "2"),
+        ("SELECT (SELECT SUM(o.a) + o.g) FROM o GROUP BY o.g", "31\n32"),
+        ("SELECT o.id FROM o JOIN i ON i.id = (SELECT MIN(o.id))", "1\n2"),
+    ] {
+        assert_eq!(c.run(q).await, is, "{q}");
+    }
+    assert!(c.run("SELECT id, (SELECT SUM(o.a)) FROM o").await.starts_with("1140 "));
+    assert!(c.run("SELECT o.id FROM o ORDER BY (SELECT SUM(o.a))").await.starts_with("3029 "));
+}
+
+/// What 8.4.13 answers. MariaDB's JDBC driver joins `@@sql_mode` and a literal whatever collation it speaks.
+#[tokio::test]
+async fn variables_and_literals_join_in_every_collation() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (d VARCHAR(9)); INSERT INTO t VALUES ('abc'),('É')").await;
+    for collation in ["utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8mb4_0900_ai_ci"] {
+        for (q, is) in [
+            (&*format!("SET NAMES utf8mb4 COLLATE {collation}"), "ok 0"),
+            ("SET sql_mode = ''", "ok 0"),
+            ("SET autocommit = 1, sql_mode = CONCAT(@@sql_mode, ',STRICT_TRANS_TABLES')", "ok 0"),
+            ("SELECT @@sql_mode, @@sql_mode = 'strict_trans_tables'", "STRICT_TRANS_TABLES|1"),
+            ("SELECT COLLATION(@@sql_mode), COERCIBILITY(@@version), COERCIBILITY(@@autocommit), COERCIBILITY(UUID())", "utf8mb3_general_ci|3|5|4"),
+            ("SELECT d FROM t UNION SELECT 'x' ORDER BY 1", "abc\nÉ\nx"),
+        ] {
+            assert_eq!(c.run(q).await, is, "{q} in {collation}");
+        }
+    }
+    let made = c.run("CREATE TABLE m AS SELECT CONCAT('a', 1) a, 'x' b, IFNULL('a', 'b') c, 1 / 2 d; SHOW CREATE TABLE m").await;
+    for line in ["`a` varchar(3) DEFAULT NULL", "`b` varchar(1) NOT NULL DEFAULT ''", "`c` varchar(1) NOT NULL DEFAULT ''", "`d` decimal(5,4) DEFAULT NULL"] {
+        assert!(made.contains(line), "{line} in {made}");
+    }
+}
+
+/// What 8.4.13 answers: an index of expressions is found where a query says them, and nobody sees its columns.
+#[tokio::test]
+async fn indexes_of_expressions_are_used_and_seen_as_written() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE f (id INT PRIMARY KEY, a INT, b VARCHAR(20), d DATETIME, j JSON, KEY f1 ((a + 1)), UNIQUE f2 ((lower(b))), KEY f3 (a, (a * 2) DESC), KEY f4 ((DATE(d))), KEY f5 ((CAST(j->>'$.k' AS CHAR(9)))))").await;
+    assert_eq!(
+        c.run("SHOW CREATE TABLE f").await,
+        "f|CREATE TABLE `f` (\n  `id` int NOT NULL,\n  `a` int DEFAULT NULL,\n  `b` varchar(20) DEFAULT NULL,\n  `d` datetime DEFAULT NULL,\n  `j` json DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `f2` ((lower(`b`))),\n  KEY `f1` (((`a` + 1))),\n  KEY `f3` (`a`,((`a` * 2)) DESC),\n  KEY `f4` ((cast(`d` as date))),\n  KEY `f5` ((cast(json_unquote(json_extract(`j`,_utf8mb4'$.k')) as char(9) charset utf8mb4)))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+    );
+    assert_eq!(c.run("INSERT INTO f VALUES (1, 5, 'Ab', '2024-05-05 10:00', '{\"k\": \"x\"}'), (2, 7, 'q', '2024-06-05 10:00', NULL), (3, NULL, NULL, NULL, NULL)").await, "ok 3");
+    for n in 4..200 {
+        c.run(&format!("INSERT INTO f (id, a, b) VALUES ({n}, {n}, 'r{n}')")).await;
+    }
+    for (q, is) in [
+        ("SELECT * FROM f WHERE id = 1", "1|5|Ab|2024-05-05 10:00:00|{\"k\": \"x\"}"),
+        ("SELECT id FROM f WHERE a + 1 = 6 ORDER BY id", "1\n5"),
+        ("SELECT id FROM f WHERE lower(b) = 'ab'", "1"),
+        ("SELECT id FROM f WHERE DATE(d) BETWEEN '2024-06-01' AND '2024-06-30'", "2"),
+        ("SELECT id FROM f WHERE CAST(j->>'$.k' AS CHAR(9)) = 'x'", "1"),
+        ("SELECT a + 1 FROM f WHERE a + 1 > 198 ORDER BY a + 1 DESC", "200\n199"),
+        ("SELECT x.id FROM f x JOIN f y ON x.a + 1 = y.id WHERE y.id = 8 ORDER BY 1", "2\n7"),
+        ("INSERT INTO f (id, b) VALUES (900, 'AB')", "1062 Duplicate entry 'ab' for key 'f.f2'"),
+        ("UPDATE f SET a = 9000 WHERE a + 1 = 6", "ok 2"),
+        ("SELECT COUNT(*) FROM f WHERE a + 1 = 9001", "2"),
+        ("DELETE FROM f WHERE a + 1 = 9001 AND id > 1", "ok 1"),
+        ("SELECT COLUMN_NAME, EXPRESSION, INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_NAME = 'f' AND INDEX_NAME = 'f3'", "a|NULL|f3\nNULL|(`a` * 2)|f3"),
+        ("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_NAME = 'f'", "5"),
+        ("ALTER TABLE f DROP COLUMN a", "3837 Column 'a' has a functional index dependency and cannot be dropped or renamed."),
+        ("ALTER TABLE f CHANGE a aa INT", "3837 Column 'a' has a functional index dependency and cannot be dropped or renamed."),
+        ("ALTER TABLE f ADD KEY ((a))", "3762 Functional index on a column is not supported. Consider using a regular index instead."),
+        ("ALTER TABLE f ADD PRIMARY KEY ((a + 1))", "1068 Multiple primary key defined"),
+        ("ALTER TABLE f ADD KEY ((rand()))", "3758 Expression of functional index 'functional_index' contains a disallowed function."),
+        ("ALTER TABLE f ADD KEY ((j->'$.k'))", "3753 Cannot create a functional index on a function that returns a JSON or GEOMETRY value."),
+        ("ALTER TABLE f ADD KEY ((j->>'$.k'))", "3757 Cannot create a functional index on an expression that returns a BLOB or TEXT. Please consider using CAST."),
+        ("ALTER TABLE f ADD KEY ((zz + 1))", "1054 Unknown column 'zz' in 'functional index'"),
+        ("ALTER TABLE f ADD COLUMN g INT AS (rand())", "3763 Expression of generated column 'g' contains a disallowed function: rand."),
+        ("ALTER TABLE f ADD CHECK (a > rand())", "3814 An expression of a check constraint 'f_chk_1' contains disallowed function: rand."),
+        ("ALTER TABLE f MODIFY a BIGINT", "ok 198"),
+        ("SELECT id FROM f WHERE a + 1 = 9001", "1"),
+        ("ALTER TABLE f ADD e INT DEFAULT 4, ADD KEY ((e + a), id)", "ok 0"),
+        ("SELECT id FROM f WHERE e + a = 11 ORDER BY id", "2\n7"),
+        ("SELECT e, id FROM f WHERE id = 2", "4|2"),
+        ("ALTER TABLE f DROP KEY f1, DROP KEY f3, DROP KEY functional_index, DROP COLUMN a", "ok 0"),
+        ("SELECT * FROM f WHERE id = 2", "2|q|2024-06-05 10:00:00|NULL|4"),
+    ] {
+        assert_eq!(c.run(q).await, is, "{q}");
+    }
+    c.run("CREATE TABLE g LIKE f").await;
+    assert!(c.run("SHOW CREATE TABLE g").await.contains("UNIQUE KEY `f2` ((lower(`b`)))"));
+    // By the index: the key is in the plan.
+    for (q, key) in [("lower(b) = 'r50'", "f2"), ("DATE(d) = '2024-05-05'", "f4"), ("CAST(j->>'$.k' AS CHAR(9)) = 'x'", "f5")] {
+        let plan = c.run(&format!("EXPLAIN SELECT * FROM f FORCE INDEX ({key}) WHERE {q}")).await;
+        assert!(plan.contains(&format!("|{key}|")) && plan.contains("const"), "{q}: {plan}");
+    }
+}
+
+/// What 8.4.13 answers.
+#[tokio::test]
+async fn texts_that_do_not_mix_are_refused() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE m (n INT, l VARCHAR(9) CHARACTER SET latin1, u VARCHAR(9), g VARCHAR(9) COLLATE utf8mb4_general_ci); INSERT INTO m VALUES (1, 'a', 'b', 'c')").await;
+    let latin = "Illegal mix of collations (latin1_swedish_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,COERCIBLE) for operation";
+    for (q, is) in [
+        ("SELECT CASE WHEN n THEN l ELSE 'abc' END FROM m", "a".to_string()),
+        ("SELECT CASE WHEN n THEN l ELSE 'é' END FROM m", "a".into()),
+        ("SELECT CASE WHEN n THEN l ELSE '漢' END FROM m", format!("1267 {latin} 'case'")),
+        ("SELECT l = '漢' FROM m", format!("1267 {latin} '='")),
+        ("SELECT l = CONCAT(n, 'x') FROM m", "0".into()),
+        ("SELECT CONCAT(u, g) x FROM m UNION SELECT 1", "1271 Illegal mix of collations for operation 'UNION'".into()),
+        ("SELECT COUNT(*) FROM m ORDER BY u", "1".into()),
+        ("SELECT COUNT(*) FROM m ORDER BY zz", "1054 Unknown column 'zz' in 'order clause'".into()),
+    ] {
+        assert_eq!(c.run(q).await, is, "{q}");
+    }
+}
+
+/// A long list is looked up: with NULL in it, with texts of a collation, and with values that aren't alike.
+#[tokio::test]
+async fn long_lists_find_what_short_ones_do() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE l (id INT PRIMARY KEY, n INT, s VARCHAR(9), d DATE); INSERT INTO l VALUES (1, 5, 'Ab', '2024-01-02'), (2, 6, 'x', '2024-01-03'), (3, NULL, NULL, NULL), (4, 70, 'y', '2024-02-01')").await;
+    let many = (100..120).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+    for (on, is) in [
+        (format!("n IN (5, {many})"), "1"),
+        (format!("n IN (5, NULL, {many})"), "1"),
+        (format!("n NOT IN (5, {many})"), "2\n4"),
+        (format!("n NOT IN (5, NULL, {many})"), ""),
+        (format!("n IN ('5', 6.0, {many})"), "1\n2"),
+        (format!("s IN ('ab', 'X', '{}')", many.replace(", ", "', '")), "1\n2"),
+        (format!("d IN ('2024-01-03', '2024-02-01', '{}')", (10..28).map(|d| format!("2023-01-{d}")).collect::<Vec<_>>().join("', '")), "2\n4"),
+        (format!("n + 1 IN (6, {many})"), "1"),
+    ] {
+        assert_eq!(c.run(&format!("SELECT id FROM l WHERE {on} ORDER BY id")).await, is, "{on}");
+    }
+}
+
+/// Many rows in many partitions, and many in one: what doesn't fit in memory is on disk.
+#[tokio::test]
+async fn windows_over_more_rows_than_fit_in_memory() {
+    let s = Server::with(|o| o.statement_memory = 64 << 10).await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE w (id INT PRIMARY KEY, g INT, v INT)").await;
+    c.run("INSERT INTO w WITH RECURSIVE r AS (SELECT 1 n UNION ALL SELECT n + 1 FROM r WHERE n < 900) SELECT n, n % 7, 1000 - n FROM r").await;
+    c.run("INSERT INTO w SELECT id + 900, g, v FROM w; INSERT INTO w SELECT id + 1800, g, v FROM w").await;
+    for (q, is) in [
+        ("SELECT SUM(r), MAX(r), SUM(s) FROM (SELECT ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) r, SUM(1) OVER (PARTITION BY g ORDER BY id) s FROM w) q", "927528|516|927528"),
+        ("SELECT id, r, l FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY v DESC, id DESC) r, LAG(id) OVER (ORDER BY id) l FROM w) q WHERE r < 4 ORDER BY r", "2701|1|2700\n1801|2|1800\n901|3|900"),
+    ] {
+        assert_eq!(c.run(q).await, is, "{q}");
+    }
+}
+
+/// `max_execution_time` ends a SELECT, wherever it is at work, and nothing else.
+#[tokio::test]
+async fn a_query_ends_when_its_time_is_over() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t WITH RECURSIVE q AS (SELECT 1 n UNION ALL SELECT n + 1 FROM q WHERE n < 900) SELECT n FROM q").await;
+    let late = "3024 Query execution was interrupted, maximum statement execution time exceeded";
+    let long = "SELECT COUNT(*) FROM t a, t b, t c WHERE a.id + b.id + c.id = 1";
+    let began = std::time::Instant::now();
+    assert_eq!(c.run(&format!("SET max_execution_time = 50; {long}")).await, format!("ok 0\n{late}"));
+    assert_eq!(c.run(&format!("SET max_execution_time = 0; {}", long.replace("SELECT", "SELECT /*+ MAX_EXECUTION_TIME(50) */"))).await, format!("ok 0\n{late}"));
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(c.run("SET max_execution_time = 50; DO SLEEP(0.2); SELECT 1").await, "ok 0\nok 0\n1");
 }

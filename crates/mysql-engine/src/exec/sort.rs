@@ -5,7 +5,7 @@ use super::spill::{Run, RunReader, Writer};
 use super::work::{Budget, Charge, row_size};
 use crate::plan::Order;
 use mysql_types::compare::order;
-use mysql_types::{Result, Row, Value};
+use mysql_types::{Error, Result, Row, Value};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -18,6 +18,20 @@ pub fn compare(a: &[Value], b: &[Value], by: &[Order]) -> Ordering {
         if o.desc { c.reverse() } else { c }
     });
     each.find(|c| c.is_ne()).unwrap_or(Ordering::Equal)
+}
+
+/// Many are sorted where they hold up nobody.
+async fn sorted<T: Send + 'static>(mut rows: Vec<T>, by: &[Order], compare: fn(&T, &T, &[Order]) -> Ordering) -> Result<Vec<T>> {
+    if rows.len() <= 8 * BATCH {
+        rows.sort_by(|a, b| compare(a, b, by));
+        return Ok(rows);
+    }
+    let by = by.to_vec();
+    let sort = move || {
+        rows.sort_by(|a, b| compare(a, b, &by));
+        rows
+    };
+    tokio::task::spawn_blocking(sort).await.map_err(|e| Error::new(1105, format!("Unknown error: a sort broke off: {e}")))
 }
 
 pub struct Sorter {
@@ -39,10 +53,10 @@ impl Sorter {
         self.rows.push((key, row));
         // Twice what is wanted and some: sorting then costs a few comparisons for each row.
         if self.rows.len() > self.keep.saturating_mul(2).saturating_add(4 * BATCH) {
-            self.cut(by);
+            self.cut(by).await?;
         }
         if self.charge.is_full() {
-            self.cut(by);
+            self.cut(by).await?;
             if self.charge.is_full() {
                 self.write_run().await?;
                 if self.runs.len() == RUNS {
@@ -59,12 +73,13 @@ impl Sorter {
     }
 
     /// In order, and no more than are wanted. Equal ones stay as they came.
-    fn cut(&mut self, by: &[Order]) {
-        self.rows.sort_by(|(a, _), (b, _)| compare(a, b, by));
+    async fn cut(&mut self, by: &[Order]) -> Result<()> {
+        self.rows = sorted(std::mem::take(&mut self.rows), by, |(a, _), (b, _), by| compare(a, b, by)).await?;
         let over = self.rows.len().min(self.keep);
         for (k, r) in self.rows.drain(over..) {
             self.charge.give(row_size(&k) + row_size(&r));
         }
+        Ok(())
     }
 
     async fn write_run(&mut self) -> Result<()> {
@@ -78,7 +93,7 @@ impl Sorter {
     }
 
     pub async fn finish(mut self, by: &[Order]) -> Result<Sorted> {
-        self.cut(by);
+        self.cut(by).await?;
         if self.runs.is_empty() {
             return Ok(Sorted::Here(self.rows.into_iter(), self.charge));
         }
@@ -95,16 +110,21 @@ pub enum Sorted {
 
 impl Sorted {
     pub async fn batch(&mut self, by: &[Order]) -> Result<Option<Vec<Row>>> {
+        Ok(self.pairs(by).await?.map(|rows| rows.into_iter().map(|(_, r)| r).collect()))
+    }
+
+    /// The next rows with their keys.
+    pub async fn pairs(&mut self, by: &[Order]) -> Result<Option<Vec<(Row, Row)>>> {
         let mut out = Vec::new();
         match self {
-            Sorted::Here(rows, _) => out.extend(rows.by_ref().take(BATCH).map(|(_, r)| r)),
+            Sorted::Here(rows, _) => out.extend(rows.by_ref().take(BATCH)),
             Sorted::Merge(m, left) => {
                 let mut bytes = 0;
                 while out.len() < BATCH && bytes < super::BATCH_BYTES && *left > 0 {
-                    let Some((_, row)) = m.next(by).await? else { break };
+                    let Some((key, row)) = m.next(by).await? else { break };
                     *left -= 1;
                     bytes += row_size(&row);
-                    out.push(row);
+                    out.push((key, row));
                 }
             }
         }

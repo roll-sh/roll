@@ -72,6 +72,9 @@ pub enum Error {
     /// Another node owns the database now: drop it, answer nothing more from it.
     #[error("another node took the database over")]
     Fenced,
+    /// As [`Error::Fenced`], but nobody here can tell whether the commit it was asked about is stored.
+    #[error("another node took the database over, and the commit may be stored or not")]
+    Unknown,
     #[error("the database doesn't exist")]
     NotFound,
     #[error("the database exists already")]
@@ -113,6 +116,7 @@ impl From<tenant_log::Error> for Error {
     fn from(e: tenant_log::Error) -> Self {
         match e {
             tenant_log::Error::Fenced(_) => Error::Fenced,
+            tenant_log::Error::Unknown(_) => Error::Unknown,
             tenant_log::Error::NotFound(_) => Error::NotFound,
             tenant_log::Error::Exists(_) => Error::Exists,
             tenant_log::Error::OutOfHistory(why) => Error::OutOfHistory(why),

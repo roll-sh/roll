@@ -1,7 +1,8 @@
 //! JSON paths: `$.a[0]`, `$[last]`, `$[1 to 3]`, `$.*`, `$**.b`.
 
 use crate::error::{Error, Result};
-use crate::json::Json;
+use crate::json::{Json, key_order, push};
+use crate::work::{Held, Work};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Leg {
@@ -49,47 +50,74 @@ impl Path {
     }
 
     /// Everything it matches, in the document's order, each once.
-    pub fn find<'a>(&self, doc: &'a Json) -> Vec<&'a Json> {
-        let mut now = vec![doc];
+    pub fn find<'a>(&self, doc: &'a Json, work: &mut Work) -> Result<Found<'a>> {
+        let mut now = Found { places: vec![doc], held: work.nothing() };
         for leg in &self.legs {
-            let mut next: Vec<&'a Json> = Vec::new();
-            for j in now {
-                step(j, leg, &mut next);
+            let mut next = Found { places: Vec::new(), held: work.nothing() };
+            for j in &now.places {
+                next.step(j, leg, work)?;
             }
-            if *leg == Leg::Under && next.len() > 1 {
-                let mut seen = std::collections::HashSet::new();
-                next.retain(|j| seen.insert(std::ptr::from_ref::<Json>(j)));
+            // Of places in one another the inner ones are found again.
+            if *leg == Leg::Under && now.places.len() > 1 {
+                let _held = work.take(next.places.len() * 32)?;
+                let mut seen = std::collections::HashSet::with_capacity(next.places.len());
+                next.places.retain(|j| seen.insert(std::ptr::from_ref::<Json>(j)));
             }
             now = next;
         }
-        now
+        Ok(now)
     }
 }
 
-fn step<'a>(j: &'a Json, leg: &Leg, out: &mut Vec<&'a Json>) {
-    match (leg, j) {
-        (Leg::Key(k), _) => out.extend(j.get(k)),
-        (Leg::AnyKey, Json::Object(m)) => out.extend(m.iter().map(|x| &x.1)),
-        (Leg::Cell(p), Json::Array(a)) => out.extend(p.at(a.len()).and_then(|i| a.get(i))),
-        // A value that is no array is an array of itself.
-        (Leg::Cell(Place::Start(0) | Place::End(0)), _) => out.push(j),
-        (Leg::AnyCell, Json::Array(a)) => out.extend(a),
-        (Leg::Range(from, to), Json::Array(a)) => {
-            let from = from.at(a.len()).unwrap_or(0);
-            if let Some(to) = to.at(a.len()) {
-                out.extend(a.iter().take(to.saturating_add(1)).skip(from));
-            }
+/// Places in a document.
+pub struct Found<'a> {
+    places: Vec<&'a Json>,
+    held: Held,
+}
+
+impl<'a> std::ops::Deref for Found<'a> {
+    type Target = [&'a Json];
+
+    fn deref(&self) -> &[&'a Json] {
+        &self.places
+    }
+}
+
+impl<'a> Found<'a> {
+    fn add(&mut self, places: impl ExactSizeIterator<Item = &'a Json>, work: &mut Work) -> Result<()> {
+        work.step(1 + places.len() / 4)?;
+        for j in places {
+            push(&mut self.places, j, &mut self.held)?;
         }
-        (Leg::Range(from, to), _) if from.at(1).unwrap_or(0) == 0 && to.at(1).is_some() => out.push(j),
-        (Leg::Under, _) => {
-            out.push(j);
-            match j {
-                Json::Array(a) => a.iter().for_each(|x| step(x, leg, out)),
-                Json::Object(m) => m.iter().for_each(|x| step(&x.1, leg, out)),
-                _ => {}
+        Ok(())
+    }
+
+    fn step(&mut self, j: &'a Json, leg: &Leg, work: &mut Work) -> Result<()> {
+        match (leg, j) {
+            (Leg::Key(k), _) => self.add(j.get(k).into_iter(), work),
+            (Leg::AnyKey, Json::Object(m)) => self.add(m.iter().map(|x| &x.1), work),
+            (Leg::Cell(p), Json::Array(a)) => self.add(p.at(a.len()).and_then(|i| a.get(i)).into_iter(), work),
+            // A value that is no array is an array of itself.
+            (Leg::Cell(Place::Start(0) | Place::End(0)), _) => self.add([j].into_iter(), work),
+            (Leg::AnyCell, Json::Array(a)) => self.add(a.iter(), work),
+            (Leg::Range(from, to), Json::Array(a)) => {
+                let from = from.at(a.len()).unwrap_or(0).min(a.len());
+                match to.at(a.len()) {
+                    Some(to) => self.add(a[..to.saturating_add(1).min(a.len())].get(from..).unwrap_or(&[]).iter(), work),
+                    None => Ok(()),
+                }
             }
+            (Leg::Range(from, to), _) if from.at(1).unwrap_or(0) == 0 && to.at(1).is_some() => self.add([j].into_iter(), work),
+            (Leg::Under, _) => {
+                self.add([j].into_iter(), work)?;
+                match j {
+                    Json::Array(a) => a.iter().try_for_each(|x| self.step(x, leg, work)),
+                    Json::Object(m) => m.iter().try_for_each(|x| self.step(&x.1, leg, work)),
+                    _ => Ok(()),
+                }
+            }
+            _ => Ok(()),
         }
-        _ => {}
     }
 }
 
@@ -233,58 +261,98 @@ pub enum Edit {
     ArrayInsert(Json),
 }
 
-/// Edits `doc` at `path`. What the path doesn't find changes nothing.
-pub fn edit(doc: &mut Json, path: &Path, e: Edit) {
+/// Edits `doc` at `path`. What the path doesn't find changes nothing. The answer is how deep the document
+/// is now where it was changed.
+pub fn edit(doc: &mut Json, path: &Path, e: Edit, work: &mut Work) -> Result<usize> {
     let Some((last, before)) = path.legs.split_last() else {
-        match e {
-            Edit::Set(v) | Edit::Replace(v) => *doc = v,
-            Edit::ArrayAppend(v) => append(doc, v),
-            _ => {}
-        }
-        return;
+        return Ok(match e {
+            Edit::Set(v) | Edit::Replace(v) => {
+                *doc = v;
+                doc.depth()
+            }
+            Edit::ArrayAppend(v) => append(doc, v, work)?,
+            _ => 0,
+        });
     };
     let mut at = doc;
+    // Arrays and objects around it.
+    let mut around = 0;
     for leg in before {
-        let Some(next) = place_mut(at, leg) else { return };
+        work.step(1)?;
+        around += goes_in(at, leg) as usize;
+        let Some(next) = place_mut(at, leg) else { return Ok(0) };
         at = next;
     }
-    match e {
+    // What stands behind it moves.
+    let moved = |list: usize, i: usize| (list - i) / 4;
+    let under = match e {
         Edit::ArrayAppend(v) => {
-            if let Some(x) = place_mut(at, last) {
-                append(x, v);
+            around += goes_in(at, last) as usize;
+            match place_mut(at, last) {
+                Some(x) => append(x, v, work)?,
+                None => return Ok(0),
             }
         }
-        Edit::ArrayInsert(v) => {
-            if let (Json::Array(a), Leg::Cell(p)) = (at, last) {
-                let i = p.at(a.len()).unwrap_or(0).min(a.len());
-                a.insert(i, v);
-            }
-        }
-        Edit::Remove => match (at, last) {
+        Edit::ArrayInsert(v) => match (at, last) {
             (Json::Array(a), Leg::Cell(p)) => {
-                if let Some(i) = p.at(a.len()).filter(|i| *i < a.len()) {
-                    a.remove(i);
-                }
+                let i = p.at(a.len()).unwrap_or(0).min(a.len());
+                work.step(moved(a.len(), i))?;
+                let under = 1 + v.depth();
+                a.insert(i, v);
+                under
             }
-            (Json::Object(m), Leg::Key(k)) => m.retain(|x| *x.0 != **k),
-            _ => {}
+            _ => 0,
         },
-        Edit::Set(v) => put(at, last, v, true, true),
-        Edit::Insert(v) => put(at, last, v, false, true),
-        Edit::Replace(v) => put(at, last, v, true, false),
+        Edit::Remove => {
+            match (at, last) {
+                (Json::Array(a), Leg::Cell(p)) => {
+                    if let Some(i) = p.at(a.len()).filter(|i| *i < a.len()) {
+                        work.step(moved(a.len(), i))?;
+                        a.remove(i);
+                    }
+                }
+                (Json::Object(m), Leg::Key(k)) => {
+                    if let Ok(i) = m.binary_search_by(|x| key_order(&x.0, k)) {
+                        work.step(moved(m.len(), i))?;
+                        m.remove(i);
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        Edit::Set(v) => put(at, last, v, true, true, work)?,
+        Edit::Insert(v) => put(at, last, v, false, true, work)?,
+        Edit::Replace(v) => put(at, last, v, true, false, work)?,
+    };
+    Ok(if under == 0 { 0 } else { around + under })
+}
+
+fn append(x: &mut Json, v: Json, work: &mut Work) -> Result<usize> {
+    let under = 1 + v.depth();
+    match x {
+        Json::Array(a) => {
+            a.push(v);
+            Ok(under)
+        }
+        _ => {
+            work.step(x.heap_size() / 32)?;
+            let old = std::mem::take(x);
+            let under = under.max(1 + old.depth());
+            *x = Json::Array(vec![old, v]);
+            Ok(under)
+        }
     }
 }
 
-fn append(x: &mut Json, v: Json) {
-    match x {
-        Json::Array(a) => a.push(v),
-        _ => *x = Json::Array(vec![std::mem::replace(x, Json::Null), v]),
-    }
+/// Not for `[0]` of what is no array: that is the value itself.
+fn goes_in(at: &Json, leg: &Leg) -> bool {
+    matches!(leg, Leg::Key(_)) || matches!(at, Json::Array(_))
 }
 
 fn place_mut<'a>(j: &'a mut Json, leg: &Leg) -> Option<&'a mut Json> {
     match (leg, j) {
-        (Leg::Key(k), Json::Object(m)) => m.iter_mut().find(|x| *x.0 == **k).map(|x| &mut x.1),
+        (Leg::Key(k), Json::Object(m)) => m.binary_search_by(|x| key_order(&x.0, k)).ok().map(|i| &mut m[i].1),
         (Leg::Cell(p), Json::Array(a)) => {
             let i = p.at(a.len())?;
             a.get_mut(i)
@@ -294,30 +362,41 @@ fn place_mut<'a>(j: &'a mut Json, leg: &Leg) -> Option<&'a mut Json> {
     }
 }
 
-fn put(at: &mut Json, last: &Leg, v: Json, replace: bool, add: bool) {
+fn put(at: &mut Json, last: &Leg, v: Json, replace: bool, add: bool, work: &mut Work) -> Result<usize> {
+    let under = 1 + v.depth();
+    let inside = goes_in(at, last);
     if let Some(x) = place_mut(at, last) {
         if replace {
             *x = v;
         }
-        return;
+        // (`$.a[0]` of what is no array is `$.a`.)
+        return Ok(if replace { under - !inside as usize } else { 0 });
     }
     if !add {
-        return;
+        return Ok(0);
     }
     match (at, last) {
         (Json::Object(m), Leg::Key(k)) => {
-            let i = m.partition_point(|x| crate::json::key_order(&x.0, k).is_lt());
+            let i = m.partition_point(|x| key_order(&x.0, k).is_lt());
+            work.step((m.len() - i) / 4)?;
             m.insert(i, (k.as_str().into(), v));
         }
         // Past the end it goes to the end, before the start to the start.
         (Json::Array(a), Leg::Cell(Place::Start(_))) => a.push(v),
-        (Json::Array(a), Leg::Cell(Place::End(_))) => a.insert(0, v),
-        (x, Leg::Cell(p)) if !matches!(x, Json::Array(_)) => {
-            let old = std::mem::replace(x, Json::Null);
-            *x = Json::Array(if matches!(p, Place::Start(_)) { vec![old, v] } else { vec![v, old] });
+        (Json::Array(a), Leg::Cell(Place::End(_))) => {
+            work.step(a.len() / 4)?;
+            a.insert(0, v);
         }
-        _ => {}
+        (x, Leg::Cell(p)) if !matches!(x, Json::Array(_)) => {
+            work.step(x.heap_size() / 32)?;
+            let old = std::mem::take(x);
+            let under = under.max(1 + old.depth());
+            *x = Json::Array(if matches!(p, Place::Start(_)) { vec![old, v] } else { vec![v, old] });
+            return Ok(under);
+        }
+        _ => return Ok(0),
     }
+    Ok(under)
 }
 
 #[cfg(test)]
@@ -327,7 +406,7 @@ mod tests {
     #[test]
     fn paths_find_and_edit() {
         let doc = Json::parse(r#"{"a":[1,{"b":2},[3,4]],"c d":{"b":5}}"#).unwrap();
-        let find = |p: &str| Path::parse(p).unwrap().find(&doc).iter().map(|j| j.to_string()).collect::<Vec<_>>().join("|");
+        let find = |p: &str| Path::parse(p).unwrap().find(&doc, &mut Work::default()).unwrap().iter().map(|j| j.to_string()).collect::<Vec<_>>().join("|");
         assert_eq!(find("$.a[1].b"), "2");
         assert_eq!(find("$.a[last][last-1]"), "3");
         assert_eq!(find("$.a[0 to 1]"), r#"1|{"b": 2}"#);
@@ -338,9 +417,9 @@ mod tests {
             assert_eq!(Path::parse(bad).unwrap_err().code, 3143, "{bad}");
         }
         let mut d = doc.clone();
-        edit(&mut d, &Path::parse("$.a[9]").unwrap(), Edit::Set(Json::Int(7)));
-        edit(&mut d, &Path::parse("$.e").unwrap(), Edit::Insert(Json::Null));
-        edit(&mut d, &Path::parse("$.\"c d\"").unwrap(), Edit::Remove);
+        edit(&mut d, &Path::parse("$.a[9]").unwrap(), Edit::Set(Json::Int(7)), &mut Work::default()).unwrap();
+        edit(&mut d, &Path::parse("$.e").unwrap(), Edit::Insert(Json::Null), &mut Work::default()).unwrap();
+        edit(&mut d, &Path::parse("$.\"c d\"").unwrap(), Edit::Remove, &mut Work::default()).unwrap();
         assert_eq!(d.to_string(), r#"{"a": [1, {"b": 2}, [3, 4], 7], "e": null}"#);
     }
 }

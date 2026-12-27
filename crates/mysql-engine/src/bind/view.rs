@@ -35,11 +35,14 @@ pub(super) struct Merged {
 
 /// `WITH CHECK OPTION`, for a row that is written through a view.
 #[derive(Clone)]
+#[derive(Default)]
 pub struct ViewCheck {
     /// `schema.view`
     pub view: String,
     pub on: Vec<Expr>,
     pub subqueries: Arc<[Subquery]>,
+    /// `PARTITION (p0)` instead: where the row has its partition's number, and those it may have.
+    pub partitions: Option<(usize, Arc<[u32]>)>,
 }
 
 pub(super) fn invalid(n: &Name) -> Error {
@@ -86,7 +89,11 @@ impl walk::Names for Read {
 impl Binder<'_> {
     /// A view named in FROM: its place in the join, and the columns `*` has of it.
     pub(super) fn view(&mut self, v: &View, name: Name, alias: String, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
-        let parsed = mysql_parser::parse(v.query.as_bytes(), &mysql_parser::Mode::default()).map_err(|_| invalid(&name))?;
+        self.settings.grown.view()?;
+        let mut tree = vec![];
+        let mut room = |n: usize| self.settings.grown.hold(n).map(|h| tree.push(h)).is_ok();
+        let parsed = mysql_parser::parse_within(v.query.as_bytes(), &mysql_parser::Mode::default(), &mut room)
+            .map_err(|e| if e.code == 1041 { crate::error::from_parser(e) } else { invalid(&name) })?;
         walk::check_kept(parsed.height)?;
         let StatementKind::Query(q) = parsed.statement.kind else { return Err(invalid(&name).into()) };
         if self.views >= MAX_VIEWS {
@@ -139,6 +146,7 @@ impl Binder<'_> {
         self.locks |= inside.locks;
         let names: Vec<Ident> = v.columns.iter().map(|c| Ident { name: c.clone(), span: Default::default() }).collect();
         let q = renamed(q, &names)?;
+        self.settings.grown.add(size_of::<Query>() + v.query.len() + q.columns.len() * size_of::<(Output, Expr)>())?;
         let columns = q.columns.iter().map(|o| Column { source: Some(through(v, o)), ..Column::of(o) }).collect();
         let slots = self.add(Some(name.schema), alias, columns)?;
         Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral: false }))
@@ -151,8 +159,8 @@ impl Binder<'_> {
                 more.into_iter().for_each(|m| if !self.missing.contains(&m) { self.missing.push(m) });
                 Ok((Tree::Item(usize::MAX), vec![]))
             }
-            // Of a view in it, of what we don't do, and of views in circles it says so itself.
-            Fail::Error(e) if matches!(e.code, 1235 | 1345 | 1462) => Err(e.into()),
+            // Of a view in it, of what we don't do, of views in circles and of too many it says so itself.
+            Fail::Error(e) if matches!(e.code, 1041 | 1116 | 1235 | 1317 | 1345 | 1462 | 1927 | 3024) => Err(e.into()),
             Fail::Error(_) => Err(invalid(name).into()),
         }
     }
@@ -205,11 +213,13 @@ impl Binder<'_> {
             // A table whose rows decide which of its rows there are isn't changed through the view.
             let mut read = Read::default();
             s.filter.iter().for_each(|f| walk::expr(&mut f.clone(), &mut read));
-            let of = |n: &ast::ObjectName, t: &catalog::Table| n.name.name == t.name && n.schema.as_ref().is_none_or(|s| s.name == t.schema);
+            let of = |n: &ast::ObjectName, t: &catalog::Table| n.name.name == t.name && n.schema.as_ref().is_none_or(|s| canonical(&s.name) == t.schema);
             let its = |t: &Table| t.columns.first().and_then(|c| c.source.as_ref()).is_some_and(|s| read.0.iter().any(|n| of(n, &s.table)));
             updatable &= !made.tables.iter().any(its);
         }
 
+        let held = self.settings.grown.hold(columns.iter().map(|(c, _)| c.name.len() + size_of::<(Column, Expr)>()).sum())?;
+        let b = self.block();
         let first = b.tables.len();
         if b.tables.iter().any(|t| !t.hidden && t.alias == alias && t.schema.as_ref().is_none_or(|s| *s == name.schema)) {
             return Err(Error::new(1066, format!("Not unique table/alias: '{alias}'")).into());
@@ -230,6 +240,7 @@ impl Binder<'_> {
         b.tables.push(Table {
             of: None, asks: None, schema: Some(name.schema.clone()), alias: alias.into(), columns, first_slot: usize::MAX, optional: false, hidden: false,
             merged: Some(Merged { exprs, tables, items: first_item..items.len(), updatable, check, all, name: name.clone(), rights: inside.settings.reader.rights.clone() }),
+            places: Default::default(), _held: held,
         });
         Ok(true)
     }
@@ -248,7 +259,7 @@ impl Binder<'_> {
         let mut columns = Vec::with_capacity(list.len());
         for (i, name) in list.iter().zip(&v.columns) {
             let e = self.during("field list", Phase::Input, |b| b.expr(&i.ast))?;
-            let mut o = Output { name: name.clone(), ty: e.ty.clone(), nullable: e.nullable, source: None };
+            let mut o = Output { name: name.clone(), ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None };
             if let ast::ExprKind::Column(c) = &i.ast.kind {
                 o.source = self.source(c);
             }
@@ -308,7 +319,7 @@ impl Block {
                 Expr { nullable: e.nullable || t.optional, ..e.clone() }
             }
             None => {
-                typing::column(t.first_slot + c, t.columns[c].ty.clone(), t.columns[c].nullable || t.optional)
+                Expr { strength: t.columns[c].strength, ..typing::column(t.first_slot + c, t.columns[c].ty.clone(), t.columns[c].nullable || t.optional) }
             }
         }
     }

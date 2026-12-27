@@ -8,12 +8,11 @@
 
 use crate::env::Env;
 use crate::error::{Error, Result};
+use crate::work::Work;
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::{Class, HirKind};
 use std::iter::Peekable;
 use std::str::CharIndices;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Groups in groups.
 const DEEPEST: usize = 100;
@@ -24,16 +23,24 @@ const LONGEST: usize = 20_000;
 const WAYS: usize = 1 << 20;
 const STEPS: usize = 10_000_000;
 
+/// Where each group of a match begins and ends; `None` for one that took no part.
+pub type Groups = Vec<Option<(usize, usize)>>;
+
 /// What one call may still do.
 pub struct Budget {
     left: usize,
-    cancelled: Option<Arc<AtomicBool>>,
+    work: Work,
 }
 
 impl Budget {
     pub fn new(s: &str, env: &Env) -> Budget {
         // Enough to go through a long text once, whatever its length.
-        Budget { left: STEPS.saturating_add(s.len().saturating_mul(32)), cancelled: env.cancelled.clone() }
+        Budget { left: STEPS.saturating_add(s.len().saturating_mul(32)), work: env.work.clone() }
+    }
+
+    /// A pass of the other matcher over so many bytes.
+    pub fn pass(&mut self, bytes: usize) -> Result<()> {
+        self.work.step(1 + bytes / 16)
     }
 
     /// Work that is more than a step: so many words to copy.
@@ -46,10 +53,7 @@ impl Budget {
             return Err(Error::new(3699, "Timeout exceeded in regular expression match."));
         }
         self.left -= 1;
-        if self.left.is_multiple_of(65_536) && self.cancelled.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(Error::new(1317, "Query execution was interrupted"));
-        }
-        Ok(())
+        self.work.step(1)
     }
 }
 
@@ -152,7 +156,7 @@ impl Look {
     }
 
     /// The groups of the first match from `at` on; the whole match is the first.
-    pub fn find(&self, s: &str, at: usize, budget: &mut Budget) -> Result<Option<Vec<Option<(usize, usize)>>>> {
+    pub fn find(&self, s: &str, at: usize, budget: &mut Budget) -> Result<Option<Groups>> {
         let mut slots = vec![usize::MAX; self.slots];
         for start in s[at..].char_indices().map(|(i, _)| at + i).chain([s.len()]) {
             slots.fill(usize::MAX);
@@ -187,7 +191,7 @@ impl Look {
     }
 
     /// From an instruction to the `Done` it comes to: where the match ends.
-    fn run(&self, from: usize, start: usize, s: &str, slots: &mut Vec<usize>, budget: &mut Budget) -> Result<Option<usize>> {
+    fn run(&self, from: usize, start: usize, s: &str, slots: &mut [usize], budget: &mut Budget) -> Result<Option<usize>> {
         enum Way {
             Try { pc: usize, pos: usize },
             /// A slot as it was, on the way back.
@@ -229,7 +233,7 @@ impl Look {
                 Do::Go(to) => pc = *to,
                 Do::Again { slot, to } => pc = if slots[*slot] == pos { pc + 1 } else { *to },
                 Do::Atomic { end } | Do::Look { end, not: false } => {
-                    let mut own = slots.clone();
+                    let mut own = slots.to_vec();
                     budget.charge(slots.len());
                     match self.run(pc + 1, pos, s, &mut own, budget)? {
                         Some(to) => {
@@ -245,12 +249,12 @@ impl Look {
                         None => on = false,
                     }
                 }
-                Do::Look { end, not: true } => match self.run(pc + 1, pos, s, &mut slots.clone(), budget)? {
+                Do::Look { end, not: true } => match self.run(pc + 1, pos, s, &mut slots.to_vec(), budget)? {
                     Some(_) => on = false,
                     None => pc = *end,
                 },
                 Do::Behind { end, not, least, most, slot } => {
-                    let mut own = slots.clone();
+                    let mut own = slots.to_vec();
                     own[*slot] = pos;
                     let starts = [pos].into_iter().chain(s[..pos].char_indices().rev().map(|(i, _)| i));
                     let mut found = false;

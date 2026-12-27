@@ -22,7 +22,11 @@ impl Session {
     pub(super) async fn create_event(&mut self, c: &ast::CreateEvent, body: String) -> Result<()> {
         let n = self.full_name(&c.name)?;
         ddl::check_name(&n.name)?;
-        if matches!(c.status, None | Some(ast::EventStatus::Enable)) {
+        // As SHOW CREATE EVENT writes one, with its definer and ENABLE: a dump's, which is to load whole.
+        let dumped = c.definer.is_some() && c.status == Some(ast::EventStatus::Enable);
+        if dumped {
+            self.warnings.warn(1235, format!("Event '{}' is kept DISABLED: this database sleeps while nobody uses it, and nothing would wake it for the event's schedule", n.name));
+        } else if matches!(c.status, None | Some(ast::EventStatus::Enable)) {
             return Err(asleep());
         }
         let (key, _held) = self.lock_program(Kind::Event, &n).await?;

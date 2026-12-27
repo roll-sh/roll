@@ -4,7 +4,8 @@
 
 mod support;
 
-use mysql_engine::Access;
+use mysql_engine::{Access, Param};
+use mysql_types::{Collation, Kind, Type, Value};
 use std::time::Duration;
 use support::Server;
 
@@ -90,6 +91,22 @@ async fn a_program_is_part_of_the_statement_that_runs_it() {
 }
 
 #[tokio::test]
+async fn what_an_expression_does_beside_a_function_is_done_once() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    for sql in ["CREATE TABLE seen (n INT)", "CREATE FUNCTION add1(n INT) RETURNS INT DETERMINISTIC RETURN n + 1", "CREATE FUNCTION times10(n INT) RETURNS INT DETERMINISTIC RETURN n * 10"] {
+        assert_eq!(c.run(sql).await, "ok 0");
+    }
+    assert_eq!(c.run("CREATE FUNCTION saw(x INT) RETURNS INT DETERMINISTIC BEGIN INSERT INTO seen VALUES (x); RETURN @a; END").await, "ok 0");
+    assert_eq!(c.run("SELECT add1(times10(add1(1))), times10(add1(1)) + add1(times10(1))").await, "21|31");
+    // Assigned once, and seen by the function that is called after it; read before it, it is as it was.
+    assert_eq!(c.run("SET @a = 1").await, "ok 0");
+    assert_eq!(c.run("SELECT @a + 0 * (@a := @a + 1) + 100 * saw(@a) + 0 * saw(7)").await, "201");
+    assert_eq!(c.run("SELECT @a, (SELECT GROUP_CONCAT(n) FROM seen)").await, "2|2,7");
+    assert_eq!(c.run("SELECT @b := add1(@b := times10(2)), @b").await, "21|21");
+}
+
+#[tokio::test]
 async fn an_enabled_event_is_refused_and_says_why() {
     let s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
@@ -97,5 +114,64 @@ async fn an_enabled_event_is_refused_and_says_why() {
     assert!(refused.starts_with("1235 ") && refused.contains("sleeps"), "{refused}");
     assert_eq!(c.run("CREATE EVENT e ON SCHEDULE EVERY 1 HOUR DISABLE DO SELECT 1").await, "ok 0");
     assert!(c.run("ALTER EVENT e ENABLE").await.starts_with("1235 "));
+    // A dump's, as SHOW CREATE EVENT wrote it: the rest of the dump is to go on.
+    assert_eq!(c.run("CREATE DEFINER=`root`@`%` EVENT d ON SCHEDULE EVERY 1 DAY STARTS '2024-01-01 00:00:00' ON COMPLETION NOT PRESERVE ENABLE DO SELECT 1; DROP EVENT d").await, "ok 0\nok 0");
     assert_eq!(c.run("SELECT EVENT_NAME, STATUS, INTERVAL_VALUE, INTERVAL_FIELD FROM information_schema.EVENTS").await, "e|DISABLED|1|HOUR");
+}
+
+#[tokio::test]
+async fn a_prepared_calls_out_parameters_are_a_row_of_their_own() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("CREATE PROCEDURE p(IN a INT, OUT b DECIMAL(5,2), INOUT c VARCHAR(20)) BEGIN SET b = a / 2; SET c = CONCAT(c, 'x'); SELECT a; END").await, "ok 0");
+    let p = c.0.prepare(b"CALL p(?, ?, ?)").await.unwrap();
+    let int = |n| Param { value: Value::Int(n), ty: Type::int(Kind::BigInt, false) };
+    let text = Param { value: Value::str("c"), ty: Type::varchar(1, Collation::DEFAULT) };
+    let mut out = support::Text::default();
+    c.0.execute_prepared(p.id, vec![int(3), int(0), text], &mut out).await.unwrap();
+    assert_eq!(out.lines, ["3", "1.50|cx", "ok 0"]);
+}
+
+/// Definitions change while others use them: nobody waits for ever, nobody meets half a definition, and no
+/// row is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn definitions_change_under_those_who_use_them() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    for sql in [
+        "CREATE TABLE t (a INT, b INT)", "CREATE VIEW v AS SELECT a, 0 AS n FROM t", "CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 0",
+        "CREATE TABLE p (a INT, b INT, KEY (b)) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (1000))",
+    ] {
+        assert_eq!(c.run(sql).await, "ok 0", "{sql}");
+    }
+    // What each does in a turn, and the errors that are right for it.
+    let work: [(&str, &[&str]); 8] = [
+        ("CREATE OR REPLACE VIEW v AS SELECT a, # AS n FROM t", &[]),
+        ("DROP TRIGGER IF EXISTS g; CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.b = f() + #", &[]),
+        ("DROP FUNCTION IF EXISTS f; CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN #", &[]),
+        ("ALTER TABLE t ADD COLUMN c INT DEFAULT #; ALTER TABLE t DROP COLUMN c", &[]),
+        ("INSERT INTO t (a) VALUES (#)", &["1305", "1213"]),
+        ("SELECT f(), (SELECT COUNT(*) FROM v)", &["1305", "1213", "1356"]),
+        ("ALTER TABLE p ADD PARTITION (PARTITION q VALUES LESS THAN (2000)); ALTER TABLE p DROP PARTITION q", &[]),
+        ("INSERT INTO p VALUES (#, 1); SELECT COUNT(*) FROM p WHERE b = 1 AND a < 2000", &["1213"]),
+    ];
+    let tasks = work.map(|(sql, fine)| {
+        let mut c = Box::pin(s.connect(Some("test")));
+        async move {
+            let mut c = c.as_mut().await;
+            let mut done = 0;
+            for n in 0..40 {
+                let out = c.run(&sql.replace('#', &n.to_string())).await;
+                for line in out.lines() {
+                    let code = line.split(' ').next().filter(|c| c.len() == 4 && line.contains(' ') && c.parse::<u16>().is_ok());
+                    assert!(code.is_none_or(|c| fine.contains(&c)), "{sql}: {out}");
+                    done += (line == "ok 1") as u64;
+                }
+            }
+            done
+        }
+    });
+    let done = tokio::time::timeout(Duration::from_secs(60), futures::future::join_all(tasks)).await.expect("they all end");
+    assert_eq!(c.run("SELECT COUNT(*) FROM t").await, done[4].to_string());
+    assert_eq!(c.run("SELECT COUNT(*) FROM p WHERE b = 1").await, done[7].to_string());
 }

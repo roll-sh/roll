@@ -93,13 +93,12 @@ impl Session {
         ddl::check_name(&c.name.name.name)?;
         let steps = steps::compile(&c.body, Place::Trigger, &[])?;
         // A trigger is where its table is, and says so or nothing.
-        let mut on = c.table.clone();
-        if on.schema.is_none() {
-            on.schema = c.name.schema.clone();
-        }
-        let table = self.full_name(&on)?;
+        let table = self.full_name(&c.table)?;
         if c.name.schema.as_ref().is_some_and(|s| s.name != table.schema) {
             return Err(Error::new(1435, "Trigger in wrong schema"));
+        }
+        if self.temporary.get(&table).is_some() {
+            return Err(Error::new(1361, format!("Trigger's '{}' is view or temporary table", table.name)));
         }
         let name = Name { schema: table.schema.clone(), name: c.name.name.name.clone() };
         let _name = self.lock_name(Kind::Trigger.name(&name.schema, &name.name), Mode::Alone).await?;
@@ -155,7 +154,7 @@ impl Session {
             return Ok(());
         };
         let table = Name { schema: n.schema.clone(), name: on };
-        self.rights.on_table(&table, Privileges::TRIGGER)?;
+        self.rights.on_shared(&table, Privileges::TRIGGER)?;
         let _table = self.lock_names(std::slice::from_ref(&table)).await?;
         // It may have been renamed or dropped before we had its lock.
         let old = self.base_table(&table).await?;
@@ -354,55 +353,6 @@ impl RowNames<'_> {
         Ok(())
     }
 
-    fn expr(&mut self, e: &ast::Expr) {
-        walk::expr(&mut e.clone(), self);
-    }
-
-    fn query(&mut self, q: &ast::Query) {
-        walk::names(&mut q.clone(), self);
-    }
-
-    /// The statements a trigger is made of. One of another kind says so when it runs.
-    fn statement(&mut self, s: &S) {
-        match s {
-            S::Query(q) => self.query(q),
-            S::Set(items) => {
-                for i in items {
-                    match i {
-                        SetItem::UserVar { value, .. } => self.expr(value),
-                        SetItem::Variable { base, name, value, .. } => {
-                            if let Some(b) = base {
-                                let out = self.look(&b.name, name, true);
-                                self.keep(out);
-                            }
-                            value.iter().for_each(|e| self.expr(e));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            S::Do(list) | S::Call { args: list, .. } => list.iter().for_each(|e| self.expr(e)),
-            S::Signal { items, .. } => items.iter().for_each(|(_, e)| self.expr(e)),
-            S::Insert(i) => {
-                match &i.source {
-                    InsertSource::Values(rows) => rows.iter().flatten().for_each(|e| self.expr(e)),
-                    InsertSource::Query(q) => self.query(q),
-                }
-                i.on_duplicate.iter().for_each(|a| self.expr(&a.value));
-            }
-            S::Update(u) => {
-                u.tables.iter().for_each(|t| walk::table(&mut t.clone(), self));
-                u.set.iter().for_each(|a| self.expr(&a.value));
-                u.filter.iter().chain(&u.limit).chain(u.order_by.iter().map(|o| &o.expr)).for_each(|e| self.expr(e));
-            }
-            S::Delete(d) => {
-                d.from.iter().for_each(|t| walk::table(&mut t.clone(), self));
-                d.filter.iter().chain(&d.limit).chain(d.order_by.iter().map(|o| &o.expr)).for_each(|e| self.expr(e));
-            }
-            _ => {}
-        }
-    }
-
     fn keep(&mut self, out: Result<()>) {
         if let (Err(e), None) = (out, &self.wrong) {
             self.wrong = Some(e);
@@ -429,15 +379,85 @@ impl Names for RowNames<'_> {
 fn check_rows(steps: &Steps, table: &Table, before: bool, event: RowEvent) -> Result<()> {
     let mut names = RowNames { table, before, event, wrong: None };
     for s in &steps.steps {
-        match &s.what {
-            What::Run(s) => names.statement(&s.kind),
-            What::Declare(d) => d.default.iter().for_each(|e| names.expr(e)),
-            What::Operand(e) | What::Unless(e, _) | What::Return(e) => names.expr(e),
-            What::Open(_, q) => names.query(q),
-            _ => {}
+        if let What::Run(ast::Statement { kind: S::Set(items), .. }) = &s.what {
+            for i in items {
+                if let SetItem::Variable { base: Some(b), name, .. } = i {
+                    let out = names.look(&b.name, name, true);
+                    names.keep(out);
+                }
+            }
         }
     }
+    names_of(steps, &mut names);
     names.wrong.map_or(Ok(()), Err)
+}
+
+/// Every name in a program's statements and expressions.
+pub(crate) fn names_of(steps: &Steps, f: &mut impl Names) {
+    for s in &steps.steps {
+        match &s.what {
+            What::Run(s) => names_in(&s.kind, f),
+            What::Declare(d) => d.default.iter().for_each(|e| walk::expr(&mut e.clone(), f)),
+            What::Operand(e) | What::Unless(e, _) | What::Return(e) => walk::expr(&mut e.clone(), f),
+            What::Open(_, q) => walk::names(&mut (**q).clone(), f),
+            What::Enter { .. } | What::Jump(_) | What::Fetch(..) | What::Close(_) | What::NoCase | What::HandlerEnd => {}
+        }
+    }
+}
+
+/// Of the statements that triggers and functions are made of. One of another kind says so when it runs.
+fn names_in(s: &S, f: &mut impl Names) {
+    fn exprs<'a>(list: impl IntoIterator<Item = &'a ast::Expr>, f: &mut impl Names) {
+        list.into_iter().for_each(|e| walk::expr(&mut e.clone(), f));
+    }
+    fn with(w: &Option<ast::With>, f: &mut impl Names) {
+        w.iter().flat_map(|w| &w.tables).for_each(|t| walk::names(&mut t.query.clone(), f));
+    }
+    let written = |t: &ast::ObjectName| NamedTable { name: t.clone(), partitions: vec![], alias: None, index_hints: vec![] };
+    match s {
+        S::Query(q) => walk::names(&mut q.clone(), f),
+        S::Set(items) => {
+            for i in items {
+                match i {
+                    SetItem::UserVar { value, .. } => exprs([value], f),
+                    SetItem::Variable { value, .. } => exprs(value, f),
+                    SetItem::Names { .. } | SetItem::Charset(_) => {}
+                }
+            }
+        }
+        S::Do(list) | S::Call { args: list, .. } => exprs(list, f),
+        S::Signal { items, .. } => exprs(items.iter().map(|(_, e)| e), f),
+        S::Insert(i) => {
+            f.table(&mut written(&i.table));
+            match &i.source {
+                InsertSource::Values(rows) => exprs(rows.iter().flatten(), f),
+                InsertSource::Query(q) => walk::names(&mut q.clone(), f),
+            }
+            exprs(i.on_duplicate.iter().map(|a| &a.value), f);
+        }
+        S::Update(u) => {
+            with(&u.with, f);
+            u.tables.iter().for_each(|t| walk::table(&mut t.clone(), f));
+            exprs(u.set.iter().map(|a| &a.value).chain(&u.filter).chain(&u.limit).chain(u.order_by.iter().map(|o| &o.expr)), f);
+        }
+        S::Delete(d) => {
+            with(&d.with, f);
+            d.from.iter().for_each(|t| walk::table(&mut t.clone(), f));
+            exprs(d.filter.iter().chain(&d.limit).chain(d.order_by.iter().map(|o| &o.expr)), f);
+        }
+        S::Kill { id, .. } => exprs([&**id], f),
+        S::GetDiagnostics(g) => if let ast::DiagnosticsItems::Condition { number, .. } = &g.what {
+            exprs([number], f);
+        },
+        // None of an expression or a table's rows, or refused in a program before it runs.
+        S::LoadData(_) | S::Handler(_) | S::CreateDatabase { .. } | S::AlterDatabase { .. } | S::DropDatabase { .. } | S::CreateTable(_) | S::AlterTable(_) | S::DropTable { .. }
+        | S::TruncateTable(_) | S::RenameTable(_) | S::CreateIndex(_) | S::DropIndex { .. } | S::CreateView(_) | S::AlterView(_) | S::DropView { .. } | S::CreateTrigger(_)
+        | S::DropTrigger { .. } | S::CreateRoutine(_) | S::AlterRoutine { .. } | S::DropRoutine { .. } | S::CreateEvent(_) | S::AlterEvent(_) | S::DropEvent { .. } | S::CreateUser(_)
+        | S::AlterUser(_) | S::DropUser { .. } | S::RenameUser(_) | S::CreateRole { .. } | S::DropRole { .. } | S::SetRole(_) | S::SetDefaultRole { .. } | S::SetPassword(_) | S::Grant(_)
+        | S::Revoke(_) | S::Begin { .. } | S::Commit(_) | S::Rollback(_) | S::Savepoint(_) | S::RollbackTo(_) | S::ReleaseSavepoint(_) | S::SetTransaction { .. } | S::Xa(_)
+        | S::LockTables(_) | S::UnlockTables | S::LockInstance | S::UnlockInstance | S::Use(_) | S::Prepare { .. } | S::Execute { .. } | S::Deallocate(_) | S::Show(_) | S::Explain(_)
+        | S::Describe { .. } | S::Help(_) | S::TableMaintenance(_) | S::Flush { .. } | S::Program(_) | S::Unsupported(_) => {}
+    }
 }
 
 impl std::fmt::Debug for Program {

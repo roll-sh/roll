@@ -3,7 +3,7 @@
 
 use crate::exec::work::Charge;
 use mysql_types::func::json_value;
-use mysql_types::json::Json;
+use mysql_types::json::{Doc, Json};
 use mysql_types::json_path::Path;
 use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, cast};
 use std::sync::Arc;
@@ -49,7 +49,7 @@ fn not_scalar(column: &str) -> Error {
 }
 
 /// A value as a document; `None` is NULL.
-pub fn document(v: &Value, ty: &Type, env: &mut Env) -> Result<Option<Arc<Json>>> {
+pub fn document(v: &Value, ty: &Type, env: &mut Env) -> Result<Option<Arc<Doc>>> {
     Ok(match cast::cast(v, ty, &Type::new(Kind::Json), env)? {
         Value::Json(j) => Some(j),
         _ => None,
@@ -62,12 +62,13 @@ impl Pick {
         match document(v, ty, env) {
             Ok(Some(doc)) => self.of(&doc, env),
             Ok(None) => Ok(Value::Null),
+            Err(e) if e.ends_statement() => Err(e),
             Err(e) => self.otherwise(&self.on_error, || e),
         }
     }
 
     pub fn of(&self, doc: &Json, env: &mut Env) -> Result<Value> {
-        let found = self.path.find(doc);
+        let found = self.path.find(doc, &mut env.work)?;
         let one = match found[..] {
             [one] => one,
             [] => return self.otherwise(&self.on_empty, || match &self.column {
@@ -88,7 +89,9 @@ impl Pick {
         let said = std::mem::replace(&mut env.warnings, before);
         match made {
             Ok(v) if said.count == 0 => Ok(v.unwrap_or(Value::Null)),
+            Err(e) if e.ends_statement() => Err(e),
             _ => self.otherwise(&self.on_error, || match &self.column {
+                Some(c) if self.ty.is_integer() && matches!(one, Json::String(_)) => Error::new(3156, format!("Invalid JSON value for CAST to INTEGER from column {c} at row 1")),
                 Some(c) => Error::new(3669, format!("Value is out of range for JSON_TABLE's column '{c}'")),
                 None => {
                     let ty = match self.ty.is_integer() {
@@ -122,14 +125,14 @@ impl JsonTable {
 /// A row for each place the path finds; of its nested columns' rows one each, first those of the
 /// first NESTED, then those of the next, or one of NULLs when none has any.
 fn rows(path: &Path, columns: &[JsonColumn], doc: &Json, base: &Row, out: &mut Vec<Row>, env: &mut Env, charge: &mut Charge) -> Result<()> {
-    for (n, at) in path.find(doc).into_iter().enumerate() {
+    for (n, &at) in path.find(doc, &mut env.work)?.iter().enumerate() {
         let mut row = base.clone();
         for c in columns {
             match c {
                 JsonColumn::Ordinality(to) => row[*to] = Value::Int(n as i64 + 1),
                 JsonColumn::Pick(to, p) => row[*to] = p.of(at, env)?,
                 JsonColumn::Exists(to, ty, p) => {
-                    let there = Value::bool(!p.find(at).is_empty());
+                    let there = Value::bool(!p.find(at, &mut env.work)?.is_empty());
                     row[*to] = cast::cast(&there, &crate::typing::int_type(1), ty, env)?;
                 }
                 JsonColumn::Nested(..) => {}

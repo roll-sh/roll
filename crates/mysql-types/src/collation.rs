@@ -3,9 +3,10 @@
 use crate::charset::Charset;
 use crate::error::{Error, Result};
 use crate::unicode::{BYTES, CaseVersion, Elements, Uca, Version, general};
+use crate::work::{Held, Work};
 use std::cmp::Ordering;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::LazyLock;
 
 /// A collation (and with it a character set). Cheap to copy and compare.
@@ -78,6 +79,19 @@ static ALL: LazyLock<Vec<Collation>> = LazyLock::new(|| {
     all
 });
 
+/// MariaDB's collations of Unicode 14, as its dumps name them, are these of Unicode 9 here: the same rules
+/// for the same characters, but for those that Unicode got since. (MariaDB's fill with spaces, unless
+/// they are `nopad`.)
+fn mariadbs(name: &str) -> Option<&'static str> {
+    let rest = name.strip_prefix("utf8mb4_").unwrap_or(name).strip_prefix("uca1400_")?;
+    match rest.strip_prefix("nopad_").unwrap_or(rest) {
+        "ai_ci" => Some("utf8mb4_0900_ai_ci"),
+        "as_ci" => Some("utf8mb4_0900_as_ci"),
+        "as_cs" => Some("utf8mb4_0900_as_cs"),
+        _ => None,
+    }
+}
+
 impl Collation {
     /// `utf8mb4_0900_ai_ci`, 8.4's default.
     pub const DEFAULT: Collation = Collation(&UNICODE[0]);
@@ -108,6 +122,9 @@ impl Collation {
         let mut lower = name.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("utf8_") {
             lower = format!("utf8mb3_{rest}");
+        }
+        if let Some(own) = mariadbs(&lower) {
+            lower = own.into();
         }
         ALL.iter().copied().find(|c| c.name() == lower).ok_or_else(|| {
             let set = lower.split('_').next().unwrap_or("");
@@ -229,11 +246,23 @@ impl Collation {
         }
     }
 
+    /// The bytes [`Collation::weight_string`] makes.
+    pub fn weight_size(self, s: &[u8]) -> usize {
+        let cs = self.charset();
+        match self.0.order {
+            Order::Bytes if cs.min_len() == 1 && (cs.max_len() == 1 || self.id() == 309) => s.len(),
+            Order::Bytes | Order::CodePoints => cs.chars(s) * 3,
+            Order::Weights(_) => s.len(),
+            Order::General => cs.chars(s) * 2,
+            Order::Uca(v, levels) => (0..levels).map(|l| Weights::new(Uca::get(v), cs, s, l).count() * 2 + 2).sum::<usize>() - 2,
+        }
+    }
+
     /// `WEIGHT_STRING(s)`: as [`Collation::sort_key`], without what makes padding sort.
     pub fn weight_string(self, s: &[u8]) -> Vec<u8> {
         let plain = Info { pad: false, ..*self.0 };
         let cs = self.charset();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.weight_size(s));
         match plain.order {
             Order::Bytes if cs.min_len() == 1 && (cs.max_len() == 1 || self.id() == 309) => out.extend_from_slice(s),
             Order::Bytes | Order::CodePoints => cs.iter(s).for_each(|c| out.extend_from_slice(&(c as u32).to_be_bytes()[1..])),
@@ -286,36 +315,208 @@ impl Collation {
         }
     }
 
-    /// Where `needle` is in `hay`, both counted in bytes: the start and the end of what matched.
-    pub fn find(self, hay: &[u8], needle: &[u8], from: usize) -> Option<(usize, usize)> {
+    /// Where `needle` is in `hay`, both counted in bytes: the start and the end of what matched. As the
+    /// server does it: what stands at a character's start, as long as the needle in bytes, and equal.
+    pub fn find(self, hay: &[u8], needle: &[u8], from: usize, work: &mut Work) -> Result<Option<(usize, usize)>> {
         let cs = self.charset();
         if from > hay.len() {
-            return None;
+            return Ok(None);
         }
         if needle.is_empty() {
-            return Some((from, from));
+            return Ok(Some((from, from)));
         }
-        if self.is_bin() && cs.min_len() == 1 && (cs.max_len() == 1 || std::str::from_utf8(hay).is_ok()) {
-            return memchr::memmem::find(&hay[from..], needle).map(|i| (from + i, from + i + needle.len()));
+        if self.is_bin() && cs.min_len() == 1 {
+            // Equal as long as each other are the same bytes.
+            let finder = memchr::memmem::Finder::new(needle);
+            // In a text without broken characters one is only found at a character's start.
+            let whole = cs.max_len() == 1 || std::str::from_utf8(needle).is_ok() && std::str::from_utf8(hay).is_ok();
+            let (mut at, mut start) = (from, from);
+            while let Some(i) = finder.find(&hay[at..]).map(|i| at + i) {
+                while !whole && start < i {
+                    start += cs.step(&hay[start..]);
+                }
+                if whole || start == i {
+                    return Ok(Some((i, i + needle.len())));
+                }
+                work.step(1 + needle.len() / 64)?;
+                at = i + 1;
+            }
+            return Ok(None);
         }
-        // As the server does: what stands at a character's start, as long as the needle in bytes.
-        let mut start = from;
+        self.search(hay, needle, from, PATIENCE, work)
+    }
+
+    /// At each place the first weights are compared, and all of them where those are the same. That is
+    /// fast in a text, and takes the needle's length at each place of one that is made for it: when more
+    /// than `patience` and some for each place went into that, [`Collation::search_by_sums`] goes on.
+    fn search(self, hay: &[u8], needle: &[u8], from: usize, patience: usize, work: &mut Work) -> Result<Option<(usize, usize)>> {
+        let cs = self.charset();
+        let (mut start, mut compared) = (from, 0);
         while start + needle.len() <= hay.len() {
             let end = start + needle.len();
-            if self.eq(&hay[start..end], needle) {
-                return Some((start, end));
+            if self.starts_alike(&hay[start..end], needle) {
+                if self.eq(&hay[start..end], needle) {
+                    return Ok(Some((start, end)));
+                }
+                compared += needle.len();
+                work.step(1 + needle.len() / 4)?;
+                if compared > patience + 16 * (start - from) {
+                    return self.search_by_sums(hay, needle, start, work);
+                }
             }
             start += cs.step(&hay[start..]);
+            work.step(1)?;
         }
-        None
+        Ok(None)
+    }
+
+    /// Whether the first weights are the same: they are of equal strings.
+    fn starts_alike(self, a: &[u8], b: &[u8]) -> bool {
+        const FIRST: usize = 8;
+        fn same(a: impl Iterator<Item = u32>, b: impl Iterator<Item = u32>) -> bool {
+            a.zip(b).take(FIRST).all(|(a, b)| a == b)
+        }
+        let cs = self.charset();
+        match self.0.order {
+            Order::Weights(t) => same(a.iter().map(|&x| t[x as usize] as u32), b.iter().map(|&x| t[x as usize] as u32)),
+            Order::Bytes | Order::CodePoints => same(cs.iter(a).map(|c| c as u32), cs.iter(b).map(|c| c as u32)),
+            Order::General => same(cs.iter(a).map(general), cs.iter(b).map(general)),
+            Order::Uca(v, _) => {
+                let uca = Uca::get(v);
+                if cs == Charset::Utf8mb4 || cs == Charset::Utf8mb3 {
+                    match ascii_start(uca, &a[..a.len().min(FIRST)], &b[..b.len().min(FIRST)]) {
+                        Err(_) => return false,
+                        Ok(FIRST) => return true,
+                        Ok(_) => {}
+                    }
+                }
+                same(Weights::new(uca, cs, a, 0), Weights::new(uca, cs, b, 0))
+            }
+        }
+    }
+
+    /// The same in as many steps as there is text, whatever it is. Not the strings are compared at each
+    /// place but sums of their weights, and a place whose sum is the same is looked at.
+    fn search_by_sums(self, hay: &[u8], needle: &[u8], from: usize, work: &mut Work) -> Result<Option<(usize, usize)>> {
+        let cs = self.charset();
+        let mut start = from;
+        // `before` is of all weights before the place, `up_to` of those before `at`.
+        let mut wanted = Sums::new();
+        wanted.add(self, needle);
+        let (mut before, mut up_to) = (Sums::new(), Sums::new());
+        let mut at = from;
+        while start + needle.len() <= hay.len() {
+            let end = start + needle.len();
+            while at < end {
+                let n = cs.step(&hay[at..]);
+                if at + n > end {
+                    break;
+                }
+                up_to.add(self, &hay[at..at + n]);
+                at += n;
+            }
+            let same = if at == end {
+                up_to.is_after(&before, &wanted)
+            } else {
+                // It ends within a character, whose first bytes are none.
+                let mut cut = up_to;
+                cut.add(self, &hay[at..end]);
+                cut.is_after(&before, &wanted)
+            };
+            if same {
+                work.step(needle.len())?;
+                if self.eq(&hay[start..end], needle) {
+                    return Ok(Some((start, end)));
+                }
+            }
+            let n = cs.step(&hay[start..]);
+            before.add(self, &hay[start..start + n]);
+            start += n;
+            work.step(4)?;
+        }
+        Ok(None)
+    }
+
+    fn levels(self) -> u8 {
+        match self.0.order {
+            Order::Uca(_, levels) => levels,
+            _ => 1,
+        }
+    }
+
+    /// The weights [`Collation::compare`] compares, of one level.
+    fn weigh(self, s: &[u8], level: u8, mut f: impl FnMut(u32)) {
+        let cs = self.charset();
+        match self.0.order {
+            Order::Weights(t) => s.iter().for_each(|&b| f(t[b as usize] as u32)),
+            Order::Bytes | Order::CodePoints => cs.iter(s).for_each(|c| f(c as u32)),
+            Order::General => cs.iter(s).for_each(|c| f(general(c))),
+            Order::Uca(v, _) => Weights::new(Uca::get(v), cs, s, level).for_each(f),
+        }
+    }
+}
+
+/// So many bytes of needles are compared before a search asks whether there is a better way.
+const PATIENCE: usize = 64 << 10;
+
+/// A string's weights as the coefficients of a polynomial, at a point nobody can choose: strings that
+/// differ have the same value once in 2^40 times or so. Each of the (up to three) levels has its own.
+#[derive(Clone, Copy)]
+struct Sums {
+    /// The value, and the point to the power of how many weights there were.
+    levels: [(u64, u64); 3],
+}
+
+const PRIME: u64 = (1 << 61) - 1;
+
+fn times(a: u64, b: u64) -> u64 {
+    let x = a as u128 * b as u128;
+    let r = (x as u64 & PRIME) + (x >> 61) as u64;
+    if r >= PRIME { r - PRIME } else { r }
+}
+
+impl Sums {
+    fn new() -> Sums {
+        Sums { levels: [(0, 1); 3] }
+    }
+
+    fn add(&mut self, c: Collation, s: &[u8]) {
+        static POINT: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0) % (PRIME - 2) + 2);
+        let point = *POINT;
+        // Where spaces at the end don't count they are nothing, elsewhere no weight is.
+        let nothing = c.space().map_or(PRIME - 1, |s| s as u64);
+        for (l, (value, power)) in self.levels.iter_mut().enumerate().take(c.levels() as usize) {
+            c.weigh(s, l as u8, |w| {
+                *value = (*value + times((w as u64 + PRIME - nothing) % PRIME, *power)) % PRIME;
+                *power = times(*power, point);
+            });
+        }
+    }
+
+    /// `self` is `before`'s string and then `wanted`'s.
+    fn is_after(&self, before: &Sums, wanted: &Sums) -> bool {
+        self.levels.iter().zip(&before.levels).zip(&wanted.levels).all(|((all, first), rest)| (first.0 + times(rest.0, first.1)) % PRIME == all.0)
     }
 }
 
 /// A `LIKE` pattern, read once and matched against many strings.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Like {
     collation: Collation,
     items: Vec<Item>,
+    /// What is between the `%`s, and before the first and after the last.
+    parts: Vec<Part>,
+    _held: Held,
+}
+
+/// Some of the items, none of them a `%`.
+#[derive(Debug)]
+struct Part {
+    from: usize,
+    to: usize,
+    /// Without a `_`: how many of its first characters are the ones before each place as well (Knuth,
+    /// Morris and Pratt's table), so that no character of a text is read twice.
+    again: Option<Vec<u32>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -328,7 +529,14 @@ enum Item {
 impl Like {
     /// `escape` is `\` unless the statement says otherwise, `None` for `ESCAPE ''`.
     pub fn new(pattern: &[u8], escape: Option<char>, collation: Collation) -> Like {
-        let mut items = Vec::new();
+        Like::new_in(pattern, escape, collation, &mut Work::default()).expect("nobody counts")
+    }
+
+    /// The same, of a statement.
+    pub fn new_in(pattern: &[u8], escape: Option<char>, collation: Collation, work: &mut Work) -> Result<Like> {
+        let count = collation.charset().chars(pattern);
+        let held = work.take(count * (size_of::<Item>() + size_of::<u32>()))?;
+        let mut items = Vec::with_capacity(count);
         let mut chars = collation.charset().iter(pattern);
         while let Some(c) = chars.next() {
             items.push(match c {
@@ -339,7 +547,19 @@ impl Like {
                 _ => Item::Char(c),
             });
         }
-        Like { collation, items }
+        let mut parts = Vec::new();
+        let mut from = 0;
+        for to in 0..=items.len() {
+            if to < items.len() && items[to] != Item::Many {
+                continue;
+            }
+            // Only the middle ones are looked for.
+            let middle = from > 0 && to < items.len();
+            let again = if middle && !items[from..to].contains(&Item::One) { Some(again(&items[from..to], collation, work)?) } else { None };
+            parts.push(Part { from, to, again });
+            from = to + 1;
+        }
+        Ok(Like { collation, items, parts, _held: held })
     }
 
     /// The text every match starts with, in the collation's character set, and whether the pattern
@@ -353,42 +573,108 @@ impl Like {
         (out, true)
     }
 
-    /// Takes at most (characters of text) × (items) steps.
     pub fn matches(&self, text: &[u8]) -> bool {
+        self.matches_in(text, &mut Work::default()).expect("nobody ends it")
+    }
+
+    /// The same, of a statement. A part without a `_` takes as many steps as there is text, one with it
+    /// that many times its length at most.
+    pub fn matches_in(&self, text: &[u8], work: &mut Work) -> Result<bool> {
         let cs = self.collation.charset();
-        let (mut at, mut item) = (0, 0);
-        // Where the last % was, and the text it has taken so far.
-        let mut retry: Option<(usize, usize)> = None;
-        loop {
-            match self.items.get(item) {
-                Some(Item::Many) => {
-                    if item + 1 == self.items.len() {
-                        return true;
-                    }
-                    item += 1;
-                    retry = Some((item, at));
-                    continue;
-                }
-                Some(i) if at < text.len() => {
-                    let (c, n) = cs.next(&text[at..]).unwrap_or(('\u{fffd}', cs.step(&text[at..])));
-                    if *i == Item::One || matches!(i, Item::Char(p) if self.collation.same_char(*p, c)) {
-                        at += n;
-                        item += 1;
-                        continue;
-                    }
-                }
-                None if at == text.len() => return true,
-                _ => {}
+        let (first, rest) = self.parts.split_first().expect("one there always is");
+        let Some(mut at) = self.stands(first, text, 0, work)? else { return Ok(false) };
+        let Some((last, middle)) = rest.split_last() else { return Ok(at == text.len()) };
+        for p in middle {
+            match self.search(p, text, at, work)? {
+                Some(end) => at = end,
+                None => return Ok(false),
             }
-            let Some((back, from)) = retry else { return false };
-            if from >= text.len() {
-                return false;
-            }
-            at = from + cs.step(&text[from..]);
-            item = back;
-            retry = Some((back, at));
+        }
+        // The last one can only be at the end.
+        let n = last.to - last.from;
+        if n == 0 {
+            return Ok(true);
+        }
+        let left = cs.chars(&text[at..]);
+        if left < n {
+            return Ok(false);
+        }
+        at += cs.offset(&text[at..], left - n);
+        Ok(self.stands(last, text, at, work)?.is_some())
+    }
+
+    fn next(&self, text: &[u8]) -> (char, usize) {
+        let cs = self.collation.charset();
+        cs.next(text).unwrap_or_else(|| ('\u{fffd}', cs.step(text)))
+    }
+
+    fn fits(&self, i: Item, c: char) -> bool {
+        match i {
+            Item::Char(p) => self.collation.same_char(p, c),
+            _ => true,
         }
     }
+
+    /// The part is at `at`: where it ends.
+    fn stands(&self, p: &Part, text: &[u8], mut at: usize, work: &mut Work) -> Result<Option<usize>> {
+        for (n, &i) in self.items[p.from..p.to].iter().enumerate() {
+            if at == text.len() {
+                return Ok(None);
+            }
+            let (c, size) = self.next(&text[at..]);
+            if !self.fits(i, c) {
+                work.step(n + 1)?;
+                return Ok(None);
+            }
+            at += size;
+        }
+        work.step(p.to - p.from)?;
+        Ok(Some(at))
+    }
+
+    /// Where the first one from `at` on ends.
+    fn search(&self, p: &Part, text: &[u8], mut at: usize, work: &mut Work) -> Result<Option<usize>> {
+        let Some(again) = &p.again else {
+            while at < text.len() {
+                if let Some(end) = self.stands(p, text, at, work)? {
+                    return Ok(Some(end));
+                }
+                at += self.next(&text[at..]).1;
+            }
+            return Ok(None);
+        };
+        let items = &self.items[p.from..p.to];
+        let mut have = 0;
+        while at < text.len() {
+            let (c, size) = self.next(&text[at..]);
+            while have > 0 && !self.fits(items[have], c) {
+                have = again[have - 1] as usize;
+            }
+            have += self.fits(items[have], c) as usize;
+            at += size;
+            if have == items.len() {
+                return Ok(Some(at));
+            }
+            work.step(1)?;
+        }
+        Ok(None)
+    }
+}
+
+/// How long the longest start of `items` is that also ends at each of them.
+fn again(items: &[Item], collation: Collation, work: &mut Work) -> Result<Vec<u32>> {
+    let same = |a: Item, b: Item| matches!((a, b), (Item::Char(a), Item::Char(b)) if collation.same_char(a, b));
+    let mut out: Vec<u32> = Vec::with_capacity(items.len());
+    let mut have = 0;
+    for (n, &i) in items.iter().enumerate() {
+        while have > 0 && !same(items[have], i) {
+            have = out[have - 1] as usize;
+        }
+        have += (n > 0 && same(items[have], i)) as usize;
+        out.push(have as u32);
+        work.step(1)?;
+    }
+    Ok(out)
 }
 
 impl PartialEq for Collation {
@@ -514,5 +800,115 @@ impl Iterator for Weights<'_> {
             self.at = 0;
             self.elements = self.uca.elements(c as u32);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// xorshift: the same numbers each time.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    const NAMES: [&str; 8] = [
+        "utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "latin1_swedish_ci", "utf16_unicode_ci", "utf16_bin",
+    ];
+    /// Letters that are equal to one another in some collations, a space, and two that weigh nothing.
+    const LETTERS: [char; 8] = ['a', 'A', '\u{e1}', 'b', ' ', '\u{301}', '\u{1f600}', '\0'];
+
+    /// Mostly the first letters, so that much is equal; now and then with a character cut in the middle.
+    fn text(d: &mut Dice, c: Collation, n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let most = if d.below(4) == 0 { LETTERS.len() } else { 2 };
+            c.charset().push(LETTERS[d.below(most)], &mut out);
+            if d.below(40) == 0 {
+                out.pop();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_needle_is_found_where_comparing_at_each_place_finds_it() {
+        let (mut d, mut found) = (Dice(7), 0);
+        for round in 0..6000 {
+            let c = Collation::by_name(NAMES[round % NAMES.len()]).unwrap();
+            let hay = { let n = 20 + d.below(120); text(&mut d, c, n) };
+            // Half of them are a part of the text, with some letters in the other case.
+            let needle = if d.below(2) == 0 {
+                let from = d.below(hay.len());
+                let mut n = hay[from..hay.len().min(from + 1 + d.below(45))].to_vec();
+                n.iter_mut().filter(|b| b.is_ascii_alphabetic()).for_each(|b| if d.below(2) == 0 { *b ^= 0x20 });
+                n
+            } else {
+                let n = 1 + d.below(25);
+                text(&mut d, c, n)
+            };
+            // (An empty one is everywhere.)
+            if needle.is_empty() {
+                continue;
+            }
+            let from = c.charset().offset(&hay, d.below(5));
+            let mut start = from;
+            let mut wanted = None;
+            while start + needle.len() <= hay.len() {
+                if c.eq(&hay[start..start + needle.len()], &needle) {
+                    wanted = Some((start, start + needle.len()));
+                    break;
+                }
+                start += c.charset().step(&hay[start..]);
+            }
+            found += wanted.is_some() as usize;
+            let work = &mut Work::default();
+            assert_eq!(c.find(&hay, &needle, from, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}");
+            // Both ways, and one after the other.
+            assert_eq!(c.search(&hay, &needle, from, 0, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}, impatient");
+            assert_eq!(c.search_by_sums(&hay, &needle, from, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}, by sums");
+        }
+        assert!((1000..5000).contains(&found), "{found} were there");
+    }
+
+    /// The pattern tried from the end of its items, at every place.
+    fn slowly(l: &Like, item: usize, text: &[u8]) -> bool {
+        let Some(&i) = l.items.get(item) else { return text.is_empty() };
+        if i == Item::Many && slowly(l, item + 1, text) {
+            return true;
+        }
+        if text.is_empty() {
+            return false;
+        }
+        let (c, n) = l.next(text);
+        match i {
+            Item::Many => slowly(l, item, &text[n..]),
+            i => l.fits(i, c) && slowly(l, item + 1, &text[n..]),
+        }
+    }
+
+    #[test]
+    fn like_says_what_trying_everything_says() {
+        let (mut d, mut yes) = (Dice(11), 0);
+        for round in 0..6000 {
+            let c = Collation::by_name(NAMES[round % NAMES.len()]).unwrap();
+            let s = { let n = d.below(25); text(&mut d, c, n) };
+            let mut pattern = Vec::new();
+            for _ in 0..d.below(12) {
+                c.charset().push(['a', 'A', 'a', 'b', '%', '%', '_'][d.below(7)], &mut pattern);
+            }
+            let l = Like::new(&pattern, Some('\\'), c);
+            let wanted = slowly(&l, 0, &s);
+            yes += wanted as usize;
+            assert_eq!(l.matches(&s), wanted, "{c:?} {s:?} {:?}", c.charset().decode_lossy(&pattern));
+        }
+        assert!(yes > 500, "{yes} matched");
     }
 }

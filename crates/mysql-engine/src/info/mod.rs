@@ -1,16 +1,25 @@
 //! information_schema, and what applications read of `mysql` and `performance_schema`: tables whose
 //! rows are made from the catalog and the session when a statement names them.
 
+mod wanted;
+
+use crate::access::named::canonical;
 use crate::access::rights::Rights;
+use crate::api::Killer;
+use crate::catalog::store::Each;
 use crate::catalog::{DefaultValue, Index, IndexKind, Relation, Schema, Table, keys};
 use crate::ddl;
+use crate::engine::Engine;
 use crate::error::from_store;
+use crate::exec::spill::List;
+use crate::exec::work::Budget;
 use crate::names::{Mode, Name};
 use crate::processes::Process;
 use crate::session::Session;
 use crate::show;
 use kv_store::{KeyRange, Span};
-use mysql_parser::ast::StatementKind;
+use mysql_parser::ast::{self, StatementKind};
+use wanted::Wanted;
 use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value, cast};
 use std::sync::{Arc, LazyLock};
 
@@ -51,7 +60,19 @@ fn definitions(sql: &[u8]) -> Vec<Table> {
 
 /// A schema of the server's own, whose tables are made here.
 pub fn is_system(schema: &str) -> bool {
-    ["information_schema", "mysql", "performance_schema"].iter().any(|s| s.eq_ignore_ascii_case(schema))
+    ["information_schema", "mysql", "performance_schema"].contains(&canonical(schema))
+}
+
+/// Those that are among the databases a client is shown. `mysql` isn't: a dump of all databases would
+/// have the accounts, and what it is loaded into would lose its own.
+pub const LISTED: [&str; 2] = ["information_schema", "performance_schema"];
+
+/// The tables of a schema of the server's own and their kind, by name; none of any other.
+pub fn tables_of(schema: &str) -> Vec<(String, &'static str)> {
+    let kind = |t: &Table| if t.schema == "information_schema" { "SYSTEM VIEW" } else { "BASE TABLE" };
+    let mut all: Vec<_> = TABLES.iter().chain(SYSTEM.iter()).filter(|t| t.schema.eq_ignore_ascii_case(schema)).map(|t| (t.name.clone(), kind(t))).collect();
+    all.sort();
+    all
 }
 
 /// Whether there is such a table of the server's own.
@@ -99,39 +120,38 @@ pub(crate) fn process_rows(all: &[Process], chars: usize) -> Vec<Row> {
     all.iter().map(|p| process_row(p, chars)).collect()
 }
 
+fn definition(name: &Name) -> Result<&'static Table> {
+    let own = name.schema.eq_ignore_ascii_case("information_schema");
+    let all = if own { &TABLES } else { &SYSTEM };
+    all.iter().find(|t| t.schema.eq_ignore_ascii_case(&name.schema) && t.name.eq_ignore_ascii_case(&name.name)).ok_or_else(|| {
+        match own {
+            true => Error::new(1109, format!("Unknown table '{}' in information_schema", name.name.to_uppercase())),
+            false => Error::unsupported(format!("the table {}.{}", name.schema, name.name)),
+        }
+    })
+}
+
+/// A system table without its rows.
+pub fn shape(name: &Name) -> Result<Relation> {
+    Ok(Relation::Made(Arc::new(definition(name)?.clone()), Arc::new(Vec::new().into())))
+}
+
 impl Session {
     /// A system table with its rows. 1109 for a name information_schema hasn't got.
-    pub(crate) async fn information(&mut self, name: &Name) -> Result<Relation> {
+    pub(crate) async fn information(&mut self, name: &Name, asks: Option<(&ast::Query, &[(Value, Type)])>) -> Result<Relation> {
         let own = name.schema.eq_ignore_ascii_case("information_schema");
-        let all = if own { &TABLES } else { &SYSTEM };
-        let Some(t) = all.iter().find(|t| t.schema.eq_ignore_ascii_case(&name.schema) && t.name.eq_ignore_ascii_case(&name.name)) else {
-            return Err(match own {
-                true => Error::new(1109, format!("Unknown table '{}' in information_schema", name.name.to_uppercase())),
-                false => Error::unsupported(format!("the table {}.{}", name.schema, name.name)),
-            });
+        let t = definition(name)?;
+        let wanted = match asks.filter(|_| own) {
+            Some((q, params)) => Wanted::of(q, &t.name, self.database(), params, |c| t.columns.iter().any(|x| x.name == c)),
+            None => Wanted::default(),
         };
-        let made = match crate::access::table(&self.accounts, &self.rights, t) {
-            Some(rows) => rows,
-            None if own => self.rows_of(&t.name).await?,
-            None => self.system_rows(t),
-        };
-        let types = t.columns.iter().map(|c| c.ty.to_type()).collect::<Result<Vec<_>>>()?;
-        let mut env = self.env();
-        let mut rows = Vec::with_capacity(made.len());
-        for r in made {
-            debug_assert_eq!(r.len(), types.len(), "{}", t.name);
-            let row = r.into_iter().zip(&types).zip(&t.columns).map(|((v, ty), c)| {
-                let from = match &v {
-                    Value::Bytes(b) => Type::varchar(b.len() as u32, Collation::DEFAULT),
-                    Value::Timestamp(_) => Type::new(Kind::Timestamp),
-                    Value::Int(_) => Type::int(Kind::BigInt, false),
-                    _ => Type::int(Kind::BigInt, true),
-                };
-                cast::store(&v, &from, ty, &c.name, &mut env)
-            }).collect::<Result<Row>>()?;
-            rows.push(row);
+        let mut rows = Filling::new(self, t, wanted)?;
+        match crate::access::table(&self.accounts, &self.rights, t) {
+            Some(mut made) => rows.take(&mut made).await?,
+            None if own => self.rows_of(&t.name, &mut rows).await?,
+            None => rows.take(&mut self.system_rows(t)).await?,
         }
-        Ok(Relation::Made(Arc::new(t.clone()), Arc::new(rows)))
+        Ok(Relation::Made(Arc::new(t.clone()), rows.list.finish().await?))
     }
 
     /// The rows of `mysql`'s and `performance_schema`'s tables. Most are empty: nothing is
@@ -194,25 +214,12 @@ impl Session {
         }
     }
 
-    /// The relations of every schema that the session may know of, with the schemas.
-    async fn everything(&self) -> Result<Vec<(Schema, Vec<Relation>)>> {
-        let mut out = Vec::new();
-        for schema in self.engine.catalog.schemas().await? {
-            if !self.rights.enters(&schema.name) {
-                continue;
-            }
-            let mut relations = self.engine.catalog.relations(&schema.name).await?;
-            relations.retain(|r| self.rights.sees_table(&Name { schema: schema.name.clone(), name: r.name().into() }));
-            out.push((schema, relations));
-        }
-        Ok(out)
-    }
-
-    async fn rows_of(&mut self, table: &str) -> Result<Vec<Row>> {
+    async fn rows_of(&mut self, table: &str, rows: &mut Filling) -> Result<()> {
         let mut out = Vec::new();
         match table {
             "SCHEMATA" => {
                 out.push(vec![s("def"), s("information_schema"), s("utf8mb3"), s("utf8mb3_general_ci"), Value::Null, s("NO")]);
+                out.push(vec![s("def"), s("performance_schema"), s("utf8mb4"), s("utf8mb4_0900_ai_ci"), Value::Null, s("NO")]);
                 for schema in self.engine.catalog.schemas().await?.into_iter().filter(|s| self.rights.sees_schema(&s.name)) {
                     let c = Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT);
                     out.push(vec![s("def"), s(&schema.name), s(c.charset().name()), s(c.name()), Value::Null, s("NO")]);
@@ -224,65 +231,67 @@ impl Session {
                     row.extend([Value::Null, time(0), Value::Null, Value::Null, Value::Null, Value::Null, s(""), s("")]);
                     out.push(row);
                 }
-                for (schema, relations) in self.everything().await? {
-                    for r in &relations {
-                        out.push(match r {
-                            Relation::Table(t) => self.table_row(t).await?,
-                            _ => {
-                                let mut row = vec![s("def"), s(&schema.name), s(r.name()), s("VIEW")];
-                                row.resize(20, Value::Null);
-                                row[14] = time(0);
-                                row.push(s("VIEW"));
-                                row
-                            }
-                        });
-                    }
+                let mut all = Everything::new(self, rows).await?;
+                while let Some(r) = all.next().await? {
+                    out.push(match &r {
+                        Relation::Table(t) => self.table_row(t).await?,
+                        r => {
+                            let mut row = vec![s("def"), s(all.schema()), s(r.name()), s("VIEW")];
+                            row.resize(20, Value::Null);
+                            row[14] = time(0);
+                            row.push(s("VIEW"));
+                            row
+                        }
+                    });
+                    rows.take(&mut out).await?;
                 }
             }
             "COLUMNS" => {
                 let rights = self.rights.clone();
-                for t in TABLES.iter() {
+                for t in TABLES.iter().filter(|t| rows.wanted.has(&t.schema, &t.name)) {
                     columns(t, &rights, &mut out)?;
                 }
-                let mut views = Vec::new();
-                for (_, relations) in self.everything().await? {
-                    for r in relations {
-                        match r {
-                            Relation::Table(t) => columns(&t, &rights, &mut out)?,
-                            Relation::View(v) => views.push(v),
-                            Relation::Made(..) => {}
-                        }
+                let mut all = Everything::new(self, rows).await?;
+                while let Some(r) = all.next().await? {
+                    match r {
+                        Relation::Table(t) => columns(&t, &rights, &mut out)?,
+                        Relation::View(v) => if let Some(t) = self.known_view_table(&v).await? {
+                            columns(&t, &rights, &mut out)?;
+                        },
+                        Relation::Made(..) => {}
                     }
-                }
-                for t in self.all_view_tables(views).await? {
-                    columns(&t, &rights, &mut out)?;
+                    rows.take(&mut out).await?;
                 }
             }
-            "STATISTICS" => self.each_index(&mut out, |t, i, out| {
+            "STATISTICS" => self.each_index(rows, |t, i, out| {
                 for (at, p) in i.parts.iter().enumerate() {
                     let c = t.column_by_id(p.column);
                     out.push(vec![
                         s("def"), s(&t.schema), s(&t.name), n(!i.is_unique() as u64), s(&t.schema), s(&i.name), n(at as u64 + 1),
-                        opt(c.map(|c| s(&c.name))), opt((i.kind != IndexKind::FullText).then(|| s(if p.desc { "D" } else { "A" }))), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
+                        opt(c.filter(|c| !c.is_part()).map(|c| s(&c.name))), opt((i.kind != IndexKind::FullText).then(|| s(if p.desc { "D" } else { "A" }))), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
                         opt(p.prefix.map(|p| n(p as u64))), Value::Null, s(if c.is_some_and(|c| c.nullable) { "YES" } else { "" }),
-                        s(if i.kind == IndexKind::FullText { "FULLTEXT" } else { "BTREE" }), s(""), s(&i.comment), yes(!i.invisible), Value::Null,
+                        s(if i.kind == IndexKind::FullText { "FULLTEXT" } else { "BTREE" }), s(""), s(&i.comment), yes(!i.invisible), opt(c.and_then(|c| c.part()).map(s)),
                     ]);
                 }
             }).await?,
             "KEY_COLUMN_USAGE" => {
-                self.each_index(&mut out, |t, i, out| {
+                let rights = self.rights.clone();
+                let shown = |t: &Table, c: Option<&crate::catalog::Column>| {
+                    c.is_some_and(|c| !rights.column_shown(&Name { schema: t.schema.clone(), name: t.name.clone() }, &c.name).is_empty())
+                };
+                self.each_index(rows, |t, i, out| {
                     if !i.is_unique() {
                         return;
                     }
-                    for (at, p) in i.parts.iter().enumerate() {
+                    for (at, p) in i.parts.iter().enumerate().filter(|(_, p)| shown(t, t.column_by_id(p.column))) {
                         let mut row = vec![s("def"), s(&t.schema), s(&i.name), s("def"), s(&t.schema), s(&t.name), opt(t.column_by_id(p.column).map(|c| s(&c.name))), n(at as u64 + 1)];
                         row.resize(12, Value::Null);
                         out.push(row);
                     }
                 }).await?;
-                self.each_table(&mut out, |t, out| {
+                self.each_table(rows, |t, out| {
                     for f in &t.foreign_keys {
-                        for (at, (c, parent)) in f.columns.iter().zip(&f.parent_columns).enumerate() {
+                        for (at, (c, parent)) in f.columns.iter().zip(&f.parent_columns).enumerate().filter(|(_, (c, _))| shown(t, t.column_by_id(**c))) {
                             let place = n(at as u64 + 1);
                             out.push(vec![
                                 s("def"), s(&t.schema), s(&f.name), s("def"), s(&t.schema), s(&t.name), opt(t.column_by_id(*c).map(|c| s(&c.name))),
@@ -292,7 +301,7 @@ impl Session {
                     }
                 }).await?;
             }
-            "TABLE_CONSTRAINTS" => self.each_table(&mut out, |t, out| {
+            "TABLE_CONSTRAINTS" => self.each_table(rows, |t, out| {
                 let mut one = |name: &str, kind: &str, enforced: bool| {
                     out.push(vec![s("def"), s(&t.schema), s(name), s(&t.schema), s(&t.name), s(kind), yes(enforced)]);
                 };
@@ -307,34 +316,35 @@ impl Session {
                 t.checks.iter().for_each(|c| one(&c.name, "CHECK", c.enforced));
             }).await?,
             "REFERENTIAL_CONSTRAINTS" => {
-                let all = self.everything().await?;
-                let tables = || all.iter().flat_map(|(_, r)| r).filter_map(|r| match r {
-                    Relation::Table(t) => Some(t),
-                    _ => None,
-                });
-                for t in tables() {
+                let mut all = Everything::new(self, rows).await?;
+                while let Some(r) = all.next().await? {
+                    let Relation::Table(t) = r else { continue };
                     for f in &t.foreign_keys {
-                        let parent = tables().find(|p| p.schema == f.parent_schema && p.name == f.parent_table);
-                        let key = parent.and_then(|p| p.indexes.iter().find(|i| {
-                            i.is_unique() && i.parts.iter().map(|x| x.column).eq(f.parent_columns.iter().filter_map(|c| p.column(c)).map(|c| c.id))
+                        let parent = match self.engine.catalog.committed(&f.parent_schema, &f.parent_table).await? {
+                            Some(Relation::Table(p)) => Some(p),
+                            _ => None,
+                        };
+                        let key = parent.as_ref().and_then(|p| p.indexes.iter().find(|i| {
+                            i.is_unique() && i.parts[p.within(i)..].iter().map(|x| x.column).eq(f.parent_columns.iter().filter_map(|c| p.column(c)).map(|c| c.id))
                         }));
                         out.push(vec![
                             s("def"), s(&t.schema), s(&f.name), s("def"), s(&f.parent_schema), opt(key.map(|k| s(&k.name))), s("NONE"),
                             s(f.on_update.sql()), s(f.on_delete.sql()), s(&t.name), s(&f.parent_table),
                         ]);
                     }
+                    rows.take(&mut out).await?;
                 }
             }
-            "CHECK_CONSTRAINTS" => self.each_table(&mut out, |t, out| {
+            "CHECK_CONSTRAINTS" => self.each_table(rows, |t, out| {
                 out.extend(t.checks.iter().map(|c| vec![s("def"), s(&t.schema), s(&c.name), s(&c.expr)]));
             }).await?,
             "VIEWS" => {
-                for (_, relations) in self.everything().await? {
-                    for r in &relations {
-                        if let Relation::View(v) = r {
-                            let shown = self.rights.sees_view(&Name { schema: v.schema.clone(), name: v.name.clone() });
-                            out.push(crate::views::row(v, shown)?);
-                        }
+                let mut all = Everything::new(self, rows).await?;
+                while let Some(r) = all.next().await? {
+                    if let Relation::View(v) = r {
+                        let shown = self.rights.sees_view(&Name { schema: v.schema.clone(), name: v.name.clone() });
+                        out.push(crate::views::row(&v, shown)?);
+                        rows.take(&mut out).await?;
                     }
                 }
             }
@@ -347,48 +357,68 @@ impl Session {
             "ENGINES" => out.push(["InnoDB", "DEFAULT", "Supports transactions, row-level locking, and foreign keys", "YES", "NO", "YES"].map(s).to_vec()),
             "INNODB_FT_DEFAULT_STOPWORD" => out.extend(crate::fulltext::STOPWORDS.map(|w| vec![s(w)])),
             "PARTITIONS" => {
-                for (_, relations) in self.everything().await? {
-                    for r in &relations {
-                        if let Relation::Table(t) = r {
-                            let whole = self.table_row(t).await?;
-                            let mut row = vec![s("def"), s(&t.schema), s(&t.name)];
-                            row.resize(12, Value::Null);
-                            row.extend(whole[7..13].iter().cloned());
-                            row.extend([time(t.created_ms), Value::Null, Value::Null, Value::Null, s(""), s(""), Value::Null]);
-                            out.push(row);
-                        }
+                let mut all = Everything::new(self, rows).await?;
+                while let Some(r) = all.next().await? {
+                    let Relation::Table(t) = r else { continue };
+                    if let Some(p) = &t.partitioning {
+                        self.partition_rows(&t, p, &mut out).await?;
+                    } else {
+                        let whole = self.table_row(&t).await?;
+                        let mut row = vec![s("def"), s(&t.schema), s(&t.name)];
+                        row.resize(12, Value::Null);
+                        row.extend(whole[7..13].iter().cloned());
+                        row.extend([time(t.created_ms), Value::Null, Value::Null, Value::Null, s(""), s(""), Value::Null]);
+                        out.push(row);
                     }
+                    rows.take(&mut out).await?;
                 }
             }
             "PROCESSLIST" => {
                 self.warnings.push(mysql_types::error::Level::Warning, 1287, OLD_PROCESSLIST);
                 out = process_rows(&self.processes(), usize::MAX);
             }
-            "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" => out = self.program_rows(table).await?,
+            "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" => self.program_rows(table, rows).await?,
             // Statistics and files are roll's own matter.
             "FILES" | "PLUGINS" | "COLUMN_STATISTICS" => {}
             other => return Err(Error::unsupported(format!("information_schema.{other}"))),
         }
-        Ok(out)
+        rows.take(&mut out).await
     }
 
-    async fn each_table(&self, out: &mut Vec<Row>, f: fn(&Table, &mut Vec<Row>)) -> Result<()> {
-        for (_, relations) in self.everything().await? {
-            for r in &relations {
-                if let Relation::Table(t) = r {
-                    f(t, out);
-                }
+    async fn each_table(&self, rows: &mut Filling, f: impl Fn(&Table, &mut Vec<Row>) + Send) -> Result<()> {
+        let mut out = Vec::new();
+        let mut all = Everything::new(self, rows).await?;
+        while let Some(r) = all.next().await? {
+            if let Relation::Table(t) = r {
+                f(&t, &mut out);
+                rows.take(&mut out).await?;
             }
         }
         Ok(())
     }
 
-    async fn each_index(&self, out: &mut Vec<Row>, f: fn(&Table, &Index, &mut Vec<Row>)) -> Result<()> {
-        for (_, relations) in self.everything().await? {
-            for r in &relations {
-                if let Relation::Table(t) = r {
-                    t.indexes.iter().filter(|i| i.kind != IndexKind::Hidden).for_each(|i| f(t, i, out));
+    async fn each_index(&self, rows: &mut Filling, f: impl Fn(&Table, &Index, &mut Vec<Row>) + Send + Sync) -> Result<()> {
+        self.each_table(rows, |t, out| t.indexes.iter().filter(|i| i.kind != IndexKind::Hidden).for_each(|i| f(t, i, out))).await
+    }
+
+    /// `information_schema.partitions`' rows of a partitioned table, one for each part of its rows.
+    async fn partition_rows(&self, t: &Table, p: &crate::partitions::Partitioning, out: &mut Vec<Row>) -> Result<()> {
+        for (at, whole) in p.partitions.iter().enumerate() {
+            for (within, part) in whole.parts.iter().enumerate() {
+                let sub = p.sub.as_ref();
+                let size = |index: &Index| KeyRange::from(Span::prefix(crate::partitions::prefix(t.id, index.id, part.id)));
+                let own = self.engine.db.estimate(&size(t.clustered())).await.map_err(from_store)?;
+                let mut others = 0;
+                for i in &t.indexes[1..] {
+                    others += pages(self.engine.db.estimate(&size(i)).await.map_err(from_store)?.bytes);
                 }
+                let comment = if sub.is_some() { &part.said.comment } else { &whole.said.comment };
+                out.push(vec![
+                    s("def"), s(&t.schema), s(&t.name), s(&whole.name), opt(sub.map(|_| s(&part.name))), n(at as u64 + 1), opt(sub.map(|_| n(within as u64 + 1))),
+                    s(p.by.method()), opt(sub.map(|b| s(b.method()))), opt(p.by.expression().map(s)), opt(sub.and_then(|b| b.expression()).map(s)),
+                    opt(whole.description(&p.by).map(s)), n(own.rows), n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(pages(own.bytes)), n(0), n(others), n(0),
+                    time(t.created_ms), Value::Null, Value::Null, Value::Null, s(comment), s("default"), Value::Null,
+                ]);
             }
         }
         Ok(())
@@ -415,12 +445,123 @@ impl Session {
             c[..1].make_ascii_uppercase();
             c
         });
-        let options = t.options.iter().map(|(o, v)| format!("{}={v}", o.to_lowercase())).collect::<Vec<_>>().join(" ");
+        let options = t.options.iter().map(|(o, v)| format!("{}={v}", o.to_lowercase())).chain(t.partitioning.iter().map(|_| "partitioned".into())).collect::<Vec<_>>().join(" ");
         Ok(vec![
             s("def"), s(&t.schema), s(&t.name), s("BASE TABLE"), s("InnoDB"), n(10), s(format), n(own.rows),
             n(own.bytes.checked_div(own.rows).unwrap_or(0)), n(pages(own.bytes)), n(0), n(others), n(0), next, time(t.created_ms), Value::Null, Value::Null,
             s(Collation::by_id(t.collation).unwrap_or(Collation::DEFAULT).name()), Value::Null, s(options), s(&t.comment),
         ])
+    }
+}
+
+/// A system table that gets its rows: those that are wanted, with the types of its columns. Many go to
+/// disk.
+pub(crate) struct Filling {
+    t: &'static Table,
+    types: Vec<Type>,
+    pub wanted: Arc<Wanted>,
+    /// Where a row says whose it is.
+    of: [Option<usize>; 2],
+    env: Env,
+    killer: Killer,
+    list: List,
+    since: usize,
+}
+
+/// So many rows, and others have their turn.
+const TURN: usize = 256;
+
+impl Filling {
+    fn new(s: &Session, t: &'static Table, wanted: Wanted) -> Result<Filling> {
+        Ok(Filling {
+            t,
+            types: t.columns.iter().map(|c| c.ty.to_type()).collect::<Result<_>>()?,
+            wanted: Arc::new(wanted),
+            of: ["TABLE_SCHEMA", "TABLE_NAME"].map(|n| t.columns.iter().position(|c| c.name == n)),
+            env: s.env(),
+            killer: s.killer.clone(),
+            list: List::new(&Budget::new(s.engine.work.clone(), s.engine.room.clone())),
+            since: 0,
+        })
+    }
+
+    /// Those of one thing the table is about. `rows` is empty again.
+    pub async fn take(&mut self, rows: &mut Vec<Row>) -> Result<()> {
+        self.killer.check()?;
+        for r in rows.drain(..) {
+            self.since += 1;
+            if self.since == TURN {
+                self.since = 0;
+                self.killer.check()?;
+                tokio::task::yield_now().await;
+            }
+            let row = self.made(r)?;
+            if let Some(row) = row {
+                self.list.push(row).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn made(&mut self, r: Row) -> Result<Option<Row>> {
+        debug_assert_eq!(r.len(), self.types.len(), "{}", self.t.name);
+        let [schema, table] = self.of.map(|at| match at.map(|at| &r[at]) {
+            Some(Value::Bytes(b)) => String::from_utf8_lossy(b),
+            _ => "".into(),
+        });
+        if !self.wanted.has(&schema, &table) {
+            return Ok(None);
+        }
+        r.iter().zip(&self.types).zip(&self.t.columns).map(|((v, ty), c)| {
+            let from = match v {
+                Value::Bytes(b) => Type::varchar(b.len() as u32, Collation::DEFAULT),
+                Value::Timestamp(_) => Type::new(Kind::Timestamp),
+                Value::Int(_) => Type::int(Kind::BigInt, false),
+                _ => Type::int(Kind::BigInt, true),
+            };
+            cast::store(v, &from, ty, &c.name, &mut self.env)
+        }).collect::<Result<Row>>().map(Some)
+    }
+}
+
+/// The relations of every schema that the session may know of and that are wanted, one after the other:
+/// together their definitions may be more than a statement has memory for.
+struct Everything {
+    engine: Arc<Engine>,
+    rights: Arc<Rights>,
+    wanted: Arc<Wanted>,
+    schemas: std::vec::IntoIter<Schema>,
+    now: Option<(Schema, Each<Relation>)>,
+}
+
+impl Everything {
+    async fn new(s: &Session, rows: &Filling) -> Result<Everything> {
+        let schemas = s.engine.catalog.schemas().await?.into_iter();
+        Ok(Everything { engine: s.engine.clone(), rights: s.rights.clone(), wanted: rows.wanted.clone(), schemas, now: None })
+    }
+
+    /// The last one's.
+    fn schema(&self) -> &str {
+        self.now.as_ref().map_or("", |(s, _)| &s.name)
+    }
+
+    async fn next(&mut self) -> Result<Option<Relation>> {
+        loop {
+            if let Some((schema, relations)) = &mut self.now {
+                let seen = |name: &str| self.wanted.has(&schema.name, name) && self.rights.sees_table(&Name { schema: schema.name.clone(), name: name.into() });
+                if let Some(mut r) = relations.next(&seen).await? {
+                    if let Relation::Table(t) = &mut r && t.partitioning.is_some() {
+                        *t = Arc::new(t.as_written().into_owned());
+                    }
+                    return Ok(Some(r));
+                }
+            }
+            let Some(schema) = self.schemas.next() else { return Ok(None) };
+            if self.rights.enters(&schema.name) && self.wanted.has_schema(&schema.name) {
+                let relations = self.engine.catalog.each(keys::relations(&schema.name))?;
+                self.now = Some((schema, relations));
+            }
+        }
     }
 }
 
@@ -460,7 +601,7 @@ pub fn type_row(ty: &Type) -> [Value; 9] {
 /// `information_schema.columns`' rows of a table.
 fn columns(t: &Table, rights: &Rights, out: &mut Vec<Row>) -> Result<()> {
     let name = Name { schema: t.schema.clone(), name: t.name.clone() };
-    for (at, c) in t.columns.iter().enumerate() {
+    for (at, c) in t.columns.iter().enumerate().filter(|(_, c)| !c.is_part()) {
         let may = rights.column_shown(&name, &c.name);
         if may.is_empty() {
             continue;

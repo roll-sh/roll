@@ -9,7 +9,7 @@ use mysql_parser::ast::{Show, StatementKind as S};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// `Com_…`, in the order SHOW STATUS lists them. Those of statements that never run stay 0.
@@ -52,6 +52,8 @@ fn command(s: &S) -> Option<&'static str> {
         S::SetTransaction { .. } | S::Set(_) => "set_option",
         S::LockTables(_) => "lock_tables",
         S::UnlockTables => "unlock_tables",
+        S::LockInstance => "lock_instance",
+        S::UnlockInstance => "unlock_instance",
         S::Use(_) => "change_db",
         S::Prepare { .. } => "prepare_sql",
         S::Execute { .. } => "execute_sql",
@@ -124,11 +126,14 @@ impl Counts {
 pub struct Status {
     pub loaded: Instant,
     pub counts: Mutex<Counts>,
+    /// Bytes that came from clients and went to them: whoever has the sockets says so.
+    pub received: AtomicU64,
+    pub sent: AtomicU64,
 }
 
 impl Default for Status {
     fn default() -> Self {
-        Status { loaded: Instant::now(), counts: Mutex::default() }
+        Status { loaded: Instant::now(), counts: Mutex::default(), received: AtomicU64::new(0), sent: AtomicU64::new(0) }
     }
 }
 
@@ -155,6 +160,10 @@ impl Session {
         let (version, cipher) = self.login().tls.clone().unwrap_or_default();
         let all = |name: &str, v: String| (name.to_string(), v);
         let mut out = vec![
+            all("Aborted_clients", "0".into()),
+            all("Aborted_connects", "0".into()),
+            all("Bytes_received", self.engine.status.received.load(Ordering::Relaxed).to_string()),
+            all("Bytes_sent", self.engine.status.sent.load(Ordering::Relaxed).to_string()),
             all("Connections", started.to_string()),
             all("Max_used_connections", most.to_string()),
             all("Queries", counts.of("questions").to_string()),

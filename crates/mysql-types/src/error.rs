@@ -38,6 +38,12 @@ impl Error {
         Error::new(1235, format!("This version of MySQL doesn't yet support '{what}'"))
     }
 
+    /// It isn't about a value but about the statement, which ends with it: no memory left, KILL, a time
+    /// limit. Whoever answers something else for a wrong value hands this one on.
+    pub fn ends_statement(&self) -> bool {
+        matches!(self.code, 1041 | 1317 | 1927 | 3024)
+    }
+
     /// The five characters clients read beside the code.
     pub fn sqlstate(&self) -> &str {
         self.signal.as_ref().map_or(sqlstate(self.code), |s| s.state())
@@ -95,7 +101,7 @@ pub fn sqlstate(code: u16) -> &'static str {
         | 1166..=1168 | 1170..=1173 | 1176..=1178 | 1203 | 1211 | 1226..=1228 | 1230..=1232 | 1234 | 1235 | 1239 | 1248
         | 1250 | 1252 | 1253 | 1280 | 1281 | 1286 | 1304 | 1305 | 1308..=1310 | 1313 | 1315 | 1318 | 1322..=1324 | 1327
         | 1330..=1333 | 1337 | 1338 | 1370 | 1403 | 1407 | 1410 | 1413 | 1414 | 1425..=1427 | 1437 | 1439 | 1453 | 1458 | 1460
-        | 1461 | 1463 | 1582..=1585 | 1630 | 3057 | 3143 | 3149 | 3153 | 3154 | 3165 | 3630 | 4163 => "42000",
+        | 1461 | 1463 | 1582..=1585 | 1630 | 1701 | 3057 | 3143 | 3149 | 3153 | 3154 | 3165 | 3630 | 3667 | 4163 => "42000",
         _ => "HY000",
     }
 }

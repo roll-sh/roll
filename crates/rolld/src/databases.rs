@@ -55,17 +55,33 @@ impl Room {
         let node = (mb / 12).clamp(256, 1024);
         let database = (node / 4).max(128);
         let mysql = (mb / 16).clamp(192, 2048);
-        let mysql_database = (mysql / 4).clamp(96, 192);
+        let mysql_database = (mysql / 8).clamp(96, 192);
         let asleep = (mb / 64).clamp(32, 512);
         let workers = (mb / 8 / WORKER_MB).clamp(16, 512);
         Room {
             clients: sqlite_worker::Share { node: node << 20, owner: (node / 2).max(database) << 20, database: database << 20 },
             workers: sqlite_worker::Share { node: workers, owner: (workers / 4).max(4), database: 4 },
             cache: (mb / 48).clamp(32, 256) << 20,
-            mysql: budget::Share { node: mysql << 20, owner: (mysql / 8).max(mysql_database) << 20, database: mysql_database << 20 },
+            mysql: budget::Share { node: mysql << 20, owner: (mysql / 4).max(mysql_database) << 20, database: mysql_database << 20 },
             mysql_asleep: budget::Share { node: asleep << 20, owner: (asleep / 8).max(8) << 20, database: (asleep / 16).max(8) << 20 },
         }
     }
+}
+
+/// What any database of roll mysql may have, however small its account's plan: enough for statements of a few
+/// megabytes, as dumps have them.
+const MYSQL_LEAST: usize = 32 << 20;
+
+/// A node of 8 GB, as its kernel counts it: on less, the parts of a few accounts are most of what there is.
+const LEAST_MB: u64 = 7_000;
+
+fn large_enough(memory_mb: Option<u64>, anyway: bool) -> anyhow::Result<()> {
+    match memory_mb {
+        Some(mb) if mb < LEAST_MB && !anyway => anyhow::bail!("roll sqlite and roll mysql need a node with 8 GB of memory; this one has {mb} MB. ROLL_DATABASES_ON_SMALL_NODES=true (--databases-on-small-nodes) starts them anyway, for trying them out"),
+        Some(mb) if mb < LEAST_MB => tracing::warn!(memory_mb = mb, "roll sqlite and roll mysql on a node with less than 8 GB: a few accounts can use up what it gives them"),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// What a worker of a small database holds that no other shares.
@@ -91,14 +107,16 @@ impl Databases {
         if !on.on(Product::Sqlite) && !on.on(Product::Mysql) {
             return Ok(None);
         }
+        // (`None` where the kernel doesn't say: a developer's machine.)
+        let memory_mb = crate::supervise::total_memory_mb();
+        large_enough(memory_mb, args.databases_on_small_nodes)?;
         let clustered = cluster.backend_name() != "memory";
         anyhow::ensure!(!clustered || !matches!(storage, StorageConfig::Local(_)), "roll sqlite and roll mysql in a cluster need S3 (--s3-bucket): the other nodes can't read a local directory");
         let home = home.join("databases");
         std::fs::create_dir_all(&home)?;
         let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
         let log = Log::start(&node, pg_storage::Objects::new(storage)?, LogConfig::default()).await?;
-        // (Where the kernel doesn't say: a developer's machine.)
-        let room = Room::of(crate::supervise::total_memory_mb().unwrap_or(16 << 10));
+        let room = Room::of(memory_mb.unwrap_or(16 << 10));
         let domain = |product: &str| args.edge.enabled.then(|| args.edge.hostnames().product_domain(product));
         let region = if args.edge.enabled { args.edge.region.as_str() } else { "local" };
 
@@ -140,7 +158,7 @@ impl Databases {
                 None => mysql_control::Address::Shared { host: args.public_host.clone(), port: args.mysql.port(), tls: false },
             };
             // Behind the edge passwords and data only go over TLS.
-            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::new(room.mysql), asleep: room.mysql_asleep, ..Default::default() };
+            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, ..Default::default() };
             let users = mysql_control::users::Users::open(catalog.clone(), address.clone())?;
             let engine = mysql_control::engine::Engine::start(log.clone(), store, work, cfg, catalog.clone(), usage.clone(), users);
             mysql_front = Some(Front::new(&engine, clustered.then(|| cluster.clone()))?);
@@ -402,6 +420,8 @@ mod tests {
             let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
             assert!(all as u64 <= mb * 35 / 100, "{all} MB of {mb}");
             assert!(r.mysql.database >= 96 << 20 && r.mysql.owner >= r.mysql.database && r.mysql.node >= 2 * r.mysql.owner);
+            assert!(mb < LEAST_MB || r.mysql.owner > r.mysql.database, "a plan's part is one of the owner's");
+            assert_eq!(large_enough(Some(mb), false).is_ok(), mb > 7_500);
             // The largest request there is, with its values and its answer.
             assert!(r.clients.database >= 128 << 20 && r.clients.owner >= r.clients.database && r.clients.node >= r.clients.owner);
         }

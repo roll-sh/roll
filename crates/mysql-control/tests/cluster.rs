@@ -39,8 +39,12 @@ async fn a_client_of_any_node_is_served_by_the_owner_and_follows_its_database() 
     let (a, cluster_a) = join(&shared, &store, "node-a").await;
     let (b, _cluster_b) = join(&shared, &store, "node-b").await;
 
-    let mut all = Vec::new();
-    for i in 0..8 {
+    let mut all: Vec<(String, Conn, bool)> = Vec::new();
+    // Until each node has one: where a database belongs is chance.
+    for i in 0..40 {
+        if i >= 6 && all.iter().any(|d| d.2) && all.iter().any(|d| !d.2) {
+            break;
+        }
         let (id, url) = a.create(&format!("d{i}")).await;
         let (mut on_a, mut on_b) = (a.connect(&url).await.unwrap(), b.connect(&url).await.unwrap());
         on_a.query_drop("CREATE TABLE t (a INT)").await.unwrap();

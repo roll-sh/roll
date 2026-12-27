@@ -11,7 +11,8 @@ export type Login = {
   /** What its product calls it by. */
   id: string;
   name: string;
-  access: LoginAccess;
+  /** Null: what it may do was said in SQL. */
+  access: LoginAccess | null;
   /** Said after its name: "ends in x7Qa, used 3h ago". */
   about: string;
   /** What a client gives as the user, where there is one. */

@@ -1,92 +1,136 @@
 //! Window functions: the rows of each partition in the window's order, and a value for each.
 
-use super::sort::compare;
-use super::{Block, Cx, one_key};
-use crate::plan::{Edge, Order, Window, WindowFunction, WindowKind};
+use super::sort::{Sorter, compare};
+use super::spill::{Kept, List, Reader};
+use super::work::Charge;
+use super::{Block, Cx, one_key, stored};
+use crate::plan::{Edge, Expr, Order, Window, WindowFunction, WindowKind};
+use crate::typing;
 use mysql_types::agg::{State, Window as Ranking};
-use mysql_types::{Error, Result, Row, Value, cast};
+use mysql_types::{Collation, Error, Result, Row, Type, Value, cast};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// A row, and what the window asks of it.
 struct Asked {
     row: Row,
-    partition: Vec<u8>,
     order: Row,
     /// By function: its arguments, and the values its frame's edges are at.
     args: Vec<(Row, [Value; 2])>,
 }
 
-/// The rows with each function's value in its slot.
-pub async fn run(windows: &[Window], mut rows: Vec<Row>, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
+/// The rows with each function's value in its slot. They are sorted on disk when they are many; only
+/// the rows of one partition are in memory together.
+pub async fn run(windows: &[Window], mut rows: Arc<Kept>, cx: &mut Cx<'_>, block: &mut Block) -> Result<Arc<Kept>> {
     let last = windows.iter().flat_map(|w| &w.functions).map(|f| f.slot).max().unwrap_or(0);
-    // What the rows themselves take is the caller's to count.
-    let mut charge = cx.charge();
     for w in windows {
-        charge.clear();
-        let mut asked = Vec::with_capacity(rows.len());
-        for mut row in rows {
-            cx.killer.check()?;
+        // The partition's key as bytes, and then the window's order.
+        let key = typing::column(0, Type::varchar(0, Collation::BINARY), false);
+        let by: Vec<Order> = std::iter::once(Order { expr: key, desc: false }).chain(w.order.iter().cloned()).collect();
+        let mut sorter = Sorter::new(usize::MAX, &cx.budget);
+        let mut each = Reader::new(rows);
+        let mut width = 0;
+        while let Some(mut row) = each.next().await? {
+            cx.step().await?;
             row.resize(row.len().max(last + 1), Value::Null);
+            width = row.len();
             let mut partition = Vec::new();
             for e in &w.partition {
                 one_key(&block.value(cx, e, &row).await?, &e.ty, &mut partition)?;
             }
-            let mut by = Vec::with_capacity(w.order.len());
+            let mut key = Vec::with_capacity(by.len());
+            key.push(Value::bytes(partition));
             for o in &w.order {
-                by.push(block.value(cx, &o.expr, &row).await?);
+                key.push(block.value(cx, &o.expr, &row).await?);
             }
-            let mut args = Vec::with_capacity(w.functions.len());
+            // Behind the row: each function's arguments, and its edges.
+            let mut asked = Vec::new();
             for f in &w.functions {
-                let its = match &f.kind {
-                    WindowKind::Aggregate(a) => &a.args,
-                    WindowKind::Ranking(_, args, _) => args,
-                };
-                let values = block.values(cx, its, &row).await?;
-                let mut edges = [Value::Null, Value::Null];
-                for (at, e) in edges.iter_mut().zip([&f.frame.start, &f.frame.end]) {
-                    if let Edge::Value(e, _) = e {
-                        *at = block.value(cx, e, &row).await?;
-                    }
-                }
-                charge.row(&values)?;
-                args.push((values, edges));
-            }
-            charge.add(partition.len())?;
-            charge.row(&by)?;
-            asked.push(Asked { row, partition, order: by, args });
-        }
-        asked.sort_by(|a, b| a.partition.cmp(&b.partition).then_with(|| compare(&a.order, &b.order, &w.order)));
-        let mut from = 0;
-        while from < asked.len() {
-            let len = asked[from..].iter().take_while(|a| a.partition == asked[from].partition).count();
-            for (n, f) in w.functions.iter().enumerate() {
-                let values = partition(&asked[from..from + len], &w.order, n, f, cx)?;
-                for (a, v) in asked[from..from + len].iter_mut().zip(values) {
-                    a.row[f.slot] = v;
+                asked.extend(block.values(cx, f.args(), &row).await?);
+                for e in [&f.frame.start, &f.frame.end] {
+                    asked.push(match e {
+                        Edge::Value(e, _) => block.value(cx, e, &row).await?,
+                        _ => Value::Null,
+                    });
                 }
             }
-            from += len;
+            row.append(&mut asked);
+            sorter.push(key, row, &by).await?;
         }
-        rows = asked.into_iter().map(|a| a.row).collect();
+        let mut sorted = sorter.finish(&by).await?;
+        let mut out = List::new(&cx.budget);
+        let (mut here, mut its, mut charge) = (Vec::new(), Value::Null, cx.charge());
+        while let Some(batch) = sorted.pairs(&by).await? {
+            cx.step().await?;
+            for (mut key, mut row) in batch {
+                let order = key.split_off(1);
+                let partition = key.pop().expect("it is the first");
+                if partition != its && !here.is_empty() {
+                    give(std::mem::take(&mut here), w, &mut out, cx).await?;
+                    charge.clear();
+                }
+                its = partition;
+                charge.row(&row)?;
+                charge.row(&order)?;
+                let mut rest = row.split_off(width).into_iter();
+                let args = w.functions.iter().map(|f| {
+                    let values = rest.by_ref().take(f.args().len()).collect();
+                    (values, [rest.next().unwrap_or(Value::Null), rest.next().unwrap_or(Value::Null)])
+                }).collect();
+                here.push(Asked { row, order, args });
+            }
+        }
+        give(here, w, &mut out, cx).await?;
+        rows = out.finish().await?;
     }
     Ok(rows)
 }
 
+impl WindowFunction {
+    fn args(&self) -> &[Expr] {
+        match &self.kind {
+            WindowKind::Aggregate(a) => &a.args,
+            WindowKind::Ranking(_, args, _) => args,
+        }
+    }
+}
+
+/// A whole partition, with its functions' values.
+async fn give(mut rows: Vec<Asked>, w: &Window, out: &mut List, cx: &mut Cx<'_>) -> Result<()> {
+    // Their values are in memory twice for a moment, here and in the list.
+    let mut charge = cx.charge();
+    for (n, f) in w.functions.iter().enumerate() {
+        let values = partition(&rows, &w.order, n, f, &mut charge, cx).await?;
+        let ty = match &f.kind {
+            WindowKind::Aggregate(a) => &a.func.as_ref().expect("a function").0.ty,
+            WindowKind::Ranking(_, _, ty) => ty,
+        };
+        for (a, mut v) in rows.iter_mut().zip(values) {
+            stored(&mut v, ty);
+            a.row[f.slot] = v;
+        }
+    }
+    for a in rows {
+        out.push(a.row).await?;
+    }
+    Ok(())
+}
+
 /// One function's value for each row of a partition.
-fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, cx: &mut Cx<'_>) -> Result<Vec<Value>> {
+async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, charge: &mut Charge, cx: &mut Cx<'_>) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(rows.len());
     let mut peers = 0..0;
     let mut groups = 0u64;
     // An aggregate goes on from the frame before when that only grew at its end.
     let mut running: Option<(Range<usize>, State)> = None;
     for at in 0..rows.len() {
-        cx.killer.check()?;
+        cx.step().await?;
         if at >= peers.end {
             groups += (at > 0) as u64;
             peers = at..at + rows[at..].iter().take_while(|r| compare(&r.order, &rows[at].order, by).is_eq()).count();
         }
         let args = &rows[at].args[n].0;
-        out.push(match &f.kind {
+        let value = match &f.kind {
             WindowKind::Aggregate(a) => {
                 let frame = frame(rows, by, n, f, at, &peers, cx)?;
                 let func = &a.func.as_ref().expect("a function").0;
@@ -128,7 +172,9 @@ fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, cx: &mu
                     w.number(at as u64, rows.len() as u64, &(peers.start as u64..peers.end as u64), groups, buckets)
                 }
             },
-        });
+        };
+        charge.add(value.heap_size())?;
+        out.push(value);
     }
     Ok(out)
 }

@@ -48,7 +48,7 @@ pub async fn reset(url: &str) -> Result<(), Error> {
         c.query_drop(format!("DROP DATABASE `{}`", d.replace('`', "``"))).await?;
     }
     let users: Vec<(String, String)> =
-        c.query("SELECT user, host FROM mysql.user WHERE user <> 'root' AND user NOT LIKE 'mysql.%'").await?;
+        c.query("SELECT user, host FROM mysql.user WHERE user NOT IN ('root', 'roll') AND user NOT LIKE 'mysql.%'").await?;
     for (user, host) in users {
         c.query_drop(format!("DROP USER '{user}'@'{host}'")).await?;
     }

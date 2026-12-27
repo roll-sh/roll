@@ -4,6 +4,7 @@ use super::*;
 use crate::catalog;
 use crate::plan::{Lock, Order, Wait};
 use crate::planner::{self, From, Item};
+use super::parts::{put_part, put_parts};
 use crate::typing;
 
 /// Rows to change. The query answers the whole row of the join, and then the clustered key of each
@@ -47,6 +48,13 @@ pub struct Insert {
     pub check: Option<ViewCheck>,
 }
 
+/// A row written into the partitions a statement names is to be in one of them.
+fn partition_check(t: &catalog::Table, first_slot: usize, only: Arc<[u32]>) -> ViewCheck {
+    let column = t.partitioning.as_ref().map(|p| p.column);
+    let at = t.columns.iter().position(|c| Some(c.id) == column).expect("a partitioned table has the column");
+    ViewCheck { partitions: Some((first_slot + at, only)), ..ViewCheck::default() }
+}
+
 /// What an INSERT names.
 struct Destination {
     table: Arc<catalog::Table>,
@@ -71,9 +79,10 @@ impl Binder<'_> {
         let name = self.name(&i.table)?;
         self.settings.reader.rights.some_of(&name, Privileges::INSERT | more)?;
         let Destination { table, alias, names, all, check, view } = self.insert_target(i)?;
-        if !i.partitions.is_empty() {
-            return Err(Error::new(1747, "PARTITION () clause on non partitioned table").into());
-        }
+        let check = match self.chosen(&table, &i.partitions)?.and_then(|c| c.only) {
+            Some(only) => Some(partition_check(&table, 0, only)),
+            None => check,
+        };
         let columns = match &i.columns {
             None => all,
             Some(list) => {
@@ -165,7 +174,7 @@ impl Binder<'_> {
                 for of in beside.chunk_by(|a, b| from(a.0) == from(b.0)) {
                     let n = of[0].0;
                     let columns = of.iter().map(|(n, o)| Column {
-                        name: n.name.name.clone(), ty: o.ty.clone(), nullable: o.nullable, source: o.source.clone(), hidden: true, joined: n.table.is_some(),
+                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true, joined: n.table.is_some(),
                     }).collect();
                     let alias = n.table.as_ref().map_or(BESIDE, |t| &t.name).to_string();
                     self.add(n.schema.as_ref().map(|s| s.name.clone()), alias, columns)?;
@@ -185,7 +194,7 @@ impl Binder<'_> {
         debug_assert!(b.width == width || b.width >= 2 * width);
         self.all_found()?;
         // (By another name it may be read: `(SELECT MAX(id) FROM t AS x)`.)
-        if b.subqueries.iter().any(|s| s.query.reads(&|scan| scan.table.id == table.id && scan.alias == table.name)) {
+        if self.reread.iter().any(|(id, alias)| *id == table.id && *alias == table.name) {
             return Err(reads_target(&table).into());
         }
         let reads_row = match &source {
@@ -241,7 +250,7 @@ impl Binder<'_> {
                 named.extend(block.tables.iter().position(|t| !t.hidden));
             }
             for name in &d.targets {
-                let its = |t: &Table| !t.hidden && t.alias == name.name.name && name.schema.as_ref().is_none_or(|s| t.schema.as_ref() == Some(&s.name));
+                let its = |t: &Table| !t.hidden && t.alias == name.name.name && name.schema.as_ref().is_none_or(|s| t.schema.as_deref() == Some(canonical(&s.name)));
                 match block.tables.iter().position(its) {
                     Some(t) if !named.contains(&t) => named.push(t),
                     Some(_) => return Err(Error::new(1066, format!("Not unique table/alias: '{}'", name.name.name)).into()),
@@ -303,7 +312,11 @@ impl Binder<'_> {
                 None => None,
             };
 
+            f.local = matches!(self.settings.env.zone, mysql_types::Zone::Named(_));
             self.place_keys(&mut f.items)?;
+            let parts = self.part_values(&f.items)?;
+            put_parts(&mut f, &parts, self.types);
+            by.iter_mut().for_each(|o| put_part(&mut o.expr, &parts, self.types));
             let b = self.block();
             let width = b.width;
             let mut tables = Vec::with_capacity(changed.len());
@@ -311,12 +324,14 @@ impl Binder<'_> {
             for (n, c) in changed.iter().enumerate() {
                 let t = &b.tables[c.table];
                 let check = c.view.and_then(|v| b.tables[v].merged.as_ref()).filter(|m| !m.check.is_empty())
-                    .map(|m| ViewCheck { view: format!("{}.{}", m.name.schema, m.name.name), on: m.check.clone(), subqueries: Arc::from([]) });
+                    .map(|m| ViewCheck { view: format!("{}.{}", m.name.schema, m.name.name), on: m.check.clone(), subqueries: Arc::from([]), partitions: None });
                 let place = t.first_slot;
                 let of = |i: &&mut Item| matches!(i, Item::Table { first_slot, .. } if *first_slot == place);
-                let Some(Item::Table { table, key_slot, lock, .. }) = f.items.iter_mut().find(of) else {
+                let Some(Item::Table { table, key_slot, lock, partitions, .. }) = f.items.iter_mut().find(of) else {
                     return Err(not_updatable(&t.alias, &wanted.text()).into());
                 };
+                let only = partitions.as_ref().and_then(|p| p.only.clone());
+                let check = only.map(|o| partition_check(table, place, o)).or(check);
                 // A view's tables were locked with it, by their own names.
                 let alias = if c.view.is_some() { &table.name } else { &t.alias };
                 written.push((Name { schema: table.schema.clone(), name: table.name.clone() }, alias.clone()));
@@ -354,9 +369,9 @@ impl Binder<'_> {
         let (root, mut tables) = bound?;
         self.all_found()?;
         // Only how many there are counts here: each slot is a column.
-        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), nullable: true, source: None };
+        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), strength: mysql_types::Coercibility::Ignorable, nullable: true, source: None };
         let query = Query::new(root, b.width, vec![column; b.width], b.subqueries.into());
-        if let Some(t) = tables.iter().find(|t| query.reads_in_subquery(&|scan| scan.table.id == t.table.id)) {
+        if let Some(t) = tables.iter().find(|t| self.reread.iter().any(|(id, _)| *id == t.table.id)) {
             return Err(reads_target(&t.table).into());
         }
         tables.iter_mut().filter_map(|t| t.check.as_mut()).for_each(|c| c.subqueries = query.subqueries.clone());
@@ -402,9 +417,11 @@ impl Binder<'_> {
     /// The table an INSERT writes, by its own name or a view's.
     fn insert_target(&mut self, i: &ast::Insert) -> Bound<Destination> {
         let n = self.name(&i.table)?;
-        self.may_use(&n, &n.name, true)?;
-        let table = match self.relations.get(&n) {
-            None => return Err(Fail::Missing(vec![n])),
+        // (Of a view it is the table behind it that has to be locked to be written.)
+        let called = self.called(&n);
+        self.may_use(&n, &n.name, matches!(self.relations.get(&called), Some(Some(r)) if matches!(&**r, Relation::Table(_))))?;
+        let table = match self.relations.get(&called) {
+            None => return Err(Fail::Missing(vec![called])),
             Some(None) => return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)).into()),
             Some(Some(r)) => match &**r {
                 Relation::Table(t) => t.clone(),
@@ -468,6 +485,7 @@ impl Binder<'_> {
         };
         let base = &b.tables[t];
         let table = base.columns.first().and_then(|c| c.source.as_ref()).map(|s| s.table.clone()).ok_or_else(closed)?;
+        self.may_use(&Name { schema: table.schema.clone(), name: table.name.clone() }, &table.name, true)?;
         let mut names = vec![None; table.columns.len()];
         let mut listed = Vec::new();
         for (c, at) in b.tables[at].columns.iter().zip(&bases) {
@@ -481,10 +499,15 @@ impl Binder<'_> {
         if self.settings.env.mode.strict && !i.ignore && table.columns.iter().zip(&names).any(bare) {
             return Err(Error::new(1423, format!("Field of view '{full}' underlying table doesn't have a default value")).into());
         }
-        let check = (!m.check.is_empty()).then(|| ViewCheck { view: full, on: m.check.clone(), subqueries });
+        let mut check = (!m.check.is_empty()).then(|| ViewCheck { view: full, on: m.check.clone(), subqueries, partitions: None });
+        // Through a view of several tables no row passes on a real server either, whatever it holds: there
+        // is only this table's part of it.
+        if let Some(c) = check.as_mut().filter(|_| all.len() > 1) {
+            c.on = vec![typing::constant(Value::Int(0), Type::int(mysql_types::Kind::BigInt, false))];
+        }
         // The conditions are over the view's row, and there's only this table's.
-        if check.is_some() && (all.len() > 1 || base.first_slot != 0) {
-            return Err(Error::unsupported("INSERT through a join view WITH CHECK OPTION").into());
+        if check.is_some() && all.len() == 1 && base.first_slot != 0 {
+            return Err(Error::unsupported("INSERT through this view WITH CHECK OPTION").into());
         }
         Ok(Destination { table, alias: name.name, names, all: listed, check, view: true })
     }

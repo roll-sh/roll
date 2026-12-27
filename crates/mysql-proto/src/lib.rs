@@ -94,6 +94,8 @@ pub mod status {
     pub const CURSOR_EXISTS: u16 = 1 << 6;
     pub const LAST_ROW_SENT: u16 = 1 << 7;
     pub const NO_BACKSLASH_ESCAPES: u16 = 1 << 9;
+    /// The rows are the OUT parameters of a prepared CALL.
+    pub const PS_OUT_PARAMS: u16 = 1 << 12;
     pub const SESSION_STATE_CHANGED: u16 = 1 << 14;
     pub const IN_TRANS_READONLY: u16 = 1 << 13;
 }

@@ -16,7 +16,7 @@ use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::prefix::PrefixStore;
 use object_store::signer::{Method, Signer};
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
+use object_store::{GetOptions, GetRange, MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, PutResult, UploadPart, WriteMultipart};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -65,7 +65,83 @@ fn local_cas_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// The S3 client of every [`Objects`], before it's built: for whoever looks at what goes over the wire
+/// (`storage-check`).
+pub fn s3_builder(bucket: &str, region: Option<&str>, endpoint: Option<&str>) -> anyhow::Result<AmazonS3Builder> {
+    let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
+    // AWS reserves the `--x-s3` suffix for S3 Express One Zone directory buckets,
+    // which need session authentication and zonal endpoints.
+    if bucket.ends_with("--x-s3") {
+        b = b.with_s3_express(true);
+    }
+    if let Some(r) = region {
+        b = b.with_region(r);
+    }
+    if let Some(e) = endpoint {
+        b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
+    }
+    if let Some(c) = crate::container_credentials::ContainerCredentials::from_env()? {
+        b = b.with_credentials(Arc::new(c));
+    }
+    Ok(b)
+}
+
 const PART_SIZE: usize = 8 * 1024 * 1024;
+
+/// An upload in parts that is ended when it fails and when whoever makes it goes away: S3 keeps the
+/// parts of one that nobody ends, and bills them, where no list of objects shows them.
+///
+/// Best effort: a part still under way may arrive after the end, and a process that is killed ends
+/// nothing. A bucket needs a rule for those all the same (`AbortIncompleteMultipartUpload`).
+#[derive(Debug)]
+struct Ending(Option<Box<dyn MultipartUpload>>);
+
+impl Ending {
+    fn open(&mut self) -> object_store::Result<&mut Box<dyn MultipartUpload>> {
+        self.0.as_mut().ok_or_else(|| object_store::Error::Generic { store: "upload", source: "it has ended".into() })
+    }
+}
+
+#[async_trait::async_trait]
+impl MultipartUpload for Ending {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        match self.open() {
+            Ok(u) => u.put_part(data),
+            Err(e) => Box::pin(std::future::ready(Err(e))),
+        }
+    }
+
+    async fn complete(&mut self) -> object_store::Result<PutResult> {
+        let r = self.open()?.complete().await?;
+        self.0 = None;
+        Ok(r)
+    }
+
+    /// After a failure, whose error is what the caller has to hear: this one's own is only logged. An
+    /// upload that was completed, though its answer was lost, has nothing left to end, and the object
+    /// stays.
+    async fn abort(&mut self) -> object_store::Result<()> {
+        if let Some(u) = &mut self.0
+            && let Err(error) = u.abort().await
+        {
+            tracing::debug!(%error, "ending an upload in parts");
+        }
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if let (Some(mut u), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            runtime.spawn(async move {
+                if let Err(error) = u.abort().await {
+                    tracing::debug!(%error, "ending an upload in parts that was given up");
+                }
+            });
+        }
+    }
+}
 
 impl Objects {
     /// A store over `config`. A local directory doesn't fsync: a blob can be lost on a crash or
@@ -106,22 +182,7 @@ impl Objects {
                 Self { store: Arc::new(store), signer: None, description: format!("file://{}", dir.display()), durable: fsync, local: true }
             }
             StorageConfig::S3 { bucket, region, endpoint, prefix } => {
-                let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
-                // AWS reserves the `--x-s3` suffix for S3 Express One Zone directory buckets,
-                // which need session authentication and zonal endpoints.
-                if bucket.ends_with("--x-s3") {
-                    b = b.with_s3_express(true);
-                }
-                if let Some(r) = region {
-                    b = b.with_region(r);
-                }
-                if let Some(e) = endpoint {
-                    b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
-                }
-                if let Some(c) = crate::container_credentials::ContainerCredentials::from_env()? {
-                    b = b.with_credentials(Arc::new(c));
-                }
-                let s3 = b.build()?;
+                let s3 = s3_builder(bucket, region.as_deref(), endpoint.as_deref())?.build()?;
                 let description = match prefix {
                     Some(p) => format!("s3://{bucket}/{p}"),
                     None => format!("s3://{bucket}"),
@@ -167,14 +228,22 @@ impl Objects {
 
     /// Create `key` only if no object is there (S3 `If-None-Match: *`). `None` when another
     /// object is there. A retried request that finds its own earlier attempt stored (same bytes)
-    /// counts as created.
+    /// counts as created. S3 also refuses (409) while another request for the key is under way,
+    /// maybe this one's earlier attempt: then it's asked again until something is there.
     pub async fn put_new(&self, key: &str, data: Bytes) -> anyhow::Result<Option<ObjectVersion>> {
-        let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
-        match self.store.put_opts(&ObjPath::from(key), PutPayload::from_bytes(data.clone()), opts).await {
-            Ok(r) => Ok(Some(ObjectVersion::of_put(r))),
-            Err(object_store::Error::AlreadyExists { .. }) => self.same_bytes(key, &data).await,
-            Err(e) => Err(e.into()),
+        for tries in 0..8 {
+            let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
+            match self.store.put_opts(&ObjPath::from(key), PutPayload::from_bytes(data.clone()), opts).await {
+                Ok(r) => return Ok(Some(ObjectVersion::of_put(r))),
+                Err(object_store::Error::AlreadyExists { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if let Some((there, v)) = self.get_versioned(key).await? {
+                return Ok((there == data).then_some(v));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25 << tries)).await;
         }
+        anyhow::bail!("{key} is being written by another request, and doesn't get there")
     }
 
     /// Compare-and-swap: replace `key` only if it's still at version `expected` (S3 `If-Match`),
@@ -299,16 +368,38 @@ impl Objects {
         Self::listed(self.store.list_with_offset(Some(&ObjPath::from(prefix.trim_end_matches('/'))), &ObjPath::from(after))).await
     }
 
-    async fn listed(mut stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> anyhow::Result<Vec<(String, u64)>> {
+    /// [`Objects::list`] for more keys than belong in memory: each goes to `f` with its size.
+    pub async fn list_each(&self, prefix: &str, f: impl FnMut(&str, u64)) -> anyhow::Result<()> {
+        Self::each(self.store.list(Some(&ObjPath::from(prefix.trim_end_matches('/')))), f).await
+    }
+
+    async fn listed(stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> anyhow::Result<Vec<(String, u64)>> {
         let mut out = Vec::new();
+        Self::each(stream, |key, size| out.push((key.to_string(), size))).await?;
+        Ok(out)
+    }
+
+    async fn each(mut stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>, mut f: impl FnMut(&str, u64)) -> anyhow::Result<()> {
         while let Some(meta) = stream.next().await {
             match meta {
-                Ok(m) => out.push((m.location.to_string(), m.size)),
+                Ok(m) => f(m.location.as_ref(), m.size),
                 Err(object_store::Error::NotFound { .. }) => break,
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Delete many objects, on S3 a thousand to a request. Those that aren't there are fine.
+    pub async fn delete_all(&self, keys: impl Iterator<Item = String> + Send + 'static) -> anyhow::Result<()> {
+        let mut gone = self.store.delete_stream(futures::stream::iter(keys.map(|k| Ok(ObjPath::from(k)))).boxed());
+        while let Some(r) = gone.next().await {
+            match r {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     pub async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<usize> {
@@ -319,26 +410,35 @@ impl Objects {
         Ok(n)
     }
 
-    /// Stream a reader into one object (multipart). Returns the number of bytes stored.
+    /// Begin an object that is sent in parts.
+    async fn in_parts(&self, key: &str) -> anyhow::Result<WriteMultipart> {
+        let upload = Ending(Some(self.store.put_multipart(&ObjPath::from(key)).await?));
+        Ok(WriteMultipart::new_with_chunk_size(Box::new(upload), PART_SIZE))
+    }
+
+    /// Stream a reader into one object (multipart). Returns the number of bytes stored. If it fails or
+    /// is dropped, the parts sent so far go ([`Ending`]).
     pub async fn upload(&self, key: &str, mut reader: impl AsyncRead + Unpin) -> anyhow::Result<u64> {
-        let upload = self.store.put_multipart(&ObjPath::from(key)).await?;
-        let mut writer = WriteMultipart::new_with_chunk_size(upload, PART_SIZE);
+        let mut writer = self.in_parts(key).await?;
         let mut buf = vec![0u8; 1024 * 1024];
         let mut total = 0u64;
-        loop {
-            let n = match reader.read(&mut buf).await {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = writer.abort().await;
-                    return Err(e.into());
+        let result: anyhow::Result<()> = async {
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok(());
                 }
-            };
-            if n == 0 {
-                break;
+                writer.wait_for_capacity(4).await?;
+                writer.write(&buf[..n]);
+                total += n as u64;
             }
-            writer.wait_for_capacity(4).await?;
-            writer.write(&buf[..n]);
-            total += n as u64;
+        }
+        .await;
+        if let Err(e) = result {
+            // Whoever is at its other end (a client, a pipe) needn't wait while storage is asked.
+            drop(reader);
+            let _ = writer.abort().await;
+            return Err(e);
         }
         writer.finish().await?;
         Ok(total)
@@ -353,8 +453,7 @@ impl Objects {
         mut inspect: impl FnMut(&[u8]),
     ) -> anyhow::Result<(u64, u64)> {
         use std::io::Write;
-        let upload = self.store.put_multipart(&ObjPath::from(key)).await?;
-        let mut writer = WriteMultipart::new_with_chunk_size(upload, PART_SIZE);
+        let mut writer = self.in_parts(key).await?;
         let mut encoder = zstd::stream::Encoder::new(Vec::with_capacity(PART_SIZE * 2), 1)?;
         let mut buf = vec![0u8; 1024 * 1024];
         let (mut raw, mut stored) = (0u64, 0u64);
@@ -417,6 +516,7 @@ pub fn base_key(branch: &str, name: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     pub(crate) fn temp_objects(name: &str) -> (Objects, PathBuf) {
         let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -443,6 +543,9 @@ pub(crate) mod tests {
         assert!(o.get("a/b").await.unwrap().is_none());
         assert!(o.get("z").await.unwrap().is_some());
         o.delete("never-existed").await.unwrap();
+        o.put("a/x", Bytes::from_static(b"!")).await.unwrap();
+        o.delete_all(["a/x", "a/never", "z"].map(String::from).into_iter()).await.unwrap();
+        assert_eq!(o.list("").await.unwrap(), vec![]);
     }
 
     #[tokio::test]
@@ -496,6 +599,195 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         assert_eq!(o.download("big", &mut out).await.unwrap(), data.len() as u64);
         assert_eq!(out, data);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Does {
+        Works,
+        Fails,
+        Hangs,
+        /// Of completing: it's done, and the answer is lost.
+        IsLost,
+    }
+
+    /// Uploads in parts as on S3, where nobody ends one that is given up. Every part after the first does
+    /// `part`, and completing does `complete`.
+    #[derive(Clone, Debug)]
+    struct Parts {
+        inner: Arc<object_store::memory::InMemory>,
+        part: Does,
+        complete: Does,
+        sent: Arc<AtomicUsize>,
+        completing: Arc<AtomicUsize>,
+        ended: Arc<AtomicUsize>,
+    }
+
+    impl std::fmt::Display for Parts {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("parts")
+        }
+    }
+
+    async fn does(what: Does, name: &'static str) -> object_store::Result<()> {
+        match what {
+            Does::Works => Ok(()),
+            Does::Fails | Does::IsLost => Err(object_store::Error::Generic { store: "test", source: name.into() }),
+            Does::Hangs => std::future::pending().await,
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Parts {
+        async fn put_opts(&self, to: &ObjPath, b: PutPayload, o: object_store::PutOptions) -> object_store::Result<PutResult> {
+            self.inner.put_opts(to, b, o).await
+        }
+        async fn put_multipart_opts(&self, to: &ObjPath, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+            Ok(Box::new(Part { of: self.clone(), inner: self.inner.put_multipart_opts(to, o).await? }))
+        }
+        async fn get_opts(&self, from: &ObjPath, o: GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(from, o).await
+        }
+        fn delete_stream(&self, keys: futures::stream::BoxStream<'static, object_store::Result<ObjPath>>) -> futures::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+            self.inner.delete_stream(keys)
+        }
+        fn list(&self, prefix: Option<&ObjPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, o: object_store::CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, o).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct Part {
+        of: Parts,
+        inner: Box<dyn MultipartUpload>,
+    }
+
+    #[async_trait::async_trait]
+    impl MultipartUpload for Part {
+        fn put_part(&mut self, data: PutPayload) -> UploadPart {
+            let what = if self.of.sent.fetch_add(1, SeqCst) == 0 { Does::Works } else { self.of.part };
+            let sent = self.inner.put_part(data);
+            Box::pin(async move {
+                does(what, "a part failed").await?;
+                sent.await
+            })
+        }
+        async fn complete(&mut self) -> object_store::Result<PutResult> {
+            self.of.completing.fetch_add(1, SeqCst);
+            if self.of.complete == Does::IsLost {
+                self.inner.complete().await?;
+            }
+            does(self.of.complete, "completing failed").await?;
+            self.inner.complete().await
+        }
+        /// Its answer never helps.
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.of.ended.fetch_add(1, SeqCst);
+            does(Does::Fails, "ending failed").await
+        }
+    }
+
+    fn parts(part: Does, complete: Does) -> (Objects, Parts) {
+        let p = Parts { inner: Arc::default(), part, complete, sent: Arc::default(), completing: Arc::default(), ended: Arc::default() };
+        (Objects::over(Arc::new(p.clone()), "parts"), p)
+    }
+
+    /// Bytes that don't pack.
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x = 7u64;
+        (0..n.div_ceil(8)).flat_map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x.to_le_bytes() }).take(n).collect()
+    }
+
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{what}");
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_fails_is_ended_before_its_caller_hears_of_it() {
+        // It never ends by itself, so this isn't found by finishing.
+        let (o, p) = parts(Does::Fails, Does::Works);
+        let e = o.upload("k", tokio::io::repeat(7)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("a part failed"), "{e:#}");
+        assert_eq!((p.ended.load(SeqCst), p.completing.load(SeqCst)), (1, 0));
+        let (o, p) = parts(Does::Works, Does::Fails);
+        let e = o.upload("k", &noise(PART_SIZE * 2)[..]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("completing failed"), "{e:#}");
+        assert_eq!(p.ended.load(SeqCst), 1);
+        assert_eq!(o.list("").await.unwrap(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn an_upload_nobody_waits_for_any_more_is_ended() {
+        let data = noise(PART_SIZE * 3);
+        for (part, complete) in [(Does::Hangs, Does::Works), (Does::Works, Does::Hangs)] {
+            for packed in [false, true] {
+                let (o, p) = parts(part, complete);
+                let upload = async {
+                    if packed { o.upload_zstd("k", &data[..], |_| {}).await.map(|_| ()) } else { o.upload("k", &data[..]).await.map(|_| ()) }
+                };
+                let there = until("it doesn't get there", || if part == Does::Hangs { p.sent.load(SeqCst) > 1 } else { p.completing.load(SeqCst) == 1 });
+                tokio::select! {
+                    r = upload => panic!("it can't end: {r:?}"),
+                    () = there => assert_eq!(p.ended.load(SeqCst), 0),
+                }
+                until("nobody ends it", || p.ended.load(SeqCst) == 1).await;
+                assert_eq!(o.list("").await.unwrap(), vec![]);
+            }
+        }
+        // Without a runtime there is nobody to do it. That's no reason to panic.
+        let (_, p) = parts(Does::Works, Does::Works);
+        let upload = Ending(Some(p.put_multipart_opts(&ObjPath::from("k"), Default::default()).await.unwrap()));
+        std::thread::spawn(move || drop(upload)).join().unwrap();
+        assert_eq!(p.ended.load(SeqCst), 0);
+    }
+
+    /// Storage has the object, and says that it failed: ending the upload leaves the object.
+    #[tokio::test]
+    async fn an_object_whose_last_answer_was_lost_stays() {
+        let (o, p) = parts(Does::Works, Does::IsLost);
+        let data = noise(PART_SIZE + 5);
+        let e = o.upload("k", &data[..]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("completing failed"), "{e:#}");
+        assert_eq!(p.ended.load(SeqCst), 1);
+        assert_eq!(o.get("k").await.unwrap().unwrap(), data);
+    }
+
+    /// In a directory an upload is a file of its own beside the key's (`k#1`) until it's completed.
+    #[tokio::test]
+    async fn an_upload_that_was_given_up_is_nobodys_trouble() {
+        let (o, dir) = temp_objects("given-up");
+        let files = || std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        let (old, new) = (noise(PART_SIZE * 2), vec![9u8; PART_SIZE + 5]);
+        // Its reader has two parts and then nothing more, without an end.
+        let (_open, rest) = tokio::io::duplex(1);
+        let given_up = tokio::time::timeout(std::time::Duration::from_millis(300), o.upload("k", (&old[..]).chain(rest))).await;
+        assert!(given_up.is_err() && files().iter().any(|f| f.contains('#')), "{:?}", files());
+        o.upload("k", &new[..]).await.unwrap();
+        until("a part is left", || files() == ["k"]).await;
+        assert_eq!(o.get("k").await.unwrap().unwrap(), new);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_succeeds_isnt_ended() {
+        let (o, p) = parts(Does::Works, Does::Works);
+        let data = noise(PART_SIZE * 2 + 5);
+        o.upload("a", &data[..]).await.unwrap();
+        o.upload_zstd("b", &data[..], |_| {}).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!((p.completing.load(SeqCst), p.ended.load(SeqCst)), (2, 0));
+        assert_eq!(o.get("a").await.unwrap().unwrap(), data);
     }
 
     #[tokio::test]

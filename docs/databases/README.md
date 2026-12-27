@@ -34,6 +34,35 @@ Each has a test that measures it: "The budget" below.
 | First point read of a sleeping database | at most 3 sequential round trips, under 25 ms of our own time | the same files |
 | Commits by 100 busy databases in one second (after the first two of a wake) | at most the uploads one busy database makes | `tenant-log/tests/cost.rs` |
 
+**Measured for roll sqlite** (2026-12-26, a 4 vCPU cloud machine under gVisor, object storage in a
+local directory). `ROLL_IDLE_DATABASES=10000 ROLL_IDLE_SECONDS=60` with `sqlite-control/tests/idle.rs`
+counts every byte the process allocated, and every request to object storage:
+
+| Databases made, used once and asleep | Bytes still held | Requests to object storage in 60 s |
+| ---: | ---: | ---: |
+| 1,000 | 2,333 to 3,608 (three runs) | none in 5 s |
+| 10,000 | 19,156 | none |
+
+What is left doesn't belong to a database: the rooms of the log's map of open databases and of the
+catalog's prepared statements, which depend on how many were open at once. `ROLL_IDLE_WHO=1` lists who
+allocated what is held.
+
+A whole rolld (the `fleet` build, roll sqlite and roll mysql on) that had 10,000 roll sqlite databases,
+beside one started at the same time that never had any, from 100 s after the last one was used:
+
+| | never had one | had 10,000 |
+| --- | ---: | ---: |
+| Resident memory, at the start | 611 MB | 604 MB |
+| Resident memory, asleep | 606 MB | 614 MB |
+| Processor time in 60 s | 1.3 s | 1.5 s |
+| Child processes | 0 | 0 |
+
+The same with 200 databases: 12 MB more, and 0.9 s against 1.2 s. So both differences are the two
+processes' own, not the databases'. (The processor time is the rest of rolld's: a node of only roll
+sqlite takes 10 ms in 60 s, and after 3,000 databases none from the tenth second on.) The first answer of
+one that slept took 205 ms (the median of 20, worst 1.7 s), a process for its SQLite included; what
+object storage adds is in [sqlite-pages.md](sqlite-pages.md).
+
 ## The layers
 
 ```text
@@ -94,6 +123,7 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
   segments are needed by open tenants only, whatever the retention.
 - **Garbage collection** reads notes: who stops needing an object says so in the log first. A pass
   looks at tenants that changed or are open, never at those that sleep.
+  What it can't be sure of it leaves alone: [garbage.md](garbage.md) is for whoever hears of that.
 - **Branch and restore** copy a manifest at a position: no data is copied. History is kept for the
   tenant's retention.
 
@@ -111,7 +141,7 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
 | … what they sent: bodies, values, queued messages, stored SQL | 415 MiB | 104 MiB | 64 MiB | the rest |
 | … answers up to 128 KiB, until the client has them | 128 MiB | 32 MiB | 32 MiB | an eighth |
 | … answers up to 4 MiB | 128 MiB | 32 MiB | 16 MiB | an eighth |
-| … larger answers | 7 | 1 | 1 | a quarter, but 2 at least |
+| … larger answers, up to 32 MiB | 7 | 1 | 1 | a quarter: 6 of a 24th each, or 7 |
 | … between rolld and workers: pages, copies of SQL | 128 MiB | 32 MiB | 16 MiB | an eighth |
 | Workers: databases in use | 512 | 64 | 4 (1 and those just ending) | `workers` |
 | Requests being served, until their answer is read | 4,096 | 256 | 128 | `sqlite_server::Config::requests` |
@@ -121,28 +151,43 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
 
 - **A few owners don't fill a node.** The more an owner holds, the less of the node is open to them. Who holds
   more than a sixteenth of their share can fill it to one half, who holds more than a 256th to three quarters,
-  and the last quarter is for the rest: if each takes all it gets, hundreds of owners until a small request is
-  refused (`a_few_owners_never_fill_a_node`). Owners it takes, each with all it gets, until a new one is refused:
+  and the last quarter is for the rest. An owner has one of the largest answers at a time. How many owners it
+  takes, if each has all it gets, until one more is refused (`a_few_owners_never_fill_a_node`):
 
-  | The node's bytes for clients | a request of 16 MiB | then 1 MiB | then 64 KiB |
-  | --- | ---: | ---: | ---: |
-  | 316 MiB (4 GB of memory) | 1 | 9 | 134 |
-  | 666 MiB (8 GB) | 2 | 17 | 257 |
-  | 1 GiB | 2 | 19 | 279 |
+  | Memory of the node | A request of 16 MiB | then 1 MiB | then 64 KiB | Answers up to 128 KiB | up to 4 MiB | larger, up to |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 4 GB (too little) | 1 | 6 | 120 | 86 | 6 | 6, 13 MiB |
+  | 8 GB | 2 | 17 | 251 | 180 | 8 | 6, 27 MiB |
+  | 16 GB | 2 | 19 | 279 | 274 | 11 | 7, 32 MiB |
 
+  **A node needs 8 GB for roll sqlite and roll mysql.** With less a BLOB of the largest size (16 MiB) fits no answer, and
+  one owner can keep the others from sending 16 MiB at once. rolld refuses to start them there, unless it's told to
+  (`ROLL_DATABASES_ON_SMALL_NODES=true`, for trying them out), and says so in its log then.
 - **An answer has room before it's made.** 128 KiB when its statement starts, or it's `busy` and nothing ran.
   Before it grows beyond that it waits in turn for room of the next size, no longer than the statement may run;
   without it only its own connection ends. Who waits holds only what is smaller, so nobody waits for each other:
-  requests, then answers from small to large, then what moves.
-- **One way in.** `sqlite_server::Intake::enter` gives a request its place, reads its body counted and in time,
-  and keeps the place until the answer is read. The server's routes do the same by themselves; whatever reads a
-  request before them, or serves these databases beside them, goes through it.
+  requests, then answers from small to large, then what moves. And of the smaller room that large answers leave,
+  those who wait have at most half, so that small answers don't wait for large ones (`Room::waiting`).
+- **Large answers have to be read at a megabyte a second**, after the 30 seconds that any client may pause. So the
+  largest is over after 62 s, and its place somebody else's.
+- **One way in.** `sqlite_server::Intake::enter` gives a request its place, reads its body counted and in time, and keeps the
+  place until the answer is read. A route `Takes` the whole body, up to a size (a longer one is refused, at once if it says
+  so), or, for an import, a stream that is counted as it passes. The server's routes do the same by themselves; whatever reads
+  a request before them, or serves these databases beside them, goes through it.
 
-**What isn't known is said to be**: once a commit was handed to the log, every error is `uncertain` (500, no
-`Retry-After`): it may be stored, also if another node has the database now. "Try again" is only said where nothing
-was handed over. And a stream asks `sqlite_server::Database::lease` just before each answer, or piece of a cursor's, goes
-out: if this node didn't have the same lease since the stream's first connection, it says `uncertain`, and a
-WebSocket is closed (1012) so that its client connects again.
+**A client may do again what it's told wasn't done**, and some do by themselves. So "try again" (`busy`, `unavailable`) is
+only said of what didn't run:
+
+- Once a commit was handed to the log, its error is `uncertain` (500, no `Retry-After`): it may be stored, also if another
+  node has the database now.
+- Once something of a request was committed, an error is about one statement and leaves the others' results in the answer; it
+  says `NOT_RUN` where it would have said `busy` (`sqlite_server::stream`, `Stream::failed`: every error goes through there).
+- What is told of a commit comes from the commit, not from something read after it.
+- A stream asks `sqlite_server::Database::lease` just before each answer, or piece of a cursor's, goes out: if this node didn't
+  have the same lease since the stream's first connection, it says `uncertain`, and a WebSocket is closed (1012).
+- A WebSocket that roll ends, for whatever reason, answers first what was asked for on it (`hrana/ws.rs`, `End`).
+  So do all of them when rolld stops: `Server::close_sockets` goes before anything that ends the program.
+- An answer that breaks off looks broken: its last piece is never sent as the last one.
 
 **The owner is who pays**: the account (a person or an org) whose project is the database's home, asked when the
 database is opened (`tenant_control::Control::payer`). So a thousand databases of one account share one part of the
@@ -155,12 +200,14 @@ products together may hold about a third of it, whatever clients ask.
 | Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql, sessions asleep apart: node, owner, database | … asleep |
 | --- | --- | --- | --- | --- | --- |
 | 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 79 MB | 237, 96, 96 MB | 59 MB |
-| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500, 125, 125 MB | 125 MB |
-| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000, 192, 192 MB | 250 MB |
+| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500, 125, 96 MB | 125 MB |
+| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000, 250, 125 MB | 250 MB |
 
 A worker counts as 8 MB there, what one of a small database takes; it may take up to its `Limits`. If all that is on a
-4 GB node is in use at once, that is 1.3 GB beside the other products': before roll sqlite and roll mysql are turned on
-for the fleet, its nodes should have 8 GB. The disk caches are 2 GB each (`ROLL_SQLITE_CACHE_MB`, `ROLL_MYSQL_CACHE_MB`)
+4 GB node is in use at once, that is 1.3 GB beside the other products': **rolld doesn't start either product on a node
+with less than 8 GB** unless `ROLL_DATABASES_ON_SMALL_NODES=true` says so, and then warns. Of roll mysql's memory a plan's
+part counts for one database too, down to 32 MB: with 8 GB a `free` account has 32 MB in all, `pro` 62, the whole 125. The
+disk caches are 2 GB each (`ROLL_SQLITE_CACHE_MB`, `ROLL_MYSQL_CACHE_MB`)
 of a node's 30 GB; `ROLL_MYSQL_SCRATCH_MB` (4 GB) bounds large transactions, the same again sorts and temporary
 results, and half of it cursors.
 
@@ -171,7 +218,7 @@ and no such limit by address, for any product's HTTP.
 | One of them | Bound |
 | --- | --- |
 | Request body, WebSocket message | 32 MiB, and its values and statements 24 MiB more in memory |
-| Answer, its column names and errors counted | 32 MiB (`/query` cuts it short and says so), a row too |
+| Answer, its column names and errors counted | 32 MiB, on a small node less: see above (`/query` cuts it short and says so), a row too |
 | Queue of a WebSocket | 32 MiB and one message, then it isn't read |
 | Worker (`Limits`) | 32 connections, SQLite's heap 128 MiB, page cache 32 MiB, a statement 4 MiB, a value 16 MiB, a transaction 4 GiB |
 
@@ -184,7 +231,7 @@ and no such limit by address, for any product's HTTP.
 | All statements of a request, or a cursor | 120 s |
 | The write lock in an interactive transaction | 5 s without a request, 30 s in all, within a request too |
 | A write that waits for the one before it | 5 s |
-| An answer that a client reads slowly | 30 s for a piece of 64 KiB, 120 s for all of it |
+| An answer that a client reads slowly | 30 s for a piece of 64 KiB; 30 s and a second for each megabyte for all of it |
 | Object storage's acknowledgement | 30 s, then the answer is that it isn't known |
 | Import of SQL (it holds the write lock) | 5 min until its commit, which then runs to its end |
 | Import of a SQLite file, a dump | 1 h |
@@ -247,8 +294,10 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
   transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
   tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases
-  with more than their share wait, so one whose uploads hang holds up nobody else. (An upload that
-  hangs ends with the storage client's timeout, and is tried again.)
+  with more than their share wait, so one whose uploads hang holds up only itself. A merge that takes
+  longer than half a minute gives its turn to the next, up to four for each turn: if that many
+  databases' uploads hang at once, the others' tables aren't merged until the storage client gives up
+  (30 seconds for the log and manifests, three minutes for tables), and reads get slower, but nobody waits.
 - A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
   database awake, and old versions of its rows.
 

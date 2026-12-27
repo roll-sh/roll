@@ -746,7 +746,7 @@ impl Parser<'_> {
         })?;
         self.eat_kw(Kw::AS);
         if !self.at_ident() {
-            return Err(ParseError::new(1248, "42000", "Every derived table must have its own alias"));
+            return Err(ParseError::new(3667, "42000", "Every table function must have an alias."));
         }
         Ok(JsonTable { doc, path, columns, alias: self.ident()? })
     }

@@ -10,7 +10,7 @@ pub mod eval;
 mod join;
 mod scan;
 mod sort;
-mod spill;
+pub mod spill;
 mod window;
 pub mod work;
 
@@ -33,13 +33,17 @@ use crate::walk::{Deep, nested};
 use kv_store::Tx;
 use mysql_types::codec::{KeyPart, encode_key};
 use mysql_types::compare::As;
-use mysql_types::{Env, Error, Result, Row, Type, Value, cast};
+use mysql_types::{Env, Error, Json, Result, Row, Type, Value, cast};
 use scan::ScanCursor;
+pub use scan::{Place, place};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Rows a cursor gives at once, about.
 pub const BATCH: usize = 256;
+/// So long a statement works before others have a turn: a thread is every database's.
+const SLICE: Duration = Duration::from_millis(5);
 /// And bytes: a batch that has so many is given as it is.
 const BATCH_BYTES: usize = 4 << 20;
 
@@ -58,6 +62,8 @@ pub struct Cx<'a> {
     /// Plain reads lock what they read (SERIALIZABLE in a transaction).
     pub lock_reads: bool,
     pub budget: Arc<Budget>,
+    /// Since when it has its thread.
+    since: Instant,
     /// `cte_max_recursion_depth`
     pub max_recursion: u64,
     /// The rows of the enclosing blocks, the next one out last.
@@ -73,9 +79,20 @@ pub struct Cx<'a> {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, engine: &Engine) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::new(engine.work.clone(), engine.room.clone()), max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::new(engine.work.clone(), engine.room.clone()), since: Instant::now(), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
+    }
+
+    /// Between bounded pieces of work: a killed statement ends here, and one that has had its thread for
+    /// a while lets others have it.
+    pub async fn step(&mut self) -> Result<()> {
+        self.killer.check()?;
+        if self.since.elapsed() >= SLICE {
+            tokio::task::yield_now().await;
+            self.since = Instant::now();
+        }
+        Ok(())
     }
 
     /// What an operator is about to keep in memory is counted in one of these.
@@ -83,13 +100,25 @@ impl<'a> Cx<'a> {
         Charge::new(&self.budget)
     }
 
-    /// All rows of a query, each as wide as its columns.
+    /// All rows of a query, each as wide as its columns and with values of their types.
     pub fn all<'s>(&'s mut self, q: &'s Query) -> Deep<'s, Result<Arc<Kept>>> {
+        self.collect(q, true)
+    }
+
+    /// The rows that UPDATE and DELETE change: the tables' own, which the query's columns say nothing of.
+    pub fn joined<'s>(&'s mut self, q: &'s Query) -> Deep<'s, Result<Arc<Kept>>> {
+        self.collect(q, false)
+    }
+
+    fn collect<'s>(&'s mut self, q: &'s Query, results: bool) -> Deep<'s, Result<Arc<Kept>>> {
         nested(async move {
             let mut run = Run::new(q);
             let mut out = List::new(&self.budget);
             while let Some(batch) = run.next(self).await? {
-                for r in batch {
+                for mut r in batch {
+                    if results {
+                        r.iter_mut().zip(&q.columns).for_each(|(v, c)| stored(v, &c.ty));
+                    }
                     out.push(r).await?;
                 }
             }
@@ -111,6 +140,16 @@ impl<'a> Cx<'a> {
             }
             Ok((out, charge))
         })
+    }
+}
+
+/// What a row that is kept has of a value: a number has the digits of its type, a quotient no more.
+pub fn stored(v: &mut Value, ty: &Type) {
+    if let Value::Decimal(d) = v
+        && d.scale() != ty.scale
+        && let Ok(all) = d.round(ty.scale)
+    {
+        *d = all;
     }
 }
 
@@ -151,16 +190,6 @@ enum Ask<'a> {
     All(&'a [plan::Expr]),
 }
 
-impl Ask<'_> {
-    fn assigns(self) -> bool {
-        let mut is = |e: &plan::Expr| matches!(e.kind, plan::ExprKind::AssignUserVar(..));
-        match self {
-            Ask::Value(e) => e.any(&mut is),
-            Ask::All(on) => on.iter().any(|e| e.any(&mut is)),
-        }
-    }
-}
-
 impl Block {
     fn new(subqueries: Arc<[plan::Subquery]>) -> Block {
         Block { answers: subqueries.iter().map(|_| None).collect(), subqueries, derived: HashMap::new() }
@@ -173,19 +202,27 @@ impl Block {
                 *a = None;
             }
         }
-        let mut called = Vec::new();
+        let mut done = Vec::new();
         loop {
-            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, called: &called, met: 0 };
+            // What is evaluated again warns again.
+            let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
+            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0 };
             let out = match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
             };
-            match out {
+            let stop = match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
-                Err(Stop::Lock(call, name, seconds)) => {
+                Err(stop) => stop,
+            };
+            cx.env.warnings.kept.truncate(warned.0);
+            cx.env.warnings.count = warned.1;
+            match stop {
+                Stop::Failed(e) => return Err(e),
+                Stop::Lock(call, name, seconds) => {
                     let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
-                    called.push(match all.call(call, name, seconds, cx.killer).await {
+                    done.push(match all.call(call, name, seconds, cx.killer).await {
                         Err(e) if e.code == 1317 && call == LockCall::Sleep && cx.naps && !cx.killer.connection_killed() => {
                             cx.killer.begin();
                             Value::Int(1)
@@ -193,15 +230,11 @@ impl Block {
                         answer => answer?,
                     });
                 }
-                Err(Stop::Call(call, args)) => {
-                    // Evaluation begins again after each call, and would assign again.
-                    if what.assigns() {
-                        return Err(Error::unsupported("a stored function and := in one expression"));
-                    }
-                    called.push(cx.call(&call, args).await?);
+                Stop::Call(call, args) => {
+                    done.push(cx.call(&call, args).await?);
                 }
-                Err(Stop::Search(s)) => drop(self.search(cx, &s, row).await?),
-                Err(Stop::Needs(n, want)) => {
+                Stop::Search(s) => drop(self.search(cx, &s, row).await?),
+                Stop::Needs(n, want) => {
                     let query = self.subqueries[n].query.clone();
                     cx.outer.push(row.to_vec());
                     let answer = answer(cx, &query, want).await;
@@ -306,6 +339,7 @@ impl Cursor {
     /// The next rows, at least one; `None` at the end, and after it.
     fn next<'s>(&'s mut self, cx: &'s mut Cx<'_>, block: &'s mut Block) -> Deep<'s, Result<Option<Vec<Row>>>> {
         nested(async move {
+            cx.step().await?;
             if let State::New = self.state {
                 self.state = self.start(cx, block).await?;
             }
@@ -323,11 +357,12 @@ impl Cursor {
             Op::One => ready(vec![self.base.clone()], None),
             Op::Nothing => Ok(State::Done),
             Op::Scan(s) => Ok(State::Scan(Box::new(ScanCursor::open(s.clone(), &self.base, cx, block).await?))),
-            Op::Rows { first_slot, rows } => ready(self.placed(*first_slot, rows), None),
+            Op::Rows { slots, rows } => Ok(State::Placed(Reader::new(rows.clone()), slots.start)),
             Op::JsonTable { doc, table } => {
                 let v = block.value(cx, doc, &self.base).await?;
                 let mut charge = cx.charge();
-                let rows = match crate::json::document(&v, &doc.ty, cx.env)? {
+                let read = crate::json::document(&v, &doc.ty, cx.env);
+                let rows = match read.map_err(|e| Error::new(e.code, e.message.replace("cast_as_json", "json_table")))? {
                     Some(j) => table.rows(&j, cx.env, &mut charge)?,
                     None => vec![],
                 };
@@ -388,14 +423,14 @@ impl Cursor {
             }
             Op::Window { input, windows } => {
                 let mut input = self.input(input);
-                let (mut rows, mut charge) = (Vec::new(), cx.charge());
+                let mut rows = List::new(&cx.budget);
                 while let Some(batch) = input.next(cx, block).await? {
-                    for r in &batch {
-                        charge.row(r)?;
+                    for r in batch {
+                        rows.push(r).await?;
                     }
-                    rows.extend(batch);
                 }
-                ready(window::run(windows, rows, cx, block).await?, Some(charge))
+                let rows = window::run(windows, rows.finish().await?, cx, block).await?;
+                Ok(State::Placed(Reader::new(rows), 0))
             }
             Op::Distinct { input, .. } => Ok(State::Distinct(Some(self.input(input)), Box::new(Dedup::new(&cx.budget)))),
             Op::Sort { input, by, top } => {
@@ -532,8 +567,8 @@ impl Cursor {
                         break;
                     };
                     let mut out = Vec::new();
-                    for r in rows {
-                        let key = self_describing_key(&r[..*columns], &node)?;
+                    for mut r in rows {
+                        let key = self_describing_key(&mut r[..*columns], &node)?;
                         out.extend(seen.offer(key, r).await?);
                     }
                     if !out.is_empty() {
@@ -623,7 +658,7 @@ pub fn hashes(by: &By, a: &Type, b: &Type) -> bool {
 }
 
 /// One side of a comparison as bytes that are equal when the sides are: see [`hashes`].
-fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>) -> Result<()> {
+pub fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>) -> Result<()> {
     if v.is_null() {
         out.push(0);
         return Ok(());
@@ -647,14 +682,50 @@ fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>) -> 
 /// Bytes that are equal when two values of the type are: for groups and duplicates, NULL among them.
 fn one_key(v: &Value, ty: &Type, out: &mut Vec<u8>) -> Result<()> {
     if let Value::Json(j) = v {
-        // Equal numbers are written alike, and members are sorted.
-        let text = j.to_string();
+        let mut text = String::new();
+        json_key(j, &mut text);
         out.push(1);
         out.extend_from_slice(&(text.len() as u32).to_be_bytes());
         out.extend_from_slice(text.as_bytes());
         return Ok(());
     }
     encode_key(v, &KeyPart { ty: ty.clone(), prefix: None, desc: false }, out)
+}
+
+/// A document as text that equal ones share: numbers that are equal are written alike, members are sorted.
+fn json_key(j: &Json, out: &mut String) {
+    use std::fmt::Write;
+    match j {
+        Json::Array(list) => {
+            out.push('[');
+            for x in list {
+                json_key(x, out);
+                out.push(',');
+            }
+            out.push(']');
+        }
+        Json::Object(list) => {
+            out.push('{');
+            for (k, x) in list {
+                let _ = write!(out, "{k:?}:");
+                json_key(x, out);
+                out.push(',');
+            }
+            out.push('}');
+        }
+        // A fraction as the shortest text of the nearest DOUBLE, an integer whole.
+        Json::Int(_) | Json::UInt(_) | Json::Decimal(_) | Json::Double(_) => {
+            let text = match j {
+                Json::Double(d) if d.abs() < 1e60 => format!("{}", d + 0.0),
+                _ => j.to_string(),
+            };
+            let short = if text.contains('.') && !text.contains('e') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+            out.push_str(if short == "-0" { "0" } else { short });
+        }
+        _ => {
+            let _ = write!(out, "{}:{j}", j.type_name());
+        }
+    }
 }
 
 pub fn row_key(row: &[Value], types: &[Type]) -> Result<Vec<u8>> {
@@ -664,11 +735,14 @@ pub fn row_key(row: &[Value], types: &[Type]) -> Result<Vec<u8>> {
 }
 
 /// DISTINCT's key: it stands on the projection that says what the columns are.
-fn self_describing_key(row: &[Value], n: &Node) -> Result<Vec<u8>> {
+fn self_describing_key(row: &mut [Value], n: &Node) -> Result<Vec<u8>> {
     let Op::Distinct { input, .. } = &n.op else { unreachable!("DISTINCT's node") };
     let Op::Project { exprs, .. } = &input.op else { unreachable!("DISTINCT stands on a projection") };
     let mut out = Vec::new();
-    row.iter().zip(exprs).try_for_each(|(v, e)| one_key(v, &e.ty, &mut out))?;
+    row.iter_mut().zip(exprs).try_for_each(|(v, e)| {
+        stored(v, &e.ty);
+        one_key(v, &e.ty, &mut out)
+    })?;
     Ok(out)
 }
 
@@ -687,7 +761,8 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
             }
         }
         while let Some(rows) = run.next(cx).await? {
-            for r in rows {
+            for mut r in rows {
+                r.iter_mut().zip(types).for_each(|(v, t)| stored(v, t));
                 let new = if all { Some(r) } else { seen.offer(row_key(&r, types)?, r).await? };
                 if let Some(r) = new {
                     out.push(r).await?;
@@ -704,7 +779,8 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
     let mut charge = cx.charge();
     let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
     while let Some(rows) = run.next(cx).await? {
-        for r in rows {
+        for mut r in rows {
+            r.iter_mut().zip(types).for_each(|(v, t)| stored(v, t));
             let key = row_key(&r, types)?;
             match counts.get_mut(&key) {
                 Some(n) => *n += 1,

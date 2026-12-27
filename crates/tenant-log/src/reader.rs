@@ -10,7 +10,7 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use pg_storage::Objects;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// One log as far as it has been read. The opens and branches that need it at a time share it, so a
@@ -19,6 +19,8 @@ pub struct LogReader {
     objects: Objects,
     log: String,
     view: tokio::sync::Mutex<View>,
+    /// Whose frames are looked for: of the others in the log's indexes nothing is kept.
+    wanted: Mutex<HashSet<String>>,
     /// Takeovers that wait for a fence: the next one put names them all.
     fences: Mutex<Vec<Fence>>,
 }
@@ -34,6 +36,8 @@ struct View {
 }
 
 struct Block {
+    /// Whose entries and fences these are.
+    of: Arc<HashSet<String>>,
     entries: HashMap<String, Vec<(u64, Entry)>>,
     fences: Vec<(u64, Fence)>,
 }
@@ -54,13 +58,14 @@ enum End {
 
 impl LogReader {
     pub fn new(objects: Objects, log: &str) -> Self {
-        Self { objects, log: log.into(), view: Default::default(), fences: Default::default() }
+        Self { objects, log: log.into(), view: Default::default(), wanted: Default::default(), fences: Default::default() }
     }
 
     /// Every frame of `run` that was acknowledged before this call.
     pub async fn read(&self, tenant: &str, run: &Run) -> Result<Vec<Piece>> {
+        self.wanted.lock().insert(tenant.into());
         let mut v = self.view.lock().await;
-        self.refresh(&mut v, run.after).await?;
+        self.refresh(&mut v, tenant, run.after).await?;
         let (End::Fenced(end) | End::Open(end)) = self.end(&v, tenant, run);
         self.pieces(&v, tenant, run, end)
     }
@@ -70,12 +75,13 @@ impl LogReader {
     pub async fn seal(&self, tenant: &str, run: &Run, epoch: u64) -> Result<Vec<Piece>> {
         let me = Fence { tenant: tenant.into(), epoch };
         self.fences.lock().push(me.clone());
+        self.wanted.lock().insert(tenant.into());
         let mut v = self.view.lock().await;
         let mut fresh = false;
         loop {
             // What another takeover just read will do, if it goes back far enough.
             if fresh || v.from.is_some_and(|f| f <= v.indexed.max(run.after)) {
-                self.load_blocks(&mut v, run.after).await?;
+                self.load_blocks(&mut v, tenant, run.after).await?;
                 match self.end(&v, tenant, run) {
                     End::Fenced(end) => return self.pieces(&v, tenant, run, end),
                     End::Open(hole) if fresh => {
@@ -96,13 +102,13 @@ impl LogReader {
                     End::Open(_) => {}
                 }
             }
-            self.refresh(&mut v, run.after).await?;
+            self.refresh(&mut v, tenant, run.after).await?;
             fresh = true;
         }
     }
 
     /// Read what was added to the log.
-    async fn refresh(&self, v: &mut View, after: u64) -> Result<()> {
+    async fn refresh(&self, v: &mut View, tenant: &str, after: u64) -> Result<()> {
         let from = v.from.map_or(after, |f| f.min(after));
         let known = segment::index_key(&self.log, v.indexed.max(from / tuning().block * tuning().block));
         let blocks = self.objects.list_after(&segment::index_prefix(&self.log), &known).await?;
@@ -118,21 +124,24 @@ impl LogReader {
         let read: Vec<_> = read.buffer_unordered(4 * READ_AHEAD).try_collect().await?;
         v.tail.extend(read);
         v.from = Some(from);
-        self.load_blocks(v, after).await
+        self.load_blocks(v, tenant, after).await
     }
 
-    async fn load_blocks(&self, v: &mut View, after: u64) -> Result<()> {
-        let missing = (after / tuning().block + 1..=v.indexed / tuning().block).map(|b| b * tuning().block).filter(|b| !v.blocks.contains_key(b));
-        let read = futures::stream::iter(missing.collect::<Vec<_>>().into_iter().map(|end| async move {
+    async fn load_blocks(&self, v: &mut View, tenant: &str, after: u64) -> Result<()> {
+        let missing = (after / tuning().block + 1..=v.indexed / tuning().block).map(|b| b * tuning().block).filter(|b| !v.blocks.get(b).is_some_and(|b| b.of.contains(tenant)));
+        let of = Arc::new(self.wanted.lock().clone());
+        let read = futures::stream::iter(missing.collect::<Vec<_>>().into_iter().map(|end| (end, of.clone())).map(|(end, of)| async move {
             let key = segment::index_key(&self.log, end);
             let index: Index = crate::manifest::get_json(&self.objects, &key).await?;
-            let mut block = Block { entries: HashMap::new(), fences: index.fences };
-            for (seq, e) in index.entries {
+            let fences = index.fences.into_iter().filter(|f| of.contains(&f.1.tenant)).collect();
+            let block_of = of.clone();
+            let mut block = Block { of, entries: HashMap::new(), fences };
+            for (seq, e) in index.entries.into_iter().filter(|e| block_of.contains(&e.1.tenant)) {
                 block.entries.entry(e.tenant.clone()).or_default().push((seq, e));
             }
             anyhow::Ok((end, Arc::new(block)))
         }));
-        let read: Vec<_> = read.buffer_unordered(4 * READ_AHEAD).try_collect().await?;
+        let read: Vec<_> = read.buffer_unordered(8).try_collect().await?;
         v.blocks.extend(read);
         Ok(())
     }

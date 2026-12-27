@@ -51,6 +51,8 @@ pub(crate) struct Input {
     /// The size of the buffer that `raw` is a part of, and of that `plain` is: what was taken from
     /// their fronts is there until all of it goes.
     whole: [usize; 2],
+    /// What came that the database wasn't told of ([`crate::engine::Database::traffic`]).
+    pub came: u64,
 }
 
 impl Input {
@@ -66,9 +68,13 @@ impl Input {
             }
             n
         } else {
-            into.reserve(READ);
+            // (Growing doubles it: a small command that comes in pieces shouldn't.)
+            if into.capacity() - into.len() < READ / 4 {
+                into.reserve(READ);
+            }
             self.r.read_buf(into).await
         };
+        self.came += *n.as_ref().unwrap_or(&0) as u64;
         self.tidy();
         self.count(0)?;
         Ok(n.map_err(|_| Broken::Gone)? > 0)
@@ -165,6 +171,8 @@ pub(crate) struct Output {
     unsent: u8,
     /// The rows it is made of, which whoever sends them has until all are sent.
     pub beside: usize,
+    /// What went, as [`Input::came`].
+    pub went: u64,
 }
 
 impl Output {
@@ -173,8 +181,7 @@ impl Output {
         if self.gone || self.lost {
             return Err(crate::Gone);
         }
-        if !self.packets.out.is_empty() && self.tenure.as_ref().is_some_and(|t| t.upgrade().is_none_or(|t| !t.holds())) {
-            self.lost = true;
+        if !self.packets.out.is_empty() && !self.is_ours() {
             return Err(crate::Gone);
         }
         let mut data = &self.packets.out[..];
@@ -193,6 +200,7 @@ impl Output {
                 self.gone = true;
                 return Err(crate::Gone);
             }
+            self.went += sent as u64;
             data = &data[sent..];
         }
         if self.w.flush().await.is_err() {
@@ -226,6 +234,12 @@ impl Output {
         self.unsent = seq;
     }
 
+    /// Whether what the database answered may be told.
+    pub fn is_ours(&mut self) -> bool {
+        self.lost |= self.tenure.as_ref().is_some_and(|t| t.upgrade().is_none_or(|t| !t.holds()));
+        !self.lost
+    }
+
     /// Whether the database was lost before all of an answer was sent. What is left of it is taken back:
     /// an error may follow in its place.
     pub fn take_lost(&mut self) -> bool {
@@ -249,8 +263,8 @@ impl Wire {
     pub fn new(io: Io, close: CancellationToken) -> Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
-            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, whole: [0; 2] }),
-            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0 },
+            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, whole: [0; 2], came: 0 }),
+            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
         }
     }
 
@@ -278,6 +292,8 @@ impl Wire {
                 *b = Vec::new();
             }
         }
+        self.output.beside = 0;
+        let _ = self.output.count();
     }
 
     /// Send one payload and wait for the answer.

@@ -205,13 +205,13 @@ async fn run(seed: u64, steps: usize) {
                 }
                 if rng.gen_bool(0.5) {
                     let mut w = match old.write(None, SOON).await {
-                        Err(Error::Fenced) => None,
+                        Err(Error::Fenced | Error::Unknown) => None,
                         w => Some(w.unwrap()),
                     };
                     if let Some(w) = w.take() {
                         let done = w.commit(vec![(1, Bytes::from(vec![9; PAGE]))], 1).await;
                         let told = async { old.durable(done?.version).await }.await;
-                        assert!(matches!(told, Err(Error::Fenced)), "{told:?}");
+                        assert!(matches!(told, Err(Error::Fenced | Error::Unknown)), "{told:?}");
                     }
                     old.lost().await;
                 }

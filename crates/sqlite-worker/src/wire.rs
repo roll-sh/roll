@@ -22,7 +22,7 @@ pub(crate) const MAX_NAMES: usize = 96 << 10;
 pub(crate) const MAX_ERROR: usize = 4 << 10;
 /// Rows come in frames of up to this size.
 pub(crate) const FRAME: usize = 64 << 10;
-/// The largest row, and the largest answer that is gathered before it's told.
+/// The largest row, and the largest answer that is gathered before it's told, on a node with room for that.
 pub(crate) const MAX_ROW: usize = 32 << 20;
 /// The most columns that SQLite can be built with.
 const MAX_COLUMNS: usize = 32767;
@@ -138,11 +138,11 @@ pub struct Bounds {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum ToWorker {
-    /// `fresh`: the connection has a new user, who mustn't see the last one's `last_insert_rowid()`.
-    Execute { statement: Statement, bounds: Bounds, fresh: bool },
+    /// `fresh`: the connection has a new user, whose counts these are, not the last one's.
+    Execute { statement: Statement, bounds: Bounds, fresh: Option<Counts> },
     /// Every statement of a text; their rows are left out.
-    Sequence { sql: String, bounds: Bounds, fresh: bool },
-    Describe { sql: String },
+    Sequence { sql: String, bounds: Bounds, fresh: Option<Counts> },
+    Describe { sql: String, fresh: Option<Counts> },
     /// The pages asked for follow; none, if the worker handed some over.
     Pages,
     Committed { version: Version },
@@ -209,6 +209,14 @@ pub struct Description {
     pub is_readonly: bool,
 }
 
+/// What `last_insert_rowid()`, `changes()` and `total_changes()` say on a connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Counts {
+    pub last_insert_rowid: i64,
+    pub changes: i64,
+    pub total_changes: i64,
+}
+
 /// How a request left its connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -218,6 +226,7 @@ pub struct State {
     pub writing: bool,
     /// It has temporary tables or settings that the next user of the connection mustn't get.
     pub session: bool,
+    pub counts: Counts,
     /// The newest version it read or wrote.
     pub version: Version,
 }

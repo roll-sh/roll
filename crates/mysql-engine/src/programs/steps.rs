@@ -415,6 +415,7 @@ impl Compiler {
         match &s.kind {
             S::Use(_) => return Err(Error::new(1314, "USE is not allowed in stored procedures")),
             S::LockTables(_) => return Err(Error::new(1314, "LOCK TABLES is not allowed in stored procedures")),
+            S::LockInstance | S::UnlockInstance => return Err(Error::new(1314, "LOCK INSTANCE is not allowed in stored procedures")),
             S::UnlockTables => return Err(Error::new(1314, "UNLOCK TABLES is not allowed in stored procedures")),
             S::CreateRoutine(_) | S::CreateTrigger(_) | S::CreateEvent(_) => {
                 let what = match &s.kind {
