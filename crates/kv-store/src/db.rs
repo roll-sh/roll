@@ -151,6 +151,8 @@ impl Store {
             published: tokio::sync::Mutex::new(0),
             merging: Mutex::default(),
             ahead: Mutex::default(),
+            #[cfg(debug_assertions)]
+            names: Mutex::new(Names { covered: state.covered, named: state.refs.iter().cloned().collect(), gone: HashSet::new() }),
             is_gone: AtomicBool::new(false),
             stored: Mutex::default(),
             gone: Mutex::default(),
@@ -272,6 +274,8 @@ pub(crate) struct DbInner {
     /// The objects that commits after [`Levels::covered`] name ([`DbInner::commit_tables`]), and
     /// those commits; [`NEWEST`] for one that is about to be.
     ahead: Mutex<Vec<(u64, Vec<String>)>>,
+    #[cfg(debug_assertions)]
+    names: Mutex<Names>,
     is_gone: AtomicBool,
     /// [`Db::stored_bytes`].
     stored: Mutex<Option<(u64, u64)>>,
@@ -280,6 +284,25 @@ pub(crate) struct DbInner {
     meter: OnceLock<Box<dyn Fn(Used) + Send + Sync>>,
     /// Whose memory its transactions' is.
     pub room: OnceLock<Room>,
+}
+
+/// What [`DbInner::state`] makes.
+struct Next {
+    state: State,
+    change: u64,
+    /// With names for commits after it.
+    ahead: bool,
+}
+
+/// What the states of an open database name, for [`DbInner::agrees`].
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct Names {
+    covered: u64,
+    /// By the last one, whether or not its answer was heard.
+    named: HashSet<String>,
+    /// By one before that, and not any more.
+    gone: HashSet<String>,
 }
 
 /// The task that merges tables, while there is one.
@@ -466,8 +489,12 @@ impl Db {
             // (As in `publish`: first the turn, and then what there is. A flush may be storing a newer one, and what that
             // let go of may be deleted by now. Without the tenant nobody stores one after this.)
             let published = db.published.lock().await;
-            let levels = db.tree().levels.clone();
-            let state = if levels.change > *published { Some(levels.state()?) } else { None };
+            let next = db.state()?;
+            // One with names for commits to come has to be kept by the history (`advance_kept`), which a close can't
+            // say. Then the state that is stored stays: it has those names too, and the log all that came after it.
+            let state = (next.change > *published && !next.ahead).then_some(next.state);
+            #[cfg(debug_assertions)]
+            db.agrees(state.as_ref());
             let mut tenant = db.tenant.lock().take().ok_or_else(|| db.gone_error())?;
             drop(published);
             // Somebody may still be hearing about the last commit.
@@ -892,23 +919,70 @@ impl DbInner {
     /// that one let go of.
     async fn publish(&self, again: bool) -> Result<()> {
         let mut done = self.published.lock().await;
-        let levels = self.tree().levels.clone();
-        if levels.change <= *done && !again {
+        self.check()?;
+        if self.tree().levels.change <= *done && !again {
             return Ok(());
         }
-        let mut state = levels.state()?;
-        let ahead: Vec<String> = self.ahead.lock().iter().filter(|a| a.0 > levels.covered).flat_map(|a| a.1.clone()).collect();
-        let tenant = self.tenant()?;
-        let stored = if ahead.is_empty() {
-            tenant.advance(state).await
-        } else {
-            state.refs.extend(ahead);
-            tenant.advance_kept(state).await
-        };
+        let Next { state, change, ahead } = self.state()?;
+        #[cfg(debug_assertions)]
+        self.agrees(Some(&state));
+        let (tenant, covered) = (self.tenant()?, state.covered);
+        let stored = if ahead { tenant.advance_kept(state).await } else { tenant.advance(state).await };
         stored.map_err(|e| self.fail(&e.to_string()))?;
-        self.ahead.lock().retain(|a| a.0 > levels.covered);
-        *done = levels.change;
+        self.ahead.lock().retain(|a| a.0 > covered);
+        *done = change;
         Ok(())
+    }
+
+    /// The state to store now, with `published` held. **It names every object that its tables need, and every one that a
+    /// commit after it names; and never one that a state before it let go of**, stored or not, as that may be deleted.
+    /// Every state comes from here.
+    fn state(&self) -> Result<Next> {
+        let tree = self.tree();
+        let mut state = tree.levels.state()?;
+        let ahead: Vec<String> = self.ahead.lock().iter().filter(|a| a.0 > state.covered).flat_map(|a| a.1.clone()).collect();
+        let next = Next { change: tree.levels.change, ahead: !ahead.is_empty(), state: State::default() };
+        state.refs.extend(ahead);
+        // What a job reads, too, though a drop may have taken it from the tables: what the job makes of it still has
+        // those rows, and with them the names of their large values.
+        let jobs: Vec<TableRef> = tree.claimed.values().map(|t| t.meta.clone()).collect();
+        state.refs.extend(named(&jobs));
+        state.refs.sort_unstable();
+        state.refs.dedup();
+        Ok(Next { state, ..next })
+    }
+
+    /// Whether what is stored from now on, `state` or else the one before, is as [`DbInner::state`] says. If not the
+    /// process ends: most states are stored by tasks whose panic nobody would hear of.
+    #[cfg(debug_assertions)]
+    fn agrees(&self, state: Option<&State>) {
+        let mut n = self.names.lock();
+        if let Some(s) = state {
+            let new: HashSet<String> = s.refs.iter().cloned().collect();
+            let back: Vec<_> = new.intersection(&n.gone).collect();
+            if !back.is_empty() {
+                self.disagrees(&format!("a state up to {} names again what one before it let go of: {back:?}", s.covered));
+            }
+            let old = std::mem::replace(&mut n.named, new);
+            let gone: Vec<String> = old.difference(&n.named).cloned().collect();
+            n.gone.extend(gone);
+            n.covered = s.covered;
+        }
+        // By the tree, not by what is said to be ahead.
+        let tree = self.tree();
+        let later = tree.frozen.iter().filter(|f| f.covered > n.covered).filter_map(|f| f.tables.as_ref());
+        let metas: Vec<TableRef> = later.flat_map(|r| r.iter()).map(|t| t.meta.clone()).collect();
+        let missing: Vec<String> = named(&metas).into_iter().filter(|k| !n.named.contains(k)).collect();
+        if !missing.is_empty() {
+            self.disagrees(&format!("the state up to {} doesn't name what a commit after it does: {missing:?}", n.covered));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn disagrees(&self, how: &str) -> ! {
+        // (Not `eprintln`: a test would keep that to itself.)
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{}: {how}\n", self.id).as_bytes());
+        std::process::abort()
     }
 
     /// Whether everything is in the stored manifest, and little enough of it is still to be flushed.
@@ -1057,7 +1131,14 @@ struct Claim<'a> {
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
         if self.db.tree().claimed.keys().any(|id| self.ids.contains(id)) {
-            self.db.change_tree(|t| Arc::make_mut(&mut t.claimed).retain(|id, _| !self.ids.contains(id)));
+            self.db.change_tree(|t| {
+                Arc::make_mut(&mut t.claimed).retain(|id, _| !self.ids.contains(id));
+                // A state may name those that a drop took meanwhile, for this job alone.
+                let there = t.levels.tables().filter(|x| self.ids.contains(&x.id)).count();
+                if there < self.ids.len() {
+                    Arc::make_mut(&mut t.levels).change += 1;
+                }
+            });
         }
     }
 }
