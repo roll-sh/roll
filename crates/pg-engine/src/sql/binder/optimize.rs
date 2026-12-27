@@ -3625,6 +3625,23 @@ fn levels_of(secured: &[Vec<Expr>], quals: &[Expr]) -> (Vec<usize>, Vec<(usize, 
     (of.into_iter().map(|l| l.unwrap_or(secured.len())).collect(), missing)
 }
 
+/// The conjuncts of a scan's filter, each with its security level (`secured`: the scan's; `usize::MAX`: the
+/// statement's own); of a scan under row security also how many levels it has and their quals that aren't in
+/// the filter.
+#[allow(clippy::type_complexity)]
+pub(crate) fn security_levels_in(filter: Option<Expr>, secured: Option<&[Vec<Expr>]>) -> (Vec<(Expr, usize)>, Option<(usize, Vec<(usize, Expr)>)>) {
+    let mut quals = Vec::new();
+    if let Some(f) = filter {
+        conjuncts(f, &mut quals);
+    }
+    let Some(secured) = secured else {
+        return (quals.into_iter().map(|q| (q, usize::MAX)).collect(), None);
+    };
+    let (levels, missing) = levels_of(secured, &quals);
+    let own = |l: usize| if l < secured.len() { l } else { usize::MAX };
+    (quals.into_iter().zip(levels.into_iter().map(own)).collect(), Some((secured.len(), missing)))
+}
+
 /// Whether `quals` have all of the levels' quals and none that can leak ahead of one of a lower level.
 fn in_level_order(cat: &Catalog, secured: &[Vec<Expr>], quals: &[Expr]) -> bool {
     let (levels, missing) = levels_of(secured, quals);

@@ -227,7 +227,7 @@ impl Lazy {
                 Some((plan, exprs)) => (plan, Some(exprs)),
                 None => ((*self.plan).clone(), None),
             };
-            if let Some((scan, qual, limit)) = split_qual(&plan, false) {
+            if let Some((scan, qual, limit)) = split_qual(&plan, false, ctx) {
                 self.qual = Some(qual);
                 self.qual_limit = limit;
                 self.project = exprs;
@@ -413,6 +413,7 @@ fn split_target(plan: &Plan) -> Option<(Plan, Vec<Expr>)> {
 fn split_qual(
     plan: &Plan,
     under_limit: bool,
+    #[cfg_attr(not(debug_assertions), allow(unused))] ctx: &ExecCtx,
 ) -> Option<(Plan, Expr, Option<(Option<Expr>, Option<Expr>)>)> {
     let leaf = |p: &Plan| {
         matches!(p, Plan::FunctionScan { .. } | Plan::Values { .. })
@@ -425,8 +426,12 @@ fn split_qual(
                 && s.sample.is_none()
                 && (s.limit.is_none() || under_limit) =>
         {
+            #[cfg(debug_assertions)]
+            crate::sql::binder::optimize::check_security_order(&ctx.catalog(), s).ok()?;
             let mut s = s.clone();
+            // (Asked over the scan, in its order: the scan has no conditions left, a policy's neither.)
             let qual = s.filter.take()?;
+            s.secured = None;
             s.limit = None;
             Some((Plan::Scan(s), qual, None))
         }
@@ -440,7 +445,7 @@ fn split_qual(
             with_ties: None,
             sorted: _,
         } if !under_limit => {
-            let (scan, qual, _) = split_qual(input, true)?;
+            let (scan, qual, _) = split_qual(input, true, ctx)?;
             Some((scan, qual, Some((limit.clone(), offset.clone()))))
         }
         _ => None,

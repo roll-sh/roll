@@ -50025,4 +50025,6 @@ a policy's. `ec_scan_constants` makes one `column = constant` of the equalities 
 - Levels are counted, not looked up: of several conditions that say the same, the lowest level's is one, the first (`levels_of`). A policy's condition that isn't in the filter as it was given is put back in its place, instead of leaving the order as it is.
 - Checked builds also refuse a scan whose filter hasn't each level's conditions (`check_security_order`).
 - Golden `a368_policy_repeated`; the random area `leaks` repeats policies' conditions, whole and in part.
+- (cand/a368-27b) `merge_self_join` keeps each condition's level through the merge; of two equal ones, whichever way round, the lower one's stays, asked once. A scroll cursor asks the scan's conditions itself (`split_qual`): the scan is none under row
+  security then, which checked builds took for a policy gone. Golden `a368_policy_cursors`.
 - NEXT: a condition that carries its level with it, as RestrictInfo.security_level, instead of lists beside the filter. OPEN, speed: under a policy `g = id` 18.6 reaches a row by the index on id, ours reads the table.
