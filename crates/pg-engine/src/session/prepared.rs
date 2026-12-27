@@ -131,6 +131,9 @@ impl Session {
         let tp = self.state.db.twophase();
         let cat = self.state.db.catalog();
         let user = self.state.current_role(&cat);
+        if !commit && let Some(db) = tp.discard(gid, cat.is_superuser(user))? {
+            return self.state.cluster.rollback_unread(db, gid);
+        }
         let (info, mut t) = tp.lock(gid, user, cat.is_superuser(user), self.state.db.oid)?;
         // The finishing backend's settings apply, including after a restart.
         super::commit_settings(&self.state, &mut t);

@@ -810,7 +810,14 @@ impl Engine {
             r.databases.iter().filter(|d| r.prepared_dbs.contains(&d.oid)).cloned().collect()
         };
         for e in &prepared {
-            engine.open_db(e)?;
+            // (One with a transaction that can't be read stays shut alone. What it is, which database's and which ids it
+            // has, is known, or the server doesn't start: nothing here could keep others off what it wrote.)
+            if let Err(err) = engine.open_db(e) {
+                if engine.twophase.why_shut(e.oid).is_none() {
+                    return Err(err);
+                }
+                tracing::error!(database = %e.name, code = err.code, error = %err, "database stays closed");
+            }
         }
         // (`Duration::MAX`: databases stay open, performance mode's; no thread to wake.)
         if engine.opts.idle_close != Duration::MAX {
@@ -964,6 +971,10 @@ impl Engine {
 
     /// Database `entry`, if it is open; else this thread's turn to open it.
     fn claim_open(&self, entry: &DbEntry) -> Result<Claim<'_>> {
+        // (Not tried again: its prepared transactions' ids run on as they are.)
+        if let Some(e) = self.twophase.why_shut(entry.oid) {
+            return Err(e.fatal());
+        }
         {
             let mut open = self.open.lock();
             loop {
@@ -3634,8 +3645,10 @@ impl Cluster for Engine {
                 "cannot drop the currently open database",
             ));
         }
+        // (Its prepared transactions can't be read: they go with it. There is nobody there, and no other way.)
+        let shut = self.twophase.why_shut(entry.oid).is_some();
         let prepared = self.twophase.in_database(entry.oid);
-        if force && prepared > 0 {
+        if force && prepared > 0 && !shut {
             // TerminateOtherDBBackends.
             return Err(Error::new(
                 code::OBJECT_IN_USE,
@@ -3648,7 +3661,8 @@ impl Cluster for Engine {
                 self.terminate_backend(pid);
             }
         }
-        if let (n, p) = self.count_other_backends(entry.oid)
+        if !shut
+            && let (n, p) = self.count_other_backends(entry.oid)
             && n + p > 0
         {
             return Err(Self::busy_with(name, n, p));
@@ -3658,12 +3672,22 @@ impl Cluster for Engine {
             let mut r = self.registry.lock();
             r.databases.retain(|d| d.oid != entry.oid);
             r.changing = r.changing.filter(|c| c.db != entry.oid);
+            r.prepared_dbs.remove(&entry.oid);
             self.save(&r)?;
         }
+        self.twophase.dropped(entry.oid, &self.xids);
         self.open.lock().kept.remove(&entry.oid);
         let _ = crate::storage::durable::remove_dir_all(&self.db_dir(entry.oid));
         drop(closed);
         self.publish(forget)
+    }
+
+    fn rollback_unread(&self, db: u32, gid: &str) -> Result<()> {
+        // (Open, or shut for another one it can't read: this one is rolled back either way.)
+        match self.entry_of(db).and_then(|e| self.open_db(&e)) {
+            Err(e) if self.twophase.undo_discard(gid) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     fn rename_database(&self, oid: u32, to: &str) -> Result<()> {

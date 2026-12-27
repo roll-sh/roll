@@ -653,20 +653,49 @@ impl Database {
     pub fn recover_prepared(self: &Arc<Self>, reset: &[u32]) -> Result<usize> {
         let records = twophase::verified_records(self)?;
         let tp = self.twophase();
-        let n = records.len();
+        let mut n = 0;
         let reset: std::collections::HashSet<u32> = reset.iter().copied().collect();
         // (A key's first 4 bytes are its relation's oid, as `index_prefix` writes it.)
         let dropped = |k: &[u8]| k.get(..4).is_some_and(|o| reset.contains(&u32::from_be_bytes(o.try_into().expect("4 bytes"))));
+        // (Which ids are its own is known of every one before anything else is read: one that can't be is an error of the
+        // server's start.)
+        let mut ids = Vec::new();
+        let next = self.xids().next();
+        for (info, v) in &records {
+            ids.push((info.clone(), twophase::sub_ids(info, v, next)?));
+        }
+        // (Those a ROLLBACK PREPARED is about, before one that can't be read ends the open: with their record in the change
+        // stream, if they were in it.)
+        for (info, v) in records.iter().filter(|r| tp.discarding(&r.0.gid)) {
+            let mut txn = twophase::recover(self, info, &twophase::emptied(v)?)?;
+            crate::repl::log::recovered(self, &mut txn, &info.gid, true)?;
+            crate::repl::log::rollback_prepared(self, &txn, info.removals().collect())?;
+            txn.rollback();
+            tp.remove(&info.gid);
+            ids.retain(|x| x.0.gid != info.gid);
+            tracing::warn!(database = %self.name, gid = %info.gid, xid = info.xid, "rolled back a prepared transaction without reading it");
+        }
         for (info, mut v) in records {
-            if !reset.is_empty() && let Some(f) = twophase::without_writes(&v, dropped)? {
-                v = f.into();
+            if !ids.iter().any(|x| x.0.gid == info.gid) {
+                continue;
+            }
+            n += 1;
+            let left = if reset.is_empty() { Ok(None) } else { twophase::without_writes(&v, dropped) };
+            if let Ok(Some(f)) = &left {
+                v = Bytes::copy_from_slice(f);
                 self.store.commit(vec![(twophase::record_key(&info.gid), Some(v.clone()))], |_| Ok(()))?;
             }
-            let mut txn = twophase::recover(self, &info, &v).map_err(|mut e| {
-                e.message = format!("prepared transaction \"{}\" of database \"{}\" can't be read: {}", info.gid, self.name, e.message);
-                e
-            })?;
-            crate::repl::log::recovered(self, &mut txn, &info.gid)?;
+            let mut txn = match left.and_then(|_| twophase::recover(self, &info, &v)) {
+                Ok(txn) => txn,
+                Err(e) => {
+                    let e = Error::new(code::DATA_CORRUPTED, format!("prepared transaction \"{}\" of database \"{}\" can't be read: {}", info.gid, self.name, e.message))
+                        .detail("The database stays closed, and its prepared transactions stay, until the server starts with a build that can read them.")
+                        .hint(format!("Start the server with a build that can read it, the one that prepared it, to finish it there. Or give up what it did: ROLLBACK PREPARED '{}' by a superuser connected to another database.", info.gid.replace('\'', "''")));
+                    tp.shut(self.oid, ids, &e, self.xids());
+                    return Err(e);
+                }
+            };
+            crate::repl::log::recovered(self, &mut txn, &info.gid, false)?;
             tp.recovered(info, txn);
         }
         Ok(n)

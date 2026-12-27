@@ -49616,9 +49616,11 @@ the stored entries instead. Test `tests/index_functions.rs`.
 Not every one is JSON: a member of a set (`persist.rs`, `sets:`; class_has_triggers ..) is a key with an empty value. `catmerge::recovered` read them all as
 JSON: after a prepared DROP TABLE of a table with a trigger the server didn't start. Read a stored record by `persist::stored_json`, which knows each tag's
 form from the table of fields. **A new map or set needs a line in `twophase::tests::KINDS`** (a statement that writes it), else the test fails and names it.
-OPEN: one prepared transaction that can't be read still keeps the whole server from starting (its error names the transaction and the database). To start without
-its database: only where the identity record says for certain which it is; and until it opens the transaction has to count as running for everything
-cluster-wide: its id, VACUUM of shared objects, the store's clean-up, pg_prepared_xacts, and a way to roll it back (branch wip/a364-73-start has the start).
+One that can't be read (a364-74) shuts its own database only, and only where the start knows which ids it has (`verified_records`, `sub_ids`; else the server
+doesn't start). `TwoPhase::shut` keeps all of that database's prepared transactions without a `Txn`: listed, their identifiers taken, their ids running in
+`Xids`, so nobody's snapshot, horizon or pg_xact_status passes them. `claim_open` refuses the database with why, and doesn't try again before the next start.
+The way out is a build that can read it, ROLLBACK PREPARED from another database (`discard`: the database is opened, the transaction rolled back unread, as one
+that did nothing), or DROP DATABASE, which rolls all of them back. Their locks on roles aren't held, but DROP ROLE looks into every database.
 
 **A right comes from the owner, through whomever, or falls** (a364-70, 2026-12-26; catalog/acl.rs). A grantee could give their grant option back to
 themselves, or in a ring (bob to car to bob): the owner's REVOKE .. CASCADE then left both reading. `acl_update` refuses it as 18.6 does (0LP01,

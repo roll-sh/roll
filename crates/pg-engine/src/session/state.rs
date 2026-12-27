@@ -47,6 +47,10 @@ pub trait Cluster: Send + Sync {
     /// (Both take the database the caller's rights were checked on: another may have its name by now.)
     fn drop_database(&self, oid: u32, force: bool, current: u32) -> Result<()>;
     fn rename_database(&self, oid: u32, to: &str) -> Result<()>;
+    /// ROLLBACK PREPARED `gid` of database `db`, which is shut (`TwoPhase::discard`).
+    fn rollback_unread(&self, _db: u32, _gid: &str) -> Result<()> {
+        Err(crate::error::internal("no database is shut here"))
+    }
     /// Microseconds since 2000-01-01 when the server started.
     fn start_time(&self) -> i64;
     fn database_size(&self, name: &str) -> Option<i64>;
