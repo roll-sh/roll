@@ -86,7 +86,8 @@ pub(crate) fn check_record_columns(
                 i + 1
             ));
         }
-        if cat.default_opclass(403, ft) == 0 && !matches!(ft, T::Row(_) | T::Record | T::Array(_)) {
+        // (An xid or a cid has an `=` by its hash class, and no order.)
+        if cat.default_opclass(403, ft) == 0 && (ordering || cat.default_opclass(405, ft) == 0) && !matches!(ft, T::Row(_) | T::Record | T::Array(_)) {
             return Err(if ordering {
                 err!(UNDEFINED_FUNCTION, "could not identify a comparison function for type {}", ft.without_typmod().display())
             } else {
