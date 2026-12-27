@@ -322,7 +322,7 @@ pub(crate) fn allowed(code: &Code, opener: &MachineRow, target: TunnelTarget) ->
     match target {
         TunnelTarget::Pool => pool_allowed(code, opener),
         TunnelTarget::Gateway => gateway_allowed(code, opener),
-        TunnelTarget::Port(_) => Err("only roll itself opens a sandbox's ports".into()),
+        TunnelTarget::Port(_) | TunnelTarget::Runs => Err("only roll itself opens a sandbox's ports".into()),
     }
 }
 

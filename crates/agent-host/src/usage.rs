@@ -27,7 +27,7 @@ pub(crate) fn every(secs: Option<u32>) -> mpsc::Receiver<MachineUsage> {
             }
             // Off the runtime's threads: a disk that hangs holds nothing else up.
             let Ok((back, watch, usage)) = tokio::task::spawn_blocking(move || {
-                let usage = meter.read().map(|u| MachineUsage { ports: ports.look(), ..u });
+                let usage = meter.read().map(|u| MachineUsage { ports: ports.look(), runs: crate::runs::RUNNING.load(std::sync::atomic::Ordering::Relaxed), ..u });
                 (meter, ports, usage)
             })
             .await
@@ -126,7 +126,7 @@ mod linux {
                 // Its limits came or went: the next look measures.
                 _ => return None,
             };
-            Some(MachineUsage { cpu, memory: own_memory(&self.root).or_else(|| machine_memory(&self.root)), disk: home_disk(), cleared: *CLEARED.lock().unwrap(), ports: Vec::new() })
+            Some(MachineUsage { cpu, memory: own_memory(&self.root).or_else(|| machine_memory(&self.root)), disk: home_disk(), cleared: *CLEARED.lock().unwrap(), ports: Vec::new(), runs: 0 })
         }
     }
 
@@ -192,7 +192,7 @@ impl Meter {
         }
         self.sys.refresh_memory();
         let memory = Gauge { used: self.sys.used_memory(), total: self.sys.total_memory() };
-        Some(MachineUsage { cpu: percent(f64::from(self.sys.global_cpu_usage()), 100.0), memory: Some(memory).filter(|m| m.total > 0), disk: home_disk(), cleared: *CLEARED.lock().unwrap(), ports: Vec::new() })
+        Some(MachineUsage { cpu: percent(f64::from(self.sys.global_cpu_usage()), 100.0), memory: Some(memory).filter(|m| m.total > 0), disk: home_disk(), cleared: *CLEARED.lock().unwrap(), ports: Vec::new(), runs: 0 })
     }
 }
 

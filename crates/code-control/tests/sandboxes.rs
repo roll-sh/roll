@@ -194,7 +194,7 @@ async fn a_sandbox_runs_from_create_to_delete() {
     let id = made["sandbox"]["id"].as_str().unwrap().to_string();
     let machine = made["machine"]["id"].as_str().unwrap().to_string();
     assert_eq!((made["sandbox"]["status"].as_str(), made["sandbox"]["machine"].as_str()), (Some("creating"), Some(machine.as_str())));
-    assert_eq!(made["machine"]["sandbox"], json!({ "size": "standard", "tier": "shared", "status": "creating", "hourly": standard }));
+    assert_eq!(made["machine"]["sandbox"], json!({ "size": "standard", "tier": "shared", "status": "creating", "hourly": standard, "preview": format!("https://sbx-{}-{{port}}.roll.site", machine.strip_prefix("mch_").unwrap()) }));
     assert_eq!(leaks(&made), Vec::<&str>::new(), "{made}");
 
     // The reconciler makes its machine from roll's image, with the machine's token.
@@ -676,6 +676,13 @@ async fn an_idle_sandbox_sleeps_and_a_command_wakes_it() {
         tokio::time::sleep(IDLE / 4).await;
     }
     assert_eq!(w.sandbox(&id).await.unwrap()["status"], "running", "up while its terminal talks");
+    // So does a command run on it from outside, for as long as it goes on.
+    let using = |runs| DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 90, memory: None, disk: None, cleared: None, ports: Vec::new(), runs } };
+    for _ in 0..6 {
+        d.send(&using(1)).await;
+        tokio::time::sleep(IDLE / 4).await;
+    }
+    assert_eq!(w.sandbox(&id).await.unwrap()["status"], "running", "up while a command runs");
     // What its machine is using, said all the while, keeps nothing up.
     let mut usage = tokio::time::interval(IDLE / 4);
     // (Going to sleep closes its link a moment before it shows asleep.)
@@ -685,7 +692,7 @@ async fn an_idle_sandbox_sleeps_and_a_command_wakes_it() {
         tokio::select! {
             _ = &mut asleep => break,
             _ = usage.tick() => {
-                d.try_send(&DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 90, memory: None, disk: None, cleared: None, ports: Vec::new() } }).await;
+                d.try_send(&using(0)).await;
             }
         }
     }
@@ -1019,7 +1026,7 @@ fn each_look_is_charged_at_its_rate_plus_the_markup() {
     // 0.36¢ an hour, then 1.8¢ (0.1¢ asleep).
     let (before, after) = (rates(3_600_000, 0), rates(18_000_000, 1_000_000));
     let size = Size::new("standard", 2, 4, 8);
-    let new = NewSandbox { id: "sbx_1", owner_id: "own_1", machine_id: "mch_1", name: "box", backend: "docker", size: &size, rates: before, token_hash: "h", sealed: "s", max: 5, secrets_by: None, secrets_from: None, project: None, copy_of: None, nonce: None };
+    let new = NewSandbox { id: "sbx_1", owner_id: "own_1", machine_id: "mch_1", name: "box", backend: "docker", size: &size, rates: before, token_hash: "h", sealed: "s", max: 5, secrets_by: None, secrets_from: None, project: None, copy_of: None, nonce: None, idle_minutes: None };
     assert!(matches!(store::create(db.sql(), &new).unwrap(), store::Created::Ok(..)));
     db.sql().execute("UPDATE agent_machines SET last_seen = 1 WHERE id = 'mch_1'", ()).unwrap();
     let hour = 3_600_000;
@@ -2568,6 +2575,88 @@ async fn a_sandboxs_port_opens_in_a_browser() {
     let (s, v) = w.req("PUT", &ports(3000), Some(json!({ "public": false }))).await;
     assert_eq!((s, &v["public_ports"]), (StatusCode::OK, &json!([4000])));
     assert_eq!(get(3000, "/", &[page]).await.0, StatusCode::FOUND, "private again");
+}
+
+/// A command run on a sandbox from outside, as `roll sandbox` and the MCP tools do: a folder goes
+/// there, a command runs in it, its output is read by offset, it's stopped, and what it made comes
+/// back. An older daemon is told apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_runs_on_a_sandbox_from_outside() {
+    use axum::body::Body;
+    let w = world(|_| {}).await;
+    let (id, machine, token) = w.running().await;
+    let (d, _) = Daemon::connect(&w.url, &token).await;
+    w.wait_online(&machine, true).await;
+    let service = Arc::new(agent_host::runs::Runs::default()).port().await.unwrap();
+    tokio::spawn(opens_ports(d, service));
+    let base = format!("/v1/code/agents/acme/sandboxes/{id}");
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("app").to_string_lossy().into_owned();
+    let bytes = |method: &str, path: String, body: Vec<u8>| {
+        let req = axum::http::Request::builder().method(method).uri(path).header("authorization", format!("Bearer {}", w.owner)).body(Body::from(body)).unwrap();
+        let sent = w.a.send(req);
+        async move {
+            let r = sent.await;
+            (r.status(), axum::body::to_bytes(r.into_body(), 64 << 20).await.unwrap())
+        }
+    };
+
+    // A folder larger than any body roll reads whole.
+    let big: Vec<u8> = (0..6u32 << 20).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let mut t = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none()));
+    let mut h = tar::Header::new_gnu();
+    h.set_size(big.len() as u64);
+    h.set_mode(0o644);
+    t.append_data(&mut h, "big", &big[..]).unwrap();
+    let packed = t.into_inner().unwrap().finish().unwrap();
+    let (s, v) = bytes("PUT", format!("{base}/files?path={at}"), packed).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&v));
+
+    let ask = json!({ "command": "wc -c < big; mkdir out; cp big out/copy; echo \"$WHO\" >&2; exit 3", "cwd": at, "env": { "WHO": "me" }, "id": "srn_0123456789abcdef" });
+    for want in [StatusCode::CREATED, StatusCode::OK] {
+        let (s, v) = w.req("POST", &format!("{base}/runs"), Some(ask.clone())).await;
+        assert_eq!((s, &v["id"]), (want, &ask["id"]), "asked twice, it runs once: {v}");
+    }
+    let (s, v) = w.req("GET", &format!("{base}/runs/srn_0123456789abcdef?until=end&wait_s=30"), None).await;
+    assert_eq!((s, v["run"]["status"].as_str(), v["run"]["exit_code"].as_i64()), (StatusCode::OK, Some("exited"), Some(3)), "{v}");
+    let said = |of: &str| v["output"].as_array().unwrap().iter().filter(|o| o["stream"] == of).map(|o| o["text"].as_str().unwrap()).collect::<String>();
+    assert_eq!((said("stdout").trim(), said("stderr").as_str()), (big.len().to_string().as_str(), "me\n"));
+
+    let (s, got) = bytes("GET", format!("{base}/files?path={at}/out"), Vec::new()).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut t = tar::Archive::new(flate2::read::GzDecoder::new(&got[..]));
+    let mut copy = Vec::new();
+    for e in t.entries().unwrap() {
+        let mut e = e.unwrap();
+        if e.path().unwrap().ends_with("out/copy") {
+            std::io::Read::read_to_end(&mut e, &mut copy).unwrap();
+        }
+    }
+    assert!(copy == big, "it came back as it was made");
+
+    // Stopped, and refused as the sandbox and roll say.
+    let (_, run) = w.req("POST", &format!("{base}/runs"), Some(json!({ "command": "sleep 60", "cwd": "/" }))).await;
+    let (s, v) = w.req("POST", &format!("{base}/runs/{}/stop", run["id"].as_str().unwrap()), None).await;
+    assert_eq!((s, v["status"].as_str(), v["exit_code"].as_i64()), (StatusCode::OK, Some("stopped"), Some(143)), "{v}");
+    let (_, v) = w.req("GET", &format!("{base}/runs"), None).await;
+    assert_eq!(v["runs"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(w.req("POST", &format!("{base}/runs"), Some(json!({ "command": "true", "cwd": "/nope" }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.req("POST", &format!("{base}/runs"), Some(json!({ "command": "" }))).await.0, StatusCode::BAD_REQUEST);
+}
+
+/// How long a sandbox stays up unused, and when it's deleted, are its own from the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_time_sandbox_says_when_it_sleeps_and_goes() {
+    let w = world(|_| {}).await;
+    let made = w.create(json!({ "name": "once", "idle_minutes": 5, "temporary": { "idle_hours": 1 } })).await;
+    assert_eq!(made["sandbox"]["idle_minutes"], 5);
+    let left = made["sandbox"]["expires_at"].as_i64().unwrap() - chrono::Utc::now().timestamp_millis();
+    assert!((3_500_000..=3_600_000).contains(&left), "{left}");
+    let kept = w.create(json!({ "name": "kept" })).await;
+    assert_eq!((kept["sandbox"]["idle_minutes"].as_u64(), &kept["sandbox"]["expires_at"]), (Some(30), &Value::Null));
+    for bad in [json!(0), json!(1441), json!("5")] {
+        assert_eq!(w.req("POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "idle_minutes": bad }))).await.0, StatusCode::BAD_REQUEST);
+    }
 }
 
 /// A page left open doesn't wake a sandbox that went to sleep; opening it does.

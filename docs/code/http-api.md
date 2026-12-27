@@ -2885,8 +2885,8 @@ Machines roll hosts for an owner (docs/code/agents.md, "Sandboxes"): each is a c
 with `Machine.sandbox` set. The owner or an admin manages them (401 anonymous, 403 other owners and ordinary agent tokens).
 A live bot turn in the admin's own signed-in chat can also read this owner's list and usage. Its
 list omits account, plan limit and secrets metadata. A change from that bot returns HTTP 202
-`{approval: BotRequest}` for the person, including on DELETE. A create takes only `name` and `size`
-in that case. The card expires after ten minutes, binds the target, price and image, and applies
+`{approval: BotRequest}` for the person, including on DELETE. A create takes only `name`, `size`,
+`temporary` (`{idle_hours}`) and `idle_minutes` in that case. The card expires after ten minutes, binds the target, price and image, and applies
 once through the usual operations only on approval. The bot never receives a machine token.
 Requests record what the owner wants and the owner's reconciler makes the backend match (at
 once for start, stop and delete; creates in the background) and every change of what the canvas
@@ -2908,7 +2908,8 @@ POST   /v1/code/agents/{owner}/sandboxes {name?, size? /* a Size name */,
        env?: {NAME: "value"},
        secrets?: {project /* id or name */, environment /* "development" or "staging:/api" */},
        project?: string /* a workspace project (prj_…) of the owner's own namespace: its namespace pays */,
-       role?, color?, tags?, temporary? /* as PATCH …/machines/{machine}, checked before anything is made */}
+       role?, color?, tags?, temporary? /* as PATCH …/machines/{machine}, checked before anything is made */,
+       idle_minutes? /* 1 to 1440: asleep after this long with nothing going on; else the server's */}
        → 201 {sandbox: Sandbox /* status "creating" */, machine: Machine}
        env is passed to the sandbox only (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY): sealed with ROLL_SECRET_KEY
        until the backend has it, then dropped; never returned. At most 32 names (uppercase, digits, _),
@@ -2939,6 +2940,29 @@ POST   /v1/code/agents/{owner}/sandboxes/{id}/disk {gb?, max_gb? /* one of them 
        runs low (docs/code/agents.md, "Room on the disk"), at any time. What isn't given stays. 400 neither;
        404 unknown; 409 its disk can't change (disk_max_gb unset), it isn't running or it's changing state;
        422 smaller than it is, or past disk_limit_gb; 503 no room for it now
+POST   /v1/code/agents/{owner}/sandboxes/{id}/runs {command /* a shell line, at most 64 KiB */, cwd? /* absolute, or in
+       the home (default) */, env?: {NAME: "value"} /* 64 at most, 64 KiB in all; for this command only */,
+       timeout_s? /* 1 to 86400, default 3600 */, id? /* srn_ and 16 to 40 letters and digits, yours */}
+       → 201 SandboxRun   Runs it on the sandbox, which is woken first, whether or not anyone reads it; the sandbox
+       stays up until it ends (docs/code/agents.md, "Running commands"). 200 and the same run when the id has run
+       already, so asking again is safe. 400 as given; 404 unknown, or no such folder; 409 the sandbox's roll is
+       from before this: update it; 429 16 are running; 503 it can't be reached: ask again. Never a bot's (403).
+GET    /v1/code/agents/{owner}/sandboxes/{id}/runs → {runs: [SandboxRun] /* newest first; the last 20 that ended */}
+       A sandbox that restarts forgets them; one that slept doesn't.
+GET    /v1/code/agents/{owner}/sandboxes/{id}/runs/{run}?after=&tail=&max=&wait_s=&until=&base64=
+       → {run: SandboxRun, output: [{stream: "stdout" | "stderr", text? /* or, with base64=true, data */}],
+          next /* the next read's after */, skipped? /* bytes before output it doesn't hold */, more? /* read on now */}
+       after: go on from an earlier next; else tail: the newest this many bytes; else all that's kept (2 MiB while it
+       runs, 512 KiB once it ended). max: at most this many bytes. wait_s: up to 45 s for something new, or with
+       until=end for its end. Reading with after slows a command that writes faster instead of losing output.
+POST   /v1/code/agents/{owner}/sandboxes/{id}/runs/{run}/stop → SandboxRun   it and what it started end (asked, then
+       killed after 5 s)
+PUT    /v1/code/agents/{owner}/sandboxes/{id}/files?path= (a gzipped tar) → {path, bytes}   unpacked in that folder, made
+       if it isn't there; files of the same name are replaced, others stay. Any size, sent as it comes
+GET    /v1/code/agents/{owner}/sandboxes/{id}/files?path= → that file or folder as a gzipped tar, under its own name
+SandboxRun = {id /* srn_… */, command, cwd, status: "running" | "exited" | "timed_out" | "stopped", exit_code? /* 124 at
+       its time limit, 143 stopped, 128 and the signal when one ended it (137: most often out of memory) */,
+       timeout_s, started_at, ended_at?}
 PUT    /v1/code/agents/{owner}/sandboxes/{id}/ports/{port} {public: boolean} → Sandbox
        Whether anyone with its address may open what runs on the port, or only the owner's people (as every port
        starts; docs/code/agents.md, "Previews"). A person's: 403 for a bot. 400 port 0; 404 unknown; 409 at 32
@@ -2978,6 +3002,8 @@ Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: S
            disk_limit_gb? /* the largest its memory and plan allow */,
            preview? /* where its ports open in a browser, with "{port}" for the port; unset without previews */,
            public_ports: number[] /* those anyone with the address may open */,
+           idle_minutes: number | null /* asleep after this long with nothing going on; null: never by itself */,
+           expires_at: number | null /* when a temporary one is deleted, unless it's used again; null: kept */,
            plan_limit?: PlanLimit /* the plan limit behind error, when it was one */}
 PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no sooner than retry_after */
                    | "size_not_allowed" | "account_suspended" /* 403s */ | "spend_cap_reached" /* 402 */,
@@ -3005,7 +3031,7 @@ old image with `image_failed` and `update_available` true. Image names and diges
 A `failed` sandbox stays until it's deleted (a refused create isn't tried again). One that stopped on
 its own while it should run is started again. A running one goes to sleep (desired "asleep", status
 "stopped", stopped_reason "idle") once its machine has done nothing for ROLL_SANDBOX_IDLE_STOP (30 min;
-`0` keeps sandboxes up): no thread on it starting or running (a thread waiting on its user is idle),
+`0` keeps sandboxes up), or its own `idle_minutes`: no command running on it from outside, no thread on it starting or running (a thread waiting on its user is idle),
 no command for it and no terminal output. "starting" is a stopped sandbox on its way up again (a wake,
 or start); its machine comes online once its daemon connects. Asleep, it's billed only its stopped rate.
 

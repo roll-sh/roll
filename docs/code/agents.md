@@ -1330,7 +1330,9 @@ sandboxes … full coverage"). Types: `agent-proto/src/identity.rs` (`MachineRol
 - **Temporary** (`temporary`, a `MachineLifetime`: `{"idle_hours": N}`, deleted N hours after it
   was last used, or `{"at": ms}`): the record carries `{lifetime, expires_at, waiting?}`, and the
   card counts down quietly with one-click Keep (`temporary: null`). "Used" is a command sent to it,
-  marked at most once a minute. An hour before, the owner gets a notice; at the end a sandbox is
+  marked at most once a minute, or one that runs on it from outside ("Running commands"). The owner
+  gets a notice a day before when it lives two days or more, else an hour before, and none at all for
+  one that lives an hour or two (a one-time run's); at the end a sandbox is
   deleted as Remove does (anything not pushed on it goes; the notice says so), and the person's own
   machine is only unlinked (its token revoked; nothing on its disk is touched). A sandbox that
   hosts the gateway or runs threads waits instead and says why (`waiting`, and a notice once per
@@ -2033,6 +2035,30 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   (`ROLL_SANDBOX_SIZES`, `name=cpu:memory_gb:disk_gb[:cost][@shared|@vm]`), the URL sandboxes connect to
   (`ROLL_SANDBOX_API_URL`, default the API URL).
 
+**Running commands** (`sandbox/runs.rs`, the daemon's `agent-host/src/runs.rs`). Anyone who manages the
+owner, or an agent with their token, runs a command on a sandbox from outside it: `roll sandbox` in
+a terminal, `agents_run_sandbox_command` and the tools beside it over MCP, `POST …/runs` over HTTP.
+The daemon runs it as the agent user, in a process group of its own; the relay only checks the
+caller, wakes the sandbox and carries the request over a stream of its own (`TunnelTarget::Runs`).
+It never reads or logs a command's output or a file.
+
+- **It goes on by itself.** Its output is kept on the sandbox and read by offset, so a connection
+  that breaks, or a tool call that has to answer, loses nothing. The caller can name it (`id`): sent
+  twice, it runs once.
+- **It ends.** Every command has a time limit, an hour unless it says (a day at most). At the limit, or
+  when it's stopped, everything it started ends with it.
+- **The sandbox is up while it runs**, and its lifetime starts again. The daemon says how many are
+  running with what the machine uses (`MachineUsage.runs`). What a command left in the background
+  doesn't count.
+- **One-time work** is a sandbox with a short life, not a kind of its own: `temporary: {idle_hours: 1}`
+  and `idle_minutes: 5`. `roll sandbox run -- npm run build` makes one, sends the folder it's run in
+  (without `.git`, `.env` files and what git ignores), runs the command, brings back what `--get`
+  names, and deletes it. When the command fails, the sandbox is stopped and kept for its hour, to
+  look inside. If the caller vanishes at any point, the sandbox still goes by itself.
+- **An agent's sandbox is temporary unless a person wants it kept.** `roll sandbox create` and
+  `agents_create_sandbox` make one that's deleted once nobody has used it for 7 days (`--keep`, `keep`);
+  their answers say when it sleeps and when it goes.
+
 **Sleep and wake** (`sandbox/wake.rs`). Compute is billed per running hour, so a sandbox runs only
 while its agents work: it stops when it's idle or only waiting on its user, and everything about it stays
 on the server meanwhile.
@@ -2041,13 +2067,13 @@ on the server meanwhile.
   is connected: offline, the mirror's statuses are the daemon's last word, not work going on). A
   thread only `waiting` on its user is idle: it was asked to wait. A delegating parent isn't idle
   while its children run, because the children are threads of the machine too. Activity the relay
-  sees go by also counts: a command for the machine (as it goes out and as its reply comes), and
+  sees go by also counts: a command run on it from outside, for as long as it runs; a command for the machine (as it goes out and as its reply comes), and
   terminal output (provider logins happen in a terminal). It's noted in memory and folded into
   the sandbox's durable `last_active_at` at each look; a busy look, a wake and an owner's start
   set it too, and so does coming up (its status becoming `running`), so the window starts once
   it's running however long it took to start.
 - **Sleeping**: the owner's reconciler stops a running sandbox once nothing happened for
-  `ROLL_SANDBOX_IDLE_STOP` (30 min; `0` turns sleeping off). Its desired state becomes `asleep`
+  `ROLL_SANDBOX_IDLE_STOP` (30 min; `0` turns sleeping off), or its own `idle_minutes`. Its desired state becomes `asleep`
   (`Sandbox.status` `stopped`, `stopped_reason: idle`), apart from the owner's stop (`stopped`,
   `stopped_reason: owner`); both are in the API and in `SandboxInfo` on the machine. On roll's
   machines it's the service's sleep (a memory checkpoint; disk-only billing, like a stop) and an

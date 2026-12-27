@@ -1099,7 +1099,7 @@ mod tests {
         // A tool's argument as its product spells it (`search_after`, `workspace_project`) isn't a tool.
         let argument = |w: &str| crate::tools::all().iter().any(|t| t.params.iter().any(|p| p.name == w));
         let workflows: Vec<(String, String)> = super::PROMPTS.iter().map(|p| (p.name.to_string(), (p.text)(&|k: &str| format!("<{k}>")))).collect();
-        let files = [("using-roll", include_str!("guide.md")), ("set-up-ci", include_str!("skills/set-up-ci.md"))];
+        let files = [("using-roll", include_str!("guide.md")), ("set-up-ci", include_str!("skills/set-up-ci.md")), ("use-sandboxes", include_str!("skills/use-sandboxes.md"))];
         let texts: Vec<(&str, &str)> = workflows.iter().map(|(n, t)| (n.as_str(), t.as_str())).chain(files).collect();
         let mut named: Vec<&str> = Vec::new();
         for p in super::PROMPTS {

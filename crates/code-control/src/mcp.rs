@@ -572,7 +572,8 @@ fn files_schema() -> Value {
 /// agent's turns and automations) or a branch's remote (publishing an agent's work).
 /// Tools whose effect can't be undone: clients ask a person first.
 const DESTRUCTIVE: [&str; 7] = ["close_change", "stop_preview", "delete_agent_automation", "delete_bot", "stop_agent_sandbox", "update_agent_sandbox", "delete_agent_sandbox"];
-const OPEN_WORLD: [&str; 11] = [
+const OPEN_WORLD: [&str; 12] = [
+    "run_agent_sandbox_command",
     "request_ai_review",
     "create_agent_thread",
     "send_agent_message",
@@ -726,6 +727,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("update_agent_sandbox", "POST", "/v1/code/agents/{owner}/sandboxes/{id}/update"),
     ("resize_agent_sandbox_disk", "POST", "/v1/code/agents/{owner}/sandboxes/{id}/disk"),
     ("delete_agent_sandbox", "DELETE", "/v1/code/agents/{owner}/sandboxes/{id}"),
+    ("run_agent_sandbox_command", "POST", "/v1/code/agents/{owner}/sandboxes/{id}/runs"),
+    ("read_agent_sandbox_run", "GET", "/v1/code/agents/{owner}/sandboxes/{id}/runs/{run}"),
+    ("list_agent_sandbox_runs", "GET", "/v1/code/agents/{owner}/sandboxes/{id}/runs"),
+    ("stop_agent_sandbox_run", "POST", "/v1/code/agents/{owner}/sandboxes/{id}/runs/{run}/stop"),
     ("get_agent_sandbox_usage", "GET", "/v1/code/agents/{owner}/sandboxes/usage"),
     ("list_ci_runs", "GET", "/v1/code/repos/{owner}/{repo}/ci/runs"),
     ("get_change_runs", "GET", "/v1/code/changes/{id}/runs"),
@@ -767,6 +772,13 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
 pub fn tools() -> &'static [Value] {
     &TOOLS.0
 }
+
+/// Hours unused after which a sandbox a tool made is deleted, unless it says otherwise.
+const TEMPORARY_HOURS: u32 = 7 * 24;
+/// How long the sandbox tools wait for a command's end, and how much of its output they answer,
+/// unless they're told.
+const RUN_WAIT_S: u64 = 30;
+const RUN_TAIL: usize = 16 << 10;
 
 /// One of [`tools`] by name.
 pub fn definition(name: &str) -> Option<&'static Value> {
@@ -1762,13 +1774,43 @@ fn every_tool() -> Vec<Value> {
             &["owner", "spec", "event"],
             false,
         ),
-        tool("list_agent_sandboxes", "List sandboxes", "The owner's sandboxes (machines roll runs for agents): each one's status, size, machine and price an hour (running and stopped), the sizes there are with theirs, and how many an owner may have.", json!({ "owner": owner.clone() }), &["owner"], true),
-        tool("create_agent_sandbox", "Create a sandbox", "Create and start a billable sandbox. Use list_agent_sandboxes for sizes and rates. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "name": s("Machine name"), "size": s("Offered size name") }), &["owner", "size"], false),
+        tool("list_agent_sandboxes", "List sandboxes", "The owner's sandboxes (machines roll runs for agents): each one's status, size, machine, price an hour (running and stopped), when it sleeps (idle_minutes) and when it's deleted unless used again (expires_at; null: kept), the sizes there are with theirs, and how many an owner may have.", json!({ "owner": owner.clone() }), &["owner"], true),
+        tool("create_agent_sandbox", "Create a sandbox", "Create and start a billable machine for builds, tests or an agent, with run_agent_sandbox_command to use it. Use list_agent_sandboxes for sizes and rates, and one you already made if it still fits. It sleeps by itself when nothing goes on, wakes for the next command, and is deleted once nobody has used it for 7 days. Delete it yourself with delete_agent_sandbox as soon as its work is done; pass keep only when the person asked for one that stays. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "name": s("Machine name: what it's for"), "size": s("Offered size name"), "keep": json!({ "type": "boolean", "description": "Never delete it by itself: only when the person asked for one that stays" }), "delete_after_hours": json!({ "type": "integer", "minimum": 1, "maximum": 8784, "description": "Delete it once nobody has used it this long (default 168, 7 days; 1 for one-time work)" }), "idle_minutes": json!({ "type": "integer", "minimum": 1, "maximum": 1440, "description": "Minutes with nothing going on until it sleeps (default 30; 5 for one-time work)" }) }), &["owner", "size"], false),
         tool("start_agent_sandbox", "Start a sandbox", "Start the sandbox at its running rate. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
         tool("stop_agent_sandbox", "Stop a sandbox", "Interrupt running work and stop running charges. Storage may still cost money. A command starts it again. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
         tool("update_agent_sandbox", "Update a sandbox image", "Apply the current image, discarding processes or the sleep checkpoint. Keeps files and size. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
         tool("resize_agent_sandbox_disk", "Change a sandbox's disk", "Make its disk larger now (gb; never smaller), or set how large it gets by itself as it fills up (max_gb), up to its disk_limit_gb. Nothing running on it stops. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)"), "gb": { "type": "integer", "minimum": 1 }, "max_gb": { "type": "integer", "minimum": 1 } }), &["owner", "sandbox"], false),
         tool("delete_agent_sandbox", "Delete a sandbox", "Permanently remove the sandbox, its machine and disk. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
+        tool(
+            "run_agent_sandbox_command",
+            "Run a command on a sandbox",
+            "Run a shell command on a sandbox, waking it if it sleeps, and answer its exit code and the end of its output. Waits up to wait_s for it; one that takes longer goes on by itself (run.status running): follow it with read_agent_sandbox_run, never by running it again. The sandbox stays up while it runs. It's stopped at timeout_s (exit 124; 137 most often means out of memory). To get code there, clone it or write files with the command. From a terminal, `roll sandbox run -- <command>` sends the folder you're in, runs once and deletes the sandbox.",
+            json!({
+                "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)"), "command": s("A shell command line"),
+                "cwd": s("The folder it runs in: absolute, or in the home (default: the home)"),
+                "env": json!({ "type": "object", "additionalProperties": { "type": "string" }, "description": "Variables for this command only" }),
+                "timeout_s": json!({ "type": "integer", "minimum": 1, "maximum": 86400, "description": "Seconds until it's stopped (default 3600)" }),
+                "wait_s": json!({ "type": "integer", "minimum": 0, "maximum": 45, "description": "Seconds to wait for its end (default 30; 0 starts it and returns)" }),
+            }),
+            &["owner", "sandbox", "command"],
+            false,
+        ),
+        tool(
+            "read_agent_sandbox_run",
+            "Read a sandbox's command",
+            "How a command on a sandbox is going (running, exited, timed_out or stopped, and its exit code) and its output: the end of it, or from after (an earlier answer's next) on. Waits up to wait_s for its end, or with until output for something new.",
+            json!({
+                "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)"), "run": s("The command's id (srn_…)"),
+                "after": json!({ "type": "integer", "minimum": 0, "description": "Go on from an earlier answer's next" }),
+                "tail": json!({ "type": "integer", "minimum": 0, "description": "Without after: this many bytes from the end (default 16384)" }),
+                "wait_s": json!({ "type": "integer", "minimum": 0, "maximum": 45, "description": "Seconds to wait (default 30)" }),
+                "until": json!({ "type": "string", "enum": ["end", "output"], "description": "What to wait for (default end)" }),
+            }),
+            &["owner", "sandbox", "run"],
+            true,
+        ),
+        tool("list_agent_sandbox_runs", "List a sandbox's commands", "The commands run on a sandbox since it started, newest first: each one's status, exit code and times.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], true),
+        tool("stop_agent_sandbox_run", "Stop a sandbox's command", "Stop a command that's running on a sandbox, and everything it started. The sandbox stays.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)"), "run": s("The command's id (srn_…)") }), &["owner", "sandbox", "run"], false),
         tool(
             "get_agent_sandbox_usage",
             "Read sandbox usage",
@@ -3155,9 +3197,16 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             if str_arg(args, "size").is_none() {
                 return Err(fail("Choose a size from list_agent_sandboxes."));
             }
-            let body = body_of(args, &["owner"]);
-            if body.as_object().is_none_or(|fields| fields.keys().any(|k| !matches!(k.as_str(), "name" | "size"))) {
-                return Err(fail("Use only owner, name and size to create a sandbox."));
+            let mut body = body_of(args, &["owner", "keep", "delete_after_hours"]);
+            if body.as_object().is_none_or(|fields| fields.keys().any(|k| !matches!(k.as_str(), "name" | "size" | "idle_minutes"))) {
+                return Err(fail("Use only owner, name, size, keep, delete_after_hours and idle_minutes to create a sandbox."));
+            }
+            // What an agent makes goes by itself: an agent that forgets one, or ends before it
+            // can clean up, leaves nothing behind.
+            match (args.get("keep").and_then(Value::as_bool), args.get("delete_after_hours").filter(|h| !h.is_null())) {
+                (Some(true), Some(_)) => return Err(fail("keep and delete_after_hours can't go together.")),
+                (Some(true), None) => {}
+                (_, hours) => body["temporary"] = json!({ "idle_hours": hours.unwrap_or(&json!(TEMPORARY_HOURS)) }),
             }
             pass(c.post(&format!("/v1/code/agents/{}/sandboxes", seg(owner)), body).await)
         }
@@ -3171,6 +3220,47 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 "update_agent_sandbox" => c.post(&format!("{base}/update"), json!({})).await,
                 _ => c.delete(&base).await,
             })
+        }
+        "run_agent_sandbox_command" => {
+            let owner = c.owner(args)?;
+            let sbx = str_arg(args, "sandbox").ok_or_else(|| fail("sandbox is required (sbx_…)"))?;
+            let base = format!("/v1/code/agents/{}/sandboxes/{}/runs", seg(owner), seg(sbx));
+            let mut ask = body_of(args, &["owner", "sandbox", "wait_s"]);
+            // Its id is made here: sent again to another node, it still runs once.
+            ask["id"] = json!(format!("srn_{}", hex::encode(roll_crypto::random_array::<12>())));
+            let started = c.post(&base, ask).await;
+            let wait = args.get("wait_s").and_then(Value::as_u64).unwrap_or(RUN_WAIT_S);
+            if !started.ok() || wait == 0 {
+                return Ok(pass(started));
+            }
+            let run = started.body["id"].as_str().unwrap_or_default();
+            let read = c.get(&format!("{base}/{}?until=end&tail={RUN_TAIL}&wait_s={wait}", seg(run))).await;
+            // It runs whatever became of the read.
+            pass(if read.ok() { read } else { started })
+        }
+        "read_agent_sandbox_run" | "stop_agent_sandbox_run" => {
+            let owner = c.owner(args)?;
+            let sbx = str_arg(args, "sandbox").ok_or_else(|| fail("sandbox is required (sbx_…)"))?;
+            let run = str_arg(args, "run").ok_or_else(|| fail("run is required (srn_…)"))?;
+            let base = format!("/v1/code/agents/{}/sandboxes/{}/runs/{}", seg(owner), seg(sbx), seg(run));
+            if name == "stop_agent_sandbox_run" {
+                return Ok(pass(c.post(&format!("{base}/stop"), json!({})).await));
+            }
+            let after = opt(args, "after");
+            let tail = after.is_none().then(|| opt(args, "tail").unwrap_or_else(|| RUN_TAIL.to_string()));
+            let q = query(&[
+                ("after", after),
+                ("tail", tail),
+                ("max", Some((2 * RUN_TAIL).to_string())),
+                ("wait_s", Some(opt(args, "wait_s").unwrap_or_else(|| RUN_WAIT_S.to_string()))),
+                ("until", Some(opt(args, "until").unwrap_or_else(|| "end".into()))),
+            ]);
+            pass(c.get(&format!("{base}{q}")).await)
+        }
+        "list_agent_sandbox_runs" => {
+            let owner = c.owner(args)?;
+            let sbx = str_arg(args, "sandbox").ok_or_else(|| fail("sandbox is required (sbx_…)"))?;
+            pass(c.get(&format!("/v1/code/agents/{}/sandboxes/{}/runs", seg(owner), seg(sbx))).await)
         }
         "resize_agent_sandbox_disk" => {
             let owner = c.owner(args)?;

@@ -42,6 +42,9 @@ pub enum TunnelTarget {
     Gateway,
     /// What listens on this port of the sandbox (`{"port": 3000}`). Only the relay opens it.
     Port(u16),
+    /// The daemon's own service that runs commands on a sandbox ([`crate::RunAsk`]). Only the
+    /// relay opens it.
+    Runs,
 }
 
 impl TunnelTarget {
@@ -51,6 +54,7 @@ impl TunnelTarget {
             TunnelTarget::Pool => "the org's pool",
             TunnelTarget::Gateway => "the gateway",
             TunnelTarget::Port(_) => "the app",
+            TunnelTarget::Runs => "the sandbox",
         }
     }
 }
