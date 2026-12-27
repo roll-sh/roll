@@ -755,17 +755,21 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 for c in &mut choices {
                     if let Some(n) = crate::exec::scan::constant_ranges(table, c.index, &c.access, &mut env).and_then(|r| looks.rows(r)) {
                         c.reads = n;
-                        about = Some(about.map_or(n, |a: f64| a.min(n)));
+                        // Of those only some hold for the rest of what is asked.
+                        let hold = n * ask.passes(&c.answered);
+                        about = Some(about.map_or(hold, |a: f64| a.min(hold)));
                     }
                 }
             }
             let narrow = choices.iter().any(|c| !matches!(c.access, Access::Full));
             let locks = |c: &Choice| match (f.limit.filter(|_| c.stops), about) {
-                (Some(l), Some(about)) if about >= l => (c.reads * l / about).min(c.reads),
+                (Some(l), Some(about)) if about > 0.0 => (c.reads * l / about.min(c.reads)).min(c.reads),
                 (Some(l), None) if !narrow => l.min(c.reads),
                 _ => c.reads,
             };
-            let key = |c: &Choice| if lock.is_some() { (locks(c), matches!(c.access, Access::Full) && !c.stops, c.cost) } else { (0.0, false, c.cost) };
+            // Of two that lock as many, not the one that passes rows the condition has nothing to do with: where they
+            // are is chance, and it may pass all of them.
+            let key = |c: &Choice| if lock.is_some() { (locks(c), matches!(c.access, Access::Full) && narrow, c.cost) } else { (0.0, false, c.cost) };
             let mut best = choices.into_iter().reduce(|a, b| if key(&b) < key(&a) { b } else { a });
             // A FULLTEXT index is the way to the rows it finds, whatever else there is.
             let search = conditions.iter().position(|c| matches!(&c.kind, ExprKind::Match(k, _) if key_slot.is_some_and(|s| k.kind == ExprKind::Slot(s))));
