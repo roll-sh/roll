@@ -852,8 +852,8 @@ pub fn delete(t: &Table, old: &[Value], ctx: &ExecCtx) -> Result<()> {
 /// TRUNCATE of these tables (those logged).
 pub fn truncate(tables: &[&Table], cascade: bool, restart_seqs: bool, ctx: &ExecCtx) -> Result<()> {
     // (TRUNCATE writes no rows: it takes its transaction id here, as heap_truncate's WAL
-    // record does.)
-    if ctx.sess.db.log.capture.load(std::sync::atomic::Ordering::SeqCst) && tables.iter().any(|t| logically_logged(t)) {
+    // record does. Without a slot too: one made before this commits then waits for it.)
+    if tables.iter().any(|t| logically_logged(t)) {
         ctx.txn.borrow_mut().xid();
     }
     if !capturing(ctx) {

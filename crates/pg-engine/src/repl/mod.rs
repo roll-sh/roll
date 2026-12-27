@@ -92,6 +92,8 @@ pub struct Repl {
     pub commit_ts: Option<commit_ts::CommitTs>,
     /// The open databases, by oid (to switch their change capture on and off).
     dbs: Mutex<HashMap<u32, Weak<Database>>>,
+    /// Held while the slots there are decide a database's change capture (`capture`, `slots_changed`).
+    capturing: Mutex<()>,
     pub senders: Mutex<Vec<Sender>>,
 }
 
@@ -105,6 +107,7 @@ impl Repl {
             origins,
             commit_ts: None,
             dbs: Mutex::new(HashMap::new()),
+            capturing: Mutex::new(()),
             senders: Mutex::new(Vec::new()),
         }
     }
@@ -153,14 +156,27 @@ impl Repl {
         self.dbs.lock().values().filter_map(Weak::upgrade).collect()
     }
 
+    /// Transactions of `db` that get an id from now on log their changes: a logical slot is being
+    /// made (it is among the slots already, `creating`).
+    pub fn capture(&self, db: &Database) {
+        let _one = self.capturing.lock();
+        db.log.capture.store(true, Ordering::SeqCst);
+    }
+
     /// Database `oid`'s slots changed: capture follows, and what no slot needs any more is
     /// removed.
     pub fn slots_changed(&self, oid: u32) {
         let Some(db) = self.open_db(oid) else { return };
-        let slots = self.slots.logical_in(oid);
-        if slots.is_empty() {
-            db.log.capture.store(false, Ordering::SeqCst);
-        }
+        let slots = {
+            // (The last slot's drop beside a new one's making: `capture` comes after this, or
+            // this finds the new one.)
+            let _one = self.capturing.lock();
+            let slots = self.slots.logical_in(oid);
+            if slots.is_empty() {
+                db.log.capture.store(false, Ordering::SeqCst);
+            }
+            slots
+        };
         db.log.wake();
         let upto = if slots.is_empty() {
             u64::MAX

@@ -2956,17 +2956,18 @@ impl Ddl<'_, '_> {
             if let Some((_, other)) =
                 crate::exec::dml::exclusion_conflict(t, &bix, &vals, Some(&dkey), None, crate::exec::dml::ExclWait::Wait, self.ctx)?
             {
-                let detail = crate::exec::dml::key_detail(t, &bix, &vals, self.ctx, "");
-                let other = crate::exec::dml::key_detail(t, &bix, &other, self.ctx, "");
+                let detail = if crate::exec::dml::key_visible(t, &bix, self.ctx) {
+                    let other = crate::exec::dml::key_detail(t, &bix, &other, self.ctx, "");
+                    let other = other.trim_end().trim_start_matches("Key ");
+                    crate::exec::dml::key_detail(t, &bix, &vals, self.ctx, &format!("conflicts with key {other}."))
+                } else {
+                    "Key conflicts exist.".into()
+                };
                 return Err(Error::new(
                     code::EXCLUSION_VIOLATION,
                     format!("could not create exclusion constraint \"{name}\""),
                 )
-                .detail(format!(
-                    "{} conflicts with key {}.",
-                    detail.trim_end(),
-                    other.trim_end().trim_start_matches("Key ")
-                ))
+                .detail(detail)
                 .table(self.cat.schema_name(t.schema), &t.name)
                 .constraint(name));
             }
@@ -3747,7 +3748,10 @@ impl Ddl<'_, '_> {
                     .map(|(v, c)| format_value(v, &t.columns[*c].ty, fmt))
                     .collect();
                 return Err(Error::new(code::FOREIGN_KEY_VIOLATION, format!("insert or update on table \"{}\" violates foreign key constraint \"{name}\"", t.name))
-                    .detail(format!("Key ({})=({}) is not present in table \"{}\".", cn.join(", "), shown.join(", "), parent.name))
+                    .detail(match crate::exec::dml::ri_key_visible(t, cols, self.ctx) {
+                        true => format!("Key ({})=({}) is not present in table \"{}\".", cn.join(", "), shown.join(", "), parent.name),
+                        false => format!("Key is not present in table \"{}\".", parent.name),
+                    })
                     .table(self.cat.schema_name(t.schema), &t.name)
                     .constraint(name));
             }
@@ -4171,36 +4175,16 @@ impl Ddl<'_, '_> {
     }
 
     pub(super) fn duplicate_key(&self, t: &Table, bix: &BoundIndex, vals: &[Value], name: &str) -> Error {
-        let fmt = self.ctx.fmt();
-        let cols: Vec<String> = bix
-            .index
-            .columns
-            .iter()
-            .map(|c| match &c.key {
-                IndexKey::Column(i) => t.columns[*i].name.clone(),
-                IndexKey::Expr(e) => e.clone(),
-            })
-            .collect();
-        let shown: Vec<String> = vals
-            .iter()
-            .zip(&bix.keys)
-            .map(|(v, k)| {
-                if v.is_null() {
-                    "null".into()
-                } else {
-                    format_value(v, &k.ty(), fmt)
-                }
-            })
-            .collect();
+        let detail = if crate::exec::dml::key_visible(t, bix, self.ctx) {
+            crate::exec::dml::key_detail(t, bix, vals, self.ctx, "is duplicated.")
+        } else {
+            "Duplicate keys exist.".into()
+        };
         Error::new(
             code::UNIQUE_VIOLATION,
             format!("could not create unique index \"{name}\""),
         )
-        .detail(format!(
-            "Key ({})=({}) is duplicated.",
-            cols.join(", "),
-            shown.join(", ")
-        ))
+        .detail(detail)
         .table(self.cat.schema_name(t.schema), &t.name)
         .constraint(name)
     }

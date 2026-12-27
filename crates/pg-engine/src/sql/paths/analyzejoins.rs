@@ -422,7 +422,7 @@ impl Planner<'_, '_> {
 }
 
 /// The same qual, or the same equality commuted.
-pub(super) fn same_qual(a: &Expr, b: &Expr) -> bool {
+pub(crate) fn same_qual(a: &Expr, b: &Expr) -> bool {
     a.same_as(b) || commuted_equality(a, b)
 }
 
@@ -760,6 +760,9 @@ impl Planner<'_, '_> {
         *clauses = kept;
         // (remove_self_join_rel: the kept relation's reltarget takes the removed one's.)
         let removed_vars = rs.reltarget.0.clone();
+        // (Its policies' quals stay at their security levels, the kept relation's of the same level beside
+        // them: the statement's own come after all of them.)
+        let policies = rs.secured.clone();
         leaves.remove(r);
         let k = if k > r { k - 1 } else { k };
         let Plan::Scan(ks) = &mut leaves[k].0 else { unreachable!() };
@@ -795,7 +798,25 @@ impl Planner<'_, '_> {
         }
         // (Not add_filter: the equivalence classes were done with; quals that now
         // contradict each other stay quals.)
-        crate::sql::binder::optimize::order_quals(&mut all);
+        if let Some(p) = policies {
+            // (No level listed: policies whose place in the filter isn't known, so neither is anything's here.)
+            let unknown = p.is_empty() || ks.secured.as_ref().is_some_and(|l| l.is_empty());
+            let mut levels = ks.secured.take().map(|l| (*l).clone()).unwrap_or_default();
+            for (i, l) in p.iter().enumerate() {
+                match levels.get_mut(i) {
+                    Some(k) => {
+                        let new: Vec<Expr> = l.iter().filter(|q| !k.iter().any(|x| x.same_as(q))).cloned().collect();
+                        k.extend(new);
+                    }
+                    None => levels.push(l.clone()),
+                }
+            }
+            if unknown {
+                levels.clear();
+            }
+            ks.secured = Some(Arc::new(levels));
+        }
+        let mut all = crate::sql::binder::optimize::order_restrictions(&self.cat, ks.secured.as_ref().map(|l| &l[..]), all);
         ks.filter = match all.len() {
             0 => None,
             1 => all.pop(),

@@ -5846,7 +5846,7 @@ fn gist_index_pages(
 /// A GiST index's model and its entries' rows' data keys (`gist_model`; empty for an
 /// entry of a dead tuple).
 pub type GistModel = Arc<Option<(crate::catalog::gistsim::Gist, amkeep::EntryRows)>>;
-pub use amkeep::GistView;
+pub use amkeep::{GIST_KEYS, GistView};
 
 /// `gist_model`, kept for every session (`amkeep`); for this transaction alone when it can't be
 /// shared, or when the table is big enough for the model to hold more memory than rebuilding it
@@ -6038,6 +6038,8 @@ struct Follows {
     history: u64,
     ops: usize,
     tids: Vec<Tid>,
+    /// Each entry's key's `amkeep::sum`.
+    sums: Vec<u64>,
     /// The heap has every row's version still: the tuples named are theirs.
     exact: bool,
 }
@@ -6153,7 +6155,7 @@ fn gist_model_from(
         && let Some(log) = log
         && let Some(m) = log.replay(&roots)
     {
-        return Ok((Some(m), Follows { history: log.number(), ops: log.since(0).len(), tids: log.entries().collect(), exact }));
+        return Ok((Some(m), Follows { history: log.number(), ops: log.since(0).len(), tids: log.entries(), sums: log.keys().map(|k| amkeep::sum(&k)).collect(), exact }));
     }
     // The rows the build read (all of them when it wasn't seen), then the rest.
     let built = ctx.sess.db.relfiles.of(t.oid).read().gin_built.get(&bix.index.oid).and_then(|h| h.first().cloned());
@@ -6162,7 +6164,7 @@ fn gist_model_from(
     // (Its history starts again from here: with the entries, of the one there was, that name a
     // version of a row newer than these, a transaction's still open or committed since. Forgotten,
     // each would have the model made and the history started again at its commit, while others open.)
-    let mut follows = Follows { history: 0, ops: 0, tids: first.iter().chain(&later).map(|r| r.3).collect(), exact };
+    let mut follows = Follows { history: 0, ops: 0, tids: first.iter().chain(&later).map(|r| r.3).collect(), sums: first.iter().chain(&later).map(|r| amkeep::sum(&r.2)).collect(), exact };
     let mut open = Vec::new();
     if exact && roots.len() <= gistlog::MAX_ENTRIES {
         let v = Vis::new(ctx.sess.db.xids()).with_multis(&ctx.sess.db.multis);
@@ -6174,6 +6176,7 @@ fn gist_model_from(
             open = old.last_entries(|tid| !known.contains(&tid) && newest(tid));
         }
         follows.tids.extend(open.iter().map(|o| o.0));
+        follows.sums.extend(open.iter().map(|o| amkeep::sum(&o.1)));
         let build: Vec<(Tid, Option<Key>)> = first.iter().map(|r| (r.3, r.2)).collect();
         let log = gistlog::GistLog::new(build, later.iter().map(|r| (r.3, r.2)).chain(open.iter().copied()).collect());
         (follows.history, follows.ops) = (log.number(), later.len() + open.len());

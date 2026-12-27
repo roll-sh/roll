@@ -12,3 +12,13 @@ Left out here until it is written anew, since its origin doesn't fit this reposi
 Don't keep data in it that you can't lose.
 
 [DESIGN.md](DESIGN.md) describes how it works and [HANDOFF.md](HANDOFF.md) what was done and what is open. The log of measurements (BENCH.md) stays on the engine's branch. Its notices are in [THIRD_PARTY_NOTICES.md](https://github.com/roll-sh/roll/blob/main/THIRD_PARTY_NOTICES.md).
+
+## A data directory of an older build
+
+- A newer build upgrades each database at its first login, before anybody gets in. The log says what it rebuilds and what it left
+  as it was, and why. There is no way back to the older build after that: keep a copy, or a dump, until you are sure.
+- `tools/damaged-tables.sql`, run in each database, names what older builds let in and PostgreSQL wouldn't, with the way to mend it.
+- A dump that stops at `ADD CONSTRAINT` with `data type point has no default operator class for access method "btree"`: older builds took a
+  PRIMARY KEY or UNIQUE on such a type (point, box, xml and others), PostgreSQL and newer builds don't. The table goes on working where it
+  is and its rows load, but the constraint has to be replaced: `EXCLUDE USING gist (col WITH ~=)` for a point, box, circle or polygon,
+  else a unique index on `(col::text)`.

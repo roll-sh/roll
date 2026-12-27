@@ -1947,22 +1947,7 @@ impl Ddl<'_, '_> {
                         .transpose()?
                         .is_some()
                     {
-                        return Err(Error::new(
-                            code::UNIQUE_VIOLATION,
-                            format!(
-                                "duplicate key value violates unique constraint \"{}\"",
-                                b.index.name
-                            ),
-                        )
-                        .detail(crate::exec::dml::key_detail(
-                            t,
-                            b,
-                            &vals,
-                            self.ctx,
-                            "already exists.",
-                        ))
-                        .table(self.cat.schema_name(t.schema), &t.name)
-                        .constraint(&b.index.name));
+                        return Err(crate::exec::dml::unique_violation(t, b, &vals, self.ctx));
                     }
                 }
                 let id = self.ctx.sess.db.nextval(&seq)?;
@@ -5071,7 +5056,7 @@ impl Ddl<'_, '_> {
         };
         if kind == O::ObjectLargeobject {
             let oid = super::privs::node_oid(obj, self.ctx.fmt())?;
-            let mut m = self.lo_meta(oid)?;
+            let mut m = self.locked_lo(oid)?;
             let compat = self
                 .ctx
                 .sess

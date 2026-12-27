@@ -545,7 +545,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             let outer_instr = explain.as_ref().map(|(_, i)| ctx.instr.replace(i.clone()));
             let mut ran = None;
             let mut snap = None;
-            let mut run = || {
+            let run = || {
                 ctx.sess.framed(frame.clone(), |_| {
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                     // (Planned per call: a custom plan, or the generic one bound here.)
@@ -600,7 +600,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     node
                 })
             };
-            let opened = run();
+            // (Planned in it too: a plan made for the call numbers its sub-selects by itself.)
+            let mut kept = None;
+            let opened = ctx.in_run(&mut kept, run);
             if let Some(outer) = outer_instr {
                 *ctx.instr.borrow_mut() = outer;
             }
@@ -631,6 +633,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 input,
                 frame: frame.clone(),
                 snap,
+                run: kept,
                 pg_frame,
                 explain,
                 definer: *definer,
@@ -1172,6 +1175,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             seen: HashMap::default(),
             working: Vec::new(),
             produced: None,
+            gates: Default::default(),
             acct: ctx.instr.borrow().clone().map(|instr| {
                 let allowed = super::workmem::work_mem(ctx);
                 Box::new(RecursiveAcct {
@@ -1206,10 +1210,15 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         } => {
             // (Row marks: ExecutorStart takes es_output_cid.)
             ctx.txn.borrow_mut().output_cid();
+            let (input, copies) = ctx.sess.row_copies.borrow_mut().of(input).unwrap_or_else(|| (input.clone(), Default::default()));
+            if let Some(i) = &*ctx.instr.borrow() {
+                i.made_of.borrow_mut().extend(copies.nodes.iter().copied());
+            }
             Box::new(LockRowsNode {
-                node: open(input, ctx)?,
-                plan: input.clone(),
+                node: open(&input, ctx)?,
+                plan: input,
                 marks: marks.clone(),
+                copies,
                 width: *width,
             })
         }
@@ -1230,87 +1239,42 @@ struct LockRowsNode {
     node: BoxNode,
     plan: Arc<Plan>,
     marks: Arc<Vec<crate::sql::plan::LockMark>>,
+    /// The sources that are no tables, whose rows `plan` returns too: a recheck joins the same ones.
+    copies: Arc<crate::sql::paths::Copies>,
     width: usize,
-}
-
-/// A row mark's test row for EvalPlanQual: its key, and its newest version when the lock
-/// found one (else the version the statement read).
-type EpqTest = Option<(Vec<u8>, Option<bytes::Bytes>)>;
-
-fn key_table(key: &[u8]) -> u32 {
-    key.get(..4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-impl LockRowsNode {
-    fn recheck(&self, tests: Vec<EpqTest>, ctx: &ExecCtx) -> Result<Option<Row>> {
-        let groups = crate::sql::paths::level_scans(&self.plan);
-        if groups.len() != tests.len() {
-            return Err(crate::error::internal("LockRows: row marks and scans differ"));
-        }
-        let snap = ctx.snapshot();
-        let mut rows = super::EpqRows::default();
-        for (scans, test) in groups.iter().zip(tests) {
-            let test = match test {
-                None => None,
-                Some((k, Some(b))) => Some((k, b)),
-                // (A foreign table's mark is a copy of its row, ROW_MARK_COPY: the key holds
-                // it, `scan::copy_key`; nothing to read.)
-                Some((k, None)) if scans.iter().any(|s| s.table.foreign.is_some() && s.table.oid == key_table(&k)) => {
-                    Some((k, bytes::Bytes::new()))
-                }
-                Some((k, None)) => {
-                    let b = match snap.as_deref() {
-                        Some(s) => ctx.txn.borrow().get_snap(&k, s)?,
-                        None => ctx.txn.borrow().get(&k)?,
-                    };
-                    b.map(|b| (k, b))
-                }
-            };
-            for s in scans {
-                let mine = test.clone().filter(|(k, _)| key_table(k) == s.table.oid);
-                rows.insert(*s as *const crate::sql::plan::ScanPlan as usize, mine);
-            }
-        }
-        let prev = ctx.epq.replace(Some(Rc::new(rows)));
-        // (Not counted in EXPLAIN ANALYZE's numbers.)
-        let instr = ctx.instr.borrow_mut().take();
-        let r = open(&self.plan, ctx).and_then(|mut n| n.next(ctx));
-        *ctx.instr.borrow_mut() = instr;
-        *ctx.epq.borrow_mut() = prev;
-        r
-    }
 }
 
 impl Node for LockRowsNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        use super::epq::Test;
         use super::scan::{Locked, Xltw, lock_row};
         'rows: loop {
             let Some(row) = self.node.next(ctx)? else {
                 return Ok(None);
             };
-            let mut tests: Vec<EpqTest> = Vec::with_capacity(self.marks.len());
+            let mut tests: Vec<Test> = Vec::with_capacity(self.marks.len());
             let mut changed = false;
             for m in self.marks.iter() {
                 let key = match row.get(m.col) {
                     Some(Value::Bytea(k)) => k.to_vec(),
                     // (The nullable side of an outer join: no row to lock.)
                     _ => {
-                        tests.push(None);
+                        tests.push(Test::Absent);
                         continue;
                     }
                 };
                 let Some((mark, wait)) = m.lock else {
-                    tests.push(Some((key, None)));
+                    tests.push(Test::Row(key, None));
                     continue;
                 };
-                let oid = key_table(&key);
+                let oid = super::epq::key_table(&key);
                 let Some(t) = m.tables.iter().find(|t| t.oid == oid).or(m.tables.first()) else {
-                    tests.push(Some((key, None)));
+                    tests.push(Test::Row(key, None));
                     continue;
                 };
                 // (A foreign table's row: locked by the scan's remote query.)
                 if t.foreign.is_some() {
-                    tests.push(Some((key, None)));
+                    tests.push(Test::Row(key, None));
                     continue;
                 }
                 let locked = lock_row(t, &key, mark, wait, Xltw::Lock, ctx)?;
@@ -1320,15 +1284,15 @@ impl Node for LockRowsNode {
                 match locked {
                     // (ExecLockRows passes over a row a later command of ours wrote, too.)
                     Locked::Gone | Locked::Skipped | Locked::Later => continue 'rows,
-                    Locked::Same => tests.push(Some((key, None))),
+                    Locked::Same => tests.push(Test::Row(key, None)),
                     Locked::Newer(b) => {
                         changed = true;
-                        tests.push(Some((key, Some(b))));
+                        tests.push(Test::Row(key, Some(b)));
                     }
                 }
             }
             let mut row = if changed {
-                match self.recheck(tests, ctx)? {
+                match super::epq::relocked(&self.plan, &self.copies, &row, tests, ctx)? {
                     Some(r) => r,
                     None => continue,
                 }
@@ -6159,7 +6123,7 @@ fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
 
 /// "<" of type `ty` under collation `name` (a nondeterministic DISTINCT's column's order).
 fn lt_under(ty: &crate::types::DataType, name: &str, ctx: &ExecCtx) -> Option<Arc<crate::sql::func::FuncDef>> {
-    let c = crate::types::collation::by_name(&ctx.catalog(), name)?;
+    let c = crate::types::collation::for_strings(crate::types::collation::by_name(&ctx.catalog(), name)?, ty)?;
     let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
     Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
@@ -9462,7 +9426,7 @@ impl HashTuples {
     fn record(self, plan: &Arc<Plan>, instr: &super::Instr) {
         let tuples: Arc<[(u32, u32)]> = self.out.into();
         for k in hashed_keys(plan) {
-            instr.hash_tuples.borrow_mut().entry(k).or_default().push(tuples.clone());
+            instr.hash_tuples.borrow_mut().entry(instr.own(k)).or_default().push(tuples.clone());
         }
     }
 }
@@ -11700,7 +11664,7 @@ fn output_norms(plan: &Plan, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> 
                 true => super::agg::string_order(&cat, crate::sql::binder::optimize::output_collation(plan, i).as_deref(), t),
                 false => crate::types::collation::for_type(&cat, t),
             }
-            .filter(|c| !c.deterministic);
+            .filter(|c| if matches!(t, crate::types::DataType::Bpchar(_)) { !c.exact() } else { !c.deterministic });
             match t {
                 crate::types::DataType::Bpchar(_) => Some(KeyNorm::Bpchar(c)),
                 _ => c.map(KeyNorm::Coll),
@@ -11726,6 +11690,8 @@ struct RecursiveNode {
     /// The current iteration's recursive term, read a row at a time (so a LIMIT above stops
     /// even an iteration that never ends).
     produced: Option<BoxNode>,
+    /// What conditions of the recursive term that no row changes answered in this iteration.
+    gates: super::Gates,
     /// Under EXPLAIN ANALYZE: its two tuplestores as PostgreSQL's would hold them.
     acct: Option<Box<RecursiveAcct>>,
 }
@@ -11812,7 +11778,7 @@ impl Node for RecursiveNode {
                 continue;
             }
             if let Some(p) = self.produced.as_mut() {
-                match p.next(ctx)? {
+                match ctx.with_gates(&mut self.gates, || p.next(ctx))? {
                     Some(r) => match self.keep(r, ctx) {
                         Some(r) => return Ok(Some(r)),
                         None => continue,
@@ -11847,7 +11813,8 @@ impl Node for RecursiveNode {
             ctx.work
                 .borrow_mut()
                 .insert(self.id, Rc::new(std::mem::take(&mut self.working)));
-            self.produced = Some(open(&self.recursive, ctx)?);
+            self.gates.clear();
+            self.produced = Some(ctx.with_gates(&mut self.gates, || open(&self.recursive, ctx))?);
         }
     }
 }
@@ -11858,6 +11825,8 @@ struct ContextNode {
     frame: crate::error::Frame,
     /// The snapshot of a volatile function's statement.
     snap: Option<Rc<crate::txn::Snap>>,
+    /// What the call's statement keeps, no other call's nor the calling statement's.
+    run: Option<Box<super::Run>>,
     /// Postgres's stack its call holds while it runs (`sql_fn_frame`).
     pg_frame: usize,
     /// auto_explain's nested statement, logged when its rows are done.
@@ -11932,10 +11901,11 @@ impl ContextNode {
         };
         // The rows a SQL function's statement writes aren't the calling statement's.
         let processed = ctx.processed.get();
-        let r = match &self.snap {
+        let snap = &self.snap;
+        let r = ctx.in_run(&mut self.run, || match snap {
             Some(s) => ctx.with_snapshot(s.clone(), run),
             None => run(),
-        };
+        });
         ctx.processed.set(processed);
         if matches!(r, Ok(None))
             && let Some(e) = self.explain.take()

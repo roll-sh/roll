@@ -753,3 +753,115 @@ fn finish_prepared_refuses_implicit_blocks() {
         assert_eq!(error.code, "42704", "{error:?}");
     }
 }
+
+/// A new logical slot waits for every transaction that has an id, the newest one too: what it
+/// wrote before is in neither the slot's snapshot nor its stream otherwise.
+#[test]
+fn a_new_slot_waits_for_the_newest_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let mut o = e.connect(1, "postgres", "postgres", "t").unwrap();
+    let make = "SELECT count(*) FROM pg_create_logical_replication_slot('s', 'test_decoding')";
+    let kinds: [(&[&str], &str); 5] = [
+        (&["BEGIN", "INSERT INTO t VALUES (10)"], "COMMIT"),
+        (&["BEGIN", "SAVEPOINT a", "INSERT INTO t VALUES (10)", "RELEASE a", "SAVEPOINT b", "INSERT INTO t VALUES (11)"], "COMMIT"),
+        (&["BEGIN", "INSERT INTO t VALUES (10)", "PREPARE TRANSACTION 'g'"], "COMMIT PREPARED 'g'"),
+        (&["BEGIN", "TRUNCATE t"], "COMMIT"),
+        (&["BEGIN", "DELETE FROM t"], "ROLLBACK"),
+    ];
+    for (work, end) in kinds {
+        rows(&mut o, "DROP TABLE IF EXISTS t; CREATE TABLE t (i int); INSERT INTO t VALUES (1)");
+        let mut w = e.connect(2, "postgres", "postgres", "t").unwrap();
+        for sql in work {
+            rows(&mut w, sql);
+        }
+        let mut c = e.connect(3, "postgres", "postgres", "t").unwrap();
+        // It gives up as any wait for a lock does, and leaves nothing.
+        for (limit, code) in [("lock_timeout", "55P03"), ("statement_timeout", "57014")] {
+            rows(&mut c, &format!("SET {limit} = '50ms'"));
+            assert_eq!(c.query(make).unwrap_err().code, code, "{work:?}");
+            assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_replication_slots"), ["[Int8(0)]"]);
+            rows(&mut c, &format!("RESET {limit}"));
+        }
+        let by = e.clone();
+        let made = std::thread::spawn(move || rows(&mut by.connect(4, "postgres", "postgres", "t").unwrap(), make));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!made.is_finished(), "a slot made beside {work:?}");
+        rows(&mut w, end);
+        assert_eq!(made.join().unwrap(), ["[Int8(1)]"]);
+        rows(&mut o, "SELECT pg_drop_replication_slot('s')");
+    }
+}
+
+/// A transaction's first write is in the change stream whichever way it goes in, rows copied
+/// as stored among them.
+#[test]
+fn first_writes_are_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut s, "CREATE TABLE f (i int, v text); CREATE TABLE t (i int, v text); INSERT INTO f SELECT g, 'v' || g FROM generate_series(1, 300) g");
+    rows(&mut s, "SELECT pg_create_logical_replication_slot('s', 'test_decoding')");
+    for (sql, n) in [
+        ("INSERT INTO t SELECT * FROM f", 300),
+        ("INSERT INTO t SELECT g, 'x' FROM generate_series(1, 40) g", 40),
+        ("INSERT INTO t VALUES (1, 'a'), (2, 'b')", 2),
+        ("UPDATE t SET v = 'c' WHERE i = 1", 3),
+        ("DELETE FROM t WHERE i = 2", 3),
+        ("BEGIN; SAVEPOINT a; INSERT INTO t SELECT * FROM f; ROLLBACK TO a; INSERT INTO t SELECT * FROM f WHERE i < 6; COMMIT", 5),
+        ("DELETE FROM t", 300 + 40 + 2 - 3 + 5),
+        ("CREATE TABLE u AS SELECT * FROM f", 300),
+    ] {
+        rows(&mut s, sql);
+        let got = rows(&mut s, "SELECT count(*) FROM pg_logical_slot_get_changes('s', NULL, NULL) WHERE data LIKE 'table%'");
+        assert_eq!(got, [format!("[Int8({n})]")], "{sql}");
+    }
+}
+
+/// Tables first copied beside writers: the copy and the changes after it make the
+/// publisher's table, whatever ran as a table's slot was made. Tables without a key too, one
+/// filled by each transaction's first write, one with its whole rows as its identity.
+#[test]
+fn first_copies_beside_writers() {
+    let mut x = pair();
+    rows(&mut x.p, "CREATE PUBLICATION p FOR ALL TABLES");
+    for t in 0..6 {
+        x.both(&format!("CREATE TABLE c{t} (id int PRIMARY KEY, n int DEFAULT 0)"));
+        rows(&mut x.p, &format!("INSERT INTO c{t} SELECT generate_series(1, 40)"));
+    }
+    x.both("CREATE TABLE src (i int, v text)");
+    rows(&mut x.p, "INSERT INTO src SELECT g, 'v' || g FROM generate_series(1, 3) g");
+    x.both("CREATE TABLE bare (i int, v text)");
+    x.both("CREATE TABLE whole (i int, v text)");
+    x.both("ALTER TABLE whole REPLICA IDENTITY FULL");
+    rows(&mut x.p, "INSERT INTO whole SELECT g % 8, 'w' || g FROM generate_series(1, 40) g");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|k| {
+            let (e, stop) = (x._pub_engine.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut s = e.connect(10 + k, "postgres", "postgres", "w").unwrap();
+                let mut i = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    i += 1;
+                    rows(&mut s, "INSERT INTO bare SELECT * FROM src");
+                    rows(&mut s, &format!("UPDATE whole SET v = v || 'x' WHERE i = {k} AND length(v) < 60"));
+                    rows(&mut s, "BEGIN");
+                    for t in 0..6 {
+                        rows(&mut s, &format!("UPDATE c{t} SET n = n + 1 WHERE id = {}", k * 10 + 1 + i % 10));
+                    }
+                    rows(&mut s, "COMMIT");
+                }
+            })
+        })
+        .collect();
+    x.subscribe("s", "p", "copy_data = true");
+    wait_for(&mut x.s, "SELECT count(*) FROM pg_subscription_rel WHERE srsubstate <> 'r'", &["[Int8(0)]".to_string()]);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writers.into_iter().for_each(|w| w.join().unwrap());
+    for t in 0..6 {
+        x.same(&format!("SELECT * FROM c{t} ORDER BY id"));
+    }
+    x.same("SELECT i, v, count(*) FROM bare GROUP BY 1, 2 ORDER BY 1");
+    x.same("SELECT * FROM whole ORDER BY i, v");
+}

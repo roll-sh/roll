@@ -9,6 +9,7 @@ use super::plugin::{Decoder, Setup};
 use super::{Repl, Sender};
 use crate::error::{Error, Result, code};
 use crate::session::{Session, TxnStatus};
+use crate::txn::locks;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -367,12 +368,13 @@ fn create_slot(
     let cancel = s.cancel.clone();
     let made = {
         let settings = s.state.settings.borrow();
-        super::sqlfn::create_logical(&db, r, pid, xid, &settings, &name, &plugin, temporary, two_phase, failover, &|| {
-            if cancel.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                return Err(Error::new(code::QUERY_CANCELED, "canceling statement due to user request"));
-            }
-            Ok(())
-        })?
+        // (lock_timeout ends the wait, statement_timeout doesn't: it isn't started for a
+        // replication command.)
+        let mut waits = locks::Waits::new(locks::WaitPolicy::Block, &cancel);
+        waits.lock_timeout = Some(settings.lock_timeout()).filter(|t| *t > 0).map(|t| Duration::from_millis(t as u64));
+        waits.deadlock_timeout = Duration::from_millis(settings.hot().deadlock_timeout.max(1) as u64);
+        let by = super::sqlfn::Waiting { owner: s.state.lock_owner, proc: s.state.lock_owner, waits };
+        super::sqlfn::create_logical(&db, r, pid, xid, &settings, &name, &plugin, temporary, two_phase, failover, &by)?
     };
     let snap_name = match action {
         "export" => {
@@ -389,6 +391,7 @@ fn create_slot(
                     ts: made.snapshot_ts,
                     serializable: false,
                     read_only: true,
+                    over: false,
                     pin: db.store.pin(made.snapshot_ts),
                 },
             );

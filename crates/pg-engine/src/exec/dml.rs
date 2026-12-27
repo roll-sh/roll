@@ -213,10 +213,12 @@ pub fn check_row(rules: &TableRules, row: &[Value], ctx: &ExecCtx) -> Result<()>
 pub fn check_rls(
     checks: &[crate::sql::plan::RlsCheck],
     row: &[Value],
+    t: &Table,
     ctx: &ExecCtx,
 ) -> Result<()> {
     // A policy reading the new row's system columns (Postgres's slot for it has no TID yet:
-    // ctid is (InvalidBlockNumber,0)).
+    // ctid is (InvalidBlockNumber,0). It is a datum's tuple: where a stored one has xmin and xmax, that has its
+    // length, as a varlena's header, and its typmod, -1.)
     let mut wide = false;
     for c in checks {
         c.expr.walk(&mut |x| wide |= matches!(x, crate::sql::expr::Expr::Col(i, _) if *i >= row.len()));
@@ -228,11 +230,11 @@ pub fn check_rls(
             .cloned()
             .chain([
                 Value::Tid(u32::MAX, 0),
+                Value::Oid((super::sizing::row_tuple_len(t, row, ctx) as u32) << 2),
                 Value::Oid(0),
+                Value::Oid(u32::MAX),
                 Value::Oid(0),
-                Value::Oid(0),
-                Value::Oid(0),
-                Value::Oid(0),
+                Value::Oid(t.oid),
             ])
             .collect();
         &ext[..]
@@ -275,11 +277,12 @@ impl<'a> RowRls<'a> {
         RowRls { checks, as_read: None }
     }
 
-    fn check(&self, row: &[Value], ctx: &ExecCtx) -> Result<()> {
+    /// Row `row` of `t`, the table it goes into.
+    fn check(&self, row: &[Value], t: &Table, ctx: &ExecCtx) -> Result<()> {
         match self.as_read {
             _ if self.checks.is_empty() => Ok(()),
-            Some(f) => check_rls(self.checks, &f(row), ctx),
-            None => check_rls(self.checks, row, ctx),
+            Some(f) => check_rls(self.checks, &f(row), t, ctx),
+            None => check_rls(self.checks, row, t, ctx),
         }
     }
 }
@@ -303,8 +306,8 @@ fn check_row_except(
     checked: &[usize],
     ctx: &ExecCtx,
 ) -> Result<()> {
-    rls.check(row, ctx)?;
     let t = &rules.table;
+    rls.check(row, t, ctx)?;
     // The values' domains are checked as the row is formed, before its constraints.
     for (i, d) in rules.domain_checks.iter().enumerate() {
         if let Some(d) = d
@@ -1417,7 +1420,7 @@ fn next_copied(
 /// pg_opclass oid of record_image_ops.
 const RECORD_IMAGE_OPS: u32 = 10036;
 
-fn unique_violation(t: &Table, bix: &BoundIndex, vals: &[Value], ctx: &ExecCtx) -> Error {
+pub(crate) fn unique_violation(t: &Table, bix: &BoundIndex, vals: &[Value], ctx: &ExecCtx) -> Error {
     let name = bix
         .constraint
         .as_ref()
@@ -1640,19 +1643,18 @@ fn exclusion_violation(
         .constraint
         .as_ref()
         .map_or(bix.index.name.as_str(), |c| c.name.as_str());
-    let existing = key_detail(t, bix, other, ctx, "");
-    let existing = existing.trim_end().trim_start_matches("Key ");
+    let detail = if key_visible(t, bix, ctx) {
+        let existing = key_detail(t, bix, other, ctx, "");
+        let existing = existing.trim_end().trim_start_matches("Key ");
+        key_detail(t, bix, vals, ctx, &format!("conflicts with existing key {existing}."))
+    } else {
+        "Key conflicts with existing key.".into()
+    };
     Error::new(
         code::EXCLUSION_VIOLATION,
         format!("conflicting key value violates exclusion constraint \"{name}\""),
     )
-    .detail(key_detail(
-        t,
-        bix,
-        vals,
-        ctx,
-        &format!("conflicts with existing key {existing}."),
-    ))
+    .detail(detail)
     .table(ctx.catalog().schema_name(t.schema), &t.name)
     .constraint(name)
 }
@@ -1814,7 +1816,7 @@ pub fn put_index_entries(
         .iter()
         .map(|bix| if bix.index.id == 0 { Ok(None) } else { index_values(bix, row, ctx) })
         .collect::<Result<Vec<_>>>()?;
-    put_index_entries_with(t, indexes, &vals, dkey, false, None, ctx)
+    put_index_entries_with(t, indexes, &vals, row, dkey, false, None, ctx)
 }
 
 /// Write a row's index entries from its index values (one per index). `fresh`: the row's
@@ -1823,6 +1825,7 @@ fn put_index_entries_with(
     t: &Table,
     indexes: &[BoundIndex],
     vals: &[Option<Vec<Value>>],
+    row: &[Value],
     dkey: &[u8],
     fresh: bool,
     mut prepared: Option<&mut FreshUnique>,
@@ -1833,6 +1836,9 @@ fn put_index_entries_with(
             continue;
         }
         if am_insert(t, bix, vals.as_deref(), dkey, false, ctx)? {
+            if vals.is_some() && !t.temporary && ctx.txn.borrow().serializable_tracked() {
+                ssi_entry(bix, &[], row, ctx)?;
+            }
             continue;
         }
         if let Some(vals) = vals {
@@ -1852,9 +1858,8 @@ fn put_index_entries_with(
                 continue;
             }
             let k = index_entry_key(t, &bix.index, vals, dkey, &bix.colls);
-            if tracked {
-                let me = ctx.txn.borrow().id;
-                ctx.sess.db.ssi.wrote_entry(me, bix.index.oid, &k);
+            if tracked && !t.temporary {
+                ssi_entry(bix, &k, row, ctx)?;
             }
             if !stored {
                 continue;
@@ -2340,7 +2345,7 @@ fn child_violation_of(
 
 /// ri_ReportViolation's check: the key's values are shown only to a user who may read them
 /// (not under row-level security; SELECT on the table or on each key column).
-fn ri_key_visible(t: &Table, columns: &[usize], ctx: &ExecCtx) -> bool {
+pub(crate) fn ri_key_visible(t: &Table, columns: &[usize], ctx: &ExecCtx) -> bool {
     let cat = ctx.catalog();
     if t.rls
         && crate::sql::binder::Binder::new(ctx, Vec::new())
@@ -3783,6 +3788,17 @@ fn ssi_change(
     ctx.txn.borrow_mut().ssi_write_version(t.oid, dkey, tid, &pages, version)
 }
 
+/// Entry `k` of index `bix` goes in for the new version `row`: serializable readers of its place
+/// before and after (`Ssi::wrote_entry`; `wrote_row` where the index isn't read by its entries).
+fn ssi_entry(bix: &BoundIndex, k: &[u8], row: &[Value], ctx: &ExecCtx) -> Result<()> {
+    let me = ctx.txn.borrow().id;
+    let ssi = &ctx.sess.db.ssi;
+    match super::scan::reads_entries(&bix.index) {
+        true => ssi.wrote_entry(me, bix.index.oid, k),
+        false => ssi.wrote_row(me, bix.index.oid, row),
+    }
+}
+
 /// Whether an update keeps every index's values (heap_update's HOT test).
 fn hot_update(indexes: &[BoundIndex], old: &[Value], new: &[Value], ctx: &ExecCtx) -> Result<bool> {
     for bix in indexes {
@@ -3950,6 +3966,11 @@ pub fn update_row_rls(
         if same {
             continue;
         }
+        // (An index read by its entries: below, with the key.)
+        let tracked = nv.is_some() && !t.temporary && ctx.txn.borrow().serializable_tracked();
+        if tracked && !super::scan::reads_entries(&bix.index) {
+            ssi_entry(bix, &[], &new, ctx)?;
+        }
         // (A native method's index: the new version's entry; the old one's stays.)
         if am_insert(t, bix, nv.as_deref(), &new_key, new_key == dkey, ctx)? || !super::scan::stores_entries(bix) {
             continue;
@@ -3960,10 +3981,11 @@ pub fn update_row_rls(
                 .delete(index_entry_key(t, &bix.index, &ov, dkey, &bix.colls))?;
         }
         if let Some(nv) = nv {
-            ctx.txn.borrow_mut().put(
-                index_entry_key(t, &bix.index, &nv, &new_key, &bix.colls),
-                new_key.clone(),
-            )?;
+            let k = index_entry_key(t, &bix.index, &nv, &new_key, &bix.colls);
+            if tracked && super::scan::reads_entries(&bix.index) {
+                ssi_entry(bix, &k, &new, ctx)?;
+            }
+            ctx.txn.borrow_mut().put(k, new_key.clone())?;
         }
     }
     let xid = ctx.txn.borrow_mut().cur_xid();
@@ -4632,7 +4654,7 @@ fn store_inserted(
         super::toast::put_row(t, dkey.clone(), &row, xid, tid, &mut ctx.txn.borrow_mut())?;
     }
     crate::repl::log::insert(t, &row, ctx)?;
-    put_index_entries_with(t, &rules.indexes, &vals.vals, &dkey, fresh, None, ctx)?;
+    put_index_entries_with(t, &rules.indexes, &vals.vals, &row, &dkey, fresh, None, ctx)?;
     if trigger::wants_after(&rules.triggers, tt::INSERT, ctx) {
         after.push(AfterRow {
             event: tt::INSERT,
@@ -4904,6 +4926,8 @@ struct StoredInsert {
     /// No column is virtual or dropped (`stored_tuple_len`'s mask).
     none: Vec<bool>,
     not_null: Vec<bool>,
+    /// The change stream logs the rows (`logged`).
+    logged: std::cell::OnceCell<bool>,
 }
 
 impl StoredInsert {
@@ -4924,7 +4948,19 @@ impl StoredInsert {
             types: t.columns.iter().map(|c| c.ty.clone()).collect(),
             none: vec![false; n],
             not_null: t.columns.iter().map(|c| c.not_null).collect(),
+            logged: Default::default(),
         }
+    }
+
+    /// Whether the change stream logs what goes into `t`, asked as the statement's first row
+    /// goes in: a transaction decides it as it takes its id, which it takes now if it has none
+    /// (`copies_stored` finds it undecided in one that hasn't written).
+    #[inline]
+    fn logged(&self, t: &Table, ctx: &ExecCtx) -> bool {
+        *self.logged.get_or_init(|| {
+            ctx.txn.borrow_mut().cur_xid();
+            crate::repl::log::logs_inserts(t, ctx)
+        })
     }
 
     /// A row's stored values (its bytes after the header, none out of line) in
@@ -4946,7 +4982,7 @@ impl StoredInsert {
         let Some(len) = crate::storage::row::stored_tuple_len_with(data, &self.types, &self.none, fits) else {
             return Ok(false);
         };
-        if len > super::sizing::TOAST_THRESHOLD {
+        if len > super::sizing::TOAST_THRESHOLD || self.logged(t, ctx) {
             return Ok(false);
         }
         // A modelled target places the row in its model as `plain_row` would (`inserted_with`),
@@ -5006,7 +5042,7 @@ impl StoredInsert {
     /// An INSERT … SELECT's stored row (its bytes as the source stored them) staged to go in
     /// with the rows staged before it (`flush`): false when it can't go in as stored, for the
     /// caller to insert decoded once the staged rows are in.
-    fn stage(&self, bytes: &[u8], staged: &mut Staged) -> Result<bool> {
+    fn stage(&self, t: &Table, bytes: &[u8], staged: &mut Staged, ctx: &ExecCtx) -> Result<bool> {
         if crate::storage::toast::has_external(bytes) {
             return Ok(false);
         }
@@ -5014,6 +5050,9 @@ impl StoredInsert {
         let Some(len) = self.stored_len(data)? else {
             return Ok(false);
         };
+        if self.logged(t, ctx) {
+            return Ok(false);
+        }
         staged.data.extend_from_slice(data);
         staged.rows.push((staged.data.len() as u32, len as u32));
         Ok(true)
@@ -5073,8 +5112,11 @@ impl StoredInsert {
         (off <= super::sizing::TOAST_THRESHOLD).then_some(off)
     }
 
-    fn stage_values(&self, row: &[Value], staged: &mut Staged) -> Result<bool> {
+    fn stage_values(&self, t: &Table, row: &[Value], staged: &mut Staged, ctx: &ExecCtx) -> Result<bool> {
         let Some(len) = self.projected_len(row) else { return Ok(false) };
+        if self.logged(t, ctx) {
+            return Ok(false);
+        }
         let start = staged.data.len();
         crate::storage::row::encode_row_into(&mut staged.data, row);
         debug_assert_eq!(self.stored_len(&staged.data[start..])?, Some(len));
@@ -5214,6 +5256,7 @@ fn projected_lengths_match_stored_rows() {
         none: vec![false; types.len()],
         not_null: vec![false; types.len()],
         types,
+        logged: Default::default(),
     };
     let check = |si: &StoredInsert, row: &[V]| {
         let bytes = crate::storage::row::encode_row(row);
@@ -5769,11 +5812,11 @@ impl InsertNode {
             }
             match s {
                 super::Stored::Bytes(b) => {
-                    if !si.stage(b, &mut staged)? {
+                    if !si.stage(&plan.rules.table, b, &mut staged, ctx)? {
                         return Ok(false);
                     }
                 }
-                super::Stored::Row(ref r) if generated && si.stage_values(r, &mut staged)? => {}
+                super::Stored::Row(ref r) if generated && si.stage_values(&plan.rules.table, r, &mut staged, ctx)? => {}
                 super::Stored::Cols(..) => return Ok(false),
                 super::Stored::Row(r) => {
                     si.flush(plan, &mut staged, plain_counts, ctx)?;
@@ -5880,7 +5923,7 @@ impl InsertNode {
         };
         crate::repl::log::insert(t, &row, ctx)?;
         if !vals.is_empty() {
-            put_index_entries_with(t, &rules.indexes, vals, &kept, fresh, prepared, ctx)?;
+            put_index_entries_with(t, &rules.indexes, vals, &row, &kept, fresh, prepared, ctx)?;
         }
         if let Some(buf) = scratch {
             buf.key = std::mem::take(&mut kept);
@@ -6038,7 +6081,12 @@ impl InsertNode {
                 {
                     return Ok(None);
                 }
-                check_rls(rls_existing, &existing_t, ctx)?;
+                if !rls_existing.is_empty() {
+                    // (With the system columns it has.)
+                    let there = super::scan::version_sys(t.oid, &c.existing, &bytes, ctx)?;
+                    let there: Row = existing_t.iter().cloned().chain(there).collect();
+                    check_rls(rls_existing, &there, t, ctx)?;
+                }
                 let mut new_t = existing_t.clone();
                 let mut old_t = existing_t;
                 if let Some(sys) = sys {
@@ -6100,7 +6148,7 @@ impl InsertNode {
                             return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "invalid ON UPDATE specification")
                                 .detail("The result tuple would appear in a different partition than the original tuple."));
                         }
-                        check_rls(rls_new, &from_leaf(l, &g), ctx)?;
+                        check_rls(rls_new, &from_leaf(l, &g), t, ctx)?;
                         let stored = update_row_rls(rules, &[], &c.existing, &existing, new, ctx)?;
                         // (The views written through check the row as the root's.)
                         if !self.plan.rules.view_checks.is_empty() {
@@ -6403,7 +6451,7 @@ pub fn assign(
 
 /// Beyond the model, the estimate can hold the written version's TID
 /// instead of the row itself. Use the same place as a subsequent scan.
-fn tid_at(key: &[u8], ctx: &ExecCtx) -> Result<Option<Value>> {
+pub(super) fn tid_at(key: &[u8], ctx: &ExecCtx) -> Result<Option<Value>> {
     let bytes = ctx.txn.borrow().get(key)?;
     Ok(bytes
         .and_then(|b| super::scan::stored_tid(&b).or_else(|| super::sizing::estimated_ctid(key_table(key), key, &ctx.sess.db)))
@@ -6582,6 +6630,11 @@ fn take_capture(after: &mut Vec<AfterRow>) -> Vec<AfterRow> {
 }
 
 impl UpdateNode {
+    fn recheck(&self) -> super::epq::Recheck<'_> {
+        let p = &self.plan;
+        super::epq::Recheck { ncols: p.rules.table.columns.len(), asked: &p.recheck, source: &p.source, sys: p.sys }
+    }
+
     pub fn new(plan: super::planref::PlanRef<UpdatePlan>, ctx: &ExecCtx) -> Result<Self> {
         Self::start(plan, ctx, None, |p, ctx| super::nodes::open(&p.source, ctx))
     }
@@ -7039,25 +7092,13 @@ impl Node for UpdateNode {
                     None => src[..n].to_vec(),
                 },
                 Locked::Newer(bytes) => {
-                    let fresh = decode_table_row(&t, &bytes)?;
-                    let named = match map {
-                        Some(map) => crate::sql::plan::row_as_parent(map, &fresh),
-                        None => fresh.clone(),
+                    let Some(fresh) = self.recheck().newer(&mut src, (&t, map, &dkey), &bytes, ctx)? else {
+                        if let Some(s) = &mut self.seen {
+                            s.remove(&dkey);
+                        }
+                        continue;
                     };
-                    if let Some(f) = &self.plan.recheck
-                        && !eval_bool(f, &named, ctx)?
-                    {
-                        continue;
-                    }
-                    // (A TID scan's condition, on the new version's TID.)
-                    let tid = super::scan::stored_tid(&bytes);
-                    if let Some(tid) = tid
-                        && super::scan::tid_recheck(&self.plan.source, t.oid, tid, ctx)? == Some(false)
-                    {
-                        continue;
-                    }
-                    super::sizing::scanned_for_change(t.oid, &dkey, tid, &ctx.sess.db);
-                    src.splice(0..n, named);
+                    super::sizing::scanned_for_change(t.oid, &dkey, super::scan::stored_tid(&bytes), &ctx.sess.db);
                     fresh
                 }
             };
@@ -7707,6 +7748,11 @@ impl BulkDelete {
 }
 
 impl DeleteNode {
+    fn recheck(&self) -> super::epq::Recheck<'_> {
+        let p = &self.plan;
+        super::epq::Recheck { ncols: p.table.columns.len(), asked: &p.recheck, source: &p.source, sys: p.sys }
+    }
+
     /// Whether nothing the statement runs before it ends can read the deleted rows' index
     /// entries through the transaction's writes (its own snapshot doesn't see them): no
     /// BEFORE ROW trigger, RETURNING or anything volatile, so they can wait for its end
@@ -7964,12 +8010,9 @@ impl DeleteNode {
                         compact.push(placed.get(i - from).copied().filter(|_| i < upto));
                     }
                     Locked::Newer(bytes) => {
-                        let fresh = decode_table_row(&t, &bytes)?;
-                        let keep = match &self.plan.recheck {
-                            Some(f) => eval_bool(f, &fresh, ctx)?,
-                            None => true,
-                        };
-                        if keep {
+                        let mut read = decode_table_row(&t, bulk.row(i).1)?;
+                        let recheck = self.recheck().newer(&mut read, (&t, None, keys[i]), &bytes, ctx)?;
+                        if let Some(fresh) = recheck {
                             newer.push((gone.len(), fresh));
                             gone.push(i);
                             compact.push(placed.get(i - from).copied().filter(|_| i < upto));
@@ -8153,23 +8196,12 @@ impl DeleteNode {
                 None => src[..n].to_vec(),
             },
             Locked::Newer(bytes) => {
-                let fresh = decode_table_row(&t, &bytes)?;
-                let named = match map {
-                    Some(map) => crate::sql::plan::row_as_parent(map, &fresh),
-                    None => fresh.clone(),
+                let Some(fresh) = self.recheck().newer(&mut src, (&t, map, &dkey), &bytes, ctx)? else {
+                    if let Some(s) = &mut self.seen {
+                        s.remove(&dkey);
+                    }
+                    return Ok(None);
                 };
-                if let Some(f) = &self.plan.recheck
-                    && !eval_bool(f, &named, ctx)?
-                {
-                    return Ok(None);
-                }
-                // (A TID scan's condition, on the new version's TID.)
-                if let Some(tid) = super::scan::stored_tid(&bytes)
-                    && super::scan::tid_recheck(&self.plan.source, t.oid, tid, ctx)? == Some(false)
-                {
-                    return Ok(None);
-                }
-                src.splice(0..n, named);
                 fresh
             }
         };
