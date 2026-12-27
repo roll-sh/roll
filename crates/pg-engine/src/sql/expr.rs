@@ -112,6 +112,9 @@ pub struct FnShow {
     /// It is in a condition no row of its query changes, tested once as a scan of it starts and not for each row
     /// (RestrictInfo.pseudoconstant, a Result's One-Time Filter).
     pub gates: std::sync::OnceLock<()>,
+    /// Who bound it may not run it (`Binder::refused`): asked again as it is evaluated, of the user given (None: the
+    /// current one). A plan that is kept may be run by who may.
+    pub refused: Option<Option<u32>>,
 }
 
 /// The constructs a user routine's `=` is called in, written out (it has no function for a
@@ -192,6 +195,8 @@ pub struct DomainCoerce {
     pub not_null: bool,
     /// (constraint name, check over Col(0) = the value).
     pub checks: Vec<(String, Expr)>,
+    /// The functions `checks` call: asked for before a value is looked at (InitDomainConstraintRef).
+    pub calls: crate::sql::plan::Calls,
     /// Only marks the type a value is declared as (for `pg_typeof`), which Postgres has no
     /// node for: nothing is checked, and deparsing shows just the value.
     pub tag: bool,
@@ -210,6 +215,11 @@ impl DomainCoerce {
     /// declared type (`tag`), or a composite's fields' checks (`fields`).
     pub fn transparent(&self) -> bool {
         self.tag || !self.fields.is_empty()
+    }
+
+    /// Whether checking a value may run a user's function.
+    pub fn runs_functions(&self) -> bool {
+        self.calls.is_some() || self.base.as_ref().is_some_and(|b| b.runs_functions()) || self.fields.iter().any(|(_, d)| d.runs_functions())
     }
 
     pub fn check(&self, v: &Value, ctx: &ExecCtx) -> Result<()> {
@@ -248,6 +258,7 @@ impl DomainCoerce {
         if let Some(b) = &self.base {
             b.check(v, ctx)?;
         }
+        crate::sql::binder::perms::may_compute((self.oid, 'd'), &self.calls, ctx)?;
         if v.is_null() && self.not_null {
             return Err(Error::new(
                 code::NOT_NULL_VIOLATION,
@@ -2623,6 +2634,7 @@ mod tests {
             array,
             not_null: false,
             checks: Vec::new(),
+            calls: None,
             tag: false,
             base: None,
             fields: Vec::new(),

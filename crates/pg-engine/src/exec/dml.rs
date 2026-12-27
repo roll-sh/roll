@@ -294,16 +294,16 @@ pub fn check_row_rls(
     row: &[Value],
     ctx: &ExecCtx,
 ) -> Result<()> {
-    check_row_except(rules, RowRls::of(rls), row, &[], ctx)
+    check_row_except(rules, RowRls::of(rls), row, &|_| false, ctx)
 }
 
-/// `check_row_rls`, the domains of the columns in `checked` left out (`new_row_checked`
-/// checked them as the row was formed).
+/// `check_row_rls`, the domains of the columns `checked` left out: `new_row_checked` checked them as the row was
+/// formed, or an UPDATE doesn't set them.
 fn check_row_except(
     rules: &TableRules,
     rls: RowRls,
     row: &[Value],
-    checked: &[usize],
+    checked: &dyn Fn(usize) -> bool,
     ctx: &ExecCtx,
 ) -> Result<()> {
     let t = &rules.table;
@@ -311,7 +311,7 @@ fn check_row_except(
     // The values' domains are checked as the row is formed, before its constraints.
     for (i, d) in rules.domain_checks.iter().enumerate() {
         if let Some(d) = d
-            && !checked.contains(&i)
+            && !checked(i)
         {
             d.check(&row[i], ctx)?;
         }
@@ -3598,7 +3598,7 @@ fn fk_parent_action(
                             continue;
                         }
                     }
-                    let stored = update_row(&rules, &dkey, &crow, nrow, ctx)?;
+                    let stored = update_row(&rules, &dkey, &crow, nrow, &|i| set_cols.contains(&i), ctx)?;
                     if trigger::wants_after(&rules.triggers, tt::UPDATE, ctx) {
                         queue.push(AfterRow {
                             event: tt::UPDATE,
@@ -4032,18 +4032,20 @@ pub fn update_row(
     dkey: &[u8],
     old: &[Value],
     new: Row,
+    set: &dyn Fn(usize) -> bool,
     ctx: &ExecCtx,
 ) -> Result<Row> {
-    update_row_rls(rules, &rules.rls_checks, dkey, old, new, ctx)
+    update_row_rls(rules, &rules.rls_checks, dkey, old, new, set, ctx)
 }
 
-/// update_row, checking these row-level security options (ON CONFLICT DO UPDATE's).
+/// `update_row`, checking these row-level security options (ON CONFLICT DO UPDATE's).
 pub fn update_row_rls(
     rules: &TableRules,
     rls: &[crate::sql::plan::RlsCheck],
     dkey: &[u8],
     old: &[Value],
     mut new: Row,
+    set: &dyn Fn(usize) -> bool,
     ctx: &ExecCtx,
 ) -> Result<Row> {
     let t = &rules.table;
@@ -4056,7 +4058,7 @@ pub fn update_row_rls(
     if t.foreign.is_none() {
         check_partition(rules, &new, ctx)?;
     }
-    check_row_rls(rules, rls, &new, ctx)?;
+    check_row_except(rules, RowRls::of(rls), &new, &|i| !set(i), ctx)?;
     refuse_unbuilt(rules, Some(old), &new, ctx)?;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
@@ -4370,7 +4372,7 @@ fn prepare_insert(
             row[i] = generated_value(rules, i, e, &row, ctx)?;
         }
     }
-    check_row_except(rules, rls, &row, if checked { target } else { &[] }, ctx)?;
+    check_row_except(rules, rls, &row, &|i| checked && target.contains(&i), ctx)?;
     refuse_unbuilt(rules, None, &row, ctx)?;
     // (ExecInsert checks a foreign partition's row by its server only.)
     if t.foreign.is_none() {
@@ -6065,7 +6067,7 @@ impl InsertNode {
         // (A COPY row's defaults and constraints fail it before it is buffered, as
         // ExecConstraints does in CopyFrom: the buffer's rows before it never go in.)
         let (row, checked) = new_row_checked(rules, &plan.target, src, Given::of(plan), ctx)?;
-        check_row_except(rules, RowRls::of(&[]), &row, if checked { &plan.target } else { &[] }, ctx)?;
+        check_row_except(rules, RowRls::of(&[]), &row, &|i| checked && plan.target.contains(&i), ctx)?;
         refuse_unbuilt(rules, None, &row, ctx)?;
         // Opening the sink assigns the XID. Defaults and CHECKs on the
         // first row can still see an unassigned XID until the write.
@@ -6301,6 +6303,11 @@ impl InsertNode {
                     }
                     None => new_t,
                 };
+                // (By the leaf's columns: `map` has where each of the root's went.)
+                let sets_column = |i: usize| sets.iter().any(|(c, _)| match l {
+                    Some(l) => l.map.get(*c).copied().flatten() == Some(i),
+                    None => *c == i,
+                });
                 if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
                     let cols: Vec<usize> = sets.iter().map(|(c, _)| *c).collect();
                     match trigger::before_row(
@@ -6346,14 +6353,14 @@ impl InsertNode {
                                 .detail("The result tuple would appear in a different partition than the original tuple."));
                         }
                         check_rls(rls_new, &from_leaf(l, &g), t, ctx)?;
-                        let stored = update_row_rls(rules, &[], &c.existing, &existing, new, ctx)?;
+                        let stored = update_row_rls(rules, &[], &c.existing, &existing, new, &sets_column, ctx)?;
                         // (The views written through check the row as the root's.)
                         if !self.plan.rules.view_checks.is_empty() {
                             check_view_options(&self.plan.rules, &from_leaf(l, &stored), ctx)?;
                         }
                         stored
                     }
-                    None => update_row_rls(rules, rls_new, &c.existing, &existing, new, ctx)?,
+                    None => update_row_rls(rules, rls_new, &c.existing, &existing, new, &sets_column, ctx)?,
                 };
                 if trigger::wants_after(&rules.triggers, tt::UPDATE, ctx) {
                     let ev = AfterRow {
@@ -7426,11 +7433,11 @@ impl Node for UpdateNode {
                 let back = crate::ext::postgres_fdw::modify::Back::of(&t, &crate::ext::postgres_fdw::modify::tgtypes(&rules.triggers), tt::UPDATE, &exprs, self.plan.sys.then_some(n + 1))
                     .with_old_new(&t, self.plan.old_new.as_ref(), &exprs);
                 let _back = crate::ext::postgres_fdw::modify::with_back(back);
-                let stored = crate::ext::postgres_fdw::modify::with_set_cols(set_cols, || update_row(rules, &dkey, &old, new, ctx))?;
+                let stored = crate::ext::postgres_fdw::modify::with_set_cols(set_cols, || update_row(rules, &dkey, &old, new, &|i| msets.iter().any(|(c, _)| *c == i), ctx))?;
                 check_view_options(rules, &stored, ctx)?;
                 stored
             } else {
-                update_row(rules, &dkey, &old, new, ctx)?
+                update_row(rules, &dkey, &old, new, &|i| msets.iter().any(|(c, _)| *c == i), ctx)?
             };
             if self.plan.inh {
                 if trigger::any(&rules.triggers, true, false, tt::UPDATE, ctx) {

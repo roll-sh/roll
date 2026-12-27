@@ -2258,7 +2258,7 @@ impl<'a> ExecCtx<'a> {
             self.est_defer.set((true, EstWaits { call: true, ..self.est_defer.get().1 }));
             return None;
         }
-        let v = match self.run_with_params(s, &[], Some(2)) {
+        let v = match self.ask_refused(s).and_then(|()| self.run_with_params(s, &[], Some(2))) {
             Ok(rows) => match rows.as_slice() {
                 [] => Some(Value::Null),
                 [r] if r.len() == 1 => Some(r[0].clone()),
@@ -2509,7 +2509,17 @@ impl<'a> ExecCtx<'a> {
         crate::stack::guard(|| self.eval_subquery_here(s, row))
     }
 
+    /// EXECUTE on the function whose call `s` is, when who bound it had none (`FnShow::refused`).
+    fn ask_refused(&self, s: &Subquery) -> Result<()> {
+        let refused = s.call.as_ref().and_then(|c| c.refused.map(|user| (c.def.oid, user)));
+        match refused.and_then(|(f, user)| crate::sql::binder::perms::may_not_run(f, user, self)) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     fn eval_subquery_here(&self, s: &Subquery, row: &[Value]) -> Result<Value> {
+        self.ask_refused(s)?;
         match s.kind {
             SubqueryKind::Scalar => {
                 let hashed = if !s.params.is_empty() && !self.instrumented() {

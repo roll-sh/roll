@@ -325,7 +325,7 @@ pub fn update(rules: &TableRules, dkey: &[u8], old: Row, new: Row, set_cols: &[u
     if keys.iter().any(|&i| old.get(i) != new.get(i)) {
         super::scan::lock_row_key(t, dkey, ctx)?;
     }
-    let stored = dml::update_row(rules, dkey, &old, new.clone(), ctx)
+    let stored = dml::update_row(rules, dkey, &old, new.clone(), &|_| true, ctx)
         .map_err(|e| unique_conflict(e, rules, &new, Some((dkey, search)), "update_exists", ctx))?;
     let mut after = Vec::new();
     if trigger::wants_after(&rules.triggers, tt::UPDATE, ctx) {

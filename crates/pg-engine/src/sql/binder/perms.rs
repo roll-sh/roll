@@ -29,6 +29,8 @@ pub struct Perms {
     pub rels: Vec<RelPerm>,
     /// User functions called (EXECUTE).
     pub funcs: Vec<u32>,
+    /// The functions the aggregates called run, each asked of its aggregate's owner (ExecInitAgg): (owner, function).
+    pub agg_funcs: Vec<(u32, u32)>,
     /// Where each call being bound began noting `funcs`: EXECUTE is checked in the plan's
     /// expression order, a call before its arguments (ExecInitFunc), so a call's own
     /// function goes in ahead of what its arguments noted.
@@ -105,7 +107,7 @@ impl Perms {
         self.locks.iter().any(|l| l.1 >= LockMode::RowExclusive)
     }
     pub fn is_empty(&self) -> bool {
-        self.rels.is_empty() && self.funcs.is_empty() && self.locks.is_empty()
+        self.rels.is_empty() && self.funcs.is_empty() && self.agg_funcs.is_empty() && self.locks.is_empty()
     }
 
     /// The command's tag when it isn't read only (`CommandIsReadOnly`), which a non-volatile
@@ -138,6 +140,11 @@ impl Perms {
         for f in &other.funcs {
             if !self.funcs.contains(f) {
                 self.funcs.push(*f);
+            }
+        }
+        for f in &other.agg_funcs {
+            if !self.agg_funcs.contains(f) {
+                self.agg_funcs.push(*f);
             }
         }
         for (oid, mode) in &other.locks {
@@ -464,6 +471,38 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// Whether the call of `f` being bound is refused to who runs it: the current user, or the owner of the aggregate it
+    /// is a function of. Such a call is bound for what it is, but neither its function nor anything in the function's body
+    /// is run while the statement is planned, nor is the body put in place of the call (evaluate_function and
+    /// inline_function ask first); whatever evaluates the call asks again (`FnShow::refused`).
+    /// (Of functions called by the engine, an operator class's or a type's, nobody's rights are asked.)
+    pub(crate) fn refused(&mut self, f: &crate::catalog::Function) -> Option<Error> {
+        let user = self.agg_owner;
+        if self.unplanned || self.deparse || self.deps.is_some() || self.fmgr_call || user.is_none() && !self.perms.funcs.contains(&f.oid) {
+            return None;
+        }
+        may_not_run(f.oid, user, self.ctx)
+    }
+
+    /// `f`, a refused function's body being bound if `refused`: no user's function runs meanwhile.
+    pub(crate) fn unrun<T>(&mut self, refused: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = self.unrun;
+        self.unrun |= refused;
+        let r = f(self);
+        self.unrun = was;
+        r
+    }
+
+    /// EXECUTE on what aggregate `u` runs, asked of its owner (ExecInitAgg, initialize_peragg).
+    pub(crate) fn require_agg_functions(&mut self, u: &crate::catalog::Function) {
+        let Some(spec) = u.agg.as_deref() else { return };
+        for f in [spec.transfn, spec.finalfn, spec.mtransfn, spec.minvtransfn, spec.mfinalfn] {
+            if f != 0 && !self.perms.agg_funcs.contains(&(u.owner, f)) {
+                self.perms.agg_funcs.push((u.owner, f));
+            }
+        }
+    }
+
     /// `require_function` for the call being bound.
     pub(crate) fn require_call(&mut self, oid: u32) {
         if !self.perms.funcs.contains(&oid) {
@@ -780,47 +819,42 @@ pub(crate) fn check_privileges(perms: &Perms, cat: &crate::catalog::Catalog, ctx
             }
         }
     }
-    for f in &perms.funcs {
-        if cat.is_superuser(me) {
-            break;
+    let asked = perms.funcs.iter().map(|f| (me, f)).chain(perms.agg_funcs.iter().map(|(owner, f)| (*owner, f)));
+    for (user, f) in asked {
+        if cat.is_superuser(user) {
+            continue;
         }
-        let (held, _) = cat.obj_mask(ObjKind::Function, *f, me, db_owner());
+        let (held, _) = cat.obj_mask(ObjKind::Function, *f, user, db_owner());
         if held & acl::EXECUTE == 0 {
-            let (word, name) = match cat.functions.get(f) {
-                Some(f) => (
-                    if f.procedure {
-                        "procedure"
-                    } else if f.agg.is_some() {
-                        "aggregate"
-                    } else {
-                        "function"
-                    },
-                    f.name.clone(),
-                ),
-                None => (
-                    "function",
-                    crate::sql::func::registry()
-                        .funcs
-                        .values()
-                        .flatten()
-                        .find(|d| d.oid == *f)
-                        .map(|d| d.name.to_string())
-                        .or_else(|| {
-                            crate::catalog::system::builtin_proc_sigs()
-                                .iter()
-                                .find(|p| p.oid == *f)
-                                .map(|p| p.name.to_string())
-                        })
-                        .unwrap_or_else(|| f.to_string()),
-                ),
-            };
-            return Err(Error::new(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("permission denied for {word} {name}"),
-            ));
+            return Err(no_execute(*f, cat));
         }
     }
     Ok(())
+}
+
+/// "permission denied for function f".
+fn no_execute(oid: u32, cat: &crate::catalog::Catalog) -> Error {
+    let (word, name) = match cat.functions.get(&oid) {
+        Some(f) if f.procedure => ("procedure", f.name.clone()),
+        Some(f) if f.agg.is_some() => ("aggregate", f.name.clone()),
+        Some(f) => ("function", f.name.clone()),
+        None => {
+            let known = crate::sql::func::registry().funcs.values().flatten().find(|d| d.oid == oid).map(|d| d.name.to_string());
+            let sig = || crate::catalog::system::builtin_proc_sigs().iter().find(|p| p.oid == oid).map(|p| p.name.to_string());
+            ("function", known.or_else(sig).unwrap_or_else(|| oid.to_string()))
+        }
+    };
+    Error::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for {word} {name}"))
+}
+
+/// EXECUTE on the user's function `oid`, of `user` (None: the current one): the error without it.
+pub(crate) fn may_not_run(oid: u32, user: Option<u32>, ctx: &ExecCtx) -> Option<Error> {
+    let cat = ctx.catalog();
+    // (Everybody may, until a GRANT or REVOKE.)
+    cat.acl(ObjKind::Function, oid, 0)?;
+    let user = user.unwrap_or_else(|| ctx.sess.current_role(&cat));
+    let may = cat.is_superuser(user) || cat.obj_mask(ObjKind::Function, oid, user, ctx.sess.db_owner(&cat)).0 & acl::EXECUTE != 0;
+    (!may).then(|| no_execute(oid, &cat))
 }
 
 /// ExecCheckXactReadOnly: in a read-only transaction, a statement needing more than SELECT

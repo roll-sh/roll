@@ -1733,6 +1733,16 @@ impl Binder<'_, '_> {
     }
 
     fn bind_type_cast(&mut self, tc: &pb::TypeCast, origin: &mut (u32, i16)) -> Result<Expr> {
+        let r = self.bind_type_cast_in(tc, origin);
+        if self.user_fn_loc == Some(-1) {
+            // (exprLocation: the leftmost of the cast and what it casts.)
+            let arg = tc.arg.as_deref().map_or(-1, ast::location);
+            self.user_fn_loc = Some(if arg >= 0 { arg.min(tc.location) } else { tc.location });
+        }
+        r
+    }
+
+    fn bind_type_cast_in(&mut self, tc: &pb::TypeCast, origin: &mut (u32, i16)) -> Result<Expr> {
         let tn = tc.type_name.as_ref().unwrap();
         let (ty, domain) = self.named_type(tn)?;
         let arg = tc.arg.as_deref().unwrap();
@@ -1947,12 +1957,12 @@ impl Binder<'_, '_> {
         let Some(dc) = dc else {
             return Ok(out);
         };
-        // (Read by the array type's input function: domain_in asks for EXECUTE on what the checks call.)
-        if !self.bound_before {
-            super::perms::may_call(&called, self.ctx).map_err(|e| with_pos(e, loc))?;
-        }
         self.perms.funcs.extend(called);
-        dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
+        // (Read by the array type's input function: domain_in asks for EXECUTE on what the checks call. A literal of a
+        // stored text was read when that was made.)
+        if !(self.bound_before && dc.runs_functions()) {
+            dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
+        }
         Ok(Expr::CoerceToDomain(Box::new(out), dc))
     }
 
@@ -1967,14 +1977,22 @@ impl Binder<'_, '_> {
         };
         let (not_null, mut sqls) = self.cat.domain_constraints(&d);
         let mut checks = Vec::new();
+        let mut called = Vec::new();
         // (A check that calls a function with a parameter of the domain comes to itself, for ever when it is asked.)
         if self.open_domains.contains(&d.oid) && !std::mem::take(&mut sqls).is_empty() {
             checks.push((String::new(), crate::sql::expr::raising(crate::stack::depth_error(), DataType::Bool)));
         }
         self.open_domains.push(d.oid);
-        let bound: Result<Vec<_>> = sqls.into_iter().map(|(name, sql)| Ok((name, self.bind_def_at(super::place::Place::Domain(&d.base), &sql)?))).collect();
+        let bound: Result<Vec<_>> = sqls.into_iter().map(|(name, sql)| {
+            let (check, calls) = self.noting(|b| b.bind_def_at(super::place::Place::Domain(&d.base), &sql))?;
+            called.extend(calls);
+            Ok((name, check))
+        }).collect();
         self.open_domains.pop();
         checks.extend(bound?);
+        for f in &called {
+            self.require_function(*f);
+        }
         let shown =
             crate::sql::func::system::format_type_oid(d.oid, -1, &self.cat, self.names_path())
                 .unwrap_or_else(|| d.name.clone());
@@ -1992,6 +2010,7 @@ impl Binder<'_, '_> {
             array,
             not_null,
             checks,
+            calls: super::dml::calls(called),
             tag: false,
             base,
             fields: Vec::new(),
@@ -2040,6 +2059,7 @@ impl Binder<'_, '_> {
             array,
             not_null: false,
             checks: Vec::new(),
+            calls: None,
             tag: false,
             base: None,
             fields,
@@ -2060,7 +2080,9 @@ impl Binder<'_, '_> {
         Ok(match e {
             Expr::Const(v, t) if v.is_null() => Expr::Const(v, t),
             Expr::Const(v, t) if literal.is_some() && !self.unplanned => {
-                c.check(&v, self.ctx).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
+                if !(self.bound_before && c.runs_functions()) {
+                    c.check(&v, self.ctx).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
+                }
                 Expr::Const(v, t)
             }
             e => Expr::CoerceToDomain(Box::new(e), c),
@@ -2161,6 +2183,17 @@ impl Binder<'_, '_> {
     // ── operators ──
 
     fn bind_aexpr(&mut self, a: &pb::AExpr) -> Result<Expr> {
+        let before = self.user_fn_loc;
+        let r = self.bind_aexpr_in(a);
+        // (A user's operator, met before what its operands call: exprLocation, the leftmost of it and them.)
+        if self.user_fn_loc.is_some() && self.user_fn_loc == Some(a.location) {
+            let left = a.lexpr.as_deref().map_or(-1, ast::location);
+            self.user_fn_loc = before.or(Some(if left >= 0 { left } else { a.location }));
+        }
+        r
+    }
+
+    fn bind_aexpr_in(&mut self, a: &pb::AExpr) -> Result<Expr> {
         let kind = pb::AExprKind::try_from(a.kind).unwrap_or(pb::AExprKind::AexprOp);
         let opname = names(&a.name).last().cloned().unwrap_or_default();
         let loc = a.location;
@@ -2867,6 +2900,9 @@ impl Binder<'_, '_> {
         }
         // (An operator is a call of its function: EXECUTE is asked for, ExecInitFunc.)
         self.require_routine(o.func);
+        if self.cat.functions.contains_key(&o.func) {
+            self.user_fn_loc = Some(loc);
+        }
         if schema.is_none() && self.op_scope == super::OpScope::Path {
             self.note_oper_ref(loc, o.oid);
         }
@@ -2903,11 +2939,7 @@ impl Binder<'_, '_> {
             // An internal-language function runs the built-in, a C one its native code, shown
             // as the operator.
             if f.is_builtin() || (f.language == "c" && Self::native_def(&f).is_some() && !f.returns_set) {
-                let call = if f.language == "c" {
-                    self.native_call(&f, args, loc)?
-                } else {
-                    self.internal_call(&f, args, loc)?
-                };
+                let call = self.engine_call(&f, args, loc)?;
                 return Ok(match call {
                     Expr::Call(d, a, t) => Expr::Call(
                         Arc::new(FuncDef {
@@ -2934,6 +2966,7 @@ impl Binder<'_, '_> {
                         est: Default::default(),
                         oper: Some(display),
                         gates: Default::default(),
+                        refused: c.refused,
                     };
                     Expr::Subquery(Box::new(crate::sql::expr::Subquery { call: Some(Arc::new(shown)), ..(*sq).clone() }))
                 }
@@ -3018,6 +3051,7 @@ impl Binder<'_, '_> {
         }
         if let Expr::Call(def, args, ty) = &e
             && !self.deparse
+            && !self.unrun
             && def.volatility == 'i'
             && !def.is_srf()
             // (A constant under a COLLATE is one: eval_const_expressions makes the
@@ -7054,6 +7088,7 @@ impl Binder<'_, '_> {
         }
         if let Some(u) = user {
             self.require_function(u.oid);
+            self.require_agg_functions(&u);
             // (Transition and final functions that are a built-in aggregate's internal
             // ones run as that aggregate.)
             let (def, ua) = match self.internal_agg_impl(&u, &arg_types) {
@@ -7273,7 +7308,7 @@ impl Binder<'_, '_> {
                 .enumerate()
                 .map(|(i, t)| Expr::Col(i + 1, t.clone())),
         );
-        let (trans, trans_strict) = self.agg_support_call(spec.transfn, row, &stype, loc)?;
+        let (trans, trans_strict) = self.agg_support_call(u.owner, spec.transfn, row, &stype, loc)?;
         let (final_, final_strict) = if spec.finalfn != 0 {
             let mut row = vec![Expr::Col(0, stype.clone())];
             if spec.finalextra {
@@ -7283,7 +7318,7 @@ impl Binder<'_, '_> {
                         .map(|t| Expr::Const(Value::Null, t.clone())),
                 );
             }
-            let (e, s) = self.agg_support_call(spec.finalfn, row, ret, loc)?;
+            let (e, s) = self.agg_support_call(u.owner, spec.finalfn, row, ret, loc)?;
             (Some(e), s)
         } else {
             (None, false)
@@ -7306,8 +7341,8 @@ impl Binder<'_, '_> {
                     .map(|(i, t)| Expr::Col(i + 1, t.clone())),
             );
             let (trans, trans_strict) =
-                self.agg_support_call(spec.mtransfn, row.clone(), &mstype, loc)?;
-            let inverse = self.agg_support_call(spec.minvtransfn, row, &mstype, loc)?;
+                self.agg_support_call(u.owner, spec.mtransfn, row.clone(), &mstype, loc)?;
+            let inverse = self.agg_support_call(u.owner, spec.minvtransfn, row, &mstype, loc)?;
             let (final_, final_strict) = if spec.mfinalfn != 0 {
                 let mut row = vec![Expr::Col(0, mstype.clone())];
                 if spec.mfinalextra {
@@ -7317,7 +7352,7 @@ impl Binder<'_, '_> {
                             .map(|t| Expr::Const(Value::Null, t.clone())),
                     );
                 }
-                let (e, s) = self.agg_support_call(spec.mfinalfn, row, ret, loc)?;
+                let (e, s) = self.agg_support_call(u.owner, spec.mfinalfn, row, ret, loc)?;
                 (Some(e), s)
             } else {
                 (None, false)
@@ -7350,7 +7385,7 @@ impl Binder<'_, '_> {
         // travel serialized).
         let combine = if spec.combinefn != 0 && spec.transtype.oid() != 2281 {
             let row = vec![Expr::Col(0, stype.clone()), Expr::Col(1, stype.clone())];
-            self.agg_support_call(spec.combinefn, row, &stype, loc).ok()
+            self.agg_support_call(u.owner, spec.combinefn, row, &stype, loc).ok()
         } else {
             None
         };
@@ -7429,6 +7464,7 @@ impl Binder<'_, '_> {
     /// whether it is strict.
     fn agg_support_call(
         &mut self,
+        owner: u32,
         oid: u32,
         args: Vec<Expr>,
         ret: &DataType,
@@ -7447,7 +7483,10 @@ impl Binder<'_, '_> {
             for (a, (_, t)) in args.into_iter().zip(&f.args) {
                 coerced.push(self.coerce_implicit(a, t)?);
             }
-            return Ok((self.user_call(f, coerced, loc)?, strict));
+            self.agg_owner = Some(owner);
+            let call = self.user_call(f, coerced, loc);
+            self.agg_owner = None;
+            return Ok((call?, strict));
         }
         let def = func::def_by_oid(oid)
             .ok_or_else(|| crate::error::internal("aggregate support function"))?;
@@ -9184,7 +9223,9 @@ impl Binder<'_, '_> {
             self.call_collation(&args)?;
         }
         let at = self.sql_fn_at(fdef, &args, FnPlace::Run);
-        let (body, cols) = self.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args))?;
+        let refused = self.refused(fdef);
+        let bound = self.unrun(refused.is_some(), |b| b.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args)));
+        let (body, cols) = bound.map_err(|e| refused.unwrap_or(e))?;
         let body = self.sql_fn_plan(fdef, at, body, Some((crate::sql::plan::SqlFnPlace::Srf, &args)));
         let ncols = cols.len();
         let ty = match &fdef.ret {
@@ -9322,6 +9363,26 @@ impl Binder<'_, '_> {
             for e in w {
                 self.ctx.notice(e);
             }
+        }
+    }
+
+    /// A call of a function of the user's that the engine has code for: a C one, or a name of its own for a built-in. One
+    /// refused to the current user (`refused`) asks wherever it is evaluated, as a built-in that isn't everybody's does.
+    fn engine_call(&mut self, f: &Arc<crate::catalog::Function>, args: Vec<Expr>, loc: i32) -> Result<Expr> {
+        let refused = self.refused(f).is_some();
+        let call = self.unrun(refused, |b| match f.language == "c" {
+            true => b.native_call(f, args, loc),
+            false => b.internal_call(f, args, loc),
+        })?;
+        let Expr::Call(d, args, ty) = call else { return Ok(call) };
+        if !refused {
+            return Ok(Expr::Call(d, args, ty));
+        }
+        let e = Expr::Call(Arc::new(FuncDef { oid: f.oid, closed: true, ..(*d).clone() }), args, ty);
+        // (evaluate_function asks, of what a statement being planned says itself.)
+        match self.fold_err.is_some() && !self.bound_before && !self.defer_procs {
+            true => self.fold_call(e),
+            false => Ok(e),
         }
     }
 
@@ -9492,11 +9553,11 @@ impl Binder<'_, '_> {
         loc: i32,
     ) -> Result<Expr> {
         if fdef.language == "c" && !self.deparse {
-            return self.native_call(&fdef, coerced, loc);
+            return self.engine_call(&fdef, coerced, loc);
         }
         if fdef.is_builtin() && !self.deparse {
             // It runs the built-in, but plans show the function as called.
-            return Ok(match self.internal_call(&fdef, coerced, loc)? {
+            return Ok(match self.engine_call(&fdef, coerced, loc)? {
                 Expr::Call(d, a, t) if d.name != fdef.name => Expr::Call(
                     Arc::new(FuncDef {
                         name: func::intern(&fdef.name),
@@ -9518,6 +9579,8 @@ impl Binder<'_, '_> {
         if fdef.returns_set {
             return self.user_srf_call(&fdef, coerced, loc);
         }
+        let refused = self.refused(&fdef);
+        let agg_owner = self.agg_owner.take();
         let ret = fdef.ret.clone();
         let id = self.fresh_id();
         if fdef.language == "plpgsql" {
@@ -9534,6 +9597,8 @@ impl Binder<'_, '_> {
             return Ok(Expr::Const(Value::Null, ret));
         }
         let at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
+        let folds = at.is_some_and(|c| c.fold);
+        let at = if refused.is_some() { at.map(SqlFnCall::called) } else { at };
         let hidden_rtes = self.hidden_rtes;
         // (A body the planner runs (evaluate_function) is planned when it runs: the
         // PL/pgSQL calls in it run then, not as it is bound here.)
@@ -9541,7 +9606,7 @@ impl Binder<'_, '_> {
         let skip = self.skip_procs;
         self.skip_procs |= evaluated;
         let outside = std::mem::take(&mut self.mutable_default);
-        let bound = self.in_sql_fn(&fdef, at, |b| b.scalar_fn_body(&fdef, &coerced));
+        let bound = self.unrun(refused.is_some(), |b| b.in_sql_fn(&fdef, at, |b| b.scalar_fn_body(&fdef, &coerced)));
         let mutable_default = self.mutable_default;
         self.mutable_default |= outside;
         self.skip_procs = skip;
@@ -9554,7 +9619,8 @@ impl Binder<'_, '_> {
             Err(_) if self.unplanned && fdef.language == "sql" => {
                 return Ok(Expr::Call(func::display_def(&fdef), coerced, ret));
             }
-            Err(e) => return Err(e),
+            // (Its body isn't read before EXECUTE is asked for.)
+            Err(e) => return Err(refused.unwrap_or(e)),
         };
         // (inline_function: a function declared immutable whose body isn't stays a call, `immutable_unaccent` over
         // the stable unaccent say. It looks before a call in the body has its defaults: one that isn't immutable is
@@ -9628,6 +9694,7 @@ impl Binder<'_, '_> {
                 est: Default::default(),
                 oper: None,
                 gates: Default::default(),
+                refused: refused.as_ref().map(|_| agg_owner),
                 def: func::display_def(&fdef),
                 nargs,
                 cost: fdef.procost() as f64,
@@ -9649,6 +9716,18 @@ impl Binder<'_, '_> {
             tlist: self.binding_tlist(),
             joined: Joined::No,
         }));
+        if self.unrun {
+            return Ok(sub);
+        }
+        // (evaluate_function asks for EXECUTE. Not of what was bound before, a view's or a constraint's: that is asked
+        // for as the statement starts, or with the first row.)
+        if let Some(err) = refused {
+            let runs = matches!(&sub, Expr::Subquery(s) if folds && s.params.iter().all(Expr::is_const) || super::fold::proc_call(s).is_some());
+            if runs && !self.bound_before && !self.defer_procs && self.fold_err.is_some() && fdef.ret_domain.is_none() {
+                self.fold_failed(&sub, err)?;
+            }
+            return Ok(sub);
+        }
         // evaluate_function: an immutable call over constants is its value (a composite one
         // a constant of its type). (One that fails runs, and fails, when executed.)
         // (Only a call the planner runs, not one it inlines over the constants; and not of
@@ -10240,6 +10319,16 @@ pub(crate) struct SqlFnCall {
     /// What its errors while the body is analyzed say: the planner tries to inline a scalar
     /// call (analyzing the body) before it finds the body can't be inlined.
     analyze: SqlFnAt,
+}
+
+impl SqlFnCall {
+    /// The same call run as a call, neither inlined nor evaluated while planning.
+    pub(crate) fn called(self) -> SqlFnCall {
+        match self.at {
+            SqlFnAt::Startup => self,
+            _ => SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..self },
+        }
+    }
 }
 
 /// The frame of SQL function `f` doing `at`.
@@ -11499,6 +11588,7 @@ pub(crate) fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::exp
         array: dc.array,
         not_null: false,
         checks: Vec::new(),
+        calls: None,
         tag: true,
         base: None,
         fields: Vec::new(),

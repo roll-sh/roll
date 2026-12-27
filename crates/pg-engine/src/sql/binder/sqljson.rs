@@ -905,6 +905,10 @@ impl Binder<'_, '_> {
             f.on_empty.as_deref(),
             f.on_error.as_deref(),
         )?;
+        // (What the domain's constraints call is asked for as the statement starts: an ON ERROR has no say in it.)
+        if let Some(d) = domain {
+            self.domain_coerce(d)?;
+        }
         let mut names = Vec::new();
         let mut values = Vec::new();
         for p in &f.passing {
@@ -1375,6 +1379,9 @@ impl Binder<'_, '_> {
             }
             let (ty, domain) = self.named_type(c.type_name.as_ref().unwrap())?;
             self.depend_on_type(&ty, domain);
+            if let Some(d) = domain {
+                self.domain_coerce(d)?;
+            }
             let path = match c.pathspec.as_deref() {
                 Some(ps) => self.json_table_path(ps)?,
                 None => {

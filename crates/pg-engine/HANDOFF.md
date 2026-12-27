@@ -50661,9 +50661,20 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   and a domain (`note_column_calls`, in the statement's own rights); COPY a domain with its first value.
 - As whom: the current role, through a view too; DDL and maintenance the table's owner (index builds, ANALYZE), or whoever rewrites the table. ADD CHECK,
   ADD COLUMN, ATTACH, VALIDATE and a partial index ask before they look for a row, a domain's CHECK too. What only defines asks nothing.
-- Open: a CHECK, a domain's CHECK or a rule's condition over an SQL function whose body names a schema its maker can't use is refused as it is made; REVOKE
-  on information_schema and pg_catalog does nothing; a partition key's operator class outside pg_catalog and an identity's sequence are shown without
+- Open: a CHECK, a domain's CHECK or a rule's condition over an SQL function whose body names a schema its maker can't use is refused as it is made;
+  a partition key's operator class outside pg_catalog and an identity's sequence are shown without
   their schema; EXPLAIN shows "*TARGET*" for the relation under a view that has rules.
-- A user's operator or cast asks for EXECUTE on its function too, in every statement (`Binder::require_routine`). Open: a built-in function revoked under
-  its operator, and the equality DISTINCT and GROUP BY use, aren't asked for.
-Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`.
+- A user's operator or cast asks for EXECUTE on its function too, in every statement (`Binder::require_routine`).
+- A function the current user may not run (`Binder::refused`) is bound as a call: nothing evaluates or inlines it while the statement is planned, nor what its
+  body calls (`Binder::unrun`), and its node asks again when it is evaluated (`FnShow::refused`), so that a kept plan runs for who may. Whoever adds a place
+  that evaluates an expression while binding has to leave it alone where `unrun` is set, and whoever binds an expression to run it by itself has to call
+  `check_perms` first: that is when 18.6 asks.
+  A C function, or a built-in under a name of the user's, that is refused is `closed`: it asks wherever it is evaluated (`Binder::engine_call`).
+- A domain's constraints carry what they call (`DomainCoerce::calls`) and ask before the first value, wherever one is made: PL/pgSQL's variables, JSON, input
+  functions, a foreign key's action. An UPDATE looks at the domains of the columns it sets only. ALTER COLUMN TYPE asks whoever alters, before a row is read.
+- An aggregate's functions are asked of the aggregate's owner (`Perms::agg_funcs`).
+- Stricter than 18.6: what planning takes away (a branch that is never reached, a CTE nobody reads, an EXISTS' list, a strict call over NULL)
+  is asked for all the same; and a prepared statement somebody else ran first doesn't keep a function's value for who may not run it.
+- Open: a built-in function revoked under its operator, and the equality DISTINCT and GROUP BY use, aren't asked for; a SQL function that returns a composite of
+  one column gives that column where 18.6 uses a made cast to the composite.
+Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`.
