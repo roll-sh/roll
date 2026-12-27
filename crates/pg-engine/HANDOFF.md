@@ -42226,7 +42226,9 @@ default stays off.
 Goldens a365_view_writes, a365_view_columns, a365_view_defaults, a365_view_left_out, a365_view_shown. Open: a statement's RETURNING of some columns of a rule's list still plans the others (`RETURNING k`
 of `k, 1 / 0` fails, 18.6 doesn't look at it); COPY to a view runs an IMMUTABLE default's call before it refuses in 18.6; EXPLAIN of INSERT .. SELECT with a set-returning function or LIMIT
 shows no Subquery Scan on "*SELECT*" (tables too, older). INSERT through a view whose WHERE reads the view itself is refused (18.6 inserts); CREATE OR REPLACE VIEW v AS SELECT NULL::v is
-accepted (18.6 refuses). Also: a system column in a view a write goes through: `ctid` in its WHERE is 42703, as an output it is NULL (18.6: the value).
+accepted (18.6 refuses). MERGE .. INSERT through two views, with DEFAULT for a
+column that has none at the first and another one over the same column that has one at the second, is refused as two assignments (18.6 drops the DEFAULT). The owner of a rule isn't asked for SELECT on the rule's own table
+(18.6 refuses the write once a table's owner has revoked his own rights). CREATE DOMAIN .. DEFAULT f() runs an IMMUTABLE f over constants (18.6 doesn't). Also: a system column in a view a write goes through: `ctid` in its WHERE is 42703, as an output it is NULL (18.6: the value).
 
 ## What a view's query reads is asked for when something is written through it (agent 365, cand/a365-34, 2026-12-25)
 
