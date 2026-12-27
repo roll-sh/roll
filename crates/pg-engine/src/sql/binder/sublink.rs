@@ -6,7 +6,7 @@
 
 use super::optimize::{conjuncts, width};
 use crate::catalog::Catalog;
-use crate::sql::expr::{Expr, Subquery, SubqueryKind};
+use crate::sql::expr::{Expr, Joined, Subquery, SubqueryKind};
 use crate::sql::plan::{Access, JoinKind, Plan, ScanPlan};
 use crate::types::Value;
 use std::sync::Arc;
@@ -54,7 +54,7 @@ pub(super) fn pull_up(
             },
             _ => return false,
         };
-        if sub.held {
+        if sub.joined == Joined::No {
             return false;
         }
         match sub.kind {
@@ -129,7 +129,7 @@ fn pull_up_parts(
         };
         let w = width(&plan);
         let joined = match sub.kind {
-            _ if sub.held => None,
+            _ if sub.joined == Joined::No => None,
             SubqueryKind::Exists => exists_join(cat, &plan, sub, anti, bound),
             SubqueryKind::Any if !anti => any_join(cat, &plan, sub, unplanned),
             _ => None,
@@ -1641,7 +1641,7 @@ fn any_join(cat: &Catalog, plan: &Plan, sub: &Subquery, unplanned: &Unplanned) -
     }
     // A correlated sub-select that isn't a simple one (an aggregate's): convert_ANY_sublink_to_join
     // makes it a LATERAL subquery ("ANY_subquery") the join reads.
-    if let Some(j) = any_join_lateral(cat, plan, sub) {
+    if let Some(j) = any_join_lateral(cat, plan, sub, false) {
         return Some(j);
     }
     // The select list (through the binder's casting projection) over one table scan.
@@ -1779,7 +1779,9 @@ fn any_join(cat: &Catalog, plan: &Plan, sub: &Subquery, unplanned: &Unplanned) -
             };
             (Vec::new(), rhs, types, false)
         }
-        None => return None,
+        // (Any other that PostgreSQL leaves a subquery of the query, LATERAL as it reads this level: with an outer, semi or anti join that does, an
+        // ORDER BY, HAVING, a WITH.)
+        None => return any_join_lateral(cat, plan, sub, true),
     };
     if scan_limited {
         return None;
@@ -2010,23 +2012,12 @@ fn any_join_srf(cat: &Catalog, plan: &Plan, sub: &Subquery) -> Option<Plan> {
     Some(super::optimize::join(cat, JoinKind::Semi, plan.clone(), rhs, and_all(cond), Vec::new(), nleft, n))
 }
 
-/// Whether an outer, semi or anti join of a sub-select's join tree reads the query it is in, itself or below it: the sub-select isn't
-/// merged into the query then (jointree_contains_lateral_outer_refs), but a LATERAL subquery of it.
-pub(crate) fn outer_join_reads(p: &Plan) -> bool {
-    match p {
-        Plan::Filter { input, .. } | Plan::Project { input, .. } => outer_join_reads(input),
-        Plan::Join { kind: JoinKind::Inner, left, right, .. } => outer_join_reads(left) || outer_join_reads(right),
-        // (A semi join's inner side made unique, once its level is planned.)
-        Plan::Join { .. } | Plan::Distinct { .. } => crate::exec::reads_enclosing(p, 0),
-        _ => false,
-    }
-}
-
 /// `any_join` for a correlated sub-select planned as a query level of its own (an
 /// aggregation, or the MIN / MAX InitPlan planning made of one): the join's right side is
-/// that subquery, LATERAL, its outer references the join's values. At most one row (no
+/// that subquery, LATERAL, its outer references the join's values. `copy`: whatever is in it, if PostgreSQL leaves it one
+/// (`Joined::Copy`). At most one row (no
 /// grouping): an inner join, as reduce_unique_semijoins makes it.
-fn any_join_lateral(cat: &Catalog, plan: &Plan, sub: &Subquery) -> Option<Plan> {
+fn any_join_lateral(cat: &Catalog, plan: &Plan, sub: &Subquery, copy: bool) -> Option<Plan> {
     if sub.params.is_empty() || sub.test_op.is_some() {
         return None;
     }
@@ -2051,6 +2042,7 @@ fn any_join_lateral(cat: &Catalog, plan: &Plan, sub: &Subquery) -> Option<Plan> 
         Plan::Scan(s) => s.limit.is_some(),
         _ => false,
     };
+    let whole = whole || copy && sub.joined == Joined::Copy;
     if !whole && !matches!(p, Plan::Agg { .. }) && !(minmax && matches!(p, Plan::One)) {
         return None;
     }

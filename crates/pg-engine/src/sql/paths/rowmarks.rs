@@ -80,9 +80,21 @@ enum Adds {
     Rows,
 }
 
+/// A UNION ALL, in FROM or of an IN: PostgreSQL merges its arms into the query without a mark (pull_up_simple_union_all), and a recheck
+/// reads them again whole.
+fn union_all(p: &Plan) -> bool {
+    match p {
+        Plan::Append { inh: None, pw: None, .. } => true,
+        Plan::SetOp { kind, all, .. } => *all && *kind == crate::sql::plan::SetOpKind::Union,
+        Plan::Barrier { input, secure: false, .. } | Plan::Project { input, .. } => union_all(input),
+        _ => false,
+    }
+}
+
 /// Whether `p` is a source of no table's rows to a level `key` goes through with `adds`: it isn't looked into.
 fn opaque(p: &Plan, adds: Adds) -> bool {
     match p {
+        p if adds == Adds::Rows && union_all(p) => false,
         Plan::Values { .. }
         | Plan::FunctionScan { .. }
         | Plan::PlCall { .. }
@@ -482,6 +494,7 @@ fn copied_up(input: &Arc<Plan>) -> Option<(Arc<Plan>, Copies)> {
 pub fn pinned(plan: &Plan, copies: &Copies, row: &[crate::types::Value]) -> Plan {
     fn go(p: &Plan, adds: Adds, copies: &mut std::slice::Iter<'_, RowCopy>, row: &[crate::types::Value]) -> Plan {
         match p {
+            p if adds == Adds::Rows && union_all(p) => p.clone(),
             p if opaque(p, adds) => {
                 let ncols = crate::sql::binder::plan_width(p);
                 let Some(c) = (ncols > 0).then(|| copies.next()).flatten() else { return p.clone() };
@@ -691,6 +704,7 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
             (p, map, vec![key])
         }
         Plan::One | Plan::Empty { .. } => (p.clone(), ident(w), Vec::new()),
+        p if adds == Adds::Rows && union_all(p) => (p.clone(), ident(w), Vec::new()),
         // Sources of no table's rows (a subquery planned apart, a function, VALUES, a CTE): nothing to lock or
         // re-read; their rows as they were joined, to recheck a locked row beside.
         p if opaque(p, adds) => {
@@ -896,8 +910,10 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
             nright,
             meta,
         } => {
-            // (The row a semi join finds has a mark as well.)
-            let found = adds == Adds::Rows && *kind == JoinKind::Semi;
+            // (The row a semi join finds has a mark as well. One that compares nothing with its other side, an EXISTS that reads the
+            // statement's row alone, is a sub-plan in PostgreSQL: asked again.)
+            let tied = cond.is_some() || hash.is_some() || !params.is_empty();
+            let found = adds == Adds::Rows && *kind == JoinKind::Semi && tied;
             let semi = matches!(kind, JoinKind::Semi | JoinKind::Anti) && !found;
             let (l, lmap, lkeys) = key(left, adds)?;
             // (A semi / anti join returns no row of its inner side.)

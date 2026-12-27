@@ -69,9 +69,25 @@ pub struct Subquery {
     /// ORDER BY, DISTINCT ON, window clauses; an UPDATE's SET, RETURNING), which
     /// subquery_planner preprocesses before everything else of its level.
     pub tlist: bool,
-    /// An EXISTS or ANY written under OR, NOT (but NOT EXISTS) or a comparison with true: pull_up_sublinks doesn't look there, and makes
-    /// no join of it when folding the condition has brought it to the top (`x IN (..) OR false`, `NOT (x NOT IN (..))`).
-    pub held: bool,
+    /// What PostgreSQL makes of an EXISTS or ANY, from the query as written (`Binder::joined`).
+    pub joined: Joined,
+}
+
+/// What pull_up_sublinks and pull_up_subqueries make of an EXISTS or ANY sub-select. Decided as it is bound, by where and how it is written: the
+/// bound plan has conditions pushed below joins, constants folded and joins made that they never see. The pull-up here and the
+/// recheck after a lock wait (`exec::epq`) both go by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Joined {
+    /// No join: a sub-plan, asked again for a new version of the row. One under OR, NOT (but NOT EXISTS), CASE, a function's argument .. , also when
+    /// folding brings it to the top of the condition; an EXISTS whose FROM reads the row; and any that isn't a condition's.
+    #[default]
+    No,
+    /// Its tables and conditions are the statement's own.
+    Merged,
+    /// A subquery of the statement, which has a row of it alone (ROW_MARK_COPY): what is in it isn't asked again.
+    Copy,
+    /// A UNION ALL: its arms' tables are the statement's, without a mark: read again whole.
+    Union,
 }
 
 /// A call of a user-defined function run as a subquery (`Subquery::func`), as the planner

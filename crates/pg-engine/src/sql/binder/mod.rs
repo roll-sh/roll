@@ -27,7 +27,6 @@ pub(crate) mod rules;
 mod select;
 mod sqljson;
 mod sublink;
-pub(crate) use sublink::outer_join_reads;
 mod xml;
 mod xmltable;
 pub(crate) use select::{figure_colname, figure_index_colname, grouping_sets_subquery};
@@ -45,12 +44,13 @@ pub use types::{
 use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
-use crate::sql::expr::Expr;
+use crate::sql::expr::{Expr, Joined};
 use crate::sql::plan::{AggCall, OutCol, Plan, SrfCall, WindowCall};
 use crate::types::DataType;
 use crate::types::Value;
 use crate::types::cast::{CastContext, cast_context, cast_value, common_type};
 use crate::types::text::parse_value_ex;
+use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -720,6 +720,53 @@ pub(crate) struct Level {
     pub sublinks: Vec<(usize, usize, u32, bool)>,
     /// The level's range table once its subqueries are pulled up.
     pub rt_flat: u32,
+    /// References to a column of the query right around it, in all and in JOIN ... ON.
+    pub reads: u32,
+    pub on_reads: u32,
+    pub written: Written,
+}
+
+/// What pull_up_sublinks and pull_up_subqueries ask of a sub-select's query that its plan no longer tells.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Written {
+    /// Its FROM clause reads the query around: a condition of a JOIN, a LATERAL sub-select, a function's argument.
+    from_reads: bool,
+    /// An outer, semi or anti join in it does, in its condition or in one below it (jointree_contains_lateral_outer_refs): not
+    /// a WHERE clause above the join.
+    join_reads: bool,
+    /// It has aggregates, windows or set-returning calls in its list.
+    shaped: bool,
+}
+
+impl Written {
+    /// convert_EXISTS_sublink_to_join: simplify_EXISTS_query's shape, no WITH, and nothing but the WHERE clause reads the query around.
+    fn exists(self, n: Option<&pb::Node>) -> Joined {
+        let with = matches!(n.and_then(ast::inner), Some(NodeEnum::SelectStmt(q)) if q.with_clause.is_some());
+        if fold::exists_query(n) && !with && !self.from_reads && !self.shaped { Joined::Merged } else { Joined::No }
+    }
+
+    /// convert_ANY_sublink_to_join makes a subquery of it, always; is_simple_subquery and is_simple_union_all say whether that is pulled
+    /// up. `volatile`: its select list is.
+    fn any(self, n: Option<&pb::Node>, volatile: bool) -> Joined {
+        fn union_all(q: &pb::SelectStmt) -> bool {
+            match pb::SetOperation::try_from(q.op) {
+                Ok(pb::SetOperation::SetopUnion) => {
+                    q.all && plain(q) && [&q.larg, &q.rarg].into_iter().all(|a| a.as_deref().is_some_and(|a| a.op == pb::SetOperation::SetopNone as i32 || union_all(a)))
+                }
+                _ => false,
+            }
+        }
+        fn plain(q: &pb::SelectStmt) -> bool {
+            q.with_clause.is_none() && q.sort_clause.is_empty() && q.limit_offset.is_none() && q.limit_count.is_none() && q.locking_clause.is_empty()
+        }
+        let Some(NodeEnum::SelectStmt(q)) = n.and_then(ast::inner) else { return Joined::Copy };
+        if union_all(q) {
+            return Joined::Union;
+        }
+        let set = !matches!(pb::SetOperation::try_from(q.op), Ok(pb::SetOperation::SetopNone | pb::SetOperation::Undefined));
+        let one = !set && plain(q) && q.distinct_clause.is_empty() && q.group_clause.is_empty() && q.having_clause.is_none();
+        if one && !self.shaped && !self.join_reads && !volatile { Joined::Merged } else { Joined::Copy }
+    }
 }
 
 /// `plpgsql.variable_conflict` / `#variable_conflict`.
@@ -760,6 +807,9 @@ impl Level {
             pullups: Vec::new(),
             sublinks: Vec::new(),
             rt_flat: 0,
+            reads: 0,
+            on_reads: 0,
+            written: Written::default(),
         }
     }
 
@@ -1122,6 +1172,10 @@ pub struct Binder<'b, 'a> {
     pub(crate) cur_rtindex: u32,
     /// The flattened range table length of the last query level bound (`Level::rt_flat`).
     pub(crate) last_rt_flat: u32,
+    /// `Level::written` of that level.
+    pub(crate) last_written: Written,
+    /// The expression bound next is a WHERE or JOIN ... ON condition by itself, or an arm of one's ANDs, as written.
+    pub(crate) qual_root: bool,
     /// The EXISTS sub-selects of `SelectState::as_written` levels still to be stripped, by id.
     pub(crate) late_exists: Vec<usize>,
 }
@@ -1265,6 +1319,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             next_id: 1,
             cur_rtindex: 0,
             last_rt_flat: 0,
+            last_written: Written::default(),
+            qual_root: false,
             late_exists: Vec::new(),
         }
     }
@@ -1423,7 +1479,9 @@ impl<'b, 'a> Binder<'b, 'a> {
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         let prev = std::mem::replace(&mut self.level().clause, clause);
+        self.qual_root = matches!(clause, Clause::Where | Clause::JoinOn);
         let r = f(self);
+        self.qual_root = false;
         self.level().clause = prev;
         r
     }
@@ -1441,6 +1499,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         self.defer_fold = defer;
         let lvl = self.levels.pop().unwrap();
         self.last_rt_flat = lvl.rt_flat.max(lvl.rt_len);
+        self.last_written = lvl.written;
         if let Some(parent) = self.levels.last_mut()
             && matches!(parent.clause, Clause::Select | Clause::Having | Clause::OrderBy | Clause::DistinctOn)
             && !parent.st.in_agg
@@ -1471,6 +1530,9 @@ impl<'b, 'a> Binder<'b, 'a> {
             r.push(from);
         }
         let cur = self.levels.len() - 1;
+        if from < cur && !e.columns().is_empty() {
+            self.levels[from + 1].reads += 1;
+        }
         for l in from + 1..=cur {
             let ty = e.ty();
             let params = &mut self.levels[l].params;

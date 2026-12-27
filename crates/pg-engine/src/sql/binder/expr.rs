@@ -5,7 +5,7 @@ use super::ast::{self, inner, inner_box, names, sval, with_pos};
 use super::{Binder, Clause, ScopeRel};
 use crate::error::{Error, Result, SqlFnAt, code};
 use crate::exec::agg::agg_registry;
-use crate::sql::expr::{BoolTest, Expr, Subquery, SubqueryKind, eval};
+use crate::sql::expr::{BoolTest, Expr, Joined, Subquery, SubqueryKind, eval};
 use crate::sql::func::{
     self, FuncDef, Resolved, resolve_binop, resolve_function, resolve_prefix, select_candidate,
 };
@@ -138,15 +138,21 @@ impl Binder<'_, '_> {
         let Some(e) = inner(n) else {
             return Err(crate::error::internal("empty expression node"));
         };
+        // (Only AND, NOT over an EXISTS and the sub-select itself pass it on.)
+        let root = std::mem::take(&mut self.qual_root);
         match e {
             NodeEnum::ColumnRef(c) => self.bind_column_ref(c, origin),
             // (`ast::bound_expr`.)
             NodeEnum::RelabelType(r) if let Some(n) = r.arg.as_deref() => self.as_bound(|b| b.bind_expr_with_origin(n, origin)),
             NodeEnum::ParamRef(p) => self.bind_param(p.number, p.location),
             NodeEnum::AConst(c) => Ok(self.bind_const(c)?),
-            NodeEnum::TypeCast(tc) => self.bind_type_cast(tc, origin),
+            NodeEnum::TypeCast(tc) => {
+                // (A boolean cast to boolean is that value: coerce_type makes no node of it.)
+                self.qual_root = root && tc.type_name.as_ref().is_some_and(|t| t.array_bounds.is_empty() && !t.setof && matches!(&names(&t.names)[..], [n] | [_, n] if n == "bool"));
+                self.bind_type_cast(tc, origin)
+            }
             NodeEnum::AExpr(a) => self.bind_aexpr(a),
-            NodeEnum::BoolExpr(b) => self.bind_bool_expr(b),
+            NodeEnum::BoolExpr(b) => self.bind_bool_expr(b, root),
             NodeEnum::NullTest(t) => {
                 self.whole_var_ref = false;
                 let arg = self.bind_expr(t.arg.as_deref().unwrap())?;
@@ -229,7 +235,10 @@ impl Binder<'_, '_> {
                 }
                 Ok(Expr::BoolTest(Box::new(arg), k))
             }
-            NodeEnum::SubLink(s) => self.bind_sublink(s),
+            NodeEnum::SubLink(s) => {
+                self.qual_root = root;
+                self.bind_sublink(s)
+            }
             NodeEnum::CaseExpr(c) => self.no_srfs_in("CASE", |b| b.bind_case(c)),
             NodeEnum::CoalesceExpr(c) => {
                 let args = self.no_srfs_in("COALESCE", |b| {
@@ -3630,7 +3639,8 @@ impl Binder<'_, '_> {
         })
     }
 
-    fn bind_bool_expr(&mut self, b: &pb::BoolExpr) -> Result<Expr> {
+    /// `root`: it is a condition by itself (`Binder::qual_root`).
+    fn bind_bool_expr(&mut self, b: &pb::BoolExpr, root: bool) -> Result<Expr> {
         let op = pb::BoolExprType::try_from(b.boolop).unwrap_or(pb::BoolExprType::AndExpr);
         let what = match op {
             pb::BoolExprType::AndExpr => "AND",
@@ -3639,6 +3649,14 @@ impl Binder<'_, '_> {
         };
         let mut args = Vec::with_capacity(b.args.len());
         for a in &b.args {
+            self.qual_root = root
+                && match op {
+                    pb::BoolExprType::AndExpr => true,
+                    pb::BoolExprType::NotExpr => {
+                        matches!(inner(a), Some(NodeEnum::SubLink(s)) if s.sub_link_type == pb::SubLinkType::ExistsSublink as i32)
+                    }
+                    _ => false,
+                };
             let e = self.bind_expr(a)?;
             args.push(self.coerce_bool_at(e, what, a)?);
         }
@@ -3668,15 +3686,9 @@ impl Binder<'_, '_> {
         }
         Ok(match op {
             pb::BoolExprType::AndExpr => self.simplify_bool(true, args),
-            pb::BoolExprType::OrExpr => {
-                args.iter_mut().for_each(hold);
-                self.simplify_bool(false, args)
-            }
+            pb::BoolExprType::OrExpr => self.simplify_bool(false, args),
             _ => {
-                let mut a = args.pop().unwrap();
-                if !matches!(&a, Expr::Subquery(s) if s.kind == SubqueryKind::Exists) {
-                    hold(&mut a);
-                }
+                let a = args.pop().unwrap();
                 match a {
                     Expr::Const(Value::Bool(v), t) => Expr::Const(Value::Bool(!v), t),
                     a => Expr::Not(Box::new(a)),
@@ -3956,8 +3968,7 @@ impl Binder<'_, '_> {
                     }
                     _ => return Expr::Call(def, args, ty),
                 };
-                let mut x = self.simplify_qual(x);
-                hold(&mut x);
+                let x = self.simplify_qual(x);
                 if b == (def.name == "=") {
                     x
                 } else {
@@ -4854,7 +4865,7 @@ impl Binder<'_, '_> {
                 names: Default::default(),
                 qual: self.binding_qual(),
                 tlist: self.binding_tlist(),
-                held: false,
+                joined: Joined::No,
             }));
             let rs = if one {
                 vec![sq]
@@ -4884,7 +4895,7 @@ impl Binder<'_, '_> {
             names: Default::default(),
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
-            held: false,
+            joined: Joined::No,
         })))
     }
 
@@ -4900,6 +4911,7 @@ impl Binder<'_, '_> {
             let own = pb::SubLink { location: -1, ..s.clone() };
             return self.as_view_text(role, |b| b.bind_sublink_in(&own, row));
         }
+        let root = std::mem::take(&mut self.qual_root);
         let kind = T::try_from(s.sub_link_type).unwrap_or(T::ExprSublink);
         let loc = s.location;
         // transformSubLink: expression kinds where a subquery can't appear.
@@ -4954,6 +4966,7 @@ impl Binder<'_, '_> {
         let rt_lo = self.fresh_id();
         let r = self.bind_subquery(s.subselect.as_deref().unwrap());
         let rt_up = (rt_lo, self.fresh_id(), self.last_rt_flat, kind == T::ExistsSublink);
+        let written = self.last_written;
         self.level().sublinks.push(rt_up);
         let deferred = std::mem::take(&mut self.deferred);
         (self.defer_level, self.deferred) = saved_defer;
@@ -4991,6 +5004,15 @@ impl Binder<'_, '_> {
         } else {
             (plan, params)
         };
+        let joined = match kind {
+            _ if !root => Joined::No,
+            T::ExistsSublink => written.exists(s.subselect.as_deref()),
+            T::AnySublink => {
+                let volatile = matches!(&**unplanned.as_ref().unwrap_or(&plan), Plan::Project { exprs, .. } if exprs.iter().any(crate::sql::paths::expr_volatile_deep));
+                written.any(s.subselect.as_deref(), volatile)
+            }
+            _ => Joined::No,
+        };
         if let Some((op, l, oploc)) = row {
             return self.rowcompare_sublink(id, op, l, oploc, plan, cols, params);
         }
@@ -5010,7 +5032,7 @@ impl Binder<'_, '_> {
                 names: Default::default(),
                 qual: self.binding_qual(),
                 tlist: self.binding_tlist(),
-                held: false,
+                joined,
             }))),
             T::ExprSublink => {
                 if cols.len() != 1 {
@@ -5049,7 +5071,7 @@ impl Binder<'_, '_> {
                     names: Default::default(),
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
-                    held: false,
+                    joined: Joined::No,
                 })))
             }
             T::ArraySublink => {
@@ -5092,7 +5114,7 @@ impl Binder<'_, '_> {
                     names: Default::default(),
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
-                    held: false,
+                    joined: Joined::No,
                 })))
             }
             T::AnySublink | T::AllSublink => {
@@ -5157,7 +5179,7 @@ impl Binder<'_, '_> {
                             names: Default::default(),
                             qual: self.binding_qual(),
                             tlist: self.binding_tlist(),
-                            held: false,
+                            joined,
                         })));
                     }
                 }
@@ -5204,7 +5226,7 @@ impl Binder<'_, '_> {
                     names: Arc::new(cols.iter().map(|c| c.name.clone()).collect()),
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
-                    held: false,
+                    joined,
                 })))
             }
             _ => Err(crate::error::unsupported("this kind of subquery")),
@@ -8950,7 +8972,7 @@ impl Binder<'_, '_> {
             names: Default::default(),
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
-            held: false,
+            joined: Joined::No,
         }));
         // evaluate_function: an immutable call over constants is its value (a composite one
         // a constant of its type). (One that fails runs, and fails, when executed.)
@@ -10815,14 +10837,4 @@ fn pushed_to(e: &Expr, x: u32) -> bool {
         i @ Expr::Array(..) => pushed_to(i, x),
         _ => false,
     }))
-}
-
-/// Marks the EXISTS and ANY sub-selects among the conditions of `e` (`Subquery::held`).
-fn hold(e: &mut Expr) {
-    match e {
-        Expr::And(xs) | Expr::Or(xs) => xs.iter_mut().for_each(hold),
-        Expr::Not(x) => hold(x),
-        Expr::Subquery(s) if matches!(s.kind, SubqueryKind::Exists | SubqueryKind::Any) => s.held = true,
-        _ => {}
-    }
 }

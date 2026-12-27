@@ -8708,7 +8708,7 @@ impl Planner<'_, '_> {
                     names: Default::default(),
                     qual: false,
                     tlist: false,
-                    held: false,
+                    joined: Default::default(),
                 }))
             })
             .collect();

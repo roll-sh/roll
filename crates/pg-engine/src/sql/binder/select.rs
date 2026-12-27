@@ -7,7 +7,7 @@ use super::{Binder, Clause, CteDef, Scope, ScopeCol, ScopeRel, derived_rel, tabl
 use crate::catalog::Relation;
 use crate::catalog::system::SysTable;
 use crate::error::{Error, Result, code};
-use crate::sql::expr::Expr;
+use crate::sql::expr::{Expr, Joined, SubqueryKind};
 use crate::sql::func::FuncDef;
 use crate::sql::plan::{
     CallRow, JoinKind, OutCol, Plan, RowMark, ScanPlan, SetOpKind, SortKey, SrfCall, Wait, WinFunc, WindowCall,
@@ -1985,6 +1985,8 @@ impl Binder<'_, '_> {
         let from = self.bind_from(&s.from_clause, locking.as_ref());
         self.from_stmt = saved_from;
         let mut plan = from?;
+        let lv = self.level();
+        lv.written.from_reads |= lv.reads > 0;
 
         // Grouping sets null the columns a set leaves out: virtual generated columns that
         // wouldn't go NULL with them are computed below (their PlaceHolderVars).
@@ -2019,6 +2021,8 @@ impl Binder<'_, '_> {
                 }
             };
             let pred = self.simplify_where(pred);
+            let below = self.level().on_reads > 0;
+            self.note_joins_read(&pred, below);
             optimize::mark_gates(&pred);
             let (src, parts) = if self.deparse {
                 (Vec::new(), Vec::new())
@@ -2316,6 +2320,7 @@ impl Binder<'_, '_> {
             ));
         }
         let has_aggs = !st.aggs.is_empty() || grouped || having.is_some();
+        self.level().written.shaped |= !st.aggs.is_empty() || !st.windows.is_empty() || !st.srfs.is_empty();
         // CheckSelectLocking, in its order; LCS_asString of the first locking clause. (Parse
         // analysis checks a FROM subquery a lock is pushed into; in a view's query the
         // rewriter marks only relations and subqueries, and the planner checks a level with
@@ -4828,6 +4833,7 @@ impl Binder<'_, '_> {
         self.back_in_statement(saved_reach);
         if let Some(l) = self.levels.pop() {
             self.last_rt_flat = l.rt_flat.max(l.rt_len);
+            self.last_written = l.written;
         }
         r
     }
@@ -6671,6 +6677,7 @@ impl Binder<'_, '_> {
         // (which pass them on from the parameters of the join the item is the right side
         // of).
         let saved = std::mem::take(&mut self.level().scope);
+        let on_reads = self.level().on_reads;
         let r = (|| -> Result<(Plan, Scope, Vec<Expr>)> {
             self.level().scope = saved.clone();
             // The sides `ON false` / `ON NULL` keeps from being read (`Binder::unscanned`):
@@ -6976,14 +6983,19 @@ impl Binder<'_, '_> {
                         self.unreachable.push(r);
                     }
                 }
+                let reads = self.level().reads;
                 let r = self.in_clause(Clause::JoinOn, |b| b.bind_expr(q));
                 self.unreachable.truncate(n0);
+                let lv = self.level();
+                lv.on_reads += lv.reads - reads;
                 self.level().scope = inner_saved;
                 let e = r?;
                 let e = self.coerce_bool_at(e, "JOIN/ON", q)?;
                 // (ON NULL alone stays NULL: the join's qual, not a relation's to prove
                 // empty.)
                 let e = self.simplify_where(e);
+                let below = self.level().on_reads > on_reads;
+                self.note_joins_read(&e, below);
                 let e = match (&e, j.quals.as_deref().and_then(inner)) {
                     (Expr::Const(Value::Bool(false), _), Some(NodeEnum::AConst(c))) if c.isnull => {
                         Expr::Const(Value::Null, DataType::Bool)
@@ -7210,8 +7222,35 @@ impl Binder<'_, '_> {
             }
             Ok((plan, scope, lparams))
         })();
-        self.level().scope = saved;
+        let lv = self.level();
+        lv.scope = saved;
+        lv.written.join_reads |= kind != JoinKind::Inner && lv.on_reads > on_reads;
         r
+    }
+
+    /// Condition `pred`, a WHERE clause or an inner join's ON: when pull_up_sublinks makes a semi or anti join of an EXISTS or ANY in it, that
+    /// join is put over all there was, the rest of the condition and the FROM clause's (`below`: whether that reads the query around)
+    /// with it, and any of it that reads the query around is below an outer join (`Written::join_reads`).
+    fn note_joins_read(&mut self, pred: &Expr, below: bool) {
+        let mut parts = Vec::new();
+        optimize::conjuncts(pred.clone(), &mut parts);
+        let lv = self.level();
+        let around = |e: &Expr| {
+            let mut found = false;
+            e.walk(&mut |x| found |= matches!(x, Expr::Outer(1, i, _) if lv.params.get(*i).is_some_and(|p| !p.columns().is_empty())));
+            found
+        };
+        let joined = |q: &Expr| match q {
+            Expr::Subquery(s) => crate::exec::epq::joins(s),
+            Expr::Not(x) => matches!(&**x, Expr::Subquery(s) if s.kind == SubqueryKind::Exists && crate::exec::epq::joins(s)),
+            _ => false,
+        };
+        // (Of an ANY that stays a subquery only its test is a condition.)
+        let reads = |q: &Expr| match q {
+            Expr::Subquery(s) if joined(q) && s.joined != Joined::Merged => s.left.iter().any(around),
+            q => around(q),
+        };
+        lv.written.join_reads |= parts.iter().any(joined) && (below || parts.iter().any(reads));
     }
 }
 
