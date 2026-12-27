@@ -1206,3 +1206,58 @@ async fn large_rows_are_inserted_from_a_query() {
     assert_eq!(c.run("SELECT COUNT(*), SUM(LENGTH(b)) FROM t").await, "100|100000000");
 }
 
+/// Somebody changes an indexed column of a row after a transaction's snapshot, and the transaction another one of
+/// it: it has the row as it is now, by every index, and no row twice.
+#[tokio::test]
+async fn a_row_changed_by_two_is_found_by_every_index() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, v INT, x INT, KEY v (v), UNIQUE KEY vx (id, v), KEY x (x))").await;
+    let mine = ["UPDATE t SET x = 9 WHERE id = 1", "UPDATE t SET x = x + 5", "INSERT INTO t VALUES (1, 0, 0) ON DUPLICATE KEY UPDATE x = 9", "UPDATE t SET x = 9 WHERE id = 1; UPDATE t SET x = 8 WHERE id = 1", "UPDATE t SET v = v + 1, x = 9 WHERE id = 1"];
+    for theirs in ["UPDATE t SET v = 2 WHERE id = 1", "UPDATE t SET v = v + 1", "DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (1, 3, 1)", "UPDATE t SET v = 2 WHERE id = 1; UPDATE t SET v = 1 WHERE id = 1", "INSERT INTO t VALUES (3, 7, 7)", "DELETE FROM t WHERE id = 2"] {
+        for mine in mine {
+            b.run("DELETE FROM t; INSERT INTO t VALUES (1, 1, 1), (2, 5, 5)").await;
+            a.run("BEGIN; SELECT * FROM t").await;
+            b.run(theirs).await;
+            a.run(mine).await;
+            let by = |index: &str| format!("SELECT * FROM t FORCE INDEX ({index}) WHERE id > 0 ORDER BY id");
+            let rows = a.run(&by("PRIMARY")).await;
+            for index in ["v", "vx", "x"] {
+                let column = &index[..1];
+                let sql = by(index).replace("id > 0", &format!("id > 0 AND {column} > -1"));
+                assert_eq!(a.run(&sql).await, rows, "{theirs} | {mine} | by {index}");
+            }
+            assert_eq!(a.run("SELECT COUNT(*) FROM t").await, rows.lines().count().to_string(), "{theirs} | {mine}");
+            a.run("COMMIT").await;
+        }
+    }
+}
+
+/// As in MySQL: in a circle with LOCK TABLES or an ALTER it is the transaction that loses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_tables_comes_through_beside_writers() {
+    let s = std::sync::Arc::new(Server::start().await);
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, v INT); CREATE TABLE s (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4); INSERT INTO s SELECT * FROM t").await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (1..=4).map(|id| {
+        let (s, stop) = (s.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut w = s.connect(Some("test")).await;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let said = w.run(&format!("BEGIN; UPDATE t SET v = v + 1 WHERE id = {id}; UPDATE s SET v = v + 1 WHERE id = {id}")).await;
+                w.run(if said.contains("1213") { "ROLLBACK" } else { "COMMIT" }).await;
+            }
+        })
+    }).collect();
+    for n in 0..30 {
+        let sql = ["LOCK TABLES t READ, s READ", "LOCK TABLES s WRITE, t WRITE", "LOCK TABLES s READ, t WRITE"][n % 3];
+        assert_eq!(c.run(sql).await, "ok 0", "{sql}");
+        assert_eq!(c.run("SELECT SUM(v) FROM t").await, c.run("SELECT SUM(v) FROM s").await);
+        c.run("UNLOCK TABLES").await;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in writers {
+        w.await.unwrap();
+    }
+}
