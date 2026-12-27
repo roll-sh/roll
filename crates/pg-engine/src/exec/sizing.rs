@@ -5945,15 +5945,15 @@ pub fn gist_model_of(t: &Arc<Table>, index: u32, ctx: &ExecCtx) -> Result<Option
     Ok(view.model.is_some().then_some(view))
 }
 
-/// The leaf page of GiST index `bix` a row with these index values goes to (None: not
-/// modelled).
-pub fn gist_insert_page(
+/// The pages of GiST index `bix` a row with these index values changes as it goes in
+/// (`Gist::pages_for`), and how many the index has (None: not modelled).
+pub fn gist_insert_pages(
     t: &Arc<Table>,
     bix: &BoundIndex,
     indexes: &[BoundIndex],
     vals: &[Value],
     ctx: &ExecCtx,
-) -> Result<Option<(u32, u64)>> {
+) -> Result<Option<(Vec<u32>, u64)>> {
     let Some(key) = gist_entry_key(bix, vals.first())? else {
         return Ok(None);
     };
@@ -5961,7 +5961,7 @@ pub fn gist_insert_page(
     let Some((g, _)) = model.as_ref() else {
         return Ok(None);
     };
-    Ok(Some((g.leaf_for(key), g.nblocks())))
+    Ok(Some((g.pages_for(key), g.nblocks())))
 }
 
 /// A GiST point_ops / range_ops entry's key for an indexed value (outer None: an index the
@@ -7754,8 +7754,8 @@ pub fn entry_pages(
             }
             "gist" if modelled => match index_values(bix, row, ctx)? {
                 Some(v) => {
-                    if let Some((p, size)) = gist_insert_page(&table, bix, indexes, &v, ctx)? {
-                        out.push((bix.index.oid, Some(p), size));
+                    if let Some((ps, size)) = gist_insert_pages(&table, bix, indexes, &v, ctx)? {
+                        out.extend(ps.into_iter().map(|p| (bix.index.oid, Some(p), size)));
                         continue;
                     }
                     None

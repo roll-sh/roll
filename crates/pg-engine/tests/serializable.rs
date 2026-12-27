@@ -190,12 +190,12 @@ fn an_exporter_that_ends_as_its_snapshot_is_imported() {
     let _one = HOLDING.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let e = engine(dir.path());
-    let [exporter, writer, importer] = [1, 2, 3].map(|pid| Actor::new(&e, pid));
+    let [exporter, writer, importer] = [901, 902, 903].map(|pid| Actor::new(&e, pid));
     exporter.ask("CREATE TABLE x (i int)").unwrap();
     exporter.ask(BEGIN).unwrap();
     let name = export(&exporter);
     importer.ask(BEGIN).unwrap();
-    let held = Held::at("serializable snapshot 3");
+    let held = Held::at("serializable snapshot 903");
     importer.start(&format!("SET TRANSACTION SNAPSHOT '{name}'"));
     held.wait();
     exporter.ask("COMMIT").unwrap();
@@ -215,10 +215,61 @@ fn a_report_on_an_imported_snapshot() {
         closer.ask(&format!("{BEGIN}; UPDATE batch SET b = 2; COMMIT")).unwrap();
         assert_eq!(exporter.ask(&format!("{BEGIN}{mode}; SELECT b FROM batch")), Ok(vec![2]));
         let name = export(&exporter);
+        let import = format!("SET TRANSACTION SNAPSHOT '{name}'");
+        assert_eq!(closer.ask(&format!("{BEGIN} READ ONLY DEFERRABLE; {import}")), Err("0A000".into()));
+        closer.ask("ROLLBACK").unwrap();
         writer.ask("COMMIT").unwrap();
         assert_eq!(closer.ask(&format!("{BEGIN} READ ONLY; SET TRANSACTION SNAPSHOT '{name}'; SELECT b FROM batch")), Ok(vec![2]));
         assert_eq!(report(&closer), None, "exported by a transaction{mode}");
     }
+}
+
+/// TRUNCATE and DROP TABLE take away what a concurrent transaction has written: one that read the
+/// table before that is refused, however the other found its rows, and one that didn't isn't.
+/// (PostgreSQL 18.6 refuses it only beside three rows of a page found by a bitmap scan, or a
+/// sequential scan: `UPDATE`'s own locks go as it changes the rows.)
+#[test]
+fn what_a_truncate_takes_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    let [reader, writer] = [1, 2].map(|pid| Actor::new(&e, pid));
+    reader.ask("SET enable_seqscan = off").unwrap();
+    writer.ask("SET enable_seqscan = off").unwrap();
+    for change in ["INSERT INTO w VALUES (30, 0)", "UPDATE w SET v = 1 WHERE k = 1", "UPDATE w SET k = k + 100 WHERE k <= 4", "DELETE FROM w WHERE k = 1"] {
+        for (read, refused) in [("SELECT count(*) FROM w WHERE k <= 40", true), ("SELECT 1", false)] {
+            for end in ["TRUNCATE w", "DROP TABLE w"] {
+                writer.ask("DROP TABLE IF EXISTS w; CREATE TABLE w (k int, v int); INSERT INTO w SELECT i, 0 FROM generate_series(1, 20) i; CREATE INDEX ON w (k)").unwrap();
+                reader.ask(&format!("{BEGIN}; {read}")).unwrap();
+                writer.ask(&format!("{BEGIN}; {change}; COMMIT")).unwrap();
+                let ended = reader.ask(&format!("{end}; COMMIT"));
+                reader.ask("ROLLBACK").unwrap();
+                assert_eq!(ended.err().as_deref(), refused.then_some("40001"), "{read}; beside {change}; {end}");
+            }
+        }
+    }
+}
+
+/// Two transactions see that a box is empty and both put a row there, through a GiST index whose
+/// root covers no such place: the first insertion makes it cover the place, and the second finds
+/// it so and never looks at who has read the root. (PostgreSQL 18.6 misses some of them the same way:
+/// HANDOFF, "Predicate locks beside DDL, page splits and a restart".)
+#[test]
+#[ignore = "a write skew that isn't refused, as on 18.6"]
+fn a_place_the_first_insertion_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    let [a, b] = [1, 2].map(|pid| Actor::new(&e, pid));
+    let insert = "INSERT INTO g VALUES (2, point(2, 0))";
+    a.ask("CREATE TABLE g (k int, p point); INSERT INTO g SELECT i, point(i, 0) FROM generate_series(1000, 1399) i; CREATE INDEX ON g USING gist (p)").unwrap();
+    a.ask(&format!("{insert}; {insert}; {insert}; DELETE FROM g WHERE k = 2")).unwrap();
+    a.ask("VACUUM g").unwrap();
+    a.ask("INSERT INTO g SELECT i, point(i, 0) FROM generate_series(1400, 1800) i").unwrap();
+    for s in [&a, &b] {
+        s.ask("SET enable_seqscan = off").unwrap();
+        assert_eq!(s.ask(&format!("{BEGIN}; SELECT count(*) FROM g WHERE p <@ box '((2,-1),(2,1))'")), Ok(vec![0]));
+    }
+    let ended: Vec<bool> = [&a, &b].map(|s| s.ask(insert)).iter().zip([&a, &b]).map(|(wrote, s)| wrote.is_ok() && s.ask("COMMIT").is_ok()).collect();
+    assert!(ended.contains(&false), "both committed");
 }
 
 /// What the committed transactions of the stress did: who read which rows of which group, who added

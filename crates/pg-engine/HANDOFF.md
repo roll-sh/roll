@@ -50208,11 +50208,17 @@ Found by the function mode, open (agent 365), 18.6 against ours:
 ## Predicate locks beside DDL, page splits and a restart (agent 374, cand/a374-3, 2026-12-27)
 
 Each a missed rw-conflict on every run, right on 18.6, found by comparing predicate.c's callers one by one:
-- TRUNCATE and DROP TABLE write what others read of the table (`Ssi::write_table`, CheckTableForSerializableConflictIn).
+- TRUNCATE and DROP TABLE write what others read of the table (`Ssi::write_table`, CheckTableForSerializableConflictIn), and what they wrote there: 18.6 commits a TRUNCATE by one that counted the table before another's insertion, and the row is
+  lost (trunclost.py of agent 374; rv-a374-3's truncrows.py is the same with rows changed).
 - An index dropped or built again, and a table rewritten (ALTER, CLUSTER, VACUUM FULL): locks there are on the whole table from then on (`whole_table`, TransferPredicateLocksToHeapRelation). Kept apart from the session's own list, which it sends anew.
+- DROP / REINDEX INDEX CONCURRENTLY move the locks as they mark the old index dead (rv-a374-3: between that and its end, or for good after a cancel, writes met no reader of it).
+- A GiST insertion checks each page it changes, the ones above its leaf too where a downlink grows (`Gist::pages_for`): a box outside every key was read in the root alone.
+  Not cured, and 18.6 misses it by the same check (10 to 17 of 40 there, all here): two transactions find the same box empty, no downlink of the root covers it (rows there were deleted and vacuumed, more came elsewhere, so the root alone is read and locked),
+  and both insert into it. The first insertion makes a downlink grow and meets the second's lock on the root; the growth is in the index at once, so the second insertion finds it covered, checks its leaf alone and misses the first's lock: both commit.
+  An idea, not reviewed: a reader keeps a fingerprint of each upper page it read, and an insertion that passes such a page unchanged meets the readers whose fingerprint differs by then. Ignored test `a_place_the_first_insertion_opened`.
 - GiST and GIN are known by pages: when an index has another number of pages than the other transaction saw, a page split, and the two count as meeting (`read_sizes`, `write_sizes`; PredicateLockPageSplit copies the lock). May refuse once too often then.
 - A prepared transaction after a restart is taken to have conflicts in and out (`recovered`, as SXACT_FLAG_SUMMARY_CONFLICT_*), and its state record keeps its entries, ranges, row versions and the indexes it added to: new fields at the end, a record
-  without them is read as before.
+  without them is read as before: one prepared before the upgrade is taken to have conflicts, but its index entries, ranges and row versions aren't known, and a report through an index can still miss it.
 - SET TRANSACTION SNAPSHOT: refused when the exporter ends as it is imported; a READ ONLY importer is told of writers that ended since the snapshot (18.6 commits the wrong report there when the exporter is READ ONLY).
 - Committed readers stay while a writer beside them is open (a prepared one: for as long as it is). Snapshots, reads and commits went over all of them, 7 ms a report at first and 12 ms after 6,000 (rv-a371-15); `active`, `wrote` and `done` keep them out of
   the way; a write goes over those that ended after its snapshot. Their memory (3 to 4 MB for 6,000) stays: open. 18.6 summarizes old ones and then refuses much more.

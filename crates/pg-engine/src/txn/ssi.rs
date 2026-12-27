@@ -422,6 +422,12 @@ impl Ssi {
     /// this transaction that it reads around it.)
     /// An error of it (an imported snapshot whose transaction has ended) registers nothing.
     ///
+    /// Lock order: the store's commit lock (`committing` runs under it), then this lock, then what
+    /// `snapshot` takes: the exports' lock (`Xids::import`), a transaction ids' lock or a session's
+    /// slot, the store's table of pins. Nothing else runs under this lock, and nobody may take it
+    /// holding one of those: `txn::xids` and `SnapshotPin` know nothing of SSI. `finish`,
+    /// `pre_commit` and the drops of a snapshot and an export each let go of one before the next.
+    ///
     /// `imported`: the snapshot is older than this moment, and a writer that has committed since
     /// may have made it unsafe for a READ ONLY transaction (as `finish` finds for those registered
     /// by then). PostgreSQL 18.6 asks only for the writers still open.
@@ -696,13 +702,15 @@ impl Ssi {
     }
 
     /// CheckTableForSerializableConflictIn: `id` empties or drops table `rel`, writing whatever
-    /// others have read of it.
+    /// others have read of it, and what they have written to it: gone with the rest, so they come
+    /// before `id`, which mustn't have read around them then. (PostgreSQL 18.6 asks for the reads'
+    /// locks alone: a row inserted since `id` counted the table is lost there.)
     pub fn write_table(&self, id: u64, rel: u32) -> Result<()> {
         let mut st = self.st.lock();
         let Some(m) = st.sx.get_mut(&id) else { return Ok(()) };
         m.did_write = true;
         st.conflicts_in(id, |s| {
-            s.locks.iter().any(|l| l.0 == rel) || s.whole.contains(&rel) || s.row_versions.iter().any(|v| v.0 == rel)
+            s.locks.iter().any(|l| l.0 == rel) || s.whole.contains(&rel) || s.rels.contains(&rel) || s.row_versions.iter().any(|v| v.0 == rel)
         })
     }
 
