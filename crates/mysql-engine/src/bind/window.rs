@@ -157,7 +157,8 @@ impl Binder<'_> {
             [] => vec![],
         };
         if let Some(n) = list.get(1) {
-            out.insert(1, self.expr_as(n, &params::whole(false))?);
+            // (Of a text the digits at its beginning count, as in a LIMIT.)
+            out.insert(1, self.integer(n)?);
         }
         out.into_iter().map(|e| Ok(self.types.text(e)?)).collect()
     }
