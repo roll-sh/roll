@@ -42,6 +42,9 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// [`Error::Busy`] of a database that couldn't be opened because storage failed: nothing of what was asked for has begun.
+pub const UNOPENED: &str = "the database can't be opened just now, and nothing was done; try again";
+
 impl Error {
     pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Error::Conflict { code, message: message.into() }

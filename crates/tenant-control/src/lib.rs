@@ -26,7 +26,7 @@ pub use billing::{AccountDay, Charge, Item, PRICES, Payers, Prices};
 pub use catalog::{Catalog, Database, Found, Page};
 pub use cluster::{KEPT, lease_key, run_on_owner};
 pub use control::{Control, Engine, Fut, InProject, OnBranch, OnPurged, PaidBy, Payer, Settings, SizeNow, spawn_housekeeping};
-pub use error::{Error, Result};
+pub use error::{Error, Result, UNOPENED};
 pub use history::{Cuts, Shorter};
 pub use limits::{Allowance, Allowances, For, Held, Limits, Room, Standing};
 pub use usage::{Day, Totals, Usage, Used, count};

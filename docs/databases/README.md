@@ -477,6 +477,27 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
 - A transaction nobody uses for ten minutes is rolled back (`StoreOptions::tx_idle`): it would keep the
   database awake, and old versions of its rows.
 
+### When storage is away in a cluster
+
+The catalog and the leases are another system and go on. Tried on 2026-12-27, for both products: in one process with three nodes
+(`tests/outage.rs` of sqlite-control and mysql-control: refused at once, 6 to 60 s), and three rolld on one machine whose S3
+answered 503 for a minute and then took requests and stayed silent for another.
+
+- **What is open is read from memory as before**: over 500 reads of each product in each of the two minutes, and MySQL's client
+  logged in anew 100 times. A read that needs storage waits, 30 s at most, and is then `uncertain`.
+- **A write waits, and then nobody knows**: 30 s in roll sqlite and 40 s in roll mysql's console, then `uncertain`
+  (error 1053 on a connection, after 60 s). No commit that was confirmed was lost, and none that was said not to be done was there.
+- **After such a commit the database is given up**, and one that isn't open can't be opened: 503 `busy`, which may be tried again,
+  and error 1105, "try again", for MySQL's clients. That comes after up to 13 s where storage answers 503, as the storage
+  client tries by itself first, and after 30 s where it's silent. Making a database is a 500: it may be there.
+- **A node may leave meanwhile.** What it had is opened on another one as soon as storage is back.
+- **It ends by itself.** Every database was written again within 1.6 s with the three rolld, and within 9 s in the tests, where
+  a node's log pauses for up to 5 s between two tries. That doesn't grow with the outage.
+- **Nobody storms it.** A node tries at most 4 segments of its log at a time, each twice, with the storage client's own 10
+  repeats: up to 25 requests a second where they are refused at once, whatever its clients do. Beside that comes one opening at a
+  time for each database that somebody asks for. With no client three nodes made one or two requests a second for what was
+  still to be stored, and none otherwise.
+
 ### What a write costs
 
 S3 Standard asks $0.005 per 1,000 PUTs and $0.0004 per 1,000 GETs (us-east-1). A node that commits
