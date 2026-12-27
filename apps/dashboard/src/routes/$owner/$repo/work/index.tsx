@@ -1,6 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Bot, Milestone } from "lucide-react";
+import { Milestone } from "lucide-react";
 import { SourceBadge } from "@/components/code/shared";
+import { LabelName, labelLook } from "@/components/code/label-marks";
+import { PriorityMark } from "@/components/code/work-marks";
 import { Link } from "@/components/link";
 import { changeHref, milestonesHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
@@ -32,7 +34,7 @@ const stateLabel: Record<WorkItem["state"], string> = {
   closed: "closed",
 };
 
-/** Work items (≈ issues): what agents pull, who holds what, and what it became. */
+/** What needs doing, who's on it, and what it became. */
 export const Route = createFileRoute("/$owner/$repo/work/")({
   // Each tab asks the server for its own states, a page `before` the last one's number, and `q`
   // is GitHub's search box (title words and qualifiers, lib/change-query.ts).
@@ -133,20 +135,15 @@ function WorkList() {
         </span>
       </form>
       {shown.length === 0 ? (
-        <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">{q ? "No issues match." : "Nothing here."}</p>
+        <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">{q ? "No issues match." : tab === "active" ? "Nothing to do right now." : "Nothing here yet."}</p>
       ) : (
         <ul className="overflow-hidden rounded-xl border border-line bg-panel">
           {shown.map((w) => {
-            const left = w.lease_until != null ? w.lease_until - now : null;
             return (
               <li key={w.id} id={`w${w.number}`} className="scroll-mt-28 border-b border-line last:border-0">
                 <details className="group">
                   <summary className="flex cursor-pointer list-none items-start gap-3 px-4 py-3 transition hover:bg-panel-2/40">
-                    <span
-                      className={`mt-0.5 w-6 shrink-0 font-mono text-[11px] ${w.priority === 0 ? "text-danger" : w.priority === 1 ? "text-fg" : "text-subtle"}`}
-                    >
-                      P{w.priority}
-                    </span>
+                    <PriorityMark priority={w.priority} className="mt-0.5" />
                     <div className="min-w-0 flex-1">
                       <p className="flex flex-wrap items-center gap-2 text-[14px] font-medium">
                         <Link href={`/${repo}/work/${w.number}`} className="min-w-0 outline-none hover:underline focus-visible:underline">
@@ -155,17 +152,17 @@ function WorkList() {
                         {w.labels.map((l) =>
                           // A label with a `"` can't be written as a filter: it stays a chip.
                           l.includes('"') ? (
-                            <span key={l} className="rounded-full border border-line px-2 py-px text-[11px] font-normal text-muted">
-                              {l}
+                            <span key={l} className={labelLook}>
+                              <LabelName name={l} />
                             </span>
                           ) : (
                           <Link
                             key={l}
                             href={`?${new URLSearchParams({ ...(tab === "active" ? {} : { state: tab }), q: `label:${/\s/.test(l) ? `"${l}"` : l}` })}`}
                             title={`Issues labelled ${l}`}
-                            className="rounded-full border border-line px-2 py-px text-[11px] font-normal text-muted transition hover:border-line-2 hover:text-fg"
+                            className={`${labelLook} transition-colors hover:border-line-3 hover:text-fg`}
                           >
-                            {l}
+                            <LabelName name={l} />
                           </Link>
                           ),
                         )}
@@ -183,8 +180,7 @@ function WorkList() {
                         {w.author && <> by {w.author.name}</>}
                         {w.state === "claimed" && w.claimed_by && (
                           <span className="inline-flex items-center gap-1 text-muted">
-                            · <Bot className="size-3.5 text-accent" /> {w.claimed_by}
-                            {left != null && left > 0 && <span className="text-subtle">(lease {Math.ceil(left / 60)}m)</span>}
+                            · {w.claimed_by} is on it
                           </span>
                         )}
                       </p>

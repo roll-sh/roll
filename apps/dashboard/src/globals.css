@@ -862,7 +862,7 @@ body {
   color: var(--fg);
 }
 @media not (prefers-color-scheme: light) {
-  [data-repo-page] {
+  [data-repo-page]:not([data-repo-page="inside"]) {
     --bg: #0c0c0c;
     --fg: #f2f2f2;
     --muted: #b0b0b0;
@@ -872,6 +872,11 @@ body {
     --line: #2a2a2a;
     --line-2: #3a3a3a;
   }
+}
+/* In the dashboard's panel it has the greys and hairlines of every other page there: two sets beside each other look muddy. */
+[data-repo-page="inside"] {
+  --bg: var(--canvas);
+  background: none;
 }
 [data-repo-page] [data-portrait="person"] {
   color: var(--who);

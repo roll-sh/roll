@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useKnown } from "@/lib/known";
-import { api, type BranchHistory, type PgTableParts } from "@/lib/roll-api";
+import { api, type Branch, type BranchHistory, type PgTableParts } from "@/lib/roll-api";
 import { useOpenCard } from "../open";
 import type { GridRow } from "../grid";
 import { branchPath, useDb } from "./data";
@@ -8,8 +8,9 @@ import { look, sleeping } from "./run";
 import { tablesOf, type Table } from "./tables";
 
 /** The compute SQL runs on, and whether it would have to wake for it. One that's on its way up can't be asked yet either. */
-export function useCompute() {
-  const { branch } = useDb();
+export function useCompute(of?: Branch) {
+  const page = useDb();
+  const branch = of ?? page.branch;
   const { project } = useOpenCard();
   const e = branch.endpoint;
   return { id: e?.id, asleep: !!e && e.state !== "running", person: !!project.role };
@@ -18,10 +19,11 @@ export function useCompute() {
  * What the page asks of the branch's compute by itself, while that's awake: until then, only what's known already.
  * One that fell asleep since says so, and is shown as asleep from then on.
  */
-export function useAsked<T>(what: string | null, read: (endpoint: string) => Promise<T>, every?: number) {
+export function useAsked<T>(what: string | null, read: (endpoint: string) => Promise<T>, every?: number, /** The page's own when left out. */ of?: Branch) {
   const { card } = useOpenCard();
-  const { branch, slept } = useDb();
-  const { id, asleep } = useCompute();
+  const { branch: own, slept } = useDb();
+  const branch = of ?? own;
+  const { id, asleep } = useCompute(of);
   const heard = useKnown<T>(id && what !== null ? `${branchPath(card.ref, branch.id)}#${what}` : null, {
     still: asleep,
     every,
@@ -41,7 +43,7 @@ const tablesAt = async (endpoint: string, name?: string): Promise<Tables> => {
   const { tables, total } = await api.schema(endpoint, name);
   return { tables: tablesOf(tables), total };
 };
-export const useTables = () => useAsked<Tables>("tables", tablesAt);
+export const useTables = (of?: Branch) => useAsked<Tables>("tables", tablesAt, undefined, of);
 /** Those with this in their name, one that's called so first: also the ones past where the list ends. Null asks nothing. */
 export const useNamed = (name: string | null) => useAsked<Tables>(name && "tables:" + name, (endpoint) => tablesAt(endpoint, name!));
 /** What a table is made of, without what its author wrote into it. */

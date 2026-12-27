@@ -1,8 +1,8 @@
-import { Cable, Columns2, FileKey, GitPullRequestArrow, History, Link2, Plug, RotateCw, Send, Server, Settings } from "lucide-react";
+import { Cable, Columns2, FileKey, GitPullRequestArrow, History, KeyRound, Link2, Plug, RotateCw, Send, Server, Settings } from "lucide-react";
 import type { Place } from "../page";
 
 export const places: readonly Place[] = [
-  { id: "overview", name: "Overview", also: "keys values variables environments env" },
+  { id: "overview", name: "Overview", icon: KeyRound, also: "keys values variables environments env" },
   { id: "connect", name: "Connect", icon: Plug, also: "github actions ci kubernetes docker terminal cli sdk token identity deploy use" },
   { id: "approvals", name: "Approvals", icon: GitPullRequestArrow, also: "requests review approve yes", more: true },
   { id: "machines", name: "Machines and CI", icon: Server, also: "identities tokens keys github oidc servers bootstrap let in", more: true, column: 1080, needs: "manage" },

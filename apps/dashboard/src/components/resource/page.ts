@@ -12,19 +12,19 @@ export type CardKind = ResourceKind | "secrets";
 /** What the canvas knows of a card, which is all its page has in its first frame. */
 export type PageCard = Omit<ResourceView, "kind"> & { kind: CardKind; key: string; /** This month so far in USD; null where it isn't metered, undefined until it's known. */ spent?: number | null };
 
-/** One of a page's places. A kind lists its own in `<kind>/places.ts`, which is always loaded: the top row and ⌘K read it. */
+/** One of a page's places. A kind lists its own in `<kind>/places.ts`, which is always loaded: the sidebar, the top row and ⌘K read it. */
 export type Place = {
   /** As the address has it. The first is the overview, which it leaves out. */
   id: string;
   name: string;
-  icon?: LucideIcon;
-  /** Under "…" and not in the top row. The frame writes its name over it (`named.tsx`). */
+  icon: LucideIcon;
+  /** Among the rest: the sidebar's second group, and under "…" where the sidebar is away. The frame writes its name over it (`named.tsx`). */
   more?: boolean;
   /** How wide it is, its padding (`--pad`) included, when it stands in the middle: its name starts where it does. */
   column?: number;
   /** Still writes its own name, always or over an opened `item`, so the frame doesn't. */
   titled?: true | "item";
-  /** Only some of the kind have it, so the top row waits with it until this one is known. */
+  /** Only some of the kind have it, so the frame waits with it until this one is known. */
   some?: boolean;
   /** Other words ⌘K finds it by. */
   also?: string;
@@ -125,7 +125,7 @@ const loads: Partial<Record<CardKind, Load>> = {
   tasks: () => import("./tasks/page"),
 };
 /** Pages that do everything the sheet and the old page did. The rest open only while they're being made. */
-const ready: CardKind[] = ["redis", "mcp_upstream", "stream", "queue", "search", "nosql", "bucket", "service", "repo", "tasks", "secrets"];
+const ready: CardKind[] = ["postgres", "redis", "mcp_upstream", "stream", "queue", "search", "nosql", "bucket", "service", "repo", "tasks", "secrets"];
 export const opensPage = (kind: CardKind) => !!loads[kind] && (import.meta.env.DEV || ready.includes(kind));
 
 const code = new Map<CardKind, KindPage>();
