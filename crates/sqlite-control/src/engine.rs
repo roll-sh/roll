@@ -400,6 +400,7 @@ fn unopened(id: &str, e: sqlite_store::Error) -> Error {
     use sqlite_store::Error as E;
     match e {
         E::Storage(why) => tenant_control::unopened(id, &why),
+        E::Corrupt(_) => tenant_control::unopened(id, &e.into()),
         E::Unknown => stored(E::Fenced),
         e => stored(e),
     }
@@ -558,6 +559,15 @@ mod tests {
     use super::*;
     use crate::tokens::NewTokenBody;
     use tenant_control::Settings;
+
+    /// Whoever asks for a database that can't be opened may ask again, whatever is wrong with it: nothing was done.
+    #[test]
+    fn an_opening_that_failed_did_nothing() {
+        use sqlite_store::Error as E;
+        for e in [E::Storage(Arc::new(anyhow::anyhow!("away"))), E::Corrupt("a gap in the commits".into()), E::Unknown, E::Fenced] {
+            assert!(matches!(unopened("sq-1", e.clone()), Error::Busy(_)), "{e:?}");
+        }
+    }
 
     /// A WebSocket says its token only once it is at the node its host's database is served by: another
     /// database's opens nothing there, neither its own nor the host's.
