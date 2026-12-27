@@ -250,7 +250,9 @@ What limits a connection:
   for what they keep between and
   during statements: a statement's text and all that is made of it, user variables, prepared statements,
   parameters sent ahead, changes that aren't committed, names of locks. All databases of an account share
-  a part of the server too. What doesn't fit is refused with error 1041, and the connection goes on. An
+  a part of the server too. What doesn't fit is refused with error 1041, and the connection goes on.
+  Parameters sent ahead (`COM_STMT_SEND_LONG_DATA`) don't wait for others to finish: when memory is short, the
+  execute answers 1041. Send them again and execute again. An
   `INSERT` of very many rows takes much more than its text: send a few megabytes at a time, as
   `mysqldump` does.
 - When a database moves to another server while a statement runs, the statement may end with error 1053 and
