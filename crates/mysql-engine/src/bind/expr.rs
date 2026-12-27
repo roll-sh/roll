@@ -571,9 +571,10 @@ impl Binder<'_> {
         let me = self.blocks.len() - 1;
         let once = !reads.contains(&me) && self.varying == before;
         let free = reads.is_empty();
+        let varying = self.varying != before;
         let b = self.block();
         b.reads.extend(reads.into_iter().filter(|r| *r < me));
-        b.subqueries.push(Subquery { query: Arc::new(query), once, free });
+        b.subqueries.push(Subquery { query: Arc::new(query), once, free, varying: varying });
         Ok((b.subqueries.len() - 1, columns))
     }
 

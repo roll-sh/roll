@@ -273,9 +273,10 @@ in `tests/compat/pending.txt`.
 - Locking reads and changes work on the newest committed row. What the transaction changed itself is seen in its
   snapshot, whoever changed the row before. An `UPDATE` that finds the row as it is to be changes nothing: the
   snapshot's row stays.
-- `INSERT … SELECT` and `REPLACE … SELECT` read all their rows before the first is written. A user variable in the
-  select list that a trigger of the table changes is therefore the same in every row; in MySQL it is what the trigger
-  made of it. With `VALUES`, and in an `UPDATE`, it is that here too.
+- `INSERT … SELECT` and `REPLACE … SELECT` read all their rows before the first is written, but evaluate what a trigger
+  or a function can change in the select list for each row just before that is written, as MySQL does. **Not the same**: a
+  user variable in the select list of a derived table or a common table expression, which MySQL takes into the query
+  around it, is evaluated while the rows are read here.
 - At `READ COMMITTED` a locking read, an `UPDATE` or a `DELETE` lets go of rows that don't fit its condition, also of
   those it found through an index: a job queue's workers lock only the jobs they take. What the transaction had locked
   or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both

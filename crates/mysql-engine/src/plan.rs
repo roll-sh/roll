@@ -254,6 +254,8 @@ pub struct Subquery {
     pub once: bool,
     /// Nor of any row further out.
     pub free: bool,
+    /// It isn't the same each time, whatever the rows around it are: a user variable, a stored function.
+    pub varying: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -328,7 +330,101 @@ pub enum Op {
     Working { slots: Range<usize>, id: usize },
 }
 
+/// The columns of a query that a row gets when it is written, not when it is read.
+pub struct Late {
+    pub columns: Vec<(usize, Expr)>,
+    /// What they read of the block's row, which is so wide: these slots, in the answer from a place on.
+    width: usize,
+    slots: Vec<usize>,
+    from: usize,
+}
+
+impl Late {
+    /// The block's row as far as it was carried along; it is taken off the answer.
+    pub fn row_of(&self, answer: &mut mysql_types::Row) -> mysql_types::Row {
+        let mut row = vec![Value::Null; self.width];
+        self.slots.iter().zip(answer.split_off(self.from)).for_each(|(slot, v)| row[*slot] = v);
+        row
+    }
+}
+
+impl Query {
+    /// The query of an INSERT … SELECT. MySQL evaluates its select list for each row just before that one is written,
+    /// after ORDER BY, LIMIT, DISTINCT and the groups, also where the table is its own source: a user variable is what
+    /// a trigger made of it, and a function counts the rows written so far. Everything else (conditions, what
+    /// aggregates take, the arms of a UNION) is evaluated while the rows are read. So those columns are held back, and
+    /// what they need of the row goes along. `None`: there are none, or something above looks at one that may be
+    /// evaluated only once.
+    pub fn held_back(&self) -> Option<(Query, Late)> {
+        let (root, late) = self.root.held_back(self, &mut std::collections::BTreeSet::new())?;
+        Some((Query { root, plain: None, ..self.clone() }, late))
+    }
+
+    fn varies(&self, e: &Expr) -> bool {
+        e.any(&mut |e| match &e.kind {
+            ExprKind::UserVar(_) | ExprKind::AssignUserVar(..) | ExprKind::Stored(..) => true,
+            ExprKind::Scalar(n) | ExprKind::Exists(n) | ExprKind::Quantified { query: n, .. } => self.subqueries[*n].varying,
+            _ => false,
+        })
+    }
+}
+
 impl Node {
+    /// `looked`: the columns that the nodes above this one look at.
+    fn held_back(&self, q: &Query, looked: &mut std::collections::BTreeSet<usize>) -> Option<(Node, Late)> {
+        let (op, late) = match &self.op {
+            Op::Limit { input, limit } => {
+                let (input, late) = input.held_back(q, looked)?;
+                (Op::Limit { input: Arc::new(input), limit: limit.clone() }, late)
+            }
+            Op::Sort { input, by, top } => {
+                looked.extend(by.iter().flat_map(|o| o.expr.slots()));
+                let (input, late) = input.held_back(q, looked)?;
+                (Op::Sort { input: Arc::new(input), by: by.clone(), top: top.clone() }, late)
+            }
+            Op::Distinct { input, columns } => {
+                looked.extend(0..*columns);
+                let (input, late) = input.held_back(q, looked)?;
+                (Op::Distinct { input: Arc::new(input), columns: *columns }, late)
+            }
+            Op::Project { input, exprs } => {
+                let columns: Vec<(usize, Expr)> = exprs.iter().take(q.columns.len()).cloned().enumerate().filter(|(_, e)| q.varies(e)).collect();
+                // One that only reads a variable may be read twice.
+                let reads_only = |e: &Expr| !e.any(&mut |e| matches!(e.kind, ExprKind::AssignUserVar(..) | ExprKind::Stored(..) | ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. }));
+                if columns.is_empty() || columns.iter().any(|(n, e)| looked.contains(n) && !reads_only(e)) {
+                    return None;
+                }
+                let width = input.width_in(q.width);
+                let asks = |e: &Expr| e.any(&mut |e| matches!(e.kind, ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. }));
+                // What a subquery reads of the row around it isn't seen from here.
+                let slots: Vec<usize> = match columns.iter().any(|(_, e)| asks(e)) {
+                    true => (0..width).collect(),
+                    false => columns.iter().flat_map(|(_, e)| e.slots()).collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
+                };
+                let null = Type::new(mysql_types::Kind::Null);
+                let mut now = exprs.clone();
+                for (n, _) in columns.iter().filter(|(n, _)| !looked.contains(n)) {
+                    now[*n] = crate::typing::constant(Value::Null, null.clone());
+                }
+                now.extend(slots.iter().map(|s| crate::typing::column(*s, null.clone(), true)));
+                (Op::Project { input: input.clone(), exprs: now }, Late { columns, width, slots, from: exprs.len() })
+            }
+            _ => return None,
+        };
+        Some((Node { op, rows: self.rows, cost: self.cost }, late))
+    }
+
+    /// How wide this node's rows are, in a block whose joined rows are `block` wide.
+    fn width_in(&self, block: usize) -> usize {
+        match &self.op {
+            Op::Aggregate { keys, aggregates, .. } => keys.len() + aggregates.len(),
+            Op::Window { input, windows } => input.width_in(block) + windows.iter().map(|w| w.functions.len()).sum::<usize>(),
+            Op::Filter { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } | Op::Distinct { input, .. } => input.width_in(block),
+            Op::Project { exprs, .. } => exprs.len(),
+            _ => block,
+        }
+    }
+
     /// The same for EXISTS, which asks whether there is a row and nothing of what is in it: nobody evaluates the select
     /// list, and neither order nor DISTINCT matters. `None`: it stays as it is. (MySQL drops DISTINCT and GROUP BY where
     /// there is an OFFSET too, and then finds rows that aren't there.)

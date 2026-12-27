@@ -1865,6 +1865,86 @@ async fn named_windows_and_any_value() {
     assert!(c.run("SELECT n, ANY_VALUE(v), v FROM t GROUP BY n").await.starts_with("1055 "));
 }
 
+/// The select list of INSERT … SELECT is evaluated for each row just before that is written: what a trigger makes of a user
+/// variable, and what a function finds in the table. (All of it is what 8.4.13 left in `u`, and `@a`.)
+#[tokio::test]
+async fn an_insert_evaluates_its_select_list_row_by_row() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, g INT); INSERT INTO t VALUES (1, 5, 1), (2, 4, 1), (3, 3, 2), (4, 2, 2), (5, 1, 3); CREATE VIEW w AS SELECT id, n, g FROM t; CREATE TABLE u (k INT AUTO_INCREMENT PRIMARY KEY, a INT, b INT, seen INT); CREATE TABLE plain LIKE u").await;
+    c.run("CREATE TRIGGER ui BEFORE INSERT ON u FOR EACH ROW BEGIN SET NEW.seen = @a; SET @a = @a + 10; END").await;
+    c.run("CREATE FUNCTION f(x INT) RETURNS INT NO SQL BEGIN SET @a = @a + x; RETURN @a; END").await;
+    c.run("CREATE FUNCTION r() RETURNS INT NO SQL RETURN @a").await;
+    c.run("CREATE FUNCTION c() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM u)").await;
+    let mut wrong = String::new();
+    for (into, q, left) in [
+        ("u", "SELECT id, @a FROM t", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, @a FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, @a FROM t ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
+        ("u", "SELECT id, @a FROM t ORDER BY n LIMIT 3", "5/1/1 4/11/11 3/21/21|31"),
+        ("u", "SELECT id, @a FROM t ORDER BY @a, id DESC", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
+        ("u", "SELECT n, @a + 1 FROM t WHERE id > @a / 10", "5/2/1 4/12/11 3/22/21 2/32/31 1/42/41|51"),
+        ("u", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
+        ("u", "SELECT g, @a FROM t GROUP BY g", "1/1/1 2/11/11 3/21/21|31"),
+        ("u", "SELECT g, SUM(n) + @a FROM t GROUP BY g", "1/10/1 2/16/11 3/22/21|31"),
+        ("u", "SELECT g, SUM(n + @a) FROM t GROUP BY g", "1/11/1 2/7/11 3/2/21|31"),
+        ("u", "SELECT g, MAX(n) FROM t GROUP BY g HAVING @a < 15", "1/5/1 2/3/11 3/1/21|31"),
+        ("u", "SELECT DISTINCT g, @a FROM t", "1/1/1 2/11/11 3/21/21|31"),
+        ("u", "SELECT id, @a FROM t WHERE id < 3 UNION ALL SELECT id, @a FROM t WHERE id > 3", "1/1/1 2/1/11 4/1/21 5/1/31|41"),
+        ("u", "SELECT id, @a FROM t WHERE id < 3 UNION SELECT id, @a FROM t WHERE id > 3", "1/1/1 2/1/11 4/1/21 5/1/31|41"),
+        ("u", "SELECT id, x FROM (SELECT id, @a AS x FROM t LIMIT 10) d", "1/1/1 2/1/11 3/1/21 4/1/31 5/1/41|51"),
+        ("u", "SELECT id, @a FROM (SELECT id FROM t LIMIT 10) d", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, ROW_NUMBER() OVER (ORDER BY id) + @a FROM t", "1/2/1 2/13/11 3/24/21 4/35/31 5/46/41|51"),
+        ("u", "SELECT id, (SELECT @a) FROM t", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, (SELECT @a + x.n FROM t x WHERE x.id = t.id) FROM t", "1/6/1 2/15/11 3/24/21 4/33/31 5/42/41|51"),
+        ("u", "SELECT id, @a FROM w ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, f(1) FROM t ORDER BY id", "1/2/2 2/13/13 3/24/24 4/35/35 5/46/46|56"),
+        ("u", "SELECT id, r() FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, r() FROM t ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
+        ("u", "SELECT id, c() FROM t ORDER BY id", "1/0/1 2/1/11 3/2/21 4/3/31 5/4/41|51"),
+        ("u", "SELECT id, c() FROM t ORDER BY n", "5/0/1 4/1/11 3/2/21 2/3/31 1/4/41|51"),
+        ("u", "SELECT id, @a := id FROM t ORDER BY id", "1/1/1 2/2/2 3/3/3 4/4/4 5/5/5|15"),
+        ("u", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2/2 4/13/13 3/24/24 2/35/35 1/46/46|56"),
+        ("u", "SELECT t.id, @a FROM t JOIN t y ON y.id = t.id ORDER BY t.id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT t.id, @a FROM t JOIN t y ON y.n = t.n ORDER BY t.id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT k + 5, @a FROM u ORDER BY k", "7/0 8/10 6/1/1 7/11/11|21"),
+        ("u", "SELECT k, @a FROM u ORDER BY a", "7/0 8/10 1/1/1 2/11/11|21"),
+        ("u", "SELECT id, IF(@a > 20, 1, 0) FROM t ORDER BY id", "1/0/1 2/0/11 3/1/21 4/1/31 5/1/41|51"),
+        ("u", "SELECT id, CONCAT(@a, '') FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT SQL_BUFFER_RESULT id, @a FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("plain", "SELECT id, @a FROM t", "1/1 2/1 3/1 4/1 5/1|1"),
+        ("plain", "SELECT id, @a FROM t ORDER BY id", "1/1 2/1 3/1 4/1 5/1|1"),
+        ("plain", "SELECT id, @a FROM t ORDER BY n", "5/1 4/1 3/1 2/1 1/1|1"),
+        ("plain", "SELECT id, f(1) FROM t ORDER BY id", "1/2 2/3 3/4 4/5 5/6|6"),
+        ("plain", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2 4/3 3/4 2/5 1/6|6"),
+    ] {
+        c.run("TRUNCATE u; TRUNCATE plain; SET @a = 0").await;
+        if q.contains("FROM u") {
+            c.run("INSERT INTO u (a) VALUES (7), (8)").await;
+        }
+        c.run("SET @a = 1").await;
+        let said = c.run(&format!("INSERT INTO {into} (a, b) {q}")).await;
+        let is = c.run(&format!("SELECT GROUP_CONCAT(CONCAT_WS('/', a, b, seen) ORDER BY k SEPARATOR ' '), @a FROM {into}")).await;
+        if is != left {
+            wrong += &format!("{q}: {said}\n  {is}\n  {left}\n");
+        }
+    }
+    let all = "SELECT GROUP_CONCAT(CONCAT_WS('/', k, IFNULL(a, '-'), IFNULL(b, '-'), IFNULL(seen, '-')) ORDER BY k SEPARATOR ' '), @a FROM u";
+    for (q, left) in [
+        ("INSERT INTO u (k, a) SELECT id, @a FROM t ORDER BY id ON DUPLICATE KEY UPDATE b = @a, seen = VALUES(a)", "1/1/11/1 2/2/21/11 3/3/31/21 4/31/-/31 5/41/-/41|51"),
+        ("REPLACE INTO u (k, a) SELECT id, @a FROM t ORDER BY id", "1/1/-/1 2/11/-/11 3/21/-/21 4/31/-/31 5/41/-/41|51"),
+    ] {
+        c.run("TRUNCATE u; INSERT INTO u (k, a) VALUES (1, 1), (2, 2), (3, 3); SET @a = 1").await;
+        let said = c.run(q).await;
+        let is = c.run(all).await;
+        if is != left {
+            wrong += &format!("{q}: {said}\n  {is}\n  {left}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)
 #[tokio::test]
 async fn exists_evaluates_no_select_list() {
