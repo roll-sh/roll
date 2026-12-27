@@ -50281,3 +50281,6 @@ Open: ranges over such a type still go by the values' own order.
 the table after a rename, and pg_get_partkeydef wrote neither the schema nor left out a default class. `PartKeyCol::class` is its oid. No new catalog format: `opclass` stays, as the class is called now (`rename_in_partition_keys`), and builds before go by it as they did.
 A table from before has no oid: `PartKeyCol::class_in` takes the class those builds took, the oldest with the name; the first login after an upgrade writes it down and warns where several or none have it (`Catalog::pin_partition_classes`), and so does a rename.
 A type's made default class (json) is written down too when the table is made, by name and oid. Golden `a370_partition_classes`.
+
+**A partition key's class says its operators** (a370-26, 2026-12-27; `partition::key_operators`, get_partition_operator): in pg_get_partition_constraintdef and in the CHECK that DETACH .. CONCURRENTLY leaves, which had the type's `<` and so refused the partition's own rows.
+A key in byte order (`partition::pattern_keys`) is pruned by `~<~` and its like and by `=`, not by `<`. Not by a made class's other operators: 18.6 prunes by them, here every partition is read. Tests: tests/locale/a370_pattern_order, a370_pattern_keys.
