@@ -4239,6 +4239,12 @@ impl Node for ProjectSetNode {
                 vals.push(v);
             }
             if !any {
+                // (ExecProjectSRF finds the sets at their end while it computes a row: the columns
+                // beside them are computed once more.)
+                let beside = |e: &&Expr| crate::sql::paths::expr_volatile_deep(e) && e.columns().iter().all(|&c| c < row.len());
+                for e in self.exprs.iter().filter(beside) {
+                    eval(e, row, ctx)?;
+                }
                 self.cur = None;
                 continue;
             }
@@ -5927,6 +5933,10 @@ fn limit_rows(limit: &Option<Expr>, offset: &Option<Expr>, with_ties: &Option<Ve
     if with_ties.is_some() {
         return None;
     }
+    // (Asked for as the plan opens, before the LIMIT computes them: a volatile one must run once.)
+    if limit.iter().chain(offset).any(crate::sql::paths::expr_volatile_deep) {
+        return None;
+    }
     let n = |e: &Expr| -> Option<u64> {
         match eval(e, &[], ctx).ok()? {
             Value::Null => None,
@@ -5978,13 +5988,14 @@ fn count_arg(e: &Expr, ctx: &ExecCtx, what: &str) -> Result<Option<u64>> {
 impl Node for LimitNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if self.state.is_none() {
-            let limit = match &self.limit {
-                Some(e) => count_arg(e, ctx, "LIMIT")?,
-                None => None,
-            };
+            // (recompute_limits: OFFSET first, seen where both draw from one sequence.)
             let offset = match &self.offset {
                 Some(e) => count_arg(e, ctx, "OFFSET")?.unwrap_or(0),
                 None => 0,
+            };
+            let limit = match &self.limit {
+                Some(e) => count_arg(e, ctx, "LIMIT")?,
+                None => None,
             };
             self.state = Some((limit, offset));
         }

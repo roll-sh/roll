@@ -1945,6 +1945,8 @@ impl Binder<'_, '_> {
 
     fn bind_simple_select(&mut self, s: &pb::SelectStmt) -> Result<(Plan, Vec<OutCol>)> {
         let keep_unknown = std::mem::take(&mut self.keep_unknown);
+        let as_written = !s.group_clause.is_empty() || !s.distinct_clause.is_empty();
+        self.level().st.as_written = as_written;
         // Named windows.
         for w in &s.window_clause {
             if let Some(NodeEnum::WindowDef(wd)) = inner(w) {
@@ -3292,6 +3294,9 @@ impl Binder<'_, '_> {
         // Access paths by cost, now that the level's quals, order and limit are known.
         // (A FROM subquery planned apart: by the query above, `Planner::walk`.)
         let mut plan = plan;
+        if as_written && !self.late_exists.is_empty() {
+            super::fold::strip_late(&mut plan, &mut self.late_exists);
+        }
         if self.defer_level == Some(self.levels.len()) && !self.deparse {
             // (A FROM subquery's own locking clause over its outer join is checked as its
             // level is planned: `SELECT ... FROM (SELECT ... LEFT JOIN ... FOR UPDATE) s`,

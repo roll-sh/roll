@@ -5506,7 +5506,8 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
         Plan::Project { input, exprs } => {
             let mut n = vec![false; pw(input)];
             for (i, e) in exprs.iter().enumerate() {
-                if needed.get(i).copied().unwrap_or(true) {
+                // (One nobody reads runs all the same when it is volatile: with its arguments.)
+                if needed.get(i).copied().unwrap_or(true) || expr_volatile_deep(e) {
                     mark(&mut n, e);
                 }
             }
@@ -5518,7 +5519,7 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
             exprs
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| needed.get(*i).copied().unwrap_or(true))
+                .filter(|(i, e)| needed.get(*i).copied().unwrap_or(true) || expr_volatile_deep(e))
                 .for_each(|(_, e)| mark(&mut n, e));
             for s in srfs {
                 s.args.iter().for_each(|a| mark(&mut n, a));

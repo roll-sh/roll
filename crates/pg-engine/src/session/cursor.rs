@@ -232,7 +232,10 @@ impl Lazy {
                 self.qual_limit = limit;
                 self.project = exprs;
                 self.plan = Arc::new(scan);
-            } else if let Some(exprs) = exprs {
+            } else if let Some(exprs) = exprs
+                // (A volatile LIMIT stays in one place: it runs once.)
+                && !matches!(&plan, Plan::Limit { limit: Some(l), .. } if crate::sql::paths::expr_volatile_deep(l))
+            {
                 if let Plan::Limit { limit, .. } = &plan {
                     self.window = limit.clone();
                 }

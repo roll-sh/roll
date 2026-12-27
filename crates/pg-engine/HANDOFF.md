@@ -8387,6 +8387,10 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
   a reader's own temporary tables and schema in front; the answer, an error's text and every row are compared after each step.
 - `keys` (random-queries/keys.py, on owners.py's loop): foreign keys over 41 kinds of key, equal values written differently, the child's type
   or collation another one, indexes of every shape, every action, both sides partitioned; `1` and `1.0`, `a` and `A` count as different.
+- `counted` (random-queries/counted.py): how often volatile calls run; `cshape.py <finds>` sorts them.
+- `rings` (random-queries/rings.py): random GRANT .. WITH GRANT OPTION / GRANTED BY, REVOKE .. CASCADE, memberships, owners, SET ROLE and
+  default privileges; every ACL and membership compared after each statement. A statement the two differ in is undone on both and the
+  sequence goes on. DROP OWNED may take more than in 18.6 (on purpose), counted and not reported.
 - `rights` (random-sessions): one session changes grants, policies, owners and views' and functions' rights beside others that read and
   write under a role with kept plans, cursors, views and functions with their owner's rights.
 - `collect.py <dir> again` / `gone`: the judge runs every open find on a new build, and found.md says what is gone.
@@ -50063,3 +50067,20 @@ join lost writes). `place_lateral_placeholders` gives a clause over one item tha
 It stayed an inner join's clause and was checked above the LEFT JOIN. `place_merged_clauses`, right after the elimination, puts the value itself (`g.x`) into the clause, which says then that it is between two items, and makes it the condition
 of the lowest outer or semi join with the item on its right side and the value on its left. With both on one side it is an inner join's: only checked builds refused that before ("a join's clause reads column .., which its side .. drops").
 - Golden `a368_merged_lateral`.
+
+## How often a call runs: LIMIT, EXISTS, beside a set (agent 371, cand/a371-17, 2026-12-26)
+
+Found by the farm's area `counted` (`random-queries/counted.py`: volatile functions log each call, the log is compared after each statement; `cshape.py <finds>` sorts what it finds).
+- **LIMIT with a volatile expression ran it twice, and by the second value**: `LIMIT nextval('s')` gave 2 rows. The plan asks for LIMIT + OFFSET as it opens, to bound the sort or scan below (`limit_rows`), before the
+  LIMIT itself computes them. It doesn't ask for volatile ones now (18.6 bounds the sort with them too: here the sort is a whole one then).
+- **An EXISTS ran its select list for its first row**: `EXISTS (SELECT 1/(a-a) FROM t)` failed, calls in it had their effect. `fold::exists_stripped` throws away what simplify_EXISTS_query does: the list, DISTINCT,
+  ORDER BY, a GROUP BY without aggregates, a constant LIMIT that isn't 0 (WITH TIES too); nothing of an EXISTS with aggregates, windows, sets, HAVING, grouping sets (`GROUP BY ()`), OFFSET, a set operation or row locks
+  (`fold::exists_query` asks the query as written: its plan no longer tells). Before, only a list of constants went. In a level with GROUP BY or DISTINCT it goes only once the level is bound (`Binder::late_exists`,
+  `fold::strip_late`): grouping keys are compared as they were written, with the values of the row around the list reads.
+- OFFSET is computed before LIMIT (recompute_limits): with one sequence in both the wrong rows came.
+- Beside a set-returning function in the select list the other columns are computed once more as the set ends (ExecProjectSRF): `SELECT nextval('s'), generate_series(1, 3)` leaves the sequence at 4.
+- **A volatile call in a sub-select's column that nobody reads ran with NULL for its arguments** where an index-only scan had the other columns: `SELECT id FROM (SELECT id, f(a) x FROM t) s ORDER BY id`. Such a column
+  is kept (remove_unused_subquery_outputs), but `paths::child_needs` left out what it reads.
+Golden a371_counted.
+OPEN: a SCROLL cursor over a volatile LIMIT / OFFSET computes it once; 18.6 computes it again when the scan starts over after going back. A volatile condition in the ON of an outer join inside an EXISTS that became a semi join
+runs as often as the plan asks (2 rows here, 8 in 18.6).
