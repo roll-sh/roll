@@ -160,7 +160,7 @@ impl<'c> Results<'c> {
         }
         let mut input = self.input.lock().await;
         let chunk = tokio::select! {
-            c = input.recv(self.max_packet, Instant::now() + Duration::from_secs(120)) => c,
+            c = input.recv(self.max_packet, Instant::now() + Duration::from_secs(120), None) => c,
             _ = self.out.close.cancelled() => Err(Broken::Gone),
         };
         match chunk {

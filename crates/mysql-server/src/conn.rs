@@ -513,7 +513,7 @@ impl<E: Engine> Conn<E> {
         let max = self.settings.max_allowed_packet.max(16 << 10);
         let payload = tokio::select! {
             biased;
-            p = input.recv(max, Instant::now() + PATIENCE) => p,
+            p = input.recv(max, Instant::now() + PATIENCE, Some(self.node.cfg.turn)) => p,
             _ = self.entry.handle.close.cancelled() => return Next::Close(None),
         };
         self.wire.output.answer(input.packets.seq, input.frames);

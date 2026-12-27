@@ -161,7 +161,7 @@ impl BinaryOp {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CastType {
     Binary(Option<u64>),
-    /// `charset`, when there is one, is [`Charset::Named`]; `binary` would make it `Binary`.
+    /// `charset`, when there is one, is [`Charset::Named`], or NATIONAL's; `binary` would make it `Binary`.
     Char { length: Option<u64>, charset: Option<Charset> },
     Signed,
     Unsigned,
@@ -184,7 +184,7 @@ pub enum Charset {
     /// `BINARY` after a type (`CHAR(10) CHARACTER SET x BINARY`, `CHAR(10) BINARY`): the set's
     /// `_bin` collation.
     NamedBinary(Option<Ident>),
-    /// `ASCII` (latin1) and `UNICODE` (ucs2), `BYTE` (binary), by the set they stand for.
+    /// `ASCII` (latin1), `UNICODE` (ucs2), `BYTE` (binary) and NATIONAL (utf8mb3), by the set they stand for.
     Short(&'static str),
 }
 

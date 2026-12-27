@@ -11,6 +11,7 @@ use crate::error::from_store;
 use crate::kept::ENTRY;
 use crate::names::Name;
 use crate::session::Session;
+use crate::walk::deep;
 use mysql_parser::ast;
 use mysql_types::{Collation, Error, Result};
 use std::collections::HashMap;
@@ -126,7 +127,7 @@ impl Session {
             0
         } else {
             let rules = self.define_rules(&mut x.table).await?;
-            let made = self.make_alone(&engine, &old, &mut x, &rules, &mut env).await;
+            let made = deep(self.make_alone(&engine, &old, &mut x, &rules, &mut env)).await;
             self.keep_env(env);
             let (mut change, copied) = made?;
             change.mark_temporary(x.table.id, true).await?;

@@ -21,7 +21,10 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let backend = Box::new(Memory::new(store.clone()));
-    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()))).await.unwrap().unwrap();
+    // (A busy machine that stands still for a second or two doesn't cost a node its leases.)
+    let (node_ttl, lease_ttl) = (Duration::from_secs(4), Duration::from_secs(6));
+    let cfg = ClusterConfig { node_ttl, lease_ttl, ..ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()) };
+    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     node.sqlite.control.join(cluster.clone());
     let internal = sqlite_control::api::router(node.sqlite.clone())
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
@@ -46,8 +49,10 @@ async fn a_request_through_any_node_runs_on_the_databases_owner() {
         let q = format!("/v1/sqlite/databases/{id}/query");
         a.ok("POST", &q, json!({ "sql": "CREATE TABLE t (a)" })).await;
         for (node, n) in [(&a, 1), (&b, 2)] {
-            assert_eq!(node.data(token, "INSERT INTO t VALUES (1)").await.0, StatusCode::OK);
-            assert_eq!(node.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], n);
+            let (status, said) = node.data(token, "INSERT INTO t VALUES (1)").await;
+            assert_eq!(status, StatusCode::OK, "{said}");
+            let (status, said) = node.data(token, "SELECT COUNT(*) FROM t").await;
+            assert_eq!(said["results"][0]["rows"][0][0], n, "{status} {said}");
         }
         b.ok("POST", &q, json!({ "sql": "INSERT INTO t VALUES (1)" })).await;
         // (While its lease moves, the node it leaves still closes it.)

@@ -36,6 +36,8 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `deleted` | 409 | the database is deleted: undelete it first |
 | `not_deleted` | 409 | undeleting a database that isn't deleted |
 | `exists` | 409 | the database has a user of that name |
+| `limit_reached` | 409 | the account has as many databases, or stores as much, as its plan gives ([what an account may have](../databases/README.md#what-an-account-may-have)); `error` says which. Once it stores that much, a write is refused as `sql`, 1114 |
+| `spend_cap_reached` | 402 | making a database or a branch once the account reached its spend cap (never while there are no prices) |
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
 | `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
@@ -91,7 +93,7 @@ interface Info {
     max_statement_ms: number;        // over this API, one query's statements together
     max_connections: number;         // of one database
   };
-  pricing: Pricing;                  // roll sqlite's shape, `proposed: true` included
+  pricing: Pricing | null;           // roll sqlite's shape. null: there are no prices yet, and nothing is charged
 }
 
 interface Connection {
@@ -110,7 +112,7 @@ interface Database {
   parent_at_ms: number | null;
   history_days: number;
   protected: boolean;
-  size_bytes: number;
+  size_bytes: number;                // its data when it was last used
   created_ms: number;
   last_used_ms: number | null;       // to about a minute; null: never
   deleted_ms: number | null;
@@ -150,7 +152,9 @@ interface Usage {                    // as roll sqlite's
   wakes: number;                     // times it was opened from object storage
   storage_bytes: number;             // now: data and kept history. Not what it shares with its parent, until that is gone for good
   by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
-  cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
+  cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices
+  // What the account that pays for it has of roll mysql, and may have. null: nothing limits it. Its data as it is now, without history.
+  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number } | null;
 }
 
 // One statement, or several as one transaction. MySQL commits before and after a statement that
