@@ -2698,6 +2698,7 @@ impl<'a> ExecCtx<'a> {
                 let differs = s.ops[0].name == "<>";
                 let mut saw_null = false;
                 for r in rows.iter() {
+                    self.check()?;
                     if ordering || differs {
                         let res = self.row_compare(s, &left, r, ordering)?;
                         match (res, all) {

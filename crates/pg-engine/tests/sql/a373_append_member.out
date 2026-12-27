@@ -1,0 +1,85 @@
+> CREATE TABLE h (id int, y int)
+-- CREATE TABLE
+
+> CREATE TABLE h1 () INHERITS (h)
+-- CREATE TABLE
+
+> INSERT INTO h SELECT g, g % 4 FROM generate_series(1, 4) g
+-- INSERT 0 4
+
+> INSERT INTO h1 SELECT g, g % 4 FROM generate_series(5, 9) g
+-- INSERT 0 5
+
+> CREATE TABLE b (id int, y int)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT g, g FROM generate_series(1, 11) g
+-- INSERT 0 11
+
+> CREATE VIEW ub AS SELECT id, y FROM b UNION ALL SELECT id, 1 FROM b
+-- CREATE VIEW
+
+> CREATE FUNCTION st(i int) RETURNS int LANGUAGE plpgsql STABLE AS $$BEGIN RETURN i; END$$
+-- CREATE FUNCTION
+
+> ANALYZE h, h1, b
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN SELECT count(*) FROM b WHERE (b.id, 1) IN (SELECT q.id, st(1) FROM ub q WHERE q.id <= CASE WHEN 1 = ANY (SELECT coalesce(h.y, 2) FROM h WHERE h.id <= 1) THEN 5 ELSE 1 END) OR b.id < 0
+QUERY PLAN:text
+Aggregate  (cost=9.97..9.98 rows=1 width=8)
+  ->  Seq Scan on b  (cost=8.76..9.96 rows=6 width=0)
+        Filter: ((ANY ((id = (hashed SubPlan 2).col1) AND (1 = (hashed SubPlan 2).col2))) OR (id < 0))
+        SubPlan 2
+          ->  Result  (cost=2.15..8.74 rows=8 width=8)
+                ->  Append  (cost=2.15..6.66 rows=8 width=4)
+                      ->  Seq Scan on b b_1  (cost=2.15..3.31 rows=4 width=4)
+                            Filter: (id <= CASE WHEN (ANY (1 = (hashed SubPlan 1).col1)) THEN 5 ELSE 1 END)
+                            SubPlan 1
+                              ->  Result  (cost=0.00..2.14 rows=2 width=4)
+                                    ->  Append  (cost=0.00..2.12 rows=2 width=4)
+                                          ->  Seq Scan on h h_1  (cost=0.00..1.05 rows=1 width=4)
+                                                Filter: (id <= 1)
+                                          ->  Seq Scan on h1 h_2  (cost=0.00..1.06 rows=1 width=4)
+                                                Filter: (id <= 1)
+                      ->  Seq Scan on b b_2  (cost=2.15..3.31 rows=4 width=4)
+                            Filter: (id <= CASE WHEN (ANY (1 = (hashed SubPlan 1).col1)) THEN 5 ELSE 1 END)
+-- EXPLAIN
+
+> SELECT count(*) FROM b WHERE (b.id, 1) IN (SELECT q.id, st(1) FROM ub q WHERE q.id <= CASE WHEN 1 = ANY (SELECT coalesce(h.y, 2) FROM h WHERE h.id <= 1) THEN 5 ELSE 1 END) OR b.id < 0
+count:int8
+5
+-- SELECT 1
+
+> EXPLAIN SELECT id FROM b WHERE id < (SELECT max(coalesce(y, 2)) FROM h) UNION ALL SELECT id FROM b WHERE id IN (SELECT y + 1 FROM h) OR id = 3
+QUERY PLAN:text
+Append  (cost=2.17..6.79 rows=10 width=4)
+  ->  Seq Scan on b  (cost=2.17..3.30 rows=4 width=4)
+        Filter: (id < (InitPlan 1).col1)
+        InitPlan 1
+          ->  Aggregate  (cost=2.16..2.17 rows=1 width=4)
+                ->  Append  (cost=0.00..2.13 rows=9 width=4)
+                      ->  Seq Scan on h h_1  (cost=0.00..1.04 rows=4 width=4)
+                      ->  Seq Scan on h1 h_2  (cost=0.00..1.05 rows=5 width=4)
+  ->  Seq Scan on b b_1  (cost=2.27..3.43 rows=6 width=4)
+        Filter: ((ANY (id = (hashed SubPlan 2).col1)) OR (id = 3))
+        SubPlan 2
+          ->  Result  (cost=0.00..2.25 rows=9 width=4)
+                ->  Append  (cost=0.00..2.13 rows=9 width=4)
+                      ->  Seq Scan on h h_4  (cost=0.00..1.04 rows=4 width=4)
+                      ->  Seq Scan on h1 h_5  (cost=0.00..1.05 rows=5 width=4)
+-- EXPLAIN
+
+> SELECT id FROM b WHERE id < (SELECT max(coalesce(y, 2)) FROM h) UNION ALL SELECT id FROM b WHERE id IN (SELECT y + 1 FROM h) OR id = 3 ORDER BY 1
+id:int4
+1
+1
+2
+2
+3
+4
+-- SELECT 6
+

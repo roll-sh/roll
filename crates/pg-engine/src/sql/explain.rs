@@ -13031,7 +13031,8 @@ impl Builder<'_, '_> {
             if own_level {
                 self.inits.push(Vec::new());
             }
-            APPEND_MEMBER.with(|f| f.set(!inh));
+            // (The arm's own projection takes it: one in a sub-select of a scan's filter isn't the arm's.)
+            APPEND_MEMBER.with(|f| f.set(!inh && matches!(&***a, Plan::Project { .. })));
             let mut c = self.node(a);
             APPEND_MEMBER.with(|f| f.set(false));
             if own_level {
