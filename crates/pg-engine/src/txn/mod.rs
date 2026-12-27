@@ -698,6 +698,7 @@ impl Database {
             crate::repl::log::recovered(self, &mut txn, &info.gid, false)?;
             tp.recovered(info, txn);
         }
+        tp.opened(self.oid);
         Ok(n)
     }
 

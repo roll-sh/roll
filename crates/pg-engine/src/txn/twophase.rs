@@ -242,25 +242,43 @@ impl TwoPhase {
         Ok((info, txn))
     }
 
-    /// A recovered prepared transaction (at startup).
+    /// A recovered prepared transaction, as its database opens. (One that was shut stays so until all of them are: `opened`.)
     pub fn recovered(&self, info: Info, txn: Txn) {
         let mut l = self.list.lock();
-        l.retain(|g| g.info.gid != info.gid);
-        l.push(Gxact { info, valid: true, busy: false, txn: Some(txn), shut: None });
+        match l.iter_mut().find(|g| g.info.gid == info.gid) {
+            Some(g) => (g.info, g.valid, g.busy, g.txn) = (info, true, false, Some(txn)),
+            None => l.push(Gxact { info, valid: true, busy: false, txn: Some(txn), shut: None }),
+        }
+    }
+
+    /// The prepared transactions of database `db` are all recovered: it isn't shut any more.
+    pub(super) fn opened(&self, db: u32) {
+        self.list.lock().iter_mut().filter(|g| g.info.db == db).for_each(|g| g.shut = None);
     }
 
     /// Database `db` can't be opened, for `why`: one of its prepared transactions `all` (with their subtransactions' ids)
     /// can't be read. None of them has its locks or its writes, and all of them stay: listed, their identifiers taken,
-    /// their ids running in `xids`.
+    /// their ids running in `xids`. (Others look at the list meanwhile: no entry leaves it, and no id ends.)
     pub(super) fn shut(&self, db: u32, all: Vec<(Info, Vec<u64>)>, why: &Error, xids: &super::xids::Xids) {
-        // (Those read before the one that failed: their ids end with them, and run again below.)
-        let read: Vec<Gxact> = self.list.lock().extract_if(.., |g| g.info.db == db).collect();
-        drop(read);
+        // Those read before the one that failed.
+        let mut read = Vec::new();
         let mut l = self.list.lock();
         for (info, subs) in all {
             xids.recover_running(info.xid, &subs);
-            l.push(Gxact { info, valid: true, busy: false, txn: None, shut: Some(Shut { subs, why: why.clone(), discard: false }) });
+            debug_assert_eq!(info.db, db);
+            let Some(g) = l.iter_mut().find(|g| g.info.gid == info.gid) else {
+                l.push(Gxact { info, valid: true, busy: false, txn: None, shut: Some(Shut { subs, why: why.clone(), discard: false }) });
+                continue;
+            };
+            read.extend(g.txn.take().map(|mut t| {
+                t.leave_ids();
+                t
+            }));
+            let discard = g.shut.as_ref().is_some_and(|s| s.discard);
+            g.shut = Some(Shut { subs, why: why.clone(), discard });
         }
+        drop(l);
+        drop(read);
     }
 
     /// Why nobody can connect to database `db`, if a prepared transaction of it can't be read (and none is to be rolled back
@@ -690,6 +708,16 @@ impl crate::txn::TxnState {
             .chain(self.savepoints.iter().flat_map(|sp| sp.committed.iter().copied().chain([sp.xid])))
             .filter(|&x| x != 0)
             .collect()
+    }
+
+    /// It ends without them: they run on.
+    fn leave_ids(&mut self) {
+        self.xid = 0;
+        self.sub_committed.clear();
+        for sp in &mut self.savepoints {
+            sp.xid = 0;
+            sp.committed.clear();
+        }
     }
 
     /// The state record of this transaction prepared as `info` (EndPrepare's state file).
@@ -1711,6 +1739,69 @@ mod tests {
         assert_eq!(get(&mut d, "SELECT count(*) FROM t"), "0");
         drop((s, d));
         e.shutdown();
+    }
+
+    /// Sessions that roll back unreadable ones beside logins, whose openings fail again and again: each is rolled back once, and
+    /// for the others it is gone; the one nobody finishes is listed all the time.
+    #[test]
+    fn a_shut_database_opened_again_and_again_keeps_its_list() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        for round in 0..30 {
+            let dir = tempfile::tempdir().unwrap();
+            let e = open(dir.path());
+            let mut own = connect(&e, 1);
+            own.query("CREATE DATABASE d").unwrap();
+            let mut s = e.connect(2, "d", "postgres", "t").unwrap();
+            s.query("CREATE TABLE t (i int)").unwrap();
+            let store = s.state.db.store.clone();
+            const GIDS: [&str; 4] = ["one", "two", "three", "whole"];
+            for g in GIDS {
+                s.query(&format!("BEGIN; INSERT INTO t VALUES (1); PREPARE TRANSACTION '{g}'")).unwrap();
+                if g != "whole" {
+                    let b = store.get(&record_key(g), store.visible_ts()).unwrap().unwrap();
+                    store.commit(vec![(record_key(g), Some(b.slice(..b.len() - 9)))], |_| Ok(())).unwrap();
+                }
+            }
+            drop((s, own, store));
+            e.shutdown();
+            drop(e);
+            let e = open(dir.path());
+            let (stop, at) = (AtomicBool::new(false), std::sync::Barrier::new(3));
+            let mut said: Vec<(&str, &str)> = std::thread::scope(|t| {
+                let (e, stop, at) = (&e, &stop, &at);
+                for l in 0..3 {
+                    t.spawn(move || while !stop.load(Relaxed) {
+                        drop(e.connect(100 + l, "d", "postgres", "t"));
+                    });
+                }
+                let listed = t.spawn(move || {
+                    let mut s = connect(e, 90);
+                    while !stop.load(Relaxed) {
+                        assert_eq!(get(&mut s, "SELECT gid FROM pg_prepared_xacts WHERE gid = 'whole'"), "whole");
+                    }
+                });
+                let all: Vec<_> = (0..3)
+                    .map(|w| {
+                        t.spawn(move || {
+                            let mut s = connect(e, 10 + w as i32);
+                            at.wait();
+                            (0..3).map(|k| GIDS[(k + w * (round % 2)) % 3]).map(|g| (g, code_of(&mut s, &format!("ROLLBACK PREPARED '{g}'")))).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let said: Vec<_> = all.into_iter().map(|h| h.join()).collect();
+                stop.store(true, Relaxed);
+                listed.join().unwrap();
+                said.into_iter().flat_map(|s| s.unwrap()).collect()
+            });
+            said.sort();
+            assert_eq!(said, ["one", "three", "two"].iter().flat_map(|g| ["", "42704", "42704"].map(|c| (*g, c))).collect::<Vec<_>>());
+            let mut s = e.connect(1, "d", "postgres", "t").unwrap();
+            s.query("COMMIT PREPARED 'whole'").unwrap();
+            assert_eq!(get(&mut s, "SELECT count(*) FROM t"), "1");
+            drop(s);
+            e.shutdown();
+        }
     }
 
     /// One whose subtransactions' ids can't be read could be anybody's: the server doesn't start.

@@ -971,10 +971,6 @@ impl Engine {
 
     /// Database `entry`, if it is open; else this thread's turn to open it.
     fn claim_open(&self, entry: &DbEntry) -> Result<Claim<'_>> {
-        // (Not tried again: its prepared transactions' ids run on as they are.)
-        if let Some(e) = self.twophase.why_shut(entry.oid) {
-            return Err(e.fatal());
-        }
         {
             let mut open = self.open.lock();
             loop {
@@ -1013,7 +1009,14 @@ impl Engine {
             }
             open.opening.insert(entry.oid, None);
         }
-        Ok(Claim::Mine(Opening { engine: self, oid: entry.oid }))
+        let mine = Opening { engine: self, oid: entry.oid };
+        // (Not tried again: its prepared transactions' ids run on as they are. Nor by those that waited for the opening that has
+        // just failed, so it is asked after the wait; and not under `open`, which `SharedLocks::opened` takes under its own
+        // lock, which `TwoPhase::hold_shared` takes under the list's.)
+        if let Some(e) = self.twophase.why_shut(entry.oid) {
+            return Err(e.fatal());
+        }
+        Ok(Claim::Mine(mine))
     }
 
     /// The open database for `entry`, opening (and on first use bootstrapping) it; once its
