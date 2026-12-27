@@ -191,7 +191,8 @@ impl DomainCoerce {
     }
 
     pub fn check(&self, v: &Value, ctx: &ExecCtx) -> Result<()> {
-        if self.tag {
+        // (A literal of a stored definition was checked when that was made.)
+        if self.tag || ctx.sess.nobodys() {
             return Ok(());
         }
         if !self.fields.is_empty() {

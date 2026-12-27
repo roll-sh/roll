@@ -280,6 +280,9 @@ fn what_cannot_be_told_takes_nothing_else_with_it() {
     let dir = unpack("old_neighbours");
     let engine = open(dir.path());
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    // Nothing of a role's ran with the rights of the engine's own session: not a CHECK's function, nor a domain's of a literal.
+    // (The owner's did, for a CHECK that is looked at.)
+    assert_eq!(ask(&mut s, "select bool_or(super), count(*) > 0 from ya.ran"), "false|true");
     let wrong = differing(&mut s, "old_neighbours_use.out");
     assert!(wrong.is_empty(), "{wrong}");
     // A CHECK computed with a function, or a virtual column, whose literal the sessions took otherwise: valid if its rows agree.
@@ -288,6 +291,7 @@ fn what_cannot_be_told_takes_nothing_else_with_it() {
     // one nobody can tell the meaning of has nothing in it to count, or to send.
     // A word stays one, the time beside it is that of each use.
     assert_eq!(ask(&mut s, "insert into nwd default values returning a, b = now(), c"), "now|true|now|t");
+    assert_eq!(ask(&mut s, "insert into cw (id) values (2) returning lower(r) = now(), a[1] = now(), (c).a = now()"), "true|true|true");
     // What its owner made since isn't taken in silence for another role's that was there first.
     let e = s.query("select * from ya.vy").unwrap_err();
     assert!(e.code == "55000" && e.detail.as_deref().is_some_and(|d| d.contains("nb_x") && d.contains("since")), "{e:?}");

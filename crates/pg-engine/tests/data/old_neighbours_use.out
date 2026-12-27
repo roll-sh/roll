@@ -156,3 +156,63 @@ ERROR: new row for relation "nwc" violates check constraint "nwc_check"
 
 > select * from ya.vc
 5
+> insert into bn values (2, 'B')
+
+> insert into bn values (3, 'a')
+ERROR: duplicate key value violates unique constraint "bn_u"
+> insert into bn values (3, 'BAD')
+ERROR: new row for relation "bn" violates check constraint "bn_okay"
+> set enable_seqscan = off; select id from bn where keyed(s) = 'a'
+1
+> reset enable_seqscan; select tableoid::regclass::text, s from bq where keyed(s) = 'b'
+bq2|b
+> select conname, convalidated from pg_constraint where conname = 'bn_okay'
+bn_okay|t
+> insert into cw (id) values (1) returning upper_inf(r), cardinality(a), (c).b, d = current_date
+t|2|nowhere|t
+> select today, within, word::text from cwv
+t|t|{now}
+> select * from pav
+1
+> select pg_get_viewdef('pav'::regclass)
+ SELECT id
+   FROM par;
+> set role nb_o; select * from ya.dv
+v|z|1
+> insert into ya.dt default values returning i, (c).a, a::text
+1|d|{d,e}
+> select ya.db()
+7
+> reset role
+
+> set search_path = public, off; insert into bo values (2, 'B')
+
+> insert into bo values (3, 'a')
+ERROR: duplicate key value violates unique constraint "bo_u"
+> insert into bo values (3, 'BAD')
+ERROR: new row for relation "bo" violates check constraint "bo_k"
+> select conname, convalidated from pg_constraint where conname in ('bo_k', 'bo_l') order by 1
+bo_k|t
+bo_l|t
+> select indexrelid::regclass::text, indisvalid from pg_index where indrelid = 'bo'::regclass order by 1
+bo_u|t
+bo_v|t
+> set enable_seqscan = off; select id from bo where keyed2(s) = 'b'
+2
+> select id from bo where lost(s) = 'b'
+2
+> reset enable_seqscan; explain (costs off) select * from br where lost(s) = 'b'
+Seq Scan on br2 br
+  Filter: (lost(s) = 'b'::text)
+> reset search_path
+
+> select public.wd()
+x
+> select cdef()
+truetrue
+> insert into cdt (e) values ('x') returning d, f
+t|t
+> insert into cdt (e) values ('bad')
+ERROR: new row for relation "cdt" violates check constraint "cdt_e_check"
+> select pg_get_function_arguments('cdef'::regproc)
+a boolean DEFAULT ('q'::citext = 'Q'::citext), b boolean DEFAULT (regexp_match('q'::citext, 'Q'::citext) IS NOT NULL)

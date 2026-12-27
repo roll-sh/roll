@@ -19,7 +19,7 @@
 //! under its owner's (ALTER ROLE's, ALTER DATABASE's or the server's), and reported when another setting
 //! gives it another value.
 
-use super::{Catalog, ConstraintKind, Def, Function, IndexKey, Table, ViewDef};
+use super::{Catalog, ConstraintKind, Def, Doubt, Function, IndexKey, Table, ViewDef};
 use crate::error::Result;
 use crate::exec::ExecCtx;
 use crate::sql::binder::decisions::{Ask, Decisions, Mode};
@@ -63,7 +63,7 @@ impl Shape<'_> {
 
     /// Its statement or expression as older builds read it (`binder::pin`), or as this one does.
     fn parse(self, sql: &str, old: bool) -> Result<Node> {
-        match (self, old) {
+        match (self, old && !TYPED.get()) {
             (Shape::At(_) | Shape::Rule(.., true), true) => ast::parse_expr(sql),
             (Shape::At(_) | Shape::Rule(.., true), false) => ast::parse_written_expr(sql),
             (Shape::Body(_), _) => Ok(Node::default()),
@@ -109,6 +109,8 @@ impl Shape<'_> {
 }
 
 thread_local! {
+    /// The text being read is as its statement had it, its bare names found by a path (`Upgrade::as_typed`).
+    static TYPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static READING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The aggregates a bare name may mean in the definition being read (`Upgrade::aggregates`).
     static AGGREGATES: std::cell::RefCell<Rc<HashSet<u32>>> = Default::default();
@@ -197,6 +199,25 @@ pub fn computes(cat: &Catalog) -> bool {
     cat.indexes.values().any(index) || cat.tables.values().any(|t| t.partkey.iter().any(|k| k.cols.iter().any(|k| k.expr.is_some())))
 }
 
+/// The functions whose SQL-standard body or argument defaults have their meaning from the upgrade, and all that call one.
+fn settled(cat: &Catalog) -> HashSet<u32> {
+    let mut of: HashSet<u32> = cat.functions.values().filter(|f| f.sql_body.is_some() || f.defaults.iter().any(Option::is_some)).map(|f| f.oid).collect();
+    loop {
+        let names: Vec<String> = of.iter().filter_map(|oid| cat.functions.get(oid)).map(|f| f.name.clone()).collect();
+        // (By an operator or a cast as well, which a string can name in many ways.)
+        let by_operator = cat.operators.values().any(|o| of.contains(&o.func)) || cat.casts.values().any(|c| of.contains(&c.func));
+        let calls = |f: &Function| match &f.agg {
+            Some(a) => [a.transfn, a.finalfn, a.combinefn, a.mtransfn, a.minvtransfn, a.mfinalfn].iter().any(|p| of.contains(p)),
+            None => !matches!(f.language.as_str(), "c" | "internal") && (by_operator || crate::session::ddl::stored::mentions(&f.body, &names)),
+        };
+        let more: Vec<u32> = cat.functions.values().filter(|f| !of.contains(&f.oid) && calls(f)).map(|f| f.oid).collect();
+        if more.is_empty() {
+            return of;
+        }
+        of.extend(more);
+    }
+}
+
 /// The definitions of `cat` with what they mean, and what to tell about some: the object, and what.
 pub fn upgrade(ctx: &ExecCtx, cat: &Catalog) -> Result<(Catalog, Vec<(String, String)>)> {
     READING.set(true);
@@ -277,11 +298,15 @@ impl Upgrade<'_, '_> {
         names.values().filter_map(|v| if let [(oid, schema)] = v[..] { there.contains(&schema).then_some(oid) } else { None }).collect()
     }
 
+    /// `owner`'s own search path in this database.
+    fn own_path(&self, owner: u32) -> Vec<String> {
+        let name = self.cat.roles.get(&owner).map_or_else(String::new, |r| r.name.clone());
+        self.sets(owner, &["search_path"]).search_path(&name).iter().map(|s| s.to_string()).collect()
+    }
+
     /// The schemas of `owner`'s own search path in this database.
     fn path_of(&mut self, owner: u32) -> HashSet<u32> {
-        let name = self.cat.roles.get(&owner).map_or_else(String::new, |r| r.name.clone());
-        let path = self.sets(owner, &["search_path"]).search_path(&name);
-        path.iter().filter_map(|s| Some(self.cat.schema_by_name(s)?.oid)).collect()
+        self.own_path(owner).iter().filter_map(|s| Some(self.cat.schema_by_name(s)?.oid)).collect()
     }
 
     /// The aggregates on `owner`'s own search path in this database that are theirs or a superuser's. The builds before
@@ -376,6 +401,23 @@ impl Upgrade<'_, '_> {
         while let Some(word) = visit(&mut trees, at, None) {
             at += 1;
             if !clocked.iter().any(|c| c.1 == word) {
+                // An array, a range, a composite with one in it ('[now,)'): read as a whole at each use from now on.
+                let Some(of) = clocked.iter().find(|c| {
+                    word.match_indices(c.1.as_str()).any(|(i, _)| {
+                        let said = format!("{}{PROBE}{}", &word[..i], &word[i + c.1.len()..]);
+                        let mut probed = trees.clone();
+                        ast::parse_expr(&quoted(&said)).is_ok_and(|n| visit(&mut probed, at - 1, Some(&n)).is_some()) && read(&probed).is_some_and(|uses| uses.values().any(|v| v.2 == PROBE))
+                    })
+                }) else {
+                    continue;
+                };
+                // (Of the type a cast above it gives it, of the column's, or of one made of what is in it.)
+                let ways = std::iter::once(format!("{}::text", quoted(&word))).chain(self.made_of(&of.0, shape).into_iter().map(|t| format!("({}::text)::{t}", quoted(&word))));
+                trees = ways.filter_map(|w| ast::parse_expr(&w).ok()).find_map(|w| {
+                    let mut tried = trees.clone();
+                    visit(&mut tried, at - 1, Some(&w));
+                    read(&tried).is_some_and(|now| now.means_what(was)).then_some(tried)
+                })?;
                 continue;
             }
             let mut probed = trees.clone();
@@ -404,6 +446,22 @@ impl Upgrade<'_, '_> {
         // Every one of them is gone, and every name means what it meant.
         let now = read(&trees)?;
         (now.means_what(was) && self.clocked(&now, by.1).is_empty()).then(|| text(&trees)).flatten()
+    }
+
+    /// The types a literal that holds a value of type `ty` can be of where `shape` stands: its column's, an array, a range.
+    fn made_of(&self, ty: &DataType, shape: Shape) -> Vec<String> {
+        let name = |t: &DataType| self.cat.format_type(t, None, &[]);
+        let place = match shape {
+            Shape::At(Place::Default(t, _) | Place::Generated(_, t, _)) => Some(name(t)),
+            _ => None,
+        };
+        let ranges: &[&str] = match ty {
+            DataType::Date => &["pg_catalog.daterange", "pg_catalog.datemultirange"],
+            DataType::Timestamp(_) => &["pg_catalog.tsrange", "pg_catalog.tsmultirange"],
+            DataType::Timestamptz(_) => &["pg_catalog.tstzrange", "pg_catalog.tstzmultirange"],
+            _ => &[],
+        };
+        place.into_iter().chain([name(&DataType::Array(Box::new(ty.clone())))]).chain(ranges.iter().map(|r| r.to_string())).collect()
     }
 
     /// The literals of `uses` that say something else under other settings or at another time, and what they
@@ -450,7 +508,7 @@ impl Upgrade<'_, '_> {
         let mut b = Binder::new(&ctx, Vec::new());
         b.cat = cat.clone();
         crate::sql::binder::note_catalog(&cat);
-        (b.skip_procs, b.unplanned, b.closed_bodies) = (true, true, true);
+        (b.skip_procs, b.nothing_runs, b.unplanned, b.closed_bodies) = (true, true, true, true);
         b.body_here = matches!(shape, Shape::Body(_));
         // (Another definition that can't be told, an index of its table say, is no fault of this one.)
         b.following = true;
@@ -480,6 +538,25 @@ impl Upgrade<'_, '_> {
         match crate::sql::binder::decisions::take_missed() {
             Some(m) => Err(crate::error::internal(m)),
             None => Ok(uses),
+        }
+    }
+
+    /// Whether a function or an operator of a user's could have been taken for the built-in that `ask` means, by someone
+    /// with its schema before pg_catalog on their path.
+    fn shadowed(&self, ask: &Ask) -> bool {
+        // (By the kind of type: `v || 'x'` of a varchar finds one for text.)
+        let fits = |p: &DataType, given: u32| {
+            p.is_polymorphic() || p.oid() == given || given == DataType::Unknown.oid() || !matches!(p, DataType::Base(_)) && DataType::from_oid(given).is_some_and(|t| t.category() == p.category())
+        };
+        if ask.bare().is_none() {
+            return false;
+        }
+        match ask {
+            Ask::Routine { name, args, .. } => self.cat.functions_named(name).any(|f| f.args.len() == args.len() && f.args.iter().zip(args).all(|(p, i)| fits(&p.1, i.0))),
+            Ask::Operator { name, left, right, .. } => self.cat.operators.values().any(|o| {
+                o.name == *name && o.left.is_some() == left.is_some() && fits(&o.right, right.0) && o.left.iter().zip(left).all(|(p, i)| fits(p, i.0))
+            }),
+            _ => false,
         }
     }
 
@@ -563,12 +640,20 @@ impl Upgrade<'_, '_> {
     /// Whether every user's object found by a name without a schema is the only one of the name, and one
     /// the owner of the definition can be taken to have meant.
     fn decisive(&self, cat: &Catalog, owner: u32, uses: &Decisions, path: &[String]) -> Result<()> {
-        if path.is_empty() {
+        // (One kept as typed: what the owner's own path finds is what it says.)
+        if path.is_empty() || TYPED.get() && *path == self.own_path(owner)[..] {
             return Ok(());
         }
         for (ask, oid) in uses.users() {
             let Some(name) = ask.bare() else { continue };
-            let schemas = cat.schemas_with(ask, name);
+            let mut schemas = cat.schemas_with(ask, name);
+            // (Whoever makes a type of the name doesn't make another's definition doubtful.)
+            if matches!(ask, Ask::Type { .. }) {
+                let theirs = |s: &u32| cat.type_by_typname(*s, name).and_then(|t| cat.type_owner(t)).is_some_and(|by| by == owner || cat.is_superuser(by));
+                if schemas.iter().any(theirs) {
+                    schemas.retain(theirs);
+                }
+            }
             if schemas.len() > 1 || ask.is_call() && crate::sql::binder::pin::builtin_function(name) {
                 let all: Vec<&str> = schemas.iter().map(|s| cat.schema_name(*s)).collect();
                 return Err(undecided(format!("{} is stored without its schema, and more than one object has the name (schemas {})", ask.name(), all.join(", "))));
@@ -599,16 +684,21 @@ impl Upgrade<'_, '_> {
         let casts_later: HashSet<u32> = self.cat.casts.values().map(|c| &c.oid).filter(later).copied().collect();
         let early: HashSet<u32> = others.0.union(&made_later).copied().collect();
         let early_casts: HashSet<u32> = others.1.union(&casts_later).copied().collect();
-        let everywhere: Vec<String> = self.cat.schemas.values().filter(|s| s.oid >= super::FIRST_USER_OID || s.name == "public").map(|s| s.name.clone()).collect();
+        // (Its owner's and a superuser's first: a type of the name in one of anybody else's stands behind.)
+        let mut everywhere: Vec<_> = self.cat.schemas.values().filter(|s| s.oid >= super::FIRST_USER_OID || s.name == "public").collect();
+        everywhere.sort_by_key(|s| s.owner != owner && !self.cat.is_superuser(s.owner) && s.name != "public");
+        let everywhere: Vec<String> = everywhere.into_iter().map(|s| s.name.clone()).collect();
+        // (One kept as it was typed: by its owner's path; then like the others, wherever a name is that can be only one's.)
+        let typed: Vec<String> = if TYPED.get() { self.own_path(owner) } else { Vec::new() };
         let none = HashSet::new();
         // What its owner or a superuser made comes first, before what was made since, then with that: another role may have put
         // an object that matches better beside theirs. Then what the definition has been calling, whoever's it is, if that can
         // be nobody else's (`contested`). By names without a schema only what its owner or a superuser made.
         let ways: [(&[String], (&HashSet<u32>, &HashSet<u32>)); 6] = [
-            (&[], (&early, &early_casts)),
-            (&[], (&others.0, &others.1)),
-            (&[], (&made_later, &casts_later)),
-            (&[], (&none, &none)),
+            (&typed, (&early, &early_casts)),
+            (&typed, (&others.0, &others.1)),
+            (&typed, (&made_later, &casts_later)),
+            (&typed, (&none, &none)),
             (&everywhere, (&early, &early_casts)),
             (&everywhere, (&others.0, &others.1)),
         ];
@@ -644,6 +734,8 @@ impl Upgrade<'_, '_> {
                                     why = Some(undecided(format!("it can mean {}, and what its owner or a superuser made of the name since. Make it again (CREATE OR REPLACE, or DROP and CREATE)", of.join(", "))));
                                     break;
                                 }
+                                // (What it computed before, theirs computed.)
+                                self.doubted = true;
                                 self.said.push((what(&self.cat), format!("is taken to mean what its owner or a superuser made, not {}: make it again if that isn't meant", of.join(", "))));
                             }
                         }
@@ -661,7 +753,7 @@ impl Upgrade<'_, '_> {
                     Err(_) => {}
                 }
                 // (Not to be made up for by leaving it out.)
-                if path.is_empty() && why.as_ref().is_some_and(|w| w.code == UNDECIDED) {
+                if way < 4 && why.as_ref().is_some_and(|w| w.code == UNDECIDED) {
                     break;
                 }
             }
@@ -683,6 +775,8 @@ impl Upgrade<'_, '_> {
         if !of_others.is_empty() {
             self.said.push((what(&self.cat), format!("goes on using {}: make it again if that isn't meant", of_others.join(", "))));
         }
+        // (The builds before found a built-in by the path of whoever wrote a row: what theirs would have done is looked at.)
+        self.doubted |= uses.builtins().any(|a| self.shadowed(a));
         // (Before format 1 a bare name could be a user's: it is the built-in's from now on.)
         if self.cat.names_format == 0 {
             // (One that takes just these types: any other would have been weighed against the built-in's.)
@@ -733,13 +827,22 @@ impl Upgrade<'_, '_> {
         format!("{kind} {}.{}", super::quote_ident(cat.schema_name(schema)), super::quote_ident(name))
     }
 
+    /// `one` of an argument's or a domain's default: the builds before kept its text as it was typed, and found its bare names
+    /// by the path of whoever used it. (All other kinds they kept with the schemas of users' objects.)
+    fn as_typed(&mut self, owner: u32, made: u32, what: &dyn Fn(&Catalog) -> String, place: Place, d: &mut Def) -> Result<()> {
+        TYPED.set(true);
+        let r = self.one(owner, made, what, Shape::At(place), d);
+        TYPED.set(false);
+        r
+    }
+
     fn domains(&mut self) -> Result<()> {
         // (information_schema's too: its views are of them.)
         for d in self.cat.domains.values().cloned().collect::<Vec<_>>() {
             let mut n = (*d).clone();
             let what = |cat: &Catalog| Self::named(cat, "domain", d.schema, &d.name);
             if let Some(def) = &mut n.default {
-                self.one(d.owner, d.oid, &what, Shape::At(Place::Default(&d.base, &d.name)), def)?;
+                self.as_typed(d.owner, d.oid, &what, Place::Default(&d.base, &d.name), def)?;
             }
             for (name, def) in &mut n.checks {
                 let made = d.con_oids.iter().find(|c| c.0 == *name).map_or(d.oid, |c| c.1);
@@ -756,7 +859,7 @@ impl Upgrade<'_, '_> {
             let what = |cat: &Catalog| Self::named(cat, "function", f.schema, &f.name);
             for (i, def) in n.defaults.iter_mut().enumerate() {
                 if let Some(def) = def {
-                    self.one(f.owner, f.oid, &what, Shape::At(Place::arg(&f, i)), def)?;
+                    self.as_typed(f.owner, f.oid, &what, Place::arg(&f, i), def)?;
                 }
             }
             self.cat.functions.insert(n.oid, Arc::new(n));
@@ -786,7 +889,7 @@ impl Upgrade<'_, '_> {
                     // (The planner leaves tables out by a valid one: its rows are looked at first, `Engine::validate_again`.)
                     if self.doubted && con.validated {
                         con.validated = false;
-                        self.cat.recollated.insert(con.oid, true);
+                        self.cat.recollated.insert(con.oid, Doubt::Own);
                     }
                 }
                 ConstraintKind::Exclusion { index, ops } => {
@@ -818,7 +921,7 @@ impl Upgrade<'_, '_> {
         }
         // (Its rows went where the sessions' values said: they are looked at.)
         if self.doubted {
-            self.cat.recollated.insert(t.oid, true);
+            self.cat.recollated.insert(t.oid, Doubt::Own);
         }
         Ok(n)
     }
@@ -851,7 +954,7 @@ impl Upgrade<'_, '_> {
             self.cat.put_index(n);
             // (It has the rows, or the keys, the sessions' values gave: it is built again.)
             if self.doubted {
-                self.cat.recollated.insert(ix.oid, true);
+                self.cat.recollated.insert(ix.oid, Doubt::Own);
             }
         }
         for s in self.cat.statistics.values().filter(|s| !s.exprs.is_empty()).cloned().collect::<Vec<_>>() {
@@ -912,7 +1015,7 @@ impl Upgrade<'_, '_> {
         let ctx = self.ctx.child_over(cat.clone());
         let mut b = Binder::new(&ctx, Vec::new());
         b.cat = cat;
-        (b.skip_procs, b.unplanned, b.closed_bodies) = (true, true, true);
+        (b.skip_procs, b.nothing_runs, b.unplanned, b.closed_bodies) = (true, true, true, true);
         let (n, mode) = v.query.look().ok()?.apart();
         let bound = b.with_mode(mode, |b| b.analyze_statement(&n)).0.ok()?;
         let named = bound.cols.iter().zip(&v.columns).map(|(c, (name, ty))| {
@@ -981,22 +1084,27 @@ impl Upgrade<'_, '_> {
         Ok(())
     }
 
-    /// What a function that isn't built in gave the sessions that wrote the rows isn't known: a literal in it, or in
-    /// one it calls, may have been another value there. So every index computed with one is built again, and the rows of such
-    /// partitions and CHECKs are looked at, as where the literal is their own.
+    /// What a function whose body this upgrade gave its meaning, or one that calls such a one, gave the sessions that wrote the
+    /// rows isn't known: a literal in it may have been another value there, a name another object. So every index computed with
+    /// one is built again, and the rows of such partitions and CHECKs are looked at, as where the literal is their own.
     fn computed(&mut self) {
         let cat = &self.cat;
+        // (A body that is a string is read anew by each call, as it was: this changed nothing for it, but for what it calls.)
+        let settled = settled(cat);
+        let reads = |oid: u32| settled.contains(&oid);
+        let does = |oid: u32| reads(oid) || cat.operators.get(&oid).is_some_and(|o| reads(o.func));
         let theirs = |d: &Def| {
             // (An operator's or a cast's function as well.)
-            d.uses.users().any(|(_, oid)| cat.functions.contains_key(&oid) || cat.operators.contains_key(&oid))
-                || d.uses.casts.iter().any(|(source, target, _)| cat.casts.values().any(|c| c.func != 0 && (c.source, c.target) == (*source, *target)))
+            d.uses.users().any(|(_, oid)| does(oid))
+                || d.uses.casts.iter().any(|(source, target, _)| cat.casts.values().any(|c| reads(c.func) && (c.source, c.target) == (*source, *target)))
         };
+        let compares = |class: u32| cat.opclasses.get(&class).is_some_and(|c| cat.opmembers.values().any(|m| m.family == c.family && does(m.object)));
         // (And what an operator class that isn't built in compares by.)
-        let index = |ix: &super::Index| ix.columns.iter().any(|c| cat.opclasses.contains_key(&c.opclass)) || ix.predicate.iter().chain(ix.columns.iter().filter_map(|c| if let IndexKey::Expr(d) = &c.key { Some(d) } else { None })).any(theirs);
+        let index = |ix: &super::Index| ix.columns.iter().any(|c| compares(c.opclass)) || ix.predicate.iter().chain(ix.columns.iter().filter_map(|c| if let IndexKey::Expr(d) = &c.key { Some(d) } else { None })).any(theirs);
         let mut look: Vec<u32> = cat.indexes.values().filter(|ix| index(ix)).map(|ix| ix.oid).collect();
         let mut tables = Vec::new();
         for t in cat.tables.values() {
-            let class = |k: &super::partition::PartKeyCol| k.opclass.as_ref().is_some_and(|n| cat.opclasses.values().any(|o| n.ends_with(&o.name)));
+            let class = |k: &super::partition::PartKeyCol| k.opclass.as_ref().is_some_and(|n| cat.opclasses.values().any(|o| n.ends_with(&o.name) && compares(o.oid)));
             if t.partkey.iter().flat_map(|k| &k.cols).any(|k| class(k) || k.expr.as_ref().is_some_and(theirs)) {
                 look.push(t.oid);
             }
@@ -1015,6 +1123,8 @@ impl Upgrade<'_, '_> {
         for t in tables {
             self.cat.put_storage(t);
         }
-        self.cat.recollated.extend(look.into_iter().map(|oid| (oid, true)));
+        for oid in look {
+            self.cat.recollated.entry(oid).or_insert(Doubt::Called);
+        }
     }
 }

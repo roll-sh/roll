@@ -42,7 +42,7 @@ mod give;
 mod publication;
 mod subscription;
 mod tblspc;
-mod stored;
+pub(crate) mod stored;
 #[cfg(test)]
 mod stored_tests;
 mod tsearch;

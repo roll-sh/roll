@@ -7,7 +7,7 @@
 //! so `in_doubt` has every one that can be concerned, and the partitioned tables whose key can: they are built again, or
 //! their rows looked at, once (`Catalog::recollated`, `Engine::upgrade_index_keys`).
 
-use super::{Catalog, Column, IndexKey, Table, quote_ident};
+use super::{Catalog, Column, Doubt, IndexKey, Table, quote_ident};
 use crate::types::DataType;
 use crate::types::collation::{identity, static_by_name};
 use std::collections::BTreeMap;
@@ -176,7 +176,8 @@ impl Upgrade<'_> {
 /// The indexes of `cat`, a catalog of a build before, whose entries can be in another order than its collations' names say
 /// now, and the partitioned tables whose rows can be in another partition. Each with whether its key itself is under such a
 /// collation (else only something its expressions or its predicate do can be).
-pub fn in_doubt(cat: &Catalog) -> BTreeMap<u32, bool> {
+pub fn in_doubt(cat: &Catalog) -> BTreeMap<u32, Doubt> {
+    let grade = |key: bool| if key { Doubt::Own } else { Doubt::Beside };
     let mut out = BTreeMap::new();
     let made = !cat.collations.is_empty();
     // (With collations of users' about, one may have had a built-in's name for a time.)
@@ -207,14 +208,14 @@ pub fn in_doubt(cat: &Catalog) -> BTreeMap<u32, bool> {
         let key = ix.columns.iter().any(|c| named(c.collation.as_ref()) || matches!(c.key, IndexKey::Column(i) if column(&t, i)));
         let computed = ix.predicate.is_some() || ix.columns.iter().any(|c| matches!(c.key, IndexKey::Expr(_)));
         if key || (computed && any(&t)) {
-            out.insert(ix.oid, key);
+            out.insert(ix.oid, grade(key));
         }
     }
     for t in cat.tables.values() {
         let Some(k) = &t.partkey else { continue };
         let key = k.cols.iter().any(|k| named(k.collation.as_ref()) || k.col.is_some_and(|i| column(t, i)) || holds(cat, &k.ty, &named, 0));
         if key || (k.cols.iter().any(|k| k.expr.is_some()) && any(t)) {
-            out.insert(t.oid, key);
+            out.insert(t.oid, grade(key));
         }
     }
     out

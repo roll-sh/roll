@@ -14102,8 +14102,25 @@ can't be placed is undecided), but where it must be immutable; those, and dates 
 settings, and what was computed with them is looked at again once: indexes built, partitions' and CHECKs' rows compared. The same
 for whatever is computed with a function that isn't built in, by an operator, a cast or an operator class too (`computed`): what the
 functions under it read otherwise isn't asked.
-Whatever the upgrade evaluates of a role's (keys, CHECKs) runs as the table's owner in the restricted operation (`as_owner`), never by a
-statement of the engine's own session, which is a superuser's.
+Whatever the upgrade evaluates of a role's (keys, CHECKs) runs as the table's owner in the restricted operation (`as_owner`), with the
+owner's search_path, never with the rights of the engine's own session: there `SessionState::nobodys` refuses every function, and a
+literal's domain isn't asked again. Only an answer counts there (a duplicate, a broken CHECK, a misplaced row), for what is in doubt
+for a function's sake (`Doubt::Called`): what fails stays as it was.
+CLOSED BY cand/a367-57, open in every build before: **built-in functions, operators, aggregates and casts of a stored definition were looked
+up by the search_path of whoever used it.** In a BEGIN ATOMIC or RETURN body, a policy, a view, a CHECK, a default and all the other kinds, a
+name of the caller's could stand in for the built-in one; in a SECURITY DEFINER body it then ran with the owner's rights. A check of USAGE on
+the schema (`Binder::asking`) isn't enough: the owner may have it. Nor is qualifying users' objects when the text is stored: the built-in names
+stay bare. Now each name's object is read from the definition's own table (`Decisions`), and a lookup by name while one is bound is an internal
+error (`catalog/seal.rs`), so a new way to run a body (SETOF in FROM, several rows, inlined or not) can't open it again.
+`~/.cache/a367/trio/shadow/run.sh` asks every kind, fresh and upgraded, beside 18.6; the text of a string body is the caller's, as there.
+The builds before found built-ins by the path of whoever wrote a row, so one with an `abs` or a `=` of their own put rows into the wrong
+partition and entries into indexes by theirs. Where a user's fits a built-in's name in a key or a CHECK (`shadowed`), it is built again or
+looked at (`trio/shadow/old.sh`). A value that such an `abs` gave a stored generated column or a DEFAULT before the upgrade stays in its row until that is rewritten.
+`tools/damaged-tables.sql` names the generated columns (`generated`), and any UPDATE of the rows, or INSERT .. SELECT into a new table,
+computes them again. A DEFAULT's looks like any other value: nothing finds it, and only an UPDATE that says the right one mends it.
+An owner's older object is taken before another role's that fits better, logged (55000 only if the owner's is younger than the
+definition). 18.6 would have kept the other's; but which was there first the oids don't say (RENAME and SET SCHEMA keep them), and with
+55000 whoever may create in a schema could switch off the policies of others by an upgrade.
 What stands beside something nobody can tell the meaning of is asked, followed and depended on by its own names (`Binder::following`:
 the upgrade, `stored::follower`, `depend::dep_binder`): or a rename left it behind and a DROP didn't see it.
 ANYTHING ELSE this build keeps in another form than an older one needs its step there: `~/.cache/a367/trio/kind/kind.py` (every sort of object that

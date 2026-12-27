@@ -2,7 +2,7 @@
 //! connects and closed again once nobody has used it for a while, so an idle database costs
 //! no memory, only its files.
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Doubt};
 use crate::catalog::shared::{OidGen, SharedCatalog};
 use crate::error::{Error, Result, code, internal};
 use crate::session::Session;
@@ -1907,10 +1907,10 @@ impl Engine {
         let Some(ix) = cat.index(oid).cloned() else { return false };
         let Some(t) = cat.index_table(ix.table) else { return false };
         // (Strings and bpchar values an expression makes changed with formats 2 to 4.)
-        if from < 4 || Self::rekeyed(&cat, &t, &ix, from) || cat.recollated.get(&oid) == Some(&true) {
+        if from < 4 || Self::rekeyed(&cat, &t, &ix, from) || cat.recollated.get(&oid) == Some(&Doubt::Own) {
             return false;
         }
-        let recollated = cat.recollated.contains_key(&oid);
+        let recollated = cat.recollated.get(&oid).is_some_and(|d| *d != Doubt::Called);
         let rekeyed = |ty: &T| crate::types::collation::rekeyed(&cat, ty) || matches!(ty, T::Record | T::Unknown);
         // (An enum, a jsonb and a bpchar by themselves always compared right; only their keys changed.)
         let reordered = |ty: &T| !matches!(ty, T::Enum(..) | T::Jsonb | T::Bpchar(_)) && rekeyed(ty);
@@ -2095,6 +2095,7 @@ impl Engine {
     /// without an end (nothing else uses the database, so none should be).
     fn upgrade_session(&self, db: &Arc<Database>) -> Result<Session> {
         let mut s = self.internal_session(db);
+        s.state.upkeep.set(true);
         s.query(
             "SET statement_timeout = 0; SET lock_timeout = '10s'; SET transaction_timeout = 0; SET idle_in_transaction_session_timeout = 0; \
              SET default_transaction_read_only = off; SET default_transaction_isolation = 'read committed'; SET event_triggers = off",
@@ -2235,16 +2236,21 @@ impl Engine {
                 s.apply_begin();
                 let breaks = s.apply_step(|ctx| crate::session::maintain::as_owner(ctx, t.owner, |ctx| crate::exec::dml::breaks_check(t, expr, ctx)));
                 s.apply_commit()?;
-                let why = match breaks {
+                let why = match &breaks {
                     Ok(false) => {
                         hold.insert(c.oid);
                         continue;
                     }
                     Ok(true) => "a row breaks it".to_string(),
-                    Err(e) if self.passing(&e) => return Err(e),
+                    Err(e) if self.passing(e) => return Err(e.clone()),
                     Err(e) => e.message.to_string(),
                 };
                 let table = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
+                if breaks.is_err() && cat.recollated.get(&c.oid) == Some(&Doubt::Called) {
+                    warn!(database = %db.name, table = %table, constraint = %c.name, error = %why, "constraint taken to hold as before: its rows could not be looked at, because a function it calls fails without a session's search_path");
+                    hold.insert(c.oid);
+                    continue;
+                }
                 warn!(database = %db.name, table = %table, constraint = %c.name, error = %why, "constraint left NOT VALID: rows from before don't agree with it, as a literal in it, or in a function it calls, is taken now. New rows are checked. Mend them, then ALTER TABLE .. VALIDATE CONSTRAINT, or make the constraint again");
             }
         }
@@ -2271,6 +2277,8 @@ impl Engine {
         let mut stay = Vec::new();
         let recollated = |oid: &u32| cat.recollated.contains_key(oid) && !cat.partition_old_order.contains(oid);
         let mut look = if from < 5 { Self::reordered_partitions(&cat) } else { Vec::new() };
+        // (What fails tells nothing of such a one: `Doubt::Called`.)
+        let only_called = |oid: &u32| from >= 5 && cat.recollated.get(oid) == Some(&Doubt::Called);
         look.extend(cat.recollated.keys().filter(|o| recollated(o) && !look.contains(o)).copied().collect::<Vec<_>>());
         for t in look.into_iter().filter_map(|o| cat.table(o)).filter(|t| t.partkey.is_some()) {
             let name = |t: &crate::catalog::Table| {
@@ -2289,6 +2297,11 @@ impl Engine {
                 Err(e) if self.passing(&e) => return Err(e),
                 // (Its key's comparison function fails: no statement reads the table before that is
                 // mended. The database opens.)
+                Err(e) if only_called(&t.oid) => {
+                    warn!(database = %db.name, table = %name(t), error = %e.message, "a partitioned table's bounds could not be compared: it goes on as before");
+                    s.apply_commit()?;
+                    continue;
+                }
                 Err(e) => {
                     warn!(database = %db.name, table = %name(t), error = %e.message, "a partitioned table's bounds could not be compared: it is left in the order builds before gave its key");
                     s.apply_commit()?;
@@ -2308,7 +2321,7 @@ impl Engine {
                         // database opens.)
                         Err(e) => {
                             warn!(database = %db.name, table = %name(leaf), error = %e.message, "a partition's rows could not be checked");
-                            misplaced += 1;
+                            misplaced += u64::from(!only_called(&t.oid));
                             break;
                         }
                     }
@@ -2579,6 +2592,7 @@ impl Engine {
         self.refuse_prepared(db)?;
         for _ in 0..20 {
             let mut s = self.internal_session(db);
+            s.state.upkeep.set(true);
             let (from, (mut cat, said)) = s.own_step(|ctx| {
                 let from = ctx.catalog();
                 crate::catalog::old_defs::upgrade(ctx, &from).map(|r| (from, r))

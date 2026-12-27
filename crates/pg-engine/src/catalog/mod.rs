@@ -1240,6 +1240,18 @@ pub const ESTIMATORS: &[(u32, &str)] = &[
     (3686, "tsmatchsel"),
 ];
 
+/// Why something of a build before is looked at again; the least first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Doubt {
+    /// A function that isn't built in computes it, which may read a literal otherwise now. Only what is seen counts: one
+    /// that fails (it finds its helpers by a session's path, say) tells nothing, and all stays as it was.
+    Called,
+    /// Its expressions, or its predicate, are over values under a collation that may have been another.
+    Beside,
+    /// Its own key is, or a literal in it could have been another value in the sessions that wrote the rows.
+    Own,
+}
+
 /// CREATE OPERATOR (pg_operator). A shell operator (made by naming it as another operator's
 /// commutator or negator) has no function yet.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2223,10 +2235,10 @@ pub struct Catalog {
     /// so, before there was a 7).
     #[serde(default)]
     pub index_keys_begun: bool,
-    /// The indexes and the partitioned tables the upgrade of the collations' names has still to be followed by a
-    /// rebuild of, or a look at (`old_collations::in_doubt`).
+    /// The indexes, partitioned tables and CHECKs the upgrade of the names has still to be followed by a rebuild of, or a
+    /// look at, and why (`old_collations::in_doubt`, `old_defs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub recollated: BTreeMap<u32, bool>,
+    pub recollated: BTreeMap<u32, Doubt>,
     /// The format the catalog was stored in (`persist::CATALOG_FORMAT`; 0: one JSON value),
     /// as loaded: the header record writes its own.
     #[serde(default, skip_serializing)]

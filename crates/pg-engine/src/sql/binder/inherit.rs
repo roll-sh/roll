@@ -157,6 +157,10 @@ impl super::Binder<'_, '_> {
             if let crate::catalog::ConstraintKind::Check { expr, .. } = &c.kind
                 && c.validated
             {
+                // (One nobody can tell the meaning of proves nothing.)
+                if expr.uses.is_broken() {
+                    continue;
+                }
                 match self.bind_def_at(super::place::Place::Check(t), expr) {
                     Ok(e) => out.push(e),
                     Err(e) => {

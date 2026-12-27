@@ -2533,12 +2533,17 @@ impl Settings {
     /// sees `search_path` as `pg_catalog, pg_temp`, at a nest level of its own that
     /// `pop_restricted` ends.
     pub fn restrict_search_path(&mut self) -> usize {
+        self.restrict_search_path_to("pg_catalog, pg_temp")
+    }
+
+    /// `restrict_search_path` to another path: an owner's own, for what the engine does of its own accord (`maintain::AsOwner`).
+    pub fn restrict_search_path_to(&mut self, path: &str) -> usize {
         self.restricted += 1;
         let level = self.push_nest();
         self.push_old("search_path", StackState::Save);
         self.touched("search_path");
         self.values
-            .insert("search_path".into(), "pg_catalog, pg_temp".into());
+            .insert("search_path".into(), path.into());
         level
     }
 

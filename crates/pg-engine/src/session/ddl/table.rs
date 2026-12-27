@@ -7355,13 +7355,9 @@ impl Ddl<'_, '_> {
                 "cannot alter type of a column used by a generated column",
             ));
         }
-        if let Some(g) = t.columns.iter().enumerate().find(|(j, c)| {
-            *j != idx
-                && !c.dropped
-                && c.generated
-                    .as_ref()
-                    .is_some_and(|g| view_mentions(&g.sql, &colname))
-        }) {
+        // (The one whose dependency was made first: pg_depend's order.)
+        let uses = |(j, c): &(usize, &crate::catalog::Column)| *j != idx && !c.dropped && c.generated.as_ref().is_some_and(|g| view_mentions(&g.sql, &colname));
+        if let Some(g) = t.columns.iter().enumerate().filter(uses).min_by_key(|(_, c)| c.def_oid) {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
                 "cannot alter type of a column used by a generated column",

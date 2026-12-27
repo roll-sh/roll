@@ -51,6 +51,8 @@
 --
 -- And what a PL/pgSQL function wrote whose variable was named like a column, before cand/a367-61: the
 -- variable stood for the column in the table's own expressions (under `variable_conflict = use_variable`).
+-- Or what a session wrote with an `abs`, a `lower` or a `=` of somebody's before pg_catalog on its search_path, before
+-- cand/a367-57: the table's expressions took that one. (What a DEFAULT gave it so can't be found.)
 --   generated  a stored generated column holds something else than its expression gives (UPDATE the rows).
 --   entries    a btree index on expressions or with a predicate lacks rows under the keys they give
 --              (REINDEX). An entry too many for its predicate isn't found.

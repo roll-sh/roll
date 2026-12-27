@@ -513,13 +513,14 @@ impl Decisions {
         })
     }
 
-    /// Whether every name `was` has an answer for means the same here (its literals' values aside).
+    /// Whether every name `was` has an answer for means the same here. (Its literals' values aside; and a literal that is read
+    /// when it is used now asks nothing of its composite type's fields or its enum's labels here.)
     pub fn means_what(&self, was: &Decisions) -> bool {
-        let names = |d: &Decisions| -> Vec<(String, Answer)> {
-            d.answers.iter().filter(|(a, _)| !matches!(a, Ask::Value { .. })).map(|(a, x)| (a.name(), x.clone())).collect()
-        };
-        let here = names(self);
-        names(was).iter().all(|x| here.contains(x))
+        was.answers.iter().filter(|(a, _)| !matches!(a, Ask::Value { .. })).all(|(ask, answer)| {
+            let name = ask.name();
+            let mut here = self.answers.iter().filter(|(a, _)| std::mem::discriminant(a) == std::mem::discriminant(ask) && a.name() == name).peekable();
+            matches!(ask, Ask::Fields { .. } | Ask::Label { .. }) && here.peek().is_none() || here.any(|(_, x)| x == answer)
+        })
     }
 
     /// Whether column `attnum` of relation `oid` was there when the definition was made (one it doesn't name: yes).

@@ -749,6 +749,9 @@ pub fn call_function_coll(
     // A non-volatile function's queries see the calling query's snapshot; a volatile one's
     // each take their own.
     let start = std::time::Instant::now();
+    if ctx.sess.nobodys() {
+        return Err(crate::error::internal(format!("function {} would run with the engine's own rights", f.name)));
+    }
     // (Its statements are its own, also where a stored definition's constants are folded.)
     let _open = crate::catalog::seal::seal(false);
     let run = || ctx.in_function(f.volatility != 'v', || call_function_in(ctx, f, args, coll));
