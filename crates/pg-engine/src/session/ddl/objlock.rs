@@ -359,6 +359,8 @@ impl Ddl<'_, '_> {
         use crate::catalog::Catalog;
         /// (The index's oid and name; what of the key its error shows; whether it is the cluster's.)
         const PROC: (u32, &str, &str, bool) = (2691, "pg_proc_proname_args_nsp_index", "proname, proargtypes, pronamespace", false);
+        const AMOP: (u32, &str, &str, bool) = (2653, "pg_amop_fam_strat_index", "amopfamily, amoplefttype, amoprighttype, amopstrategy", false);
+        const AMPROC: (u32, &str, &str, bool) = (2655, "pg_amproc_fam_proc_index", "amprocfamily, amproclefttype, amprocrighttype, amprocnum", false);
         const EXTENSION: (u32, &str, &str, bool) = (3081, "pg_extension_name_index", "extname", false);
         const CONSTRAINT: (u32, &str, &str, bool) = (2665, "pg_constraint_conrelid_contypid_conname_index", "conrelid, contypid, conname", false);
         const DEFAULTS: (u32, &str, &str, bool) = (827, "pg_default_acl_role_nsp_obj_index", "defaclrole, defaclnamespace, defaclobjtype", false);
@@ -396,6 +398,25 @@ impl Ddl<'_, '_> {
                 event_triggers (3467, "pg_event_trigger_evtname_index", "evtname", false), |p: &std::sync::Arc<crate::catalog::EventTrigger>| p.name.clone();
                 statistics (3997, "pg_statistic_ext_name_index", "stxname, stxnamespace", false), |p: &std::sync::Arc<crate::catalog::StatExt>| format!("{}, {}", p.name, p.schema);
                 languages (2681, "pg_language_name_index", "lanname", false), |p: &std::sync::Arc<crate::catalog::userobj::Language>| p.name.clone();
+                access_methods (2651, "pg_am_name_index", "amname", false), |p: &std::sync::Arc<crate::catalog::userobj::AccessMethod>| p.name.clone();
+                collations (3164, "pg_collation_name_enc_nsp_index", "collname, collencoding, collnamespace", false), |p: &std::sync::Arc<crate::types::collation::CollationDef>| format!("{}, {}, {}", p.name, p.encoding, p.namespace);
+                conversions (2669, "pg_conversion_name_nsp_index", "conname, connamespace", false), |p: &std::sync::Arc<crate::catalog::userobj::Conversion>| format!("{}, {}", p.name, p.schema);
+                casts (2661, "pg_cast_source_target_index", "castsource, casttarget", false), |p: &std::sync::Arc<crate::catalog::userobj::Cast>| format!("{}, {}", p.source, p.target);
+                operators (2689, "pg_operator_oprname_l_r_n_index", "oprname, oprleft, oprright, oprnamespace", false), |p: &std::sync::Arc<crate::catalog::Operator>| {
+                    let ty = |t: &crate::types::DataType| crate::catalog::system::type_oid(c, t);
+                    format!("{}, {}, {}, {}", p.name, p.left.as_ref().map_or(0, ty), ty(&p.right), p.schema)
+                };
+                opfamilies (2754, "pg_opfamily_am_name_nsp_index", "opfmethod, opfname, opfnamespace", false), |p: &std::sync::Arc<crate::catalog::userobj::OpFamily>| format!("{}, {}, {}", p.method, p.name, p.schema);
+                opclasses (2686, "pg_opclass_am_name_nsp_index", "opcmethod, opcname, opcnamespace", false), |p: &std::sync::Arc<crate::catalog::userobj::OpClass>| format!("{}, {}, {}", p.method, p.name, p.schema);
+                ts_configs (3608, "pg_ts_config_cfgname_index", "cfgname, cfgnamespace", false), |p: &std::sync::Arc<crate::types::tsearch::config::TsConfigDef>| format!("{}, {}", p.name, p.namespace);
+                ts_dicts (3604, "pg_ts_dict_dictname_index", "dictname, dictnamespace", false), |p: &std::sync::Arc<crate::types::tsearch::config::TsDictDef>| format!("{}, {}", p.name, p.namespace);
+                ts_parsers (3606, "pg_ts_parser_prsname_index", "prsname, prsnamespace", false), |p: &std::sync::Arc<crate::types::tsearch::config::TsParserDef>| format!("{}, {}", p.name, p.namespace);
+                ts_templates (3766, "pg_ts_template_tmplname_index", "tmplname, tmplnamespace", false), |p: &std::sync::Arc<crate::types::tsearch::config::TsTemplateDef>| format!("{}, {}", p.name, p.namespace);
+            }
+            for (oid, old, m) in rows::made_or_changed(&was.opmembers, &c.opmembers) {
+                if old.is_none() {
+                    out.push(((if m.func { &AMPROC } else { &AMOP }, format!("{}, {}, {}, {}", m.family, m.left, m.right, m.number)), oid));
+                }
             }
             // (A domain's constraints.)
             for (oid, old, d) in rows::made_or_changed(&was.domains, &c.domains) {

@@ -863,3 +863,19 @@ DROP EXTENSION hstore | CREATE TABLE zz (a hstore) | waits, ERR 42704 referenced
 CREATE TABLE zz (a hstore) | DROP EXTENSION hstore | waits, ERR 2BP01 cannot drop extension hstore because other objects depend on it
 DROP FOREIGN DATA WRAPPER fw CASCADE | CREATE FOREIGN TABLE zz (a int) SERVER sv | waits, ERR 42704 referenced foreign server was concurrently dropped
 CREATE FOREIGN TABLE zz (a int) SERVER sv | DROP FOREIGN DATA WRAPPER fw CASCADE | waits, ok
+CREATE TYPE zz | CREATE TYPE zz | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+CREATE OPERATOR @@@ (leftarg = int, rightarg = int, function = int4lt) | CREATE OPERATOR @@@ (leftarg = int, rightarg = int, function = int4lt) | waits, ERR 23505 duplicate key value violates unique constraint "pg_operator_oprname_l_r_n_index"
+CREATE OPERATOR FAMILY zz USING btree | CREATE OPERATOR FAMILY zz USING btree | waits, ERR 23505 duplicate key value violates unique constraint "pg_opfamily_am_name_nsp_index"
+CREATE OPERATOR CLASS zz FOR TYPE int USING btree AS OPERATOR 1 < | CREATE OPERATOR CLASS zz FOR TYPE int USING btree AS OPERATOR 1 < | waits, ERR 23505 duplicate key value violates unique constraint "pg_opfamily_am_name_nsp_index"
+ALTER OPERATOR FAMILY of0 USING btree ADD OPERATOR 1 < (int, int) | ALTER OPERATOR FAMILY of0 USING btree ADD OPERATOR 1 < (int, int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_amop_fam_strat_index"
+ALTER OPERATOR FAMILY of0 USING btree ADD FUNCTION 1 (int, int) btint4cmp(int, int) | ALTER OPERATOR FAMILY of0 USING btree ADD FUNCTION 1 (int, int) btint4cmp(int, int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_amproc_fam_proc_index"
+CREATE CAST (cty AS int) WITH FUNCTION fd(cty) | CREATE CAST (cty AS int) WITH FUNCTION fd(cty) | waits, ERR 23505 duplicate key value violates unique constraint "pg_cast_source_target_index"
+CREATE COLLATION zz FROM "C" | CREATE COLLATION zz FROM "C" | waits, ERR 23505 duplicate key value violates unique constraint "pg_collation_name_enc_nsp_index"
+CREATE CONVERSION zz FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8 | CREATE CONVERSION zz FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8 | waits, ERR 23505 duplicate key value violates unique constraint "pg_conversion_name_nsp_index"
+CREATE ACCESS METHOD zz TYPE TABLE HANDLER heap_tableam_handler | CREATE ACCESS METHOD zz TYPE TABLE HANDLER heap_tableam_handler | waits, ERR 23505 duplicate key value violates unique constraint "pg_am_name_index"
+CREATE TEXT SEARCH CONFIGURATION zz (COPY = simple) | CREATE TEXT SEARCH CONFIGURATION zz (COPY = simple) | waits, ERR 23505 duplicate key value violates unique constraint "pg_ts_config_cfgname_index"
+CREATE TEXT SEARCH DICTIONARY zz (TEMPLATE = simple) | CREATE TEXT SEARCH DICTIONARY zz (TEMPLATE = simple) | waits, ERR 23505 duplicate key value violates unique constraint "pg_ts_dict_dictname_index"
+CREATE TEXT SEARCH TEMPLATE zz (LEXIZE = dsimple_lexize) | CREATE TEXT SEARCH TEMPLATE zz (LEXIZE = dsimple_lexize) | waits, ERR 23505 duplicate key value violates unique constraint "pg_ts_template_tmplname_index"
+CREATE TEXT SEARCH PARSER zz (START = prsd_start, GETTOKEN = prsd_nexttoken, END = prsd_end, LEXTYPES = prsd_lextype) | CREATE TEXT SEARCH PARSER zz (START = prsd_start, GETTOKEN = prsd_nexttoken, END = prsd_end, LEXTYPES = prsd_lextype) | waits, ERR 23505 duplicate key value violates unique constraint "pg_ts_parser_prsname_index"
+CREATE OPERATOR FAMILY zz USING btree | CREATE OPERATOR CLASS zz FOR TYPE int USING btree AS OPERATOR 1 < | waits, ERR 23505 duplicate key value violates unique constraint "pg_opfamily_am_name_nsp_index"
+ALTER COLLATION cl RENAME TO zz | CREATE COLLATION zz FROM "C" | waits, ERR 23505 duplicate key value violates unique constraint "pg_collation_name_enc_nsp_index"

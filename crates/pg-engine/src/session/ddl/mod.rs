@@ -953,6 +953,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
             )*};
         }
         types!(enums, domains, ranges);
+        for (oid, was, t) in made_or_changed(&before.base_types, &self.cat.base_types) {
+            if was.is_none_or(|b| b.ty.name != t.ty.name || b.ty.schema != t.ty.schema) {
+                names.push((TYPNAME, t.ty.schema, t.ty.name.to_string(), oid));
+            }
+        }
         // (A composite type is a relation of its own.)
         for (_, was, c) in made_or_changed(&before.composites, &self.cat.composites) {
             if was.is_none_or(|b| b.name != c.name || b.schema != c.schema) {
