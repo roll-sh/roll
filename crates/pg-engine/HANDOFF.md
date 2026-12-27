@@ -50279,7 +50279,7 @@ schema ask for USAGE on it, as tables did, also in reg* input and the catalog fu
 - The path skips schemas its role may not use (`SearchPath::of_role`).
 - Who goes by the last part of a name calls `SearchPath::may_name` first: the compiler doesn't see that a schema was dropped. IF EXISTS skips what
   isn't there, never a missing right.
-- Stricter than 18.6 on purpose: another role's execution of a prepared statement, or of a PL/pgSQL function run before, looks its names up again.
+- Stricter than 18.6 on purpose: another role's execution of a prepared statement, or of a statement in a PL/pgSQL function run before, looks its names up again. (Not the types a function declares: a374-6.)
 - Open, older: EXCLUDE's and ORDER BY USING's operators and several collations go by the last part of their name; COPY TO under row security leaves generated columns out; CREATE SEQUENCE AS takes a domain; a stored
   COLLATE is shown without its schema (pg_dump), a partition key's inlined function as its body; information_schema shows everybody every table;
   GRANT ON ALL FUNCTIONS leaves out a range type's constructors; an error in EXECUTE's new plan or a cursor's OPEN has no position.
@@ -50302,6 +50302,16 @@ a collation's sort keys do, for the check, ranges and order alike. About 20 call
 Open (next, a370-16): ORDER BY, GROUP BY and DISTINCT by a type's made default class; a foreign key to such a key compares the values.
 The farm has an area `serializable` (`tools/serializable-stress.py`). Its shape `orders` is rv-a374-2's check: three transactions interleaved through 12 kinds of reads, and every serial order tried on a model; a short form with a fixed seed is
 `random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.
+
+## A PL/pgSQL function is compiled once in a session (agent 374, cand/a374-6, 2026-12-27)
+
+`plpgsql::func::PlFn` is PLpgSQL_function: the body, its signature, `variable_conflict`, `print_strict_params` and the types it declares, made as the function is validated or first called and kept in `SessionState::pl_fns` while its pg_proc row is the same
+`Arc` (any ALTER FUNCTION or CREATE OR REPLACE makes another, so it is compiled anew). Each call looked all of that up again; so a declared type followed the search path of the call, and extra_errors was read as a call began (18.6: at the statement).
+- A type is kept by its oid: renamed it is followed, dropped it is XX000 "cache lookup failed for type N". A composite type or `%ROWTYPE` that changed is looked up by its name again (`Declared::follow`, revalidate_rectypeid). `variable%TYPE` is resolved as it runs.
+- USAGE on the schemas its declarations name is asked of whoever compiles it in the session, as in 18.6: not of another role that calls it after (its statements' names are looked up for each role, a369-1u).
+- Not as 18.6: a table dropped and made again under a function that has it as `%ROWTYPE` is found by its name; 18.6 keeps failing until the function is compiled anew. A changed argument type (ALTER TYPE RENAME) gives the function a new row here and compiles it anew.
+- Statements' plans were kept by function already (`FN_PLANS`); a role, setting or catalog change plans them anew, as before.
+Golden `plpgsql_compiled_once`.
 
 ## An outer join's condition over outer values only is ordered by its cost (agent 368, cand/a368-31, 2026-12-27)
 
