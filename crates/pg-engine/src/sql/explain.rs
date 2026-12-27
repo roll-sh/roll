@@ -10875,12 +10875,18 @@ impl Builder<'_, '_> {
                     self.foreign_insert_returning(&mut n, ip);
                 }
                 self.check_option_subplans(&mut n, &ip.rules.view_checks, t, &refname);
+                // (The row's system columns, where the statement, or a view it goes through, reads one.)
+                let sys: Vec<Name> = match ip.sys {
+                    true => crate::exec::scan::SYS_COLS.iter().map(|(c, _)| Name::col(&refname, c)).collect(),
+                    false => Vec::new(),
+                };
                 // (RETURNING's sub-selects show without VERBOSE too: its list is shown to
                 // find them.)
                 if !returning.is_empty() {
                     let names = self.table_names(t, &refname);
                     // (The source is a range table entry of its own: columns qualified.)
-                    let names: Vec<Name> = names.into_iter().map(|n| Name::same(n.full)).collect();
+                    let mut names: Vec<Name> = names.into_iter().map(|n| Name::same(n.full)).collect();
+                    names.extend(sys.iter().map(|n| Name::same(n.full.clone())));
                     let names = old_new_names(names, ip.old_new.as_ref(), t);
                     let out = returning
                         .iter()
@@ -10916,6 +10922,7 @@ impl Builder<'_, '_> {
                     {
                         let mut both = names.clone();
                         both.extend(t.columns.iter().map(|c| Name::col("excluded", &c.name)));
+                        both.extend(sys);
                         let text = self.show(f, &both, Cx::Upper);
                         n.details.push(Detail::Text("Conflict Filter", text));
                     }

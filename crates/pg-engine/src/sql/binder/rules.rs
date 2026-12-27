@@ -1529,6 +1529,7 @@ impl Binder<'_, '_> {
     ) -> Result<Vec<Piece>> {
         let saved_src = self.rule_src.replace(source);
         let saved_reach = self.leave_statement();
+        self.names_sys(node, None);
         // (Another statement: no check option is its.)
         let saved_through = std::mem::take(&mut self.written_through);
         let saved_as = self.check_as.replace(owner);
@@ -1732,6 +1733,7 @@ impl Binder<'_, '_> {
         lvl.scope = Scope { rels };
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
+        self.names_sys(n, None);
         let r = (|| {
             // (A rule's that is made is the statement's own text yet.)
             let bind = |b: &mut Self| b.in_clause(Clause::Where, |b| b.bind_expr(n));
@@ -1950,6 +1952,7 @@ impl Binder<'_, '_> {
         };
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
+        list.iter().for_each(|n| self.names_sys(n, None));
         let r = self.in_clause(Clause::Returning, |b| b.bind_targets(list));
         self.back_in_statement(saved_reach);
         self.levels.pop();
@@ -2275,6 +2278,7 @@ impl Binder<'_, '_> {
             // Bind it over OLD / NEW.
             let saved_src = self.rule_src.replace(dummy.clone());
             let saved_reach = self.leave_statement();
+            self.names_sys(&node, None);
             let saved_v = std::mem::replace(&mut self.rule_validate, true);
             let mut lvl = Level::new();
             lvl.barrier = true;
@@ -2578,6 +2582,7 @@ impl Binder<'_, '_> {
         // (Its columns are the view's to read: noted aside.)
         rel.target = true;
         self.apart(Scope { rels: vec![rel] }, |b| {
+            b.names_sys(cond, None);
             let e = b.in_clause(Clause::Where, |b| b.bind_expr(cond))?;
             b.coerce_bool(e, "WHERE")
         })

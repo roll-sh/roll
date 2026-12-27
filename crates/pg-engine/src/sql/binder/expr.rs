@@ -4889,7 +4889,10 @@ impl Binder<'_, '_> {
         use pb::SubLinkType as T;
         if let Some(role) = self.marked_role(s.location) {
             let own = pb::SubLink { location: -1, ..s.clone() };
-            return self.as_view_text(role, |b| b.bind_sublink_in(&own, row));
+            return self.as_view_text(role, |b| {
+                own.subselect.iter().for_each(|q| b.names_sys(q, None));
+                b.bind_sublink_in(&own, row)
+            });
         }
         let kind = T::try_from(s.sub_link_type).unwrap_or(T::ExprSublink);
         let loc = s.location;
@@ -8290,8 +8293,6 @@ impl Binder<'_, '_> {
             e.stacked = true;
             return Err(e);
         };
-        // (As a view's query: the scans of a body that reads tableoid, ctid, ... carry them.)
-        self.want_sys |= super::mentions_sys_column(&body, None);
         if let Some(NodeEnum::TransactionStmt(t)) = inner(&body) {
             let tag = crate::session::ddl::transaction_tag(t);
             return Err(Error::new(
@@ -8313,6 +8314,8 @@ impl Binder<'_, '_> {
         );
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
+        // (As a view's query: the scans of a body that reads tableoid, ctid, ... carry them.)
+        self.names_sys(&body, None);
         self.fn_levels.push(self.levels.len() - 1);
         // A SECURITY DEFINER body reads tables with its owner's privileges.
         let (saved_as, saved_definer) = (self.check_as, self.definer);

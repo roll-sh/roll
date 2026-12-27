@@ -688,12 +688,12 @@ impl Binder<'_, '_> {
 
     /// RETURNING over the current scope.
     /// RETURNING. `target`: the target's scope entry name, the width of the row RETURNING
-    /// sees, where the target's columns start in it and their count, for `old` / `new` (or
-    /// the names WITH gives them), which read the old and new rows appended after it.
+    /// sees, where the target's columns start in it, their count, and whether its system columns are in it, for `old` /
+    /// `new` (or the names WITH gives them), which read the old and new rows appended after it.
     fn bind_returning(
         &mut self,
         rc: &Option<pb::ReturningClause>,
-        target: (&str, usize, usize, usize),
+        target: (&str, usize, usize, usize, bool),
     ) -> Result<(Vec<Expr>, Vec<OutCol>, Option<OldNew>)> {
         let list = crate::sql::binder::ast::returning(rc);
         if list.is_empty() {
@@ -732,7 +732,7 @@ impl Binder<'_, '_> {
             }
             *(if is_old { &mut old } else { &mut new }) = Some(ro.value.clone());
         }
-        let (alias, width, start, ncols) = target;
+        let (alias, width, start, ncols, has_sys) = target;
         let old_given = old.is_some();
         let old = old.or_else(|| {
             (!taken(self, "old") && new.as_deref() != Some("old")).then(|| "old".to_string())
@@ -750,7 +750,7 @@ impl Binder<'_, '_> {
         let nrels = self.scope().rels.len();
         let nsys = crate::exec::scan::NUM_SYS_COLS;
         let block = ncols + nsys;
-        let (has_sys, sys) = (self.want_sys, start + ncols + (width != block) as usize);
+        let sys = start + ncols + (width != block) as usize;
         // A virtual generated column reads as its expression over the row, as the rewriter
         // expands it (computing it can fail: the row written has NULL there).
         let at = self.scope().rels.iter().position(|r| !r.anonymous && r.alias == alias);
@@ -853,7 +853,7 @@ impl Binder<'_, '_> {
             (reads && base.is_some()).then_some(OldNew {
                 width,
                 ncols: ncols + crate::exec::scan::NUM_SYS_COLS,
-                sys: self.want_sys,
+                sys: has_sys,
                 old_alias: aliases.0,
                 new_alias: aliases.1,
             }),
@@ -1221,7 +1221,8 @@ impl Binder<'_, '_> {
                 self.note_target_cols(idx, &target, true);
             }
         }
-        self.want_sys |= view.as_ref().is_some_and(|v| v.reads_sys()) || view.is_none() && self.virtual_reads_tableoid(&t);
+        // Whether the row written has its system columns. (A statement on a view can't name them, the view does.)
+        let sys = view.as_ref().map_or_else(|| self.want_sys || self.virtual_reads_tableoid(&t), |v| v.reads_sys());
         // ON CONFLICT and RETURNING see the target table (or view) under its alias.
         let mut rel = match &view {
             Some(v) => v.scope_rel(&alias),
@@ -1245,14 +1246,14 @@ impl Binder<'_, '_> {
         #[allow(clippy::type_complexity)]
         let r = (|| -> Result<(Option<OnConflict>, Vec<Expr>, Vec<OutCol>, Option<OldNew>)> {
             let oc = match &s.on_conflict_clause {
-                Some(oc) => Some(self.bind_on_conflict(oc, &t, &rel, view.as_ref())?),
+                Some(oc) => Some(self.bind_on_conflict(oc, &t, &rel, view.as_ref(), sys)?),
                 None => None,
             };
-            if self.want_sys {
+            if sys && view.is_none() {
                 self.level().scope.rels[0].sys_col = Some(t.columns.len());
             }
             let width = t.columns.len()
-                + if self.want_sys {
+                + if sys {
                     crate::exec::scan::NUM_SYS_COLS
                 } else {
                     0
@@ -1264,7 +1265,7 @@ impl Binder<'_, '_> {
             }) {
                 self.unreachable.push(table_rel(&t, "excluded", None));
             }
-            let r = self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len()));
+            let r = self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len(), sys));
             self.unreachable.truncate(k);
             let (returning, cols, old_new) = r?;
             Ok((oc, returning, cols, old_new))
@@ -1298,7 +1299,7 @@ impl Binder<'_, '_> {
             old_new,
             overriding_system: over_system,
             overriding_user: over_user,
-            sys: self.want_sys,
+            sys,
             route: leaf_view_checks(self.partition_routing(&t)?, &plan_checks),
             copy: None,
             // (Through an updatable view: its relation's alias in the view.)
@@ -1540,6 +1541,7 @@ impl Binder<'_, '_> {
         t: &Arc<Table>,
         rel: &ScopeRel,
         view: Option<&super::views::ViewBase>,
+        sys: bool,
     ) -> Result<OnConflict> {
         let action = pb::OnConflictAction::try_from(oc.action)
             .unwrap_or(pb::OnConflictAction::OnconflictNothing);
@@ -1613,7 +1615,7 @@ impl Binder<'_, '_> {
                 // (The existing row's system columns follow EXCLUDED's columns in the row the
                 // action's expressions are evaluated over; EXCLUDED has none.)
                 let mut existing = rel.clone();
-                if self.want_sys && view.is_none() {
+                if sys && view.is_none() {
                     existing.sys_col = Some(2 * n);
                 }
                 if let Some(v) = view.and_then(|v| v.at(2 * n)) {
@@ -2604,7 +2606,8 @@ impl Binder<'_, '_> {
     }
 
     /// Scan of the DML target with the row key, joined with FROM / USING items. Sets the
-    /// level's scope; returns the plan and the table-only WHERE (for READ COMMITTED rechecks).
+    /// level's scope; returns the plan, the table-only WHERE (for READ COMMITTED rechecks), and whether the target's
+    /// rows have their system columns, behind the key.
     fn dml_source(
         &mut self,
         t: &Arc<Table>,
@@ -2612,7 +2615,7 @@ impl Binder<'_, '_> {
         from: &[Node],
         where_: Option<&Node>,
         updatable: Option<&super::views::ViewBase>,
-    ) -> Result<(Plan, Asked)> {
+    ) -> Result<(Plan, Asked, bool)> {
         let n = t.columns.len();
         let view = self.cat.views.get(&t.oid).cloned();
         // (The views an automatically updatable view's statement goes through stay range
@@ -2623,21 +2626,20 @@ impl Binder<'_, '_> {
         // (A statement on a view can't name them, the view does.)
         let placed = updatable.and_then(|v| v.at(n + 1));
         let updatable = placed.as_ref().or(updatable);
-        if view.is_some() || updatable.is_some() {
-            self.want_sys = placed.is_some();
-        }
+        let mut sys = if view.is_some() || updatable.is_some() { placed.is_some() } else { self.want_sys };
         // (For its policies; a statement on a view can't name them.)
-        if view.is_none() && !self.want_sys && self.policies_read_sys(t) && self.as_target_role(updatable, |b| b.rls_enabled(t))? {
-            self.want_sys = true;
+        if view.is_none() {
+            sys = sys
+                || self.virtual_reads_tableoid(t)
+                || self.policies_read_sys(t) && self.as_target_role(updatable, |b| b.rls_enabled(t))?;
         }
-        self.want_sys |= view.is_none() && self.virtual_reads_tableoid(t);
         let mut rel = match updatable {
             Some(v) => v.scope_rel(alias),
             None => table_rel(t, alias, None),
         };
         rel.key_col = Some(n);
         rel.target = true;
-        if self.want_sys && updatable.is_none() {
+        if sys && updatable.is_none() {
             rel.sys_col = Some(n + 1);
         }
         match updatable {
@@ -2679,7 +2681,7 @@ impl Binder<'_, '_> {
                     mark: None,
                     lock_order: 0,
                     limit: None,
-                    sys: self.want_sys,
+                    sys,
                     // (Through an updatable view: its relation's alias in the view.)
                     alias: match updatable {
                         Some(v) => v.base_alias(),
@@ -2783,7 +2785,7 @@ impl Binder<'_, '_> {
                 if !set_current_of(&mut plan, t.oid, cursor) {
                     return Err(crate::error::unsupported("WHERE CURRENT OF with FROM"));
                 }
-                return Ok((plan, recheck));
+                return Ok((plan, recheck, sys));
             }
             let pred = self.in_clause(Clause::Where, |b| b.bind_expr(w))?;
             let pred = self.coerce_bool_at(pred, "WHERE", w)?;
@@ -2796,7 +2798,7 @@ impl Binder<'_, '_> {
             recheck.quals.push(pred.clone());
             plan = self.dml_where(plan, pred);
         }
-        Ok((plan, recheck))
+        Ok((plan, recheck, sys))
     }
 
     /// An UPDATE / DELETE's WHERE clause over its target's scan: EXISTS / IN sublinks
@@ -2999,9 +3001,7 @@ impl Binder<'_, '_> {
         // (A statement on a view can't name system columns, the view does.)
         let moved = view.and_then(|v| v.at(n + 1));
         let placed = moved.as_ref().or(view);
-        if tview.is_some() || view.is_some() {
-            self.want_sys = moved.is_some();
-        }
+        let mut sys = if tview.is_some() || view.is_some() { moved.is_some() } else { self.want_sys };
         // A parent's rows come from its children too, which tableoid tells apart.
         // Through a view, whether its own FROM said ONLY.
         let inh = view.map_or(rv.inh, |v| v.base_inh())
@@ -3012,7 +3012,7 @@ impl Binder<'_, '_> {
                 && self.policies_read_sys(t)
                 && self.as_target_role(view, |b| b.rls_enabled(t))?)
         {
-            self.want_sys = true;
+            sys = true;
         }
         let mut trel = match placed {
             Some(v) => v.scope_rel(alias),
@@ -3020,7 +3020,7 @@ impl Binder<'_, '_> {
         };
         trel.key_col = Some(n);
         trel.target = true;
-        if self.want_sys && view.is_none() {
+        if sys && view.is_none() {
             trel.sys_col = Some(n + 1);
         }
         match view {
@@ -3058,7 +3058,7 @@ impl Binder<'_, '_> {
                     mark: None,
                     lock_order: 0,
                     limit: None,
-                    sys: self.want_sys,
+                    sys,
                     alias: (view.is_none() && alias != t.name).then(|| alias.to_string()),
                     current_of: None,
                     sample: None,
@@ -3106,8 +3106,7 @@ impl Binder<'_, '_> {
             }
         }
         let rls = self.as_target_role(view, |b| b.rls_enabled(t))?;
-        self.rls_sys = self.want_sys.then_some(n + 1);
-        if rls && reads && let Some(q) = self.as_target_role(view, |b| b.rls_using(t, super::rls::SELECT, None))? {
+        if rls && reads && let Some(q) = self.as_target_role(view, |b| b.rls_using(t, super::rls::SELECT, None, sys.then_some(n + 1)))? {
             // Rows the user can't see never match. (Ahead of a view's quals.)
             visible = also(Some(Expr::And(q.clone())), visible);
             tp = super::optimize::add_security_filter(&self.cat, tp, q);
@@ -3319,7 +3318,7 @@ impl Binder<'_, '_> {
         let saved_action = self.merge_action.replace((lvl, width));
         let r = self.bind_returning(
             &s.returning_clause,
-            (alias, width + 1, off, t.columns.len()),
+            (alias, width + 1, off, t.columns.len(), sys),
         );
         self.merge_action = saved_action;
         let (returning, cols, old_new) = r?;
@@ -3356,7 +3355,7 @@ impl Binder<'_, '_> {
             visible: visible.map(|v| v.remap_cols(&|c| c + off)),
             returning,
             old_new,
-            sys: self.want_sys && tview.is_none(),
+            sys: sys && tview.is_none(),
             members,
             route,
             alias: ast::shown_alias(rv),
@@ -3554,7 +3553,7 @@ impl Binder<'_, '_> {
         let inh = self.dml_inh;
         let saved = std::mem::take(&mut self.level().scope);
         let r = (|| -> Result<(Plan, Vec<OutCol>)> {
-            let (source, recheck) = self.dml_source(
+            let (source, recheck, sys) = self.dml_source(
                 &t,
                 &alias,
                 &s.from_clause,
@@ -3580,7 +3579,7 @@ impl Binder<'_, '_> {
             }
             let width = super::optimize::width(&source);
             let (returning, cols, old_new) =
-                self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len()))?;
+                self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len(), sys))?;
             if let Some(v) = &view {
                 self.require_view_bodies(v, false);
             }
@@ -3588,12 +3587,12 @@ impl Binder<'_, '_> {
             rules.view_checks = self.view_checks(view.as_ref(), &t)?;
             // The members' rows are checked against the named table's policies.
             let mut source = source;
-            self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
+            let sys_at = sys.then_some(t.columns.len() + 1);
             let reads = self.reads_target();
             let mut recheck = recheck;
             source = self.as_target_role(view.as_ref(), |b| {
                 use super::rls::{SELECT, UPDATE};
-                let Some(levels) = b.rls_using(&t, UPDATE, reads.then_some(SELECT))? else { return Ok(source) };
+                let Some(levels) = b.rls_using(&t, UPDATE, reads.then_some(SELECT), sys_at)? else { return Ok(source) };
                 b.rls_checks(&t, UPDATE, false, false, &mut rules.rls_checks)?;
                 if reads {
                     b.rls_checks(&t, SELECT, true, false, &mut rules.rls_checks)?;
@@ -3617,7 +3616,7 @@ impl Binder<'_, '_> {
                 returning,
                 old_new,
                 recheck,
-                sys: self.want_sys,
+                sys,
                 route,
                 inh,
                 members,
@@ -3703,7 +3702,7 @@ impl Binder<'_, '_> {
         let inh = self.dml_inh;
         let saved = std::mem::take(&mut self.level().scope);
         let r = (|| -> Result<(Plan, Vec<OutCol>)> {
-            let (source, recheck) = self.dml_source(
+            let (source, recheck, sys) = self.dml_source(
                 &t,
                 &alias,
                 &s.using_clause,
@@ -3712,15 +3711,15 @@ impl Binder<'_, '_> {
             )?;
             let width = super::optimize::width(&source);
             let (returning, cols, old_new) =
-                self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len()))?;
+                self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len(), sys))?;
             if let Some(v) = &view {
                 self.require_view_bodies(v, false);
             }
             let (mut source, mut recheck) = (source, recheck);
-            self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
+            let sys_at = sys.then_some(t.columns.len() + 1);
             let reads = self.reads_target();
             source = self.as_target_role(view.as_ref(), |b| {
-                let Some(levels) = b.rls_using(&t, super::rls::DELETE, reads.then_some(super::rls::SELECT))? else { return Ok(source) };
+                let Some(levels) = b.rls_using(&t, super::rls::DELETE, reads.then_some(super::rls::SELECT), sys_at)? else { return Ok(source) };
                 recheck.secure.splice(0..0, levels.iter().cloned());
                 Ok(super::optimize::add_security_filter(&b.cat, source, levels))
             })?;
@@ -3751,7 +3750,7 @@ impl Binder<'_, '_> {
                 recheck,
                 indexes,
                 view,
-                sys: self.want_sys,
+                sys,
                 inh,
                 members,
                 alias: shown,

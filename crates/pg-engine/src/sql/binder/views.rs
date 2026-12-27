@@ -241,7 +241,8 @@ impl Binder<'_, '_> {
         shallow: bool,
     ) -> Result<std::result::Result<ViewBase, NotUpdatable>> {
         let fail = |why: &'static str| Ok(Err((v.name.clone(), why)));
-        let Some(NodeEnum::SelectStmt(s)) = ast::parse_stmt(&v.query)?.node else {
+        let node = ast::parse_stmt(&v.query)?;
+        let Some(NodeEnum::SelectStmt(s)) = &node.node else {
             return fail(SINGLE);
         };
         if !s.distinct_clause.is_empty() {
@@ -395,6 +396,8 @@ impl Binder<'_, '_> {
         lvl.scope = Scope { rels: vec![ScopeRel { target: true, ..rel }] };
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
+        // (Of sub-selects in it: the relation written has them where it reads one, `reads_sys`.)
+        self.names_sys(&node, Some(v.query.len()));
         // (What it reads of the relation is the view's to read: noted, whatever is of the statement's target.)
         let saved_target = (self.target_read, self.target_refs.replace(Vec::new()), std::mem::take(&mut self.target_noted));
         let r = (|| -> Result<_> {

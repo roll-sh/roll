@@ -128,6 +128,8 @@ impl Binder<'_, '_> {
             .find(own)
             .map(|p| p.select_cols.clone());
         let r = self.apart(Scope { rels: vec![rel] }, |b| {
+            // (For its sub-selects.)
+            b.names_sys(&n, Some(sql.len()));
             let e = b.as_bound(|b| b.in_clause(Clause::Policy, |b| b.bind_expr(&n)))?;
             b.coerce_bool(e, "POLICY")
         });
@@ -141,8 +143,9 @@ impl Binder<'_, '_> {
 
     /// add_security_quals: what rows of `t` a `cmd` may see, a security level each: the restrictive
     /// policies' quals, then the permissive ones' together (None when RLS doesn't apply). `also`: those of
-    /// another command too, the same ones once (list_append_unique).
-    pub(crate) fn rls_using(&mut self, t: &Arc<Table>, cmd: char, also: Option<char>) -> Result<Option<Vec<Expr>>> {
+    /// another command too, the same ones once (list_append_unique). `sys`: where the table's system columns are in the
+    /// row the quals filter (None: not there).
+    pub(crate) fn rls_using(&mut self, t: &Arc<Table>, cmd: char, also: Option<char>, sys: Option<usize>) -> Result<Option<Vec<Expr>>> {
         // Policies aren't part of a query's dependencies, nor of a query only analyzed (a
         // view's: the rewriter adds them when it runs).
         if self.deps.is_some() || self.unplanned || !self.rls_enabled(t)? {
@@ -163,7 +166,7 @@ impl Binder<'_, '_> {
                 if texts.contains(&text) {
                     continue;
                 }
-                let mut ors = quals.into_iter().map(|q| self.bind_policy(t, q, self.rls_sys)).collect::<Result<Vec<_>>>()?;
+                let mut ors = quals.into_iter().map(|q| self.bind_policy(t, q, sys)).collect::<Result<Vec<_>>>()?;
                 levels.push(match ors.len() {
                     // (No permissive policy: nothing is allowed, whatever the others say.)
                     0 => return Ok(Some(vec![Expr::bool(false)])),

@@ -93,7 +93,7 @@ pub fn update(up: &UpdatePlan, cat: &Catalog, fmt: &crate::types::text::FormatCt
     if !spec.local.is_empty() || !spec.params.is_empty() {
         return None;
     }
-    let d = Deparser::new(cat, t, fmt);
+    let d = Deparser::of(cat, s, fmt);
     let n = t.columns.len();
     let mut sets: Vec<&(usize, Expr)> = up.sets.iter().collect();
     sets.sort_by_key(|x| x.0);
@@ -178,7 +178,7 @@ pub fn delete(dp: &DeletePlan, cat: &Catalog, fmt: &crate::types::text::FormatCt
     if !spec.local.is_empty() || !spec.params.is_empty() {
         return None;
     }
-    let d = Deparser::new(cat, t, fmt);
+    let d = Deparser::of(cat, s, fmt);
     let (ret, returned) = returning(t, &dp.returning, &d)?;
     let mut sql = format!("DELETE FROM {}", relation_name(cat, t));
     if !spec.remote.is_empty() {
@@ -472,7 +472,7 @@ pub fn mark_members(cat: &Catalog, fmt: &crate::types::text::FormatCtx, p: &mut 
         {
             continue;
         }
-        let d = Deparser::new(cat, t, fmt);
+        let d = Deparser::of(cat, s, fmt);
         let mut sets = Vec::new();
         if let Some(list) = &m.sets {
             let n = t.columns.len();
@@ -500,7 +500,7 @@ pub fn mark_members(cat: &Catalog, fmt: &crate::types::text::FormatCtx, p: &mut 
 pub fn member_sql(s: &ScanPlan, dm: &crate::sql::plan::DirectMember, cat: &Catalog, fmt: &crate::types::text::FormatCtx) -> (String, Vec<Expr>) {
     let t = &s.table;
     let spec = super::scan::spec(s, None, cat, fmt);
-    let d = Deparser::new(cat, t, fmt);
+    let d = Deparser::of(cat, s, fmt);
     let mut sql = if dm.update {
         let parts: Vec<String> = dm.sets.iter().map(|(c, e)| format!("{} = {}", d.column(*c), d.expr(e))).collect();
         format!("UPDATE {} SET {}", relation_name(cat, t), parts.join(", "))
