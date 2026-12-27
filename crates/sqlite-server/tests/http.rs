@@ -129,6 +129,86 @@ async fn nobody_reads_for_free() {
     }
 }
 
+const COUNTS: &str = "SELECT last_insert_rowid(), changes(), total_changes()";
+
+/// A client that goes on after a pause with the baton it had, as Python's do, gets another stream if that's no different from the one
+/// it had. If a transaction, a setting, a temporary table or stored SQL went with that, it's an error: on this node or another.
+#[tokio::test]
+async fn a_client_that_pauses_goes_on() {
+    let (_node, at) = start(|c| c.stream_idle = Duration::from_millis(500)).await;
+    let (_other, elsewhere) = start(|_| {}).await;
+    for at in [at, elsewhere] {
+        query(at, json!({ "sql": "CREATE TABLE t(n)" })).await;
+    }
+    let cursor = async |baton: &J, sql: &[&str]| {
+        let steps: Vec<J> = sql.iter().map(|sql| json!({ "stmt": { "sql": sql } })).collect();
+        let (_, body) = send(at, "POST", "/v3/cursor", "full", "", json!({ "baton": baton, "batch": { "steps": steps } }).to_string().into_bytes()).await;
+        serde_json::from_slice::<J>(body.split(|b| *b == b'\n').next().unwrap()).unwrap()["baton"].clone()
+    };
+    let left = async |sql: &[&str]| pipeline(at, &J::Null, sql.iter().map(|sql| execute(sql)).collect()).await["baton"].clone();
+    let long = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 200) SELECT printf('%01000d', i) FROM s";
+    let long = format!("SELECT * FROM ({long})");
+    let two = ["INSERT INTO t VALUES (1), (2)", "INSERT INTO t VALUES (3)"];
+    let goes_on = [
+        (left(&["SELECT * FROM t"]).await, [0, 0, 0]),
+        (left(&["PRAGMA foreign_keys"]).await, [0, 0, 0]),
+        (left(&two).await, [3, 1, 3]),
+        (cursor(&left(&["BEGIN", two[0]]).await, &["COMMIT", "SELECT 1"]).await, [5, 2, 2]),
+        // (Its name was said when it had only begun.)
+        (cursor(&left(&["DELETE FROM t WHERE n = 3"]).await, &[&long, "SELECT 1"]).await, [0, 1, 1]),
+    ];
+    let is_over = [
+        left(&["BEGIN"]).await,
+        left(&["SAVEPOINT a"]).await,
+        left(&["PRAGMA foreign_keys = OFF"]).await,
+        left(&["PRAGMA case_sensitive_like(1)", "SELECT 1"]).await,
+        left(&["CREATE TEMP TABLE mine(n)"]).await,
+        left(&["CREATE TEMP VIEW mine AS SELECT 1"]).await,
+        left(&["CREATE TEMP TRIGGER mine AFTER INSERT ON t BEGIN SELECT 1; END"]).await,
+        cursor(&J::Null, &["PRAGMA foreign_keys = OFF", "SELECT 1"]).await,
+        cursor(&J::Null, &["BEGIN", "SELECT 1"]).await,
+        // (Its name was said before its second step ran.)
+        cursor(&J::Null, &[&long, "PRAGMA foreign_keys = OFF"]).await,
+        pipeline(at, &J::Null, json!([{ "type": "store_sql", "sql_id": 1, "sql": "SELECT 1" }])).await["baton"].clone(),
+    ];
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for at in [at, elsewhere] {
+        for (i, (baton, counts)) in goes_on.iter().enumerate() {
+            let a = pipeline(at, baton, json!([execute(COUNTS), execute("INSERT INTO t VALUES (9)")])).await;
+            let said: Vec<i64> = a["results"][0]["response"]["result"]["rows"][0].as_array().unwrap_or_else(|| panic!("{i}: {a}")).iter().map(|v| v["value"].as_str().unwrap().parse().unwrap()).collect();
+            assert_eq!((&said[..], &a["results"][1]["type"]), (&counts[..], &json!("ok")), "{i}: {a}");
+        }
+        for (i, baton) in is_over.iter().enumerate() {
+            let (status, e) = post(at, "/v3/pipeline", "full", json!({ "baton": baton, "requests": [execute("INSERT INTO t VALUES (0)")] })).await;
+            assert_eq!((status, &e["code"]), (400, &json!("STREAM_EXPIRED")), "{i}: {e}");
+        }
+        assert_eq!(query(at, json!({ "sql": "SELECT count(*) FROM t WHERE n = 0" })).await[0]["rows"], json!([[0]]));
+    }
+}
+
+/// The same on a WebSocket, whose streams give their connections back while nobody uses them.
+#[tokio::test]
+async fn a_socket_that_pauses_goes_on() {
+    let (_node, at) = start(|c| c.stream_idle = Duration::from_millis(500)).await;
+    query(at, json!({ "sql": "CREATE TABLE t(n)" })).await;
+    let mut ws = socket(at, "full").await;
+    hear(&mut ws).await;
+    let on = |stream: usize, sql: &str| json!({ "type": "execute", "stream_id": stream, "stmt": { "sql": sql } });
+    for (i, sql) in ["INSERT INTO t VALUES (1), (2)", "PRAGMA foreign_keys = OFF", "CREATE TEMP TABLE mine(n)", "BEGIN"].iter().enumerate() {
+        ask(&mut ws, 1, json!({ "type": "open_stream", "stream_id": i })).await;
+        assert_eq!(ask(&mut ws, 2, on(i, sql)).await["type"], "response_ok", "{sql}");
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let row = ask(&mut ws, 3, on(0, COUNTS)).await["response"]["result"]["rows"][0].clone();
+    assert_eq!([&row[0]["value"], &row[1]["value"], &row[2]["value"]], ["2", "2", "2"]);
+    for (i, code) in [(1, "STREAM_EXPIRED"), (2, "STREAM_EXPIRED"), (3, "TRANSACTION_CLOSED")] {
+        for _ in 0..2 {
+            assert_eq!(ask(&mut ws, 4, on(i, "INSERT INTO t VALUES (0)")).await["error"]["code"], code, "{i}");
+        }
+    }
+    assert_eq!(query(at, json!({ "sql": "SELECT count(*) FROM t" })).await[0]["rows"], json!([[2]]));
+}
+
 #[tokio::test]
 async fn hrana_over_http() {
     let (node, at) = start(|c| {

@@ -43,7 +43,7 @@ functions! {
     "roll_sqlite3_changes64" changes64(db: *mut sqlite3) -> i64;
     "roll_sqlite3_total_changes64" total_changes64(db: *mut sqlite3) -> i64;
     "roll_sqlite3_last_insert_rowid" last_insert_rowid(db: *mut sqlite3) -> i64;
-    "roll_sqlite3_set_last_insert_rowid" set_last_insert_rowid(db: *mut sqlite3, v: i64);
+    "roll_sqlite3_set_counts" set_counts(db: *mut sqlite3, last_insert_rowid: i64, changes: i64, total_changes: i64);
     "roll_sqlite3_get_autocommit" get_autocommit(db: *mut sqlite3) -> c_int;
     "roll_sqlite3_interrupt" interrupt(db: *mut sqlite3);
     "roll_sqlite3_progress_handler" progress_handler(db: *mut sqlite3, n: c_int, f: unsafe extern "C" fn(*mut c_void) -> c_int, p: *mut c_void);

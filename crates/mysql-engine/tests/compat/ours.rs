@@ -11,14 +11,19 @@ pub struct Server {
 }
 
 impl Server {
+    #[allow(dead_code)]
     pub async fn start() -> Server {
+        // (`tools` is whose programs the recorded dumps have.)
+        Server::with([("root", "root", false), ("tools", "tools", false)]).await
+    }
+
+    pub async fn with<const N: usize>(users: [(&str, &str, bool); N]) -> Server {
         let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
         let log = tenant_log::Log::start("compat", bucket, Default::default()).await.expect("a log");
         let store = kv_store::Store::new(log, Default::default()).expect("a store");
         store.create("mysql/one", Duration::from_secs(3600)).await.expect("a database");
         let config = Config { default_database: Some("one".into()), ..Config::default() };
-        // (`tools` is whose programs the recorded dumps have.)
-        let users = LocalUsers::new([("root", "root", false), ("tools", "tools", false)]);
+        let users = LocalUsers::new(users);
         let work = mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).expect("a directory");
         let node = Node::new(config, users.clone(), Mysql { store, work, directory: Box::new(move |db| users.directory(db)) });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");

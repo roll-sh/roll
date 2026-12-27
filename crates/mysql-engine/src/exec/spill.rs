@@ -216,18 +216,21 @@ impl RunReader {
 /// Rows kept to be gone through again, in the order they came.
 pub struct List {
     rows: Vec<Row>,
+    /// Those on disk too.
+    count: usize,
     charge: Charge,
     file: Option<Writer>,
 }
 
 impl List {
     pub fn new(budget: &Arc<Budget>) -> List {
-        List { rows: Vec::new(), charge: Charge::new(budget), file: None }
+        List { rows: Vec::new(), count: 0, charge: Charge::new(budget), file: None }
     }
 
     pub async fn push(&mut self, row: Row) -> Result<()> {
         self.charge.row(&row)?;
         self.rows.push(row);
+        self.count += 1;
         if self.charge.is_full() {
             if self.file.is_none() {
                 self.file = Some(Writer::new(&self.charge.budget).await?);
@@ -246,7 +249,7 @@ impl List {
             Some(f) => Some(f.finish().await?),
             None => None,
         };
-        Ok(Arc::new(Kept { run, rows: self.rows, _charge: self.charge }))
+        Ok(Arc::new(Kept { run, rows: self.rows, count: self.count, _charge: Some(self.charge) }))
     }
 }
 
@@ -254,12 +257,36 @@ impl List {
 pub struct Kept {
     run: Option<Run>,
     rows: Vec<Row>,
-    _charge: Charge,
+    count: usize,
+    _charge: Option<Charge>,
 }
 
 impl Kept {
     pub fn is_empty(&self) -> bool {
-        self.run.is_none() && self.rows.is_empty()
+        self.count == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+}
+
+/// Few rows, or such as are counted elsewhere.
+impl From<Vec<Row>> for Kept {
+    fn from(rows: Vec<Row>) -> Kept {
+        Kept { run: None, count: rows.len(), rows, _charge: None }
+    }
+}
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} rows", self.count)
+    }
+}
+
+impl PartialEq for Kept {
+    fn eq(&self, o: &Kept) -> bool {
+        std::ptr::eq(self, o)
     }
 }
 

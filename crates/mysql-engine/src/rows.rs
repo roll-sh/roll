@@ -116,7 +116,7 @@ impl Rows {
     /// A row's clustered key. `hidden` numbers the rows of a table that has no key of its own.
     pub fn key(&self, row: &[Value], hidden: Option<u64>) -> Result<Vec<u8>> {
         let e = &self.indexes[0];
-        let mut key = e.span.start.to_vec();
+        let mut key = begun(&e.span.start, 32);
         match hidden {
             Some(n) if self.table.clustered().kind == IndexKind::Hidden => {
                 // A partition's number, or nothing.
@@ -138,15 +138,15 @@ impl Rows {
     pub fn entry(&self, index: usize, row: &[Value], key: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         let e = &self.indexes[index];
         let suffix = &key[self.indexes[0].span.start.len()..];
-        let mut k = e.span.start.to_vec();
+        let mut k = begun(&e.span.start, 64 + suffix.len());
         e.encode_parts(row, &mut k)?;
-        let mut v;
+        let mut v = Vec::with_capacity(8 + suffix.len());
         if e.whole_key_is_unique(row) {
-            v = vec![1];
+            v.push(1);
             v.extend_from_slice(&length(suffix.len())?);
             v.extend_from_slice(suffix);
         } else {
-            v = vec![0];
+            v.push(0);
             v.extend_from_slice(&length(k.len())?);
             k.extend_from_slice(suffix);
         }
@@ -232,6 +232,13 @@ impl Entries {
     pub fn whole_key_is_unique(&self, row: &[Value]) -> bool {
         self.unique && self.parts.iter().all(|(at, _)| !row[*at].is_null())
     }
+}
+
+/// A key that `more` bytes will follow, about: most need no other place then.
+fn begun(start: &[u8], more: usize) -> Vec<u8> {
+    let mut key = Vec::with_capacity(start.len() + more);
+    key.extend_from_slice(start);
+    key
 }
 
 pub(crate) fn length(n: usize) -> Result<[u8; 2]> {

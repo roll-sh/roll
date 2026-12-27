@@ -9,6 +9,7 @@ pub mod store;
 
 pub use programs::{Event, Kind as ProgramKind, Made, Param, ParamMode, Routine, RowEvent, Schedule, Trigger};
 
+use crate::exec::spill::Kept;
 use mysql_types::{Collation, Error, Kind, Type};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -273,7 +274,7 @@ pub enum Relation {
     View(View),
     /// A table made for one statement, with its rows: information_schema's.
     #[serde(skip)]
-    Made(Arc<Table>, Arc<Vec<mysql_types::Row>>),
+    Made(Arc<Table>, Arc<Kept>),
 }
 
 const KINDS: [(Kind, &str); 25] = [
@@ -420,7 +421,10 @@ pub fn free_index_name(first_column: &str, taken: impl Fn(&str) -> bool) -> Stri
 /// Names of columns, indexes and constraints compare without case. Those of schemas and tables
 /// compare byte by byte: `lower_case_table_names` is 0, as on every Linux server.
 pub fn same_name(a: &str, b: &str) -> bool {
-    a == b || a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// Where things are in the store. All numbers are big-endian, so that keys sort as they do.

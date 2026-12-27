@@ -9,6 +9,7 @@
 
 pub mod change;
 mod expr;
+mod grown;
 mod json;
 mod partitions;
 pub mod parts;
@@ -18,6 +19,7 @@ mod view;
 mod window;
 pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
+pub use grown::Grown;
 
 use crate::access::account::Known;
 use crate::access::named::canonical;
@@ -33,7 +35,7 @@ use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
 use mysql_types::{Env, Error, Type, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub enum Fail {
     /// Relations to load, all that were met so far.
@@ -72,6 +74,7 @@ pub struct Settings<'a> {
     pub functions: &'a Functions,
     /// `CURRENT_USER()`, where it isn't the session's.
     pub user: Option<&'a str>,
+    pub grown: &'a Grown,
 }
 
 /// Whose rights names are bound with: the session's, and inside a view its definer's.
@@ -240,6 +243,9 @@ struct Table {
     schema: Option<String>,
     alias: String,
     columns: Vec<Column>,
+    /// Where they are, by their names in lower case.
+    places: OnceLock<HashMap<String, Vec<usize>>>,
+    _held: grown::Held,
     first_slot: usize,
     /// It is the side of an outer join that may be missing: all its columns can be NULL.
     optional: bool,
@@ -527,17 +533,36 @@ fn find(b: &Block, name: &ast::ColumnName, clause: &str) -> Result<Option<(usize
         if !its {
             continue;
         }
-        for (j, c) in t.columns.iter().enumerate() {
-            if !same_name(&c.name, &name.name.name) || c.joined && name.table.is_none() {
-                continue;
+        let mut meet = |j: usize| {
+            if t.columns[j].joined && name.table.is_none() {
+                return Ok(());
             }
             if found.is_some() {
                 return Err(Error::new(1052, format!("Column '{}' in {clause} is ambiguous", written(name))));
             }
             found = Some((i, j));
+            Ok(())
+        };
+        if t.columns.len() > WIDE {
+            t.places().get(&name.name.name.to_lowercase()).into_iter().flatten().try_for_each(|j| meet(*j))?;
+        } else {
+            (0..t.columns.len()).filter(|j| same_name(&t.columns[*j].name, &name.name.name)).try_for_each(meet)?;
         }
     }
     Ok(found)
+}
+
+/// A table with more columns has them by name: a query that names them all looks for each.
+const WIDE: usize = 32;
+
+impl Table {
+    fn places(&self) -> &HashMap<String, Vec<usize>> {
+        self.places.get_or_init(|| {
+            let mut all: HashMap<String, Vec<usize>> = HashMap::with_capacity(self.columns.len());
+            self.columns.iter().enumerate().for_each(|(j, c)| all.entry(c.name.to_lowercase()).or_default().push(j));
+            all
+        })
+    }
 }
 
 fn written(name: &ast::ColumnName) -> String {
