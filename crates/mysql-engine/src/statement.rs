@@ -340,6 +340,12 @@ impl Session {
 
     // -- binding
 
+    /// [`Session::information`], which binds its own queries in turn, on a stack of its own.
+    #[inline(never)]
+    fn informed<'s>(&'s mut self, n: &'s Name, q: (&'s ast::Query, &'s Params)) -> Deep<'s, Result<Relation>> {
+        deep(self.information(n, Some(q)))
+    }
+
     /// Bind, loading what is named until all of it is there. Its names are locked in `mode` until
     /// the transaction ends.
     pub(crate) async fn bind(&mut self, env: &Env, params: &Params, mode: Mode, what: What<'_>) -> Result<Meant> {
@@ -420,7 +426,7 @@ impl Session {
                 }
                 let found = match what {
                     // (In a stored program a name may be a variable, not a column.)
-                    What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(apart(|| self.information(&n.name, Some((q, params)))).await?)),
+                    What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(self.informed(&n.name, (q, params)).await?)),
                     // What a view is doesn't depend on rows; and the rows of COLUMNS depend on every view.
                     What::View(..) | What::Updatable(_) if crate::info::is_system(&n.name.schema) => Some(Arc::new(crate::info::shape(&n.name)?)),
                     _ => self.load(&n.name, mode, n.shared).await?,
