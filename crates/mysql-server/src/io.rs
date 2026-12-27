@@ -5,6 +5,7 @@ use mysql_proto::compress::{self, Algorithm};
 use mysql_proto::{Error, MAX_PAYLOAD, Packets, Writer};
 use crate::node::Tenure;
 use crate::peers::Counted;
+use crate::socket::Link;
 use budget::{Full, Hold};
 use std::sync::Weak;
 use std::time::Duration;
@@ -23,6 +24,8 @@ pub type Io = Box<dyn Stream>;
 const READ: usize = 16 << 10;
 /// Buffers larger than this aren't kept from one command to the next.
 const KEEP: usize = 64 << 10;
+/// How often it's looked whether a client that takes nothing of its answer is still there.
+const LOOK: Duration = Duration::from_secs(15);
 /// What is about to be sent counts from here on.
 const LARGE: usize = 128 << 10;
 
@@ -224,6 +227,8 @@ pub(crate) struct Output {
     framed: Vec<u8>,
     /// A client that takes nothing for this long is gone.
     pub patience: Duration,
+    /// Whether it is.
+    pub link: Link,
     /// Nobody waits for a client that is being closed.
     pub close: CancellationToken,
     pub gone: bool,
@@ -257,19 +262,15 @@ impl Output {
             data = &self.framed;
         }
         while !data.is_empty() {
-            let sent = tokio::select! {
-                biased;
-                r = tokio::time::timeout(self.patience, self.w.write(data)) => r.ok().and_then(Result::ok).unwrap_or(0),
-                _ = self.close.cancelled() => 0,
-            };
-            if sent == 0 {
+            let Some(sent @ 1..) = taken(self.w.write(data), &self.close, self.patience, &self.link).await else {
                 self.gone = true;
                 return Err(crate::Gone);
-            }
+            };
             self.went += sent as u64;
             data = &data[sent..];
         }
-        if self.w.flush().await.is_err() {
+        // (TLS has taken the last tens of kilobytes of it, and they may still be here.)
+        if taken(self.w.flush(), &self.close, self.patience, &self.link).await.is_none() {
             self.gone = true;
             return Err(crate::Gone);
         }
@@ -318,6 +319,24 @@ impl Output {
     }
 }
 
+/// What `io` says once the client has taken it; `None` if it doesn't, or nobody waits for it any more.
+async fn taken<T>(io: impl Future<Output = std::io::Result<T>>, close: &CancellationToken, patience: Duration, link: &Link) -> Option<T> {
+    tokio::select! {
+        biased;
+        r = io => r.ok(),
+        _ = close.cancelled() => None,
+        _ = given_up(patience, link) => None,
+    }
+}
+
+/// Returns after `patience`, or once nobody is there any more.
+async fn given_up(patience: Duration, link: &Link) {
+    let until = Instant::now() + patience;
+    while Instant::now() < until && !link.is_gone() {
+        tokio::time::sleep_until(until.min(Instant::now() + LOOK)).await;
+    }
+}
+
 /// Both directions of a connection. They are apart so that a statement can send its rows while
 /// somebody listens for the client leaving.
 pub(crate) struct Wire {
@@ -330,7 +349,7 @@ impl Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
             input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], turned: false, place: None, promised: 0, came: 0 }),
-            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
+            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), link: Link::default(), close, gone: false, share: None, tenure: None, lost: false, unsent: 0, beside: 0, went: 0 },
         }
     }
 
@@ -383,9 +402,9 @@ impl Wire {
         if self.output.flush().await.is_err() {
             return;
         }
-        let _ = self.output.w.shutdown().await;
         let input = self.input.get_mut();
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            let _ = self.output.w.shutdown().await;
             let mut sink = [0; 4096];
             while input.r.read(&mut sink).await.is_ok_and(|n| n > 0) {}
         })

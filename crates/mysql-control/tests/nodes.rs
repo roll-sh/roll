@@ -849,6 +849,37 @@ async fn a_client_of_a_node_that_stands_still_is_told() {
     assert!(old.is_ok(), "20 s later the client that was connected still waits; new ones are served since {new:?}");
 }
 
+/// The node a client came by stands still, and the client connects again by another one: the row it had locked is
+/// free soon. (No connection breaks, so nothing but the list of members tells the owner.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_came_by_a_node_that_stands_still_leaves_no_locks() {
+    let (_w, all, id, url) = pair("mysql_stale_locks").await;
+    let at = owner(&all, &id).await;
+    let (owner, entry) = (&all[at], &all[1 - at]);
+    let (mut old, mut asleep) = (entry.node.connect(&url).await.unwrap(), entry.node.connect(&url).await.unwrap());
+    old.query_drop("BEGIN").await.unwrap();
+    old.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
+    asleep.query_drop("DO 1").await.unwrap();
+    // One that came straight to the owner stays.
+    let mut stays = owner.node.connect(&url).await.unwrap();
+    stays.query_drop("SET @x = 7").await.unwrap();
+    let listed = "SELECT COUNT(*) FROM performance_schema.processlist";
+    assert_eq!(stays.query_first::<i64, _>(listed).await.unwrap(), Some(3));
+    entry.cluster.fault_freeze(true);
+    let r = entry.runtime.as_ref().unwrap();
+    for _ in 0..2 {
+        r.spawn(async { std::thread::sleep(MS * 20_000) });
+    }
+    let mut new = owner.node.connect(&url).await.unwrap();
+    let began = Instant::now();
+    new.query_drop("INSERT INTO t VALUES (1)").await.expect("its own lock from before is in its way");
+    eprintln!("STALE: the row was free after {:?}", began.elapsed());
+    assert!(began.elapsed() < MS * 12_000);
+    assert_eq!(rows(&mut new).await, [1]);
+    // Nor do those that held nothing take up places.
+    assert_eq!(stays.query_first::<(i64, i64), _>(format!("SELECT @x, ({listed})")).await.unwrap(), Some((7, 2)));
+}
+
 /// A client that takes long over the rows it has, and said so (`net_write_timeout`; Connector/J sets 600
 /// for every result it streams). Two minutes and more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
