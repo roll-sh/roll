@@ -50609,5 +50609,4 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   and what reads them) end in the conditions of PostgreSQL's definitions (`Catalog::sees`): a new one of these has to ask it too. `system::row_count` counts
   what a superuser sees. (`a369_information_schema_rows`; a view's column shows its domain.) A foreign table that isn't `updatable` takes no changes
   (`Catalog::takes_changes`, `a369_foreign_updatable`).
-- Open: UPDATE .. SET (a, b) = (SELECT ..) with an ON UPDATE rule that reads NEW runs here, 0A000 in 18.6.
 Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`, `_planned_away`.
