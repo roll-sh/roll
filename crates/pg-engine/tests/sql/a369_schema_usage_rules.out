@@ -305,14 +305,461 @@ id:int4 | n:int4
 > reset role
 -- RESET
 
+> create function hid.d(int) returns int language sql as 'select $1 + 40'
+-- CREATE FUNCTION
+
+> create table pub.dt(id int, a int)
+-- CREATE TABLE
+
+> insert into pub.dt values (1, 1)
+-- INSERT 0 1
+
+> create view pub.dv as select * from pub.dt
+-- CREATE VIEW
+
+> alter view pub.dv alter column a set default hid.d(2)
+-- ALTER VIEW
+
+> grant all on pub.dv to a369v_sm
+-- GRANT
+
+> set role a369v_sm
+-- SET
+
+> update pub.dv set a = default
+-- UPDATE 1
+
+> select * from pub.dv
+id:int4 | a:int4
+1 | 42
+-- SELECT 1
+
+> insert into pub.dv(id) values (2)
+-- INSERT 0 1
+
+> insert into pub.dv values (3, default)
+-- INSERT 0 1
+
+> update pub.dv set (a, id) = (default, 9) where id = 1
+-- UPDATE 1
+
+> merge into pub.dv using (values (2)) s(i) on id = i when matched then update set a = default
+-- MERGE 1
+
+> merge into pub.dv using (values (7)) s(i) on id = i when not matched then insert values (7, default)
+-- MERGE 1
+
+> update pub.dv set a = hid.d(1)
+ERROR 42501: permission denied for schema hid (at 23)
+
+> update pub.dv set (a, id) = (default, hid.d(1))
+ERROR 42501: permission denied for schema hid (at 39)
+
+> select * from pub.dv order by 1
+id:int4 | a:int4
+2 | 42
+3 | 42
+7 | 42
+9 | 42
+-- SELECT 4
+
+> reset role
+-- RESET
+
+> create function hid.eq(int, int) returns bool language sql immutable as 'select $1 = $2'
+-- CREATE FUNCTION
+
+> create operator hid.=== (leftarg = int, rightarg = int, function = hid.eq)
+-- CREATE OPERATOR
+
+> create collation hid.cl from "C"
+-- CREATE COLLATION
+
+> grant usage on schema hid to a369v_sm
+-- GRANT
+
+> set role a369v_sm
+-- SET
+
+> create materialized view pub.m1 as select hid.d(id) as d, 'a'::hid.en as e, 'hid.t'::regclass is not null as r, (select count(*) from hid.t) as n from pub.dv
+-- SELECT 4
+
+> create materialized view pub.m2 as select * from pub.m1 where hid.d(1) = 41
+-- SELECT 4
+
+> create materialized view pub.m3 as select 1 operator(hid.===) 1 as o, x from hid.t
+-- SELECT 1
+
+> create materialized view pub.m4 as select 'a' collate hid.cl as c, null::hid.t as r, 'hid.sq'::regclass::text as s
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> revoke usage on schema hid from a369v_sm
+-- REVOKE
+
+> create unique index on pub.m1 (d)
+-- CREATE INDEX
+
+> create role a369v_mt
+-- CREATE ROLE
+
+> grant usage on schema pub to a369v_mt
+-- GRANT
+
+> grant maintain, select on pub.m1, pub.m2, pub.m3, pub.m4 to a369v_mt
+-- GRANT
+
+> insert into hid.t values (6)
+-- INSERT 0 1
+
+> set role a369v_sm
+-- SET
+
+> refresh materialized view pub.m1
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view concurrently pub.m1
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view pub.m2
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view pub.m3
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view pub.m4
+-- REFRESH MATERIALIZED VIEW
+
+> select n from pub.m2 limit 1
+n:int8
+2
+-- SELECT 1
+
+> select * from pub.m3
+o:bool | x:int4
+t | 5
+t | 6
+-- SELECT 2
+
+> set role a369v_mt
+-- SET
+
+> refresh materialized view pub.m1
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view pub.m2
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view pub.m3
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view pub.m4
+-- REFRESH MATERIALIZED VIEW
+
+> reset role
+-- RESET
+
+> refresh materialized view pub.m1
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view pub.m2
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view pub.m3
+-- REFRESH MATERIALIZED VIEW
+
+> refresh materialized view pub.m4
+-- REFRESH MATERIALIZED VIEW
+
+> revoke select on hid.t from a369v_sm
+-- REVOKE
+
+> refresh materialized view pub.m1
+ERROR 42501: permission denied for table t
+
+> create function hid.big(int) returns bool language sql immutable as 'select $1 > 5'
+-- CREATE FUNCTION
+
+> create table hid.k(a int)
+-- CREATE TABLE
+
+> insert into hid.k values (7)
+-- INSERT 0 1
+
+> create table pub.ct(id int, n int)
+-- CREATE TABLE
+
+> create table pub.cg(id int, n int)
+-- CREATE TABLE
+
+> insert into pub.ct values (1, 1), (9, 9)
+-- INSERT 0 2
+
+> create rule ri as on insert to pub.ct where hid.big(new.id) do instead insert into pub.cg values (new.id, 0)
+-- CREATE RULE
+
+> create rule rd as on delete to pub.ct where hid.big(old.id) do instead insert into pub.cg values (old.id, 1)
+-- CREATE RULE
+
+> create rule ru as on update to pub.ct where hid.big(old.id) and new.n in (select a from hid.k) do instead insert into pub.cg values (old.id, 2)
+-- CREATE RULE
+
+> grant all on pub.ct, pub.cg to a369v_sm
+-- GRANT
+
+> set role a369v_sm
+-- SET
+
+> insert into pub.ct values (2, 2), (8, 8)
+-- INSERT 0 1
+
+> insert into pub.ct select 3, 3
+-- INSERT 0 1
+
+> delete from pub.ct where id in (1, 9)
+-- DELETE 1
+
+> update pub.ct set n = 7
+-- UPDATE 2
+
+> select * from pub.ct order by 1
+id:int4 | n:int4
+2 | 7
+3 | 7
+9 | 9
+-- SELECT 3
+
+> select * from pub.cg order by 1, 2
+id:int4 | n:int4
+8 | 0
+9 | 1
+9 | 2
+-- SELECT 3
+
+> insert into pub.ct select 4, 4 where hid.big(1)
+ERROR 42501: permission denied for schema hid (at 38)
+
+> delete from pub.ct where hid.big(id)
+ERROR 42501: permission denied for schema hid (at 26)
+
+> update pub.ct set n = 1 where hid.big(id)
+ERROR 42501: permission denied for schema hid (at 31)
+
+> reset role
+-- RESET
+
+> create role a369v_g1
+-- CREATE ROLE
+
+> create role a369v_g2 noinherit
+-- CREATE ROLE
+
+> create role a369v_g3
+-- CREATE ROLE
+
+> grant a369v_g1 to a369v_g3
+-- GRANT ROLE
+
+> grant a369v_g3 to a369v_sm
+-- GRANT ROLE
+
+> grant a369v_g2 to a369v_mt
+-- GRANT ROLE
+
+> grant usage on schema hid to a369v_g1
+-- GRANT
+
+> set role a369v_sm
+-- SET
+
+> select hid.d(1)
+d:int4
+41
+-- SELECT 1
+
+> select hid.d(1)
+d:int4
+41
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> revoke a369v_g1 from a369v_g3
+-- REVOKE ROLE
+
+> set role a369v_sm
+-- SET
+
+> select hid.d(1)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> reset role
+-- RESET
+
+> begin
+-- BEGIN
+
+> grant a369v_g1 to a369v_sm
+-- GRANT ROLE
+
+> set local role a369v_sm
+-- SET
+
+> select hid.d(1)
+d:int4
+41
+-- SELECT 1
+
+> select hid.d(1)
+d:int4
+41
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> set role a369v_sm
+-- SET
+
+> select hid.d(1)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> reset role
+-- RESET
+
+> grant a369v_g1 to a369v_g3
+-- GRANT ROLE
+
+> set role a369v_sm
+-- SET
+
+> select hid.d(1)
+d:int4
+41
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> revoke usage on schema hid from a369v_g1
+-- REVOKE
+
+> set role a369v_sm
+-- SET
+
+> select hid.d(1)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> reset role
+-- RESET
+
+> grant usage on schema hid to a369v_g1
+-- GRANT
+
+> set role a369v_sm
+-- SET
+
+> select hid.d(1)
+d:int4
+41
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> alter schema hid rename to hid2
+-- ALTER SCHEMA
+
+> create schema hid
+-- CREATE SCHEMA
+
+> set role a369v_sm
+-- SET
+
+> select hid.d(1)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select hid2.d(1)
+d:int4
+41
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> drop schema hid
+-- DROP SCHEMA
+
+> alter schema hid2 rename to hid
+-- ALTER SCHEMA
+
+> set role a369v_mt
+-- SET
+
+> select hid.d(1)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> reset role
+-- RESET
+
+> grant pg_read_all_data to a369v_mt
+-- GRANT ROLE
+
+> set role a369v_mt
+-- SET
+
+> select hid.d(1)
+d:int4
+41
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> revoke pg_read_all_data from a369v_mt
+-- REVOKE ROLE
+
+> set role a369v_mt
+-- SET
+
+> select hid.d(1)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> reset role
+-- RESET
+
+> grant usage on schema hid to pg_database_owner
+-- GRANT
+
+> grant pg_use_reserved_connections to a369v_mt
+-- GRANT ROLE
+
+> set role a369v_mt
+-- SET
+
+> select hid.d(1)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> reset role
+-- RESET
+
 > drop schema pub, hid cascade
-NOTICE 00000: drop cascades to 16 other objects
+NOTICE 00000: drop cascades to 30 other objects
 DETAIL: drop cascades to function hid.f(integer)
 DETAIL: drop cascades to type hid.en
 DETAIL: drop cascades to function hid.b(integer)
 DETAIL: drop cascades to sequence hid.sq
 DETAIL: drop cascades to function hid.srf()
 DETAIL: drop cascades to table hid.t
+DETAIL: drop cascades to function hid.d(integer)
+DETAIL: drop cascades to function hid.eq(integer,integer)
+DETAIL: drop cascades to operator hid.===(integer,integer)
+DETAIL: drop cascades to collation hid.cl
+DETAIL: drop cascades to function hid.big(integer)
+DETAIL: drop cascades to table hid.k
 DETAIL: drop cascades to table pub.t
 DETAIL: drop cascades to table pub.log
 DETAIL: drop cascades to view pub.v
@@ -323,8 +770,28 @@ DETAIL: drop cascades to function pub.id(integer)
 DETAIL: drop cascades to view pub.fv
 DETAIL: drop cascades to table pub.q
 DETAIL: drop cascades to view pub.qv
+DETAIL: drop cascades to table pub.dt
+DETAIL: drop cascades to view pub.dv
+DETAIL: drop cascades to materialized view pub.m1
+DETAIL: drop cascades to materialized view pub.m2
+DETAIL: drop cascades to materialized view pub.m3
+DETAIL: drop cascades to materialized view pub.m4
+DETAIL: drop cascades to table pub.ct
+DETAIL: drop cascades to table pub.cg
 -- DROP SCHEMA
 
 > drop role a369v_sm
+-- DROP ROLE
+
+> drop role a369v_mt
+-- DROP ROLE
+
+> drop role a369v_g1
+-- DROP ROLE
+
+> drop role a369v_g2
+-- DROP ROLE
+
+> drop role a369v_g3
 -- DROP ROLE
 

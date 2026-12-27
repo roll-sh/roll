@@ -167,15 +167,26 @@ impl SearchPath {
 /// USAGE on a schema (pg_namespace_aclmask_ext). In the session's own temporary schema everyone may look.
 fn may_use(cat: &Catalog, sc: &super::Schema, role: u32, db_owner: impl FnOnce() -> u32) -> bool {
     use super::acl::{ObjKind, USAGE};
-    // (What the role or PUBLIC holds itself, before the roles it is a member of are gathered: a call written
-    // with its schema asks several times.)
+    // (What the role or PUBLIC holds itself, before the roles it is a member of are gathered, and those once for a
+    // catalog: a call written with its schema asks several times.)
     let held = match cat.acl(ObjKind::Schema, sc.oid, 0) {
         Some(acl) => acl.iter().any(|i| (i.grantee == role || i.grantee == 0) && i.privs & USAGE != 0),
         None => sc.oid == PG_CATALOG_OID || sc.owner == role,
     };
-    held || cat.is_superuser(role)
-        || super::is_session_temp_schema(&sc.name)
-        || cat.obj_mask(ObjKind::Schema, sc.oid, role, db_owner()).0 & USAGE != 0
+    if held || cat.is_superuser(role) || cat.lookups.usable.read().contains(&(role, sc.oid)) {
+        return true;
+    }
+    if super::is_session_temp_schema(&sc.name) {
+        return true;
+    }
+    // (Without what only the database's owner has: whoever that is isn't the catalog's to say.)
+    if cat.obj_mask(ObjKind::Schema, sc.oid, role, 0).0 & USAGE != 0 {
+        if cat.lookups.frozen {
+            cat.lookups.usable.write().insert((role, sc.oid));
+        }
+        return true;
+    }
+    cat.obj_mask(ObjKind::Schema, sc.oid, role, db_owner()).0 & USAGE != 0
 }
 
 /// The names of one catalog, seen through a search path.

@@ -9190,7 +9190,8 @@ impl Ddl<'_, '_> {
                 continue;
             }
             let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-            let Ok(Some(rel)) = self.cat.lookup(schema, &rv.relname, self.search_path()) else {
+            // (By the names the view was stored with, which nobody is asked USAGE for again.)
+            let Some(rel) = self.cat.lookup(schema, &rv.relname, &self.search_path().as_bound())? else {
                 continue;
             };
             let oid = rel.oid();

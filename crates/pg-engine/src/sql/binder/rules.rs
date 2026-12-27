@@ -1267,7 +1267,7 @@ impl Binder<'_, '_> {
         // What a view's column takes by default (build_column_default at the view).
         let default = |name: &str| -> Result<Option<Node>> {
             let k = v.columns.iter().position(|c| c.0 == name);
-            k.and_then(|k| v.defaults.get(k)?.as_deref()).map(ast::parse_expr).transpose()
+            Ok(k.and_then(|k| v.defaults.get(k)?.as_deref()).map(ast::parse_expr).transpose()?.map(ast::bound_expr))
         };
         let is_default = |n: &Node| matches!(inner(n), Some(NodeEnum::SetToDefault(_)));
         // A SET list: its columns those under the view's, their values too. Whether each has one.

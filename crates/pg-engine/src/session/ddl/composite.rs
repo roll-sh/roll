@@ -492,7 +492,9 @@ impl Ddl<'_, '_> {
                 let rs = pb::RenameStmt {
                     rename_type: pb::ObjectType::ObjectColumn as i32,
                     relation_type: pb::ObjectType::ObjectTable as i32,
+                    // (Found already, by its type: no USAGE on its schema is asked for.)
                     relation: Some(pb::RangeVar {
+                        catalogname: crate::sql::binder::ast::BOUND_RELATION.into(),
                         schemaname: self.cat.schema_name(t.schema).to_string(),
                         relname: t.name.clone(),
                         inh: true,

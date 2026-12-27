@@ -1769,7 +1769,7 @@ impl Ddl<'_, '_> {
             Vec::new()
         } else {
             let mut node = ast::parse_stmt(&v.query)?;
-            let mut bq = self.binder().bind_statement(&node)?;
+            let mut bq = self.binder().as_bound(|b| b.bind_statement(&node))?;
             // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
             // before the wait, over the tables as they are now.)
             let kept = self.ctx.txn.borrow().keep_snapshot();
@@ -1779,7 +1779,7 @@ impl Ddl<'_, '_> {
                 if let Some(v) = me.cat.views.get(&v) {
                     node = ast::parse_stmt(&v.query)?;
                 }
-                me.binder().bind_statement(&node)
+                me.binder().as_bound(|b| b.bind_statement(&node))
             })?;
             // (reindex_relation builds the indexes again; CONCURRENTLY writes to them.)
             let index_mode = match s.concurrent {
