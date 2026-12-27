@@ -2427,6 +2427,13 @@ pub fn column_names(t: &crate::catalog::Table) -> Vec<String> {
     t.columns.iter().map(|c| quote_ident(&c.name)).collect()
 }
 
+/// `text`, which must fail wherever it is read: a comment says why, and an operator without an operand sees to it.
+fn failing(text: &str, why: &str) -> String {
+    // (On a line of its own after a text that may end in a `--` comment.)
+    let gap = if text.contains("--") { '\n' } else { ' ' };
+    format!("{text}{gap}/* {} */ <>", why.replace("*/", "* /").replace("/*", "/ *"))
+}
+
 const STD: i32 = 8;
 const JOIN: i32 = 4;
 
@@ -2438,12 +2445,13 @@ pub fn view_def(ctx: &ExecCtx, v: &crate::catalog::ViewDef, pretty: bool) -> Opt
 
 /// The text of an older build's definition whose names nobody can tell the meaning of (None: another's). It says so
 /// itself, in a comment that names the object, and in a warning: pg_dump shows no warnings, and what it dumps with an
-/// empty search path fails to restore there.
+/// empty search path fails to restore there. The operator at its end, which has nothing to apply to, sees to that whatever
+/// the text says: nobody can tell that it means there what it meant here, and a statement of a body must not run by itself.
 fn as_stored(ctx: &ExecCtx, uses: &crate::sql::binder::decisions::Decisions, text: &str) -> Option<String> {
     let why = uses.trouble()?;
-    let said = why.detail.as_deref().unwrap_or_default().replace("*/", "* /").replace("/*", "/ *");
+    let said = format!("can't be told what it means: {}", why.detail.as_deref().unwrap_or_default());
     ctx.notice(why.at_severity(crate::error::Severity::Warning));
-    Some(format!("{text} /* can't be told what it means: {said} */"))
+    Some(failing(text, &said))
 }
 
 /// The error of a definition with a shape the printer doesn't cover: never the text it is stored as.
@@ -2527,8 +2535,13 @@ fn run_ways<'b, 'a>(
 ) -> crate::Result<super::binder::decisions::Mode> {
     use super::binder::Binder;
     let mut mode = mode;
-    for way in ways {
+    // (`alone`: an older build's definition may stand beside one nobody can tell the meaning of, or a rule its
+    // statement can't run with. Its own names are asked for all the same.)
+    let reading = crate::catalog::old_defs::reading();
+    let mut left: std::collections::VecDeque<_> = ways.iter().map(|w| (w, false)).collect();
+    while let Some((way, alone)) = left.pop_front() {
         let mut b = Binder::new(ctx, Vec::new());
+        b.following = alone;
         b.cat = cat.clone();
         // (No function runs for it: CREATE VIEW plans nothing. Nor is what was said of the text said again.)
         (b.skip_procs, b.nothing_runs) = (true, true);
@@ -2541,6 +2554,9 @@ fn run_ways<'b, 'a>(
             }
             if e.code == crate::error::code::INTERNAL_ERROR {
                 return Err(e);
+            }
+            if reading && !alone {
+                left.push_front((way, true));
             }
         }
     }
@@ -2577,10 +2593,18 @@ fn known(print: impl FnOnce() -> Option<String>) -> crate::Result<Option<String>
 
 /// `pg_get_function_sqlbody`: a SQL-standard function body (`RETURN …` / `BEGIN ATOMIC … END`).
 pub fn function_body(ctx: &ExecCtx, f: &crate::catalog::Function) -> crate::Result<String> {
-    if let Some(shown) = as_stored(ctx, &f.uses, &f.body) {
+    if let Some(shown) = as_stored(ctx, &f.uses, f.body.trim_end().trim_end_matches(';')) {
+        // (Within its frame, or a dump's restore would run its statements one by one.)
+        return Ok(format!("BEGIN ATOMIC\n{shown};\nEND"));
+    }
+    if let Ok(Some(shown)) = known(|| query::function_body(ctx, f)) {
         return Ok(shown);
     }
-    known(|| query::function_body(ctx, f))?.ok_or_else(unprintable)
+    // (Of a shape the printer doesn't cover, a column that is gone. Not an error: that would stop a dump of the whole database.)
+    let what = format!("the body of function {} can't be printed", f.name);
+    ctx.notice(crate::session::warning(crate::error::code::FEATURE_NOT_SUPPORTED, what.clone()));
+    let text = f.body.trim_end().trim_end_matches(';');
+    Ok(format!("BEGIN ATOMIC\n{};\nEND", failing(text, &format!("{what}: this is how it is stored"))))
 }
 
 /// `get_json_table`: a JSON_TABLE call's text. `show` renders its expressions; `pretty`, the

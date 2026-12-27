@@ -1,0 +1,66 @@
+> drop index bad
+
+> create or replace view badv as select id, (k).z as yy from d
+
+> select * from v3 order by id
+1|A
+2|B
+> select * from v4
+1|2
+> select * from v5 order by id
+1|A
+2|B
+> call p1()
+
+> call p2()
+
+> call p3()
+
+> call p4()
+
+> call p5()
+
+> select f2()
+2
+> insert into g values (1, 5)
+
+> select id, w from d order by id
+1|8
+2|6
+11|2
+101|5
+> delete from g
+
+> select id, w from d order by id
+1|8
+2|6
+11|2
+> select pg_get_expr(polqual, polrelid) from pg_policy
+(EXISTS ( SELECT
+   FROM badv
+  WHERE (badv.id = s.id)))
+> call m1()
+ERROR: cannot execute MERGE on relation "mr"
+> call m2()
+ERROR: INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+> drop rule rr on mr
+
+> call m1()
+
+> call m2()
+
+> select * from mr
+1|7
+> select * from lg order by 1
+1|M
+2|i
+> select pg_get_functiondef('m2'::regproc)
+CREATE OR REPLACE PROCEDURE public.m2()
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO mr (id, w)
+   VALUES (1, abs('-3'::integer)) ON CONFLICT(id) DO UPDATE SET w = GREATEST(mr.w, excluded.w);
+ INSERT INTO lg (i, t)
+   VALUES (2, lower('I'::text));
+END
+

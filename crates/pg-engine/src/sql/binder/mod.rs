@@ -484,6 +484,14 @@ pub struct ScopeRel {
     pub target: bool,
     /// The table the stored definition being bound is of (`Binder::own_columns`).
     pub own: bool,
+    /// ON CONFLICT DO UPDATE's EXCLUDED. (Not told by the name: a table can have it.)
+    pub excluded: bool,
+}
+
+impl ScopeRel {
+    pub fn as_excluded(self) -> ScopeRel {
+        ScopeRel { excluded: true, ..self }
+    }
 }
 
 /// `ScopeCol::attnum` of a recursive self-reference's SEARCH / CYCLE column: `merged` (not
@@ -4033,6 +4041,7 @@ pub fn table_rel(t: &Arc<Table>, alias: &str, schema: Option<String>) -> ScopeRe
         row_ty: None,
         target: false,
         own: false,
+        excluded: false,
     }
 }
 
@@ -4079,6 +4088,7 @@ pub fn derived_rel(alias: &str, cols: &[OutCol], offset: usize) -> ScopeRel {
         row_ty: None,
         target: false,
         own: false,
+        excluded: false,
     }
 }
 

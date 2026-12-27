@@ -234,7 +234,8 @@ impl ColumnIs {
 /// Whose row `r` is: the name it goes by (None: the definition's own table or the statement's target, which
 /// a rename gives another), and whether it is that of the table the definition is of.
 pub(super) fn whose(r: &super::ScopeRel) -> (Option<&str>, bool) {
-    let named = || r.qualified_only || matches!(r.alias.as_str(), "excluded" | "old" | "new");
+    // (Not by its name alone: the statement's table can be called so by now. A rule's OLD and NEW have no table here.)
+    let named = || r.qualified_only || r.excluded || r.table.is_none() && !r.target && matches!(r.alias.as_str(), "old" | "new");
     let target = || r.cols.first().is_some_and(|c| c.src == Some(-1)) && !named();
     // (A trigger's OLD and NEW are the table's too, without its schema.)
     let nameless = if r.own { r.schema.is_some() } else { target() };

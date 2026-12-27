@@ -36,8 +36,13 @@ pub(crate) fn bind_body(b: &mut Binder, f: &Function) -> crate::Result<()> {
     for raw in &crate::sql::parse::parse_body(f)? {
         let Some(n) = raw.stmt.as_deref() else { continue };
         let one = Function { body: crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';').to_string(), body_at: crate::sql::parse::stmt_offset(&f.body, raw), config: Vec::new(), ..f.clone() };
-        b.body_here = true;
-        b.bind_written_body(&one, n, &args)?;
+        // (As one that is running: a SECURITY DEFINER one isn't looked into where it is called.)
+        (b.body_here, b.sql_fn_statement) = (true, true);
+        match b.bind_written_body(&one, n, &args) {
+            // (What can't be done is an error of each call, not of what the names mean: ON CONFLICT on a table with rules.)
+            Err(e) if e.code == crate::error::code::FEATURE_NOT_SUPPORTED => {}
+            r => _ = r?,
+        }
     }
     Ok(())
 }
@@ -59,6 +64,7 @@ pub(crate) fn body_every_way<'b, 'a>(
         ..f.clone()
     };
     let each = |b: &mut Binder<'b, 'a>, set: &dyn Fn(&mut Binder<'b, 'a>)| -> crate::Result<()> {
+        let mut trouble = None;
         for raw in &stmts {
             let Some(n) = raw.stmt.as_deref() else { continue };
             set(b);
@@ -66,10 +72,11 @@ pub(crate) fn body_every_way<'b, 'a>(
             // (What only a call gets wrong is its own: a table's missing answer isn't.)
             match b.bind_written_body(&alone(raw), n, &args) {
                 Err(e) if e.code == crate::error::code::INTERNAL_ERROR => return Err(e),
-                _ => {}
+                Err(e) => trouble = Some(e),
+                Ok(_) => {}
             }
         }
-        Ok(())
+        trouble.map_or(Ok(()), Err)
     };
     let ways: [&dyn Fn(&mut Binder<'b, 'a>) -> crate::Result<()>; 6] = [
         &|b| each(b, &|_| {}),
@@ -182,6 +189,14 @@ enum Source<'n> {
     /// Several VALUES rows.
     Rows(Vec<Vec<Expr>>),
     Select(&'n pb::Node),
+}
+
+/// The joins of a FROM item, outside of its sub-selects.
+fn joins_in<'n>(n: &'n pb::Node, out: &mut Vec<&'n pb::JoinExpr>) {
+    if let Some(NodeEnum::JoinExpr(j)) = n.node.as_ref() {
+        out.push(j);
+        j.larg.iter().chain(&j.rarg).for_each(|n| joins_in(n, out));
+    }
 }
 
 impl Views<'_, '_, '_> {
@@ -680,7 +695,7 @@ impl Views<'_, '_, '_> {
         // (Read by the name it was written with; shown by one of its own: set_rtable_names.)
         let rel = table_rel(&t, crate::sql::binder::ast::rv_refname(rv), None);
         let excluded = Scope {
-            rels: vec![table_rel(&t, "excluded", None)],
+            rels: vec![table_rel(&t, "excluded", None).as_excluded()],
         }
         .shifted(width)
         .rels
@@ -769,7 +784,9 @@ impl Views<'_, '_, '_> {
         let both = Scope {
             rels: vec![rel, excluded],
         };
-        let names = [refname.clone(), "excluded".into()];
+        // (set_rtable_names: a table can have the name.)
+        let other = if refname == "excluded" { "excluded_1" } else { "excluded" };
+        let names = [refname.clone(), other.into()];
         let (cols_shown, qual) = column_names(&both, &names, true);
         let level = ViewLevel {
             cols: cols_shown,
@@ -900,6 +917,16 @@ impl Views<'_, '_, '_> {
         }];
         items.extend(from.iter().cloned());
         self.b.bind_from(&items, None).ok()?;
+        // (What a NATURAL join joins on is noted by the join's address: these are copies of what is printed.)
+        let mut copies = Vec::new();
+        items[1..].iter().for_each(|n| joins_in(n, &mut copies));
+        let mut written = Vec::new();
+        from.iter().for_each(|n| joins_in(n, &mut written));
+        for (j, copy) in written.into_iter().zip(copies) {
+            if let Some(on) = self.b.natural_using.get(&(copy as *const pb::JoinExpr as usize)).cloned() {
+                self.b.natural_using.insert(j as *const pb::JoinExpr as usize, on);
+            }
+        }
         self.b.first_is_target();
         let scope = self.b.scope().clone();
         let mut slots = Vec::new();

@@ -1178,7 +1178,7 @@ impl Binder<'_, '_> {
             if s.on_conflict_clause.as_ref().is_some_and(|c| {
                 c.action == pb::OnConflictAction::OnconflictUpdate as i32
             }) {
-                self.unreachable.push(table_rel(&t, "excluded", None));
+                self.unreachable.push(table_rel(&t, "excluded", None).as_excluded());
             }
             let r = self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len()));
             self.unreachable.truncate(k);
@@ -1484,8 +1484,8 @@ impl Binder<'_, '_> {
         // EXCLUDED: the proposed row (through a view: the view's columns over it).
         let excluded = Scope {
             rels: vec![match view {
-                Some(v) => v.scope_rel("excluded"),
-                None => table_rel(t, "excluded", None),
+                Some(v) => v.scope_rel("excluded").as_excluded(),
+                None => table_rel(t, "excluded", None).as_excluded(),
             }],
         }
         .shifted(n)

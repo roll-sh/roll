@@ -666,7 +666,7 @@ impl Binder<'_, '_> {
             // A relation's system columns (not EXCLUDED's: its tuple isn't stored).
             if !is_exact
                 && r.table.is_some()
-                && !(self.in_conflict && r.alias == "excluded")
+                && !(self.in_conflict && r.excluded)
                 && (col == "tableoid" || crate::exec::scan::SYS_COLS.iter().any(|(n, _)| *n == col))
             {
                 is_exact = true;
@@ -2110,6 +2110,7 @@ impl Binder<'_, '_> {
             row_ty: None,
             target: false,
             own: false,
+            excluded: false,
         };
         self.levels.push(super::Level::new());
         let r = self.apart(super::Scope { rels: vec![rel] }, |b| b.in_clause(Clause::Check, |b| b.bind_expr(n)));

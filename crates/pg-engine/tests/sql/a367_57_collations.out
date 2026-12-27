@@ -358,3 +358,50 @@ E
 > drop collation a367_ci
 -- DROP COLLATION
 
+> create type a367_cr as range (subtype = citext)
+-- CREATE TYPE
+
+> select a367_cr('a', 'B') @> 'A'::citext, a367_cr('a', 'C') @> 'b'::citext, 'B'::citext <@ a367_cr('a', 'C'), a367_cr('b', 'C') @> 'a'::citext, a367_cr('a','B') = a367_cr('A','b')
+?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool | ?column?:bool
+t | t | t | f | t
+-- SELECT 1
+
+> create table a367_cq (id int, s citext, primary key (s))
+-- CREATE TABLE
+
+> insert into a367_cq values (1, 'x'), (2, 'Y')
+-- INSERT 0 2
+
+> insert into a367_cq values (3, 'X')
+ERROR 23505: duplicate key value violates unique constraint "a367_cq_pkey"
+DETAIL: Key (s)=(X) already exists.
+OBJECTS: schema=public table=a367_cq constraint=a367_cq_pkey
+
+> select q.id, p.id from a367_cq q join a367_cq p on q.s = p.s order by 1
+id:int4 | id:int4
+1 | 1
+2 | 2
+-- SELECT 2
+
+> select count(*) from (select s from a367_cq union select 'y'::citext) u
+count:int8
+2
+-- SELECT 1
+
+> select s, count(*) from (select s from a367_cq union all select 'y') u group by s order by s
+s:user | count:int8
+x | 1
+Y | 2
+-- SELECT 2
+
+> select least('B'::citext, 'a'), greatest('B'::citext, 'a'), nullif('A'::citext, 'a'), 'A'::citext in ('b', 'a'), case 'A'::citext when 'a' then 1 end
+least:user | greatest:user | nullif:user | ?column?:bool | case:int4
+a | B | NULL | t | 1
+-- SELECT 1
+
+> drop table a367_cq
+-- DROP TABLE
+
+> drop type a367_cr
+-- DROP TYPE
+

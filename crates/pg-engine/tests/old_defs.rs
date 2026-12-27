@@ -70,19 +70,19 @@ fn an_older_database_names_its_objects_with_their_schemas() {
         assert_eq!(
             ask(&mut s, args),
             "f1(x integer DEFAULT app.one(1), m app.mood DEFAULT 'ok'::app.mood) f2(x integer DEFAULT two(1) \
-             /* can't be told what it means: function app.f2: \"two\" is stored without its schema, and more than one object has the name (schemas app, oth) */) f3(x integer DEFAULT abs(1)) \
+             /* can't be told what it means: function app.f2: \"two\" is stored without its schema, and more than one object has the name (schemas app, oth) */ <>) f3(x integer DEFAULT abs(1)) \
              f4(x integer DEFAULT (abs('-4'::integer) + length('ab'::text))) f5(x integer DEFAULT three(1) \
-             /* can't be told what it means: function app.f5: \"three\" is stored without its schema, and only another role's object has the name */) f6(x integer DEFAULT four(1))"
+             /* can't be told what it means: function app.f5: \"three\" is stored without its schema, and only another role's object has the name */ <>) f6(x integer DEFAULT four(1))"
         );
         assert_eq!(
             ask(&mut s, "select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r'"),
             "CREATE RULE r AS\n    ON INSERT TO app.log\n   WHERE (new.n OPERATOR(app.===) 11) DO INSTEAD NOTHING;"
         );
-        // (pg_dump shows no warnings: what can't be told is in the dump with its object's name, and doesn't restore.)
+        // (pg_dump shows no warnings: what can't be told is in the dump with its object's name, and doesn't restore: an operator without an operand can only fail.)
         assert_eq!(
             ask(&mut s, "select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r2'"),
             "CREATE RULE r2 AS\n    ON INSERT TO app.log2\n   WHERE new.n ==== 11 \
-             /* can't be told what it means: rule r2 on table app.log2: \"====\" is stored without its schema, and only another role's object has the name */ DO INSTEAD NOTHING;"
+             /* can't be told what it means: rule r2 on table app.log2: \"====\" is stored without its schema, and only another role's object has the name */ <> DO INSTEAD NOTHING;"
         );
         // What can't be told isn't guessed.
         let broken = "a definition stored by an older version can't be used, because what it means can't be told";
@@ -126,7 +126,7 @@ fn differing(s: &mut Session, answers: &str) -> String {
         let (sql, want) = part.split_once('\n').unwrap();
         let got = match s.query(sql) {
             Ok(r) => (r.last().unwrap().rows.iter())
-                .map(|r| r.iter().map(|v| if let Value::Text(t) = v { t.to_string() } else { ask_one(v) }).collect::<Vec<_>>().join("|"))
+                .map(|r| r.iter().map(|v| match v { Value::Text(t) => t.to_string(), Value::Bool(b) => if *b { "t" } else { "f" }.to_string(), v => ask_one(v) }).collect::<Vec<_>>().join("|"))
                 .collect::<Vec<_>>()
                 .join("\n"),
             Err(e) => format!("ERROR: {}", e.message),
@@ -214,6 +214,74 @@ fn collations_kept_by_name_are_themselves() {
         let wrong = differing(&mut s, "old_collations_use.out");
         assert!(wrong.is_empty(), "killed {killed} times: {wrong}");
     }
+}
+
+/// What depended on the sessions of an older build: an aggregate of another role's that is the only one of its name goes on
+/// being used; an index or a partition key over a literal that every session read in its own time zone is built again, or
+/// its rows looked at; bodies whose DELETE, UPDATE or MERGE has a NATURAL join print; one that nobody can tell the meaning of
+/// is printed within its frame, or a dump's restore would run its statements.
+#[test]
+fn what_older_sessions_decided_is_settled_once() {
+    let dir = unpack("old_sessions");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("set timezone = 'America/New_York'; set datestyle = 'ISO, DMY'").unwrap();
+    assert_eq!(ask(&mut s, "select indexrelid::regclass::text from pg_index where not indisvalid"), "");
+    for q in ["t where ts > '2026-05-31 21:00'::timestamptz and id > 0", "t where d >= '05/03/2026'::date and id > 0", "t where ts - '2026-06-01 00:00'::timestamptz = interval '3 hours'", "pl where ts > '2026-05-31 21:00'::timestamptz"] {
+        let mut found = Vec::new();
+        for off in ["enable_seqscan", "enable_indexscan", "enable_partition_pruning"] {
+            s.query(&format!("set {off} = off")).unwrap();
+            if off == "enable_indexscan" {
+                s.query("set enable_bitmapscan = off; set enable_indexonlyscan = off").unwrap();
+            }
+            found.push(ask(&mut s, &format!("select count(*)::text from {q}")));
+            s.query("reset enable_seqscan; reset enable_indexscan; reset enable_bitmapscan; reset enable_indexonlyscan; reset enable_partition_pruning").unwrap();
+        }
+        assert!(found.iter().all(|n| *n == found[0]) && found[0] != "0", "{q}: {found:?}");
+    }
+    let body = ask(&mut s, "select pg_get_function_sqlbody('f2'::regproc)");
+    assert!(body.starts_with("BEGIN ATOMIC\n") && body.ends_with(";\nEND") && body.contains("can't be told what it means"), "{body}");
+    let wrong = differing(&mut s, "old_sessions_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Whose object a stored name means when another role has put one that fits better beside it: its owner's or a superuser's
+/// first, of several of those the one that fits best; another role's if there is no other; one of two other roles' is nobody's
+/// to choose. What an older build read from the clock at each use goes on doing so. A CHECK over a literal that the sessions
+/// took otherwise is valid again only if the rows agree.
+#[test]
+fn an_owners_objects_come_before_what_fits_better() {
+    let dir = unpack("old_choices");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_choices_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+    // Nobody gets rows by a policy whose meaning is open, and nobody none in silence.
+    for q in ["select count(*) from app.p4", "delete from app.p4", "insert into app.p4 values (3, 'oc_u', 'x')", "select * from app.v4"] {
+        let e = s.query(&format!("set role oc_u; {q}")).unwrap_err();
+        assert!(e.code == "55000" && e.detail.as_deref().is_some_and(|d| d.contains("oc_x") && d.contains("oc_y") && d.contains("OWNER TO")), "{q}: {e:?}");
+    }
+    s.query("reset role; set search_path = app, public").unwrap();
+    let shown = ask(&mut s, "select string_agg(attname || ' ' || pg_get_expr(adbin, adrelid), ', ' order by attnum) from pg_attrdef join pg_attribute on attrelid = adrelid and attnum = adnum where adrelid = 'n'::regclass");
+    assert_eq!(shown, "a now(), b CURRENT_DATE, c ((CURRENT_DATE - 1))::timestamp without time zone, e ('tomorrow 08:00'::text)::timestamp with time zone, w 'now'::text");
+    s.query("begin; insert into n (id) values (2)").unwrap();
+    assert_eq!(ask(&mut s, "select a = now() and b = current_date and c = current_date - 1 and e = (current_date + 1) + time '08:00' and w = 'now' from n where id = 2"), "true");
+    assert_eq!(ask(&mut s, "select a = now() and b = current_date and w = 'now' from nv"), "true");
+    assert_eq!(ask(&mut s, "select nf() = current_date + 1 and current_date::nd = current_date"), "true");
+    s.query("rollback").unwrap();
+    assert_eq!(ask(&mut s, "insert into n (id, d) values (3, current_date + 2)"), "new row for relation \"n\" violates check constraint \"n_d_check\"");
+    assert_eq!(ask(&mut s, "select conname::text, convalidated from pg_constraint where conname in ('wide', 'fits', 'n_d_check') order by 1"), "fits|true,n_d_check|true,wide|false");
+}
+
+/// An index or a view whose meaning is gone, or a rule a body can't write past, takes nothing else with it: once it is
+/// made again, all that stood beside it is as it was.
+#[test]
+fn what_cannot_be_told_takes_nothing_else_with_it() {
+    let dir = unpack("old_neighbours");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_neighbours_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
 }
 
 #[test]

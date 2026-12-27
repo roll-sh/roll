@@ -14077,11 +14077,13 @@ so, and never answer a miss by searching. Showing a name (is it visible now?) an
 - Implied operators (IN, BETWEEN, NULLIF, CASE x WHEN, USING ...): `OpScope::Implied`, the operand type's schema.
 
 A database of an older build (names format 0 or 1) is upgraded once, before its first session, in one commit
-(`catalog/old_defs.rs`): each text is bound as it was read, a name standing for an object of the definition's owner or a
-superuser before anybody else's, and for an older object before a later one; each choice is a warning in the log. What
-can't be told is kept and fails as 55000, with its object's name, wherever it is needed (a policy, CHECK or WHEN is never taken
+(`catalog/old_defs.rs`): each text is bound as it was read. Of the objects of a name that FIT (bind, coercions included) its
+owner's or a superuser's come first, older ones before later ones; if none fits, another role's that the old build called;
+if two other roles' fit, nobody's (`contested`). Each choice is a warning in the log. A SECURITY DEFINER body is bound as one
+that runs, or nobody looks into it. What can't be told is kept and fails as 55000, with its object's name, wherever it is needed (a policy, CHECK or WHEN is never taken
 for "nothing to check"); it can be dropped and made again. Printed, it is its text with a comment that names it (pg_dump shows no
-warnings); `tools/damaged-tables.sql`
+warnings) and an operator with no operand: **what can't be told or printed must only be able to FAIL where a dump is restored**
+(a body without its BEGIN ATOMIC .. END had its statements run by psql, as the restoring superuser). `tools/damaged-tables.sql`
 lists them. A database with a prepared transaction that made or changed objects isn't upgraded: the login is refused, naming
 it (`Engine::prepared_in_the_way`), and the older build has to finish it. Catalog format 9 (7 and 8 are cand/a370-12's and cand/a369-3b's:
 `persist::CATALOG_FORMAT`): an older build refuses the
@@ -14091,6 +14093,9 @@ written while a wrong function was found still holds what it returned: REINDEX, 
 Older builds also kept a CREATE COLLATION collation by its bare name, in columns, keys, domains and attributes, and took it for the oldest of that
 name each time. `catalog/old_collations.rs` keeps that one by oid (`types::collation::identity`), warns when there were several or none, and marks
 every index and partitioned table that may be in another collation's order (`Catalog::recollated`): built again, or their rows looked at, once.
+Literals older builds read again at each use: 'now', 'today', 'tomorrow 08:00' go on as now(), CURRENT_DATE, a cast of the text
+(`lived`), but where it must be immutable; those, and dates a session's TimeZone or DateStyle decides, are fixed by the owner's
+settings, and what was computed with them is looked at again once: indexes built, partitions' and CHECKs' rows compared.
 ANYTHING ELSE this build keeps in another form than an older one needs its step there: `~/.cache/a367/trio/kind/kind.py` (every sort of object that
 names another, in an older build's directory; before, after, restarted, killed) finds what lacks one, `renall.py` and `rengen.py` what a rename breaks.
 

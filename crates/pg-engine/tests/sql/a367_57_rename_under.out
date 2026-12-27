@@ -323,3 +323,77 @@ NOTICE 00000: view "w" does not exist, skipping
 > drop role a367_under
 -- DROP ROLE
 
+> create table t (id int primary key, v text)
+-- CREATE TABLE
+
+> create function b() returns int begin atomic insert into t values (1, 'x') on conflict (id) do update set v = excluded.v || t.v where t.id > 0 returning id; end
+-- CREATE FUNCTION
+
+> alter table t rename to old
+-- ALTER TABLE
+
+> select b(), b()
+b:int4 | b:int4
+1 | 1
+-- SELECT 1
+
+> select * from old
+id:int4 | v:text
+1 | xx
+-- SELECT 1
+
+> alter table old rename to new
+-- ALTER TABLE
+
+> select b()
+b:int4
+1
+-- SELECT 1
+
+> select pg_get_functiondef('b'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.b()
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO new (id, v)
+   VALUES (1, 'x'::text) ON CONFLICT(id) DO UPDATE SET v = (excluded.v || new.v)
+   WHERE (new.id > 0)
+   RETURNING new.id;
+END
+
+-- SELECT 1
+
+> alter table new rename to excluded
+-- ALTER TABLE
+
+> select b()
+b:int4
+1
+-- SELECT 1
+
+> select pg_get_functiondef('b'::regproc)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.b()
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO excluded (id, v)
+   VALUES (1, 'x'::text) ON CONFLICT(id) DO UPDATE SET v = (excluded_1.v || excluded.v)
+   WHERE (excluded.id > 0)
+   RETURNING excluded.id;
+END
+
+-- SELECT 1
+
+> select * from excluded
+id:int4 | v:text
+1 | xxxx
+-- SELECT 1
+
+> drop function b
+-- DROP FUNCTION
+
+> drop table excluded
+-- DROP TABLE
+

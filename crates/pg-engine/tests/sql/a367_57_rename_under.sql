@@ -32,3 +32,6 @@ alter schema a rename to aa; select pg_get_expr(adbin, adrelid) from pg_attrdef 
 select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'v'::regclass; select pg_get_viewdef('w'::regclass);
 set role a367_under; insert into v (id) values (1); insert into v values (2, 3); select * from w order by id; reset role;
 drop schema a, aa cascade; drop view if exists v, w; drop table t; drop role a367_under;
+-- a table that takes the name of a row of ON CONFLICT or RETURNING
+create table t (id int primary key, v text); create function b() returns int begin atomic insert into t values (1, 'x') on conflict (id) do update set v = excluded.v || t.v where t.id > 0 returning id; end;
+alter table t rename to old; select b(), b(); select * from old; alter table old rename to new; select b(); select pg_get_functiondef('b'::regproc); alter table new rename to excluded; select b(); select pg_get_functiondef('b'::regproc); select * from excluded; drop function b; drop table excluded;

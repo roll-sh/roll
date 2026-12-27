@@ -1498,22 +1498,29 @@ pub fn has_builtin_op(op: &str, l: &DataType, r: &DataType) -> bool {
     resolve_binop(op, l, r).is_ok()
 }
 
-/// The built-in operator `op` of two values of one type (`planner_op`).
+/// The built-in operator `op` of two values of one type (`planner_op`). What orders them (`<`, `>`) carries the order's
+/// collation: a type that is the same bytes as another (`cast::binary_casts`) has that one's. Its equality is its own.
 pub fn family_op(op: &str, ty: &DataType) -> Result<Resolved> {
-    planner_op(op, ty, ty)
+    match op {
+        "<" | ">" => planner_op_among(op, ty, ty, crate::types::cast::binary_casts()),
+        _ => planner_op(op, ty, ty),
+    }
 }
 
 /// The built-in operator `op` between these types as the operator families have it: what sorting,
 /// grouping, joining and the planner's own clauses use. Made casts, which could take the values to
-/// another type's operator, aren't asked but where the bytes are the same (`cast::binary_casts`). For what a
-/// text says, `resolve_binop`.
+/// another type's operator, aren't asked. For what a text says, `resolve_binop`.
 pub fn planner_op(op: &str, l: &DataType, r: &DataType) -> Result<Resolved> {
-    use crate::types::cast::{CastWorld, binary_casts, has_user_casts, in_world};
+    planner_op_among(op, l, r, Vec::new())
+}
+
+fn planner_op_among(op: &str, l: &DataType, r: &DataType, casts: Vec<(u32, u32, crate::types::cast::CastContext)>) -> Result<Resolved> {
+    use crate::types::cast::{CastWorld, has_user_casts, in_world};
     let _open = crate::catalog::seal::seal(false);
-    if builtin_scalar(l) && builtin_scalar(r) && !has_user_casts() {
+    if casts.is_empty() && !has_user_casts() || builtin_scalar(l) && builtin_scalar(r) && !has_user_casts() {
         return resolve_binop(op, l, r);
     }
-    in_world(CastWorld::Frozen(binary_casts()), || resolve_binop(op, l, r))
+    in_world(CastWorld::Frozen(casts), || resolve_binop(op, l, r))
 }
 
 pub fn resolve_binop(op: &str, l: &DataType, r: &DataType) -> Result<Resolved> {

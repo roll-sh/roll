@@ -73,3 +73,9 @@ create table a367_cc (s citext collate a367_ci); insert into a367_cc values ('b'
 select string_agg(s::text, ' ' order by s) from a367_cc; select s::text, rank() over (order by s) from a367_cc order by s; create view a367_cv as select s::text as s from a367_cc order by a367_cc.s limit 3; select * from a367_cv;
 set search_path = pg_catalog; select * from public.a367_cv; select s::text from public.a367_cc order by s desc limit 2; reset search_path;
 drop view a367_cv; drop table a367_cc; drop collation a367_ci;
+-- (what orders such a type isn't what makes two of its values equal, nor what a range over it holds)
+create type a367_cr as range (subtype = citext);
+select a367_cr('a', 'B') @> 'A'::citext, a367_cr('a', 'C') @> 'b'::citext, 'B'::citext <@ a367_cr('a', 'C'), a367_cr('b', 'C') @> 'a'::citext, a367_cr('a','B') = a367_cr('A','b');
+create table a367_cq (id int, s citext, primary key (s)); insert into a367_cq values (1, 'x'), (2, 'Y'); insert into a367_cq values (3, 'X'); select q.id, p.id from a367_cq q join a367_cq p on q.s = p.s order by 1; select count(*) from (select s from a367_cq union select 'y'::citext) u; select s, count(*) from (select s from a367_cq union all select 'y') u group by s order by s;
+select least('B'::citext, 'a'), greatest('B'::citext, 'a'), nullif('A'::citext, 'a'), 'A'::citext in ('b', 'a'), case 'A'::citext when 'a' then 1 end;
+drop table a367_cq; drop type a367_cr;

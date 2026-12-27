@@ -2042,7 +2042,7 @@ impl Engine {
             return Vec::new();
         }
         // (An index one of them has to be built again for its collation's sake would wait for its locks.)
-        if Self::needs_names(db) && !crate::catalog::old_collations::in_doubt(&db.catalog()).is_empty() {
+        if Self::needs_names(db) && (crate::catalog::old_defs::computes(&db.catalog()) || !crate::catalog::old_collations::in_doubt(&db.catalog()).is_empty()) {
             return all;
         }
         if !Self::needs_index_upgrade(db) {
@@ -2210,8 +2210,28 @@ impl Engine {
             }
             info!(database = %db.name, indexes = names.len() - left - kept, kept, invalid = left, "rebuilt indexes for the current key format");
         }
+        self.validate_again(db)?;
         self.check_partition_order(db, from)?;
         Self::set_index_key_format(db, crate::storage::keys::INDEX_KEY_FORMAT)
+    }
+
+    /// The CHECKs the upgrade of the definitions left NOT VALID, because a literal in them could have been another value in
+    /// the sessions that wrote the rows (`Catalog::recollated`): valid again if the rows agree with what it is taken to say.
+    fn validate_again(&self, db: &Arc<Database>) -> Result<()> {
+        let cat = db.catalog();
+        let doubted = |c: &crate::catalog::Constraint| !c.validated && matches!(c.kind, crate::catalog::ConstraintKind::Check { .. }) && cat.recollated.contains_key(&c.oid);
+        for t in cat.tables.values().filter(|t| t.constraints.iter().any(doubted)) {
+            let table = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
+            for c in t.constraints.iter().filter(|c| doubted(c)) {
+                let mut s = self.upgrade_session(db)?;
+                match s.query(&format!("ALTER TABLE {table} VALIDATE CONSTRAINT {}", crate::catalog::quote_ident(&c.name))) {
+                    Ok(_) => {}
+                    Err(e) if self.passing(&e) => return Err(e),
+                    Err(e) => warn!(database = %db.name, table = %table, constraint = %c.name, error = %e.message, "constraint left NOT VALID: rows from before don't agree with what a literal in it is taken to say now. New rows are checked. Mend them, then ALTER TABLE .. VALIDATE CONSTRAINT, or make the constraint again"),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Index key format 5 also changed the order partition keys compare in where that isn't the

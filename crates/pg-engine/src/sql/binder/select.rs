@@ -5235,6 +5235,8 @@ impl Binder<'_, '_> {
                             probed: Default::default(),
                         }))
                     }
+                    // (`Binder::following`: its columns are what matters of one nobody can tell the meaning of.)
+                    None if self.following && v.query.uses.is_broken() => Plan::Empty { ncols: cols.len(), cols: None, info: None },
                     None if self.deparse || self.view_stack.contains(&v.oid) => {
                         // Parse analysis, and a printer, see a view's columns and never expand it. The
                         // rewriter fails on one that (through others) reads itself.

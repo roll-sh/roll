@@ -2369,7 +2369,7 @@ impl Binder<'_, '_> {
 type Needs = (RelPerm, Option<Vec<i32>>);
 
 /// What a rewritten statement calls the relation it writes.
-pub(super) const TARGET_NAME: &str = "*TARGET*";
+pub(super) const TARGET_NAME: &str = "\0target";
 /// The location of a reference to the relation a rewritten statement writes. (Nothing parsed has one below -1.)
 const TARGET: i32 = -3;
 /// The location of a sub-select or relation that is a view's, `Binder::view_roles`' first; the others' follow it down.
