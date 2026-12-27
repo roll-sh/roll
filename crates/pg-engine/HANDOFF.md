@@ -50461,3 +50461,8 @@ Golden a371_copy_commit; logical_apply's test of CopyDone.
 **GRANT and REVOKE on the system schemas** (a369-0y, 2026-12-27). On information_schema and pg_catalog both start from initdb's rights (`acl::initial_acl`):
 PUBLIC's USAGE stays until it is revoked, and a revoke takes effect. A database where USAGE on one of them was granted to a role before this has stored that
 schema's rights without PUBLIC's: GRANT USAGE .. TO PUBLIC puts them back (golden `a369_system_schemas`).
+
+## `(f(..)).*` in what is only stored (agent 368, cand/a368-39, 2026-12-27)
+
+`CREATE VIEW v AS SELECT (f(1)).*` was 42809 "type record is not composite", `(f(1)).p` 42703, for a function with OUT parameters or RETURNS TABLE, and so was a SQL function with it in its body; run by themselves the same queries answer. A query bound for storing (`Binder::deparse`) gave the call its declared
+type, record, where the other path makes a row of the OUT parameters (get_expr_result_type): `user_call`. Golden `a368_stored_row_calls`.
