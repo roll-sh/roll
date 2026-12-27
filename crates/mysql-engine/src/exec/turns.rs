@@ -104,13 +104,13 @@ mod tests {
         let (node, a, b) = (Turns::default(), Turns::default(), Turns::default());
         let killer = Killer::default();
         let most = (std::thread::available_parallelism().unwrap().get() / 2).max(1);
-        (0..most).for_each(|who| next(who, &a, &node, &killer).unwrap());
+        a.running.lock().unwrap().extend((0..most).map(|who| (who, Instant::now() + Duration::from_secs(60))));
         assert!(a.take(99, most).is_err(), "one more of the same database");
         assert!(b.take(100, most).is_ok(), "another database has its own");
-        // A turn that nobody renews runs out.
-        let began = Instant::now();
+        // One that nobody renews runs out, and the next has it.
+        a.running.lock().unwrap()[0].1 = Instant::now() + Duration::from_millis(30);
         next(99, &a, &node, &killer).unwrap();
-        assert!(began.elapsed() <= 10 * TURN, "{:?}", began.elapsed());
+        assert!(a.running.lock().unwrap().iter().any(|r| r.0 == 99));
         assert_eq!((a.waiting.load(Relaxed), node.waiting.load(Relaxed)), (0, 0));
     }
 

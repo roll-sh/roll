@@ -353,7 +353,7 @@ is counted as it is in memory, which is up to thirty times its text.
 Not counted: what is less than 256 bytes (whoever keeps many values counts its rows), a text read as a number or a date, the error message that quotes a
 value, and a document's text on its way to the client, one value at a time.
 
-**Time is counted in steps**, and every so many of them (a few milliseconds) the statement is asked
+**Time is counted in steps**, and every so many of them (a millisecond at most in a release build, by estimate) the statement is asked
 whether it goes on: `KILL`, and a time limit, end a call in the middle.
 
 **Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
