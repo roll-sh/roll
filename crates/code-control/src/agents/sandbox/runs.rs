@@ -8,7 +8,7 @@ use super::super::store::{self as machines, MachineRow};
 use super::super::tunnel::{self, Local, OpenError};
 use crate::agents::api::{manageable, used};
 use crate::{Caller, Code, Error, Result};
-use agent_proto::{RunAsk, TunnelTarget, run_id, run_limits as limits};
+use agent_proto::{RunAsk, RunRead, SandboxRun, SandboxRunStatus, TunnelTarget, run_id, run_limits as limits};
 use axum::body::Body;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -36,6 +36,11 @@ async fn ask(code: &Arc<Code>, m: &MachineRow, method: Method, path: &str, body:
     code.wake_for_stream(m).await.map_err(Error::Unavailable)?;
     code.agents.reconnected(&m.id, &m.owner_id).await;
     used(code, m).await;
+    asked(code, m, method, path, body).await
+}
+
+/// Its daemon's answer: the sandbox is up.
+async fn asked(code: &Arc<Code>, m: &MachineRow, method: Method, path: &str, body: Body) -> Result<Response> {
     let to = Local { target: TunnelTarget::Runs, owner_id: &m.owner_id, key: &m.id, per_owner: PER_OWNER, per_key: PER_SANDBOX };
     let stream = tunnel::open_local(code, &to, m).await.map_err(|e| match e {
         OpenError::Busy(_) => Error::Unavailable("This sandbox is answering as many requests as it takes. Try again in a moment.".into()),
@@ -70,6 +75,29 @@ async fn ask(code: &Arc<Code>, m: &MachineRow, method: Method, path: &str, body:
     }
     out.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(out)
+}
+
+/// Run `command` there for roll itself (`unpushed.rs`), waking it: how it ended and its output.
+/// Nobody's use of the sandbox: its lifetime goes on. [`Error::Conflict`]: its daemon is too old.
+pub(super) async fn ours(code: &Arc<Code>, m: &MachineRow, command: &str, timeout_s: u32) -> Result<RunRead> {
+    code.wake_for_stream(m).await.map_err(Error::Unavailable)?;
+    code.agents.reconnected(&m.id, &m.owner_id).await;
+    async fn read<T: serde::de::DeserializeOwned>(r: Response) -> Result<T> {
+        let ok = r.status().is_success();
+        let body = axum::body::to_bytes(r.into_body(), 4 * limits::READ).await.map_err(|_| Error::Unavailable("the sandbox's answer broke off".into()))?;
+        serde_json::from_slice(&body).ok().filter(|_| ok).ok_or_else(|| Error::Unavailable("the sandbox's answer couldn't be read".into()))
+    }
+    let run = serde_json::json!({ "command": command, "timeout_s": timeout_s });
+    let run: SandboxRun = read(asked(code, m, Method::POST, "/runs", Body::from(run.to_string())).await?).await?;
+    let path = format!("/runs/{}?until=end&wait_s={}", known(&run.id)?, limits::WAIT_S);
+    // Its time limit, and a read more for how it ended.
+    for _ in 0..=timeout_s / limits::WAIT_S + 1 {
+        let r: RunRead = read(asked(code, m, Method::GET, &path, Body::empty()).await?).await?;
+        if r.run.status != SandboxRunStatus::Running {
+            return Ok(r);
+        }
+    }
+    Err(Error::Unavailable("the command didn't end".into()))
 }
 
 /// `GET …/sandboxes/{id}/runs`: its runs, newest first.
