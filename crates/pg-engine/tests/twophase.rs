@@ -619,9 +619,10 @@ fn orphan_or_mismatched_prepared_identity_blocks_recovery() {
                 drop(s);
                 e.shutdown();
             }
-            let err = Engine::open(EngineOptions {
-                data_dir: dir.path().to_owned(), max_prepared_transactions: 5, ..Default::default()
-            }).err().unwrap();
+            // (The other databases are there, this one's logins are told.)
+            let e = engine(dir.path(), 5);
+            assert_eq!(rows(&mut e.connect(1, "template1", "postgres", "t").unwrap(), "SELECT 1"), ["1"]);
+            let err = e.connect(2, "postgres", "postgres", "t").err().unwrap();
             assert_eq!(err.code, "XX001", "{damage}: {err:?}");
             assert!(err.message.ends_with(&format!("in database \"postgres\", xid {xid}, GID \"p\"")), "{err:?}");
         }

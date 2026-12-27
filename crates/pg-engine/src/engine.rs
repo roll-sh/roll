@@ -799,7 +799,10 @@ impl Engine {
             r.databases.iter().filter(|d| r.prepared_dbs.contains(&d.oid)).cloned().collect()
         };
         for e in &prepared {
-            engine.open_db(e)?;
+            // (One that can't be read keeps its own database shut, whose logins are told why, not the others.)
+            if let Err(err) = engine.open_db(e) {
+                warn!(database = %e.name, code = err.code, error = %err, "not opened, its prepared transactions are not in pg_prepared_xacts, and hold nothing");
+            }
         }
         // (`Duration::MAX`: databases stay open, performance mode's; no thread to wake.)
         if engine.opts.idle_close != Duration::MAX {
