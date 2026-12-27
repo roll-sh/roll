@@ -60,7 +60,7 @@ def statement(r, roles):
         d, on = (f"GRANT {r.choice(['SELECT', 'ALL', 'INSERT'])} ON TABLES TO {to}", " WITH GRANT OPTION") if r.random() < .6 else (f"REVOKE {r.choice(['ALL', 'SELECT', 'GRANT OPTION FOR INSERT'])} ON TABLES FROM {to}", "")
         return f"ALTER DEFAULT PRIVILEGES{r.choice(['', ' FOR ROLE ' + who])}{s} {d}{on if r.random() < .3 else ''}"
     if k < .42:
-        return r.choice(["DROP TABLE IF EXISTS rg.n; CREATE TABLE rg.n (i int)", "ALTER TABLE rg.t DROP COLUMN IF EXISTS z", "ALTER TABLE rg.t ADD COLUMN IF NOT EXISTS z int", "BEGIN; GRANT SELECT ON rg.t TO " + who + "; ROLLBACK"])
+        return r.choice(["DROP TABLE IF EXISTS rg.n; CREATE TABLE rg.n (i int)", "ALTER TABLE rg.t DROP COLUMN IF EXISTS z", "ALTER TABLE rg.t ADD COLUMN IF NOT EXISTS z int", "SAVEPOINT x; GRANT SELECT ON rg.t TO " + who + "; ROLLBACK TO x"])
     if kind == "SCHEMA" and r.random() < .6:
         kind, thing = "TABLE", "rg.t"
     p = r.sample(RIGHTS[kind][:-1] or RIGHTS[kind], min(r.choice([1, 1, 2]), max(1, len(RIGHTS[kind]) - 1))) if r.random() < .85 else [RIGHTS[kind][-1]]
@@ -75,6 +75,7 @@ def statement(r, roles):
 
 def main(port, seed, secs, path):
     ports, end, cnt, bad = (int(os.environ["RANDOM_QUERIES_PG"]), port), time.time() + secs, collections.Counter(), []
+    seen = set()
     db, roles = f"rings_{port}", [f"g{port}_{x}" for x in "abcde"]
     clean = [f"DROP DATABASE IF EXISTS {db} WITH (FORCE)"] + [f"DROP ROLE IF EXISTS {x}" for x in roles]
     n = 0
@@ -100,26 +101,43 @@ def main(port, seed, secs, path):
             q = statement(r, roles)
             done.append(q)
             cnt["queries"] += 1
+            # (In a transaction: a statement the two differ in is undone on both, and the sequence goes on from one state.)
             try:
+                for c in cs:
+                    c.simple("BEGIN")
                 a = [answer(c, q)[0] for c in cs]
-                if q.startswith("BEGIN"):  # (Failed in it: the rest, its ROLLBACK too, was skipped.)
+                role, s = ["", ""], [[], []]
+                if a[0] == a[1] == "ok":
+                    role = [answer(c, "SELECT current_user")[1] for c in cs]
                     for c in cs:
-                        c.simple("ROLLBACK")
-                role = [answer(c, "SELECT current_user")[1] for c in cs]
+                        c.simple("SAVEPOINT st; SET LOCAL ROLE NONE")
+                    s = [state(c) for c in cs]
+                    for c in cs:
+                        c.simple("ROLLBACK TO st")
+                same = a[0] == a[1] and role[0] == role[1] and s[0] == s[1]
                 for c in cs:
-                    c.simple("BEGIN; SET LOCAL ROLE NONE")
-                s = [state(c) for c in cs]
-                for c in cs:
-                    c.simple("ROLLBACK")
+                    c.simple("COMMIT" if same and a[0] == "ok" else "ROLLBACK")
             except Gone as x:
                 bad.append(dict(bucket="crash", what="connection lost", sql="; ".join(done), got=repr(x)))
                 break
             cnt["ok" if a[0] == "ok" else a[0][0]] += 1
-            if a[0] != a[1] or role[0] != role[1] or s[0] != s[1]:
-                diff = [[x for x in p if x not in e] + ["| ours"] + [x for x in e if x not in p] for p, e in zip(*s) if p != e]
-                same = a[0] == a[1] or a[0] != "ok" and a[1] != "ok" and a[0][0] == a[1][0]
-                bad.append(dict(bucket="text" if same and not diff else "damage", what=re.sub(r"g\d+_[a-e]", "R", q)[:60], sql="; ".join(done).replace(f"g{port}_", "g_"), pg=str(a[0]), got=(str(a[1]) + " " + str(diff[:3])).replace(f"g{port}_", "g_")[:1500]))
-                break
+            if same:
+                continue
+            done.pop()
+            if q.startswith("DROP OWNED") and a[0] == a[1]:
+                # (On purpose: ours takes every right the role has, as the documentation says; 18.6 leaves those the caller can't revoke.)
+                cnt["drop owned"] += 1
+                continue
+            diff = [[x for x in p if x not in e] + ["| ours"] + [x for x in e if x not in p] for p, e in zip(*s) if p != e]
+            what = re.sub(r"g\d+_[a-e]|PUBLIC", "R", q).replace("R, R", "R")
+            key = (what.split(" ON ")[0].split(" (")[0] + re.sub(r".* ON (\w+).*", r" ON \1", what) if " ON " in what else what, str(a[0])[:60], str(a[1])[:60])
+            if key in seen:
+                cnt["seen"] += 1
+                continue
+            seen.add(key)
+            text = a[0] != "ok" and a[1] != "ok" and a[0][0] == a[1][0]
+            mine = lambda x: x.replace(f"g{port}_", "g_")
+            bad.append(dict(bucket="text" if text else "damage", what=what[:80], sql=mine("; ".join(done + [q])), pg=mine(str(a[0])), got=mine(str(a[1]) + " " + str(diff[:3]))[:1500]))
         for c in cs:
             c.s.close()
     for p in ports:
