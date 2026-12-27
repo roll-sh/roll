@@ -224,6 +224,8 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // The scopes a `step_up` connection's person connects again for (docs/mcp.md, "When an
     // upstream needs more scope"): what it had and what the upstream asked for.
     db.add_column("mcp_upstream_connections", "wanted_scopes", "TEXT")?;
+    // When it last became `reconnect` or `step_up` ([`Connection::since`]).
+    db.add_column("mcp_upstream_connections", "since", "INTEGER")?;
     // The operator's hook on its calls ([`HookView`]; docs/mcp.md, "Hooks"): where it is, its
     // signing secret sealed to the upstream (never in COLUMNS: never answered), when and by whom.
     db.add_column("mcp_upstreams", "hook_url", "TEXT")?;
@@ -359,6 +361,10 @@ pub struct Connection {
     pub scopes: Option<String>,
     /// For `step_up`: the scopes the person connects again for.
     pub wanted_scopes: Option<String>,
+    /// Since when it's `reconnect` or `step_up`. Left out while it's `connected`, and for one that
+    /// was so before this was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
     pub expires_at: Option<i64>,
     pub connected_at: i64,
     pub refreshed_at: Option<i64>,
@@ -388,19 +394,22 @@ impl Connection {
     }
 }
 
-const CONNECTION: &str = "upstream_id, user_id, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at, resource, sealed, version, via, session_id, wanted_scopes";
+const CONNECTION: &str = "upstream_id, user_id, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at, resource, sealed, version, via, session_id, wanted_scopes, since";
 
 fn connection_row(r: &code_sql::Row<'_>) -> code_sql::Result<Connection> {
+    let (state, connected_at): (String, i64) = (r.get(4)?, r.get(8)?);
     Ok(Connection {
+        // One from before the person last connected says nothing of now.
+        since: r.get::<_, Option<i64>>(16)?.filter(|at| state != "connected" && *at >= connected_at),
         upstream: r.get(0)?,
         user: r.get(1)?,
         handle: r.get(2)?,
         issuer: r.get(3)?,
-        state: r.get(4)?,
+        state,
         why: r.get(5)?,
         scopes: r.get(6)?,
         expires_at: r.get(7)?,
-        connected_at: r.get(8)?,
+        connected_at,
         refreshed_at: r.get(9)?,
         resource: r.get(10)?,
         sealed: r.get(11)?,
@@ -1202,6 +1211,10 @@ fn canonical(v: &Value, out: &mut String) {
 pub const CHANGED_ALERT: &str = "upstream_changed";
 /// Where claims of what was alerted are kept (`settings`), by upstream: `<prefix><upstream>:…`.
 const CHANGE_CLAIM: &str = "mcp_upstream_change:";
+fn change_key(upstream: &str, ch: &Change) -> String {
+    format!("{CHANGE_CLAIM}{upstream}:{}:{}:{}:{}", ch.kind, ch.change, ch.name, ch.claim)
+}
+
 /// How many times an upstream was found unlike its review, on any node: what an open
 /// `subscriptions/listen` compares to tell its client `tools/list_changed`.
 const CHANGES: &str = "mcp_upstream_changes";
@@ -1431,6 +1444,7 @@ impl Access {
             client: None,
             connection: None,
             rule: None,
+            outcome: None,
             user: e.user.map(str::to_string),
         };
         if let Some(event) = self.store.queue_audit(event) {
@@ -1493,6 +1507,7 @@ impl Access {
             client: None,
             connection: None,
             rule: Some(crate::decided::Decided::Hook { phase: e.phase.to_string(), outcome: e.outcome.to_string(), replaced: e.replaced.map(|r| r.0) }),
+            outcome: None,
             user: e.user.map(str::to_string),
         };
         if let Some(event) = self.store.queue_audit(event) {
@@ -1801,10 +1816,11 @@ impl Access {
     /// The tokens read at `version` stopped working: they're dropped, and the connection waits
     /// for its person to connect again. False when it moved since (someone connected again).
     pub fn needs_reconnect(&self, upstream: &str, user: &str, version: i64, why: &str) -> Result<bool> {
+        let now = code_sql::now_ms();
         let n = self.store.db.write(|c| {
             Ok::<_, Error>(c.execute(
-                "UPDATE mcp_upstream_connections SET state = 'reconnect', why = ?, sealed = NULL, expires_at = NULL, version = version + 1, refreshing_until = NULL WHERE upstream_id = ? AND user_id = ? AND version = ?",
-                params![why, upstream, user, version],
+                "UPDATE mcp_upstream_connections SET state = 'reconnect', why = ?, since = ?, sealed = NULL, expires_at = NULL, version = version + 1, refreshing_until = NULL WHERE upstream_id = ? AND user_id = ? AND version = ?",
+                params![why, now, upstream, user, version],
             )?)
         })?;
         Ok(n == 1)
@@ -1816,11 +1832,12 @@ impl Access {
     /// do what they did. The scopes it wants now, and whether that changed (a step-up to audit);
     /// `None` when there's no connection that's still usable, or the union is too many to ask for.
     pub fn step_up(&self, upstream: &str, user: &str, asked: &str, base: Option<&str>) -> Result<Option<(String, bool)>> {
+        let now = code_sql::now_ms();
         self.store.db.write(|c| {
-            let row: Option<(String, Option<String>, Option<String>, i64)> = c
-                .query_row("SELECT state, scopes, wanted_scopes, CASE WHEN sealed IS NULL THEN 0 ELSE 1 END FROM mcp_upstream_connections WHERE upstream_id = ? AND user_id = ?", params![upstream, user], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            let row = c
+                .query_row("SELECT state, scopes, wanted_scopes, CASE WHEN sealed IS NULL THEN 0 ELSE 1 END, since FROM mcp_upstream_connections WHERE upstream_id = ? AND user_id = ?", params![upstream, user], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<i64>>(4)?)))
                 .optional()?;
-            let Some((state, scopes, wanted, sealed)) = row else { return Ok(None) };
+            let Some((state, scopes, wanted, sealed, since)) = row else { return Ok(None) };
             if sealed != 1 || !matches!(state.as_str(), "connected" | "step_up") {
                 return Ok(None);
             }
@@ -1828,9 +1845,11 @@ impl Access {
             if state == "step_up" && wanted.as_deref() == Some(union.as_str()) {
                 return Ok(Some((union, false)));
             }
+            // Asked for still more meanwhile: it began with the first.
+            let since = if state == "step_up" { since } else { Some(now) };
             c.execute(
-                "UPDATE mcp_upstream_connections SET state = 'step_up', wanted_scopes = ?, why = ? WHERE upstream_id = ? AND user_id = ? AND state IN ('connected', 'step_up')",
-                params![union, format!("it asked for {}", scopes_said(asked, " more")), upstream, user],
+                "UPDATE mcp_upstream_connections SET state = 'step_up', wanted_scopes = ?, why = ?, since = ? WHERE upstream_id = ? AND user_id = ? AND state IN ('connected', 'step_up')",
+                params![union, format!("it asked for {}", scopes_said(asked, " more")), since, upstream, user],
             )?;
             Ok::<_, Error>(Some((union, true)))
         })
@@ -1875,6 +1894,7 @@ impl Access {
             user: Some(by.to_string()).filter(|b| b.starts_with("usr_")),
             connection: None,
             rule: None,
+            outcome: None,
         });
     }
 
@@ -1910,6 +1930,7 @@ impl Access {
             user: Some(by.to_string()).filter(|b| b.starts_with("usr_")),
             connection: None,
             rule: None,
+            outcome: None,
         });
     }
 
@@ -1951,6 +1972,7 @@ impl Access {
             client: None,
             connection: None,
             rule: None,
+            outcome: None,
             user: maker.filter(|m| m.starts_with("usr_")).map(str::to_string),
         });
     }
@@ -1982,6 +2004,7 @@ impl Access {
             client: None,
             connection: None,
             rule: None,
+            outcome: None,
             user: None,
         });
     }
@@ -2017,6 +2040,7 @@ impl Access {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         });
         self.changed_alert(up, &claimed, None);
         Ok(claimed)
@@ -2039,10 +2063,23 @@ impl Access {
         Ok(v.and_then(|v| v.parse().ok()).unwrap_or(0))
     }
 
+    /// When each of `changes` was first seen at the upstream (by whichever node listed it), if it
+    /// was: the times of their claims, in their order.
+    pub fn changes_seen(&self, upstream: &str, changes: &[Change]) -> Result<Vec<Option<i64>>> {
+        self.store.db.read(|c| {
+            let mut out = Vec::with_capacity(changes.len());
+            for ch in changes {
+                let at: Option<String> = c.query_row("SELECT value FROM settings WHERE key = ?", [change_key(upstream, ch)], |r| r.get(0)).optional()?;
+                out.push(at.and_then(|v| v.parse().ok()));
+            }
+            Ok::<_, Error>(out)
+        })
+    }
+
     /// Claim each of `changes` not alerted before, in one write; `count`: one more change for
     /// open listens when any was.
     fn claim_changes(&self, up: &Upstream, changes: &[Change], count: bool) -> Result<Vec<Change>> {
-        let key = |ch: &Change| format!("{CHANGE_CLAIM}{}:{}:{}:{}:{}", up.id, ch.kind, ch.change, ch.name, ch.claim);
+        let key = |ch: &Change| change_key(&up.id, ch);
         // Read first: a listing read again finds what it found last time, already told.
         let fresh: Vec<&Change> = self.store.db.read(|c| {
             let mut out = Vec::new();

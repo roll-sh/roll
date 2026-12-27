@@ -673,6 +673,7 @@ async fn an_upstreams_tools_run_through_rolls_gate_as_they_were_reviewed() {
     let (_, held) = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
     let states: Vec<(&str, &str)> = held["tools"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["held"].as_str().unwrap_or("offered"))).collect();
     assert_eq!(states, [("create_issue", "changed"), ("search", "offered")], "{held}");
+    assert!(held["tools"][0]["seen_at"].as_i64() > held["reviewed_at"].as_i64() && held["tools"][1].get("seen_at").is_none(), "{held}");
     assert_eq!(d.http(OPERATOR, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::CONFLICT, "held");
     assert_eq!(d.http(&reader, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::FORBIDDEN, "still the write it was reviewed as");
     // A review of one tool that keeps the rest: the held one stays held, with what was set for it.
@@ -1276,8 +1277,20 @@ async fn a_rule_reaches_a_tool_only_within_its_argument_constraints() {
     assert_eq!(d.http(OPERATOR, Method::POST, &approve, Some(json!({ "remember": "1h" }))).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(d.http(OPERATOR, Method::POST, &approve, None).await.0, StatusCode::OK);
     let again = Request::builder().method(Method::POST).uri(&call).header("authorization", format!("Bearer {token}")).header("x-roll-approval", approval.as_str());
+    assert_eq!(d.http(OPERATOR, Method::PUT, &format!("/v1/mcp/upstreams/{id}/recording"), Some(json!({}))).await.0, StatusCode::OK);
     assert_eq!(d.send(again, refund(json!(750))).await.0, StatusCode::OK);
     assert_eq!(sent(), 2);
+    // Its record says who approved it, as the approval does.
+    let (_, decided) = d.http(OPERATOR, Method::GET, &format!("/v1/access/approvals/{approval}"), None).await;
+    let mut records = Value::Null;
+    for _ in 0..50 {
+        records = d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings"), None).await.1["records"].clone();
+        if records[0].get("approved_by").is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(records[0]["approved_by"] == json!([decided["decided_by"]]) && decided["decided_by"].is_string(), "{records} {decided}");
     // A token with nothing outside the set is refused, saying which constraint, not the amount.
     let (s, refused) = d.http(&only, Method::POST, &call, refund(json!(750))).await;
     assert_eq!((s, &refused["unmet"]), (StatusCode::FORBIDDEN, &json!([small])), "{refused}");
@@ -1833,7 +1846,8 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     }
     let (s, refused) = d.http(&alice, Method::POST, &call("search"), Some(json!({}))).await;
     assert_eq!((s, refused["code"].as_str()), (StatusCode::CONFLICT, Some("reconnect")), "{refused}");
-    assert_eq!(d.connection("usr_alice").await["state"], "reconnect");
+    let stopped = d.connection("usr_alice").await;
+    assert!(stopped["state"] == "reconnect" && stopped["since"].as_i64() >= stopped["connected_at"].as_i64(), "{stopped}");
     assert!(d.names(&alice).await.is_empty());
     assert_eq!(d.person("usr_root", Method::POST, &call("search"), Some(json!({}))).await.0, StatusCode::OK, "nobody else's connection moved");
     // She connects again and it's hers again.
@@ -2026,6 +2040,7 @@ async fn an_upstream_that_needs_more_scope_waits_for_its_person_to_approve_more(
     assert_eq!(refused["wanted_scopes"], json!({ "outside": true, "upstream_text": "write" }), "{refused}");
     let hers = d.connection("usr_alice").await;
     assert_eq!((hers["state"].as_str(), hers["scopes"].as_str(), hers["wanted_scopes"].as_str(), hers["why"].as_str()), (Some("step_up"), Some("issues"), Some("issues write"), Some("it asked for 1 more scope")), "{hers}");
+    assert!(hers["since"].as_i64() >= hers["connected_at"].as_i64(), "{hers}");
     assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"), "what she approved still works");
     assert_eq!(d.http(&alice, Method::POST, &create, Some(json!({}))).await.1["code"], "step_up");
     let asked = {
@@ -3655,11 +3670,36 @@ async fn an_upstreams_calls_are_recorded_only_when_on_and_read_as_reveal() {
     let rows = audit_rows(&d, "source=gateway", |e| e["route"] == "mcp.recording.on" || e["route"] == "mcp.recording.read", 2).await;
     assert!(rows.iter().any(|e| e["route"] == "mcp.recording.read" && e["action"] == "reveal") && rows.iter().all(|e| !e.to_string().contains("issues by")), "{rows:?}");
 
+    // Calls over the limit are stopped here: one record of them, with how many there were, why, and
+    // nothing of what they'd have sent.
+    assert_eq!(d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "limits": { "calls_per_minute": 1 } }))).await.0, StatusCode::OK);
+    let mut last = StatusCode::OK;
+    for _ in 0..3 {
+        last = d.http(&reader, Method::POST, &call, Some(asked.clone())).await.0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    // The first at once, the rest counted on it within ten seconds.
+    let mut all = Value::Null;
+    for _ in 0..80 {
+        all = d.http(OPERATOR, Method::GET, &list, None).await.1;
+        if all["records"].as_array().unwrap().iter().any(|r| r["times"].as_i64() >= Some(2)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let stopped: Vec<&Value> = all["records"].as_array().unwrap().iter().filter(|r| !r["times"].is_null()).collect();
+    let kept = all["records"].as_array().unwrap().len();
+    assert_eq!((stopped.len(), stopped[0]["outcome"].as_str(), stopped[0]["caller"] == mine["caller"]), (1, Some("upstream_rate_limited"), true), "{all}");
+    assert!(stopped[0]["times"].as_i64() >= Some(2) && stopped[0]["first_at"].as_i64() <= stopped[0]["at"].as_i64(), "{all}");
+    let (_, read) = d.http(&revealer, Method::GET, &format!("{list}/{}", stopped[0]["id"].as_str().unwrap()), None).await;
+    assert_eq!(read["content"], json!({ "withheld": roll_mcp::gateway::STOPPED }), "{read}");
+    assert_eq!(d.http(OPERATOR, Method::PATCH, &format!("/v1/mcp/upstreams/{id}"), Some(json!({ "limits": { "calls_per_minute": null } }))).await.0, StatusCode::OK);
+
     // Off: nothing more is kept, and a token never turns it off either.
     assert_eq!(d.http(&admin, Method::DELETE, &at, None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(d.http(OPERATOR, Method::DELETE, &at, None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(d.http(OPERATOR, Method::POST, &call, Some(asked)).await.0, StatusCode::OK);
-    assert_eq!(d.http(OPERATOR, Method::GET, &list, None).await.1["records"].as_array().map(Vec::len), Some(2));
+    assert_eq!(d.http(OPERATOR, Method::GET, &list, None).await.1["records"].as_array().map(Vec::len), Some(kept));
 }
 
 /// A record keeps at most 256 KiB of a call: the rest is cut, with a marker saying how much. A
@@ -3693,7 +3733,7 @@ async fn recorded_calls_are_cut_to_size_and_swept_after_their_retention() {
     // One from 31 days ago, on an upstream that keeps 30: never answered, and pruned.
     let old = roll_access::recordings::new_record_id();
     let caller = roll_access::recordings::Caller { grant: None, person: None, operator: true };
-    let kept = d.access.keep_recording(&roll_access::recordings::NewRecording { id: &old, upstream: &id, at: code_sql::now_ms() - 31 * 24 * 3600 * 1000, kind: "tool", name: "search", method: "tools/call", caller: &caller, outcome: "answered", status: 200, duration_ms: 1, audit: None, cut_bytes: 0, sensitive: None, sealed: "x" });
+    let kept = d.access.keep_recording(&roll_access::recordings::NewRecording { id: &old, upstream: &id, at: code_sql::now_ms() - 31 * 24 * 3600 * 1000, kind: "tool", name: "search", method: "tools/call", caller: &caller, outcome: "answered", status: 200, duration_ms: 1, audit: None, stopped: None, cut_bytes: 0, sensitive: None, sealed: "x" });
     assert!(kept.unwrap());
     assert_eq!(d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams/{id}/recordings/{old}"), None).await.0, StatusCode::NOT_FOUND);
     d.access.store.prune(30).unwrap();
@@ -3728,7 +3768,7 @@ async fn a_recorded_calls_sensitive_kinds_and_counts_list_without_a_reveal() {
     let caller = roll_access::recordings::Caller { grant: None, person: None, operator: true };
     let old = roll_access::recordings::new_record_id();
     let at = code_sql::now_ms() - 60_000;
-    assert!(d.access.keep_recording(&roll_access::recordings::NewRecording { id: &old, upstream: &id, at, kind: "tool", name: "search", method: "tools/call", caller: &caller, outcome: "answered", status: 200, duration_ms: 1, audit: None, cut_bytes: 0, sensitive: None, sealed: "x" }).unwrap());
+    assert!(d.access.keep_recording(&roll_access::recordings::NewRecording { id: &old, upstream: &id, at, kind: "tool", name: "search", method: "tools/call", caller: &caller, outcome: "answered", status: 200, duration_ms: 1, audit: None, stopped: None, cut_bytes: 0, sensitive: None, sealed: "x" }).unwrap());
 
     // The reader lists its own two calls, newest first, with kinds and counts and never a value.
     let (s, own) = d.http(&reader, Method::GET, &list, None).await;

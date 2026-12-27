@@ -1,8 +1,13 @@
 //! An upstream's calls recorded (docs/mcp.md, "Recording an upstream's calls"), like Teleport's
 //! recorded MCP requests: off until whoever manages the upstream turns it on, then every call of
-//! its tools, prompts and resources that got as far as being sent (or as its hook) is kept as one
-//! record: who called, what, the arguments and the answer, how it went, how long it took, and its
-//! audit row's id. The store is roll-access's (`roll_access::recordings`).
+//! its tools, prompts and resources is kept as one record: who called, what, the arguments and the
+//! answer, how it went, how long it took, and its audit row's id. The store is roll-access's
+//! (`roll_access::recordings`).
+//!
+//! - **A call that was stopped before it was sent** (over a limit, no sign-in at the upstream, a
+//!   tool that's hidden or held, an upstream that can't be reached to check it) is kept too, as who
+//!   called what and why it was stopped, never what it would have sent. The same stop again within
+//!   the hour counts on the same record (`stopped.rs`).
 //!
 //! - **The credential guard first.** What's kept went through the same detector a hook's request
 //!   does ([`hook::shown`]): each credential found is `[redacted: <kind>]`, an argument with a
@@ -25,7 +30,7 @@
 //!   person's own call: that their mail held a card is theirs too.
 //! - **It never decides a call.** A record that can't be kept is logged; the call was already sent.
 
-use super::{Error, G, Gateway, blocking, by, grant_allows, hook, refuse};
+use super::{Error, G, Gateway, blocking, by, grant_allows, hook, refuse, stopped};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{Extensions, StatusCode};
@@ -44,8 +49,8 @@ pub const WITHHELD: &str = "made with a person's own sign-in at the upstream: on
 /// A call's arguments kept, at most; its answer takes the rest of the record.
 pub(super) const ARGUMENTS_MAX: usize = 64 << 10;
 
-/// A call that got as far as being sent (its hook asked first, when it has one), kept until it's
-/// answered to be recorded. `None` for an upstream that doesn't record.
+/// A call of something that's pinned, kept until it's answered to be recorded. `None` for an
+/// upstream that doesn't record.
 pub(super) struct Seen {
     upstream: String,
     kind: &'static str,
@@ -53,6 +58,8 @@ pub(super) struct Seen {
     method: String,
     arguments: Value,
     started: Instant,
+    /// It got as far as being sent (its hook asked first, when it has one).
+    sent: bool,
     /// Made with a person's own sign-in: kept as metadata only.
     person: bool,
     /// What the detectors found in what it sent and what it answered, so far.
@@ -60,6 +67,12 @@ pub(super) struct Seen {
 }
 
 impl Seen {
+    /// A call from its start: until it's [`Seen::of`] what is sent, it was stopped.
+    pub(super) fn begun(up: &Upstream, kind: &'static str, name: &str, method: &str) -> Option<Seen> {
+        up.recording.as_ref()?;
+        Some(Seen { upstream: up.id.clone(), kind, name: name.to_string(), method: method.to_string(), arguments: Value::Null, started: Instant::now(), sent: false, person: false, found: BTreeMap::new() })
+    }
+
     pub(super) fn of(c: &hook::Call<'_>) -> Option<Seen> {
         c.up.recording.as_ref()?;
         // With masking on, what went out is kept masked as its answer is (docs/mcp.md,
@@ -69,7 +82,7 @@ impl Seen {
         if !c.up.mask.is_empty() {
             roll_auth::sensitive::mask_at(&mut arguments, &c.up.mask, roll_auth::sensitive::At::Inside);
         }
-        Some(Seen { upstream: c.up.id.clone(), kind: c.kind, name: c.name.to_string(), method: c.method.to_string(), arguments, started: Instant::now(), person: c.person, found: BTreeMap::new() })
+        Some(Seen { upstream: c.up.id.clone(), kind: c.kind, name: c.name.to_string(), method: c.method.to_string(), arguments, started: Instant::now(), sent: true, person: c.person, found: BTreeMap::new() })
     }
 
     /// What the detectors found in what it sent or what it answered, counted toward its record.
@@ -136,6 +149,13 @@ impl Gateway {
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the call's answer couldn't be read");
         };
         let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let audit = ext.get::<roll_auth::AuditRow>().map(|r| r.0.clone());
+        if !seen.sent {
+            let stop = stopped::Stop { upstream: seen.upstream, kind: seen.kind, name: seen.name, method: seen.method, outcome: outcome(parts.status, &answer), caller: caller(ext) };
+            let time = stopped::Time { at: crate::code_sql_now(), status: parts.status.as_u16(), duration_ms: took.as_millis() as i64, audit };
+            self.stopped.record(&self.access, &seal, stop, time).await;
+            return Response::from_parts(parts, axum::body::Body::from(bytes));
+        }
         // Kinds and counts, never a value; none for a person's own call.
         let sensitive: Option<BTreeMap<String, u64>> = (!seen.person).then(|| seen.found.iter().map(|(k, n)| (k.as_str().to_string(), *n as u64)).collect());
         let (kept, cut) = match seen.person {
@@ -147,7 +167,6 @@ impl Gateway {
             Err(e) => tracing::warn!(upstream = %seen.upstream, "an upstream MCP call couldn't be recorded: {e}"),
             Ok(sealed) => {
                 let (a, who, status) = (self.access.clone(), caller(ext), parts.status);
-                let audit = ext.get::<roll_auth::AuditRow>().map(|r| r.0.clone());
                 let outcome = outcome(status, &answer);
                 let at = crate::code_sql_now();
                 let kept = blocking(move || {
@@ -165,6 +184,7 @@ impl Gateway {
                         audit: audit.as_deref(),
                         cut_bytes: cut as i64,
                         sensitive: sensitive.as_ref(),
+                        stopped: None,
                         sealed: &sealed,
                     })
                 })

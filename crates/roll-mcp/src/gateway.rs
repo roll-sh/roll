@@ -73,11 +73,13 @@ mod scan;
 mod sensitive;
 pub mod service;
 pub mod stdio;
+mod stopped;
 
 pub use ema::{Enterprise, EnterpriseRefusal, IdJag, IdJagAsk};
 pub use health::Counts;
 pub use hook::REDACTED;
 pub use recording::WITHHELD;
+pub use stopped::STOPPED;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{Extensions, StatusCode};
@@ -224,6 +226,8 @@ pub struct Gateway {
     listing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Each upstream's limits, holds and counts on this node.
     health: health::Health,
+    /// Recorded calls that were stopped before they were sent, counted on this node.
+    stopped: Arc<stopped::Stopped>,
     ids: std::sync::atomic::AtomicU64,
     /// Who signs people in through their organisation (`ema.rs`), once rolld sets it.
     enterprise: std::sync::OnceLock<Arc<dyn Enterprise>>,
@@ -909,6 +913,7 @@ async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Jso
     };
     let others = g.others(&up).await?;
     let mut v = g.view(&up, &pins, &items, listed, &others);
+    g.say_when(&up, &mut v).await;
     // A failure's reason can be about anyone's call: the operator's to read, and a token's only
     // with `admin` on this upstream (the rule that reviews it), never one that just reads it.
     if g.manages(&ext, &up) {
@@ -1212,6 +1217,7 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
     // Its names are listed from now: other upstreams' pins that name them are alerted, never held.
     g.rescan(&up).await;
     let mut v = g.view(&up, &pins, &items, Ok(listed), &others);
+    g.say_when(&up, &mut v).await;
     // Pinning everything it lists leaves out what has findings, and says so.
     v["not_pinned"] = json!(held_back);
     Ok(Json(v).into_response())
@@ -1227,7 +1233,7 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     Ok(g.recorded(seen, resp, &ext).await)
 }
 
-/// [`call`], saying in `seen` when the call got as far as being sent, for its record.
+/// [`call`], saying in `seen` what the call was and how far it got, for its record.
 async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body: axum::body::Bytes, seen: &mut Option<recording::Seen>) -> Result<Response, Error> {
     let ext = ext.clone();
     let decided = ext.get::<roll_access::evaluate::DecidedPin>();
@@ -1247,6 +1253,7 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
     let Some(pin) = pins.into_iter().find(|p| p.name == tool) else {
         return Ok(refuse(StatusCode::NOT_FOUND, "not_pinned", format!("{} has no pinned tool of that name: an operator reviews its tools first", up.name)));
     };
+    *seen = recording::Seen::begun(&up, "tool", &pin.name, "tools/call");
     // Hidden is the operator's word that nobody runs it, whoever asks (the gate says so to a
     // token before anyone is asked to approve; this is for every other caller).
     if pin.curation.hidden {
@@ -1482,13 +1489,15 @@ fn prompt_arguments(v: Option<&Value>) -> Result<Value, Error> {
 }
 
 /// One pinned prompt or resource of an upstream, for a read of it: the upstream, the pin and the
-/// lane it's read in, or roll's refusal (not pinned, hidden, nobody's to read as).
-async fn item_for(g: &Gateway, id: &str, kind: ItemKind, name: &str, ext: &Extensions) -> Result<Result<(Upstream, PinnedItem, Lane), Response>, Error> {
+/// lane it's read in, or roll's refusal (not pinned, hidden, nobody's to read as). From here the
+/// read is recorded (`seen`).
+async fn item_for(g: &Gateway, id: &str, (kind, name, method): (ItemKind, &str, &str), ext: &Extensions, seen: &mut Option<recording::Seen>) -> Result<Result<(Upstream, PinnedItem, Lane), Response>, Error> {
     let (up, items) = g.read_items(id).await?;
     let what = kind.as_str();
     let Some(item) = items.into_iter().find(|i| i.kind == kind && i.name == name) else {
         return Ok(Err(refuse(StatusCode::NOT_FOUND, "not_pinned", format!("{} has no pinned {what} of that name: an operator reviews it first", up.name))));
     };
+    *seen = recording::Seen::begun(&up, what, &item.name, method);
     if item.curation.hidden {
         return Ok(Err(refuse(StatusCode::NOT_FOUND, "hidden", format!("an operator hid {}'s {what} {}: it's pinned, and neither listed nor read until they show it again", up.name, item.name))));
     }
@@ -1513,7 +1522,7 @@ async fn get_prompt_seen(g: &Gateway, (id, prompt): (String, String), ext: &Exte
     let ext = ext.clone();
     let fields = object_body(&body)?;
     let arguments = prompt_arguments(fields.get("arguments"))?;
-    let (up, item, lane) = match item_for(g, &id, ItemKind::Prompt, &prompt, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, (ItemKind::Prompt, &prompt, "prompts/get"), &ext, seen).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
@@ -1545,12 +1554,13 @@ async fn complete_prompt_seen(g: &Gateway, (id, prompt): (String, String), ext: 
         return Err(Error::BadRequest("argument is {name, value}: the argument's name and what's typed so far (at most 1 KiB)".into()));
     };
     let context = prompt_arguments(fields.get("context").and_then(|c| c.get("arguments")))?;
-    let (up, item, lane) = match item_for(g, &id, ItemKind::Prompt, &prompt, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, (ItemKind::Prompt, &prompt, "completion/complete"), &ext, seen).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
     let none = || Ok(Json(json!({ "upstream": up.id, "prompt": item.name, "outside": true, "values": [], "has_more": false })).into_response());
     if g.session(&lane.key).is_some_and(|s| !s.offers("completions")) {
+        *seen = None;
         return none();
     }
     let params = json!({ "ref": { "type": "ref/prompt", "name": item.name }, "argument": { "name": name, "value": value }, "context": { "arguments": context } });
@@ -1578,7 +1588,7 @@ async fn read_resource_seen(g: &Gateway, (id, resource): (String, String), ext: 
     let ext = ext.clone();
     let fields = object_body(&body)?;
     let uri = fields.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();
-    let (up, item, lane) = match item_for(g, &id, ItemKind::Resource, &resource, &ext).await? {
+    let (up, item, lane) = match item_for(g, &id, (ItemKind::Resource, &resource, "resources/read"), &ext, seen).await? {
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
@@ -1863,7 +1873,7 @@ impl Gateway {
         let client = build(Duration::from_secs(5), CALL_TIMEOUT)?;
         let hook_client = build(hook::TIMEOUT, hook::TIMEOUT)?;
         let own = own_hosts(&settings);
-        Ok(Arc::new(Gateway { access, client, hook_client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), listing: Default::default(), health: Default::default(), ids: Default::default(), enterprise: Default::default(), ema_refused: Default::default(), bots: Default::default(), own }))
+        Ok(Arc::new(Gateway { access, client, hook_client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), listing: Default::default(), health: Default::default(), stopped: Default::default(), ids: Default::default(), enterprise: Default::default(), ema_refused: Default::default(), bots: Default::default(), own }))
     }
 
     /// Every upstream's calls on this node since it started, by upstream id: what rolld's metrics
@@ -2357,6 +2367,41 @@ impl Gateway {
         v["tools"] = json!(tools);
         v["unpinned"] = json!(unpinned);
         v
+    }
+
+    /// On what `v` ([`Gateway::view`]) shows unlike its review, `seen_at`: when roll first saw it so.
+    /// Without one when that can't be read.
+    async fn say_when(&self, up: &Upstream, v: &mut Value) {
+        let (mut at, mut changes) = (Vec::new(), Vec::new());
+        let now: &Value = v;
+        for (kind, pinned, unpinned) in [("tool", "tools", "unpinned"), ("prompt", "prompts", "unpinned_prompts"), ("resource", "resources", "unpinned_resources")] {
+            for (field, i, t) in [pinned, unpinned].into_iter().flat_map(|f| now[f].as_array().into_iter().flatten().enumerate().map(move |(i, t)| (f, i, t))) {
+                let said = |k: &str| t[k].as_str().unwrap_or_default();
+                // As [`Gateway::tell_held`] claims them.
+                let (change, claim) = match (said("held"), said("reason")) {
+                    ("changed", _) => ("changed", format!("{}>{}", said("hash"), said("now_hash"))),
+                    ("gone", _) => ("gone", format!("{}>gone", said("hash"))),
+                    (_, "new") => ("new", said("now_hash").to_string()),
+                    _ => continue,
+                };
+                at.push((field, i));
+                changes.push(held_change(kind, said("name"), change, claim));
+            }
+        }
+        if changes.is_empty() {
+            return;
+        }
+        let (a, id) = (self.access.clone(), up.id.clone());
+        match blocking(move || a.changes_seen(&id, &changes)).await {
+            Ok(seen) => {
+                for ((field, i), seen) in at.into_iter().zip(seen) {
+                    if let Some(seen) = seen {
+                        v[field][i]["seen_at"] = json!(seen);
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(upstream = %up.id, error = %e, "reading when an upstream's changes were first seen"),
+        }
     }
 
     /// The listed names an upstream's tools must not claim ([`scan::Others`]): roll's own, and the

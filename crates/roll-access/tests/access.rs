@@ -2292,6 +2292,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         };
         // One more than a prune's batch (store.rs `PRUNE_BATCH`), so it takes two.
         for n in 0..5_001 {
@@ -2350,6 +2351,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         };
         let mut worker = d.access.sink_worker();
         for n in 0..3 {
@@ -2580,6 +2582,7 @@ fn audit_row(n: i64, at: i64) -> roll_access::store::AuditEvent {
         user: None,
         connection: Some("conn_1".into()),
         rule: (n % 2 == 0).then_some(roll_access::decided::Decided::AskOtherwise),
+        outcome: (n % 2 == 1).then(|| "tool_error".into()),
     }
 }
 
@@ -2707,6 +2710,13 @@ async fn the_audit_log_is_a_chain_roll_signs() {
     let broken = v.broken.unwrap();
     assert_eq!((broken.reason.as_str(), broken.seq), ("edited", Some(6)), "{}", broken.detail);
     set("prj_a");
+    assert!(store.verify_audit_chain().unwrap().ok);
+    // How it ended is under the chain as the rest is: taken off, the row is no longer roll's.
+    let ended = |code: Option<&str>| db.write(|c| c.execute("UPDATE audit SET outcome = ? WHERE seq = 6", [code])).unwrap();
+    assert_eq!(store.audit_log(&Default::default()).unwrap().iter().filter(|e| e.outcome.as_deref() == Some("tool_error")).count(), 3);
+    ended(None);
+    assert_eq!(store.verify_audit_chain().unwrap().broken.map(|b| (b.reason, b.seq)), Some(("edited".into(), Some(6))));
+    ended(Some("tool_error"));
     assert!(store.verify_audit_chain().unwrap().ok);
 
     // A row deleted: a gap.
@@ -6242,6 +6252,7 @@ async fn an_agents_activity_and_feedback_reach_the_operator() {
                 user: None,
                 connection: None,
                 rule: None,
+                outcome: None,
             });
         }
         let jumps = d.access.store.failure_jumps(now, &|_| false).unwrap();
