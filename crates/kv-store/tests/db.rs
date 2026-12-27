@@ -1065,3 +1065,40 @@ fn a_span_ends_where_the_next_prefix_begins() {
     assert_eq!(Span::prefix(vec![1, 0xff]).end, [2][..]);
     assert_eq!(Span::prefix(vec![1, 2]).end, [1, 3][..]);
 }
+
+/// Backwards a scan ends at the row below its range, which is somebody else's business: that one is neither locked nor
+/// waited for. The gap down to it is locked, where gaps are.
+#[tokio::test(start_paused = true)]
+async fn backwards_nothing_below_the_range_is_locked() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    let tx = begin(&db);
+    for n in [10, 20, 30] {
+        insert(&tx, n, "row").await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let begin_at = |isolation| db.begin(TxOptions { isolation, ..Default::default() }).unwrap();
+    let range = |from, to| LockScan { index: index(), range: KeyRange::new(key(from), key(to)), direction: Direction::Backward, mode: LockMode::Exclusive, on_locked: OnLocked::NoWait, semi_consistent: false };
+    for level in [Isolation::RepeatableRead, Isolation::ReadCommitted] {
+        for (from, to, found) in [(12, 18, 0), (12, 25, 1), (20, 35, 2)] {
+            let (one, two, low) = (begin_at(level), begin_at(level), begin(&db));
+            // Somebody has the row below, and has written another there.
+            low.get_locked(&index(), &key(10), LockMode::Exclusive, OnLocked::NoWait).await.unwrap().unwrap();
+            insert(&low, 11, "new").await.unwrap();
+            let mut c = one.scan_locked(range(from, to)).unwrap();
+            let mut n = 0;
+            while c.next().await.unwrap().is_some() {
+                n += 1;
+            }
+            assert_eq!(n, found, "{level:?} {from}..{to}");
+            if found == 0 {
+                assert!(two.scan_locked(range(from, to)).unwrap().next().await.unwrap().is_none());
+            }
+            for (new, inside) in [(from.max(13), true), (to - 1, true), (9, false)] {
+                // (Not a row that is there.)
+                let new = if new == 20 { 21 } else { new };
+                let kept = tokio::time::timeout(Duration::from_secs(1), insert(&two, new, "new")).await.is_err();
+                assert_eq!(kept, inside && level == Isolation::RepeatableRead, "{level:?} {from}..{to}: {new}");
+            }
+        }
+    }
+}

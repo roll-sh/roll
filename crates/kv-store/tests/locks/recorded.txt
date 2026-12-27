@@ -274,11 +274,6 @@ B begin
   | A PRIMARY X GRANTED 10
   | A PRIMARY X GRANTED 20
   | A PRIMARY X,GAP GRANTED 30
-B read pk 10 x nowait
-  B error 3572
-  | A PRIMARY X GRANTED 10
-  | A PRIMARY X GRANTED 20
-  | A PRIMARY X,GAP GRANTED 30
 B read pk 30 x nowait
   B ok 30:0
   | A PRIMARY X GRANTED 10
@@ -1674,10 +1669,6 @@ B begin
   B ok
   | A PRIMARY X,REC_NOT_GAP GRANTED 10
   | A PRIMARY X,REC_NOT_GAP GRANTED 20
-B read pk 10 x nowait
-  B error 3572
-  | A PRIMARY X,REC_NOT_GAP GRANTED 10
-  | A PRIMARY X,REC_NOT_GAP GRANTED 20
 B insert 15
   B ok
   | A PRIMARY X,REC_NOT_GAP GRANTED 10
@@ -2834,5 +2825,26 @@ B commit
   B ok
 C read pk .. x nowait
   C ok 10:1 20:1 30:1
+A commit
+  A ok
+
+# backwards: the row below the range
+A begin rc
+  A ok
+A read pk 15..18 x desc
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B begin rc
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B read pk 15..18 x desc nowait
+  B error 3572
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B read pk 10 x nowait
+  B error 3572
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B insert 12
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
 A commit
   A ok

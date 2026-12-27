@@ -81,7 +81,6 @@ A commit
 A begin
 A read pk 10<..20 x desc
 B begin
-B read pk 10 x nowait
 B read pk 30 x nowait
 B insert 25
 C insert 15
@@ -538,7 +537,6 @@ A commit
 A begin rc
 A read pk 10<..20 x desc
 B begin
-B read pk 10 x nowait
 B insert 15
 C insert 25
 A commit
@@ -900,4 +898,13 @@ B update k 10
 C read pk 10 x nowait
 B commit
 C read pk .. x nowait
+A commit
+
+# backwards: the row below the range
+A begin rc
+A read pk 15..18 x desc
+B begin rc
+B read pk 15..18 x desc nowait
+B read pk 10 x nowait
+B insert 12
 A commit

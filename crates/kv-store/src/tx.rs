@@ -1175,7 +1175,10 @@ impl LockCursor {
             self.look(2).await?;
             let next = self.rows.front().map(|r| r.0.clone());
             let below = next.as_ref().map_or_else(|| (index.start.clone(), false), |k| (k.clone(), true));
-            let free = Free { from: next.as_ref().map_or_else(|| index.start.clone(), |k| after(k)), to: self.at.clone(), last: true };
+            // The row below the range only says where the last gap begins. (InnoDB locks that one too, unless it looks
+            // for equal keys and finds none.)
+            let next = next.filter(|k| *k >= self.scan.range.from);
+            let free = Free { from: next.as_ref().map_or_else(|| self.scan.range.from.clone(), |k| after(k)), to: self.at.clone(), last: true };
             if gaps && !self.began {
                 // The gap above the first row.
                 let above = self.tx.newest_rows(&self.scan.range.to, &index.end, false, 1).await?.pop_front().map_or_else(|| index.end.clone(), |r| r.0);
@@ -1189,7 +1192,7 @@ impl LockCursor {
             // so after a row that was skipped: that one's gap isn't wanted.
             let hole = gaps && !self.skipped;
             let Some(key) = next else {
-                self.done = self.nothing(free, hole.then(|| (index.start.clone(), false)), self.at.clone()).await?;
+                self.done = self.nothing(free, hole.then_some(below), self.at.clone()).await?;
                 if self.done {
                     return Ok(None);
                 }
@@ -1198,17 +1201,8 @@ impl LockCursor {
             let from = self.rows.get(1).map_or_else(|| (index.start.clone(), false), |r| (r.0.clone(), true));
             let to = if hole { (self.at.clone(), false) } else { (key.clone(), true) };
             let gap = gaps.then_some((from, to));
-            // InnoDB locks the row below the range too: it finds the end by looking at it.
-            let end = key < self.scan.range.from;
-            let row = self.take(key.clone(), gap, free).await?;
-            // Passed: given, or skipped.
-            if end && self.at <= key {
-                self.current = None;
-                self.done = true;
-                return Ok(None);
-            }
-            if row.is_some() {
-                return Ok(row);
+            if let Some(row) = self.take(key, gap, free).await? {
+                return Ok(Some(row));
             }
         }
     }
