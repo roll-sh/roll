@@ -127,8 +127,9 @@ impl Binder<'_> {
         let (made, made_ty, wrong) = number(v, ty, want, &mut env)?;
         if let Some(what) = wrong {
             let message = format!("Truncated incorrect {what} value: '{}'", String::from_utf8_lossy(&cast::to_text(v, ty, &env)));
+            // An error only where a row gets to it: `COALESCE(m, ?)` doesn't while `m` has a value.
             if self.types.env.writing && self.types.env.mode.strict {
-                return Err(Error::new(1292, message).into());
+                return Ok(self.types.cast(typing::constant(v.clone(), ty.clone()), want.clone())?);
             }
             self.note(at, 1292, message);
         }
