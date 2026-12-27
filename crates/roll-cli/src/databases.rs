@@ -743,7 +743,7 @@ mod tests {
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = Api { base: format!("http://{}", listener.local_addr().unwrap()), http: reqwest::Client::new(), key: None, headers: Vec::new(), login: None };
+        let api = Api { base: format!("http://{}", listener.local_addr().unwrap()), http: crate::http(), key: None, headers: Vec::new(), login: None };
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let d = |id: &str, deleted_ms: Value| json!({ "id": id, "name": "shop", "size_bytes": 5, "deleted_ms": deleted_ms });
         let run = async |there: Option<Value>, deleted: Option<Value>, db: &str, yes: bool| {
