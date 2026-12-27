@@ -8,7 +8,9 @@ use crate::session::Session;
 use crate::statement::{int_column, text_column};
 use mysql_parser::ast::{self, ExplainFormat, ExplainWhat, StatementKind};
 use mysql_types::{Error, Result, Row, Value};
+use std::collections::HashSet;
 use std::fmt::Write;
+use std::sync::Arc;
 
 impl Session {
     pub(crate) async fn explain(&mut self, e: &ast::Explain, params: &[(Value, mysql_types::Type)], more: bool, sink: &mut dyn Sink) -> Result<()> {
@@ -32,7 +34,7 @@ impl Session {
             }
             Some(ExplainFormat::Json) => Err(Error::unsupported("EXPLAIN FORMAT=JSON")),
             Some(ExplainFormat::Traditional) | None => {
-                let mut t = Lines { rows: vec![], next_id: 1, partitions: Value::Null };
+                let mut t = Lines { rows: vec![], next_id: 1, partitions: Value::Null, shown: Default::default() };
                 match &plan {
                     Some(q) => t.query(q, kind),
                     // An INSERT of values reads nothing.
@@ -80,6 +82,8 @@ struct Lines {
     next_id: u64,
     /// Of the table whose line comes next.
     partitions: Value,
+    /// A subquery that is a join by now is in the plan at both places: it is read at the first, and shown there.
+    shown: HashSet<*const Query>,
 }
 
 impl Lines {
@@ -98,7 +102,7 @@ impl Lines {
         self.next_id += 1;
         let kind = if kind == "SIMPLE" && !q.subqueries.is_empty() { "PRIMARY" } else { kind };
         self.node(&q.root, id, kind, vec![]);
-        for s in q.subqueries.iter() {
+        for s in q.subqueries.iter().filter(|s| !self.shown.contains(&Arc::as_ptr(&s.query))).collect::<Vec<_>>() {
             self.query(&s.query, if s.once { "SUBQUERY" } else { "DEPENDENT SUBQUERY" });
         }
     }
@@ -113,6 +117,7 @@ impl Lines {
             Op::Derived { query, .. } => {
                 let of = self.next_id;
                 self.push(id, kind, Value::str(&format!("<derived{of}>")), "ALL", vec![Value::Null; 4], Some(n.rows), notes.join("; "));
+                self.shown.insert(Arc::as_ptr(query));
                 self.query(query, "DERIVED");
             }
             Op::Filter { input, .. } => {

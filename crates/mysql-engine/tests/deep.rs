@@ -15,14 +15,14 @@ const DEPTHS: [usize; 7] = [30, 62, 84, 126, 200, 254, 1_000];
 /// Around `1`: before it and after it.
 const EXPRESSIONS: [(&str, &str); 24] = [
     ("-(", ")"), ("NOT (", ")"), ("1+(", ")"), ("(", ")+1"), ("1=(1 AND ", ")"), ("(0 OR 1=", ")"), ("CONCAT(", ",'')"), ("IF(1,", ",2)"), ("COALESCE(NULL,", ")"), ("CASE WHEN ", " THEN 1 END"),
-    ("CASE 1 WHEN 1 THEN ", " END"), ("CAST(", " AS SIGNED)"), ("1 IN (2,", ")"), ("1 BETWEEN 0 AND (", ")"), ("(", ") IS NOT NULL"), ("GREATEST(1,", ")"), ("(", ") LIKE '1'"), ("(1,2)=(1,", "+1)"),
+    ("CASE 1 WHEN 1 THEN ", " END"), ("CAST(", " AS SIGNED)"), ("1 IN (2,", ")"), ("1 BETWEEN 0 AND (", ")"), ("(", ") IS NOT NULL"), ("GREATEST(1,", ")"), ("(", ") LIKE '1'"), ("(1,2)=(1,(", "))"),
     ("JSON_LENGTH(JSON_ARRAY(", "))"), ("DATE '2020-01-01' + INTERVAL (", ") DAY > 0"), ("(SELECT ", ")"), ("EXISTS (SELECT ", ")"), ("1 IN (SELECT ", ")"), ("(SELECT MAX(id) FROM t WHERE id=", ")"),
 ];
 
 /// Around `SELECT id FROM t`.
 const QUERIES: [(&str, &str); 9] = [
     ("SELECT id FROM (", ") x"), ("(", ")"), ("SELECT 1 AS id UNION (", ")"), ("SELECT x.id FROM t LEFT JOIN (", ") x ON x.id = t.id"), ("WITH a AS (", ") SELECT id FROM a"),
-    ("SELECT id FROM t WHERE id IN (", ")"), ("SELECT MAX(id) AS id FROM (", ") x GROUP BY id"), ("SELECT id FROM t WHERE id = ANY (", ")"), ("SELECT y.id FROM t, LATERAL (", ") y"),
+    ("SELECT id FROM t WHERE id IN (", ")"), ("SELECT MAX(id) AS id FROM (", ") x GROUP BY id"), ("SELECT id FROM t WHERE id = ANY (", ")"), ("SELECT y.id FROM t, LATERAL (", ") y WHERE t.id = 1"),
 ];
 
 /// `{}` is the expression, `#` a number of its own.
