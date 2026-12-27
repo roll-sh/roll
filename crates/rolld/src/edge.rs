@@ -406,9 +406,8 @@ impl Edge {
             let (front, tls, closing) = (front.clone(), tokio_rustls::TlsAcceptor::from(plain.clone()), drain.clone());
             served.push(io(listener::serve_tcp(l, opts, drain.clone(), move |sock, peer| {
                 let (front, tls, closing) = (front.clone(), tls.clone(), closing.clone());
-                mysql_control::cluster::keep_alive(&sock);
                 async move {
-                    closing.until_closing(front.accept(Box::new(sock), peer, Some(&tls))).await;
+                    closing.until_closing(front.accept(sock, peer, Some(&tls))).await;
                 }
             })));
         }

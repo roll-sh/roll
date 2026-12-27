@@ -3,11 +3,11 @@
 
 use crate::common::*;
 use futures::future::BoxFuture;
-use mysql_server::{Config, End, Io, Node, Owner, Refused, Resume, Tenure};
+use mysql_server::{Config, End, Heard, Io, Link, Node, Owner, Refused, Resume, Tenure};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -125,6 +125,82 @@ async fn a_long_wait_timeout_is_for_those_asleep() {
     assert_eq!(b.query("select 1").await.unwrap(), ["1"]);
 }
 
+/// A client that vanished with an answer on its way to it: its transaction ends, and whoever holds nothing isn't
+/// looked at.
+#[tokio::test]
+async fn a_client_that_vanished_holds_nothing_for_long() {
+    let s = server(quick(), None).await;
+    let connect = async |link: Link| {
+        let (client, end) = tokio::io::duplex(1 << 16);
+        let node = s.node.clone();
+        tokio::spawn(async move {
+            let (io, resume) = node.accept(Box::new(end), "127.0.0.1:1".parse().unwrap(), None).await.unwrap();
+            node.serve(io, resume, link).await;
+        });
+        Client::with(client, CAPS, "app.my-1", None).await.unwrap()
+    };
+    let (gone, looks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let link = || {
+        let (gone, looks) = (gone.clone(), looks.clone());
+        Link::new(move || {
+            looks.fetch_add(1, SeqCst);
+            if gone.load(SeqCst) { Heard::Gone } else { Heard::Waiting }
+        })
+    };
+    let mut sleeps = connect(link()).await;
+    sleeps.query("set kept").await.unwrap();
+    asleep(&s).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(looks.load(SeqCst), 0);
+    let mut holds = connect(link()).await;
+    holds.query("begin").await.unwrap();
+    // It reads slowly: that is no reason.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(looks.load(SeqCst) > 0 && s.node.loaded() == 1);
+    assert_eq!(holds.ask(b"\x0e").await[0], 0);
+    gone.store(true, SeqCst);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), holds.recv()).await.expect("its transaction stays"), None);
+    asleep(&s).await;
+    assert_eq!(s.node.connections("my-1"), 1);
+}
+
+/// One that takes nothing of its answer has as long as it asked for, if it is there and nobody ends it. Also of an
+/// answer's last part, which TLS has taken already.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_takes_nothing_isnt_waited_for_without_end() {
+    async fn asks<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut c: Client<S>, sql: &str) -> Client<S> {
+        c.command(&[b"\x03", sql.as_bytes()].concat()).await;
+        c
+    }
+    let s = server(quick(), None).await;
+    let (acceptor, connector) = tls_ends();
+    for (tls, there, killed) in [false, true].into_iter().flat_map(|tls| [(tls, true, false), (tls, false, false), (tls, true, true)]) {
+        let (client, end) = tokio::io::duplex(4096);
+        let (node, link) = (s.node.clone(), Link::new(move || if there { Heard::Waiting } else { Heard::Gone }));
+        let acceptor = tls.then(|| acceptor.clone());
+        let served = tokio::spawn(async move {
+            let (io, resume) = node.accept(Box::new(end), "127.0.0.1:1".parse().unwrap(), acceptor.as_ref()).await.unwrap();
+            node.serve(io, resume, link).await;
+        });
+        // (Neither is dropped before the server ends it.)
+        let _plain;
+        let _over_tls;
+        if tls {
+            _over_tls = asks(with_tls(client, connector.clone(), "app.my-1", None).await, "rows 20 1000").await;
+        } else {
+            _plain = asks(Client::with(client, CAPS, "app.my-1", None).await.unwrap(), "rows 1000 1000").await;
+        }
+        let began = tokio::time::Instant::now();
+        if killed {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            s.node.disconnect("my-1", None);
+        }
+        let took = tokio::time::timeout(Duration::from_secs(600), served).await.map(|r| r.unwrap()).map(|()| began.elapsed());
+        let within = if killed { 0..5 } else if there { 59..70 } else { 0..20 };
+        assert!(took.as_ref().is_ok_and(|t| within.contains(&t.as_secs())), "TLS {tls}, there {there}, killed {killed}: {took:?}");
+    }
+}
+
 /// A KILL that comes in the middle of falling asleep or waking counts, also for a statement that waits
 /// for its session.
 #[tokio::test]
@@ -220,7 +296,7 @@ impl Owner for Member {
 /// over a stream between the nodes.
 fn go_on(nodes: Arc<HashMap<String, Arc<Node<Fake>>>>, at: String, io: Io, resume: Resume) -> BoxFuture<'static, ()> {
     Box::pin(async move {
-        if let End::Elsewhere { node, mut io, resume } = nodes[&at].serve(io, resume).await {
+        if let End::Elsewhere { node, mut io, resume } = nodes[&at].serve(io, resume, Link::default()).await {
             let (mut here, mut there) = tokio::io::duplex(1 << 16);
             let nodes = nodes.clone();
             tokio::spawn(async move {
