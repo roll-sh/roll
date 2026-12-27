@@ -27,6 +27,8 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("esperanto|eo", "ĉ|c|ĝ|g|ĥ|h|ĵ|j|ŝ|s|ŭ|u"),
     ("persian", "آ|ا|أ|ء|ؤ|ی|ي|ک|ك|ه|ة|و"),
     ("sinhala", "ක|ඛ|ග|ං|ඃ|අ|ආ|ා|ෙ"),
+    ("ja_0900_as_cs|ja_0900_as_cs_ks", "か|カ|ｶ|が|ガ|き|キ|つ|っ|ツ|ッ|は|ハ|ば|ぱ|パ|あ|ア|ぁ|ー|ゝ|ゞ|ヽ|ヾ|日|本|亜|一|漢"),
+    ("zh_0900_as_cs", "中|文|阿|啊|北|京|重|庆|慶|张|章|一|二|龍|龙|你|好|ā|a"),
 ];
 
 /// Those with the names of before 8.0: utf8mb4_X_ci and utf8mb3_X_ci. The others are X_0900.
@@ -37,7 +39,9 @@ pub fn collations() -> Vec<(String, &'static str)> {
     let mut all = Vec::new();
     for (names, letters) in LANGUAGES {
         for name in names.split('|') {
-            if OLD.split('|').any(|o| o == name) {
+            if name.contains("_0900") {
+                all.push((format!("utf8mb4_{name}"), *letters));
+            } else if OLD.split('|').any(|o| o == name) {
                 all.extend([format!("utf8mb4_{name}_ci"), format!("utf8mb3_{name}_ci")].map(|c| (c, *letters)));
             } else {
                 all.extend([format!("utf8mb4_{name}_0900_ai_ci"), format!("utf8mb4_{name}_0900_as_cs")].map(|c| (c, *letters)));
@@ -75,7 +79,8 @@ fn word(r: &mut Rng, letters: &str) -> String {
     if r.pct(4) {
         w.push(' ');
     }
-    w
+    // (A Japanese text that begins with one of these: MySQL takes the text's last character for the one before.)
+    w.trim_start_matches(['ー', 'ゝ', 'ゞ', 'ヽ', 'ヾ']).to_string()
 }
 
 impl World {

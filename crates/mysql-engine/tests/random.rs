@@ -657,8 +657,8 @@ fn customers_queries_have_what_they_are_for() {
 #[test]
 fn every_language_has_letters() {
     let all = words::collations();
-    // 22 by the old names in two character sets, 28 by the new ones in two strengths.
-    assert_eq!(all.len(), 100, "{all:?}");
+    // 22 by the old names in two character sets, 28 by the new ones in two strengths, two Japanese and a Chinese one.
+    assert_eq!(all.len(), 103, "{all:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

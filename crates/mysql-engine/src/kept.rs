@@ -46,8 +46,12 @@ impl Kept {
     /// Of the statement that the killer ends: a place that is kept for that is kept for this too, and others know that
     /// it goes when the statement does.
     pub(crate) fn of(engine: &crate::engine::Engine, killer: &Killer) -> Kept {
-        let mut k = Kept::new(engine.room.clone());
-        k.place = Some((killer.clone(), engine.held.clone()));
+        Kept::in_place(engine.room.clone(), killer, engine.held.clone())
+    }
+
+    pub(crate) fn in_place(room: Option<Arc<dyn Room>>, killer: &Killer, all: All) -> Kept {
+        let mut k = Kept::new(room);
+        k.place = Some((killer.clone(), all));
         k
     }
 
@@ -154,6 +158,8 @@ fn size(name: &str, v: &Value) -> usize {
 const WITH_PLAN: usize = 3;
 /// A longer text counts itself too: the statement at work has a copy.
 pub const LONG: usize = 64 << 10;
+/// Parsing and binding one of so many bytes takes milliseconds, and hands the thread on.
+pub const LONG_WORK: usize = 32 << 10;
 
 /// Parse the first statement of `sql`, what becomes of it counted in `tree` for as long as the statement
 /// runs.

@@ -22,7 +22,7 @@
 //! that nothing was committed there since it read ([`Ask::relies_on`]; a transaction's rows are
 //! committed before its locks go, so one of the two sees it).
 
-use crate::room::{Counted, Room};
+use crate::room::{Counted, Grow, Room};
 use crate::{LockMode, TableLock};
 use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
@@ -87,6 +87,8 @@ pub enum Answer {
     /// Somebody has it, and waiting wasn't wanted.
     Locked,
     TooMany,
+    /// There's no room for one more in the database's part of the memory.
+    NoMemory(budget::Full),
     /// Another transaction has written this key, which was believed to be free.
     Theirs(Bytes),
     /// Transactions have rows on disk: look there, and ask again.
@@ -235,7 +237,7 @@ impl Locks {
 
     /// Ask for a lock. Not `wait`: answer [`Answer::Locked`] instead of waiting. `spills`: what
     /// [`Locks::spillers`] said when the rows others have on disk were looked at, if they were.
-    pub fn ask(&mut self, tx: TxId, mut ask: Ask, wait: bool, spills: Option<u64>) -> Answer {
+    pub fn ask(&mut self, tx: TxId, mut ask: Ask, wait: bool, spills: Option<u64>, by: Option<&Grow>) -> Answer {
         if self.gone {
             return Answer::Now(Verdict::Gone);
         }
@@ -244,8 +246,11 @@ impl Locks {
                 return Answer::Again;
             }
             // (More than one lock takes.)
-            if self.held >= self.max_held || self.counted.grow(self.room.as_ref(), self.held + 4096).is_err() {
+            if self.held >= self.max_held {
                 return Answer::TooMany;
+            }
+            if let Err(full) = self.counted.grow(self.room.as_ref(), by, self.held + 4096) {
+                return Answer::NoMemory(full);
             }
         }
         if let Ask::Row { free: Some(f), .. } | Ask::Gap { free: f, .. } = &ask

@@ -139,10 +139,10 @@ pub struct Bounds {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum ToWorker {
     /// `fresh`: the connection has a new user, whose counts these are, not the last one's. `most`: the most pages that the database may
-    /// have now, or what it has, if that's more.
-    Execute { statement: Statement, bounds: Bounds, fresh: Option<Counts>, most: u32 },
+    /// have now, or what it has, if that's more. `write`: a write transaction may begin. (One that has goes on.)
+    Execute { statement: Statement, bounds: Bounds, fresh: Option<Counts>, most: u32, write: bool },
     /// Every statement of a text; their rows are left out.
-    Sequence { sql: String, bounds: Bounds, fresh: Option<Counts>, most: u32 },
+    Sequence { sql: String, bounds: Bounds, fresh: Option<Counts>, most: u32, write: bool },
     Describe { sql: String, fresh: Option<Counts> },
     /// The pages asked for follow; none, if the worker handed some over.
     Pages,
@@ -219,6 +219,8 @@ pub struct Counts {
 }
 
 pub(crate) const FULL: &str = "the database may not grow any further: what is there can be read, deleted and dropped";
+
+pub(crate) const NO_WRITES: &str = "this account's databases store too much with their history, so nothing can be written for now: keep a shorter history, delete a database for good, or change the plan";
 
 /// How a request left its connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
