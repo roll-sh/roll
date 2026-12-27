@@ -218,6 +218,35 @@ fn list_bsearch(bi: &BoundInfo, v: &Value) -> (isize, bool) {
     (lo, eq)
 }
 
+/// The strategies of a btree class's operators, in their order.
+const STRATS: [Strat; 5] = [Strat::Lt, Strat::Le, Strat::Eq, Strat::Ge, Strat::Gt];
+
+/// What `def` is among the operators `ops` of a key's class, by strategy (`catalog::partition::class_operators`); None: not one of them,
+/// nor the `<>` that is its `=`'s negator.
+fn class_strategy(ops: &[(u32, u32); 5], def: &crate::sql::func::FuncDef) -> Option<Strat> {
+    let builtin = |name: &str| crate::sql::func::oper_row(name, def).oid;
+    if def.name == "<>" {
+        return (ops[2].0 != 0 && builtin("=") == ops[2].0).then_some(Strat::Invalid);
+    }
+    let own = builtin(def.name);
+    let i = ops.iter().position(|(o, f)| *o != 0 && (*o == own || def.strict && *f != 0 && *f == def.oid))?;
+    Some(STRATS[i])
+}
+
+/// The operator of strategy `s` in a key's class `from` as a strategy of class `to`, over the same key (`PartLevel::classes`: None, the
+/// type's own operators by name); None: not one of its operators.
+fn carried(from: Option<[(u32, u32); 5]>, to: Option<[(u32, u32); 5]>, s: Strat) -> Option<Strat> {
+    let i = STRATS.iter().position(|x| *x == s)?;
+    let named = |oid: u32| crate::sql::func::operator_by_oid(oid).and_then(|o| ["<", "<=", "=", ">=", ">"].iter().position(|n| *n == o.name));
+    let j = match (from, to) {
+        (None, None) => i,
+        (Some(f), Some(t)) => t.iter().position(|o| o.0 != 0 && o.0 == f[i].0)?,
+        (Some(f), None) => named(f[i].0)?,
+        (None, Some(t)) => t.iter().position(|o| named(o.0) == Some(i))?,
+    };
+    Some(STRATS[j])
+}
+
 /// A btree strategy (InvalidStrategy: `<>` on a list key, or a nullness-only step).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Strat {
@@ -640,7 +669,12 @@ impl Gen<'_> {
                     .and_then(|r| r.eq_ops.get(k).cloned().flatten());
                 // (A key by text_pattern_ops or its like: its family's operators, whose order takes no collation.)
                 let pattern = self.l.pattern.get(k).and_then(|p| p.as_ref());
+                let class = self.l.classes.get(k).and_then(|c| c.as_ref()).filter(|_| pattern.is_none());
                 let op = match def.name {
+                    _ if let Some(ops) = class => match class_strategy(ops, def) {
+                        Some(s) => s,
+                        None => return Match::Unmatched,
+                    },
                     "=" if pattern.is_some_and(|c| c.as_ref().is_some_and(|c| !c.exact())) => return Match::Unmatched,
                     "~<~" if pattern.is_some() => Strat::Lt,
                     "~<=~" if pattern.is_some() => Strat::Le,
@@ -1354,8 +1388,9 @@ fn bound_qual(a: &PartLevel, l: &PartLevel) -> Vec<Q> {
             .iter()
             .position(|k| strip(k).same_as(strip(&a.key[j])))
     };
-    let key = |j: usize, strat: Strat, v: &Value| match kmap(j) {
-        Some(k) => Q::Key(k, strat, v.clone()),
+    let of = |l: &PartLevel, k: usize| l.classes.get(k).copied().flatten();
+    let key = |j: usize, strat: Strat, v: &Value| match kmap(j).and_then(|k| Some((k, carried(of(a, j), of(l, k), strat)?))) {
+        Some((k, strat)) => Q::Key(k, strat, v.clone()),
         None => Q::Other,
     };
     let val = |d: &RangeDatum| match d {
