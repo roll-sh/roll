@@ -1001,7 +1001,7 @@ impl Column {
 }
 
 impl Output {
-    fn plain(name: String, e: &Expr) -> Output {
+    pub(crate) fn plain(name: String, e: &Expr) -> Output {
         Output { name, ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None }
     }
 }
