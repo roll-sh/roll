@@ -42331,7 +42331,7 @@ Landing: `plpgsql/mod.rs` is also changed by cand/a374-6 (`cursor_defs`, the int
 - **Equal set-returning calls in a select list** run each for itself where every one is a whole item, volatile or not, and none has a deeper one beside it: PostgreSQL makes one ProjectSet for each depth of calls in calls' arguments, every one but the last with
   each call once, the last one with the list's items as they stand (split_pathtarget_at_srfs, add_sp_item_to_pathtarget). They are one as soon as one is inside an expression or a grouping key. They were always one.
 - **A query without FROM of an EXECUTE** (`INTO`, OPEN .. FOR, FOR .. IN) reads by a snapshot of its own (`routine_command`): it read by that of the statement that called the function, so that two sessions that took a lock and then the next number got the same one.
-- Open: an ordinary volatile call between set-returning ones runs after all of them, in 18.6 in the list's order. `GROUP BY 1, 2` over two equal volatile items has a key for each in 18.6, one here; equal window calls over a STABLE function are one there.
+- Open: an ordinary volatile call between set-returning ones runs after all of them, in 18.6 in the list's order. `GROUP BY 1, 2` over two equal volatile items has a key for each in 18.6, one here; so has `DISTINCT ON (1, 2)`, and `DISTINCT ON (2)` over them returns other rows; equal window calls over a STABLE function are one there.
 - Open, older: PL/pgSQL can't assign to an element of a jsonb variable (`j['k'] := v`: 42804), to an array's slice (`a[1:2] := ..`) or to a field of an element (`p[1].a := ..`).
 Goldens a365_one_snapshot, a365_snapshot_edges; isolation spec roll-plpgsql-snapshots.
 

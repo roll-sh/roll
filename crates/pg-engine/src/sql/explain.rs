@@ -22247,7 +22247,7 @@ pub fn plan_observable(p: &Plan) -> bool {
             _ if es.iter().any(|e| expr(e)) => true,
             Plan::FunctionScan { calls, .. } | Plan::ProjectSet { srfs: calls, .. } if user(calls) => true,
             Plan::PlCall { .. } | Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
-            _ => plan_inputs(p).iter().any(|c| plan(c)),
+            _ => plan_children(p).iter().any(|c| plan(c)),
         }
     }
     plan(p)
@@ -22264,7 +22264,7 @@ pub fn plan_immutable(p: &Plan) -> bool {
             Plan::PlCall { .. } => false,
             _ => true,
         };
-        own && plan_inputs(p).iter().all(|c| sets(c))
+        own && plan_children(p).iter().all(|c| sets(c))
     }
     sets(p) && !plan_volatile_by(p, &|e| !e.is_immutable())
 }
@@ -22290,7 +22290,8 @@ fn plan_volatile_by(p: &Plan, vol: &dyn Fn(&Expr) -> bool) -> bool {
         Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => return true,
         _ => {}
     }
-    plan_inputs(p).iter().any(|c| plan_volatile_by(c, vol))
+    // (A WITH's queries too.)
+    plan_children(p).iter().any(|c| plan_volatile_by(c, vol))
 }
 
 /// A hashed INTERSECT / EXCEPT as the planner arranges it: whether the inputs swap

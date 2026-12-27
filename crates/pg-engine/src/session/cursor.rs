@@ -952,7 +952,7 @@ impl Cursor {
     /// immutable functions and locks nothing), the rows are made some at a time all the same.
     pub fn read_ahead(&mut self) {
         let quiet = |p: &Plan| {
-            !crate::sql::explain::plan_observable(p) && !has_row_marks(p) && crate::sql::explain::plan_immutable(p)
+            !crate::sql::explain::plan_observable(p) && !crate::sql::paths::locks_rows(p) && crate::sql::explain::plan_immutable(p)
         };
         if self.plain && !self.scroll && self.lazy.as_ref().is_some_and(|l| quiet(&l.plan)) {
             self.ahead = 1;

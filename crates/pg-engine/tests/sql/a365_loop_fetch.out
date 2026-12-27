@@ -268,6 +268,53 @@ CONTEXT: PL/pgSQL function txs() line 1 at RAISE
 ERROR 55000: cannot perform transaction commands inside a cursor loop that is not read-only
 CONTEXT: PL/pgSQL function txs() line 1 at COMMIT
 
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> DO $$DECLARE r record; o text; BEGIN FOR r IN WITH z AS MATERIALIZED (SELECT cnt() a, k FROM src) SELECT a FROM z WHERE k < 9 LOOP PERFORM w(1); o := concat_ws(' ', o, r.a); END LOOP; RAISE NOTICE '%', o; END$$
+NOTICE 00000: 0 1 2 3 4 5 6 7
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> DO $$DECLARE r record; c int := 0; BEGIN FOR r IN WITH z AS MATERIALIZED (SELECT nextval('sq') a FROM src) SELECT a FROM z LOOP c := c + 1; EXIT WHEN c = 3; END LOOP; RAISE NOTICE '%', currval('sq'); END$$
+NOTICE 00000: 3
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE r record; o text; BEGIN FOR r IN WITH RECURSIVE z AS (SELECT 1 k, cnt() a UNION ALL SELECT k + 1, cnt() FROM z WHERE k < 8) SELECT a FROM z LOOP PERFORM w(1); o := concat_ws(' ', o, r.a); END LOOP; RAISE NOTICE '%', o; END$$
+NOTICE 00000: 0 1 2 3 4 5 6 7
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> DO $$DECLARE r record; o text; BEGIN PERFORM set_config('x.y', '0', false); FOR r IN WITH z AS MATERIALIZED (SELECT current_setting('x.y') a FROM src) SELECT a FROM z LIMIT 6 LOOP PERFORM set_config('x.y', length(coalesce(o, ''))::text, false); o := concat_ws(' ', o, r.a); END LOOP; RAISE NOTICE '%', o; END$$
+NOTICE 00000: 0 0 1 3 5 7
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE o text; BEGIN o := (WITH z AS (SELECT w(1) a) SELECT a FROM z) || ',' || (SELECT count(*) FROM t); RAISE NOTICE '%', o; o := (WITH z AS MATERIALIZED (SELECT w(1) a) SELECT a FROM z) || ',' || (SELECT count(*) FROM t); RAISE NOTICE '%', o; END$$
+NOTICE 00000: 1,0
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 1,1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> DO $$DECLARE o text; BEGIN o := (WITH RECURSIVE z AS (SELECT w(1) a UNION ALL SELECT a + 1 FROM z WHERE a < 2) SELECT max(a) FROM z) || ',' || (SELECT count(*) FROM t); RAISE NOTICE '%', o; END$$
+NOTICE 00000: 2,0
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
 > SET client_min_messages = error
 -- SET
 
