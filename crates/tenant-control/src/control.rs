@@ -101,6 +101,7 @@ pub struct Control {
     paid_by: OnceLock<PaidBy>,
     allowances: OnceLock<Allowances>,
     pub(crate) payers: OnceLock<Payers>,
+    pub(crate) cuts: std::sync::atomic::AtomicBool,
     pub(crate) charges: OnceLock<(Prices, Charge)>,
     /// Whether an account's databases may grow, and until when that is good to know.
     grows: Mutex<HashMap<String, (bool, Instant)>>,
@@ -127,7 +128,7 @@ impl Control {
             }));
             Self {
                 catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(),
-                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), charges: OnceLock::new(), grows: Mutex::default(),
+                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: crate::history::CUTS.into(), charges: OnceLock::new(), grows: Mutex::default(),
             }
         })
     }

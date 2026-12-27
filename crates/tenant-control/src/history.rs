@@ -9,6 +9,10 @@ use crate::{Catalog, Control, DAY_MS, Result};
 use code_sql::params;
 use std::time::Duration;
 
+/// **Off.** What is cut is gone for good, so it isn't switched on before a review has read it again. Until then nobody's
+/// history gets shorter by this: at the bound only new databases and branches are refused.
+pub(crate) const CUTS: bool = false;
+
 /// How far back an account's databases go at most, one after the other until it fits. (At first what was asked for.)
 const HOUR_MS: i64 = 3_600_000;
 const REACH: [i64; 10] = [14 * DAY_MS, 7 * DAY_MS, 5 * DAY_MS, 3 * DAY_MS, 2 * DAY_MS, DAY_MS, 12 * HOUR_MS, 4 * HOUR_MS, HOUR_MS, 0];
@@ -74,6 +78,12 @@ impl Catalog {
 }
 
 impl Control {
+    /// Whether history is cut at all: for tests, as it's [off](CUTS).
+    #[doc(hidden)]
+    pub fn cut_history(&self, yes: bool) {
+        self.cuts.store(yes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// For each account at the bound: how far back its databases go from now on. The space is free after the next collection of
     /// garbage, which is asked for.
     pub(crate) async fn shorten(&self) -> Result<()> {
@@ -86,7 +96,9 @@ impl Control {
     }
 
     async fn shorten_of(&self, account: &str) -> Result<()> {
-        let bound = self.allowance(For::Account(account))?.and_then(|a| a.limits).map(|l| l.all_bytes());
+        // (Switched off, history only ever gets longer again.)
+        let cuts = self.cuts.load(std::sync::atomic::Ordering::Relaxed);
+        let bound = self.allowance(For::Account(account))?.and_then(|a| a.limits).map(|l| l.all_bytes()).filter(|_| cuts);
         let all = self.catalog.of_account(account)?;
         // What each stores for each reach, by its manifest.
         let mut stored = [all.iter().map(|d| d.kept).sum::<i64>(); REACH.len() + 1];

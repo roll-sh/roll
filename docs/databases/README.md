@@ -574,13 +574,12 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - **Stored** is their data as it is now, so deleting data helps at once too. Neither their history counts, which is
   there for days whatever is deleted, nor what a branch shares with where it came from. It is known when a database
   closes; while it is open, what it has grown by since then counts.
-- **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past
-  that **history gets shorter from its old end**, for all of the account's databases alike: 14 days, 7, 5, 3, 2, 1, then
-  hours, the first with which it fits (`crates/tenant-control/src/history.rs`). Nothing is refused for it, and it gets
-  longer again when there is room. Housekeeping does it, every hour; the space is free after a collection of garbage. The
-  database says `history_ms`, and its page how far back it goes now and why.
-- What is in the trash stays for all of its days. Where it alone is past that bound, new databases and branches are
-  refused until some of it is over, and nothing else.
+- **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past that
+  **new databases and branches are refused** until some of it is over, and nothing else: no write, no restore. What is in
+  the trash stays for all of its days, and history for as long as it was set to.
+- **Not switched on: a shorter history at that bound** (`crates/tenant-control/src/history.rs`, `CUTS`). It would let go of
+  the oldest history of an account that stores too much. What is cut is gone for good, so it stays off until it was
+  reviewed again.
 - SQLite keeps the pages of what was deleted for what comes next, and is as large as before: the same database goes on
   in them. `VACUUM` gives them back to the account's others.
 - Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which

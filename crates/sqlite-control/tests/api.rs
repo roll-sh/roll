@@ -626,6 +626,12 @@ async fn an_account_with_too_much_history_has_less_of_it() {
     assert!(held().all_bytes > 1_200_000 && held().stored_bytes < 400_000, "{:?}", held());
     let history = async || n.ok("GET", &one, Value::Null).await["history_ms"].clone();
     assert_eq!(history().await, Value::Null);
+    // (Off, until it's switched on.)
+    c.housekeeping().await.unwrap();
+    assert_eq!(history().await, Value::Null);
+    let (status, no) = n.call("POST", "/v1/sqlite/databases", json!({ "name": "b" })).await;
+    assert_eq!((status, &no["code"]), (StatusCode::CONFLICT, &json!("limit_reached")), "{no}");
+    c.cut_history(true);
     // (All of it is younger than the shortest history there is.)
     c.housekeeping().await.unwrap();
     assert_eq!(history().await, 0);
