@@ -485,10 +485,11 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
 ### When storage is away in a cluster
 
 The catalog and the leases are another system and go on. Tried on 2026-12-27, for both products: in one process with three nodes
-(`tests/outage.rs` of sqlite-control and mysql-control: refused at once, 6 to 60 s), and three rolld on one machine whose S3
-answered 503 for a minute and then took requests and stayed silent for another.
+(`tests/outage.rs` of sqlite-control and mysql-control: refused at once, 6 to 60 s, the first writes landing without an answer), and
+three rolld on one machine, whose S3 answered 503 for 45 to 60 s, took requests and stayed silent for as long, and did what it was
+asked without ever saying so (10 times) for as long again.
 
-- **What is open is read from memory as before**: over 500 reads of each product in each of the two minutes, and MySQL's client
+- **What is open is read from memory as before**: 400 to 540 reads of each product in each of these times, and MySQL's client
   logged in anew 100 times. A read that needs storage waits, 30 s at most, and is then `uncertain`.
 - **A write waits, and then nobody knows**: 30 s in roll sqlite and 40 s in roll mysql's console, then `uncertain`
   (error 1053 on a connection, once the log's `answer` is over, 60 s). No commit that was confirmed was lost, and none that was said not to be done was there.

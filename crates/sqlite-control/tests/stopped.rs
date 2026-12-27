@@ -169,8 +169,10 @@ async fn an_account_past_its_bound_is_mailed_once_in_seven_days() {
     };
     use_it("SELECT 1").await;
     assert_eq!(hour().await, 0, "it has room");
+    // (Closed after each: what is only in the log yet counts from its next state on.)
     while w.held().all_bytes < 800_000 {
         use_it(REWRITE).await;
+        w.close().await;
     }
     use_it("SELECT 1").await;
     assert_eq!(hour().await, 0, "it couldn't be sent");
