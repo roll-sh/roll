@@ -174,7 +174,8 @@ Users of the API are safe from that.
 - A record whose verifier is none, or that is locked, is a wrong password. `require_tls` on a plain
   connection too. `max_connections` is for that account on one node (1226), 0 for no limit of its own. A
   connection whose database moves takes its place along: it isn't refused in the middle of its work.
-- `Catalog::payer` is asked once the password was right: a wrong one costs one look at the logins.
+- `Catalog::payer` is asked once the password was right, when a session wakes, and every 30 s while a database is in
+  use without a break. A wrong password costs one look at the logins.
 - Carry `host` and `id` (`Start`, `Resume`) to `Access::Account`, for users of the API with
   `host: "%"` and `id: created_ms`. `Access::Full` and `ReadOnly` are only for roll's own requests.
 - `Options::directory` is the control plane's, made for that database.

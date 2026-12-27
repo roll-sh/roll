@@ -80,13 +80,25 @@ impl mysql_server::Engine for Stored {
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Open> {
         let tenant = self.catalog.live(id)?.tenant;
         let directory = Arc::new(users::Logins { users: self.users.clone(), db: id.to_string() });
-        let served = Served::open(self.store.clone(), self.work.clone(), tenant, connections, directory).await?;
+        let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections, directory).await?;
         let (usage, of) = (self.usage.clone(), id.to_string());
         served.0.meter(move |u| {
             usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
         });
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
-        Ok(Open { served, id: id.to_string(), usage: self.usage.clone() })
+        Ok(Open { served, id: id.to_string(), tenant, usage: self.usage.clone() })
+    }
+
+    async fn is_current(&self, id: &str, db: &Open) -> bool {
+        match self.catalog.live(id) {
+            Ok(d) => d.tenant == db.tenant,
+            Err(Error::NotFound(_) | Error::Conflict { .. }) => false,
+            // Nobody knows: what is open goes on.
+            Err(e) => {
+                tracing::warn!(id, error = %e, "whether an open database is the catalog's couldn't be read");
+                true
+            }
+        }
     }
 }
 
@@ -94,6 +106,8 @@ impl mysql_server::Engine for Stored {
 pub struct Open {
     served: Served,
     id: String,
+    /// Where its data was when it was opened.
+    tenant: String,
     usage: Arc<Usage>,
 }
 

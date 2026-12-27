@@ -92,6 +92,10 @@ impl Engine for Fake {
         self.0.opened.fetch_add(1, Ordering::SeqCst);
         Ok(FakeDb { counts: self.0.clone(), connections })
     }
+
+    async fn is_current(&self, _: &str, _: &FakeDb) -> bool {
+        true
+    }
 }
 
 impl FakeDb {

@@ -1,0 +1,79 @@
+>>> d54f90ee s1 CREATE TABLE t (id INT PRIMARY KEY, i INT, d DECIMAL(5,2), f DOUBLE)
+  ok 0
+>>> 70766256 s1 INSERT INTO t VALUES (1, 300, 2.25, 1.5), (2, 2, 1.5, 2.5), (3, 3, 1, 2.5)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c799df64 s1 SELECT IF(1, id / 3, 'x') FROM t ORDER BY id
+# IF(1, id / 3, 'x') var_string(64,31) charset 255
+  = IF(1, id / 3, 'x')
+  0.3333
+  0.6667
+  1.0000
+  rows 3
+>>> 02c59136 s1 SELECT IF(1, id / 3, 'x') + 0, IF(1, id / 3, 'x') * 2, 1 - IF(1, id / 3, 'x'), -IF(1, id / 3, 'x') F
+# IF(1, id / 3, 'x') + 0 double(23,31) charset 63 binary
+# IF(1, id / 3, 'x') * 2 double(23,31) charset 63 binary
+# 1 - IF(1, id / 3, 'x') double(23,31) charset 63 binary
+# -IF(1, id / 3, 'x') double(23,31) charset 63 binary
+  = IF(1, id / 3, 'x') + 0 | IF(1, id / 3, 'x') * 2 | 1 - IF(1, id / 3, 'x') | -IF(1, id / 3, 'x')
+  0.333333333 | 0.666666666 | 0.666666667 | -0.333333333
+  0.666666666 | 1.333333332 | 0.333333334 | -0.666666666
+  1 | 2 | 0 | -1
+  rows 3
+>>> b949fbda s1 SELECT CASE WHEN id < 3 THEN id / 3 ELSE '7x' END + 0 FROM t ORDER BY id
+# CASE WHEN id < 3 THEN id / 3 ELSE '7x' END + 0 double(23,31) charset 63 binary
+  = CASE WHEN id < 3 THEN id / 3 ELSE '7x' END + 0
+  0.333333333
+  0.666666666
+  7
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: '7x'
+>>> 9a6664a3 s1 SELECT ROUND(IF(1, id / 3, 'x'), 6), ABS(IF(1, id / 3, 'x')), IF(1, IF(1, id / 3, 'x'), 'y') + 0 FRO
+# ROUND(IF(1, id / 3, 'x'), 6) double(23,31) charset 63 binary
+# ABS(IF(1, id / 3, 'x')) double(23,31) charset 63 binary
+# IF(1, IF(1, id / 3, 'x'), 'y') + 0 double(23,31) charset 63 binary
+  = ROUND(IF(1, id / 3, 'x'), 6) | ABS(IF(1, id / 3, 'x')) | IF(1, IF(1, id / 3, 'x'), 'y') + 0
+  0.333333 | 0.333333333 | 0.333333333
+  0.666667 | 0.666666666 | 0.666666666
+  1 | 1 | 1
+  rows 3
+>>> 35b81a84 s1 SELECT IF(1, i, 'x') + 0, IF(1, d, 'x') + 0, IF(1, f, 'x') + 0, IF(id > 1, d, '2.5') + 1 FROM t ORDE
+# IF(1, i, 'x') + 0 double(23,31) charset 63 binary
+# IF(1, d, 'x') + 0 double(23,31) charset 63 binary
+# IF(1, f, 'x') + 0 double(23,31) charset 63 binary
+# IF(id > 1, d, '2.5') + 1 double(23,31) charset 63 binary
+  = IF(1, i, 'x') + 0 | IF(1, d, 'x') + 0 | IF(1, f, 'x') + 0 | IF(id > 1, d, '2.5') + 1
+  300 | 2.25 | 1.5 | 3.5
+  2 | 1.5 | 2.5 | 2.5
+  3 | 1 | 2.5 | 2
+  rows 3
+>>> 98c9b737 s1 SELECT SUM(IF(1, id / 3, 'x')), AVG(IF(id < 3, d, '')) FROM t
+# SUM(IF(1, id / 3, 'x')) double(23,31) charset 63 binary
+# AVG(IF(id < 3, d, '')) double(23,31) charset 63 binary
+  = SUM(IF(1, id / 3, 'x')) | AVG(IF(id < 3, d, ''))
+  1.999999999 | 1.25
+  rows 1
+>>> c0502639 s1 SELECT IFNULL(id / 3, 'x') + 0, COALESCE(id / 3, 'x') + 0 FROM t ORDER BY id
+# IFNULL(id / 3, 'x') + 0 double(23,31) charset 63 not_null binary
+# COALESCE(id / 3, 'x') + 0 double(23,31) charset 63 not_null binary
+  = IFNULL(id / 3, 'x') + 0 | COALESCE(id / 3, 'x') + 0
+  0.3333 | 0.3333
+  0.6667 | 0.6667
+  1 | 1
+  rows 3
+>>> 781257d5 s1 SELECT IF(id = 1, 'x', 'y') + 0 FROM t ORDER BY id
+# IF(id = 1, 'x', 'y') + 0 double(23,31) charset 63 not_null binary
+  = IF(id = 1, 'x', 'y') + 0
+  0
+  0
+  0
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+>>> d45e010b s1 SELECT @@max_allowed_packet > 0, @@sql_auto_is_null, @@warning_count
+# @@max_allowed_packet > 0 longlong(1) charset 63 binary
+# @@sql_auto_is_null longlong(1) charset 63 binary
+# @@warning_count longlong(21) charset 63 unsigned binary
+  = @@max_allowed_packet > 0 | @@sql_auto_is_null | @@warning_count
+  1 | 0 | 3
+  rows 1

@@ -40,6 +40,10 @@ impl engine::Engine for Mysql {
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Served> {
         Served::open(self.store.clone(), self.work.clone(), format!("mysql/{id}"), connections, (self.directory)(id)).await
     }
+
+    async fn is_current(&self, _: &str, _: &Served) -> bool {
+        true
+    }
 }
 
 impl Served {

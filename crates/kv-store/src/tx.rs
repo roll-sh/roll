@@ -784,9 +784,6 @@ impl Tx {
                 counters.swap_remove(i);
             }
         }
-        if !counters.is_empty() {
-            db.forget_counters(&counters);
-        }
         let (rows, drops) = {
             let mut st = tx.state.lock();
             let rows = st.writes.runs.is_empty().then(|| st.writes.take_rows());
@@ -806,7 +803,7 @@ impl Tx {
                 };
                 let bytes = tx.state.lock().writes.disk_bytes() as usize;
                 let tables = tx.db.write_unversioned(heads, bytes, &drops).await?;
-                let lsn = tx.db.commit_tables(tables, ranges).await?;
+                let lsn = tx.db.commit_tables(tables, ranges, &counters).await?;
                 drop((call, me));
                 tx.db.stored(lsn).await?;
                 tx.db.count(Used { commits: 1, ..Used::default() });
@@ -820,7 +817,7 @@ impl Tx {
             // Its encoding goes before the wait for storage.
             let commit = Commit { rows, drops: ranges, tables: Vec::new() };
             let body = commit.encode()?;
-            db.append(&body, commit.rows, commit.drops)?
+            db.append(&body, commit.rows, commit.drops, &counters)?
         };
         // The log has them in memory until they are stored.
         let _counted = std::mem::take(&mut tx.state.lock().counted);

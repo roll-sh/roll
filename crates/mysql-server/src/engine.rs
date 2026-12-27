@@ -41,6 +41,10 @@ pub trait Engine: Send + Sync + 'static {
     /// Load the database `id`. `connections` are those of it this node serves: whose sessions sleep,
     /// the engine can't know otherwise.
     fn open(&self, id: &str, connections: Arc<Connections>) -> impl Future<Output = anyhow::Result<Self::Database>> + Send;
+
+    /// Whether `db` still is the database `id`. A restore puts other data in its place, or it is deleted, and
+    /// a node that only reads what it has open isn't told.
+    fn is_current(&self, id: &str, db: &Self::Database) -> impl Future<Output = bool> + Send;
 }
 
 /// A loaded database.
