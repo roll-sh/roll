@@ -10,7 +10,8 @@ import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
 import { dropInboxItem } from "@/lib/bots-inbox";
 import { afterManage, afterPlaced, putTeamAnswer } from "@/lib/bots-team";
-import { isPlatformAsk, PlatformWords, useMayAnswer, WaitsFor } from "./platform-card";
+import { DecideThere, isPlatformAsk, OpenRequest, PlatformWords, useMayAnswer, WaitsFor } from "./platform-card";
+import { optionsOf } from "@/lib/bot-platform";
 
 /**
  * A bot's request answered in place, the one way everywhere it shows (Needs you, the session, the
@@ -25,7 +26,7 @@ export function answerError(e: unknown): string {
   if (e instanceof ApiError) {
     const code = (e.body as { code?: string } | null)?.code;
     // The server's own words say what to do: answer again once the home is back, or that it's gone.
-    if (code === "home_offline" || code === "not_sent" || code === "home_gone" || code === "bad_option") return e.message;
+    if (code === "home_offline" || code === "not_sent" || code === "home_gone" || code === "bad_option" || code === "see_it_in_roll") return e.message;
     if (code === "answered") return "Someone answered it already.";
     if (e.status === 410) return "It expired before it was answered.";
     if (e.status === 404) return "It isn't yours to answer any more.";
@@ -230,10 +231,11 @@ export function RequestChoices({ answering: x, keys = false, after, size = "card
   };
   // A profile secret is saved from its own field, never by a bare "Save".
   // A connection is answered by signing in on its own card, never by a bare "Connected".
-  const go = r.options.map((o, i) => [o, i] as const).filter(([o]) => (!approval || !DENIALS.has(o.id)) && !(r.profile_secret && o.id === "saved") && !(r.profile_connect && o.id === "connected"));
+  const go = optionsOf(r).map((o, i) => [o, i] as const).filter(([o]) => (!approval || !DENIALS.has(o.id)) && !(r.profile_secret && o.id === "saved") && !(r.profile_connect && o.id === "connected"));
   const no = approval ? r.options.map((o, i) => [o, i] as const).filter(([o]) => DENIALS.has(o.id)) : [];
   return (
     <div className="flex flex-wrap items-center gap-2">
+      {isPlatformAsk(r) && <OpenRequest request={r} className={`inline-flex ${h} items-center rounded-lg text-[12.5px] font-medium transition outline-none focus-visible:ring-2 focus-visible:ring-accent/70 max-sm:min-h-9`} />}
       {go.map(([o, i]) => button(o, i))}
       {no.length > 0 && (
         <span role="group" aria-label="Deny" className="flex flex-wrap items-center gap-2 sm:ml-2 sm:border-l sm:border-line sm:pl-4">
@@ -259,6 +261,7 @@ export function RequestWordsBox({ answering: x, handle, className = "" }: { answ
     return x.error ? (
       <p role="alert" className="mt-2 text-[12px] text-danger">
         {x.error}
+        {r.platform && <DecideThere approval={r.platform.approval} code={x.errorCode} />}
       </p>
     ) : null;
   return (

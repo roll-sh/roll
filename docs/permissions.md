@@ -1855,6 +1855,7 @@ type Approval = {
   product: Product; action: Action; resource: string | null;
   method: string; route: string; path: string;
   query?: string;        // the request's query string (without ?), bound to the approval as the path is; the card shows it
+  carries?: { says: string; value?: string }[]; // the headers that change what it does, bound to it too (below)
   summary: string;       // "DELETE /v1/projects/{id}: drop Postgres project acme-db"
   args: Json;            // the body, secrets redacted
   tool?: string;         // the MCP tool that made the call
@@ -1869,7 +1870,16 @@ type Approval = {
 ```
 
 - An approval is bound to the method, path and body, to what the request is about, and to the
-  headers that change it (`X-Roll-Account`, `X-Roll-Project`, `X-Roll-User`, `X-Roll-Agent`).
+  headers that change it (`X-Roll-Account`, `X-Roll-Project`, `X-Roll-User`, `X-Roll-Agent`, a
+  deploy's `X-Roll-Override`, and every other one it tells).
+- It tells those headers (`carries`, and the `summary`): in words where roll has them ("in the
+  storage account media", also when that's the default one and the request names it; "goes past the
+  deploy freeze and the environment's approvals"), else as `sent with <header>` and its value, a
+  secret as `[redacted]`. Only headers that can't change what a call does are left out, by name
+  (`crates/roll-access/src/carries.rs`: what clients, proxies and roll's nodes add, tracing, and
+  `Idempotency-Key`, except as an event's id), so a retry never needs a new yes for one of those. A
+  client that sends another one with a new value at each try is asked again. A chat card shows no value: such a request is approved on the approvals page
+  or in the terminal.
 - The request waits up to 55 seconds for a decision. Approved, it runs exactly as sent and its answer
   is the request's answer. Denied, it gets `403 {"code": "denied"}`.
 - Still pending after the wait, it gets `403 {"code": "approval_pending", "approval": "apr_…",
@@ -2318,8 +2328,8 @@ Approvals can also go to a Slack or Discord channel, through roll code's chat op
 - **Approve is on a card only when the card shows all that decides it**: who asks, to do what, to
   which thing, where, what the request sends, and for a guard's ask why it asks and what a yes lets
   through after it. A title that's too long is shortened (its start and its end stay) and said whole
-  below it. What the card can't show, or doesn't (a value kept as its length, a query string,
-  more than fits), leaves only Deny and the approvals page's link. Whatever the card showed when it was
+  below it. What the card can't show, or doesn't (a value kept as its length, a query string, a
+  header's value, more than fits), leaves only Deny and the approvals page's link. Whatever the card showed when it was
   posted, a press for such a request is refused with the link (`roll_access::partial`).
 - A press arrives like every chat action (verified, recorded once by its id, handled by a worker;
   `code-control/src/chatops/access.rs`). roll-access decides it only when it came from the install
@@ -2374,12 +2384,13 @@ type AuditEvent = {
 
 - **How it ended** (`outcome`): roll's own short code, when the HTTP status isn't the whole answer. A
   tool of an upstream MCP server that answered an error is `status: 200` and `outcome:
-  "tool_error"`. Never the upstream's own code or its text. Left out when the status says it all and on
+  "tool_error"`, and a call the gateway refused says roll's code for why (`upstream_rate_limited`,
+  `hook_denied`, …). Never the upstream's own code or its text. Left out when the status says it all and on
   rows from before it. It's the CSV export's last column. It's under the row's hash, so every server
   has to know it before one writes it: a server from before it hands such a row out without it but
   with its hash, and that copy (a sink's, an export's) never verifies, though the log itself does.
-  That's why the release that adds the column writes none. Going back to a release from before the
-  column once rows have one does the same.
+  That's why the release that added the column wrote none: run that one on every server, read regions
+  too, before this one. Going back to a release from before the column does the same.
 - **Which rule decided** (`rule`, as GCP's Policy Troubleshooter and AWS's policy simulator name
   the statement that matched): a request's `allow` or `ask` names the rule that gave it, so
   "why could this token do that?" has an answer and a token is tightened knowing which rule
@@ -3432,8 +3443,22 @@ whose rules name a resource; this one is what the evaluator decides.
   its rules with that effect), `role` for people, `expires_at` and `last_used_at`. Lines are by
   `id`; `limit` (100, at most 500) and `after` (the `next` the page before gave) page them.
 - **Who may ask.** It names every principal that can, so it's `admin` on the access product, as
-  roll secrets' own reach is; a person who isn't an admin (or their token) gets only their own
-  lines: their session, their tokens.
+  roll secrets' own reach is. `seen` says how much of it an answer is:
+  - `everyone`: the operator and roll's admins.
+  - `project`: a person who is an admin or owner of a project the resource is in, on a member
+    product. Beside their own lines, the people who reach it through that project's roles and
+    their tokens and connections, and the grants that are the project's own (every rule names only
+    the project or this resource, whoever made them). Each says whose it is, `allow` or `ask`, when
+    it ends and when it was last used, anywhere. A token's name and rules can be about its
+    person's other projects, so they're there only for the project's own. The others are
+    `private: true` and say the `role` their person has here instead (an agent at work on the
+    project's own rules keeps the rule, not its name). A token of theirs sees this only where it
+    has `admin` on the resource itself.
+  - `own`: anyone else, their session and their tokens.
+
+  In a `project` answer `outside: true` says that somebody reaches it some other way (another
+  project it's in, a token for more than this project), never who or how many. roll's operators
+  always can and aren't listed there.
 - **What it costs.** One read of the unexpired grants and one pass over them, the policy read
   once, and per person in the resource's projects one read of their memberships, their session
   built once: O(grants + rules + members). With 30,000 grants (10,000 live tokens, the store's
@@ -4124,7 +4149,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `POST /v1/access/simulate` | access admin | `{token, rules}`, `{policy: {never?, agents_ask?, flow_guard?, unusual?}, replace?}` (lists added to the policy's unless `replace`) or `{upstream: {id, tool, action?, constraints?}}`, with `days?` (1-90, 7) and `max?` (1-20,000, 5,000) → `{days, since, rows: [{audit_id, at, grant, user?, route, product, resource, action, was, would_be, rule_was, rule_would_be}], totals: {replayed, changed, gained, lost, may, skipped}, capped, lists?}`: the last days' requests replayed against a proposed change; read-only, no values ("What would change") |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
 | `GET /v1/access/checkup` | access read | the live tokens that need attention: `{computed_at, tokens: [{grant, findings: [{kind, why, fix}]}], reseal?, policy?}`, `computed_at` the oldest check behind the stored `narrower` findings (`null` when none of the caller's tokens has been checked yet) ("Stored findings"); `reseal` (`{key, resealed: "all" \| n, unopened, finished_at}` or `null`) only to whoever sees every token ("Key rotation"), and so `policy` (`[{list: "never" \| "agents_ask" \| "approval_rules", index, why}]`: the policy's entries that match nothing, or a guardrail that holds more than it says) |
-| `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
+| `GET /v1/access/reach` | access admin (a person: their own lines, and their project's when they're an admin of it) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, private?, expires_at?, last_used_at?}], total, next, seen, outside?, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
 | `GET /v1/access/tokens/{id}/networks` | access read | the networks it's been used from: `[{network, first_at, last_at}]`, newest first ("New networks") |
 | `GET /v1/access/tokens/{id}/tools` | access read | what an agent connected with it is offered over MCP: `{tools: [{name, title, product, read_only, destructive}], prompts, context_tokens}` (served by roll-mcp, which reads the token as the caller first); the token page shows it |
 | `GET /v1/access/tokens/{id}/tighten` | access read | `?days=` (1-90, 30): `{since, days, used: [{product, action, resource, count, last_at}], rules, narrower}`: its rules narrowed to what it used ("Tighten to what it used") |

@@ -16,6 +16,7 @@ pub mod audit_chain;
 mod bootstrap;
 mod iam_actions;
 pub mod can;
+pub mod carries;
 pub mod catalog;
 pub mod checkup;
 pub mod constraints;
@@ -794,11 +795,15 @@ pub fn mail_name(name: &str) -> String {
 }
 
 /// An approval as it leaves roll (a chat card): its route's body fields that can hold a value
-/// (`catalog::Row::redacts_body`) only as their length, no query string's words, and its route for a
-/// path that holds more than names. The dashboard reads it whole.
+/// (`catalog::Row::redacts_body`) only as their length, no query string's words, nor a header's value
+/// ([`carries::Carried`]), and its route for a path that holds more than names. The dashboard reads it
+/// whole.
 pub fn outward(mut a: store::Approval) -> store::Approval {
     redact::outward(&a.method, &a.route, &a.path, &mut a.args);
     a.query = a.query.map(|_| "…".into());
+    for c in &mut a.carries {
+        c.value = c.value.take().map(|_| "…".into());
+    }
     if !redact::path_of_names(&a.path) {
         a.path = a.route.clone();
     }
@@ -806,24 +811,24 @@ pub fn outward(mut a: store::Approval) -> store::Approval {
 }
 
 /// Whether an approval as it leaves roll ([`outward`]) shows less than the request does: a length,
-/// something cut, a query, characters that hide, or more than a card holds. Such a card has no
-/// yes on it, only the approvals page's link, and a press of one is refused
+/// something cut, a query, a header's value, characters that hide, or more than a card holds. Such a
+/// card has no yes on it, only the approvals page's link, and a press of one is refused
 /// ([`Access::decide_from_chat`]).
 pub fn partial(a: &store::Approval) -> bool {
     let (title, all, why) = (card_title(a), says_all(a), because(a));
-    let said = [&title, &all, &a.grant_name, &a.path].into_iter().chain(&why).chain(&a.resource).chain(&a.environment).chain(&a.scope_path).chain(&a.scope_index).chain(&a.scope_key).chain(&a.tool);
+    let said = [&title, &all, &a.grant_name, &a.path].into_iter().chain(&why).chain(&a.resource).chain(&a.environment).chain(&a.scope_path).chain(&a.scope_index).chain(&a.scope_key).chain(&a.tool).chain(a.carries.iter().map(|c| &c.says));
     let said = said.map(String::as_str).collect::<Vec<_>>();
-    redact::is_partial(&a.args) || a.query.is_some() || a.path.contains('{') || !redact::fits_a_card(&a.args, &said) || said.iter().any(|s| one_line(s) != **s) || hides(&a.args.to_string())
+    redact::is_partial(&a.args) || a.query.is_some() || a.carries.iter().any(|c| c.value.is_some()) || a.path.contains('{') || !redact::fits_a_card(&a.args, &said) || said.iter().any(|s| one_line(s) != **s) || hides(&a.args.to_string()) || a.args.to_string().contains(char::is_control)
 }
 
 /// An approval's card in one line: who asks to do what, to which thing, where. One yes for several
-/// actions names each, as the page does.
+/// actions names each, as the page does, and what the request carries is said with it.
 pub fn card_title(a: &store::Approval) -> String {
     let what = a.resource.as_deref().map_or_else(|| a.product.clone(), |r| format!("{} {r}", a.product));
     let at = a.environment.as_deref().map(|e| format!(" in {e}")).unwrap_or_default();
     let parts = a.parts();
     let more: String = parts.iter().skip(1).map(|p| format!(", and {} {}{}{}", p.action, p.product, p.resource.map(|r| format!(" {r}")).unwrap_or_default(), p.environment.map(|e| format!(" in {e}")).unwrap_or_default())).collect();
-    one_line(&format!("{} wants to {} {what}{at}{more}", a.grant_name, a.action))
+    one_line(&format!("{} wants to {} {what}{at}{more}{}", a.grant_name, a.action, carries::in_words(&a.carries)))
 }
 
 /// An approval's whole sentence: every resource or environment when none is named, a folder or a
@@ -844,7 +849,7 @@ pub fn because(a: &store::Approval) -> Option<String> {
 /// Whether `s` holds characters that hide, turn around the text beside them, or break a line where
 /// none is seen.
 fn hides(s: &str) -> bool {
-    s.contains(|c: char| matches!(c, '\u{0085}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{e0000}'..='\u{e0fff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+    s.contains(|c: char| matches!(c, '\u{0085}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{2800}' | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{e0000}'..='\u{e0fff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
 }
 
 /// Text on one line, without what hides: a name a request made up can't write a line of its own
@@ -1377,14 +1382,21 @@ impl Access {
     /// [`roll_auth::AgentCall`] on it), so the policy's agent rules (`agents_ask`, an agents-only
     /// `never`) hold this too, as they would the agent calling the route itself. The call itself
     /// still goes through the gate. Decided by [`Access::decide_as_gate`] (as `/check` and the
-    /// simulator decide); never cached.
+    /// simulator decide); never cached. What couldn't be decided is a no here
+    /// ([`Access::try_acting_may`] tells the two apart).
     pub async fn acting_may(self: &Arc<Self>, acting: &str, agent: bool, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
+        self.try_acting_may(acting, agent, method, path, body).await.unwrap_or(false)
+    }
+
+    /// [`Access::acting_may`], for whoever would keep a no. `Err`: it couldn't be decided now (a
+    /// lookup failed), which is no refusal.
+    pub async fn try_acting_may(self: &Arc<Self>, acting: &str, agent: bool, method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<bool> {
         // As the gate decides it (`decide_as_gate`): a person's session as it is now, or a stored
         // grant with its standing, lineage, temporary rules and the policy's guardrails.
         let subject = if acting.starts_with("usr_") { decide::Subject::Session(acting.to_string()) } else { decide::Subject::Grant(acting.to_string()) };
         let headers = axum::http::HeaderMap::new();
         let req = decide::GateRequest { method, path, headers: &headers, body, raw: None, agent };
-        matches!(self.decide_as_gate(subject, req, code_sql::now_ms()).await, Ok(d) if d.outcome == roll_auth::scope::Outcome::Allow)
+        Ok(self.decide_as_gate(subject, req, code_sql::now_ms()).await?.outcome == roll_auth::scope::Outcome::Allow)
     }
 
     /// Whether `acting` (as in [`Access::acting_may`]) would still be let in on `GET path` from

@@ -15,7 +15,7 @@
 use crate::token::Tok;
 
 /// Anything tokens can be pulled from.
-pub(crate) trait TokenStream {
+pub(crate) trait TokenStream: Send {
     /// Produces the next token into `t`; false at the end of the stream.
     fn next(&mut self, t: &mut Tok) -> bool;
     /// `TokenStream.end()`: `t` receives the final offset and trailing position increment.
@@ -143,6 +143,9 @@ impl TokenStream for Source<'_> {
     }
 }
 
+/// How often a chain looks at the stack it has used, in filters.
+const LOOK_EVERY: usize = 64;
+
 /// Filters `0..n` over a source, as one stream.
 pub(crate) struct Upstream<'a> {
     pub filters: &'a mut [Box<dyn Filter>],
@@ -154,26 +157,34 @@ impl TokenStream for Upstream<'_> {
     fn next(&mut self, t: &mut Tok) -> bool {
         match self.filters.split_last_mut() {
             None => self.src.next(t),
-            Some((last, rest)) => last.next(
-                &mut Upstream {
+            Some((last, rest)) => {
+                let look = rest.len() % LOOK_EVERY == LOOK_EVERY - 1;
+                let mut up = Upstream {
                     filters: rest,
                     src: &mut *self.src,
-                },
-                t,
-            ),
+                };
+                if look && crate::stack::used() {
+                    return crate::stack::go_on(|| last.next(&mut up, t));
+                }
+                last.next(&mut up, t)
+            }
         }
     }
 
     fn end(&mut self, t: &mut Tok) {
         match self.filters.split_last_mut() {
             None => self.src.end(t),
-            Some((last, rest)) => last.end(
-                &mut Upstream {
+            Some((last, rest)) => {
+                let look = rest.len() % LOOK_EVERY == LOOK_EVERY - 1;
+                let mut up = Upstream {
                     filters: rest,
                     src: &mut *self.src,
-                },
-                t,
-            ),
+                };
+                if look && crate::stack::used() {
+                    return crate::stack::go_on(|| last.end(&mut up, t));
+                }
+                last.end(&mut up, t)
+            }
         }
     }
 }
@@ -305,6 +316,7 @@ impl Chain {
             filters: &mut filters[..nfilters],
             src: &mut src,
         };
+        let _stack = crate::stack::measured();
         tok.error = None;
         while up.next(tok) {
             if !sink(tok) {
@@ -391,6 +403,47 @@ pub(crate) mod tests {
             }
             Ok(())
         }
+    }
+
+    /// Adds the name of the thread it runs on to every token.
+    struct Where;
+    impl Filter for Where {
+        fn next(&mut self, input: &mut dyn TokenStream, t: &mut Tok) -> bool {
+            if !input.next(t) {
+                return false;
+            }
+            t.term.push('@');
+            t.term
+                .push_str(std::thread::current().name().unwrap_or_default());
+            true
+        }
+    }
+
+    #[test]
+    fn a_long_chain_goes_on_elsewhere() {
+        let mut filters: Vec<Box<dyn Filter>> = vec![Box::new(Where)];
+        filters.resize_with(2 * LOOK_EVERY, || Box::new(Upper));
+        let mut spaces = Spaces::new();
+        let mut src = Source {
+            tokenizer: &mut spaces,
+            text: "ab c",
+            maps: &[],
+        };
+        let mut up = Upstream {
+            filters: &mut filters,
+            src: &mut src,
+        };
+        let _stack = crate::stack::Measured::new(0);
+        let mut t = Tok::default();
+        let mut out = Vec::new();
+        while up.next(&mut t) {
+            out.push(t.term.clone());
+        }
+        assert_eq!(out, ["AB@SEARCH-CHAIN", "C@SEARCH-CHAIN"]);
+        t.clear_for_end();
+        up.end(&mut t);
+        assert_eq!(t.end, 4);
+        assert!(t.error.is_none());
     }
 
     #[test]

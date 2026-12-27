@@ -1168,6 +1168,8 @@ pub struct FakeSecrets {
     pub placeholder_hosts: Mutex<Vec<(String, Vec<String>)>>,
     /// Values every resolve answers (static secrets).
     pub values: Mutex<Vec<(String, String)>>,
+    /// What every resolve says is wrong (`KEY: why`).
+    pub problems: Mutex<Vec<String>>,
     /// Why each resolve was asked for (`logs`: values read to mask output).
     pub reasons: Mutex<Vec<String>>,
 }
@@ -1192,7 +1194,7 @@ impl roll_previews::ports::Secrets for FakeSecrets {
         let followed = self.followed.lock().clone();
         let values = self.values.lock().clone();
         if !dynamic || !self.dynamic.load(Ordering::SeqCst) {
-            return Ok(roll_previews::ports::Resolved { followed, values, ..Default::default() });
+            return Ok(roll_previews::ports::Resolved { followed, values, problems: self.problems.lock().clone(), ..Default::default() });
         }
         let n = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
         let values = values.into_iter().chain([("DB_PASSWORD".into(), format!("pw-{n}"))]).collect();

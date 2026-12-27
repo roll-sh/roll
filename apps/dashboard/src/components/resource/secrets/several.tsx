@@ -7,7 +7,7 @@ import { saveText } from "@/components/secrets/ui";
 import { lastInputWasKeyboard } from "@/lib/input-modality";
 import { copyOrSay, noticeFailed, showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
-import { TAG, type Environment, type Op, type PromotePlan, type Secret as Written } from "@/lib/secrets-api";
+import { SecretsError, TAG, type Environment, type Op, type PromotePlan, type Secret as Written } from "@/lib/secrets-api";
 import type { PageProps } from "../page";
 import { dotenvLine } from "../pasted";
 import { ours } from "./about";
@@ -208,7 +208,12 @@ export function Picked({ of, project, can, list, clear }: Room & { list: readonl
           all.slice(i, i + 6).map(async (s) => {
             // Nobody reads the first, and reading the second would make a new login.
             if (never.includes(s.id) || s.cells[env.slug]!.link?.mode === "dynamic") return [s] as const;
-            return [s, (await toDo(`Download ${many(all.length, "value")} from ${env.name}`, () => api.value(env.slug, s.key, s.path))).value] as const;
+            try {
+              return [s, (await toDo(`Download ${many(all.length, "value")} from ${env.name}`, () => api.value(env.slug, s.key, s.path))).value] as const;
+            } catch (e) {
+              if (e instanceof SecretsError && e.code === "unresolved") return [s] as const;
+              throw e;
+            }
           }),
         ))
           if (value === undefined) left.push(s.key);

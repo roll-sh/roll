@@ -126,7 +126,10 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     }
     let approval = approval.expect("an approval");
     std::thread::sleep(std::time::Duration::from_millis(2500));
-    assert!(roll(&api, "", &["mcp", "approve", &approval]).status.success());
+    // What runs is printed before the yes.
+    let approved = roll(&api, "", &["mcp", "approve", &approval]);
+    let said = String::from_utf8_lossy(&approved.stdout);
+    assert!(approved.status.success() && said.find("DELETE /v1/projects/prj_a\n  ").is_some_and(|at| said.find("\napproved: ").is_some_and(|yes| at < yes)) && said.contains("it sends nothing"), "{approved:?}");
     let deleted = delete.join().unwrap();
     let said = String::from_utf8_lossy(&deleted.stderr);
     assert!(deleted.status.success() && said.contains(&format!("approve it ({approval})")) && said.contains("/dashboard/access/approvals?id="), "{deleted:?}");
@@ -183,6 +186,39 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     let csv = String::from_utf8(roll(&api, "", &["mcp", "audit", "--token", &id, "--format", "csv"]).stdout).unwrap();
     assert!(csv.starts_with("at,token,token_name,") && csv.lines().count() > 1, "{csv}");
     assert!(audit.as_array().unwrap().iter().any(|e| e["decision"] == "ask"), "{audit}");
+}
+
+/// `roll mcp approve` prints everything a request sends, a secret as `[redacted]`, and refuses one
+/// roll kept only a part of, with the page that decides it: `--yes` too.
+#[tokio::test(flavor = "multi_thread")]
+async fn approving_prints_the_whole_request_first() {
+    let (api, _dir) = serve().await;
+    let made = json_of(&roll(&api, "", &["--json", "token", "create", "agent", "--product", "postgres", "--ask", "read,write", "--expires", "7d"]));
+    let ask = async |body: Value| {
+        let sent = reqwest::Client::new().post(format!("{api}/v1/endpoints/ep_1/query")).bearer_auth(made["token"].as_str().unwrap()).header("roll-callback", "https://a.test/done").json(&body).send();
+        assert!(!sent.await.unwrap().status().is_success());
+        let waits = json_of(&roll(&api, "", &["--json", "mcp", "approvals"]));
+        waits[0]["id"].as_str().unwrap().to_string()
+    };
+    let id = ask(json!({ "sql": "drop table a", "password": "hunter2", "note": "a\u{202e}b\nc" })).await;
+    let done = roll(&api, "", &["mcp", "approve", &id]);
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(done.status.success() && said.contains("POST /v1/endpoints/ep_1/query\n"), "{done:?}");
+    for line in [r#""sql": "drop table a""#, r#""password": "[redacted]""#, r#""note": "a\u202eb\nc""#, "\n  sent with roll-callback: https://a.test/done\n"] {
+        assert!(said.contains(line), "{line}: {done:?}");
+    }
+    // What pushes the rest off the screen is said, and what a long one does stands under it too.
+    let id = ask(json!({ "sql": format!("select 1;{}drop table a", " ".repeat(5000)), "rows": (0..30).collect::<Vec<_>>() })).await;
+    let done = roll(&api, "", &["mcp", "approve", &id]);
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(done.status.success() && said.contains("select 1;[5000 spaces]drop table a") && said.matches("POST /v1/endpoints/ep_1/query\n").count() == 2, "{done:?}");
+    let id = ask(json!({ "sql": "drop table b", "note": "x".repeat(5000) })).await;
+    for more in [&[][..], &["--yes"]] {
+        let refused = roll(&api, "", &[&["mcp", "approve", &id][..], more].concat());
+        let (out, why) = (String::from_utf8_lossy(&refused.stdout), String::from_utf8_lossy(&refused.stderr));
+        assert!(!refused.status.success() && out.contains("drop table b") && why.contains(&format!("/dashboard/access/approvals?id={id}")), "{refused:?}");
+    }
+    assert_eq!(json_of(&roll(&api, "", &["--json", "mcp", "approvals"]))[0]["id"], id.as_str(), "it still waits");
 }
 
 /// A token that may only read runs SQL with `roll db sql --read-only` (never switched on by

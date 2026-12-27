@@ -2650,9 +2650,14 @@ A value can include other values:
 - A value references at most 64 folders by environment (`${env.KEY}`, `${env.folder.KEY}`);
   more is a 400, as each is a folder read on every resolve.
 - Resolution follows references up to 8 deep, and a cycle is reported with its path:
-  `cycle: DB_URL → DATABASE_URL → DB_URL`. A missing key or an unreadable environment leaves the
-  reference unresolved. Reads report it in `problems`, and `roll run` fails on it unless
-  `--allow-unresolved` is passed.
+  `cycle: DB_URL → DATABASE_URL → DB_URL`. A key whose reference names a missing key or an
+  environment the reader can't read doesn't resolve.
+- **A key that doesn't resolve is never an empty text.** Whatever the reason (a reference, a link
+  whose resource is gone or doesn't answer, a value that can't be decrypted), it isn't in `values`:
+  `problems` names it and says why, and `roll run` fails on it unless `--allow-unresolved` is
+  passed, which leaves it unset. Reading that one key is an error (409 `unresolved`), and so is
+  `roll secrets get`. A key saved empty is in `values`, empty. In `problems` with its
+  value there is only one that breaks its type rule.
 - A write that adds a reference to a key that doesn't exist, or that makes a cycle, succeeds and
   returns the problem in `warnings`. The dashboard shows it before saving.
 
@@ -6315,7 +6320,8 @@ written but never read back by a person or a token, as Vercel's sensitive enviro
 Doppler's restricted secrets: only roll apps' builds and instances get its value (`ForApps`
 resolves as a runtime), where the service's code uses it. An untrusted ephemeral environment is
 read without it by everyone, roll apps included: a fork's preview deployed on roll apps doesn't get
-it, and leaves out dynamic keys and what doesn't resolve instead of failing the deploy.
+it, and leaves out dynamic keys and what doesn't resolve (they're missing, not empty) instead of
+failing the deploy.
 - Everything else is a person or acts for one, so it's withheld there. The operator is no exception.
   - `…/values` and `roll run` leave it out and name it in `withheld`, so `roll run` still starts,
     saying so. `…/secrets/{key}/value` answers 403, and so does every version up to the last
@@ -6503,7 +6509,7 @@ numbers, tokens, notes) in its own database without holding a key.
 
 ```
 roll secrets ls      [-p project] [-e env] [--path /]          # subfolders, then keys (masked), comments, tags, your overrides
-roll secrets get     KEY [--raw]
+roll secrets get     KEY [--raw]                                # fails when KEY doesn't resolve: why on stderr, nothing on stdout
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
 roll secrets totp verify KEY                                    # check a code from stdin (write on the key); exits 1 unless it's valid
 roll secrets set     KEY=VALUE… | KEY (value from stdin: asked for without echo on a terminal, one line) [--comment] [--tag]
@@ -6666,6 +6672,11 @@ roll completions bash|zsh|fish|powershell
     `\\`, or ends with `\`;
   - otherwise in double quotes, with `\`, `"`, `$` and `` ` `` escaped by a backslash (a POSIX
     shell's rules inside double quotes), line breaks as they are and a carriage return as `\r`.
+
+  A key that doesn't resolve has no `KEY=` line in any format: after the values, dotenv, shell,
+  yaml, docker and kubernetes have a comment instead (`# DB_URL left out: <why>`, one line), and
+  every text answer names the first 20 in the header `Roll-Unresolved`, JSON's too, which has no
+  comments. `roll secrets export` also names them on stderr.
 
   `format=shell` is `export KEY='…'` with `'` written `'\''`. Single quotes are literal in sh,
   Node's `--env-file`, dotenv (npm), python-dotenv, direnv's `dotenv` and Compose's `env_file`, so
@@ -6942,9 +6953,11 @@ the file's format is `fallback.rs`'s unit test.
 roll apps (docs/apps/) deploys a service into an environment and injects that environment's
 secrets when the service starts. rolld's `ForApps` (`crates/rolld/src/secrets.rs`) is apps'
 `SecretSource`: the service's own project's environment of the same name, resolved as
-`app:<svc>`, only where the project stands for the service (`Workspace::trusts`). A project or
-environment roll secrets doesn't have is no variables (a service needn't use secrets); an
-unresolved reference or a dynamic credential fails the deploy, saying which: roll apps reads with
+`app:<svc>`, only where the project stands for the service (`Workspace::trusts_read`). A project or
+environment roll secrets doesn't have is no variables (a service needn't use secrets); one that
+can't be looked up is an error, which fails the deploy as a key that can't be read does. A
+key that doesn't resolve or a dynamic credential fails the deploy, saying which and why, and what
+runs stays as it is. That's so in a closed environment too, whoever closed it. roll apps reads with
 `dynamic = false`, so a dynamic key is named in `Values.dynamic` and refuses the deploy before
 anything is issued (no role made, no lease kept for a deploy that's refused). It uses one call:
 
@@ -7797,7 +7810,10 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
   - **Bound keys withheld.** A read that can't take placeholders but mustn't hand out a bound key
     (`Secrets::values_without_bound`: roll apps' closed environment when whoever closed it can no
     longer reveal there, or no one did) leaves every bound key out before anything of it is
-    decrypted or audited, and a key referencing one as above.
+    decrypted or audited, and a key referencing one as above (named in `withheld` too). The
+    environment's notice names both. A key the service's own folder binds while the environment's
+    root sets one of the same name fails the deploy, naming it: the root's isn't the service's. An
+    untrusted preview goes without it.
   - **The maker.** An in-process consumer (`sandbox:…`, `preview:…`) runs for someone, so it names
     them: `Ask { maker }` in process, `"maker"` over HTTP. That's #440's `secrets_by` for a sandbox,
     and the rule's writer for a preview. The maker is a person (`usr_…`), a token (`token:…`) or the
@@ -11508,7 +11524,7 @@ region:
 | `GET /environments/{env}/secrets/{key}?path=&type=` | | `Secret` |
 | `PUT /environments/{env}/secrets/{key}?path=` | `SetSecret` | `Written`; 409 `stale` when `if_version` isn't the key's version; without `value` (or `link`) it only changes a key already at that path and type, else a 400 "a new secret needs a value" (`""` is a value; a batch's sets too) |
 | `DELETE /environments/{env}/secrets/{key}?path=&type=&if_version=&retire_now=` | | `Written`; 409 `stale` when `if_version` isn't the key's version; `retire_now=true`: a managed key's credential ends now, not after its grace ("A deleted key's credential") |
-| `GET /environments/{env}/secrets/{key}/value?path=&resolve=` | | `{value, problems}` |
+| `GET /environments/{env}/secrets/{key}/value?path=&resolve=` | | `{value, problems}` (`problems` always empty); a key that doesn't resolve is a 409 `unresolved` naming it and why (one saved empty is `""`) |
 | `POST /environments/{env}/decoys` | `NewDecoy` | 201 `Secret` (admin, signed in or the operator; 403 for any token; a new key, never its value; 409 `exists` when the key is there; "Decoys") |
 | `GET /environments/{env}/secrets/{key}/totp?path=` | | `{code, expires_at, period}` (`reveal`; a key that isn't a TOTP key is a 400; audited as `secrets.totp`, without the code) |
 | `POST /environments/{env}/secrets/{key}/totp/verify?path=` | `{code}` | `{valid}` (`write` on the key, and where its seed is set when another project shares it; 6–8 digits or a 400; each code accepted once; five wrong ones in 15 minutes are a 429 `rate_limited` until the window ends; audited as `secrets.totp_verify`, without the code) |
@@ -11519,7 +11535,7 @@ region:
 | `POST /environments/{env}/secrets/{key}/purge?path=` | `{before_version?}` | `{purged}` (`admin`) |
 | `PUT /environments/{env}/secrets/{key}/hosts?path=` | `Hosts` | `Hosts` (`admin`; a shared key of the folder itself, not a dynamic link's; see "Using a key without seeing it") |
 | `DELETE /environments/{env}/secrets/{key}/hosts?path=` | | 204 (`admin`); 404 when it isn't bound |
-| `GET /environments/{env}/values?path=&format=&resolve=&dynamic=&strict=&digest=&codes=&name=&namespace=&seq=&at=` | | `Values` (`codes=1`: `<KEY>_CODE` beside each TOTP key, never a 304; `dynamic=false`: a dynamic key is left out, named in `dynamic`, instead of a fresh credential; `strict=1`: any problem is a 409 `unresolved` naming the keys, so a reader keeps what it had; `digest=1`: the folder's `…/digest`, taken just before the read, as `digest`; with `seq`: as stored after that change, `seq` in the answer), or text with `format`: `dotenv`, `shell`, `json`, `yaml`, `docker` (`--env-file`; a value with a line break is a 400 naming the key) or `kubernetes` (a Secret named `name`, default the environment, in `namespace`); with `digest=1` or `If-None-Match` an `ETag` (the digest), and `If-None-Match` with the digest still current is a 304 that decrypts and issues nothing, and writes one `secrets.revalidate` row a day per caller and folder (so health and insights still see the folder read) (never for a folder holding a dynamic credential unless `dynamic=false`: a lease ends without moving the digest) |
+| `GET /environments/{env}/values?path=&format=&resolve=&dynamic=&strict=&digest=&codes=&name=&namespace=&seq=&at=` | | `Values` (`codes=1`: `<KEY>_CODE` beside each TOTP key, never a 304; `dynamic=false`: a dynamic key is left out, named in `dynamic`, instead of a fresh credential; `strict=1`: any problem is a 409 `unresolved` naming the keys, so a reader keeps what it had; `digest=1`: the folder's `…/digest`, taken just before the read, as `digest`; with `seq`: as stored after that change, `seq` in the answer), or text with `format`: `dotenv`, `shell`, `json`, `yaml`, `docker` (`--env-file`; a value with a line break is a 400 naming the key) or `kubernetes` (a Secret named `name`, default the environment, in `namespace`), where a key that doesn't resolve is a comment, and named in the header `Roll-Unresolved`; with `digest=1` or `If-None-Match` an `ETag` (the digest), and `If-None-Match` with the digest still current is a 304 that decrypts and issues nothing, and writes one `secrets.revalidate` row a day per caller and folder (so health and insights still see the folder read) (never for a folder holding a dynamic credential unless `dynamic=false`: a lease ends without moving the digest) |
 | `POST /environments/{env}/values/delta?path=&dynamic=` | `{digest?, basis?, stamps?: {KEY: stamp}}` (what the watcher holds; `{}` for none; at most 4 MiB, else a 413) | `ValuesDelta` (`reveal`, as `…/values`; see "Delta reads"): `delta: true` with only the keys whose stamp differs from the one held (and every live link's, read again), the names held that the folder no longer answers in `removed`, the changed keys' `stamps`, and every list as the whole folder's; or `delta: false`, the full set as `…/values?digest=1` answers it with every key's stamp, whenever the delta can't be proven exact (nothing held, another `basis`, a dynamic credential a read would issue, stamps that couldn't be worked out). Audited as `secrets.export` naming the keys returned; nothing changed is a `secrets.revalidate` row a day, as a 304. A held key or stamp of the wrong shape is a 400 |
 | `GET /environments/{env}/insights?path=` | | `Insights` (read) |
 | `GET /environments/{env}/reach?path=&key=` | | `Reach` (a project admin's): tokens and identities that reach it, syncs, live leases and attributed shares, projects it's shared with, folders that import it, readers in 30 days, `frozen` |

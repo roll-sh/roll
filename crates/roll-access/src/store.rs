@@ -759,6 +759,9 @@ pub struct Approval {
     /// Why it asked (docs/permissions.md, "Why it asked"): none on approvals made before roll kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_because: Option<crate::decided::AskedBecause>,
+    /// The headers that change what it does ([`crate::carries`]), which it's bound to too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carries: Vec<crate::carries::Carried>,
 }
 
 /// One action an approval is for, on one resource.
@@ -860,6 +863,8 @@ pub struct Ask<'a> {
     pub unusual: Option<&'a str>,
     /// Why it asks ([`Approval::asked_because`]).
     pub asked_because: crate::decided::AskedBecause,
+    /// What it carries ([`Approval::carries`]).
+    pub carries: &'a [crate::carries::Carried],
 }
 
 /// An approved request runs within this long (and a decided one is shown this long).
@@ -1337,7 +1342,7 @@ fn also_kept(s: &str) -> Vec<roll_auth::scope::Rule> {
 }
 
 const APPROVAL_COLUMNS: &str =
-    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, unusual, asked_because, query";
+    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, unusual, asked_because, query, carries";
 
 fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
     let args: Option<String> = r.get(10)?;
@@ -1376,6 +1381,7 @@ fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
         unusual: r.get(27)?,
         asked_because: r.get::<_, Option<String>>(28)?.and_then(|s| serde_json::from_str(&s).ok()),
         query: r.get(29)?,
+        carries: r.get::<_, Option<String>>(30)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
     })
 }
 
@@ -1525,9 +1531,10 @@ impl Store {
         // ...and the fresh factor each approver proved, by approver (`fresh_factors`).
         // ...and why it asked (`asked_because`, JSON).
         // ...and the request's query string (`query`), which it was asked for too.
+        // ...and the headers that change what it does (`carries`, JSON).
         // ...and what a flow guard's yes lets through for the guard's hour (`flow_pass`: the call
         // it was asked for, kept when it asked, so spending it never decides what passes).
-        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because", "query", "flow_pass"] {
+        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow", "fresh_factors", "asked_because", "query", "carries", "flow_pass"] {
             if !db.has_column("approvals", col)? {
                 db.add_column("approvals", col, "TEXT")?;
             }
@@ -3773,7 +3780,7 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
         return Err(Error::TooMany("this token has 50 approvals waiting: decide some first".into()));
     }
     c.execute(
-        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?)"),
+        &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?)"),
         params![
             id,
             a.grant.id,
@@ -3800,7 +3807,8 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
             a.flow,
             a.unusual,
             serde_json::to_string(&a.asked_because).ok(),
-            a.query
+            a.query,
+            (!a.carries.is_empty()).then(|| serde_json::to_string(a.carries).ok()).flatten()
         ],
     )?;
     if let Some(pass) = a.flow_pass {

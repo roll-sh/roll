@@ -2343,6 +2343,26 @@ async fn a_change_of_thousands_of_keys_keeps_every_version_and_the_audit_chain()
     assert_eq!(api.ok(Method::GET, "/audit/verify", None).await["ok"], true);
 }
 
+/// One key's value that doesn't resolve is an error naming the key and why, never an empty text,
+/// and no reveal in the audit log: nothing was handed out. One saved empty is answered empty, and
+/// `resolve=false` answers what's stored.
+#[tokio::test]
+async fn a_value_that_does_not_resolve_is_an_error_and_an_empty_one_is_empty() {
+    let api = Api::new().await;
+    api.set("staging", "BROKEN", "https://${NOPE}/v1").await;
+    api.set("staging", "EMPTY", "").await;
+    let (s, e) = api.call(Method::GET, "/environments/staging/secrets/BROKEN/value", None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("unresolved")), "{e}");
+    let why = e["error"].as_str().unwrap();
+    assert!(why.contains("BROKEN") && why.contains("NOPE") && e.get("value").is_none(), "{e}");
+    let revealed = api.ok(Method::GET, "/audit?action=secrets.reveal", None).await.to_string();
+    assert!(!revealed.contains("BROKEN"), "{revealed}");
+    let v = api.ok(Method::GET, "/environments/staging/secrets/EMPTY/value", None).await;
+    assert_eq!(v["value"], "", "{v}");
+    let v = api.ok(Method::GET, "/environments/staging/secrets/BROKEN/value?resolve=false", None).await;
+    assert_eq!(v["value"], "https://${NOPE}/v1", "{v}");
+}
+
 #[tokio::test]
 async fn references_imports_and_personal_values_resolve_and_cycles_are_reported() {
     let api = Api::new().await;
@@ -2657,7 +2677,7 @@ async fn a_preview_never_gets_a_value_of_a_resource_it_branched() {
         { "name": "TEMP_KEY", "kind": "bucket", "parent": "assets", "field": "access_key_id" },
     ]);
     let v = api.values("pv-1", "/").await;
-    assert_eq!((v["values"]["LOGS_URL"].as_str(), v["values"].as_object().unwrap().len()), (Some("s3://logs?pw=0"), 2), "LOGS_URL and MIRROR: {v}");
+    assert_eq!((v["values"]["LOGS_URL"].as_str(), v["values"].as_object().unwrap().len()), (Some("s3://logs?pw=0"), 1), "LOGS_URL alone: {v}");
     assert_eq!((v["followed"].clone(), v["problems"][0]["key"].as_str()), (followed.clone(), Some("MIRROR")));
     let r = api.ok(Method::POST, "/environments/pv-1/resolve", Some(json!({ "consumer": "preview:pv-1/web", "untrusted": true }))).await;
     assert_eq!((r["followed"].clone(), r["values"].get("BUCKET_URL"), r["leases"].clone()), (followed.clone(), None, json!([])));
@@ -3328,14 +3348,18 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     assert!(check["values"].get("TEMP_KEY").is_none() && check["leases"] == json!([]), "{check}");
     // Nor through one key's reveal in an untrusted preview of staging (whoever asks).
     api.ok(Method::POST, "/environments", Some(json!({ "slug": "pr-dyn", "base": "staging" }))).await;
-    let revealed = api.ok(Method::GET, "/environments/pr-dyn/secrets/TEMP_KEY/value", None).await;
-    assert!(revealed["value"] == "" && revealed["problems"].to_string().contains("dynamic"), "a preview's reveal issues no dynamic credential: {revealed}");
+    let (s, e) = api.call(Method::GET, "/environments/pr-dyn/secrets/TEMP_KEY/value", None).await;
+    assert!((s, e["code"].as_str()) == (StatusCode::CONFLICT, Some("unresolved")) && e["error"].as_str().unwrap().contains("dynamic"), "a preview's reveal issues no dynamic credential: {e}");
     assert_eq!(api.fake.live_keys.lock().unwrap().len(), 2);
     api.set("staging", "BROKEN", "${NOPE}").await;
     let (s, e) = api.call(Method::GET, "/environments/staging/values?dynamic=false&strict=1", None).await;
     assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("unresolved")), "{e}");
     // Dynamic keys asked for, and the read refused: what it issued is revoked, nothing outlives it.
     let (s, _) = api.call(Method::GET, "/environments/staging/values?strict=1", None).await;
+    assert_eq!((s, api.fake.live_keys.lock().unwrap().len()), (StatusCode::CONFLICT, 2));
+    // One key's reveal the same: it fails, and what it issued on the way goes.
+    api.set("staging", "BROKEN", "${TEMP_KEY}${NOPE}").await;
+    let (s, _) = api.call(Method::GET, "/environments/staging/secrets/BROKEN/value", None).await;
     assert_eq!((s, api.fake.live_keys.lock().unwrap().len()), (StatusCode::CONFLICT, 2));
     api.ok(Method::DELETE, "/environments/staging/secrets/BROKEN", None).await;
 
@@ -3498,7 +3522,7 @@ async fn nothing_reaches_an_environment_its_caller_cannot_read() {
     let dev = api.ok(Method::POST, "/environments/development/resolve", body()).await;
     let staging = api.ok(Method::POST, "/environments/staging/resolve", body()).await;
     let preview = api.ok(Method::POST, "/environments/pr-1/resolve", body()).await;
-    assert_eq!(dev["values"]["REF"], "${production.DB_PASSWORD}");
+    assert!(dev["values"].get("REF").is_none(), "left out, not its text: {dev}");
     assert_eq!(dev["problems"][0]["problem"], "production.DB_PASSWORD: no access to production");
     assert!(staging["values"].get("DB_PASSWORD").is_none() && preview["values"].get("DB_PASSWORD").is_none());
     let (s, _) = api.call(Method::POST, "/environments/production/resolve", Some(json!({ "consumer": "check:x", "untrusted": true }))).await;
@@ -7375,7 +7399,7 @@ async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and
     api.ok(Method::PUT, "/environments/staging/secrets/KUBE_TOKEN", Some(link(json!({ "namespace": "flaky", "role_rules": rules })))).await;
     let tokens_before = api.sent.0.lock().unwrap().iter().filter(|b| b.get("kube").is_some()).count();
     let r = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "job:deploy" }))).await;
-    assert!(r["values"].get("KUBE_TOKEN").is_none_or(|v| v == "") && r["leases"] == json!([]), "{r}");
+    assert!(r["values"].get("KUBE_TOKEN").is_none() && r["leases"] == json!([]), "{r}");
     let problem = r["problems"][0]["problem"].as_str().unwrap();
     assert!(problem.contains("403 to creating the RoleBinding") && problem.contains("create on rolebindings") && !problem.contains("couldn't delete"), "{problem}");
     {
@@ -9935,7 +9959,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
         }
     };
     let (s, v) = call("/environments/development/values".into()).await;
-    assert_eq!((s, v["values"]["REF"].as_str()), (StatusCode::OK, Some("${production.DB_PASSWORD}")), "the reference into production stays unresolved");
+    assert!(s == StatusCode::OK && v["values"].get("REF").is_none() && v["problems"][0]["key"] == "REF", "the reference into production isn't resolved, so the key is left out: {v}");
     assert_eq!(call("/environments/production/values".into()).await.0, StatusCode::FORBIDDEN);
     let audit = api.ok(Method::GET, "/audit?actor=token:tok_ci", None).await;
     assert_eq!(audit[0]["action"], "secrets.export");

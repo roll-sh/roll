@@ -1124,8 +1124,11 @@ impl Runtime for Fake {
     }
 
     async fn adopt(&self, spec: &InstanceSpec, _log: LogSink) -> Option<super::Adopted> {
-        let m = self.instances.lock();
-        let i = m.get(&spec.name).filter(|i| i.spec.deployment == spec.deployment)?;
+        let mut m = self.instances.lock();
+        let i = m.get_mut(&spec.name).filter(|i| i.spec.deployment == spec.deployment)?;
+        if self.shares_instances() && matches!(i.state, FakeState::Running | FakeState::Paused) {
+            i.spec = spec.clone();
+        }
         match i.state {
             FakeState::Running => Some(super::Adopted { addr: i.addr, paused: false, started_at: i.started_at }),
             FakeState::Paused => Some(super::Adopted { addr: i.addr, paused: true, started_at: i.started_at }),
@@ -1135,6 +1138,17 @@ impl Runtime for Fake {
 
     fn shares_instances(&self) -> bool {
         self.shared.load(Ordering::SeqCst)
+    }
+
+    /// Shared, it's as Fargate: each start is from the last spec it was given.
+    fn starts_as_made(&self) -> bool {
+        !self.shares_instances()
+    }
+
+    async fn start_from(&self, spec: &InstanceSpec) {
+        if let Some(i) = self.instances.lock().get_mut(&spec.name) {
+            i.spec = spec.clone();
+        }
     }
 
     async fn exited(&self, name: &str) -> Option<super::Exit> {

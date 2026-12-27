@@ -222,6 +222,12 @@ impl Apps {
         if !unrewindable.is_empty() {
             return Err(Error::Conflict(format!("these can't be rewound to before {}: {}. Nothing was changed; roll back without data", plan.points_of, unrewindable.join("; "))));
         }
+        // The databases go back before the image does: a deploy that stops then would leave them
+        // rewound with nothing running on them.
+        if let Some(u) = self.stops_on(service, env, Some(&plan.to), None).await? {
+            let how = if u.starts { ". If the app doesn't need that link any more, unlink it and roll back again" } else { "" };
+            return Err(Error::Conflict(format!("{}, so {} couldn't go live once the data was rewound. Nothing was changed{how}", u.why, plan.to)));
+        }
         let d = DataRollback {
             id: crate::model::new_id("drb"),
             service: service.to_string(),
@@ -453,7 +459,7 @@ impl Apps {
             return Ok(());
         }
         let tpl = self.template(&svc, &row, &old).await?;
-        self.live(&d.service, &d.environment).set_template(Arc::new(tpl));
+        self.live(&d.service, &d.environment).start_over(Some(Arc::new(tpl))).await;
         self.set_env_paused(&d.service, &d.environment, false).await
     }
 

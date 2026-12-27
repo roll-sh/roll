@@ -1025,6 +1025,73 @@ async fn ask_waits_for_a_person() {
     }
 }
 
+/// An approval tells every header that changes what a request does, in roll's words or by its value
+/// (never a secret's), and a yes is for the request with those alone: what a client, a proxy or
+/// roll's own nodes send anew at every try is neither told nor part of it.
+#[tokio::test]
+async fn an_approval_tells_what_its_headers_change() {
+    const HOME: &str = "111122223333";
+    const SENT: [(&str, &str); 2] = [("roll-callback", "https://a.test/done"), ("roll-forward-authorization", "Bearer abc")];
+    const ANEW: [&str; 26] = [
+        "accept", "accept-encoding", "amz-sdk-invocation-id", "amz-sdk-request", "baggage", "cdn-loop", "cf-connecting-ip", "cf-ray", "cookie", "forwarded", "idempotency-key", "sec-fetch-mode", "sentry-trace", "traceparent",
+        "tracestate", "user-agent", "via", "x-amz-date", "x-amzn-trace-id", "x-forwarded-for", "x-forwarded-port", "x-real-ip", "x-request-id", "x-roll-code-ts", "x-roll-hop-time", "x-stainless-retry-count",
+    ];
+    let d = Daemon::with_resolvers(0, |_| {}, |r| r.default_account_fn(|| Box::pin(async { Ok(HOME.to_string()) })));
+    let rules = json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }, { "product": "storage", "resources": "*", "actions": { "read": "ask" } }, { "product": "apps", "resources": "*", "actions": { "deploy": "ask", "admin": "ask" } }, { "product": "tasks", "resources": "*", "actions": { "write": "ask" } }]);
+    let (token, _) = d.token(rules, json!({})).await;
+    let token = token.as_str();
+    let d = &d;
+    let ask = |method: Method, path: &'static str, headers: Vec<(&'static str, &'static str)>| async move {
+        let (_, out) = d.send(token, method, path, None, &headers).await;
+        assert_eq!(out["code"], "approval_pending", "{path} {headers:?}: {out}");
+        let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+        list.as_array().unwrap().iter().find(|a| a["id"] == out["approval"]).unwrap().clone()
+    };
+    let past = "goes past the deploy freeze and the environment's approvals";
+    let deploy = "/v1/apps/services/svc_a/environments/production/redeploy";
+    let a = ask(Method::POST, deploy, vec![("x-roll-override", "1")]).await;
+    assert_eq!(a["carries"], json!([{ "says": past }]), "{a}");
+    assert!(a["summary"].as_str().unwrap().contains(&format!("; {past} (POST ")), "{a}");
+    // Storage's account: the default one too when it's named, and never twice.
+    let logs = "/v1/storage/buckets/logs";
+    let a = ask(Method::GET, logs, vec![("x-roll-account", HOME)]).await;
+    assert_eq!((&a["resource"], &a["carries"]), (&json!("logs"), &json!([{ "says": format!("in the storage account {HOME}") }])), "{a}");
+    let a = ask(Method::GET, logs, vec![("x-roll-account", "acme")]).await;
+    assert_eq!((&a["resource"], &a["carries"]), (&json!("acme/logs"), &Value::Null), "{a}");
+    // The id an event gets, whichever header gives it.
+    for id in ["roll-event-id", "idempotency-key"] {
+        let a = ask(Method::POST, "/v1/tasks/e/paid", vec![(id, "order-1")]).await;
+        assert_eq!(a["carries"], json!([{ "says": format!("sent with {id}"), "value": "order-1" }]), "{a}");
+    }
+    // A URL loses its password, and all of it goes when what's left holds a token.
+    let signed: &'static str = format!("https://ghp_{}:x-oauth-basic@a.test/done", "a1B2".repeat(9)).leak();
+    let done = "https://a.test/done";
+    for (sent, told) in [
+        (vec!["https://ci:hunter2@a.test/done"], "https://ci:redacted@a.test/done"),
+        (vec![signed], "[redacted]"),
+        (vec![done, "https://ci:hunter2@b.test/done"], "https://a.test/done, https://ci:redacted@b.test/done"),
+        (vec![done, "Bearer abc"], "[redacted]"),
+    ] {
+        let a = ask(Method::DELETE, "/v1/projects/pa", sent.into_iter().map(|v| ("roll-callback", v)).collect()).await;
+        assert_eq!(a["carries"], json!([{ "says": "sent with roll-callback", "value": told }]), "{a}");
+    }
+    // One roll has no words for is told by its value, and a yes isn't for another.
+    let a = ask(Method::DELETE, "/v1/projects/pa", SENT.into_iter().chain(ANEW.map(|n| (n, "1"))).collect()).await;
+    assert_eq!(a["carries"], json!([{ "says": "sent with roll-callback", "value": "https://a.test/done" }, { "says": "sent with roll-forward-authorization", "value": "[redacted]" }]), "{a}");
+    assert!(a["summary"].as_str().unwrap().contains("; sent with roll-callback, roll-forward-authorization (DELETE "), "{a}");
+    let id = a["id"].as_str().unwrap();
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await.0, StatusCode::OK);
+    let again = |name: &'static str, value: &'static str| {
+        let mut headers: Vec<(&str, &str)> = SENT.into_iter().map(|(n, v)| if n == name { (n, value) } else { (n, v) }).chain(ANEW.map(|n| (n, "2"))).collect();
+        headers.push(("x-roll-approval", id));
+        async move { d.send(token, Method::DELETE, "/v1/projects/pa", None, &headers).await }
+    };
+    for (name, value) in [("roll-callback", "https://b.test/done"), ("roll-forward-authorization", "Bearer abd")] {
+        assert_eq!(again(name, value).await.1["code"], "approval_mismatch", "{name}");
+    }
+    assert_eq!(again("roll-callback", SENT[0].1).await.0, StatusCode::OK, "the same request, with what is new at every try");
+}
+
 /// Storage's default account named by its id (`X-Roll-Account`, `?account=`) is the account a
 /// request that names none acts in, so a bucket there is one bucket to the rules, the lists and the
 /// audit log however it's asked for; a rule that says `<its id>/logs` is about it too. Until
@@ -3047,7 +3114,7 @@ async fn a_deploy_past_a_freeze_is_held_as_a_deploy() {
     // With no rule about it, one yes covers both actions, and says so; remembered, neither asks again.
     let asked = card(d.send(&token, Method::POST, &redeploy("staging"), Some(json!({})), &past).await.1).await;
     assert_eq!(asked["action"], "admin", "{asked}");
-    assert!(asked["summary"].as_str().is_some_and(|s| s.starts_with("admin and write apps svc_a ")), "{asked}");
+    assert!(asked["summary"].as_str().is_some_and(|s| s.starts_with("admin and write apps svc_a; goes past the deploy freeze ")), "{asked}");
     let id = asked["id"].as_str().unwrap().to_string();
     assert_eq!(approve_with(&d, "usr_bob", &id, json!({ "remember": "1h" })).await.0, StatusCode::OK);
     assert_eq!(d.send(&token, Method::POST, &redeploy("staging"), Some(json!({})), &past).await.0, StatusCode::OK);
@@ -3070,7 +3137,7 @@ async fn a_deploy_past_a_freeze_is_held_as_a_deploy() {
         };
         let asked = card(send(Vec::new()).await.1).await;
         assert_eq!(asked["action"], "deploy", "{path}: {asked}");
-        assert!(asked["summary"].as_str().is_some_and(|s| s.starts_with("deploy and admin apps svc_a ")), "{path}: {asked}");
+        assert!(asked["summary"].as_str().is_some_and(|s| s.starts_with("deploy and admin apps svc_a")), "{path}: {asked}");
         let id = asked["id"].as_str().unwrap().to_string();
         assert_eq!(approve_with(&d, "usr_bob", &id, json!({ "remember": "1h" })).await.0, StatusCode::BAD_REQUEST, "{path}: a rule's yes is given once");
         assert_eq!(approve_with(&d, "usr_bob", &id, json!({})).await.1["state"], "pending", "{path}: one of two");
@@ -7350,7 +7417,33 @@ async fn who_can_do_x_on_a_resource() {
     let (s, mine) = d.as_user("usr_cy", Method::GET, &path, None).await;
     assert_eq!(s, StatusCode::OK, "{mine}");
     assert_eq!(lines(&mine), vec![("usr_cy".to_string(), "person allow".to_string())]);
+    assert_eq!(mine["seen"], "own");
     assert_eq!(lines(&d.as_user("usr_eve", Method::GET, &path, None).await.1), vec![]);
+
+    // The project's owner sees who reaches it through the project: its people, their tokens
+    // without what those are called or name, and the grants that are the project's own. Of anyone
+    // else's, only that there are some.
+    let mine = json!([{ "product": "previews", "resources": "*", "actions": { "write": "ask" } }]);
+    let (s, cys) = d.as_user("usr_cy", Method::POST, "/v1/access/tokens", Some(json!({ "name": "for my other client", "rules": mine }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{cys}");
+    let cys = cys["grant"]["id"].as_str().unwrap().to_string();
+    let (s, theirs) = d.as_user("usr_ada", Method::GET, &path, None).await;
+    assert_eq!((s, theirs["seen"].as_str(), theirs["outside"].as_bool()), (StatusCode::OK, Some("project"), Some(true)), "{theirs}");
+    let mut want = vec![(named.clone(), "token allow".to_string()), (cys.clone(), "token ask".into()), ("usr_ada".into(), "person allow".into()), ("usr_cy".into(), "person allow".into())];
+    want.sort();
+    assert_eq!(lines(&theirs), want, "{theirs}");
+    let line = |who: &str| theirs["lines"].as_array().unwrap().iter().find(|l| l["id"] == who).unwrap().clone();
+    assert_eq!((line(&cys)["handle"].as_str(), line(&cys)["name"].as_str(), line(&cys)["private"].as_bool(), line(&cys).get("rule")), (Some("cy"), Some("a token"), Some(true), None));
+    assert_eq!(line(&cys)["role"], json!({ "project": id, "role": "developer" }), "what bounds it here");
+    assert_eq!(line(&named)["name"], "named");
+    // Her token sees it only where it may manage the preview itself.
+    for (actions, seen) in [(json!({ "write": "allow" }), "own"), (json!({ "admin": "allow" }), "project")] {
+        let rules = json!([{ "product": "access", "resources": "*", "actions": { "admin": "allow" } }, { "product": "previews", "resources": "*", "actions": actions }]);
+        let (s, t) = d.as_user("usr_ada", Method::POST, "/v1/access/tokens", Some(json!({ "name": seen, "rules": rules }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        let (s, r) = d.call(t["token"].as_str().unwrap(), Method::GET, &path, None).await;
+        assert_eq!((s, r["seen"].as_str()), (StatusCode::OK, Some(seen)), "{r}");
+    }
 }
 
 /// `user` (handle `handle`) joins `project` as `role`, invited by its owner `by`.

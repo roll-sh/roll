@@ -1322,10 +1322,10 @@ async fn a_search_cluster_links_only_while_its_owner_is_in_its_home_project() {
     ws.execute("DELETE FROM members WHERE project_id = ?1 AND user_id = 'usr_ex'", [&p.id]).unwrap();
     let a = r.http.get(format!("{}/v1/secrets/projects/{}/environments/production/values?path=/", r.api, p.id)).bearer_auth(TOKEN).send().await.unwrap();
     let (status, body) = (a.status(), a.text().await.unwrap());
-    // Resolved to nothing, with the refusal (never the value) as the key's problem.
+    // Left out, with the refusal (never the value) as the key's problem.
     let v: Value = serde_json::from_str(&body).unwrap_or_default();
     let problem = v["problems"].as_array().into_iter().flatten().find(|p| p["key"] == "ELASTICSEARCH_URL").map(|p| p["problem"].to_string()).unwrap_or_default();
-    assert!(status.is_success() && v["values"]["ELASTICSEARCH_URL"].as_str() == Some("") && problem.contains("isn't in the project"), "{status} {body}");
+    assert!(status.is_success() && v["values"].get("ELASTICSEARCH_URL").is_none() && problem.contains("isn't in the project"), "{status} {body}");
     assert!(!body.contains(&url), "{status} {body}");
     let link = json!({ "ops": [{ "op": "set", "key": "ELASTICSEARCH_URL_2", "link": { "kind": "search", "ref": id, "field": "url", "mode": "live" } }] });
     let a = r.http.post(format!("{}/v1/secrets/projects/{}/environments/production/changes", r.api, p.id)).bearer_auth(TOKEN).json(&link).send().await.unwrap();
@@ -1381,7 +1381,7 @@ async fn linking_a_resource_asks_the_writer_about_it_and_their_link_lapses_with_
     assert!(before.is_string() && after != before, "{before} {after}");
     let v = r.get(&values).await;
     let problem = v["problems"].as_array().into_iter().flatten().find(|p| p["key"] == "REDIS_URL").map(|p| p["problem"].to_string()).unwrap_or_default();
-    assert!(v["values"]["REDIS_URL"].as_str() == Some("") && problem.contains("may no longer reach") && !v.to_string().contains(&url), "{v}");
+    assert!(v["values"].get("REDIS_URL").is_none() && problem.contains("may no longer reach") && !v.to_string().contains(&url), "{v}");
     let health = r.get(&format!("/v1/secrets/projects/{}/health", p.id)).await;
     assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "link_lapsed" && f["key"] == "REDIS_URL" && f["environment"] == "development"), "{health}");
 }
@@ -2917,10 +2917,13 @@ async fn values_from_a_place_a_guardrail_closes_are_left_out_and_said() {
         let a = g.passes(admin, Method::GET, &format!("{pr}/values?path=/"), None).await.body;
         assert!(a["values"]["MINE"] == "fake-mine" && !a.to_string().contains("fake-live") && a["problems"][0]["key"] == "BASED", "admin {admin}: {a}");
         // Every other way to the same values: a file, what changed since, one key.
-        for (method, path) in [(Method::GET, "values?path=/&format=dotenv"), (Method::POST, "values/delta?path=/"), (Method::GET, "secrets/COPY/value?path=/")] {
+        for (method, path) in [(Method::GET, "values?path=/&format=dotenv"), (Method::POST, "values/delta?path=/")] {
             let a = g.passes(admin, method.clone(), &format!("{dev}/{path}"), None).await.body;
             assert!(!a.to_string().contains("fake-live"), "admin {admin}: {method} {path}: {a}");
         }
+        let a = g.ask(admin, Method::GET, &format!("{dev}/secrets/COPY/value?path=/"), None).await;
+        assert!((a.status, a.body["code"].as_str()) == (409, Some("unresolved")) && a.body.to_string().contains("never reveal secrets in production"), "admin {admin}: {}", a.body);
+        assert!(!a.body.to_string().contains("fake-live"), "admin {admin}: {}", a.body);
         for key in ["IMPORTED", "SHARED"] {
             g.refused(admin, Method::GET, &format!("{dev}/secrets/{key}/value?path=/"), None, "never reveal secrets in production").await;
         }
