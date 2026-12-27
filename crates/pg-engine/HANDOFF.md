@@ -50355,3 +50355,5 @@ Golden a371_copy_commit; logical_apply's test of CopyDone.
 `CREATE FUNCTION f(int) .. LANGUAGE sql IMMUTABLE AS 'SELECT $1'; CREATE INDEX ON t (f(id))`: every `SELECT id FROM t WHERE id = 4` failed ("an index-only scan of t gives column id, which its index hasn't", XX000), on any plan that read only `id`.
 The index's key is `id` once the call is inlined, so conditions on `id` use it, as in 18.6; but `canreturn` took the inlined key for a column of the index too. It goes by the index's own columns now (indkey, 0 for an expression).
 Golden a371_index_only_expr.
+
+With it: `overlay(bit, bit, 3, 2147483647)` gave a value (integer out of range, 22003), pg_lsn + NaN and NaN::numeric::money had 22003 for 0A000, an array among jsonb_to_tsvector's flags 22023 for XX000. Golden a371_small_errors.

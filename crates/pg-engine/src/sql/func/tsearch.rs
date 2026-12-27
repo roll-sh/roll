@@ -188,6 +188,10 @@ fn index_flags(v: &Value) -> Result<u32> {
     };
     let mut flags = 0;
     for it in items {
+        // (Its iterator goes into it.)
+        if matches!(it, Jsonb::Array(_) | Jsonb::Object(_)) {
+            return Err(crate::error::internal("unexpected end of flag array"));
+        }
         let Jsonb::String(s) = it else {
             return Err(err!(
                 INVALID_PARAMETER_VALUE,
