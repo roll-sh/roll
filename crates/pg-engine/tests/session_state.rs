@@ -753,3 +753,40 @@ fn query_each_streams_rows_to_a_callback() {
         assert_eq!(shape, want);
     });
 }
+
+/// A search structure holds no more than its limit (4 MB here), however few rows and long strings
+/// make it, as it is built and as commits add to it; the searches then read the rows.
+#[test]
+fn a_search_structure_keeps_to_its_limit() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = engine_session(open_store(dir.path()), "b");
+        // (No other test of this file reads a table by a structure of more.)
+        pg_engine::exec::search::BUDGET_FOR_TEST.store(4 << 20, std::sync::atomic::Ordering::Relaxed);
+        let mut held = Vec::new();
+        for (index, find) in [("gin (a)", "a @> ARRAY['short7']"), ("gin (j)", "j ? 'short7'"), ("gin (j jsonb_path_ops)", "j @> '{\"short7\": 1}'")] {
+            for late in [false, true] {
+                run(&mut s, "CREATE TABLE t (id int, a text[], j jsonb)");
+                let few = "INSERT INTO t SELECT g, ARRAY['short' || g], jsonb_build_object('short' || g, 1) FROM generate_series(1, 9) g";
+                let long = "INSERT INTO t SELECT g, ARRAY[g || repeat('x', 100000)], jsonb_build_object(g || repeat('x', 100000), 1) FROM generate_series(10, 60) g";
+                run(&mut s, few);
+                let out = run(&mut s, &format!("CREATE INDEX i ON t USING {index}; SET enable_seqscan = off"));
+                assert!(!out.contains("ERROR"), "{out}");
+                let oids = run(&mut s, "SELECT 't'::regclass::oid::int8, 'i'::regclass::oid::int8");
+                let oids: Vec<u32> = oids.lines().nth(2).unwrap().split(" | ").map(|o| o.parse().unwrap()).collect();
+                let find = format!("SELECT id FROM t WHERE {find}");
+                if late {
+                    assert!(run(&mut s, &find).contains("\n7\n-- SELECT 1"));
+                    assert!(pg_engine::exec::search::has_structure_for_test(&s.state.db, oids[0], oids[1]), "{index}");
+                }
+                run(&mut s, long);
+                assert!(run(&mut s, &find).contains("\n7\n-- SELECT 1"), "{index}");
+                if pg_engine::exec::search::has_structure_for_test(&s.state.db, oids[0], oids[1]) {
+                    held.push((index, late));
+                }
+                run(&mut s, "DROP TABLE t");
+            }
+        }
+        assert!(held.is_empty(), "{held:?}");
+    });
+}

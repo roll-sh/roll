@@ -50755,3 +50755,17 @@ One `CREATE INDEX .. USING gin (v)` over text[] could take all of the server's m
 - The loops look for a cancel, a timeout and a shutdown.
 OPEN: a hash index stores whole values as its entries' keys, and their store takes about four times that in memory: 1.6 GB for 20,000 rows of 20 kB (18.6 stores a hash code). `StoredEntries` holds all entries of an expression index.
 Goldens a371_gin_long_keys, a371_index_relpages; memory_load::{index_models_keep_to_their_limit, an_index_builds_model_ends_at_a_cancel}, ginsim's unit test.
+
+Golden a371_gin_long_keys; memory_load::{index_models_keep_to_their_limit, an_index_builds_model_ends_at_a_cancel}, ginsim's unit test.
+
+## A search structure's memory (agent 371, cand/a371-25, 2026-12-27)
+
+`search::budget` (half the block cache, at least 128 MB) was compared with what a structure holds once in 65,536 rows as it was built, and never as commits added to it. GIN's keeps whole array elements and jsonb strings, pg_trgm's a list
+entry for each trigram of a string: on a server of 2 GB, where the limit is 192 MB, 25,000 arrays of one 20 kB string made one of 502 MB and as many jsonb objects one of 1,004 MB; the server ends at
+  471 MB now where it had 1,450.
+- Each structure counts its memory as rows are added (`Placing::heap_bytes` costs nothing now), and it is compared after every row, built or from the log. Past it the index has none, as before, and its scans read every row.
+- One deep jsonb value could take many times its size (each path token repeats the keys above it): past 32 MB of them (`gin::ROW_PATHS`) the row is one every search reads.
+- A search by an index without a structure reads the table's rows a batch at a time (`scan::Batches`: 1,024 rows or 4 MB), as it does the candidates a structure names and BRIN's key ranges. A bitmap scan collected all of them first: 240 MB for each
+  search of a table of 60,000 rows. Its time stays the table's (18.6 would search its index), and the planner picks the index all the same, as 18.6 does.
+- OPEN: the limit is for one index's structure; there is none for all of them together.
+Test session_state::a_search_structure_keeps_to_its_limit.
