@@ -357,10 +357,16 @@ impl Db {
         Ok(Counter { db: self.0.clone(), c })
     }
 
-    /// How much `range` holds, by the indexes, without reading it: for the planner.
+    /// How much `range` holds, by the indexes, without reading it: for the planner. What isn't written out yet is counted,
+    /// which takes some milliseconds when it is much.
     pub async fn estimate(&self, range: &KeyRange) -> Result<Estimate> {
+        self.estimate_within(range, usize::MAX).await
+    }
+
+    /// The same for one who asks with each statement: of what isn't written out at most `most` entries are looked at.
+    pub async fn estimate_within(&self, range: &KeyRange, most: usize) -> Result<Estimate> {
         self.0.check()?;
-        let (rows, bytes) = self.0.tree().estimate(&range.from, &range.to).await?;
+        let (rows, bytes) = self.0.tree().estimate(&range.from, &range.to, most).await?;
         Ok(Estimate { rows, bytes })
     }
 
