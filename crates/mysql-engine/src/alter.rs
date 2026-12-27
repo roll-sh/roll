@@ -140,7 +140,7 @@ pub fn alter(old: &Table, a: &ast::AlterTable, schema: &str, cx: &mut Context) -
                 let own = Collation::by_id(x.table.collation).unwrap_or(Collation::DEFAULT);
                 let comment = std::mem::take(&mut x.table.comment);
                 let before = std::mem::take(&mut x.table.options);
-                x.table.collation = ddl::options(&mut x.table, list, own)?.id();
+                x.table.collation = ddl::options(&mut x.table, list, own, cx.env)?.id();
                 if !list.iter().any(|o| matches!(o, ast::TableOption::Comment(_))) {
                     x.table.comment = comment;
                 }
@@ -366,10 +366,10 @@ fn drop_check(t: &mut Table, name: &str) -> Result<()> {
 }
 
 /// `CONVERT TO CHARACTER SET`: every text column, and the default for new ones.
-fn convert(x: &mut Altered, charset: Option<&ast::Ident>, collate: Option<&ast::Ident>, cx: &Context) -> Result<()> {
+fn convert(x: &mut Altered, charset: Option<&ast::Ident>, collate: Option<&ast::Ident>, cx: &mut Context) -> Result<()> {
     let to = match (charset, collate) {
-        (_, Some(c)) => Collation::by_name(&c.name)?,
-        (Some(c), None) => Collation::default_of(crate::typing::charset(&c.name)?),
+        (_, Some(c)) => crate::typing::collation(&c.name, cx.env)?,
+        (Some(c), None) => Collation::default_of(crate::typing::defined_charset(&c.name, cx.env)?),
         (None, None) => cx.collation,
     };
     x.table.collation = to.id();

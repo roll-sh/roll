@@ -351,7 +351,7 @@ impl Session {
             "CHARACTER_SETS" => out.extend(Charset::all().map(|c| vec![s(c.name()), s(Collation::default_of(c).name()), s(show::description(c)), n(c.max_len() as u64)])),
             "COLLATIONS" => out.extend(Collation::all().iter().map(|c| vec![
                 s(c.name()), s(c.charset().name()), n(c.id() as u64), s(if c.is_default() { "Yes" } else { "" }), s("Yes"),
-                n(c.pads() as u64), s(if c.pads() { "PAD SPACE" } else { "NO PAD" }),
+                n(c.sort_length()), s(if c.pads() { "PAD SPACE" } else { "NO PAD" }),
             ])),
             "COLLATION_CHARACTER_SET_APPLICABILITY" => out.extend(Collation::all().iter().map(|c| vec![s(c.name()), s(c.charset().name())])),
             "ENGINES" => out.push(["InnoDB", "DEFAULT", "Supports transactions, row-level locking, and foreign keys", "YES", "NO", "YES"].map(s).to_vec()),

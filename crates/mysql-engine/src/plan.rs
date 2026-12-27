@@ -83,6 +83,13 @@ pub enum Takes {
     If,
     /// The one of that number.
     Nth,
+    /// None after a first one that is NULL.
+    ToFirstNull,
+    /// Those whose bits the first one has.
+    Bits,
+    /// Up to the one that equals the first, or is greater than it. None after a first one that is NULL.
+    ToEqual,
+    ToGreater,
 }
 
 impl Takes {
@@ -92,6 +99,10 @@ impl Takes {
             "if" => Takes::If,
             "elt" => Takes::Nth,
             "concat_ws" => Takes::Given,
+            "nullif" => Takes::ToFirstNull,
+            "make_set" => Takes::Bits,
+            "field" => Takes::ToEqual,
+            "interval" => Takes::ToGreater,
             "concat" | "greatest" | "least" | "replace" | "substring" | "substr" | "mid" | "like" | "date_add" | "date_sub" | "lpad" | "rpad" | "xor" => Takes::ToNull,
             _ => Takes::All,
         }

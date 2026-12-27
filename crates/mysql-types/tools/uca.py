@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Makes src/data/*.z from Unicode's own files (https://www.unicode.org/Public, licence Unicode-3.0).
 
-    uca.py <directory with allkeys-4.0.0.txt, allkeys-5.2.0.txt, allkeys-9.0.0.txt,
-            UnicodeData-3.0.0.txt, UnicodeData-9.0.0.txt and bytes.txt> <out>
+    uca.py <directory with allkeys-4.0.0.txt, allkeys-5.2.0.txt, allkeys-9.0.0.txt, UnicodeData-3.0.0.txt,
+            UnicodeData-5.2.0.txt, UnicodeData-9.0.0.txt and bytes.txt> <out> [one of the files to make]
 
 and the tables of 8-bit character sets from bytes.txt: what a MySQL server answered to
 tools/bytes.sh.
 
 Collation tables, zlib-compressed, little-endian: u32 entries, then for each: u32 code
 point, u8 collation elements, (u16 primary, u16 secondary, u8 tertiary) each. Case data:
-u32 entries, then five u32 each: the code point, upper and lower case in Unicode 9.0, upper and
-lower case in Unicode 3.0, and general_ci's weight.
+u32 entries, then eight u32 each: the code point, upper and lower case in Unicode 9.0, in 3.0 and in 5.2, and
+general_ci's weight.
 
 8-bit sets: u8 sets, then for each: u8 length, name, 256 u16 characters (0xffff: none), 256 upper and
 256 lower case bytes; u8 collations, then for each: u16 id, u8 length, name, u8 its set, u8 whether
@@ -18,7 +18,7 @@ it's the set's default, 256 weights.
 """
 import re, struct, sys, zlib
 
-src, out = sys.argv[1:]
+src, out, *only = sys.argv[1:]
 
 def allkeys(name):
     entries = []
@@ -47,7 +47,7 @@ def unicode_data(version):
     return rows
 
 def case_data():
-    new, old = unicode_data("9.0.0"), unicode_data("3.0.0")
+    new, middle, old = unicode_data("9.0.0"), unicode_data("5.2.0"), unicode_data("3.0.0")
     up = lambda rows, c: int(rows[c][12] or rows[c][0], 16) if c in rows else c
     low = lambda rows, c: int(rows[c][13] or rows[c][0], 16) if c in rows else c
 
@@ -66,9 +66,9 @@ def case_data():
 
     b, n = b"", 0
     for c in sorted(new):
-        row = (up(new, c), low(new, c), up(old, c), low(old, c), general(c))
+        row = (up(new, c), low(new, c), up(old, c), low(old, c), up(middle, c), low(middle, c), general(c))
         if any(v != c for v in row):
-            b += struct.pack("<6I", c, *row)
+            b += struct.pack("<8I", c, *row)
             n += 1
     return struct.pack("<I", n) + b
 
@@ -99,8 +99,11 @@ def bytes_data():
 
 DEFAULTS = {"dec8": "dec8_swedish_ci", "hp8": "hp8_english_ci", "latin1": "latin1_swedish_ci", "latin5": "latin5_turkish_ci"}
 
-for name, data in [("uca400", allkeys("allkeys-4.0.0.txt")), ("uca520", allkeys("allkeys-5.2.0.txt")),
-                   ("uca900", allkeys("allkeys-9.0.0.txt")), ("case", case_data()), ("bytes", bytes_data())]:
+for name, make in [("uca400", lambda: allkeys("allkeys-4.0.0.txt")), ("uca520", lambda: allkeys("allkeys-5.2.0.txt")),
+                   ("uca900", lambda: allkeys("allkeys-9.0.0.txt")), ("case", case_data), ("bytes", bytes_data)]:
+    if only and name not in only:
+        continue
+    data = make()
     z = zlib.compress(data, 9)
     open(f"{out}/{name}.z", "wb").write(z)
     print(name, len(data), len(z))

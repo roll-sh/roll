@@ -4,7 +4,7 @@ use super::work::Charge;
 use super::{hashes, key_part};
 use crate::fulltext::{Found, Search};
 use crate::kept::UserVars;
-use crate::plan::{By, Compare, Expr, ExprKind, StoredCall, Subquery, Takes};
+use crate::plan::{By, Compare, Expr, ExprKind, Function, StoredCall, Subquery, Takes};
 use crate::userlocks::LockCall;
 use mysql_types::func::Volatility;
 use mysql_types::{Env, Error, Row, Type, Value, cast, value};
@@ -73,6 +73,26 @@ pub struct Scope<'a> {
 
 type Out<T = Value> = Result<T, Stop>;
 
+/// Which arguments after the first one are evaluated.
+#[derive(Clone, Copy)]
+enum Chosen {
+    All,
+    /// The one of that number; there may be none.
+    One(i64),
+    /// A bit for each, the second argument's is the lowest.
+    Bits(u64),
+}
+
+impl Chosen {
+    fn has(self, n: usize) -> bool {
+        match self {
+            Chosen::All => true,
+            Chosen::One(one) => one == n as i64,
+            Chosen::Bits(bits) => n <= 64 && bits >> (n - 1) & 1 == 1,
+        }
+    }
+}
+
 impl Scope<'_> {
     pub fn eval(&mut self, e: &Expr, row: &[Value]) -> Out {
         match &e.kind {
@@ -84,17 +104,32 @@ impl Scope<'_> {
         }
     }
 
-    /// Which argument the first one of IF or ELT chooses. (The function says again what is wrong with it.)
-    fn chooses(&mut self, takes: Takes, first: &Value, ty: &Type) -> Out<i64> {
+    /// Which of the others the first argument chooses.
+    fn chooses(&mut self, takes: Takes, first: &Value, ty: &Type) -> Out<Chosen> {
+        self.unheard(|s| Ok(match takes {
+            Takes::If => Chosen::One(2 - (cast::to_bool(first, ty, s.env)? == Some(true)) as i64),
+            Takes::Nth | Takes::ToFirstNull | Takes::Bits | Takes::ToEqual | Takes::ToGreater if first.is_null() => Chosen::One(0),
+            Takes::Nth => Chosen::One(cast::to_i64(first, ty, s.env)?),
+            Takes::Bits => Chosen::Bits(cast::to_i128(first, ty, s.env)? as u64),
+            _ => Chosen::All,
+        }))
+    }
+
+    /// Whether FIELD or INTERVAL has its answer in the `n`th argument.
+    fn answers(&mut self, function: &Function, first: &Value, n: usize, v: &Value, all: usize) -> Out<bool> {
+        let mut alone = vec![Value::Null; all];
+        (alone[0], alone[n]) = (first.clone(), v.clone());
+        let at = if function.1 == Takes::ToEqual { n } else { n - 1 };
+        self.unheard(|s| Ok(function.0.eval(&alone, s.env)? == Value::Int(at as i64)))
+    }
+
+    /// What is looked at before the function sees it: that says again what is wrong with it.
+    fn unheard<T>(&mut self, look: impl FnOnce(&mut Self) -> Out<T>) -> Out<T> {
         let warned = (self.env.warnings.kept.len(), self.env.warnings.count);
-        let n = match takes {
-            Takes::If => 2 - (cast::to_bool(first, ty, self.env)? == Some(true)) as i64,
-            _ if first.is_null() => 0,
-            _ => cast::to_i64(first, ty, self.env)?,
-        };
+        let out = look(self)?;
         self.env.warnings.kept.truncate(warned.0);
         self.env.warnings.count = warned.1;
-        Ok(n)
+        Ok(out)
     }
 
     /// Of a call that takes all of its arguments. Those that come next and are subqueries themselves are run at once
@@ -198,13 +233,15 @@ impl Scope<'_> {
             ExprKind::Cast(a) => return self.eval_as(a, &e.ty, row),
             ExprKind::Call { function, args } => {
                 let mut values = Vec::with_capacity(args.len());
-                // The only one after the first, of those that choose one.
-                let mut chosen = None;
+                let mut chosen = Chosen::All;
+                // What only reads a value may as well be read: it isn't worth a look whether the answer is there.
+                let stops = matches!(function.1, Takes::ToEqual | Takes::ToGreater);
+                let last = if stops { args.iter().rposition(|a| !matches!(a.kind, ExprKind::Const(_) | ExprKind::Slot(_))).unwrap_or(0) } else { 0 };
                 for (n, a) in args.iter().enumerate() {
-                    if n == 1 && matches!(function.1, Takes::If | Takes::Nth) {
-                        chosen = Some(self.chooses(function.1, &values[0], &args[0].ty)?);
+                    if n == 1 {
+                        chosen = self.chooses(function.1, &values[0], &args[0].ty)?;
                     }
-                    if chosen.is_some_and(|c| c != n as i64) {
+                    if n > 0 && !chosen.has(n) {
                         values.push(Value::Null);
                         continue;
                     }
@@ -216,6 +253,11 @@ impl Scope<'_> {
                         Takes::ToNull if v.is_null() => return Ok(Value::Null),
                         Takes::Given if n == 0 && v.is_null() => return Ok(Value::Null),
                         Takes::ToValue if !v.is_null() => {
+                            values.push(v);
+                            values.resize(args.len(), Value::Null);
+                            break;
+                        }
+                        _ if n > 0 && n < last && self.answers(function, &values[0], n, &v, args.len())? => {
                             values.push(v);
                             values.resize(args.len(), Value::Null);
                             break;

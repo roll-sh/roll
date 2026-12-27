@@ -274,10 +274,12 @@ impl LoginRecord {
 
 /// Exact ones first, then networks, the smallest first (`/8` before a mask written out), then patterns, the
 /// longest beginning first. Of two that begin alike the server takes the one made first or last; here it is
-/// always the same, and `%` alone, which it has last, is.
+/// always the same. Last is everybody: `/0`, with which nobody gets into the server, then `%` and none.
 fn host_order(host: &str) -> (u8, std::cmp::Reverse<(usize, &str)>) {
     let (kind, narrow) = match (wildness(host), network(host)) {
-        _ if host.is_empty() => (4, 0),
+        _ if host.is_empty() => (6, 0),
+        _ if host == "%" => (5, 0),
+        (_, Some((_, 0))) => (4, 0),
         (_, Some((_, bits))) => (1 + host.split_once('/').is_some_and(|h| h.1.contains('.')) as u8, bits.count_ones() as usize),
         (0, None) => (0, 0),
         (n, None) => (3, n),
@@ -739,6 +741,13 @@ mod tests {
                 assert_eq!(LoginRecord::choose(&left, "127.1.2.3".parse().unwrap()).unwrap().host, host);
                 left.retain(|r| r.host != host);
             }
+        }
+        // Everybody comes last, however that is written.
+        for all in ["0.0.0.0/0", "0.0.0.0/0.0.0.0"] {
+            for narrow in ["10.1.2.3", "10.0.0.0/8", "10.0.0.0/255.0.0.0", "10.1.%", "1%", "%.3", "_0.1.2.3"] {
+                assert_eq!(LoginRecord::choose(&[record(all), record(narrow)], "10.1.2.3".parse().unwrap()).unwrap().host, narrow);
+            }
+            assert_eq!(LoginRecord::choose(&[record("%"), record(all), record("")], "10.1.2.3".parse().unwrap()).unwrap().host, all);
         }
         assert!(LoginRecord::choose(&all[1..], "8.8.8.8".parse().unwrap()).is_none());
         assert!(!format!("{:?}", all[0]).contains('7'), "a verifier isn't shown");
