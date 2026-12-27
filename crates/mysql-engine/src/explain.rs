@@ -82,8 +82,9 @@ struct Lines {
     next_id: u64,
     /// Of the table whose line comes next.
     partitions: Value,
-    /// A subquery that is a join by now is in the plan at both places: it is read at the first, and shown there.
-    shown: HashSet<*const Query>,
+    /// A subquery that is a join by now is in the plan at both places: it is read at the first, and shown there. (Where
+    /// they are in memory; the plan stays.)
+    shown: HashSet<usize>,
 }
 
 impl Lines {
@@ -102,7 +103,7 @@ impl Lines {
         self.next_id += 1;
         let kind = if kind == "SIMPLE" && !q.subqueries.is_empty() { "PRIMARY" } else { kind };
         self.node(&q.root, id, kind, vec![]);
-        for s in q.subqueries.iter().filter(|s| !self.shown.contains(&Arc::as_ptr(&s.query))).collect::<Vec<_>>() {
+        for s in q.subqueries.iter().filter(|s| !self.shown.contains(&(Arc::as_ptr(&s.query) as usize))).collect::<Vec<_>>() {
             self.query(&s.query, if s.once { "SUBQUERY" } else { "DEPENDENT SUBQUERY" });
         }
     }
@@ -117,7 +118,7 @@ impl Lines {
             Op::Derived { query, .. } => {
                 let of = self.next_id;
                 self.push(id, kind, Value::str(&format!("<derived{of}>")), "ALL", vec![Value::Null; 4], Some(n.rows), notes.join("; "));
-                self.shown.insert(Arc::as_ptr(query));
+                self.shown.insert(Arc::as_ptr(query) as usize);
                 self.query(query, "DERIVED");
             }
             Op::Filter { input, .. } => {
