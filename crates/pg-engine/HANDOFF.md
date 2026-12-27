@@ -42313,6 +42313,13 @@ decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a 
   items without them, as `Binder::writing` does. The rights and policies of the table such an item names are asked for the role that runs it. Golden a365_with_writes, with its control: the same writes once the policy lets the rows through.
 Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides_its_rows`, `a_barrier_condition_without_columns_hides_every_row`, each with a control: the same writes must fail where the row is shown.
 
+## A row updated by one part of a statement isn't deleted by another (agent 365, cand/a365-53, 2026-12-27)
+
+`WITH q AS (DELETE FROM t) UPDATE t SET ..` lost the rows it had updated: the statement's own part runs first, and the DELETE of a WITH (or a rule's DO ALSO) then met their new versions. The row-by-row DELETE leaves a row the statement has changed
+already (heap_delete's TM_SelfModified, `self_modified`); the one that defers its index entries, and the batches over it, took itself for the only writer. It is that only where nothing else in the statement writes (`DeleteNode::defers_entries`, `ExecCtx::after_running`).
+Open: through a view with an INSTEAD rule the statement's WITH runs before the rule's action, in 18.6 after it: where both write one row, the other one wins (`WITH q AS (UPDATE b ..) DELETE FROM v WHERE ..`).
+Golden a365_with_order.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:
