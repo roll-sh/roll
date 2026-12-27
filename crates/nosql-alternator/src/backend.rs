@@ -400,6 +400,12 @@ pub trait Backend: Send + Sync + 'static {
         Ok(true)
     }
 
+    /// Whether the database is read-only: only the operations that read run
+    /// ([`crate::service::reads_only`]). Expired items still go.
+    fn read_only(&self) -> bool {
+        false
+    }
+
     /// `alternator_streams_increased_compatibility` (see [`crate::Config`]).
     fn set_streams_increased_compatibility(&self, _on: bool) {}
 

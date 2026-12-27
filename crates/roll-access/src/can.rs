@@ -194,7 +194,7 @@ fn product_of(kind: &str) -> Option<&'static str> {
 impl Access {
     async fn asker(self: &Arc<Self>, ext: &Extensions, project: &str) -> Result<Asker> {
         use crate::api::Who;
-        let policy = self.policy_now();
+        let policy = self.policy_now()?;
         let now = code_sql::now_ms();
         let everything = |exempt| Asker { all: true, scope: Scope::default(), within: None, ask_otherwise: false, person: false, guard: Guard::new(&policy, false, exempt), offers: None, borrowed: Vec::new(), until: None };
         // The gate puts a person's session on their request as a grant: they're still a person,

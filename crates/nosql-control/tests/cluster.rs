@@ -330,6 +330,68 @@ async fn requests_and_connections_reach_the_owner() {
     assert_eq!((s, v["state"].as_str()), (200, Some("running")), "{v}");
 }
 
+/// A branch's reset breaks off on its owner, which dies then: just before the one write that makes the
+/// parent's state the branch's, or just after it. The node that takes over opens the branch as it was,
+/// or as the parent is, with its own password and nothing of the other. Reset there, it's the parent's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_that_breaks_off_is_whole_on_another_node() {
+    use std::os::unix::fs::PermissionsExt;
+    for (stuck, through) in [("", false), ("manifests", true)] {
+        let f = Fleet::new(&format!("reset-off-{through}"), 3, "scylla").await;
+        let Some(root) = f.objects.description.strip_prefix("file://").map(std::path::PathBuf::from) else {
+            eprintln!("skipped: it takes files' rights away, and storage isn't on a disk");
+            return;
+        };
+        let entry = &f.nodes[0];
+        let post = async |at: &NodeUnderTest, path: &str| f.call(at, reqwest::Method::POST, &format!("/v1/nosql/databases/{path}"), Some(json!({}))).await;
+        let db = f.create(entry, "app", "sync").await;
+        let c = f.cql(entry, &db).await;
+        common::keyspace(&c, "app").await;
+        exec(&c, "INSERT INTO app.t (k, v) VALUES (1, 'parent-1')").await;
+        let (s, br) = f.call(entry, reqwest::Method::POST, &format!("/v1/nosql/databases/{}/branches", common::id(&db)), Some(json!({ "name": "pr" }))).await;
+        assert_eq!(s, 200, "{br}");
+        let id = common::id(&br);
+        let (s, br) = post(entry, &format!("{id}/password")).await;
+        assert_eq!(s, 200, "{br}");
+        exec(&f.cql(entry, &br).await, "INSERT INTO app.t (k, v) VALUES (9, 'own')").await;
+        exec(&c, "INSERT INTO app.t (k, v) VALUES (2, 'parent-2')").await;
+        drop(c);
+        // All of both is stored, so what the reset writes is its own.
+        for of in [&common::id(&db), &id] {
+            let (s, v) = post(entry, &format!("{of}/unload")).await;
+            assert_eq!(s, 200, "{v}");
+        }
+
+        let dir = root.join("nosql/db").join(&id).join(stuck);
+        let mode = |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        if std::fs::write(dir.join("probe"), "").is_ok() {
+            eprintln!("skipped: root writes everywhere");
+            return;
+        }
+        let (s, v) = post(entry, &format!("{id}/reset")).await;
+        let owner = f.owner(&id).await;
+        owner.kill();
+        mode(0o755);
+
+        let survivor = f.others(owner.id()).next().unwrap();
+        let parents = ["parent-1", "parent-2"];
+        let c = f.cql(survivor, &br).await;
+        assert_eq!(texts(&c, "SELECT v FROM app.t").await, if through { parents } else { ["own", "parent-1"] }, "{stuck:?}: {s} {v}");
+        drop(c);
+        // Its state is stored, or it isn't; a copy of it that couldn't be made fails nothing.
+        assert!(if through { s == 200 } else { s >= 500 }, "{stuck:?}: {s} {v}");
+
+        let (s, v) = post(survivor, &format!("{id}/reset")).await;
+        assert_eq!(s, 200, "{stuck:?}: {v}");
+        let c = f.cql(survivor, &br).await;
+        assert_eq!(texts(&c, "SELECT v FROM app.t").await, parents, "{stuck:?}, reset again");
+        exec(&c, "INSERT INTO app.t (k, v) VALUES (10, 'written')").await;
+        assert_eq!(texts(&c, "SELECT v FROM app.t").await, ["parent-1", "parent-2", "written"], "{stuck:?}");
+    }
+}
+
 /// The owner dies: another node takes its databases within the lease, with every write it
 /// acknowledged (`sync`), and the old owner, if it comes back to life, can't write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -362,6 +424,44 @@ async fn a_killed_owner_is_taken_over_with_every_acknowledged_write() {
     let storage = zombie.db.store().clone();
     assert!(storage.write_manifest(false).await.is_err_and(|e| nosql_storage::manifest::is_fenced(&e)));
     assert!(storage.is_fenced());
+}
+
+/// A branch and its parent run on different nodes. Reset, the branch has every row the parent had
+/// acknowledged, also those written since the parent's manifest, which only its own node knows of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_reset_on_another_node_has_its_parents_newest_rows() {
+    let f = Fleet::new("reset", 3, "scylla").await;
+    let entry = &f.nodes[0];
+    let parent = f.create(entry, "app", "sync").await;
+    let pid = parent["id"].as_str().unwrap().to_string();
+    let c = f.cql(entry, &parent).await;
+    exec(&c, "CREATE KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").await;
+    exec(&c, "CREATE TABLE ks.t (k int PRIMARY KEY, v text)").await;
+    exec(&c, "INSERT INTO ks.t (k, v) VALUES (0, 'v0')").await;
+    let parents = f.owner(&pid).await.id().to_string();
+    let mut elsewhere = None;
+    for n in 0..20 {
+        let (s, br) = f.call(entry, reqwest::Method::POST, &format!("/v1/nosql/databases/{pid}/branches"), Some(json!({ "name": format!("pr-{n}") }))).await;
+        assert_eq!(s, 200, "{br}");
+        assert_eq!(texts(&f.cql(entry, &br).await, "SELECT v FROM ks.t").await, ["v0"]);
+        if f.owner(br["id"].as_str().unwrap()).await.id() != parents {
+            elsewhere = Some(br);
+            break;
+        }
+    }
+    let br = elsewhere.expect("every branch runs on its parent's node");
+    let id = br["id"].as_str().unwrap();
+    let mut want = vec!["v0".to_string()];
+    for k in 1..=3 {
+        exec(&c, &format!("INSERT INTO ks.t (k, v) VALUES ({k}, 'v{k}')")).await;
+        want.push(format!("v{k}"));
+        let (s, v) = f.call(entry, reqwest::Method::POST, &format!("/v1/nosql/databases/{id}/reset"), Some(json!({}))).await;
+        assert_eq!(s, 200, "{v}");
+        let mut got = texts(&f.cql(entry, &br).await, "SELECT v FROM ks.t").await;
+        got.sort();
+        assert_eq!(got, want, "reset {k}");
+        assert_ne!(f.owner(id).await.id(), parents);
+    }
 }
 
 /// A drain hands every database over with every acknowledged write, `async` ones included;

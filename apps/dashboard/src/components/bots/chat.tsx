@@ -111,7 +111,7 @@ export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext;
   const asks = s.requests.filter((r) => r.state === "open");
   // The newest in view while the reader is at the end; scrolled up to read, it leaves them be.
   useFollowEnd(end, `${last?.id}:${last?.state}:${last?.reply?.length ?? 0}:${last ? stepsOf(s, last.id).length : 0}:${asks.map((r) => r.id).join()}:${fresh.length}`, true, ctx.landed);
-  if (!s.turns.length && !fresh.length)
+  if (!s.turns.length && !fresh.length && !asks.length)
     return (
       <>
         {empty}

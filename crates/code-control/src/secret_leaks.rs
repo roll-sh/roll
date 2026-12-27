@@ -37,6 +37,8 @@ pub(crate) const MAX_FILE: u64 = 1 << 20;
 const SCAN_FILES: usize = 20_000;
 const SCAN_CANDIDATES: usize = 200_000;
 const SCAN_BATCH: usize = 20_000;
+/// The most files and folders a scan looks at to find them.
+const SCAN_ENTRIES: usize = 200_000;
 /// Places reported per value.
 const SCAN_PLACES: usize = 5;
 /// The most a scan reads (file bytes for the head, patch bytes for history) and keeps as
@@ -429,8 +431,13 @@ impl Code {
         let (files, truncated) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let mut files = Vec::new();
             let mut dirs = vec![String::new()];
+            let mut seen = 0;
             while let Some(d) = dirs.pop() {
                 for e in store.list_tree(&repo, &cs, &d)?.unwrap_or_default() {
+                    seen += 1;
+                    if seen > SCAN_ENTRIES {
+                        return Ok((files, true));
+                    }
                     match e.kind {
                         EntryKind::Dir => dirs.push(e.path),
                         EntryKind::File if files.len() >= SCAN_FILES => return Ok((files, true)),
@@ -492,8 +499,9 @@ impl Code {
         let secrets = self.secret_env.get().cloned().ok_or_else(|| crate::Error::Invalid("roll secrets isn't on this server".into()))?;
         // The log and each commit's file list are the store's synchronous reads: off the async threads.
         let (store, repo, from) = (self.store.clone(), r.id.clone(), *head);
-        let commits = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, Vec<code_store::FileDiff>)>> {
+        let (commits, truncated) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let mut out = Vec::new();
+            let mut held = 0;
             let mut cursor = None;
             while out.len() < n {
                 let q = code_store::LogQuery { limit: (n - out.len()).min(1000), cursor, ..Default::default() };
@@ -501,13 +509,19 @@ impl Code {
                 let Some(last) = page.last() else { break };
                 cursor = Some(last.id);
                 for c in page {
-                    out.push((c.short, store.diff(&repo, &c.id)?));
+                    let diffs = store.diff(&repo, &c.id)?;
+                    held += diffs.iter().map(|d| code_store::change_bytes(&d.path)).sum::<usize>();
+                    if held > code_store::MAX_CHANGES_BYTES {
+                        return Ok((out, true));
+                    }
+                    out.push((c.short, diffs));
                 }
             }
-            Ok(out)
+            Ok((out, false))
         })
         .await
         .map_err(|e| crate::Error::Invalid(e.to_string()))??;
+        scan.truncated |= truncated;
         let mut acc: Candidates<(String, String)> = Candidates::new();
         'commits: for (short, diffs) in &commits {
             scan.commits += 1;

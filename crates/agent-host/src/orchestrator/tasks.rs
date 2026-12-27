@@ -255,6 +255,11 @@ impl Tasks {
         }
     }
 
+    /// At the daemon's start: `run` of `child` ended before it, so it's no news to its parent.
+    pub(crate) fn ended_before(&self, child: &ThreadId, run: RunId) {
+        self.state.lock().unwrap().seen.insert(child.clone(), run);
+    }
+
     /// Stops `thread`'s tasks from the worker, outside whatever lock the caller holds (a bot's
     /// run ended).
     pub(crate) fn stop_later(&self, thread: &ThreadId) {
@@ -604,7 +609,7 @@ impl Host {
         };
         // The parent's bot turn, and whether it's lowered: `bot.lower` reaches its agents too.
         let (bot_turn, lowered) = (prt.private.bot_turn.clone(), self.is_lowered(&prt.private));
-        self.store.put_thread_state(&id, &Private { bot_child: bot.as_ref().map(|(_, c)| c.clone()), bot_turn, lowered, ..Private::default() })?;
+        self.store.put_thread_state(&id, &Private { bot_child: bot.as_ref().map(|(_, c)| c.clone()), bot_turn, lowered, guide: prt.private.guide_on(), ..Private::default() })?;
         self.tasks
             .state
             .lock()
@@ -613,10 +618,12 @@ impl Host {
             .insert(id.clone(), Link { node: node.id.clone(), parent: caller.clone(), cancelled: false });
         // Held before the child starts, so a quick result goes to this call and not into a wake.
         let hold = d.wait.map(|_| self.tasks.hold(&id));
-        let (in_worktree, project) = (thread.worktree.is_some(), thread.project.clone());
+        // No setup script for a bot's agent: its worktree starts from whatever its parent has
+        // checked out (as `thread_create`).
+        let (sets_up, project) = (thread.worktree.is_some() && !prt.private.of_bot(), thread.project.clone());
         self.put(vec![Entity::Thread(thread), Entity::Node(node)])?;
         drop(prt);
-        if in_worktree {
+        if sets_up {
             self.setup_worktree(&project, &id).await;
         }
 

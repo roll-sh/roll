@@ -192,6 +192,7 @@ function ScheduleRow({ bot: b, item: x, now, manage, onSaved, onRemoved }: { bot
               {when}
               {!x.once && x.timezone !== localZone() ? `, ${x.timezone.replace(/_/g, " ")}` : ""}
             </span>
+            {x.repo && <span>in {x.repo}</span>}
             {x.only_if && <span>{conditionText(x.only_if)}</span>}
             {x.standing.length > 0 && <span>{standingLine(x.standing)}</span>}
             <span>set up by @{x.created_by}</span>
@@ -214,7 +215,19 @@ function ScheduleRow({ bot: b, item: x, now, manage, onSaved, onRemoved }: { bot
               </Link>
             </p>
           ) : (
-            x.note && <p className="mt-1 text-[12px] text-muted">{x.note}</p>
+            x.note && (
+              <p className="mt-1 text-[12px] text-muted">
+                {x.note}
+                {x.untrusted && (
+                  <>
+                    {" "}
+                    <Link href={botAppHref(b.owner, b.handle)} className="text-fg/85 underline-offset-2 hover:text-fg hover:underline">
+                      Answer
+                    </Link>
+                  </>
+                )}
+              </p>
+            )
           )}
           {manage && (
             <div className="mt-2 -ml-1.5 flex items-center gap-0.5">
@@ -301,7 +314,7 @@ interface Draft {
 
 /** "deploys web to staging without asking". */
 function standingLine(xs: ScheduledAsk["standing"]): string {
-  const one = (s: ScheduledAsk["standing"][number]) => `${s.service_name} to ${s.environment}`;
+  const one = (s: ScheduledAsk["standing"][number]) => `${s.service_name}${s.project_name ? ` in ${s.project_name}` : ""} to ${s.environment}`;
   return `deploys ${xs.length <= 2 ? xs.map(one).join(" and ") : `${one(xs[0])} and ${xs.length - 1} more`} without asking`;
 }
 
@@ -316,6 +329,8 @@ function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: 
     standing: (initial?.standing ?? []).map((s) => ({ action: s.action, service: s.service, environment: s.environment })),
   });
   const [v, setV] = useState<Draft>(fresh);
+  // The revision these fields came from: saving over a change they don't show is refused.
+  const [rev] = useState(initial?.rev);
   const [busy, setBusy] = useState<"save" | "remove" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const was = initial ? fresh() : null;
@@ -328,7 +343,7 @@ function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: 
     setBusy("save");
     setError(null);
     try {
-      const body: ScheduledAskInput = { message: v.message.trim(), ...(v.repeat === "once" ? { at } : { cron: v.cron, timezone: v.timezone }), only_if: v.only_if, standing: v.standing, ...(initial ? {} : { enabled: true }) };
+      const body: ScheduledAskInput = { message: v.message.trim(), ...(v.repeat === "once" ? { at } : { cron: v.cron, timezone: v.timezone }), only_if: v.only_if, standing: v.standing, ...(initial ? { rev } : { enabled: true }) };
       const saved = initial ? await viewerBots.editSchedule(b.owner, b.handle, initial.id, body) : await viewerBots.addSchedule(b.owner, b.handle, body);
       if (!initial) setV(fresh());
       onSaved(saved);
@@ -372,6 +387,7 @@ function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: 
           placeholder={`Look over yesterday's merged pull requests and list anything that landed without a test.`}
           className="block w-full resize-y rounded-lg border border-line bg-bg/40 px-2.5 py-2 text-[13px] leading-relaxed outline-none transition-colors duration-150 placeholder:text-subtle focus:border-line-3"
         />
+        {initial?.untrusted && <p className="text-[12px] text-muted">Outside text changed this routine. When @{initial.created_by} saves words of their own here, that confirms it.</p>}
       </div>
       <fieldset className="space-y-3">
         <legend className="mb-1.5 text-[12.5px] font-medium">When</legend>
@@ -407,6 +423,11 @@ function ScheduleForm({ bot: b, initial, onSaved, onCancel, onRemoved }: { bot: 
         />
         <p className="text-[11.5px] text-subtle">Checked before it runs: when it fails, nothing runs and the routine says why. Run now skips it.</p>
       </div>
+      {initial?.repo && (
+        <p className="text-[12.5px] text-muted">
+          Works in <span className="font-mono text-fg">{initial.repo}</span>
+        </p>
+      )}
       <Standing value={v.standing} names={Object.fromEntries((initial?.standing ?? []).map((s) => [s.service, s.service_name]))} onChange={(standing) => setV({ ...v, standing })} />
       <div className="flex flex-wrap items-center gap-2 pt-1">
         {initial && (

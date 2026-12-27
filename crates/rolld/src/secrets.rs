@@ -2404,9 +2404,16 @@ impl roll_secrets::health::CodeRefs for CodeRefs {
         tokio::runtime::Handle::current().block_on(async {
             let mut found = std::collections::BTreeSet::new();
             for k in keys {
-                let v = self.code.search_code(&r, k, false, true, None, 1, None).await.ok()?;
-                if v["matches"].as_array().is_some_and(|m| !m.is_empty()) {
-                    found.insert(k.clone());
+                // Not found only once every file was looked at.
+                let mut after = None::<String>;
+                loop {
+                    let v = self.code.search_code_with(&r, k, false, true, None, 1, None, 0, after.as_deref()).await.ok()?;
+                    if v["matches"].as_array().is_some_and(|m| !m.is_empty()) {
+                        found.insert(k.clone());
+                        break;
+                    }
+                    let Some(next) = v["next"].as_str() else { break };
+                    after = Some(next.to_string());
                 }
             }
             Some(found)
@@ -2513,6 +2520,11 @@ impl People {
         let id = ws.org(roll_workspace::Scope::All, org).ok()?.code_owner?;
         self.code.as_ref()?.db.owner_by_id(&id).ok()??.name.into()
     }
+
+    /// The person behind `user`, for what's theirs.
+    fn holder(&self, user: &str) -> roll_workspace::Result<Option<roll_secrets::Person>> {
+        roll_secrets::People::person(self, user).map_err(|e| roll_workspace::Error::Internal(format!("who {user} is: {e}")))
+    }
 }
 
 impl roll_secrets::People for People {
@@ -2613,30 +2625,46 @@ impl roll_workspace::People for People {
     }
 }
 
+/// Whose a search cluster is couldn't be read.
+fn whose_unread(r#ref: &str, e: impl std::fmt::Display) -> roll_workspace::Error {
+    roll_workspace::Error::Internal(format!("whose {ref} is: {e}"))
+}
+
 /// What of a person's canvas is theirs: everything for an admin; a repo under their roll code
 /// owner; a search cluster they own; nothing else until each product says who owns its resources.
 /// A failed lookup is a no.
 impl roll_workspace::Owners for People {
     fn trusts(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> bool {
-        // An org's projects stand for its own repos (docs/orgs.md).
-        if user.starts_with(roll_auth::roles::ORG_PREFIX) {
-            return kind == roll_workspace::Kind::Repo && roll_secrets::access::owns_repo(self.org_code_owner(user).as_deref(), r#ref);
-        }
-        let Ok(Some(p)) = roll_secrets::People::person(self, user) else { return false };
-        p.admin || self.owns(user, kind, r#ref)
+        self.trusts_read(user, kind, r#ref).unwrap_or(false)
     }
 
     /// Theirs whatever their account is: an admin account added as an owner of someone else's
     /// project adds only what's its own (docs/members.md, "The canvas rule").
     fn owns(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> bool {
-        let Ok(Some(p)) = roll_secrets::People::person(self, user) else { return false };
-        match kind {
+        self.owns_read(user, kind, r#ref).unwrap_or(false)
+    }
+
+    fn trusts_read(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<bool> {
+        // An org's projects stand for its own repos (docs/orgs.md).
+        if user.starts_with(roll_auth::roles::ORG_PREFIX) {
+            return Ok(kind == roll_workspace::Kind::Repo && roll_secrets::access::owns_repo(self.org_code_owner(user).as_deref(), r#ref));
+        }
+        let Some(p) = self.holder(user)? else { return Ok(false) };
+        Ok(p.admin || self.owns_read(user, kind, r#ref)?)
+    }
+
+    fn owns_read(&self, user: &str, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<bool> {
+        let Some(p) = self.holder(user)? else { return Ok(false) };
+        Ok(match kind {
             roll_workspace::Kind::Repo => roll_secrets::access::owns_repo(p.code_owner.as_deref(), r#ref),
             // By its id only (`Workspace::owned_by` resolves a name first): a name a canvas or a
             // consumer passes could be another cluster's by now.
-            roll_workspace::Kind::Search => self.search.as_ref().is_some_and(|s| matches!(s.store.id_of(r#ref), Ok(Some(id)) if id == r#ref) && matches!(s.store.owner_of(r#ref), Ok(Some(Some(o))) if o == user)),
+            roll_workspace::Kind::Search => {
+                let s = self.search.as_ref().ok_or_else(|| whose_unread(r#ref, "roll search isn't on this node"))?;
+                s.store.id_of(r#ref).map_err(|e| whose_unread(r#ref, e))?.as_deref() == Some(r#ref) && s.store.owner_of(r#ref).map_err(|e| whose_unread(r#ref, e))?.flatten().as_deref() == Some(user)
+            }
             _ => false,
-        }
+        })
     }
 
     /// A search cluster is kept by its id (a name is resolved; a later cluster could take it). A
@@ -2653,25 +2681,52 @@ impl roll_workspace::Owners for People {
     /// restoring (a deleted one's kept home trusts nothing either). A node that can't read it says
     /// so (a move then waits for one that can).
     fn has_person_owner(&self, kind: roll_workspace::Kind, r#ref: &str) -> bool {
-        match kind {
-            roll_workspace::Kind::Search => self.search.as_ref().is_none_or(|s| !matches!(s.store.owner_and_made(r#ref), Ok(None | Some((None, _, _))))),
-            _ => false,
+        self.has_person_owner_read(kind, r#ref).unwrap_or(true)
+    }
+
+    fn has_person_owner_read(&self, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<bool> {
+        if kind != roll_workspace::Kind::Search {
+            return Ok(false);
         }
+        let s = self.search.as_ref().ok_or_else(|| whose_unread(r#ref, "roll search isn't on this node"))?;
+        Ok(matches!(s.store.owner_and_made(r#ref).map_err(|e| whose_unread(r#ref, e))?, Some((Some(_), ..))))
     }
 }
 
 /// After a product's own route changes a resource's credential (a password reset, a restore),
 /// tell roll secrets, so every folder linking it live moves its digest at once (watches, syncs,
 /// apps' redeploys and conditional reads see it). Without this they'd still see it within
-/// seconds: a digest reads live values' fingerprints. Only the route's pattern is looked at.
-pub async fn source_changes(axum::extract::State(s): axum::extract::State<Arc<Secrets>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    let changed = (req.method() == Method::POST).then(|| changed_source(req.uri().path())).flatten();
+/// seconds: a digest reads live values' fingerprints. It also ends what Health says of a leaked
+/// password. Only the route's pattern is looked at, and whether a Postgres branch's role is given
+/// another password (`{"rotate": true}`) or only shown.
+pub async fn source_changes(axum::extract::State((s, api)): axum::extract::State<(Arc<Secrets>, Api)>, mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let post = req.method() == Method::POST;
+    let changed = post.then(|| changed_source(req.uri().path())).flatten();
+    let mut role = post.then(|| branch_role(req.uri().path())).flatten();
+    if role.is_some() {
+        let (parts, body) = req.into_parts();
+        let Ok(body) = axum::body::to_bytes(body, ROLE_BODY_MAX).await else { return axum::response::IntoResponse::into_response(axum::http::StatusCode::PAYLOAD_TOO_LARGE) };
+        role = role.filter(|_| serde_json::from_slice::<Json>(&body).is_ok_and(|b| b["rotate"] == true));
+        req = Request::from_parts(parts, Body::from(body));
+    }
     let resp = next.run(req).await;
-    if let Some((kind, r#ref)) = changed
-        && resp.status().is_success()
-    {
+    if !resp.status().is_success() {
+        return resp;
+    }
+    if let Some((project, branch)) = role {
+        let s = s.clone();
         tokio::task::spawn_blocking(move || {
-            if let Err(e) = s.source_changed(kind, &r#ref) {
+            // The project's own password is its main branch's: another branch's new one leaves a
+            // leaked one working.
+            let main = api.call(Method::GET, &format!("/v1/projects/{}", enc(&project)), None).map(|p| p["branches"].as_array().into_iter().flatten().any(|b| b["name"] == "main" && (branch == "main" || b["id"] == *branch)));
+            if let Err(e) = main.and_then(|main| if main { s.source_changed("postgres", &project) } else { Ok(()) }) {
+                tracing::warn!("telling roll secrets a Postgres password changed failed: {e}");
+            }
+        });
+    }
+    if let Some((kind, r#ref, new)) = changed {
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = if new { s.source_changed(kind, &r#ref) } else { s.source_may_have_changed(kind, &r#ref) } {
                 tracing::warn!(%kind, "telling roll secrets a credential changed failed: {e}");
             }
         });
@@ -2679,13 +2734,27 @@ pub async fn source_changes(axum::extract::State(s): axum::extract::State<Arc<Se
     resp
 }
 
-/// The link kind and resource a credential-changing product route names.
-fn changed_source(path: &str) -> Option<(&'static str, String)> {
+/// The most of a branch role's request [`source_changes`] reads: its body is one flag.
+const ROLE_BODY_MAX: usize = 64 * 1024;
+
+/// The project and branch whose role a Postgres route shows, or gives another password.
+fn branch_role(path: &str) -> Option<(String, String)> {
+    match path.trim_matches('/').split('/').collect::<Vec<_>>().as_slice() {
+        ["v1", "projects", id, "branches", branch, "app-role"] => Some((id.to_string(), branch.to_string())),
+        _ => None,
+    }
+}
+
+/// The link kind and resource a credential-changing product route names, and whether it always
+/// gives another credential: a restore or a reset may leave the one it had, so a leak of that one
+/// isn't over.
+fn changed_source(path: &str) -> Option<(&'static str, String, bool)> {
     let p: Vec<&str> = path.trim_matches('/').split('/').collect();
     match p.as_slice() {
-        ["v1", "redis", "databases", id, "password" | "restore"] => Some(("redis", id.to_string())),
-        ["v1", "nosql", "databases", id, "password" | "reset" | "restore"] => Some(("nosql", id.to_string())),
-        ["v1", "projects", id, "branches", _, "restore" | "reset"] => Some(("postgres", id.to_string())),
+        ["v1", "redis", "databases", id, how @ ("password" | "restore")] => Some(("redis", id.to_string(), *how == "password")),
+        ["v1", "nosql", "databases", id, how @ ("password" | "reset" | "restore")] => Some(("nosql", id.to_string(), *how == "password")),
+        ["v1", "projects", id, "branches", _, "restore" | "reset"] => Some(("postgres", id.to_string(), false)),
+        ["v1", "apps", "services", _, "links", "postgres", id, "rotate"] => Some(("postgres", id.to_string(), true)),
         _ => None,
     }
 }
@@ -4067,11 +4136,11 @@ impl roll_secrets::Workloads for Workloads {
         scope.outcome(&roll_auth::scope::Target::One(r), action) == roll_auth::scope::Outcome::Allow
     }
 
-    fn person_reaches(&self, user: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+    fn person_reaches(&self, user: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> Result<bool, String> {
         self.0.person_reaches(user, product, kind, id, action)
     }
 
-    fn token_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+    fn token_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> Result<bool, String> {
         self.0.grant_reaches(grant, product, kind, id, action)
     }
 
@@ -4559,7 +4628,7 @@ fn for_code(e: Error) -> code_control::Error {
     match e {
         Error::BadRequest(m) => C::Invalid(m),
         Error::Unauthorized(_) => C::Unauthorized,
-        Error::Forbidden(m) | Error::MakerUnreachable(m) | Error::NeedsSession(m) | Error::StepUpRequired(m) | Error::RevealApprovalRequired(m) | Error::LastingApprovalRequired(m, _) | Error::AuthorLastingApprovalRequired(m) => C::Forbidden(m),
+        Error::Forbidden(m) | Error::PolicyNever(m, _) | Error::MakerUnreachable(m) | Error::NeedsSession(m) | Error::StepUpRequired(m) | Error::RevealApprovalRequired(m) | Error::LastingApprovalRequired(m, _) | Error::AuthorLastingApprovalRequired(m) => C::Forbidden(m),
         // "no environment staging" reads "environment staging not found".
         Error::NotFound(m) => C::NotFound(m.strip_prefix("no ").map(str::to_string).unwrap_or(m)),
         Error::Conflict("no_project", m) => C::Unprocessable(m),
@@ -4640,6 +4709,24 @@ impl code_control::ProfileSecrets for ProfileFor {
 
 #[cfg(test)]
 mod tests {
+    /// Which resets end a leaked password's finding: a Postgres project's own page asks its branch.
+    #[test]
+    fn the_products_own_password_resets_are_heard() {
+        let heard = |path: &str| super::changed_source(path).map(|(kind, r, new)| format!("{kind} {r}{}", if new { "" } else { ", maybe" })).or(super::branch_role(path).map(|(p, b)| format!("{b} of {p}"))).unwrap_or_default();
+        for (path, what) in [
+            ("/v1/redis/databases/rdb_1/password", "redis rdb_1"),
+            ("/v1/redis/databases/rdb_1/restore", "redis rdb_1, maybe"),
+            ("/v1/nosql/databases/ndb_1/password", "nosql ndb_1"),
+            ("/v1/nosql/databases/ndb_1/reset", "nosql ndb_1, maybe"),
+            ("/v1/projects/prj_1/branches/br_1/restore", "postgres prj_1, maybe"),
+            ("/v1/projects/prj_1/branches/br_1/app-role", "br_1 of prj_1"),
+            ("/v1/apps/services/svc_1/links/postgres/prj_1/rotate", "postgres prj_1"),
+            ("/v1/redis/databases/rdb_1", ""),
+        ] {
+            assert_eq!(heard(path), what);
+        }
+    }
+
     #[test]
     fn a_postgres_lease_names_only_a_role_issue_makes() {
         assert!(super::issued_role(&format!("roll_{}", super::random(12))));

@@ -557,6 +557,8 @@ fn two_changes_of_the_clusters_catalogs_that_dont_go_together_leave_one() {
             let (mut a, mut b) = (srv.connect("one"), srv.connect(from));
             run(&mut a, "BEGIN");
             run(&mut a, mine);
+            // (A DROP ROLE beside a reference to the role waits for it.)
+            run(&mut b, "SET lock_timeout = '100ms'");
             let theirs = ask(&mut b, theirs);
             let mut said = String::new();
             for sql in std::iter::once(between).chain(last.split("; ")).filter(|s| !s.is_empty()) {
@@ -586,42 +588,44 @@ fn two_changes_of_the_clusters_catalogs_that_dont_go_together_leave_one() {
     engine.shutdown();
 }
 
-/// A prepared transaction that refers to a role, dropped before the server starts again: neither its
-/// catalog nor the cluster's has the role any more, and COMMIT PREPARED is refused all the same.
+/// What refers to a role in a prepared transaction keeps it from being dropped, after a restart too.
+/// (One prepared by a build without locks on roles, whose role is gone: `SharedCatalog::merged`'s test.)
 #[test]
-fn a_prepared_reference_to_a_role_dropped_before_a_restart_is_refused() {
+fn a_prepared_reference_to_a_role_keeps_it_over_a_restart() {
     const REFS: &[&str] = &[
         "ALTER DATABASE one OWNER TO y",
         "ALTER TABLESPACE s1 OWNER TO y",
         "GRANT y TO z",
         "GRANT z TO y",
         "ALTER ROLE y SET work_mem = '1MB'",
-        "GRANT CREATE ON DATABASE one TO y",
+        "GRANT CREATE ON DATABASE two TO y",
         "GRANT SET ON PARAMETER log_statement TO y",
     ];
     let dir = tempfile::tempdir().unwrap();
-    let (engine, srv) = open(dir.path());
-    let mut c = srv.connect("postgres");
-    for sql in ["SET allow_in_place_tablespaces = on", "CREATE TABLESPACE s1 LOCATION ''", "CREATE DATABASE one", "CREATE ROLE y", "CREATE ROLE z"] {
-        run(&mut c, sql);
-    }
     for (i, sql) in REFS.iter().enumerate() {
+        let (engine, srv) = open(dir.path());
+        let mut c = srv.connect("postgres");
+        if i == 0 {
+            for sql in ["SET allow_in_place_tablespaces = on", "CREATE TABLESPACE s1 LOCATION ''", "CREATE DATABASE one", "CREATE DATABASE two", "CREATE ROLE z"] {
+                run(&mut c, sql);
+            }
+        }
+        run(&mut c, "CREATE ROLE y; SET lock_timeout = '100ms'");
         run(&mut c, "BEGIN");
         run(&mut c, sql);
-        run(&mut c, &format!("PREPARE TRANSACTION 'p{i}'"));
+        run(&mut c, "PREPARE TRANSACTION 'p'");
+        let before = ask(&mut c, "DROP ROLE y");
+        drop(c);
+        engine.shutdown();
+        drop((engine, srv));
+        let (engine, srv) = open(dir.path());
+        let mut c = srv.connect("postgres");
+        run(&mut c, "SET lock_timeout = '100ms'");
+        let after = ask(&mut c, "DROP ROLE y");
+        assert!([before, after].iter().all(|r| r.contains("lock timeout")), "{sql}");
+        run(&mut c, "COMMIT PREPARED 'p'");
+        run(&mut c, "ALTER DATABASE one OWNER TO postgres; ALTER TABLESPACE s1 OWNER TO postgres; REVOKE ALL ON DATABASE two FROM y; REVOKE ALL ON PARAMETER log_statement FROM y; DROP ROLE y");
+        drop(c);
+        engine.shutdown();
     }
-    run(&mut c, "DROP ROLE y");
-    drop(c);
-    engine.shutdown();
-    drop((engine, srv));
-    let (engine, srv) = open(dir.path());
-    let mut c = srv.connect("postgres");
-    for (i, sql) in REFS.iter().enumerate() {
-        let r = ask(&mut c, &format!("COMMIT PREPARED 'p{i}'"));
-        assert!(r.contains("could not serialize"), "{sql}: {r}");
-        run(&mut c, &format!("ROLLBACK PREPARED 'p{i}'"));
-    }
-    run(&mut c, "CREATE ROLE y; GRANT y TO z; DROP ROLE y");
-    drop(c);
-    engine.shutdown();
 }

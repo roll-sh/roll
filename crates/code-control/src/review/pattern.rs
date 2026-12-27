@@ -47,15 +47,21 @@ impl Pattern {
 
     /// Does the pattern match file `path` (or a directory that contains it)?
     pub fn matches(&self, path: &str) -> bool {
-        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        self.matches_parts(&parts(path), &mut Vec::new(), &mut { u64::MAX }) == Some(true)
+    }
+
+    /// [`matches`](Self::matches) for a path's [`parts`], in a table the caller keeps. Each step is
+    /// taken off `left`: `None` when it runs out, which is no answer.
+    pub(super) fn matches_parts(&self, parts: &[&str], ok: &mut Vec<bool>, left: &mut u64) -> Option<bool> {
         if parts.is_empty() {
-            return false;
+            return Some(false);
         }
         // Every directory above the file, then (unless dir-only) the file itself. A pattern whose
         // last segment is a bare `*` only matches files directly in its directory.
         let last = if self.dir_only { parts.len() - 1 } else { parts.len() };
         let first = if self.segments.last().is_some_and(|s| s == "*") && self.segments.len() > 1 { last } else { 1 };
-        (first..=last).any(|n| match_segments(&self.segments, &parts[..n]))
+        match_segments(&self.segments, parts, ok, left)?;
+        Some((first..=last).any(|n| ok[n]))
     }
 }
 
@@ -67,42 +73,57 @@ impl Pattern {
         if self.dir_only && !is_dir {
             return false;
         }
-        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        !parts.is_empty() && match_segments(&self.segments, &parts)
+        let (parts, mut ok) = (parts(path), Vec::new());
+        !parts.is_empty() && match_segments(&self.segments, &parts, &mut ok, &mut { u64::MAX }).is_some() && ok[parts.len()]
     }
+}
+
+/// A path's segments.
+pub(super) fn parts(path: &str) -> Vec<&str> {
+    path.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+fn spend(left: &mut u64, n: usize) -> Option<()> {
+    *left = left.checked_sub(n as u64)?;
+    Some(())
 }
 
 /// Patterns against path segments in O(patterns × segments) (a table, not recursion: a
-/// CODEOWNERS line like `a/**/b/**/c/**/…` can't blow up).
-fn match_segments(pat: &[String], path: &[&str]) -> bool {
-    let mut ok = vec![false; path.len() + 1];
+/// CODEOWNERS line like `a/**/b/**/c/**/…` can't blow up): afterwards `ok[n]` says whether they
+/// match the path's first `n` segments. `None` when `left` ran out.
+fn match_segments(pat: &[String], path: &[&str], ok: &mut Vec<bool>, left: &mut u64) -> Option<()> {
+    ok.clear();
+    ok.resize(path.len() + 1, false);
     ok[0] = true;
     for p in pat {
-        let mut next = vec![false; path.len() + 1];
+        spend(left, ok.len())?;
+        let mut any = false;
         if p == "**" {
-            let mut seen = false;
-            for j in 0..=path.len() {
-                seen |= ok[j];
-                next[j] = seen;
+            for o in ok.iter_mut() {
+                any |= *o;
+                *o = any;
             }
         } else {
-            for j in 1..=path.len() {
-                next[j] = ok[j - 1] && wildcard(p.as_bytes(), path[j - 1].as_bytes());
+            // From the end, so that each entry still reads the row before.
+            for j in (1..=path.len()).rev() {
+                ok[j] = ok[j - 1] && wildcard(p.as_bytes(), path[j - 1].as_bytes(), left)?;
+                any |= ok[j];
             }
+            ok[0] = false;
         }
-        ok = next;
-        if !ok.iter().any(|x| *x) {
-            return false;
+        if !any {
+            break;
         }
     }
-    ok[path.len()]
+    Some(())
 }
 
-/// `*`, `?` and `[...]` within one segment.
-fn wildcard(p: &[u8], s: &[u8]) -> bool {
+/// `*`, `?` and `[...]` within one segment. `None` when `left` ran out.
+fn wildcard(p: &[u8], s: &[u8], left: &mut u64) -> Option<bool> {
     let (mut pi, mut si) = (0, 0);
     let (mut star, mut star_s) = (None::<usize>, 0);
     while si < s.len() {
+        spend(left, 1)?;
         if pi < p.len() {
             match p[pi] {
                 b'*' => {
@@ -117,7 +138,9 @@ fn wildcard(p: &[u8], s: &[u8]) -> bool {
                     continue;
                 }
                 b'[' => {
-                    if let Some((hit, next)) = class(&p[pi..], s[si]) {
+                    let found = class(&p[pi..], s[si]);
+                    spend(left, found.map_or(p.len() - pi, |(_, next)| next))?;
+                    if let Some((hit, next)) = found {
                         if hit {
                             pi += next;
                             si += 1;
@@ -151,10 +174,11 @@ fn wildcard(p: &[u8], s: &[u8]) -> bool {
                 star_s += 1;
                 si = star_s;
             }
-            None => return false,
+            None => return Some(false),
         }
     }
-    p[pi..].iter().all(|&c| c == b'*')
+    spend(left, p.len() - pi)?;
+    Some(p[pi..].iter().all(|&c| c == b'*'))
 }
 
 /// A `[...]` class at the start of `p`: whether `c` is in it and the class's length.

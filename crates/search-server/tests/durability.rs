@@ -16,8 +16,10 @@ use search_es::EsRequest;
 use search_server::{ClusterSpec, MemoryStores, Node, NodeConfig, ObjectStores, StaticCatalog};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 fn req(cluster: &str, method: &str, uri: &str, body: &str) -> EsRequest {
@@ -1110,4 +1112,106 @@ async fn leftover_snapshot_copies_are_swept_after_the_grace_period() {
     ok(&n2, "c1", "POST", "/_snapshot/r/s1/_restore?wait_for_completion=true", "").await;
     ok(&n2, "c1", "POST", "/s/_refresh", "").await;
     assert_eq!(count(&ok(&n2, "c1", "GET", "/s/_count", "").await), 1);
+}
+
+/// A shard's first write after a wake writes its commit point. When object storage refuses that
+/// once, that write fails; the next ones, to this index and to any other, go through again, and
+/// what was acknowledged is there after another wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_storage_refused_after_a_wake_stops_no_later_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = cache_dir("attach-objects");
+    let objects = search_store::Objects::new(&search_store::StorageConfig::Local(dir.clone())).unwrap();
+    let store = open_store(objects, "n1", &cache_dir("attach"), 0).await;
+    let n = node_on(&store);
+    for i in ["i", "other"] {
+        ok(&n, "c1", "PUT", &format!("/{i}"), r#"{"settings":{"number_of_shards":1}}"#).await;
+        ok(&n, "c1", "PUT", &format!("/{i}/_doc/0"), r#"{"n":0}"#).await;
+        ok(&n, "c1", "POST", &format!("/{i}/_flush"), "").await;
+        ok(&n, "c1", "PUT", &format!("/{i}/_doc/1"), r#"{"n":1}"#).await;
+    }
+    let uuid = ok(&n, "c1", "GET", "/i/_settings", "").await["i"]["settings"]["index"]["uuid"].as_str().unwrap().to_string();
+    let commits = dir.join(search_store::keys::manifest_prefix("c1", &search_store::ShardId::new(uuid, 0)));
+    let access = |mode| std::fs::set_permissions(&commits, std::fs::Permissions::from_mode(mode)).unwrap();
+    for (round, clean) in [(0, true), (1, false)] {
+        assert!(if clean { n.unload("c1").await } else { n.force_unload("c1").await });
+        ok(&n, "c1", "GET", "/i/_doc/1", "").await;
+        assert_eq!(n.get_loaded("c1").unwrap().recovery.records > 0, !clean, "a crash leaves writes to replay");
+        access(0o555);
+        let (s, v) = call(&n, "c1", "PUT", &format!("/i/_doc/refused{round}"), r#"{"n":2}"#).await;
+        access(0o755);
+        assert_eq!(s, 500, "object storage refused its commit point: {v}");
+        let mut answers = Vec::new();
+        for i in ["other", "i"] {
+            answers.push(call(&n, "c1", "PUT", &format!("/{i}/_doc/after{round}"), r#"{"n":3}"#).await);
+        }
+        assert!(answers.iter().all(|(s, _)| *s == 201), "writes once storage is back, clean unload {clean}: {answers:?}");
+        // The next wake replays them, each with its sequence number.
+        let ids = || ["0", "1"].map(String::from).into_iter().chain((0..=round).flat_map(|r| [format!("refused{r}"), format!("after{r}")]));
+        let before = versions(&n, "c1", "i", ids()).await;
+        assert!(n.force_unload("c1").await);
+        assert_eq!(versions(&n, "c1", "i", ids()).await, before);
+        ok(&n, "c1", "GET", &format!("/other/_doc/after{round}"), "").await;
+    }
+}
+
+/// Sends a request whose client hangs up once it has waited `n` times. True: it was answered
+/// before that.
+async fn hung_up(node: &Arc<Node>, cluster: &str, method: &str, uri: &str, body: &str, n: usize) -> bool {
+    let (node, r) = (node.clone(), req(cluster, method, uri, body));
+    tokio::spawn(async move {
+        let mut f = std::pin::pin!(node.handle(r));
+        let mut left = n;
+        std::future::poll_fn(|cx| match f.as_mut().poll(cx) {
+            Poll::Ready(_) => Poll::Ready(true),
+            Poll::Pending if left == 0 => Poll::Ready(false),
+            Poll::Pending => {
+                left -= 1;
+                Poll::Pending
+            }
+        })
+        .await
+    })
+    .await
+    .unwrap()
+}
+
+/// An index whose analysis can't be built opens with the first request after it's mended, which
+/// brings back the writes a crash left in the log. When its client hangs up meanwhile, the next
+/// one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_hanging_up_while_an_index_opens_loses_nothing() {
+    let store = open_store(search_store::test_objects("server-hang-up-open"), "n1", &cache_dir("hang-up-open"), 0).await;
+    let n = node_on(&store);
+    let c = "synonyms";
+    let rules = async |rules: &str| ok(&n, c, "PUT", "/_synonyms/set1?refresh=false", &format!(r#"{{"synonyms_set":[{{"synonyms":"{rules}"}}]}}"#)).await;
+    let (good, bad) = ("foo => bar", "foo => bar, baz"); // "baz" is a stop word.
+    rules(good).await;
+    let tk = "tokenizer";
+    let index = format!(
+        r#"{{"settings":{{"number_of_shards":1,"analysis":{{"filter":{{"syn":{{"type":"synonym","synonyms_set":"set1","updateable":true,"lenient":false}},"stop":{{"type":"stop","stopwords":["baz"]}}}},"analyzer":{{"a":{{"type":"custom","{tk}":"whitespace","filter":["lowercase","stop","syn"]}}}}}}}},"mappings":{{"properties":{{"t":{{"type":"text","search_analyzer":"a"}}}}}}}}"#
+    );
+    ok(&n, c, "PUT", "/i", &index).await;
+    ok(&n, c, "PUT", "/i/_doc/0", r#"{"t":"x"}"#).await;
+    let mut wrong = Vec::new();
+    let mut waits = 0;
+    loop {
+        rules(bad).await;
+        assert!(n.force_unload(c).await);
+        ok(&n, c, "GET", "/_synonyms/set1", "").await;
+        assert!(ok(&n, c, "GET", "/i/_stats", "").await["indices"].as_object().is_some_and(|m| m.is_empty()), "it opened");
+        rules(good).await;
+        let answered = hung_up(&n, c, "GET", "/i/_doc/0", "", waits).await;
+        let (read, v) = call(&n, c, "GET", "/i/_doc/0", "").await;
+        let (written, w) = call(&n, c, "PUT", &format!("/i/_doc/after{waits}"), r#"{"t":"y"}"#).await;
+        if (read, written) != (200, 201) {
+            wrong.push(format!("hung up at wait {waits}: read {read} {v}, write {written} {w}"));
+        }
+        if answered {
+            break;
+        }
+        waits += 1;
+    }
+    assert!(waits > 0, "it never waited");
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

@@ -87,7 +87,7 @@ function Cost({ usage, since }: { usage?: ServerlessUsage; since: number }) {
         ))}
       </dl>
       <p>{p ? "While nobody uses it, only what's stored costs anything." : info && "Nothing is charged for it yet."}</p>
-      {has && <p>{`The ${has.plan} plan has ${formatCount(has.max_databases)} ${product.name} databases and ${formatBytes(has.max_stored_bytes)}. Yours are ${formatCount(has.databases)}, with ${formatBytes(has.stored_bytes)}.`}</p>}
+      {has && <p>{`This account has ${formatCount(has.databases)} of the ${has.plan} plan's ${formatCount(has.max_databases)} ${product.name} databases, and stores ${formatBytes(has.stored_bytes)} of its ${formatBytes(has.max_stored_bytes)}.`}</p>}
     </section>
   );
 }

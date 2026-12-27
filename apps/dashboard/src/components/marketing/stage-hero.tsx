@@ -10,11 +10,11 @@ import type { Activity } from "@/lib/bot-activity";
 import { SANDBOX_RATE } from "@/lib/marketing";
 import { HOURS_A_MONTH } from "@/lib/sandbox-sizes";
 import { shown } from "@/lib/shown";
+import { AgentSetup } from "./agent-setup";
 import { CREW, CrewBot, CrewLand } from "./crew";
 import { SCENES, Screen } from "./deploy-demo";
 import { useInView } from "./in-view";
 import { WRAP } from "./layout";
-import { revisitSection } from "./nav";
 import { FOCUS } from "./nav-panels";
 
 const IDLE = SCENES.length - 1;
@@ -59,7 +59,7 @@ function Sky() {
   );
 }
 
-/** The two actions are the same size, so they read as a pair. */
+/** The two actions are the same height, so they read as a pair. */
 const BUTTON = `inline-flex h-11 items-center justify-center rounded-lg text-[14px] font-medium transition motion-safe:active:scale-[0.98] ${FOCUS}`;
 
 /** The hourly rate leads, since a month's price alone reads as rent. */
@@ -165,11 +165,9 @@ export function StageHero() {
         Bring your own machines, subscriptions and GitHub repos. <br className="max-sm:hidden" />
         Get sandboxes, code hosting, CI and serverless infrastructure.
       </p>
-      <div className="mx-auto mt-7 grid w-full max-w-[20.5rem] grid-cols-2 gap-2.5">
-        <Link href="/dashboard" className={`${BUTTON} bg-fg text-bg hover:bg-fg/85`}>Start rolling</Link>
-        <Link href="/#pricing" onClick={revisitSection} className={`${BUTTON} border border-line-2 bg-panel hover:border-subtle`}>
-          Compare prices
-        </Link>
+      <div className="mt-7 flex justify-center gap-2.5">
+        <Link href="/dashboard" className={`${BUTTON} bg-fg px-6 text-bg hover:bg-fg/85`}>Start rolling</Link>
+        <AgentSetup className={`${BUTTON} border border-line-2 bg-panel pr-4 pl-2.5 hover:border-subtle`} />
       </div>
       </div>
 

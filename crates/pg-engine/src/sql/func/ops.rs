@@ -441,30 +441,21 @@ fn int_xor(a: &[Value], c: &FnCtx) -> Result<Value> {
 fn int_not(a: &[Value], c: &FnCtx) -> Result<Value> {
     int_result(!i(&a[0]), c.ret)
 }
+/// (C's shifts: an int2 is shifted as an int4, the count taken modulo the width shifted.)
 fn int_shl(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let bits = match c.ret {
-        T::Int2 => 16,
-        T::Int4 => 32,
-        _ => 64,
-    };
-    let s = i(&a[1]).rem_euclid(bits) as u32;
+    let (x, n) = (i(&a[0]), i(&a[1]) as u32);
     Ok(match c.ret {
-        T::Int2 => Value::Int2((i(&a[0]) as i16).wrapping_shl(s)),
-        T::Int4 => Value::Int4((i(&a[0]) as i32).wrapping_shl(s)),
-        _ => Value::Int8((i(&a[0]) as i64).wrapping_shl(s)),
+        T::Int2 => Value::Int2((x as i32).wrapping_shl(n) as i16),
+        T::Int4 => Value::Int4((x as i32).wrapping_shl(n)),
+        _ => Value::Int8((x as i64).wrapping_shl(n)),
     })
 }
 fn int_shr(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let bits = match c.ret {
-        T::Int2 => 16,
-        T::Int4 => 32,
-        _ => 64,
-    };
-    let s = i(&a[1]).rem_euclid(bits) as u32;
+    let (x, n) = (i(&a[0]), i(&a[1]) as u32);
     Ok(match c.ret {
-        T::Int2 => Value::Int2((i(&a[0]) as i16).wrapping_shr(s)),
-        T::Int4 => Value::Int4((i(&a[0]) as i32).wrapping_shr(s)),
-        _ => Value::Int8((i(&a[0]) as i64).wrapping_shr(s)),
+        T::Int2 => Value::Int2((x as i32).wrapping_shr(n) as i16),
+        T::Int4 => Value::Int4((x as i32).wrapping_shr(n)),
+        _ => Value::Int8((x as i64).wrapping_shr(n)),
     })
 }
 
@@ -733,7 +724,7 @@ fn date_pl_time(a: &[Value], _: &FnCtx) -> Result<Value> {
 fn time_pl_date(a: &[Value], _: &FnCtx) -> Result<Value> {
     date_time(date_of(&a[1]), ts_of(&a[0]))
 }
-fn ts_pl_interval(a: &[Value], _: &FnCtx) -> Result<Value> {
+pub(super) fn ts_pl_interval(a: &[Value], _: &FnCtx) -> Result<Value> {
     Ok(Value::Timestamp(datetime::ts_add_interval(
         ts_of(&a[0]),
         &iv_of(&a[1]),
@@ -751,7 +742,7 @@ fn ts_mi_interval(a: &[Value], _: &FnCtx) -> Result<Value> {
         &datetime::interval_neg(&iv_of(&a[1]))?,
     )?))
 }
-fn tstz_pl_interval(a: &[Value], c: &FnCtx) -> Result<Value> {
+pub(super) fn tstz_pl_interval(a: &[Value], c: &FnCtx) -> Result<Value> {
     Ok(Value::Timestamptz(datetime::tstz_add_interval(
         ts_of(&a[0]),
         &iv_of(&a[1]),
@@ -809,7 +800,7 @@ fn time_shift(t: i64, span: &Interval, sub: bool) -> Result<i64> {
     }
     Ok(r)
 }
-fn time_pl_interval(a: &[Value], _: &FnCtx) -> Result<Value> {
+pub(super) fn time_pl_interval(a: &[Value], _: &FnCtx) -> Result<Value> {
     Ok(Value::Time(time_shift(ts_of(&a[0]), &iv_of(&a[1]), false)?))
 }
 fn interval_pl_time(a: &[Value], _: &FnCtx) -> Result<Value> {
@@ -1366,25 +1357,108 @@ pub fn register(r: &mut Registry) {
 }
 
 /// Mixed date/timestamp comparisons: compare as timestamptz instants.
-fn as_instant(v: &Value, c: &FnCtx) -> i64 {
-    match v {
+/// timestamp2timestamptz_opt_overflow: the instant local time `t` is in `tz`; past the
+/// timestamps' range beyond every finite one, but not infinite.
+fn utc_instant(t: i64, tz: &datetime::TimeZone) -> i64 {
+    if !datetime::ts_is_finite(t) {
+        return t;
+    }
+    match crate::types::cast::timestamp2timestamptz(t, tz) {
+        Ok(u) => u,
+        Err(_) if t < 0 => datetime::TS_NEG_INF + 1,
+        Err(_) => datetime::TS_POS_INF - 1,
+    }
+}
+
+/// More days than a zone can be from UTC: a POSIX one (`XYZ+100`) up to 167 hours.
+const ZONE_DAYS: i64 = 8;
+
+/// Two dates, timestamps or timestamptzs as they compare. Beside a timestamptz the other is the
+/// instant its local time is in the session's zone (timestamp_cmp_timestamptz_internal,
+/// date_cmp_timestamptz_internal), never the timestamptz its local time: around a clock change
+/// two local times can be one instant, and one local time two.
+fn instants(x: &Value, y: &Value, tz: &datetime::TimeZone) -> (i64, i64) {
+    let local = |v: &Value| match v {
+        Value::Date(d) => date_instant(*d),
+        Value::Timestamp(t) | Value::Timestamptz(t) => *t,
+        _ => 0,
+    };
+    let (a, b) = (local(x), local(y));
+    // (Values further apart than any zone is from UTC compare as they are.)
+    if a.saturating_sub(b).saturating_abs() > ZONE_DAYS * USECS_PER_DAY {
+        return (a, b);
+    }
+    let at = |v: &Value, l: i64, other: &Value| match (v, other) {
+        (Value::Date(_) | Value::Timestamp(_), Value::Timestamptz(_)) => utc_instant(l, tz),
+        _ => l,
+    };
+    (at(x, a, y), at(y, b, x))
+}
+
+/// A bound for an index on a timestamptz column from a timestamp or a date it is compared
+/// with: the instant that is.
+fn tz_probe(a: &[Value], c: &FnCtx) -> Result<Value> {
+    let local = match &a[0] {
         Value::Date(d) => date_instant(*d),
         Value::Timestamp(t) => *t,
-        Value::Timestamptz(t) => {
-            // Compare timestamptz against local timestamps in the session zone.
-            if !datetime::ts_is_finite(*t) {
-                return *t;
-            }
-            t + c.exec.fmt().tz.offset_at_utc(*t) as i64 * crate::types::value::USECS_PER_SEC
-        }
-        _ => 0,
+        _ => return Ok(Value::Null),
+    };
+    Ok(Value::Timestamptz(utc_instant(local, &c.exec.fmt().tz)))
+}
+
+/// Bounds for an index on a timestamp column from a timestamptz: its local time, two days
+/// either way: no clock change is longer. (Local times near one aren't in the order of their instants; the
+/// range holds every one the comparison can pass, and the comparison is checked on each row.)
+fn local_probe<const DAYS: i64>(a: &[Value], c: &FnCtx) -> Result<Value> {
+    let Value::Timestamptz(t) = a[0] else { return Ok(Value::Null) };
+    if !datetime::ts_is_finite(t) {
+        return Ok(Value::Timestamp(t));
     }
+    let local = t + c.exec.fmt().tz.offset_at_utc(t) as i64 * crate::types::value::USECS_PER_SEC;
+    Ok(Value::Timestamp(local.saturating_add(DAYS * USECS_PER_DAY)))
+}
+
+/// The bound `v`, of another type, gives an index column of type `key` for a lower (`false`)
+/// or an upper end: a range that holds every value the comparison can pass. None: none.
+pub fn tz_bound(key: &T, v: &crate::sql::expr::Expr, upper: bool) -> Option<crate::sql::expr::Expr> {
+    use std::sync::{Arc, LazyLock};
+    type Def = LazyLock<Arc<super::FuncDef>>;
+    fn def(imp: super::FnImpl, arg: T, ret: T) -> Arc<super::FuncDef> {
+        Arc::new(super::FuncDef {
+            oid: 0,
+            name: "\u{1}timebound",
+            args: vec![arg],
+            variadic: false,
+            spread: false,
+            ret: Ret::Fixed(ret),
+            strict: true,
+            closed: false,
+            volatility: 's',
+            imp,
+            min_args: 1,
+            srf: None,
+            out_cols: Vec::new(),
+            arg_names: Vec::new(),
+            defaults: Vec::new(),
+            coll: None,
+        })
+    }
+    static INSTANT: Def = LazyLock::new(|| def(tz_probe, T::Any, T::Timestamptz(-1)));
+    static BELOW: Def = LazyLock::new(|| def(local_probe::<-2>, T::Timestamptz(-1), T::Timestamp(-1)));
+    static ABOVE: Def = LazyLock::new(|| def(local_probe::<2>, T::Timestamptz(-1), T::Timestamp(-1)));
+    let (d, ret) = match (key, v.ty()) {
+        (T::Timestamptz(_), T::Timestamp(_) | T::Date) => (&INSTANT, T::Timestamptz(-1)),
+        (T::Timestamp(_), T::Timestamptz(_)) => (if upper { &ABOVE } else { &BELOW }, T::Timestamp(-1)),
+        _ => return None,
+    };
+    Some(crate::sql::expr::Expr::Call((**d).clone(), vec![v.clone()], ret))
 }
 
 macro_rules! dt_cmp {
     ($($name:ident => $test:expr),* $(,)?) => {
         $(fn $name(a: &[Value], c: &FnCtx) -> Result<Value> {
-            let o = as_instant(&a[0], c).cmp(&as_instant(&a[1], c));
+            let (x, y) = instants(&a[0], &a[1], &c.exec.fmt().tz);
+            let o = x.cmp(&y);
             Ok(Value::Bool($test(o)))
         })*
     };
@@ -1519,7 +1593,7 @@ fn p_num_mul(x: &Value, y: &Value, _: &T) -> Result<Value> {
     Ok(Value::numeric(nr(x).mul(&nr(y)).checked()?))
 }
 
-/// `as_instant` of a date or a timestamp (a timestamptz needs the session's zone: left to
+/// `instants` of a date or a timestamp (a timestamptz needs the session's zone: left to
 /// the executor's thread).
 fn p_instant(v: &Value) -> Result<i64> {
     match v {

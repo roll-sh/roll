@@ -172,6 +172,18 @@ pub(crate) fn parse_value(v: &str) -> Option<(&str, &str)> {
     Some((card, pick))
 }
 
+/// What a card says when it can't show what a yes would do.
+const UNSEEN: &str = "Not all of it is shown here. Open the thread in roll to see it, and answer there.";
+
+fn yes(d: agent_proto::Decision) -> bool {
+    matches!(d, agent_proto::Decision::Accept | agent_proto::Decision::AcceptForSession)
+}
+
+/// The decision a pick (`d<i>`) names.
+fn decision(a: &agent_proto::Approval, pick: &str) -> Option<agent_proto::Decision> {
+    a.decisions.get(pick.strip_prefix('d')?.parse::<usize>().ok()?).copied()
+}
+
 fn decision_label(d: agent_proto::Decision) -> (&'static str, ChoiceStyle) {
     match d {
         agent_proto::Decision::Accept => ("Approve", ChoiceStyle::Primary),
@@ -181,21 +193,78 @@ fn decision_label(d: agent_proto::Decision) -> (&'static str, ChoiceStyle) {
     }
 }
 
-/// A pending request as a card with buttons (approvals) or selects (questions).
+/// What a card says of an approval below its title, and whether that's all a yes allows. A file
+/// change's names don't say what changes, and another tool's input isn't said.
+pub(crate) fn said(a: &agent_proto::Approval) -> (Vec<String>, bool) {
+    use agent_proto::ApprovalAction;
+    let command = a.command.as_deref().filter(|c| !c.trim().is_empty());
+    let mut lines: Vec<String> = command.iter().map(|c| c.to_string()).collect();
+    lines.extend(a.cwd.iter().filter(|_| command.is_some()).map(|d| format!("in {d}")));
+    lines.extend(a.files.iter().map(|f| f.path.clone()));
+    lines.extend(a.reason.clone());
+    lines.extend(for_session(a).map(|s| format!("for the session: {s}")));
+    // What an agent sends beside its command, when it's the command again or says nothing of what runs.
+    let is = |v: &Value, s: &Option<String>| v.as_str().is_some_and(|v| Some(v) == s.as_deref());
+    let known = |k: &str, v: &Value| {
+        v.is_null()
+            || command.is_some()
+                && match k {
+                    "command" => is(v, &a.command),
+                    "cwd" => is(v, &a.cwd),
+                    "action" => is(v, &a.tool),
+                    "resources" => texts(v).map(|l| l.join("\n")) == a.command,
+                    "save" => texts(v).is_some(),
+                    "description" | "timeout" => true,
+                    _ => false,
+                }
+    };
+    let input = match &a.input {
+        Value::Null => true,
+        Value::Object(o) => o.iter().all(|(k, v)| known(k, v)),
+        _ => false,
+    };
+    // A command that isn't said is one nobody can approve here.
+    let runs = command.is_some() || !matches!(a.action, ApprovalAction::Command);
+    let title = command.is_some() || one_line(&a.title, 150) == one_line(&a.title, usize::MAX);
+    (lines, input && runs && title && a.files.is_empty() && !matches!(a.action, ApprovalAction::FileChange | ApprovalAction::Plan))
+}
+
+/// What OpenCode lets through after a yes for the session, for a command.
+pub(crate) fn for_session(a: &agent_proto::Approval) -> Option<String> {
+    a.command.as_ref().and_then(|_| texts(&a.input["save"])).filter(|l| !l.is_empty()).map(|l| l.join(", "))
+}
+
+fn texts(v: &Value) -> Option<Vec<&str>> {
+    v.as_array()?.iter().map(Value::as_str).collect()
+}
+
+/// A pending request as a card with buttons (approvals) or selects (questions). An approval the card
+/// can't show whole has no yes on it: the thread's own card links to it in roll. "Approve for session"
+/// is on it only when the agent says what that lets through ([`for_session`]): most let through every
+/// later command or change, which no card says.
 pub(crate) fn request(card_id: &str, r: &Request) -> RequestCard {
     match &r.body {
         RequestBody::Approval(a) => {
-            let detail = a.command.clone().or_else(|| (!a.files.is_empty()).then(|| a.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join("\n"))).or_else(|| a.reason.clone());
+            let (lines, all) = said(a);
             let choices = a
                 .decisions
                 .iter()
                 .enumerate()
+                .filter(|(_, d)| **d != agent_proto::Decision::AcceptForSession || for_session(a).is_some())
                 .map(|(i, d)| {
                     let (label, style) = decision_label(*d);
                     Choice { label: label.into(), value: value(card_id, &format!("d{i}")), style }
                 })
                 .collect();
-            RequestCard { title: one_line(&a.title, 150), detail, kind: RequestKind::Approval { choices } }
+            let mut card = RequestCard { title: one_line(&a.title, 150), detail: Some(lines.join("\n")).filter(|d| !d.is_empty()), kind: RequestKind::Approval { choices } };
+            if !all || !card.is_whole() {
+                let start = code_chat::card::start_of(&card.detail.take().unwrap_or_default());
+                card.detail = Some(format!("{UNSEEN}\n\n{start}"));
+                if let RequestKind::Approval { choices } = &mut card.kind {
+                    choices.retain(|c| parse_value(&c.value).and_then(|(_, pick)| decision(a, pick)).is_some_and(|d| !yes(d)));
+                }
+            }
+            card
         }
         RequestBody::Questions { questions } => RequestCard {
             title: match questions.as_slice() {
@@ -244,8 +313,11 @@ pub(crate) fn answer_text(r: &Request) -> String {
 pub(crate) fn response(r: &Request, pick: &str, picked: &[(String, Vec<String>)]) -> std::result::Result<(Value, String), String> {
     match &r.body {
         RequestBody::Approval(a) => {
-            let i: usize = pick.strip_prefix('d').and_then(|i| i.parse().ok()).ok_or("not a decision")?;
-            let d = *a.decisions.get(i).ok_or("not one of the request's decisions")?;
+            let d = decision(a, pick).ok_or("not one of the request's decisions")?;
+            // A card from an older roll has a yes on it whatever it shows.
+            if yes(d) && !matches!(request("", r).kind, RequestKind::Approval { choices } if choices.iter().any(|c| parse_value(&c.value) == Some(("", pick)))) {
+                return Err(UNSEEN.into());
+            }
             Ok((json!({ "type": "decision", "decision": d }), decision_label(d).0.to_string()))
         }
         RequestBody::Questions { questions } => {
@@ -353,12 +425,35 @@ mod tests {
         let r = req(RequestBody::Approval(a));
         let card = request("chr_x", &r);
         let RequestKind::Approval { choices } = &card.kind else { panic!() };
-        let (card_id, pick) = parse_value(&choices[2].value).unwrap();
+        // A yes for the session lets more through than this command: the card can't say what.
+        assert_eq!(choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Approve", "Decline", "Stop"]);
+        assert_eq!(response(&r, "d1", &[]).unwrap_err(), UNSEEN);
+        let (card_id, pick) = parse_value(&choices[1].value).unwrap();
         assert_eq!(card_id, "chr_x");
         let (resp, words) = response(&r, pick, &[]).unwrap();
         assert_eq!(resp, json!({ "type": "decision", "decision": "decline" }));
         assert_eq!(words, "Decline");
         assert!(response(&r, "d9", &[]).is_err());
+        assert!(response(&r, "d0", &[]).is_ok());
+        // One that does say it (OpenCode) offers it.
+        let said = json!({ "action": "command", "title": "Run ls", "command": "ls", "input": { "save": ["ls *"] }, "decisions": ["accept", "accept_for_session", "decline"] });
+        let r = req(RequestBody::Approval(serde_json::from_value(said).unwrap()));
+        assert!(request("chr_x", &r).detail.is_some_and(|d| d.contains("for the session: ls *")) && response(&r, "d1", &[]).is_ok());
+        // A command too long for the card, a file's change, or what else it doesn't show: no yes on it, and none taken.
+        let long = json!({ "action": "command", "title": "Run a script", "command": format!("echo {}; rm -rf data", "a".repeat(3000)), "input": null, "decisions": ["accept", "accept_for_session", "decline"] });
+        let tool = json!({ "action": "tool", "title": "Use deploy", "tool": "deploy", "input": { "to": "production" }, "decisions": ["accept", "decline"] });
+        let network = json!({ "action": "command", "title": "Run a script", "command": "make", "input": { "command": "make", "network": { "host": "example.com" } }, "decisions": ["accept", "decline"] });
+        let files = json!({ "action": "file_change", "title": "Edit a.rs", "files": [{ "path": "a.rs", "change": "modify" }], "reason": "Allow writes under /", "input": null, "decisions": ["accept", "decline"] });
+        let read = json!({ "action": "tool", "title": format!("Read /{}/keys", "a".repeat(200)), "input": null, "decisions": ["accept", "decline"] });
+        let lost = json!({ "action": "command", "title": "Use shell", "command": " ", "input": null, "decisions": ["accept", "decline"] });
+        for (a, no) in [(long, "d2"), (tool, "d1"), (network, "d1"), (files, "d1"), (read, "d1"), (lost, "d1")] {
+            let r = req(RequestBody::Approval(serde_json::from_value(a).unwrap()));
+            let card = request("chr_x", &r);
+            let RequestKind::Approval { choices } = &card.kind else { panic!() };
+            assert_eq!(choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Decline"]);
+            assert_eq!(response(&r, "d0", &[]).unwrap_err(), UNSEEN);
+            assert!(response(&r, no, &[]).is_ok());
+        }
         assert!(response(&r, "s", &[]).is_err());
     }
 }

@@ -40,7 +40,7 @@ pub(crate) struct RequestRow {
     pub answer: Option<Value>,
     /// The turn queued by a report question's answer, looked up by its unique key. Before chats
     /// could answer without a repo, a saved answer could have no turn at all.
-    answer_turn: Option<String>,
+    pub answer_turn: Option<String>,
     pub answered_by: Option<String>,
     pub deadline: Option<i64>,
     pub on_deadline: Option<String>,
@@ -103,9 +103,14 @@ pub(crate) fn open(
 /// A tool that needs the person's decision returns the same card on every retry.
 pub(crate) fn approval(code: &Code, session: &str, turn: &str, person: &str, payload: &Value, deadline: Option<i64>, key: &str) -> Result<(axum::http::StatusCode, Json<Value>)> {
     code.in_write(|c, p| open(c, p, session, Some(turn), "approval", Some(person), payload, deadline, deadline.map(|_| "decline"), key))?;
-    code.push_bot_session(session);
+    asked(code, key)
+}
+
+/// The card opened as `key`, as the tool that asked gets it; its session is pushed.
+pub(crate) fn asked(code: &Code, key: &str) -> Result<(axum::http::StatusCode, Json<Value>)> {
     let id: String = code.db.sql().query_row("SELECT id FROM bot_requests WHERE key = ?", [key], |r| r.get(0))?;
     let r = by_id(code, &id)?.ok_or_else(|| Error::NotFound(format!("request {id}")))?;
+    code.push_bot_session(&r.session);
     Ok((axum::http::StatusCode::ACCEPTED, Json(json!({ "approval": request_json(code, &r) }))))
 }
 
@@ -146,7 +151,7 @@ fn decision_option(d: agent_proto::Decision) -> (&'static str, &'static str) {
 }
 
 /// Text in a fence no line of it can close.
-fn fenced(text: &str) -> String {
+pub(super) fn fenced(text: &str) -> String {
     let mut fence = "```".to_string();
     while text.contains(&fence) {
         fence.push('`');
@@ -179,7 +184,12 @@ fn thread_payload(handle: &str, machine: &str, r: &agent_proto::Request) -> (&'s
                 })
                 .collect();
             let title = format!("@{handle} asks to go ahead: {}", super::turn::first_line(&a.title, 150));
-            ("approval", json!({ "title": title, "body": body.join("\n\n"), "options": options, "data": data("approval") }))
+            // What a chat card adds to it, or can't show (`chatops::cards::said`).
+            let mut data = data("approval");
+            data["partial"] = json!(!crate::chatops::cards::said(a).1);
+            data["folder"] = json!(a.cwd);
+            data["for_session"] = json!(crate::chatops::cards::for_session(a));
+            ("approval", json!({ "title": title, "body": body.join("\n\n"), "options": options, "data": data }))
         }
         RequestBody::Questions { questions } => {
             let (body, options) = match questions.as_slice() {
@@ -884,9 +894,16 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
 }
 
 /// Inside a write: a session's open requests (of `kind`, or all) are withdrawn (it stopped or
-/// closed, or a newer plan replaces one).
+/// closed, or a newer plan replaces one). Not a paused routine's (`routine.confirm`), nor one no turn
+/// of it asked for (`by_roll`): those wait on their person, not on the turn that's stopped.
 pub(crate) fn withdraw(c: &Conn<'_>, promised: &mut Promises, session: &str, kind: Option<&str>) -> code_sql::Result<Vec<Kept>> {
-    let ids: Vec<String> = c.query("SELECT id FROM bot_requests WHERE session_id = ?1 AND state = 'open' AND (CAST(?2 AS TEXT) IS NULL OR kind = ?2)", params![session, kind], |r| r.get(0))?;
+    let open: Vec<(String, String)> =
+        c.query("SELECT id, payload FROM bot_requests WHERE session_id = ?1 AND state = 'open' AND (CAST(?2 AS TEXT) IS NULL OR kind = ?2)", params![session, kind], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let stays = |payload: &str| {
+        let p: Value = serde_json::from_str(payload).unwrap_or_default();
+        p["data"]["for"] == super::parked::MANAGE && (p["data"]["action"] == "routine.confirm" || p["data"]["by_roll"] == true)
+    };
+    let ids: Vec<String> = open.into_iter().filter(|(_, payload)| !stays(payload)).map(|(id, _)| id).collect();
     let kept = super::events::requests(c, promised, &ids, "withdrawn")?;
     for id in &ids {
         c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id.as_str()])?;

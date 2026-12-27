@@ -174,7 +174,7 @@ from (its full version: epoch, generation and token, since two puts can share th
 its cursor (below).
 
 **The leader's identity in the store.** Objects are keyed by cluster name (`search/c/<name>/`),
-and a deleted cluster's name is freed at once (`Control::keep_deleted`). So a follower never
+and a deleted cluster's name is free at once for its own project (`Control::keep_deleted`). So a follower never
 trusts a name:
 - **At every check** it resolves the leader's catalog id to its current name through the link
   row, and matches the index by uuid, never by name.
@@ -603,7 +603,8 @@ any error text.
     owner. That would be a second evaluator of the leader's security, which roll doesn't have
     anywhere else.
 - **The maker's rights.** `link_holds` re-checks the link's maker (catalog and roll-access) at
-  least once a minute. A link joins clusters of one owner, or exists because its maker
+  least once a minute. A no pauses the follower, with the reason. When it can't be looked up, the
+  follower copies nothing, stays as it is and asks again. A link joins clusters of one owner, or exists because its maker
   administers both. In the same store the link is the only boundary, since the bucket has none,
   which is why the identity checks in §2 matter.
 - **No document or field security.** A follow is refused when the link's privileges on the leader

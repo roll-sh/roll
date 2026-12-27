@@ -13,6 +13,7 @@
 //!   an invoice item once per account and month ([`stripe`]).
 
 pub mod api;
+pub mod ci;
 pub mod machines;
 pub mod money;
 pub mod plans;
@@ -45,6 +46,9 @@ pub enum Error {
     /// 402 `spend_cap_reached`: no new paid usage until the cap is raised or the month turns.
     #[error("{0}'s spend cap is reached: raise it, or wait for the month to turn")]
     SpendCap(String),
+    /// 402 `ci_minutes_used`: a plan that stops at what it includes has used its free CI minutes.
+    #[error("{0}'s free CI minutes are used up: choose a paid plan, or wait for the month to turn")]
+    CiMinutes(String),
     /// Billing isn't set up on this node (no Stripe): 503.
     #[error("billing isn't set up here (ROLL_STRIPE_SECRET_KEY and ROLL_STRIPE_WEBHOOK_SECRET)")]
     Off,
@@ -309,6 +313,28 @@ pub struct Terms {
     pub internal: Option<Internal>,
 }
 
+impl Terms {
+    /// The plan stops at what it includes (`free`): its CI stops at its free minutes too.
+    fn stops(&self) -> bool {
+        self.internal.is_none() && self.plan.cap == CapDefault::Included
+    }
+
+    /// What a month has free.
+    fn free(&self) -> store::Free {
+        store::Free { asleep_gb: self.asleep_free_gb, ci: self.ci_free() }
+    }
+
+    /// How much of a month's CI is free, at list price. All of it on a plan that stops there:
+    /// what ran before roll noticed is roll's, and never comes out of what its sandboxes have.
+    fn ci_free(&self) -> Nanos {
+        if self.stops() {
+            Nanos::MAX
+        } else {
+            self.plan.ci.free_nanos()
+        }
+    }
+}
+
 /// Where an account stands in a period.
 #[derive(Clone, Debug)]
 pub struct Standing {
@@ -327,6 +353,8 @@ impl Billing {
     ) -> Result<Arc<Billing>> {
         db.ensure_schema(store::SCHEMA)?;
         db.add_column("billing_accounts", "internal", "INTEGER")?;
+        db.add_column("billing_accounts", "ci_vcpus", "INTEGER")?;
+        db.add_column("billing_settled", "ci_free_nanos", "INTEGER")?;
         db.add_column("billing_usage", "asleep_gb_ms", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("billing_settled", "asleep_free_gb", "INTEGER NOT NULL DEFAULT 0")?;
         let machines = cfg.machines.clone();
@@ -427,12 +455,15 @@ impl Billing {
                 internal: Some(why),
             };
         }
-        let plan = self
+        let mut plan = self
             .cfg
             .plans
             .get(&a.plan)
             .unwrap_or(self.cfg.plans.free())
             .clone();
+        if let Some(own) = a.ci_vcpus.and_then(|v| u32::try_from(v).ok()) {
+            plan.ci.vcpus = Some(own);
+        }
         let price = a.price_nanos.unwrap_or(plan.price_nanos);
         let included = a.included_nanos.unwrap_or(plan.included_nanos);
         let cap = match plan.cap {
@@ -489,7 +520,7 @@ impl Billing {
         t: &Terms,
         period: &str,
     ) -> Result<Standing> {
-        let usage = store::usage_total(c, &a.id, period, t.asleep_free_gb)?;
+        let usage = store::usage_total(c, &a.id, period, t.free())?;
         if t.internal.is_some() {
             return Ok(Standing {
                 usage,
@@ -538,6 +569,54 @@ impl Billing {
         } else {
             Ok(())
         }
+    }
+
+    /// Whether `account` may run another check on roll's machines: its spend cap, and on a plan
+    /// that stops at what it includes, its free minutes ([`Error::CiMinutes`]). Both count
+    /// `unreported` (list price) that hasn't come through the feed yet: thousands of jobs at once
+    /// spend a lot in the minutes it takes.
+    pub fn check_ci(&self, account: &str, unreported: Nanos) -> Result<()> {
+        if kind_of(account) == "other" {
+            return Ok(());
+        }
+        let a = self.account_or_free(account)?;
+        let t = self.terms(&a);
+        let period = period_of(self.now());
+        let (s, used) = self.db.read(|c| Ok::<_, Error>((self.standing_in(c, &a, &t, &period)?, store::ci_total(c, account, &period)?)))?;
+        if s.capped {
+            return Err(Error::SpendCap(account.to_string()));
+        }
+        let (free, all) = (t.plan.ci.free_nanos(), used + unreported);
+        if t.stops() {
+            return if all >= free { Err(Error::CiMinutes(account.to_string())) } else { Ok(()) };
+        }
+        // What it adds to the bill is what the free minutes left of it.
+        let adds = (all - free).max(0) - (used - free).max(0);
+        match t.cap {
+            Some(cap) if t.internal.is_none() && s.usage + adds >= t.included + cap => Err(Error::SpendCap(account.to_string())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Where `account`'s checks stand this month, with `unreported` (list price) that hasn't come
+    /// through the feed yet; `None` for one that isn't billed.
+    pub fn ci_month(&self, account: &str, unreported: Nanos) -> Result<Option<ci::Month>> {
+        if kind_of(account) == "other" {
+            return Ok(None);
+        }
+        let t = self.terms_of(account)?;
+        let period = period_of(self.now());
+        let used = self.db.read(|c| store::ci_total(c, account, &period))? + unreported;
+        Ok(Some(ci::Month { free_minutes: t.plan.ci.free_minutes, vcpus: t.plan.ci.vcpus, used_minutes: ci::minutes(used), stops: t.stops() }))
+    }
+
+    /// vCPUs `account`'s checks may use at once on roll's machines; `None` is no limit, as on every
+    /// paid plan unless the operator set one.
+    pub fn ci_vcpus(&self, account: &str) -> Result<Option<u32>> {
+        if kind_of(account) == "other" {
+            return Ok(None);
+        }
+        Ok(self.terms_of(account)?.plan.ci.vcpus)
     }
 
     /// Record pushed usage (each item once by key), then bring new accounts' quotas into line.
@@ -744,8 +823,8 @@ impl Billing {
                     (_, None) => "manual",
                 };
                 c.execute(
-                    "INSERT INTO billing_settled (account, period, plan, price_nanos, included_nanos, cap_nanos, overage_nanos, due_cents, state, at, asleep_free_gb) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account, period) DO NOTHING",
-                    code_sql::params![account, period, t.plan.id, t.price, t.included, t.cap, s.overage, cents, state, now, t.asleep_free_gb],
+                    "INSERT INTO billing_settled (account, period, plan, price_nanos, included_nanos, cap_nanos, overage_nanos, due_cents, state, at, asleep_free_gb, ci_free_nanos) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account, period) DO NOTHING",
+                    code_sql::params![account, period, t.plan.id, t.price, t.included, t.cap, s.overage, cents, state, now, t.asleep_free_gb, t.ci_free()],
                 )?;
                 Ok::<_, Error>(())
             })?;
@@ -782,7 +861,7 @@ impl Billing {
     pub fn days(&self, account: &str) -> Result<Value> {
         let first = self.now().div_euclid(DAY_MS) - (DAYS - 1);
         let t = self.terms(&self.account_or_free(account)?);
-        let days = self.db.read(|c| store::days(c, account, first * DAY_MS, DAYS as usize, t.asleep_free_gb))?;
+        let days = self.db.read(|c| store::days(c, account, first * DAY_MS, DAYS as usize, t.free()))?;
         Ok(json!({ "account": account, "start": first, "usd": days.into_iter().map(usd).collect::<Vec<_>>() }))
     }
 
@@ -794,9 +873,9 @@ impl Billing {
         }
         let a = self.account_or_free(account)?;
         let t = self.terms(&a);
-        let (lines, settled, live, asleep_free_gb) = self.db.read(|c| {
+        let (lines, settled, live, plan_free) = self.db.read(|c| {
             let settled = store::settled(c, account, period)?;
-            let free = settled.as_ref().map_or(t.asleep_free_gb, |s| s.asleep_free_gb);
+            let free = settled.as_ref().map_or(t.free(), |s| s.free);
             Ok::<_, Error>((
                 store::lines(c, account, period, free)?,
                 settled,
@@ -828,7 +907,7 @@ impl Billing {
                 "product": l.product, "resource": l.resource, "description": l.description,
                 "quantity": l.quantity, "unit": l.unit, "amount_usd": usd(l.amount_nanos), "free_usd": usd(l.free_nanos),
             })).collect::<Vec<_>>(),
-            "asleep_free_gb": asleep_free_gb,
+            "asleep_free_gb": plan_free.asleep_gb,
             "asleep_free_usd": usd(asleep_free),
             "usage_usd": usd(usage),
             "price_usd": usd(price),
@@ -850,7 +929,12 @@ impl Billing {
         let period = period_of(now);
         let a = self.account_or_free(account)?;
         let t = self.terms(&a);
-        let s = self.db.read(|c| self.standing_in(c, &a, &t, &period))?;
+        let (s, ci) = self.db.read(|c| {
+            Ok::<_, Error>((
+                self.standing_in(c, &a, &t, &period)?,
+                store::ci_total(c, account, &period)?,
+            ))
+        })?;
         Ok(json!({
             "account": account,
             "kind": kind_of(account),
@@ -870,9 +954,14 @@ impl Billing {
             "past_due_since": a.past_due_since,
             "on_free_limits": t.internal.is_none() && self.past_due_over(&a, now),
             "big_vms": a.big_vms || t.internal.is_some(),
-            "custom": a.price_nanos.is_some() || a.included_nanos.is_some() || a.quotas.is_some(),
+            "custom": a.price_nanos.is_some() || a.included_nanos.is_some() || a.quotas.is_some() || a.ci_vcpus.is_some(),
             "internal": t.internal.map(Internal::as_str),
             "internal_mark": a.internal,
+            "ci": {
+                "free_minutes": t.plan.ci.free_minutes,
+                "used_minutes": ci::minutes(ci),
+                "vcpus": t.plan.ci.vcpus,
+            },
         }))
     }
 
@@ -914,7 +1003,7 @@ impl Billing {
     }
 
     /// The operator's: a plan (`enterprise` and custom ones too), its price, included usage and
-    /// quotas, the cap, and big VMs approved. Fields left out stay; `null` goes back to the plan's.
+    /// quotas, the cap, big VMs approved, and how much CI runs at once. Fields left out stay; `null` goes back to the plan's.
     pub async fn set_terms(&self, account: &str, body: &Value) -> Result<Value> {
         machines::check_account(account).map_err(|e| Error::BadRequest(e.message))?;
         let o = body
@@ -928,6 +1017,7 @@ impl Billing {
                 "quotas",
                 "cap_usd",
                 "big_vms",
+                "ci_vcpus",
                 "internal",
             ]
             .contains(&k.as_str())
@@ -989,6 +1079,15 @@ impl Billing {
             Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err(Error::BadRequest("big_vms is true or false".into())),
         };
+        let ci_vcpus = match o.get("ci_vcpus") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            // The smallest machine checks run on has 4.
+            Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) if n >= 4 => Some(Some(i64::from(n))),
+                _ => return Err(Error::BadRequest("ci_vcpus is a whole number from 4, or null (the plan's)".into())),
+            },
+        };
         // roll's own, by the operator's say: on, off (billed like a customer's, an admin's too),
         // or `null` back to who the account is.
         let internal = match o.get("internal") {
@@ -1032,6 +1131,12 @@ impl Billing {
                 c.execute(
                     "UPDATE billing_accounts SET big_vms = ? WHERE id = ?",
                     code_sql::params![b as i64, account],
+                )?;
+            }
+            if let Some(v) = ci_vcpus {
+                c.execute(
+                    "UPDATE billing_accounts SET ci_vcpus = ? WHERE id = ?",
+                    code_sql::params![v, account],
                 )?;
             }
             if let Some(i) = internal {

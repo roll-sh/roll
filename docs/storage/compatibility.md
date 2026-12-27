@@ -45,6 +45,7 @@ on S3 (see [Behaviour differences](#behaviour-differences)).
 | Virtual-host style (`<bucket>.<domain>`) | ✅ when `ROLL_S3_DOMAIN` is set |
 | SigV4 `Authorization` header | ✅ |
 | SigV4 presigned URLs (query string) | ✅ up to 7 days |
+| `x-amz-*` headers the signature doesn't list | ✅ refused as on S3 (`403 AccessDenied`, `HeadersNotSigned`), except `x-amz-content-sha256` |
 | `UNSIGNED-PAYLOAD`, hex SHA-256 payloads | ✅ |
 | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and `-TRAILER` (aws-chunked) | ✅ chunk signatures verified |
 | `STREAMING-UNSIGNED-PAYLOAD-TRAILER` (current SDK default) | ✅ |
@@ -112,7 +113,7 @@ on S3 (see [Behaviour differences](#behaviour-differences)).
 | Get/PutObjectRetention, Get/PutObjectLegalHold | ✅ `versionId`, `x-amz-bypass-governance-retention` (admin keys). A GOVERNANCE retention can be extended freely; shortening it, removing it or turning it into COMPLIANCE needs the bypass. |
 | `x-amz-object-lock-mode`, `-retain-until-date`, `-legal-hold` | ✅ on PutObject (with `Content-MD5` or an `x-amz-checksum-*`, as S3 requires), CopyObject, CreateMultipartUpload and POST Object |
 | CreateMultipartUpload, UploadPart, UploadPartCopy, CompleteMultipartUpload, AbortMultipartUpload, ListParts | ✅ UploadPartCopy takes a source `versionId`, and a source named like CopyObject's; Complete returns `x-amz-version-id`. Completing an upload again (an SDK retrying a completion whose answer was lost) gets the same answer, as on S3, as long as the key still holds what those parts made. |
-| POST Object (form upload) | ✅ including the `acl`, `x-amz-website-redirect-location` and Object Lock fields |
+| POST Object (form upload) | ✅ including the `acl`, `x-amz-website-redirect-location` and Object Lock fields. A policy's `s3:x-amz-*` and `s3:RequestObjectTag` conditions read the form's fields that an upload applies (`acl` as `s3:x-amz-acl`, `tagging`, encryption, Object Lock, metadata, the redirect), not the request's headers |
 | RestoreObject | ✅ answers `InvalidObjectState` (403), as S3 does for objects that aren't archived: nothing ever is |
 | PutObject with `x-amz-write-offset-bytes` (appends) | ✅ directory buckets, as on S3 (see [Appends](#appends)) |
 | RenameObject (`x-amz-rename-source`, `x-amz-rename-source-if-*`, destination `If-*`, `x-amz-client-token`) | ✅ directory buckets, and general purpose buckets as a roll extension (see [RenameObject](#renameobject)) |
@@ -615,7 +616,9 @@ permissions boundary. Through IAM they show their trust as the equivalent trust 
   `Action`/`NotAction` with `s3:` wildcards; `Resource`/`NotResource` with ARN wildcards (they
   must name the bucket); policy variables in `2012-10-17` policies.
 - Every IAM condition operator (`String*`, `Numeric*`, `Date*`, `Bool`, `IpAddress`,
-  `NotIpAddress`, `Arn*`, `Null`), with `…IfExists`, `ForAnyValue:` and `ForAllValues:`.
+  `NotIpAddress`, `Arn*`, `Null`), with `…IfExists`, `ForAnyValue:` and `ForAllValues:`. `ArnEquals`
+  and `ArnLike` are the same, as on AWS: both take `*` and `?`, and each of an ARN's six parts is
+  compared by itself.
 - Condition keys:
   - `aws:SourceIp` (the peer address), `aws:SecureTransport` (only `X-Forwarded-Proto: https`
     from an internal proxy counts; roll itself speaks HTTP), `aws:CurrentTime`, `aws:EpochTime`,
@@ -628,12 +631,33 @@ permissions boundary. Through IAM they show their trust as the equivalent trust 
     `aws:MultiFactorAuthPresent`, `aws:MultiFactorAuthAge`, `aws:FederatedProvider`,
     `<provider>:sub` and `<provider>:aud`; for role sessions `aws:PrincipalArn` is the role's
     ARN and `aws:userid` is `<role id>:<session>`, as on AWS
-  - `s3:prefix`, `s3:delimiter`, `s3:max-keys`, `s3:VersionId`, `s3:signatureversion`, `s3:authType`
-  - every `s3:x-amz-*` request header (`s3:x-amz-acl`, `s3:x-amz-server-side-encryption`, …)
+  - `s3:prefix`, `s3:delimiter`, `s3:max-keys`, `s3:VersionId`
+  - `s3:authType` (`REST-HEADER`, `REST-QUERY-STRING` for a presigned URL, `POST` for a form; in
+    any case), `s3:signatureversion` (`AWS` for SigV2, `AWS4-HMAC-SHA256` for SigV4 and SigV4a),
+    `s3:signatureAge` (milliseconds since a presigned URL or a form was signed, 0 for SigV2, absent
+    for signed headers). A form counts from its `x-amz-date` when its policy fixes that field, else
+    from the start of its credential's day
+  - every `s3:x-amz-*` request header (`s3:x-amz-acl`, `s3:x-amz-server-side-encryption`, …);
+    `s3:x-amz-content-sha256` only when the body is held to it, as with a SigV4 or SigV4a
+    `Authorization` header: one sent with a presigned URL, SigV2, a form or no signature isn't
   - `s3:ExistingObjectTag/<key>`, `s3:RequestObjectTag/<key>`, `s3:RequestObjectTagKeys`
 - Missing keys make a condition false, except for negated operators and `…IfExists`, as in IAM.
 - Policies over 20 KB, unknown actions, resources outside the bucket and unknown operators are
   `MalformedPolicy`.
+- So is a bucket or access point policy that asks something roll can't answer: a condition key or
+  policy variable that isn't listed here (`s3:TlsVersion`, a misspelt one), a value `s3:authType` or
+  `s3:signatureversion` never has, or a number or date that isn't one. The message says which. Keys
+  that are absent on AWS too for a request from no VPC, AWS service or organization
+  (`aws:SourceVpc`, `aws:SourceVpce`, `aws:SourceArn`, `aws:SourceAccount`, `aws:PrincipalOrgID`, …)
+  are taken and are always missing, and statements only for `Service` principals aren't checked.
+- The same goes for saving a policy on a user, a group or a role, a managed policy, a role's trust
+  policy and a control-plane role's `policy` (`MalformedPolicyDocument` through IAM). A condition
+  only has to be answered where the statement's actions need it: `aws:RequestTag/<key>` and
+  `aws:TagKeys` for STS calls only, and statements only about other services aren't checked.
+- `aws:ResourceAccount` is answered in IAM and STS calls too, as on AWS: the caller's account, or the
+  role's when a role is assumed. An `Allow` on `*` only in one's own account covers those calls.
+- A session policy is always taken, because apps send those themselves. Where it asks something roll
+  can't answer, an `Allow` doesn't match and a `Deny` does.
 
 **Evaluation** is AWS's (see [IAM](#iam)). The bucket owner's root user (and its `admin` keys
 covering the bucket) can always read, replace and delete the bucket policy, so a policy can't

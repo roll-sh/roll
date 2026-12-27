@@ -18,8 +18,10 @@ pub struct Limits {
     pub stored_bytes: i64,
 }
 
-const MB: i64 = 1_000_000;
-const GB: i64 = 1_000 * MB;
+// (As the dashboard counts them.)
+const MB: i64 = 1 << 20;
+const GB: i64 = 1 << 30;
+const TB: i64 = 1 << 40;
 
 type Plans = [(&'static str, Limits); 4];
 
@@ -29,7 +31,7 @@ const SQLITE: Plans = [
     ("free", Limits { databases: 100, stored_bytes: 500 * MB }),
     ("pro", Limits { databases: 1_000, stored_bytes: 50 * GB }),
     ("team", Limits { databases: 10_000, stored_bytes: 500 * GB }),
-    ("scale", Limits { databases: 100_000, stored_bytes: 5_000 * GB }),
+    ("scale", Limits { databases: 100_000, stored_bytes: 5 * TB }),
 ];
 
 /// **Proposed**, for the user to decide. Fewer databases, as nobody makes one for each of their agents or users here; the
@@ -38,7 +40,7 @@ const MYSQL: Plans = [
     ("free", Limits { databases: 10, stored_bytes: 500 * MB }),
     ("pro", Limits { databases: 100, stored_bytes: 50 * GB }),
     ("team", Limits { databases: 1_000, stored_bytes: 500 * GB }),
-    ("scale", Limits { databases: 10_000, stored_bytes: 5_000 * GB }),
+    ("scale", Limits { databases: 10_000, stored_bytes: 5 * TB }),
 ];
 
 /// **Proposed.** Deleted ones are there for some days more, and deleting has to help at once: so many times the number,
@@ -152,7 +154,8 @@ impl Allowance {
 
 /// `500 MB`, `1.2 GB`.
 fn size(bytes: i64) -> String {
-    let (n, unit) = if bytes >= GB { (bytes as f64 / GB as f64, "GB") } else { (bytes as f64 / MB as f64, "MB") };
+    let (of, unit) = [(TB, "TB"), (GB, "GB")].into_iter().find(|u| bytes >= u.0).unwrap_or((MB, "MB"));
+    let n = bytes as f64 / of as f64;
     if n >= 100.0 || n.fract() == 0.0 { format!("{n:.0} {unit}") } else { format!("{n:.1} {unit}") }
 }
 
@@ -257,7 +260,7 @@ mod tests {
         for (has, adds, says) in [
             (held(100, 0, 0), Adds::Database, "has 100 roll sqlite databases, and this account has 100"),
             (held(99, 201, 0), Adds::Database, "201 deleted roll sqlite databases"),
-            (held(0, 0, 512_300_000), Adds::Database, "stores 500 MB in roll sqlite, and this account's databases there store 512 MB"),
+            (held(0, 0, 512 * MB), Adds::Database, "stores 500 MB in roll sqlite, and this account's databases there store 512 MB"),
             (held(60, 240, 0), Adds::Copy, "240 deleted roll sqlite databases"),
         ] {
             let e = one_more(has, adds).unwrap_err();
@@ -269,7 +272,7 @@ mod tests {
         // Deleting helps at once, up to a point: history and the trash are there for some days more.
         let with = |all_bytes| Held { all_bytes, ..held(0, 1, 0) };
         assert!(free.may_grow(with(4_999 * MB)) && !free.may_grow(with(5_000 * MB)));
-        assert!(one_more(with(5_000 * MB), Adds::Database).unwrap_err().to_string().contains("store 5 GB with their history and the deleted ones"));
+        assert!(one_more(with(5_000 * MB), Adds::Database).unwrap_err().to_string().contains("store 4.9 GB with their history and the deleted ones"));
         assert!(one_more(with(5_000 * MB), Adds::Copy).is_ok());
         assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.may_grow(held(0, 0, i64::MAX)));
         // At the spend cap nothing is made and nothing grows, whatever the plan. Going back stays a way out.
@@ -278,6 +281,6 @@ mod tests {
         assert!(capped.one_more(PRODUCT, held(0, 0, 0), Adds::Copy).is_ok());
         // roll mysql has its own.
         assert_eq!(Limits::of(Product { name: "mysql", id_prefix: "my-" }, "free").unwrap().databases, 10);
-        assert_eq!((size(5_000 * GB), size(1_230 * MB), size(2 * MB)), ("5000 GB".into(), "1.2 GB".into(), "2 MB".into()));
+        assert_eq!((size(5 * TB), size(1_230 * MB), size(2 * MB)), ("5 TB".into(), "1.2 GB".into(), "2 MB".into()));
     }
 }

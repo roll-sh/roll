@@ -31,7 +31,7 @@ import { useChoices } from "./choices";
 import { useQuote, useRead, useRepos, type Read } from "./code";
 import { placeStyle, type Early } from "./coming";
 import { Field, type Ask, type Join } from "./field";
-import { absent, byFit, cardItem, find, folderHeld, githubItem, gitLink, joinItem, linkCard, more, ownCode, pasted, readHeld, repoItem, sayable, serverName, servers, sources, tileItem, TILES, unique, type Files, type Held, type Item, type Scope, type Takes, type Things } from "./items";
+import { absent, byFit, cardItem, clean, find, folderHeld, githubItem, gitLink, joinItem, linkCard, more, ownCode, pasted, readHeld, repoItem, sayable, serverName, servers, sources, tileItem, TILES, unique, type Files, type Held, type Item, type Scope, type Takes, type Things } from "./items";
 import { bring, deploy, deployFunction, type Links } from "./run";
 
 export type Spot = { x: number; y: number };
@@ -376,7 +376,7 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
       case "server": {
         const { server, url } = does;
         // A vendor that takes no app of roll's own wants one registered there first; an address says nothing about how to sign in.
-        if (!server || server.client !== "auto") return lands.sheet({ server: server ? { known: server.id } : { url, name: serverName(url!) } }, spot());
+        if (!server || server.client !== "auto") return lands.sheet({ server: server ? { known: server.id } : url ? { url, name: serverName(url) } : {} }, spot());
         const where = spot();
         return void run(of, async () => lands.server(await gatewayApi.register({ name: server.id, url: server.url, auth: server.auth, project: project.id }), where));
       }
@@ -609,7 +609,8 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
   );
 
   function paste(words: string) {
-    const is = scope ? { text: words.trim() } : pasted(words, fileOf, (w) => find(w, things).some((i) => i.does.type !== "deploy" || i.does.code.from !== "image"));
+    // A server's address may come without its `https://`; before a repository's there's only `git@`, which is no secret.
+    const is = scope ? { text: scope === "mcp" ? clean(words).replace(/^[^/\s]+@/, "") : clean(words) } : pasted(words, fileOf, (w) => find(w, things).some((i) => i.does.type !== "deploy" || i.does.code.from !== "image"));
     pick(undefined);
     if ("text" in is) return setText(is.text);
     setHeld(is.held);

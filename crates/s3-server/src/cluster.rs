@@ -4,7 +4,8 @@
 //! writes the metadata log and serves every request. Every node accepts S3, developer-API and
 //! control-plane requests and hands them to the owner through roll-cluster, streaming bodies
 //! both ways; while the metadata moves, the node a client reached keeps a request whose body it
-//! could buffer and sends it again, and answers the others with a 503 SDKs retry.
+//! could buffer and sends it again, and answers the others with a 503 SDKs retry. A body is kept
+//! only for a caller the owner knows from the request's headers ([`Asked`]).
 //!
 //! - **Standbys.** The nodes most likely to own the metadata next (the next one by placement,
 //!   and the one [`Cluster::standby`] places in another zone) follow the log
@@ -24,18 +25,21 @@
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, OriginalUri, Request};
-use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderValue, StatusCode, Uri, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use futures::future::BoxFuture;
+use roll_auth::{Grant, Operator};
 use roll_cluster::{Cluster, Forwarded, Guard, Route, placement};
 use s3_store::{Backend, Follower, Store, StoreConfig};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tower::ServiceExt;
 use tracing::{info, warn};
 
@@ -57,6 +61,38 @@ const PUBLIC_PATH: &str = "/internal/storage/public";
 /// Request bodies up to this size are kept so the request can be sent again while the metadata
 /// moves.
 const RETRY_BODY: u64 = 4 << 20;
+
+/// How long a client, or the node that forwards for it, may go on sending what's left of a body
+/// once its answer is there.
+const REST: Duration = Duration::from_secs(10);
+
+/// Control-plane requests of callers nobody vouched for yet (a sign-in, a console session): one is
+/// kept up to `DOOR_BODY` bytes, all together up to `DOOR` bytes, apart from the others' room, and
+/// is read within `DOOR_TIME`.
+const DOOR_BODY: u64 = 64 << 10;
+const DOOR: usize = 16 << 20;
+const DOOR_TIME: Duration = Duration::from_secs(30);
+
+/// On a request with no body: the question whether its headers show a caller whose body may be
+/// kept. The product's router says so ([`Asked::answer`]) and runs nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct Asked;
+
+impl Asked {
+    /// Marks an answer to the question. Whatever answers without it (a node from before the
+    /// question, or its gate) didn't understand it.
+    const MARK: &str = "x-roll-storage-asked";
+
+    pub fn answer(known: bool) -> Response {
+        let status = if known { StatusCode::NO_CONTENT } else { StatusCode::FORBIDDEN };
+        ([(Self::MARK, "1")], status).into_response()
+    }
+
+    /// What an answer says; `None`: it isn't one.
+    fn read(resp: &Response) -> Option<bool> {
+        resp.headers().contains_key(Self::MARK).then(|| resp.status() == StatusCode::NO_CONTENT)
+    }
+}
 
 /// What the metadata's owner serves, built on the store it took over.
 pub struct Services {
@@ -87,6 +123,15 @@ impl Surface {
             Surface::Control => "/internal/storage/control",
         }
     }
+
+    /// Where a node asks the owner whether it knows a request's caller ([`Asked`]).
+    fn asked_path(self) -> &'static str {
+        match self {
+            Surface::S3 => "/internal/storage/s3/known",
+            Surface::Api => "/internal/storage/api/known",
+            Surface::Control => "/internal/storage/control/known",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -99,6 +144,9 @@ pub struct NodeConfig {
     pub check_every: Duration,
     /// How long a request that reached the owner waits for its store to open.
     pub open_wait: Duration,
+    /// How many bytes of known callers' small bodies this node keeps at once, to send them again if
+    /// the metadata moves. A request that finds no room is sent once, as one with a bigger body is.
+    pub keep: usize,
     /// This node is alone (rolld without a cluster): it owns the metadata from the start, and
     /// failing to open it fails [`StorageNode::start`].
     pub single: bool,
@@ -106,7 +154,7 @@ pub struct NodeConfig {
 
 impl NodeConfig {
     pub fn new(store: StoreConfig) -> Self {
-        Self { store, follow_every: Duration::from_millis(500), check_every: Duration::from_secs(60), open_wait: Duration::from_secs(10), single: false }
+        Self { store, follow_every: Duration::from_millis(500), check_every: Duration::from_secs(60), open_wait: Duration::from_secs(10), keep: 256 << 20, single: false }
     }
 }
 
@@ -134,6 +182,26 @@ pub struct StorageNode {
     wake: Notify,
     stopped: AtomicBool,
     copies: AtomicU64,
+    /// Room for the bodies kept ([`NodeConfig::keep`]), and for those of [`DOOR`].
+    room: Semaphore,
+    door: Semaphore,
+    /// Requests with small bodies this node hasn't answered yet: its clients' while it can send them
+    /// again ([`Self::ride`]), and those other nodes forwarded here.
+    held: watch::Sender<usize>,
+}
+
+/// How long a body is, if it's one a node can keep to send again.
+fn small(body: &Body) -> Option<u64> {
+    http_body::Body::size_hint(body).exact().filter(|n| *n <= RETRY_BODY)
+}
+
+/// One of [`StorageNode::held`].
+struct HeldHere<'a>(&'a watch::Sender<usize>);
+
+impl Drop for HeldHere<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 /// One tenure as the metadata's owner.
@@ -172,6 +240,67 @@ impl Tenure {
     }
 }
 
+/// A body read straight from who sends it. Nobody has to read all of it: what's left once the
+/// request is over and nobody reads on is read and dropped ([`Pass`]'s end).
+struct Passing(Arc<Mutex<Pass>>);
+
+struct Pass {
+    body: Option<Body>,
+    /// It tells its length. A forward reads one it knows to be small as a whole first.
+    told: bool,
+    /// Its sender sends it only once told to, which asking for it does.
+    waits: bool,
+}
+
+impl Passing {
+    /// The body to pass on, and what the one who answers holds until the answer is there.
+    fn of(body: Body, told: bool, waits: bool) -> (Arc<Mutex<Pass>>, Body) {
+        let pass = Arc::new(Mutex::new(Pass { body: Some(body), told, waits }));
+        (pass.clone(), Body::new(Self(pass)))
+    }
+}
+
+/// Whoever sends it may still be sending: were the connection closed on them now, they might never
+/// see the answer. So the rest is read, for [`REST`] and up to [`RETRY_BODY`] bytes.
+impl Drop for Pass {
+    fn drop(&mut self) {
+        let Some(rest) = self.body.take().filter(|b| !self.waits && !http_body::Body::is_end_stream(b)) else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        runtime.spawn(tokio::time::timeout(REST, async move {
+            let (mut rest, mut read) = (rest.into_data_stream(), 0);
+            while read <= RETRY_BODY
+                && let Some(Ok(b)) = futures::StreamExt::next(&mut rest).await
+            {
+                read += b.len() as u64;
+            }
+        }));
+    }
+}
+
+impl http_body::Body for Passing {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<bytes::Bytes>, axum::Error>>> {
+        let mut pass = self.0.lock().unwrap();
+        pass.waits = false;
+        match pass.body.as_mut() {
+            Some(b) => Pin::new(b).poll_frame(cx),
+            None => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        let pass = self.0.lock().unwrap();
+        pass.told && pass.body.as_ref().is_some_and(http_body::Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let pass = self.0.lock().unwrap();
+        pass.body.as_ref().filter(|_| pass.told).map(http_body::Body::size_hint).unwrap_or_default()
+    }
+}
+
 struct Entered(Arc<Tenure>);
 
 impl Drop for Entered {
@@ -193,6 +322,7 @@ impl StorageNode {
             let _ = std::fs::remove_file(cfg.store.dir.join(name));
         }
         let _ = std::fs::remove_dir_all(cfg.store.dir.join("snapshots"));
+        let room = Semaphore::new(cfg.keep.min(Semaphore::MAX_PERMITS));
         let node = Arc::new(Self {
             cluster,
             backend,
@@ -203,6 +333,9 @@ impl StorageNode {
             wake: Notify::new(),
             stopped: AtomicBool::new(false),
             copies: AtomicU64::new(0),
+            room,
+            door: Semaphore::new(DOOR),
+            held: watch::channel(0).0,
         });
         if node.cfg.single {
             let guard = node.cluster.lease(KEY).await?.ok_or_else(|| anyhow::anyhow!("storage: this node can't take the metadata's lease"))?;
@@ -253,6 +386,15 @@ impl StorageNode {
                 async move { node.forwarded(surface, req).await }
             })
         };
+        let asked = |node: Arc<Self>, surface: Surface| {
+            any(move |mut req: Request| {
+                let node = node.clone();
+                async move {
+                    req.extensions_mut().insert(Asked);
+                    node.forwarded(surface, req).await
+                }
+            })
+        };
         let node = self.clone();
         let public = any(move |req: Request| {
             let node = node.clone();
@@ -267,8 +409,33 @@ impl StorageNode {
             .route(Surface::S3.internal_path(), h(self.clone(), Surface::S3))
             .route(Surface::Api.internal_path(), h(self.clone(), Surface::Api))
             .route(Surface::Control.internal_path(), h(self.clone(), Surface::Control))
+            .route(Surface::S3.asked_path(), asked(self.clone(), Surface::S3))
+            .route(Surface::Api.asked_path(), asked(self.clone(), Surface::Api))
             .route(PUBLIC_PATH, public)
             .route_layer(axum::middleware::from_fn_with_state(self.cluster.clone(), roll_cluster::require_signed))
+    }
+
+    fn count_in(&self) -> HeldHere<'_> {
+        self.held.send_modify(|n| *n += 1);
+        HeldHere(&self.held)
+    }
+
+    /// Wait, for up to `limit`, until the small requests here are answered: once this node handed
+    /// the metadata over, they may wait for the next owner to open its store, or still run.
+    pub async fn finish(&self, limit: Duration) {
+        let mut held = self.held.subscribe();
+        let n = *held.borrow_and_update();
+        if n == 0 {
+            return;
+        }
+        info!(requests = n, limit_s = limit.as_secs(), "storage: waiting for the requests still running here");
+        let answered = tokio::time::timeout(limit, held.wait_for(|n| *n == 0)).await.is_ok();
+        if answered {
+            // The last answers are on their way out.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        } else {
+            warn!(requests = *self.held.borrow(), "storage: requests still running as the node stops");
+        }
     }
 
     /// Stop: commit and close the store if this node still owns the metadata (a cluster node
@@ -516,40 +683,136 @@ impl StorageNode {
     /// again while the metadata has no owner that can serve it (a handoff, or an owner that
     /// died and whose lease hasn't run out), or when the owner's store closed before it took the
     /// request's write ([`Self::local`]), for as long as [`Self::patience`]. A request with a
-    /// bigger body is sent once, after an owner said it takes requests.
+    /// bigger body is sent once, after an owner said it takes requests; so is one whose caller
+    /// isn't known from its headers, or that finds no room ([`NodeConfig::keep`]).
     async fn ride(self: &Arc<Self>, surface: Surface, req: Request) -> Response {
-        let cfg = self.cluster.config();
-        let pause = |w: Duration| w.min(cfg.max_retry_wait).max(Duration::from_millis(20));
-        let small = http_body::Body::size_hint(req.body()).exact().is_some_and(|n| n <= RETRY_BODY);
-        if !small {
-            let deadline = Instant::now() + self.patience();
-            while !self.owner_is_ready().await && Instant::now() + cfg.sweep_every < deadline {
-                tokio::time::sleep(pause(cfg.sweep_every)).await;
-            }
+        let Some(len) = small(req.body()) else {
+            self.wait_ready().await;
             return self.dispatch(surface, req).await;
-        }
+        };
+        let held = self.count_in();
         let (parts, body) = req.into_parts();
-        let body = match axum::body::to_bytes(body, RETRY_BODY as usize).await {
+        // Counted from the first refusal: the owner may have run it for a while before that.
+        let mut deadline = None;
+        let known = match surface {
+            _ if len == 0 => true,
+            // As rolld's gate found them.
+            Surface::Control => Operator::on(&parts.extensions) || Grant::on(&parts.extensions).is_some(),
+            _ => match self.knows(surface, &parts, &mut deadline).await {
+                Ok(known) => known,
+                Err(r) => return *r,
+            },
+        };
+        let (room, within) = match surface {
+            _ if known => (Some(&self.room), None),
+            Surface::Control if len <= DOOR_BODY => (Some(&self.door), Some(DOOR_TIME)),
+            _ => (None, None),
+        };
+        let Some(_kept) = room.and_then(|r| r.try_acquire_many(len as u32).ok()) else {
+            if surface == Surface::Control {
+                self.wait_ready().await;
+            }
+            drop(held);
+            return self.once(surface, parts, body).await;
+        };
+        let reading = Instant::now();
+        let read = axum::body::to_bytes(body, RETRY_BODY as usize);
+        let read = match within {
+            None => read.await,
+            Some(t) => match tokio::time::timeout(t, read).await {
+                Ok(r) => r,
+                Err(_) => return (StatusCode::REQUEST_TIMEOUT, axum::Json(serde_json::json!({ "error": "the request body took too long" }))).into_response(),
+            },
+        };
+        let body = match read {
             Ok(b) => b,
             Err(e) => return (StatusCode::BAD_REQUEST, format!("reading the request body failed: {e}\n")).into_response(),
         };
-        // Counted from the first refusal: the owner may have run it for a while before that.
-        let mut deadline = None;
+        // The client's own time isn't the metadata's.
+        deadline = deadline.map(|d| d + reading.elapsed());
         loop {
             let resp = self.dispatch(surface, Request::from_parts(parts.clone(), Body::from(body.clone()))).await;
-            let wait = match unavailable_for(&resp) {
-                Some(w) => w,
-                // Two nodes disagreeing for a moment about where the metadata belongs.
-                None if resp.status() == StatusCode::LOOP_DETECTED => {
-                    self.cluster.forget(KEY);
-                    Duration::from_millis(50)
-                }
-                None => return resp,
-            };
-            if Instant::now() + wait >= *deadline.get_or_insert_with(|| Instant::now() + self.patience()) {
-                return resp;
+            let Some(wait) = self.again(&resp, &mut deadline) else { return resp };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    fn pause(&self, wait: Duration) -> Duration {
+        wait.min(self.cluster.config().max_retry_wait).max(Duration::from_millis(20))
+    }
+
+    /// How long to wait before routing a request again, if `resp` says that no node could serve it
+    /// now. `None` for any other answer, or once [`Self::patience`] ran out.
+    fn again(&self, resp: &Response, deadline: &mut Option<Instant>) -> Option<Duration> {
+        let wait = match unavailable_for(resp) {
+            Some(w) => w,
+            // Two nodes disagreeing for a moment about where the metadata belongs.
+            None if resp.status() == StatusCode::LOOP_DETECTED => {
+                self.cluster.forget(KEY);
+                Duration::from_millis(50)
             }
-            tokio::time::sleep(pause(wait)).await;
+            None => return None,
+        };
+        if Instant::now() + wait >= *deadline.get_or_insert_with(|| Instant::now() + self.patience()) {
+            return None;
+        }
+        Some(self.pause(wait))
+    }
+
+    /// Whether the owner knows a request's caller from its headers ([`Asked`]), asked before any
+    /// of its body is read. An answer that isn't one ([`Asked::read`]) is a node's from before the
+    /// question: there's no telling, so the body is kept, as if known. `Err`: no owner could say.
+    async fn knows(self: &Arc<Self>, surface: Surface, parts: &Parts, deadline: &mut Option<Instant>) -> Result<bool, Box<Response>> {
+        loop {
+            let mut ask = Request::from_parts(parts.clone(), Body::empty());
+            *ask.uri_mut() = Uri::from_static(surface.asked_path());
+            ask.extensions_mut().insert(Asked);
+            let mut resp = self.dispatch(surface, ask).await;
+            // A question can be asked again however it got lost.
+            if resp.headers().contains_key(roll_cluster::FORWARD_FAILED) {
+                resp = roll_cluster::unavailable(self.cluster.config().sweep_every);
+            }
+            if let Some(wait) = self.again(&resp, deadline) {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return match Asked::read(&resp) {
+                Some(known) => Ok(known),
+                None if unavailable_for(&resp).is_some() || resp.status() == StatusCode::LOOP_DETECTED => Err(Box::new(resp)),
+                None => Ok(true),
+            };
+        }
+    }
+
+    /// Send a request with a small body as the body is read, keeping none of it: refused from its
+    /// headers, it's answered without the body.
+    async fn once(self: &Arc<Self>, surface: Surface, parts: Parts, body: Body) -> Response {
+        // A client that waits to be told to send is told as the body is asked for: a forward asks at
+        // once.
+        let waits = parts.headers.contains_key(header::EXPECT);
+        let (pass, body) = Passing::of(body, false, waits);
+        let resp = self.dispatch(surface, Request::from_parts(parts, body)).await;
+        // It may still be on its way to the owner, which reads what's left ([`Self::forwarded`]),
+        // but not for ever.
+        let left = Arc::downgrade(&pass);
+        drop(pass);
+        if left.strong_count() > 0 {
+            tokio::spawn(async move {
+                tokio::time::sleep(REST).await;
+                if let Some(pass) = left.upgrade() {
+                    pass.lock().unwrap().body.take();
+                }
+            });
+        }
+        resp
+    }
+
+    /// Wait until an owner takes requests, for as long as [`Self::patience`].
+    async fn wait_ready(self: &Arc<Self>) {
+        let every = self.cluster.config().sweep_every;
+        let deadline = Instant::now() + self.patience();
+        while !self.owner_is_ready().await && Instant::now() + every < deadline {
+            tokio::time::sleep(self.pause(every)).await;
         }
     }
 
@@ -567,9 +830,16 @@ impl StorageNode {
         self.cluster.dispatch(KEY, req, move |req, guard| node.local(surface, req, guard)).await
     }
 
-    /// A request another node forwarded: run it here, or pass it on if the metadata moved.
+    /// A request another node forwarded: run it here, or pass it on if the metadata moved. That
+    /// node may still be sending the body when the answer is there, so what's left of it is read.
     async fn forwarded(self: Arc<Self>, surface: Surface, req: Request) -> Response {
-        if self.bounced(from(&req)).await {
+        let from = from(&req);
+        let _held = small(req.body()).map(|_| self.count_in());
+        let (parts, body) = req.into_parts();
+        // Held until the answer is there.
+        let (_pass, body) = Passing::of(body, true, false);
+        let req = Request::from_parts(parts, body);
+        if self.bounced(from).await {
             return roll_cluster::unavailable(Duration::from_millis(50));
         }
         self.dispatch(surface, req).await
@@ -608,6 +878,23 @@ impl StorageNode {
         }
         let v = self.ask_owner(name, Some(doc)).await?;
         serde_json::from_value(v.get("others").cloned().ok_or("storage's owner answered no `others`")?).map_err(|e| e.to_string())
+    }
+
+    /// The default account's id, on any node: from the store here, or read off the owner's
+    /// `GET /v1/storage` as a client would, waiting out a move of the metadata as it does (an owner
+    /// of any version answers it). It never changes.
+    pub async fn default_account(self: &Arc<Self>) -> Result<String, String> {
+        if let Some(store) = self.store() {
+            return Ok(store.default_account_id());
+        }
+        let req = Request::get("/v1/storage").body(Body::empty()).map_err(|e| e.to_string())?;
+        let resp = self.clone().front(Surface::Control, req).await;
+        if resp.status() != StatusCode::OK {
+            return Err(format!("storage's owner answered {}", resp.status()));
+        }
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.map_err(|e| e.to_string())?;
+        let info: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        info["default_account_id"].as_str().map(str::to_string).ok_or_else(|| "storage's owner answered no `default_account_id`".into())
     }
 
     /// Ask the metadata's owner a [`PUBLIC_PATH`] question about bucket `name`: who reads it, or

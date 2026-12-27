@@ -468,6 +468,7 @@ fn decode_range(
     }
     let li = flags & RANGE_LB_INC != 0 && lower.is_some();
     let ui = flags & RANGE_UB_INC != 0 && upper.is_some();
+    let _g = super::range::input_scope(rt, ctx);
     make(
         rt,
         Bound {

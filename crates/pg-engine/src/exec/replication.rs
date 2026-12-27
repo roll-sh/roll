@@ -6,7 +6,7 @@
 //! tag of its own. A row is found by its values, never by a remembered row position.
 
 use super::dml::{self, SelfModified};
-use super::scan::{Locked, Xltw, decode_table_row, lock_row, lock_row_mode};
+use super::scan::{Locked, Xltw, decode_table_row, lock_row};
 use super::trigger::{self, AfterRow};
 use super::{ExecCtx, Row};
 use crate::catalog::trigger_type as tt;
@@ -14,7 +14,6 @@ use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result, code};
 use crate::sql::plan::{PartRouting, RowMark, TableRules, Wait};
 use crate::storage::keys::{index_prefix, prefix_end};
-use crate::txn::locks::RowLockMode;
 use crate::types::{DataType, Value};
 use std::sync::Arc;
 
@@ -239,7 +238,8 @@ pub fn find(rules: &TableRules, how: Search, search: &[Value], delete: bool, ctx
         }
         let oper = if delete { Xltw::Delete } else { Xltw::Update };
         let (row, xmin) = match lock_row(t, &dkey, RowMark::Update, Wait::Block, oper, ctx)? {
-            Locked::Skip => continue,
+            Locked::Gone | Locked::Skipped => continue,
+            Locked::Later => return Err(dml::triggered_change(if delete { "deleted" } else { "updated" })),
             // (Unchanged since the step's snapshot, which the search's newest version can't
             // predate: that version.)
             Locked::Same if seen.is_some() => {
@@ -323,7 +323,7 @@ pub fn update(rules: &TableRules, dkey: &[u8], old: Row, new: Row, set_cols: &[u
     }
     let keys = super::scan::key_columns(t, &ctx.catalog());
     if keys.iter().any(|&i| old.get(i) != new.get(i)) {
-        lock_row_mode(t, dkey, RowLockMode::Update, Wait::Block, Xltw::Update, ctx)?;
+        super::scan::lock_row_key(t, dkey, ctx)?;
     }
     let stored = dml::update_row(rules, dkey, &old, new.clone(), ctx)
         .map_err(|e| unique_conflict(e, rules, &new, Some((dkey, search)), "update_exists", ctx))?;

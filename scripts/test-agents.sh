@@ -23,7 +23,7 @@ RUST_PATHS=(crates/agent-proto crates/roll-secrets-ref crates/roll-seal crates/a
             crates/roll-cli/src/agent.rs crates/roll-cli/tests/agent.rs crates/roll-cli/src/gateway.rs crates/roll-cli/tests/gateway.rs crates/roll-cli/Cargo.toml
             docs/code/test-coverage.md Cargo.toml Cargo.lock scripts/test-agents.sh scripts/lib/gate.sh)
 E2E_PATHS=("${RUST_PATHS[@]}" crates/code-control/src crates/rolld/src apps/dashboard/public/install.sh scripts/agents-e2e.mjs)
-DASH_PATHS=(apps/dashboard/src apps/dashboard/public apps/dashboard/package.json apps/dashboard/vite.config.ts apps/dashboard/server.mjs apps/dashboard/tsconfig.json
+DASH_PATHS=(apps/dashboard/src apps/dashboard/public apps/dashboard/package.json apps/dashboard/vite.config.ts apps/dashboard/chunks.ts apps/dashboard/card-code.ts apps/dashboard/server.mjs apps/dashboard/tsconfig.json
             packages/brand/src pnpm-lock.yaml scripts/agents-e2e.mjs)
 
 unit_only=0
@@ -121,22 +121,40 @@ if [[ $e2e == 1 ]]; then
     # With no ROLL_VERSION it takes the newest release that isn't a draft or a prerelease (only
     # cli-v9.9.9 has downloads), and a named prerelease says what it is.
     release() { printf '{ "tag_name": "%s", "author": { "login": "a" }, "draft": %s, "prerelease": %s, "assets": [] }' "$@"; }
-    echo "[$(release cli-v9.9.11 true false), $(release cli-v9.9.10 false true), $(release cli-v9.9.9 false false)]" > "$work/releases.json"
+    echo "[$(release cli-v9.9.11 true false), $(release cli-v9.9.10 false true), $(release cli-v9.9.9 false false), $(release cli-v9.9.8 false false)]" > "$work/releases.json"
     echo "[$(release cli-v9.9.9 false true)]" > "$work/prereleases.json"
     ROLL_RELEASES="file://$work/rel" ROLL_RELEASES_API="file://$work/releases.json" ROLL_INSTALL_DIR="$work/bin" sh apps/dashboard/public/install.sh
     "$work/bin/roll" agent --help >/dev/null
     [[ ! -e $work/bin/rolld ]]
+    # Again, with the agent in the background: it says that agent keeps the old roll, and how to
+    # restart it.
+    mkdir -p "$work/home/Library/LaunchAgents" "$work/home/.config/systemd/user"
+    touch "$work/home/Library/LaunchAgents/sh.roll.agent.plist" "$work/home/.config/systemd/user/roll-agent.service"
+    HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config" ROLL_RELEASES="file://$work/rel" ROLL_RELEASES_API="file://$work/releases.json" \
+      ROLL_INSTALL_DIR="$work/bin" sh apps/dashboard/public/install.sh 2>"$work/err"
+    grep -q "the version that was here already" "$work/err"
+    grep -q "restart it: roll agent service install" "$work/err"
+    # A release whose rolld isn't there yet: --with-rolld installs nothing and names the newest one
+    # that has it (this older one lists it in SHA256SUMS, as cli-v0.0.1 does).
+    mkdir -p "$work/rel/download/cli-v9.9.8"
+    echo "0000000000000000000000000000000000000000000000000000000000000000  rolld-$target.tar.gz" > "$work/rel/download/cli-v9.9.8/SHA256SUMS"
+    if ROLL_RELEASES="file://$work/rel" ROLL_RELEASES_API="file://$work/releases.json" ROLL_INSTALL_DIR="$work/none" \
+      sh apps/dashboard/public/install.sh --with-rolld 2>"$work/err"; then
+      echo "agents: install.sh --with-rolld said nothing about a release that has no rolld yet" >&2
+      exit 1
+    fi
+    grep -q "cli-v9.9.9's rolld is still being built.*ROLL_VERSION=cli-v9.9.8" "$work/err"
+    [[ ! -e $work/none ]]
     # --with-rolld adds rolld, checked the same way; a rolld that doesn't match installs neither.
     mkdir -p "$work/pkgd" && printf '#!/bin/sh\necho rolld 9.9.9\n' > "$work/pkgd/rolld"
     tar -C "$work/pkgd" -czf "$work/rel/download/cli-v9.9.9/rolld-$target.tar.gz" rolld
-    (cd "$work/rel/download/cli-v9.9.9" && shasum -a 256 "roll-$target.tar.gz" "rolld-$target.tar.gz" > SHA256SUMS)
+    (cd "$work/rel/download/cli-v9.9.9" && shasum -a 256 "rolld-$target.tar.gz" > SHA256SUMS.rolld)
     ROLL_RELEASES="file://$work/rel" ROLL_RELEASES_API="file://$work/prereleases.json" ROLL_VERSION=9.9.9 ROLL_INSTALL_DIR="$work/bin" \
       sh apps/dashboard/public/install.sh --with-rolld 2>"$work/err"
     grep -q "cli-v9.9.9 is a prerelease" "$work/err"
     [[ $("$work/bin/rolld") == "rolld 9.9.9" ]]
     rm "$work/bin/roll" "$work/bin/rolld"
-    (cd "$work/rel/download/cli-v9.9.9" && shasum -a 256 "roll-$target.tar.gz" > SHA256SUMS &&
-      echo "0000000000000000000000000000000000000000000000000000000000000000  rolld-$target.tar.gz" >> SHA256SUMS)
+    echo "0000000000000000000000000000000000000000000000000000000000000000  rolld-$target.tar.gz" > "$work/rel/download/cli-v9.9.9/SHA256SUMS.rolld"
     if ROLL_RELEASES="file://$work/rel" ROLL_VERSION=9.9.9 ROLL_INSTALL_ROLLD=1 ROLL_INSTALL_DIR="$work/bin" sh apps/dashboard/public/install.sh 2>"$work/err"; then
       echo "agents: install.sh --with-rolld installed a rolld that doesn't match its checksum" >&2
       exit 1

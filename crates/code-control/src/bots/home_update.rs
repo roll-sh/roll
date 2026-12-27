@@ -60,15 +60,16 @@ pub(crate) fn takes_full_access(m: &MachineRow) -> bool {
 
 /// The features the turn would use: roll's platform, `full_access` on its own sandbox (with roll
 /// lowering turns, `lowers`, its daemon lowers a running thread too; without, it's the mode alone),
-/// and always the daemon holding an agent's fork, message or edit to `auto_edit` (the relay refuses
-/// those to a daemon that can't, so the home is brought up to it first).
+/// and always the daemon holding an agent's fork, message or edit to `auto_edit`, and keeping a
+/// checkout's own settings out of the threads a bot starts (the relay refuses those to a daemon
+/// that can't, so the home is brought up to it first).
 pub(crate) fn needs(platform: bool, full_access: bool, lowers: bool) -> Vec<&'static str> {
     let full: &[&str] = match (full_access, lowers) {
         (false, _) => &[],
         (true, true) => &FULL_ACCESS[..],
         (true, false) => &[feature::BOT_RUNTIME_MODE],
     };
-    platform.then_some(feature::BOT_MORE_MCP).into_iter().chain(full.iter().copied()).chain([feature::AGENT_CEILING]).collect()
+    platform.then_some(feature::BOT_MORE_MCP).into_iter().chain(full.iter().copied()).chain([feature::AGENT_CEILING, feature::BOT_NO_PROJECT_CONFIG]).collect()
 }
 
 /// What the person would miss, in words.
@@ -79,6 +80,7 @@ fn what(missing: &[&str]) -> String {
             feature::BOT_MORE_MCP => "roll's platform tools (databases, Redis, storage and the rest)",
             feature::BOT_RUNTIME_MODE | feature::BOT_LOWER => "full access on its own sandbox",
             feature::AGENT_CEILING => "agents held to auto_edit in others' threads",
+            feature::BOT_NO_PROJECT_CONFIG => "threads a bot starts in a checkout",
             other => other,
         })
         .collect();
@@ -86,13 +88,17 @@ fn what(missing: &[&str]) -> String {
     words.join(" and ")
 }
 
+/// How a person's own computer gets a newer roll. `roll agent up` refuses while the agent runs in
+/// the background, as Connect your computer sets it up: installing the service again restarts it.
+pub(crate) const UPDATE_COMPUTER: &str = "once a newer roll is out, run its install line there again, then restart the agent: `roll agent service install`, or `roll agent up` again if it runs in a terminal";
+
 /// Decide what the turn does about `missing` on `m` (see the module doc). `state` is the dispatch
 /// step's own, kept across its waits.
 pub(crate) async fn bring_up(code: &Code, bot: &BotRow, m: &MachineRow, missing: &[&str], state: &mut Value) -> Result<OnHome> {
     let handle = &bot.handle;
     let what = what(missing);
     if m.sandbox.is_none() {
-        return Ok(OnHome::Without(format!("{}, @{handle}'s home, runs an older roll without {what}: update roll there and run `roll agent up` again.", m.name)));
+        return Ok(OnHome::Without(format!("{}, @{handle}'s home, runs an older roll without {what}: {UPDATE_COMPUTER}.", m.name)));
     }
     if !super::own_sandbox(code, &bot.id, m)? {
         return Ok(OnHome::Without(format!("The sandbox {} runs an older roll without {what}: choose Update in its ⋯ menu.", m.name)));

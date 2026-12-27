@@ -7,8 +7,8 @@ import { KIND_LABEL, metered, monthOf, resourceKey, usd, type ResourceView } fro
 import { call } from "@/lib/roll-api";
 import type { ApiKey } from "@/lib/tasks-api";
 import { onDemand } from "../on-demand";
-import { KindTile } from "./kind";
 import { copyPlain } from "@/lib/clipboard";
+import { Face } from "../resource/face";
 import { Label, Rows } from "./sheet-rows";
 
 /** How big it is: as what it shows, but a preview's goes down to the foot. */
@@ -224,7 +224,7 @@ export function ResourceSheet({
     <>
       <Head
         small
-        tile={<KindTile kind={view.kind} size={30} />}
+        tile={<Face kind={view.kind} logo={view.logo} size={28} />}
         title={view.name}
         sub={
           <>
@@ -322,7 +322,7 @@ export function ResourceSheet({
                     <div className="-mx-1 flex flex-col">
                       {all.map((l) => (
                         <button key={`${l.kind}:${l.ref}`} type="button" onClick={() => onOpen?.(l)} className="flex items-center gap-2 rounded-md px-1 py-1 text-left transition-colors hover:bg-fg/[0.05]">
-                          <KindTile kind={l.kind} size={22} />
+                          <Face kind={l.kind} logo={l.logo} size={18} />
                           <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{l.name}</span>
                           <span className="flex min-w-0 max-w-[60%] items-center gap-1.5 text-[11px] text-muted">
                             <i className={`size-1.5 shrink-0 rounded-full ${dot(l)}`} />

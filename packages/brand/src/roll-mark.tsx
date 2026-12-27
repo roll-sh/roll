@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, type CSSProperties } from "react";
+import { useDrawing } from "./drawing";
 import { RollMarkEngine, type MarkState } from "./engine";
 import type { Density } from "./tokens";
 import { useReducedMotion } from "./use-reduced-motion";
@@ -35,7 +36,7 @@ export function RollMark({
   const engineRef = useRef<RollMarkEngine | null>(null);
   const reducedMotion = useReducedMotion();
 
-  useEffect(() => {
+  useDrawing(() => {
     const canvas = canvasRef.current;
     // No 2D canvas (old browsers, jsdom): leave the mark undrawn rather than throw.
     if (!canvas || !canvas.getContext("2d")) return;
@@ -58,7 +59,7 @@ export function RollMark({
 
   useEffect(() => engineRef.current?.setState(state), [state]);
   useEffect(() => engineRef.current?.resize(size), [size]);
-  useEffect(
+  useDrawing(
     () => engineRef.current?.setOptions({ density, interactive, accent, reducedMotion }),
     [density, interactive, accent, reducedMotion],
   );
