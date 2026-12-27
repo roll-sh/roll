@@ -1148,7 +1148,9 @@ impl Session {
         c.subxact = self.txn.as_ref().map_or(0, |t| t.borrow().subtxn_depth());
         c.rels = bq.perms.rels.iter().map(|r| r.oid).collect();
         c.row_marks = row_marks;
-        c.simple = planned.map(|p| p.scans);
+        if let Some(p) = planned {
+            c.simple = Some(p.scans);
+        }
         self.state
             .cursors
             .borrow_mut()
