@@ -859,6 +859,17 @@ impl Ddl<'_, '_> {
         let Some(name) = rt.subdiff.as_deref() else {
             return 1.0;
         };
+        // (The type's own function, whatever others are called the same.)
+        let def = self.cat.ranges.values().find(|r| r.oid == rt.oid);
+        let theirs = match def.map(|d| d.subdiff_function(&self.cat)) {
+            Some(None) => return 1.0,
+            Some(Some(oid)) => self.cat.functions.get(&oid).cloned(),
+            None => None,
+        };
+        if let Some(f) = theirs {
+            let rows = crate::plpgsql::call_function(self.ctx, &f, vec![upper.clone(), lower.clone()]).ok();
+            return rows.as_ref().and_then(|r| r.first()?.first()?.as_f64()).unwrap_or(0.0);
+        }
         match name {
             "int4range_subdiff" | "int8range_subdiff" | "float8mi" => {
                 upper.as_f64().unwrap_or(0.0) - lower.as_f64().unwrap_or(0.0)
@@ -875,30 +886,7 @@ impl Ddl<'_, '_> {
                 }
                 _ => 0.0,
             },
-            _ => {
-                let short = name.rsplit('.').next().unwrap_or(name);
-                let f = self
-                    .cat
-                    .functions
-                    .values()
-                    .find(|f| {
-                        f.name == short
-                            && f.args.len() == 2
-                            && f.args.iter().all(|a| a.1 == rt.subtype)
-                    })
-                    .cloned();
-                if let Some(f) = f
-                    && let Ok(rows) = crate::plpgsql::call_function(
-                        self.ctx,
-                        &f,
-                        vec![upper.clone(), lower.clone()],
-                    )
-                    && let Some(v) = rows.first().and_then(|r| r.first())
-                {
-                    return v.as_f64().unwrap_or(0.0);
-                }
-                0.0
-            }
+            _ => 0.0,
         }
     }
 }

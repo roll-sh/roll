@@ -1,0 +1,9 @@
+-- ANALYZE runs the difference function of the type itself, whatever others are called the same.
+create schema a369r_1; create schema a369r_2; create schema a369r_3;
+create function a369r_1.diff(int, int) returns float8 language plpgsql immutable as 'begin raise notice ''the first''; return 100; end'; create function a369r_2.diff(int, int) returns float8 language plpgsql immutable as 'begin raise notice ''the second %'', $1 - $2; return $1 - $2; end'; create function a369r_1.float8mi(int, int) returns float8 language plpgsql immutable as 'begin raise notice ''not built in %'', $1 - $2; return $1 - $2; end';
+create type a369r_2.r as range (subtype = int, subtype_diff = a369r_2.diff); create type a369r_2.m as range (subtype = int, subtype_diff = a369r_1.float8mi); create type a369r_2.b as range (subtype = float8, subtype_diff = float8mi); create type a369r_2.n as range (subtype = int); create function a369r_3.diff(int, int) returns float8 language plpgsql immutable as 'begin raise notice ''the third''; return 100; end';
+create table a369r_2.t (r a369r_2.r, b a369r_2.b, n a369r_2.n); insert into a369r_2.t values ('[1,5)', '[1,5)', '[1,5)'), ('[2,4)', '[2,4)', '[2,4)'); create table a369r_2.tm (m a369r_2.m); insert into a369r_2.tm values ('[1,9)'), ('[2,5)');
+analyze a369r_2.t; analyze a369r_2.tm; select attname, range_length_histogram from pg_stats where schemaname = 'a369r_2' order by 1;
+select rngtypid::regtype, rngsubdiff::regprocedure from pg_range where rngtypid in ('a369r_2.r'::regtype, 'a369r_2.m'::regtype, 'a369r_2.b'::regtype, 'a369r_2.n'::regtype) order by rngtypid::regtype::text collate "C";
+alter function a369r_2.diff rename to other; analyze a369r_2.t; select rngsubdiff::regprocedure from pg_range where rngtypid = 'a369r_2.r'::regtype; alter function a369r_2.other set schema a369r_3; analyze a369r_2.t;
+set client_min_messages = warning; drop schema a369r_1, a369r_2, a369r_3 cascade;
