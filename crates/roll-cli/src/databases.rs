@@ -37,7 +37,12 @@ pub enum Shared {
     },
     /// Delete a database. It can be undeleted for 7 days.
     #[command(alias = "rm")]
-    Delete { db: String },
+    Delete {
+        db: String,
+        /// For good, and at once: nobody can bring it back. Of one that is deleted already, too.
+        #[arg(long)]
+        forever: bool,
+    },
     /// Bring a deleted database back.
     Undelete { db: String },
     /// Databases branched from this one.
@@ -437,7 +442,18 @@ async fn shared(p: Product, api: &Api, as_json: bool, cmd: Shared) -> anyhow::Re
             anyhow::ensure!(!body.is_empty(), "nothing to change: give --rename, --history or --protected");
             show(as_json, api.call(Method::PATCH, &p.one(&id), Some(Value::Object(body))).await?, row)
         }
-        Shared::Delete { db } => {
+        Shared::Delete { db, forever: true } => {
+            let id = match p.id(api, &db, false).await {
+                Ok(id) => {
+                    api.call(Method::DELETE, &p.one(&id), None).await?;
+                    id
+                }
+                Err(e) => p.id(api, &db, true).await.map_err(|_| e)?,
+            };
+            api.call(Method::DELETE, &format!("{}/trash", p.one(&id)), None).await?;
+            show(as_json, json!({ "id": id }), |_| println!("deleted {db} for good"))
+        }
+        Shared::Delete { db, forever: false } => {
             let id = p.id(api, &db, false).await?;
             show(as_json, api.call(Method::DELETE, &p.one(&id), None).await?, |d| println!("deleted {}. Until it's gone for good in 7 days: roll {} undelete {id}", s(&d["name"]), p.name()))
         }

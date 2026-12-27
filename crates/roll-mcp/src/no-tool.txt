@@ -394,3 +394,5 @@ POST /v2/{*rest}                                                               t
 PUT /v2/{*rest}                                                                the registry's wire protocol (docker, helm, oras), never a tool
 PATCH /v2/{*rest}                                                              the registry's wire protocol (docker, helm, oras), never a tool
 DELETE /v2/{*rest}                                                             the registry's wire protocol (docker, helm, oras), never a tool
+DELETE /v1/sqlite/databases/{id}/trash                                         a person's call: nobody can bring it back then
+DELETE /v1/mysql/databases/{id}/trash                                          a person's call: nobody can bring it back then

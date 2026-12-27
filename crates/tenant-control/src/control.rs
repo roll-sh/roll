@@ -1,8 +1,8 @@
 //! Making, changing, branching, restoring and deleting databases.
 
 use crate::catalog::no_such;
-use crate::limits::{Adds, Allowance, Allowances, For, Standing};
-use crate::{Catalog, Charge, Cuts, DAY_MS, Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Payers, Prices, Product, Result, Usage, check_name, random_name};
+use crate::limits::{Adds, Allowance, Allowances, For, Room, Standing};
+use crate::{Catalog, Charge, Cuts, DAY_MS, Database, Error, Found, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Payers, Prices, Product, Result, Usage, check_name, random_name};
 use code_sql::now_ms;
 use parking_lot::Mutex;
 use roll_cluster::Cluster;
@@ -11,7 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tenant_log::{At, Kept, Log};
+use tenant_log::{At, Log};
 
 pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -40,16 +40,26 @@ pub trait Engine: Send + Sync + 'static {
     /// Open `d` and let it go again as after a request: what a node that died left in its log is put
     /// in order.
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>>;
-    /// Whether database `id` may get larger than it is, if it's open here. One that is opened asks
-    /// [`Control::may_grow`].
-    fn may_grow(&self, _id: &str, _yes: bool) {}
-    /// About how large database `id` is now, and by how much of that it grew since it was opened, if it's open here:
-    /// without asking storage. (A branch shares its data with where it came from: only what it grew by is its own.)
-    fn size_now(&self, _id: &str) -> Option<(i64, i64)> {
+    /// What database `id` may do from now on, if it's open here. One that is opened asks [`Control::room`].
+    fn room(&self, _id: &str, _room: Room) {}
+    /// How large database `id` is now, if it's open here, with a history of `keeps`: without asking storage.
+    fn size_now(&self, _id: &str, _keeps: Duration) -> Option<SizeNow> {
         None
     }
     /// Delete the product's own rows of a database that is gone for good (tokens, users).
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()>;
+}
+
+/// An open database.
+#[derive(Clone, Copy, Debug)]
+pub struct SizeNow {
+    /// About its data as it is now.
+    pub size: i64,
+    /// How much of that it grew by since it was opened. (A branch shares its data with where it came from: only this is its own.)
+    pub grown: i64,
+    /// What it needs of its own by now, its history included, as far as its manifest has it. One that is written over and
+    /// over and never closes is as large as ever, and only this tells.
+    pub own: Option<i64>,
 }
 
 /// Told `(parent, branch)` of each branch made; an error undoes it.
@@ -76,6 +86,11 @@ fn alone(id: &str) -> Payer {
 
 /// The payer of database `id`; `None` for one that no account pays for (the operator's).
 pub type PaidBy = Box<dyn Fn(&str) -> std::result::Result<Option<Payer>, String> + Send + Sync>;
+
+/// How far back a database goes at most.
+fn keeps(d: &Database) -> Duration {
+    history(d.history_days).min(Duration::from_millis(d.history_ms.unwrap_or(i64::MAX) as u64))
+}
 
 /// What a caller may set.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -104,8 +119,8 @@ pub struct Control {
     /// When and how far history is cut, if it is.
     pub(crate) cuts: Mutex<Option<Cuts>>,
     pub(crate) charges: OnceLock<(Prices, Charge)>,
-    /// Whether an account's databases may grow, and until when that is good to know.
-    grows: Mutex<HashMap<String, (bool, Instant)>>,
+    /// What an account's databases may do, and until when that is good to know.
+    rooms: Mutex<HashMap<String, (Room, Instant)>>,
 }
 
 /// How long a database may take to be made. One whose maker died before it was done is purged then.
@@ -129,7 +144,7 @@ impl Control {
             }));
             Self {
                 catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(),
-                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), grows: Mutex::default(),
+                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), rooms: Mutex::default(),
             }
         })
     }
@@ -192,18 +207,21 @@ impl Control {
     pub fn standing(&self, id: &str) -> Result<Option<Standing>> {
         let Some(Allowance { account, plan, limits: Some(l), .. }) = self.allowance(For::Database(id))? else { return Ok(None) };
         let held = self.catalog.held(&account)?;
-        Ok(Some(Standing { plan, databases: held.databases, max_databases: l.databases, stored_bytes: held.stored_bytes, max_stored_bytes: l.stored_bytes }))
+        Ok(Some(Standing {
+            plan, databases: held.databases, max_databases: l.databases, stored_bytes: held.stored_bytes, max_stored_bytes: l.stored_bytes,
+            all_bytes: held.all_bytes, max_all_bytes: l.all_bytes(), stops_at_bytes: l.hard_bytes(),
+        }))
     }
 
-    /// Whether `account`'s databases may grow: asked when one is opened. Where it can't be told they may.
-    pub fn may_grow(&self, account: &str) -> bool {
+    /// What `account`'s databases may do: asked when one is opened. Where it can't be told they may do everything.
+    pub fn room(&self, account: &str) -> Room {
         const KNOWN: Duration = Duration::from_secs(60);
         if self.allowances.get().is_none() {
-            return true;
+            return Room::default();
         }
         let now = Instant::now();
-        if let Some((yes, _)) = self.grows.lock().get(account).filter(|g| g.1 > now) {
-            return *yes;
+        if let Some((room, _)) = self.rooms.lock().get(account).filter(|r| r.1 > now) {
+            return *room;
         }
         let ask = || Ok::<_, Error>(match self.allowance(For::Account(account))? {
             Some(a) => {
@@ -211,21 +229,33 @@ impl Control {
                 if a.crowded(held) {
                     self.catalog.crowd(account)?;
                 }
-                a.may_grow(held)
+                a.room(held)
             }
-            None => true,
+            None => Room::default(),
         });
-        let yes = ask().unwrap_or_else(|e| {
-            tracing::warn!(account, error = %e, "whether an account's databases may grow can't be told: they may");
-            true
+        let room = ask().unwrap_or_else(|e| {
+            tracing::warn!(account, error = %e, "what an account's databases may do can't be told: they may do everything");
+            Room::default()
         });
-        self.grows.lock().insert(account.to_string(), (yes, now + KNOWN));
-        yes
+        self.rooms.lock().insert(account.to_string(), (room, now + KNOWN));
+        room
     }
 
-    /// Accounts of which it's known whether they may grow (tests: none while idle).
+    /// Somebody made room for the account of database `id`, or changed what counts: its databases that are open here hear of it
+    /// at once. (Those on other nodes within a minute.)
+    fn made_room(&self, account: Option<&str>) -> Result<()> {
+        let Some(account) = account.filter(|_| self.allowances.get().is_some()) else { return Ok(()) };
+        self.rooms.lock().remove(account);
+        let room = self.room(account);
+        for id in self.catalog.used_lately(account)? {
+            self.engine.room(&id, room);
+        }
+        Ok(())
+    }
+
+    /// Accounts of which it's known what they may do (tests: none while idle).
     pub fn accounts_known(&self) -> usize {
-        self.grows.lock().len()
+        self.rooms.lock().len()
     }
 
     /// Databases that did something in the last minute: what they store counts, and they grow no more once their
@@ -236,7 +266,7 @@ impl Control {
         }
         // Only accounts in use stay known, and none on a node that isn't used.
         {
-            let (now, mut known) = (Instant::now(), self.grows.lock());
+            let (now, mut known) = (Instant::now(), self.rooms.lock());
             known.retain(|_, g| !ids.is_empty() && g.1 > now);
             if known.len() < known.capacity() / 4 {
                 known.shrink_to_fit();
@@ -244,13 +274,15 @@ impl Control {
         }
         for (account, ids) in self.catalog.accounts_of(ids)? {
             for id in &ids {
-                if let Some((size, grown)) = self.engine.size_now(id) {
-                    self.catalog.grows(id, size, grown)?;
+                // (By what it is to keep, not by what it still has: one that may not write lets go of nothing while it's open.)
+                let Some(d) = self.catalog.find(id)? else { continue };
+                if let Some(now) = self.engine.size_now(id, keeps(&d)) {
+                    self.catalog.grows(id, now)?;
                 }
             }
-            self.grows.lock().remove(&account);
-            let yes = self.may_grow(&account);
-            ids.iter().for_each(|id| self.engine.may_grow(id, yes));
+            self.rooms.lock().remove(&account);
+            let room = self.room(&account);
+            ids.iter().for_each(|id| self.engine.room(id, room));
         }
         Ok(())
     }
@@ -424,7 +456,7 @@ impl Control {
             tracing::warn!(id, error = %e, "moving what a database stored before its restore to the deleted one's bill failed");
         }
         // (What was too much may be in the trash now.)
-        self.grows.lock().clear();
+        self.rooms.lock().clear();
         if !swapped? {
             return Err(Error::Busy(format!("{} was changed by another restore just now, or this one took too long: nothing was restored; look at it, then try again", d.name)));
         }
@@ -444,15 +476,21 @@ impl Control {
         d.protected = s.protected.unwrap_or(d.protected);
         self.check(&d)?;
         // (No longer than its account has room for.)
-        let kept = |d: &Database| history(d.history_days).min(Duration::from_millis(d.history_ms.unwrap_or(i64::MAX) as u64));
         if d.history_days != old.history_days {
-            self.log.set_retention(&d.tenant, kept(&d)).await?;
+            self.log.set_retention(&d.tenant, keeps(&d)).await?;
         }
         self.catalog.update(&d)?;
         // A restore may have put its data elsewhere meanwhile, with the history it had.
         let now = self.catalog.live(id)?;
         if (&now.tenant, now.history_days, now.history_ms) != (&d.tenant, d.history_days, d.history_ms) {
-            self.log.set_retention(&now.tenant, kept(&now)).await?;
+            self.log.set_retention(&now.tenant, keeps(&now)).await?;
+        }
+        // What it kept longer than that counts no more from here on, though its space is free only after a collection of garbage.
+        if d.history_days < old.history_days
+            && let Ok((_, own)) = self.log.weigh(&now.tenant, &[keeps(&now)]).await
+        {
+            self.catalog.weighed(id, own.first().map_or(0, |b| crate::count(*b)))?;
+            self.made_room(self.catalog.account_of(id)?.as_deref())?;
         }
         Ok(d)
     }
@@ -461,9 +499,20 @@ impl Control {
     pub async fn delete(&self, id: &str) -> Result<Database> {
         self.catalog.live(id)?;
         self.catalog.delete(id)?;
-        self.grows.lock().clear();
+        self.rooms.lock().clear();
         self.engine.close(id).await?;
         self.catalog.find(id)?.ok_or_else(|| no_such(id))
+    }
+
+    /// Delete a database for good that is in the trash: nobody can bring it back. What it stored counts no more.
+    pub async fn delete_for_good(&self, id: &str) -> Result<()> {
+        let d = self.catalog.find(id)?.ok_or_else(|| no_such(id))?;
+        if d.deleted_ms.is_none() {
+            return Err(Error::conflict("not_deleted", format!("{} isn't deleted: delete it first, then for good", d.name)));
+        }
+        let account = self.catalog.account_of(id)?;
+        self.purge_now(&d, i64::MAX).await?;
+        self.made_room(account.as_deref())
     }
 
     pub fn undelete(&self, id: &str) -> Result<Database> {
@@ -488,9 +537,9 @@ impl Control {
     }
 
     /// Purge what has been in the trash long enough, and collect garbage if anything was written.
-    /// Asks only the catalog when there is nothing to do. Answers who pays for what is kept for branches
-    /// ([`Catalog::keep`]), as far as that was found now: both products' tenants are among them.
-    pub async fn housekeeping(&self) -> Result<Vec<Kept>> {
+    /// Asks only the catalog when there is nothing to do. Answers what the garbage said of databases
+    /// ([`Catalog::found`]): both products' tenants are among them.
+    pub async fn housekeeping(&self) -> Result<Found> {
         if let Err(e) = self.bill().await {
             tracing::warn!(product = self.product().name, error = %e, "yesterday's bills aren't written; trying again in an hour");
         }
@@ -524,13 +573,13 @@ impl Control {
                 tracing::error!(why, "garbage of roll sqlite or roll mysql stays until someone has looked: docs/databases/garbage.md");
             }
             // (If it can't be written, the collection isn't over, and is done again in an hour.)
-            self.catalog.keep(&c.kept)?;
+            let found = Found { kept: c.kept, shorter: c.shorter, began_ms: began };
+            self.catalog.found(&found)?;
             self.catalog.collected(began, c.next_ms, c.held.is_empty())?;
-            self.weigh_shortened().await?;
             tracing::info!(product = self.product().name, objects = c.gone, held = c.held.len(), "garbage collected");
-            return Ok(c.kept);
+            return Ok(found);
         }
-        Ok(Vec::new())
+        Ok(Found::default())
     }
 }
 
@@ -550,10 +599,10 @@ pub fn spawn_housekeeping(controls: Vec<Arc<Control>>) {
                 }
                 match c.housekeeping().await {
                     // (One it can't be written for now is told again by the next collection.)
-                    Ok(kept) => {
+                    Ok(found) => {
                         for other in controls.iter().filter_map(Weak::upgrade).filter(|o| !Arc::ptr_eq(o, &c)) {
-                            if let Err(e) = other.catalog.keep(&kept) {
-                                tracing::warn!(product = other.product().name, error = %e, "who pays for what branches keep couldn't be written");
+                            if let Err(e) = other.catalog.found(&found) {
+                                tracing::warn!(product = other.product().name, error = %e, "what the garbage said of databases couldn't be written");
                             }
                         }
                     }

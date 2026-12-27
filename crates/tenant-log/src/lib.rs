@@ -697,6 +697,16 @@ impl Drop for Tenant {
 }
 
 impl Tenant {
+    /// What it needs by now of its own making, with a history of `retention`, by the manifest it has in memory
+    /// ([`Log::weigh`]): what is older is let go when it next stores a state, which one that writes nothing doesn't. What is
+    /// only in the log isn't in it yet. No request, no wait: `None` while the manifest is being written.
+    pub fn stores_now(&self, retention: Duration) -> Option<u64> {
+        let mut m = self.shared.held.try_lock().ok()?.m.clone();
+        m.retention_ms = m.retention_ms.min(retention.as_millis() as i64);
+        m.trim(now_ms());
+        Some(m.weight(&self.shared.id).ok()?.0)
+    }
+
     pub fn id(&self) -> &str {
         &self.shared.id
     }

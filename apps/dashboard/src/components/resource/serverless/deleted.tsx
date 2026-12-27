@@ -1,10 +1,12 @@
 import { useState, type ReactNode } from "react";
 import { useKnown } from "@/lib/known";
-import { noticeFailed } from "@/lib/notice";
+import { noticeFailed, showNotice } from "@/lib/notice";
+import { toDo } from "@/lib/reauth";
 import { call } from "@/lib/roll-api";
 import type { ServerlessDb } from "@/lib/serverless-api";
 import { serverlessPath, type ServerlessKind } from "@/lib/serverless-databases";
 import { loadWorkspace } from "@/lib/workspace-store";
+import { confirmAction } from "../../confirm-dialog";
 import { useOpenCard } from "../open";
 import { AskAdmins } from "../people";
 import { Button, Say } from "../states";
@@ -20,6 +22,19 @@ export function Deleted({ kind, db, again, off }: { kind: ServerlessKind; db: Se
       .then(again, (e) => noticeFailed(`Couldn't bring ${db.name} back`, e))
       .finally(() => set(false));
   };
+  const forGood = async () => {
+    if (!(await confirmAction(`Delete ${db.name} for good? Its data and its history go now, and nobody can bring them back.`, { action: "Delete for good", danger: true, word: db.name }))) return;
+    set(true);
+    try {
+      await toDo(`Delete ${db.name} for good`, () => call("DELETE", `${serverlessPath(kind, db.id)}/trash`));
+      showNotice({ text: `${db.name} is gone for good` });
+      close();
+      await again();
+    } catch (e) {
+      noticeFailed(`${db.name} is still here`, e);
+    }
+    set(false);
+  };
   return (
     <Say
       title={`${db.name} was deleted`}
@@ -29,6 +44,11 @@ export function Deleted({ kind, db, again, off }: { kind: ServerlessKind; db: Se
             <Button data-main disabled={busy} onClick={back}>
               {busy ? "One moment…" : "Bring it back"}
             </Button>
+            {can.manage && (
+              <Button data-danger disabled={busy} onClick={() => void forGood()}>
+                Delete for good
+              </Button>
+            )}
             {off}
           </span>
         ) : (
