@@ -26,6 +26,9 @@ use tokio::time::Instant;
 const BACKLOG_PIECES: usize = 512;
 /// A database closes without a flush while its log holds no more bytes than this.
 const ASLEEP: u64 = 64 << 10;
+/// How long a database that closes waits for memory to write its last commits out. Without it, who opens it next
+/// reads them from the log.
+const LAST_TURN: Duration = Duration::from_secs(2);
 /// What a merge for drops has to end before its database closes.
 const LAST_MERGE: Duration = Duration::from_secs(3);
 /// A merge that takes longer lets the next one begin: its upload may hang, for the three minutes that
@@ -428,7 +431,8 @@ impl Db {
             if !db.rests().await? {
                 let _one = db.flushing.lock().await;
                 db.freeze()?;
-                db.write_out().await?;
+                // Others may be waiting for this database on another node: they don't wait for strangers' uploads too.
+                db.write_out(Some(LAST_TURN)).await?;
                 db.sweep();
             }
             // The manifest is written once, with the state and without the log.
@@ -600,17 +604,20 @@ impl DbInner {
 
     /// Commit `body` (an encoded [`Commit`]), whose rows and drops are `rows` and `drops`: it is in
     /// the log's queue and in memory when this returns, and stored after [`DbInner::stored`].
-    pub fn append(self: &Arc<Self>, body: &[u8], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>) -> Result<u64> {
+    /// `counters`: of tables that go with it.
+    pub fn append(self: &Arc<Self>, body: &[u8], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, counters: &[u64]) -> Result<u64> {
         let order = self.order.lock();
-        let lsn = self.append_in_order(body, rows, drops)?;
+        let lsn = self.append_in_order(body, rows, drops, counters)?;
         drop(order);
         self.want_flush();
         Ok(lsn)
     }
 
     /// With `order` held.
-    fn append_in_order(&self, body: &[u8], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>) -> Result<u64> {
+    fn append_in_order(&self, body: &[u8], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, gone: &[u64]) -> Result<u64> {
         let tenant = self.tenant()?;
+        // Now, and not before: until here the commit may still fail, and its tables stay.
+        self.forget_counters(gone);
         let counters: Vec<(Bytes, Value)> = std::mem::take(&mut *self.dirty.lock()).iter().map(|c| c.saved()).collect();
         let mut more = Vec::new();
         for (k, v) in &counters {
@@ -663,14 +670,14 @@ impl DbInner {
     /// Commit a transaction whose rows are in `tables`, in object storage already. The commit only
     /// names them. So that they are there for whoever replays it, or restores to a moment after
     /// it, the manifest refers to them first, and until its tables have the commit.
-    pub async fn commit_tables(self: &Arc<Self>, tables: Vec<Arc<Table>>, drops: Vec<(Bytes, Bytes)>) -> Result<u64> {
+    pub async fn commit_tables(self: &Arc<Self>, tables: Vec<Arc<Table>>, drops: Vec<(Bytes, Bytes)>, counters: &[u64]) -> Result<u64> {
         let c = Commit { rows: Vec::new(), drops, tables: tables.iter().map(|t| t.meta.clone()).collect() };
         let (body, names) = (c.encode()?, named(&c.tables));
         self.ahead.lock().push((NEWEST, names.clone()));
         self.publish(true).await?;
         let lsn = {
             let _order = self.order.lock();
-            let lsn = self.append_in_order(&body, c.rows, c.drops)?;
+            let lsn = self.append_in_order(&body, c.rows, c.drops, counters)?;
             self.add_tables(lsn, c.tables);
             if let Some(a) = self.ahead.lock().iter_mut().find(|a| a.0 == NEWEST && a.1 == names) {
                 a.0 = lsn;
@@ -681,8 +688,11 @@ impl DbInner {
         Ok(lsn)
     }
 
-    /// The commit that is about to be made deletes these tables' counters: it is not to store them too.
-    pub fn forget_counters(&self, tables: &[u64]) {
+    /// The commit that is made just now deletes these tables' counters: it is not to store them too.
+    fn forget_counters(&self, tables: &[u64]) {
+        if tables.is_empty() {
+            return;
+        }
         let gone: Vec<_> = {
             let mut all = self.counters.lock();
             tables.iter().filter_map(|t| all.remove(t)).collect()
@@ -706,7 +716,7 @@ impl DbInner {
         let _order = self.order.lock();
         // Counters nobody committed since.
         if !self.dirty.lock().is_empty() {
-            self.append_in_order(&[], Vec::new(), Vec::new())?;
+            self.append_in_order(&[], Vec::new(), Vec::new(), &[])?;
         }
         self.freeze_in_order(None);
         Ok(())
@@ -725,7 +735,7 @@ impl DbInner {
     pub async fn flush(self: &Arc<Self>) -> Result<()> {
         let _one = self.flushing.lock().await;
         self.freeze()?;
-        self.write_out().await?;
+        self.write_out(None).await?;
         self.sweep();
         self.publish(false).await?;
         self.want_merge();
@@ -743,8 +753,9 @@ impl DbInner {
         Some((what, was, Claim { db: self, ids }))
     }
 
-    /// Write frozen memtables to tables, oldest first. With `flushing` held.
-    async fn write_out(&self) -> Result<()> {
+    /// Write frozen memtables to tables, oldest first. With `flushing` held. False: there was no memory for it
+    /// `within` that time, and what isn't written is in the log.
+    async fn write_out(&self, within: Option<Duration>) -> Result<bool> {
         // Small runs that came just before go along: they are in the manifest, in memory.
         let next = |t: &Tree| {
             let f = t.frozen.last()?.clone();
@@ -760,10 +771,20 @@ impl DbInner {
                 Vec::new()
             } else {
                 let tenant = self.tenant()?;
-                let _room = self.store.work.flush(f.mem.bytes()).await;
-                let keep = Keep { snapshots: self.moments(), drops: tree.drops.to_vec(), bottom: last };
+                let turn = self.store.work.flush(f.mem.bytes());
+                let turn = match within {
+                    None => turn.await,
+                    Some(d) => match tokio::time::timeout(d, turn).await {
+                        Ok(turn) => turn,
+                        Err(_) => return Ok(false),
+                    },
+                };
+                // Not those that came after what is written here: somebody may go back to the moment before them, and
+                // finds this state and the log from there on.
+                let drops = tree.drops.iter().filter(|d| d.version <= f.covered).cloned().collect();
+                let keep = Keep { snapshots: self.moments(), drops, bottom: last };
                 let heads = std::iter::once(Head::whole_mem(&f.mem)).chain(small.iter().map(|r| Head::whole_run(r.clone(), 1))).collect();
-                write(heads, Some(&keep), &self.out(&tenant, f.mem.bytes(), small.iter().flat_map(|r| r.iter()), HashSet::new())).await?
+                turn.run(write(heads, Some(&keep), &self.out(&tenant, f.mem.bytes(), small.iter().flat_map(|r| r.iter()), HashSet::new()))).await?
             };
             self.done(claim, |t, l| {
                 t.frozen.pop();
@@ -774,7 +795,7 @@ impl DbInner {
             self.store.unflushed.fetch_sub(f.mem.bytes(), Relaxed);
             self.store.flushed.notify_waiters();
         }
-        Ok(())
+        Ok(true)
     }
 
     /// A job has made something of the tables it claimed: they go, and `put` puts that in their place.
@@ -811,10 +832,10 @@ impl DbInner {
     pub async fn write_unversioned(&self, heads: Vec<Head>, bytes: usize, drops: &[OwnDrop]) -> Result<Vec<Arc<Table>>> {
         let tenant = self.tenant()?;
         // (Its files don't say whether a value is a large one: those are found on the way.)
-        let _room = self.store.work.files(heads.len(), true).await;
+        let turn = self.store.work.files(heads.len(), true).await;
         let window = self.store.work.window(heads.len());
         let heads = heads.into_iter().map(|h| h.for_all_of_it(window)).collect();
-        Ok(write(heads, None, &Out { own: Some(drops), ..self.out(&tenant, bytes, std::iter::empty(), HashSet::new()) }).await?)
+        Ok(turn.run(write(heads, None, &Out { own: Some(drops), ..self.out(&tenant, bytes, std::iter::empty(), HashSet::new()) })).await?)
     }
 
     /// Store the manifest, unless it has everything already (`again`: also then).
@@ -935,7 +956,7 @@ impl DbInner {
     async fn merge(&self) -> Result<()> {
         let (oldest, table_bytes) = (self.oldest(), self.store.options.table_bytes);
         // Before it claims anything. (What is chosen then may be another job, of about the same size.)
-        let _room = match self.next_merge() {
+        let turn = match self.next_merge() {
             Some(job) if !job.is_move(&self.tree().levels.drops) => Some(self.store.work.merge(job.runs(), job.tables().any(|t| !t.meta.large.is_empty())).await),
             _ => None,
         };
@@ -954,7 +975,12 @@ impl DbInner {
             let window = self.store.work.window(job.runs());
             let heads = job.above.iter().cloned().chain((!job.under.is_empty()).then(|| Arc::new(job.under.clone()))).map(|r| Head::whole_run(r, window)).collect();
             let tenant = self.tenant()?;
-            write(heads, Some(&keep), &self.out(&tenant, 0, job.tables(), tree.levels.sparse())).await?
+            let out = self.out(&tenant, 0, job.tables(), tree.levels.sparse());
+            let writes = write(heads, Some(&keep), &out);
+            match turn {
+                Some(turn) => turn.run(writes).await?,
+                None => writes.await?,
+            }
         };
         // What was dropped meanwhile is still in it; the drop is still known, as these were claimed.
         self.done(claim, |_, l| l.insert(job.level, made));
