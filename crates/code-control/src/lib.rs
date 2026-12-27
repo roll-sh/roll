@@ -20,6 +20,7 @@ pub mod db;
 mod diff_room;
 mod documents;
 pub mod ext;
+pub mod feed;
 pub mod pricing;
 pub mod profile;
 pub mod git;
@@ -645,6 +646,8 @@ pub struct Code {
     /// A release's `previous` by repo, tag, its changeset and the published tags' fingerprint (the
     /// walk back can read 1,000 changesets, for each release on a page).
     pub(crate) release_previous: Cache<(String, String, ChangesetId, u64), Option<String>>,
+    /// What's trending, a few minutes old at most (`feed`, docs/code/feed.md).
+    pub(crate) trending: feed::Boards,
     pub previews: RwLock<Option<Arc<dyn PreviewBackend>>>,
     pub runner: RwLock<Option<Arc<dyn Runner>>>,
     /// The GitHub App, once [`github::enable`] ran.
@@ -872,6 +875,7 @@ impl Code {
             merge_bases: Cache::new(4096),
             compare_lines: Cache::new(1024),
             release_previous: Cache::new(4096),
+            trending: Default::default(),
             previews: RwLock::new(None),
             runner: RwLock::new(None),
             github: std::sync::OnceLock::new(),

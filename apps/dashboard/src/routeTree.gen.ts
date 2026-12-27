@@ -11,7 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as BrandRouteImport } from './routes/brand'
-import { Route as FeedRouteImport } from './routes/feed'
+import { Route as ExploreRouteImport } from './routes/explore'
 import { Route as SigninRouteImport } from './routes/signin'
 import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
@@ -21,6 +21,7 @@ import { Route as DashboardChatLinkRouteImport } from './routes/dashboard/chat-l
 import { Route as DashboardClientErrorsRouteImport } from './routes/dashboard/client-errors'
 import { Route as DashboardDatabasesRouteImport } from './routes/dashboard/databases'
 import { Route as DashboardDeployRouteImport } from './routes/dashboard/deploy'
+import { Route as DashboardExploreRouteImport } from './routes/dashboard/explore'
 import { Route as DashboardInboxRouteImport } from './routes/dashboard/inbox'
 import { Route as DashboardInvitesRouteImport } from './routes/dashboard/invites'
 import { Route as DashboardPeopleRouteImport } from './routes/dashboard/people'
@@ -130,9 +131,9 @@ const BrandRoute = BrandRouteImport.update({
   path: '/brand',
   getParentRoute: () => rootRouteImport,
 } as any)
-const FeedRoute = FeedRouteImport.update({
-  id: '/feed',
-  path: '/feed',
+const ExploreRoute = ExploreRouteImport.update({
+  id: '/explore',
+  path: '/explore',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SigninRoute = SigninRouteImport.update({
@@ -178,6 +179,11 @@ const DashboardDatabasesRoute = DashboardDatabasesRouteImport.update({
 const DashboardDeployRoute = DashboardDeployRouteImport.update({
   id: '/dashboard/deploy',
   path: '/dashboard/deploy',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardExploreRoute = DashboardExploreRouteImport.update({
+  id: '/dashboard/explore',
+  path: '/dashboard/explore',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardInboxRoute = DashboardInboxRouteImport.update({
@@ -694,7 +700,7 @@ const DashboardBotsOwnerHandleSessionsIdRoute =
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
-  '/feed': typeof FeedRoute
+  '/explore': typeof ExploreRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/dashboard/account': typeof DashboardAccountRoute
@@ -702,6 +708,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/explore': typeof DashboardExploreRoute
   '/dashboard/inbox': typeof DashboardInboxRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/people': typeof DashboardPeopleRoute
@@ -806,13 +813,14 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
-  '/feed': typeof FeedRoute
+  '/explore': typeof ExploreRoute
   '/signin': typeof SigninRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/explore': typeof DashboardExploreRoute
   '/dashboard/inbox': typeof DashboardInboxRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/people': typeof DashboardPeopleRoute
@@ -918,7 +926,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
-  '/feed': typeof FeedRoute
+  '/explore': typeof ExploreRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
   '/dashboard/account': typeof DashboardAccountRoute
@@ -926,6 +934,7 @@ export interface FileRoutesById {
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
   '/dashboard/databases': typeof DashboardDatabasesRoute
   '/dashboard/deploy': typeof DashboardDeployRoute
+  '/dashboard/explore': typeof DashboardExploreRoute
   '/dashboard/inbox': typeof DashboardInboxRoute
   '/dashboard/invites': typeof DashboardInvitesRoute
   '/dashboard/people': typeof DashboardPeopleRoute
@@ -1032,7 +1041,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/brand'
-    | '/feed'
+    | '/explore'
     | '/signin'
     | '/$owner/$repo'
     | '/dashboard/account'
@@ -1040,6 +1049,7 @@ export interface FileRouteTypes {
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
+    | '/dashboard/explore'
     | '/dashboard/inbox'
     | '/dashboard/invites'
     | '/dashboard/people'
@@ -1144,13 +1154,14 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/brand'
-    | '/feed'
+    | '/explore'
     | '/signin'
     | '/dashboard/account'
     | '/dashboard/chat-link'
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
+    | '/dashboard/explore'
     | '/dashboard/inbox'
     | '/dashboard/invites'
     | '/dashboard/people'
@@ -1255,7 +1266,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/brand'
-    | '/feed'
+    | '/explore'
     | '/signin'
     | '/$owner/$repo'
     | '/dashboard/account'
@@ -1263,6 +1274,7 @@ export interface FileRouteTypes {
     | '/dashboard/client-errors'
     | '/dashboard/databases'
     | '/dashboard/deploy'
+    | '/dashboard/explore'
     | '/dashboard/inbox'
     | '/dashboard/invites'
     | '/dashboard/people'
@@ -1368,7 +1380,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   BrandRoute: typeof BrandRoute
-  FeedRoute: typeof FeedRoute
+  ExploreRoute: typeof ExploreRoute
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
   DashboardAccountRoute: typeof DashboardAccountRoute
@@ -1376,6 +1388,7 @@ export interface RootRouteChildren {
   DashboardClientErrorsRoute: typeof DashboardClientErrorsRoute
   DashboardDatabasesRoute: typeof DashboardDatabasesRoute
   DashboardDeployRoute: typeof DashboardDeployRoute
+  DashboardExploreRoute: typeof DashboardExploreRoute
   DashboardInboxRoute: typeof DashboardInboxRoute
   DashboardInvitesRoute: typeof DashboardInvitesRoute
   DashboardPeopleRoute: typeof DashboardPeopleRoute
@@ -1463,11 +1476,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof BrandRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/feed': {
-      id: '/feed'
-      path: '/feed'
-      fullPath: '/feed'
-      preLoaderRoute: typeof FeedRouteImport
+    '/explore': {
+      id: '/explore'
+      path: '/explore'
+      fullPath: '/explore'
+      preLoaderRoute: typeof ExploreRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/signin': {
@@ -1531,6 +1544,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/deploy'
       fullPath: '/dashboard/deploy'
       preLoaderRoute: typeof DashboardDeployRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/explore': {
+      id: '/dashboard/explore'
+      path: '/dashboard/explore'
+      fullPath: '/dashboard/explore'
+      preLoaderRoute: typeof DashboardExploreRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/inbox': {
@@ -2329,7 +2349,7 @@ const DashboardProjectsIdRouteWithChildren =
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   BrandRoute: BrandRoute,
-  FeedRoute: FeedRoute,
+  ExploreRoute: ExploreRoute,
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
   DashboardAccountRoute: DashboardAccountRoute,
@@ -2337,6 +2357,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardClientErrorsRoute: DashboardClientErrorsRoute,
   DashboardDatabasesRoute: DashboardDatabasesRoute,
   DashboardDeployRoute: DashboardDeployRoute,
+  DashboardExploreRoute: DashboardExploreRoute,
   DashboardInboxRoute: DashboardInboxRoute,
   DashboardInvitesRoute: DashboardInvitesRoute,
   DashboardPeopleRoute: DashboardPeopleRoute,

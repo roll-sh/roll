@@ -1831,3 +1831,113 @@ async fn a_landed_pull_request_is_reverted_by_a_new_one() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(read("g").await.0, StatusCode::NOT_FOUND);
 }
+
+/// Explore (docs/code/feed.md). A person's feed is what the people they follow did, only in repos
+/// they read; what they hide stays out; a page continues the one before. Trending is everyone's:
+/// public repos starred by real accounts, never by their own owner, and the recently active ones
+/// while there's little to rank. A repo that goes private leaves at once.
+#[tokio::test]
+async fn the_feed_is_a_persons_own_and_trending_is_everyones() {
+    let (a, mut t) = people().await;
+    let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": "cy", "kind": "user" })), Some(PROFILE_ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (_, v) = a.req("POST", "/v1/code/owners/cy/tokens", Some(json!({ "name": "mine" })), Some(PROFILE_ADMIN)).await;
+    t.insert("cy", v["token"].as_str().unwrap().to_string());
+    // A star is worth little from an account made today: these are a month old.
+    a.code.db.sql().execute("UPDATE owners SET created_at = created_at - 2592000", ()).unwrap();
+    let (ada, bob, cy, acme) = (Some(t["ada"].as_str()), Some(t["bob"].as_str()), Some(t["cy"].as_str()), Some(t["acme"].as_str()));
+    a.bot("ada", "bot", &[], Some(PROFILE_ADMIN)).await;
+    let (_, agent) = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "agent:bot" })), Some(PROFILE_ADMIN)).await;
+
+    for (owner, name, visibility, token) in [("ada", "open", "public", ada), ("ada", "secret", "private", ada), ("bob", "tool", "public", bob), ("cy", "new", "public", cy)] {
+        assert_eq!(a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": name, "visibility": visibility })), token).await.0, StatusCode::CREATED);
+        let (s, v) = a.req("POST", &format!("/v1/code/repos/{owner}/{name}/land"), Some(json!({ "message": "start", "files": { "src/main.rs": { "content": "fn main() {}\n" } } })), token).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    for repo in ["open", "secret"] {
+        let (s, v) = a.req("POST", &format!("/v1/code/repos/ada/{repo}/changes"), Some(json!({ "title": format!("Try {repo}"), "message": "try", "files": { "b.txt": { "content": "b\n" } } })), ada).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    for (path, token) in [
+        ("owners/ada/follow", bob),
+        ("owners/ada/follow", cy),
+        ("owners/cy/follow", ada),
+        ("repos/cy/new/star", ada),
+        ("repos/cy/new/star", bob),
+        ("repos/ada/open/star", ada),
+        ("repos/ada/secret/star", ada),
+    ] {
+        assert_eq!(a.req("PUT", &format!("/v1/code/{path}"), None, token).await.0, StatusCode::NO_CONTENT, "{path}");
+    }
+
+    for (who, token, want) in [("anonymous", None, StatusCode::UNAUTHORIZED), ("the admin", Some(PROFILE_ADMIN), StatusCode::FORBIDDEN), ("an org's token", acme, StatusCode::FORBIDDEN), ("an agent's token", agent["token"].as_str(), StatusCode::FORBIDDEN)] {
+        assert_eq!(a.req("GET", "/v1/code/feed", None, token).await.0, want, "{who}");
+        assert_eq!(a.req("GET", "/v1/code/feed/suggestions", None, token).await.0, want, "{who}");
+        assert_eq!(a.req("POST", "/v1/code/feed/hide", Some(json!({ "owner": "ada" })), token).await.0, want, "{who}");
+    }
+
+    // Bob's: what Ada did, by kind, with what a reader needs beside it.
+    let get = |path: &'static str, token| a.req("GET", path, None, token);
+    let (s, feed) = get("/v1/code/feed", bob).await;
+    assert_eq!((s, &feed["cold"]), (StatusCode::OK, &json!(false)), "{feed}");
+    let items = feed["items"].as_array().unwrap().clone();
+    let of = |kind: &str| items.iter().find(|i| i["kind"] == kind).unwrap_or_else(|| panic!("no {kind}: {feed}"));
+    assert_eq!((&of("starred")["repos"][0]["full_name"], &of("starred")["actors"][0]["name"]), (&json!("cy/new"), &json!("ada")), "her own repos she starred aren't news");
+    assert_eq!((&of("created")["repos"][0]["full_name"], &of("created")["count"]), (&json!("ada/open"), &json!(1)));
+    assert_eq!((&of("landed")["repos"][0]["full_name"], &of("landed")["count"]), (&json!("ada/open"), &json!(1)));
+    assert_eq!(of("opened")["changes"], json!([{ "number": 1, "title": "Try open" }]));
+    assert_eq!(of("followed")["owners"][0]["name"], "cy");
+    assert_eq!(of("opened")["reason"], json!({ "kind": "following", "detail": "ada" }));
+    assert!(!feed.to_string().contains("secret"), "a private repo's name never leaves: {feed}");
+
+    // One at a time, the pages are the same list.
+    let ids = |v: &serde_json::Value| v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (mut paged, mut path) = (Vec::new(), "/v1/code/feed?limit=1".to_string());
+    loop {
+        let (s, page) = a.req("GET", &path, None, bob).await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+        paged.extend(ids(&page));
+        let Some(next) = page["next"].as_str() else { break };
+        path = format!("/v1/code/feed?limit=1&cursor={next}");
+    }
+    assert_eq!(paged, ids(&feed));
+    assert_eq!(get("/v1/code/feed?cursor=1.0", bob).await.0, StatusCode::BAD_REQUEST);
+
+    let (_, v) = get("/v1/code/feed/suggestions", bob).await;
+    assert_eq!((&v["people"][0]["owner"]["name"], &v["people"][0]["reason"]), (&json!("cy"), &json!({ "kind": "following", "detail": "ada" })), "{v}");
+    assert!(v["repos"].as_array().unwrap().iter().all(|r| r["repo"]["full_name"] == "ada/open"), "not his own, nor one he starred: {v}");
+
+    // Hidden is gone, for him alone.
+    let hide = |body: serde_json::Value| a.req("POST", "/v1/code/feed/hide", Some(body), bob);
+    for _ in 0..2 {
+        assert_eq!(hide(json!({ "repo": "cy/new" })).await.0, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(hide(json!({ "repo": "ada/secret" })).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(hide(json!({ "repo": "cy/new", "owner": "cy" })).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(hide(json!({})).await.0, StatusCode::BAD_REQUEST);
+    let (_, v) = get("/v1/code/feed", bob).await;
+    assert!(!v["items"].as_array().unwrap().iter().any(|i| i["kind"] == "starred"), "{v}");
+    assert_eq!(hide(json!({ "owner": "ada" })).await.0, StatusCode::NO_CONTENT);
+    let (_, v) = get("/v1/code/feed", bob).await;
+    assert!(v["items"].as_array().unwrap().iter().all(|i| i["actors"] == json!([])), "{v}");
+
+    // Trending, the same for everyone.
+    let names = |v: &serde_json::Value| v.as_array().unwrap().iter().map(|r| r["full_name"].as_str().unwrap_or_default().to_string()).collect::<std::collections::BTreeSet<_>>();
+    let (s, v) = get("/v1/code/trending?window=month", None).await;
+    assert_eq!((s, v["items"].as_array().unwrap().len()), (StatusCode::OK, 1), "one star, or only its owner's, isn't trending: {v}");
+    let top = &v["items"][0];
+    assert_eq!((&top["rank"], &top["repo"]["full_name"], &top["stars_gained"], &top["daily"].as_array().unwrap().len()), (&json!(1), &json!("cy/new"), &json!(2), &30), "{v}");
+    assert_eq!((&top["people"][0]["name"], &v["languages"]), (&json!("cy"), &json!(["Rust"])), "{v}");
+    assert_eq!(names(&v["recent"]), ["ada/open".to_string(), "bob/tool".into()].into(), "a quiet month fills with what's active: {v}");
+    let (_, v) = get("/v1/code/trending?window=month&language=rust", None).await;
+    assert_eq!((v["items"].as_array().unwrap().len(), &v["recent"]), (1, &json!([])), "{v}");
+    let (_, v) = get("/v1/code/trending?window=month&language=Go", None).await;
+    assert_eq!(v["items"], json!([]), "{v}");
+    let (_, v) = get("/v1/code/trending/people?window=month", bob).await;
+    assert_eq!((&v["items"][0]["owner"]["name"], &v["items"][0]["followers_gained"], &v["items"][0]["viewer_follows"]), (&json!("ada"), &json!(2), &json!(true)), "{v}");
+    // Private since it was ranked: gone at once.
+    assert_eq!(a.req("PATCH", "/v1/code/repos/cy/new", Some(json!({ "visibility": "private" })), cy).await.0, StatusCode::OK);
+    let (_, v) = get("/v1/code/trending?window=month", bob).await;
+    assert_eq!(v["items"], json!([]), "{v}");
+    assert!(!v.to_string().contains("cy/new"), "{v}");
+}

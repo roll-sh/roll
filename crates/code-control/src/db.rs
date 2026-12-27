@@ -931,6 +931,7 @@ impl Db {
             crate::trackers::SCHEMA,
             crate::profile::SCHEMA,
             crate::stars::SCHEMA,
+            crate::feed::SCHEMA,
             crate::reads::SCHEMA,
             crate::inbox::SCHEMA,
             crate::reactions::SCHEMA,
@@ -971,6 +972,7 @@ impl Db {
                  CREATE INDEX IF NOT EXISTS work_milestone ON work_items (repo_id, milestone) WHERE milestone IS NOT NULL",
             )
         })?;
+        sql.migrate("feed_indexes", |c| c.execute_batch(crate::feed::INDEXES))?;
         // The picture sweep looks for links in a repo's own text (`attachments.rs`).
         sql.migrate("comments_repo_indexes", |c| {
             c.execute_batch(
@@ -1180,6 +1182,7 @@ impl Db {
             crate::ci_runners::store::forget_owner(c, id)?;
             crate::collaborators::forget_person(c, id)?;
             crate::saved_replies::forget_person(c, id)?;
+            crate::feed::forget(c, id)?;
             c.execute("DELETE FROM owners WHERE id = ?", [id])?;
             Ok(true)
         })
@@ -1526,6 +1529,7 @@ impl Db {
             c.execute("DELETE FROM inbox WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM reactions WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repo_topics WHERE repo_id = ?", [id])?;
+            crate::feed::forget(c, id)?;
             c.execute("DELETE FROM audit WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM repos WHERE id = ?", [id])?;
             Ok(())

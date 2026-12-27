@@ -3372,6 +3372,13 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/me/profile/{id}/confirm", "code", W, Tgt::Product).session_only("confirming what a bot saved to your profile", "/dashboard/settings/profile"),
     row("POST", "/v1/code/me/profile/{id}/restore", "code", W, Tgt::Product).session_only("restoring what was forgotten from your profile", "/dashboard/settings/profile"),
     row("GET", "/v1/code/inbox/count", "code", R, Tgt::Product),
+    // Trending names public repos only. The feed is a person's: what it names can be any repo they
+    // read, so a token for some repos isn't given it (`Tgt::Product`).
+    row("GET", "/v1/code/trending", "code", R, Tgt::Product),
+    row("GET", "/v1/code/trending/people", "code", R, Tgt::Product),
+    row("GET", "/v1/code/feed", "code", R, Tgt::Product),
+    row("GET", "/v1/code/feed/suggestions", "code", R, Tgt::Product),
+    row("POST", "/v1/code/feed/hide", "code", W, Tgt::Product).refuses_without_person(person_only::FEED),
     // A person's email setting: theirs alone (`not_a_person` for a token with no person).
     row("GET", "/v1/code/me/email", "code", R, Tgt::Product),
     row("PUT", "/v1/code/me/email", "code", W, Tgt::Product).refuses_without_person(person_only::EMAIL),

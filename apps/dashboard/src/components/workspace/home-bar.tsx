@@ -1,16 +1,43 @@
+import { useLocation } from "@tanstack/react-router";
 import { House, Plus } from "lucide-react";
+import { Link } from "@/components/link";
+import { tabLink } from "@/components/tab-link";
+import { appHref } from "@/lib/app-path";
+import { useOrgs } from "@/lib/org-scope";
 import { ConnectAgent } from "./connect-agent";
 import { openNewProject } from "./new-project-open";
 
-/** Home's place in the top bar: the page's tile and name. What the workspace has to say is on the page. */
+const TABS = [
+  { href: appHref(), label: "Overview" },
+  { href: appHref("/explore"), label: "Explore" },
+];
+
+/**
+ * Home's place in the top bar: the page's tile and name, and on a person's own Home its two tabs
+ * (what's theirs, and what's moving on roll). Explore is about who they follow and what they star,
+ * so an org's Home hasn't got it. On a phone the tabs are all there's room for (`crumbOnPhone`).
+ */
 export function HomeCrumb() {
+  const own = useOrgs().scope === "personal";
+  const pathname = useLocation({ select: (l) => l.pathname });
   return (
-    <span className="flex shrink-0 items-center gap-2">
-      <span aria-hidden className="grid size-6 place-items-center rounded-md border border-line-2 bg-raised text-fg inset-shadow-highlight">
-        <House className="size-3.5" />
+    <>
+      <span className={`flex shrink-0 items-center gap-2 ${own ? "max-sm:hidden" : ""}`}>
+        <span aria-hidden className="grid size-6 place-items-center rounded-md border border-line-2 bg-raised text-fg inset-shadow-highlight">
+          <House className="size-3.5" />
+        </span>
+        <span className="text-[13px] font-semibold tracking-[-0.015em]">Home</span>
       </span>
-      <span className="text-[13px] font-semibold tracking-[-0.015em]">Home</span>
-    </span>
+      {own && (
+        <nav aria-label="Home" className="flex shrink-0 sm:ml-2.5">
+          {TABS.map((t) => (
+            <Link key={t.href} href={t.href} aria-current={pathname === t.href ? "page" : undefined} className={tabLink(pathname === t.href)}>
+              {t.label}
+            </Link>
+          ))}
+        </nav>
+      )}
+    </>
   );
 }
 
