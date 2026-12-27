@@ -16,8 +16,10 @@ use tokio::sync::watch;
 
 /// Records fetched at a time.
 const RECORDS: usize = 16;
-/// Numbers claimed at once from an owner that goes on writing.
+/// Numbers claimed at a time.
 const CLAIMS: usize = 16;
+/// The most numbers one try claims from an owner that goes on writing.
+const WIDEST: u64 = 1024;
 /// Tries at that before giving up.
 const CONTENDED: usize = 20;
 
@@ -126,7 +128,8 @@ impl Loaded {
         for _ in 0..CONTENDED {
             // An owner that never pauses is always one record ahead of a claim of the next number
             // alone. It writes one at a time, so of several numbers claimed at once it can't get
-            // past the first that isn't its own.
+            // past the first that isn't its own. A try that finds them all written by then (a
+            // fast owner, a slow reader) is followed by one twice as wide.
             let (at, end) = (now_ms(), l.next + width);
             let header = Header { format: FORMAT, owner: owner.to_string(), at, claim: true, ..Default::default() };
             let data = Bytes::from(record::encode(&header, &[])?);
@@ -139,19 +142,22 @@ impl Loaded {
                 .try_collect()
                 .await?;
             while l.next < end {
-                let r = fetch(objects, &log_key(prefix, l.next)).await?;
-                if r.header.checkpoint.is_some() {
-                    // Every later restore starts from that checkpoint, so this one must: it may
-                    // hold bytes the log alone doesn't have.
-                    l = Loaded::read(objects, prefix, None).await?;
-                } else {
-                    l.apply(l.next, r);
+                let from = l.next;
+                let mut there = std::pin::pin!(futures::stream::iter(from..end).map(|n| async move { anyhow::Ok((n, fetch(objects, &log_key(prefix, n)).await?)) }).buffered(RECORDS));
+                while let Some((n, r)) = there.try_next().await? {
+                    if r.header.checkpoint.is_some() {
+                        // Every later restore starts from that checkpoint, so this one must: it may
+                        // hold bytes the log alone doesn't have.
+                        l = Loaded::read(objects, prefix, None).await?;
+                        break;
+                    }
+                    l.apply(n, r);
                 }
             }
             if mine.last() == Some(&true) {
                 return Ok(l);
             }
-            width = CLAIMS as u64;
+            width = (width * 2).clamp(CLAIMS as u64, WIDEST);
         }
         bail!("{prefix}: others keep writing its log")
     }
