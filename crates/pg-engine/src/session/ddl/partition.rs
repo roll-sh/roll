@@ -1923,8 +1923,9 @@ impl Ddl<'_, '_> {
                 (ix.valid || !attaching)
                     && same(ix)
                     && match (&pcon, con) {
+                        // (DefineIndex takes any constraint's, a UNIQUE one below a PRIMARY KEY too; ATTACH its own kind's.)
                         (Some(p), Some(c)) => {
-                            std::mem::discriminant(&p.kind) == std::mem::discriminant(&c.kind)
+                            !attaching || std::mem::discriminant(&p.kind) == std::mem::discriminant(&c.kind)
                         }
                         // (A plain index takes a constraint's one: DefineIndex only wants
                         // a constraint below a constraint.)
@@ -2211,6 +2212,11 @@ impl Ddl<'_, '_> {
         parent: &crate::catalog::Index,
         cmd: &pb::PartitionCmd,
     ) -> Result<()> {
+        // (ATSimplePermissions: a partitioned table's index only.)
+        if self.cat.index_table(parent.table).is_none_or(|t| t.partkey.is_none()) {
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("ALTER action ATTACH PARTITION cannot be performed on relation \"{}\"", parent.name))
+                .detail("This operation is not supported for indexes."));
+        }
         let rv = cmd.name.as_ref().unwrap();
         let child = match self.lookup(rv)? {
             Some(Relation::Index(child)) => child,
@@ -2249,14 +2255,20 @@ impl Ddl<'_, '_> {
             )
             .detail(detail)
         };
+        // (ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE where it can't be a partition of it, not where it doesn't look like one.)
+        let unfit = |detail: String| {
+            let mut e = fail(detail);
+            e.code = code::OBJECT_NOT_IN_PREREQUISITE_STATE;
+            e
+        };
         if ct.partbound.is_none() || ct.inherits.first() != Some(&pt.oid) {
-            return Err(fail(format!(
+            return Err(unfit(format!(
                 "Index \"{}\" is not an index on any partition of table \"{}\".",
                 child.name, pt.name
             )));
         }
         if child.parent != 0 {
-            return Err(fail(format!(
+            return Err(unfit(format!(
                 "Index \"{}\" is already attached to another index.",
                 child.name
             )));
@@ -2309,7 +2321,7 @@ impl Ddl<'_, '_> {
             .find(|i| i.table == ct.oid && i.parent == parent.oid)
         {
             let _ = other;
-            return Err(fail(format!(
+            return Err(unfit(format!(
                 "Another index is already attached for partition \"{}\".",
                 ct.name
             )));
