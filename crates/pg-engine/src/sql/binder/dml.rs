@@ -2281,7 +2281,8 @@ impl Binder<'_, '_> {
                 Some(p) => out[p].clone(),
                 None => Expr::null(c.ty.clone()),
             };
-            let v = self.assign_path(base, path, e, &c.name, loc)?;
+            // (The value it goes into is no expression of the statement's.)
+            let v = self.assign_path_in(base, path, e, &c.name, loc, true)?;
             match pos {
                 Some(p) => out[p] = v,
                 None => {
@@ -2301,6 +2302,7 @@ impl Binder<'_, '_> {
         path: &[Node],
         value: Expr,
         column: &str,
+        loc: i32,
     ) -> Result<Expr> {
         let implicit = |from: &DataType, to: &DataType| {
             from == to
@@ -2347,7 +2349,17 @@ impl Binder<'_, '_> {
             };
             subs.push((Some(e), None, false));
         }
-        let value = self.coerce_assign(value, &DataType::Jsonb, column)?;
+        let col = column.to_string();
+        let value = self.coerce_into(value, &DataType::Jsonb, &|from| {
+            with_pos(
+                Error::new(
+                    code::DATATYPE_MISMATCH,
+                    format!("subscripted assignment to \"{col}\" requires type jsonb but expression is of type {from}"),
+                )
+                .hint("You will need to rewrite or cast the expression."),
+                loc,
+            )
+        })?;
         Ok(Expr::Assign {
             base: Box::new(base),
             subs,
@@ -2367,6 +2379,11 @@ impl Binder<'_, '_> {
         column: &str,
         loc: i32,
     ) -> Result<Expr> {
+        self.assign_path_in(base, path, value, column, loc, false)
+    }
+
+    /// `assign_path`; `inner`: `base` is itself a part of the target, so has no place of its own.
+    fn assign_path_in(&mut self, base: Expr, path: &[Node], value: Expr, column: &str, loc: i32, inner_part: bool) -> Result<Expr> {
         let Some(first) = path.first() else {
             let ty = base.ty();
             return self.coerce_assign(value, &ty, column);
@@ -2380,15 +2397,18 @@ impl Binder<'_, '_> {
             return Err(with_pos(Error::new(code::FEATURE_NOT_SUPPORTED, msg), loc));
         }
         let ty = base.ty();
+        let shown = self.cat.format_type(&ty.without_typmod(), None, self.names_path());
+        if let Some(NodeEnum::AStar(_)) = inner(first) {
+            return Err(with_pos(Error::new(code::FEATURE_NOT_SUPPORTED, "row expansion via \"*\" is not supported here"), loc));
+        }
         if let Some(NodeEnum::String(f)) = inner(first) {
             let DataType::Row(fields) = &ty else {
                 return Err(with_pos(
                     Error::new(
                         code::DATATYPE_MISMATCH,
                         format!(
-                            "cannot assign to field \"{}\" of column \"{column}\" because its type {} is not a composite type",
-                            f.sval,
-                            ty.display()
+                            "cannot assign to field \"{}\" of column \"{column}\" because its type {shown} is not a composite type",
+                            f.sval
                         ),
                     ),
                     loc,
@@ -2399,9 +2419,8 @@ impl Binder<'_, '_> {
                     Error::new(
                         code::UNDEFINED_COLUMN,
                         format!(
-                            "cannot assign to field \"{}\" of column \"{column}\" because there is no such column in data type {}",
-                            f.sval,
-                            ty.display()
+                            "cannot assign to field \"{}\" of column \"{column}\" because there is no such column in data type {shown}",
+                            f.sval
                         ),
                     ),
                     loc,
@@ -2417,14 +2436,16 @@ impl Binder<'_, '_> {
             let value = if path.len() == 1 {
                 let fty = fields[i].1.clone();
                 let field = f.sval.clone();
+                let domain = self.cat.row_field_domains(fields).and_then(|d| d.get(i).copied().flatten());
+                let fshown = self.cat.format_type(&fty.without_typmod(), domain, self.names_path());
                 let lit = matches!(value, Expr::Const(Value::Text(_), DataType::Unknown)).then(|| value.clone());
-                let v = self.coerce_with(value, &fty, crate::types::cast::CastContext::Assignment, &|from| {
+                let v = self.coerce_into(value, &fty, &|from| {
                     with_pos(
                         Error::new(
                             code::DATATYPE_MISMATCH,
                             format!(
                                 "subfield \"{field}\" is of type {} but expression is of type {}",
-                                fty.without_typmod().display(),
+                                fshown,
                                 from
                             ),
                         )
@@ -2434,7 +2455,7 @@ impl Binder<'_, '_> {
                 })?;
                 // (A field of a domain: what is assigned to it is coerced to the domain,
                 // constraints and all; a literal for an array of one is read as that type.)
-                match self.cat.row_field_domains(&fields).and_then(|d| d.get(i).copied().flatten()) {
+                match domain {
                     Some(d) => match &lit {
                         Some(l) if self.cat.domain_type(d).is_some_and(|(_, array)| array) => self.literal_domain_check(l, v, Some(d))?,
                         _ => self.domain_check(v, d)?,
@@ -2442,7 +2463,7 @@ impl Binder<'_, '_> {
                     None => v,
                 }
             } else {
-                self.assign_path(inner_base, &path[1..], value, &f.sval, loc)?
+                self.assign_path_in(inner_base, &path[1..], value, &f.sval, loc, true)?
             };
             return Ok(Expr::Assign {
                 base: Box::new(base),
@@ -2457,8 +2478,12 @@ impl Binder<'_, '_> {
             .iter()
             .take_while(|p| matches!(inner(p), Some(NodeEnum::AIndices(_))))
             .count();
-        if matches!(ty, DataType::Jsonb) && n == path.len() {
-            return self.assign_jsonb_path(base, path, value, column);
+        if matches!(ty, DataType::Jsonb) {
+            // (A field of an element: the element is a jsonb.)
+            if n < path.len() {
+                return self.assign_path_in(base, &path[n..], value, column, loc, true);
+            }
+            return self.assign_jsonb_path(base, path, value, column, loc);
         }
         // A type whose SUBSCRIPT handler is native code (hstore): one text subscript, the
         // element assigned as text.
@@ -2488,7 +2513,7 @@ impl Binder<'_, '_> {
                 )
             })?;
             let col = column.to_string();
-            let value = self.coerce_with(value, &DataType::Text, crate::types::cast::CastContext::Assignment, &|from| {
+            let value = self.coerce_into(value, &DataType::Text, &|from| {
                 with_pos(
                     Error::new(
                         code::DATATYPE_MISMATCH,
@@ -2511,12 +2536,9 @@ impl Binder<'_, '_> {
                 return Err(with_pos(
                     Error::new(
                         code::DATATYPE_MISMATCH,
-                        format!(
-                            "cannot subscript type {} because it does not support subscripting",
-                            ty.display()
-                        ),
+                        format!("cannot subscript type {shown} because it does not support subscripting"),
                     ),
-                    loc,
+                    if inner_part { -1 } else { loc },
                 ));
             }
         };
@@ -2533,9 +2555,12 @@ impl Binder<'_, '_> {
                 Ok(Some(
                     self.coerce_assign(e, &DataType::Int4, column)
                         .map_err(|_| {
-                            Error::new(
-                                code::DATATYPE_MISMATCH,
-                                "array subscript must have type integer",
+                            with_pos(
+                                Error::new(
+                                    code::DATATYPE_MISMATCH,
+                                    "array subscript must have type integer",
+                                ),
+                                super::ast::location(n),
                             )
                         })?,
                 ))
@@ -2549,24 +2574,18 @@ impl Binder<'_, '_> {
             });
         }
         let slice = subs.iter().any(|s| s.2);
-        if slice && ty.fixed_elem().is_some() {
-            return Err(Error::new(
-                code::FEATURE_NOT_SUPPORTED,
-                "slices of fixed-length arrays not implemented",
-            ));
-        }
         let target = if slice { ty.clone() } else { elem };
         let rest = &path[n..];
         let value = if rest.is_empty() {
             let col = column.to_string();
-            let tt = target.clone();
-            self.coerce_with(value, &target, crate::types::cast::CastContext::Assignment, &|from| {
+            let tshown = self.cat.format_type(&target.without_typmod(), None, self.names_path());
+            self.coerce_into(value, &target, &|from| {
                 with_pos(
                     Error::new(
                         code::DATATYPE_MISMATCH,
                         format!(
                             "subscripted assignment to \"{col}\" requires type {} but expression is of type {}",
-                            tt.without_typmod().display(),
+                            tshown,
                             from
                         ),
                     )
@@ -2576,7 +2595,7 @@ impl Binder<'_, '_> {
             })?
         } else {
             let inner_base = Expr::Subscript(Box::new(base.clone()), subs.clone(), target);
-            self.assign_path(inner_base, rest, value, column, loc)?
+            self.assign_path_in(inner_base, rest, value, column, loc, true)?
         };
         Ok(Expr::Assign {
             base: Box::new(base),

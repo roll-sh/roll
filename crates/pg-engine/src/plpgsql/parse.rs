@@ -100,12 +100,28 @@ pub struct Block {
     pub line: u32,
 }
 
-/// An assignment / INTO target: `x`, `rec.field`, `label.x`, `arr[i]`.
+/// The names of a variable, or of a record's field: `x`, `rec.field`, `label.x`, `label.rec.field`.
+/// (Three at the most are one name to the scanner. Where they name less, `rec.field.more`, INTO
+/// and the like do without the rest, as PostgreSQL's do; an assignment goes into it.)
 #[derive(Clone, Debug)]
 pub struct Target {
     pub parts: Vec<String>,
-    pub subscripts: Vec<PlExpr>,
 }
+
+/// An assignment's target: a variable or a field, or a part of what that holds (`rec.field.a`,
+/// `arr[1]`, `v.arr[1:2]`, `label.rec.items[1].a`).
+#[derive(Clone, Debug)]
+pub struct AssignTarget {
+    pub names: Target,
+    /// More follows `names`.
+    pub more: bool,
+    /// `UPDATE x SET <target> = 0`, to read what `names` don't name (`PART_PREFIX`); None for one
+    /// name.
+    pub sql: Option<String>,
+}
+
+/// What stands before the target in `AssignTarget::sql`.
+pub const PART_PREFIX: &str = "UPDATE x SET ";
 
 #[derive(Clone, Debug)]
 pub struct IntoClause {
@@ -165,7 +181,7 @@ pub struct Raise {
 pub enum StmtKind {
     /// `shown`: the statement as written (`x := expr`), as CONTEXT lines quote it.
     Assign {
-        target: Target,
+        target: AssignTarget,
         expr: PlExpr,
         shown: String,
     },
@@ -1531,11 +1547,18 @@ impl<'s> Parser<'s> {
                 }
             }
             "call" => StmtKind::Call(self.expr_to_semi()?),
-            _ if self.is_assignment() => {
+            _ if self.assignment().is_some() => {
                 let from = self.toks[self.pos].start;
-                let target = self.target()?;
+                let target = self.assign_target()?;
                 self.pos += 1; // := or =
-                let expr = self.expr_to_semi()?;
+                // (Nothing there is found out as it runs: `assignment source returned 0 columns`.)
+                let expr = if self.is_punct(';') {
+                    self.pos += 1;
+                    let end = self.toks[self.pos - 2].end;
+                    self.expr(end, end)
+                } else {
+                    self.expr_to_semi()?
+                };
                 let to = self.toks[self.pos - 2].end.max(from);
                 StmtKind::Assign {
                     target,
@@ -1644,38 +1667,57 @@ impl<'s> Parser<'s> {
         Ok(out)
     }
 
-    /// `ident(.ident)*([expr])* :=`
-    fn is_assignment(&self) -> bool {
+    /// `ident(.ident | .* | [subscript])* :=`: where the `:=` (or `=`) is.
+    fn assignment(&self) -> Option<usize> {
         let mut i = self.pos;
         let t = |i: usize| self.toks.get(i).map(|t| &t.tok);
         if !matches!(t(i), Some(Tok::Word(_)) | Some(Tok::QIdent(_)) | Some(Tok::Param)) {
-            return false;
+            return None;
         }
         i += 1;
-        while matches!(t(i), Some(Tok::Punct('.')))
-            && matches!(t(i + 1), Some(Tok::Word(_)) | Some(Tok::QIdent(_)))
-        {
-            i += 2;
-        }
-        while matches!(t(i), Some(Tok::Punct('['))) {
-            let mut depth = 0;
-            loop {
-                match t(i) {
-                    Some(Tok::Punct('[')) => depth += 1,
-                    Some(Tok::Punct(']')) => {
-                        depth -= 1;
+        loop {
+            match t(i) {
+                Some(Tok::Punct('.')) => i += 2,
+                Some(Tok::Punct('[')) => {
+                    let mut depth = 0;
+                    loop {
+                        match t(i)? {
+                            Tok::Punct('[') => depth += 1,
+                            Tok::Punct(']') => depth -= 1,
+                            _ => {}
+                        }
+                        i += 1;
                         if depth == 0 {
-                            i += 1;
                             break;
                         }
                     }
-                    None => return false,
-                    _ => {}
                 }
-                i += 1;
+                _ => break,
             }
         }
-        matches!(t(i), Some(Tok::Assign)) || matches!(t(i), Some(Tok::Op(o)) if o == "=")
+        (matches!(t(i), Some(Tok::Assign)) || matches!(t(i), Some(Tok::Op(o)) if o == "=")).then_some(i)
+    }
+
+    fn assign_target(&mut self) -> Result<AssignTarget> {
+        let first = self.pos;
+        let end = self.assignment().unwrap_or(first);
+        let mut names = self.target()?;
+        let mut more = self.pos < end;
+        if names.parts.len() > 3 {
+            names.parts.truncate(3);
+            more = true;
+        }
+        self.pos = end;
+        let sql = (more || names.parts.len() > 1).then(|| {
+            let mut target = self.src[self.toks[first].start..self.toks[end - 1].end].to_string();
+            // (A parameter `$n` stands as a name of its length.)
+            if target.starts_with('$') {
+                let n = target[1..].bytes().take_while(u8::is_ascii_digit).count();
+                target.replace_range(..=n, &"p".repeat(n + 1));
+            }
+            format!("{PART_PREFIX}{target} = 0")
+        });
+        Ok(AssignTarget { names, more, sql })
     }
 
     fn target(&mut self) -> Result<Target> {
@@ -1699,13 +1741,7 @@ impl<'s> Parser<'s> {
             self.pos += 1;
             parts.push(self.ident()?);
         }
-        let mut subscripts = Vec::new();
-        while self.is_punct('[') {
-            self.pos += 1;
-            subscripts.push(self.expr_until(&|t| *t == Tok::Punct(']'))?);
-            self.pos += 1;
-        }
-        Ok(Target { parts, subscripts })
+        Ok(Target { parts })
     }
 
     fn targets(&mut self) -> Result<Vec<Target>> {

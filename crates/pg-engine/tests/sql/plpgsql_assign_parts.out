@@ -1,0 +1,370 @@
+> CREATE DOMAIN part_pos AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN part_two AS int[] CHECK (array_length(VALUE, 1) <= 2)
+-- CREATE DOMAIN
+
+> CREATE TYPE part_in AS (a int, b varchar(3), p part_pos, u int[])
+-- CREATE TYPE
+
+> CREATE DOMAIN part_in_dom AS part_in CHECK ((VALUE).a IS NULL OR (VALUE).a < 100)
+-- CREATE DOMAIN
+
+> CREATE TYPE part_mid AS (i part_in, z int, ls part_in[], j jsonb, pt point, d part_in_dom, t part_two, "Q q" part_in)
+-- CREATE TYPE
+
+> CREATE TYPE part_top AS (m part_mid, ms part_mid[])
+-- CREATE TYPE
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.a := 1; RAISE NOTICE '%', v; v.i.b := 'x'; v.i.u[2] := (v.i).a; RAISE NOTICE '%', v; v.i.a := NULL; RAISE NOTICE '%', v; END $$
+NOTICE 00000: ("(1,,,)",,,,,,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: ("(1,x,,[2:2]={1})",,,,,,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: ("(,x,,[2:2]={1})",,,,,,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v part_mid; BEGIN v.ls[2].a := 5; v.ls[1].u[3] := 7; v.ls[2].b = 'eq'; RAISE NOTICE '%', v.ls; END $$
+NOTICE 00000: {"(,,,[3:3]={7})","(5,eq,,)"}
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.u := '{1,2,3}'; v.i.u[2:3] := ARRAY[8, 9]; RAISE NOTICE '%', v.i; v.i.u[:1] := '{7}'; RAISE NOTICE '%', v.i; END $$
+NOTICE 00000: (,,,"{1,8,9}")
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,,,"{7,8,9}")
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v part_mid; BEGIN v.j := '{}'; v.j['k'] := '7'; v.j['l'][1] := '"x"'; v.pt := '(1,2)'; v.pt[0] := 5; RAISE NOTICE '% %', v.j, v.pt; END $$
+NOTICE 00000: {"k": 7, "l": [null, "x"]} (5,2)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v part_mid; BEGIN "v"."Q q".a := 1; V . I /* there */ . A := 2; RAISE NOTICE '%', v; END $$
+NOTICE 00000: ("(2,,,)",,,,,,,"(1,,,)")
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE w part_top; ls part_in[]; BEGIN w.m.i.a := 1; w.ms[2].ls[1].b := 'in'; ls[3].u[1] := 4; RAISE NOTICE '% %', w, ls; END $$
+NOTICE 00000: ("(""(1,,,)"",,,,,,,)","[2:2]={""(,,\\""{\\""\\""(,in,,)\\""\\""}\\"",,,,,)""}") [3:3]={"(,,,{4})"}
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE r record; v part_mid; BEGIN v.z := 1; SELECT v.i AS i, v.ls AS ls, v.z AS z INTO r; r.i.a := 6; r.ls[1].b := 'r'; RAISE NOTICE '%', r; END $$
+NOTICE 00000: ("(6,,,)","{""(,r,,)""}",1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ <<bl>> DECLARE v part_mid; a int[]; BEGIN bl.v.i.a := 1; bl.v.ls[1].a := 2; bl.a[2] := 3; RAISE NOTICE '% %', v, a; END $$
+NOTICE 00000: ("(1,,,)",,"{""(2,,,)""}",,,,,) [2:2]={3}
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v part_mid; BEGIN v.z := 1; DECLARE v int := 5; BEGIN v.z := v; RAISE NOTICE '%', v; END; RAISE NOTICE '%', v; END $$
+NOTICE 00000: 5
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,5,,,,,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ <<v>> DECLARE i part_in; BEGIN v.i.a := 1; DECLARE v part_mid; BEGIN v.i.a := 2; RAISE NOTICE '%', v; END; RAISE NOTICE '%', i; END $$
+NOTICE 00000: ("(2,,,)",,,,,,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (1,,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE i int := 9; BEGIN <<l>> FOR i IN 1..2 LOOP DECLARE i text := 'inner'; BEGIN RAISE NOTICE '% %', i, l.i; l.i := 5; RAISE NOTICE '%', l.i; END; END LOOP; RAISE NOTICE '%', i; END $$
+NOTICE 00000: inner 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 5
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: inner 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 5
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 9
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ BEGIN BEGIN <<l>> FOR i IN 1..2 LOOP l.i := 1 / 0; END LOOP; EXCEPTION WHEN division_by_zero THEN <<m>> FOR i IN 1..1 LOOP RAISE NOTICE '%', m.i; END LOOP; END; <<l>> FOR j IN 3..3 LOOP RAISE NOTICE '%', l.j; END LOOP; END $$
+NOTICE 00000: 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 3
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.b := 12; v.i.a := 1.5; v.i.u[1] := '4'::text; v.i.a := true; END $$
+ERROR 22P02: invalid input syntax for type integer: "t"
+CONTEXT: PL/pgSQL assignment "v.i.a := true"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.b := 'abcd'; END $$
+ERROR 22001: value too long for type character varying(3)
+CONTEXT: PL/pgSQL assignment "v.i.b := 'abcd'"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.a := 'x'; END $$
+ERROR 22P02: invalid input syntax for type integer: "x"
+QUERY: v.i.a := 'x' (at 10)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.p := 0; END $$
+ERROR 23514: value for domain part_pos violates check constraint "part_pos_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=public datatype=part_pos constraint=part_pos_check
+
+> DO $$ DECLARE v part_mid; BEGIN v.d.a := 99; RAISE NOTICE '%', v.d; v.d.a := 100; END $$
+NOTICE 00000: (99,,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 23514: value for domain part_in_dom violates check constraint "part_in_dom_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=public datatype=part_in_dom constraint=part_in_dom_check
+
+> DO $$ DECLARE v part_mid; BEGIN v.t[2] := 1; v.t[1] := 1; RAISE NOTICE '%', v.t; v.t[4] := 1; END $$
+NOTICE 00000: {1,1}
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 23514: value for domain part_two violates check constraint "part_two_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=public datatype=part_two constraint=part_two_check
+
+> DO $$ DECLARE w part_top; BEGIN w.m.t[3] := 1; RAISE NOTICE '%', w; w.m.t[1] := 1; END $$
+NOTICE 00000: ("(,,,,,,[3:3]={1},)",)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 23514: value for domain part_two violates check constraint "part_two_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=public datatype=part_two constraint=part_two_check
+
+> DO $$ DECLARE v part_in_dom; BEGIN v.a := 99; v.b := 'x'; RAISE NOTICE '%', v; v.a := 100; END $$
+NOTICE 00000: (99,x,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 23514: value for domain part_in_dom violates check constraint "part_in_dom_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=public datatype=part_in_dom constraint=part_in_dom_check
+
+> DO $$ DECLARE v part_in_dom; BEGIN v.p := 0; END $$
+ERROR 23514: value for domain part_pos violates check constraint "part_pos_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=public datatype=part_pos constraint=part_pos_check
+
+> DO $$ DECLARE v part_in_dom[]; BEGIN v[2].a := 1; RAISE NOTICE '%', v; v[1].a := 100; END $$
+NOTICE 00000: [2:2]={"(1,,,)"}
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 23514: value for domain part_in_dom violates check constraint "part_in_dom_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=public datatype=part_in_dom constraint=part_in_dom_check
+
+> DO $$ DECLARE a int[]; b int[] := '{1,2,3}'; BEGIN a[2:1] := '{5}'; b[1:2] := NULL; b[3:1] := NULL; RAISE NOTICE '% %', a, b; b[2:1] := '{5}'; END $$
+NOTICE 00000: {} {1,2,3}
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 2202E: upper bound cannot be less than lower bound
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE a int[]; BEGIN a[q.k] := q.k * 2 FROM (VALUES (3)) q(k); a[k + 1] := k FROM (VALUES (3)) q(k); RAISE NOTICE '%', a; END $$
+NOTICE 00000: [3:4]={6,3}
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE a int[]; k int := 1; BEGIN a[k] := 1 FROM (VALUES (3)) q(k); END $$
+ERROR 42702: column reference "k" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: a[k] := 1 FROM (VALUES (3)) q(k) (at 3)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.nope := 1; END $$
+ERROR 42703: cannot assign to field "nope" of column "v" because there is no such column in data type part_in
+QUERY: v.i.nope := 1 (at 1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.nope.a := 1; END $$
+ERROR 42703: record "v" has no field "nope"
+CONTEXT: PL/pgSQL assignment "v.nope.a := 1"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.a.b := 1; END $$
+ERROR 42804: cannot assign to field "b" of column "a" because its type integer is not a composite type
+QUERY: v.i.a.b := 1 (at 1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.z[1] := 1; END $$
+ERROR 42804: cannot subscript type integer because it does not support subscripting
+QUERY: v.z[1] := 1 (at 1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.* := 1; END $$
+ERROR 0A000: row expansion via "*" is not supported here
+QUERY: v.i.* := 1 (at 1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.u[NULL] := 1; END $$
+ERROR 22004: array subscript in assignment must not be null
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.u[now()] := 1; END $$
+ERROR 42804: array subscript must have type integer
+QUERY: v.i.u[now()] := 1 (at 7)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE r record; BEGIN r.i.a := 1; END $$
+ERROR 55000: record "r" is not assigned yet
+DETAIL: The tuple structure of a not-yet-assigned record is indeterminate.
+CONTEXT: PL/pgSQL assignment "r.i.a := 1"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v CONSTANT part_mid := NULL; BEGIN v.i.a := 1; END $$
+ERROR 22005: variable "v" is declared CONSTANT (at 50)
+
+> DO $$ DECLARE v part_mid; BEGIN FOR k IN 1..8 LOOP v.i.u[(SELECT k)] := (SELECT k * 2); v.ls[k].a := count(*) FROM generate_series(1, k); END LOOP; RAISE NOTICE '% %', v.i, v.ls; END $$
+NOTICE 00000: (,,,"{2,4,6,8,10,12,14,16}") {"(1,,,)","(2,,,)","(3,,,)","(4,,,)","(5,,,)","(6,,,)","(7,,,)","(8,,,)"}
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE a int[] := '{1,2}'; v part_mid; BEGIN a[1] := 5 WHERE false; RAISE NOTICE '%', a; v.z := 1; v.i.a := 2; v.i.b := 'x' WHERE false; RAISE NOTICE '%', v; END $$
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,1,,,,,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.a := generate_series(1, 2); END $$
+ERROR 21000: query returned more than one row
+CONTEXT: query: v.i.a := generate_series(1, 2)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE v part_mid; BEGIN v.i.a := 1, 2; END $$
+ERROR 42601: assignment source returned 2 columns
+CONTEXT: PL/pgSQL assignment "v.i.a := 1, 2"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE x int; BEGIN x := 1, 2; END $$
+ERROR 42601: assignment source returned 2 columns
+CONTEXT: PL/pgSQL assignment "x := 1, 2"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ DECLARE x int; BEGIN x := ; END $$
+ERROR 42601: assignment source returned 0 columns
+CONTEXT: PL/pgSQL assignment "x :="
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> DO $$ BEGIN IF 1, 2 THEN NULL; END IF; END $$
+ERROR 42601: query returned 2 columns
+CONTEXT: query: 1, 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at IF
+
+> DO $$ BEGIN IF generate_series(1, 2) = 1 THEN NULL; END IF; END $$
+ERROR 21000: query returned more than one row
+CONTEXT: query: generate_series(1, 2) = 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at IF
+
+> DO $$ DECLARE v part_mid; BEGIN SELECT 1 INTO v.i.a; END $$
+ERROR 22P02: malformed record literal: "1"
+DETAIL: Missing left parenthesis.
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> CREATE ROLE part_reader
+-- CREATE ROLE
+
+> CREATE TABLE part_where (n int)
+-- CREATE TABLE
+
+> INSERT INTO part_where VALUES (2)
+-- INSERT 0 1
+
+> CREATE FUNCTION part_fn() RETURNS int[] LANGUAGE plpgsql AS $$ DECLARE a int[]; BEGIN a[(SELECT n FROM part_where)] := q FROM generate_series(5, 5) q; RETURN a; END $$
+-- CREATE FUNCTION
+
+> SELECT part_fn()
+part_fn:int4[]
+[2:2]={5}
+-- SELECT 1
+
+> SET ROLE part_reader
+-- SET
+
+> SELECT part_fn()
+ERROR 42501: permission denied for table part_where
+CONTEXT: PL/pgSQL assignment "a[(SELECT n FROM part_where)] := q FROM generate_series(5, 5) q"
+CONTEXT: PL/pgSQL function part_fn() line 1 at assignment
+
+> RESET ROLE
+-- RESET
+
+> CREATE TABLE part_tab (i part_in, ls part_in[], z int)
+-- CREATE TABLE
+
+> CREATE FUNCTION part_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.i.a := 42; NEW.ls[2].b := 'tg'; RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER part_trg BEFORE INSERT ON part_tab FOR EACH ROW EXECUTE FUNCTION part_trg()
+-- CREATE TRIGGER
+
+> INSERT INTO part_tab (z) VALUES (1) RETURNING *
+i:user | ls:user | z:int4
+(42,,,) | [2:2]={"(,tg,,)"} | 1
+-- INSERT 0 1
+
+> CREATE FUNCTION part_out(INOUT v part_mid, OUT k int) LANGUAGE plpgsql AS $$ BEGIN $1.i.a := 42; part_out.v.i.b := 'fn'; k := (v.i).a; END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM part_out(NULL)
+v:user | k:int4
+("(42,fn,,)",,,,,,,) | 42
+-- SELECT 1
+
+> UPDATE part_tab SET i.p = true
+ERROR 42804: subfield "p" is of type part_pos but expression is of type boolean (at 21)
+HINT: You will need to rewrite or cast the expression.
+
+> UPDATE part_tab SET ls[1] = 5
+ERROR 42804: subscripted assignment to "ls" requires type part_in but expression is of type integer (at 21)
+HINT: You will need to rewrite or cast the expression.
+
+> UPDATE part_tab SET i.a[1] = 5
+ERROR 42804: cannot subscript type integer because it does not support subscripting
+
+> UPDATE part_tab SET i.* = 5
+ERROR 0A000: row expansion via "*" is not supported here (at 21)
+
+> UPDATE part_tab SET ls['x'::text].a = 5
+ERROR 42804: array subscript must have type integer (at 24)
+
+> UPDATE part_tab SET i.nope = 5
+ERROR 42703: cannot assign to field "nope" of column "i" because there is no such column in data type part_in (at 21)
+
+> INSERT INTO part_tab (z[1]) VALUES (5)
+ERROR 42804: cannot subscript type integer because it does not support subscripting
+
+> UPDATE part_tab SET ls[NULL].a = 1 / (z - 1)
+ERROR 22004: array subscript in assignment must not be null
+
+> UPDATE part_tab SET ls[2:1] = NULL RETURNING ls
+ls:user
+[2:2]={"(,tg,,)"}
+-- UPDATE 1
+
+> DROP FUNCTION part_out(part_mid), part_fn()
+-- DROP FUNCTION
+
+> DROP TABLE part_tab, part_where
+-- DROP TABLE
+
+> DROP FUNCTION part_trg()
+-- DROP FUNCTION
+
+> DROP ROLE part_reader
+-- DROP ROLE
+
+> DROP TYPE part_top, part_mid
+-- DROP TYPE
+
+> DROP DOMAIN part_in_dom, part_two
+-- DROP DOMAIN
+
+> DROP TYPE part_in
+-- DROP TYPE
+
+> DROP DOMAIN part_pos
+-- DROP DOMAIN
+

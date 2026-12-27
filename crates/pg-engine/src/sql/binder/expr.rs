@@ -10746,6 +10746,17 @@ pub(crate) fn native_subscript_def(imp: func::FnImpl, args: Vec<DataType>, stric
     })
 }
 
+/// The conversion of a value of type `from` to `to` by its text: `from`'s output function, `to`'s
+/// input function (CoerceViaIO), as volatile as those are.
+pub(crate) fn through_text_def(from: DataType, to: DataType, volatility: char) -> Arc<FuncDef> {
+    fn convert(a: &[Value], c: &func::FnCtx) -> Result<Value> {
+        let s = crate::types::text::format_value(&a[0], &c.arg_type(0), c.exec.fmt());
+        crate::types::text::parse_value(&s, c.ret, c.exec.fmt())
+    }
+    let def = native_subscript_def(convert, vec![from], true);
+    Arc::new(FuncDef { name: "through_text", ret: func::Ret::Fixed(to), volatility, ..(*def).clone() })
+}
+
 /// ParseFuncOrColumn: a parameter of type void is no argument at all (what clients calling a
 /// function with OUT parameters bind for them, as pgjdbc's `{? = call f(?)}` does).
 fn drop_void_params(args: &mut Vec<Expr>, names: &mut Vec<Option<String>>) {
