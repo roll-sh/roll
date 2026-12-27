@@ -262,6 +262,13 @@ impl Catalog {
         Ok(self.db.query(&format!("SELECT {COLS} FROM databases WHERE purge_ms <= ?1 ORDER BY purge_ms LIMIT {limit}"), [now_ms()], database)?)
     }
 
+    /// `d` is purged now, if it's deleted still, holds what it held, and its time in the trash ends at `due_ms` at the latest. Nobody
+    /// can undelete it from here on, and it's due until it's forgotten.
+    pub fn condemn(&self, d: &Database, due_ms: i64) -> Result<bool> {
+        let sql = "UPDATE databases SET purge_ms = 0 WHERE id = ?1 AND tenant = ?2 AND deleted_ms IS NOT NULL AND purge_ms <= ?3";
+        Ok(self.db.execute(sql, params![d.id, d.tenant, due_ms])? > 0)
+    }
+
     /// Forget a deleted database: its row and its usage. `also` deletes the product's own rows of
     /// it, in the same transaction.
     pub fn forget(&self, id: &str, also: impl Fn(&code_sql::Conn<'_>) -> code_sql::Result<()>) -> Result<()> {

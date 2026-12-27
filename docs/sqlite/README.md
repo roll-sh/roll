@@ -43,6 +43,8 @@ What `sqlite-control` decides:
   someone else has a name, and an agent never waits for one to be free.
 - **Tokens** are 170 random bits, stored hashed, and looked up on every request: a revoked one is
   refused from the next request on. A request without a live token takes no lease and wakes nothing.
+  A WebSocket's opening handshake may come without one, since libSQL's clients say it in their first message. It
+  takes nothing that counts for the database or its account, but does take the database's lease.
 - **Deleting** moves a database to the trash for 7 days. One being made is in the trash until its
   data is stored, so what a crash leaves half made is purged like any deleted one.
 - **Restoring in place** makes a branch of the moment and swaps the two databases' data in one
