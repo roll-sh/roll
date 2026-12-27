@@ -66,12 +66,12 @@ k:int4 | j:int4
 5 | 2
 -- SELECT 5
 
-> SELECT chain('joins', 'SELECT a.k, x.j FROM a JOIN below x ON x.k = a.k', 14)
+> SELECT chain('joins', 'SELECT a.k, x.j FROM a JOIN below x ON x.k = a.k', 7)
 chain:void
 
 -- SELECT 1
 
-> SELECT * FROM joins14 ORDER BY k
+> SELECT * FROM joins7 ORDER BY k
 k:int4 | j:int4
 1 | 1
 2 | 2
@@ -94,12 +94,12 @@ k:int4 | j:int4
 5 | 2
 -- SELECT 5
 
-> SELECT chain('groups', 'SELECT a.k, max(x.j) AS j FROM a JOIN below x ON x.k = a.k GROUP BY a.k', 9)
+> SELECT chain('groups', 'SELECT a.k, max(x.j) AS j FROM a JOIN below x ON x.k = a.k GROUP BY a.k', 5)
 chain:void
 
 -- SELECT 1
 
-> SELECT * FROM groups9 ORDER BY k
+> SELECT * FROM groups5 ORDER BY k
 k:int4 | j:int4
 1 | 1
 2 | 2

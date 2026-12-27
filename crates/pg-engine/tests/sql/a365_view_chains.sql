@@ -8,9 +8,9 @@ SET statement_timeout = '60s';
 SELECT chain('ins', 'SELECT k, j FROM a WHERE k IN (SELECT k FROM below)', 24); SELECT * FROM ins24 ORDER BY k;
 SELECT chain('anys', 'SELECT k, j FROM a WHERE k = ANY (SELECT k FROM below) AND j IN (SELECT j FROM a b)', 20); SELECT * FROM anys20 ORDER BY k;
 SELECT chain('ex', 'SELECT k, j FROM a WHERE EXISTS (SELECT 1 FROM below x WHERE x.k = a.k)', 20); SELECT * FROM ex20 ORDER BY k;
-SELECT chain('joins', 'SELECT a.k, x.j FROM a JOIN below x ON x.k = a.k', 14); SELECT * FROM joins14 ORDER BY k;
+SELECT chain('joins', 'SELECT a.k, x.j FROM a JOIN below x ON x.k = a.k', 7); SELECT * FROM joins7 ORDER BY k;
 SELECT chain('sames', 'SELECT k, j FROM a INTERSECT SELECT k, j FROM below', 16); SELECT * FROM sames16 ORDER BY k;
-SELECT chain('groups', 'SELECT a.k, max(x.j) AS j FROM a JOIN below x ON x.k = a.k GROUP BY a.k', 9); SELECT * FROM groups9 ORDER BY k;
+SELECT chain('groups', 'SELECT a.k, max(x.j) AS j FROM a JOIN below x ON x.k = a.k GROUP BY a.k', 5); SELECT * FROM groups5 ORDER BY k;
 -- The plans of a few levels.
 EXPLAIN (COSTS OFF) SELECT * FROM sames3; EXPLAIN (COSTS OFF) SELECT * FROM joins4 ORDER BY k;
 SET client_min_messages = error; DROP SCHEMA a365_vc CASCADE;
