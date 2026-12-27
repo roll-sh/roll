@@ -1764,6 +1764,21 @@ pub enum CallRow {
     Value,
 }
 
+/// What the binder knows of a set operation (transformSetOperationTree) and nothing in its plan tells: a view's or a FROM
+/// subquery's is made of the same nodes, and a cast over an arm may be the query's own.
+#[derive(Clone, Debug, Default)]
+pub struct SetTree {
+    /// An operand of the set operation above it. (Else its statement's outermost, a leaf query's own FROM's among them.)
+    pub nested: bool,
+    /// Per output column: some leaf query under it has another type there than it (compare_tlist_datatypes: by the
+    /// type's oid, a length is none).
+    pub others: Vec<bool>,
+    /// Per output column: no clause reading it goes into the leaf queries (subquery_is_pushdown_safe's unsafeFlags, and
+    /// every column where one of them has a LIMIT or grouping sets). Of the leaf queries themselves: what a FROM
+    /// subquery of theirs has is its own matter.
+    pub barred: Vec<bool>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Plan {
     /// One row with no columns (SELECT without FROM).
@@ -1934,6 +1949,12 @@ pub enum Plan {
         /// The FROM subquery it is (its alias and column names), for EXPLAIN's Subquery
         /// Scan.
         sub: Option<Arc<(String, Vec<String>)>>,
+        /// An INTERSECT whose arms stand the other way round than written (the smaller one
+        /// first): planned again with a condition from above, it is decided from the order
+        /// written.
+        turned: bool,
+        /// (As an Append's.)
+        tree: Option<Arc<SetTree>>,
     },
     /// Each input in turn. `inh`: the scans of an inheritance tree, under the parent's
     /// reference name (each input reads one table, projected to the parent's columns).
@@ -1949,6 +1970,8 @@ pub enum Plan {
         /// partitioning under (a stable id, not the plan's address, which a dropped plan's
         /// replacement may reuse).
         pw: Option<u64>,
+        /// A UNION ALL as it was written: where it stands in its statement of set operations.
+        tree: Option<Arc<SetTree>>,
     },
     /// Output: left columns, then right columns (Semi/Anti: left only).
     /// `hash`: equi-join keys (left exprs over left row, right exprs over right row).

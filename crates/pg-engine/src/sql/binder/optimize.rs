@@ -1206,7 +1206,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 let info = Some(Arc::new(crate::sql::plan::DummyInfo { rels, ec, table: None, ..Default::default() }));
                 return Plan::Empty { ncols, cols, info };
             }
-            Plan::Append { inputs, inh, alias: None, pw: None }
+            Plan::Append { inputs, inh, alias: None, pw: None, tree: None }
         }
         // reconsider_full_join_clause: `COALESCE(l, r) = constant` over a full join on
         // `l = r` (a USING column) holds the constant on both sides: each side is restricted
@@ -1622,7 +1622,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
 /// projection (its outputs' expressions put in), sort and DISTINCT, and below its
 /// grouping when they read only its group keys (a HAVING without aggregates is a WHERE
 /// clause there); a clause over aggregates stays over the grouping (its HAVING).
-fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Plan {
+pub(crate) fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Plan {
     if parts.is_empty() {
         return plan;
     }
@@ -1989,7 +1989,8 @@ pub(crate) fn distinct_on_unsafe(p: &Plan) -> Option<Vec<bool>> {
                     .iter()
                     .map(|e| match e {
                         Expr::Col(j, _) => below.get(*j).copied().unwrap_or(true),
-                        e => e.columns().iter().any(|j| below.get(*j).copied().unwrap_or(true)),
+                        // (A constant is no DISTINCT ON key either.)
+                        e => e.columns().is_empty() || e.columns().iter().any(|j| below.get(*j).copied().unwrap_or(true)),
                     })
                     .collect(),
             )
@@ -2064,7 +2065,8 @@ pub(crate) fn window_unsafe(p: &Plan) -> Option<Vec<bool>> {
                     .iter()
                     .map(|e| match e {
                         Expr::Col(j, _) => below.get(*j).copied().unwrap_or(true),
-                        e => !e.columns().is_empty(),
+                        // (A constant is no PARTITION BY key either.)
+                        _ => true,
                     })
                     .collect(),
             )
@@ -3625,6 +3627,23 @@ fn levels_of(secured: &[Vec<Expr>], quals: &[Expr]) -> (Vec<usize>, Vec<(usize, 
     (of.into_iter().map(|l| l.unwrap_or(secured.len())).collect(), missing)
 }
 
+/// The conjuncts of a scan's filter, each with its security level (`secured`: the scan's; `usize::MAX`: the
+/// statement's own); of a scan under row security also how many levels it has and their quals that aren't in
+/// the filter.
+#[allow(clippy::type_complexity)]
+pub(crate) fn security_levels_in(filter: Option<Expr>, secured: Option<&[Vec<Expr>]>) -> (Vec<(Expr, usize)>, Option<(usize, Vec<(usize, Expr)>)>) {
+    let mut quals = Vec::new();
+    if let Some(f) = filter {
+        conjuncts(f, &mut quals);
+    }
+    let Some(secured) = secured else {
+        return (quals.into_iter().map(|q| (q, usize::MAX)).collect(), None);
+    };
+    let (levels, missing) = levels_of(secured, &quals);
+    let own = |l: usize| if l < secured.len() { l } else { usize::MAX };
+    (quals.into_iter().zip(levels.into_iter().map(own)).collect(), Some((secured.len(), missing)))
+}
+
 /// Whether `quals` have all of the levels' quals and none that can leak ahead of one of a lower level.
 fn in_level_order(cat: &Catalog, secured: &[Vec<Expr>], quals: &[Expr]) -> bool {
     let (levels, missing) = levels_of(secured, quals);
@@ -4236,7 +4255,7 @@ fn push_lateral_union(cat: &Catalog, right: Plan, parts: &[Expr], nonnull: &[boo
     if !nonnull.iter().any(|b| *b) {
         return Err(right);
     }
-    let Plan::Append { inputs, inh: None, alias, .. } = &right else {
+    let Plan::Append { inputs, inh: None, alias, tree, .. } = &right else {
         return Err(right);
     };
     let safe = parts.iter().all(|p| {
@@ -4294,7 +4313,7 @@ fn push_lateral_union(cat: &Catalog, right: Plan, parts: &[Expr], nonnull: &[boo
     Ok(match out.len() {
         0 => Plan::Empty { ncols, cols: None, info: None },
         1 => Arc::try_unwrap(out.pop().unwrap()).unwrap_or_else(|a| (*a).clone()),
-        _ => Plan::Append { inputs: out, inh: None, alias: alias.clone(), pw: None },
+        _ => Plan::Append { inputs: out, inh: None, alias: alias.clone(), pw: None, tree: tree.clone() },
     })
 }
 

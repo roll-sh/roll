@@ -4310,6 +4310,84 @@ impl Planner<'_, '_> {
     }
 }
 
+/// Clauses (one at least) as one condition.
+fn anded(mut parts: Vec<Expr>) -> Expr {
+    if parts.len() == 1 { parts.pop().unwrap() } else { Expr::And(parts) }
+}
+
+/// The set operation of the statement above that arm `p` of it is (`SetTree::nested`), under the binder's coercion of its
+/// columns and clauses put over it before. None: `p` is a leaf query, whatever its own FROM is.
+fn nested_setop(mut p: &Plan) -> Option<&Plan> {
+    loop {
+        match p {
+            Plan::Filter { input, .. } | Plan::Project { input, .. } => p = input,
+            Plan::SetOp { tree: Some(t), .. } | Plan::Append { inh: None, tree: Some(t), .. } if t.nested => return Some(p),
+            _ => return None,
+        }
+    }
+}
+
+/// is_simple_union_all_recurse: nothing but UNION ALLs down to the leaf queries, each of the operation's own types.
+fn simple_union_all(p: &Plan) -> bool {
+    let arm = |a: &Arc<Plan>| nested_setop(a).is_none_or(simple_union_all);
+    let own_types = |tree: &Option<Arc<crate::sql::plan::SetTree>>| tree.as_ref().is_none_or(|t| !t.others.contains(&true));
+    match p {
+        Plan::SetOp { kind, all, left, right, tree, .. } => {
+            *kind == crate::sql::plan::SetOpKind::Union && *all && own_types(tree) && arm(left) && arm(right)
+        }
+        Plan::Append { inputs, tree, .. } => own_types(tree) && inputs.iter().all(arm),
+        _ => false,
+    }
+}
+
+/// recurse_pushdown_safe: whether a clause over the columns `cols` of the set operation `p`, one that compares rows
+/// somewhere, may go into its leaf queries. (Where one can't take it, it stays above them all: the operation finds values
+/// equal that the clause may tell apart, 1.0 and 1.00, so an arm without rows the other lost gives another result.)
+fn setop_takes(p: &Plan, cols: &[usize]) -> bool {
+    fn except(p: &Plan) -> bool {
+        let arm = |a: &Arc<Plan>| nested_setop(a).is_some_and(except);
+        match p {
+            Plan::SetOp { kind: crate::sql::plan::SetOpKind::Except, .. } => true,
+            Plan::SetOp { left, right, .. } => arm(left) || arm(right),
+            Plan::Append { inputs, .. } => inputs.iter().any(arm),
+            _ => false,
+        }
+    }
+    let (Plan::SetOp { tree: Some(t), .. } | Plan::Append { tree: Some(t), .. }) = p else { return false };
+    let set = |v: &[bool], c: usize| v.get(c) == Some(&true);
+    !except(p) && !cols.iter().any(|&c| set(&t.others, c) || set(&t.barred, c))
+}
+
+/// `p` without the filters over it (clauses put there before).
+fn unfiltered(mut p: &Plan) -> &Plan {
+    while let Plan::Filter { input, .. } = p {
+        p = input;
+    }
+    p
+}
+
+/// subquery_is_pushdown_safe and check_output_expressions at a leaf query of a UNION ALL that is an append relation: it is asked by
+/// itself, and what it can't take is filtered above it.
+fn setop_arm_takes(arm: &Plan, cols: &[usize]) -> bool {
+    use crate::sql::binder::optimize;
+    let level: &Plan = match arm {
+        Plan::Project { input, .. } => match unfiltered(input) {
+            Plan::Barrier { alias, input, secure: false, .. } if alias.starts_with("*SELECT* ") => input,
+            _ => arm,
+        },
+        a => match unfiltered(a) {
+            Plan::Barrier { alias, input, secure: false, .. } if alias.starts_with("*SELECT* ") => input,
+            _ => a,
+        },
+    };
+    let unsafe_in = |v: &[bool]| cols.iter().any(|&c| v.get(c).copied().unwrap_or(false));
+    !(optimize::limited_level(level)
+        || crate::sql::binder::grouping_sets_subquery(level)
+        || unsafe_in(&optimize::unsafe_outputs(level))
+        || optimize::distinct_on_unsafe(level).is_some_and(|v| unsafe_in(&v))
+        || optimize::window_unsafe(level).is_some_and(|v| unsafe_in(&v)))
+}
+
 /// A type whose equal values are the same value (no scale, padding, signed zero or
 /// collation-equal strings: the column's collation is checked apart): a set operation's arm
 /// of such columns may be read in an index's order.
@@ -5428,7 +5506,8 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
         Plan::Project { input, exprs } => {
             let mut n = vec![false; pw(input)];
             for (i, e) in exprs.iter().enumerate() {
-                if needed.get(i).copied().unwrap_or(true) {
+                // (One nobody reads runs all the same when it is volatile: with its arguments.)
+                if needed.get(i).copied().unwrap_or(true) || expr_volatile_deep(e) {
                     mark(&mut n, e);
                 }
             }
@@ -5440,7 +5519,7 @@ pub fn child_needs(p: &Plan, needed: &[bool]) -> Vec<Vec<bool>> {
             exprs
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| needed.get(*i).copied().unwrap_or(true))
+                .filter(|(i, e)| needed.get(*i).copied().unwrap_or(true) || expr_volatile_deep(e))
                 .for_each(|(_, e)| mark(&mut n, e));
             for s in srfs {
                 s.args.iter().for_each(|a| mark(&mut n, a));
@@ -6190,18 +6269,22 @@ impl Planner<'_, '_> {
                 self.join_nested.set(nested);
             }
             Plan::SetOp {
-                kind, left, right, ..
+                kind, left, right, turned, ..
             } => {
                 let nested = self.join_nested.replace(false);
                 visit(left, lim_in);
                 visit(right, lim_in);
                 self.join_nested.set(nested);
                 // generate_nonunion_paths: INTERSECT puts the input with fewer groups
-                // first.
-                if *kind == crate::sql::plan::SetOpKind::Intersect
-                    && crate::sql::explain::setop_shape(left, right, true, self.ctx).0
-                {
-                    std::mem::swap(left, right);
+                // first, two of the same number as written. (The first arm's value of equal
+                // ones comes out, and without a row of it the second isn't run.)
+                if *kind == crate::sql::plan::SetOpKind::Intersect {
+                    let fewer = |a: &Arc<Plan>, b: &Arc<Plan>| crate::sql::explain::setop_shape(a, b, true, self.ctx).0;
+                    let turn = if *turned { fewer(right, left) } else { fewer(left, right) };
+                    if turn != *turned {
+                        std::mem::swap(left, right);
+                        *turned = turn;
+                    }
                 }
             }
             Plan::Join { left, right, params, .. } => {
@@ -6271,7 +6354,7 @@ impl Planner<'_, '_> {
                     })
                 })
                 .collect();
-            *p = Plan::Append { inputs, inh: None, alias: None, pw: Some(id) };
+            *p = Plan::Append { inputs, inh: None, alias: None, pw: Some(id), tree: None };
         }
     }
 
@@ -6416,35 +6499,36 @@ impl Planner<'_, '_> {
         let Plan::Filter { input, pred } = &*p else {
             return false;
         };
-        let is_setop = |x: &Plan| matches!(x, Plan::SetOp { .. } | Plan::Append { inh: None, .. });
-        if !is_setop(input) || expr_volatile_deep(pred) {
+        if !matches!(&**input, Plan::SetOp { .. } | Plan::Append { inh: None, .. }) {
             return false;
         }
         // (An uncorrelated sub-select is an InitPlan's parameter and a statement's parameter
         // a value: set_append_rel_size gives every child the clauses as they are.)
-        let mut unsafe_pred = false;
-        pred.walk(&mut |x| {
-            unsafe_pred |= matches!(x, Expr::Subquery(s) if !s.params.is_empty())
-                || matches!(x, Expr::Agg(..) | Expr::Window(..) | Expr::Srf(..))
-                || matches!(x, Expr::Outer(..));
-        });
-        if unsafe_pred {
-            return false;
-        }
+        let plain = |q: &Expr| {
+            let mut ok = !expr_volatile_deep(q);
+            q.walk(&mut |x| {
+                ok &= !(matches!(x, Expr::Subquery(s) if !s.params.is_empty())
+                    || matches!(x, Expr::Agg(..) | Expr::Window(..) | Expr::Srf(..) | Expr::Outer(..)));
+            });
+            ok
+        };
         // qual_is_pushdown_safe: an operator of another btree family than the grouping's
         // equality (record_image_ops, text_pattern_ops) can tell apart rows a grouping set
         // operation merged.
-        let mut foreign_op = false;
-        pred.walk(&mut |x| {
-            if let Expr::Call(d, args, _) = x
-                && args.len() == 2
-            {
-                foreign_op |= matches!(
-                    d.name,
-                    "*=" | "*<>" | "*<" | "*<=" | "*>" | "*>=" | "~<~" | "~<=~" | "~>=~" | "~>~"
-                );
-            }
-        });
+        let foreign_op = |q: &Expr| {
+            let mut foreign = false;
+            q.walk(&mut |x| {
+                if let Expr::Call(d, args, _) = x
+                    && args.len() == 2
+                {
+                    foreign |= matches!(
+                        d.name,
+                        "*=" | "*<>" | "*<" | "*<=" | "*>" | "*>=" | "~<~" | "~<=~" | "~>=~" | "~>~"
+                    );
+                }
+            });
+            foreign
+        };
         fn grouping_setop(p: &Plan) -> bool {
             match p {
                 Plan::SetOp {
@@ -6460,9 +6544,6 @@ impl Planner<'_, '_> {
                 _ => false,
             }
         }
-        if foreign_op && grouping_setop(input) {
-            return false;
-        }
         // (An Append that isn't a UNION ALL's: a partitionwise join's, a rule's commands.)
         if let Plan::Append { pw: Some(id), .. } = &**input
             && self.pw_joins.borrow().iter().any(|(a, _)| a == id)
@@ -6477,17 +6558,43 @@ impl Planner<'_, '_> {
                 ..
             } | Plan::Append { inh: None, .. }
         );
-        let cols = pred.columns();
-        let Some(new) = self.push_qual_setop(input, pred, &cols, union_all) else {
+        // (Clause by clause: one that can't go stays above, the others go. A UNION ALL that is an append relation
+        // gives each arm what it takes.)
+        let (simple, grouped) = (simple_union_all(input), grouping_setop(input));
+        let mut parts = Vec::new();
+        conjuncts(pred.clone(), &mut parts);
+        let (down, up): (Vec<Expr>, Vec<Expr>) = parts
+            .into_iter()
+            .partition(|q| plain(q) && !(grouped && foreign_op(q)) && (simple || setop_takes(input, &q.columns())));
+        if down.is_empty() {
+            return false;
+        }
+        let down = anded(down);
+        let Some(new) = self.push_qual_setop(input, &down, &down.columns(), union_all) else {
             return false;
         };
-        *p = Arc::try_unwrap(new).unwrap_or_else(|a| (*a).clone());
+        *p = if up.is_empty() {
+            Arc::try_unwrap(new).unwrap_or_else(|a| (*a).clone())
+        } else {
+            Plan::Filter { input: new, pred: anded(up) }
+        };
         true
+    }
+
+    /// `push_qual_setop` at an arm: over a leaf query that is a set operation (`SELECT * FROM v` of a view), which is asked
+    /// when it is planned itself. (A UNION ALL among UNION ALLs is one list of arms with them.)
+    fn push_qual_arm(&self, p: &Arc<Plan>, pred: &Expr, cols: &[usize], drop: bool) -> Option<Arc<Plan>> {
+        let setop = matches!(**p, Plan::SetOp { .. } | Plan::Append { inh: None, .. });
+        if setop && nested_setop(p).is_none() && !(drop && matches!(**p, Plan::Append { .. })) {
+            return Some(Arc::new(Plan::Filter { input: p.clone(), pred: pred.clone() }));
+        }
+        self.push_qual_setop(p, pred, cols, drop)
     }
 
     /// subquery_push_qual / recurse_push_qual: `pred` (over the set operation's row, reading
     /// columns `cols`) into each arm of the set operation at `p`. In a UNION ALL (`drop`)
-    /// an arm it rejects outright drops out. None when an arm can't take it.
+    /// an arm it rejects outright drops out, and one that can't take it is filtered above.
+    /// None when an arm of another set operation can't take it.
     fn push_qual_setop(&self, p: &Arc<Plan>, pred: &Expr, cols: &[usize], drop: bool) -> Option<Arc<Plan>> {
         use crate::sql::plan::SetOpKind;
         match &**p {
@@ -6498,7 +6605,15 @@ impl Planner<'_, '_> {
                 right,
                 nondet,
                 sub,
+                turned,
+                tree,
             } => {
+                // (recurse_pushdown_safe: none into an EXCEPT, nor into a set operation with one
+                // among its arms. Equal rows a qual tells apart (1.0 and 1.00) would be dropped
+                // from the right arm alone, and the left's come out.)
+                if *kind == SetOpKind::Except {
+                    return None;
+                }
                 // (Rows a nondeterministic collation groups as equal: a qual under the
                 // grouping could tell them apart.)
                 if !(*kind == SetOpKind::Union && *all) && nondet.iter().any(Option::is_some) {
@@ -6506,8 +6621,8 @@ impl Planner<'_, '_> {
                 }
                 // (A UNION ALL inside the dropping one keeps dropping.)
                 let d = drop && *kind == SetOpKind::Union && *all;
-                let l = self.push_qual_setop(left, pred, cols, d)?;
-                let r = self.push_qual_setop(right, pred, cols, d)?;
+                let l = self.push_qual_arm(left, pred, cols, d)?;
+                let r = self.push_qual_arm(right, pred, cols, d)?;
                 if d {
                     let mut inputs = Vec::new();
                     for x in [l, r] {
@@ -6521,7 +6636,7 @@ impl Planner<'_, '_> {
                     return Some(Arc::new(match inputs.len() {
                         0 => Plan::Empty { ncols, cols: None, info: None },
                         1 => Arc::try_unwrap(inputs.pop().unwrap()).unwrap_or_else(|a| (*a).clone()),
-                        _ => Plan::Append { inputs, inh: None, alias: None, pw: None },
+                        _ => Plan::Append { inputs, inh: None, alias: None, pw: None, tree: tree.clone() },
                     }));
                 }
                 Some(Arc::new(Plan::SetOp {
@@ -6531,12 +6646,14 @@ impl Planner<'_, '_> {
                     right: r,
                     nondet: nondet.clone(),
                     sub: sub.clone(),
+                    turned: *turned,
+                    tree: tree.clone(),
                 }))
             }
-            Plan::Append { inputs, inh: None, alias, .. } => {
+            Plan::Append { inputs, inh: None, alias, tree, .. } => {
                 let mut out = Vec::new();
                 for i in inputs {
-                    let x = self.push_qual_setop(i, pred, cols, drop)?;
+                    let x = self.push_qual_arm(i, pred, cols, drop)?;
                     match &*x {
                         Plan::Empty { .. } if drop => {}
                         Plan::Append { inputs: xs, inh: None, .. } if drop => out.extend(xs.iter().cloned()),
@@ -6547,7 +6664,7 @@ impl Planner<'_, '_> {
                 Some(Arc::new(match out.len() {
                     0 => Plan::Empty { ncols, cols: None, info: None },
                     1 if drop => Arc::try_unwrap(out.pop().unwrap()).unwrap_or_else(|a| (*a).clone()),
-                    _ => Plan::Append { inputs: out, inh: None, alias: alias.clone(), pw: None },
+                    _ => Plan::Append { inputs: out, inh: None, alias: alias.clone(), pw: None, tree: tree.clone() },
                 }))
             }
             // pull_up_simple_values: a one-row VALUES arm is its expressions over an empty
@@ -6559,18 +6676,49 @@ impl Planner<'_, '_> {
                 self.push_qual_setop(&Arc::new(Plan::Project { input: Arc::new(Plan::One), exprs }), pred, cols, drop)
             }
             arm => {
+                let above = |input: &Arc<Plan>, q: Expr| Some(Arc::new(Plan::Filter { input: input.clone(), pred: q }));
+                // (The clauses the arm's plan can take below its LIMIT, windows or DISTINCT ON go in, the
+                // others stay over it: in the leaf query still, above a FROM subquery of its own that has
+                // them, or, of a UNION ALL that is an append relation, above the arm. A `Barrier` sorts
+                // them itself, `add_filter`.)
+                let own = match arm {
+                    Plan::Barrier { .. } => false,
+                    Plan::Project { input, .. } => !matches!(**input, Plan::Barrier { .. }),
+                    _ => true,
+                };
+                if own {
+                    let mut parts = Vec::new();
+                    conjuncts(pred.clone(), &mut parts);
+                    let (down, up): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|q| setop_arm_takes(arm, &q.columns()));
+                    if !up.is_empty() {
+                        let input = match down.is_empty() {
+                            true => p.clone(),
+                            false => {
+                                let down = anded(down);
+                                self.push_qual_setop(p, &down, &down.columns(), drop)?
+                            }
+                        };
+                        return if matches!(*input, Plan::Empty { .. }) { Some(input) } else { above(&input, anded(up)) };
+                    }
+                }
                 let (exprs, below): (Option<&Vec<Expr>>, &Plan) = match arm {
                     Plan::Project { input, exprs } => (Some(exprs), input),
                     a => (None, a),
                 };
-                // (Arms a filter can't go under: a LIMIT, windows, row locks, a writing
-                // statement; a column read that is set-returning, volatile or a sub-select.)
+                // (Arms a filter can't go under: a LIMIT, row locks, a writing statement; a
+                // column read that is set-returning, volatile or a sub-select.)
+                if matches!(below, Plan::Limit { .. } | Plan::LockRows { .. }) || below.writes() {
+                    return above(p, pred.clone());
+                }
+                // (Below its windows, its grouping or its DISTINCT ON, over the keys the clause
+                // reads: `setop_arm_takes` has seen that it reads nothing else.)
                 if matches!(
                     below,
-                    Plan::Limit { .. } | Plan::ProjectSet { .. } | Plan::Window { .. } | Plan::LockRows { .. }
-                ) || below.writes()
-                {
-                    return None;
+                    Plan::ProjectSet { .. } | Plan::Window { .. } | Plan::Agg { sets: None, .. } | Plan::Distinct { on: Some(_), .. }
+                ) {
+                    let mut parts = Vec::new();
+                    conjuncts(pred.clone(), &mut parts);
+                    return Some(Arc::new(crate::sql::binder::optimize::push_into_level(&self.cat, arm.clone(), parts)));
                 }
                 if let Some(ex) = exprs
                     && cols.iter().any(|&c| {
@@ -6581,7 +6729,7 @@ impl Planner<'_, '_> {
                         })
                     })
                 {
-                    return None;
+                    return above(p, pred.clone());
                 }
                 let q = match exprs {
                     Some(ex) => pred
@@ -6608,7 +6756,7 @@ impl Planner<'_, '_> {
                 let mut collated = false;
                 q.walk(&mut |x| collated |= matches!(x, Expr::Collate(..)));
                 if collated && matches!(below, Plan::Distinct { .. }) {
-                    return None;
+                    return above(p, pred.clone());
                 }
                 let filtered = |x: Plan| -> Plan {
                     match x {
@@ -8340,7 +8488,7 @@ impl Planner<'_, '_> {
                     })
                 })
                 .collect();
-            *p = Plan::Append { inputs, inh: None, alias: None, pw: Some(id) };
+            *p = Plan::Append { inputs, inh: None, alias: None, pw: Some(id), tree: None };
         }
     }
 
@@ -8504,6 +8652,7 @@ impl Planner<'_, '_> {
                     inh: None,
                     alias,
                     pw: None,
+                    tree: None,
                 },
                 src => crate::sql::binder::optimize::add_filter(&self.cat, src, notnull.clone()),
             };

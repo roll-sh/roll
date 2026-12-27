@@ -437,6 +437,7 @@ fn sub_rel(p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::D
             inh: inh.clone(),
             alias: None,
             pw: None,
+            tree: None,
         },
         types,
         limited,

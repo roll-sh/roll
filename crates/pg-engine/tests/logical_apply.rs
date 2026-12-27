@@ -4,6 +4,9 @@
 //! transactions with rolled-back subtransactions, two-phase commit and disable_on_error. Checked against what PostgreSQL 18.6 subscribers do on the same
 //! streams (HANDOFF "Logical replication").
 
+#[path = "common/raw.rs"]
+mod raw;
+
 use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::server::{AuthMethod, ServerOptions};
 use pg_engine::session::Session;
@@ -864,4 +867,132 @@ fn first_copies_beside_writers() {
     }
     x.same("SELECT i, v, count(*) FROM bare GROUP BY 1, 2 ORDER BY 1");
     x.same("SELECT * FROM whole ORDER BY i, v");
+}
+
+/// A subscriber ends when it is told to while its subscription streams: its workers are no client
+/// sessions a smart shutdown waits for, and one that waits for a lock (a prepared transaction's,
+/// which nobody will give up) is interrupted. The next start applies what that one hadn't, once.
+#[test]
+fn a_streaming_subscriber_shuts_down() {
+    let mut x = pair();
+    x.both("CREATE TABLE t (id int PRIMARY KEY, n int)");
+    rows(&mut x.p, "INSERT INTO t SELECT g, 0 FROM generate_series(1, 10) g");
+    rows(&mut x.p, "CREATE PUBLICATION p FOR TABLE t");
+    x.subscribe("s", "p", "copy_data = true");
+    x.same("SELECT * FROM t ORDER BY id");
+    let kinds = "SELECT backend_type, count(*) FROM pg_stat_activity WHERE backend_type LIKE 'logical%apply%' GROUP BY 1";
+    wait_for(&mut x.s, kinds, &["[Text(\"logical replication apply worker\"), Int8(1)]".to_string()]);
+    assert_eq!(x._sub_engine.client_backends(), 0);
+    rows(&mut x.s, "BEGIN; UPDATE t SET n = 100 WHERE id = 1; PREPARE TRANSACTION 'g'");
+    rows(&mut x.p, "BEGIN; UPDATE t SET n = n + 1 WHERE id = 2; UPDATE t SET n = n + 1 WHERE id = 1; COMMIT");
+    wait_for(&mut x.s, "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted", &["[Int8(1)]".to_string()]);
+    let start = Instant::now();
+    x._sub_engine.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(10), "ended after {:?}", start.elapsed());
+    let Pair { _dirs: dirs, _pub_engine: publisher, _sub_engine: old, mut p, s, port: _ } = x;
+    drop((s, old));
+    let subscriber = open(dirs.1.path(), &["127.0.0.1"], &[]);
+    let mut s = subscriber.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut s, "ROLLBACK PREPARED 'g'");
+    rows(&mut p, "UPDATE t SET n = n + 1 WHERE id > 8");
+    let all = "SELECT * FROM t ORDER BY id";
+    let want = rows(&mut p, all);
+    wait_for(&mut s, all, &want);
+    drop(s);
+    subscriber.shutdown();
+    publisher.shutdown();
+}
+
+/// A publisher that shuts down sends what it committed and waits until its subscriber has it.
+#[test]
+fn a_publisher_ends_once_its_subscriber_has_everything() {
+    let mut x = pair();
+    x.both("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    rows(&mut x.p, "CREATE PUBLICATION p FOR TABLE t");
+    x.subscribe("s", "p", "copy_data = true");
+    rows(&mut x.p, "INSERT INTO t VALUES (0, 'first')");
+    x.same("SELECT * FROM t ORDER BY id");
+    assert_eq!(x._pub_engine.client_backends(), 0);
+    for i in 0..20 {
+        rows(&mut x.p, &format!("INSERT INTO t SELECT g, 'v' || g FROM generate_series({}, {}) g", i * 1000 + 1, (i + 1) * 1000));
+    }
+    let start = Instant::now();
+    x._pub_engine.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(30), "ended after {:?}", start.elapsed());
+    assert_eq!(rows(&mut x.s, "SELECT count(*), max(id) FROM t"), ["[Int8(20001), Int4(20000)]"]);
+}
+
+/// The snapshot a slot's creation exports can be imported until the connection's next query, SQL
+/// or a replication command, or its end; it sees its rows whatever is written since, and holds
+/// VACUUM back no longer than that.
+#[test]
+fn a_slots_exported_snapshot_ends_with_the_next_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let mut o = e.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut o, "CREATE TABLE t (i int, n int); INSERT INTO t SELECT g, 0 FROM generate_series(1, 200) g");
+    rows(&mut o, "CREATE TABLE h (i int) WITH (autovacuum_enabled = off)");
+    for (k, end) in [Some("IDENTIFY_SYSTEM"), Some("SELECT 1"), Some("nonsense"), None].into_iter().enumerate() {
+        // (A walsender's connection: one more startup parameter behind the user's name.)
+        let mut r = raw::Raw::connect(&addr, "postgres\0replication\0database");
+        let made = r.query(&format!("CREATE_REPLICATION_SLOT s{k} LOGICAL test_decoding (SNAPSHOT 'export')"));
+        let name = made.iter().find_map(|m| m.strip_prefix("D ")?.split('|').nth(2)).unwrap_or_else(|| panic!("{made:?}")).to_string();
+        let import = format!("SET TRANSACTION SNAPSHOT '{name}'");
+        let sum = "SELECT count(*), sum(n) FROM t";
+        let want = rows(&mut o, sum);
+        for sql in ["UPDATE t SET n = n + 1", "UPDATE t SET n = n + 1", "VACUUM t"] {
+            rows(&mut o, sql);
+        }
+        let mut i = e.connect(5, "postgres", "postgres", "t").unwrap();
+        rows(&mut i, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        rows(&mut i, &import);
+        assert_eq!(rows(&mut i, sum), want, "{end:?}");
+        rows(&mut i, "COMMIT");
+        match end {
+            Some(q) => drop(r.query(q)),
+            None => drop(r),
+        }
+        // (A closed connection is noticed a little later.)
+        let start = Instant::now();
+        loop {
+            rows(&mut i, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+            let got = i.query(&import).map(drop).map_err(|e| e.code);
+            rows(&mut i, "ROLLBACK");
+            if got == Err("42704") {
+                break;
+            }
+            assert!(end.is_none() && start.elapsed() < Duration::from_secs(20), "{end:?}: {got:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        rows(&mut o, "INSERT INTO h SELECT generate_series(1, 300); DELETE FROM h");
+        rows(&mut o, "VACUUM h");
+        assert_eq!(rows(&mut o, "SELECT pg_relation_size('h')"), ["[Int8(0)]"], "VACUUM held back after {end:?}");
+    }
+}
+
+/// A walsender whose client closed the connection while its new slot waited keeps no slot.
+#[test]
+fn a_slot_nobody_waits_for_any_more_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let mut o = e.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut o, "CREATE TABLE t (i int)");
+    // (Closed at once; as a driver does it, Terminate first; and with another query behind.)
+    for said in [None, Some((b'X', &b""[..])), Some((b'Q', &b"SELECT 1\0"[..]))] {
+        let mut w = e.connect(2, "postgres", "postgres", "t").unwrap();
+        rows(&mut w, "BEGIN; INSERT INTO t VALUES (1)");
+        let mut r = raw::Raw::connect(&addr, "postgres\0replication\0database");
+        r.send(b'Q', b"CREATE_REPLICATION_SLOT s LOGICAL test_decoding (SNAPSHOT 'export')\0");
+        let waits = "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted";
+        wait_for(&mut o, waits, &["[Int8(1)]".to_string()]);
+        if let Some((t, body)) = said {
+            r.send(t, body);
+        }
+        drop(r);
+        rows(&mut w, "COMMIT");
+        wait_for(&mut o, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'walsender'", &["[Int8(0)]".to_string()]);
+        assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_replication_slots"), ["[Int8(0)]"], "{said:?}");
+    }
 }

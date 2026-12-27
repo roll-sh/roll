@@ -11360,7 +11360,7 @@ impl UniqueKeys {
 pub(super) fn index_values(ix: &BoundIndex, row: &[Value], d: &Ddl) -> Result<Option<Vec<Value>>> {
     crate::session::maintain::check_bound_as_owner(ix, d.ctx)?;
     if let Some(p) = &ix.predicate
-        && eval(p, row, d.ctx)? != Value::Bool(true)
+        && !crate::sql::expr::eval_bool(p, row, d.ctx)?
     {
         return Ok(None);
     }

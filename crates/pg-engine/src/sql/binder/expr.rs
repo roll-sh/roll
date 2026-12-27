@@ -4947,24 +4947,16 @@ impl Binder<'_, '_> {
             self.sublink_nodes
                 .insert(id, (**s.subselect.as_ref().unwrap()).clone());
         }
-        // simplify_EXISTS_query: its select list doesn't matter (constants only: dropped;
-        // so are constants that failed to fold, never simplified).
-        let folds_failed = self.folds_failed();
-        let plan = match &*plan {
-            Plan::Project { input, exprs }
-                if kind == T::ExistsSublink
-                    && !self.deparse
-                    && exprs.iter().all(|e| {
-                        matches!(e, Expr::Const(..))
-                            || (folds_failed
-                                && super::fold::exists_simplified(input)
-                                && e.columns().is_empty()
-                                && super::fold::fails(e, self.ctx, self.fold_err.as_deref().unwrap_or(&[])))
-                    }) =>
-            {
-                Arc::new(Plan::Project { input: input.clone(), exprs: Vec::new() })
+        // simplify_EXISTS_query: its select list and what orders or groups it don't matter.
+        let (plan, params) = if kind == T::ExistsSublink && !self.deparse && super::fold::exists_query(s.subselect.as_deref()) {
+            if self.level().st.as_written {
+                self.late_exists.push(id);
+                (plan, params)
+            } else {
+                super::fold::exists_stripped(plan, params)
             }
-            _ => plan,
+        } else {
+            (plan, params)
         };
         if let Some((op, l, oploc)) = row {
             return self.rowcompare_sublink(id, op, l, oploc, plan, cols, params);
