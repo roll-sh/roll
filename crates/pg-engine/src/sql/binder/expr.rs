@@ -10301,7 +10301,7 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     Some(match def.name {
         "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "replace"
         | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bttextcmp"
-        | "btnamecmp" => indeterminate::<0>,
+        | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
         "upper" => indeterminate::<1>,
         "lower" | "casefold" => indeterminate::<2>,
         "initcap" => indeterminate::<3>,

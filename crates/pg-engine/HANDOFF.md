@@ -50421,3 +50421,10 @@ Open: an index by oid_ops on an integer column (18.6 takes it: int4 is binary co
 An inlined SQL function whose parameters are partly constants has its constant parts evaluated and its CASE arms left out (`fold_inlined`). REFRESH .. CONCURRENTLY asks SELECT of the view's owner. Goldens `a370_relabeled_keys`, `a370_inlined_constants`.
 JSON and XML walk an array by `ArrayValue::elem_as` as well (json.rs had a copy of the rule for composites only): `a370_range_json`. A written `v::text` of a varchar column is the column to an index condition too (`key_operand`).
 Open, plan text only: an index condition on another table's varchar column prints `d = b.d`, 18.6 `(d)::text = (b.d)::text`.
+
+## What compares by bytes in a database whose default collation is ICU's (agent 371, cand/a371-22, 2026-12-27)
+
+`types::json::varstr_cmp` compares by the database's default collation, for jsonb. `func/btcmp.rs` used it for what is by bytes whatever the default is: `~<~` and its kin, `bttext_pattern_cmp`, `byteacmp`,
+`gin_cmp_tslexeme`, `bttextcmp` under "C", and the ties of a deterministic collation. They use `json::memcmp` now. A function with a collation gets it in its `FuncDef`: `bpcharcmp`, `btnametextcmp` and `bttextnamecmp`
+never did (`needs_collation` didn't name them), so they were wrong under `COLLATE "en-x-icu"` in every database. Nothing on disk is ordered by `varstr_cmp` but the RANGE partitions of pattern classes (agent 370's).
+Known: `tsvector_cmp` returns 1 where 18.6 returns 31 (the sign is right). Test: locale's bytes.sql.

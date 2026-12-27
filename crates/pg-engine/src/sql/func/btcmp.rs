@@ -7,7 +7,7 @@
 use super::{FnCtx, Registry, resolve_binop};
 use crate::error::Result;
 use crate::sql::expr::Expr;
-use crate::types::json::varstr_cmp;
+use crate::types::json::memcmp;
 use crate::types::{DataType, Value};
 
 /// By the types' own `<` and `>` operators.
@@ -47,9 +47,10 @@ fn str_of(v: &Value) -> &[u8] {
     }
 }
 
-/// varstr_cmp (texts in the C collation, bytea, lexemes).
+/// By bytes, in a database of any default collation: texts in the C collation, the pattern
+/// operators' texts, bytea, lexemes.
 pub(super) fn memcmp_style(a: &[Value], _: &FnCtx) -> Result<Value> {
-    Ok(Value::Int4(varstr_cmp(str_of(&a[0]), str_of(&a[1]))))
+    Ok(Value::Int4(memcmp(str_of(&a[0]), str_of(&a[1]))))
 }
 
 /// varstr_cmp under a non-C collation: the collator's -1/0/1, ties between deterministically
@@ -58,7 +59,7 @@ fn coll_cmp(coll: &crate::types::collation::Collation, x: &str, y: &str) -> i32 
     match coll.strcoll(x, y) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Greater => 1,
-        std::cmp::Ordering::Equal if coll.deterministic => varstr_cmp(x.as_bytes(), y.as_bytes()),
+        std::cmp::Ordering::Equal if coll.deterministic => memcmp(x.as_bytes(), y.as_bytes()),
         std::cmp::Ordering::Equal => 0,
     }
 }
@@ -84,7 +85,7 @@ fn bpchar(a: &[Value], c: &FnCtx) -> Result<Value> {
     if let Some(coll) = c.coll.filter(|k| !k.bytewise()) {
         return Ok(Value::Int4(coll_cmp(coll, &trim(&a[0]), &trim(&a[1]))));
     }
-    Ok(Value::Int4(varstr_cmp(trim(&a[0]).as_bytes(), trim(&a[1]).as_bytes())))
+    Ok(Value::Int4(memcmp(trim(&a[0]).as_bytes(), trim(&a[1]).as_bytes())))
 }
 
 /// bpchar's pattern ordering: bytes, whatever the collation.
