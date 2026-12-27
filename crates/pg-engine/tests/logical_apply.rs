@@ -941,7 +941,9 @@ fn a_slots_exported_snapshot_ends_with_the_next_query() {
         let import = format!("SET TRANSACTION SNAPSHOT '{name}'");
         let sum = "SELECT count(*), sum(n) FROM t";
         let want = rows(&mut o, sum);
-        rows(&mut o, "UPDATE t SET n = n + 1; UPDATE t SET n = n + 1; VACUUM t");
+        for sql in ["UPDATE t SET n = n + 1", "UPDATE t SET n = n + 1", "VACUUM t"] {
+            rows(&mut o, sql);
+        }
         let mut i = e.connect(5, "postgres", "postgres", "t").unwrap();
         rows(&mut i, "BEGIN ISOLATION LEVEL REPEATABLE READ");
         rows(&mut i, &import);
