@@ -450,19 +450,9 @@ pub struct SessionState {
     pub cursors: RefCell<HashMap<String, super::cursor::Cursor>>,
     /// Names given to unnamed PL/pgSQL cursors (`<unnamed portal N>`).
     pub portal_seq: Cell<u32>,
-    /// `plpgsql.variable_conflict` as each function body was first run in this session
-    /// (Postgres fixes it when it compiles the function).
-    pub pl_conflicts: RefCell<HashMap<String, crate::sql::binder::VarConflict>>,
-    /// `plpgsql.print_strict_params` as each function body was first run in this session.
-    pub pl_strict_params: RefCell<HashMap<String, bool>>,
-    /// Each PL/pgSQL function's signature as CONTEXT lines show it, formatted at its first
-    /// run in this session (by oid, with a hash of its schema, name, arguments and body).
-    pub pl_signatures: RefCell<HashMap<u32, (u64, String)>>,
-    /// PL/pgSQL functions (database, oid and body) compiled for a call in this session, and
-    /// those (database, schema, name and body) its validator compiled, kept for calls whose
-    /// input collation is the validator's (`plpgsql::compile_for_call`).
-    pub pl_compiled: RefCell<std::collections::HashSet<(u64, u32, String)>>,
-    pub pl_validated: RefCell<std::collections::HashSet<(u64, u32, String, String)>>,
+    /// The PL/pgSQL functions compiled in this session, by its calls and by its validator
+    /// (`plpgsql::func`).
+    pub pl_fns: RefCell<crate::plpgsql::func::Kept>,
     /// PL/pgSQL statements and expressions as first scanned in this session, with standard
     /// literals: what a cached plan's raw parse tree keeps (later settings of
     /// standard_conforming_strings don't change it, and its warnings are given once).
@@ -638,11 +628,7 @@ impl SessionState {
             prepared_list: RefCell::new(Vec::new()),
             txn_ends: Cell::new(0),
             cursors: RefCell::new(HashMap::new()),
-            pl_conflicts: RefCell::new(HashMap::new()),
-            pl_strict_params: RefCell::new(HashMap::new()),
-            pl_signatures: RefCell::new(HashMap::new()),
-            pl_compiled: Default::default(),
-            pl_validated: Default::default(),
+            pl_fns: Default::default(),
             pl_lexed: Default::default(),
             listen_actions: RefCell::new(Vec::new()),
             ever_listened: Cell::new(false),

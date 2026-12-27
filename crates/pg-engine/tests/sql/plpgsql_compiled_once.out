@@ -1,0 +1,446 @@
+> CREATE SCHEMA once_a
+-- CREATE SCHEMA
+
+> CREATE SCHEMA once_b
+-- CREATE SCHEMA
+
+> CREATE TYPE once_a.ty AS ENUM ('x', 'a')
+-- CREATE TYPE
+
+> CREATE TYPE once_b.ty AS ENUM ('x', 'b')
+-- CREATE TYPE
+
+> CREATE FUNCTION once_of(oid) RETURNS text LANGUAGE sql AS $$ SELECT n.nspname::text FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.oid = $1 $$
+-- CREATE FUNCTION
+
+> SET search_path = public, once_a
+-- SET
+
+> CREATE FUNCTION once_f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v ty := 'x'; BEGIN RETURN once_of(pg_typeof(v)); END $$
+-- CREATE FUNCTION
+
+> SET search_path = public, once_b
+-- SET
+
+> SELECT once_f()
+once_f:text
+once_a
+-- SELECT 1
+
+> CREATE FUNCTION once_g() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v ty := 'x'; BEGIN RETURN once_of(pg_typeof(v)); END $$
+-- CREATE FUNCTION
+
+> SELECT once_g(), once_f()
+once_g:text | once_f:text
+once_b | once_a
+-- SELECT 1
+
+> ALTER FUNCTION once_f() COST 7
+-- ALTER FUNCTION
+
+> SELECT once_f()
+once_f:text
+once_b
+-- SELECT 1
+
+> SET search_path = public, once_a
+-- SET
+
+> CREATE FUNCTION once_c(inner_block boolean) RETURNS text LANGUAGE plpgsql AS $$
+> DECLARE c CURSOR (p ty) FOR SELECT once_of(pg_typeof(p)); r text;
+> BEGIN
+>   IF inner_block THEN DECLARE v ty[]; BEGIN v := '{x}'; RETURN once_of(pg_typeof(v[1])); END; END IF;
+>   OPEN c('x'); FETCH c INTO r; CLOSE c; RETURN r;
+> END $$
+-- CREATE FUNCTION
+
+> SET search_path = public, once_b
+-- SET
+
+> SELECT once_c(false), once_c(true)
+once_c:text | once_c:text
+once_a | once_a
+-- SELECT 1
+
+> DO $$ BEGIN SET LOCAL search_path = public, once_a; DECLARE v ty; BEGIN RAISE NOTICE '%', once_of(pg_typeof(v)); END; END $$
+NOTICE 00000: once_b
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE FUNCTION once_v(t text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v once_a.ty := t; BEGIN RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT once_v('x')
+once_v:text
+x
+-- SELECT 1
+
+> ALTER TYPE once_a.ty RENAME TO renamed
+-- ALTER TYPE
+
+> ALTER TYPE once_a.renamed ADD VALUE 'new'
+-- ALTER TYPE
+
+> SELECT once_v('new')
+once_v:text
+new
+-- SELECT 1
+
+> CREATE TABLE once_t (a int)
+-- CREATE TABLE
+
+> CREATE FUNCTION once_r() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r once_t%ROWTYPE; s once_t; c once_t.a%TYPE; BEGIN r.a := 1; s.a := 2; RETURN concat_ws(' ', r, s, pg_typeof(c)); END $$
+-- CREATE FUNCTION
+
+> SELECT once_r()
+once_r:text
+(1) (2) integer
+-- SELECT 1
+
+> ALTER TABLE once_t ADD b text
+-- ALTER TABLE
+
+> ALTER TABLE once_t ALTER a TYPE bigint
+-- ALTER TABLE
+
+> SELECT once_r()
+once_r:text
+(1,) (2,) integer
+-- SELECT 1
+
+> CREATE DOMAIN once_d AS int
+-- CREATE DOMAIN
+
+> CREATE FUNCTION once_dom() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v once_d; BEGIN v := 5; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT once_dom()
+once_dom:int4
+5
+-- SELECT 1
+
+> ALTER DOMAIN once_d ADD CONSTRAINT small CHECK (value < 3)
+-- ALTER DOMAIN
+
+> SELECT once_dom()
+ERROR 23514: value for domain once_d violates check constraint "small"
+CONTEXT: PL/pgSQL function once_dom() line 1 at assignment
+OBJECTS: schema=public datatype=once_d constraint=small
+
+> CREATE FUNCTION once_p(a anyelement) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v a%TYPE := a; BEGIN RETURN pg_typeof(v); END $$
+-- CREATE FUNCTION
+
+> SELECT once_p(1), once_p('x'::text), once_p('{1}'::int[]), once_p(2)
+once_p:text | once_p:text | once_p:text | once_p:text
+integer | text | integer[] | integer
+-- SELECT 1
+
+> SET search_path = public
+-- SET
+
+> INSERT INTO once_t VALUES (9, 'x')
+-- INSERT 0 1
+
+> SET plpgsql.variable_conflict = use_column
+-- SET
+
+> CREATE FUNCTION once_x() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE a bigint := 1; BEGIN RETURN (SELECT a FROM once_t); END $$
+-- CREATE FUNCTION
+
+> SET plpgsql.variable_conflict = use_variable
+-- SET
+
+> SELECT once_x()
+once_x:int8
+9
+-- SELECT 1
+
+> CREATE OR REPLACE FUNCTION once_x() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE a bigint := 1; BEGIN RETURN (SELECT a FROM once_t); END $$
+-- CREATE FUNCTION
+
+> SELECT once_x()
+once_x:int8
+1
+-- SELECT 1
+
+> RESET plpgsql.variable_conflict
+-- RESET
+
+> CREATE FUNCTION once_a.sig(t once_t) RETURNS text LANGUAGE plpgsql AS $$ DECLARE c text; BEGIN GET DIAGNOSTICS c = PG_CONTEXT; RETURN c; END $$
+-- CREATE FUNCTION
+
+> SELECT once_a.sig(NULL)
+sig:text
+PL/pgSQL function once_a.sig(once_t) line 1 at GET DIAGNOSTICS
+-- SELECT 1
+
+> SET search_path = once_a, pg_catalog
+-- SET
+
+> SELECT once_a.sig(NULL)
+sig:text
+PL/pgSQL function once_a.sig(once_t) line 1 at GET DIAGNOSTICS
+-- SELECT 1
+
+> ALTER FUNCTION once_a.sig COST 5
+-- ALTER FUNCTION
+
+> SELECT once_a.sig(NULL)
+sig:text
+PL/pgSQL function sig(public.once_t) line 1 at GET DIAGNOSTICS
+-- SELECT 1
+
+> RESET search_path
+-- RESET
+
+> CREATE FUNCTION once_many() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN SET LOCAL plpgsql.extra_errors = 'too_many_rows'; SELECT g INTO v FROM generate_series(1, 2) g; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT once_many()
+ERROR P0003: query returned more than one row
+HINT: Make sure the query returns a single row, or use LIMIT 1.
+CONTEXT: PL/pgSQL function once_many() line 1 at SQL statement
+
+> SET plpgsql.extra_errors = 'strict_multi_assignment'
+-- SET
+
+> CREATE FUNCTION once_multi() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN SET LOCAL plpgsql.extra_errors = 'none'; SELECT 1, 2 INTO v; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT once_multi()
+once_multi:int4
+1
+-- SELECT 1
+
+> RESET plpgsql.extra_errors
+-- RESET
+
+> BEGIN
+-- BEGIN
+
+> CREATE FUNCTION once_back() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'first'; END $$
+-- CREATE FUNCTION
+
+> SELECT once_back()
+once_back:text
+first
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE FUNCTION once_back() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'second'; END $$
+-- CREATE FUNCTION
+
+> SELECT once_back()
+once_back:text
+second
+-- SELECT 1
+
+> CREATE TABLE once_mail (id int, email text, name text)
+-- CREATE TABLE
+
+> INSERT INTO once_mail VALUES (1, 'email 1', 'name 1')
+-- INSERT 0 1
+
+> CREATE FUNCTION once_mail_of() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r once_mail%ROWTYPE; BEGIN SELECT * INTO r FROM once_mail; RETURN r.email; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION once_mail_plain() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r public.once_mail; BEGIN SELECT * INTO r FROM once_mail; RETURN r.email; END $$
+-- CREATE FUNCTION
+
+> SELECT once_mail_of(), once_mail_plain()
+once_mail_of:text | once_mail_plain:text
+email 1 | email 1
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> CREATE TABLE once_mail_new (id int, name text, email text)
+-- CREATE TABLE
+
+> INSERT INTO once_mail_new VALUES (1, 'name 2', 'email 2')
+-- INSERT 0 1
+
+> ALTER TABLE once_mail RENAME TO once_mail_old
+-- ALTER TABLE
+
+> ALTER TABLE once_mail_new RENAME TO once_mail
+-- ALTER TABLE
+
+> COMMIT
+-- COMMIT
+
+> SELECT once_mail_of(), once_mail_plain()
+once_mail_of:text | once_mail_plain:text
+email 2 | email 2
+-- SELECT 1
+
+> ALTER TABLE once_mail SET SCHEMA once_a
+-- ALTER TABLE
+
+> CREATE TABLE once_mail (email text, name text, id int)
+-- CREATE TABLE
+
+> INSERT INTO once_mail VALUES ('email 3', 'name 3', 1)
+-- INSERT 0 1
+
+> SELECT once_mail_of(), once_mail_plain()
+once_mail_of:text | once_mail_plain:text
+email 3 | email 3
+-- SELECT 1
+
+> ALTER TABLE once_mail DROP name
+-- ALTER TABLE
+
+> SELECT once_mail_of(), once_mail_plain()
+once_mail_of:text | once_mail_plain:text
+email 3 | email 3
+-- SELECT 1
+
+> ALTER TABLE once_mail RENAME TO once_mail_gone
+-- ALTER TABLE
+
+> CREATE FUNCTION once_mail_row() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r once_mail_gone%ROWTYPE; BEGIN RETURN pg_typeof(r); END $$
+-- CREATE FUNCTION
+
+> SELECT once_mail_row()
+once_mail_row:text
+once_mail_gone
+-- SELECT 1
+
+> CREATE TYPE once_a.kind AS ENUM ('a')
+-- CREATE TYPE
+
+> CREATE TYPE once_b.kind AS ENUM ('b')
+-- CREATE TYPE
+
+> SET search_path = once_a, public
+-- SET
+
+> CREATE FUNCTION public.once_kind() RETURNS oid LANGUAGE plpgsql AS $$ DECLARE v kind; BEGIN RETURN pg_typeof(v)::oid; END $$
+-- CREATE FUNCTION
+
+> SET search_path = once_b, public
+-- SET
+
+> SELECT public.once_kind() = 'once_a.kind'::regtype AS a
+a:bool
+t
+-- SELECT 1
+
+> ALTER FUNCTION public.once_kind() COST 7
+-- ALTER FUNCTION
+
+> SELECT public.once_kind() = 'once_b.kind'::regtype AS b
+b:bool
+t
+-- SELECT 1
+
+> SET search_path = once_a, public
+-- SET
+
+> SELECT public.once_kind() = 'once_b.kind'::regtype AS b
+b:bool
+t
+-- SELECT 1
+
+> REVOKE EXECUTE ON FUNCTION public.once_kind() FROM PUBLIC
+-- REVOKE
+
+> SELECT public.once_kind() = 'once_a.kind'::regtype AS a
+a:bool
+t
+-- SELECT 1
+
+> CREATE OR REPLACE FUNCTION public.once_kind() RETURNS oid LANGUAGE plpgsql AS $$ DECLARE v kind; BEGIN RETURN pg_typeof(v)::oid; END $$
+-- CREATE FUNCTION
+
+> ALTER FUNCTION public.once_kind() COST 8
+-- ALTER FUNCTION
+
+> SET search_path = once_b, public
+-- SET
+
+> SELECT public.once_kind() = 'once_b.kind'::regtype AS b
+b:bool
+t
+-- SELECT 1
+
+> CREATE FUNCTION public.once_poly(anyelement) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v kind; BEGIN RETURN (SELECT nspname FROM pg_type t JOIN pg_namespace n ON n.oid = typnamespace WHERE t.oid = pg_typeof(v)::oid); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION public.once_coll(text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v kind; BEGIN RETURN (SELECT nspname FROM pg_type t JOIN pg_namespace n ON n.oid = typnamespace WHERE t.oid = pg_typeof(v)::oid); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION public.once_trg() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v kind; BEGIN NEW.t := (SELECT nspname FROM pg_type t JOIN pg_namespace n ON n.oid = typnamespace WHERE t.oid = pg_typeof(v)::oid); RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE TABLE public.once_one (t text)
+-- CREATE TABLE
+
+> CREATE TABLE public.once_two (t text)
+-- CREATE TABLE
+
+> CREATE TRIGGER trg BEFORE INSERT ON once_one FOR EACH ROW EXECUTE FUNCTION once_trg()
+-- CREATE TRIGGER
+
+> CREATE TRIGGER trg BEFORE INSERT ON once_two FOR EACH ROW EXECUTE FUNCTION once_trg()
+-- CREATE TRIGGER
+
+> SET search_path = once_a, once_b, public
+-- SET
+
+> SELECT once_poly(1), once_poly('x'::text), once_coll('x' COLLATE "C")
+once_poly:text | once_poly:text | once_coll:text
+once_b | once_a | once_a
+-- SELECT 1
+
+> INSERT INTO once_one VALUES (NULL) RETURNING t
+t:text
+once_a
+-- INSERT 0 1
+
+> SET search_path = once_b, public
+-- SET
+
+> SELECT once_poly(1), once_poly('x'::text), once_poly(1.5), once_coll('x' COLLATE "C"), once_coll('x')
+once_poly:text | once_poly:text | once_poly:text | once_coll:text | once_coll:text
+once_b | once_a | once_b | once_a | once_b
+-- SELECT 1
+
+> INSERT INTO once_two VALUES (NULL) RETURNING t
+t:text
+once_b
+-- INSERT 0 1
+
+> INSERT INTO once_one VALUES (NULL) RETURNING t
+t:text
+once_a
+-- INSERT 0 1
+
+> RESET search_path
+-- RESET
+
+> DROP TABLE once_one, once_two, once_mail_old, once_mail_gone
+-- DROP TABLE
+
+> DROP FUNCTION once_mail_of(), once_mail_plain(), once_mail_row(), once_kind(), once_poly(anyelement), once_coll(text), once_trg()
+-- DROP FUNCTION
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP FUNCTION once_f(), once_g(), once_c(boolean), once_v(text), once_r(), once_dom(), once_p(anyelement), once_x(), once_a.sig(once_t), once_many(), once_multi(), once_back(), once_of(oid)
+-- DROP FUNCTION
+
+> DROP TABLE once_t
+-- DROP TABLE
+
+> DROP DOMAIN once_d
+-- DROP DOMAIN
+
+> DROP SCHEMA once_a, once_b CASCADE
+-- DROP SCHEMA
+
