@@ -3795,7 +3795,16 @@ fn ssi_entry(bix: &BoundIndex, k: &[u8], row: &[Value], ctx: &ExecCtx) -> Result
     let ssi = &ctx.sess.db.ssi;
     match super::scan::reads_entries(&bix.index) {
         true => ssi.wrote_entry(me, bix.index.oid, k),
-        false => ssi.wrote_row(me, bix.index.oid, row),
+        false => {
+            let point = match &bix.keys[..] {
+                [key] if bix.index.method == "gist" && matches!(key.ty(), DataType::Point) => match index_values(bix, row, ctx)?.as_deref() {
+                    Some([Value::Geo(g), ..]) if let crate::types::geo::Geo::Point(p) = &**g => Some((p.x, p.y)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            ssi.wrote_row(me, bix.index.oid, row, point)
+        }
     }
 }
 

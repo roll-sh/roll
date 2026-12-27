@@ -83,6 +83,9 @@ struct Sxact {
     /// pages those entries are on by the time another transaction adds one (PredicateLockPageSplit
     /// copies a lock to the new page).
     ranges: HashMap<u32, Ranges>,
+    /// The places it searched in each GiST index of points, whichever pages the search read: an
+    /// insertion may have made the pages above cover its own place by the time another comes there.
+    areas: HashMap<u32, Vec<Area>>,
     /// The index pages its writes went to (relation, page).
     pages: HashSet<(u32, u32)>,
     /// The indexes known by their pages alone (GiST, GIN) it read and wrote, and how many pages
@@ -138,6 +141,38 @@ pub struct Prepared {
     /// The other indexes it added to.
     pub added_to: Vec<u32>,
 }
+
+/// What a search of a GiST index of points asks for: the points in a box (all sides included, at
+/// least those its conditions hold for), and whether the rows without a point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub low: (f64, f64),
+    pub high: (f64, f64),
+    pub nulls: bool,
+}
+
+impl Area {
+    pub const ALL: Area = Area { low: (f64::NEG_INFINITY, f64::NEG_INFINITY), high: (f64::INFINITY, f64::INFINITY), nulls: true };
+
+    /// (A NaN is in every box.)
+    fn holds(&self, point: Option<(f64, f64)>) -> bool {
+        match point {
+            None => self.nulls,
+            Some((x, y)) => !(x < self.low.0 || x > self.high.0 || y < self.low.1 || y > self.high.1),
+        }
+    }
+
+    fn with(&self, o: &Area) -> Area {
+        Area {
+            low: (self.low.0.min(o.low.0), self.low.1.min(o.low.1)),
+            high: (self.high.0.max(o.high.0), self.high.1.max(o.high.1)),
+            nulls: self.nulls || o.nulls,
+        }
+    }
+}
+
+/// The areas a transaction keeps of one index: from there on the last one grows.
+const MAX_AREAS: usize = 64;
 
 /// Entry ranges [lo, hi) read of one index, none overlapping another.
 #[derive(Default)]
@@ -647,7 +682,8 @@ impl Ssi {
 
     /// A scan read these pages of `index` (one whose entries the engine doesn't keep as
     /// keys, GiST): it meets what concurrent transactions wrote there.
-    /// It has `size` pages.
+    /// It has `size` pages. (Not for a scan that has said what it searches for (`read_area`): it
+    /// meets the rows added there, `rows_added`, whichever pages they are on.)
     pub fn read_pages(&self, id: u64, index: u32, pages: &[u32], size: u64) -> Result<()> {
         let mut st = self.st.lock();
         if let Some(m) = st.sx.get_mut(&id) {
@@ -670,9 +706,26 @@ impl Ssi {
         st.conflicts_in(id, |s| s.locked(&(index, None, None)) || s.ranges.get(&index).is_some_and(|r| r.holds(entry)))
     }
 
+    /// `id` searches GiST index `index` for the points of `area`: whoever adds one there from here
+    /// on meets it (`wrote_row`).
+    pub fn read_area(&self, id: u64, index: u32, area: Area) {
+        let mut st = self.st.lock();
+        let Some(m) = st.sx.get_mut(&id) else { return };
+        let areas = m.areas.entry(index).or_default();
+        if areas.iter().any(|a| a.with(&area) == *a) {
+            return;
+        }
+        if areas.len() < MAX_AREAS {
+            areas.push(area);
+        } else if let Some(last) = areas.last_mut() {
+            *last = last.with(&area);
+        }
+    }
+
     /// `wrote_entry` for a row added to an index read by its rows (GiST, GIN, SP-GiST, BRIN, an
-    /// extension's), whose scans find it by their conditions (`rows_added`).
-    pub fn wrote_row(&self, id: u64, index: u32, row: &[Value]) -> Result<()> {
+    /// extension's), whose scans find it by their conditions (`rows_added`). `point`: its place in
+    /// a GiST index of points.
+    pub fn wrote_row(&self, id: u64, index: u32, row: &[Value], point: Option<(f64, f64)>) -> Result<()> {
         let mut st = self.st.lock();
         let Some(m) = st.sx.get_mut(&id) else { return Ok(()) };
         if !m.added_to.contains(&index) {
@@ -684,7 +737,7 @@ impl Ssi {
                 m.added_to.insert(index);
             }
         }
-        st.conflicts_in(id, |s| s.locked(&(index, None, None)))
+        st.conflicts_in(id, |s| s.locked(&(index, None, None)) || s.areas.get(&index).is_some_and(|a| a.iter().any(|a| a.holds(point))))
     }
 
     /// The rows other tracked transactions added to `index`, for a scan of it to check its
@@ -895,9 +948,10 @@ impl Ssi {
     pub fn prepared_state(&self, id: u64) -> Option<Prepared> {
         let st = self.st.lock();
         let m = st.get(id)?;
-        let mut locks: Vec<Target> = m.locks.iter().filter(|l| !m.read_sizes.contains_key(&l.0)).copied().collect();
+        let by_pages = |index: &u32| m.read_sizes.contains_key(index) || m.areas.contains_key(index);
+        let mut locks: Vec<Target> = m.locks.iter().filter(|l| !by_pages(&l.0)).copied().collect();
         // (An index known by its pages is laid out from its rows again: all of it.)
-        locks.extend(m.whole.iter().chain(m.read_sizes.keys()).map(|r| (*r, None, None)));
+        locks.extend(m.whole.iter().chain(m.read_sizes.keys()).chain(m.areas.keys()).map(|r| (*r, None, None)));
         let sorted = |mut v: Vec<_>| {
             v.sort();
             v
@@ -994,12 +1048,12 @@ mod tests {
         let ssi = Ssi::default();
         assert!(ssi.register(1, 1, false, false, || Ok(10)).unwrap());
         for i in 0..MAX_ROWS as i32 {
-            ssi.wrote_row(1, 5, &[Value::Int4(i)]).unwrap();
+            ssi.wrote_row(1, 5, &[Value::Int4(i)], None).unwrap();
         }
         assert_eq!(ssi.rows_added(2, 5).len(), MAX_ROWS);
-        ssi.wrote_row(1, 5, &[Value::Int4(-1)]).unwrap();
-        ssi.wrote_row(1, 5, &[Value::Int4(-2)]).unwrap();
-        ssi.wrote_row(1, 6, &[Value::Int4(0)]).unwrap();
+        ssi.wrote_row(1, 5, &[Value::Int4(-1)], None).unwrap();
+        ssi.wrote_row(1, 5, &[Value::Int4(-2)], None).unwrap();
+        ssi.wrote_row(1, 6, &[Value::Int4(0)], None).unwrap();
         let met = ssi.rows_added(2, 5);
         assert!(met.len() == 1 && met[0].0 == 1 && met[0].1.is_none());
         assert_eq!(ssi.rows_added(2, 6).len(), 1);

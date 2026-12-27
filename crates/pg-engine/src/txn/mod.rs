@@ -1739,7 +1739,8 @@ impl TxnState {
     /// PredicateLockRelation / PredicateLockTID: record an SIRead lock on a relation, or on
     /// one tuple of it, coarsening as Postgres does: a covered lock isn't taken, more than
     /// max_pred_locks_per_page (2) tuple locks on a page become a page lock, more than
-    /// max_pred_locks_per_relation (-2: 64 / 2) page or tuple locks a relation lock.
+    /// MaxPredicateChildLocks (max_pred_locks_per_relation -2: 64 / 2 - 1) page or tuple locks a
+    /// relation lock.
     pub fn predicate_lock(&mut self, rel: u32, tid: Option<(u32, u16)>) {
         let locks = &mut self.si_locks;
         if locks.iter().any(|l| l.0 == rel && l.1.is_none()) {
@@ -1785,7 +1786,7 @@ impl TxnState {
     }
 
     fn coarsen_relation(locks: &mut Vec<(u32, Option<u32>, Option<u16>)>, rel: u32) {
-        if locks.iter().filter(|l| l.0 == rel).count() > 32 {
+        if locks.iter().filter(|l| l.0 == rel).count() > 31 {
             locks.retain(|l| l.0 != rel);
             locks.push((rel, None, None));
         }
