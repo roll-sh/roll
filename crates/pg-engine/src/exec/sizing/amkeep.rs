@@ -59,11 +59,26 @@ pub(super) fn fastupdate(bix: &BoundIndex) -> bool {
 /// with it, if the tuple there is still that row's and its writer's. (A version that went in frozen names
 /// nobody.) A row without (one an engine before 2026-12-24 altered) is found by its writer.
 pub(super) fn written_at(heap: &Heap, k: &[u8], val: &[u8], v: &Vis) -> Option<Tid> {
-    let xmin = crate::exec::scan::row_xmin(val).ok()?;
-    let its = |x: u64| x == xmin || x < crate::txn::xids::FIRST_NORMAL_XID;
-    match crate::exec::scan::stored_tid(val) {
-        Some(tid) => (heap.tuple(tid).is_some_and(|t| its(t.xmin)) && heap.key_at(tid) == Some(k)).then_some(tid),
-        None => heap.locate_seen(k, v, &its),
+    Writer::of(val)?.at(heap, k, v)
+}
+
+/// What `written_at` takes of a stored row: its writer, and the TID stored with it.
+#[derive(Clone, Copy)]
+pub(super) struct Writer(u64, Option<Tid>);
+
+impl Writer {
+    pub(super) fn of(val: &[u8]) -> Option<Writer> {
+        Some(Writer(crate::exec::scan::row_xmin(val).ok()?, crate::exec::scan::stored_tid(val)))
+    }
+
+    /// `written_at` of the row of key `k`.
+    pub(super) fn at(self, heap: &Heap, k: &[u8], v: &Vis) -> Option<Tid> {
+        let Writer(xmin, tid) = self;
+        let its = |x: u64| x == xmin || x < crate::txn::xids::FIRST_NORMAL_XID;
+        match tid {
+            Some(tid) => (heap.tuple(tid).is_some_and(|t| its(t.xmin)) && heap.key_at(tid) == Some(k)).then_some(tid),
+            None => heap.locate_seen(k, v, &its),
+        }
     }
 }
 
@@ -78,7 +93,7 @@ fn entries_of(t: &Table, bix: &BoundIndex, rows: Vec<(&Vec<u8>, &bytes::Bytes)>,
         .iter()
         .map(|(k, val)| Some(((*k).clone(), crate::exec::search::spliced(&ctx.sess.db, k, (*val).clone())?)))
         .collect::<Option<Vec<_>>>()?;
-    let made = derive::values_of(t, bix, &read, ctx, |vals| gist_entry_key(bix, vals.first()).ok()?.map(|k| sum(&k))).ok()??;
+    let made = derive::values_of(t, bix, &read, ctx, |_, vals| gist_entry_key(bix, vals.first()).ok()?.map(|k| sum(&k))).ok()??;
     Some(rows.into_iter().zip(made).map(|((k, v), m)| ((k.clone(), v.clone()), m)).collect())
 }
 
@@ -188,9 +203,11 @@ pub(super) fn gin_sizes(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
     let mut g = crate::exec::search::held(&st, ctx)?;
     let pin = registered(t, index, &st, ctx)?;
     let start = index_prefix(t.oid, 0);
-    let made = db.store.scan(&start, &prefix_end(&start), pin.ts).collect::<Result<Vec<_>>>().and_then(|raw| Ok((raw.len(), gin_model_of(t, bix, raw, ctx)?)));
+    let mut rows = 0;
+    let raw = db.store.scan(&start, &prefix_end(&start), pin.ts).inspect(|_| rows += 1);
+    let made = gin_model_of(t, bix, raw, ctx);
     match made {
-        Ok((rows, mut model)) => {
+        Ok(mut model) => {
             if let Some(m) = &mut model {
                 m.forget_entries();
             }
@@ -239,7 +256,7 @@ impl GinKept {
             read.push((k.clone(), val));
         }
         let (ty, opclass) = (bix.keys[0].ty(), bix.index.columns.first().map_or(0, |c| c.opclass));
-        let of = |vals: Vec<Value>| vals.first().and_then(|val| gin_keys(val, &ty, opclass));
+        let of = |_, vals: Vec<Value>| vals.first().and_then(|val| gin_keys(val, &ty, opclass));
         let Some(keys) = derive::values_of(t, bix, &read, ctx, of)? else {
             self.model = None;
             return Ok(true);
@@ -247,9 +264,9 @@ impl GinKept {
         for ((code, ..), keys) in rows.into_iter().zip(keys) {
             if let Some(keys) = keys {
                 model.insert_pending(keys, code);
+                model.forget_entries();
             }
         }
-        model.forget_entries();
         Ok(true)
     }
 }
@@ -393,8 +410,7 @@ fn with_gist<R>(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &
     let mut g = crate::exec::search::held(&st, ctx)?;
     let pin = registered(t, index, &st, ctx)?;
     let start = index_prefix(t.oid, 0);
-    let made = db.store.scan(&start, &prefix_end(&start), pin.ts).collect::<Result<Vec<_>>>();
-    match made.and_then(|raw| gist_model_from(t, bix, indexes, |_| Ok(raw), ctx)) {
+    match gist_model_from(t, bix, indexes, |_| db.store.scan(&start, &prefix_end(&start), pin.ts), ctx) {
         Ok((model, Follows { history, ops, tids, sums, exact })) => {
             let model = gist_model(model);
             let fresh = match model.as_ref() {

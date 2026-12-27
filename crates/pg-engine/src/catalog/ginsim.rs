@@ -4,6 +4,7 @@
 //! fast-update pending list rows inserted later go to (ginHeapTupleFastInsert).
 
 use super::heapsim::{BLCKSZ, maxalign};
+use crate::error::Result;
 
 const PAGE_HEADER: usize = 24;
 /// GinPageOpaqueData.
@@ -11,6 +12,9 @@ const OPAQUE: usize = 8;
 const ITEM_ID: usize = 4;
 /// GinMaxItemSize.
 const MAX_ITEM_SIZE: usize = 2712;
+/// The memory one index's model may take, its keys and their TIDs as they are read included. Past it
+/// the index has none, and its size is an estimate.
+pub const MODEL_BYTES: usize = 256 << 20;
 /// GinDataPageMaxDataSize.
 const DATA_PAGE_MAX: usize = BLCKSZ - PAGE_HEADER - 8 - OPAQUE;
 /// GinListPageSize and GIN_PAGE_FREESIZE.
@@ -31,11 +35,48 @@ fn shortalign(n: usize) -> usize {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GinKey {
     pub category: u8,
-    pub sort: Vec<u8>,
-    pub datum: usize,
+    sort: Vec<u8>,
+    datum: usize,
 }
 
+/// The bytes of a key a model keeps: of a longer one the first of them, and a hash of all in the
+/// others' place (keys alike so far may come in another order than theirs).
+const SORT_MAX: usize = 256;
+
 impl GinKey {
+    /// A key that is `sort` to its operator class, `datum` bytes long in a tuple. (No key a tuple
+    /// can't hold: GinFormTuple refuses it, and pages it doesn't fit on would split without end.)
+    pub fn new(mut sort: Vec<u8>, datum: usize) -> GinKey {
+        if sort.len() > SORT_MAX {
+            use std::hash::Hasher;
+            let mut h = std::hash::DefaultHasher::new();
+            h.write(&sort);
+            let a = h.finish();
+            h.write(&sort);
+            let b = h.finish();
+            sort.truncate(SORT_MAX - 16);
+            sort.extend_from_slice(&a.to_be_bytes());
+            sort.extend_from_slice(&b.to_be_bytes());
+            sort.shrink_to_fit();
+        }
+        GinKey { category: 0, sort, datum: datum.min(MAX_ITEM_SIZE - 8) }
+    }
+
+    /// The bytes of its value in a tuple.
+    pub fn datum(&self) -> usize {
+        self.datum
+    }
+
+    /// The entry of a null category (GinNullCategory).
+    pub fn null(category: u8) -> GinKey {
+        GinKey { category, sort: Vec::new(), datum: 0 }
+    }
+
+    /// The memory of one in a list.
+    pub fn held(&self) -> usize {
+        std::mem::size_of::<GinKey>() + self.sort.capacity() + 8
+    }
+
     /// index_form_tuple's size for the key alone.
     fn base(&self) -> usize {
         if self.category == 0 {
@@ -205,16 +246,16 @@ fn posting_tree_pages(items: &[u64]) -> u32 {
     pages
 }
 
-/// A leaf entry's TIDs: inline in its tuple, or in a posting tree of so many pages.
-#[derive(Clone)]
+/// A leaf entry's TIDs: inline in its tuple, or in a posting tree of so many pages (as `settle`
+/// counted them last).
 enum Post {
     List(Vec<u64>),
-    Tree(Vec<u64>, u32),
+    /// (And whether some went in since.)
+    Tree(Vec<u64>, u32, bool),
 }
 
 /// An entry tree item: its key and size on its page; a leaf's TIDs, an internal one's
 /// child page.
-#[derive(Clone)]
 struct Item {
     key: GinKey,
     size: usize,
@@ -253,6 +294,8 @@ pub struct GinIndex {
     pending: Vec<(Vec<GinKey>, u64)>,
     /// The metapage's counts (`GinStats`) as last recorded (`record_stats`).
     meta: GinStats,
+    /// The memory it holds.
+    bytes: usize,
 }
 
 impl Default for GinIndex {
@@ -276,18 +319,20 @@ impl GinIndex {
             tail_free: None,
             pending: Vec::new(),
             meta: GinStats::default(),
+            bytes: 0,
         }
     }
 
     /// The build's or a VACUUM's count of the pages into the metapage (ginUpdateStats): the
     /// file's pages, the entry tree's pages and leaf tuples, the posting trees' pages.
     pub fn record_stats(&mut self) {
+        self.settle();
         let mut data_pages = 0;
         let mut entries = 0u64;
         for n in self.nodes.iter().filter(|n| n.leaf) {
             entries += n.items.len() as u64;
             for it in &n.items {
-                if let Some(Post::Tree(_, pages)) = &it.post {
+                if let Some(Post::Tree(_, pages, _)) = &it.post {
                     data_pages += *pages;
                 }
             }
@@ -342,7 +387,31 @@ impl GinIndex {
         !self.pending.is_empty()
     }
 
-    /// The main fork's size in pages.
+    /// The memory it holds (bytes).
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The posting trees' pages as their TIDs are now: they are counted here, once for all that
+    /// went in since, before the file's pages are read or some are freed. (After each TID, a
+    /// table's time for a key every row has grew with the square of its rows.)
+    pub fn settle(&mut self) {
+        let mut grown = 0;
+        for it in self.nodes.iter_mut().filter(|n| n.leaf).flat_map(|n| &mut n.items) {
+            if let Some(Post::Tree(list, pages, new @ true)) = &mut it.post {
+                if !list.is_sorted() {
+                    list.sort_unstable();
+                }
+                list.dedup();
+                let now = posting_tree_pages(list).max(*pages);
+                grown += now - *pages;
+                (*pages, *new) = (now, false);
+            }
+        }
+        self.alloc_n(grown);
+    }
+
+    /// The main fork's size in pages (`settle` first).
     pub fn nblocks(&self) -> u64 {
         self.pages as u64
     }
@@ -391,7 +460,7 @@ impl GinIndex {
             size: key.tuple(0),
             key,
             child: 0,
-            post: Some(Post::Tree(items, pages)),
+            post: Some(Post::Tree(items, pages, false)),
         }
     }
 
@@ -416,30 +485,25 @@ impl GinIndex {
             .items
             .get(pos)
             .is_some_and(|it| it.key == key);
+        self.bytes += tids.len() * 8;
         if found {
-            let old = self.nodes[cur].items[pos].clone();
-            let item = match old.post {
-                Some(Post::List(mut list)) => {
+            let list = match &mut self.nodes[cur].items[pos].post {
+                Some(Post::List(list)) => list,
+                Some(Post::Tree(list, _, new)) => {
                     list.extend(tids);
-                    list.sort_unstable();
-                    list.dedup();
-                    self.leaf_item(key, list)
+                    *new = true;
+                    return;
                 }
-                Some(Post::Tree(mut list, pages)) => {
-                    list.extend(tids);
-                    list.sort_unstable();
-                    list.dedup();
-                    let now = posting_tree_pages(&list).max(pages);
-                    self.alloc_n(now - pages);
-                    Item {
-                        post: Some(Post::Tree(list, now)),
-                        ..old
-                    }
-                }
-                None => old,
+                None => return,
             };
+            let mut list = std::mem::take(list);
+            list.extend(tids);
+            list.sort_unstable();
+            list.dedup();
+            let item = self.leaf_item(key, list);
             self.place(cur, path, pos, item, true);
         } else {
+            self.bytes += std::mem::size_of::<Item>() + key.held();
             let item = self.leaf_item(key, tids);
             self.place(cur, path, pos, item, false);
         }
@@ -489,6 +553,7 @@ impl GinIndex {
         let leaf = self.nodes[page].leaf;
         let down = |it: &Item| it.key.interior();
         let lkey = left.last().unwrap().key.clone();
+        self.bytes += std::mem::size_of::<Node>() + 2 * (std::mem::size_of::<Item>() + lkey.held());
         let lsz = down(left.last().unwrap());
         match path.pop() {
             None => {
@@ -563,21 +628,24 @@ impl GinIndex {
                 self.tail_free = Some(LIST_PAGE_SIZE - used);
             }
         }
+        self.bytes += keys.iter().map(GinKey::held).sum::<usize>() + 32;
         self.pending.push((keys, tid));
     }
 
     /// Its keys go, the entry tree's and the pending list's: what stays says its pages and
     /// statistics, and takes further rows on the pending list.
     pub fn forget_entries(&mut self) {
+        self.settle();
         (self.nodes, self.root) = (Vec::new(), 0);
         self.pending = Vec::new();
+        self.bytes = 0;
     }
 
     /// ginInsertCleanup (as VACUUM runs it): the pending rows' entries go into the tree, a
-    /// key at a time in order; the pending pages are freed for reuse.
-    pub fn cleanup(&mut self) {
+    /// key at a time in order; the pending pages are freed for reuse. (`check`: whether to go on.)
+    pub fn cleanup(&mut self, check: &dyn Fn() -> Result<()>) -> Result<()> {
         if self.pending.is_empty() {
-            return;
+            return Ok(());
         }
         let mut acc: std::collections::BTreeMap<GinKey, Vec<u64>> = Default::default();
         for (keys, tid) in std::mem::take(&mut self.pending) {
@@ -585,13 +653,18 @@ impl GinIndex {
                 acc.entry(k).or_default().push(tid);
             }
         }
-        for (k, mut tids) in acc {
+        for (i, (k, mut tids)) in acc.into_iter().enumerate() {
+            if i.is_multiple_of(256) {
+                check()?;
+            }
             tids.sort_unstable();
             self.insert(k, tids);
         }
+        self.settle();
         self.free += self.pending_pages;
         self.pending_pages = 0;
         self.tail_free = None;
+        Ok(())
     }
 }
 
@@ -605,6 +678,7 @@ pub fn index_pages(built: &[(GinKey, Vec<u64>)], pending: &[Vec<GinKey>]) -> u64
     for (i, keys) in pending.iter().enumerate() {
         g.insert_pending(keys.clone(), i as u64);
     }
+    g.settle();
     g.nblocks()
 }
 
@@ -616,5 +690,32 @@ mod tests {
     fn posting_list_sizes() {
         let items: Vec<u64> = (1..=10).map(|i| tid_code(0, i)).collect();
         assert_eq!(compress(&items, MAX_ITEM_SIZE), (18, 10));
+    }
+
+    /// Rows that go straight into the tree one after another, a key common to all of them among
+    /// theirs: the pages the trees have when they are counted after some rows and when only at the
+    /// end, in a time that grows with the rows (each row's TID had the whole posting tree counted
+    /// again: minutes here, and nothing ended it).
+    #[test]
+    fn a_common_keys_tree_is_counted_once() {
+        let key = |i: u64| GinKey::new(i.to_be_bytes().to_vec(), 8);
+        let fill = |every: usize| {
+            let mut g = GinIndex::new();
+            for i in 0..150_000u64 {
+                let t = tid_code((i / 120) as u32, (i % 120) as u16 + 1);
+                g.insert(key(0), vec![t]);
+                g.insert(key(1 + i % 7), vec![t]);
+                if (i as usize + 1).is_multiple_of(every) {
+                    g.settle();
+                }
+            }
+            g.record_stats();
+            (g.nblocks(), g.stats())
+        };
+        let start = std::time::Instant::now();
+        let once = fill(usize::MAX);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        assert_eq!(once, fill(9_973));
+        assert!(once.0 > 20 && once.1.entries == 8, "{once:?}");
     }
 }

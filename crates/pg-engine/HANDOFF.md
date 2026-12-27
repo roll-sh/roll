@@ -50136,3 +50136,18 @@ Tests app_concurrency::an_imported_snapshot_sees_its_rows (also `against_referen
   On ab69b818f5, where such a call ran once a statement, 213 finds in 1,322 functions; with a365-43b none in 5,249 but errors of another code or order (area `types`). `RANDOM_QUERIES_FN=1` runs every query that way.
 - Area `selfjoins`: self-joins on a key in LATERAL sub-selects (rv-a368-4's latgen.py), a two-column key joined on one column only, and a merged copy that brings a sub-select. On 2ffc12b6ab, before a368-25 to -28, 253 finds in 45 seconds. In the full suite's list.
 - The suite's bar for a shard counts what was asked of both servers: since cand/a368-22 it took the queries without a row, which run.py leaves out, for not compared, and said "did not run".
+
+## An index's page model has a limit (agent 371, cand/a371-26, 2026-12-27)
+
+One `CREATE INDEX .. USING gin (v)` over text[] could take all of the server's memory: 400 MB at 200 rows of 20 kB, 2.1 GB at 400, 68 GB (and going on) at 20,000, and neither a timeout nor a shutdown ended it.
+- The model took a long element at its full size, where index_form_tuple compresses it: no page held one, every insertion split every level, and the tree got as deep as it had keys. `GinKey::new` gives a key the size it has
+  in a tuple, never more than GinFormTuple lets in, and keeps 256 bytes of it at most (the first ones and a hash of all).
+- **A limit whatever the values are**: `ginsim::MODEL_BYTES`, 256 MB an index, its keys and TIDs as they are read included (counted by hand: a build past it peaked at 550 MB). Past it the index has no model: CREATE INDEX goes on, its size is an estimate, plans too. The build's
+  measure (`am_measure`, a table too big to model) stops there and takes the rest to be like what it measured.
+- The GIN, GiST and hash models read the rows a batch at a time (`next_batch`); they held every row of the table, and the hash model every value decompressed. `estimated_heap` too.
+- GiST's entries are of a fixed size and as many as the table has versions (`MAX_VERSIONS`), SP-GiST has no page model, BRIN keeps two values a column: its long values are compressed as brin_form_tuple does, and a summary never
+  counts for more than a page holds (the page count went below zero).
+- **One key in every row, `fastupdate = off`**: each row's TID had the key's whole posting tree counted again. A SELECT over 40,000 rows planned 8 s, nothing ended it. `GinIndex::settle` counts the trees once, when the pages are read.
+- The loops look for a cancel, a timeout and a shutdown.
+OPEN: a hash index stores whole values as its entries' keys, and their store takes about four times that in memory: 1.6 GB for 20,000 rows of 20 kB (18.6 stores a hash code). `StoredEntries` holds all entries of an expression index.
+Golden a371_gin_long_keys; memory_load::{index_models_keep_to_their_limit, an_index_builds_model_ends_at_a_cancel}, ginsim's unit test.

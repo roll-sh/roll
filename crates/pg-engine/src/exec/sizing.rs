@@ -5428,23 +5428,25 @@ pub fn indexes_emptied(t: &Table, ctx: &ExecCtx) {
     }
 }
 
+/// The bytes a text takes in an index tuple of its own: index_form_tuple compresses one over
+/// TOAST_INDEX_TARGET.
+fn text_datum(b: &[u8]) -> usize {
+    match b.len() {
+        n @ 0..=126 => 1 + n,
+        n @ 127..=510 => 4 + n,
+        n => crate::catalog::pglz::compressed_len(b).map_or(4 + n, |c| 8 + c),
+    }
+}
+
 /// A GIN index's entries for one value (ginExtractEntries) under its operator class: None
 /// for one this model doesn't know.
 pub(crate) fn gin_keys(v: &Value, ty: &DataType, opclass: u32) -> Option<Vec<crate::catalog::ginsim::GinKey>> {
     use crate::catalog::ginsim::GinKey;
     let text_key = |b: Vec<u8>| {
-        let n = b.len();
-        GinKey {
-            category: 0,
-            datum: if n <= 126 { 1 + n } else { 4 + n },
-            sort: b,
-        }
+        let datum = text_datum(&b);
+        GinKey::new(b, datum)
     };
-    let null = |c: u8| GinKey {
-        category: c,
-        sort: Vec::new(),
-        datum: 0,
-    };
+    let null = GinKey::null;
     if v.is_null() {
         // GIN_CAT_NULL_ITEM.
         return Some(vec![null(3)]);
@@ -5550,7 +5552,7 @@ pub(crate) fn gin_keys(v: &Value, ty: &DataType, opclass: u32) -> Option<Vec<cra
             walk(j, 0, &mut hashes);
             hashes
                 .into_iter()
-                .map(|h| GinKey { category: 0, sort: ((h as i32 as u32) ^ (1 << 31)).to_be_bytes().to_vec(), datum: 4 })
+                .map(|h| GinKey::new(((h as i32 as u32) ^ (1 << 31)).to_be_bytes().to_vec(), 4))
                 .collect()
         }
         (Value::Array(a), 0 | 10064) => {
@@ -5566,19 +5568,12 @@ pub(crate) fn gin_keys(v: &Value, ty: &DataType, opclass: u32) -> Option<Vec<cra
                     Value::Int4(_) | Value::Oid(_) | Value::Date(_) | Value::Float4(_) => 4,
                     Value::Int8(_) | Value::Float8(_) | Value::Timestamp(_) | Value::Timestamptz(_) => 8,
                     Value::Bool(_) | Value::Char(_) => 1,
-                    Value::Text(s) => {
-                        let n = s.len();
-                        if n <= 126 { 1 + n } else { 4 + n }
-                    }
+                    Value::Text(s) => text_datum(s.as_bytes()),
                     _ => return None,
                 };
                 let mut sort = Vec::new();
                 encode_value(&mut sort, e, false);
-                out.push(GinKey {
-                    category: 0,
-                    sort,
-                    datum,
-                });
+                out.push(GinKey::new(sort, datum));
             }
             if has_null {
                 // GIN_CAT_NULL_KEY.
@@ -5679,44 +5674,35 @@ fn gin_model(
     }
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
-    let raw: Vec<(Vec<u8>, bytes::Bytes)> =
-        ctx.txn.borrow().scan(&start, &end).collect::<Result<_>>()?;
+    let raw = ctx.txn.borrow().scan(&start, &end);
     gin_model_of(t, bix, raw, ctx)
 }
 
-/// `gin_model` of the rows `raw` (data key, stored row).
+/// The next of `raw`'s rows into `batch`: a thousand, or a MB of them. False: no more.
+fn next_batch(raw: &mut impl Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>, batch: &mut Vec<(Vec<u8>, bytes::Bytes)>) -> Result<bool> {
+    batch.clear();
+    let mut bytes = 0;
+    while batch.len() < 1024 && bytes < 1 << 20 {
+        let Some(r) = raw.next() else { break };
+        let r = r?;
+        bytes += r.0.len() + r.1.len();
+        batch.push(r);
+    }
+    Ok(!batch.is_empty())
+}
+
+/// `gin_model` of the rows `raw` (data key, stored row), read a batch at a time. None too where it
+/// would take more memory than one may (`ginsim::MODEL_BYTES`).
 fn gin_model_of(
     t: &Arc<Table>,
     bix: &BoundIndex,
-    raw: Vec<(Vec<u8>, bytes::Bytes)>,
+    mut raw: impl Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>,
     ctx: &ExecCtx,
 ) -> Result<Option<crate::catalog::ginsim::GinIndex>> {
-    use crate::catalog::ginsim::{GinKey, tid_code};
+    use crate::catalog::ginsim::{GinIndex, GinKey, MODEL_BYTES, tid_code};
     let fastupdate = amkeep::fastupdate(bix);
     let opclass = bix.index.columns.first().map_or(0, |c| c.opclass);
     let ty = bix.keys[0].ty();
-    let of = |vals: Vec<Value>| vals.first().and_then(|val| gin_keys(val, &ty, opclass));
-    let Some(made) = super::derive::values_of(t, bix, &raw, ctx, of)? else { return Ok(None) };
-    // Each row's keys and TID, in heap order.
-    let mut rows: Vec<((u32, u16), Vec<u8>, Vec<GinKey>)> = Vec::new();
-    {
-        let xids = ctx.sess.db.xids();
-        let v = Vis::new(xids).with_multis(&ctx.sess.db.multis);
-        let rf = ctx.sess.db.relfiles.of(t.oid).read();
-        let Some(heap) = rf.heaps.get(&t.oid) else {
-            return Ok(None);
-        };
-        for ((k, _), keys) in raw.iter().zip(made) {
-            let Some(keys) = keys else {
-                continue;
-            };
-            let Some(tid) = heap.locate(k, &v) else {
-                continue;
-            };
-            rows.push((tid, k.clone(), keys));
-        }
-    }
-    rows.sort_by_key(|r| r.0);
     // The rows the build read, then those each VACUUM since found (its pending list
     // cleanup moved them into the tree).
     let history = ctx
@@ -5729,32 +5715,66 @@ fn gin_model_of(
         .cloned()
         .unwrap_or_default();
     let stage = |k: &Vec<u8>| history.iter().position(|s| s.contains(k)).unwrap_or(history.len());
-    let mut g = crate::catalog::ginsim::GinIndex::new();
     let mut entries: std::collections::BTreeMap<GinKey, Vec<u64>> = Default::default();
     let mut later: Vec<Vec<(u64, Vec<GinKey>)>> = vec![Vec::new(); history.len().max(1)];
-    for (tid, k, keys) in rows {
-        ctx.check()?;
-        let code = tid_code(tid.0, tid.1);
-        match stage(&k) {
-            // (No record of the build: every row counts as built.)
-            0 => {
-                for key in keys {
-                    entries.entry(key).or_default().push(code);
+    let mut held = 0;
+    let mut batch = Vec::new();
+    while next_batch(&mut raw, &mut batch)? {
+        let tids: Vec<Option<(u32, u16)>> = {
+            let xids = ctx.sess.db.xids();
+            let v = Vis::new(xids).with_multis(&ctx.sess.db.multis);
+            let rf = ctx.sess.db.relfiles.of(t.oid).read();
+            let Some(heap) = rf.heaps.get(&t.oid) else {
+                return Ok(None);
+            };
+            batch.iter().map(|(k, _)| heap.locate(k, &v)).collect()
+        };
+        let take = |i: usize, vals: Vec<Value>| {
+            let keys = gin_keys(vals.first()?, &ty, opclass)?;
+            let Some(tid) = tids[i] else { return Some(()) };
+            let code = tid_code(tid.0, tid.1);
+            match stage(&batch[i].0) {
+                // (No record of the build: every row counts as built.)
+                0 => {
+                    for key in keys {
+                        held += 12;
+                        entries
+                            .entry(key)
+                            .or_insert_with_key(|k| {
+                                held += k.held() + 40;
+                                Vec::new()
+                            })
+                            .push(code);
+                    }
+                }
+                n => {
+                    held += keys.iter().map(GinKey::held).sum::<usize>() + 32;
+                    later[n - 1].push((code, keys));
                 }
             }
-            i => later[i - 1].push((code, keys)),
+            (held <= MODEL_BYTES).then_some(())
+        };
+        if super::derive::values_of(t, bix, &batch, ctx, take)?.is_none() {
+            return Ok(None);
         }
     }
-    // The build: keys in order.
-    for (key, tids) in entries {
+    // The build: keys in order, each with its rows in the heap's.
+    let mut g = GinIndex::new();
+    for (i, (key, mut tids)) in entries.into_iter().enumerate() {
+        if i.is_multiple_of(256) {
+            ctx.check_now()?;
+        }
+        tids.sort_unstable();
         g.insert(key, tids);
     }
     g.record_stats();
-    // Rows written after it: through the pending list (cleaned up by the VACUUMs that
-    // saw them), or straight into the tree.
+    // Rows written after it, in the heap's order: through the pending list (cleaned up by the
+    // VACUUMs that saw them), or straight into the tree.
     let n = later.len();
-    for (i, batch) in later.into_iter().enumerate() {
+    for (i, mut batch) in later.into_iter().enumerate() {
+        batch.sort_by_key(|r| r.0);
         for (code, keys) in batch {
+            ctx.check_now()?;
             if fastupdate {
                 g.insert_pending(keys, code);
             } else {
@@ -5764,10 +5784,11 @@ fn gin_model_of(
             }
         }
         if i + 1 < n && !history.is_empty() {
-            g.cleanup();
+            g.cleanup(&|| ctx.check_now())?;
             g.record_stats();
         }
     }
+    g.settle();
     Ok(Some(g))
 }
 
@@ -6027,7 +6048,7 @@ fn gist_model(
 ) -> Result<Option<(crate::catalog::gistsim::Gist, Vec<Vec<u8>>)>> {
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
-    let raw = |ctx: &ExecCtx| ctx.txn.borrow().scan(&start, &end).collect::<Result<_>>();
+    let raw = |ctx: &ExecCtx| ctx.txn.borrow().scan(&start, &end);
     Ok(gist_model_from(t, bix, indexes, raw, ctx)?.0)
 }
 
@@ -6067,11 +6088,11 @@ fn gist_can_be_modelled(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex]
 }
 
 /// `gist_model` of the rows `raw` gives (data key, stored row), asked for when it can be made.
-fn gist_model_from(
+fn gist_model_from<I: Iterator<Item = Result<(Vec<u8>, bytes::Bytes)>>>(
     t: &Arc<Table>,
     bix: &BoundIndex,
     indexes: &[BoundIndex],
-    raw: impl FnOnce(&ExecCtx) -> Result<Vec<(Vec<u8>, bytes::Bytes)>>,
+    raw: impl FnOnce(&ExecCtx) -> I,
     ctx: &ExecCtx,
 ) -> Result<(Option<(crate::catalog::gistsim::Gist, Vec<Vec<u8>>)>, Follows)> {
     use crate::catalog::gistsim::{GBox, Key, RKey, sorted_build_rows};
@@ -6088,8 +6109,7 @@ fn gist_model_from(
             Some(_) => None,
         }
     };
-    let raw = raw(ctx)?;
-    let of = |vals: Vec<Value>| -> Option<Option<Key>> {
+    let of = |_, vals: Vec<Value>| -> Option<Option<Key>> {
         Some(match vals.first() {
             Some(Value::Geo(g)) if range.is_none() => match &**g {
                 Geo::Point(p) => Some(Key::Box(GBox::point(p.x, p.y))),
@@ -6114,11 +6134,23 @@ fn gist_model_from(
             Some(_) => return None,
         })
     };
-    let Some(made) = super::derive::values_of(t, bix, &raw, ctx, of)? else {
-        // (A value without a key: none, and that is kept too.)
-        let history = ctx.sess.db.relfiles.of(t.oid).read().gist_logs.get(&bix.index.oid).map_or(0, |l| l.number());
-        return Ok((None, Follows { history, exact: true, ..Default::default() }));
-    };
+    // (Each row's data key, its writer, and its entry's key where it has one: the rows themselves,
+    // whatever their size, aren't held.)
+    let mut read: Vec<(Vec<u8>, Option<amkeep::Writer>, Option<Key>)> = Vec::new();
+    let (mut raw, mut batch) = (raw(ctx), Vec::new());
+    while next_batch(&mut raw, &mut batch)? {
+        let Some(made) = super::derive::values_of(t, bix, &batch, ctx, of)? else {
+            // (A value without a key: none, and that is kept too.)
+            let history = ctx.sess.db.relfiles.of(t.oid).read().gist_logs.get(&bix.index.oid).map_or(0, |l| l.number());
+            return Ok((None, Follows { history, exact: true, ..Default::default() }));
+        };
+        for ((k, val), key) in batch.drain(..).zip(made) {
+            if let Some(key) = key {
+                let writer = amkeep::Writer::of(&val);
+                read.push((k, writer, key));
+            }
+        }
+    }
     // (TID, data key, key, the TID index entries name: its HOT chain's root.)
     let mut rows: Vec<((u32, u16), Vec<u8>, Option<Key>, Tid)> = Vec::new();
     let mut exact = true;
@@ -6129,21 +6161,18 @@ fn gist_model_from(
         let Some(heap) = rf.heaps.get(&t.oid) else {
             return Ok((None, Follows::default()));
         };
-        for ((k, val), key) in raw.iter().zip(made) {
-            let Some(key) = key else {
-                continue;
-            };
+        for (k, writer, key) in read {
             // (The version these rows have, not one that was written since they were read: that
             // one's entry has another key. Pruned already: the row's place is the new one's.)
-            let at = amkeep::written_at(heap, k, val, &v);
+            let at = writer.and_then(|w| w.at(heap, &k, &v));
             exact &= at.is_some();
             // (Not there at all, deleted and pruned since: the reader's snapshot sees the row, so
             // it has its entry, after all the others.)
-            let (tid, root) = match at.or_else(|| heap.locate(k, &v)) {
+            let (tid, root) = match at.or_else(|| heap.locate(&k, &v)) {
                 Some(tid) => (tid, heap.hot_root(tid)),
                 None => ((u32::MAX, 0), (u32::MAX, 0)),
             };
-            rows.push((tid, k.clone(), key, root));
+            rows.push((tid, k, key, root));
         }
     }
     // (In the order of the TIDs index entries name, as the build reads its rows.)
@@ -8796,11 +8825,11 @@ fn rel_of(cat: &Catalog, oid: u32) -> Option<Rel> {
 fn estimated_heap(t: &Table, ctx: &ExecCtx) -> Result<u32> {
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
-    let raw: Vec<(Vec<u8>, bytes::Bytes)> =
-        ctx.txn.borrow().scan(&start, &end).collect::<Result<_>>()?;
-    let mut lens = Vec::with_capacity(raw.len());
-    for (_, v) in raw {
-        let r = decode_table_row(t, &v)?;
+    let raw = ctx.txn.borrow().scan(&start, &end);
+    let mut lens = Vec::new();
+    for r in raw {
+        ctx.check()?;
+        let r = decode_table_row(t, &r?.1)?;
         let len = layout(t, &r, ctx, &HashSet::new()).0;
         lens.push(heapsim::maxalign(len) + heapsim::ITEM_ID);
     }
@@ -8994,9 +9023,11 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
             if bix.index.method != "btree" {
                 // A BRIN, GIN or hash index of a table too big to model: as its build measured
                 // it (`am_measure`, `BigIndex`), as a btree's is.
+                // (So is a GIN index whose model would be over its limit.)
+                let known = |b: &BoundIndex| b.keys.len() == 1 && gin_keys_known(&b.keys[0].ty(), b.index.columns.first().map_or(0, |c| c.opclass));
                 if matches!(bix.index.method.as_str(), "brin" | "gin" | "hash")
                     && fork == Fork::Main
-                    && is_estimated(t.oid, &ctx.sess.db)
+                    && (is_estimated(t.oid, &ctx.sess.db) || bix.index.method == "gin" && known(bix))
                     && let Some(s) = ctx.catalog().relstats.get(&ix).filter(|s| s.pages > 0)
                 {
                     return Ok(Some(s.pages as u64));
@@ -9248,31 +9279,30 @@ fn hash_codes(
     }
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
-    let raw: Vec<(Vec<u8>, bytes::Bytes)> =
-        ctx.txn.borrow().scan(&start, &end).collect::<Result<_>>()?;
+    let mut raw = ctx.txn.borrow().scan(&start, &end);
     let ty = bix.keys[0].ty();
     let mut codes: Vec<(Option<Tid>, u32)> = Vec::new();
     let mut keys = Vec::new();
     let stored = StoredEntries::of(t, bix, ctx)?;
-    let read_back = stored.as_ref().and_then(|s| {
-        raw.iter().map(|(k, _)| s.values(bix, k).map_or(Some(None), |vals| vals.map(Some))).collect::<Option<Vec<_>>>()
-    });
-    let values = match read_back {
-        Some(v) => v,
-        None => match super::derive::values_of(t, bix, &raw, ctx, Some)? {
-            Some(v) => v,
-            None => return Ok(None),
-        },
-    };
-    for ((k, _), vals) in raw.iter().zip(values) {
-        let Some(vals) = vals else {
-            continue;
+    let mut batch = Vec::new();
+    while next_batch(&mut raw, &mut batch)? {
+        let read_back = stored.as_ref().and_then(|s| {
+            batch.iter().map(|(k, _)| s.values(bix, k).map_or(Some(None), |vals| vals.map(Some))).collect::<Option<Vec<_>>>()
+        });
+        let code = |vals: Vec<Value>| vals.first().filter(|v| !v.is_null()).map(|v| hash_code(v, &ty));
+        let made = match read_back {
+            Some(v) => v.into_iter().map(|vals| vals.map(code)).collect(),
+            None => match super::derive::values_of(t, bix, &batch, ctx, |_, vals| Some(code(vals)))? {
+                Some(v) => v,
+                None => return Ok(None),
+            },
         };
-        let Some(v) = vals.first().filter(|v| !v.is_null()) else {
-            continue;
-        };
-        codes.push((None, hash_code(v, &ty)));
-        keys.push(k.clone());
+        for ((k, _), c) in batch.drain(..).zip(made) {
+            if let Some(Some(c)) = c {
+                codes.push((None, c));
+                keys.push(k);
+            }
+        }
     }
     let est = {
         let rf = ctx.sess.db.relfiles.of(t.oid).read();

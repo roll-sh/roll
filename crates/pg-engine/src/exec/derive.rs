@@ -189,7 +189,7 @@ pub fn converts(from: &DataType, to: &DataType) -> bool {
         && (!text(to) || plain_text(from))
 }
 
-/// What `make` makes of index `bix`'s values of each of `rows` (data key, stored row) of `t`, for a model of its pages
+/// What `make` makes of index `bix`'s values of each of `rows` (data key, stored row) of `t`, given its place in them, for a model of its pages
 /// (None in one's place: a row a partial index leaves out). None: `make` can't (the rest isn't computed), or they may
 /// be others for others.
 pub fn values_of<T>(
@@ -197,7 +197,7 @@ pub fn values_of<T>(
     bix: &BoundIndex,
     rows: &[(Vec<u8>, bytes::Bytes)],
     ctx: &ExecCtx,
-    mut make: impl FnMut(Vec<Value>) -> Option<T>,
+    mut make: impl FnMut(usize, Vec<Value>) -> Option<T>,
 ) -> Result<Option<Vec<Option<T>>>> {
     let judged;
     let bix = match crate::session::maintain::columns_only(bix) {
@@ -211,8 +211,9 @@ pub fn values_of<T>(
         },
     };
     let mut out = Vec::with_capacity(rows.len());
-    for (_, b) in rows {
-        ctx.check()?;
+    for (i, (_, b)) in rows.iter().enumerate() {
+        // (Each row: one can hold as much as a table.)
+        ctx.check_now()?;
         // (A model is a guess at a size: one that can't be made fails no statement. A cancel does.)
         let vals = match super::dml::index_values(bix, &super::scan::decode_table_row(t, b)?, ctx) {
             Err(e) if computing_failed(&e, ctx) => return Ok(None),
@@ -220,7 +221,7 @@ pub fn values_of<T>(
         };
         out.push(match vals {
             None => None,
-            Some(vals) => match make(vals) {
+            Some(vals) => match make(i, vals) {
                 Some(v) => Some(v),
                 None => return Ok(None),
             },
