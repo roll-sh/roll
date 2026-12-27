@@ -192,7 +192,11 @@ pub fn location(n: &Node) -> i32 {
             .map(location)
             .filter(|l| *l >= 0)
             .unwrap_or(b.location),
-        Some(NodeEnum::SubLink(s)) => s.location,
+        // (`x = ANY (SELECT ..)` starts at its operand.)
+        Some(NodeEnum::SubLink(s)) => match s.testexpr.as_deref().map(location) {
+            Some(l) if l >= 0 && (s.location < 0 || l < s.location) => l,
+            _ => s.location,
+        },
         Some(NodeEnum::RowExpr(r)) => r.location,
         Some(NodeEnum::AArrayExpr(a)) => a.location,
         Some(NodeEnum::CaseExpr(c)) => c.location,

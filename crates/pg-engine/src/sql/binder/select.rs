@@ -7810,9 +7810,14 @@ fn ungrouped_pos(e: Error, s: &pb::SelectStmt) -> Error {
     };
     let first = |nodes: &[&Node]| -> Option<i32> {
         let mut best: Option<i32> = None;
-        for n in nodes {
+        let mut left: Vec<&Node> = nodes.to_vec();
+        while let Some(n) = left.pop() {
             let Some(ne) = n.node.as_ref() else { continue };
             for (node, _, _, _) in ne.nodes() {
+                // (The walk leaves an ANY's operand out.)
+                if let pg_query::NodeRef::SubLink(s) = node {
+                    left.extend(s.testexpr.as_deref());
+                }
                 if let pg_query::NodeRef::ColumnRef(c) = node {
                     let f = names(&c.fields);
                     if (f.join(".") == name

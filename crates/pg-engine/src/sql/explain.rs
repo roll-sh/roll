@@ -23368,7 +23368,7 @@ pub fn grouping_below(top: &Arc<Plan>, chain: &[usize], ctx: &ExecCtx) -> Option
 /// key and its estimate.
 fn top_grouping(mut n: &ExNode) -> Option<(Option<usize>, PlanEstimate)> {
     loop {
-        if matches!(n.node_type, "Aggregate" | "Group") {
+        if matches!(n.node_type, "Aggregate" | "Group" | "Unique") {
             return Some((n.key, plan_estimate(n, n.cols.len())));
         }
         let [only] = &n.children[..] else { return None };

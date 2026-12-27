@@ -218,7 +218,10 @@ fn hashed(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
     match &**plan {
         Plan::Agg { sets: Some(_), .. } => !super::pghash::sets_strategy(plan, ctx).0,
         Plan::Agg { .. } => super::pghash::agg_estimate(plan, ctx).sorted.is_none(),
-        Plan::Distinct { .. } => super::pghash::agg_estimate(plan, ctx).sorted.is_none() && crate::sql::explain::estimate(plan, ctx).unique_keys.is_none(),
+        Plan::Distinct { .. } => {
+            let e = super::pghash::agg_estimate(plan, ctx);
+            e.sorted.is_none() && !e.unique
+        }
         Plan::SetOp { .. } => super::pghash::setop_order(plan, ctx).is_none(),
         _ => true,
     }
