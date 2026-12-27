@@ -34,6 +34,7 @@ mod nosql;
 mod intercept;
 mod previews;
 mod packages;
+mod pg_engine;
 mod platform;
 mod products;
 mod queues;
@@ -101,13 +102,13 @@ struct Args {
     /// branch's own role and the proxy refuses the superuser's logins.
     #[arg(long, env = "ROLL_POSTGRES_TENANT_SUPERUSER", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
     postgres_tenant_superuser: Option<bool>,
-    /// Run Postgres on roll's own engine: the path of a built `roll-engine` (`crates/pg-engine`).
-    /// Each compute is a process of this node, with its data in object storage; without it,
-    /// computes are PostgreSQL in Docker. A cluster needs it.
+    /// Run Postgres on roll's own engine (`crates/pg-engine`): a built `roll-engine`'s path, or
+    /// `s3://<bucket>` to fetch the build this rolld names (`pg_engine.rs`). Each compute is a
+    /// process of this node, with its data in object storage; without it, computes are PostgreSQL
+    /// in Docker. A cluster needs it.
     #[arg(long, env = "ROLL_PG_ENGINE")]
-    pg_engine: Option<PathBuf>,
-    /// Postgres is being tried out: only roll's admins may make projects, and the dashboard shows
-    /// it to nobody else.
+    pg_engine: Option<String>,
+    /// Postgres is being tried out: to anyone but roll's admins it's a product that's off.
     #[arg(long, env = "ROLL_PG_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
     pg_trial: bool,
     /// The IPv4 range Postgres projects' networks take a /26 each from (1,024 projects in a /16).
@@ -1461,7 +1462,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // 404 without CORS reads in a browser as rolld being unreachable.
     let router = router.fallback(|| async { axum::http::StatusCode::NOT_FOUND });
     let router = on
-        .info_route(cluster.node_id().to_string(), args.pg_trial.then_some(Product::Postgres))
+        .info_route(cluster.node_id().to_string())
         .merge(on.off_routes())
         .merge(roll_access::oauth::public_router(access.clone()))
         .merge(auth.gate("api", router));
@@ -1828,7 +1829,10 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
         false => String::new(),
     });
     config.storage = storage.clone();
-    config.engine = args.pg_engine.clone().filter(|p| !p.as_os_str().is_empty());
+    config.engine = match args.pg_engine.as_deref().filter(|p| !p.is_empty()) {
+        Some(spec) => Some(pg_engine::locate(spec, home).await?),
+        None => None,
+    };
     config.trial = args.pg_trial;
     let clustered = redis::Redis::clustered(args);
     if clustered {

@@ -59,8 +59,17 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/endpoints/{id}/extensions", post(create_extension))
         .route("/v1/endpoints/{id}/slow-queries", get(slow_queries))
         .route("/v1/endpoints/{id}/activity", get(activity))
-        .layer(axum::middleware::from_fn_with_state(control.clone(), crate::cluster::route));
+        .layer(axum::middleware::from_fn_with_state(control.clone(), crate::cluster::route))
+        .layer(axum::middleware::from_fn_with_state(control.clone(), trial));
     public.route("/internal/wal/{branch}/{file}", get(internal_wal)).with_state(control)
+}
+
+/// [`crate::Config::trial`]: a 404 as rolld answers for a product that's off.
+async fn trial(State(c): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    match c.config.trial && person(req.extensions()) {
+        true => (StatusCode::NOT_FOUND, Json(json!({ "error": "roll postgres isn't available here yet", "product": "postgres" }))).into_response(),
+        false => next.run(req).await,
+    }
 }
 
 /// The proxy router for this control plane.
@@ -183,9 +192,6 @@ struct CreateProject {
 }
 
 async fn create_project(State(c): State<AppState>, ext: axum::http::Extensions, Json(body): Json<CreateProject>) -> Result<Response, ControlError> {
-    if c.config.trial && person(&ext) {
-        return Err(ControlError::Forbidden("Postgres isn't available yet".into()));
-    }
     let project = c.create_project(&body.name, body.pg_version).await?;
     let password = project.password.clone();
     let su = superuser(&c, &ext);

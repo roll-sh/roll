@@ -16,8 +16,10 @@ use tokio::sync::watch;
 
 /// Records fetched at a time.
 const RECORDS: usize = 16;
-/// Claims lost to another server's records before giving up.
-const CONTENDED: usize = 1000;
+/// Numbers claimed at once from an owner that goes on writing.
+const CLAIMS: usize = 16;
+/// Tries at that before giving up.
+const CONTENDED: usize = 20;
 
 /// A directory as the log has it.
 pub struct Loaded {
@@ -46,8 +48,12 @@ pub(crate) async fn numbered(objects: &Objects, prefix: &str, dir: &str) -> anyh
 }
 
 pub(crate) async fn fetch(objects: &Objects, key: &str) -> anyhow::Result<Record> {
-    let data = objects.get(key).await?.with_context(|| format!("{key} is gone"))?;
-    tokio::task::spawn_blocking(move || record::decode(&data)).await?.with_context(|| format!("reading {key}"))
+    find(objects, key).await?.with_context(|| format!("{key} is gone"))
+}
+
+async fn find(objects: &Objects, key: &str) -> anyhow::Result<Option<Record>> {
+    let Some(data) = objects.get(key).await? else { return Ok(None) };
+    tokio::task::spawn_blocking(move || record::decode(&data)).await?.with_context(|| format!("reading {key}")).map(Some)
 }
 
 impl Loaded {
@@ -74,11 +80,20 @@ impl Loaded {
             // Up to the last one listed, each by its number: a listing isn't one moment's, so
             // while the owner before goes on writing it can have a record and not one before it.
             let last = log.last().map_or(base, |(n, _)| *n);
-            let mut records: Vec<(u64, Record)> = futures::stream::iter(base + 1..=last)
-                .map(|n| async move { anyhow::Ok((n, fetch(objects, &log_key(prefix, n)).await?)) })
+            let mut found: Vec<(u64, Option<Record>)> = futures::stream::iter(base + 1..=last)
+                .map(|n| async move { anyhow::Ok((n, find(objects, &log_key(prefix, n)).await?)) })
                 .buffered(RECORDS)
                 .try_collect()
                 .await?;
+            // One that isn't there ends the log, when only claims follow it: a server that was
+            // cut off while it took the directory over ([`Loaded::claim`]). Changes only ever
+            // follow a whole log.
+            if let Some(hole) = found.iter().position(|(_, r)| r.is_none()) {
+                let claims = found[hole..].iter().filter_map(|(_, r)| r.as_ref()).all(|r| r.header.claim && r.header.ops.is_empty());
+                ensure!(claims && (key.is_some() || checkpoints.is_empty()), "{prefix}: record {} of the log is missing", found[hole].0);
+                found.truncate(hole);
+            }
+            let mut records: Vec<(u64, Record)> = found.into_iter().filter_map(|(n, r)| Some((n, r?))).collect();
             if let Some(until) = until {
                 let n = records.iter().position(|(_, r)| r.header.at > until).unwrap_or(records.len());
                 records.truncate(n);
@@ -107,24 +122,36 @@ impl Loaded {
     /// here on.
     pub(crate) async fn claim(objects: &Objects, prefix: &str, owner: &str, give_up: Duration) -> anyhow::Result<Loaded> {
         let mut l = Loaded::read(objects, prefix, None).await?;
+        let mut width = 1;
         for _ in 0..CONTENDED {
-            let header = Header { format: FORMAT, owner: owner.to_string(), at: now_ms(), claim: true, ..Default::default() };
-            let (at, data) = (header.at, Bytes::from(record::encode(&header, &[])?));
-            let key = log_key(prefix, l.next);
-            if insist("claiming the log", give_up, || objects.put_new(&key, data.clone())).await?.is_some() {
-                l.claims.push((l.next, at));
-                l.next += 1;
+            // An owner that never pauses is always one record ahead of a claim of the next number
+            // alone. It writes one at a time, so of several numbers claimed at once it can't get
+            // past the first that isn't its own.
+            let (at, end) = (now_ms(), l.next + width);
+            let header = Header { format: FORMAT, owner: owner.to_string(), at, claim: true, ..Default::default() };
+            let data = Bytes::from(record::encode(&header, &[])?);
+            let mine: Vec<bool> = futures::stream::iter(l.next..end)
+                .map(|n| {
+                    let (key, data) = (log_key(prefix, n), data.clone());
+                    async move { anyhow::Ok(insist("claiming the log", give_up, || objects.put_new(&key, data.clone())).await?.is_some()) }
+                })
+                .buffered(CLAIMS)
+                .try_collect()
+                .await?;
+            while l.next < end {
+                let r = fetch(objects, &log_key(prefix, l.next)).await?;
+                if r.header.checkpoint.is_some() {
+                    // Every later restore starts from that checkpoint, so this one must: it may
+                    // hold bytes the log alone doesn't have.
+                    l = Loaded::read(objects, prefix, None).await?;
+                } else {
+                    l.apply(l.next, r);
+                }
+            }
+            if mine.last() == Some(&true) {
                 return Ok(l);
             }
-            // The owner before got one more in, or another server claims it too.
-            let r = fetch(objects, &key).await?;
-            if r.header.checkpoint.is_some() {
-                // Every later restore starts from that checkpoint, so this one must: it may hold
-                // bytes the log alone doesn't have.
-                l = Loaded::read(objects, prefix, None).await?;
-            } else {
-                l.apply(l.next, r);
-            }
+            width = CLAIMS as u64;
         }
         bail!("{prefix}: others keep writing its log")
     }

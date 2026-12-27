@@ -1081,8 +1081,10 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
     let writer = SqlAs::Writer { may_drop: true };
     h.control.query(&db.ep.id, "SELECT 1", writer).await.unwrap();
     h.control.query(&db.ep.id, &planted("CREATE ROLE sneaky SUPERUSER LOGIN"), writer).await.unwrap();
-    h.control.create_decoy_role(&db.project.id, "roll_fakedecoy02").await.unwrap();
-    h.control.drop_decoy_role(&db.project.id, "roll_fakedecoy02").await.unwrap();
+    if engine().is_none() {
+        h.control.create_decoy_role(&db.project.id, "roll_fakedecoy02").await.unwrap();
+        h.control.drop_decoy_role(&db.project.id, "roll_fakedecoy02").await.unwrap();
+    }
     h.control.query(&db.ep.id, "SELECT 1", SqlAs::ReadOnly).await.unwrap();
     h.control.query(&db.ep.id, "SELECT 1", writer).await.unwrap();
     let c = catalog_only(&h, &db, &db.ep.id).await;
@@ -1123,8 +1125,10 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
         assert!(!is_super(&look, &main.id).await, "{v}: a write-only query made the app role a superuser");
         h.control.query(&db.ep.id, "SELECT 1", SqlAs::ReadOnly).await.unwrap();
         assert!(!is_super(&look, &main.id).await, "{v}: a read-only query made the app role a superuser");
-        h.control.create_decoy_role(&db.project.id, "roll_fakedecoy03").await.unwrap();
-        h.control.drop_decoy_role(&db.project.id, "roll_fakedecoy03").await.unwrap();
+        if engine().is_none() {
+            h.control.create_decoy_role(&db.project.id, "roll_fakedecoy03").await.unwrap();
+            h.control.drop_decoy_role(&db.project.id, "roll_fakedecoy03").await.unwrap();
+        }
         assert!(!is_super(&look, &main.id).await, "{v}: a decoy role made the app role a superuser");
         // Its next deploy: the role's own SQL takes a table made since (DDL), and nothing after it
         // sets the role back.
@@ -1407,13 +1411,15 @@ async fn a_databases_role_setting_never_makes_rolls_superuser_sql_the_owners() {
 
         // A structure-only branch: its copy carries the setting, and the throwaway server that
         // empties it truncates the superuser's table too.
-        app.batch_execute(&plant).await.unwrap();
-        let empty = h.control.create_branch_with(&db.project.id, "empty", Some(&db.branch.id), None, true).await.unwrap_or_else(|e| panic!("{v}: emptying a copy: {e}"));
-        let e = h.connect(&db, &h.primary(&empty).id).await;
-        e.batch_execute("SET ROLE NONE; SET search_path = pg_catalog, pg_temp").await.unwrap();
-        assert!(settings(&e).await.contains(&planted), "{v}: the copy didn't carry the setting, so emptying it wasn't tested");
-        assert_eq!(count(&e, "SELECT count(*) FROM public.people").await + count(&e, "SELECT count(*) FROM public.audit").await, 0, "{v}: rows stayed in the copy");
-        drop(e);
+        if engine().is_none() {
+            app.batch_execute(&plant).await.unwrap();
+            let empty = h.control.create_branch_with(&db.project.id, "empty", Some(&db.branch.id), None, true).await.unwrap_or_else(|e| panic!("{v}: emptying a copy: {e}"));
+            let e = h.connect(&db, &h.primary(&empty).id).await;
+            e.batch_execute("SET ROLE NONE; SET search_path = pg_catalog, pg_temp").await.unwrap();
+            assert!(settings(&e).await.contains(&planted), "{v}: the copy didn't carry the setting, so emptying it wasn't tested");
+            assert_eq!(count(&e, "SELECT count(*) FROM public.people").await + count(&e, "SELECT count(*) FROM public.audit").await, 0, "{v}: rows stayed in the copy");
+            drop(e);
+        }
 
         // roll's own SQL (`SqlAs::Internal`, as roll apps' and roll secrets' run in process) runs
         // as the superuser and sees the hidden row. Its take-back resets the role and the path,

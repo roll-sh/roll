@@ -383,6 +383,56 @@ async fn a_listing_with_a_hole_is_no_hole_in_the_log() {
     assert_eq!(std::fs::read(new.root.join("wal")).unwrap(), b"xxxxx");
 }
 
+/// A server cut off while it claimed several numbers of the log left some of them out: the next
+/// one starts from what comes before, and goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_cut_off_leaves_nothing_broken() {
+    let bucket = Bucket::new();
+    let mut old = Engine::start(&bucket, options()).await;
+    old.create("wal");
+    old.write("wal", 0, b"kept");
+    old.sync("wal");
+    let log = || async { bucket.objects().list(&format!("{PREFIX}/log")).await.unwrap().len() as u64 };
+    let claim = pg_remote::record::Header { format: pg_remote::record::FORMAT, owner: "cut off".into(), claim: true, ..Default::default() };
+    let key = format!("{PREFIX}/log/{:016x}", log().await + 3);
+    bucket.objects().put_new(&key, pg_remote::record::encode(&claim, &[]).unwrap().into()).await.unwrap().unwrap();
+    for i in 0..4 {
+        let mut next = Engine::start(&bucket, options()).await;
+        let mut wal = std::fs::read(next.root.join("wal")).unwrap();
+        assert_eq!(wal.len(), 4 + i);
+        wal.push(b'x');
+        let open = json!({ "open": { "path": next.root.join("wal"), "truncate": false } });
+        let id = next.call(open)["id"].as_u64().unwrap();
+        next.files.insert("wal".into(), Content { id, ..Content::default() });
+        next.write("wal", 0, &wal);
+        next.sync("wal");
+    }
+}
+
+/// A server that never stops writing is taken over all the same, and has all it was told.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_that_never_pauses_is_taken_over() {
+    let bucket = Bucket::new();
+    let mut old = Engine::start(&bucket, options()).await;
+    old.create("wal");
+    old.sync_dir();
+    let writing = tokio::task::spawn_blocking(move || {
+        let mut n = 0;
+        loop {
+            old.write("wal", n, b"x");
+            match old.try_sync("wal") {
+                Ok(()) => n += 1,
+                Err(_) => return (old, n),
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let new = Engine::start(&bucket, options()).await;
+    let (_old, told) = tokio::time::timeout(Duration::from_secs(30), writing).await.expect("the old one was refused").unwrap();
+    let kept = std::fs::read(new.root.join("wal")).unwrap().len() as u64;
+    assert!(told > 0 && (told..=told + 1).contains(&kept), "{kept} kept, {told} told");
+}
+
 /// Object storage gone for a moment holds a commit up; gone for good, it fails it and everything
 /// after.
 #[tokio::test(flavor = "multi_thread")]

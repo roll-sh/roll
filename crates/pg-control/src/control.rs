@@ -1179,6 +1179,9 @@ ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact
         if self.store.is_decoy_role(project_id, role)? {
             return Err(ControlError::Conflict(format!("{role} is a decoy already")));
         }
+        if self.driver.engine().is_some() {
+            return Err(ControlError::Invalid("decoy roles aren't available on roll's engine yet".into()));
+        }
         let ep = self.root_endpoint(project_id)?;
         // Its compute is up for the role anyway: what its image answers is known before any login.
         let port = self.ensure_running(&ep.id).await?.port();
@@ -1316,7 +1319,8 @@ ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact
     /// After `endpoint`'s compute started on `image`: learn what it answers, unless that's known
     /// for the image it runs (a reference by digest can't move; a tag can).
     async fn check_answers(self: Arc<Self>, endpoint: String, image: String, pg_version: u32, port: u16) {
-        if image.contains("@sha256:") && self.cached(&image).is_some() {
+        // (No decoy roles on roll's engine yet.)
+        if self.driver.engine().is_some() || (image.contains("@sha256:") && self.cached(&image).is_some()) {
             return;
         }
         let _held = self.learning_lock(&image).lock_owned().await;
