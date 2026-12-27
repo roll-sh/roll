@@ -124,7 +124,7 @@ dump. What becomes of the statements in it that aren't about a table's rows:
 | `ENGINE=` InnoDB, MyISAM, MEMORY, HEAP or Aria | every table is the one kind there is, and says InnoDB; another name is error 1286 |
 | `ROW_FORMAT`, `KEY_BLOCK_SIZE`, `MAX_ROWS`, `MIN_ROWS`, `AVG_ROW_LENGTH`, `CHECKSUM`, `DELAY_KEY_WRITE`, `PACK_KEYS`, `STATS_PERSISTENT`, `STATS_AUTO_RECALC` | kept and shown again, and change nothing |
 | `ENCRYPTION=`, `STATS_SAMPLE_PAGES=` | taken and forgotten |
-| `TABLESPACE`, `DATA DIRECTORY`, `CONNECTION`, spatial types and indexes, functional indexes | an error that says so: the table would be another one |
+| `TABLESPACE`, `DATA DIRECTORY`, `CONNECTION`, spatial types and indexes | an error that says so: the table would be another one |
 
 - **`DEFINER=…`** is kept as it is written, with a warning when there is no such user. What runs with a definer's
   rights (views, triggers, routines, unless they say `SQL SECURITY INVOKER`) is error 1449 until that user exists:
@@ -177,6 +177,12 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 
 - `MATCH … AGAINST` finds the rows a transaction itself wrote. MySQL finds them after `COMMIT`.
 - A temporary table can be named twice in a query. MySQL answers 1137, "Can't reopen table".
+- An index of an expression changes no answer. With one, MySQL finds other rows for `DATE(created_at) = …` in a
+  session of another time zone than the writer's (`created_at` a TIMESTAMP), and misses rows of a `LEFT JOIN`. Here
+  such an index serves comparisons and `ORDER BY` of the expression as it is written, and isn't used where the kept
+  value could be another one: an expression of a TIMESTAMP, with `/` or with `WEEK(d)`, and tables on the side of an
+  outer join that may be missing. It can be made all the same; a DATETIME column, or a generated column that the query
+  names, is the way to have those served.
 - `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
   says nothing.
 
@@ -225,6 +231,26 @@ the last ones while the table is locked, in the commit that changes the definiti
 - The notes may take 128 MB (`innodb_online_alter_log_max_size`) and the database's part of the node's memory. Over it
   the `ALTER` fails with 1799; the writers go on.
 - `KILL`, an error or a duplicate leave the table as it was.
+
+What it can leave in storage, and who removes it:
+
+| It ends | Left behind | Gone |
+| --- | --- | --- |
+| before the note about it is stored | nothing | |
+| by an error, a duplicate, `KILL`, a lock it waited too long for | the entries made so far, or the copy | at once: the `ALTER` drops them before it answers |
+| with its node, or with its session's task | the same, and the note | when the database is loaded next, beside the first session's work, whoever that is and whatever they do |
+| while it uploads what it made | objects that no manifest names | by the log's garbage collection, a day later |
+| in its last commit | all of the change is there, or none of it and the note | as above |
+| well | the old rows, or the dropped index | with that commit |
+
+The note is stored before anything else is, and goes in the commit that changes the definition; the counter of
+`AUTO_INCREMENT` is in that commit too. Files of a large `ALTER` on the node's own disk go when it ends, and those of a
+node that crashed when it starts again. A branch or a restore to a moment in the middle of an `ALTER` has the note as
+well, and clears up its own. A database that nobody opens again after its node was lost in the middle of an `ALTER`
+keeps what was made, and is billed for it, until somebody does or it is deleted.
+
+"Gone" is gone for every reader. The bytes leave storage when the store next writes tables, which a drop makes it do;
+until the history's retention is over they stay for restores, as everything that is dropped does.
 
 Measured on a million rows of about 120 bytes with one index more, on four slow virtual processors, while eight
 connections updated rows (object storage in memory that answers a write after 30 ms; uploads include the updates'

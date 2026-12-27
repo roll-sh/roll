@@ -395,6 +395,47 @@ pub fn checkout_root(m: code_control::prepared::Metrics) {
     write_line(line("INFO", "metrics", "checkout", fields));
 }
 
+// ---- roll sqlite and roll mysql ----
+
+/// What only an alarm tells anybody (docs/databases/README.md, "What to watch").
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DatabaseSignals {
+    /// How long the oldest write has been waiting for object storage.
+    pub store_wait: Duration,
+    /// Since when some garbage isn't collected (Unix ms).
+    pub garbage_stopped_ms: Option<i64>,
+}
+
+impl DatabaseSignals {
+    fn fields(&self, node: &str, now_ms: i64) -> Map<String, Value> {
+        let mut f = Map::new();
+        f.insert("node".into(), node.into());
+        f.insert("service".into(), SERVICE.into());
+        f.insert("StoreWait".into(), (self.store_wait.as_millis() as u64).into());
+        f.insert("GarbageStoppedHours".into(), self.garbage_stopped_ms.map_or(0, |since| (now_ms - since).max(0) / 3_600_000).into());
+        f.insert("_aws".into(), emf(&[("StoreWait", "Milliseconds"), ("GarbageStoppedHours", "Count")], &[&["service"]]));
+        f
+    }
+}
+
+/// Publish them every minute from now on (JSON logs only).
+pub fn watch_databases(node: String, read: impl Fn() -> DatabaseSignals + Send + Sync + 'static) {
+    if !json_on() {
+        return;
+    }
+    let read = Arc::new(read);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
+        loop {
+            tick.tick().await;
+            let read = read.clone();
+            let Ok(signals) = tokio::task::spawn_blocking(move || read()).await else { continue };
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+            write_line(line("INFO", "metrics", "databases", signals.fields(&node, now_ms)));
+        }
+    });
+}
+
 // ---- cluster metrics ----
 
 /// Publishes the cluster's lease counters (JSON logs only).
@@ -703,6 +744,17 @@ mod tests {
             .fields(0);
             assert_eq!((l["status"].as_u64(), l["Http5xx"].as_u64(), l.contains_key("indexing")), (Some(503), Some(u64::from(!building)), building), "{l:?}");
         }
+    }
+
+    #[test]
+    fn a_node_that_cant_store_and_garbage_that_stays_are_metrics() {
+        let hour = 3_600_000;
+        let l = |s: DatabaseSignals| line("INFO", "metrics", "databases", s.fields("n", 100 * hour));
+        let bad = l(DatabaseSignals { store_wait: Duration::from_secs(12), garbage_stopped_ms: Some(74 * hour) });
+        check_emf(&bad);
+        assert_eq!((bad["StoreWait"].as_u64(), bad["GarbageStoppedHours"].as_i64()), (Some(12_000), Some(26)));
+        let well = l(DatabaseSignals::default());
+        assert_eq!((well["StoreWait"].as_u64(), well["GarbageStoppedHours"].as_i64()), (Some(0), Some(0)));
     }
 
     #[test]

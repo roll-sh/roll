@@ -39,7 +39,7 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
 | `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
-| `uncertain` | 500 | the database moved to another node while the request ran, and what it did may be stored or not: look before sending it again |
+| `uncertain` | 500 | the request may have been done or not: object storage did not confirm it, or the database moved to another node meanwhile. Look before you send it again |
 
 | Route | Body | Answer |
 | --- | --- | --- |
@@ -148,7 +148,7 @@ interface Usage {                    // as roll sqlite's
   rows_written: number;
   commits: number;                   // transactions that wrote
   wakes: number;                     // times it was opened from object storage
-  storage_bytes: number;
+  storage_bytes: number;             // now: data and kept history. Not what it shares with its parent, until that is gone for good
   by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
 }
