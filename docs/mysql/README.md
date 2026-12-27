@@ -269,6 +269,11 @@ in `tests/compat/pending.txt`.
 - Locking reads and changes work on the newest committed row. What the transaction changed itself is seen in its
   snapshot, whoever changed the row before. An `UPDATE` that finds the row as it is to be changes nothing: the
   snapshot's row stays.
+- At `READ COMMITTED` a locking read, an `UPDATE` or a `DELETE` lets go of rows that don't fit its condition, also of
+  those it found through an index: a job queue's workers lock only the jobs they take. What the transaction had locked
+  or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
+  with fewer locks: MySQL keeps a row that it had to wait for and that then doesn't fit, and the index entry of a row
+  that `SKIP LOCKED` passed over, for which the worker that has the row then waits.
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read

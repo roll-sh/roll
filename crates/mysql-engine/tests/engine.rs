@@ -447,6 +447,50 @@ async fn a_dump_reads_one_moment_while_others_go_on_writing() {
     assert_eq!(a.run("SELECT * FROM t; COMMIT; SELECT * FROM t").await, "1\nok 0\n1\n2");
 }
 
+/// At READ COMMITTED rows that don't fit are let go of, also those found through an index, or a job queue's workers
+/// lock each other's jobs. Not those that a subquery of the condition has locked, nor what was locked before.
+/// (Which rows are free then was asked of 8.4.13.)
+#[tokio::test(flavor = "multi_thread")]
+async fn read_committed_locks_only_the_rows_that_fit() {
+    let s = Server::start().await;
+    let (mut a, mut b, mut c) = (s.connect(Some("test")).await, s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE j (id INT PRIMARY KEY, state VARCHAR(10), run_at INT, KEY s (state));
+        INSERT INTO j WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 200) SELECT n, 'new', n * 7 % 200 FROM q;
+        CREATE TABLE t (id INT PRIMARY KEY, k INT, v INT, KEY k (k)); INSERT INTO t VALUES (10, 10, 0), (20, 20, 0), (30, 30, 0);
+        SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED").await;
+    // Of 200 rows how many are locked.
+    let taken = async |c: &mut support::Client| 200 - c.run("SELECT id FROM j FORCE INDEX (PRIMARY) WHERE id > 0 FOR UPDATE SKIP LOCKED").await.lines().count();
+    let fits = "FORCE INDEX (s) WHERE state = 'new' AND run_at BETWEEN 40 AND 44";
+    for (q, locks) in [(format!("SELECT id FROM j {fits} FOR UPDATE"), 5), (format!("SELECT id FROM j {fits} FOR SHARE SKIP LOCKED"), 5), ("UPDATE j FORCE INDEX (s) SET run_at = 41 WHERE state = 'new' AND run_at BETWEEN 40 AND 44".into(), 5), (format!("SELECT id FROM j {fits} AND id < 0 FOR UPDATE"), 0)] {
+        a.run("BEGIN").await;
+        let said = a.run(&q).await;
+        assert!(!said.contains(' ') || said.starts_with("ok "), "{q}: {said}");
+        assert_eq!(taken(&mut b).await, locks, "{q}");
+        a.run("ROLLBACK").await;
+    }
+    let free = "SELECT id FROM t FORCE INDEX (PRIMARY) WHERE id > 0 FOR UPDATE SKIP LOCKED";
+    for index in ["PRIMARY", "k"] {
+        for (cond, left) in [("v = (SELECT i.v + 5 FROM t i WHERE i.id = 10 FOR UPDATE)", "20\n30"), ("v = (SELECT MAX(i.v) + 5 FROM t i WHERE i.id = o.id AND i.id = 20 FOR UPDATE)", "10\n30"), ("v = 5", "10\n20\n30")] {
+            assert_eq!(a.run(&format!("BEGIN; SELECT id FROM t o FORCE INDEX ({index}) WHERE {cond} FOR UPDATE")).await, "ok 0", "{index}: {cond}");
+            assert_eq!(b.run(free).await, left, "{index}: {cond}");
+            a.run("ROLLBACK").await;
+        }
+    }
+    // KILL while it waits for a row: that one is somebody else's, and what it was given before stays its own.
+    b.run("BEGIN; SELECT id FROM t WHERE id = 20 FOR UPDATE").await;
+    a.run("BEGIN").await;
+    let killer = a.0.killer();
+    let waits = tokio::spawn(async move { (a.run("SELECT id FROM t FORCE INDEX (k) WHERE k > 0 AND v = 0 FOR UPDATE").await, a) });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(Ends(killer));
+    let (said, mut a) = waits.await.unwrap();
+    assert!(said.starts_with("1317 "), "{said}");
+    assert_eq!(c.run(free).await, "30");
+    b.run("DELETE FROM t WHERE id = 30; COMMIT").await;
+    a.run("ROLLBACK").await;
+    assert_eq!(c.run(free).await, "10\n20");
+}
+
 /// The same question by every index, by none, joined by loops and by hashing: one answer.
 #[tokio::test]
 async fn every_plan_gives_the_same_rows() {

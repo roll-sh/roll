@@ -259,6 +259,36 @@ impl TxInner {
         self.told(verdict).await
     }
 
+    async fn get_locked(self: &Arc<Self>, index: &Span, key: &[u8], mode: LockMode, on_locked: OnLocked) -> Result<Option<Bytes>> {
+        self.reads(1);
+        let key = Bytes::copy_from_slice(key);
+        let before = self.db.committed();
+        let found = self.newest(&key).await?;
+        if found.is_some() {
+            let ask = Ask::Row { key: key.clone(), mode, gap: None, write: false, free: None };
+            if let Got::Skipped = self.lock(ask, on_locked).await? {
+                return Ok(None);
+            }
+            if self.db.committed() == before {
+                return Ok(found);
+            }
+            if let Some(v) = self.newest(&key).await? {
+                return Ok(Some(v));
+            }
+            self.unlock(&key);
+        }
+        let scan = LockScan { index: index.clone(), range: KeyRange::point(key), direction: Direction::Forward, mode, on_locked, semi_consistent: false };
+        Ok(LockCursor::new(self.clone(), scan).step().await?.map(|r| r.value))
+    }
+
+    /// A read lets go of a row it has locked, which turned out not to be one, or not to be wanted: at READ COMMITTED
+    /// and READ UNCOMMITTED ([`crate::locks::Locks::unlock`]). At the other levels it stays, as in InnoDB.
+    fn unlock(&self, key: &Bytes) {
+        if !self.gaps() {
+            self.db.locks.lock().unlock(self.id, key);
+        }
+    }
+
     async fn told(&self, v: Verdict) -> Result<Got> {
         match v {
             Verdict::Granted { new } => {
@@ -633,26 +663,8 @@ impl Tx {
     /// The newest row of one whole key of a unique index, locked; without a row its gap is.
     /// [`OnLocked::SkipLocked`] answers `None` for a locked row too.
     pub async fn get_locked(&self, index: &Span, key: &[u8], mode: LockMode, on_locked: OnLocked) -> Result<Option<Bytes>> {
-        let tx = &self.0;
-        let _call = tx.call()?;
-        tx.reads(1);
-        let key = Bytes::copy_from_slice(key);
-        let before = tx.db.committed();
-        let found = tx.newest(&key).await?;
-        if found.is_some() {
-            let ask = Ask::Row { key: key.clone(), mode, gap: None, write: false, free: None };
-            if let Got::Skipped = tx.lock(ask, on_locked).await? {
-                return Ok(None);
-            }
-            if tx.db.committed() == before {
-                return Ok(found);
-            }
-            if let Some(v) = tx.newest(&key).await? {
-                return Ok(Some(v));
-            }
-        }
-        let scan = LockScan { index: index.clone(), range: KeyRange::point(key), direction: Direction::Forward, mode, on_locked, semi_consistent: false };
-        Ok(LockCursor::new(tx.clone(), scan).step().await?.map(|r| r.value))
+        let _call = self.0.call()?;
+        self.0.get_locked(index, key, mode, on_locked).await
     }
 
     /// Insert a row or an index entry whose key must be new. An existing row is locked as
@@ -939,8 +951,10 @@ pub struct LockCursor {
     done: bool,
     /// The row passed last was skipped.
     skipped: bool,
-    /// The row given last, and whether its lock is this cursor's.
+    /// The row given last, and whether it was locked.
     current: Option<(Bytes, bool)>,
+    /// If that is an index entry, its row, if that was locked too ([`LockCursor::lock_row`]).
+    row: Option<Bytes>,
 }
 
 impl LockCursor {
@@ -948,7 +962,7 @@ impl LockCursor {
         let backward = scan.direction == Direction::Backward;
         let at = if backward { scan.range.to.clone() } else { scan.range.from.clone() };
         let done = scan.range.from >= scan.range.to;
-        Self { tx, scan, at, gap: None, rows: VecDeque::new(), read_at: 0, own_at: 0, want: 1, began: false, done, skipped: false, current: None }
+        Self { tx, scan, at, gap: None, rows: VecDeque::new(), read_at: 0, own_at: 0, want: 1, began: false, done, skipped: false, current: None, row: None }
     }
 
     pub async fn next(&mut self) -> Result<Option<LockedRow>> {
@@ -959,14 +973,24 @@ impl LockCursor {
         Ok(row)
     }
 
-    /// The row given last doesn't match: at READ COMMITTED and READ UNCOMMITTED its lock goes, if this
-    /// cursor took it. At the other levels it stays, as in InnoDB.
-    pub fn release_current(&mut self) {
-        if let Some((key, true)) = self.current.take()
-            && !self.tx.gaps()
-        {
-            self.tx.db.locks.lock().unlock(self.tx.id, &key);
+    /// The entry given last is of the row `key` of the table's own `index`: that one as it is now, locked as this
+    /// cursor locks. `None`: it's gone, or was skipped, and the entry is let go of.
+    pub async fn lock_row(&mut self, index: &Span, key: &[u8]) -> Result<Option<Bytes>> {
+        let tx = self.tx.clone();
+        let _call = tx.call()?;
+        let row = tx.get_locked(index, key, self.scan.mode, self.scan.on_locked).await?;
+        match row {
+            Some(_) => self.row = Some(Bytes::copy_from_slice(key)),
+            None => self.release_current(),
         }
+        Ok(row)
+    }
+
+    /// The row given last doesn't match: at READ COMMITTED and READ UNCOMMITTED its lock goes, and that of the row
+    /// behind it, if the transaction has no other reason for them. At the other levels they stay, as in InnoDB.
+    pub fn release_current(&mut self) {
+        let given = self.current.take().and_then(|(key, locked)| locked.then_some(key));
+        self.row.take().into_iter().chain(given).for_each(|key| self.tx.unlock(&key));
     }
 
     /// Lock the row that was given unlocked ([`LockScan::semi_consistent`]), waiting for it, and
@@ -976,8 +1000,8 @@ impl LockCursor {
         let _call = tx.call()?;
         let Some((key, _)) = self.current.clone() else { return Ok(None) };
         let ask = Ask::Row { key: key.clone(), mode: self.scan.mode, gap: None, write: false, free: None };
-        let new = matches!(tx.lock(ask, OnLocked::Wait).await?, Got::Lock { new: true });
-        self.current = Some((key.clone(), new));
+        tx.lock(ask, OnLocked::Wait).await?;
+        self.current = Some((key.clone(), true));
         match tx.newest(&key).await? {
             Some(value) => Ok(Some(LockedRow { key, value, locked: true })),
             None => {
@@ -988,7 +1012,7 @@ impl LockCursor {
     }
 
     async fn step(&mut self) -> Result<Option<LockedRow>> {
-        self.current = None;
+        (self.current, self.row) = (None, None);
         if self.done {
             return Ok(None);
         }
@@ -1016,13 +1040,6 @@ impl LockCursor {
         Ok(())
     }
 
-    /// Let go of a row that turned out not to be one.
-    fn unlock(&self, key: &Bytes) {
-        if !self.tx.gaps() {
-            self.tx.db.locks.lock().unlock(self.tx.id, key);
-        }
-    }
-
     /// Another transaction has written `key` and isn't over: wait for it, unless the cursor doesn't
     /// wait. Then look again.
     async fn wait_for(&mut self, key: Bytes) -> Result<()> {
@@ -1035,7 +1052,7 @@ impl LockCursor {
         let ask = Ask::Row { key: key.clone(), mode: self.scan.mode, gap: None, write: false, free: None };
         match self.tx.lock(ask, self.scan.on_locked).await? {
             // (If it is one now, its lock stays whether or not it matches, as InnoDB's does.)
-            Got::Lock { new: true } if self.tx.newest(&key).await?.is_none() => self.unlock(&key),
+            Got::Lock { .. } if self.tx.newest(&key).await?.is_none() => self.tx.unlock(&key),
             Got::Skipped => self.skip(&key),
             _ => {}
         }
@@ -1043,13 +1060,11 @@ impl LockCursor {
     }
 
     /// The first row at hand is locked. Give it, unless it has changed meanwhile: `None` then.
-    async fn give(&mut self, key: Bytes, new: bool) -> Result<Option<LockedRow>> {
+    async fn give(&mut self, key: Bytes) -> Result<Option<LockedRow>> {
         if self.read_at != self.tx.db.committed() {
             self.look(1).await?;
             if self.rows.front().is_none_or(|r| r.0 != key) {
-                if new {
-                    self.unlock(&key);
-                }
+                self.tx.unlock(&key);
                 return Ok(None);
             }
         }
@@ -1062,7 +1077,7 @@ impl LockCursor {
         }
         self.pass(&key);
         let Some(value) = self.tx.resolve(value).await? else { return Ok(None) };
-        self.current = Some((key.clone(), new));
+        self.current = Some((key.clone(), true));
         Ok(Some(LockedRow { key, value, locked: true }))
     }
 
@@ -1095,7 +1110,7 @@ impl LockCursor {
                 Ok(None)
             }
             Got::Theirs(theirs) => self.wait_for(theirs).await.map(|()| None),
-            Got::Lock { new } => self.give(key, new).await,
+            Got::Lock { .. } => self.give(key).await,
             Got::Skipped => {
                 let (_, value) = self.rows.pop_front().expect("it was just looked at");
                 self.skip(&key);

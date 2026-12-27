@@ -770,3 +770,134 @@ C insert 25
 D insert 15
 B commit
 A commit
+
+# read committed through an index: rows that don't match are let go, and their entries
+A begin rc
+A read k .. x if v=5
+B begin
+B read pk .. x nowait
+B read k .. x nowait
+B commit
+A update k .. if v=5
+A delete k .. if v=5
+A read u 10..20 s if v=5
+B update k 20
+A commit
+
+# repeatable read through an index: rows that don't match stay locked
+A begin
+A read k .. x if v=5
+B read pk 20 x nowait
+B insert 15
+A commit
+
+# read committed through an index: what was locked before stays, also if it doesn't match now
+A begin rc
+A read pk 20 x
+A read k .. x if v=5
+B read pk 10 x nowait
+B read pk 30 x nowait
+B update pk 20
+A commit
+
+# read committed through an index: what was changed stays locked
+A begin rc
+A update pk 20
+A read k .. x if v=5
+A update k .. if v=5
+B read pk 10 x nowait
+B read k 30 x nowait
+B read pk 20 s nowait
+B update k 20
+A commit
+
+# read committed through an index: a shared lock outlives an update that doesn't match
+A begin rc
+A read pk 20 s
+A update k 20 if v=5
+B read k 10 x nowait
+B update pk 20
+A commit
+
+# read committed through an index: a change that was undone, then a read it doesn't match
+A begin rc
+A update pk 30
+A save
+A update k 20
+A back
+A read k .. x if v=5
+B read pk 10 x nowait
+B update pk 20
+A commit
+
+# read committed through an index: a row that was waited for and doesn't match
+A begin
+A update pk 20
+B begin rc
+B read k .. x if v=5
+A commit
+C read pk .. x nowait
+C read k .. x nowait
+B commit
+
+# read committed through an index: a row that was waited for and matches
+A begin
+A update pk 20
+B begin rc
+B read k .. x if v=1
+A commit
+C read pk 10 x nowait
+C read pk 30 x nowait
+C read pk 20 x nowait
+B commit
+
+# read committed through an index: a row that was waited for and is gone
+A begin
+A delete pk 20
+B begin rc
+B read k 20 x
+A commit
+C insert 20
+C read pk .. x nowait
+B commit
+
+# read committed through an index: the entry of a skipped row
+A begin
+A read pk 20 x
+B begin rc
+B read k .. x skip
+A commit
+C read k 20 x nowait
+B commit
+
+# read committed through an index: the entry of a skipped row is in the way of its deletion
+A begin
+A read pk 20 x
+B begin rc
+B read k 20 x skip
+A delete pk 20
+B commit
+A commit
+
+# read committed through an index: the entry of a row that nowait didn't wait for
+A begin
+A read pk 20 x
+B begin rc
+B read k 20 x nowait
+A commit
+C read k 20 x nowait
+B commit
+
+# read committed through an index: the deadlock's victim gives everything back
+A begin rc
+A read k .. x if v=5
+A update k 10
+B begin rc
+B update k 20
+B update k 30
+A update k 20
+B update k 10
+C read pk 10 x nowait
+B commit
+C read pk .. x nowait
+A commit
