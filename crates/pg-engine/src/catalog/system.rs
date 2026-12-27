@@ -2168,7 +2168,8 @@ pub fn rows(table: SysTable, ctx: &ExecCtx) -> Result<Vec<Row>> {
 
 /// How many rows `rows` gives of pg_class, pg_attribute or pg_attrdef, counted without
 /// generating them (what the planner's estimate of a catalog scan reads: a catalog query
-/// right after DDL needn't generate the whole catalog to plan). None: another catalog.
+/// right after DDL needn't generate the whole catalog to plan). None: another catalog. Of
+/// information_schema's tables and columns, those a superuser sees: an estimate for others.
 pub fn row_count(table: SysTable, ctx: &ExecCtx) -> Option<usize> {
     use SysTable::*;
     let held = ctx.catalog();
@@ -2230,7 +2231,8 @@ pub fn row_count(table: SysTable, ctx: &ExecCtx) -> Option<usize> {
     #[cfg(debug_assertions)]
     {
         let generated = check_rows(table, ctx).ok().map(|chunks| chunks.iter().map(|c| c.len()).sum());
-        if std::sync::Arc::ptr_eq(&held, &ctx.catalog()) {
+        let whole = !matches!(table, IsTables | IsColumns) || cat.is_superuser(ctx.current_user());
+        if whole && std::sync::Arc::ptr_eq(&held, &ctx.catalog()) {
             assert_eq!(Some(n), generated, "{}'s row count", table.name());
         }
     }
@@ -6398,7 +6400,8 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             }
         }
         IsTables => {
-            for t in pick(&cat.tables, only) {
+            let sees = cat.sees(ctx.current_user(), ctx.db_owner());
+            for t in pick(&cat.tables, only).filter(|t| sees.rel(t.oid, t.owner, acl::READ_OR_WRITE)) {
                 let kind = if t.temporary {
                     "LOCAL TEMPORARY"
                 } else if t.foreign.is_some() {
@@ -6418,12 +6421,12 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     of.map_or(N, |_| nm(&dbname)),
                     of.map_or(N, |(s, _, _)| nm(cat.schema_name(s))),
                     of.map_or(N, |(_, n, _)| nm(n)),
-                    yn(t.foreign.is_none()),
+                    yn(cat.takes_changes(t)),
                     yn(of.is_some()),
                     N,
                 ]);
             }
-            for v in pick(&cat.views, only).filter(|v| !v.materialized) {
+            for v in pick(&cat.views, only).filter(|v| !v.materialized && sees.rel(v.oid, v.owner, acl::READ_OR_WRITE)) {
                 let (mask, _) = crate::sql::binder::views::view_updatability(ctx, v, false).unwrap_or_default();
                 out.push(vec![
                     nm(&dbname),
@@ -6443,18 +6446,23 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             // (pg_catalog's and information_schema's: `system_part_rows`.)
         }
         IsColumns => {
+            let sees = cat.sees(ctx.current_user(), ctx.db_owner());
             // (A foreign table's columns updatable as it is insertable, `IsTables`.)
-            let mut rels: Vec<(u32, u32, String, bool)> = pick(&cat.tables, only)
-                .map(|t| (t.oid, t.schema, t.name.clone(), t.foreign.is_none()))
+            let mut rels: Vec<(u32, u32, u32, String, bool)> = pick(&cat.tables, only)
+                .map(|t| (t.oid, t.owner, t.schema, t.name.clone(), cat.takes_changes(t)))
                 .collect();
             // (relkind r, v, f, p: no materialized view's.)
             rels.extend(
                 pick(&cat.views, only)
                     .filter(|v| !v.materialized)
-                    .map(|v| (v.oid, v.schema, v.name.clone(), false)),
+                    .map(|v| (v.oid, v.owner, v.schema, v.name.clone(), false)),
             );
             // (pg_catalog's and information_schema's: `system_part_rows`.)
-            for (oid, schema, name, is_table) in rels {
+            for (oid, owner, schema, name, is_table) in rels {
+                let columns = sees.columns(oid, owner);
+                if columns == acl::Columns::None {
+                    continue;
+                }
                 // Views: pg_column_is_updatable.
                 let updatable = cat
                     .views
@@ -6463,14 +6471,19 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     .unwrap_or_default()
                     .1;
                 for (i, cname, ty, col) in rel_columns(cat, oid, ctx) {
-                    if col.as_ref().is_some_and(|c| c.dropped) {
+                    if col.as_ref().is_some_and(|c| c.dropped) || !columns.has(i as i32) {
                         continue;
                     }
-                    // (A view's column: the collation its query derives, attcollation.)
+                    // (A view's column: the collation its query derives, attcollation, and the domain its values have.)
                     let col = col.or_else(|| {
-                        let coll = cat.views.get(&oid)?.collations.get(i - 1).cloned().flatten()?;
+                        let v = cat.views.get(&oid)?;
+                        let coll = v.collations.get(i - 1).cloned().flatten();
+                        let domain = v.domains.get(i - 1).copied().flatten();
+                        if coll.is_none() && domain.is_none() {
+                            return None;
+                        }
                         let mut c = super::Column::new(cname.clone(), ty.clone());
-                        c.collation = Some(coll);
+                        (c.collation, c.domain) = (coll, domain);
                         Some(c)
                     });
                     let shown = |d: &super::Def| Some(def_shown(ctx, Place::column(cat.tables.get(&oid)?, i - 1), d, false));
@@ -6499,7 +6512,9 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             }
         }
         IsTableConstraints => {
-            for t in cat.tables.values() {
+            let sees = cat.sees(ctx.current_user(), ctx.db_owner());
+            // (Whoever may only read the table doesn't see them.)
+            for t in cat.tables.values().filter(|t| sees.rel(t.oid, t.owner, acl::READ_OR_WRITE & !acl::SELECT)) {
                 for con in &t.constraints {
                     let kind = match con.kind {
                         ConstraintKind::PrimaryKey { .. } => "PRIMARY KEY",
@@ -6550,7 +6565,12 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             }
         }
         IsKeyColumnUsage => {
+            let sees = cat.sees(ctx.current_user(), ctx.db_owner());
             for t in cat.tables.values() {
+                let columns = sees.columns(t.oid, t.owner);
+                if columns == acl::Columns::None {
+                    continue;
+                }
                 let sch = cat.schema_name(t.schema);
                 for con in &t.constraints {
                     let (cols, refpos): (Vec<usize>, Option<Vec<i64>>) = match &con.kind {
@@ -6593,6 +6613,9 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                         _ => continue,
                     };
                     for (i, col) in cols.iter().enumerate() {
+                        if !columns.has(*col as i32 + 1) {
+                            continue;
+                        }
                         out.push(vec![
                             nm(&dbname),
                             nm(sch),
@@ -6672,6 +6695,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             }
         }
         IsConstraintColumnUsage => {
+            let sees = cat.sees(ctx.current_user(), ctx.db_owner());
             for t in cat.tables.values() {
                 for con in &t.constraints {
                     let number = |i: usize| i as i16 + 1;
@@ -6727,6 +6751,10 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                         ConstraintKind::NotNull { column } => (t, vec![number(*column)]),
                         ConstraintKind::Exclusion { .. } => continue,
                     };
+                    // (The columns' table is its owner's to see: a foreign key's is the referenced one.)
+                    if !sees.owner(tab.owner) {
+                        continue;
+                    }
                     let mut cols = cols;
                     cols.sort();
                     cols.dedup();
@@ -6745,7 +6773,8 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             }
         }
         IsCheckConstraints => {
-            for t in cat.tables.values() {
+            let sees = cat.sees(ctx.current_user(), ctx.db_owner());
+            for t in cat.tables.values().filter(|t| sees.owner(t.owner)) {
                 for con in &t.constraints {
                     let clause = match &con.kind {
                         // pg_get_expr(conbin, conrelid).
@@ -6766,7 +6795,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 }
             }
             // (information_schema's own domains: `system_part_rows`.)
-            for d in cat.domains.values().filter(|d| d.schema != INFORMATION_SCHEMA_OID) {
+            for d in cat.domains.values().filter(|d| d.schema != INFORMATION_SCHEMA_OID && sees.owner(d.owner)) {
                 // (pg_get_constraintdef's expression; the NOT NULL `VALUE IS NOT NULL`.)
                 if d.not_null {
                     out.push(vec![

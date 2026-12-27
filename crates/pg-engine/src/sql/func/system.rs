@@ -2772,7 +2772,8 @@ fn relation_updatability(c: &FnCtx, oid: u32, triggers: bool) -> Result<(i32, Ve
         {
             return Err(e);
         }
-        return Ok((28, vec![true; t.columns.len()]));
+        let takes = cat.takes_changes(t);
+        return Ok((if takes { 28 } else { 0 }, vec![takes; t.columns.len()]));
     }
     Ok(match cat.views.get(&oid) {
         Some(v) => crate::sql::binder::views::view_updatability(c.exec, v, triggers)?,
