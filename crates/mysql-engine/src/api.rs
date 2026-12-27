@@ -69,6 +69,9 @@ pub struct ClientOptions {
 pub enum Access {
     /// All that a customer may do, and nothing the database's accounts say: roll's own requests.
     Full,
+    /// As `Full`, but nothing about accounts: a request of roll's for somebody who may write and may not
+    /// decide who else gets in. Holds whatever the text runs, and whoever's rights a program has.
+    Data,
     /// Reads every schema and writes none, whatever the accounts say.
     #[default]
     ReadOnly,

@@ -22,6 +22,7 @@ use crate::engine::Engine;
 use crate::error::from_store;
 use crate::exec::Cx;
 use crate::exec::work::{Budget, Charge};
+use crate::fulltext::Care;
 use crate::names::{Held, Mode, Name};
 use crate::rows::{Rows, Wanted};
 use crate::session::Session;
@@ -371,8 +372,9 @@ impl<'a> Maker<'a> {
         self.made.first().map_or("", |n| &self.to.table.indexes[*n].name)
     }
 
-    /// The row as the new definition has it, and its entries.
-    async fn entries(&self, cx: &mut Cx<'_>, key: &[u8], stored: &Bytes) -> Result<(Row, Vec<Entry>)> {
+    /// The row as the new definition has it, its key, and its entries but for a FULLTEXT index's
+    /// ([`Maker::words`]): of those a row may have millions.
+    async fn entries(&self, cx: &mut Cx<'_>, key: &[u8], stored: &Bytes) -> Result<(Row, Vec<u8>, Vec<Entry>)> {
         let mut out = Vec::with_capacity(self.made.len());
         let (row, key) = match &self.copy {
             Some(c) => {
@@ -392,16 +394,25 @@ impl<'a> Maker<'a> {
                 (row, key.to_vec())
             }
         };
-        for &index in self.made.iter().filter(|n| **n > 0) {
-            if self.to.table.indexes[index].kind == IndexKind::FullText {
-                let words = crate::fulltext::entries(&self.to, index, &row, &key)?;
-                out.extend(words.into_iter().map(|(k, v)| Entry { index, key: k.into(), value: v.into(), alone: false }));
-                continue;
-            }
+        for &index in self.made.iter().filter(|n| **n > 0 && !self.is_fulltext(**n)) {
             let (k, v) = self.to.entry(index, &row, &key)?;
             out.push(Entry { index, key: k.into(), value: v.into(), alone: self.to.indexes[index].whole_key_is_unique(&row) });
         }
-        Ok((row, out))
+        Ok((row, key, out))
+    }
+
+    fn is_fulltext(&self, index: usize) -> bool {
+        self.to.table.indexes[index].kind == IndexKind::FullText
+    }
+
+    /// The row's words come into the FULLTEXT indexes that are made, or go.
+    async fn words(&self, cx: &Cx<'_>, into: &Tx, row: &[Value], key: &[u8], come: bool) -> Result<()> {
+        for &index in self.made.iter().filter(|n| self.is_fulltext(**n)) {
+            let mut care = Care::new(cx.budget.clone(), cx.killer);
+            let (old, new) = if come { (None, Some(row)) } else { (Some(row), None) };
+            crate::fulltext::change(into, &self.to, index, old, new, key, &mut care).await?;
+        }
+        Ok(())
     }
 
     async fn copied(&self, c: &Copy<'_>, cx: &mut Cx<'_>, stored: &Bytes) -> Result<Row> {
@@ -447,10 +458,12 @@ impl<'a> Maker<'a> {
             for n in 0..batch.len() {
                 rows += 1;
                 cx.env.row = rows;
-                for e in self.entries(cx, batch.key(n), batch.value(n)).await?.1 {
+                let (row, key, entries) = self.entries(cx, batch.key(n), batch.value(n)).await?;
+                for e in entries {
                     count[e.index] += 1;
                     into.load(e.key, Some(e.value)).await.map_err(from_store)?;
                 }
+                self.words(cx, into, &row, &key, true).await?;
             }
             tokio::task::yield_now().await;
         }
@@ -490,7 +503,7 @@ impl<'a> Maker<'a> {
                 return Ok(Error::new(1062, format!("Duplicate entry for key '{}.{}'", self.to.table.name, self.to.table.indexes[index].name)));
             }
             for n in 0..batch.len() {
-                let (row, entries) = self.entries(cx, batch.key(n), batch.value(n)).await?;
+                let (row, _, entries) = self.entries(cx, batch.key(n), batch.value(n)).await?;
                 for e in entries {
                     if e.index != index || !e.alone {
                         continue;
@@ -567,9 +580,11 @@ impl Made {
                     continue;
                 }
                 if let Some(stored) = before {
-                    for e in m.entries(cx, k, &stored).await?.1 {
+                    let (row, key, entries) = m.entries(cx, k, &stored).await?;
+                    for e in entries {
                         into.load(e.key, None).await.map_err(from_store)?;
                     }
+                    m.words(cx, into, &row, &key, false).await?;
                 }
                 self.at.insert(k.clone(), None);
                 if after.is_some() {
@@ -583,7 +598,7 @@ impl Made {
             let after = self.moments[now].tx.multi_get(some).await.map_err(from_store)?;
             for (k, stored) in some.iter().zip(after) {
                 let Some(stored) = stored else { continue };
-                let (row, entries) = m.entries(cx, k, &stored).await?;
+                let (row, key, entries) = m.entries(cx, k, &stored).await?;
                 let mut taken = None;
                 for (n, e) in entries.iter().enumerate() {
                     if e.alone && into.get(&e.key).await.map_err(from_store)?.is_some() {
@@ -593,6 +608,7 @@ impl Made {
                     into.load(e.key.clone(), Some(e.value.clone())).await.map_err(from_store)?;
                 }
                 let Some(n) = taken else {
+                    m.words(cx, into, &row, &key, true).await?;
                     self.at.insert(k.clone(), Some(now));
                     continue;
                 };
