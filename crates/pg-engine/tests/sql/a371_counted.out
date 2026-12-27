@@ -1,0 +1,693 @@
+> CREATE TABLE a371_h (tag text, v int)
+-- CREATE TABLE
+
+> CREATE FUNCTION a371_hit(t text, i int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN INSERT INTO a371_h VALUES (t, i); RETURN i; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a371_calls(OUT tag text, OUT n bigint) RETURNS SETOF record LANGUAGE plpgsql AS $$
+> BEGIN RETURN QUERY SELECT h.tag, count(*) FROM a371_h h GROUP BY 1 ORDER BY 1; DELETE FROM a371_h; END $$
+-- CREATE FUNCTION
+
+> CREATE TABLE a371_t (id int PRIMARY KEY, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO a371_t SELECT g, g % 5, g % 3 FROM generate_series(1, 40) g
+-- INSERT 0 40
+
+> CREATE TABLE a371_u (id int, c int)
+-- CREATE TABLE
+
+> INSERT INTO a371_u VALUES (1, 2), (2, 3), (3, 9)
+-- INSERT 0 3
+
+> CREATE SEQUENCE a371_s
+-- CREATE SEQUENCE
+
+> ANALYZE a371_t
+-- ANALYZE
+
+> ANALYZE a371_u
+-- ANALYZE
+
+> SELECT id FROM a371_t ORDER BY id LIMIT nextval('a371_s')
+id:int4
+1
+-- SELECT 1
+
+> SELECT last_value FROM a371_s
+last_value:int8
+1
+-- SELECT 1
+
+> SELECT id FROM a371_t ORDER BY b, id LIMIT a371_hit('l', 2) OFFSET a371_hit('o', 1)
+id:int4
+6
+9
+-- SELECT 2
+
+> SELECT id FROM a371_t ORDER BY b FETCH FIRST (a371_hit('t', 1)) ROWS WITH TIES
+id:int4
+27
+15
+6
+24
+18
+3
+21
+33
+9
+39
+30
+12
+36
+-- SELECT 13
+
+> SELECT count(*) FROM (SELECT id FROM a371_t LIMIT a371_hit('s', 3)) s
+count:int8
+3
+-- SELECT 1
+
+> SELECT u.id, (SELECT max(id) FROM (SELECT id FROM a371_t WHERE a < u.c ORDER BY b, id LIMIT a371_hit('r', u.id)) s) FROM a371_u u ORDER BY 1
+id:int4 | max:int4
+1 | 6
+2 | 12
+3 | 9
+-- SELECT 3
+
+> SELECT u.id, l.id FROM a371_u u, LATERAL (SELECT id FROM a371_t WHERE a < u.c ORDER BY b, id LIMIT a371_hit('x', u.id)) l ORDER BY 1, 2
+id:int4 | id:int4
+1 | 6
+2 | 6
+2 | 12
+3 | 3
+3 | 6
+3 | 9
+-- SELECT 6
+
+> SELECT 1 WHERE false AND EXISTS (SELECT FROM a371_t LIMIT a371_hit('n', 1))
+?column?:int4
+-- SELECT 0
+
+> SELECT * FROM a371_calls()
+tag:text | n:int8
+l | 1
+o | 1
+r | 3
+s | 1
+t | 1
+x | 3
+-- SELECT 6
+
+> PREPARE a371_p(int) AS SELECT id FROM a371_t ORDER BY b, id LIMIT a371_hit('p', $1)
+-- PREPARE
+
+> EXECUTE a371_p(1)
+id:int4
+3
+-- SELECT 1
+
+> EXECUTE a371_p(2)
+id:int4
+3
+6
+-- SELECT 2
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c SCROLL CURSOR FOR SELECT id FROM a371_t ORDER BY b, id LIMIT a371_hit('c', 3)
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+id:int4
+3
+6
+-- FETCH 2
+
+> FETCH ALL FROM c
+id:int4
+9
+-- FETCH 1
+
+> FETCH BACKWARD 1 FROM c
+id:int4
+9
+-- FETCH 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT * FROM a371_calls()
+tag:text | n:int8
+c | 1
+p | 2
+-- SELECT 2
+
+> SELECT EXISTS (SELECT 1 / (a - a) FROM a371_t), EXISTS (SELECT a371_hit('e', a) FROM a371_t), NOT EXISTS (SELECT DISTINCT a371_hit('e', a) FROM a371_t ORDER BY 1)
+exists:bool | exists:bool | ?column?:bool
+t | t | f
+-- SELECT 1
+
+> SELECT EXISTS (SELECT 1 / (b - b) FROM a371_t GROUP BY a, b), EXISTS (SELECT a371_hit('e', a) FROM a371_t ORDER BY a371_hit('e', b) LIMIT 2), EXISTS (SELECT a FROM a371_t LIMIT 0), EXISTS (SELECT a FROM a371_t LIMIT NULL)
+exists:bool | exists:bool | exists:bool | exists:bool
+t | t | f | t
+-- SELECT 1
+
+> SELECT id FROM a371_u u WHERE EXISTS (SELECT 1 / (a - a) FROM a371_t WHERE a = u.c) ORDER BY 1
+id:int4
+1
+2
+-- SELECT 2
+
+> SELECT id FROM a371_u u WHERE NOT EXISTS (SELECT a371_hit('e', a) FROM a371_t WHERE a = u.c) ORDER BY 1
+id:int4
+3
+-- SELECT 1
+
+> SELECT id, CASE WHEN EXISTS (SELECT a371_hit('e', u.id) FROM a371_t WHERE a > u.c) THEN 'y' ELSE 'n' END FROM a371_u u ORDER BY 1
+id:int4 | case:text
+1 | y
+2 | y
+3 | n
+-- SELECT 3
+
+> SELECT u.id, t.id FROM a371_u u LEFT JOIN a371_t t ON t.id = u.id AND EXISTS (SELECT a371_hit('e', x.a) FROM a371_t x WHERE x.a = t.a) ORDER BY 1
+id:int4 | id:int4
+1 | 1
+2 | 2
+3 | 3
+-- SELECT 3
+
+> SELECT EXISTS (SELECT (SELECT a371_hit('e', a)) FROM a371_t), EXISTS (SELECT u.id FROM a371_t) FROM a371_u u
+exists:bool | exists:bool
+t | t
+t | t
+t | t
+-- SELECT 3
+
+> SELECT * FROM a371_calls()
+tag:text | n:int8
+-- SELECT 0
+
+> SELECT EXISTS (SELECT max(a371_hit('m', b)) FROM a371_t), EXISTS (SELECT generate_series(1, a371_hit('g', 2))), EXISTS (SELECT a371_hit('f', a) FROM a371_t WHERE id = 1 OFFSET 0), EXISTS (SELECT a371_hit('w', 1) UNION ALL SELECT 2),
+>   EXISTS (SELECT a FROM a371_t LIMIT a371_hit('v', 1)), EXISTS (SELECT a FROM a371_t GROUP BY a HAVING count(*) > a371_hit('i', 7))
+exists:bool | exists:bool | exists:bool | exists:bool | exists:bool | exists:bool
+t | t | t | t | t | t
+-- SELECT 1
+
+> SELECT * FROM a371_calls()
+tag:text | n:int8
+f | 1
+g | 1
+i | 1
+m | 40
+v | 1
+w | 1
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT EXISTS (SELECT a371_hit('e', a) FROM a371_t WHERE b = 1)
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Seq Scan on a371_t
+          Filter: (b = 1)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT EXISTS (SELECT DISTINCT a FROM a371_t ORDER BY a DESC)
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Seq Scan on a371_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT EXISTS (SELECT u.c + a FROM a371_t) FROM a371_u u
+QUERY PLAN:text
+Seq Scan on a371_u u
+  InitPlan 1
+    ->  Seq Scan on a371_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT EXISTS (SELECT u.c + a FROM a371_t WHERE b = u.c) FROM a371_u u
+QUERY PLAN:text
+Seq Scan on a371_u u
+  SubPlan 1
+    ->  Seq Scan on a371_t
+          Filter: (b = u.c)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT EXISTS (SELECT (SELECT max(c) FROM a371_u) FROM a371_t GROUP BY b)
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Seq Scan on a371_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a371_u u WHERE EXISTS (SELECT (SELECT max(c) FROM a371_u) FROM a371_t WHERE a = u.c ORDER BY b LIMIT 3)
+QUERY PLAN:text
+Hash Join
+  Hash Cond: (u.c = a371_t.a)
+  ->  Seq Scan on a371_u u
+  ->  Hash
+        ->  HashAggregate
+              Group Key: a371_t.a
+              ->  Seq Scan on a371_t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF, ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT EXISTS (SELECT u.c FROM a371_t ORDER BY b) FROM a371_u u
+QUERY PLAN:text
+Seq Scan on a371_u u (actual rows=3.00 loops=1)
+  InitPlan 1
+    ->  Seq Scan on a371_t (actual rows=1.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT EXISTS (SELECT a371_hit('e', a) FROM a371_t WHERE b = 1 LIMIT 2)
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Seq Scan on a371_t
+          Filter: (b = 1)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT u.id, EXISTS (SELECT a371_hit('e', a) FROM a371_t WHERE a = u.c ORDER BY b LIMIT 1) FROM a371_u u
+QUERY PLAN:text
+Seq Scan on a371_u u
+  SubPlan 1
+    ->  Seq Scan on a371_t
+          Filter: (a = u.c)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a371_u u WHERE EXISTS (SELECT a371_hit('e', a) FROM a371_t WHERE a = u.c LIMIT 1)
+QUERY PLAN:text
+Hash Join
+  Hash Cond: (u.c = a371_t.a)
+  ->  Seq Scan on a371_u u
+  ->  Hash
+        ->  HashAggregate
+              Group Key: a371_t.a
+              ->  Seq Scan on a371_t
+-- EXPLAIN
+
+> CREATE VIEW a371_v AS SELECT EXISTS (SELECT DISTINCT a, b FROM a371_t ORDER BY a LIMIT 3) AS e
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('a371_v')
+pg_get_viewdef:text
+ SELECT (EXISTS ( SELECT DISTINCT a371_t.a,
+            a371_t.b
+           FROM a371_t
+          ORDER BY a371_t.a
+         LIMIT 3)) AS e;
+-- SELECT 1
+
+> SELECT * FROM a371_v
+e:bool
+t
+-- SELECT 1
+
+> SELECT nextval('a371_s') AS n, generate_series(1, 3) AS g
+n:int8 | g:int4
+2 | 1
+3 | 2
+4 | 3
+-- SELECT 3
+
+> SELECT nextval('a371_s') AS n, generate_series(1, 0) AS g
+n:int8 | g:int4
+-- SELECT 0
+
+> SELECT last_value FROM a371_s
+last_value:int8
+6
+-- SELECT 1
+
+> SELECT a371_hit('q', id), generate_series(1, id), unnest(ARRAY[1, 2]) FROM a371_u ORDER BY 1, 2, 3
+a371_hit:int4 | generate_series:int4 | unnest:int4
+1 | 1 | 1
+1 | NULL | 2
+2 | 1 | 1
+2 | 2 | 2
+3 | 1 | 1
+3 | 2 | 2
+3 | 3 | NULL
+-- SELECT 7
+
+> SELECT a371_hit('q', id), generate_series(1, id) FROM a371_u LIMIT 2
+a371_hit:int4 | generate_series:int4
+1 | 1
+2 | 1
+-- SELECT 2
+
+> SELECT * FROM a371_calls()
+tag:text | n:int8
+q | 13
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF, VERBOSE) SELECT id FROM (SELECT id, a371_hit('n', a) x FROM a371_t) s WHERE id < 5
+QUERY PLAN:text
+Subquery Scan on s
+  Output: s.id
+  ->  Index Scan using a371_t_pkey on public.a371_t
+        Output: a371_t.id, a371_hit('n'::text, a371_t.a)
+        Index Cond: (a371_t.id < 5)
+-- EXPLAIN
+
+> SELECT id FROM (SELECT id, a371_hit('n', a) x FROM a371_t) s WHERE id < 5 ORDER BY id
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> SELECT id FROM (SELECT id, coalesce(b, a371_hit('z', 8)) x FROM a371_t) s WHERE id < 5 ORDER BY id
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> SELECT max(id) FROM (SELECT id, a371_hit('m', a) x FROM a371_t WHERE id < 4) s
+max:int4
+3
+-- SELECT 1
+
+> SELECT tag, v, count(*) FROM a371_h GROUP BY 1, 2 ORDER BY 1, 2
+tag:text | v:int4 | count:int8
+m | 1 | 1
+m | 2 | 1
+m | 3 | 1
+n | 1 | 1
+n | 2 | 1
+n | 3 | 1
+n | 4 | 1
+-- SELECT 7
+
+> SELECT * FROM a371_calls()
+tag:text | n:int8
+m | 3
+n | 4
+-- SELECT 2
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> DROP VIEW a371_v
+-- DROP VIEW
+
+> DROP TABLE a371_h, a371_t, a371_u
+-- DROP TABLE
+
+> DROP SEQUENCE a371_s
+-- DROP SEQUENCE
+
+> DROP FUNCTION a371_hit(text, int), a371_calls()
+-- DROP FUNCTION
+
+> CREATE TABLE a371_e (id int PRIMARY KEY, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO a371_e SELECT g, g % 5, g % 3 FROM generate_series(1, 20) g
+-- INSERT 0 20
+
+> CREATE TABLE a371_f (id int PRIMARY KEY, c int)
+-- CREATE TABLE
+
+> INSERT INTO a371_f VALUES (1, 2), (2, 3), (3, 9), (4, NULL)
+-- INSERT 0 4
+
+> CREATE SEQUENCE a371_sq
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION a371_say(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'ran %', $1; RETURN $1; END $$
+-- CREATE FUNCTION
+
+> SELECT EXISTS (SELECT u.c FROM a371_e t), count(*) FROM a371_f u GROUP BY 1
+exists:bool | count:int8
+t | 4
+-- SELECT 1
+
+> SELECT EXISTS (SELECT u.id FROM a371_e t WHERE a = 2 LIMIT 1), count(*) FROM a371_f u GROUP BY 1
+exists:bool | count:int8
+t | 4
+-- SELECT 1
+
+> SELECT EXISTS (SELECT u.c FROM a371_e t WHERE t.a = u.c), count(*) FROM a371_f u GROUP BY 1
+exists:bool | count:int8
+f | 2
+t | 2
+-- SELECT 2
+
+> SELECT EXISTS (SELECT u.*, t.* FROM a371_e t WHERE t.a = 2), count(*) FROM a371_f u GROUP BY 1
+exists:bool | count:int8
+t | 4
+-- SELECT 1
+
+> SELECT EXISTS (SELECT t.a + u.c FROM a371_e t ORDER BY t.a LIMIT 1), count(*) FROM a371_f u GROUP BY 1
+exists:bool | count:int8
+t | 4
+-- SELECT 1
+
+> SELECT count(*) FROM a371_f u GROUP BY EXISTS (SELECT u.c FROM a371_e t WHERE a = 1) HAVING EXISTS (SELECT u.c FROM a371_e t WHERE a = 1) ORDER BY EXISTS (SELECT u.c FROM a371_e t WHERE a = 1)
+count:int8
+4
+-- SELECT 1
+
+> SELECT u.c, EXISTS (SELECT u.c FROM a371_e t WHERE a = 1) FROM a371_f u GROUP BY u.c ORDER BY 1
+c:int4 | exists:bool
+2 | t
+3 | t
+9 | t
+NULL | t
+-- SELECT 4
+
+> SELECT DISTINCT EXISTS (SELECT u.c FROM a371_e t WHERE a = 1) FROM a371_f u
+exists:bool
+t
+-- SELECT 1
+
+> SELECT EXISTS (SELECT u.c FROM a371_e t WHERE a = 1) e, row_number() OVER (ORDER BY u.id) FROM a371_f u ORDER BY 2
+e:bool | row_number:int8
+t | 1
+t | 2
+t | 3
+t | 4
+-- SELECT 4
+
+> SELECT CASE WHEN EXISTS (SELECT u.c + 1 FROM a371_e t WHERE a = 1) THEN 'y' ELSE 'n' END s, count(*) FROM a371_f u GROUP BY s
+s:text | count:int8
+y | 4
+-- SELECT 1
+
+> SELECT CASE WHEN EXISTS (SELECT 1 FROM a371_e t WHERE a = 1) THEN 'y' ELSE 'n' END s, count(*) FROM a371_f u GROUP BY s
+s:text | count:int8
+y | 4
+-- SELECT 1
+
+> SELECT CASE WHEN EXISTS (SELECT 1 FROM a371_e t WHERE a = u.c) THEN 'y' ELSE 'n' END s, count(*) FROM a371_f u GROUP BY s ORDER BY 1
+s:text | count:int8
+n | 2
+y | 2
+-- SELECT 2
+
+> SELECT count(*) FILTER (WHERE EXISTS (SELECT u.c FROM a371_e t WHERE a = 1)), bool_and(EXISTS (SELECT u.c FROM a371_e t)) FROM a371_f u
+count:int8 | bool_and:bool
+4 | t
+-- SELECT 1
+
+> SELECT EXISTS (SELECT u.c FROM a371_e t WHERE t.id = 1) FROM a371_f u GROUP BY ROLLUP (u.c) ORDER BY 1
+exists:bool
+t
+t
+t
+t
+t
+-- SELECT 5
+
+> SELECT EXISTS (SELECT count(u.c) FROM a371_e t) FROM a371_f u
+exists:bool
+t
+-- SELECT 1
+
+> SELECT EXISTS (SELECT max(u.c) FROM a371_e t) FROM a371_f u
+exists:bool
+t
+-- SELECT 1
+
+> SELECT u.c, EXISTS (SELECT max(u.id) FROM a371_e t LIMIT 1) FROM a371_f u GROUP BY u.c ORDER BY 1
+c:int4 | exists:bool
+2 | t
+3 | t
+9 | t
+NULL | t
+-- SELECT 4
+
+> SELECT EXISTS (SELECT a371_say(1) FROM a371_e t FOR SHARE LIMIT 1)
+NOTICE 00000: ran 1
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+exists:bool
+t
+-- SELECT 1
+
+> SELECT EXISTS (SELECT a371_say(2) FROM a371_e t LIMIT 1 FOR UPDATE)
+NOTICE 00000: ran 2
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+exists:bool
+t
+-- SELECT 1
+
+> SELECT EXISTS (SELECT a371_say(3) FROM a371_e t FOR UPDATE)
+NOTICE 00000: ran 3
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+exists:bool
+t
+-- SELECT 1
+
+> SELECT EXISTS (SELECT a371_say(4) FROM a371_e t LIMIT 2 FOR NO KEY UPDATE SKIP LOCKED)
+NOTICE 00000: ran 4
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+exists:bool
+t
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT EXISTS (SELECT a371_say(1) FROM a371_e t FOR SHARE LIMIT 1)
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  LockRows
+                ->  Seq Scan on a371_e t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT EXISTS (SELECT a371_say(1) FROM a371_e t FOR SHARE)
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  LockRows
+          ->  Seq Scan on a371_e t
+-- EXPLAIN
+
+> SELECT EXISTS (SELECT a371_say(5) FROM a371_e t GROUP BY ())
+NOTICE 00000: ran 5
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+exists:bool
+t
+-- SELECT 1
+
+> SELECT EXISTS (SELECT a371_say(6) FROM a371_e t HAVING true)
+NOTICE 00000: ran 6
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+exists:bool
+t
+-- SELECT 1
+
+> SELECT EXISTS (SELECT a371_say(7) FROM a371_e t WHERE false HAVING true)
+NOTICE 00000: ran 7
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+exists:bool
+t
+-- SELECT 1
+
+> SELECT EXISTS (SELECT a371_say(8) FROM a371_e t HAVING false)
+exists:bool
+f
+-- SELECT 1
+
+> SELECT id FROM a371_f u WHERE EXISTS (SELECT a371_say(u.id) FROM a371_e t HAVING u.c > 2) ORDER BY id
+NOTICE 00000: ran 2
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+NOTICE 00000: ran 3
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+id:int4
+2
+3
+-- SELECT 2
+
+> SELECT id FROM a371_f u WHERE EXISTS (SELECT 1 FROM a371_e t WHERE false GROUP BY ()) ORDER BY id
+id:int4
+1
+2
+3
+4
+-- SELECT 4
+
+> SELECT id FROM a371_f u WHERE EXISTS (SELECT 1 / (u.id - u.id) FROM a371_e t GROUP BY ())
+ERROR 22012: division by zero
+
+> SELECT id FROM a371_e t ORDER BY id LIMIT nextval('a371_sq') OFFSET nextval('a371_sq')
+id:int4
+2
+3
+-- SELECT 2
+
+> SELECT id FROM a371_e t ORDER BY id LIMIT a371_say(3) OFFSET a371_say(1)
+NOTICE 00000: ran 1
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+NOTICE 00000: ran 3
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+id:int4
+2
+3
+4
+-- SELECT 3
+
+> SELECT EXISTS (SELECT a371_say(9) FROM a371_e t ORDER BY a FETCH FIRST 1 ROW WITH TIES)
+exists:bool
+t
+-- SELECT 1
+
+> SELECT EXISTS (SELECT 1 / (a - a) FROM a371_e t ORDER BY a FETCH FIRST 1 ROW WITH TIES)
+exists:bool
+t
+-- SELECT 1
+
+> SELECT id, (SELECT EXISTS (SELECT u.c, k.id FROM a371_e t WHERE t.a = 2) FROM a371_f k WHERE k.id = u.id) FROM a371_f u ORDER BY 1
+id:int4 | exists:bool
+1 | t
+2 | t
+3 | t
+4 | t
+-- SELECT 4
+
+> SELECT id, (SELECT EXISTS (SELECT k.id FROM a371_e t WHERE t.a = u.c) FROM a371_f k WHERE k.id = 1) FROM a371_f u ORDER BY 1
+id:int4 | exists:bool
+1 | t
+2 | t
+3 | f
+4 | f
+-- SELECT 4
+
+> WITH w AS MATERIALIZED (SELECT 3 z) SELECT id, EXISTS (SELECT u.c FROM w WHERE z = 3), EXISTS (SELECT u.c FROM w WHERE z = u.c) FROM a371_f u ORDER BY 1
+id:int4 | exists:bool | exists:bool
+1 | t | f
+2 | t | t
+3 | t | f
+4 | t | f
+-- SELECT 4
+
+> SELECT id, EXISTS (SELECT 1 FROM (SELECT u.c z) q WHERE z = 2), EXISTS (SELECT u.c FROM a371_e t WHERE a371_say(a) = 1) FROM a371_f u WHERE id < 3 ORDER BY 1
+NOTICE 00000: ran 1
+CONTEXT: PL/pgSQL function a371_say(integer) line 1 at RAISE
+id:int4 | exists:bool | exists:bool
+1 | t | t
+2 | f | t
+-- SELECT 2
+
+> DROP TABLE a371_e, a371_f
+-- DROP TABLE
+
+> DROP SEQUENCE a371_sq
+-- DROP SEQUENCE
+
+> DROP FUNCTION a371_say(int)
+-- DROP FUNCTION
+

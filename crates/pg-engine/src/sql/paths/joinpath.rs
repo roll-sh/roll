@@ -7843,6 +7843,7 @@ impl Search<'_, '_, '_> {
                         inh: inh.clone(),
                         alias: None,
                         pw: None,
+                        tree: None,
                     },
                     (l.off..l.off + l.ncols).collect(),
                 )
@@ -9793,7 +9794,14 @@ impl Planner<'_, '_> {
         };
         let mut i = 0;
         while i < raw_clauses.len() {
-            if mask_of(&raw_clauses[i].0).count_ones() != 1 {
+            // (A clause without items is of the join it was written in, `gather_group`'s scope. When
+            // self-join elimination left one item of that join there is none to check it at but those above,
+            // an outer join's result: it is the item's.)
+            let mask = match mask_of(&raw_clauses[i].0) {
+                0 if general => clause_meta.get(i).map_or(0, |m| m.1),
+                m => m,
+            };
+            if mask.count_ones() != 1 {
                 i += 1;
                 continue;
             }
@@ -9806,7 +9814,7 @@ impl Planner<'_, '_> {
             // item's columns: not the item a PlaceHolderVar's value comes from (`l.i IS NULL` of
             // `(SELECT o.id i FROM t) l` is no restriction of o), and the item too when the values are all
             // of the queries around, or constants.)
-            let own = Some(mask_of(&raw_clauses[i].0).trailing_zeros() as usize).filter(|&l| {
+            let own = Some(mask.trailing_zeros() as usize).filter(|&l| {
                 raw_leaves.get(l).is_some_and(|(lp, off)| cols.iter().all(|&c| c >= *off && c < off + crate::sql::binder::plan_width(lp)))
             });
             let movable = !*on
@@ -10106,6 +10114,13 @@ impl Planner<'_, '_> {
                             })
                         })
                         .expect("remapping a PlaceHolderVar");
+                }
+                if general {
+                    let mut leaf_of = vec![usize::MAX; gw];
+                    for (i, (lp, off)) in raw_leaves.iter().enumerate() {
+                        leaf_of[*off..off + crate::sql::binder::plan_width(lp)].fill(i);
+                    }
+                    outerjoins::place_merged_clauses(&mut raw_clauses, &mut clause_meta, &mut sjs, &group_phvs, &leaf_of);
                 }
                 // (remove_self_join_rel: a clause that is over the kept relation alone now, a PlaceHolderVar evaluated there among
                 // what it reads, restricts it. Left a join's, nothing would say that the scan has to give its columns.)
@@ -10672,6 +10687,15 @@ impl Planner<'_, '_> {
                     ],
                     rt.clone(),
                 );
+                // (Into a LATERAL item, which its join's values enclose. Not met with a value of the queries
+                // around in it so far: checked builds tell of one.)
+                let q = match laterals.iter().any(|(li, _)| *li == l) {
+                    true => {
+                        debug_assert!(!q.has_outer_refs(), "a LATERAL item's equal members read a value of the queries around: {q:?}");
+                        crate::sql::binder::optimize::enclosed(q)
+                    }
+                    false => q,
+                };
                 // (Unless the item has it already: a partition join's partitions, their
                 // members too.)
                 let has = has_qual(&leaves[l].0, &q);
@@ -11267,7 +11291,7 @@ impl Planner<'_, '_> {
                 let id = super::next_pw_id();
                 self.pw_joins.borrow_mut().push((id, pw_join.clone()));
                 *p = Plan::Sort {
-                    input: Arc::new(Plan::Append { inputs, inh: None, alias: None, pw: Some(id) }),
+                    input: Arc::new(Plan::Append { inputs, inh: None, alias: None, pw: Some(id), tree: None }),
                     keys,
                 };
                 return Some(true);
@@ -11344,7 +11368,7 @@ impl Planner<'_, '_> {
                     // (A join above may join this one partitionwise in turn.)
                     let id = super::next_pw_id();
                     self.pw_joins.borrow_mut().push((id, pw_join));
-                    Plan::Append { inputs, inh: None, alias: None, pw: Some(id) }
+                    Plan::Append { inputs, inh: None, alias: None, pw: Some(id), tree: None }
                 };
                 return Some(false);
             }

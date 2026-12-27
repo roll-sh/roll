@@ -64,7 +64,8 @@ impl Actor {
     }
 }
 
-/// Tests that hold a point of the engine: one at a time (`hold_for_test` is the process's).
+/// Tests that hold a point of the engine: one at a time (`hold_for_test` is the process's), and by
+/// sessions of numbers no other test here has (one's commit was held in the place of theirs).
 static HOLDING: Mutex<()> = Mutex::new(());
 
 /// Lets the held thread go, whatever happens.
@@ -109,7 +110,7 @@ fn report(s: &Actor) -> Option<i64> {
 
 /// The open batch 1 with two receipts; the writer has read it and put in a third.
 fn open_batch(e: &Arc<Engine>) -> [Actor; 3] {
-    let all = [1, 2, 3].map(|pid| Actor::new(e, pid));
+    let all = [901, 902, 903].map(|pid| Actor::new(e, pid));
     all[0].ask(BATCH).unwrap();
     all[0].ask(&format!("{BEGIN}; SELECT b FROM batch; INSERT INTO receipt VALUES (1)")).unwrap();
     all
@@ -126,7 +127,7 @@ fn a_writer_that_ends_as_a_snapshot_is_registered() {
         let e = engine(dir.path());
         let [writer, closer, reporter] = open_batch(&e);
         closer.ask(&format!("{BEGIN}; UPDATE batch SET b = 2; COMMIT")).unwrap();
-        let held = Held::at("serializable snapshot 3");
+        let held = Held::at("serializable snapshot 903");
         reporter.start(&format!("{BEGIN}{mode}; SELECT b FROM batch"));
         held.wait();
         writer.ask("COMMIT").unwrap();
@@ -150,7 +151,7 @@ fn a_report_that_begins_as_the_close_becomes_visible() {
             let e = engine(dir.path());
             let [writer, closer, reporter] = open_batch(&e);
             closer.ask(&format!("{BEGIN}; UPDATE batch SET b = 2")).unwrap();
-            let held = Held::at("serializable commit 2");
+            let held = Held::at("serializable commit 902");
             closer.start("COMMIT");
             held.wait();
             assert_eq!(reporter.ask(&format!("{BEGIN}{mode}; SELECT b FROM batch")), Ok(vec![2]));

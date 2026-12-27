@@ -20,6 +20,10 @@ pub trait Wire {
     fn flush(&mut self) -> std::io::Result<()>;
     /// A client message if one arrives within `wait` (None: none yet; an error at EOF).
     fn poll(&mut self, wait: Duration) -> std::io::Result<Option<(u8, Vec<u8>)>>;
+    /// The connection ends once what is queued has gone out.
+    fn end(&mut self);
+    /// The client has gone: nothing more is sent.
+    fn leave(&mut self);
 }
 
 /// What kind of walsender (the startup packet's `replication`).
@@ -120,23 +124,22 @@ fn prevent_in_block(s: &Session, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// The snapshot a CREATE_REPLICATION_SLOT exported, which lives until the next command.
+/// The snapshot a CREATE_REPLICATION_SLOT exported, until this is dropped: at the connection's
+/// next query, SQL or a replication command (SnapBuildClearExportedSnapshot), or with it.
 pub struct Exported {
+    xids: Arc<crate::txn::xids::Xids>,
     db_instance: u64,
     owner: u64,
 }
 
-impl Exported {
-    pub fn release(self, s: &Session) {
-        s.state.db.xids().unexport(self.db_instance, self.owner);
+impl Drop for Exported {
+    fn drop(&mut self) {
+        self.xids.unexport(self.db_instance, self.owner);
     }
 }
 
 /// exec_replication_command.
 pub fn exec(w: &mut dyn Wire, s: &mut Session, mode: Mode, cmd: Cmd, exported: &mut Option<Exported>) -> Result<()> {
-    if let Some(e) = exported.take() {
-        e.release(s);
-    }
     if s.status() == TxnStatus::Failed {
         return Err(Error::new(
             code::IN_FAILED_SQL_TRANSACTION,
@@ -265,8 +268,10 @@ pub fn exec(w: &mut dyn Wire, s: &mut Session, mode: Mode, cmd: Cmd, exported: &
                     "logical decoding requires a database connection",
                 ));
             }
-            stream_logical(w, s, &r, &slot, lsn, &options)?;
-            complete(w, "START_REPLICATION");
+            match stream_logical(w, s, &r, &slot, lsn, &options)? {
+                Streamed::Stopped => complete(w, "START_REPLICATION"),
+                Streamed::Drained => w.end(),
+            }
         }
         Cmd::BaseBackup => {
             prevent_in_block(s, "BASE_BACKUP")?;
@@ -366,6 +371,9 @@ fn create_slot(
     let db = s.state.db.clone();
     let xid = s.block_txn().and_then(|t| t.borrow().xid_if_assigned());
     let cancel = s.cancel.clone();
+    // (From before the consistent point: nothing its snapshot sees is pruned until the transactions that
+    // read by it are over.)
+    let held = matches!(action, "export" | "use").then(|| db.xids().register_snapshot_of(Some((1u64 << 62) | pid as u64)));
     let made = {
         let settings = s.state.settings.borrow();
         // (lock_timeout ends the wait, statement_timeout doesn't: it isn't started for a
@@ -373,8 +381,29 @@ fn create_slot(
         let mut waits = locks::Waits::new(locks::WaitPolicy::Block, &cancel);
         waits.lock_timeout = Some(settings.lock_timeout()).filter(|t| *t > 0).map(|t| Duration::from_millis(t as u64));
         waits.deadlock_timeout = Duration::from_millis(settings.hot().deadlock_timeout.max(1) as u64);
-        let by = super::sqlfn::Waiting { owner: s.state.lock_owner, proc: s.state.lock_owner, waits };
-        super::sqlfn::create_logical(&db, r, pid, xid, &settings, &name, &plugin, temporary, two_phase, failover, &by)?
+        // ProcessRepliesIfAny, as the slot's start is looked for in the WAL, waited or not: a
+        // client that has left, closing the connection or saying so first, keeps no slot and is
+        // told nothing; one that asks something else meanwhile is refused.
+        let mut then = || loop {
+            match w.poll(Duration::ZERO) {
+                Ok(None) => return Ok(()),
+                Ok(Some((b'd', _))) => {}
+                Ok(Some((b'c', _))) => w.put(b'c', &[]),
+                Ok(Some((b'X', _))) => {
+                    w.leave();
+                    return Err(Error::new(code::CONNECTION_EXCEPTION, "client ended the connection").fatal());
+                }
+                Ok(Some((t, _))) => {
+                    return Err(Error::new(code::PROTOCOL_VIOLATION, format!("invalid standby message type \"{}\"", t as char)).fatal());
+                }
+                Err(e) => {
+                    w.leave();
+                    return Err(Error::new(code::CONNECTION_EXCEPTION, e.to_string()).fatal());
+                }
+            }
+        };
+        let mut by = super::sqlfn::Waiting { owner: s.state.lock_owner, proc: s.state.lock_owner, waits, then: &mut then };
+        super::sqlfn::create_logical(&db, r, pid, xid, &settings, &name, &plugin, temporary, two_phase, failover, &mut by)?
     };
     let snap_name = match action {
         "export" => {
@@ -388,18 +417,18 @@ fn create_slot(
                     db: db.instance,
                     owner,
                     db_oid: db.oid,
-                    ts: made.snapshot_ts,
+                    ts: made.snapshot.ts,
                     serializable: false,
                     read_only: true,
-                    over: false,
-                    pin: db.store.pin(made.snapshot_ts),
+                    xmin: held,
+                    pin: made.snapshot,
                 },
             );
-            *exported = Some(Exported { db_instance: db.instance, owner });
+            *exported = Some(Exported { xids: xids.clone(), db_instance: db.instance, owner });
             Some(id)
         }
         "use" => {
-            s.block_txn().expect("a transaction block").borrow_mut().use_snapshot(made.snapshot_ts);
+            s.block_txn().expect("a transaction block").borrow_mut().use_snapshot(made.snapshot, held.as_ref().expect("registered for it"));
             None
         }
         _ => None,
@@ -438,8 +467,15 @@ fn be64(b: &[u8], at: usize) -> u64 {
     b.get(at..at + 8).map_or(0, |x| u64::from_be_bytes(x.try_into().unwrap()))
 }
 
+/// How a stream ended: the client stopped it, or the server shuts down and the client has
+/// everything (`Repl::drain`).
+enum Streamed {
+    Stopped,
+    Drained,
+}
+
 /// StartLogicalReplication and WalSndLoop(XLogSendLogical).
-fn stream_logical(w: &mut dyn Wire, s: &mut Session, r: &Arc<Repl>, slot: &str, start: u64, opts: &[(String, Option<String>)]) -> Result<()> {
+fn stream_logical(w: &mut dyn Wire, s: &mut Session, r: &Arc<Repl>, slot: &str, start: u64, opts: &[(String, Option<String>)]) -> Result<Streamed> {
     let pid = s.state.pid;
     let db = s.state.db.clone();
     let sl = r.slots.acquire(slot, pid, false, &|| Ok(()))?;
@@ -458,7 +494,7 @@ fn stream_acquired(
     sl: &super::slot::Slot,
     start: u64,
     opts: &[(String, Option<String>)],
-) -> Result<()> {
+) -> Result<Streamed> {
     let name = sl.data.name.clone();
     let Some(plugin) = sl.data.plugin.clone() else {
         return Err(Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "cannot use physical replication slot for logical decoding"));
@@ -516,7 +552,7 @@ fn stream_acquired(
     // (What the client reported having written and flushed.)
     let mut client = (confirmed, confirmed);
     let mut keepalive_at = 0u64;
-    r.senders.lock().push(Sender { pid, state: "catchup", sent_lsn: sent, slot: name.clone(), ..Default::default() });
+    r.senders.lock().push(Sender { pid, state: "catchup", sent_lsn: sent, slot: name.clone(), timeout, ..Default::default() });
     let update = |f: &dyn Fn(&mut Sender)| {
         if let Some(x) = r.senders.lock().iter_mut().find(|x| x.pid == pid) {
             f(x);
@@ -614,7 +650,7 @@ fn stream_acquired(
                     }
                     add_stats(r, &name, &mut dec);
                     complete(w, "COPY 0");
-                    return Ok(());
+                    return Ok(Streamed::Stopped);
                 }
                 b'X' => {
                     if confirmed > saved {
@@ -641,6 +677,22 @@ fn stream_acquired(
             add_stats(r, &name, &mut dec);
             saved = confirmed;
             last_save = Instant::now();
+        }
+        // WalSndDone: the server shuts down, and nothing is committed any more.
+        if r.draining.load(std::sync::atomic::Ordering::SeqCst) && db.log.commit_count() == seen && db.log.safe_end(&r.wal) <= pos {
+            if client.1 >= sent {
+                if confirmed > saved {
+                    save(r, db, &name, confirmed);
+                }
+                add_stats(r, &name, &mut dec);
+                complete(w, "COPY 0");
+                return Ok(Streamed::Drained);
+            }
+            if last_keepalive.elapsed() >= Duration::from_millis(100) {
+                w.put(b'd', &keepalive(sent, true));
+                w.flush()?;
+                last_keepalive = Instant::now();
+            }
         }
         // Keepalives: a caught-up client learns where the WAL is, and one silent for half
         // of wal_sender_timeout is asked to reply.

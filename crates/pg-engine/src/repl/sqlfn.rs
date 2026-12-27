@@ -40,10 +40,10 @@ fn lsn_or_null(l: u64) -> Value {
 }
 
 /// What creating a logical slot found: its consistent point, and the store state that a
-/// snapshot of it sees (exactly the commits before that point).
+/// snapshot of it sees (exactly the commits before that point), its versions kept from there on.
 pub struct Created {
     pub lsn: u64,
-    pub snapshot_ts: u64,
+    pub snapshot: crate::storage::SnapshotPin,
 }
 
 /// Wait for every transaction running now to end: after this, every transaction with a
@@ -78,14 +78,17 @@ pub struct Waiting<'a> {
     pub owner: u64,
     pub proc: u64,
     pub waits: locks::Waits<'a>,
+    /// Asked after the wait, before the slot is kept (a walsender's client may have gone).
+    pub then: &'a mut dyn FnMut() -> Result<()>,
 }
 
 /// The consistent point: under the commit lock, the WAL position every later commit of the
 /// database comes after, and the store state holding exactly the earlier ones.
 fn consistent_point(db: &Database, r: &Repl) -> Result<Created> {
-    let (lsn, ts) = db.store.with_commit_lock(|ts| (r.wal.current(), ts));
-    db.store.wait_visible(ts)?;
-    Ok(Created { lsn, snapshot_ts: ts })
+    // (Pinned under that lock: the horizon is past no commit still to come.)
+    let (lsn, snapshot) = db.store.with_commit_lock(|ts| (r.wal.current(), db.store.pin(ts)));
+    db.store.wait_visible(snapshot.ts)?;
+    Ok(Created { lsn, snapshot })
 }
 
 /// output_plugin_libraries allows `plugin` (StartupDecodingContext).
@@ -113,7 +116,7 @@ pub fn create_logical(
     temporary: bool,
     two_phase: bool,
     failover: bool,
-    by: &Waiting,
+    by: &mut Waiting,
 ) -> Result<Created> {
     r.slots.create(
         SlotData {
@@ -139,6 +142,7 @@ pub fn create_logical(
         super::plugin::load(plugin)?.startup(&[], true, &mut st)?;
         r.capture(db);
         wait_running(db, by)?;
+        (by.then)()?;
         consistent_point(db, r)
     })();
     let made = match made {
@@ -172,7 +176,7 @@ fn pg_create_logical_replication_slot(a: &[Value], c: &FnCtx) -> Result<SrfIter>
     let xid = c.exec.txn.borrow().xid_if_assigned();
     let settings = c.exec.sess.settings.borrow();
     let txn = c.exec.txn.borrow();
-    let by = Waiting { owner: txn.id, proc: txn.lock_proc(), waits: txn.waits(locks::WaitPolicy::Block) };
+    let mut by = Waiting { owner: txn.id, proc: txn.lock_proc(), waits: txn.waits(locks::WaitPolicy::Block), then: &mut || Ok(()) };
     let made = create_logical(
         &db,
         &r,
@@ -184,7 +188,7 @@ fn pg_create_logical_replication_slot(a: &[Value], c: &FnCtx) -> Result<SrfIter>
         temporary,
         bool_arg(a.get(3)),
         bool_arg(a.get(4)),
-        &by,
+        &mut by,
     )?;
     if !temporary {
         r.slots.release(&slot, c.exec.sess.pid);

@@ -141,8 +141,8 @@ macro_rules! node_walker {
                 | Plan::EnrScan { name: _, ncols: _, alias: _, cols: _ }
                 | Plan::Recursive { id: _, base: _, recursive: _, all: _, ncols: _ }
                 | Plan::With { ctes: _, body: _, names: _ }
-                | Plan::Append { inputs: _, inh: _, alias: _, pw: _ }
-                | Plan::SetOp { kind: _, all: _, left: _, right: _, nondet: _, sub: _ }
+                | Plan::Append { inputs: _, inh: _, alias: _, pw: _, tree: _ }
+                | Plan::SetOp { kind: _, all: _, left: _, right: _, nondet: _, sub: _, turned: _, tree: _ }
                 | Plan::Context { input: _, frame: _, perms: _, volatile: _, scan: _, custom: _, definer: _ }
                 | Plan::LockRows { input: _, marks: _, width: _ }
                 | Plan::Foreign(_) => {}

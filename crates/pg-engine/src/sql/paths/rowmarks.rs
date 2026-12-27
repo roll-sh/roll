@@ -871,6 +871,7 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
                     inh: inh.clone(),
                     alias: None,
                     pw: None,
+                    tree: None,
                 },
                 map,
                 vec![k],

@@ -63,8 +63,9 @@ pub struct Exported {
     pub ts: u64,
     pub serializable: bool,
     pub read_only: bool,
-    /// The exporting transaction has failed: importing it is refused (its file goes with the ROLLBACK).
-    pub over: bool,
+    /// Its xmin, held back for whoever imports it, whatever the exporter does since. None: the exporting
+    /// transaction has failed, importing it is refused (its file goes with the ROLLBACK).
+    pub xmin: Option<SnapshotXmin>,
     /// Keeps the snapshot's versions while it's exported.
     pub pin: crate::storage::SnapshotPin,
 }
@@ -707,13 +708,41 @@ impl Xids {
     /// Transaction `owner` of database `db` has failed: nobody can import its snapshots any more.
     pub fn exports_over(&self, db: u64, owner: u64) {
         for e in self.exported.lock().values_mut().filter(|e| e.db == db && e.owner == owner) {
-            e.over = true;
+            e.xmin = None;
         }
     }
 
-    /// Whether exported snapshot `id`'s transaction has failed.
-    pub fn export_over(&self, id: &str) -> bool {
-        self.exported.lock().get(id).is_some_and(|e| e.over)
+    /// The xmin of exported snapshot `id`, registered for transaction `owner` too
+    /// (ProcArrayInstallImportedXmin): with one of today's, pruning would go past what the snapshot
+    /// sees. With it what `pin` keeps the store's versions by. None: its transaction has failed.
+    pub fn import<T>(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        slot: Option<&std::sync::Arc<XminSlot>>,
+        owner: Option<u64>,
+        pin: impl FnOnce() -> T,
+    ) -> Option<(SnapshotXmin, T)> {
+        // (The export holds both back until this one does: under the lock it goes by.)
+        let exported = self.exported.lock();
+        let held = exported.get(id)?.xmin.as_ref()?;
+        Some((self.register_as(held, slot, owner), pin()))
+    }
+
+    /// The xmin `held` holds back, registered once more, for transaction `owner`.
+    pub fn register_as(self: &std::sync::Arc<Self>, held: &SnapshotXmin, slot: Option<&std::sync::Arc<XminSlot>>, owner: Option<u64>) -> SnapshotXmin {
+        let xmin = held.xmin;
+        let seen = self.completions.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(slot) = slot.filter(|s| std::sync::Arc::ptr_eq(&s.xids, self)) {
+            slot.add(xmin, owner);
+            return SnapshotXmin { table: None, xmin, owner, seen, slot: Some(slot.clone()) };
+        }
+        let mut s = self.state.lock();
+        *s.snapshots.entry(xmin).or_default() += 1;
+        if let Some(o) = owner {
+            s.owners.entry(o).or_default().push(xmin);
+        }
+        self.publish(&s);
+        SnapshotXmin { table: Some(self.clone()), xmin, owner, seen, slot: None }
     }
 
     /// How many snapshots transaction `owner` of database `db` exported.
@@ -863,5 +892,26 @@ mod tests {
         assert!(ids.committed_run(writer).is_empty());
         ids.recovered(1, 7);
         assert_eq!(ids.committed_run(writer), writer..ids.next());
+    }
+
+    /// An import holds back the store's versions before the export can go: a row the snapshot
+    /// sees could be dropped between the two.
+    #[test]
+    fn an_import_pins_before_the_export_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::Store::open(dir.path(), crate::storage::StoreOptions { background: false, ..Default::default() }).unwrap();
+        let ids = std::sync::Arc::new(Xids::new(100, |_| {}));
+        let xmin = Some(ids.register_snapshot_of(Some(7)));
+        ids.export(
+            "e".into(),
+            Exported { db: 1, owner: 7, db_oid: 5, ts: 0, serializable: false, read_only: false, xmin, pin: store.pin(0) },
+        );
+        let got = ids.import("e", None, Some(8), || {
+            assert!(ids.exported.try_lock().is_none(), "the export can go while its versions are pinned");
+            store.pin(0)
+        });
+        assert!(got.is_some());
+        ids.exports_over(1, 7);
+        assert!(ids.import("e", None, Some(8), || ()).is_none());
     }
 }

@@ -21776,7 +21776,7 @@ pub(crate) fn exists_hashed_from(
             }
             members.push(Arc::new(hp));
         }
-        return Some((Plan::Append { inputs: members, inh: inh.clone(), alias: None, pw: None }, keys0?));
+        return Some((Plan::Append { inputs: members, inh: inh.clone(), alias: None, pw: None, tree: None }, keys0?));
     }
     let Plan::Scan(sc) = p else {
         return None;

@@ -14,11 +14,15 @@
 
 use std::sync::Arc;
 
+use pg_query::NodeEnum;
+use pg_query::protobuf as pb;
+
+use super::ast::inner;
 use crate::error::Error;
 use crate::exec::ExecCtx;
 use crate::sql::expr::{Expr, Subquery, SubqueryKind, eval};
 use crate::sql::plan::Plan;
-use crate::types::Value;
+use crate::types::{DataType, Value};
 
 /// An expression the planner evaluates now: an immutable function over constants (a strict
 /// one with a NULL among them is NULL without a call), an immutable cast of a constant, a
@@ -351,6 +355,125 @@ impl Cx<'_, '_> {
                 _ => return self.quals(cur),
             }
         }
+    }
+}
+
+/// Whether simplify_EXISTS_query looks at an EXISTS's query as written: no set operation,
+/// HAVING, grouping sets (`GROUP BY ()` is one), OFFSET or row locks. (What only its plan
+/// tells, aggregates, windows and set-returning calls, `exists_simplified` asks.)
+pub(crate) fn exists_query(n: Option<&pb::Node>) -> bool {
+    let Some(NodeEnum::SelectStmt(q)) = n.and_then(inner) else { return false };
+    matches!(pb::SetOperation::try_from(q.op), Ok(pb::SetOperation::SetopNone | pb::SetOperation::Undefined))
+        && q.having_clause.is_none()
+        && q.limit_offset.is_none()
+        && q.locking_clause.is_empty()
+        && !q.group_clause.iter().any(|g| matches!(inner(g), Some(NodeEnum::GroupingSet(_))))
+}
+
+/// An EXISTS sub-select's plan without what simplify_EXISTS_query throws away: its target list,
+/// DISTINCT, ORDER BY, a GROUP BY without aggregates, a constant LIMIT that isn't 0. None of them
+/// runs: no call in them has an effect or fails. Left without a value of the query around, it
+/// has no parameters: an InitPlan, run once.
+pub(crate) fn exists_stripped(plan: Arc<Plan>, params: Vec<Expr>) -> (Arc<Plan>, Vec<Expr>) {
+    let Some(p) = stripped(&plan) else { return (plan, params) };
+    let reads = !params.is_empty() && crate::exec::written_reads_enclosing(&p);
+    (p, if reads { params } else { Vec::new() })
+}
+
+fn stripped(plan: &Arc<Plan>) -> Option<Arc<Plan>> {
+    if let Plan::With { body, .. } = &**plan {
+        let b = stripped(body)?;
+        let mut p = (**plan).clone();
+        if let Plan::With { body, .. } = &mut p {
+            *body = b;
+        }
+        return Some(Arc::new(p));
+    }
+    if !exists_simplified(plan) {
+        return None;
+    }
+    let (mut p, mut limited) = (plan, false);
+    loop {
+        match &**p {
+            Plan::Project { input, .. } | Plan::Distinct { input, .. } | Plan::Sort { input, .. } => p = input,
+            Plan::Agg { input, groups, aggs, sets: None } if aggs.is_empty() && !groups.is_empty() => p = input,
+            // (WITH TIES too: the rows beyond the first don't matter.)
+            Plan::Limit { input, limit, offset: None, .. } if limit.as_ref().is_none_or(no_bound) => (p, limited) = (input, true),
+            // (A LIMIT that may be 0: the whole stays.)
+            Plan::Limit { .. } => return None,
+            _ => break,
+        }
+    }
+    let input = if limited { unlimited(p) } else { p.clone() };
+    Some(Arc::new(Plan::Project { input, exprs: Vec::new() }))
+}
+
+/// `exists_stripped` for the sub-selects `ids` in a bound level's plan, which leave the list.
+pub(crate) fn strip_late(p: &mut Plan, ids: &mut Vec<usize>) {
+    let mut done = Vec::new();
+    strip_level(p, ids, &mut done);
+    ids.retain(|i| !done.contains(i));
+}
+
+fn strip_level(p: &mut Plan, ids: &[usize], done: &mut Vec<usize>) {
+    crate::sql::nodeexprs::each_expr_mut(p, crate::sql::nodeexprs::Held::All, &mut |e| {
+        let mut any = false;
+        e.walk(&mut |x| any |= matches!(x, Expr::Subquery(s) if ids.contains(&s.id)));
+        if !any {
+            return;
+        }
+        *e = std::mem::replace(e, Expr::null(DataType::Unknown)).rewrite(&mut |x| match x {
+            Expr::Subquery(mut s) if ids.contains(&s.id) => {
+                (s.plan, s.params) = exists_stripped(s.plan, s.params);
+                done.push(s.id);
+                Expr::Subquery(s)
+            }
+            x => x,
+        });
+    });
+    for i in crate::sql::explain::plan_inputs_mut(p) {
+        let holds = {
+            let mut any = false;
+            holds_any(i, ids, &mut any);
+            any
+        };
+        if holds {
+            strip_level(Arc::make_mut(i), ids, done);
+        }
+    }
+}
+
+/// Whether an expression at `p`'s level holds one of the sub-selects `ids`.
+fn holds_any(p: &Plan, ids: &[usize], any: &mut bool) {
+    crate::sql::nodeexprs::each_expr(p, crate::sql::nodeexprs::Held::All, &mut |e| {
+        e.walk(&mut |x| *any |= matches!(x, Expr::Subquery(s) if ids.contains(&s.id)))
+    });
+    crate::sql::explain::plan_inputs(p).into_iter().for_each(|i| holds_any(i, ids, any));
+}
+
+/// `p` without the bound a LIMIT above it gave its scans (`ScanPlan::limit`).
+fn unlimited(p: &Arc<Plan>) -> Arc<Plan> {
+    let mut q = (**p).clone();
+    match &mut q {
+        Plan::Scan(s) if s.limit.is_some() => s.limit = None,
+        Plan::Filter { input, .. } | Plan::Project { input, .. } => *input = unlimited(input),
+        Plan::Append { inputs, .. } => inputs.iter_mut().for_each(|i| *i = unlimited(i)),
+        _ => return p.clone(),
+    }
+    Arc::new(q)
+}
+
+/// A constant LIMIT that leaves an EXISTS its first row: positive, or NULL (through its coercion to bigint).
+fn no_bound(l: &Expr) -> bool {
+    let mut c = l;
+    while let Expr::Cast(x, ..) | Expr::Relabel(x, _) = c {
+        c = x;
+    }
+    match c {
+        Expr::Const(Value::Null, _) => true,
+        Expr::Const(Value::Int8(n), _) => *n > 0,
+        Expr::Const(Value::Int4(n), _) => *n > 0,
+        _ => false,
     }
 }
 

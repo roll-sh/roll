@@ -561,10 +561,10 @@ impl Planner<'_, '_> {
             let found = by_rti[tried + 1..]
                 .iter()
                 .copied()
-                .find(|&k| same_side(k) && !apart(k) && self.self_join_pair(leaves, clauses, r, k));
+                .find(|&k| same_side(k) && !apart(k) && self.self_join_pair(leaves, clauses, r, k, of(k).is_some()));
             match found {
                 Some(k) => {
-                    self.merge_self_join(leaves, clauses, alias, r, k, meta);
+                    self.merge_self_join(leaves, clauses, alias, r, k, of(k).is_some(), meta);
                     let remap = |m: u32| {
                         let m = if m >> r & 1 == 1 { (m | 1 << k) & !(1 << r) } else { m };
                         (m & ((1u32 << r) - 1)) | ((m >> (r + 1)) << r)
@@ -593,8 +593,9 @@ impl Planner<'_, '_> {
     }
 
     /// The scans of leaves `r` and `k` read one table and the join can be proven to pair
-    /// each row with itself (remove_self_joins_one_group's test).
-    fn self_join_pair(&self, leaves: &[(Plan, usize)], clauses: &[(Expr, bool)], r: usize, k: usize) -> bool {
+    /// each row with itself (remove_self_joins_one_group's test). `passed`: `k` is a LATERAL item, a row
+    /// between it and the queries around, whose values `r` reads one row nearer.
+    fn self_join_pair(&self, leaves: &[(Plan, usize)], clauses: &[(Expr, bool)], r: usize, k: usize, passed: bool) -> bool {
         let (Plan::Scan(rs), Plan::Scan(ks)) = (&leaves[r].0, &leaves[k].0) else {
             return false;
         };
@@ -629,25 +630,35 @@ impl Planner<'_, '_> {
             e.walk(&mut |x| any |= matches!(x, Expr::Col(..)));
             any
         };
-        let filter = |s: &ScanPlan, off: usize| {
+        // Everything below compares by what is written, so all of it is read where the kept scan's conditions
+        // are first: `s = n.y` inside a join that passes a row and `s = n.x` outside it are one text. (Both
+        // scans' conditions over their own rows, and the clauses of the group.)
+        let inside = |q: Expr| if passed { crate::sql::binder::optimize::enclosed(q) } else { q };
+        let conditions = |s: &ScanPlan| {
             let mut v = Vec::new();
             if let Some(f) = &s.filter {
                 conjuncts(f.clone(), &mut v);
             }
-            v.into_iter()
-                .map(|q| q.shift_cols(off as isize))
-                .collect::<Vec<_>>()
+            v
         };
+        let rq: Vec<Expr> = conditions(rs).into_iter().map(inside).collect();
+        let kq = conditions(ks);
+        let clauses: Vec<std::borrow::Cow<Expr>> = clauses
+            .iter()
+            .filter(|(_, outer)| !outer)
+            .map(|(e, _)| if passed { std::borrow::Cow::Owned(inside(e.clone())) } else { std::borrow::Cow::Borrowed(e) })
+            .collect();
+        let at = |v: &[Expr], off: usize| v.iter().map(|q| q.clone().shift_cols(off as isize)).collect::<Vec<_>>();
         // Equivalence classes (their members in the order they came in) of the
         // equalities: the removed scan's own, the join's, the kept scan's own. (Not an outer
         // join's ON clauses: they don't equate the columns of its sides' rows, which
         // `t7 CROSS JOIN t8 LEFT JOIN t9 ON t8.id = t9.a AND t7.id = t9.a` keeps unequal.)
         // (The members read where they are: no clause is copied to look at it.)
         let mut ecs: Vec<Vec<&Expr>> = Vec::new();
-        let (rf, kf) = (filter(rs, ro), filter(ks, ko));
+        let (rf, kf) = (at(&rq, ro), at(&kq, ko));
         let quals = rf
             .iter()
-            .chain(clauses.iter().filter(|(_, outer)| !outer).map(|(e, _)| e))
+            .chain(clauses.iter().map(|e| &**e))
             .chain(kf.iter());
         for q in quals {
             let Some((a, b)) = equality(q) else { continue };
@@ -687,7 +698,6 @@ impl Planner<'_, '_> {
             return false;
         }
         // The kept scan's restrictions count as well, when the removed one has them too.
-        let (rq, kq) = (filter(rs, 0), filter(ks, 0));
         for q in &kq {
             restrictions(q, &mut cands);
         }
@@ -699,7 +709,9 @@ impl Planner<'_, '_> {
 
     /// Merge leaf `r` into leaf `k` (remove_self_join_rel): `r`'s quals and the clauses
     /// now over `k` alone go to `k`'s scan, every reference to `r` reads `k`. (Not a clause
-    /// checked above an outer join that nulls `k`, `k.x IS NULL`: it stays there.)
+    /// checked above an outer join that nulls `k`, `k.x IS NULL`: it stays there.) `passed`: into a
+    /// LATERAL item, inside the join that passes it a row, the values of the queries around are one row
+    /// further out.
     fn merge_self_join(
         &self,
         leaves: &mut Vec<(Plan, usize)>,
@@ -707,6 +719,7 @@ impl Planner<'_, '_> {
         alias: &mut [usize],
         r: usize,
         k: usize,
+        passed: bool,
         meta: &mut Vec<(Option<usize>, u32, u32)>,
     ) {
         let (ro, ko) = (leaves[r].1, leaves[k].1);
@@ -716,13 +729,17 @@ impl Planner<'_, '_> {
         for a in alias.iter_mut() {
             *a = moved(*a);
         }
-        let mut quals: Vec<Expr> = Vec::new();
+        // (Each qual with its security level, the statement's own above all: `security_levels_in`.)
+        let levels_in = crate::sql::binder::optimize::security_levels_in;
         let Plan::Scan(rs) = &leaves[r].0 else { unreachable!() };
-        if let Some(f) = &rs.filter {
-            conjuncts(f.clone(), &mut quals);
+        let inside = |q: Expr| if passed { crate::sql::binder::optimize::enclosed(q) } else { q };
+        let (quals, mut policies) = levels_in(rs.filter.clone(), rs.secured.as_ref().map(|l| &l[..]));
+        let mut quals: Vec<(Expr, usize)> = quals.into_iter().map(|(q, level)| (inside(q), level)).collect();
+        for (_, q) in policies.iter_mut().flat_map(|p| &mut p.1) {
+            *q = inside(q.clone());
         }
         // (Its quals over PlaceHolderVars stay restrictions, of the kept relation now.)
-        let phv_quals = rs.phv_quals.clone();
+        let phv_quals: Vec<Expr> = rs.phv_quals.iter().cloned().map(inside).collect();
         let mut kept = Vec::new();
         for (ci, (e, on)) in std::mem::take(clauses).into_iter().enumerate() {
             let m = old_meta.get(ci).copied();
@@ -751,7 +768,7 @@ impl Planner<'_, '_> {
                 {
                     continue;
                 }
-                quals.push(q);
+                quals.push((inside(q), usize::MAX));
             } else {
                 kept.push((e, on));
                 meta.extend(m);
@@ -760,9 +777,6 @@ impl Planner<'_, '_> {
         *clauses = kept;
         // (remove_self_join_rel: the kept relation's reltarget takes the removed one's.)
         let removed_vars = rs.reltarget.0.clone();
-        // (Its policies' quals stay at their security levels, the kept relation's of the same level beside
-        // them: the statement's own come after all of them.)
-        let policies = rs.secured.clone();
         leaves.remove(r);
         let k = if k > r { k - 1 } else { k };
         let Plan::Scan(ks) = &mut leaves[k].0 else { unreachable!() };
@@ -780,42 +794,39 @@ impl Planner<'_, '_> {
             }
             ks.reltarget = crate::sql::plan::RelVars(Arc::new(v));
         }
-        let mut all = Vec::new();
-        if let Some(f) = ks.filter.take() {
-            conjuncts(f, &mut all);
-        }
-        for q in quals {
-            match all.iter().position(|x| same_qual(x, &q)) {
+        let (mut all, own) = levels_in(ks.filter.take(), ks.secured.as_ref().map(|l| &l[..]));
+        for (q, level) in quals {
+            match all.iter().position(|(x, _)| same_qual(x, &q)) {
                 // (Two clauses equating a column with one constant: their class gives
-                // back one `column = constant`.)
+                // back one `column = constant`, of the lower level of the two.)
                 Some(i) => {
-                    if let Some(v) = var_first(&all[i]) {
-                        all[i] = v;
+                    if let Some(v) = var_first(&all[i].0) {
+                        all[i].0 = v;
                     }
+                    all[i].1 = all[i].1.min(level);
                 }
-                None => all.push(q),
+                None => all.push((q, level)),
             }
         }
         // (Not add_filter: the equivalence classes were done with; quals that now
         // contradict each other stay quals.)
-        if let Some(p) = policies {
+        // Both relations' policies stay at their security levels, those of one level beside each other: the
+        // statement's own quals come after all of them.
+        if let Some(n) = own.as_ref().into_iter().chain(&policies).map(|l| l.0).max() {
             // (No level listed: policies whose place in the filter isn't known, so neither is anything's here.)
-            let unknown = p.is_empty() || ks.secured.as_ref().is_some_and(|l| l.is_empty());
-            let mut levels = ks.secured.take().map(|l| (*l).clone()).unwrap_or_default();
-            for (i, l) in p.iter().enumerate() {
-                match levels.get_mut(i) {
-                    Some(k) => {
-                        let new: Vec<Expr> = l.iter().filter(|q| !k.iter().any(|x| x.same_as(q))).cloned().collect();
-                        k.extend(new);
-                    }
-                    None => levels.push(l.clone()),
+            let unknown = own.iter().chain(&policies).any(|l| l.0 == 0);
+            let mut levels = vec![Vec::new(); if unknown { 0 } else { n }];
+            let gone = own.into_iter().chain(policies).flat_map(|l| l.1);
+            for (q, level) in all.iter().cloned().chain(gone.map(|(level, q)| (q, level))) {
+                if let Some(l) = levels.get_mut(level)
+                    && !l.iter().any(|x: &Expr| x.same_as(&q))
+                {
+                    l.push(q);
                 }
-            }
-            if unknown {
-                levels.clear();
             }
             ks.secured = Some(Arc::new(levels));
         }
+        let all = all.into_iter().map(|(q, _)| q).collect();
         let mut all = crate::sql::binder::optimize::order_restrictions(&self.cat, ks.secured.as_ref().map(|l| &l[..]), all);
         ks.filter = match all.len() {
             0 => None,
