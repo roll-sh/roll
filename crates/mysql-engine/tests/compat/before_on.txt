@@ -1,6 +1,7 @@
 # What has to be right before roll mysql is switched on, what applications meet first at the top.
 # `script, script | what`: STATUS.md counts what is still wrong in these scripts. An entry goes when it's right and
 # nothing else hangs on its script; one that was decided to stay as it is goes to docs/mysql or random.txt.
+apps/hibernate | information_schema.KEYWORDS, which Connector/J asks for: without it Hibernate doesn't start, so no Spring Boot application with JPA
 session/parameters_exact | numbers that arrive as texts (PHP's, Node's decimals and large ids) are calculated with as floating point: WRONG DATA is stored past 15 digits, and ROUND('2.5') is 2
 session/prepared_forms | LAG(x, ?, ?) and NTH_VALUE(x, ?) refuse an offset that arrives as a text, as from PHP
 session/prepared_makes_tables | CREATE TABLE ... SELECT with parameters: they were NULL (silently wrong tables)

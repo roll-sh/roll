@@ -42,6 +42,7 @@ for a in apps:
             if re.match(r"(?i)load data|show (/\*!\d+ global \*/ |global |session )?(status|variables)$", arg) or re.search(rf"from `({others})`\.", arg): skipped += 1; continue
             if "authentication_string" in arg: hint += "-- volatile: password_last_changed\n"
             if re.match(r"(?i)select @@socket", arg): hint += "-- volatile: @@socket\n"
+            if re.search(r"(?i)information_schema.?\.`?statistics", arg): hint += "-- volatile: cardinality\n" + ("-- unordered\n" if re.search(r"(?i)order by a\.non_unique", arg) else "")
             if re.match(r"(?i)show create trigger", arg): hint += "-- volatile: created\n"
             arg = re.sub(r"'(?:[^'\\]|\\.|'')*'", short, arg, flags=re.S)
             delimited = re.match(r"(?is)create\s.*\b(trigger|procedure|function|event)\b", arg)
