@@ -94,7 +94,7 @@ impl<T> Future for Deep<'_, T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         // One program's statement at work is many futures in each other, hundreds of kilobytes in a debug
         // build. The next program begins with as much again.
-        stacker::maybe_grow(1 << 20, 4 << 20, || self.0.as_mut().poll(cx))
+        crate::walk::stack(crate::walk::STEP_STACK, crate::walk::MORE_STACK, || self.0.as_mut().poll(cx))
     }
 }
 
@@ -156,7 +156,7 @@ impl Session {
             let value = match p.mode {
                 ParamMode::Out => Value::Null,
                 _ => {
-                    let (v, from) = self.values(std::slice::from_ref(a), params).await?.pop().expect("one value");
+                    let (v, from) = self.to_store(a, params).await?;
                     self.converted(&v, &from, &ty, &p.name)?
                 }
             };
@@ -340,7 +340,7 @@ impl Session {
                 let (ty, _) = ddl::data_type(&d.ty, name, self.vars.collation("collation_database"), &mut self.env())?;
                 let value = match &d.default {
                     None => Ok(Value::Null),
-                    Some(e) => self.value(e).await.and_then(|(v, from)| self.converted(&v, &from, &ty, name)),
+                    Some(e) => self.to_store(e, &[]).await.and_then(|(v, from)| self.converted(&v, &from, &ty, name)),
                 };
                 // Without a default it's declared all the same, for whoever handles that.
                 for n in &d.names {
@@ -364,7 +364,7 @@ impl Session {
             }
             What::Jump(other) => to = *other,
             What::Return(e) => {
-                let (v, from) = self.value(e).await?;
+                let (v, from) = self.to_store(e, &[]).await?;
                 let (ty, text) = self.programs.call().returns.clone().ok_or_else(broken)?;
                 // What it warns of is the caller's to know.
                 return self.converted(&v, &from, &ty, &text).map(Next::Returned);

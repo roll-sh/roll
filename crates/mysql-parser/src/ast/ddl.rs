@@ -135,6 +135,8 @@ pub enum TypeKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntSize {
+    /// `BOOL`, which is `TINYINT(1)`. Written so, that warns of its width.
+    Bool,
     Tiny,
     Small,
     Medium,

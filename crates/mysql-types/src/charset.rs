@@ -82,7 +82,7 @@ impl Charset {
         self.min_len() == 1
     }
 
-    fn is_utf8(self) -> bool {
+    pub(crate) fn is_utf8(self) -> bool {
         matches!(self, Charset::Utf8mb3 | Charset::Utf8mb4)
     }
 
@@ -274,7 +274,7 @@ impl Charset {
                 let t = if to_upper { &Charset::set(i).upper } else { &Charset::set(i).lower };
                 b.iter().map(|&x| t[x as usize]).collect()
             }
-            _ if self.is_utf8() && b.is_ascii() => if to_upper { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() },
+            _ if self.is_utf8() && b.is_ascii() && v != CaseVersion::Turkish => if to_upper { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() },
             _ => {
                 let mut out = Vec::with_capacity(b.len());
                 for c in self.iter(b) {

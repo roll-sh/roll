@@ -205,6 +205,28 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
   in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
 
+## Collations
+
+`utf8mb4` and `utf8mb3` have MySQL's collations but for those below, with its names, numbers and padding. A language's own
+(`utf8mb4_german2_ci`, `utf8mb4_sv_0900_ai_ci`) are the common table and what the language changes of it: rules in the
+syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 7 KB of data. A language's
+table is made when one of its collations is first used, once for the node, and is a few kilobytes.
+
+`mysql-types/tests/orders.rs` holds each of them against MySQL 8.4.13 over 2,500 words: their order, weights, `=`, `LIKE`,
+`LOCATE`, `REPLACE` and both cases.
+
+**An order doesn't change once it is out**, as indexes are kept in it: `tests/orders/keys.txt` has a sum of each
+collation's keys, and a test fails when one is another. Whoever has to change one gives its keys a version, which an
+index has from when it was made (none is the first), and makes the older ones anew.
+
+Where two or three characters are one letter (`ch` in Czech, `dzs` in Hungarian), texts are ordered by the letter, and LIKE
+goes by the characters, as in MySQL: `'ch' LIKE 'c%'` holds. A script that comes first (Cyrillic in Russian) is moved in front
+of the others.
+
+Not there yet, and refused with 1235: Japanese (`ja_0900`) and Chinese (`zh_0900`), `utf8mb3_general_mysql500_ci` and
+`utf8mb3_tolower_ci`; the languages' collations of ucs2, utf16 and utf32; and the character sets big5, cp932, eucjpms, euckr,
+gb18030, gb2312, gbk, sjis, swe7, tis620 and ujis.
+
 ## Transactions nobody uses
 
 An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets
@@ -342,8 +364,15 @@ counts for both, down to 32 MB, which any database has.
 
 - The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
   1116.
-- Over a bound the statement gets error 1041 (1114 for disk) and the connection goes on. A command that finds no room
-  while it is still coming in ends its connection after the same error.
+- A statement that would fit by itself isn't refused because others have the memory (`exec/place.rs`). As long as it has
+  sent nothing and changed nothing that shows, it goes back to where it began, gives back what it holds, waits in the
+  budget's queue for a larger place, and runs again in that: for twice what it had wanted, then for three quarters of the
+  database's memory, then for all there is beside what sessions and transactions keep. It waits up to 30 s each time,
+  or 2 s in a transaction that has locks; `KILL` and `max_execution_time` end that. One that can't begin again (it has
+  sent rows, set a variable, taken a named lock, called a stored function or one like UUID(), or fires triggers) waits a
+  third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
+- Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
+  command that finds no room while it is still coming in ends its connection after the same error.
 - A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
   is what is held.
 - Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
@@ -436,7 +465,10 @@ whether it goes on: `KILL`, and a time limit, end a call in the middle.
 **Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
 another one. After that it runs in turns (`exec/turns.rs`): at once at most half as many such calls as there are
 processors for a database, and as many as processors for the node. Up to 32 of a database and 128 of the node
-wait for a turn; one more ends with 1041. A time limit is looked up by the call itself, and needs no free thread.
+wait for a turn on a thread. The statement of one more begins again if it can, as one that finds no memory does, and
+waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
+takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
+limit is looked up by the call itself, and needs no free thread.
 
 | | Grows with | |
 | --- | --- | --- |

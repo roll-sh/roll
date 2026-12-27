@@ -351,7 +351,7 @@ impl Session {
             "CHARACTER_SETS" => out.extend(Charset::all().map(|c| vec![s(c.name()), s(Collation::default_of(c).name()), s(show::description(c)), n(c.max_len() as u64)])),
             "COLLATIONS" => out.extend(Collation::all().iter().map(|c| vec![
                 s(c.name()), s(c.charset().name()), n(c.id() as u64), s(if c.is_default() { "Yes" } else { "" }), s("Yes"),
-                n(c.pads() as u64), s(if c.pads() { "PAD SPACE" } else { "NO PAD" }),
+                n(c.sort_length()), s(if c.pads() { "PAD SPACE" } else { "NO PAD" }),
             ])),
             "COLLATION_CHARACTER_SET_APPLICABILITY" => out.extend(Collation::all().iter().map(|c| vec![s(c.name()), s(c.charset().name())])),
             "ENGINES" => out.push(["InnoDB", "DEFAULT", "Supports transactions, row-level locking, and foreign keys", "YES", "NO", "YES"].map(s).to_vec()),
@@ -480,7 +480,7 @@ impl Filling {
             of: ["TABLE_SCHEMA", "TABLE_NAME"].map(|n| t.columns.iter().position(|c| c.name == n)),
             env: s.env(),
             killer: s.killer.clone(),
-            list: List::new(&Budget::new(s.engine.work.clone(), s.engine.room.clone())),
+            list: List::new(&Budget::of(&s.engine, &s.killer)),
             since: 0,
         })
     }
