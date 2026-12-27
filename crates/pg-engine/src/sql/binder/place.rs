@@ -28,8 +28,8 @@ pub enum Place<'t> {
     Virtual(&'t Arc<Table>, &'t DataType, &'t str, usize),
     /// A default of a column, domain or parameter: over nothing, assigned to this type and name.
     Default(&'t DataType, &'t str),
-    /// A CHECK of a domain over this type.
-    Domain(&'t DataType),
+    /// A CHECK of a domain over this type, and the domain that is itself over (`Domain::over`): VALUE is of that one's type.
+    Domain(&'t DataType, Option<u32>),
     /// A trigger's WHEN, over OLD and NEW.
     When(&'t Arc<Table>),
     /// An exclusion constraint's operator, `a = b` over two values of its key's type.
@@ -53,7 +53,7 @@ impl<'t> Place<'t> {
     pub fn table(self) -> Option<&'t Arc<Table>> {
         match self {
             Place::Check(t) | Place::Predicate(t) | Place::Key(t) | Place::Policy(t) | Place::Generated(t, ..) | Place::Virtual(t, ..) | Place::When(t) => Some(t),
-            Place::Default(..) | Place::Domain(_) | Place::Exclude(_) => None,
+            Place::Default(..) | Place::Domain(..) | Place::Exclude(_) => None,
         }
     }
 
@@ -65,7 +65,7 @@ impl<'t> Place<'t> {
 
     pub fn clause(self) -> Clause {
         match self {
-            Place::Check(_) | Place::Domain(_) => Clause::Check,
+            Place::Check(_) | Place::Domain(..) => Clause::Check,
             Place::Predicate(_) => Clause::IndexPredicate,
             Place::Key(_) => Clause::IndexExpr,
             Place::Policy(_) => Clause::Policy,
@@ -158,7 +158,7 @@ impl Binder<'_, '_> {
             let ty = match place {
                 Place::Generated(_, ty, _) | Place::Virtual(_, ty, ..) | Place::Default(ty, _) => ty.clone(),
                 Place::Key(_) => DataType::Text,
-                Place::Check(_) | Place::Predicate(_) | Place::Policy(_) | Place::Domain(_) | Place::When(_) | Place::Exclude(_) => DataType::Bool,
+                Place::Check(_) | Place::Predicate(_) | Place::Policy(_) | Place::Domain(..) | Place::When(_) | Place::Exclude(_) => DataType::Bool,
             };
             Expr::Const(Value::Null, ty)
         })
@@ -185,7 +185,7 @@ impl Binder<'_, '_> {
                 let e = self.level_of_its_own(Scope::default(), |b| b.in_clause(place.clause(), |b| b.bind_expr(n)))?;
                 self.coerce_default(e, ty, None, name)
             }
-            Place::Domain(base) => self.bind_domain_check(n, base),
+            Place::Domain(base, over) => self.bind_domain_check(n, base, over),
             Place::When(t) => self.bind_trigger_when(t, n, false),
             Place::Exclude(ty) => {
                 let cols = [OutCol::new("a", ty.clone()), OutCol::new("b", ty.clone())];

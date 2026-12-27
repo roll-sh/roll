@@ -1891,7 +1891,7 @@ fn pg_get_constraintdef(a: &[Value], c: &FnCtx) -> Result<Value> {
         for (i, (name, sql)) in d.checks.iter().enumerate() {
             if oid == crate::catalog::system::domain_constraint_oid(d, i) {
                 let pretty = a.get(1).is_some_and(|v| matches!(v, Value::Bool(true)));
-                let expr = def_shown(c.exec, Place::Domain(&d.base), sql, pretty);
+                let expr = def_shown(c.exec, Place::Domain(&d.base, d.over()), sql, pretty);
                 let state = if d.invalid.contains(name) {
                     " NOT VALID"
                 } else {
@@ -2073,10 +2073,10 @@ fn tree_source(ctx: &ExecCtx, cat: &Catalog, rel: Option<&Arc<crate::catalog::Ta
                             && matches!(r.last(), Some(Value::Text(t)) if **t == *tree)
                     })
                 };
-                if is(Place::Domain(&d.base), check)
+                if is(Place::Domain(&d.base, d.over()), check)
                     || d.oid < crate::catalog::FIRST_USER_OID && initdb()
                 {
-                    return Some(def_shown(ctx, Place::Domain(&d.base), check, false));
+                    return Some(def_shown(ctx, Place::Domain(&d.base, d.over()), check, false));
                 }
             }
             if let Some(def) = &d.default
