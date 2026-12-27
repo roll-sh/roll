@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use search_index::SegmentContext;
 
-use crate::collect::{Aggregator, Batch, BindCtx, Subs, grow};
+use crate::collect::{Aggregator, Batch, BindCtx, Subs, grow, grow_counts};
 use crate::error::{AggError, Result};
 use crate::field::{NumericType, SourceType};
 use crate::format::{DocValueFormat, ip_to_string, parse_ip};
@@ -502,15 +502,12 @@ impl RangeAgg {
         let r = (|| {
             for i in 0..b.len() {
                 let doc = b.docs[i];
-                let base = b.ords[i] * n;
+                let base = self.subs.first_slot(b.ords[i], n)?;
                 for &(v, c) in hist.centroids(doc)? {
                     for (k, range) in ranges.iter().enumerate() {
                         if v >= range.from && v < range.to {
                             let ord = base + k as u32;
-                            if self.counts.len() <= ord as usize {
-                                grow(&mut self.counts, ord, 0);
-                                self.tracker.ensure(self.counts.len() * 8)?;
-                            }
+                            grow_counts(&mut self.counts, ord, &mut self.tracker)?;
                             self.counts[ord as usize] += c;
                             if !self.subs.is_empty() {
                                 self.subs.push(doc, ord, b.score(i))?;
@@ -621,14 +618,11 @@ impl Aggregator for RangeAgg {
             if self.matched.is_empty() {
                 continue;
             }
-            let base = b.ords[i] * n;
+            let base = self.subs.first_slot(b.ords[i], n)?;
             let c = self.doc_counter.count(doc);
             for k in 0..self.matched.len() {
                 let ord = base + self.matched[k];
-                if self.counts.len() <= ord as usize {
-                    grow(&mut self.counts, ord, 0);
-                    self.tracker.ensure(self.counts.len() * 8)?;
-                }
+                grow_counts(&mut self.counts, ord, &mut self.tracker)?;
                 self.counts[ord as usize] += c;
                 if !self.subs.is_empty() {
                     self.subs.push(doc, ord, b.score(i))?;
@@ -648,7 +642,8 @@ impl Aggregator for RangeAgg {
 
     fn build(&mut self, owning: &[u32]) -> Result<Vec<AggValue>> {
         let n = self.ranges.len() as u32;
-        let all: Vec<u32> = owning.iter().flat_map(|&o| (0..n).map(move |i| o * n + i)).collect();
+        let keys = self.ranges.iter().map(|r| r.key.as_ref().map_or(0, String::len)).sum();
+        let all = self.subs.slots(owning, n, keys)?;
         let mut aggs = self.subs.build(&all)?.into_iter();
         let mut out = Vec::with_capacity(owning.len());
         for &o in owning {
@@ -679,6 +674,11 @@ impl Aggregator for RangeAgg {
             .map(|r| RangeBucket { key: r.key.clone(), from: r.orig_from, to: r.orig_to, from_ip: None, to_ip: None, doc_count: 0, aggs: empty.clone() })
             .collect();
         AggValue::Range(Box::new(Range { kind: self.kind, buckets, keyed: self.keyed, format: self.format.clone() }))
+    }
+
+    fn empty_bytes(&self) -> usize {
+        let keys: usize = self.ranges.iter().map(|r| r.key.as_ref().map_or(0, String::len)).sum();
+        self.ranges.len().saturating_mul(self.subs.empty_bytes().saturating_add(128)).saturating_add(keys + 128)
     }
 
     fn needs_scores(&self) -> bool {
@@ -824,6 +824,9 @@ impl Internal for Range {
     }
     fn property(&self, name: &str, path: &[String]) -> Result<Prop<'_>> {
         multi_bucket_property(self, name, path)
+    }
+    fn ram_bytes(&self) -> usize {
+        self.buckets.iter().map(|b| 128 + b.key.as_ref().map_or(0, String::len) + b.aggs.ram_bytes()).sum::<usize>() + 64
     }
 }
 
@@ -1065,11 +1068,8 @@ impl Aggregator for IpRangeAgg {
                 if !self.matched[ri] {
                     continue;
                 }
-                let ord = b.ords[i] * n as u32 + ri as u32;
-                if self.counts.len() <= ord as usize {
-                    grow(&mut self.counts, ord, 0);
-                    self.tracker.ensure(self.counts.len() * 8)?;
-                }
+                let ord = self.subs.first_slot(b.ords[i], n as u32)? + ri as u32;
+                grow_counts(&mut self.counts, ord, &mut self.tracker)?;
                 self.counts[ord as usize] += c;
                 if !self.subs.is_empty() {
                     self.subs.push(doc, ord, b.score(i))?;
@@ -1089,7 +1089,8 @@ impl Aggregator for IpRangeAgg {
 
     fn build(&mut self, owning: &[u32]) -> Result<Vec<AggValue>> {
         let n = self.ranges.len() as u32;
-        let all: Vec<u32> = owning.iter().flat_map(|&o| (0..n).map(move |i| o * n + i)).collect();
+        let keys = self.ranges.iter().map(|r| r.key.as_ref().map_or(0, String::len)).sum();
+        let all = self.subs.slots(owning, n, keys)?;
         let mut aggs = self.subs.build(&all)?.into_iter();
         let mut out = Vec::new();
         for &o in owning {
@@ -1128,6 +1129,11 @@ impl Aggregator for IpRangeAgg {
             })
             .collect();
         AggValue::Range(Box::new(Range { kind: RangeResultKind::IpRange, buckets, keyed: self.keyed, format: DocValueFormat::Ip }))
+    }
+
+    fn empty_bytes(&self) -> usize {
+        let keys: usize = self.ranges.iter().map(|r| r.key.as_ref().map_or(0, String::len)).sum();
+        self.ranges.len().saturating_mul(self.subs.empty_bytes().saturating_add(128)).saturating_add(keys + 128)
     }
 
     fn needs_scores(&self) -> bool {
@@ -1422,6 +1428,9 @@ impl Internal for IpPrefix {
     }
     fn property(&self, name: &str, path: &[String]) -> Result<Prop<'_>> {
         multi_bucket_property(self, name, path)
+    }
+    fn ram_bytes(&self) -> usize {
+        self.buckets.iter().map(|b| 64 + b.key.len() + b.aggs.ram_bytes()).sum::<usize>() + 64
     }
 }
 

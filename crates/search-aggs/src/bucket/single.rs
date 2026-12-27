@@ -25,6 +25,7 @@ use crate::error::{AggError, Result};
 use crate::field::NestedLookup;
 use crate::internal::{AggValue, Aggs, Internal, Prop, ReduceCtx, RenderCtx};
 use crate::json::Json;
+use crate::memory::MemTracker;
 use crate::request::{AggDef, PathElement};
 use crate::values::{BoundVs, BytesReader, DocCounter, GeoReader, NumReader, VsOpts, VsSpec, VsType, bind};
 use crate::xparser::{Field, Token, Tokens, XParser};
@@ -363,7 +364,7 @@ pub fn create(def: &AggDef, spec: &SingleSpec, ctx: &mut BindCtx<'_>) -> Result<
         SingleSpec::Sampler { shard_size } => {
             let subs = Subs::bind(def, ctx)?;
             crate::collect::check_time_series_deferral(ctx, &def.name, &subs)?;
-            return Ok(Box::new(SamplerAgg::new(*shard_size, None, 0, None, subs, ctx)));
+            return Ok(Box::new(SamplerAgg::new(*shard_size, None, 0, None, subs, ctx.tracker(def), ctx)));
         }
         SingleSpec::Diversified { vs, shard_size, max_docs_per_value, execution_hint } => {
             if let Some(h) = execution_hint
@@ -379,7 +380,7 @@ pub fn create(def: &AggDef, spec: &SingleSpec, ctx: &mut BindCtx<'_>) -> Result<
             }
             let subs = Subs::bind(def, ctx)?;
             crate::collect::check_time_series_deferral(ctx, &def.name, &subs)?;
-            return Ok(Box::new(SamplerAgg::new(*shard_size, Some(b), *max_docs_per_value, execution_hint.as_deref(), subs, ctx)));
+            return Ok(Box::new(SamplerAgg::new(*shard_size, Some(b), *max_docs_per_value, execution_hint.as_deref(), subs, ctx.tracker(def), ctx)));
         }
     };
     let subs = Subs::bind(def, ctx)?;
@@ -500,6 +501,10 @@ impl Aggregator for SingleAgg {
 
     fn build_empty(&self) -> AggValue {
         AggValue::Single(Box::new(SingleBucket { sampler: None, kind: self.kind, doc_count: 0, aggs: self.subs.build_empty() }))
+    }
+
+    fn empty_bytes(&self) -> usize {
+        self.subs.empty_bytes().saturating_add(128)
     }
 
     fn needs_scores(&self) -> bool {
@@ -741,6 +746,9 @@ struct SamplerAgg {
     /// [`BytesKeys::Map`]: each value's id.
     ids: hashbrown::HashMap<Vec<u8>, i64>,
     samples: Vec<Option<BucketSample>>,
+    /// Bytes of the kept docs and `ids`.
+    held: usize,
+    tracker: MemTracker,
     subs: Subs,
     searcher: Searcher,
     seg_base: u32,
@@ -750,7 +758,7 @@ struct SamplerAgg {
 }
 
 impl SamplerAgg {
-    fn new(shard_size: i32, diversify: Option<BoundVs>, max_per_value: i32, hint: Option<&str>, subs: Subs, ctx: &BindCtx<'_>) -> SamplerAgg {
+    fn new(shard_size: i32, diversify: Option<BoundVs>, max_per_value: i32, hint: Option<&str>, subs: Subs, tracker: MemTracker, ctx: &BindCtx<'_>) -> SamplerAgg {
         let with_ordinals = diversify.as_ref().is_some_and(|vs| vs.script.is_none() && vs.field.is_some());
         let bytes_keys = match hint {
             Some("bytes_hash") => BytesKeys::Hash,
@@ -766,6 +774,8 @@ impl SamplerAgg {
             min_term_key: None,
             ids: hashbrown::HashMap::new(),
             samples: Vec::new(),
+            held: 0,
+            tracker,
             subs,
             searcher: ctx.searcher.clone(),
             seg_base: 0,
@@ -793,7 +803,12 @@ impl SamplerAgg {
                 (BytesKeys::Map | BytesKeys::Hash, 0) => 0,
                 (BytesKeys::Map, _) => {
                     let next = self.ids.len() as i64;
-                    *self.ids.entry(r.value(0).to_vec()).or_insert(next)
+                    let v = r.value(0);
+                    let id = *self.ids.entry(v.to_vec()).or_insert(next);
+                    if id == next {
+                        self.held += v.len() + 64;
+                    }
+                    id
                 }
                 _ => Self::hash_key(r.value(0)),
             });
@@ -880,7 +895,9 @@ impl Aggregator for SamplerAgg {
             }
             let sample = self.samples[ord].get_or_insert_with(|| BucketSample { global: HitQueue::new(cap), per_key: hashbrown::HashMap::new() });
             if !diversify {
-                sample.global.insert_with_overflow(hit);
+                if sample.global.insert_with_overflow(hit).is_none() {
+                    self.held += 64;
+                }
                 continue;
             }
             // DiversifiedTopDocsCollector.insert.
@@ -894,7 +911,12 @@ impl Aggregator for SamplerAgg {
             match q.insert_with_overflow(hit) {
                 Some(o) if o.doc == hit.doc => {}
                 None => {
-                    if let Some(g) = sample.global.insert_with_overflow(hit)
+                    let dropped = sample.global.insert_with_overflow(hit);
+                    if dropped.is_none() {
+                        // A value of its own takes a queue too.
+                        self.held += 160;
+                    }
+                    if let Some(g) = dropped
                         && let Some(kq) = sample.per_key.get_mut(&g.key)
                     {
                         kq.pop();
@@ -909,7 +931,7 @@ impl Aggregator for SamplerAgg {
                 }
             }
         }
-        Ok(())
+        self.tracker.ensure(self.held + self.samples.len() * std::mem::size_of::<Option<BucketSample>>())
     }
 
     fn post_collection(&mut self) -> Result<()> {
@@ -961,6 +983,10 @@ impl Aggregator for SamplerAgg {
 
     fn build_empty(&self) -> AggValue {
         AggValue::Single(Box::new(SingleBucket { sampler: None, kind: SingleKind::Sampler, doc_count: 0, aggs: self.subs.build_empty() }))
+    }
+
+    fn empty_bytes(&self) -> usize {
+        self.subs.empty_bytes().saturating_add(128)
     }
 
     fn needs_scores(&self) -> bool {

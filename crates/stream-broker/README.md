@@ -114,6 +114,8 @@ stream data (docs/previews.md).
   handshake included, and its requests are at most 512 KiB until then.
 
 Every stream is its own isolated cluster with its own topics, groups, transactions, keys and quotas.
+Deleting a key also closes the connections and `tail` streams opened with it, at once; Kafka by
+default lets a client that has signed in go on.
 
 **HTTP** (`http/`).
 

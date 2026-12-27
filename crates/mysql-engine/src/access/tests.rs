@@ -360,7 +360,7 @@ async fn a_change_of_an_account_is_felt_at_once_and_stays() {
         assert_eq!(code(&mut root, sql).await, 0, "{sql}");
     }
     let mut a = log_in(&s.engine, "a", None).await.unwrap();
-    let mut b = log_in(&s.engine, "b", None).await.unwrap();
+    let b = log_in(&s.engine, "b", None).await.unwrap();
     assert_eq!(code(&mut a, "SET ROLE r").await, 0);
     assert_eq!(code(&mut a, "SELECT * FROM app.t").await, 0);
     // A password that expires while a connection sleeps is asked for at the next login, not when it wakes.

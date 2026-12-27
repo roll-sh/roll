@@ -190,6 +190,9 @@ before the org is written; if the workspace write fails, the code owner is remov
   covered by the caller's.
 - `DELETE /v1/orgs/{org}/members/{user}`: admin (an owner needs an owner).
 - `DELETE /v1/orgs/{org}/members/me`: any member leaving, signed in.
+- Either way the person's open invites to the org, by handle or address, are revoked in the same write,
+  and accepting refuses any other made before it; one made afterwards works. Out of a linked group is not out of
+  the org: an invite made to them beside the group stands.
 - `PATCH /v1/orgs/{org}/members/me {public}`: any member, for themselves only, signed in: whether the org
   shows on their public profile (`GET /v1/code/owners/{owner}/profile`, `orgs`) and they're named
   on the org's own page (the same route for the org's owner, `people`). It's off until they turn

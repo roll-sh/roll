@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 pub(super) static DEFS: &[Def] = &[
     def("json_schema_valid", 2, 2, |c, e| { small_int::<1>(c, e)?; bind(c, e) }, |c, a, e| Ok(Value::bool(check(c, a, e)?.is_none()))),
-    def("json_schema_validation_report", 2, 2, |c, e| { json_type(c, e)?; bind(c, e) }, |c, a, e| Ok(Value::Json(Arc::new(report(check(c, a, e)?).into())))),
+    def("json_schema_validation_report", 2, 2, |c, e| { json_type(c, e)?; bind(c, e) }, |c, a, e| Ok(Value::Json(Arc::new(report(check(c, a, e)?).try_into()?)))),
 ];
 
 /// Schemas in schemas, and references to references: a schema that goes deeper goes round in circles.
@@ -182,7 +182,12 @@ impl<'a> Validator<'a> {
         out
     }
 
+    /// (The deepest document needs more than a function is given: a megabyte unoptimised.)
     fn apply(&mut self, schema: &'a Json, value: &Json, depth: usize) -> Checked {
+        stacker::maybe_grow(256 << 10, 2 << 20, || self.apply_here(schema, value, depth))
+    }
+
+    fn apply_here(&mut self, schema: &'a Json, value: &Json, depth: usize) -> Checked {
         self.left = self.left.saturating_sub(1);
         if self.left == 0 || depth > DEEPEST {
             return Err(Error::unsupported("a JSON schema that takes this many steps"));

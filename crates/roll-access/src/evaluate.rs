@@ -535,6 +535,8 @@ struct Ctx {
     by: Option<crate::audit::By>,
     /// The id the next row takes, when it was named before the route ran (`roll_auth::AuditRow`).
     row_id: Option<String>,
+    /// How the route said the request ended, for the next row ([`roll_auth::Outcome`]).
+    outcome: Option<String>,
     /// A person's grant decides it (their session, or a token of theirs): a list's items are
     /// resolved as [`Access::resource_as`] resolves them for a person.
     person: bool,
@@ -571,7 +573,7 @@ impl Ctx {
             // A time-boxed elevation's approval, when only it allowed the request.
             let e = e.event();
             let id = self.row_id.clone().unwrap_or(e.id.clone());
-            crate::audit::write(&self.access, AuditEvent { id, rule, approval: approval.map(Into::into), ..e });
+            crate::audit::write(&self.access, AuditEvent { id, rule, outcome: self.outcome.clone(), approval: approval.map(Into::into), ..e });
             return;
         }
         let e = AuditEvent {
@@ -597,6 +599,7 @@ impl Ctx {
             user: self.grant.user.clone(),
             connection: self.mcp.as_ref().and_then(|m| m.connection.as_deref()).map(str::to_string),
             rule,
+            outcome: self.outcome.clone(),
         };
         if let Some(e) = self.access.store.queue_audit(e) {
             let access = self.access.clone();
@@ -791,7 +794,7 @@ async fn decide(access: Arc<Access>, mut req: Request, next: Next) -> Response {
     if acting.is_none() && grant.kind != "workload" {
         req.extensions_mut().insert(roll_auth::TokenSecret { hash: crate::hash(&token).into(), access: grant.access });
     }
-    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false, row_id: None };
+    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false, row_id: None, outcome: None };
     ctx.client = match ctx.mcp.as_ref().and_then(|m| m.client.clone()) {
         Some(c) => Some(c.to_string()),
         None => req.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name),
@@ -946,7 +949,7 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let ip = client_ip(&req, &access.config);
     let by = crate::audit::By::of(&req, &person);
     let client = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name);
-    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true, row_id: None };
+    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true, row_id: None, outcome: None };
     judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, agent_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
 }
 
@@ -1310,7 +1313,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // The constraint sets a call's arguments didn't meet that kept a stronger rule from
     // deciding: its refusal, approval and audit row name them (never the values).
     let unmet = crate::decided::unmet(&scope, &target, action, outcome);
-    for need in &needs {
+    for need in needs.iter().filter(|n| catalog::held_before(row, **n)) {
         guard.check(&target, *need);
     }
     // Something about it couldn't be read: only what's allowed whatever it is goes on. A refusal
@@ -1376,6 +1379,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
         parts.extensions.insert(guard.fixed().clone());
     }
+    // A storage credential in the answer opens buckets the request only names, or every one: no
+    // guardrail about one of them is passed by it. Only the policy is asked: the grant's own rules
+    // reach every bucket already, or the request is refused.
+    let left = match outcome {
+        Outcome::Deny => None,
+        _ => crate::opens::check(&access, &guard, row, ctx.list_prefix.as_deref(), json_body.as_ref(), as_user).await,
+    };
     // Copying another environment's values (apps' `variables_from`) is reading them: it needs
     // reveal on the same resource there too, and the request gets the weaker of the two. When the
     // copy decides, the approval is about the environment copied from.
@@ -2071,8 +2081,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             }
             let bytes = buffered.clone().unwrap_or_default();
             // Bound to everything that decides what the request does: the method, path and body,
-            // what it's about, and the headers that change it (account, project, reviewer, and the
-            // row's own, `X-Roll-Override`: an approval of a deploy is never one past a freeze).
+            // what it's about, and the headers that change it (account, project, reviewer, the
+            // row's own, `X-Roll-Override`: an approval of a deploy is never one past a freeze, and
+            // every other one the approval tells).
+            let carries = crate::carries::of(row, &parts.headers, original.query(), bytes.is_empty(), resource.as_deref());
             let bound: Vec<String> = ["x-roll-account", "x-roll-project", "x-roll-user", "x-roll-agent"]
                 .into_iter()
                 .chain(row.admin_if)
@@ -2094,12 +2106,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 None => String::new(),
             };
             let request_hash = hash(&format!(
-                "{}\n{}\n{}\n{:?}\n{}{call}{crossed}",
+                "{}\n{}\n{}\n{:?}\n{}{}{call}{crossed}",
                 ctx.method,
                 original.path_and_query().map_or("", |p| p.as_str()),
                 hex::encode(sha2_of(&bytes)),
                 target,
-                bound.join("\n")
+                bound.join("\n"),
+                carries.bound
             ));
             let (environment, scope_path, scope_index) = match &target {
                 // When a copy's source decided, the approval is about that folder: remembering it
@@ -2152,8 +2165,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let at = if let Some(e) = &asked_env { asked_path.as_ref().map_or_else(|| within(Some(e)), |p| format!(" in {e}:{p}")) } else if with.is_empty() { String::new() } else { own_env.clone() };
                 line.replacen(action.as_str(), &actions_in_words(&own), 1).replacen(&format!(" ({} ", ctx.method), &format!("{at}{with} ({} ", ctx.method), 1)
             });
+            // What it carries, before the call the line ends with.
+            let mut summary = summary;
+            let end = summary.rfind(&format!(" ({} ", ctx.method)).unwrap_or(summary.len());
+            summary.insert_str(end, &crate::carries::in_words(&carries.told));
             let asked_rule = crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet);
-            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also, rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), crossing: crossing.clone(), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule), asked_under, agents_ask: &policy.agents_ask };
+            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also, rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), crossing: crossing.clone(), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule), asked_under, agents_ask: &policy.agents_ask, carries: carries.told };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -2319,8 +2336,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         })));
     }
     // A person's request: the product may ask this same decision about its other resources (a
-    // list narrowed before it's built, a second cluster), resolved as a person's are.
-    if as_user {
+    // list narrowed before it's built, a second cluster), resolved as a person's are. So may storage
+    // for a token: a setting can send one bucket's contents into another, which takes admin there
+    // too. Where the policy makes agents ask about that, an agent's reaches no second bucket.
+    if as_user || (row.product == "storage" && !(agent && policy.agent_asks(row.product, Action::Admin, None, Some(now)))) {
         // A resource of the product's own kind (a search cluster by name too), as its links name it.
         let own_kind = catalog::link_target(row.product).filter(|(p, _)| *p == row.product).map_or(row.product, |(_, k)| k);
         let kind = match row.target {
@@ -2343,7 +2362,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             let r = match decided.as_ref().filter(|(r, _)| r.id.as_deref() == Some(id)) {
                 Some((_, needs)) if act == Action::Read || needs.contains(&act) => return true,
                 Some((r, _)) => r.clone(),
-                None => a.resource_with(true, product, kind, id, &mut memo.lock().unwrap_or_else(|e| e.into_inner())),
+                None => a.resource_with(as_user, product, kind, id, &mut memo.lock().unwrap_or_else(|e| e.into_inner())),
             };
             let t = Target::One(r);
             g.keeps(&t, act) && s.outcome(&t, act) == Outcome::Allow && w.iter().all(|w| w.outcome(&t, act) == Outcome::Allow)
@@ -2400,11 +2419,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     };
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
+    ctx.outcome = resp.extensions().get::<roll_auth::Outcome>().and_then(|o| o.code()).map(str::to_string);
     let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some() || made.is_some()) {
         post_process(&ctx, row, action, &scope, held, &guard, resp, filter_list, redact_fields, redact_items, place, made).await
     } else {
         resp
     };
+    let resp = crate::guardrails::without(resp, left).await;
     let mut resp = crate::guardrails::say_left_out(resp, guarded.as_ref());
     // A route that refused with a limit of its own (the MCP gateway's, on an upstream) says which
     // limit that was: the grant's allowance isn't written over it.
@@ -2437,6 +2458,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.row_id = row_id.take();
         ctx.audit_decided(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status(), crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(own_rule)), &unmet));
         ctx.row_id = None;
+        ctx.outcome = None;
         // A token's second checks are each a row (what it used, to tighten it to); a person's
         // request is one row.
         for (product, a, r, rule) in seconds.into_iter().filter(|_| !session) {
@@ -2952,6 +2974,8 @@ struct Asked<'a> {
     agent: bool,
     body: &'a [u8],
     request_hash: String,
+    /// The headers that change what it does, as the approval tells them.
+    carries: Vec<crate::carries::Carried>,
     /// What it does, when its body isn't JSON (a push's ref updates).
     args: Option<Value>,
     /// The environment, path and indices the request is about.
@@ -3041,7 +3065,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, query, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary, also, rule: req_rule, flow, unusual, quota, crossing, because, asked_under, agents_ask } = req;
+    let Asked { headers, path, query, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary, also, rule: req_rule, flow, unusual, quota, crossing, because, asked_under, agents_ask, carries } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -3148,6 +3172,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
                     flow_pass: pass.as_deref(),
                     asked_because: because,
                     unusual: unusual_why.as_deref(),
+                    carries: &carries,
                 })
             })
             .await

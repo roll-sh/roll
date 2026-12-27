@@ -15,7 +15,6 @@ bytes.workspace = true
 code-sql.workspace = true
 futures.workspace = true
 getrandom.workspace = true
-http-body.workspace = true
 nosql-engine.workspace = true
 nosql-proto = { workspace = true, features = ["client"] }
 nosql-server.workspace = true

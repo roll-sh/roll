@@ -748,31 +748,7 @@ fn as_read(mut policy: Map) -> Value {
 /// as the union of its patterns' languages (`Regex.simpleMatchToAutomaton`, an exclusion's
 /// `-` taken literally), share a name.
 fn overlapping(a: &[&str], b: &[&str]) -> bool {
-    a.iter().any(|x| b.iter().any(|y| globs_intersect(x.as_bytes(), y.as_bytes())))
-}
-
-/// Whether some string matches both `*`-patterns: a walk over pairs of positions (a `*`
-/// either ends or takes one more character the other side produces), memoized.
-fn globs_intersect(a: &[u8], b: &[u8]) -> bool {
-    let (n, m) = (a.len(), b.len());
-    // 0 unknown, 1 no, 2 yes; positions past the end included.
-    let mut memo = vec![0u8; (n + 1) * (m + 1)];
-    fn go(a: &[u8], b: &[u8], i: usize, j: usize, memo: &mut [u8]) -> bool {
-        let k = i * (b.len() + 1) + j;
-        if memo[k] != 0 {
-            return memo[k] == 2;
-        }
-        let r = match (a.get(i), b.get(j)) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(a, b, i + 1, j, memo) || (j < b.len() && go(a, b, i, j + 1, memo)),
-            (_, Some(b'*')) => go(a, b, i, j + 1, memo) || (i < a.len() && go(a, b, i + 1, j, memo)),
-            (Some(x), Some(y)) => x == y && go(a, b, i + 1, j + 1, memo),
-            _ => false,
-        };
-        memo[k] = if r { 2 } else { 1 };
-        r
-    }
-    go(a, b, 0, 0, &mut memo)
+    a.iter().any(|x| b.iter().any(|y| crate::meta::templates::globs_intersect(x, y)))
 }
 
 fn glob(pattern: &str, name: &str) -> bool {
@@ -785,7 +761,11 @@ fn matches_patterns<'a>(name: &str, patterns: impl Iterator<Item = &'a str> + Cl
     patterns.clone().any(|p| !p.starts_with('-') && glob(p, name)) && !patterns.filter_map(|p| p.strip_prefix('-')).any(|p| glob(p, name))
 }
 
-/// `ISMTemplateService.validateFormat` over every pattern of a policy's templates.
+/// The longest pattern a policy may be put with: an index's name is at most that many bytes.
+const MAX_PATTERN_BYTES: usize = 255;
+
+/// `ISMTemplateService.validateFormat` over every pattern of a policy's templates, and roll's
+/// own [`MAX_PATTERN_BYTES`] (a policy put before it keeps its patterns).
 fn validate_format(patterns: &[&str]) -> Option<EsError> {
     let mut errors: Vec<String> = Vec::new();
     let mut inclusion = false;
@@ -793,6 +773,10 @@ fn validate_format(patterns: &[&str]) -> Option<EsError> {
         let exclusion = pat.starts_with('-');
         inclusion |= !exclusion;
         let body = if exclusion { &pat[1..] } else { pat };
+        if body.len() > MAX_PATTERN_BYTES {
+            errors.push(format!("index_pattern is too long, ({} > {MAX_PATTERN_BYTES})", body.len()));
+            continue;
+        }
         if exclusion && body.is_empty() {
             errors.push(format!("index_pattern [{pat}] must have content after '-' exclusion prefix"));
         }
@@ -1860,8 +1844,8 @@ mod tests {
         assert!(!o(&[], &["*"]));
         // Exclusions are literal text to the automaton.
         assert!(!o(&["-x*"], &["x*"]));
-        assert!(globs_intersect(b"**", b""));
-        assert!(!globs_intersect(b"a", b""));
+        assert!(o(&["**"], &[""]));
+        assert!(!o(&["a"], &[""]));
     }
 
     #[test]
@@ -1894,6 +1878,7 @@ mod tests {
     fn template_patterns_validate_like_the_plugin() {
         let reason = |p: &[&str]| validate_format(p).map(|e| e.reason().to_string());
         assert_eq!(reason(&["ok-*"]), None);
+        assert_eq!(reason(&[&"a".repeat(255), &format!("-{}", "a".repeat(255))]), None);
         assert_eq!(reason(&["review#x"]).as_deref(), Some("Validation Failed: 1: index_pattern [review#x] must not contain a '#';"));
         assert_eq!(reason(&["_review"]).as_deref(), Some("Validation Failed: 1: index_pattern [_review] must not start with '_';"));
         assert_eq!(

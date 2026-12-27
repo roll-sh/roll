@@ -7,6 +7,8 @@ use crate::ports::Branched;
 /// those masked by default (column, why).
 #[derive(Default)]
 pub(super) struct Masked {
+    /// Those with a rule of which the parent itself hides more: hidden as both say.
+    pub(super) kept: Vec<String>,
     pub(super) columns: Vec<String>,
     pub(super) by_default: Vec<(String, String)>,
 }
@@ -17,6 +19,9 @@ pub(super) struct Masked {
 pub struct MaskedBranch {
     /// The branch, as the product made it.
     pub branched: Branched,
+    /// Columns whose rule (`keep` too) shows more than the parent's own mask: what that hides is
+    /// hidden too.
+    pub masks_kept: Vec<String>,
     /// The columns or fields masked, by the project's rules and by default (never a `keep`
     /// one). Empty means nothing was masked, whatever the reason: a product that can't mask
     /// (Redis, buckets, streams, queues…), structure only with no rules, or every column `keep`.
@@ -35,6 +40,9 @@ pub(super) struct KeptBuild {
     pub head: String,
     pub revision: String,
 }
+
+/// Said of columns whose rule shows more than their database does.
+const KEPT_MASKS: &str = "the database itself hides more of these than the rules, and that stays hidden in previews (to show more, change its masks on the database)";
 
 /// How long one resource's columns are read for mask suggestions before it's named in `unread`.
 pub const SUGGEST_READ_FOR: std::time::Duration = std::time::Duration::from_secs(10);
@@ -138,24 +146,37 @@ impl Engine {
 
     /// Refuses masks `new` adds or changes over `old` that a product says can't work (a NoSQL
     /// key column, a string mask on a search field that isn't text). A product that can't be asked (not on this node, unreachable) doesn't hold
-    /// the settings up: its own read policy still applies.
-    pub(crate) async fn check_masks(&self, old: &Settings, new: &Settings) -> crate::Result<()> {
-        let mut problems = Vec::new();
+    /// the settings up: its own read policy still applies. Answers what to say of the others: the
+    /// columns of which the database itself hides more, which stays hidden ([`Self::mask_branch`]).
+    pub(crate) async fn check_masks(&self, old: &Settings, new: &Settings) -> crate::Result<Vec<String>> {
+        let (mut problems, mut said) = (Vec::new(), Vec::new());
         for (key, columns) in &new.masking {
             let Some((kind, parent)) = key.strip_prefix("nosql:").map(|p| (Kind::Nosql, p)).or_else(|| key.strip_prefix("search:").map(|p| (Kind::Search, p))) else { continue };
-            let added: std::collections::BTreeMap<String, String> =
-                // `keep` isn't a mask: nothing for the product to refuse.
-                columns.iter().filter(|(c, f)| f.trim() != crate::mask::KEEP && old.masking.get(key).and_then(|o| o.get(*c)) != Some(f)).map(|(c, f)| (c.clone(), f.clone())).collect();
-            if added.is_empty() {
+            let changed: BTreeMap<String, String> = columns.iter().filter(|(c, f)| old.masking.get(key).and_then(|o| o.get(*c)) != Some(f)).map(|(c, f)| (c.clone(), f.clone())).collect();
+            if changed.is_empty() {
                 continue;
             }
             let Ok(b) = self.brancher(kind) else { continue };
+            // `keep` isn't a mask: nothing for the product to refuse.
+            let added: BTreeMap<String, String> = changed.iter().filter(|(_, f)| f.trim() != crate::mask::KEEP).map(|(c, f)| (c.clone(), f.clone())).collect();
+            match b.hide_as_parent(parent, &mut added.clone()).await {
+                Ok(kept) => {
+                    let kept: Vec<String> = kept.into_iter().filter(|c| changed.contains_key(c)).collect();
+                    if !kept.is_empty() {
+                        said.push(format!("masking: {key}: {KEPT_MASKS}: {}", kept.join(", ")));
+                    }
+                }
+                Err(e) => warn!(error = %e, "comparing {} masks with {parent}'s own", kind.as_str()),
+            }
+            if added.is_empty() {
+                continue;
+            }
             match b.mask_problems(parent, &added).await {
                 Ok(p) => problems.extend(p.into_iter().map(|p| format!("masking: {key}: {p}"))),
                 Err(e) => tracing::warn!(error = %e, "checking {} masks against {parent}'s schema", kind.as_str()),
             }
         }
-        if problems.is_empty() { Ok(()) } else { Err(crate::Error::BadRequest(problems.join("; "))) }
+        if problems.is_empty() { Ok(said) } else { Err(crate::Error::BadRequest(problems.join("; "))) }
     }
 
     /// The `[preview]` roll suggests for each of the project's repos (`GET …/suggest`): the repos
@@ -2562,7 +2583,9 @@ impl Engine {
 
     /// Mask `branch` of `key` (`kind:parent`, made in `mode`) by `project`'s rules `s`: what
     /// [`Self::effective_masks`] says (the rules but `keep`, and what's masked by default; failing
-    /// closed when the branch's columns can't be read), under the project's salt. `None` where
+    /// closed when the branch's columns can't be read), under the project's salt. What the
+    /// parent itself hides is hidden wherever that would show more, or says nothing of the column
+    /// ([`Brancher::hide_as_parent`]): no branch shows more than what it comes from. `None` where
     /// the branch isn't masked ([`Settings::masks`]: a product that can't, or structure only with
     /// no rules); a branch with rows is masked by default with no rules at all.
     #[allow(clippy::too_many_arguments)]
@@ -2572,12 +2595,15 @@ impl Engine {
             return Ok(None);
         }
         let rules = s.masking.get(key).cloned().unwrap_or_default();
-        let (cols, by_default) = self.effective_masks(b, kind, parent, (&branch.r#ref, branch.kept.as_deref()), &rules).await?;
+        let (mut cols, by_default) = self.effective_masks(b, kind, parent, (&branch.r#ref, branch.kept.as_deref()), &rules).await?;
+        let columns = cols.keys().cloned().collect();
+        let mut kept = b.hide_as_parent(parent, &mut cols).await.map_err(|e| anyhow::anyhow!("{key}: its own masks couldn't be read, so nothing is handed over: {e:#}"))?;
+        kept.retain(|c| s.masking.get(key).is_some_and(|m| m.contains_key(c)));
         if !cols.is_empty() {
             let salt = self.store.mask_salt(project)?;
             b.mask(parent, &branch.r#ref, branch.kept.as_deref(), &cols, s.relations_of(key), &salt).await.map_err(|e| anyhow::anyhow!("masking {key}: {e:#}"))?;
         }
-        Ok(Some(Masked { columns: cols.into_keys().collect(), by_default }))
+        Ok(Some(Masked { columns, by_default, kept }))
     }
 
     /// A branch of `project`'s `kind` parent `parent`, named `name`, made in `mode` and masked
@@ -2618,9 +2644,9 @@ impl Engine {
         };
         let e = match self.finish_branch(&b, project, &key, parent, &made, mode, &s).await {
             Ok(masked) => {
-                let Masked { columns: masked, by_default } = masked.unwrap_or_default();
+                let Masked { columns: masked, by_default, kept: masks_kept } = masked.unwrap_or_default();
                 let by_default = by_default.into_iter().map(|(c, _)| c).collect();
-                return Ok(MaskedBranch { branched: made, masked, by_default, digest });
+                return Ok(MaskedBranch { branched: made, masked, by_default, masks_kept, digest });
             }
             Err(e) => e,
         };
@@ -2671,6 +2697,7 @@ impl Engine {
         let (kind, parent) = key.split_once(':').unwrap_or((key, ""));
         let kind = Kind::parse(kind)?;
         if let Some(m) = masked {
+            self.said_masks_kept(id, key, m.kept)?;
             if !m.columns.is_empty() {
                 self.store.log(id, &format!("masked {} column(s) of {key}", m.columns.len()))?;
             }
@@ -2729,6 +2756,21 @@ impl Engine {
             }
         }
         Ok((cols, by_default))
+    }
+
+    /// The columns of `key` that hide more than the rules, as their database does, kept for the sheet and said once.
+    fn said_masks_kept(&self, id: &str, key: &str, kept: Vec<String>) -> anyhow::Result<()> {
+        let mut all: Vec<crate::MaskKept> = self.store.runtime_fact(id, "masks_kept")?.unwrap_or_default();
+        if kept.is_empty() && all.iter().all(|m| m.resource != key) {
+            return Ok(());
+        }
+        all.retain(|m| m.resource != key);
+        if !kept.is_empty() {
+            self.store.log(id, &format!("{key}: {KEPT_MASKS}: {}", kept.join(", ")))?;
+        }
+        all.extend(kept.into_iter().map(|column| crate::MaskKept { resource: key.to_string(), column }));
+        self.store.set_runtime_fact(id, "masks_kept", Some(&all))?;
+        Ok(())
     }
 
     /// What a branch of `key` was masked with by default, kept for the sheet and said once.

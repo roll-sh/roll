@@ -29,7 +29,7 @@ In capitals: rows that are wrong.
 | 3 | 3 | 9 | column definitions: extra auto_increment, extra multiple_key, extra part_key, … | apps/django: `SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `shopapp_it` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
 | 2 | 7 | 13 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
-| 2 | 6 | 9 | column definitions: extra not_null | apps/pma: `SELECT CURRENT_USER()` |
+| 2 | 7 | 10 | column definitions: extra not_null | apps/pma: `SELECT CURRENT_USER()` |
 | 2 | 4 | 7 | column definitions: no no_default_value | apps/django: `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'shopap` |
 | 2 | 3 | 5 | column definitions: extra no_default_value, length of blob, length of longlong, … | apps/gorm: `SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column_type, col` |
 | 2 | 3 | 4 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
@@ -95,7 +95,6 @@ In capitals: rows that are wrong.
 | 0 | 2 | 7 | answer: affected rows, id or info | query/lists_and_loops: `DELETE c, p FROM c JOIN p ON p.id = c.p` |
 | 0 | 2 | 5 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
 | 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
-| 0 | 2 | 3 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
 | 0 | 2 | 3 | column definitions: extra binary, length of var_string, type longlong is long | types/json: `SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY, a VARCHAR` |
 | 0 | 2 | 3 | column definitions: extra no_default_value, length of blob, length of long, … | ddl/partitions: `SELECT partition_name, partition_ordinal_position, partition_method, partition_expression, partition_descripti` |
 | 0 | 2 | 3 | column definitions: length of double | query/stops_early: `SELECT NULL + (SELECT a FROM two)` |
@@ -109,6 +108,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 2 | 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed | ddl/partitions_by: `CREATE TABLE p (d DATE) PARTITION BY HASH (DATEDIFF(d, CURDATE())) PARTITIONS 2` |
 | 0 | 1 | 2 | 1564 HY000 This partition function is not allowed | ddl/partitions_by: `CREATE TABLE p (i INT) PARTITION BY HASH (i + CONNECTION_ID()) PARTITIONS 2` |
 | 0 | 1 | 2 | 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column '…'. | types/strict: `INSERT INTO s (j) VALUES ('{bad')` |
+| 0 | 1 | 2 | answer: no warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id` |
 | 0 | 1 | 2 | answer: no warning 1585 | ddl/routines: `CREATE FUNCTION none() RETURNS INT BEGIN IF 0 THEN RETURN 1; END IF; END` |
 | 0 | 1 | 2 | column definitions: charset, extra blob, length of json, … | types/json: `SELECT d->'$.a.b[2].c', d->>'$.a.b[2].c', d->'$.nope', d->'$."é"' FROM j WHERE id = 1` |
 | 0 | 1 | 2 | column definitions: charset, length of var_string | session/client_collations: `SELECT CONCAT(@@sql_mode, 'x') = 'y', COLLATION(@@sql_mode), COLLATION('a'), COLLATION(CONCAT(1, 'a'))` |
@@ -123,7 +123,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'an enabled event: this database sleeps while nobody uses it, and nothing would wake it for the event'…' | ddl/programs: `CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM l` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'spatial types' | basic/defaults: `CREATE TABLE types (a INTEGER(11), b INT(5) ZEROFILL, c REAL, d NUMERIC, e DOUBLE PRECISION, f BOOL, g CHAR, h` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'the table mysql.nope' | txn/locks: `SELECT * FROM mysql.nope` |
-| 0 | 1 | 1 | 1265 01000 Data truncated for column '…' at row 2 | types/strict: `INSERT INTO s (ts) VALUES ('2024-01-01 10:20:30.4567'), ('2024-01-01T10:20:30Z')` |
 | 0 | 1 | 1 | 1292 22007 Incorrect datetime value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE t IN (20240101, 'x')` |
 | 0 | 1 | 1 | 1539 HY000 Unknown event '…' | ddl/programs: `DROP EVENT e` |
 | 0 | 1 | 1 | 3143 42000 Invalid JSON path expression. The error is around character position 0. | types/json: `SELECT JSON_EXTRACT('{"a":1}', 'a')` |
@@ -170,7 +169,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2809 of 2870 answers right (363 of them with other column definitions). Areas: 4736 of 4869 answers right (255 of them with other column definitions).
+Applications: 2809 of 2870 answers right (363 of them with other column definitions). Areas: 4918 of 5049 answers right (256 of them with other column definitions).
 
 ### What the applications' wrong answers are
 
@@ -196,7 +195,7 @@ The applications' answers that differ in more than a column's description, sorte
 ### The programs themselves, on roll mysql
 
 ```text
-2026-12-27, engine of cdd293dbdd, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
+2026-12-27, engine of bdbe3f5c8e, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
 through derived tables 250 deep.
 
 Django                  works
@@ -226,25 +225,21 @@ MySQL Connector/J       runs through, 20 lines differ
 ### Random queries
 
 ```text
-2026-12-27, engine of cdd293dbdd: 22,267 statements over random schemas (seeds from 111000 and 112000 as customers write them, 113000 anything
-the grammar allows), 3,150 of them writes. 8,383 queries answered rows, 526,545 in all. MySQL has its binary log on.
-106 differ (0.5%); 31 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
-After every write all tables are compared, and each index of ours with its table: no index disagreed. Ours without its secondary indexes never
-answered differently. A fifth of the conditions on texts are LIKE, mostly ranges of an index: none of them differs.
+2026-12-27, engine of bdbe3f5c8e: 12,303 statements over random schemas (seeds from 131000 and 132000 as customers write them, 133000 anything
+the grammar allows), 1,810 of them writes. 4,914 queries answered rows, 490,617 in all. MySQL has its binary log on.
+57 differ (0.5%); 44 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
+After every write all tables are compared, and each index of ours with its table: no index disagreed.
 
-  2  WRONG ROWS: BETWEEN with 0 or a malformed date below and a number with a time above
- 75  collations, nearly all in what no customer writes: which of 1267, 1270 and 1271 is said, or none here
-  9  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
-  8  how many decimals IF, CASE and NULLIF show, and a BIT in them
-  4  1265 for a date with something behind it, where MySQL says 1292
-  3  which of two errors comes first; a malformed constant in a list, where MySQL's answer changes with an index
-  3  1140 is missing or comes before another error
+  9  what a transaction sees or locks: 1412 after another connection's ALTER, as decided (docs/mysql); and a job queue's SELECT ... ORDER BY ...
+     LIMIT ... FOR UPDATE, whose rows are right but which LOCKS TOO MUCH (up to the whole table when nothing matches)
+ 37  collations, nearly all in what no customer writes: which of 1267, 1270 and 1271 is said, or none here; 1140
+  6  how many decimals IF and CASE show, a BIT or YEAR 0 in them, a long column's name cut by characters (by bytes there)
   2  known: a DELETE of two tables, a trigger's cascade that takes rows of the statement (docs/mysql, "Better on purpose")
+  1  1264 of a CAST in a subquery of a DELETE is missing
+  2  where ours seems right: 0 < ANY over a join, and = ALL over an empty subquery with a window function
 
-Words in the languages' collations (random/words.rs), the same engine: 16,086 statements over 100 collations, 1,891 of them writes; 12,010
-answered rows, 251,279 in all. 38 differ, 20 more aren't counted. No index disagreed with its table.
-
- 38  FIND_IN_SET finds '' where the list has ' ', in the collations that otherwise don't count spaces at the end
+Words in the languages' collations (random/words.rs), the same engine: 21,475 statements over 103 collations, 2,627 of them writes; 15,854
+answered rows, 333,399 in all. None differs; 19 aren't counted, as MySQL answers them differently itself. No index disagreed with its table.
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
@@ -258,6 +253,13 @@ Known, and left as they are (whoever finds them again needn't report them):
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
   - NULLIF(f(), x) calls f twice there when the two differ, once here.
+  - A range over an index of a column's first characters, in a collation that tells accents or case apart: MySQL misses rows with the index
+    ('az' for a > 'áb' with KEY (a(1))), ours answers as MySQL does without it.
+  - A Japanese text that begins with one of the marks ー ゝ ゞ ヽ ヾ: MySQL takes the text's last character for the one before the mark.
+  - Warning 4096 for a separator too many in a date (a space at the end) is missing here; the value is the same.
+  - DELETE c, p with a trigger on c that updates p: MySQL's 1442 hangs on which table it reads first, ours always says it.
+  - FIND_IN_SET of a word with more bytes than the whole list is 0 there, though the word is in it: ('á', 'a'), but not ('á', 'a,b'). Here it's
+    found (docs/mysql, "Better on purpose").
 ```
 
 | script | right | of | wrong columns only |
@@ -329,7 +331,9 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/choices | 11 | 11 | 0 |
 | types/collations | 37 | 38 | 1 |
 | types/compare | 20 | 25 | 3 |
+| types/dates | 114 | 114 | 0 |
 | types/functions | 19 | 22 | 3 |
 | types/json | 21 | 29 | 13 |
+| types/json_deep | 66 | 66 | 1 |
 | types/json_table | 15 | 17 | 12 |
-| types/strict | 45 | 49 | 0 |
+| types/strict | 47 | 49 | 0 |

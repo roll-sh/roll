@@ -268,6 +268,7 @@ test("buckets by host: one label under the bucket domain, never a preview's or a
   assert.equal(bucketOfHost("Media.Roll.Site:443", ".roll.site."), "media");
   assert.equal(bucketOfHost("roll.site", d), null, "the domain itself is path style");
   assert.equal(bucketOfHost("chg-abc123.roll.site", d), null, "previews");
+  assert.equal(bucketOfHost("sbx-7f3k-3000.roll.site", d), null, "a sandbox's preview");
   assert.equal(bucketOfHost("a.b.roll.site", d), null, "dotted names use path style");
   for (const h of ["ab.roll.site", "-x-.roll.site", "xn--abc.roll.site", "logs--use1-az4--x-s3.roll.site", "media.roll.site.evil.example", "media.other.site"]) {
     assert.equal(bucketOfHost(h, d), null, h);

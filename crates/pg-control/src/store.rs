@@ -1,11 +1,11 @@
-//! Control-plane state in SQLite. Small, synchronous queries behind a mutex.
+//! Control-plane state, through `code-sql`: a SQLite file on one node (`<home>/state.db`), the
+//! system database (`ROLL_SYSTEM_DATABASE`, schema `postgres_control`) in a cluster, so every node
+//! sees one catalog. Small, synchronous queries.
 
 use crate::compute::Ports;
 use crate::ids::now;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use code_sql::{Conn, Db, OptionalExtension, PgOptions, Row, Target, params};
 use serde::Serialize;
-use std::path::Path;
-use std::sync::Mutex;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Project {
@@ -177,12 +177,12 @@ pub struct ComputeAnswers {
 }
 
 pub struct Store {
-    conn: Mutex<Connection>,
+    db: Db,
 }
 
-/// Applied in order; `PRAGMA user_version` records how many have run.
-const MIGRATIONS: &[&str] = &[
-    r#"
+/// The catalog's tables, in SQLite's dialect (translated for Postgres). Expand-only: every node
+/// may run it at once, and an older node keeps working on a newer schema.
+const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, pg_version INTEGER NOT NULL, region TEXT NOT NULL,
   password TEXT NOT NULL, created_at INTEGER NOT NULL
@@ -207,58 +207,52 @@ CREATE TABLE IF NOT EXISTS storage_samples (
   branch_id TEXT NOT NULL, project_id TEXT NOT NULL, at INTEGER NOT NULL, bytes INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS storage_samples_project ON storage_samples (project_id, at);
-"#,
-    r#"
-ALTER TABLE projects ADD COLUMN history_retention_s INTEGER NOT NULL DEFAULT 604800;
-ALTER TABLE branches ADD COLUMN local_state TEXT NOT NULL DEFAULT 'local';
-ALTER TABLE branches ADD COLUMN pending_recovery INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE branches ADD COLUMN parent_at INTEGER;
-ALTER TABLE storage_samples ADD COLUMN tier TEXT NOT NULL DEFAULT 'local';
-CREATE TABLE wal_positions (
+CREATE TABLE IF NOT EXISTS wal_positions (
   branch_id TEXT PRIMARY KEY, timeline INTEGER NOT NULL, flush_lsn INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
-CREATE TABLE lsn_index (branch_id TEXT NOT NULL, at INTEGER NOT NULL, timeline INTEGER NOT NULL, lsn INTEGER NOT NULL);
-CREATE INDEX lsn_index_branch ON lsn_index (branch_id, at);
-CREATE TABLE base_images (
+CREATE TABLE IF NOT EXISTS lsn_index (branch_id TEXT NOT NULL, at INTEGER NOT NULL, timeline INTEGER NOT NULL, lsn INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS lsn_index_branch ON lsn_index (branch_id, at);
+CREATE TABLE IF NOT EXISTS base_images (
   id TEXT PRIMARY KEY, branch_id TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
   timeline INTEGER NOT NULL, start_lsn INTEGER NOT NULL, end_lsn INTEGER NOT NULL, flush_lsn INTEGER NOT NULL,
   created_at INTEGER NOT NULL, bytes INTEGER NOT NULL
 );
-CREATE INDEX base_images_branch ON base_images (branch_id, created_at);
-"#,
-    r#"
-ALTER TABLE branches ADD COLUMN data_dir TEXT;
-ALTER TABLE endpoints ADD COLUMN data_dir TEXT;
-"#,
-    r#"
-ALTER TABLE branches ADD COLUMN app_password TEXT;
-"#,
-    // Decoy roles (roll secrets' Postgres decoys): refused by the proxy on every endpoint of the
-    // project, keyed for the one read each login makes.
-    r#"
-CREATE TABLE decoy_roles (
+CREATE INDEX IF NOT EXISTS base_images_branch ON base_images (branch_id, created_at);
+-- Decoy roles (roll secrets' Postgres decoys): refused by the proxy on every endpoint of the
+-- project, keyed for the one read each login makes.
+CREATE TABLE IF NOT EXISTS decoy_roles (
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, role TEXT NOT NULL,
   salt TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (project_id, role)
 ) WITHOUT ROWID;
-"#,
-    // What each compute image answers before a password is checked (`pg_proxy::decoy::learn`),
-    // for decoy roles; `answers` NULL: the decoy can't say what it says. `image_id` is the image
-    // it was learned from, for a reference that can move.
-    r#"
-CREATE TABLE compute_answers (
+-- What each compute image answers before a password is checked (`pg_proxy::decoy::learn`),
+-- for decoy roles; `answers` NULL: the decoy can't say what it says. `image_id` is the image
+-- it was learned from, for a reference that can move.
+CREATE TABLE IF NOT EXISTS compute_answers (
   image TEXT PRIMARY KEY, image_id TEXT NOT NULL, pg_version INTEGER NOT NULL, answers TEXT,
   learned_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 -- Who is learning an image ahead of any login, until when (one node at a time).
-CREATE TABLE compute_answer_claims (image TEXT PRIMARY KEY, holder TEXT NOT NULL, until INTEGER NOT NULL) WITHOUT ROWID;
-"#,
+CREATE TABLE IF NOT EXISTS compute_answer_claims (image TEXT PRIMARY KEY, holder TEXT NOT NULL, until INTEGER NOT NULL) WITHOUT ROWID;
+"#;
+
+/// Later columns: catalogs from before them have the tables without.
+const COLUMNS: &[(&str, &str, &str)] = &[
+    ("projects", "history_retention_s", "INTEGER NOT NULL DEFAULT 604800"),
+    ("branches", "local_state", "TEXT NOT NULL DEFAULT 'local'"),
+    ("branches", "pending_recovery", "INTEGER NOT NULL DEFAULT 0"),
+    ("branches", "parent_at", "INTEGER"),
+    ("storage_samples", "tier", "TEXT NOT NULL DEFAULT 'local'"),
+    ("branches", "data_dir", "TEXT"),
+    ("endpoints", "data_dir", "TEXT"),
+    ("branches", "app_password", "TEXT"),
     // The compute's pooler port, beside its Postgres port (the pooled URL).
-    r#"
-ALTER TABLE endpoints ADD COLUMN pooled_port INTEGER;
-"#,
+    ("endpoints", "pooled_port", "INTEGER"),
 ];
 
-fn project_row(r: &Row) -> rusqlite::Result<Project> {
+/// The Postgres schema (namespace) of the catalog in the system database.
+pub const PG_SCHEMA: &str = "postgres_control";
+
+fn project_row(r: &Row) -> code_sql::Result<Project> {
     Ok(Project {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -270,7 +264,7 @@ fn project_row(r: &Row) -> rusqlite::Result<Project> {
     })
 }
 
-fn branch_row(r: &Row) -> rusqlite::Result<Branch> {
+fn branch_row(r: &Row) -> code_sql::Result<Branch> {
     Ok(Branch {
         id: r.get(0)?,
         project_id: r.get(1)?,
@@ -285,7 +279,7 @@ fn branch_row(r: &Row) -> rusqlite::Result<Branch> {
     })
 }
 
-fn endpoint_row(r: &Row) -> rusqlite::Result<Endpoint> {
+fn endpoint_row(r: &Row) -> code_sql::Result<Endpoint> {
     Ok(Endpoint {
         id: r.get(0)?,
         project_id: r.get(1)?,
@@ -304,7 +298,7 @@ fn endpoint_row(r: &Row) -> rusqlite::Result<Endpoint> {
     })
 }
 
-fn base_row(r: &Row) -> rusqlite::Result<BaseImage> {
+fn base_row(r: &Row) -> code_sql::Result<BaseImage> {
     Ok(BaseImage {
         id: r.get(0)?,
         branch_id: r.get(1)?,
@@ -327,27 +321,35 @@ const ENDPOINT_COLS: &str = "id, project_id, branch_id, kind, state, min_cu, max
 const BASE_COLS: &str = "id, branch_id, kind, key, timeline, start_lsn, end_lsn, flush_lsn, created_at, bytes";
 
 impl Store {
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let mut conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
-            let tx = conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
-            tx.commit()?;
-        }
-        Ok(Self { conn: Mutex::new(conn) })
+    pub fn open(target: &Target, options: PgOptions) -> anyhow::Result<Self> {
+        Self::on(match target {
+            Target::Postgres { url, schema } => Db::connect(url, schema, options)?,
+            Target::Sqlite(_) => Db::open(target)?,
+        })
     }
 
-    fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> anyhow::Result<T> {
-        Ok(f(&self.conn.lock().unwrap())?)
+    /// The catalog on an open database (creating or extending its tables).
+    pub fn on(db: Db) -> anyhow::Result<Self> {
+        db.ensure_schema(SCHEMA)?;
+        for (table, column, decl) in COLUMNS {
+            db.add_column(table, column, decl)?;
+        }
+        Ok(Self { db })
+    }
+
+    fn read<T>(&self, f: impl FnMut(&Conn<'_>) -> code_sql::Result<T>) -> anyhow::Result<T> {
+        Ok(self.db.read(f)?)
+    }
+
+    /// One transaction, run again when it lost a conflict: `f` only touches the database.
+    fn write<T>(&self, f: impl FnMut(&Conn<'_>) -> code_sql::Result<T>) -> anyhow::Result<T> {
+        Ok(self.db.write(f)?)
     }
 
     // ── projects ──
 
     pub fn insert_project(&self, p: &Project) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 &format!("INSERT INTO projects ({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
                 params![p.id, p.name, p.pg_version, p.region, p.password, p.created_at, p.history_retention_s],
@@ -357,27 +359,26 @@ impl Store {
     }
 
     pub fn projects(&self) -> anyhow::Result<Vec<Project>> {
-        self.with(|c| {
-            let mut s = c.prepare(&format!("SELECT {PROJECT_COLS} FROM projects ORDER BY created_at"))?;
-            s.query_map([], project_row)?.collect()
+        self.read(|c| {
+            c.query(&format!("SELECT {PROJECT_COLS} FROM projects ORDER BY created_at"), params![], project_row)
         })
     }
 
     pub fn project(&self, id: &str) -> anyhow::Result<Option<Project>> {
-        self.with(|c| {
+        self.read(|c| {
             c.query_row(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"), [id], project_row)
                 .optional()
         })
     }
 
     pub fn set_history_retention(&self, id: &str, seconds: i64) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute("UPDATE projects SET history_retention_s = ?2 WHERE id = ?1", params![id, seconds]).map(drop)
         })
     }
 
     pub fn delete_project(&self, id: &str) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             for table in ["compute_segments", "storage_samples"] {
                 c.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id])?;
             }
@@ -394,7 +395,7 @@ impl Store {
     // ── decoy roles ──
 
     pub fn insert_decoy_role(&self, project_id: &str, role: &str, salt: &str) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 "INSERT INTO decoy_roles (project_id, role, salt, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![project_id, role, salt, now()],
@@ -404,7 +405,7 @@ impl Store {
     }
 
     pub fn is_decoy_role(&self, project_id: &str, role: &str) -> anyhow::Result<bool> {
-        self.with(|c| {
+        self.read(|c| {
             c.query_row("SELECT 1 FROM decoy_roles WHERE project_id = ?1 AND role = ?2", [project_id, role], |_| Ok(()))
                 .optional()
                 .map(|r| r.is_some())
@@ -412,7 +413,7 @@ impl Store {
     }
 
     pub fn delete_decoy_role(&self, project_id: &str, role: &str) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute("DELETE FROM decoy_roles WHERE project_id = ?1 AND role = ?2", [project_id, role]).map(drop)
         })
     }
@@ -420,7 +421,7 @@ impl Store {
     /// `role` at `endpoint`, if it's a decoy of the endpoint's project: the proxy asks on every
     /// login, so it's one statement over three primary keys.
     pub fn decoy_at(&self, endpoint_id: &str, role: &str) -> anyhow::Result<Option<DecoyAt>> {
-        self.with(|c| {
+        self.read(|c| {
             c.prepare_cached(
                 "SELECT d.project_id, d.salt, p.pg_version, e.state, e.host_port FROM endpoints e \
                  JOIN decoy_roles d ON d.project_id = e.project_id AND d.role = ?2 \
@@ -441,14 +442,13 @@ impl Store {
     // ── compute answers ──
 
     pub fn compute_answers(&self) -> anyhow::Result<Vec<ComputeAnswers>> {
-        self.with(|c| {
-            let mut s = c.prepare("SELECT image, image_id, answers FROM compute_answers")?;
-            s.query_map([], |r| Ok(ComputeAnswers { image: r.get(0)?, image_id: r.get(1)?, answers: r.get(2)? }))?.collect()
+        self.read(|c| {
+            c.query("SELECT image, image_id, answers FROM compute_answers", params![], |r| Ok(ComputeAnswers { image: r.get(0)?, image_id: r.get(1)?, answers: r.get(2)? }))
         })
     }
 
     pub fn compute_answers_of(&self, image: &str) -> anyhow::Result<Option<ComputeAnswers>> {
-        self.with(|c| {
+        self.read(|c| {
             c.query_row("SELECT image, image_id, answers FROM compute_answers WHERE image = ?1", [image], |r| {
                 Ok(ComputeAnswers { image: r.get(0)?, image_id: r.get(1)?, answers: r.get(2)? })
             })
@@ -457,17 +457,17 @@ impl Store {
     }
 
     pub fn delete_compute_answers(&self) -> anyhow::Result<()> {
-        self.with(|c| c.execute_batch("DELETE FROM compute_answers; DELETE FROM compute_answer_claims;"))
+        self.write(|c| c.execute_batch("DELETE FROM compute_answers; DELETE FROM compute_answer_claims;"))
     }
 
     pub fn delete_compute_answers_of(&self, image: &str) -> anyhow::Result<()> {
-        self.with(|c| c.execute("DELETE FROM compute_answers WHERE image = ?1", [image]).map(drop))
+        self.write(|c| c.execute("DELETE FROM compute_answers WHERE image = ?1", [image]).map(drop))
     }
 
     /// Claim learning `image` for `holder` for `ttl_s`: only while nobody has learned it and no
     /// other holder's claim is current. Whether it's this holder's now.
     pub fn claim_compute_answers(&self, image: &str, holder: &str, ttl_s: i64) -> anyhow::Result<bool> {
-        self.with(|c| {
+        self.write(|c| {
             let t = now();
             c.execute(
                 "INSERT INTO compute_answer_claims (image, holder, until) \
@@ -481,11 +481,11 @@ impl Store {
     }
 
     pub fn release_compute_answers_claim(&self, image: &str, holder: &str) -> anyhow::Result<()> {
-        self.with(|c| c.execute("DELETE FROM compute_answer_claims WHERE image = ?1 AND holder = ?2", [image, holder]).map(drop))
+        self.write(|c| c.execute("DELETE FROM compute_answer_claims WHERE image = ?1 AND holder = ?2", [image, holder]).map(drop))
     }
 
     pub fn put_compute_answers(&self, a: &ComputeAnswers, pg_version: u32) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 "INSERT INTO compute_answers (image, image_id, pg_version, answers, learned_at) VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT (image) DO UPDATE SET image_id = ?2, pg_version = ?3, answers = ?4, learned_at = ?5",
@@ -498,7 +498,7 @@ impl Store {
     // ── branches ──
 
     pub fn insert_branch(&self, b: &Branch) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 &format!("INSERT INTO branches ({BRANCH_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
                 params![
@@ -522,28 +522,25 @@ impl Store {
     }
 
     pub fn branches(&self, project_id: &str) -> anyhow::Result<Vec<Branch>> {
-        self.with(|c| {
-            let mut s =
-                c.prepare(&format!("SELECT {BRANCH_COLS} FROM branches WHERE project_id = ?1 ORDER BY created_at"))?;
-            s.query_map([project_id], branch_row)?.collect()
+        self.read(|c| {
+            c.query(&format!("SELECT {BRANCH_COLS} FROM branches WHERE project_id = ?1 ORDER BY created_at"), [project_id], branch_row)
         })
     }
 
     pub fn all_branches(&self) -> anyhow::Result<Vec<Branch>> {
-        self.with(|c| {
-            let mut s = c.prepare(&format!("SELECT {BRANCH_COLS} FROM branches"))?;
-            s.query_map([], branch_row)?.collect()
+        self.read(|c| {
+            c.query(&format!("SELECT {BRANCH_COLS} FROM branches"), params![], branch_row)
         })
     }
 
     pub fn branch(&self, id: &str) -> anyhow::Result<Option<Branch>> {
-        self.with(|c| {
+        self.read(|c| {
             c.query_row(&format!("SELECT {BRANCH_COLS} FROM branches WHERE id = ?1"), [id], branch_row).optional()
         })
     }
 
     pub fn branch_by_name(&self, project_id: &str, name: &str) -> anyhow::Result<Option<Branch>> {
-        self.with(|c| {
+        self.read(|c| {
             c.query_row(
                 &format!("SELECT {BRANCH_COLS} FROM branches WHERE project_id = ?1 AND name = ?2"),
                 [project_id, name],
@@ -558,23 +555,23 @@ impl Store {
             LocalState::Local => "local",
             LocalState::Evicted => "evicted",
         };
-        self.with(|c| c.execute("UPDATE branches SET local_state = ?2 WHERE id = ?1", params![id, s]).map(drop))
+        self.write(|c| c.execute("UPDATE branches SET local_state = ?2 WHERE id = ?1", params![id, s]).map(drop))
     }
 
     pub fn set_app_password(&self, id: &str, password: &str) -> anyhow::Result<()> {
-        self.with(|c| c.execute("UPDATE branches SET app_password = ?2 WHERE id = ?1", params![id, password]).map(drop))
+        self.write(|c| c.execute("UPDATE branches SET app_password = ?2 WHERE id = ?1", params![id, password]).map(drop))
     }
 
     pub fn set_branch_data_dir(&self, id: &str, name: &str) -> anyhow::Result<()> {
-        self.with(|c| c.execute("UPDATE branches SET data_dir = ?2 WHERE id = ?1", params![id, name]).map(drop))
+        self.write(|c| c.execute("UPDATE branches SET data_dir = ?2 WHERE id = ?1", params![id, name]).map(drop))
     }
 
     pub fn set_endpoint_data_dir(&self, id: &str, name: &str) -> anyhow::Result<()> {
-        self.with(|c| c.execute("UPDATE endpoints SET data_dir = ?2 WHERE id = ?1", params![id, name]).map(drop))
+        self.write(|c| c.execute("UPDATE endpoints SET data_dir = ?2 WHERE id = ?1", params![id, name]).map(drop))
     }
 
     pub fn set_pending_recovery(&self, id: &str, pending: bool) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute("UPDATE branches SET pending_recovery = ?2 WHERE id = ?1", params![id, pending]).map(drop)
         })
     }
@@ -582,7 +579,7 @@ impl Store {
     /// Drop what the catalog knows of a branch's history (its base images, WAL position and LSN
     /// index): a reset branch starts a new one.
     pub fn forget_history(&self, id: &str) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             for table in ["wal_positions", "lsn_index", "base_images"] {
                 c.execute(&format!("DELETE FROM {table} WHERE branch_id = ?1"), [id])?;
             }
@@ -591,7 +588,7 @@ impl Store {
     }
 
     pub fn delete_branch(&self, id: &str) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             for table in ["storage_samples", "wal_positions", "lsn_index", "base_images"] {
                 c.execute(&format!("DELETE FROM {table} WHERE branch_id = ?1"), [id])?;
             }
@@ -602,7 +599,7 @@ impl Store {
     // ── endpoints ──
 
     pub fn insert_endpoint(&self, e: &Endpoint) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 &format!(
                     "INSERT INTO endpoints ({ENDPOINT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
@@ -629,38 +626,39 @@ impl Store {
     }
 
     pub fn endpoint(&self, id: &str) -> anyhow::Result<Option<Endpoint>> {
-        self.with(|c| {
+        self.read(|c| {
             c.query_row(&format!("SELECT {ENDPOINT_COLS} FROM endpoints WHERE id = ?1"), [id], endpoint_row)
                 .optional()
         })
     }
 
     pub fn endpoints(&self, project_id: &str) -> anyhow::Result<Vec<Endpoint>> {
-        self.with(|c| {
-            let mut s = c.prepare(&format!(
+        self.read(|c| {
+            c.query(&format!(
                 "SELECT {ENDPOINT_COLS} FROM endpoints WHERE project_id = ?1 ORDER BY created_at"
-            ))?;
-            s.query_map([project_id], endpoint_row)?.collect()
+            ), [project_id], endpoint_row)
         })
     }
 
     pub fn branch_endpoints(&self, branch_id: &str) -> anyhow::Result<Vec<Endpoint>> {
-        self.with(|c| {
-            let mut s =
-                c.prepare(&format!("SELECT {ENDPOINT_COLS} FROM endpoints WHERE branch_id = ?1 ORDER BY created_at"))?;
-            s.query_map([branch_id], endpoint_row)?.collect()
+        self.read(|c| {
+            c.query(&format!("SELECT {ENDPOINT_COLS} FROM endpoints WHERE branch_id = ?1 ORDER BY created_at"), [branch_id], endpoint_row)
         })
     }
 
     pub fn all_endpoints(&self) -> anyhow::Result<Vec<Endpoint>> {
-        self.with(|c| {
-            let mut s = c.prepare(&format!("SELECT {ENDPOINT_COLS} FROM endpoints"))?;
-            s.query_map([], endpoint_row)?.collect()
+        self.read(|c| {
+            c.query(&format!("SELECT {ENDPOINT_COLS} FROM endpoints"), params![], endpoint_row)
         })
     }
 
+    /// Endpoints shown as running, or starting.
+    pub fn busy_endpoints(&self) -> anyhow::Result<Vec<Endpoint>> {
+        self.read(|c| c.query(&format!("SELECT {ENDPOINT_COLS} FROM endpoints WHERE state <> 'suspended'"), params![], endpoint_row))
+    }
+
     pub fn endpoint_for_branch(&self, branch_id: &str) -> anyhow::Result<Option<Endpoint>> {
-        self.with(|c| {
+        self.read(|c| {
             c.query_row(
                 &format!("SELECT {ENDPOINT_COLS} FROM endpoints WHERE branch_id = ?1 AND kind = 'read_write'"),
                 [branch_id],
@@ -671,12 +669,12 @@ impl Store {
     }
 
     pub fn delete_endpoint(&self, id: &str) -> anyhow::Result<()> {
-        self.with(|c| c.execute("DELETE FROM endpoints WHERE id = ?1", [id]).map(drop))
+        self.write(|c| c.execute("DELETE FROM endpoints WHERE id = ?1", [id]).map(drop))
     }
 
     /// The endpoint's state, and where its compute is published while it runs (`None`: not).
     pub fn set_endpoint_state(&self, id: &str, state: EndpointState, ports: Option<Ports>) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 "UPDATE endpoints SET state = ?2, host_port = ?3, pooled_port = ?4 WHERE id = ?1",
                 params![id, state.as_str(), ports.map(|p| p.direct), ports.and_then(|p| p.pooled)],
@@ -686,11 +684,11 @@ impl Store {
     }
 
     pub fn touch_endpoint(&self, id: &str) -> anyhow::Result<()> {
-        self.with(|c| c.execute("UPDATE endpoints SET last_active = ?2 WHERE id = ?1", params![id, now()]).map(drop))
+        self.write(|c| c.execute("UPDATE endpoints SET last_active = ?2 WHERE id = ?1", params![id, now()]).map(drop))
     }
 
     pub fn set_endpoint_cu(&self, id: &str, cu: f64) -> anyhow::Result<()> {
-        self.with(|c| c.execute("UPDATE endpoints SET cu = ?2 WHERE id = ?1", params![id, cu]).map(drop))
+        self.write(|c| c.execute("UPDATE endpoints SET cu = ?2 WHERE id = ?1", params![id, cu]).map(drop))
     }
 
     pub fn update_endpoint_settings(
@@ -700,9 +698,9 @@ impl Store {
         max_cu: f64,
         suspend_timeout_s: i64,
     ) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
-                "UPDATE endpoints SET min_cu = ?2, max_cu = ?3, suspend_timeout_s = ?4, cu = MIN(MAX(cu, ?2), ?3) WHERE id = ?1",
+                "UPDATE endpoints SET min_cu = ?2, max_cu = ?3, suspend_timeout_s = ?4, cu = CASE WHEN cu < ?2 THEN ?2 WHEN cu > ?3 THEN ?3 ELSE cu END WHERE id = ?1",
                 params![id, min_cu, max_cu, suspend_timeout_s],
             )
             .map(drop)
@@ -712,7 +710,7 @@ impl Store {
     // ── WAL & history ──
 
     pub fn wal_position(&self, branch_id: &str) -> anyhow::Result<Option<WalPosition>> {
-        self.with(|c| {
+        self.read(|c| {
             c.query_row(
                 "SELECT timeline, flush_lsn, updated_at FROM wal_positions WHERE branch_id = ?1",
                 [branch_id],
@@ -725,7 +723,7 @@ impl Store {
     /// Record durable WAL progress and index it by wall-clock time (for restore-to-timestamp).
     pub fn record_flush(&self, branch_id: &str, timeline: u32, lsn: u64) -> anyhow::Result<()> {
         let at = now();
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 "INSERT INTO wal_positions (branch_id, timeline, flush_lsn, updated_at) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT (branch_id) DO UPDATE SET timeline = ?2, flush_lsn = ?3, updated_at = ?4",
@@ -743,7 +741,7 @@ impl Store {
 
     /// Latest durable position at or before `at`.
     pub fn lsn_at(&self, branch_id: &str, at: i64) -> anyhow::Result<Option<(u32, u64, i64)>> {
-        self.with(|c| {
+        self.read(|c| {
             c.query_row(
                 "SELECT timeline, lsn, at FROM lsn_index WHERE branch_id = ?1 AND at <= ?2 ORDER BY at DESC, lsn DESC LIMIT 1",
                 params![branch_id, at],
@@ -754,7 +752,7 @@ impl Store {
     }
 
     pub fn trim_lsn_index(&self, branch_id: &str, before: i64) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             // Keep the newest row before the cutoff so the window start stays resolvable.
             c.execute(
                 "DELETE FROM lsn_index WHERE branch_id = ?1 AND at < (
@@ -766,7 +764,7 @@ impl Store {
     }
 
     pub fn insert_base(&self, b: &BaseImage) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 &format!("INSERT INTO base_images ({BASE_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
                 params![
@@ -788,23 +786,22 @@ impl Store {
 
     /// Base images of a branch, newest first.
     pub fn bases(&self, branch_id: &str) -> anyhow::Result<Vec<BaseImage>> {
-        self.with(|c| {
-            let mut s = c.prepare(&format!(
+        self.read(|c| {
+            c.query(&format!(
                 "SELECT {BASE_COLS} FROM base_images WHERE branch_id = ?1 ORDER BY created_at DESC, end_lsn DESC"
-            ))?;
-            s.query_map([branch_id], base_row)?.collect()
+            ), [branch_id], base_row)
         })
     }
 
     pub fn delete_base(&self, id: &str) -> anyhow::Result<()> {
-        self.with(|c| c.execute("DELETE FROM base_images WHERE id = ?1", [id]).map(drop))
+        self.write(|c| c.execute("DELETE FROM base_images WHERE id = ?1", [id]).map(drop))
     }
 
     // ── metering ──
 
     pub fn open_segment(&self, endpoint_id: &str, project_id: &str, cu: f64) -> anyhow::Result<()> {
         self.close_segment(endpoint_id)?;
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 "INSERT INTO compute_segments (endpoint_id, project_id, cu, started_at) VALUES (?1, ?2, ?3, ?4)",
                 params![endpoint_id, project_id, cu, now()],
@@ -814,7 +811,7 @@ impl Store {
     }
 
     pub fn close_segment(&self, endpoint_id: &str) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 "UPDATE compute_segments SET ended_at = ?2 WHERE endpoint_id = ?1 AND ended_at IS NULL",
                 params![endpoint_id, now()],
@@ -824,20 +821,16 @@ impl Store {
     }
 
     pub fn segments_since(&self, project_id: &str, since: i64) -> anyhow::Result<Vec<ComputeSegment>> {
-        self.with(|c| {
-            let mut s = c.prepare(
-                "SELECT cu, started_at, ended_at FROM compute_segments
-                 WHERE project_id = ?1 AND (ended_at IS NULL OR ended_at >= ?2)",
-            )?;
-            s.query_map(params![project_id, since], |r| {
+        self.read(|c| {
+            c.query("SELECT cu, started_at, ended_at FROM compute_segments
+                 WHERE project_id = ?1 AND (ended_at IS NULL OR ended_at >= ?2)", params![project_id, since], |r| {
                 Ok(ComputeSegment { cu: r.get(0)?, started_at: r.get(1)?, ended_at: r.get(2)? })
-            })?
-            .collect()
+            })
         })
     }
 
     pub fn insert_storage_sample(&self, project_id: &str, branch_id: &str, tier: &str, bytes: i64) -> anyhow::Result<()> {
-        self.with(|c| {
+        self.write(|c| {
             c.execute(
                 "INSERT INTO storage_samples (branch_id, project_id, tier, at, bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![branch_id, project_id, tier, now(), bytes],
@@ -847,14 +840,10 @@ impl Store {
     }
 
     pub fn storage_since(&self, project_id: &str, since: i64) -> anyhow::Result<Vec<StorageSample>> {
-        self.with(|c| {
-            let mut s = c.prepare(
-                "SELECT branch_id, tier, at, bytes FROM storage_samples WHERE project_id = ?1 AND at >= ?2 ORDER BY at",
-            )?;
-            s.query_map(params![project_id, since], |r| {
+        self.read(|c| {
+            c.query("SELECT branch_id, tier, at, bytes FROM storage_samples WHERE project_id = ?1 AND at >= ?2 ORDER BY at", params![project_id, since], |r| {
                 Ok(StorageSample { branch_id: r.get(0)?, tier: r.get(1)?, at: r.get(2)?, bytes: r.get(3)? })
-            })?
-            .collect()
+            })
         })
     }
 }
@@ -863,10 +852,10 @@ impl Store {
 mod tests {
     use super::*;
 
-    fn temp_db(name: &str) -> std::path::PathBuf {
+    fn temp_db(name: &str) -> Db {
         let dir = std::env::temp_dir().join(format!("roll-store-{name}-{}", crate::ids::new_id("t")));
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("state.db")
+        Db::open_or_test(&Target::Sqlite(dir.join("state.db")), "pg").unwrap()
     }
 
     fn project(id: &str) -> Project {
@@ -897,32 +886,21 @@ mod tests {
     }
 
     #[test]
-    fn migrates_a_version_zero_database() {
-        let path = temp_db("migrate");
-        {
-            // The schema as first shipped, with a row in it.
-            let c = Connection::open(&path).unwrap();
-            c.execute_batch(MIGRATIONS[0]).unwrap();
-            c.execute(
-                "INSERT INTO projects (id, name, pg_version, region, password, created_at) VALUES ('prj_a', 'a', 18, 'local', 'pw', 1)",
-                [],
-            )
-            .unwrap();
-        }
-        let store = Store::open(&path).unwrap();
-        let p = store.project("prj_a").unwrap().unwrap();
-        assert_eq!(p.history_retention_s, 604_800);
-        let version: i64 = store.conn.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version as usize, MIGRATIONS.len());
-        // Re-opening is a no-op.
-        drop(store);
-        Store::open(&path).unwrap();
+    fn a_catalog_from_before_a_column_gets_it() {
+        let db = temp_db("columns");
+        // As first shipped, with a row in it.
+        db.ensure_schema(SCHEMA).unwrap();
+        db.execute("INSERT INTO projects (id, name, pg_version, region, password, created_at) VALUES ('prj_a', 'a', 18, 'local', 'pw', 1)", params![]).unwrap();
+        let store = Store::on(db.clone()).unwrap();
+        assert_eq!(store.project("prj_a").unwrap().unwrap().history_retention_s, 604_800);
+        // Opening it again changes nothing.
+        assert_eq!(Store::on(db).unwrap().projects().unwrap().len(), 1);
     }
 
     #[test]
     fn one_holder_at_a_time_learns_an_image() {
-        let path = temp_db("claims");
-        let store = Store::open(&path).unwrap();
+        let db = temp_db("claims");
+        let store = Store::on(db.clone()).unwrap();
         assert!(store.claim_compute_answers("img", "a", 600).unwrap());
         assert!(!store.claim_compute_answers("img", "b", 600).unwrap());
         assert!(store.claim_compute_answers("img", "a", 600).unwrap(), "a holder renews its own");
@@ -936,7 +914,7 @@ mod tests {
 
     #[test]
     fn branch_and_endpoint_roundtrip() {
-        let store = Store::open(&temp_db("roundtrip")).unwrap();
+        let store = Store::on(temp_db("roundtrip")).unwrap();
         store.insert_project(&project("prj_a")).unwrap();
         let mut b = branch("br_a", "prj_a");
         b.parent_at = Some(42);
@@ -983,13 +961,10 @@ mod tests {
 
     #[test]
     fn lsn_index_resolves_times() {
-        let store = Store::open(&temp_db("lsn")).unwrap();
+        let store = Store::on(temp_db("lsn")).unwrap();
         let rows = [(100, 1, 1000), (101, 1, 2000), (105, 1, 3000), (110, 2, 4000)];
-        {
-            let c = store.conn.lock().unwrap();
-            for (at, tli, lsn) in rows {
-                c.execute("INSERT INTO lsn_index VALUES ('br', ?1, ?2, ?3)", params![at, tli, lsn]).unwrap();
-            }
+        for (at, tli, lsn) in rows {
+            store.db.execute("INSERT INTO lsn_index (branch_id, at, timeline, lsn) VALUES ('br', ?1, ?2, ?3)", params![at, tli, lsn]).unwrap();
         }
         assert_eq!(store.lsn_at("br", 99).unwrap(), None);
         assert_eq!(store.lsn_at("br", 100).unwrap(), Some((1, 1000, 100)));
@@ -1004,20 +979,20 @@ mod tests {
 
     #[test]
     fn record_flush_tracks_position() {
-        let store = Store::open(&temp_db("flush")).unwrap();
+        let store = Store::on(temp_db("flush")).unwrap();
         store.record_flush("br", 1, 500).unwrap();
         store.record_flush("br", 1, 900).unwrap();
         let p = store.wal_position("br").unwrap().unwrap();
         assert_eq!((p.timeline, p.flush_lsn), (1, 900));
         // One index row per second.
-        let n: i64 = store.conn.lock().unwrap().query_row("SELECT COUNT(*) FROM lsn_index", [], |r| r.get(0)).unwrap();
+        let n: i64 = store.db.query_row("SELECT COUNT(*) FROM lsn_index", params![], |r| r.get(0)).unwrap();
         assert!(n <= 2);
         assert_eq!(store.lsn_at("br", now() + 1).unwrap().unwrap().1, 900);
     }
 
     #[test]
     fn bases_newest_first() {
-        let store = Store::open(&temp_db("bases")).unwrap();
+        let store = Store::on(temp_db("bases")).unwrap();
         for (id, at) in [("b1", 10), ("b3", 30), ("b2", 20)] {
             store
                 .insert_base(&BaseImage {

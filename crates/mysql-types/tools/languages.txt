@@ -3,6 +3,8 @@
 #
 # Those of Unicode 9.0.0 (`0900`) are CLDR 30's own, common/collation/*.xml, licence Unicode-3.0 (licenses/icu.txt), but that the server has `aa`
 # beside `å` in Norwegian as in Danish (CLDR: `<<aa`), and Latin's, which are written after the old one.
+# `CLDR`: Japanese and Chinese, whose lists of characters are read from CLDR 33.1 (east.py), and what the server has
+# otherwise: a circled 医 is behind 匸. Their numbers are of `_as_cs` and `_as_cs_ks`, and of `_as_cs` alone.
 # Those of the older tables have one level, where `<<` and `<<<` say the same; they were written for this file
 # after CLDR's, with the letters that a MySQL 8.4.13 orders otherwise than its base table.
 #
@@ -48,6 +50,7 @@
 900 hr         275 298  [reorder Latn Cyrl] &C<č<<<Č<ć<<<Ć &D<dž<<<ǆ<<<Dž<<<ǅ<<<DŽ<<<Ǆ<đ<<<Đ &L<lj<<<ǉ<<<Lj<<<ǈ<<<LJ<<<Ǉ &N<nj<<<ǌ<<<Nj<<<ǋ<<<NJ<<<Ǌ &S<š<<<Š &Z<ž<<<Ž
 900 hu         274 297  &C<cs<<<Cs<<<CS &D<dz<<<Dz<<<DZ &DZ<dzs<<<Dzs<<<DZS &G<gy<<<Gy<<<GY &L<ly<<<Ly<<<LY &N<ny<<<Ny<<<NY &S<sz<<<Sz<<<SZ &T<ty<<<Ty<<<TY &Z<zs<<<Zs<<<ZS &O<ö<<<Ö<<ő<<<Ő &U<ü<<<Ü<<ű<<<Ű &cs<<<ccs/cs &Cs<<<Ccs/cs &CS<<<CCS/CS &dz<<<ddz/dz &Dz<<<Ddz/dz &DZ<<<DDZ/DZ &dzs<<<ddzs/dzs &Dzs<<<Ddzs/dzs &DZS<<<DDZS/DZS &gy<<<ggy/gy &Gy<<<Ggy/gy &GY<<<GGY/GY &ly<<<lly/ly &Ly<<<Lly/ly &LY<<<LLY/LY &ny<<<nny/ny &Ny<<<Nny/ny &NY<<<NNY/NY &sz<<<ssz/sz &Sz<<<Ssz/sz &SZ<<<SSZ/SZ &ty<<<tty/ty &Ty<<<Tty/ty &TY<<<TTY/TY &zs<<<zzs/zs &Zs<<<Zzs/zs &ZS<<<ZZS/ZS
 900 is         257 280  &[before 1]b<á<<<Á &d<<đ<<<Đ<ð<<<Ð &[before 1]f<é<<<É &[before 1]j<í<<<Í &[before 1]p<ó<<<Ó &[before 1]v<ú<<<Ú &[before 1]z<ý<<<Ý &[before 1]ǀ<æ<<<Æ<<ä<<<Ä<ö<<<Ö<<ø<<<Ø<å<<<Å
+900 ja         303 304  CLDR
 900 la         271 294  &I<<j<<<J &V<<u<<<U
 900 lt         268 291  &A<<ą<<<Ą &C<č<<<Č &E<<ę<<<Ę<<ė<<<Ė &I<<į<<<Į<<y<<<Y &S<š<<<Š &U<<ų<<<Ų<<ū<<<Ū &Z<ž<<<Ž
 900 lv         258 281  &[before 1]D<č<<<Č &[before 1]H<ģ<<<Ģ &I<<y<<<Y &[before 1]L<ķ<<<Ķ &[before 1]M<ļ<<<Ļ &[before 1]O<ņ<<<Ņ &[before 1]S<ŗ<<<Ŗ &[before 1]T<š<<<Š &[before 1]Ʒ<ž<<<Ž
@@ -63,3 +66,4 @@
 900 sv         264 287  &D<<đ<<<Đ<<ð<<<Ð &t<<<þ/h &T<<<Þ/H &Y<<ü<<<Ü<<ű<<<Ű &[before 1]ǀ<å<<<Å<ä<<<Ä<<æ<<<Æ<<ę<<<Ę<ö<<<Ö<<ø<<<Ø<<ő<<<Ő<<œ<<<Œ<<ô<<<Ô
 900 tr         265 288  &C<ç<<<Ç &G<ğ<<<Ğ &[before 1]i<ı<<<I &i<<<İ &O<ö<<<Ö &S<ş<<<Ş &U<ü<<<Ü
 900 vi         277 300  &̀<<̉<<̃<<́<<̣ &a<ă<<<Ă<â<<<Â &d<đ<<<Đ &e<ê<<<Ê &o<ô<<<Ô<ơ<<<Ơ &u<ư<<<Ư
+900 zh         0   308  CLDR &匸<<<㊩

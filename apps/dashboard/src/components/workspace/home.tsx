@@ -156,7 +156,7 @@ export function Home() {
   };
 
   return (
-    <AppShell wide crumb={<HomeCrumb />} actions={<HomeActions connected={!known || !projects.length || steps.some((s) => s.key === "agent" && s.done)} />}>
+    <AppShell wide crumb={<HomeCrumb />} crumbOnPhone={orgs.scope === "personal"} actions={<HomeActions connected={!known || !projects.length || steps.some((s) => s.key === "agent" && s.done)} />}>
       <div className="@container flex flex-col gap-7">
         <div>
           <h1 className="mt-2 min-h-[35px] text-[28px] leading-tight font-semibold tracking-[-0.045em] text-balance">

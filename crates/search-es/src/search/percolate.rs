@@ -30,6 +30,7 @@ pub fn check_query(cluster: &Cluster, st: &ClusterState, idx: &IndexMeta, table:
     let searcher = engine.shard(0).shard.searcher();
     let qctx = QueryCtx::new(cluster, st, idx, table, &searcher, crate::time::now_millis(), crate::search::query::Reader::Unset);
     qctx.strict_unmapped.set(true);
+    let _patterns = search_index::query::patterns::Scope::apart();
     qctx.to_query(&q)?;
     if let Some(f) = qctx.unmapped.take() {
         return Err(qse(&qctx, format!("No field mapping can be found for the field with name [{f}]")));
@@ -149,7 +150,11 @@ impl Percolated {
         let table = self.mem.engine.table();
         let searcher = self.mem.engine.shard(0).shard.searcher();
         let qctx = QueryCtx::new(cluster, st, &self.mem.meta, &table, &searcher, now, crate::search::query::Reader::Unset);
-        let query = qctx.to_query(q)?;
+        let query = {
+            // The stored query's patterns aren't the search's.
+            let _patterns = search_index::query::patterns::Scope::apart();
+            qctx.to_query(q)?
+        };
         for slot in slots {
             let Some((&mdoc, _)) = self.slot_of.iter().find(|(_, s)| *s == slot) else { continue };
             let Some(source) = self.docs.get(*slot as usize) else { continue };
@@ -216,6 +221,9 @@ pub fn percolate(ctx: &QueryCtx, p: &Percolate) -> EsResult<QueryRef> {
     // candidates (see `percolate_candidates`).
     let all = super::percolate_candidates::adds_fields(ctx.table, &mem_table);
     let key = candidates_key(ctx, f.number);
+    // The stored queries' patterns aren't the search's: each has a total of its own, as when its
+    // query was stored.
+    let _patterns = search_index::query::patterns::Scope::apart();
     for seg in ctx.searcher.segments() {
         if seg.reader.binary(f.number).is_none() {
             continue;
@@ -224,7 +232,10 @@ pub fn percolate(ctx: &QueryCtx, p: &Percolate) -> EsResult<QueryRef> {
             Some(s) => s,
             None => {
                 let s = Arc::new(super::percolate_candidates::StoredQueries::build(ctx, seg, f.number));
-                seg.core.cache_put("percolator", key, s.clone(), s.heap_bytes(), 4);
+                // Without room for an automaton a lenient query matches nothing, this once.
+                if !search_codec::automaton::room::refused() {
+                    seg.core.cache_put("percolator", key, s.clone(), s.heap_bytes(), 4);
+                }
                 s
             }
         };
@@ -237,7 +248,12 @@ pub fn percolate(ctx: &QueryCtx, p: &Percolate) -> EsResult<QueryRef> {
             }
             let parsed = stored.queries[i as usize].clone();
             let qctx = QueryCtx::new(ctx.cluster, ctx.st, &mem.meta, &mem_table, &mem_searcher, ctx.now_ms, crate::search::query::Reader::Unset);
-            let Ok(stored_q) = qctx.to_query(&parsed) else { continue };
+            let stored_q = match qctx.to_query(&parsed) {
+                Ok(q) => q,
+                // No memory for it now: an answer without it could miss a match.
+                Err(e) if e.status == 429 => return Err(e),
+                Err(_) => continue,
+            };
             let q: QueryRef = arc(search_index::query::BooleanQuery::new().add(search_index::query::Occur::Must, stored_q).add(search_index::query::Occur::Filter, root.clone()));
             let w = mem_searcher.create_weight(&q, ScoreMode::Complete).map_err(ie)?;
             let mut best: Option<f32> = None;

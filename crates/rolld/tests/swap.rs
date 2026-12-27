@@ -13,6 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::rustls;
 
 /// The supervisor's protocol (src/supervise.rs, `PROTOCOL`).
@@ -213,23 +214,49 @@ fn commit_of(body: &str) -> String {
     serde_json::from_str::<Value>(body).ok().and_then(|v| v["commit"].as_str().map(String::from)).unwrap_or_default()
 }
 
-/// `GET /v1/info` through the edge's HTTPS listener, on a new connection: the commit answering.
-async fn https_info(port: u16, roots: Arc<rustls::RootCertStore>) -> Result<String, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+/// A new connection to the edge's HTTPS listener, its TLS handshake done.
+async fn https(port: u16, roots: Arc<rustls::RootCertStore>) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.map_err(|e| format!("connect: {e}"))?;
     let name = rustls::pki_types::ServerName::try_from("api.roll.localhost").unwrap();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.map_err(|e| format!("TLS: {e}"))?;
-    tls.write_all(b"GET /v1/info HTTP/1.1\r\nHost: api.roll.localhost\r\nConnection: close\r\n\r\n").await.map_err(|e| format!("write: {e}"))?;
+    tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.map_err(|e| format!("TLS: {e}"))
+}
+
+/// `GET /v1/info` on `io`, up to the end of the connection (`header` may ask for it): the commit
+/// answering.
+async fn info_on(mut io: impl AsyncRead + AsyncWrite + Unpin, header: &str) -> Result<String, String> {
+    io.write_all(format!("GET /v1/info HTTP/1.1\r\nHost: api.roll.localhost\r\n{header}\r\n").as_bytes()).await.map_err(|e| format!("write: {e}"))?;
     let mut out = Vec::new();
-    tls.read_to_end(&mut out).await.map_err(|e| format!("read: {e}"))?;
+    io.read_to_end(&mut out).await.map_err(|e| format!("read: {e}"))?;
     let text = String::from_utf8_lossy(&out).to_string();
     let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| format!("no answer: {text:?}"))?;
     if !head.starts_with("HTTP/1.1 200") {
         return Err(head.lines().next().unwrap_or_default().to_string());
     }
     Ok(commit_of(body))
+}
+
+/// The same over HTTP/2, which `tcp` hasn't started yet.
+async fn http2_info_on(tcp: tokio::net::TcpStream) -> Result<String, String> {
+    let (mut send, conn) = hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), hyper_util::rt::TokioIo::new(tcp)).await.map_err(|e| format!("HTTP/2: {e}"))?;
+    tokio::spawn(conn);
+    let req = hyper::Request::get("http://api.roll.localhost/v1/info").body(http_body_util::Empty::<bytes::Bytes>::new()).unwrap();
+    let body = send.send_request(req).await.map_err(|e| format!("{e:?}"))?.into_body();
+    let body = http_body_util::BodyExt::collect(body).await.map_err(|e| format!("{e:?}"))?.to_bytes();
+    Ok(commit_of(&String::from_utf8_lossy(&body)))
+}
+
+/// `io` once it had an answer and stays open, as a proxy keeps it.
+async fn kept<S: AsyncRead + AsyncWrite + Unpin>(mut io: S) -> S {
+    io.write_all(b"GET /v1/info HTTP/1.1\r\nHost: api.roll.localhost\r\n\r\n").await.unwrap();
+    let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+    while !got.ends_with(b"}") {
+        let n = io.read(&mut buf).await.unwrap();
+        assert!(n > 0, "kept open: {}", String::from_utf8_lossy(&got));
+        got.extend_from_slice(&buf[..n]);
+    }
+    io
 }
 
 const FLEET: &str = "redis,streams,tasks,storage,nosql,queues,code,search";
@@ -332,7 +359,8 @@ async fn three_swapping_nodes_share_twenty_one_sessions() {
 /// A deploy, on a node with the edge on as on the fleet (every product but Postgres): `next`
 /// stages the build beside the one serving, `serve` hands over. Every request made meanwhile,
 /// each on a new connection, is answered: the API's, HTTPS through the edge, and `/healthz` (the
-/// load balancer's check, never failing), by the old build first and the new one last.
+/// load balancer's check, never failing), by the old build first and the new one last. So is one
+/// that comes after the switch on a connection the old build took before it, new or kept open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swap_to_another_build_fails_no_request() {
     // Two rustls providers are linked (the stream client brings aws-lc-rs): pick one.
@@ -361,14 +389,25 @@ async fn a_swap_to_another_build_fails_no_request() {
         let (h, url) = (h.clone(), format!("{api}/healthz"));
         async move { get(&h, url).await.map(|_| "ok".to_string()) }
     });
-    let tls = hammer("https", stop.clone(), failed.clone(), move || https_info(https_port, roots.clone()));
+    let r = roots.clone();
+    let tls = hammer("https", stop.clone(), failed.clone(), move || {
+        let r = r.clone();
+        async move { info_on(https(https_port, r).await?, "Connection: close\r\n").await }
+    });
 
     desire(&node.source, IMAGE, Some("new"));
     node.wait("the new build to be staged and ready", |r| r["staged"] == "new" && r["staged_ready"] == true).await;
     // Staged, it's held: the old one answers everything until the switch.
     assert_eq!(report(&node.source)["serving"], IMAGE);
+    let connect = || tokio::net::TcpStream::connect(node.shared["ROLL_API"].as_str().unwrap());
+    let (new, new2, old) = (connect().await.unwrap(), connect().await.unwrap(), kept(connect().await.unwrap()).await);
+    let (new_tls, old_tls) = (https(https_port, roots.clone()).await.unwrap(), kept(https(https_port, roots).await.unwrap()).await);
     assert_eq!(node.answering().await, [IMAGE.to_string()].into());
     desire(&node.source, "new", None);
+    // The old build takes nothing more, and still answers on what it took.
+    while node.answering().await != ["new".to_string()].into() {}
+    let late = [info_on(new, "").await, http2_info_on(new2).await, info_on(old, "").await, info_on(new_tls, "").await, info_on(old_tls, "").await];
+    assert_eq!(late, std::array::from_fn(|_| Ok(IMAGE.to_string())), "the API's: new, HTTP/2, kept; the edge's: new, kept\n{}", tail(dir.path()));
     node.wait("the old build to hand over and go", |r| r["serving"] == "new" && r["staged"].is_null() && r["retiring"] == 0).await;
     // Past the handover, only the new build answers.
     tokio::time::sleep(Duration::from_millis(500)).await;

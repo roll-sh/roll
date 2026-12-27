@@ -3,7 +3,7 @@
 //! Read with `roll_secrets_ref::parse_dotenv` and written with `roll_secrets_ref::dotenv_value`
 //! (docs/secrets.md, "Quoting"), the one reader and writer every roll product uses.
 
-use crate::Value;
+use crate::{Problem, Value};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, PartialEq)]
@@ -136,10 +136,17 @@ impl Format {
     }
 }
 
-/// Values written out in `f`. The result holds values: callers zeroize or drop it promptly.
+/// The problems whose key has no value here (a type rule's misfit has one).
+pub fn left_out<'a>(values: &'a BTreeMap<String, Value>, problems: &'a [Problem]) -> impl Iterator<Item = &'a Problem> {
+    problems.iter().filter(move |p| !values.contains_key(&p.key))
+}
+
+/// Values written out in `f`, and after them, where `f` has comments, a line for each of `problems`
+/// whose key isn't among them (last, so no key read back takes one as its comment). JSON has none:
+/// the route names those keys in a header. The result holds values: callers zeroize or drop it promptly.
 /// Fails, naming the keys (never a value), when `f` can't carry a value: Docker's env file has no
 /// quoting, so a line break can't be in one.
-pub fn format(values: &BTreeMap<String, Value>, f: Format, manifest: &Manifest) -> Result<zeroize::Zeroizing<String>, String> {
+pub fn format(values: &BTreeMap<String, Value>, problems: &[Problem], f: Format, manifest: &Manifest) -> Result<zeroize::Zeroizing<String>, String> {
     let mut out = zeroize::Zeroizing::new(String::new());
     match f {
         Format::Docker => {
@@ -190,6 +197,11 @@ pub fn format(values: &BTreeMap<String, Value>, f: Format, manifest: &Manifest) 
             }
         }
     }
+    if f != Format::Json {
+        for p in left_out(values, problems) {
+            out.push_str(&roll_secrets_ref::left_out_comment(&p.key, &p.problem));
+        }
+    }
     Ok(out)
 }
 
@@ -203,15 +215,32 @@ mod tests {
         v.insert("A".to_string(), Value::new("x y=\"z\" $HOME"));
         let m = Manifest { name: "web-prod".into(), namespace: Some("shop".into()) };
         // Docker takes the line literally: no quotes, no expansion.
-        assert_eq!(format(&v, Format::Docker, &m).unwrap().as_str(), "A=x y=\"z\" $HOME\n");
-        let k = format(&v, Format::Kubernetes, &m).unwrap();
+        assert_eq!(format(&v, &[], Format::Docker, &m).unwrap().as_str(), "A=x y=\"z\" $HOME\n");
+        let k = format(&v, &[], Format::Kubernetes, &m).unwrap();
         assert!(k.contains("kind: Secret\nmetadata:\n  name: web-prod\n  namespace: shop\n"), "{}", k.as_str());
         assert!(k.ends_with("data:\n  A: eCB5PSJ6IiAkSE9NRQ==\n"), "{}", k.as_str());
         // A line break can't be carried: the error names the key, never the value.
         v.insert("PEM".to_string(), Value::new("-----BEGIN-----\nsecretbody"));
-        let e = format(&v, Format::Docker, &m).unwrap_err();
+        let e = format(&v, &[], Format::Docker, &m).unwrap_err();
         assert!(e.contains("PEM") && !e.contains("secretbody"), "{e}");
         assert!(k8s_name("web-prod.v2", 253) && !k8s_name("Web", 253) && !k8s_name("a.b", 63) && !k8s_name("-a", 63));
+    }
+
+    /// A key that didn't resolve is a comment naming it and why, on one line whatever the reason
+    /// holds, never `KEY=`; one saved empty is still written empty.
+    #[test]
+    fn a_key_left_out_is_a_comment_and_an_empty_one_stays() {
+        let v = BTreeMap::from([("EMPTY".to_string(), Value::new("")), ("TYPED".to_string(), Value::new("x"))]);
+        let problem = |key: &str, why: &str| Problem { key: key.into(), problem: why.into() };
+        let problems = [problem("DB_URL", "postgres db_1 isn't in this project any more\nEVIL=1\r\u{2028}EVIL=2"), problem("TYPED", "isn't a number")];
+        for (f, empty) in [(Format::Dotenv, "EMPTY=''\n"), (Format::Shell, "export EMPTY=''\n"), (Format::Docker, "EMPTY=\n"), (Format::Yaml, "EMPTY: \"\"\n"), (Format::Kubernetes, "  EMPTY: \n")] {
+            let text = format(&v, &problems, f, &Manifest { name: "web".into(), namespace: None }).unwrap();
+            assert!(text.contains(empty), "{f:?}: {}", text.as_str());
+            assert!(text.ends_with("\n# DB_URL left out: postgres db_1 isn't in this project any more EVIL=1  EVIL=2\n"), "{f:?}: {}", text.as_str());
+        }
+        assert_eq!(format(&v, &problems, Format::Json, &Manifest::default()).unwrap().as_str(), "{\n  \"EMPTY\": \"\",\n  \"TYPED\": \"x\"\n}\n");
+        // Read back, no key takes the line as its comment.
+        assert!(parse(&format(&v, &problems, Format::Dotenv, &Manifest::default()).unwrap()).unwrap().iter().all(|e| e.comment.is_empty()));
     }
 
     #[test]
@@ -230,7 +259,7 @@ mod tests {
             ]
         );
         let values: BTreeMap<String, Value> = e.into_iter().map(|e| (e.key, e.value)).collect();
-        let again = parse(&format(&values, Format::Dotenv, &Manifest::default()).unwrap()).unwrap();
+        let again = parse(&format(&values, &[], Format::Dotenv, &Manifest::default()).unwrap()).unwrap();
         assert_eq!(again.into_iter().map(|e| (e.key, e.value)).collect::<BTreeMap<_, _>>(), values);
         assert!(parse("1BAD=x").unwrap_err().starts_with("line 1"));
         assert!(parse("A=\"open").is_err());

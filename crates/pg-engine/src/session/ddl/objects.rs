@@ -1743,7 +1743,7 @@ impl Ddl<'_, '_> {
             && p.columns().is_empty()
             && !p.has_outer_refs()
             && p.is_immutable()
-            && crate::sql::expr::eval(p, &[], self.ctx)? == Value::Bool(true)
+            && crate::sql::expr::eval_bool(p, &[], self.ctx)?
         {
             ix.predicate = None;
             return Ok(concurrent_key(&ix));
@@ -1947,22 +1947,7 @@ impl Ddl<'_, '_> {
                         .transpose()?
                         .is_some()
                     {
-                        return Err(Error::new(
-                            code::UNIQUE_VIOLATION,
-                            format!(
-                                "duplicate key value violates unique constraint \"{}\"",
-                                b.index.name
-                            ),
-                        )
-                        .detail(crate::exec::dml::key_detail(
-                            t,
-                            b,
-                            &vals,
-                            self.ctx,
-                            "already exists.",
-                        ))
-                        .table(self.cat.schema_name(t.schema), &t.name)
-                        .constraint(&b.index.name));
+                        return Err(crate::exec::dml::unique_violation(t, b, &vals, self.ctx));
                     }
                 }
                 let id = self.ctx.sess.db.nextval(&seq)?;
@@ -5071,7 +5056,7 @@ impl Ddl<'_, '_> {
         };
         if kind == O::ObjectLargeobject {
             let oid = super::privs::node_oid(obj, self.ctx.fmt())?;
-            let mut m = self.lo_meta(oid)?;
+            let mut m = self.locked_lo(oid)?;
             let compat = self
                 .ctx
                 .sess
@@ -6040,6 +6025,9 @@ impl Ddl<'_, '_> {
         self.next_phase(&relock)?;
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::AccessExclusive)?;
         let (_, ix) = self.phase_objects(table, oid)?;
+        // (index_concurrently_set_dead: nobody reads it any more, and from the commit on writes
+        // don't go into it. If this ends before the index is gone, the dead one stays like that.)
+        self.ctx.sess.db.ssi.whole_table(table, &[oid]);
         self.cat.put_index(Index { not_ready: true, dead: true, ..ix });
         self.next_phase(&relock)?;
         self.ctx.txn.borrow_mut().wait_for_lockers(table, LockMode::AccessExclusive)?;
@@ -6377,6 +6365,10 @@ impl Ddl<'_, '_> {
 
     /// Remove a table, its rows and its catalog entries.
     fn drop_table_now(&mut self, t: &Arc<Table>) -> Result<()> {
+        // (heap_drop_with_catalog's.)
+        if !t.temporary {
+            self.ctx.txn.borrow().ssi_write_table(t.oid)?;
+        }
         crate::exec::dml::drop_storage(t, self.ctx)?;
         crate::exec::pgstat::count_drop(self.ctx, t.oid);
         // (A rollback gives the table its rows back: its size models are laid out from them

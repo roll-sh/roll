@@ -68,9 +68,11 @@ at `/sqlite` or `/mysql` needs that name free: look for such an owner first.
 ## Also
 
 - The two alarms of README.md, "What to watch", go into `deploy/cloud/aws/roll-alerts.yaml`.
-- Of the numbers in README.md, "What an account may have", roll mysql's and the bounds with trash and history are proposed: decide them.
-  All hold from the first day, where billing is on.
-- **Nothing is charged until there are prices** (`PRICES`, README.md, "Bills and the spend cap"). Either they are decided by
-  the day, or the products are free up to the limits until they are, and say so. What is used is recorded either way.
+- The numbers in README.md, "What an account may have", are decided (2026-12-27) and hold from the first day, where billing
+  is on. Only how many databases there may be with those in the trash is still proposed.
+- **Nothing is charged until there are prices** (`PRICES`, README.md, "Bills and the spend cap"), which aren't decided. The
+  products may start free up to the limits before that (decided 2026-12-27), and say so. What is used is recorded either way.
 - The security review comes first.
+- Take both out of `UNRELEASED` in the Add menu (`components/workspace/add/items.ts`): it then says of one
+  that is off that it isn't available yet, as it does of Postgres.
 - Take both out of `Product::UNRELEASED`, and their note out of docs/cloud/README.md, "Products".

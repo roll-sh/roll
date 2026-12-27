@@ -8,7 +8,7 @@ pub mod aggregate;
 mod dedup;
 pub mod eval;
 mod join;
-mod scan;
+pub(crate) mod scan;
 mod sort;
 pub mod spill;
 pub(crate) mod place;
@@ -227,11 +227,14 @@ impl Block {
         loop {
             // What is evaluated again warns again.
             let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
-            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0 };
+            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0, shows: false };
             let out = crate::walk::ahead(|| match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
             });
+            if scope.shows {
+                cx.killer.place().no_way_back();
+            }
             let stop = match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
@@ -243,6 +246,9 @@ impl Block {
                 Stop::Failed(e) => return Err(e),
                 Stop::Lock(call, name, seconds) => {
                     let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
+                    if call != LockCall::Sleep {
+                        cx.killer.place().no_way_back();
+                    }
                     done.push(match all.call(call, name, seconds, cx.killer).await {
                         Err(e) if e.code == 1317 && call == LockCall::Sleep && cx.naps && !cx.killer.connection_killed() => {
                             cx.killer.begin();
@@ -366,7 +372,7 @@ impl Cursor {
         nested(async move {
             cx.step().await?;
             if let State::New = self.state {
-                self.state = self.start(cx, block).await?;
+                self.state = self.begin(cx, block).await?;
             }
             let out = self.step(cx, block).await?;
             self.enough = self.enough.saturating_sub(out.as_ref().map_or(0, |r| r.len() as u64));
@@ -375,6 +381,12 @@ impl Cursor {
             }
             Ok(out)
         })
+    }
+
+    /// Many kinds of nodes begin in there: once for each, in a frame and with a stack of its own.
+    #[inline(never)]
+    fn begin<'s>(&'s mut self, cx: &'s mut Cx<'_>, block: &'s mut Block) -> Deep<'s, Result<State>> {
+        nested(self.start(cx, block))
     }
 
     async fn start(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<State> {
@@ -613,7 +625,7 @@ impl Cursor {
                 }
                 Ok(Some(out))
             }
-            (State::Loop(l), Op::NestedLoop { right, kind, on, .. }) => l.next(right, *kind, on, cx, block).await,
+            (State::Loop(l), Op::NestedLoop { right, kind, first, on, .. }) => l.next(right, *kind, first, on, cx, block).await,
             (State::Hash(h), Op::HashJoin { kind, keys, on, .. }) => h.next(*kind, keys, on, cx, block).await,
             (State::Distinct(input, seen), Op::Distinct { columns, .. }) => {
                 while let Some(from) = input {

@@ -422,6 +422,11 @@ impl Identity {
         v
     }
 
+    /// Which statement of its own policies refuses `action` on `resource`, if one does.
+    pub fn denied_by(&self, action: &str, resource: &str, cond: &dyn crate::policy::Context) -> Option<String> {
+        self.policies.iter().chain(&self.boundaries).chain(&self.session_policies).find_map(|p| p.denied_by(&Principal::Anonymous, action, resource, cond))
+    }
+
     /// The condition keys an identity sets (`key` lowercase). `None`: not one of these;
     /// `Some(None)`: absent for this requester.
     pub fn condition(&self, key: &str, now_ms: i64) -> Option<Option<Vec<String>>> {

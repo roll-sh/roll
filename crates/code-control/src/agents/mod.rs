@@ -64,6 +64,8 @@ const OWNER_EVENTS: usize = 4096;
 #[derive(Default)]
 pub struct Agents {
     links: Mutex<HashMap<String, LinkHandle>>,
+    /// Sandboxes' previews: connections, and who was let in lately (`sandbox/ports.rs`).
+    pub(crate) previews: sandbox::ports::Previews,
     owners: Mutex<HashMap<String, Arc<OwnerHub>>>,
     /// When this node took each owner's lease: its machines are reconnecting just after.
     taken: Mutex<HashMap<String, tokio::time::Instant>>,
@@ -527,7 +529,7 @@ impl Code {
             name: m.name.clone(),
             online: self.agents.online(&m.id),
             info: m.info.clone(),
-            sandbox: m.sandbox.clone(),
+            sandbox: m.sandbox.clone().map(|s| agent_proto::SandboxInfo { preview: self.preview_address(&m.id), ..s }),
             appearance: m.appearance.clone(),
             temporary: m.temporary.as_ref().map(|t| agent_proto::Temporary { lifetime: t.lifetime, expires_at: t.ends().max(0) as u64, waiting: t.waiting.clone() }),
             created_at: m.created_at.max(0) as u64,

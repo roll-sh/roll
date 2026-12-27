@@ -7,7 +7,7 @@ use crate::plan::{self, Access, ExprKind, Scan, Wait};
 use crate::rows::{Rows, Wanted};
 use bytes::Bytes;
 use kv_store::{Cursor, Direction, Isolation, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
-use mysql_types::codec::{KeyPart, encode_key};
+use mysql_types::codec::{KeyPart, encode_beginning, encode_key};
 use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, Zone, cast};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -312,20 +312,49 @@ pub enum Place {
 /// left is a value outside of the type's range.
 pub fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> {
     if to.is_integer() {
-        let n = cast::to_i128(v, from, env)?;
+        let text = match v {
+            Value::Bytes(b) if from.is_string() && !from.literal_bits => Some(std::str::from_utf8(b).ok().and_then(|s| s.parse::<i128>().ok())),
+            _ => None,
+        };
+        // The nearest one, and on which side of the value it is.
+        let (n, c) = match (v, text) {
+            (_, Some(Some(n))) => (n, Ordering::Equal),
+            (Value::Real(_), _) | (_, Some(None)) => {
+                let r = cast::to_f64(v, from, env)?;
+                let n = r.round() as i128;
+                (n, (n as f64).total_cmp(&(r + 0.0)))
+            }
+            (Value::Decimal(d), _) => match d.round(0).ok().and_then(|n| Some((n, n.to_i128()?))) {
+                Some((near, n)) => (n, near.cmp(d)),
+                None => return Ok(if d.is_negative() { Place::Under } else { Place::Over }),
+            },
+            _ => (cast::to_i128(v, from, env)?, Ordering::Equal),
+        };
         let (low, high) = to.int_range();
-        return Ok(match () {
+        let own = if to.unsigned { Value::UInt(n as u64) } else { Value::Int(n as i64) };
+        return Ok(match c {
             _ if n < low as i128 => Place::Under,
             _ if n > high as i128 => Place::Over,
-            _ if to.unsigned => Place::At(Value::UInt(n as u64)),
-            _ => Place::At(Value::Int(n as i64)),
+            Ordering::Equal => Place::At(own),
+            c => Place::Beside(own, c.is_gt()),
         });
     }
     Ok(match to.kind {
+        Kind::Float => {
+            let r = cast::to_f64(v, from, env)?;
+            let near = r as f32 as f64;
+            match near.partial_cmp(&r) {
+                _ if near.is_infinite() => if r < 0.0 { Place::Under } else { Place::Over },
+                Some(Ordering::Equal) => Place::At(Value::Real(near)),
+                c => Place::Beside(Value::Real(near), c == Some(Ordering::Greater)),
+            }
+        }
         Kind::Decimal => {
             let d = cast::to_decimal(v, from, env)?;
             let kept = d.round(to.scale).unwrap_or(d);
-            match kept.cmp(&d) {
+            // Beside a double it is compared as one.
+            let c = if let Value::Real(r) = v { kept.to_f64().partial_cmp(r).unwrap_or(Ordering::Equal) } else { kept.cmp(&d) };
+            match c {
                 _ if !kept.fits(to.length, to.scale) => if d.is_negative() { Place::Under } else { Place::Over },
                 Ordering::Equal => Place::At(Value::Decimal(kept)),
                 c => Place::Beside(Value::Decimal(kept), c.is_gt()),
@@ -368,6 +397,17 @@ fn apart(v: Value, is_low: bool, env: &Env) -> Value {
     }
 }
 
+/// Several values of a part are one double past its digits: a bound goes as far out as they can be, and the condition
+/// stays (`same_order` in the planner).
+fn spread(v: Value, from: &Type, to: &Type, is_low: bool) -> Value {
+    match v {
+        Value::Real(r) if from.is_real() && (to.kind == Kind::BigInt && r.abs() >= (1u64 << 53) as f64 || to.kind == Kind::Decimal && to.length > 15) => {
+            Value::Real(if is_low { r.next_down() } else { r.next_up() })
+        }
+        v => v,
+    }
+}
+
 /// The key of a range's equal parts; `None` when no entry can have it.
 fn prefix(head: &[u8], parts: &[(usize, KeyPart)], values: &[Value], exprs: &[plan::Expr], null_safe: &[bool], env: &mut Env) -> Result<Option<Vec<u8>>> {
     let mut key = head.to_vec();
@@ -387,21 +427,57 @@ fn prefix(head: &[u8], parts: &[(usize, KeyPart)], values: &[Value], exprs: &[pl
 
 /// The entries under `prefix` whose next part, a text, begins with this one.
 fn beginning(prefix: Vec<u8>, part: &KeyPart, text: &[u8]) -> kv_store::Span {
-    let text = part.prefix.map_or(text, |n| &text[..part.ty.charset().offset(text, n as usize)]);
-    let mut own = Vec::new();
-    part.ty.collation.prefix_key(text, &mut own);
-    // As `encode_key` has a text: not NULL, a zero followed by 255, and all of it the other way round if it descends.
-    let mut key = vec![1];
-    for x in own {
-        key.push(x);
-        if x == 0 {
-            key.push(0xff);
+    let mut key = prefix;
+    encode_beginning(text, part, &mut key);
+    kv_store::Span::prefix(key)
+}
+
+/// The ranges of an index that an access reads when all it is asked for is constant; `None` when it isn't, or the table
+/// is in partitions. For the planner, which wants to know how much there is.
+pub fn constant_ranges(table: &Arc<crate::catalog::Table>, index: usize, access: &Access, env: &mut Env) -> Option<Vec<KeyRange>> {
+    if table.partitioning.is_some() {
+        return None;
+    }
+    let rows = Rows::new(table.clone()).ok()?;
+    let e = &rows.indexes[index];
+    let mut each = |list: &[plan::Expr]| list.iter().map(|x| crate::partitions::constant(x, env)).collect::<Option<Vec<Value>>>();
+    let mut given: Vec<(&[plan::Expr], Vec<Value>, Option<&plan::KeyRange>)> = Vec::new();
+    match access {
+        Access::Points(points) => for p in points { given.push((p, each(p)?, None)) },
+        Access::Ranges(list) => for r in list { given.push((&r.prefix, each(&r.prefix)?, Some(r))) },
+        Access::Full | Access::Found(_) => return None,
+    }
+    let mut out = Vec::with_capacity(given.len());
+    for (exprs, values, r) in given {
+        let Some(k) = prefix(&e.span.start, &e.parts, &values, exprs, r.map_or(&[][..], |r| &r.null_safe), env).ok()? else { continue };
+        let Some(r) = r else {
+            out.push(kv_store::Span::prefix(k).into());
+            continue;
+        };
+        let part = e.parts.get(r.prefix.len()).map(|(_, p)| p);
+        if let (Some(like), Some(part)) = (&r.like, part) {
+            let ExprKind::Call { function, args } = &like.kind else { return None };
+            let mut its = vec![Value::Null];
+            for a in &args[1..] {
+                its.push(crate::partitions::constant(a, env)?);
+            }
+            if let Some(text) = function.0.begins(&its, env).ok()? {
+                out.push(beginning(k, part, &text).into());
+            }
+            continue;
         }
+        let mut bounds = [None, None];
+        for (to, b) in bounds.iter_mut().zip([&r.low, &r.high]) {
+            if let Bound::Included(x) | Bound::Excluded(x) = b {
+                *to = Some((crate::partitions::constant(x, env)?, &x.ty, matches!(b, Bound::Included(_))));
+            }
+        }
+        let [low, high] = bounds;
+        out.extend(range(k, part, low, high, env).ok()?);
     }
-    if part.desc {
-        key.iter_mut().for_each(|b| *b = !*b);
-    }
-    kv_store::Span::prefix([prefix, key].concat())
+    out.sort_by(|a, b| a.from.cmp(&b.from));
+    out.dedup();
+    Some(out)
 }
 
 /// The range of the entries that begin with `from`, for those that begin with `to`.
@@ -414,18 +490,23 @@ fn under(r: &KeyRange, from: &[u8], to: &[u8]) -> KeyRange {
     KeyRange { from: side(&r.from), to: side(&r.to) }
 }
 
-/// The entries under `prefix` whose next part is within the bounds: a value, its type, and whether
-/// it is in the range itself. NULL is in none.
-fn range(prefix: Vec<u8>, part: Option<&KeyPart>, low: Option<(Value, &Type, bool)>, high: Option<(Value, &Type, bool)>, env: &mut Env) -> Result<Option<KeyRange>> {
+/// A bound of a range: a value, its type, and whether it is in the range itself.
+type Edge<'a> = Option<(Value, &'a Type, bool)>;
+
+/// The bytes of one, and whether it is in the range; none where there's no bound.
+type EdgeKey = Option<(Vec<u8>, bool)>;
+
+/// The entries under `prefix` whose next part is within the bounds. NULL is in none.
+fn range(prefix: Vec<u8>, part: Option<&KeyPart>, low: Edge<'_>, high: Edge<'_>, env: &mut Env) -> Result<Option<KeyRange>> {
     let all = kv_store::Span::prefix(prefix.clone());
     let Some(part) = part.filter(|_| low.is_some() || high.is_some()) else { return Ok(Some(all.into())) };
     // The bytes before every entry of a value, and those after them.
-    let mut edge = |b: Option<(Value, &Type, bool)>, is_low: bool| -> Result<Option<Option<(Vec<u8>, bool)>>> {
+    let mut edge = |b: Edge<'_>, is_low: bool| -> Result<Option<EdgeKey>> {
         let Some((v, ty, included)) = b else { return Ok(Some(None)) };
         if v.is_null() {
             return Ok(None);
         }
-        Ok(match place(&v, ty, &part.ty, env)? {
+        Ok(match place(&spread(v, ty, &part.ty, is_low), ty, &part.ty, env)? {
             Place::At(v) => {
                 let v = if part.ty.kind == Kind::Timestamp { apart(v, is_low, env) } else { v };
                 let mut k = prefix.clone();

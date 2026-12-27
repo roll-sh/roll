@@ -33,7 +33,7 @@ use crate::request::{AggDef, PathElement};
 use crate::script::{HeuristicScript, Script, ScriptHost};
 use crate::util::{LucenePq, java_string_hash_code, paged_hash_map_order};
 use crate::values::{BoundVs, BytesReader, DocCounter, NumReader, VsOpts, VsSpec, VsType, bind};
-use crate::xparser::{Field, Token, Tokens, XParser};
+use crate::xparser::{Field, Target, Token, Tokens, XParser};
 
 /// A significance heuristic.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -361,7 +361,6 @@ fn parse_object_with_heuristics(
             break;
         }
         let name = p.current_name().unwrap_or("").to_string();
-        let name_loc = p.token_location();
         let vt = p.next_token().unwrap_or(Token::EndObject);
         if let Some(field) = known.iter().find(|f| f.name == name || f.deprecated.contains(&name.as_str())) {
             if !field.tokens.contains(vt) {
@@ -385,7 +384,7 @@ fn parse_object_with_heuristics(
             candidates.extend(f.deprecated.iter().copied());
         }
         let hint = crate::error::suggest(&name, &candidates);
-        return Err(AggError::x_content(name_loc, format!("[{parser_name}] unknown field [{name}]{hint}")).caused_by(AggError::new(
+        return Err(AggError::x_content(p.place(Target::Name), format!("[{parser_name}] unknown field [{name}]{hint}")).caused_by(AggError::new(
             400,
             "named_object_not_found_exception",
             format!("[{}:{}] unknown field [{name}]", value_loc.0, value_loc.1),

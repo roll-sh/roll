@@ -6,8 +6,8 @@
 //! was made or last opened: counting asks nobody else, and one that sleeps is found by an index.
 
 use crate::control::MAKING_MS;
-use crate::{Catalog, Database, Error, Product, Result};
-use code_sql::{Conn, OptionalExtension, params};
+use crate::{Catalog, Database, Error, Product, Result, SizeNow};
+use code_sql::{Conn, OptionalExtension, now_ms, params};
 
 /// One plan's, for all databases that an account has of a product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub struct Limits {
     pub databases: i64,
     /// Their data as it is now, so that deleting helps at once: neither their history nor what they share.
     pub stored_bytes: i64,
+    /// So many times that with all history and the trash. Past it history gets shorter ([`crate::history`]).
+    with_history: i64,
 }
 
 // (As the dashboard counts them.)
@@ -28,30 +30,75 @@ type Plans = [(&'static str, Limits); 4];
 /// **Decided** by the user on 2026-12-27. A plan that isn't here has no limit (`enterprise`, whose contract says it, and
 /// roll's own).
 const SQLITE: Plans = [
-    ("free", Limits { databases: 100, stored_bytes: 500 * MB }),
-    ("pro", Limits { databases: 1_000, stored_bytes: 50 * GB }),
-    ("team", Limits { databases: 10_000, stored_bytes: 500 * GB }),
-    ("scale", Limits { databases: 100_000, stored_bytes: 5 * TB }),
+    ("free", Limits { databases: 100, stored_bytes: 500 * MB, with_history: 3 }),
+    ("pro", Limits { databases: 1_000, stored_bytes: 50 * GB, with_history: 10 }),
+    ("team", Limits { databases: 10_000, stored_bytes: 500 * GB, with_history: 10 }),
+    ("scale", Limits { databases: 100_000, stored_bytes: 5 * TB, with_history: 10 }),
 ];
 
-/// **Proposed**, for the user to decide. Fewer databases, as nobody makes one for each of their agents or users here; the
+/// **Decided** by the user on 2026-12-27. Fewer databases, as nobody makes one for each of their agents or users here; the
 /// same storage, as it costs the same.
 const MYSQL: Plans = [
-    ("free", Limits { databases: 10, stored_bytes: 500 * MB }),
-    ("pro", Limits { databases: 100, stored_bytes: 50 * GB }),
-    ("team", Limits { databases: 1_000, stored_bytes: 500 * GB }),
-    ("scale", Limits { databases: 10_000, stored_bytes: 5 * TB }),
+    ("free", Limits { databases: 10, stored_bytes: 500 * MB, with_history: 3 }),
+    ("pro", Limits { databases: 100, stored_bytes: 50 * GB, with_history: 10 }),
+    ("team", Limits { databases: 1_000, stored_bytes: 500 * GB, with_history: 10 }),
+    ("scale", Limits { databases: 10_000, stored_bytes: 5 * TB, with_history: 10 }),
 ];
 
 /// **Proposed.** Deleted ones are there for some days more, and deleting has to help at once: so many times the number,
 /// they and the others together. Who makes and deletes without end fills nothing.
 const WITH_TRASH: i64 = 3;
 
-/// **Proposed.** The same for bytes, with all history: so many times what may be stored. More, as a small database that is
-/// updated all the time has a long history, and what was just written is stored twice until it's merged.
-const WITH_HISTORY: i64 = 10;
+/// **Decided** by the user on 2026-12-27: so many times [`Limits::all_bytes`]. Free: 6 times what may be stored; paid: 20 times.
+const HARD: i64 = 2;
+
+/// So long the bound of the plan before holds on when an account goes to a smaller one: an app doesn't stop from one minute to the
+/// next, and there is time to make room. (**Decided** by the user on 2026-12-27.)
+const GRACE_MS: i64 = 7 * crate::DAY_MS;
+
+/// The bounds of an account ([`Limits::hard_bytes`]): its plan's, and until when those of larger plans it had hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stops(Vec<(i64, Option<i64>)>);
+
+impl Stops {
+    /// Until when an account may write that stores `all_bytes` with its history and the trash: `i64::MAX`, as long as that is so.
+    /// `None`: it may not.
+    pub fn passed(&self, all_bytes: i64) -> Option<i64> {
+        self.0.iter().filter(|s| all_bytes < s.0).map(|s| s.1.unwrap_or(i64::MAX)).max()
+    }
+}
+
+/// What an account's databases may do, by what they store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// If not, what is there is still read, changed in place and deleted.
+    pub grows: bool,
+    /// If not, no write begins. A transaction that has written already goes on to its end, as far as it may grow.
+    pub writes: bool,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self { grows: true, writes: true }
+    }
+}
 
 impl Limits {
+    pub fn new(databases: i64, stored_bytes: i64, with_history: i64) -> Self {
+        Self { databases, stored_bytes, with_history }
+    }
+
+    /// The most that all of it may be: past it nothing new is made.
+    pub fn all_bytes(&self) -> i64 {
+        self.with_history.saturating_mul(self.stored_bytes)
+    }
+
+    /// Past this nothing is written. (That a database doesn't grow is no bound for its history: what is updated in place
+    /// makes it too.)
+    pub fn hard_bytes(&self) -> i64 {
+        HARD.saturating_mul(self.all_bytes())
+    }
+
     pub fn of(product: Product, plan: &str) -> Option<Limits> {
         let plans = if product.name == "sqlite" { &SQLITE } else { &MYSQL };
         plans.iter().find(|p| p.0 == plan).map(|p| p.1)
@@ -66,7 +113,9 @@ pub struct Held {
     pub deleted: i64,
     /// As [`Limits::stored_bytes`].
     pub stored_bytes: i64,
-    /// All that is on its bill: history, and what is in the trash.
+    /// The same of those in the trash too, and what is kept for others: what no shorter history makes less.
+    pub bare_bytes: i64,
+    /// All that is on its bill, with history.
     pub all_bytes: i64,
 }
 
@@ -89,6 +138,12 @@ pub struct Standing {
     pub max_databases: i64,
     pub stored_bytes: i64,
     pub max_stored_bytes: i64,
+    /// With all history and the trash. Past `max` nothing new is made, and past `stops_at` nothing is written.
+    pub all_bytes: i64,
+    pub max_all_bytes: i64,
+    pub stops_at_bytes: i64,
+    /// It stores as much as that already, and may write until then: its plan was a larger one.
+    pub stops_from_ms: Option<i64>,
 }
 
 /// Whose allowance is asked for.
@@ -137,8 +192,8 @@ impl Allowance {
         if adds == Adds::Copy {
             return Ok(());
         }
-        if held.all_bytes >= WITH_HISTORY * l.stored_bytes {
-            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: the {plan} plan has room for {} with those", size(held.all_bytes), size(WITH_HISTORY * l.stored_bytes)));
+        if held.all_bytes >= l.all_bytes() {
+            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: the {plan} plan has room for {} with those", size(held.all_bytes), size(l.all_bytes())));
         }
         if held.stored_bytes >= l.stored_bytes {
             return refuse(format!("the {plan} plan stores {} in roll {product}, and this account's databases there store {}: delete what isn't needed, or change the plan", size(l.stored_bytes), size(held.stored_bytes)));
@@ -146,9 +201,21 @@ impl Allowance {
         Ok(())
     }
 
-    /// Whether its databases may grow.
-    pub fn may_grow(&self, held: Held) -> bool {
-        !self.capped && self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes && held.all_bytes < WITH_HISTORY * l.stored_bytes)
+    /// What its plan has it stop at.
+    pub(crate) fn stops_at(&self) -> i64 {
+        self.limits.map_or(i64::MAX, |l| l.hard_bytes())
+    }
+
+    pub fn room(&self, held: Held, stops: &Stops) -> Room {
+        Room {
+            grows: !self.capped && self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes),
+            writes: self.limits.is_none() || stops.passed(held.all_bytes).is_some(),
+        }
+    }
+
+    /// Whether its databases store so much with their history that it's to be shorter.
+    pub(crate) fn crowded(&self, held: Held) -> bool {
+        self.limits.is_some_and(|l| held.all_bytes >= l.all_bytes())
     }
 }
 
@@ -203,11 +270,45 @@ impl Catalog {
         })
     }
 
-    /// Database `id` is open, `size` bytes large, and that many bytes larger than when it was opened. What it stores is only known
-    /// when it closes; until then this counts beside what it stored before (its day has begun: it did something).
-    pub(crate) fn grows(&self, id: &str, size: i64, bytes: i64) -> Result<()> {
-        self.sql().execute("UPDATE databases SET size_bytes = ?2 WHERE id = ?1 AND size_bytes <> ?2", params![id, size])?;
-        self.sql().execute("UPDATE usage_days SET growing_bytes = ?2 WHERE id = ?1 AND growing_bytes <> ?2 AND day = (SELECT MAX(l.day) FROM usage_days l WHERE l.id = ?1)", params![id, bytes.max(0)])?;
+    /// The bounds of `account`, whose plan says `now`. It's seen here when that got smaller: whoever asks first, when one of its
+    /// databases is used or looked at, begins the days that the larger one still holds.
+    pub(crate) fn stops(&self, account: &str, now: i64) -> Result<Stops> {
+        const ALL: &str = "SELECT bytes, until_ms FROM stops WHERE account = ?1 ORDER BY bytes";
+        let row = |r: &code_sql::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?));
+        let ms = now_ms();
+        let known = self.sql().query(ALL, [account], row)?;
+        if known.first() == Some(&(now, None)) && known[1..].iter().all(|s| s.1.is_some_and(|until| until > ms)) {
+            return Ok(Stops(known));
+        }
+        Ok(Stops(self.sql().write(|c| {
+            c.execute("INSERT INTO stops (account, bytes) VALUES (?1, ?2) ON CONFLICT (account, bytes) DO UPDATE SET until_ms = NULL", params![account, now])?;
+            c.execute("DELETE FROM stops WHERE account = ?1 AND (bytes < ?2 OR until_ms <= ?3)", params![account, now, ms])?;
+            c.execute("UPDATE stops SET until_ms = ?3 WHERE account = ?1 AND bytes > ?2 AND until_ms IS NULL", params![account, now, ms + GRACE_MS])?;
+            c.query(ALL, [account], row)
+        })?))
+    }
+
+    /// Database `id` is open. What it stores is only known exactly when it closes; until then it counts with what its manifest
+    /// needs for the history it is to keep, or with its data as it is now where that is more (some of it is only in memory). So
+    /// it may be less than when it last closed, and never goes back to that. (Its day has begun: it did something.)
+    pub(crate) fn grows(&self, id: &str, now: SizeNow) -> Result<()> {
+        self.sql().execute("UPDATE databases SET size_bytes = ?2 WHERE id = ?1 AND size_bytes <> ?2", params![id, now.size])?;
+        let of = "FROM usage_days WHERE id = ?1 ORDER BY day DESC LIMIT 1";
+        let last = self.sql().query_row(&format!("SELECT day, stored_bytes, growing_bytes {of}"), [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)));
+        if let Some((day, stored, growing)) = last.optional()? {
+            let (is, grows) = match now.own {
+                // (Of its data what it shares with where it came from isn't its own.)
+                Some(own) => {
+                    let has = own.max(now.size.min(stored + now.grown.max(0)));
+                    (stored.min(has), (has - stored).max(0))
+                }
+                // The manifest is being written: a minute later it's known again.
+                None => (stored, growing.max(now.grown)),
+            };
+            if (is, grows) != (stored, growing) {
+                self.sql().execute("UPDATE usage_days SET stored_bytes = ?3, growing_bytes = ?4 WHERE id = ?1 AND day = ?2", params![id, day, is, grows])?;
+            }
+        }
         Ok(())
     }
 
@@ -233,14 +334,15 @@ impl Catalog {
 /// One that is being made counts as one that is there. Of a database's data what it shares isn't its own, and of what is
 /// its own the history isn't its data: the smaller of the two is both.
 fn held(c: &Conn<'_>, account: &str) -> code_sql::Result<Held> {
-    let sql = "SELECT CAST(COALESCE(SUM(a.live), 0) AS BIGINT), COUNT(*), CAST(COALESCE(SUM(a.live * CASE WHEN a.size < a.own THEN a.size ELSE a.own END), 0) AS BIGINT), CAST(COALESCE(SUM(a.own + a.kept), 0) AS BIGINT)
+    let sql = "SELECT CAST(COALESCE(SUM(a.live), 0) AS BIGINT), COUNT(*), CAST(COALESCE(SUM(a.live * CASE WHEN a.size < a.own THEN a.size ELSE a.own END), 0) AS BIGINT), CAST(COALESCE(SUM(a.own + a.kept), 0) AS BIGINT),
+                 CAST(COALESCE(SUM(a.kept + CASE WHEN a.size < a.own THEN a.size ELSE a.own END), 0) AS BIGINT)
                  FROM (SELECT CASE WHEN d.deleted_ms IS NULL OR d.purge_ms - d.deleted_ms BETWEEN 1 AND ?2 THEN 1 ELSE 0 END AS live, d.size_bytes AS size,
                          COALESCE(u.stored_bytes + u.growing_bytes, 0) AS own, COALESCE(u.kept_bytes, 0) AS kept
                        FROM databases d LEFT JOIN usage_days u ON u.id = d.id AND u.day = (SELECT MAX(l.day) FROM usage_days l WHERE l.id = d.id)
                        WHERE d.account = ?1) a";
     c.query_row(sql, params![account, MAKING_MS], |r| {
         let (databases, all): (i64, i64) = (r.get(0)?, r.get(1)?);
-        Ok(Held { databases, deleted: all - databases, stored_bytes: r.get(2)?, all_bytes: r.get(3)? })
+        Ok(Held { databases, deleted: all - databases, stored_bytes: r.get(2)?, all_bytes: r.get(3)?, bare_bytes: r.get(4)? })
     })
 }
 
@@ -255,8 +357,9 @@ mod tests {
         let of = |plan| Allowance { account: "usr_a".into(), plan: String::from(plan), limits: Limits::of(PRODUCT, plan), capped: false };
         let (free, none) = (of("free"), of("enterprise"));
         let one_more = |held, adds| free.one_more(PRODUCT, held, adds);
-        let held = |databases, deleted, stored_bytes| Held { databases, deleted, stored_bytes, all_bytes: stored_bytes };
-        assert!(one_more(held(99, 100, 499 * MB), Adds::Database).is_ok() && free.may_grow(held(0, 0, 499 * MB)));
+        let room = |a: &Allowance, held: Held| a.room(held, &Stops(vec![(a.stops_at(), None)]));
+        let held = |databases, deleted, stored_bytes| Held { databases, deleted, stored_bytes, bare_bytes: stored_bytes, all_bytes: stored_bytes };
+        assert!(one_more(held(99, 100, 499 * MB), Adds::Database).is_ok() && room(&free, held(0, 0, 499 * MB)) == Room::default());
         for (has, adds, says) in [
             (held(100, 0, 0), Adds::Database, "has 100 roll sqlite databases, and this account has 100"),
             (held(99, 201, 0), Adds::Database, "201 deleted roll sqlite databases"),
@@ -268,16 +371,18 @@ mod tests {
         }
         // A restore of an account that has all its databases makes none, and one that is full may go back.
         assert!(one_more(held(100, 0, 600 * MB), Adds::Copy).is_ok() && one_more(held(99, 300, 600 * MB), Adds::Undeleted).is_ok());
-        assert!(!free.may_grow(held(0, 0, 500 * MB)));
-        // Deleting helps at once, up to a point: history and the trash are there for some days more.
-        let with = |all_bytes| Held { all_bytes, ..held(0, 1, 0) };
-        assert!(free.may_grow(with(4_999 * MB)) && !free.may_grow(with(5_000 * MB)));
-        assert!(one_more(with(5_000 * MB), Adds::Database).unwrap_err().to_string().contains("store 4.9 GB with their history and the deleted ones"));
-        assert!(one_more(with(5_000 * MB), Adds::Copy).is_ok());
-        assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.may_grow(held(0, 0, i64::MAX)));
+        assert!(room(&free, held(0, 0, 500 * MB)) == Room { grows: false, writes: true });
+        // Deleting helps at once, up to a point: history and the trash are there for some days more, and then nothing new is
+        // made. What is there grows all the same, up to twice as much: then nothing is written.
+        let with = |bare_bytes, all_bytes| Held { bare_bytes, all_bytes, ..held(1, 1, 0) };
+        assert!(one_more(with(0, 1_499 * MB), Adds::Database).is_ok() && room(&free, with(0, 2_999 * MB)) == Room::default() && room(&free, with(0, 3_000 * MB)) == Room { grows: true, writes: false });
+        assert!(one_more(with(0, 1_500 * MB), Adds::Database).unwrap_err().to_string().contains("store 1.5 GB with their history and the deleted ones"));
+        assert!(one_more(with(1_500 * MB, 1_500 * MB), Adds::Copy).is_ok());
+        assert!(free.crowded(with(0, 1_500 * MB)) && !free.crowded(with(0, 1_499 * MB)) && !of("pro").crowded(with(0, 499 * GB)));
+        assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && room(&none, held(0, 0, i64::MAX)) == Room::default());
         // At the spend cap nothing is made and nothing grows, whatever the plan. Going back stays a way out.
         let capped = Allowance { capped: true, ..none };
-        assert!(matches!(capped.one_more(PRODUCT, held(0, 0, 0), Adds::Database), Err(Error::SpendCap)) && !capped.may_grow(held(0, 0, 0)));
+        assert!(matches!(capped.one_more(PRODUCT, held(0, 0, 0), Adds::Database), Err(Error::SpendCap)) && room(&capped, held(0, 0, 0)) == Room { grows: false, writes: true });
         assert!(capped.one_more(PRODUCT, held(0, 0, 0), Adds::Copy).is_ok());
         // roll mysql has its own.
         assert_eq!(Limits::of(Product { name: "mysql", id_prefix: "my-" }, "free").unwrap().databases, 10);

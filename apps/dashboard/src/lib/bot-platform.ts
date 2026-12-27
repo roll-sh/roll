@@ -1,10 +1,11 @@
 import type { BotAction, BotRequest, PlatformAsk } from "./bots-api";
+import { carriedLines, carriedSaid, fieldLines, pathLines, type SentLine } from "./sent";
 
 /**
  * A bot's work on roll's platform in plain words (docs/code/bots.md §5.14): the one line of a card
  * that asks ("Create Redis cache in project Shop") and a receipt's ("Made Redis rds_1 in Shop"); the
- * setting's are `lib/bot-reach.ts`. No route, tool or rule name reaches the surface: the call's
- * machinery stays in a tooltip, and its arguments on the approvals page.
+ * setting's are `lib/bot-reach.ts`), and what the call sends, field by field. No route or tool name
+ * reaches the surface while there are words for it: the call's machinery stays in a tooltip.
  */
 
 /** What a product's thing is called in a sentence. */
@@ -24,6 +25,8 @@ const THING: Record<string, string> = {
   workspace: "project",
   previews: "preview",
   observability: "logs",
+  code: "repo",
+  mcp: "MCP server",
 };
 
 /** A workspace resource kind (a receipt's `<kind>:<id>` link) in a sentence. */
@@ -37,6 +40,8 @@ export interface AskLine {
   verb: string;
   /** "Redis", "service"…; empty when the verb is the whole line (an action the card doesn't know). */
   thing: string;
+  /** The verb says it all ("Run a Redis command"): what it acts on stands after a dot. */
+  apart: boolean;
   /** The name it gives or the id it acts on; null when the call names none. */
   name: string | null;
   /** "to service svc_web", "to production"… after the name. */
@@ -51,6 +56,8 @@ export interface AskLine {
   call: string | null;
   /** It read something from outside before it asked (the card says so once, and links the details). */
   outside: boolean;
+  /** The bot gets what's secret in the call's answer. */
+  reveals: boolean;
   /** Deleting, or handing out a credential: Yes is the danger button. */
   danger: boolean;
 }
@@ -68,11 +75,15 @@ export function askLine(r: Pick<BotRequest, "title" | "body"> & { platform: Plat
   const summary = (r.body.split("\n")[0] || r.title.replace(/^@\S+ asks to: /, "")).trim();
   const call = CALL.exec(summary);
   const method = call?.[2] ?? null;
-  const base = { name: p.resource, to: null, project: null, environment: p.environment ?? null, hidden: false, call: call?.[1] ?? null, outside: p.outside === true, danger: p.action === "delete" || p.action === "reveal" };
+  const danger = p.action === "delete" || p.action === "reveal" || /\b(delete|reveal)\b/.test(p.call?.covers ?? "");
+  const base = { name: p.resource, apart: false, to: null, project: null, environment: p.environment ?? null, hidden: false, call: call?.[1] ?? null, outside: p.outside === true, reveals: false, danger };
   const lend = LEND.exec(summary);
   if (lend) return { ...base, verb: "Lend", thing: thing(lend[1]), name: lend[2], to: `to service ${lend[3]}`, hidden: true };
   const bot = /^@(\S+) asks to:/.exec(r.title)?.[1];
   const what = thing(p.product);
+  const does = p.call?.does;
+  if (does && p.creates) return { ...base, verb: does, thing: "", name: p.name ?? null, project: p.project ?? null };
+  if (does) return { ...base, verb: does, thing: p.resource ? what : "", apart: true, reveals: p.action === "reveal" };
   switch (p.action) {
     case "write":
       // A make names what it makes and where (the server's `creates`, `name`, `project`); an older
@@ -101,7 +112,24 @@ export function askLine(r: Pick<BotRequest, "title" | "body"> & { platform: Plat
 
 /** The line as one string ("Lend Redis rds_1 to service svc_web, value not shown"), for a label or a record. */
 export function askText(a: AskLine): string {
-  return [a.verb, a.thing || null, a.name, a.to, a.project && `in project ${a.project}`].filter(Boolean).join(" ") + (a.environment ? ` · ${a.environment}` : "") + (a.hidden ? ", value not shown" : "");
+  return [a.verb, a.apart && a.thing ? `· ${a.thing}` : a.thing || null, a.name, a.to, a.project && `in project ${a.project}`].filter(Boolean).join(" ") + (a.environment ? ` · ${a.environment}` : "") + (a.hidden ? ", value not shown" : "");
+}
+
+/** Whether the card shows all the call does. Nobody says yes to less: that takes the approvals page. */
+export const showsAll = (p: PlatformAsk): boolean => p.partial === false && !!p.call;
+
+/** The answers a card offers here: a no always, a yes only to what it shows whole. */
+export const optionsOf = (r: BotRequest): BotRequest["options"] => (!r.platform || showsAll(r.platform) ? r.options : r.options.filter((o) => o.id === "decline"));
+
+/** Everything a call sends, a line each: what changes what it does, what its path names beside the thing the card names, then its fields. */
+export function sentOf(p: PlatformAsk): SentLine[] {
+  const c = p.call;
+  if (!c) return [];
+  const lines: SentLine[] = [...carriedSaid(c.carries).map((value) => ({ name: "", value, said: true })), ...(c.does ? [] : [{ name: "request", value: `${c.method} ${c.path}`, said: false }]), ...pathLines(c, p.resource, p.environment), ...carriedLines(c.carries)];
+  if (c.args === null || c.args === undefined) return c.size > 0 ? [...lines, { name: "sends", value: `${c.size} characters, too long to show here`, said: true }] : lines;
+  // A new thing's name stands in the card's line already.
+  const { name, ...rest } = c.args as { name?: unknown };
+  return [...lines, ...fieldLines(p.creates && name !== undefined && name === p.name ? rest : c.args)];
 }
 
 /** How an answered card ends, in the chat where it was. */
@@ -110,7 +138,7 @@ export function askOutcome(r: BotRequest): string | null {
   if (r.state === "expired") return "Nobody answered in time. Nothing changed.";
   if (r.state === "withdrawn") return "It no longer needs this.";
   const by = r.answered_by ? `@${r.answered_by}` : "You";
-  return r.answer?.option === "approve" ? `${by} said yes` : `${by} said no. Nothing changed.`;
+  return r.answer?.option && r.answer.option !== "decline" ? `${by} said yes` : `${by} said no. Nothing changed.`;
 }
 
 /** A `resource.created` receipt's parts: "Made redis rds_1 in Shop" with its canvas link. */

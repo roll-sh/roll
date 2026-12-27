@@ -29,6 +29,13 @@ try:
         m = api("GET", f"/database/{db}/metadata")
         if len(m["tables"]) >= 3 and all(x["initial_sync_status"] == "complete" for x in m["tables"]): break
         time.sleep(1)
+    # What a column is (a name, a city, a key) comes after the sync: until it stays the same for ten seconds.
+    kinds, since = None, time.time()
+    for _ in range(90):
+        m = api("GET", f"/database/{db}/metadata"); now = sorted((x["name"], f["name"], str(f["semantic_type"])) for x in m["tables"] for f in x["fields"])
+        if now != kinds: kinds, since = now, time.time()
+        if time.time() - since > 10 and any(k == "type/Name" for _, _, k in now): break
+        time.sleep(1)
     T = {x["name"]: x for x in m["tables"]}; F = {(x["name"], f["name"]): f["id"] for x in m["tables"] for f in x["fields"]}; print(list(T))
     o, pe = T["orders"]["id"], T["people"]["id"]; f = lambda a, b, **k: ["field", F[(a, b)], k or None]
     Q = [{"source-table": o}, {"source-table": o, "aggregation": [["count"], ["sum", f("orders", "total")], ["avg", f("orders", "total")]], "breakout": [f("orders", "at", **{"temporal-unit": "month"})]}, {"source-table": o, "aggregation": [["distinct", f("orders", "person_id")], ["stddev", f("orders", "total")]], "breakout": [["field", F[("people", "city")], {"source-field": F[("orders", "person_id")]}]]},

@@ -134,6 +134,10 @@ struct Reader<'a> {
 
 impl Look {
     pub fn new(pattern: &str, fold: bool, dot: bool, multi: bool) -> Result<Look> {
+        super::regexp::roomy(pattern, || Look::new_here(pattern, fold, dot, multi))
+    }
+
+    fn new_here(pattern: &str, fold: bool, dot: bool, multi: bool) -> Result<Look> {
         if pattern.len() > PATTERN {
             return Err(code(3698, "Overflow in the regular expression backtrack stack."));
         }

@@ -521,6 +521,7 @@
             "bot.lower",
             "thread.agent_ceiling",
             "bot.no_project_config",
+            "bot.no_memory",
             "machine.usage"
           ]
         },
@@ -535,7 +536,11 @@
             "stopped": {
               "price_usd": 0.001184
             }
-          }
+          },
+          "preview": "https://sbx-7f3k9q2m-{port}.roll.site",
+          "public_ports": [
+            3000
+          ]
         },
         "appearance": {
           "color": "violet",
@@ -1074,6 +1079,7 @@
             "bot.lower",
             "thread.agent_ceiling",
             "bot.no_project_config",
+            "bot.no_memory",
             "machine.usage"
           ]
         },
@@ -1632,6 +1638,7 @@
             "bot.lower",
             "thread.agent_ceiling",
             "bot.no_project_config",
+            "bot.no_memory",
             "machine.usage"
           ]
         },
@@ -2184,6 +2191,7 @@
             "bot.lower",
             "thread.agent_ceiling",
             "bot.no_project_config",
+            "bot.no_memory",
             "machine.usage"
           ]
         },
@@ -2742,6 +2750,7 @@
             "bot.lower",
             "thread.agent_ceiling",
             "bot.no_project_config",
+            "bot.no_memory",
             "machine.usage"
           ]
         },

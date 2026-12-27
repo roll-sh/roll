@@ -954,6 +954,17 @@ pub fn machine_busy(db: &code_sql::Db, machine_id: &str) -> code_sql::Result<boo
     }))
 }
 
+/// Whether a terminal is open on the machine, as the mirror has it (an asleep one's is in its saved
+/// memory). Candidates are narrowed as in [`machine_busy`].
+pub fn terminal_open(db: &code_sql::Db, machine_id: &str) -> code_sql::Result<bool> {
+    let rows: Vec<String> = db.query(
+        "SELECT json FROM agent_entities WHERE machine_id = ? AND kind = 'terminal' AND json LIKE ?",
+        [machine_id, "%\"status\":\"running\"%"],
+        |r| r.get(0),
+    )?;
+    Ok(rows.iter().any(|j| matches!(serde_json::from_str::<Entity>(j), Ok(Entity::Terminal(t)) if t.status == agent_proto::TerminalStatus::Running)))
+}
+
 /// Whether an asleep machine's saved memory holds something a person would miss: a thread under way
 /// or waiting on them, or an open terminal, as the mirror has them. An idle thread's session is on
 /// disk. Candidates are narrowed as in [`machine_busy`].

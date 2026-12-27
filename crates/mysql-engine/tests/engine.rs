@@ -234,6 +234,8 @@ async fn joins_change_each_row_once() {
     assert_eq!(c.run("SELECT * FROM a; SELECT * FROM b").await, "1|1\n2|1\n3|0\n1|1|0\n2|1|0\n3|2|0");
     assert_eq!(c.run("DELETE a, b FROM a LEFT JOIN b ON b.a = a.id WHERE a.id <> 2").await, "ok 4");
     assert_eq!(c.run("SELECT * FROM a; SELECT * FROM b").await, "2|1\n3|2|0");
+    // The values that a subquery is joined by have a place in the rows too.
+    assert_eq!(c.run("UPDATE a, b SET a.n = 9 WHERE b.a = a.id AND a.id IN (SELECT y.a FROM b y LEFT JOIN b z ON z.id = y.id); SELECT * FROM a").await, "ok 1\n2|9");
 }
 
 #[tokio::test]
@@ -1509,6 +1511,9 @@ async fn like_reads_the_range_its_pattern_begins_with() {
     for (n, (ty, key)) in [
         ("VARCHAR(20) COLLATE utf8mb4_0900_ai_ci", "v"), ("VARCHAR(20) COLLATE utf8mb4_0900_as_cs", "v DESC"), ("VARCHAR(20) COLLATE utf8mb4_bin", "v"), ("VARCHAR(20) COLLATE utf8mb4_general_ci", "v (2)"),
         ("VARCHAR(20) COLLATE utf8mb4_unicode_ci", "n, v"), ("VARCHAR(20) COLLATE utf8mb4_cs_0900_ai_ci", "v"), ("TEXT COLLATE utf8mb4_0900_bin", "v (3) DESC"), ("VARBINARY(60)", "v"),
+        // Of the first characters, where whole texts compare otherwise than those do.
+        ("VARCHAR(20) COLLATE utf8mb4_0900_ai_ci", "v (5)"), ("VARCHAR(20) COLLATE utf8mb4_0900_as_cs", "v (1) DESC"), ("VARCHAR(20) COLLATE utf8mb4_unicode_ci", "v (3), n"),
+        ("VARCHAR(20) COLLATE utf8mb4_cs_0900_as_cs", "v (1)"), ("TEXT COLLATE utf8mb4_ja_0900_as_cs_ks", "v (2)"),
     ].into_iter().enumerate() {
         c.run(&format!("CREATE TABLE t{n} (id INT PRIMARY KEY, n INT NOT NULL, v {ty}, w INT, KEY k ({key}))")).await;
         let rows: Vec<String> = texts.iter().enumerate().map(|(id, t)| format!("({id}, 1, '{t}', 0)")).collect();
@@ -1517,10 +1522,382 @@ async fn like_reads_the_range_its_pattern_begins_with() {
             let ask = |index: &str| format!("SELECT id FROM t{n} FORCE INDEX ({index}) WHERE n = 1 AND v LIKE '{pattern}' ORDER BY id");
             assert_eq!(c.run(&ask("k")).await, c.run(&ask("PRIMARY")).await, "{ty} ({key}): {pattern}");
         }
+        for text in ["", "a", "áb", "ab ", "Strasse", "straße", "ch", "č", "日本", "z"] {
+            for condition in [format!("v = '{text}'"), format!("v > '{text}'"), format!("v < '{text}'"), format!("v BETWEEN 'áa' AND '{text}'"), format!("v IN ('{text}', 'stra')")] {
+                let ask = |index: &str| format!("SELECT id FROM t{n} FORCE INDEX ({index}) WHERE n = 1 AND {condition} ORDER BY id");
+                assert_eq!(c.run(&ask("k")).await, c.run(&ask("PRIMARY")).await, "{ty} ({key}): {condition}");
+            }
+        }
+    }
+    // A unique one allows its characters once, and is no way to a range of whole texts.
+    c.run("CREATE TABLE once (id INT PRIMARY KEY, v VARCHAR(20) COLLATE utf8mb4_0900_as_cs, w INT, UNIQUE KEY k (v (1)))").await;
+    assert_eq!(c.run("INSERT INTO once VALUES (1, 'az', 0), (2, 'á', 0), (3, 'b', 0), (4, 'ß', 0), (5, 's', 0)").await, "ok 5");
+    assert_eq!(c.run("INSERT INTO once VALUES (6, 'ab', 0)").await, "1062 Duplicate entry 'a' for key 'once.k'");
+    for (condition, ids) in [("v > 'áb'", "1\n3\n4\n5"), ("v LIKE 's%'", "5"), ("v = 'az'", "1")] {
+        assert_eq!(c.run(&format!("SELECT id FROM once FORCE INDEX (k) WHERE {condition} ORDER BY id")).await, ids, "{condition}");
     }
     c.run("CREATE TABLE names (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(100), more INT, KEY name (name)); SET cte_max_recursion_depth = 10000; INSERT INTO names (name, more) WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 5000) SELECT CONCAT(CHAR(97 + n % 26), CHAR(97 + n % 25), n), n FROM q; ANALYZE TABLE names").await;
     let plan = c.run("EXPLAIN SELECT * FROM names WHERE name LIKE 'ab1%'").await;
     assert!(plan.contains("|range|name|name|403|"), "{plan}");
     let plan = c.run("EXPLAIN SELECT * FROM names WHERE name LIKE '%ab1%'").await;
     assert!(plan.contains("|ALL|"), "{plan}");
+}
+
+/// An index of an expression has a column nobody made: what is wrong with a value there is told of the index, as
+/// 8.4.13 does, and the column's own name isn't said anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_of_an_expression_is_told_of_by_its_name() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE e (id INT PRIMARY KEY, s VARCHAR(20), d VARCHAR(20), KEY k1 ((CAST(s AS SIGNED))), KEY k2 ((CAST(d AS DATE)))); INSERT INTO e VALUES (1, '5', '2024-01-02'), (2, '6', '2024-01-03'); CREATE TABLE g (id INT, s VARCHAR(20)); INSERT INTO g VALUES (1, 'zz')").await;
+    let (k1, k2) = ("Warning|3751|Data truncated for functional index 'k1' at row 1", "Warning|3751|Data truncated for functional index 'k2' at row 1");
+    for (sql, is) in [
+        ("INSERT INTO e VALUES (7, 'abc', '2024-01-01')", "3751 Data truncated for functional index 'k1' at row 1".to_string()),
+        ("INSERT IGNORE INTO e VALUES (8, 'abc', 'xyz'); SHOW WARNINGS", format!("ok 1\n{k1}\n{k2}")),
+        ("UPDATE IGNORE e SET s = 'q' WHERE id = 1; SHOW WARNINGS", format!("ok 1\n{k1}")),
+        ("SET sql_mode = ''; INSERT INTO e VALUES (9, 'abc', 'xyz'); SHOW WARNINGS; SET sql_mode = DEFAULT", format!("ok 0\nok 1\n{k1}\n{k2}\nok 0")),
+        ("ALTER TABLE g ADD KEY gk ((CAST(s AS SIGNED)))", "3751 Data truncated for functional index 'gk' at row 1".into()),
+    ] {
+        assert_eq!(c.run(sql).await, is, "{sql}");
+    }
+    for sql in [
+        "SELECT id FROM e WHERE CAST(s AS SIGNED) = 'x'", "SELECT id FROM e WHERE CAST(d AS DATE) = 'x'", "SELECT id FROM e WHERE CAST(d AS DATE) = '2024-01-02x'", "SELECT id FROM e WHERE CAST(d AS DATE) IN ('x', '2024-01-02')",
+        "SELECT id FROM e WHERE CAST(d AS DATE) BETWEEN 'x' AND 'y'", "DELETE FROM e WHERE CAST(d AS DATE) = 'x'", "UPDATE e SET id = id + 10 WHERE CAST(s AS SIGNED) = 'x'", "ALTER TABLE e ADD UNIQUE KEY u ((CAST(d AS DATE)))",
+        "CREATE UNIQUE INDEX gu ON g ((UPPER(s))); INSERT INTO g VALUES (2, 'ZZ')", "EXPLAIN SELECT id FROM e WHERE CAST(s AS SIGNED) = 5",
+    ] {
+        let said = format!("{}\n{}", c.run(sql).await, c.run("SHOW WARNINGS").await);
+        assert!(!said.contains('\0'), "{sql}: {said:?}");
+    }
+}
+
+/// BETWEEN of a column of days and constants that say no date, or say it as a number: what 8.4.13 finds.
+#[tokio::test(flavor = "multi_thread")]
+async fn between_bounds_that_are_no_dates() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, d DATE, t DATETIME, KEY d (d), KEY t (t)); INSERT INTO a VALUES (1,'2023-12-31','2023-12-31 23:59:59'),(2,'2024-02-29','2024-02-29 12:00:00'),(3,'2024-03-01','2024-03-01 00:00:00')").await;
+    let highs = ["20240229", "20240229120000", "99999999", "5", "0", "'garbage'", "20240230", "'2024-02-29'", "'2024-02-29 12:00:00'", "20240229.5"];
+    let mut wrong = String::new();
+    for (column, low, found) in [
+        ("d", "0", "1,2 1,2 1,2,3 - - - 1,2 1,2 1,2 1,2"),
+        ("d", "5", "1,2,3 1,2,3 1,2,3 - - - 1,2,3 1,2,3 1,2,3 1,2,3"),
+        ("d", "20240230", "- - - - - - - - - -"),
+        ("d", "20241301", "- - - - - - - - - -"),
+        ("d", "''", "1,2,3 1,2,3 1,2,3 - - - 1,2,3 1,2 1,2 1,2,3"),
+        ("d", "'2024-02-29x'", "1,2,3 1,2,3 1,2,3 - - - 1,2,3 2 2 1,2,3"),
+        ("d", "20240229", "2 2 - - - - 2 2 2 2"),
+        ("d", "20240229120000", "2 2 - - - - 2 2 2 2"),
+        ("d", "1.5", "1,2,3 1,2,3 1,2,3 - - - 1,2,3 1,2,3 1,2,3 1,2,3"),
+        ("d", "'0'", "1,2,3 1,2,3 1,2,3 - - - 1,2,3 1,2 1,2 1,2,3"),
+        ("d", "0.0", "1,2 1,2 1,2,3 - - - 1,2 1,2 1,2 1,2"),
+        ("d", "CAST(0 AS SIGNED)", "1,2 1,2 1,2,3 - - - 1,2 1,2 1,2 1,2"),
+        ("d", "991231", "1,2 1,2 - - - - 1,2 1,2 1,2 1,2"),
+        ("t", "0", "1 1,2 - - - - 1,2 1 1,2 1"),
+        ("t", "5", "1,2,3 1,2,3 - - - - 1,2,3 1,2,3 1,2,3 1,2,3"),
+        ("t", "20240230", "- - - - - - - - - -"),
+        ("t", "20241301", "1,2,3 1,2,3 - - - - 1,2,3 1,2,3 1,2,3 1,2,3"),
+        ("t", "''", "1,2,3 1,2,3 - - - - 1,2,3 1 1,2 1,2,3"),
+        ("t", "'2024-02-29x'", "1,2,3 1,2,3 - - - - 1,2,3 - 2 1,2,3"),
+        ("t", "20240229", "- 2 - - - - 2 - 2 -"),
+        ("t", "20240229120000", "- 2 - - - - 2 - 2 -"),
+        ("t", "1.5", "1,2,3 1,2,3 - - - - 1,2,3 1,2,3 1,2,3 1,2,3"),
+        ("t", "'0'", "1,2,3 1,2,3 - - - - 1,2,3 1 1,2 1,2,3"),
+        ("t", "0.0", "1 1,2 - - - - 1,2 1 1,2 1"),
+        ("t", "CAST(0 AS SIGNED)", "1 1,2 - - - - 1,2 1 1,2 1"),
+        ("t", "991231", "1 1,2 - - - - 1,2 1 1,2 1"),
+    ] {
+        for (high, is) in highs.iter().zip(found.split(' ')) {
+            for hint in ["", "USE INDEX ()"] {
+                let said = c.run(&format!("SELECT IFNULL(GROUP_CONCAT(id ORDER BY id), '-') FROM a {hint} WHERE {column} BETWEEN {low} AND {high}")).await;
+                if said != is {
+                    wrong += &format!("{column} BETWEEN {low} AND {high} {hint}: {said}, not {is}\n");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A change that both a child refuses and another row's key: InnoDB goes from index to index, and in each asks the
+/// children first. As 8.4.13 answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn children_refuse_before_another_row_does() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    for q in [
+        "CREATE TABLE o (id INT PRIMARY KEY, u INT UNIQUE, r INT, FOREIGN KEY (r) REFERENCES o (id))", "INSERT INTO o VALUES (1, 10, NULL), (2, 20, 1), (3, 30, NULL), (8, 80, 8)",
+        "CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)", "CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON UPDATE CASCADE)", "INSERT INTO p VALUES (1, 10), (2, 20)", "INSERT INTO c VALUES (1, 1)",
+        "CREATE TABLE q (id INT PRIMARY KEY, u INT, UNIQUE KEY u (u))", "CREATE TABLE cq (id INT PRIMARY KEY, u INT, FOREIGN KEY (u) REFERENCES q (u))", "INSERT INTO q VALUES (1, 10), (2, 20)", "INSERT INTO cq VALUES (1, 10)",
+    ] {
+        assert!(c.run(q).await.starts_with("ok"), "{q}");
+    }
+    for (sql, code) in [
+        ("UPDATE o SET id = 3 WHERE id = 1", "1451"), ("UPDATE o SET id = 3 WHERE id = 2", "1062"), ("UPDATE o SET u = 20 WHERE id = 1", "1062"), ("UPDATE o SET id = 9, u = 20 WHERE id = 1", "1451"), ("UPDATE o SET id = 3 WHERE id = 8", "1451"),
+        ("UPDATE p SET id = 2 WHERE id = 1", "1062"), ("UPDATE q SET u = 20 WHERE id = 1", "1451"), ("UPDATE q SET id = 2 WHERE id = 1", "1062"), ("UPDATE q SET id = 2, u = 30 WHERE id = 1", "1062"),
+        ("INSERT INTO o VALUES (1, 77, NULL) ON DUPLICATE KEY UPDATE id = 3", "1451"), ("UPDATE o SET r = 99, u = 10 WHERE id = 3", "1062"), ("INSERT INTO o VALUES (3, 40, 99)", "1062"),
+    ] {
+        let said = c.run(sql).await;
+        assert!(said.starts_with(code), "{sql}: {said}");
+    }
+    let said = c.run("UPDATE IGNORE o SET id = 3 WHERE id = 1; SHOW WARNINGS").await;
+    assert!(said.starts_with("ok 0\nWarning|1451|"), "{said}");
+    assert_eq!(c.run("SELECT id, u, r FROM o; SELECT * FROM c").await, "1|10|NULL\n2|20|1\n3|30|NULL\n8|80|8\n1|1");
+}
+
+/// While nothing may be written, whatever would is refused, and so is a transaction that has only read. One that had
+/// written comes to its end, reading goes on, and so does all of it when it may be again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_takes_no_writes() {
+    let s = Server::start().await;
+    let (mut c, mut had, mut read) = (s.connect(Some("test")).await, s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3); CREATE TABLE p (id INT) PARTITION BY HASH (id) PARTITIONS 2; CREATE VIEW w AS SELECT * FROM t; CREATE FUNCTION f() RETURNS INT DETERMINISTIC BEGIN INSERT INTO t VALUES (50, 0); RETURN 1; END").await;
+    assert_eq!(had.run("BEGIN; INSERT INTO t VALUES (4, 4)").await, "ok 0\nok 1");
+    assert_eq!(read.run("BEGIN; SELECT COUNT(*) FROM t").await, "ok 0\n3");
+    c.run("CREATE TEMPORARY TABLE own (id INT)").await;
+    let mut none = s.connect(Some("test")).await;
+    assert_eq!(none.run("BEGIN; UPDATE t SET v = 9 WHERE id = 99").await, "ok 0\nok 0");
+    s.engine.may_grow(false);
+    s.engine.may_write(false);
+    assert!(none.run("UPDATE t SET v = 9 WHERE id = 1").await.starts_with("1290 "));
+    assert_eq!(none.run("ROLLBACK").await, "ok 0");
+    for sql in [
+        "INSERT INTO t VALUES (5, 5)", "REPLACE INTO t VALUES (1, 5)", "UPDATE t SET v = 0", "DELETE FROM t WHERE id = 1", "INSERT INTO w VALUES (6, 6)", "SELECT f()", "CREATE TABLE x (id INT)", "CREATE TABLE x SELECT * FROM t", "ALTER TABLE t ADD n INT", "TRUNCATE t",
+        "DROP TABLE t", "RENAME TABLE t TO u", "CREATE INDEX v ON t (v)", "ALTER TABLE p TRUNCATE PARTITION p0", "DROP VIEW w", "CREATE DATABASE d", "DROP DATABASE test", "CREATE USER x", "GRANT SELECT ON test.* TO app", "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.v = 1", "DROP FUNCTION f",
+    ] {
+        let said = c.run(sql).await;
+        assert!(said.starts_with("1290 This account's databases store too much with their history, so nothing can be written for now: "), "{sql}: {said}");
+    }
+    assert!(read.run("INSERT INTO t VALUES (7, 7)").await.starts_with("1290 "));
+    assert_eq!(c.run("SELECT COUNT(*) FROM w; SET @a = 1; BEGIN; SELECT id FROM t WHERE id = 1 FOR UPDATE; COMMIT; USE test").await, "3\nok 0\nok 0\n1\nok 0\nok 0");
+    assert!(!c.run("SHOW TABLES").await.starts_with("1290"));
+    s.engine.may_grow(true);
+    assert_eq!(had.run("UPDATE t SET v = 40 WHERE id = 4; COMMIT; SELECT v FROM t WHERE id = 4").await, "ok 1\nok 0\n40");
+    assert!(had.run("DELETE FROM t WHERE id = 4").await.starts_with("1290 "));
+    assert_eq!(c.run("INSERT INTO own VALUES (1), (2); SELECT COUNT(*) FROM own").await, "ok 2\n2");
+    // What it wrote to a temporary table, or meant to write and didn't, is no beginning.
+    for begins in ["INSERT INTO own VALUES (3)", "DELETE FROM own"] {
+        let said = c.run(&format!("BEGIN; {begins}; UPDATE t SET v = 9 WHERE id = 1")).await;
+        assert!(said.lines().last().unwrap().starts_with("1290 "), "{begins}: {said}");
+        assert_eq!(c.run("INSERT INTO own VALUES (4); COMMIT; SELECT v FROM t WHERE id = 1").await, "ok 1\nok 0\n1");
+    }
+    s.engine.may_write(true);
+    // (Its transaction would keep the table as it is.)
+    assert_eq!(read.run("ROLLBACK").await, "ok 0");
+    assert_eq!(c.run("INSERT INTO t VALUES (5, 5); ALTER TABLE t ADD n INT; DROP TABLE t; CREATE USER x").await, "ok 1\nok 0\nok 0\nok 0");
+}
+
+/// An index is asked for numbers of another type than its column's, and finds what a look at every row finds: at bounds
+/// between two values, beyond the type's ends, and past 2^53, where several integers are one double.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_finds_numbers_of_every_type() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    // Those that are looked for in ways of their own; and the others too where that takes seconds, not minutes.
+    let mut types = vec!["TINYINT", "BIGINT", "BIGINT UNSIGNED", "DECIMAL(8,1)", "DECIMAL(30,10)", "FLOAT"];
+    if cfg!(not(debug_assertions)) {
+        types.extend(["TINYINT UNSIGNED", "SMALLINT", "MEDIUMINT", "INT", "INT UNSIGNED", "DECIMAL(20,0)", "DOUBLE", "YEAR"]);
+    }
+    let values = ["0", "1", "2", "3", "4", "-1", "-3", "126", "127", "-128", "255", "2.5", "0.1", "0.3", "2147483647", "4294967295", "9007199254740991", "9007199254740992", "9007199254740993", "9007199254740994", "-9007199254740993", "9223372036854775807", "9223372036854775806", "-9223372036854775808", "18446744073709551615", "99999999999"];
+    let constants = [
+        "3e0", "2.5e0", "-0e0", "0e0", "1e30", "-1e30", "1e-300", "-1e-300", "1e300", "126.5e0", "127.5e0", "-128.4e0", "-128.6e0", "0.1e0", "0.3e0", "0.30000000000000004e0", "-0.4e0", "255.4e0", "4294967295e0",
+        "9007199254740991e0", "9007199254740992e0", "9007199254740994e0", "-9007199254740992e0", "9223372036854775807e0", "-9223372036854775808e0", "18446744073709551615e0", "3.0", "2.5", "-0.4", "9007199254740993.0", "9007199254740992.5", "99999999999", "99999999999.5", "1e40",
+        "18446744073709551616", "'3'", "'3.0'", "'2.5'", "'3e0'", "'3x'", "'9007199254740993'", "'9007199254740993.0'", "TRUE", "NULL",
+    ];
+    let mut wrong = String::new();
+    for ty in types {
+        // Each value by itself, and the column first and second in an index.
+        c.run(&format!("DROP TABLE IF EXISTS t; CREATE TABLE t (id INT PRIMARY KEY, a {ty}, one INT, KEY a (a), KEY d (a DESC), KEY b (one, a)); SET sql_mode = ''; INSERT INTO t VALUES {}; INSERT INTO t VALUES (99, NULL, 1); SET sql_mode = DEFAULT",
+            values.iter().enumerate().map(|(n, v)| format!("({n}, {v}, 1)")).collect::<Vec<_>>().join(", "))).await;
+        for v in constants {
+            c.run(&format!("SET @v = {v}")).await;
+            let ops = ["=", "<=>", "<", "<=", ">", ">="].map(|op| format!("a {op} #"));
+            for cond in ops.into_iter().chain(["a IN (#, 1)", "a IN (3e0, #, 3)", "a BETWEEN # AND 126.5e0", "a BETWEEN 0.5 AND #", "a > # AND a < 9007199254740993"].map(String::from)) {
+                for v in [v, "@v"].into_iter().take(if cond == "a = #" || cond == "a > #" { 2 } else { 1 }) {
+                    let cond = cond.replace('#', v);
+                    let mut found = Vec::new();
+                    for (hint, first) in [("IGNORE INDEX (a, d, b)", ""), ("FORCE INDEX (a)", ""), ("FORCE INDEX (d)", ""), ("FORCE INDEX (b)", "one = 1e0 AND ")] {
+                        found.push(c.run(&format!("SELECT id FROM t {hint} WHERE {first}{cond} ORDER BY id")).await);
+                    }
+                    if found.iter().any(|f| *f != found[0]) {
+                        wrong += &format!("{ty}: {cond} ({v}): {found:?}\n");
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.lines().count(), wrong.lines().take(40).collect::<Vec<_>>().join("\n"));
+}
+
+/// And it keeps no other row from others. As many as 8.4.13 locks, or one more at a bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn numbers_of_another_type_lock_their_rows() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE i (id INT PRIMARY KEY, o INT, u INT UNSIGNED, b BIGINT, m DECIMAL(8,1), w DECIMAL(30,10), f FLOAT, a INT, c INT, KEY (o), KEY (u), KEY (b), KEY (m), KEY (w), KEY (f), KEY (a, c)); INSERT INTO i SELECT n, n % 100, n % 100, n % 100, n % 100 + 0.5, n % 100 + 0.5, n % 100 + 0.5, n % 10, n % 100 FROM (WITH RECURSIVE x AS (SELECT 1 n UNION ALL SELECT n + 1 FROM x WHERE n < 1000) SELECT n FROM x) d; ANALYZE TABLE i; SET @i = 3, @t = '3', @d = 3e0, @m = 3.0").await;
+    let mut wrong = String::new();
+    for (cond, most) in [
+        ("id = 3e0", 1), ("id <=> 3e0", 1), ("id IN (3e0, 7)", 2), ("id > 995.5e0", 5), ("id < 3e0", 3), ("id BETWEEN 2.5e0 AND 5.5e0", 4), ("id = 3.5e0", 0), ("id = 1e30", 0), ("o = 3e0", 10), ("o = 3.0", 10), ("o = 3.5", 0), ("o IN (3.0, 4)", 20), ("o > 97.5", 20), ("u = 3e0", 10), ("u = -1e0", 0),
+        ("b = 3e0", 10), ("b IN (3e0, 7)", 20), ("b = 9007199254740993e0", 0), ("b > 97.5e0", 20), ("m = 3.5e0", 10), ("m IN (3.5e0, 4.5)", 20), ("w = 3.5e0", 10), ("w > 98.4e0", 20), ("f = 3.5e0", 10), ("f = 3.5", 10), ("a = 3e0 AND c = 13e0", 10), ("a = 3 AND c > 80.5e0", 21), ("a = 3e0 AND c IN (13e0, 23)", 20),
+        ("o = @i", 10), ("o = @t", 10), ("o = @d", 10), ("o = @m", 10), ("id = @i", 1), ("b = @t", 10), ("o = '3.0'", 10), ("o = SQRT(9)", 10),
+    ] {
+        for q in [format!("SELECT id FROM i WHERE {cond} FOR UPDATE"), format!("UPDATE i SET c = c + 1 WHERE {cond}"), format!("DELETE FROM i WHERE {cond}")] {
+            let said = c.run(&format!("BEGIN; {q}")).await;
+            let locked = 1000 - other.run("SELECT id FROM i FOR UPDATE SKIP LOCKED").await.lines().count();
+            c.run("ROLLBACK").await;
+            if locked > most {
+                wrong += &format!("{q}: {locked} locked, not {most} ({})\n", said.lines().next().unwrap_or(""));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    // One that the statement gives a value is another at each row.
+    assert_eq!(c.run("SET @n = 0").await, "ok 0");
+    assert_eq!(c.run("SELECT id FROM i WHERE id = @n + 1 AND (@n := @n + 1) < 4 ORDER BY id").await, "1\n2\n3");
+}
+
+/// A user variable is what it is at each row, where a trigger or a function changes it meanwhile. (As 8.4.13.)
+#[tokio::test]
+async fn a_trigger_changes_the_variable_a_statement_reads() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, d INT); CREATE VIEW v AS SELECT * FROM t; CREATE TABLE plain (id INT PRIMARY KEY, d INT)").await;
+    c.run("CREATE FUNCTION bump() RETURNS INT NO SQL BEGIN SET @a = @a + 1; RETURN @a; END").await;
+    c.run("CREATE TRIGGER u BEFORE UPDATE ON t FOR EACH ROW SET @a = @a + 1").await;
+    c.run("CREATE TRIGGER i BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE x INT; SET x = bump(); END").await;
+    let rows = "INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0)";
+    for (q, left) in [
+        ("UPDATE t SET d = @a WHERE n >= @a ORDER BY id", "1|1\n2|2\n3|3"), ("UPDATE v SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("INSERT INTO t VALUES (4, 4, @a), (5, 5, @a)", "1|0\n2|0\n3|0\n4|1\n5|2"),
+        ("REPLACE INTO t VALUES (1, 1, @a), (2, 2, @a)", "1|1\n2|2\n3|0"),
+    ] {
+        c.run(&format!("DELETE FROM t; {rows}")).await;
+        c.run("SET @a = 1").await;
+        c.run(q).await;
+        assert_eq!(c.run("SELECT id, d FROM t ORDER BY id").await, left, "{q}");
+    }
+    c.run("SET @a = 0; INSERT INTO plain VALUES (1, 0), (2, 0)").await;
+    assert_eq!(c.run("SELECT id, @a, bump(), @a FROM plain ORDER BY id").await, "1|0|1|1\n2|1|2|2");
+}
+
+/// Every statement that takes parameters gets their values, also one that plans a query of its own. (As 8.4.13.)
+#[tokio::test]
+async fn no_statement_loses_its_parameters() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(5)); INSERT INTO t VALUES (1, 'x'), (2, 'y'); SET @v = 2, @w = 'abc', @n = 10").await;
+    c.run("CREATE PROCEDURE p(IN x INT) SELECT x + 1 AS px").await;
+    for (q, using, ask, left) in [
+        ("CREATE TABLE m1 SELECT id FROM t WHERE id = ?", "@v", "SELECT * FROM m1", "2"), ("CREATE TEMPORARY TABLE m2 (z INT) SELECT ? w, id FROM t", "@w", "SELECT * FROM m2", "NULL|abc|1\nNULL|abc|2"),
+        ("CREATE TABLE IF NOT EXISTS m3 AS SELECT id + ? s FROM t LIMIT ?", "@n, @v", "SELECT * FROM m3", "11\n12"), ("CREATE TABLE m4 SELECT ? n FROM t", "@n", "SELECT * FROM m4", "10\n10"),
+        ("CREATE TABLE m5 SELECT * FROM (SELECT id FROM t WHERE a = ? UNION SELECT ?) x", "@w, @n", "SELECT * FROM m5", "10"),
+        ("SET @z = ?", "@n", "SELECT @z", "10"), ("SELECT id INTO @y FROM t WHERE id = ?", "@v", "SELECT @y", "2"),
+        ("INSERT INTO m1 SELECT id + ? FROM t", "@n", "SELECT * FROM m1 ORDER BY id", "2\n11\n12"), ("REPLACE INTO t SELECT id + ?, ? FROM t", "@n, @w", "SELECT * FROM t ORDER BY id", "1|x\n2|y\n11|abc\n12|abc"),
+        ("UPDATE t a, t b SET a.a = ? WHERE a.id = b.id AND b.id = ?", "@n, @v", "SELECT * FROM t WHERE id < 3 ORDER BY id", "1|x\n2|10"), ("DELETE a FROM t a, t b WHERE a.id = b.id AND b.id = ?", "@v", "SELECT id FROM t ORDER BY id", "1\n11\n12"),
+    ] {
+        c.run(&format!("PREPARE s FROM '{q}'")).await;
+        let said = c.run(&format!("EXECUTE s USING {using}")).await;
+        assert_eq!(c.run(ask).await, left, "{q}: {said}");
+    }
+    c.run("PREPARE s FROM 'CALL p(?)'").await;
+    assert!(c.run("EXECUTE s USING @n").await.starts_with("11"));
+    c.run("PREPARE s FROM 'EXPLAIN SELECT * FROM t WHERE id = ?'").await;
+    assert!(c.run("SET @n = 11; EXECUTE s USING @n").await.contains("const"));
+}
+
+/// ORDER BY a window's result by its name beside DISTINCT, and ANY_VALUE of a column that isn't grouped. (As 8.4.13.)
+#[tokio::test]
+async fn named_windows_and_any_value() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, v VARCHAR(5)); INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'a'), (3, 2, 'b'), (4, 2, 'b'), (5, 2, 'b')").await;
+    for (q, said) in [
+        ("SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY id) r FROM t ORDER BY r DESC LIMIT 2", "5\n4"), ("SELECT DISTINCT v, COUNT(*) OVER (PARTITION BY v) c FROM t ORDER BY c DESC, v", "b|3\na|2"),
+        ("SELECT v, COUNT(*) OVER (PARTITION BY v) c FROM t ORDER BY c DESC, id LIMIT 1", "b|3"), ("SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY n", "1|a\n2|b"),
+        ("SELECT COUNT(*), ANY_VALUE(n > 0) FROM t", "5|1"), ("SELECT n FROM t GROUP BY n ORDER BY ANY_VALUE(v) DESC", "2\n1"), ("SELECT n, CONCAT(ANY_VALUE(v), MAX(v)) FROM t GROUP BY n ORDER BY n", "1|aa\n2|bb"),
+        ("SELECT ANY_VALUE(v) FROM t WHERE id = 3", "b"),
+    ] {
+        assert_eq!(c.run(q).await, said, "{q}");
+    }
+    assert!(c.run("SELECT n, v FROM t GROUP BY n").await.starts_with("1055 "));
+    assert!(c.run("SELECT n, ANY_VALUE(v), v FROM t GROUP BY n").await.starts_with("1055 "));
+}
+
+/// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)
+#[tokio::test]
+async fn exists_evaluates_no_select_list() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (a INT, b INT); INSERT INTO t VALUES (1, 1), (2147483647, 2), (2147483647, 2); CREATE TABLE u (a INT); INSERT INTO u VALUES (1)").await;
+    for q in ["SELECT CAST(a AS DECIMAL(12,3)) FROM t", "SELECT DISTINCT CAST(a AS DECIMAL(12,3)) FROM t ORDER BY 1 LIMIT 1", "SELECT CAST(a AS DECIMAL(12,3)) FROM t GROUP BY a", "SELECT (SELECT a FROM t) FROM t"] {
+        assert_eq!(c.run(&format!("DELETE FROM u WHERE EXISTS ({q})")).await, "ok 1", "{q}");
+        c.run("INSERT INTO u VALUES (1)").await;
+    }
+    assert_eq!(c.run("SELECT EXISTS (SELECT a FROM t LIMIT 0), EXISTS (SELECT a FROM t WHERE a = 5), EXISTS (SELECT a FROM t LIMIT 1 OFFSET 3), EXISTS (SELECT nosuch FROM t)").await, "1054 Unknown column 'nosuch' in 'field list'");
+    assert_eq!(c.run("SELECT EXISTS (SELECT a FROM t LIMIT 0), EXISTS (SELECT a FROM t WHERE a = 5), EXISTS (SELECT a FROM t LIMIT 1 OFFSET 3)").await, "0|0|0");
+    assert_eq!(c.run("UPDATE t SET b = CAST(a AS DECIMAL(12,3)) > 5").await, "1264 Out of range value for column '(null)' at row 1");
+}
+
+/// What a locking read with a LIMIT keeps from others: never more than what its narrowest condition finds, however the
+/// rows are ordered, and nothing of a queue that has no job left. How many 8.4.13 locks is the last number; fewer is as good.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_queue_locks_nobodys_rows() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE j (id INT PRIMARY KEY, state VARCHAR(9), prio INT, run INT, note INT, KEY (state, prio), KEY (prio), KEY (run)); INSERT INTO j SELECT n, IF(n % 4 = 0, 'done', 'new'), n % 5, n * 3 % 31, n FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n + 1 FROM s WHERE n < 40) SELECT n FROM s) d; ANALYZE TABLE j").await;
+    // Jobs that were done leave deleted entries behind.
+    c.run("CREATE TABLE q (id INT PRIMARY KEY, state VARCHAR(9), KEY (state)); INSERT INTO q SELECT n, 'new' FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n + 1 FROM s WHERE n < 300) SELECT n FROM s) d; ANALYZE TABLE q; UPDATE q SET state = 'done'").await;
+    let mut wrong = String::new();
+    for level in ["REPEATABLE READ", "READ COMMITTED"] {
+        c.run(&format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}")).await;
+        for (table, all, q, most) in [
+            ("j", 40, "WHERE state = 'none' ORDER BY id LIMIT 1", 0), ("j", 40, "WHERE state = 'none' ORDER BY run, id LIMIT 2", 0), ("j", 40, "WHERE prio BETWEEN 3 AND 1 ORDER BY id LIMIT 1", 0), ("j", 40, "WHERE prio BETWEEN 3 AND 1 ORDER BY run, id LIMIT 2", 0),
+            ("j", 40, "WHERE id <= 3 ORDER BY prio, id LIMIT 2", 3), ("j", 40, "WHERE id <= 3 ORDER BY prio DESC, id DESC LIMIT 2", 3), ("j", 40, "WHERE id <= 3 ORDER BY run, id LIMIT 1", 3), ("j", 40, "WHERE state = 'new' ORDER BY id LIMIT 1", 1), ("q", 300, "WHERE state = 'new' ORDER BY id LIMIT 1", 0),
+            ("q", 300, "WHERE state = 'done' ORDER BY id LIMIT 1", 1),
+        ] {
+            c.run(&format!("BEGIN; SELECT id FROM {table} {q} FOR UPDATE")).await;
+            let free = other.run(&format!("SELECT id FROM {table} FOR UPDATE SKIP LOCKED")).await.lines().count();
+            c.run("ROLLBACK").await;
+            if all - free > most {
+                wrong += &format!("{level}: {q}: {} locked, not {most}\n", all - free);
+            }
+        }
+        for (all, left, q, most) in [(300, 0, "UPDATE q SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1", 0), (300, 0, "DELETE FROM q WHERE state = 'new' ORDER BY id LIMIT 1", 0), (300, 0, "SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", 0), (300, 1, "UPDATE q SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1", 1), (300, 3, "DELETE FROM q WHERE state = 'new' ORDER BY id LIMIT 1", 3), (300, 60, "SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE", 60)] {
+            c.run(&format!("UPDATE q SET state = 'new' WHERE id > {}", 300 - left)).await;
+            c.run(&format!("BEGIN; {q}")).await;
+            let free = other.run("SELECT id FROM q FOR UPDATE SKIP LOCKED").await.lines().count();
+            c.run("ROLLBACK; UPDATE q SET state = 'done'").await;
+            if all - free > most {
+                wrong += &format!("{level}: {left} left: {q}: {} locked, not {most}\n", all - free);
+            }
+        }
+        // A new job is kept out by the gap it would go into, and at READ COMMITTED not even by that.
+        c.run("BEGIN; SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE").await;
+        for (state, kept) in [("new", true), ("later", true), ("aaa", false)] {
+            let said = other.run(&format!("SET innodb_lock_wait_timeout = 1; INSERT INTO q VALUES (1000, '{state}'); DELETE FROM q WHERE id = 1000")).await;
+            if said.contains("\n1205 ") != (kept && level == "REPEATABLE READ") {
+                wrong += &format!("{level}: a job that is '{state}': {said}\n");
+            }
+        }
+        c.run("ROLLBACK").await;
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A number that a CAST can't hold is an error of whatever changes rows, wherever the CAST stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cast_out_of_range_ends_a_change() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (c0 BIGINT); INSERT INTO a VALUES (2147483647), (5); CREATE TABLE t (c3 DECIMAL(20,3)); INSERT INTO t VALUES (1), (2)").await;
+    let mut wrong = String::new();
+    for sql in [
+        "DELETE FROM t WHERE c3 = CAST(2147483647 AS DECIMAL(12,3))", "DELETE FROM t WHERE c3 = (SELECT MAX(CAST(c0 AS DECIMAL(12,3))) FROM a)", "DELETE FROM t WHERE c3 = ALL (SELECT CAST(c0 AS DECIMAL(12,3)) FROM a)", "DELETE FROM t WHERE c3 IN (SELECT CAST(c0 AS DECIMAL(12,3)) FROM a)",
+        "DELETE FROM t WHERE CAST(c3 * 9999999999 AS DECIMAL(12,3)) = 5", "UPDATE t SET c3 = CAST(2147483647 AS DECIMAL(12,3))", "INSERT INTO t SELECT CAST(c0 AS DECIMAL(12,3)) FROM a", "DELETE FROM t WHERE c3 = CAST(300 AS DECIMAL(2,0))", "DELETE FROM t WHERE c3 > ANY (SELECT CAST(c0 AS DECIMAL(12,3)) FROM a)",
+    ] {
+        let said = c.run(&format!("BEGIN; {sql}")).await;
+        c.run("ROLLBACK").await;
+        if !said.starts_with("ok 0\n1264 ") {
+            wrong += &format!("{sql}: {said}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }

@@ -8,7 +8,7 @@ use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, request::Parts};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -114,6 +114,7 @@ pub fn routes<P: Product>(p: Arc<P>) -> Router {
     let owned = Router::new()
         .route(&one, patch(update::<P>).delete(remove::<P>))
         .route(&format!("{one}/restore"), post(restore::<P>))
+        .route(&format!("{one}/trash"), delete(remove_for_good::<P>))
         .route_layer(owner);
     Router::new()
         .route(&format!("/v1/{name}/databases"), get(list::<P>))
@@ -161,7 +162,7 @@ async fn show<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>) -> Re
     let c = p.control();
     let d = c.catalog.find(&id)?.ok_or_else(|| crate::catalog::no_such(&id))?;
     let from = c.restorable_from_ms(&d).await.inspect_err(|e| tracing::warn!(id, error = %e, "reading how far back a database goes failed")).ok();
-    let v = with(view(&*p, &d), json!({ "restorable_from_ms": from, "branches": c.catalog.branches(&id)? }));
+    let v = with(view(&*p, &d), json!({ "restorable_from_ms": from, "branches": c.catalog.branches(&id)?, "shorter": c.shorter_soon(&d)? }));
     Ok(Json(with(v, p.detail(&d)?)))
 }
 
@@ -173,6 +174,12 @@ async fn remove<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>) -> 
     let c = p.control().clone();
     let d = whole(async move { c.delete(&id).await }).await?;
     Ok(Json(view(&*p, &d)))
+}
+
+async fn remove_for_good<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>) -> Result<StatusCode> {
+    let c = p.control().clone();
+    whole(async move { c.delete_for_good(&id).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn undelete<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>) -> Result<Json<Value>> {

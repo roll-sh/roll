@@ -4,8 +4,8 @@
 //!
 //! The request body is parsed once (by `search-es`); aggregation parsing walks that tree as a
 //! token stream (`START_OBJECT`, `FIELD_NAME`, `VALUE_STRING`, …). Locations are computed only
-//! when an error is built, by scanning the raw request body along the current path
-//! ([`locate`]); without a body, the value's compact JSON form stands in. Two locations exist,
+//! when an error or a warning is built, by scanning the raw request body along the current path
+//! ([`Way`]); without a body, the value's compact JSON form stands in. Two locations exist,
 //! as in Jackson: the token location (where the current token starts, used by Elasticsearch's
 //! own exceptions) and the current location (just past it, used by Jackson's errors).
 //!
@@ -13,7 +13,9 @@
 //! types, unknown-field suggestions, deprecated names (warnings) and the
 //! "failed to parse field" wrapping.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use crate::error::{AggError, Result, suggest};
 use crate::json::{Json, parse_java_double, parse_java_long};
@@ -23,6 +25,21 @@ use crate::json::{Json, parse_java_double, parse_java_long};
 pub enum Seg {
     Key(String),
     Index(usize),
+}
+
+/// One step of the way to the current token, with the number of its entry in the object or array.
+#[derive(Clone, Copy, Debug)]
+enum Step<'a> {
+    Key(&'a str, usize),
+    Index(usize),
+}
+
+impl Step<'_> {
+    fn number(self) -> usize {
+        match self {
+            Step::Key(_, n) | Step::Index(n) => n,
+        }
+    }
 }
 
 /// `XContentParser.Token`.
@@ -146,9 +163,13 @@ pub struct XParser<'a> {
     finished: bool,
     src: Option<&'a [u8]>,
     owned_src: OnceCell<Vec<u8>>,
+    /// The last place looked up in the body, for the next one to go on from.
+    way: RefCell<Way>,
     base: Vec<Seg>,
     /// Deprecation warnings raised while parsing.
     pub warnings: Vec<String>,
+    /// How many `include` / `exclude` patterns were read (an include with its exclude is one).
+    pub(crate) patterns: Arc<AtomicUsize>,
     /// Where a failed embedded parse stopped ([`pin_location`](Self::pin_location)).
     pinned: Option<(usize, usize)>,
 }
@@ -165,8 +186,10 @@ impl<'a> XParser<'a> {
             finished: false,
             src,
             owned_src: OnceCell::new(),
+            way: RefCell::default(),
             base,
             warnings: Vec::new(),
+            patterns: Arc::default(),
             pinned: None,
         }
     }
@@ -301,19 +324,35 @@ impl<'a> XParser<'a> {
 
     /// The path of the current token from the body's root.
     pub fn path(&self) -> Vec<Seg> {
-        let mut path = if self.src.is_some() { self.base.clone() } else { Vec::new() };
+        let owned = |s| match s {
+            Step::Key(k, _) => Seg::Key(k.to_string()),
+            Step::Index(i) => Seg::Index(i),
+        };
+        self.steps().into_iter().map(owned).collect()
+    }
+
+    fn steps(&self) -> Vec<Step<'_>> {
+        // The body has one way to the root: its names need no numbers.
+        let base = if self.src.is_some() { self.base.as_slice() } else { &[] };
+        let mut steps: Vec<Step<'_>> = base
+            .iter()
+            .map(|s| match s {
+                Seg::Key(k) => Step::Key(k, 0),
+                Seg::Index(i) => Step::Index(*i),
+            })
+            .collect();
         for f in &self.frames {
             match f {
                 Frame::Obj { map, cur: Some(i), .. } => {
                     if let Some((k, _)) = map.get(*i) {
-                        path.push(Seg::Key(k.clone()));
+                        steps.push(Step::Key(k, *i));
                     }
                 }
-                Frame::Arr { cur: Some(i), .. } => path.push(Seg::Index(*i)),
+                Frame::Arr { cur: Some(i), .. } => steps.push(Step::Index(*i)),
                 _ => {}
             }
         }
-        path
+        steps
     }
 
     /// Where the current token starts (`getTokenLocation()`).
@@ -321,27 +360,29 @@ impl<'a> XParser<'a> {
         if let Some(loc) = self.pinned {
             return loc;
         }
-        let path = self.path();
-        let src = self.source();
-        let loc = match self.tok {
-            Some(Token::FieldName) => locate(src, &path, Target::Name),
-            Some(Token::EndObject | Token::EndArray) => value_end(src, &path),
-            _ => locate(src, &path, Target::Value),
-        };
-        loc.unwrap_or((1, 1))
+        match self.tok {
+            Some(Token::FieldName) => self.place(Target::Name),
+            Some(Token::EndObject | Token::EndArray) => self.way.borrow_mut().value_end(self.source(), &self.steps()).unwrap_or((1, 1)),
+            _ => self.place(Target::Value),
+        }
+    }
+
+    /// Where the current field's name or value starts, whichever of its tokens is the current one.
+    pub(crate) fn place(&self, target: Target) -> (usize, usize) {
+        self.way.borrow_mut().locate(self.source(), &self.steps(), target).unwrap_or((1, 1))
     }
 
     /// Just past the current token (Jackson's `getCurrentLocation()`).
     pub fn current_location(&self) -> (usize, usize) {
-        let path = self.path();
-        let src = self.source();
+        let path = self.steps();
+        let (src, mut way) = (self.source(), self.way.borrow_mut());
         let loc = match self.tok {
-            Some(Token::FieldName) => locate(src, &path, Target::Name).map(|(l, c)| {
+            Some(Token::FieldName) => way.locate(src, &path, Target::Name).map(|(l, c)| {
                 let name = self.current_name().unwrap_or("");
                 (l, c + name.len() + 2)
             }),
-            Some(Token::StartObject | Token::StartArray) => locate(src, &path, Target::Value).map(|(l, c)| (l, c + 1)),
-            _ => value_end(src, &path).map(|(l, c)| (l, c + 1)),
+            Some(Token::StartObject | Token::StartArray) => way.locate(src, &path, Target::Value).map(|(l, c)| (l, c + 1)),
+            _ => way.value_end(src, &path).map(|(l, c)| (l, c + 1)),
         };
         loc.unwrap_or((1, 1))
     }
@@ -563,7 +604,6 @@ impl<'a> XParser<'a> {
             }
         }
         while let Some(name) = self.next_field_name() {
-            let name_loc = self.token_location();
             let idx = fields.iter().position(|f| f.name == name || f.deprecated.contains(&name));
             let token = self.next_token().unwrap_or(Token::EndObject);
             let Some(idx) = idx else {
@@ -573,7 +613,7 @@ impl<'a> XParser<'a> {
                     candidates.push(f.name);
                     candidates.extend(f.deprecated.iter().copied());
                 }
-                return Err(AggError::x_content(name_loc, format!("[{parser_name}] unknown field [{name}]{}", suggest(name, &candidates))));
+                return Err(AggError::x_content(self.place(Target::Name), format!("[{parser_name}] unknown field [{name}]{}", suggest(name, &candidates))));
             };
             let field = fields[idx];
             if field.deprecated.contains(&name) {
@@ -641,12 +681,11 @@ impl<'a> XParser<'a> {
             Ok(())
         }
         self.object(parser_name, fields, |p, i| {
-            let loc = p.token_location();
             if let Some(e) = on(p, Ctor::Field(i))? {
                 if built {
                     return Err(e);
                 }
-                queued.push((loc, fields[i].name, e));
+                queued.push((p.place(Target::Value), fields[i].name, e));
             }
             if !built && ctor_args.contains(&i) {
                 seen[i] = true;
@@ -770,7 +809,15 @@ struct Scanner<'a> {
     row_start: usize,
 }
 
-impl Scanner<'_> {
+impl<'a> Scanner<'a> {
+    fn to(&self, (pos, line, row_start): At) -> Scanner<'a> {
+        Scanner { s: self.s, pos, line, row_start }
+    }
+
+    fn at(&self) -> At {
+        (self.pos, self.line, self.row_start)
+    }
+
     fn loc(&self, at: usize) -> (usize, usize) {
         (self.line, at - self.row_start + 1)
     }
@@ -881,52 +928,91 @@ impl Scanner<'_> {
     }
 }
 
-/// Finds the location of a field name or value along `path`.
-pub fn locate(src: &[u8], path: &[Seg], target: Target) -> Option<(usize, usize)> {
-    let mut sc = Scanner { s: src, pos: 0, line: 1, row_start: 0 };
-    sc.ws();
-    for (depth, seg) in path.iter().enumerate() {
+/// Where a scan stands: its position, its line and where that begins.
+type At = (usize, usize, usize);
+
+/// The way to the last place looked up in a body: the number of the entry it takes in every
+/// object and array, and where that begins. A body is read from its start to its end, so the next
+/// look-up goes on from where its path leaves this way, and all of a body's take one scan together.
+#[derive(Default)]
+struct Way(Vec<(usize, At)>);
+
+impl Way {
+    /// The location of a field name or value along `path`.
+    fn locate(&mut self, src: &[u8], path: &[Step<'_>], target: Target) -> Option<(usize, usize)> {
+        let sc = self.find(src, path, target)?;
+        Some(sc.loc(sc.pos))
+    }
+
+    /// The location of the last byte of the value at `path`.
+    fn value_end(&mut self, src: &[u8], path: &[Step<'_>]) -> Option<(usize, usize)> {
+        let mut sc = self.find(src, path, Target::Value)?;
+        sc.skip()?;
+        Some(sc.loc(sc.pos.checked_sub(1)?))
+    }
+
+    /// A scanner at the place of `path`.
+    fn find<'a>(&mut self, src: &'a [u8], path: &[Step<'_>], target: Target) -> Option<Scanner<'a>> {
+        let start = Scanner { s: src, pos: 0, line: 1, row_start: 0 };
+        let same = self.0.iter().zip(path).take_while(|((n, _), step)| *n == step.number()).count();
+        // From the first entry that's another one, or the last there is of both.
+        let from = same.min(path.len().saturating_sub(1)).min(self.0.len().saturating_sub(1));
+        let entry = self.0.drain(from..).next();
+        if let Some((n, at)) = entry
+            && !path.is_empty()
+            && let Some(sc) = follow(start.to(at), Some(n), &path[from..], target, &mut self.0)
+        {
+            return Some(sc);
+        }
+        // It's before that: from the body's start.
+        self.0.clear();
+        follow(start, None, path, target, &mut self.0)
+    }
+}
+
+/// Goes along `path` from a value, or from an entry of its object or array (`passed`: how many
+/// elements are before it), and puts every entry it takes on `way`.
+fn follow<'a>(mut sc: Scanner<'a>, mut passed: Option<usize>, path: &[Step<'_>], target: Target, way: &mut Vec<(usize, At)>) -> Option<Scanner<'a>> {
+    for (depth, step) in path.iter().enumerate() {
         let last = depth + 1 == path.len();
-        match seg {
-            Seg::Key(k) => {
-                if sc.s.get(sc.pos) != Some(&b'{') {
-                    return None;
-                }
-                sc.pos += 1;
-                loop {
-                    sc.ws();
-                    if sc.s.get(sc.pos) == Some(&b'}') {
-                        return None;
-                    }
-                    let name_at = sc.pos;
-                    let name_loc = sc.loc(name_at);
-                    let name = sc.string()?;
-                    sc.ws();
-                    if sc.s.get(sc.pos) != Some(&b':') {
-                        return None;
-                    }
-                    sc.pos += 1;
-                    sc.ws();
-                    if name == *k {
-                        if last && target == Target::Name {
-                            return Some(name_loc);
-                        }
-                        break;
-                    }
-                    sc.skip()?;
-                    sc.ws();
-                    match sc.s.get(sc.pos)? {
-                        b',' => sc.pos += 1,
-                        _ => return None,
-                    }
-                }
+        let before = passed.take();
+        if before.is_none() {
+            sc.ws();
+            if sc.s.get(sc.pos) != Some(if matches!(step, Step::Key(..)) { &b'{' } else { &b'[' }) {
+                return None;
             }
-            Seg::Index(n) => {
-                if sc.s.get(sc.pos) != Some(&b'[') {
+            sc.pos += 1;
+        }
+        match step {
+            Step::Key(k, number) => loop {
+                sc.ws();
+                if sc.s.get(sc.pos) == Some(&b'}') {
+                    return None;
+                }
+                let name_at = sc.at();
+                let name = sc.string()?;
+                sc.ws();
+                if sc.s.get(sc.pos) != Some(&b':') {
                     return None;
                 }
                 sc.pos += 1;
-                for _ in 0..*n {
+                sc.ws();
+                if name == *k {
+                    way.push((*number, name_at));
+                    if last && target == Target::Name {
+                        return Some(sc.to(name_at));
+                    }
+                    break;
+                }
+                sc.skip()?;
+                sc.ws();
+                match sc.s.get(sc.pos)? {
+                    b',' => sc.pos += 1,
+                    _ => return None,
+                }
+            },
+            Step::Index(n) => {
+                for _ in 0..n.checked_sub(before.unwrap_or(0))? {
                     sc.skip()?;
                     sc.ws();
                     if sc.s.get(sc.pos) != Some(&b',') {
@@ -935,38 +1021,12 @@ pub fn locate(src: &[u8], path: &[Seg], target: Target) -> Option<(usize, usize)
                     sc.pos += 1;
                 }
                 sc.ws();
+                way.push((*n, sc.at()));
             }
         }
     }
     sc.ws();
-    Some(sc.loc(sc.pos))
-}
-
-/// Location of the last byte of the value at `path`.
-pub fn value_end(src: &[u8], path: &[Seg]) -> Option<(usize, usize)> {
-    let (line, col) = locate(src, path, Target::Value)?;
-    let mut sc = Scanner { s: src, pos: 0, line: 1, row_start: 0 };
-    let mut l = 1;
-    while l < line {
-        if sc.s.get(sc.pos)? == &b'\n' {
-            l += 1;
-            sc.row_start = sc.pos + 1;
-        }
-        sc.pos += 1;
-    }
-    sc.line = line;
-    sc.pos = sc.row_start + col - 1;
-    sc.skip()?;
-    let end = sc.pos.checked_sub(1)?;
-    let mut end_line = line;
-    let mut end_row = sc.row_start;
-    for (i, b) in src[sc.row_start..=end].iter().enumerate() {
-        if *b == b'\n' {
-            end_line += 1;
-            end_row = sc.row_start + i + 1;
-        }
-    }
-    Some((end_line, end - end_row + 1))
+    Some(sc)
 }
 
 #[cfg(test)]
@@ -982,6 +1042,54 @@ mod tests {
         let mut p = XParser::new(terms, Some(src.as_bytes()), base);
         let e = p.object("terms", &[Field::new("field", Tokens::STRING)], |_, _| Ok(())).unwrap_err();
         assert_eq!(e.reason, "[1:24] [terms] unknown field [fieldx] did you mean [field]?");
+    }
+
+    #[test]
+    fn places_are_looked_up_for_errors_and_warnings_only() {
+        let src = r#"[{"field":"k"},{"field":"k"},{"valueType":"long"},{"fieldx":"k"}]"#;
+        let body = Json::parse(src).unwrap();
+        let fields = [Field::new("field", Tokens::STRING), Field::with_deprecated("value_type", &["valueType"], Tokens::STRING)];
+        let mut p = XParser::new(&body, Some(src.as_bytes()), Vec::new());
+        p.next_token();
+        let mut next = || {
+            p.next_token();
+            let read = p.object("terms", &fields, |_, _| Ok(()));
+            (read.map_err(|e| e.reason), std::mem::take(&mut p.warnings), p.way.borrow().0.is_empty())
+        };
+        assert_eq!(next(), (Ok(()), vec![], true));
+        assert_eq!(next(), (Ok(()), vec![], true));
+        assert_eq!(next(), (Ok(()), vec!["[terms][1:43] Deprecated field [valueType] used, expected [value_type] instead".to_string()], false));
+        assert_eq!(next().0, Err("[1:52] [terms] unknown field [fieldx] did you mean [field]?".to_string()));
+    }
+
+    #[test]
+    fn a_look_up_goes_on_from_the_last_one() {
+        let (key, at) = (Step::Key, Step::Index);
+        let body = b"{\"a\": [1, {\"b\": 2,\n\"a\": [[], {\"b\":\n\"}\"}]}, 3],\n \"b\": {\"a\": {}, \"c\": [4, 5]}, \"c\": 6}";
+        let paths = [
+            vec![key("a", 0), at(0)],
+            vec![key("a", 0), at(1), key("b", 0)],
+            vec![key("a", 0), at(1), key("a", 1), at(1), key("b", 0)],
+            vec![key("a", 0), at(1)],
+            vec![key("a", 0), at(2)],
+            vec![key("b", 1), key("a", 0)],
+            vec![key("b", 1), key("c", 1), at(1)],
+            vec![key("c", 2)],
+        ];
+        // In the body's order and against it.
+        let mut way = Way::default();
+        for path in paths.iter().chain(paths.iter().rev()) {
+            for target in [Target::Name, Target::Value] {
+                assert_eq!(way.locate(body, path, target), Way::default().locate(body, path, target), "{path:?}");
+            }
+            assert_eq!(way.value_end(body, path), Way::default().value_end(body, path), "{path:?}");
+        }
+        assert_eq!(way.value_end(body, &paths[7]), Some((4, 36)));
+        // What's before the last one isn't read again.
+        way.locate(br#"{"a":[1,2,3]}"#, &[key("a", 0), at(1)], Target::Value).unwrap();
+        let (body, path) = (br#"{"a":[},2,3]}"#, [key("a", 0), at(2)]);
+        assert_eq!(way.locate(body, &path, Target::Value), Some((1, 11)));
+        assert_eq!(Way::default().locate(body, &path, Target::Value), None);
     }
 
     #[test]

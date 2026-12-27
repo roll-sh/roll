@@ -781,6 +781,7 @@ impl Aggregator for AutoAgg {
         }
         let all: Vec<u32> = per.iter().flatten().copied().collect();
         let mut aggs = self.subs.build(&all)?.into_iter();
+        self.subs.hold_empty(owning.len() + 1)?;
         let empty_aggs = self.subs.build_empty();
         let mut out = Vec::with_capacity(owning.len());
         for (i, ords) in per.into_iter().enumerate() {
@@ -811,6 +812,10 @@ impl Aggregator for AutoAgg {
             empty_aggs: self.subs.build_empty(),
             inner_interval: 1,
         }))
+    }
+
+    fn empty_bytes(&self) -> usize {
+        self.subs.empty_bytes().saturating_add(128)
     }
 
     fn needs_scores(&self) -> bool {
@@ -891,12 +896,14 @@ fn appropriate_rounding(min_key: i64, max_key: i64, rounding_idx: usize, roundin
         let rounding = &roundings[current].rounding;
         let mut key = min_key;
         let mut required: i64 = 0;
-        while key < max_key {
+        // One past the most decides it: counting on wouldn't change the answer.
+        let most = target * roundings[current].max_inner() as i64;
+        while key < max_key && required <= most {
             required += 1;
             key = rounding.next_rounding_value(key);
         }
         current += 1;
-        if !(required > target * roundings[current - 1].max_inner() as i64 && current < roundings.len()) {
+        if !(required > most && current < roundings.len()) {
             break;
         }
     }
@@ -927,6 +934,7 @@ impl AutoDateHistogram {
         let rounding = &self.roundings[idx].rounding;
         let list = merge_buckets(list, rounding, ctx)?;
         let empty = Aggs::reduce_lists(vec![self.empty_aggs.clone()], ctx)?;
+        let empty_bytes = crate::internal::EMPTY_BUCKET_BYTES + empty.ram_bytes();
         // Elasticsearch fills every gap before merging back down, so keys spanning millions of
         // years (a `missing` of Long.MAX_VALUE) exhaust its heap. Past what any merge could
         // bring back under the bucket limit, fail like the limit instead.
@@ -940,6 +948,7 @@ impl AutoDateHistogram {
                     if out.len() >= limit {
                         return Err(AggError::too_many_buckets(ctx.opts.max_buckets));
                     }
+                    ctx.hold(empty_bytes)?;
                     out.push(AutoBucket { key, doc_count: 0, aggs: empty.clone() });
                     let next = rounding.next_rounding_value(key);
                     if next <= key {
@@ -1068,7 +1077,7 @@ impl Internal for AutoDateHistogram {
         multi_bucket_property(self, name, path)
     }
     fn ram_bytes(&self) -> usize {
-        self.buckets.iter().map(|b| 48 + b.aggs.ram_bytes()).sum::<usize>() + 128
+        self.buckets.iter().map(|b| 48 + b.aggs.ram_bytes()).sum::<usize>() + self.empty_aggs.ram_bytes() + 128
     }
 }
 

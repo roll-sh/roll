@@ -644,9 +644,10 @@ pub trait LinkMakers: Send + Sync {
     async fn reaches(&self, maker: &Acting, service: &str, env: &str, saved: &str) -> bool;
     /// Whether `person` (`usr_…`) may deploy `service` in `env` now, as rolld's gate would decide
     /// their own deploy there: what a person deployed gets the environment's variables only at
-    /// their rights now (docs/members.md). Default: yes (no one to ask).
-    async fn deploys(&self, _person: &str, _service: &str, _env: &str) -> bool {
-        true
+    /// their rights now (docs/members.md). `Err`: it couldn't be decided now, which is no refusal.
+    /// Default: yes (no one to ask).
+    async fn deploys(&self, _person: &str, _service: &str, _env: &str) -> anyhow::Result<bool> {
+        Ok(true)
     }
 }
 
@@ -1227,10 +1228,11 @@ pub trait Resources: Send + Sync {
     /// The digest of the rules a branch of `kind` resource `ref` in workspace project `project`
     /// would be masked under now (roll previews' `Engine::mask_digest`). A branch counts as masked
     /// only while the digest it was masked under is this one (`Store::env_protected`). Read on
-    /// every check, so it's cheap (a settings read and a hash) and never fails loudly: None (roll
-    /// previews away, or not saying) means no branch of it counts as masked.
-    fn mask_digest(&self, _project: &str, _kind: LinkKind, _ref: &str) -> Option<String> {
-        None
+    /// every check, so it's cheap (a settings read and a hash). None (a node without roll
+    /// previews, or nothing masks it) means no branch of it counts as masked; `Err`, that it can't
+    /// be said now.
+    fn mask_digest(&self, _project: &str, _kind: LinkKind, _ref: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
     /// What ends a login of a data copy's own on a linked Postgres database
     /// (`crate::data_copy`), said before the login is made: the copy records it first, so a

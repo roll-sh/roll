@@ -2,7 +2,8 @@
 //! registry, database directories) go through here. They are plain `std::fs` calls; with the
 //! `powerloss` feature and `ROLL_POWERLOSS` set, each is also recorded with what its fsyncs
 //! made durable, so a test can cut the power (`powerloss::power_cut`) and keep only that.
-//! Release builds have no such feature: these compile to the calls themselves.
+//! Release builds have no such feature: these compile to the calls themselves, unless the durable
+//! state is kept in object storage (`remote`), which then hears of each and does the fsyncs' part.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Write};
@@ -11,10 +12,12 @@ use std::path::Path;
 
 #[cfg(feature = "powerloss")]
 use super::powerloss as pl;
+use super::remote;
 
 /// A file written through here.
 pub struct DFile {
     file: File,
+    remote: Option<remote::Kept>,
     #[cfg(test)]
     pub(super) fail_next_sync_data: std::sync::atomic::AtomicBool,
     #[cfg(feature = "powerloss")]
@@ -40,6 +43,7 @@ impl DFile {
         let file = open()?;
         Ok(DFile {
             file,
+            remote: remote::opened(path, truncate)?,
             #[cfg(feature = "powerloss")]
             id,
             #[cfg(test)]
@@ -52,6 +56,10 @@ impl DFile {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     pub(super) fn try_direct(&self) -> bool {
         use std::os::fd::AsRawFd;
+        // (Written past the page cache, what the other side reads back would come from the disk.)
+        if remote::on() {
+            return false;
+        }
         let fd = self.file.as_raw_fd();
         // SAFETY: the kernel fills the statx of this live descriptor. AT_EMPTY_PATH
         // selects the descriptor itself. No writes have started yet.
@@ -103,6 +111,9 @@ impl DFile {
         self.file.write_all_at(buf, off)?;
         #[cfg(feature = "powerloss")]
         pl::wrote(self.id, off, buf);
+        if let Some(r) = &self.remote {
+            r.wrote(off, buf.len());
+        }
         Ok(())
     }
 
@@ -120,6 +131,9 @@ impl DFile {
     }
 
     fn sync(&self, f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        if let Some(r) = &self.remote {
+            return r.sync();
+        }
         #[cfg(feature = "powerloss")]
         return pl::synced(self.id, f);
         #[cfg(not(feature = "powerloss"))]
@@ -135,6 +149,8 @@ impl Write for DFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         #[cfg(feature = "powerloss")]
         let off = io::Seek::stream_position(&mut self.file)?;
+        #[cfg(not(feature = "powerloss"))]
+        let off = if self.remote.is_some() { io::Seek::stream_position(&mut self.file)? } else { 0 };
         #[cfg(feature = "powerloss")]
         if let Some(n) = pl::room(self.id, off, buf.len(), || Ok(self.file.metadata()?.len()))? {
             self.file.write_all(&buf[..n])?;
@@ -144,6 +160,9 @@ impl Write for DFile {
         let n = self.file.write(buf)?;
         #[cfg(feature = "powerloss")]
         pl::wrote(self.id, off, &buf[..n]);
+        if let Some(r) = &self.remote {
+            r.wrote(off, n);
+        }
         Ok(n)
     }
 
@@ -153,15 +172,19 @@ impl Write for DFile {
 }
 
 /// Wrap a namespace change for the record (`powerloss`), or just make it.
-fn change<T>(_what: Change<'_>, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+fn change<T>(what: Change<'_>, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    if remote::on() {
+        let done = f()?;
+        remote::changed(&what)?;
+        return Ok(done);
+    }
     #[cfg(feature = "powerloss")]
-    return pl::change(_what, f);
+    return pl::change(what, f);
     #[cfg(not(feature = "powerloss"))]
     f()
 }
 
 /// A change to a directory's entries.
-#[allow(dead_code)]
 pub(super) enum Change<'a> {
     Rename(&'a Path, &'a Path),
     Remove(&'a Path),
@@ -170,6 +193,9 @@ pub(super) enum Change<'a> {
 
 /// fsync a file by its path.
 pub fn sync_path(path: &Path) -> io::Result<()> {
+    if let Some(r) = remote::sync_path(path) {
+        return r;
+    }
     let f = || File::open(path)?.sync_all();
     #[cfg(feature = "powerloss")]
     return pl::synced(pl::id_of(path), f);
@@ -179,6 +205,9 @@ pub fn sync_path(path: &Path) -> io::Result<()> {
 
 /// fsync a directory: its entries (files created, renamed or removed in it) are durable.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    if let Some(r) = remote::sync_dir(dir) {
+        return r;
+    }
     let f = || File::open(dir)?.sync_all();
     #[cfg(feature = "powerloss")]
     return pl::dir_synced(dir, f);

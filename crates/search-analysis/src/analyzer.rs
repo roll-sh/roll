@@ -211,6 +211,10 @@ fn with_pool<R>(
     r
 }
 
+/// The most tokens `_analyze` with `explain` lists over the tokenizer and every filter, a text
+/// counting as one more in each.
+const MAX_EXPLAINED: usize = 1_000_000;
+
 /// Accumulates positions and offsets across stages and values, as `_analyze` and the indexing
 /// chain do.
 #[derive(Clone, Copy)]
@@ -756,8 +760,10 @@ impl Analyzer {
                 // Stage 0 is the tokenizer, stage i + 1 the i-th filter.
                 let mut stages: Vec<(Vec<ExplainToken>, Cursor)> =
                     vec![(Vec::new(), Cursor::new()); nf + 1];
+                let mut explained = 0;
                 for text in texts {
                     for (stage, (list, cur)) in stages.iter_mut().enumerate() {
+                        let before = list.len();
                         let attrs = inner.attrs_upto(stage);
                         let mut err = None;
                         let end = chain.run(
@@ -778,6 +784,12 @@ impl Analyzer {
                         )?;
                         if let Some(e) = err {
                             return Err(e);
+                        }
+                        explained += 1 + list.len() - before;
+                        if explained > MAX_EXPLAINED {
+                            return Err(AnalysisError::illegal(format!(
+                                "explain lists at most [{MAX_EXPLAINED}] tokens over the analyzer's tokenizer and filters: explain less text or fewer filters"
+                            )));
                         }
                         cur.end(end, inner.explain_pos_gap, inner.offset_gap);
                     }
@@ -1143,6 +1155,62 @@ mod tests {
             .try_analyze_values(&["a", "b"], &mut |_| {})
             .unwrap_err();
         assert!(e.reason.ends_with("for field ''"), "{}", e.reason);
+    }
+}
+
+#[cfg(test)]
+mod how_many_filters {
+    use crate::{Analysis, AnalysisError, IndexOptions, MAX_FILTERS};
+    use serde_json::{Map, Value, json};
+
+    /// The terms of "Ab" by the analyzer `a` of a new index, or of one that exists.
+    fn terms(analysis: &Value, new: bool) -> Result<Vec<String>, AnalysisError> {
+        let opts = IndexOptions { new, ..IndexOptions::default() };
+        let built = Analysis::from_settings(analysis, &opts)?;
+        Ok(built.analyzer("a").unwrap().terms("Ab"))
+    }
+
+    fn analyzer(filters: Vec<&str>) -> Value {
+        json!({ "tokenizer": "standard", "filter": filters })
+    }
+
+    #[test]
+    fn a_new_index_has_a_most() {
+        let some = |n| json!({ "analyzer": { "a": analyzer(vec!["lowercase"; n]) } });
+        assert_eq!(terms(&some(MAX_FILTERS), true).unwrap(), ["ab"]);
+        let e = terms(&some(MAX_FILTERS + 1), true).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert!(e.reason.starts_with("Analyzer [a] has more than [1000] filters"), "{}", e.reason);
+        assert_eq!(terms(&some(MAX_FILTERS + 1), false).unwrap(), ["ab"]);
+    }
+
+    #[test]
+    fn filters_inside_others_count() {
+        let some = |n| {
+            json!({
+                "filter": { "m": { "type": "multiplexer", "filters": vec!["lowercase"; 9] } },
+                "analyzer": { "a": analyzer(vec!["m"; n]) }
+            })
+        };
+        assert_eq!(terms(&some(MAX_FILTERS / 10), true).unwrap(), ["Ab", "ab"]);
+        let e = terms(&some(MAX_FILTERS / 10 + 1), true).unwrap_err();
+        assert!(e.reason.starts_with("Analyzer [a] has more than [1000] filters"), "{}", e.reason);
+    }
+
+    #[test]
+    fn filters_go_so_deep_into_one_another() {
+        let some = |n: usize| {
+            let mut filters = Map::new();
+            for i in 1..=n {
+                let next = if i < n { format!("m{}", i + 1) } else { "lowercase".into() };
+                filters.insert(format!("m{i}"), json!({ "type": "multiplexer", "filters": [next] }));
+            }
+            json!({ "filter": filters, "analyzer": { "a": analyzer(vec!["m1"]) } })
+        };
+        assert_eq!(terms(&some(100), true).unwrap(), ["Ab", "ab"]);
+        let e = terms(&some(101), true).unwrap_err();
+        assert!(e.reason.starts_with("Token filter [m101] is inside [100] other"), "{}", e.reason);
+        assert_eq!(terms(&some(101), false).unwrap(), ["Ab", "ab"]);
     }
 }
 

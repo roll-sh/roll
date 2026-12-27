@@ -70,6 +70,9 @@ pub struct Subscription {
 pub struct DatabaseAttrs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<u32>,
+    /// Whose it was before `owner` was set: CREATE DATABASE's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_owner: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_template: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,6 +93,7 @@ impl DatabaseAttrs {
         }
         Some(DatabaseAttrs {
             owner: one(base.owner, mine.owner, theirs.owner)?,
+            first_owner: theirs.first_owner.or(mine.first_owner),
             is_template: one(base.is_template, mine.is_template, theirs.is_template)?,
             allow_connections: one(base.allow_connections, mine.allow_connections, theirs.allow_connections)?,
             conn_limit: one(base.conn_limit, mine.conn_limit, theirs.conn_limit)?,
@@ -214,6 +218,8 @@ impl SharedCatalog {
     /// transaction whose catalog moves on (`catmerge`): its commit then finds nothing new and asks nobody.
     /// (What is wrong in `theirs` already, from before a check was made, is nobody's error now.)
     pub fn merged(base: &SharedCatalog, mine: &SharedCatalog, theirs: &SharedCatalog) -> Result<SharedCatalog> {
+        let apart = Self::given_away(base, mine, theirs);
+        let (base, mine, theirs) = apart.as_ref().map_or((base, mine, theirs), |[b, m, t]| (b, m, t));
         let m = Self::merge(base, mine, theirs)
             .filter(|m| !m.dangling(theirs))
             .ok_or_else(|| Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"))?;
@@ -249,6 +255,40 @@ impl SharedCatalog {
             return taken("pg_subscription_subname_index", format!("(subdbid, subname)=({d}, {n})"));
         }
         Ok(m)
+    }
+
+    /// The owner of a database or a tablespace on each of three sides of a merge (`f`: its own there), None: not to be told.
+    pub fn owners_of(class: u32, oid: u32, sides: [(&BTreeMap<u32, DatabaseAttrs>, &BTreeMap<u32, Tablespace>); 3]) -> Option<[u32; 3]> {
+        let of = |f: &dyn Fn(&(&BTreeMap<u32, DatabaseAttrs>, &BTreeMap<u32, Tablespace>)) -> Option<u32>| Some([f(&sides[0])?, f(&sides[1])?, f(&sides[2])?]);
+        match class {
+            1262 => {
+                // (Not set on one side: as CREATE DATABASE left it, which only the side that set it knows.)
+                let first = sides.iter().find_map(|s| s.0.get(&oid)?.first_owner);
+                of(&|s| s.0.get(&oid).and_then(|d| d.owner).or(first))
+            }
+            1213 => of(&|s| s.1.get(&oid).map(|t| t.owner)),
+            _ => None,
+        }
+    }
+
+    /// `catmerge::given_away` of what is cluster-wide, which another database's transactions change too.
+    fn given_away(base: &SharedCatalog, mine: &SharedCatalog, theirs: &SharedCatalog) -> Option<[SharedCatalog; 3]> {
+        let mut sides: Option<[SharedCatalog; 3]> = None;
+        let all: BTreeSet<(u32, u32)> = [base, mine, theirs].iter().flat_map(|s| s.acls.iter().map(|a| (a.class, a.oid))).collect();
+        for (class, oid) in all {
+            let Some(owners) = Self::owners_of(class, oid, [base, mine, theirs].map(|s| (&s.databases, &s.tablespaces))) else { continue };
+            let [b, m, t] = owners;
+            if b == m && b == t {
+                continue;
+            }
+            let to = if m != b { m } else { t };
+            for (side, from) in sides.get_or_insert_with(|| [base.clone(), mine.clone(), theirs.clone()]).iter_mut().zip(owners) {
+                for a in side.acls.iter_mut().filter(|a| a.class == class && a.oid == oid) {
+                    a.acl = super::acl::new_owner_acl(&a.acl, from, to);
+                }
+            }
+        }
+        sides
     }
 
     /// Whether something is left to a role that isn't there, an owner's or a grantee's: the other side

@@ -289,6 +289,7 @@ impl Search<'_, '_, '_> {
                         inh: inh.clone(),
                         alias: None,
                         pw: None,
+                        tree: None,
                     },
                 };
                 Some(match proj {
@@ -1347,6 +1348,7 @@ impl Planner<'_, '_> {
                     inh: side.inh.clone(),
                     alias: None,
                     pw: None,
+                    tree: None,
                 }
             }
         };
@@ -1430,6 +1432,7 @@ impl Planner<'_, '_> {
                 inh: None,
                 alias: None,
                 pw: Some(id),
+                tree: None,
             }
         };
         true

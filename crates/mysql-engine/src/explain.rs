@@ -6,9 +6,12 @@ use crate::catalog::IndexKind;
 use crate::plan::{Access, Join, Node, Op, Query, Scan};
 use crate::session::Session;
 use crate::statement::{int_column, text_column};
+use crate::walk::deeper;
 use mysql_parser::ast::{self, ExplainFormat, ExplainWhat, StatementKind};
 use mysql_types::{Error, Result, Row, Value};
+use std::collections::HashSet;
 use std::fmt::Write;
+use std::sync::Arc;
 
 impl Session {
     pub(crate) async fn explain(&mut self, e: &ast::Explain, params: &[(Value, mysql_types::Type)], more: bool, sink: &mut dyn Sink) -> Result<()> {
@@ -32,7 +35,7 @@ impl Session {
             }
             Some(ExplainFormat::Json) => Err(Error::unsupported("EXPLAIN FORMAT=JSON")),
             Some(ExplainFormat::Traditional) | None => {
-                let mut t = Lines { rows: vec![], next_id: 1, partitions: Value::Null };
+                let mut t = Lines { rows: vec![], next_id: 1, partitions: Value::Null, shown: Default::default() };
                 match &plan {
                     Some(q) => t.query(q, kind),
                     // An INSERT of values reads nothing.
@@ -80,10 +83,14 @@ struct Lines {
     next_id: u64,
     /// Of the table whose line comes next.
     partitions: Value,
+    /// A subquery that is a join by now is in the plan at both places: it is read at the first, and shown there. (Where
+    /// they are in memory; the plan stays.)
+    shown: HashSet<usize>,
 }
 
 impl Lines {
     /// `key`: possible_keys, key, key_len, ref.
+    #[allow(clippy::too_many_arguments, reason = "a line's columns")]
     fn push(&mut self, id: u64, kind: &str, table: Value, access: &str, key: Vec<Value>, rows: Option<f64>, extra: String) {
         let mut row = vec![Value::UInt(id), Value::str(kind), table, std::mem::replace(&mut self.partitions, Value::Null), if access.is_empty() { Value::Null } else { Value::str(access) }];
         row.extend(key);
@@ -98,13 +105,17 @@ impl Lines {
         self.next_id += 1;
         let kind = if kind == "SIMPLE" && !q.subqueries.is_empty() { "PRIMARY" } else { kind };
         self.node(&q.root, id, kind, vec![]);
-        for s in q.subqueries.iter() {
+        for s in q.subqueries.iter().filter(|s| !self.shown.contains(&(Arc::as_ptr(&s.query) as usize))).collect::<Vec<_>>() {
             self.query(&s.query, if s.once { "SUBQUERY" } else { "DEPENDENT SUBQUERY" });
         }
     }
 
     /// What stands over a table is said beside the first one read.
-    fn node(&mut self, n: &Node, id: u64, kind: &str, mut notes: Vec<&'static str>) {
+    fn node(&mut self, n: &Node, id: u64, kind: &str, notes: Vec<&'static str>) {
+        deeper(|| self.node_here(n, id, kind, notes))
+    }
+
+    fn node_here(&mut self, n: &Node, id: u64, kind: &str, mut notes: Vec<&'static str>) {
         match &n.op {
             Op::One => self.push(id, kind, Value::Null, "", vec![Value::Null; 4], None, "No tables used".into()),
             Op::Nothing => self.push(id, kind, Value::Null, "", vec![Value::Null; 4], None, "Impossible WHERE".into()),
@@ -113,6 +124,7 @@ impl Lines {
             Op::Derived { query, .. } => {
                 let of = self.next_id;
                 self.push(id, kind, Value::str(&format!("<derived{of}>")), "ALL", vec![Value::Null; 4], Some(n.rows), notes.join("; "));
+                self.shown.insert(Arc::as_ptr(query) as usize);
                 self.query(query, "DERIVED");
             }
             Op::Filter { input, .. } => {
@@ -219,6 +231,10 @@ impl Lines {
 
 /// `-> Filter: …  (cost=1.5 rows=3)`, a line for each step.
 fn tree(n: &Node, depth: usize, out: &mut String) {
+    deeper(|| tree_here(n, depth, out))
+}
+
+fn tree_here(n: &Node, depth: usize, out: &mut String) {
     let what = match &n.op {
         Op::One => "Rows fetched before execution".to_string(),
         Op::Nothing => "Zero rows (Impossible WHERE)".into(),
@@ -268,7 +284,5 @@ fn join(k: Join) -> &'static str {
     match k {
         Join::Inner => "inner",
         Join::Left => "left",
-        Join::Semi => "semi",
-        Join::Anti => "anti",
     }
 }

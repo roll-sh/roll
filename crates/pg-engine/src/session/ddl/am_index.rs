@@ -13,6 +13,8 @@ impl Ddl<'_, '_> {
     /// A dropped index or the entries of a built-in method. The latter's
     /// replacement entries commit in this transaction, alongside the deletion.
     pub(super) fn delete_index_storage(&self, t: &Table, ix: &Index) -> Result<()> {
+        // (index_drop's and reindex_index's TransferPredicateLocksToHeapRelation.)
+        self.ctx.sess.db.ssi.whole_table(t.oid, &[ix.oid]);
         if ix.id != 0 {
             let start = index_prefix(t.oid, ix.id);
             self.ctx.txn.borrow_mut().delete_range(start.clone(), prefix_end(&start))?;
@@ -24,10 +26,12 @@ impl Ddl<'_, '_> {
     /// The invalid indexes of `t` (a failed CREATE INDEX CONCURRENTLY's) once the table has new
     /// files: reindex_relation builds them with the others, so they are valid, or fail as they
     /// did. A unique one stays as it is unless `check` (REINDEX_REL_CHECK_CONSTRAINTS: an ALTER
-    /// and a REFRESH check constraints; VACUUM FULL, CLUSTER and TRUNCATE don't).
+    /// and a REFRESH check constraints; VACUUM FULL, CLUSTER and TRUNCATE don't). One that is being
+    /// dropped (`Index::dead`) isn't in RelationGetIndexList: only REINDEX INDEX builds it, and an ALTER of
+    /// its own column's type, which makes it anew (`type_built`).
     pub(super) fn rebuild_invalid_indexes(&mut self, t: &Table, check: bool) -> Result<()> {
         for &i in t.indexes.iter().chain(&t.pkey_index) {
-            if self.cat.index(i).is_some_and(|x| check || !x.unique) {
+            if self.cat.index(i).is_some_and(|x| !x.dead && (check || !x.unique)) {
                 self.rebuild_if_invalid(t, i)?;
             }
         }

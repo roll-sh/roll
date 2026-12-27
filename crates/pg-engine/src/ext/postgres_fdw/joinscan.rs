@@ -444,7 +444,7 @@ impl Node for JoinNode {
             }
             let mut ok = true;
             for c in &self.local {
-                if !matches!(crate::sql::expr::eval(c, &row, ctx)?, Value::Bool(true)) {
+                if !crate::sql::expr::eval_bool(c, &row, ctx)? {
                     ok = false;
                     break;
                 }

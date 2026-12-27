@@ -37,6 +37,7 @@ mod writes;
 
 pub use api::*;
 pub use cache::CacheStats;
+pub use room::Grow;
 pub use db::{Counter, Db, Store, StoreStats};
 pub use tx::{Cursor, InUse, LockCursor, Tx};
 

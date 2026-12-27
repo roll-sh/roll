@@ -271,8 +271,37 @@ async fn commands_reach_public_addresses_only() {
     }
 }
 
+/// Polls `f` until it has waited more than `n` times, then drops it, as the request of a client
+/// that hung up is. Its answer, if it ended before that.
+async fn cut_off<F: Future>(f: F, n: usize) -> Option<F::Output> {
+    let mut f = std::pin::pin!(f);
+    let mut left = n;
+    std::future::poll_fn(|cx| match f.as_mut().poll(cx) {
+        std::task::Poll::Ready(r) => std::task::Poll::Ready(Some(r)),
+        std::task::Poll::Pending if left == 0 => std::task::Poll::Ready(None),
+        std::task::Poll::Pending => {
+            left -= 1;
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// The manifests in storage of databases that aren't there: each keeps data nobody can reach.
+async fn unowned(c: &Control) -> Vec<String> {
+    let mut left = Vec::new();
+    for (key, _) in c.objects().list("redis/db/").await.unwrap() {
+        let id = key["redis/db/".len()..].split(['/', '.']).next().unwrap();
+        if key.ends_with("/manifest.json") && c.get(id).is_err() {
+            left.push(key);
+        }
+    }
+    left
+}
+
 /// A delete whose client hangs up, wherever it was: the database is gone, or serves with all it had
-/// and can be deleted again, and the server's other database keeps everything.
+/// and can be deleted again, and the server's other database keeps everything. What's gone leaves
+/// nothing in storage.
 #[tokio::test]
 async fn a_delete_cut_off_anywhere_loses_nothing() {
     use redis_server::persist::{Until, restore_at};
@@ -287,19 +316,7 @@ async fn a_delete_cut_off_anywhere_loses_nothing() {
         for c in [&mut ca, &mut cb] {
             assert_eq!(c.cmd(["SET", "before", "1"]).await.unwrap(), Reply::Ok);
         }
-        let ended = {
-            let mut delete = std::pin::pin!(e.control.delete(a_id));
-            let mut left = n;
-            std::future::poll_fn(|cx| match delete.as_mut().poll(cx) {
-                std::task::Poll::Ready(r) => std::task::Poll::Ready(Some(r)),
-                std::task::Poll::Pending if left == 0 => std::task::Poll::Ready(None),
-                std::task::Poll::Pending => {
-                    left -= 1;
-                    std::task::Poll::Pending
-                }
-            })
-            .await
-        };
+        let ended = cut_off(e.control.delete(a_id), n).await;
         // What was on its way to storage arrives.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(cb.cmd(["SET", "after", "1"]).await.unwrap(), Reply::Ok);
@@ -315,21 +332,92 @@ async fn a_delete_cut_off_anywhere_loses_nothing() {
                 }
             }
         }
-        if let Some(r) = ended {
-            r.unwrap();
-            assert!(e.control.get(a_id).is_err());
-            break;
-        }
         if e.control.get(a_id).is_ok() {
             let read = async { e.connect(&token(&a)).await.cmd(["GET", "before"]).await.unwrap() };
             match tokio::time::timeout(Duration::from_secs(3), read).await {
                 Ok(v) if v == Reply::bulk(b"1") => {}
                 got => wrong.push(format!("cut at wait {n}: a client of the database gets {got:?}")),
             }
-            if tokio::time::timeout(Duration::from_secs(10), e.control.delete(a_id)).await.is_err() {
-                wrong.push(format!("cut at wait {n}: it can't be deleted any more"));
+            match tokio::time::timeout(Duration::from_secs(10), e.control.delete(a_id)).await {
+                Ok(Ok(())) => {}
+                got => wrong.push(format!("cut at wait {n}: it can't be deleted any more: {got:?}")),
             }
+        }
+        e.control.clear_gone().await.unwrap();
+        let left = unowned(&e.control).await;
+        if !left.is_empty() {
+            wrong.push(format!("cut at wait {n}: left in storage: {left:?}"));
+        }
+        if let Some(r) = ended {
+            r.unwrap();
+            assert!(e.control.get(a_id).is_err());
+            break;
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A branch whose client hangs up, wherever it was, is there with its parent's data or leaves
+/// nothing in storage; nor does one whose name another took meanwhile.
+#[tokio::test]
+async fn a_branch_that_never_came_to_be_leaves_nothing() {
+    for n in 0.. {
+        let e = env().await;
+        let a = e.post("/v1/redis/databases", json!({"name": "a"})).await;
+        assert_eq!(e.connect(&token(&a)).await.cmd(["SET", "k", "v"]).await.unwrap(), Reply::Ok);
+        let a_id = a["id"].as_str().unwrap();
+        let ended = cut_off(e.control.branch(a_id, "copy", None), n).await;
+        // What was on its way to storage arrives.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Later than a branch may take.
+        e.control.store.sql().execute("UPDATE redis_unlisted SET at = 0", ()).unwrap();
+        e.control.clear_gone().await.unwrap();
+        assert_eq!(unowned(&e.control).await, Vec::<String>::new(), "cut at wait {n}");
+        let there = e.control.get("copy").is_ok();
+        for name in ["a", "copy"].into_iter().take(1 + there as usize) {
+            let r = e.post(&format!("/v1/redis/databases/{name}/command"), json!({"command": ["GET", "k"]})).await;
+            assert_eq!(r, json!({"result": "v"}), "cut at wait {n}: {name}");
+        }
+        if let Some(r) = ended {
+            r.unwrap();
+            assert!(there);
+            let (one, other) = tokio::join!(e.control.branch(a_id, "same", None), e.control.branch(a_id, "same", None));
+            assert!(one.is_ok() != other.is_ok(), "{one:?} {other:?}");
+            assert_eq!(unowned(&e.control).await, Vec::<String>::new());
+            break;
+        }
+    }
+}
+
+/// A server that stops right after it took a database off the list: the next one takes its data
+/// from storage, and leaves what a branch of it still needs.
+#[tokio::test]
+async fn a_delete_goes_on_after_a_restart() {
+    use redis_server::persist::{Until, collect_garbage, restore_at};
+    let e = env().await;
+    let a = e.post("/v1/redis/databases", json!({"name": "a"})).await;
+    let a_id = a["id"].as_str().unwrap();
+    assert_eq!(e.connect(&token(&a)).await.cmd(["SET", "k", "v"]).await.unwrap(), Reply::Ok);
+    let copy = e.control.branch(a_id, "copy", None).await.unwrap();
+    e.control.node.evict(a_id).await.unwrap();
+    let (cfg, objects) = (e.control.cfg.clone(), e.control.objects().clone());
+    e.control.store.delete_db(a_id, 1).unwrap();
+    assert_eq!(unowned(&e.control).await.len(), 1);
+
+    let next = Control::new(cfg, objects.clone()).await.unwrap();
+    let cleared = async {
+        while !unowned(&next).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), cleared).await.expect("what it had in storage goes");
+    // Nothing was left when it looked again: the work is done.
+    next.clear_gone().await.unwrap();
+    assert_eq!(next.store.going(2).unwrap(), []);
+    for _ in 0..2 {
+        collect_garbage(&objects, Duration::ZERO, |_| None).await.unwrap();
+    }
+    let back = redis_server::Database::new(&copy.id, Default::default(), 1);
+    restore_at(&objects, &copy.id, &back, Until::LATEST, next.shipper.codec().as_deref()).await.unwrap();
+    assert_eq!(back.engine(0).call(&mut redis_engine::Client::new(1), &["GET".into(), "k".into()]).unwrap_reply(), Reply::bulk(b"v"));
 }

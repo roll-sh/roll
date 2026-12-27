@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { auditDays, namedId, sponsorOf, describeAlert, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, gateProgress, rememberable, rememberChoices, rememberCovers, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, tokenSearch, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetRules, rulesMissing, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, type Rule, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
+import { auditDays, namedId, sponsorOf, describeAlert, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, gateProgress, rememberable, rememberChoices, rememberCovers, proposedRule, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, tokenSearch, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetRules, rulesMissing, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, type Rule, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
+import { approvableTogether } from "./access-about";
 
 const presets: Preset[] = [
   { id: "read-only", name: "Read only", description: "", rules: [{ product: "*", resources: "*", actions: { read: "allow" } }] },

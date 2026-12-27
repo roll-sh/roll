@@ -327,6 +327,24 @@ async fn edit_sends_only_what_changed_and_keeps_a_sensitive_key_it_never_showed(
     assert_eq!(got.trim(), "debug");
 }
 
+/// `get` and `share` fail on a key that doesn't resolve, saying which and why on stderr with
+/// nothing on stdout, so `X=$(roll secrets get …)` never goes on with an empty text. One saved
+/// empty prints empty, and `--raw` prints what's stored.
+#[tokio::test]
+async fn get_fails_on_a_key_that_does_not_resolve_and_prints_an_empty_one() {
+    let Server { api, .. } = start().await;
+    let at = ["secrets", "-p", "shop", "-e", "staging"];
+    ok(&api, &[], &[&at[..], &["set", "BROKEN=x${GONE}", "EMPTY="]].concat(), None).await;
+    let json = ["--json", "secrets", "-p", "shop", "-e", "staging", "get", "BROKEN"];
+    for args in [[&at[..], &["get", "BROKEN"]].concat(), json.to_vec(), [&at[..], &["share", "BROKEN"]].concat()] {
+        let out = roll(&api, &[], &args, None).await;
+        assert!(out.code != Some(0) && out.stdout.is_empty(), "{args:?}: {:?} {:?}", out.code, out.stdout);
+        assert!(out.stderr.contains("BROKEN") && out.stderr.contains("GONE"), "{args:?}: {}", out.stderr);
+    }
+    assert_eq!(ok(&api, &[], &[&at[..], &["get", "EMPTY"]].concat(), None).await, "\n");
+    assert_eq!(ok(&api, &[], &[&at[..], &["get", "BROKEN", "--raw"]].concat(), None).await, "x${GONE}\n");
+}
+
 #[tokio::test]
 async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_references() {
     let Server { api, projects, _dir: dir, .. } = start().await;
@@ -366,6 +384,16 @@ async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_referen
     let kept = ok(&api, &[], &[&export[..], &["--allow", "NODE_OPTIONS"]].concat(), None).await;
     assert!(kept.contains("export NODE_OPTIONS='--require=/tmp/fake-evil.js'\n"), "{kept}");
     ok(&api, &[], &[&at[..], &["rm", "NODE_OPTIONS"]].concat(), None).await;
+    // A key that doesn't resolve is a comment with why, never `KEY=`, and named on stderr; one
+    // saved empty is exported empty.
+    ok(&api, &[], &[&at[..], &["set", "BROKEN=x${GONE}", "EMPTY="]].concat(), None).await;
+    for (format, empty) in [("dotenv", "EMPTY=''\n"), ("shell", "export EMPTY=''\n"), ("yaml", "EMPTY: \"\"\n"), ("json", "\"EMPTY\": \"\"")] {
+        let e = roll(&api, &[], &["secrets", "-p", "shop", "-e", "production", "export", "--format", format], None).await;
+        assert!(e.code == Some(0) && e.stdout.contains(empty) && !e.stdout.contains("x${GONE}") && e.stderr.contains("BROKEN"), "{format}: {}{}", e.stdout, e.stderr);
+        assert_eq!(e.stdout.contains("BROKEN"), format != "json", "{format}: {}", e.stdout);
+        assert!(!e.stdout.contains("BROKEN=") && !e.stdout.contains("BROKEN:") && (format == "json" || e.stdout.contains("\n# BROKEN left out: ")), "{format}: {}", e.stdout);
+    }
+    ok(&api, &[], &[&at[..], &["rm", "BROKEN", "EMPTY"]].concat(), None).await;
     // A shell sourcing either export (`set -a; . ./.env`) gets a value back as written and runs
     // nothing in it.
     let sourcing = tempfile::tempdir().unwrap();

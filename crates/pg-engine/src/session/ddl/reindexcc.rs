@@ -196,6 +196,8 @@ impl Ddl<'_, '_> {
         wait(self, LockMode::AccessExclusive)?;
         for &(old, _) in &pairs {
             if let Some(o) = self.cat.indexes.get(&old).map(|x| (**x).clone()) {
+                // (As DROP INDEX CONCURRENTLY: `drop_index_phases`.)
+                self.ctx.sess.db.ssi.whole_table(table, &[old]);
                 self.cat.put_index(Index { not_ready: true, dead: true, ..o });
             }
         }

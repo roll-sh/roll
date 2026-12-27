@@ -1349,19 +1349,26 @@ impl Gist {
         }
     }
 
-    /// The leaf page an insertion of `key` goes to (gistdoinsert's descent, gistchoose at
-    /// each level): what its SSI check names.
-    pub fn leaf_for(&self, key: Option<Key>) -> u32 {
+    /// The pages an insertion of `key` changes (gistdoinsert's descent, gistchoose at each
+    /// level), as its SSI checks name them (gistinserttuples): the leaf it goes to, and each page
+    /// above whose downlink on the way has to grow. A search for a place outside every key reads
+    /// those alone.
+    pub fn pages_for(&self, key: Option<Key>) -> Vec<u32> {
         let t = Tup::of(key);
         let mut blk = 0u32;
+        let mut changed = Vec::new();
         while let Some(page) = self.pages.get(blk as usize) {
             if page.leaf || page.tups.is_empty() {
                 break;
             }
-            let off = self.choose(blk, &t);
-            blk = page.tups[off].child;
+            let down = &page.tups[self.choose(blk, &t)];
+            if adjusted(down.key, t.key).is_some() {
+                changed.push(blk);
+            }
+            blk = down.child;
         }
-        blk
+        changed.push(blk);
+        changed
     }
 
     /// A key's box (a point_ops entry).

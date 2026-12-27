@@ -10,7 +10,7 @@ use super::turns::{self, Placed, Turns};
 use crate::api::Killer;
 use budget::{Full, Hold};
 use mysql_types::Result;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -27,6 +27,11 @@ pub struct Place {
     kept: Mutex<Option<Kept>>,
     /// What it holds, in all of its budgets.
     has: AtomicUsize,
+    /// What the store holds for its changes and locks. (It gives that back itself, when they go.)
+    drawn: AtomicUsize,
+    /// A statement is in it.
+    taken: AtomicBool,
+    all: OnceLock<All>,
     /// What it would have held when there was no room; 0 as long as there was.
     wanted: AtomicUsize,
     /// It can begin again.
@@ -57,7 +62,9 @@ impl Drop for Kept {
 
 impl Place {
     /// A statement begins, or begins again.
-    pub fn begin(&self, brief: bool) {
+    pub fn begin(&self, brief: bool, all: &All) {
+        self.all.get_or_init(|| all.clone());
+        self.taken.store(true, Relaxed);
         self.wanted.store(0, Relaxed);
         self.again.store(true, Relaxed);
         self.brief.store(brief, Relaxed);
@@ -73,13 +80,20 @@ impl Place {
     pub fn end(&self) {
         self.no_way_back();
         *self.kept.lock().unwrap() = None;
+        let drawn = self.drawn.swap(0, Relaxed);
+        count(self.all.get(), |a| a.fetch_sub(drawn, Relaxed));
         self.rest();
     }
 
     /// The statement is over.
     pub fn over(&self) {
+        self.taken.store(false, Relaxed);
         self.end();
         self.long.store(false, Relaxed);
+    }
+
+    pub fn is_taken(&self) -> bool {
+        self.taken.load(Relaxed)
     }
 
     pub fn long(&self) {
@@ -152,11 +166,23 @@ impl Place {
 
     /// `n` more in `hold`: of what is kept, and then of what everybody has.
     pub fn grow(&self, hold: &mut Hold, n: usize, all: Option<&All>) -> std::result::Result<(), Full> {
+        self.take(hold, n, all).inspect(|()| _ = self.has.fetch_add(n, Relaxed))
+    }
+
+    /// The same for the store, which keeps the statement's changes and locks.
+    pub fn draw(&self, hold: &mut Hold, n: usize) -> std::result::Result<(), Full> {
+        if !self.taken.load(Relaxed) {
+            return hold.grow(n);
+        }
+        self.take(hold, n, self.all.get()).inspect(|()| _ = self.drawn.fetch_add(n, Relaxed))
+    }
+
+    fn take(&self, hold: &mut Hold, n: usize, all: Option<&All>) -> std::result::Result<(), Full> {
         let mut kept = self.kept.lock().unwrap();
-        let has = self.has.load(Relaxed);
+        let wanted = self.has.load(Relaxed) + self.drawn.load(Relaxed) + n;
         // Nobody passes those who wait, or they would wait for ever.
-        if kept.is_none() && self.can_begin_again() && hold.goes_past(has + n) {
-            self.wanted.store(has + n, Relaxed);
+        if kept.is_none() && self.can_begin_again() && hold.goes_past(wanted) {
+            self.wanted.store(wanted, Relaxed);
             return Err(Full::Database);
         }
         let part = kept.as_mut().map(|k| k.hold.split(n));
@@ -169,13 +195,12 @@ impl Place {
             if let (Some(k), Some(part)) = (&mut *kept, part) {
                 k.hold.join(part);
             }
-            self.wanted.store(has + n, Relaxed);
+            self.wanted.store(wanted, Relaxed);
             return Err(full);
         }
         if let Some(part) = part {
             hold.join(part);
         }
-        self.has.fetch_add(n, Relaxed);
         self.wanted.store(0, Relaxed);
         Ok(())
     }

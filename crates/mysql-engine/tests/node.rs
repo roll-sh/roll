@@ -49,6 +49,7 @@ struct Node {
     engine: Arc<Engine>,
     room: Arc<Of>,
     _dir: tempfile::TempDir,
+    _turn: Turn,
 }
 
 /// Forgets what it is sent.
@@ -71,8 +72,24 @@ impl Sink for Nobody {
     }
 }
 
+/// What a statement takes is measured over the whole process: by a test that runs alone. The others go beside one another.
+static TESTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+enum Turn {
+    Alone(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'static, ()>),
+    Beside(#[allow(dead_code)] tokio::sync::RwLockReadGuard<'static, ()>),
+}
+
 impl Node {
     async fn start() -> Node {
+        Node::with(Turn::Beside(TESTS.read().await)).await
+    }
+
+    async fn alone() -> Node {
+        Node::with(Turn::Alone(TESTS.write().await)).await
+    }
+
+    async fn with(turn: Turn) -> Node {
         let dir = tempfile::tempdir().unwrap();
         let spill = dir.path().join("spill");
         std::fs::create_dir(&spill).unwrap();
@@ -84,7 +101,7 @@ impl Node {
         let share = 96 << 20;
         let room = Arc::new(Of(Budget::new(Share { node: 237 << 20, owner: share, database: share })));
         let engine = Engine::open(Options { store, tenant: "mysql/a".into(), work, directory: None, sleepers: None, room: Some(room.clone()) }).await.unwrap();
-        let n = Node { engine, room, _dir: dir };
+        let n = Node { engine, room, _dir: dir, _turn: turn };
         let mut s = n.session(None).await;
         run(&mut s, "CREATE DATABASE test").await;
         n
@@ -141,7 +158,7 @@ const MOST: isize = 250;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_greatest_of_each_group() {
-    let n = Node::start().await;
+    let n = Node::alone().await;
     let mut s = n.session(Some("test")).await;
     println!("{}", run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, b LONGTEXT)").await);
     println!("{}", run(&mut s, &format!("SET cte_max_recursion_depth = 100000; INSERT INTO t {} SELECT n, REPEAT(CHAR(65 + n % 26), 1000000) FROM q", numbers(400))).await);
@@ -156,7 +173,7 @@ async fn the_greatest_of_each_group() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn arrays_over_a_window() {
-    let n = Node::start().await;
+    let n = Node::alone().await;
     let (most, ..) = peak(&n, &format!("SET cte_max_recursion_depth = 100000; {} SELECT JSON_LENGTH(a) FROM (SELECT JSON_ARRAYAGG(n) OVER (ORDER BY n) AS a FROM q) x", numbers(6000))).await;
     assert!(most < MOST, "6,000 rows take {most} MB");
 }
@@ -188,9 +205,11 @@ async fn silence(node: &Node, sql: &str) -> (Duration, Duration, String) {
     (took, longest, said)
 }
 
-/// On one thread, as each statement has one of the node's two.
+/// On one thread, as each statement has one of the node's two. (A debug build is ten times as slow at what is
+/// one piece: there it only shows that a statement gives way at all.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_statement_gives_way_to_others() {
+    let (most, rows) = if cfg!(debug_assertions) { (Duration::from_secs(5), 5000) } else { (Duration::from_millis(500), 20_000) };
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;
     run(&mut s, &format!("CREATE TABLE t (id INT PRIMARY KEY, k INT); SET cte_max_recursion_depth = 100000; INSERT INTO t {} SELECT n, n FROM q", numbers(2000))).await;
@@ -202,11 +221,11 @@ async fn a_statement_gives_way_to_others() {
         format!("SELECT COALESCE({})", subqueries.join(", ")),
         "SELECT COUNT(*) FROM t a, t b".to_string(),
         "SET max_execution_time = 100; SELECT COUNT(*) FROM t a, t b WHERE a.k + b.k = 7".to_string(),
-        format!("SET cte_max_recursion_depth = 100000; {} SELECT COUNT(*), MAX(s) FROM (SELECT SUM(n) OVER (ORDER BY n ROWS BETWEEN 10000 PRECEDING AND CURRENT ROW) AS s FROM q) x", numbers(20000)),
+        format!("SET cte_max_recursion_depth = 100000; {} SELECT COUNT(*), MAX(s) FROM (SELECT SUM(n) OVER (ORDER BY n ROWS BETWEEN 10000 PRECEDING AND CURRENT ROW) AS s FROM q) x", numbers(rows)),
     ] {
         worst = worst.max(silence(&n, &q).await.1);
     }
-    assert!(worst < Duration::from_millis(500), "nothing else runs on its thread for {worst:?}; rolld has as many as processors, two on the fleet's nodes");
+    assert!(worst < most, "nothing else runs on its thread for {worst:?}; rolld has as many as processors, two on the fleet's nodes");
 }
 
 /// As on the fleet's nodes: two threads for everybody, and two statements of one tenant.
@@ -252,8 +271,6 @@ async fn two_statements_hold_the_node() {
     }
     assert!(seen.iter().all(|l| *l < Duration::from_millis(500)), "{seen:?}");
 }
-
-/// How long a statement goes on after KILL QUERY.
 
 /// Conditions compared with one another while the join is planned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -346,7 +363,7 @@ async fn nothing_panics() {
 /// Many texts made of each of many rows, and very many of one: small ones that are much together.
 #[tokio::test(flavor = "multi_thread")]
 async fn many_values_of_a_row() {
-    let n = Node::start().await;
+    let n = Node::alone().await;
     let list: Vec<String> = (0..4000).map(|i| format!("REPEAT(CHAR(65 + n % 26), {})", 900 + i % 50)).collect();
     let (rows, ..) = peak(&n, &format!("{} SELECT {} FROM q", numbers(200), list.join(", "))).await;
     let (arrays, ..) = peak(&n, &format!("SET cte_max_recursion_depth = 1000000; {} SELECT JSON_LENGTH(JSON_ARRAYAGG(n)) FROM q", numbers(300_000))).await;

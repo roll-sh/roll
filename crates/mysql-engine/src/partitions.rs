@@ -321,7 +321,9 @@ impl Table {
         }
         if let Some(s) = &mut t.stats {
             // What was counted of an index begins with the partition too.
-            Arc::make_mut(s).distinct.values_mut().filter(|d| !d.is_empty()).for_each(|d| drop(d.remove(0)));
+            for d in Arc::make_mut(s).distinct.values_mut().filter(|d| !d.is_empty()) {
+                d.remove(0);
+            }
         }
         Cow::Owned(t)
     }
@@ -538,6 +540,7 @@ pub struct Wanted {
 
 /// What the conditions say of a function's columns. The other sides are known before the row is.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant, reason = "a scan has two")]
 pub enum Known {
     Nothing,
     /// Each column it reads is one of these.
@@ -766,7 +769,7 @@ pub fn constant(e: &Expr, env: &mut Env) -> Option<Value> {
 /// An expression that needs nothing but its row; an error when it does.
 pub fn evaluate(e: &Expr, row: &[Value], env: &mut Env) -> Result<Value> {
     let mut none = crate::kept::UserVars::default();
-    let mut scope = Scope { env, user_vars: &mut none, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0 };
+    let mut scope = Scope { env, user_vars: &mut none, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0, shows: false };
     match scope.eval(e, row) {
         Ok(v) => Ok(v),
         Err(Stop::Failed(e)) => Err(e),

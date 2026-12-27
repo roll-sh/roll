@@ -202,10 +202,8 @@ pub fn add_foreign_key(t: &mut Table, f: &ast::ForeignKey, schema: Option<&str>)
         Some(ast::FkAction::SetDefault) => Err(Error::new(1215, "Cannot add foreign key constraint")),
     };
     let (on_delete, on_update) = (action(r.on_delete)?, action(r.on_update)?);
-    if on_delete == Action::SetNull || on_update == Action::SetNull {
-        if let Some(c) = columns.iter().filter_map(|c| t.column_by_id(*c)).find(|c| !c.nullable) {
-            return Err(Error::new(1830, format!("Column '{}' cannot be NOT NULL: needed in a foreign key constraint '{shown}' SET NULL", c.name)));
-        }
+    if (on_delete == Action::SetNull || on_update == Action::SetNull) && let Some(c) = columns.iter().filter_map(|c| t.column_by_id(*c)).find(|c| !c.nullable) {
+        return Err(Error::new(1830, format!("Column '{}' cannot be NOT NULL: needed in a foreign key constraint '{shown}' SET NULL", c.name)));
     }
     let name = match &f.constraint {
         Some(n) => n.name.clone(),

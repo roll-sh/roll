@@ -11,13 +11,14 @@
 //! Jackson would report.
 
 use crate::error::{EsError, EsResult};
-use crate::json::locate::{Seg, Target, locate, value_end};
+use crate::json::locate::{Seg, Target, Way};
 use crate::json::{Map, Value};
 use crate::meta::desired_nodes::{DesiredNode, DesiredNodes, Processors, external_id};
 use crate::meta::settings::Settings;
 use crate::obj;
 use crate::rest::{Ctx, Reply};
 use crate::units::ByteSize;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 const REQUEST: &str = "update_desired_nodes_request";
@@ -32,11 +33,12 @@ const RANGE: &str = "processors_range";
 /// Positions in the raw body (`None` when the body isn't JSON text).
 struct Body<'a> {
     raw: Option<&'a [u8]>,
+    way: RefCell<Way>,
 }
 
 impl Body<'_> {
     fn at(&self, path: &[Seg], target: Target) -> (usize, usize) {
-        self.raw.and_then(|r| locate(r, path, target)).unwrap_or((1, 1))
+        self.raw.and_then(|r| self.way.borrow_mut().locate(r, path, target)).unwrap_or((1, 1))
     }
 
     fn value(&self, path: &[Seg]) -> (usize, usize) {
@@ -49,7 +51,7 @@ impl Body<'_> {
 
     /// The last byte of the value (an object's closing brace).
     fn end(&self, path: &[Seg]) -> (usize, usize) {
-        self.raw.and_then(|r| value_end(r, path)).unwrap_or((1, 1))
+        self.raw.and_then(|r| self.way.borrow_mut().value_end(r, path)).unwrap_or((1, 1))
     }
 }
 
@@ -243,7 +245,7 @@ fn parse_node(body: &Body, path: &[Seg], node: &Value) -> Result<DesiredNode, (E
 
 fn parse_request(ctx: &Ctx) -> EsResult<Vec<DesiredNode>> {
     let Some(v) = ctx.body()? else { return Err(EsError::parse("request body is required")) };
-    let body = Body { raw: ctx.raw_json() };
+    let body = Body { raw: ctx.raw_json(), way: RefCell::default() };
     let Value::Obj(top) = &v else { return Err(EsError::parse("request body is required")) };
     let mut nodes: Option<Vec<DesiredNode>> = None;
     for (k, val) in top {

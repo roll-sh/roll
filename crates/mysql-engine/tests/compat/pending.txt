@@ -792,6 +792,7 @@ types/json dc2cbdf6 columns
 types/json e7e94a92 answer
 types/json f065b233 columns
 types/json fdb53b65 columns
+types/json_deep 44abadc6 columns
 types/json_table 34e749b7 columns
 types/json_table 37d7d5c0 answer
 types/json_table 4006d914 columns
@@ -808,5 +809,3 @@ types/json_table faede838 columns
 types/json_table ff10fb1f columns
 types/strict 5e17de5a answer
 types/strict 5f17dfed answer
-types/strict dfaac8ea answer
-types/strict eca094f6 answer
