@@ -467,7 +467,11 @@ impl Db {
             // let go of may be deleted by now. Without the tenant nobody stores one after this.)
             let published = db.published.lock().await;
             let levels = db.tree().levels.clone();
-            let state = if levels.change > *published { Some(levels.state()?) } else { None };
+            // A commit after these may be one that names tables written ahead of it, when there was no memory to write the
+            // rest out. The stored state refers to those and is kept in the history ([`DbInner::commit_tables`]); this one
+            // wouldn't be, so it isn't stored. The log has everything since.
+            let named_ahead = db.ahead.lock().iter().any(|a| a.0 > levels.covered);
+            let state = if levels.change > *published && !named_ahead { Some(levels.state()?) } else { None };
             let mut tenant = db.tenant.lock().take().ok_or_else(|| db.gone_error())?;
             drop(published);
             // Somebody may still be hearing about the last commit.
