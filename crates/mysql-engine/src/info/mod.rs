@@ -277,7 +277,7 @@ impl Session {
             "KEY_COLUMN_USAGE" => {
                 let rights = self.rights.clone();
                 let shown = |t: &Table, c: Option<&crate::catalog::Column>| {
-                    c.is_some_and(|c| !rights.column_shown(&Name { schema: t.schema.clone(), name: t.name.clone() }, &c.name).is_empty())
+                    c.is_some_and(|c| !c.is_part() && !rights.column_shown(&Name { schema: t.schema.clone(), name: t.name.clone() }, &c.name).is_empty())
                 };
                 self.each_index(rows, |t, i, out| {
                     if !i.is_unique() {

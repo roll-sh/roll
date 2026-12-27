@@ -90,7 +90,10 @@ impl Definition {
             A::Param(_) => Err(self.nothing_else()),
             A::Match { .. } => Err(self.disallowed("match")),
             A::Values(_) => Err(self.disallowed("values")),
-            // (Those that say so themselves; functions: `calls`; and subqueries, once they are bound.)
+            // What it names isn't looked for: whether it is there would be told to anybody. (An index's asks for
+            // the rights to it first, and says so once it is bound.)
+            A::Subquery(_) | A::Exists(_) | A::InQuery { .. } | A::Quantified { .. } if !matches!(self, Definition::Part(_)) => Err(self.nothing_else()),
+            // (Those that say so themselves; and functions: `calls`.)
             A::Subquery(_) | A::Exists(_) | A::InQuery { .. } | A::Quantified { .. } | A::Aggregate(_) | A::Window(_) | A::Func { .. } => Ok(()),
             A::Literal(_) | A::Column(_) | A::And(_) | A::Or(_) | A::Not(_) | A::Unary { .. } | A::Binary { .. } | A::IsNull { .. } | A::IsTruth { .. } | A::Between { .. }
             | A::InList { .. } | A::Like { .. } | A::MemberOf { .. } | A::Row(_) | A::Case { .. } | A::Cast { .. } | A::ConvertUsing { .. } | A::Collate { .. } | A::DateAdd { .. }
@@ -173,13 +176,17 @@ impl Binder<'_> {
         Ok(out)
     }
 
-    /// An expression kept as text.
+    /// An expression kept as text. It is the table's: a program's variables aren't in sight, and nothing of it
+    /// stands in the statement.
     pub(super) fn kept(&mut self, text: &str, clause: &'static str) -> Bound<Expr> {
         let sql = format!("DO {text}");
         let parsed = mysql_parser::parse(sql.as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
         walk::check_kept(parsed.height)?;
         let StatementKind::Do(list) = &parsed.statement.kind else { return Err(Error::new(1033, "Incorrect information in the catalog: an expression").into()) };
-        self.during(clause, Phase::Input, |b| b.expr(&list[0]))
+        let (locals, text) = (self.settings.locals.take(), std::mem::replace(&mut self.settings.text, (&[], 0)));
+        let bound = self.during(clause, Phase::Input, |b| b.expr(&list[0]));
+        (self.settings.locals, self.settings.text) = (locals, text);
+        bound
     }
 }
 
