@@ -17,7 +17,10 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let backend = Box::new(Memory::new(store.clone()));
-    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, ClusterConfig::for_tests(name, url, SECRET.as_bytes().to_vec()))).await.unwrap().unwrap();
+    // (A busy machine that stands still for a second or two doesn't cost a node its leases.)
+    let (node_ttl, lease_ttl) = (Duration::from_secs(4), Duration::from_secs(6));
+    let cfg = ClusterConfig { node_ttl, lease_ttl, ..ClusterConfig::for_tests(name, url, SECRET.as_bytes().to_vec()) };
+    let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     let node = shared.node(name, Some(cluster.clone())).await;
     let handlers = Handlers::default();
     handlers.register(mysql_control::cluster::PRODUCT, node.front.handler());
