@@ -168,17 +168,11 @@ impl Seal {
 /// A client that vanished without a word (a laptop that closed, a network that is gone) is noticed within
 /// two minutes: its session may hold locks others wait for. And a load balancer doesn't forget a pool's
 /// idle connections, which it does after a while without a byte.
-///
-/// Two minutes are also what a client has that takes nothing of its answer (MySQL's own
-/// `net_write_timeout` is one).
+/// (A client that takes nothing of its answer is another matter: it has its session's `net_write_timeout`,
+/// ten minutes with Connector/J. So no `TCP_USER_TIMEOUT` here, which would cut it short.)
 pub fn keep_alive(socket: &tokio::net::TcpStream) {
     let every = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(4);
-    let socket = socket2::SockRef::from(socket);
-    #[cfg(target_os = "linux")]
-    let unheard = socket.set_tcp_user_timeout(Some(Duration::from_secs(120)));
-    #[cfg(not(target_os = "linux"))]
-    let unheard = Ok(());
-    if let Err(e) = socket.set_tcp_keepalive(&every).and(unheard) {
+    if let Err(e) = socket2::SockRef::from(socket).set_tcp_keepalive(&every) {
         tracing::debug!(error = %e, "mysql: a connection has no keepalive");
     }
 }
