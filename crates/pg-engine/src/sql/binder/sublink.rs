@@ -591,6 +591,12 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
                     mark: *mark,
                 })
             }
+            // (A function called in FROM, a sequence's row: as it is, but one LATERAL to the outer query.)
+            Plan::FunctionScan { .. } | Plan::PlCall { .. } => {
+                let mut args = Vec::new();
+                crate::sql::explain::node_exprs(p, &mut args);
+                args.iter().all(|e| clean(e)).then(|| p.clone())
+            }
             Plan::Filter { input, pred } => {
                 let local = if pull {
                     split(pred, off, out)?
@@ -691,7 +697,7 @@ fn sub_join(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
             _ => None,
         }
     }
-    if !matches!(p, Plan::Join { .. } | Plan::Filter { .. }) {
+    if !matches!(p, Plan::Join { .. } | Plan::Filter { .. } | Plan::FunctionScan { .. } | Plan::PlCall { .. }) {
         return None;
     }
     let mut out = Vec::new();
@@ -920,6 +926,8 @@ fn lateral_clean(p: &Plan, n: usize) -> bool {
             | Plan::Distinct { .. }
             | Plan::Append { .. }
             | Plan::Values { .. }
+            | Plan::FunctionScan { .. }
+            | Plan::PlCall { .. }
             | Plan::Empty { .. }
             | Plan::One
     ) || matches!(p, Plan::Join { params, .. } if !params.is_empty())
@@ -986,6 +994,8 @@ fn plan_clean_with(p: &Plan, srf: bool) -> bool {
             | Plan::Distinct { .. }
             | Plan::Append { .. }
             | Plan::Values { .. }
+            | Plan::FunctionScan { .. }
+            | Plan::PlCall { .. }
             | Plan::Empty { .. }
             | Plan::One
     ) && !(srf && matches!(p, Plan::ProjectSet { .. }))
