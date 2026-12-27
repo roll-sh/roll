@@ -123,6 +123,15 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Goes on from `at`, where a token begins and no `/*! … */` is open.
+    pub fn from(sql: &'a [u8], mode: Mode, at: usize) -> Lexer<'a> {
+        Lexer { at, ..Lexer::new(sql, mode) }
+    }
+
+    pub fn in_version(&self) -> bool {
+        self.in_version
+    }
+
     fn byte(&self, i: usize) -> u8 {
         self.sql.get(i).copied().unwrap_or(0)
     }
