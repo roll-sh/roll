@@ -22,7 +22,11 @@ pub struct Pike {
 /// has to begin again then, and it takes one step for each byte of a text.
 const SMALL: usize = 64 << 10;
 
-fn compiled(pattern: &str, (fold, dot, multi): (bool, bool, bool), config: Config) -> Option<NFA> {
+fn compiled(pattern: &str, flags: (bool, bool, bool), config: Config) -> Option<NFA> {
+    super::regexp::roomy(pattern, || compiled_here(pattern, flags, config))
+}
+
+fn compiled_here(pattern: &str, (fold, dot, multi): (bool, bool, bool), config: Config) -> Option<NFA> {
     let syntax = syntax::Config::new().case_insensitive(fold).dot_matches_new_line(dot).multi_line(multi);
     NFA::compiler().syntax(syntax).configure(config.nfa_size_limit(Some(SIZE))).build(pattern).ok()
 }

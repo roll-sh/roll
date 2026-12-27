@@ -243,7 +243,7 @@ What limits a connection:
 - A connection that sends nothing for `wait_timeout` closes: 8 hours unless set. One that holds
   something meanwhile (a transaction, `LOCK TABLES`, `GET_LOCK`) closes after a day at most, however
   much more that is set to.
-- A client that vanished without closing its connection is noticed within about two minutes, and its locks and its
+- A client that vanished without closing its connection is noticed within about two and a half minutes, and its locks and its
   transaction go with it: also when an answer was on its way to it. One that vanished in the middle of a long answer
   may take a few minutes, or `net_write_timeout` if that is less. A client that is there and reads slowly has all of
   `net_write_timeout`.
@@ -251,7 +251,9 @@ What limits a connection:
   for what they keep between and
   during statements: a statement's text and all that is made of it, user variables, prepared statements,
   parameters sent ahead, changes that aren't committed, names of locks. All databases of an account share
-  a part of the server too. What doesn't fit is refused with error 1041, and the connection goes on. An
+  a part of the server too. What doesn't fit is refused with error 1041, and the connection goes on.
+  Parameters sent ahead (`COM_STMT_SEND_LONG_DATA`) don't wait for others to finish: when memory is short, the
+  execute answers 1041. Send them again and execute again. An
   `INSERT` of very many rows takes much more than its text: send a few megabytes at a time, as
   `mysqldump` does.
 - When a database moves to another server while a statement runs, the statement may end with error 1053 and

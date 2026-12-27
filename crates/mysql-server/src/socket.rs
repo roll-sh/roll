@@ -14,9 +14,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-/// A client's system says something at least every 60 seconds while it is there ([`crate::prepare_socket`]), or
-/// every two minutes when it takes no more for now: asked for room, it answers that it has none.
-const SILENCE: Duration = Duration::from_secs(120);
+/// A client's system says something at least every 60 seconds while it is there ([`crate::prepare_socket`]). When it has
+/// no room for more it is asked again less and less often, in the end every 120 seconds, which is the most Linux waits
+/// (`TCP_RTO_MAX`), and a little: 120.8 seconds of silence were measured from a client that was there. So this is
+/// more than that, with something to spare for a slow network and a busy machine.
+const SILENCE: Duration = Duration::from_secs(150);
 /// Questions without an answer. (One may just be on its way, and one may get lost.)
 const PROBES: u8 = 3;
 
@@ -171,10 +173,12 @@ mod tests {
     fn only_who_says_nothing_is_gone() {
         let s = Duration::from_secs;
         // An answer to a client whose network is gone; and one that this machine can't even send.
-        assert_eq!((judge(true, 1, 0, s(60)), judge(true, 1, 0, s(121))), (Heard::Waiting, Heard::Gone));
-        assert_eq!((judge(true, 0, 7, s(60)), judge(true, 0, 8, s(121))), (Heard::Waiting, Heard::Gone));
+        assert_eq!((judge(true, 1, 0, s(60)), judge(true, 1, 0, s(151))), (Heard::Waiting, Heard::Gone));
+        assert_eq!((judge(true, 0, 7, s(60)), judge(true, 0, 8, s(151))), (Heard::Waiting, Heard::Gone));
         // One that reads slowly is asked every two minutes in the end, and answers.
-        assert_eq!((judge(true, 0, 0, s(119)), judge(true, 0, 1, s(121))), (Heard::Waiting, Heard::Waiting));
+        assert_eq!((judge(true, 0, 0, s(119)), judge(true, 0, 1, s(151))), (Heard::Waiting, Heard::Waiting));
+        // Its system had no room for what came, and dropped it.
+        assert_eq!(judge(true, 1, 0, s(121)), Heard::Waiting);
         // One that owes nothing, for however long: keepalive asks that one.
         assert_eq!(judge(false, 0, 3, s(4000)), Heard::All);
     }

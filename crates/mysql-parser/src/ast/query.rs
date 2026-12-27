@@ -3,7 +3,7 @@
 use super::*;
 
 /// A query expression, with what applies to all of it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Query {
     pub with: Option<With>,
     pub body: QueryBody,
@@ -13,6 +13,13 @@ pub struct Query {
     /// `INTO @a`, `INTO OUTFILE`…: only on a statement's own query.
     pub into: Option<SelectInto>,
     pub span: Span,
+}
+
+/// By hand: each level asks for stack.
+impl Clone for Query {
+    fn clone(&self) -> Query {
+        crate::deeper(|| Query { with: self.with.clone(), body: self.body.clone(), order_by: self.order_by.clone(), limit: self.limit.clone(), locking: self.locking.clone(), into: self.into.clone(), span: self.span })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,10 +175,17 @@ pub enum IntoVar {
     Local(Ident),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct TableRef {
     pub kind: TableRefKind,
     pub span: Span,
+}
+
+/// By hand: each level asks for stack.
+impl Clone for TableRef {
+    fn clone(&self) -> TableRef {
+        crate::deeper(|| TableRef { kind: self.kind.clone(), span: self.span })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
