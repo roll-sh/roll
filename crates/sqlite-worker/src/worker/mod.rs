@@ -276,7 +276,7 @@ fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, running: Ar
                 let result = match request {
                     ToWorker::Execute { statement, bounds, fresh } => sql.execute(&statement, &bounds, fresh),
                     ToWorker::Sequence { sql: text, bounds, fresh } => sql.sequence(&text, &bounds, fresh),
-                    ToWorker::Describe { sql: text } => sql.describe(&text),
+                    ToWorker::Describe { sql: text, fresh } => sql.describe(&text, fresh),
                     _ => break,
                 };
                 (result, sql.state(), std::mem::take(&mut sql.connection().cost))

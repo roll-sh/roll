@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 
@@ -69,6 +70,9 @@ pub struct ClientOptions {
 pub enum Access {
     /// All that a customer may do, and nothing the database's accounts say: roll's own requests.
     Full,
+    /// As `Full`, but nothing about accounts: a request of roll's for somebody who may write and may not
+    /// decide who else gets in. Holds whatever the text runs, and whoever's rights a program has.
+    Data,
     /// Reads every schema and writes none, whatever the accounts say.
     #[default]
     ReadOnly,
@@ -218,12 +222,16 @@ pub struct Param {
 #[derive(Clone, Default)]
 pub struct Killer(Arc<KillState>);
 
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
 #[derive(Default)]
 struct KillState {
     /// The statement running now. Evaluation reads it between its bounded steps.
-    query: Arc<AtomicBool>,
+    query: AtomicBool,
     /// It was its time that ended it: `max_execution_time`.
     late: AtomicBool,
+    /// When that is over, in microseconds since [`EPOCH`]; 0 without a limit.
+    deadline: AtomicU64,
     connection: AtomicU8,
     wake: Notify,
     /// What the statement waits for, as the process list says it.
@@ -267,7 +275,10 @@ impl Killer {
     }
 
     /// The running statement ends with 3024 after so long, unless what this returns is dropped before.
+    /// The timer is for one that waits. One that computes looks at the clock itself: the timer needs a
+    /// thread, and it may have the last.
     pub(crate) fn limit(&self, time: Duration) -> TimeLimit {
+        self.0.deadline.store(((EPOCH.elapsed() + time).as_micros() as u64).max(1), Ordering::Release);
         let killer = self.clone();
         TimeLimit(self.clone(), tokio::spawn(async move {
             tokio::time::sleep(time).await;
@@ -276,11 +287,12 @@ impl Killer {
         }))
     }
 
-    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
-        self.0.query.clone()
-    }
-
     pub(crate) fn check(&self) -> Result<()> {
+        let deadline = self.0.deadline.load(Ordering::Acquire);
+        if deadline > 0 && EPOCH.elapsed().as_micros() as u64 >= deadline {
+            self.0.late.store(true, Ordering::Release);
+            self.0.query.store(true, Ordering::Release);
+        }
         match self.0.query.load(Ordering::Acquire) {
             true if self.connection_killed() => Err(Error::new(1927, "Connection was killed")),
             true if self.0.late.load(Ordering::Acquire) => Err(Error::new(3024, "Query execution was interrupted, maximum statement execution time exceeded")),
@@ -325,6 +337,7 @@ pub(crate) struct TimeLimit(Killer, tokio::task::JoinHandle<()>);
 impl Drop for TimeLimit {
     fn drop(&mut self) {
         self.1.abort();
+        self.0.0.deadline.store(0, Ordering::Release);
         // The next statement of the same command has its own time.
         if self.0.0.late.load(Ordering::Acquire) {
             self.0.begin();

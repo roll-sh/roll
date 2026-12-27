@@ -85,3 +85,94 @@ async fn a_client_and_the_console_use_the_same_database_through_its_life() {
     let u = n.ok("GET", &format!("/v1/mysql/databases/{previous}/usage"), Value::Null).await;
     assert!(u["wakes"].as_i64() == Some(1) && u["queries"].as_i64() == Some(1), "{u}");
 }
+
+/// Whoever may only write to a database doesn't make people who may: not in plain SQL, and not through a
+/// program that runs with roll's own rights.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_who_administers_a_database_changes_its_users_in_sql() {
+    use mysql_control::Engine as _;
+    use mysql_control::sql::{Query, Statement};
+    let shared = Shared::new("mysql_accounts");
+    let n = shared.node("test", None).await;
+    let (id, _) = n.create("shop").await;
+    let d = n.mysql.control.catalog.live(&id).unwrap();
+    let run = async |accounts: bool, sql: &str| {
+        let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts, schema: Some("app".into()) };
+        n.engine.run(&d, q).await.map(drop).map_err(|e| e.to_string())
+    };
+    run(false, "CREATE TABLE t (a INT)").await.unwrap();
+    run(false, "CREATE PROCEDURE p() CREATE ROLE sneaky").await.unwrap();
+    for sql in ["CREATE ROLE r", "CALL p()", "GRANT SELECT ON app.* TO app", "SET GLOBAL partial_revokes = ON", "DROP USER app"] {
+        let e = run(false, sql).await.unwrap_err();
+        assert!(e.contains("Access denied"), "{sql}: {e}");
+    }
+    run(true, "CREATE ROLE r").await.unwrap();
+    run(true, "GRANT SELECT ON app.* TO r").await.unwrap();
+}
+
+/// A user made in SQL is let in with its password, and out when that changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_made_in_sql_logs_in_until_its_password_changes() {
+    let shared = Shared::new("mysql_made");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("shop").await;
+    let mut admin = n.connect(&url).await.unwrap();
+    admin.query_drop("CREATE TABLE t (a INT)").await.unwrap();
+    admin.query_drop("CREATE USER clerk IDENTIFIED BY 'Tr1cky-enough-words'").await.unwrap();
+    admin.query_drop("GRANT SELECT ON app.t TO clerk").await.unwrap();
+    let clerk = |password: &str| format!("mysql://clerk.{id}:{password}@127.0.0.1:{}/app", n.port);
+    let mut awake = n.connect(&clerk("Tr1cky-enough-words")).await.unwrap();
+    assert_eq!(awake.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap(), Some(0));
+    assert_eq!(code(awake.query_drop("DELETE FROM t").await.unwrap_err()), 1142);
+    let users = n.ok("GET", &format!("/v1/mysql/databases/{id}/users"), Value::Null).await;
+    assert!(users.to_string().contains("clerk@%") && !users.to_string().contains("Tr1cky"), "{users}");
+
+    awake.query_drop("BEGIN").await.unwrap();
+    awake.query_first::<i64, _>("SELECT COUNT(*) FROM t").await.unwrap();
+    admin.query_drop("ALTER USER clerk IDENTIFIED BY 'An0ther-long-password'").await.unwrap();
+    assert!(awake.query_drop("SELECT 1 FROM t").await.is_err(), "the old password's connection ends");
+    assert_eq!(code(n.connect(&clerk("Tr1cky-enough-words")).await.unwrap_err()), 1045);
+    let mut again = n.connect(&clerk("An0ther-long-password")).await.unwrap();
+    admin.query_drop("DROP USER clerk").await.unwrap();
+    assert!(again.query_drop("SELECT 1 FROM t").await.is_err());
+    // A branch reads what a user of its parent made as that user, who can't log in there.
+    let report = n.ok("POST", &format!("/v1/mysql/databases/{id}/users"), json!({ "name": "report" })).await;
+    let report = report["url"].as_str().unwrap();
+    n.connect(report).await.unwrap().query_drop("CREATE VIEW v AS SELECT COUNT(*) AS n FROM t").await.unwrap();
+    let b = n.ok("POST", &format!("/v1/mysql/databases/{id}/branches"), json!({})).await;
+    let mut branch = n.connect(b["user"]["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(branch.query_first::<i64, _>("SELECT n FROM v").await.unwrap(), Some(0));
+    assert_eq!(code(n.connect(&report.replace(&id, b["id"].as_str().unwrap())).await.unwrap_err()), 1045);
+    // The API's own user isn't SQL's to change.
+    assert_eq!(code(admin.query_drop("ALTER USER app IDENTIFIED BY 'An0ther-long-password'").await.unwrap_err()), 1396);
+}
+
+/// What the API says and does to users that are the database's own: its roles have their names, a new password
+/// opens one whose old one expired, and a login whose account a restore undid stands in nobody's way.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_api_changes_users_made_in_sql_where_they_are() {
+    let shared = Shared::new("mysql_made_api");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("shop").await;
+    let one = format!("/v1/mysql/databases/{id}");
+    let mut admin = n.connect(&url).await.unwrap();
+    admin.query_drop("CREATE ROLE reader").await.unwrap();
+    let (status, e) = n.call("POST", &format!("{one}/users"), json!({ "name": "reader" })).await;
+    assert_eq!((status.as_u16(), &e["code"]), (409, &json!("exists")), "{e}");
+
+    let as_clerk = |password: &str| format!("mysql://clerk.{id}:{password}@127.0.0.1:{}/app", n.port);
+    admin.query_drop("CREATE USER clerk IDENTIFIED BY 'Tr1cky-enough-words' PASSWORD EXPIRE").await.unwrap();
+    admin.query_drop("GRANT SELECT ON app.* TO clerk").await.unwrap();
+    let new = n.ok("POST", &format!("{one}/users/clerk@%25/password"), Value::Null).await;
+    let mut clerk = n.connect(&as_clerk(new["password"].as_str().unwrap())).await.unwrap();
+    assert_eq!(clerk.query_first::<i64, _>("SELECT 1").await.unwrap(), Some(1), "its password isn't expired");
+
+    let before = code_sql::now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    admin.query_drop("CREATE USER app@'127.%' IDENTIFIED BY 'Tr1cky-enough-words'").await.unwrap();
+    drop((admin, clerk));
+    n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": before })).await;
+    n.ok("DELETE", &format!("{one}/users/app@127.%25"), Value::Null).await;
+    assert_eq!(n.call("DELETE", &format!("{one}/users/app@127.%25"), Value::Null).await.0.as_u16(), 404);
+    n.connect(&url).await.unwrap().query_drop("SELECT 1").await.unwrap();
+}

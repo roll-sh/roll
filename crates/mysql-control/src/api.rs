@@ -1,7 +1,7 @@
 //! `/v1/mysql` (docs/mysql/http-api.md), beside what [`tenant_control::api::routes`] serves.
 
 use crate::sql::{Answer, Params as SqlParams, Query, QueryBody, Rows, Statement, Value as Sql};
-use crate::users::{Access, MAX_USERS, NewUser, User};
+use crate::users::{Access, MAX_USERS, NewUser, User, Users, no_such};
 use crate::{Address, Mysql, SCHEMA, USER};
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
@@ -31,6 +31,7 @@ pub fn router(s: Arc<Mysql>) -> Router {
     let owned = Router::new()
         .route(&format!("{one}/query"), post(query).layer(DefaultBodyLimit::max(MAX_QUERY_BYTES)))
         .route(&format!("{one}/schema"), get(schema))
+        .route(&format!("{one}/users"), post(create_user))
         .route(&format!("{one}/users/{{user}}"), delete(delete_user))
         .route(&format!("{one}/users/{{user}}/password"), post(new_password))
         .route_layer(axum::middleware::from_fn_with_state(s.control.clone(), on_owner));
@@ -38,7 +39,7 @@ pub fn router(s: Arc<Mysql>) -> Router {
         .route("/v1/mysql", get(info))
         .route("/v1/mysql/databases", post(create))
         .route(&format!("{one}/branches"), post(branch))
-        .route(&format!("{one}/users"), get(users).post(create_user))
+        .route(&format!("{one}/users"), get(users))
         .merge(owned)
         .with_state(s.clone())
         .merge(routes(s))
@@ -95,7 +96,18 @@ struct UserBody {
 }
 
 async fn create_user(State(s): Me, Path(id): Path<String>, Body(b): Body<UserBody>) -> Result<(StatusCode, Json<NewUser>)> {
-    Ok((StatusCode::CREATED, Json(s.users.create(&id, &b.name, b.access)?)))
+    Users::check_name(&b.name)?;
+    // A role, or in a branch a user that its parent made in SQL, is an account of the database's alone.
+    if !s.users.knows(&id, &b.name)? {
+        let asked = Statement { sql: "SELECT COUNT(*) FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = '%'".into(), params: SqlParams::Positions(vec![Sql::Text(b.name.clone())]) };
+        let there = accounts(&s, &id, asked).await?;
+        if there.results.first().and_then(|r| r.rows.first()?.first()).is_some_and(|n| *n != Sql::Integer(0)) {
+            return Err(Error::conflict("exists", format!("the database has a user or a role {} already, made in SQL: DROP USER or DROP ROLE frees the name", b.name)));
+        }
+    }
+    let new = s.users.create(&id, &b.name, b.access)?;
+    s.engine.users_changed(&id).await;
+    Ok((StatusCode::CREATED, Json(new)))
 }
 
 /// The answer is a credential: a grant needs `reveal` beside the `admin` the gate asked for, which
@@ -105,20 +117,63 @@ async fn new_password(State(s): Me, Path((id, user)): Path<(String, String)>, ex
     if roll_auth::Grant::on(&ext).is_some() && !reveals {
         return Err(Error::Forbidden(format!("a new password for {user} is a credential: it needs reveal allowed on the database as well as admin")));
     }
-    let new = s.users.rotate(&id, &user)?;
-    s.engine.end_user(&id, &user).await;
+    let new = if s.users.is_of_sql(&id, &user)? {
+        // (By the database: it knows when the password was set, and that it hasn't expired.)
+        let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
+        if !of_account(&s, &id, &user, |who| format!("ALTER USER {who} IDENTIFIED BY '{password}'")).await? {
+            return Err(no_such(&user));
+        }
+        s.users.with(&id, &user, password)?
+    } else {
+        s.users.rotate(&id, &user)?
+    };
+    s.engine.end_user(&id, name_of(&user)).await;
     Ok(Json(new))
 }
 
 async fn delete_user(State(s): Me, Path((id, user)): Path<(String, String)>) -> Result<Json<Value>> {
-    s.users.delete(&id, &user)?;
-    s.engine.end_user(&id, &user).await;
+    if s.users.is_of_sql(&id, &user)? {
+        of_account(&s, &id, &user, |who| format!("DROP USER {who}")).await?;
+        s.users.forget_login(&id, &user)?;
+    } else {
+        s.users.delete(&id, &user)?;
+        s.engine.users_changed(&id).await;
+    }
+    s.engine.end_user(&id, name_of(&user)).await;
     Ok(Json(json!({ "deleted": user })))
 }
 
-async fn query(State(s): Me, Path(id): Path<String>, Body(b): Body<QueryBody>) -> Result<Json<Answer>> {
+/// Run a statement about accounts, as roll.
+async fn accounts(s: &Mysql, id: &str, statement: Statement) -> Result<Answer> {
+    let d = s.control.catalog.live(id)?;
+    s.engine.run(&d, Query { statements: vec![statement], read_only: false, accounts: true, schema: None }).await
+}
+
+/// The same about the account of `user` (`name@host`). False: the database has none, and its login is gone now.
+async fn of_account(s: &Mysql, id: &str, user: &str, sql: impl FnOnce(String) -> String) -> Result<bool> {
+    let (name, host) = user.rsplit_once('@').unwrap_or((user, "%"));
+    match accounts(s, id, Statement::new(sql(format!("{}@{}", quoted(name), quoted(host))))).await {
+        Ok(_) => Ok(true),
+        Err(Error::Sql { extra, .. }) if extra["errno"] == 1396 => {
+            s.users.forget_login(id, user)?;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What a user logs in as: one made in SQL is called `name@host` here.
+fn name_of(user: &str) -> &str {
+    user.rsplit_once('@').map_or(user, |(name, _)| name)
+}
+
+/// SQL makes users too, with passwords the caller chose, who stay when the caller's token is gone: that
+/// takes `admin`, as it does on the users' own routes. The gate says through `Capable` who has it, and the
+/// engine holds everybody else's session to it.
+async fn query(State(s): Me, Path(id): Path<String>, ext: axum::http::Extensions, Body(b): Body<QueryBody>) -> Result<Json<Answer>> {
     let d = s.control.catalog.live(&id)?;
     let mut q = b.query()?;
+    q.accounts = roll_auth::Grant::on(&ext).is_none() || ext.get::<roll_auth::Capable>().is_some_and(|c| c.has(roll_auth::scope::Action::Admin));
     if q.statements.iter().any(|s| matches!(s.params, SqlParams::Names(_))) {
         return Err(Error::Invalid("params: a list, one value for each ? of the statement".into()));
     }
@@ -210,6 +265,7 @@ async fn schema(State(s): Me, Path(id): Path<String>, Params(q): Params<SchemaQu
 
 type Row = Vec<Sql>;
 
+/// (Backticks quote whatever the session's sql_mode says.)
 fn quoted(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }

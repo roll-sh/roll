@@ -152,6 +152,10 @@ struct Args {
     /// sorts and temporary results too, and all its cursors half of it. One of them may take half.
     #[arg(long, env = "ROLL_MYSQL_SCRATCH_MB", default_value_t = 4_096)]
     mysql_scratch_mb: u64,
+    /// Start roll sqlite and roll mysql on a node with less than 8 GB of memory, which rolld refuses
+    /// otherwise: for trying them out.
+    #[arg(long, env = "ROLL_DATABASES_ON_SMALL_NODES", default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+    databases_on_small_nodes: bool,
     /// This node's name in object storage (unique per host).
     #[arg(long, env = "ROLL_NODE", default_value = "local")]
     node: String,
@@ -390,8 +394,8 @@ struct Args {
     #[command(flatten)]
     region: region::RegionArgs,
     /// Products this node runs, comma-separated: postgres, redis, streams, tasks, storage, nosql,
-    /// queues, code, apps, search, packages, sqlite, mysql (default: all; packages needs code). `--no-<product>`
-    /// and `--<product>-only` narrow it.
+    /// queues, code, apps, search, packages, sqlite, mysql (default: all but sqlite and mysql, which aren't released
+    /// yet; packages needs code). `--no-<product>` and `--<product>-only` narrow it.
     #[arg(long, env = "ROLL_PRODUCTS", value_enum, value_delimiter = ',')]
     products: Option<Vec<Product>>,
     /// `text`, or `json`: one JSON object per line, with an access line per HTTP request and
@@ -569,7 +573,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Regions (docs/secrets/multi-region.md): off unless ROLL_REGION is set.
     let regions = region::Settings::resolve(&args.region)?;
     let on = match &regions {
-        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::all())?,
+        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::released())?,
         _ => args.products()?,
     };
     // A read region's system database is its replica: every product's pool on it is read-only,
@@ -661,6 +665,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     // roll sqlite and roll mysql: one log between them, on the node's cluster.
     let mut databases = databases::Databases::start(&args, &home, &storage, &cluster, on).await?;
+    if let Some(d) = &databases {
+        logs::watch_databases(cluster.node_id().to_string(), d.signals());
+    }
     // roll nosql: same object storage; in a cluster its databases follow their leases.
     let nosql = match on.on(Product::Nosql) {
         true => Some(nosql::Nosql::start(&home, args.nosql.clone(), &args.public_host, &args.node, &storage, Some(&cluster), args.code.cluster.system_database.as_deref(), args.db_budget()?.nosql, edge::Public::of(&args).as_ref()).await?),
@@ -1711,7 +1718,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                     q.close_clients(if clustered { grace } else { std::time::Duration::from_secs(2) }).await;
                 }
             };
-            let (finished, ()) = tokio::join!(finish_requests(api, &close, grace), close_clients);
+            let close_sockets = async {
+                if let Some(d) = &databases {
+                    d.drain(grace).await;
+                }
+            };
+            let (finished, (), ()) = tokio::join!(finish_requests(api, &close, grace), close_clients, close_sockets);
             finished?;
             if postgres.is_some() {
                 info!("computes keep running and are adopted on next start");

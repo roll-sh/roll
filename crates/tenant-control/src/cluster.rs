@@ -2,7 +2,7 @@
 //! `<product>:db:<id>`. Any node takes a request and [`run_on_owner`] gets it there. Storage, not
 //! the lease, keeps two nodes from both committing (docs/databases/README.md, 6).
 
-use crate::Control;
+use crate::{Control, Product};
 use axum::body::{Body, HttpBody};
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -13,7 +13,12 @@ use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 /// A request with a body up to this is kept, to be sent again.
-const KEPT: usize = 4 << 20;
+pub const KEPT: usize = 4 << 20;
+
+/// The key of a database's lease.
+pub fn lease_key(product: Product, id: &str) -> String {
+    format!("{}:db:{id}", product.name)
+}
 
 /// Run `req` on the owner of database `id`: here with `local`, or on the node that has its lease.
 /// While the database moves, and while two nodes don't agree yet on whose it is (one just came or
@@ -24,7 +29,7 @@ where
     Fut: Future<Output = Response>,
 {
     let Some(cluster) = control.cluster().cloned() else { return local(req).await };
-    let key = format!("{}:db:{id}", control.product().name);
+    let key = lease_key(control.product(), id);
     // From another node: that one tries again.
     if roll_cluster::hops(&req) > 0 {
         return send(&cluster, &key, req, local).await;
@@ -55,7 +60,10 @@ where
         }
         send(&cluster, &key, req, local).await
     };
-    // The cluster's answer is for nodes; a client gets the contract's.
+    // The cluster's answers are for nodes; a client gets the contract's.
+    if resp.headers().contains_key(roll_cluster::FORWARD_FAILED) {
+        return crate::Error::Uncertain("the node that has the database didn't answer to the end: what was asked for may have been done or not, so look before you send it again".into()).into_response();
+    }
     if nothing_ran(&resp) {
         return crate::Error::Busy("the database is moving to another node; try again in a second".into()).into_response();
     }
@@ -94,7 +102,7 @@ pub(crate) async fn follow_leases(control: Weak<Control>, mut events: tokio::syn
     tokio::spawn(async move {
         while let Some(id) = waiting.recv().await {
             let Some(control) = c.upgrade() else { return };
-            let ours = control.cluster().is_some_and(|c| c.owns(&format!("{}:db:{id}", control.product().name)));
+            let ours = control.cluster().is_some_and(|c| c.owns(&lease_key(control.product(), &id)));
             if !ours || control.engine().is_open(&id) {
                 continue;
             }
@@ -110,7 +118,9 @@ pub(crate) async fn follow_leases(control: Weak<Control>, mut events: tokio::syn
         let Some(control) = control.upgrade() else { return };
         let prefix = format!("{}:db:", control.product().name);
         match event {
-            // (The first holder of a lease has the epoch 1: nobody was there before.)
+            // (With the epoch 1 there was no lease: nobody ever had it, or it was given back, which only happens to a
+            // database that was let go here. What that left in a log, if storing its last state failed, stays until it's
+            // next used.)
             Ownership::Acquired { key, epoch } if epoch > 1 => {
                 if let Some(id) = key.strip_prefix(&prefix) {
                     let _ = inherited.send(id.to_string());

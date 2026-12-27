@@ -110,13 +110,22 @@ const LONG: usize = 64 << 10;
 /// Parse the first statement of `sql`, what becomes of it counted in `tree` for as long as the statement
 /// runs.
 pub fn parse(sql: &[u8], mode: &mysql_parser::Mode, tree: &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError> {
+    // Of the first statement's length only this much is known, but it needs no parsing: one too long for its
+    // copy is refused before.
+    let least = memchr::memchr(b';', sql).unwrap_or(sql.len());
+    let least = if least > LONG { least } else { 0 };
+    let refused = |e: Error| mysql_parser::ParseError { code: e.code, sqlstate: "HY000", message: e.message };
     tree.is(0);
-    let parsed = mysql_parser::parse_within(sql, mode, &mut |n| tree.set(tree.bytes() + n * WITH_PLAN).is_ok())?;
+    tree.set(least).map_err(refused)?;
+    let parsed = crate::walk::roomy(sql.len(), || mysql_parser::parse_within(sql, mode, &mut |n| tree.set(tree.bytes() + n * WITH_PLAN).is_ok()))?;
     let text = parsed.statement.span.of(sql).len();
-    if text > LONG {
-        tree.set(tree.bytes() + text).map_err(|e| mysql_parser::ParseError { code: e.code, sqlstate: "HY000", message: e.message })?;
-    }
+    tree.set(tree.bytes() - least + if text > LONG { text } else { 0 }).map_err(refused)?;
     Ok(parsed)
+}
+
+/// Some rows of a long INSERT ([`mysql_parser::rows`]), counted in `tree` as a statement of them alone.
+pub fn rows(sql: &[u8], mode: &mysql_parser::Mode, most: usize, tree: &mut Kept) -> std::result::Result<(Vec<Vec<mysql_parser::ast::Expr>>, usize), mysql_parser::ParseError> {
+    crate::walk::roomy(sql.len(), || mysql_parser::rows(sql, mode, most, &mut |n| tree.set(tree.bytes() + n * WITH_PLAN).is_ok()))
 }
 
 #[cfg(test)]

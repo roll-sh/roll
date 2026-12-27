@@ -2,20 +2,20 @@
 //! manual says MySQL follows. References go to places in the schema itself and nowhere else.
 
 use super::json::{doc, json_type};
+use super::regexp::Pattern;
 use super::string::small_int;
 use super::{Call, Def, def};
 use crate::env::Env;
 use crate::error::{Error, Result};
-use crate::json::{Json, Number};
+use crate::json::{Doc, Json, Number};
 use crate::value::Value;
-use regex::{Regex, RegexBuilder};
+use crate::work::Work;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 pub(super) static DEFS: &[Def] = &[
-    def("json_schema_valid", 2, 2, |c, e| { small_int::<1>(c, e)?; bind(c) }, |c, a, e| Ok(Value::bool(check(c, a, e)?.is_none()))),
-    def("json_schema_validation_report", 2, 2, |c, e| { json_type(c, e)?; bind(c) }, |c, a, e| Ok(Value::Json(Arc::new(report(check(c, a, e)?))))),
+    def("json_schema_valid", 2, 2, |c, e| { small_int::<1>(c, e)?; bind(c, e) }, |c, a, e| Ok(Value::bool(check(c, a, e)?.is_none()))),
+    def("json_schema_validation_report", 2, 2, |c, e| { json_type(c, e)?; bind(c, e) }, |c, a, e| Ok(Value::Json(Arc::new(report(check(c, a, e)?).into())))),
 ];
 
 /// Schemas in schemas, and references to references: a schema that goes deeper goes round in circles.
@@ -26,8 +26,8 @@ const STEPS: usize = 1_000_000;
 const PATTERNS: usize = 8 << 20;
 
 struct Schema {
-    root: Arc<Json>,
-    patterns: HashMap<Box<str>, Regex>,
+    root: Arc<Doc>,
+    patterns: HashMap<Box<str>, Pattern>,
 }
 
 /// The first thing that isn't as the schema says.
@@ -38,9 +38,9 @@ struct Failure {
     document: String,
 }
 
-fn bind(c: &mut Call) -> Result<()> {
+fn bind(c: &mut Call, env: &Env) -> Result<()> {
     if let Some(v @ (Value::Bytes(_) | Value::Json(_))) = &c.args[0].value {
-        let s = Schema::new(doc(c, std::slice::from_ref(v), 0, &mut Env::default())?, c.def.name)?;
+        let s = Schema::new(doc(c, std::slice::from_ref(v), 0, &mut env.clone())?, c.def.name, &env.work)?;
         c.data = Some(Arc::new(s));
     }
     Ok(())
@@ -51,7 +51,7 @@ fn check(c: &Call, a: &[Value], env: &mut Env) -> Result<Option<Failure>> {
     let schema = match c.data::<Schema>() {
         Some(s) => s,
         None => {
-            made = Schema::new(doc(c, a, 0, env)?, c.def.name)?;
+            made = Schema::new(doc(c, a, 0, env)?, c.def.name, &env.work)?;
             &made
         }
     };
@@ -74,13 +74,13 @@ fn report(f: Option<Failure>) -> Json {
 }
 
 impl Schema {
-    fn new(root: Arc<Json>, name: &str) -> Result<Schema> {
-        if !matches!(&*root, Json::Object(_)) {
+    fn new(root: Arc<Doc>, name: &str, work: &Work) -> Result<Schema> {
+        if !matches!(&**root, Json::Object(_)) {
             return Err(Error::new(3853, format!("Invalid JSON type in argument 1 to function {name}; an object is required.")));
         }
         let mut patterns = HashMap::new();
         let mut room = PATTERNS;
-        compile(&root, &mut patterns, &mut room)?;
+        compile(&root, &mut patterns, &mut room, work)?;
         Ok(Schema { root, patterns })
     }
 
@@ -118,13 +118,14 @@ fn percent(s: &str) -> String {
 }
 
 /// Every pattern once. One that isn't a regular expression says nothing of any text.
-fn compile(j: &Json, out: &mut HashMap<Box<str>, Regex>, room: &mut usize) -> Result<()> {
+fn compile(j: &Json, out: &mut HashMap<Box<str>, Pattern>, room: &mut usize, work: &Work) -> Result<()> {
     let mut one = |p: &str| -> Result<()> {
         if !out.contains_key(p) {
-            match RegexBuilder::new(p).size_limit(*room).build() {
-                Ok(r) => drop(out.insert(p.into(), r)),
-                Err(regex::Error::CompiledTooBig(_)) => return Err(Error::unsupported("a JSON schema with patterns this large")),
-                Err(_) => {}
+            match Pattern::plain(p, (false, false, false), *room, work) {
+                Ok(Ok(r)) => drop(out.insert(p.into(), r)),
+                Ok(Err(_)) => {}
+                Err(e) if e.code == 3698 => return Err(Error::unsupported("a JSON schema with patterns this large")),
+                Err(e) => return Err(e),
             }
             // An estimate: the crate doesn't say what one took.
             *room = room.saturating_sub(p.len() * 64 + 4096);
@@ -139,9 +140,9 @@ fn compile(j: &Json, out: &mut HashMap<Box<str>, Regex>, room: &mut usize) -> Re
             if let Some(Json::Object(p)) = j.get("patternProperties") {
                 p.iter().try_for_each(|(p, _)| one(p))?;
             }
-            m.iter().try_for_each(|(_, v)| compile(v, out, room))
+            m.iter().try_for_each(|(_, v)| compile(v, out, room, work))
         }
-        Json::Array(a) => a.iter().try_for_each(|v| compile(v, out, room)),
+        Json::Array(a) => a.iter().try_for_each(|v| compile(v, out, room, work)),
         _ => Ok(()),
     }
 }
@@ -186,10 +187,9 @@ impl<'a> Validator<'a> {
         if self.left == 0 || depth > DEEPEST {
             return Err(Error::unsupported("a JSON schema that takes this many steps"));
         }
-        if self.left.is_multiple_of(4096) && self.env.cancelled.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(Error::new(1317, "Query execution was interrupted"));
-        }
+        self.env.work.step(64)?;
         if let Some(Json::String(r)) = schema.get("$ref") {
+            self.env.work.step(r.len())?;
             // Nothing beside it counts. One that leads nowhere says nothing.
             let Some(to) = self.schema.at(r)? else { return Ok(None) };
             let before = std::mem::replace(&mut self.at, r.split('/').skip(1).map(String::from).collect());
@@ -197,7 +197,7 @@ impl<'a> Validator<'a> {
             self.at = before;
             return out;
         }
-        if let Some(k) = self.wrong(schema, value) {
+        if let Some(k) = self.wrong(schema, value)? {
             return Ok(Some(self.failure(k)));
         }
         if let Some(f) = self.members(schema, value, depth)? {
@@ -207,7 +207,7 @@ impl<'a> Validator<'a> {
     }
 
     /// What is asked of the value itself.
-    fn wrong(&self, schema: &Json, value: &Json) -> Option<&'static str> {
+    fn wrong(&mut self, schema: &Json, value: &Json) -> Result<Option<&'static str>> {
         let number = |k: &str| schema.get(k).and_then(Json::number);
         let count = |k: &str| match schema.get(k) {
             Some(Json::Int(n)) => u64::try_from(*n).ok(),
@@ -216,60 +216,71 @@ impl<'a> Validator<'a> {
         };
         let yes = |k: &str| matches!(schema.get(k), Some(Json::Bool(true)));
         match schema.get("type") {
-            Some(Json::String(t)) if !is_a(value, t) => return Some("type"),
-            Some(Json::Array(list)) if !list.iter().any(|t| matches!(t, Json::String(t) if is_a(value, t))) => return Some("type"),
+            Some(Json::String(t)) if !is_a(value, t) => return Ok(Some("type")),
+            Some(Json::Array(list)) if !list.iter().any(|t| matches!(t, Json::String(t) if is_a(value, t))) => return Ok(Some("type")),
             _ => {}
         }
-        if let Some(Json::Array(list)) = schema.get("enum")
-            && !list.iter().any(|v| v.compare(value).is_eq())
-        {
-            return Some("enum");
+        if let Some(Json::Array(list)) = schema.get("enum") {
+            let mut there = false;
+            for v in list {
+                there |= v.is(value, &mut self.env.work)?;
+            }
+            if !there {
+                return Ok(Some("enum"));
+            }
         }
         if let Some(n) = value.number() {
             if number("minimum").is_some_and(|m| if yes("exclusiveMinimum") { n.compare(&m).is_le() } else { n.compare(&m).is_lt() }) {
-                return Some("minimum");
+                return Ok(Some("minimum"));
             }
             if number("maximum").is_some_and(|m| if yes("exclusiveMaximum") { n.compare(&m).is_ge() } else { n.compare(&m).is_gt() }) {
-                return Some("maximum");
+                return Ok(Some("maximum"));
             }
             if number("multipleOf").is_some_and(|m| !divides(&m, &n)) {
-                return Some("multipleOf");
+                return Ok(Some("multipleOf"));
             }
         }
         match value {
             Json::String(s) => {
                 let length = s.chars().count() as u64;
                 match () {
-                    _ if count("minLength").is_some_and(|n| length < n) => return Some("minLength"),
-                    _ if count("maxLength").is_some_and(|n| length > n) => return Some("maxLength"),
+                    _ if count("minLength").is_some_and(|n| length < n) => return Ok(Some("minLength")),
+                    _ if count("maxLength").is_some_and(|n| length > n) => return Ok(Some("maxLength")),
                     _ => {}
                 }
+                self.env.work.step(s.len() / 16)?;
                 if let Some(Json::String(p)) = schema.get("pattern")
-                    && self.schema.patterns.get(p).is_some_and(|r| !r.is_match(s))
+                    && self.fits(p, s)? == Some(false)
                 {
-                    return Some("pattern");
+                    return Ok(Some("pattern"));
                 }
             }
             Json::Array(a) => match () {
-                _ if count("minItems").is_some_and(|n| (a.len() as u64) < n) => return Some("minItems"),
-                _ if count("maxItems").is_some_and(|n| a.len() as u64 > n) => return Some("maxItems"),
+                _ if count("minItems").is_some_and(|n| (a.len() as u64) < n) => return Ok(Some("minItems")),
+                _ if count("maxItems").is_some_and(|n| a.len() as u64 > n) => return Ok(Some("maxItems")),
                 _ => {}
             },
             Json::Object(m) => {
                 if let Some(Json::Array(names)) = schema.get("required")
+                    && self.env.work.step(names.len() * 4).map(|_| true)?
                     && names.iter().any(|n| matches!(n, Json::String(n) if value.get(n).is_none()))
                 {
-                    return Some("required");
+                    return Ok(Some("required"));
                 }
                 match () {
-                    _ if count("minProperties").is_some_and(|n| (m.len() as u64) < n) => return Some("minProperties"),
-                    _ if count("maxProperties").is_some_and(|n| m.len() as u64 > n) => return Some("maxProperties"),
+                    _ if count("minProperties").is_some_and(|n| (m.len() as u64) < n) => return Ok(Some("minProperties")),
+                    _ if count("maxProperties").is_some_and(|n| m.len() as u64 > n) => return Ok(Some("maxProperties")),
                     _ => {}
                 }
             }
             _ => {}
         }
-        None
+        Ok(None)
+    }
+
+    /// Whether a pattern of the schema matches; `None` for one that is none.
+    fn fits(&mut self, pattern: &str, s: &str) -> Result<Option<bool>> {
+        self.schema.patterns.get(pattern).map(|p| p.is_match(s, &mut self.env.work)).transpose()
     }
 
     /// What is asked of what is in it.
@@ -291,7 +302,7 @@ impl<'a> Validator<'a> {
                         }
                     }
                     for (p, s) in by_pattern {
-                        if self.schema.patterns.get(p).is_some_and(|r| r.is_match(name)) {
+                        if self.fits(p, name)? == Some(true) {
                             known = true;
                             if let Some(f) = self.inside(&["patternProperties", p], Some(name.to_string()), s, v, depth)? {
                                 return Ok(Some(f));
@@ -321,7 +332,10 @@ impl<'a> Validator<'a> {
                 }
             }
             Json::Array(list) => {
-                if let (Some(Json::Bool(true)), Some(n)) = (more("uniqueItems"), again(list)) {
+                self.env.work.step(list.len() * 4)?;
+                if matches!(more("uniqueItems"), Some(Json::Bool(true)))
+                    && let Some(n) = again(list)
+                {
                     return Ok(Some(self.failure_of(&n.to_string(), "uniqueItems")));
                 }
                 for (n, v) in list.iter().enumerate() {

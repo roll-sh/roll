@@ -45,10 +45,14 @@ pub struct Engine {
     pub(crate) names: Arc<Names>,
     /// Tables of which an ALTER TABLE makes something while they change.
     pub(crate) watched: crate::online::Watched,
+    /// [`Engine::sweep_soon`] was called.
+    sweeps: std::sync::atomic::AtomicBool,
     /// GET_LOCK's names, which have nothing to do with tables'.
     pub(crate) user_locks: Arc<Names>,
     pub(crate) processes: Processes,
     pub(crate) room: Option<Arc<dyn Room>>,
+    /// Its function calls that take long.
+    pub(crate) turns: Arc<crate::exec::turns::Turns>,
     pub(crate) status: Status,
 }
 
@@ -67,15 +71,20 @@ impl Engine {
     /// Load a tenant. Little is read: the store's manifest, and the catalog when a statement needs it.
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
+        if let Some(room) = options.room.clone() {
+            db.counts_in(move || room.hold());
+        }
         let catalog = Catalog::new(db.clone());
         let accounts = Accounts::new(db.clone(), options.directory);
         Ok(Arc::new(Engine {
             work: options.work, tenant: options.tenant, db, catalog, accounts,
             names: Arc::new(Names::new("Waiting for table metadata lock")),
             watched: Default::default(),
+            sweeps: Default::default(),
             user_locks: Arc::new(Names::new("User lock")),
             processes: Processes::new(options.sleepers),
             room: options.room,
+            turns: Arc::default(),
             status: Status::default(),
         }))
     }
@@ -91,6 +100,16 @@ impl Engine {
         self.status.sent.fetch_add(sent, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// What an earlier life of the engine left behind goes, beside the first session's work.
+    fn sweep_soon(self: &Arc<Self>) {
+        if self.sweeps.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let engine = self.clone();
+        // An error is no session's: the next to make something tries again, or the engine's next life.
+        tokio::spawn(async move { drop(engine.catalog.sweep().await) });
+    }
+
     pub fn tenant(&self) -> &str {
         &self.tenant
     }
@@ -98,6 +117,7 @@ impl Engine {
     /// A new session of a user whose password was checked. 1049 and 1044 for a database that isn't
     /// there or isn't the user's.
     pub async fn connect(self: &Arc<Self>, login: Login) -> Result<Session> {
+        self.sweep_soon();
         self.processes.started.fetch_add(1, Ordering::Relaxed);
         Session::start(self.clone(), login).await
     }
@@ -106,6 +126,7 @@ impl Engine {
     /// prepared statement's table) is an error when it is used, as in a session that stayed awake.
     /// `access` is what the user has now: it may have changed since the login.
     pub async fn wake(self: &Arc<Self>, mut asleep: Asleep, access: Access) -> Result<Session> {
+        self.sweep_soon();
         asleep.login.access = access;
         Session::wake(self.clone(), asleep).await
     }
@@ -131,6 +152,17 @@ impl Engine {
     /// that didn't fail from here on.
     pub async fn close(&self) -> Result<()> {
         self.db.close().await.map_err(from_store)
+    }
+
+    /// What it stores, once it was closed ([`kv_store::Db::stored_bytes`]).
+    pub fn stored_bytes(&self) -> Option<(u64, u64)> {
+        self.db.stored_bytes()
+    }
+
+    /// What is stored, as it is: for tests. (Opened a second time, this engine would lose it.)
+    #[doc(hidden)]
+    pub fn stored(&self) -> &kv_store::Db {
+        &self.db
     }
 
     /// Resolves once another node took the database over: let this engine go.

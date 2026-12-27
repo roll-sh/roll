@@ -328,6 +328,106 @@ async fn a_statement_that_needs_too_much_fails_alone() {
     assert_eq!(c.run(&format!("{rows} SELECT COUNT(*) FROM r")).await, "3000");
 }
 
+/// Ends a statement when it is dropped. A test that fails while a long call goes on would wait for it: the
+/// runtime doesn't stop before its threads do.
+struct Ends(mysql_engine::Killer);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.kill_query();
+    }
+}
+
+/// What functions make counts as their statement's memory, wherever it is evaluated, and goes with it. A
+/// call that takes long ends with its statement, and others go on beside it on the same worker thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn functions_take_from_their_statement() {
+    let s = Server::with(|o| o.statement_most = 8 << 20).await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, j JSON); INSERT INTO t VALUES (1, JSON_ARRAY(1, 2)), (2, JSON_ARRAY(3))").await;
+    let list = |one: &str, n: usize| format!("CONCAT('[', REPEAT('{one},', {n}), '{one}]')");
+    let numbers = list("1", 1_000_000);
+    for sql in [
+        format!("SELECT JSON_LENGTH({numbers})"),
+        format!("SELECT id FROM t WHERE JSON_LENGTH({}) > 0", list("1", 1_000_000).replace("1000000", "id * 1000000")),
+        // Not NULL ON ERROR: it isn't the value that is wrong.
+        format!("SELECT JSON_VALUE({numbers}, '$[0]')"),
+        "SELECT REPEAT('a', 3000000), REPEAT('b', 3000000), REPEAT('c', 3000000)".into(),
+        "SELECT REPEAT(id, 3000000), REPEAT(id + 1, 3000000), REPEAT(id + 2, 3000000) FROM t".into(),
+        "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 900) SELECT SUM(JSON_LENGTH(a)) FROM (SELECT JSON_ARRAYAGG(n) OVER (ORDER BY n) AS a FROM r) x".into(),
+    ] {
+        let said = c.run(&sql).await;
+        assert!(said.starts_with("1041 "), "{sql}: {}", &said[..said.len().min(200)]);
+        assert_eq!(s.work.used(), (0, 0), "{sql}");
+    }
+    // One after the other they fit, and so do parts of one value.
+    assert_eq!(c.run("SELECT LENGTH(REPEAT(id, 3000000)), LENGTH(REPEAT(id + 1, 3000000)), LENGTH(REPEAT(id + 2, 3000000)) FROM t").await, "3000000|3000000|3000000\n3000000|3000000|3000000");
+
+    // Ten thousand million pairs, and more characters than that: long on every machine.
+    let s = Server::start().await;
+    s.connect(Some("test")).await.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await;
+    let objects = |k: &str| list(&format!("{{\"{k}\":1}}"), 100_000);
+    for sql in [
+        format!("SELECT JSON_OVERLAPS({}, {})", objects("a"), objects("b")),
+        // (Each is the last one there.)
+        format!("SELECT COUNT(*) FROM t WHERE JSON_CONTAINS(REPLACE({}, '1}}]', '1}},{{\"b\":1}}]'), {}) + id > 5", objects("a"), objects("b")),
+        "SELECT REPEAT('a', 1000000) LIKE CONCAT('%', REPEAT('a', 30000), '_b%')".into(),
+    ] {
+        let (mut c, asked) = (s.connect(Some("test")).await, sql.clone());
+        let killer = Ends(c.0.killer());
+        let running = tokio::spawn(async move { c.run(&asked).await });
+        let beat = tokio::spawn(async {
+            let (mut last, mut longest) = (std::time::Instant::now(), std::time::Duration::ZERO);
+            for _ in 0..100 {
+                tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                longest = longest.max(last.elapsed());
+                last = std::time::Instant::now();
+            }
+            longest
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!running.is_finished(), "{sql} is over too soon to say anything");
+        // (If it kept its thread, the beat would stand still until the call is over.)
+        let longest = tokio::time::timeout(std::time::Duration::from_secs(20), beat).await.expect("the call has the only thread").unwrap();
+        assert!(longest.as_millis() < 1000, "{sql} held its thread for {longest:?}");
+        let began = std::time::Instant::now();
+        drop(killer);
+        assert!(running.await.unwrap().starts_with("1317 "), "{sql}");
+        assert!(began.elapsed().as_secs() < 2, "{sql} went on for {:?}", began.elapsed());
+    }
+}
+
+/// With a long call for every worker thread, and more, others are answered, a time limit ends one of them, and
+/// so does KILL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_calls_leave_the_threads_to_others() {
+    let s = Server::start().await;
+    let list = |k: &str| format!("CONCAT('[', REPEAT('{{\"{k}\":1}},', 100000), '{{\"{k}\":1}}]')");
+    let long = format!("SELECT JSON_OVERLAPS({}, {})", list("a"), list("b"));
+    let mut calls = Vec::new();
+    for _ in 0..8 {
+        let (mut c, sql) = (s.connect(Some("test")).await, long.clone());
+        calls.push((Ends(c.0.killer()), tokio::spawn(async move { c.run(&sql).await })));
+    }
+    let mut other = s.connect(Some("test")).await;
+    let mut slowest = std::time::Duration::ZERO;
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let began = std::time::Instant::now();
+        assert_eq!(other.run("SELECT 1").await, "1");
+        slowest = slowest.max(began.elapsed());
+    }
+    assert!(slowest.as_millis() < 1000, "SELECT 1 took {slowest:?}");
+    let began = std::time::Instant::now();
+    assert!(other.run(&format!("SET max_execution_time = 200; {long}")).await.contains("3024 "));
+    assert!(began.elapsed().as_secs() < 5, "a limit of 0.2 s ended it after {:?}", began.elapsed());
+    assert!(calls.iter().all(|c| !c.1.is_finished()), "they are to go on meanwhile");
+    let running: Vec<_> = calls.into_iter().map(|(_, c)| c).collect();
+    for c in running {
+        assert!(c.await.unwrap().starts_with("1317 "));
+    }
+}
+
 /// What a dump does: everybody waits while it begins its transaction, and it reads what was there then.
 #[tokio::test]
 async fn a_dump_reads_one_moment_while_others_go_on_writing() {
@@ -609,10 +709,18 @@ async fn a_constant_beside_a_column_of_years_is_a_year() {
         ("NULLIF(y, 1) IS NULL", "2001"),
         ("i = 1 AND 0.5 = ANY (SELECT y FROM t)", "2001"),
         ("CASE y WHEN 1 THEN 1 END", "-"),
+        ("y = (SELECT 1)", "2001"),
+        ("(SELECT y) = 1", "2001"),
+        ("y IN (SELECT 1)", "2001"),
+        ("y <> ALL (SELECT 1)", "0000,1999,2002,2069"),
+        ("y IN (SELECT 1 UNION SELECT 5)", "-"),
+        ("y = (SELECT 1 LIMIT 0)", "-"),
     ] {
         let got = c.run(&format!("SELECT COALESCE(GROUP_CONCAT(y ORDER BY y), '-') FROM t WHERE {which}")).await;
         assert_eq!(got, years, "{which}");
     }
+    // One that was computed is a number.
+    assert_eq!(c.run("SELECT MAX(y) = 2001, MAX(y) = 1 FROM t WHERE y < 2002; SELECT y FROM t GROUP BY y HAVING MAX(y) = 1; SELECT y FROM t GROUP BY y HAVING y = 1").await, "1|0\n2001");
     assert_eq!(c.run("PREPARE p FROM 'SELECT y FROM t WHERE y = ?'; SET @a = 1; EXECUTE p USING @a").await.lines().last(), Some("2001"));
 }
 
@@ -898,4 +1006,304 @@ async fn a_query_ends_when_its_time_is_over() {
     assert_eq!(c.run(&format!("SET max_execution_time = 0; {}", long.replace("SELECT", "SELECT /*+ MAX_EXECUTION_TIME(50) */"))).await, format!("ok 0\n{late}"));
     assert!(began.elapsed() < std::time::Duration::from_secs(5));
     assert_eq!(c.run("SET max_execution_time = 50; DO SLEEP(0.2); SELECT 1").await, "ok 0\nok 0\n1");
+}
+
+/// What 8.4.13 answers. Reads of a statement that sets or changes something lock the rows and take no snapshot.
+#[tokio::test]
+async fn reads_for_a_change_lock_and_take_no_snapshot() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, v INT); CREATE TABLE b (id INT PRIMARY KEY, v INT); CREATE TABLE z (n INT); INSERT INTO a VALUES (1, 1), (2, 2); INSERT INTO b VALUES (1, 1)").await;
+    other.run("SET innodb_lock_wait_timeout = 1").await;
+    let waits = "1205 Lock wait timeout exceeded; try restarting transaction";
+    for (level, first, locks) in [
+        ("REPEATABLE READ", "SET @n = (SELECT v FROM a WHERE id = 1)", true),
+        ("REPEATABLE READ", "DO (SELECT v FROM a WHERE id = 1)", true),
+        ("REPEATABLE READ", "INSERT INTO z SELECT v FROM a WHERE id = 1", true),
+        ("REPEATABLE READ", "UPDATE b SET v = 5 WHERE id = (SELECT v FROM a WHERE id = 1)", true),
+        ("REPEATABLE READ", "SELECT v FROM a WHERE id = 1 INTO @n", false),
+        ("READ COMMITTED", "SET @n = (SELECT v FROM a WHERE id = 1)", true),
+        ("READ COMMITTED", "INSERT INTO z SELECT v FROM a WHERE id = 1", false),
+        ("READ COMMITTED", "DELETE FROM b WHERE id = (SELECT v FROM a WHERE id = 1)", true),
+    ] {
+        let what = format!("{first} at {level}");
+        c.run(&format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}; BEGIN")).await;
+        assert!(c.run(first).await.starts_with("ok"), "{what}");
+        assert_eq!(other.run("UPDATE a SET v = v WHERE id = 1").await, if locks { waits } else { "ok 0" }, "{what}");
+        other.run("INSERT INTO a VALUES (3, 3)").await;
+        // Seen by the first plain read, unless that was there already.
+        let seen = if first.starts_with("SELECT") { "2" } else { "3" };
+        assert_eq!(c.run("SELECT COUNT(*) FROM a").await, seen, "{what}");
+        c.run("ROLLBACK").await;
+        other.run("DELETE FROM a WHERE id = 3").await;
+    }
+    for (sql, is) in [
+        ("CREATE TABLE p (id INT PRIMARY KEY, up INT, d DATE, KEY d (d)); INSERT INTO p (id, d) VALUES (1, '2024-01-01')", "ok 0\nok 1"),
+        ("UPDATE p x JOIN p y ON y.up = x.id SET x.id = x.id + 1, y.up = 3", "1706 Primary key/partition key update is not allowed since the table is updated both as 'x' and 'y'."),
+        ("UPDATE p x JOIN p y ON y.up = x.id SET x.id = x.id + 1", "ok 0"),
+        ("SELECT id FROM p WHERE d IN ('x', '2024-01-01')", "1"),
+    ] {
+        assert_eq!(c.run(sql).await, is, "{sql}");
+    }
+}
+
+/// What 8.4.13 says of constants beside dates and numbers.
+#[tokio::test]
+async fn constants_beside_columns() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, i INT, c VARCHAR(20)); CREATE TABLE e LIKE t; CREATE TABLE z (n INT)").await;
+    c.run("INSERT INTO t VALUES (1, '2024-02-01', '2024-02-01', 1, 'a'), (2, '2024-02-29', '2024-02-29 12:00:00', 2, 'b'), (3, '2024-03-01', '2024-03-01', 3, 'c'), (4, NULL, NULL, NULL, NULL)").await;
+    let (day, garbage) = ("1525 Incorrect DATE value: '2024-02-30'", "1525 Incorrect DATE value: 'garbage'");
+    for key in ["", "ALTER TABLE t ADD KEY (d), ADD KEY (dt), ADD KEY (i)"] {
+        if !key.is_empty() {
+            c.run(key).await;
+        }
+        for (filter, is) in [
+            // A number loses what the column doesn't keep.
+            ("d = 20240229120000", "2"), ("d <=> 20240229120000", "2"), ("d < 20240229120000", "1"), ("d >= 20240229120000", "2,3"),
+            ("d = 20240229235959.9", "3"), ("(d, id) = (20240229120000, 2)", "2"), ("DATE(d) = 20240229120000", "NULL"), ("d = '20240229120000'", "NULL"),
+            ("d IN (20240229120000)", "2"), ("d IN (20240229120000, 1)", "NULL"), ("d IN (20240201, 20240229120000)", "1,2"),
+            ("d BETWEEN 20240229120000 AND 20240301", "2,3"), ("d BETWEEN 20240229120000 AND 99999999", "NULL"), ("d BETWEEN 20240229120000 AND '2024-03-01'", "2,3"),
+            ("dt = 20240229120000.4", "2"), ("dt = 20240229120000.5", "NULL"), ("dt = '2024-02-29 12:00:00.4'", "NULL"),
+            // A text that is no date.
+            ("d < '2024-02-30'", day), ("0 AND d = 'garbage'", garbage), ("DATE(d) = 'garbage'", garbage), ("d IN ('garbage')", garbage), ("(d, id) = ('garbage', 1)", garbage),
+            ("NULLIF(d, 'garbage') IS NULL", garbage), ("d IN ('2024-02-30', '2024-02-29')", "2"), ("d NOT IN ('garbage', '2024-02-29')", "1,3"),
+            ("(d, id) IN (('garbage', 1), ('2024-02-29', 2))", "2"), ("CASE d WHEN 'garbage' THEN 1 ELSE 0 END", "NULL"),
+            ("d BETWEEN '2024-02-01' AND '2024-02-30'", "NULL"), ("d NOT BETWEEN '2024-02-30' AND '2024-03-01'", "NULL"), ("d BETWEEN 'garbage' AND '2024-03-01'", "1,2,3"),
+        ] {
+            assert_eq!(c.run(&format!("SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE {filter}")).await, is, "{filter} {key}");
+        }
+    }
+    assert_eq!(c.run("SELECT COUNT(*) FROM e WHERE d = 'garbage'").await, garbage);
+    assert_eq!(c.run("PREPARE p FROM 'SELECT 1 FROM e WHERE d = ''garbage'''").await, garbage);
+    assert_eq!(c.run("PREPARE p FROM 'SELECT COUNT(*) FROM t WHERE d = ?'; SET @g = 'garbage', @n = 20240229120000; EXECUTE p USING @g; EXECUTE p USING @n").await, "ok 0\nok 0\n0\n0");
+    // Where something changes it is another error, also when there is no row to look at.
+    let date = "1292 Incorrect date value: 'garbage' for column 'd' at row 1";
+    let number = "1292 Truncated incorrect DOUBLE value: 'x'";
+    for (filter, is) in [
+        ("d = 'garbage'", date), ("d IN ('garbage', '2024-02-29')", date), ("dt = '2024-02-30'", "1292 Incorrect datetime value: '2024-02-30' for column 'dt' at row 1"),
+        ("d = '2024-02-29x'", "1292 Incorrect date value: '2024-02-29x' for column 'd' at row 1"), ("DATE(d) = 'garbage'", "1292 Truncated incorrect date value: 'garbage'"),
+        ("d = 20240229120000", "ok 0"), ("i = 'x'", number), ("i > 'x'", number), ("id = 77 AND i = 'x'", number), ("i NOT IN ('x', '1')", number),
+        ("i = ''", "ok 0"), ("i = ' 1 '", "ok 0"), ("i = '1.5'", "ok 0"), ("i BETWEEN 'x' AND '2'", "ok 0"), ("i + 0 = 'x'", "ok 0"),
+    ] {
+        for sql in ["UPDATE e SET c = c WHERE", "DELETE FROM e WHERE", "INSERT INTO z SELECT id FROM e WHERE"] {
+            assert_eq!(c.run(&format!("{sql} {filter}")).await, is, "{sql} {filter}");
+        }
+    }
+    assert_eq!(c.run("UPDATE t SET c = c WHERE d BETWEEN '2024-02-01' AND 'garbage'").await, date);
+    assert_eq!(c.run("UPDATE IGNORE t SET c = c WHERE d = 'garbage'").await, garbage);
+    assert_eq!(c.run("UPDATE IGNORE e SET c = c WHERE i = 'x'").await, "ok 0");
+    // An aggregate of constants gives way to a column's collation as they do.
+    c.run("CREATE TABLE u (c VARCHAR(10) COLLATE utf8mb4_unicode_ci); INSERT INTO u VALUES ('a')").await;
+    for made in ["MAX('b')", "GROUP_CONCAT('b')", "FIRST_VALUE('b') OVER ()", "MAX('b') OVER ()"] {
+        assert_eq!(c.run(&format!("SELECT c FROM u UNION SELECT {made}")).await, "a\nb", "{made}");
+    }
+}
+
+/// An index of an expression changes no answer: not of a row that isn't there, nor of a moment in another time
+/// zone, nor of what is computed further.
+#[tokio::test]
+async fn an_index_of_an_expression_changes_no_answer() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("SET time_zone = '+00:00'; CREATE TABLE p (id INT PRIMARY KEY, nick VARCHAR(20), t TIMESTAMP NULL, d DECIMAL(10, 2), n INT); CREATE TABLE q (id INT PRIMARY KEY); INSERT INTO q VALUES (1), (2), (3)").await;
+    c.run("INSERT INTO p VALUES (1, 'ann', '2024-03-01 23:30:00', 10, 3), (2, NULL, '2024-03-02 10:00:00', 20, 3), (4, 'x', '2024-03-03 01:00:00', 100, 3)").await;
+    for keys in ["", "ALTER TABLE p ADD KEY ((IFNULL(nick, 'nobody'))), ADD KEY ((d / n)), ADD g VARCHAR(20) AS (IFNULL(nick, 'nobody')), ADD KEY (g)", "CREATE INDEX kd ON p ((DATE(t))); CREATE INDEX kh ON p ((HOUR(t)))"] {
+        c.run("SET time_zone = '+00:00'").await;
+        c.run(keys).await;
+        c.run("SET time_zone = '+09:00'").await;
+        for (q, is) in [
+            ("SELECT q.id, IFNULL(p.nick, 'nobody') FROM q LEFT JOIN p ON p.id = q.id ORDER BY q.id", "1|ann\n2|nobody\n3|nobody"),
+            ("SELECT q.id FROM q LEFT JOIN p ON p.id = q.id WHERE IFNULL(p.nick, 'nobody') = 'nobody' ORDER BY q.id", "2\n3"),
+            ("SELECT q.id, IFNULL(p.nick, 'nobody') FROM q LEFT JOIN p ON p.id = q.id ORDER BY IFNULL(p.nick, 'nobody'), q.id", "1|ann\n2|nobody\n3|nobody"),
+            ("SELECT id FROM p WHERE IFNULL(nick, 'nobody') = 'nobody'", "2"),
+            ("SELECT IFNULL(nick, 'nobody') FROM p ORDER BY IFNULL(nick, 'nobody')", "ann\nnobody\nx"),
+            ("SELECT SUM(d / n * n) FROM p", "130.000000"),
+            ("SELECT id, DATE(t), HOUR(t) FROM p ORDER BY id", "1|2024-03-02|8\n2|2024-03-02|19\n4|2024-03-03|10"),
+            ("SELECT id FROM p WHERE DATE(t) = '2024-03-02' ORDER BY id", "1\n2"),
+            ("SELECT id FROM p WHERE HOUR(t) = 8", "1"),
+        ] {
+            assert_eq!(c.run(q).await, is, "{q} after {keys:?}");
+        }
+    }
+}
+
+/// What 8.4.13 answers. A program's SELECT never locks; what else it computes reads as the statement around it does.
+#[tokio::test]
+async fn reads_of_programs_lock_as_the_statement_around_them() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, v INT); INSERT INTO a VALUES (1, 1), (2, 2); CREATE TABLE g (id INT, w INT); CREATE TABLE h (id INT PRIMARY KEY, w INT); INSERT INTO h VALUES (1, 1); CREATE TABLE tt (id INT, w INT)").await;
+    for made in [
+        "CREATE FUNCTION f() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM a)",
+        "CREATE FUNCTION fi() RETURNS INT READS SQL DATA BEGIN DECLARE n INT; SELECT COUNT(*) INTO n FROM a; RETURN n; END",
+        "CREATE FUNCTION fif() RETURNS INT READS SQL DATA BEGIN IF (SELECT COUNT(*) FROM a) > 1 THEN RETURN 1; END IF; RETURN 0; END",
+        "CREATE PROCEDURE pi() BEGIN DECLARE n INT; SELECT COUNT(*) INTO n FROM a; END",
+        "CREATE PROCEDURE ps() BEGIN DECLARE n INT; SET n = (SELECT COUNT(*) FROM a); END",
+        "CREATE PROCEDURE pd() BEGIN DECLARE n INT DEFAULT (SELECT COUNT(*) FROM a); END",
+        "CREATE PROCEDURE pself() BEGIN SELECT f(); END",
+        "CREATE TRIGGER t1 BEFORE INSERT ON tt FOR EACH ROW SET NEW.w = (SELECT COUNT(*) FROM a)",
+    ] {
+        assert_eq!(c.run(made).await, "ok 0", "{made}");
+    }
+    // At REPEATABLE READ, and below it.
+    for (sql, whole, below) in [
+        ("SET @n = f()", true, true), ("SET @n = fi()", false, false), ("DO fif()", true, true), ("SELECT f()", false, false), ("SELECT fif()", false, false),
+        ("INSERT INTO g VALUES (f(), 1)", true, true), ("INSERT INTO g VALUES (fi(), 1)", false, false), ("INSERT INTO g VALUES ((SELECT COUNT(*) FROM a), 1)", true, true),
+        ("INSERT INTO g SELECT f(), 1", true, false), ("INSERT INTO g SELECT id, v FROM a", true, false), ("INSERT INTO tt VALUES (1, 1)", true, true),
+        ("UPDATE h SET w = f()", true, false), ("UPDATE h SET w = (SELECT COUNT(*) FROM a)", true, false), ("UPDATE h, a SET h.w = a.v WHERE h.id = a.id", true, true),
+        ("DELETE FROM h WHERE w = f()", true, true), ("CALL pi()", false, false), ("CALL ps()", true, true), ("CALL pd()", true, true), ("CALL pself()", false, false),
+    ] {
+        for level in ["REPEATABLE READ", "READ COMMITTED", "READ UNCOMMITTED"] {
+            c.run(&format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}; BEGIN; {sql}")).await;
+            let free = other.run("SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT").await == "1";
+            assert_eq!(!free, if level.starts_with("REP") { whole } else { below }, "{sql} at {level}");
+            c.run("ROLLBACK").await;
+        }
+    }
+}
+
+/// What 8.4.13 does. Back at a savepoint from before anything was read, locked or written, the transaction begins
+/// anew; from any other it goes on with its snapshot.
+#[tokio::test]
+async fn a_savepoint_from_before_the_first_read() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE u (id INT PRIMARY KEY, v INT); INSERT INTO u VALUES (1, 1); CREATE TABLE w (id INT PRIMARY KEY)").await;
+    let read = "SELECT COUNT(*) FROM u";
+    for (n, (before, back, sees)) in [
+        (format!("BEGIN; SAVEPOINT s; {read}"), "ROLLBACK TO s", "1"),
+        (format!("BEGIN; SAVEPOINT s; INSERT INTO w VALUES (1); {read}"), "ROLLBACK TO s", "1"),
+        (format!("BEGIN; SAVEPOINT s; SAVEPOINT t; {read}"), "ROLLBACK TO t; ROLLBACK TO s", "1"),
+        (format!("BEGIN; {read}; SAVEPOINT s; INSERT INTO w VALUES (1)"), "ROLLBACK TO s", "0"),
+        (format!("BEGIN; INSERT INTO w VALUES (1); SAVEPOINT s; {read}"), "ROLLBACK TO s", "0"),
+        (format!("BEGIN; SELECT * FROM w FOR UPDATE; SAVEPOINT s; {read}"), "ROLLBACK TO s", "0"),
+        (format!("BEGIN; SAVEPOINT s; {read}; SAVEPOINT t"), "ROLLBACK TO t", "0"),
+        (format!("BEGIN; SAVEPOINT s; {read}"), "RELEASE SAVEPOINT s", "0"),
+        ("START TRANSACTION WITH CONSISTENT SNAPSHOT; SAVEPOINT s; INSERT INTO w VALUES (1)".into(), "ROLLBACK TO s", "0"),
+    ].into_iter().enumerate() {
+        c.run(&before).await;
+        let id = 100 + n;
+        assert_eq!(other.run(&format!("INSERT INTO u VALUES ({id}, 1)")).await, "ok 1");
+        c.run(back).await;
+        assert_eq!(c.run(&format!("SELECT COUNT(*) FROM u WHERE id = {id}")).await, sees, "{before}; {back}");
+        c.run("ROLLBACK").await;
+        assert_eq!(c.run("SELECT COUNT(*) FROM w").await, "0", "{before}; {back}");
+    }
+    // The locks go too.
+    c.run("BEGIN; SAVEPOINT s; UPDATE u SET v = 2 WHERE id = 1; ROLLBACK TO s").await;
+    assert_eq!(other.run("SELECT v FROM u WHERE id = 1 FOR UPDATE NOWAIT").await, "1");
+}
+/// Rows of a megabyte go from a query into a table a few at a time, however many there are.
+#[tokio::test]
+async fn large_rows_are_inserted_from_a_query() {
+    // A sixth of what one may have, as on the fleet, and then a list goes to disk.
+    let s = Server::with(|o| (o.statement_most, o.statement_memory) = (32 << 20, 5 << 20)).await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, b LONGTEXT)").await;
+    let rows = "WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 100)";
+    assert_eq!(c.run(&format!("INSERT INTO t {rows} SELECT n, REPEAT(CHAR(65 + n % 26), 1000000) FROM q")).await, "ok 100");
+    assert_eq!(c.run("SELECT COUNT(*), SUM(LENGTH(b)) FROM t").await, "100|100000000");
+}
+
+/// Somebody changes an indexed column of a row after a transaction's snapshot, and the transaction another one of
+/// it: it has the row as it is now, by every index, and no row twice.
+#[tokio::test]
+async fn a_row_changed_by_two_is_found_by_every_index() {
+    let s = Server::start().await;
+    let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, v INT, x INT, KEY v (v), UNIQUE KEY vx (id, v), KEY x (x))").await;
+    let mine = ["UPDATE t SET x = 9 WHERE id = 1", "UPDATE t SET x = x + 5", "INSERT INTO t VALUES (1, 0, 0) ON DUPLICATE KEY UPDATE x = 9", "UPDATE t SET x = 9 WHERE id = 1; UPDATE t SET x = 8 WHERE id = 1", "UPDATE t SET v = v + 1, x = 9 WHERE id = 1"];
+    for theirs in ["UPDATE t SET v = 2 WHERE id = 1", "UPDATE t SET v = v + 1", "DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (1, 3, 1)", "UPDATE t SET v = 2 WHERE id = 1; UPDATE t SET v = 1 WHERE id = 1", "INSERT INTO t VALUES (3, 7, 7)", "DELETE FROM t WHERE id = 2"] {
+        for mine in mine {
+            b.run("DELETE FROM t; INSERT INTO t VALUES (1, 1, 1), (2, 5, 5)").await;
+            a.run("BEGIN; SELECT * FROM t").await;
+            b.run(theirs).await;
+            a.run(mine).await;
+            let by = |index: &str| format!("SELECT * FROM t FORCE INDEX ({index}) WHERE id > 0 ORDER BY id");
+            let rows = a.run(&by("PRIMARY")).await;
+            for index in ["v", "vx", "x"] {
+                let column = &index[..1];
+                let sql = by(index).replace("id > 0", &format!("id > 0 AND {column} > -1"));
+                assert_eq!(a.run(&sql).await, rows, "{theirs} | {mine} | by {index}");
+            }
+            assert_eq!(a.run("SELECT COUNT(*) FROM t").await, rows.lines().count().to_string(), "{theirs} | {mine}");
+            a.run("COMMIT").await;
+        }
+    }
+}
+
+/// As in MySQL: in a circle with LOCK TABLES or an ALTER it is the transaction that loses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_tables_comes_through_beside_writers() {
+    let s = std::sync::Arc::new(Server::start().await);
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, v INT); CREATE TABLE s (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4); INSERT INTO s SELECT * FROM t").await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (1..=4).map(|id| {
+        let (s, stop) = (s.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut w = s.connect(Some("test")).await;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let said = w.run(&format!("BEGIN; UPDATE t SET v = v + 1 WHERE id = {id}; UPDATE s SET v = v + 1 WHERE id = {id}")).await;
+                w.run(if said.contains("1213") { "ROLLBACK" } else { "COMMIT" }).await;
+            }
+        })
+    }).collect();
+    for n in 0..30 {
+        let sql = ["LOCK TABLES t READ, s READ", "LOCK TABLES s WRITE, t WRITE", "LOCK TABLES s READ, t WRITE"][n % 3];
+        assert_eq!(c.run(sql).await, "ok 0", "{sql}");
+        assert_eq!(c.run("SELECT SUM(v) FROM t").await, c.run("SELECT SUM(v) FROM s").await);
+        c.run("UNLOCK TABLES").await;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in writers {
+        w.await.unwrap();
+    }
+}
+
+/// Rows of a table without a key are kept under numbers. Wherever rows go to a table of another id, its next number
+/// comes after theirs, and so does AUTO_INCREMENT's: or a new row would be one that is there.
+#[tokio::test]
+async fn numbers_of_rows_go_on_after_a_copy() {
+    let mut s = Server::start().await;
+    let part = "PARTITION BY RANGE (v) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (200))";
+    for (make, move_rows) in [
+        ("CREATE TABLE t (v INT, w INT)", "ALTER TABLE t MODIFY w BIGINT"),
+        ("CREATE TABLE t (v INT, w INT)", "ALTER TABLE t MODIFY w BIGINT, LOCK=EXCLUSIVE; ALTER TABLE t ENGINE=InnoDB, ALGORITHM=COPY"),
+        ("CREATE TABLE t (v INT, w INT, id INT AUTO_INCREMENT, KEY (id))", "ALTER TABLE t MODIFY w BIGINT"),
+        ("CREATE TABLE t (v INT, w INT, id INT PRIMARY KEY AUTO_INCREMENT)", "ALTER TABLE t DROP PRIMARY KEY, ADD KEY (id); ALTER TABLE t MODIFY w BIGINT"),
+        ("CREATE TABLE t (v INT, w INT)", &*format!("ALTER TABLE t {part}; ALTER TABLE t MODIFY w BIGINT; ALTER TABLE t REMOVE PARTITIONING")),
+        ("CREATE TABLE t (v INT, w INT)", "CREATE TABLE u SELECT * FROM t; DROP TABLE t; RENAME TABLE u TO t"),
+    ] {
+        let mut c = s.connect(Some("test")).await;
+        for sql in ["DROP TABLE IF EXISTS t", make, "INSERT INTO t (v, w) VALUES (1, 1), (2, 2), (3, 3)", "DELETE FROM t WHERE v = 3"] {
+            assert!(!c.run(sql).await.contains("doesn't"), "{sql}");
+        }
+        let moved = c.run(move_rows).await;
+        assert!(moved.lines().all(|l| l.starts_with("ok")), "{move_rows}: {moved}");
+        c.0.end().await;
+        s = s.restart().await;
+        let mut c = s.connect(Some("test")).await;
+        for sql in ["INSERT INTO t (v, w) VALUES (4, 4)", "INSERT IGNORE INTO t (v, w) VALUES (5, 5)", "REPLACE INTO t (v, w) VALUES (6, 6)"] {
+            let said = c.run(sql).await;
+            assert!(said.starts_with("ok 1"), "{move_rows} | {sql}: {said}");
+        }
+        assert_eq!(c.run("SELECT v FROM t ORDER BY v").await, "1\n2\n4\n5\n6", "{move_rows}");
+        if make.contains("AUTO") {
+            assert_eq!(c.run("SELECT MIN(id) FROM t WHERE v > 3").await, "4", "{move_rows}: a deleted row's number is given again");
+        }
+        c.0.end().await;
+    }
+    // Two tables that change places, and a temporary one.
+    let mut c = s.connect(Some("test")).await;
+    c.run(&format!("DROP TABLE t; CREATE TABLE t (v INT, w INT) {part}; CREATE TABLE o (v INT, w INT); INSERT INTO t VALUES (1, 1), (2, 2), (150, 3); INSERT INTO o VALUES (10, 1), (11, 2), (12, 3), (13, 4), (14, 5)")).await;
+    assert_eq!(c.run("ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE o").await, "ok 0");
+    for sql in ["INSERT INTO t VALUES (20, 0), (21, 0), (22, 0)", "INSERT INTO o VALUES (30, 0), (31, 0), (32, 0)"] {
+        assert_eq!(c.run(sql).await, "ok 3", "{sql}");
+    }
+    assert_eq!(c.run("SELECT COUNT(*) FROM t; SELECT COUNT(*) FROM o").await, "9\n5");
+    c.run("CREATE TEMPORARY TABLE x (v INT, w INT); INSERT INTO x VALUES (1, 1), (2, 2); ALTER TABLE x MODIFY w BIGINT").await;
+    assert_eq!(c.run("REPLACE INTO x VALUES (3, 3); SELECT v FROM x ORDER BY v").await, "ok 1\n1\n2\n3");
 }

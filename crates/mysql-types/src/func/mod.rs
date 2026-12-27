@@ -11,6 +11,7 @@ mod look;
 mod math;
 mod misc;
 mod op;
+mod pike;
 mod regexp;
 mod schema;
 mod string;
@@ -254,11 +255,16 @@ impl Call {
         if self.def.null_in && args.iter().any(Value::is_null) {
             return Ok(Value::Null);
         }
-        Ok(match (self.def.eval)(self, args, env)? {
+        env.work.step(1)?;
+        match (self.def.eval)(self, args, env) {
             // Only what chooses hands a number on as it is, `1` of a DECIMAL(3, 2).
-            Value::Decimal(d) if !matches!(self.def.name, "if" | "case" | "nullif") => Value::Decimal(d.padded(self.ty.scale)),
-            v => v,
-        })
+            Ok(Value::Decimal(d)) if !matches!(self.def.name, "if" | "case" | "nullif") => Ok(Value::Decimal(d.padded(self.ty.scale))),
+            Ok(v) => env.work.done(v, args),
+            Err(e) => {
+                env.work.forget();
+                Err(e)
+            }
+        }
     }
 
     /// Evaluates `rows` rows given by column; a column of one value is a constant. Appends to `out`.

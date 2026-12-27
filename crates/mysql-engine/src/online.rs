@@ -12,7 +12,10 @@
 //! A row that changes has other entries than the ones made of it, so what was made of each noted row
 //! is known: by the snapshot it was read from. Its old entries go and its new ones come.
 //!
-//! What a crash leaves behind is noted in the catalog and dropped later ([`crate::temporary`]).
+//! What is made is noted in the catalog before anything of it is stored, and the note goes in the commit
+//! that changes the definition. So whatever ends an ALTER in between, an error, KILL or the node's end, its
+//! leftovers are known: it drops them itself, or the database does when it is loaded next
+//! (`Catalog::sweep`).
 
 use crate::alter::{self, Altered};
 use crate::bind::rules::Rules;
@@ -22,6 +25,7 @@ use crate::engine::Engine;
 use crate::error::from_store;
 use crate::exec::Cx;
 use crate::exec::work::{Budget, Charge};
+use crate::fulltext::Care;
 use crate::names::{Held, Mode, Name};
 use crate::rows::{Rows, Wanted};
 use crate::session::Session;
@@ -206,7 +210,9 @@ fn needs(old: &Table, x: &Altered, action: &A, a: &ast::AlterTable, checks: bool
 fn repeats(old: &Table, x: &Altered, checks: bool) -> bool {
     let new = |c: &&Column| alter::source(x, old, c).is_none();
     let numbered = x.table.clustered().kind == IndexKind::Hidden && old.clustered().kind != IndexKind::Hidden;
-    !(numbered || checks && !x.new_keys.is_empty() || x.table.columns.iter().filter(new).any(|c| c.auto_increment || matches!(c.default, Some(DefaultValue::Expr(_)))))
+    // NULLs and zeros of a column that becomes AUTO_INCREMENT get numbers, others each time.
+    let counts = x.table.auto_increment().is_some_and(|c| !old.auto_increment().is_some_and(|o| o.id == c.id));
+    !(numbered || counts || checks && !x.new_keys.is_empty() || x.table.columns.iter().filter(new).any(|c| c.auto_increment || matches!(c.default, Some(DefaultValue::Expr(_)))))
 }
 
 pub fn has_new_index(old: &Table, x: &Altered) -> bool {
@@ -371,8 +377,9 @@ impl<'a> Maker<'a> {
         self.made.first().map_or("", |n| &self.to.table.indexes[*n].name)
     }
 
-    /// The row as the new definition has it, and its entries.
-    async fn entries(&self, cx: &mut Cx<'_>, key: &[u8], stored: &Bytes) -> Result<(Row, Vec<Entry>)> {
+    /// The row as the new definition has it, its key, and its entries but for a FULLTEXT index's
+    /// ([`Maker::words`]): of those a row may have millions.
+    async fn entries(&self, cx: &mut Cx<'_>, key: &[u8], stored: &Bytes) -> Result<(Row, Vec<u8>, Vec<Entry>)> {
         let mut out = Vec::with_capacity(self.made.len());
         let (row, key) = match &self.copy {
             Some(c) => {
@@ -388,26 +395,35 @@ impl<'a> Maker<'a> {
             }
             None => {
                 let mut row = vec![Value::Null; self.to.types.len()];
-                self.to.fill(stored, &self.wanted, &mut row)?;
+                self.to.fill(stored, &self.wanted, &mut row, &mut cx.env.work)?;
                 (row, key.to_vec())
             }
         };
-        for &index in self.made.iter().filter(|n| **n > 0) {
-            if self.to.table.indexes[index].kind == IndexKind::FullText {
-                let words = crate::fulltext::entries(&self.to, index, &row, &key)?;
-                out.extend(words.into_iter().map(|(k, v)| Entry { index, key: k.into(), value: v.into(), alone: false }));
-                continue;
-            }
+        for &index in self.made.iter().filter(|n| **n > 0 && !self.is_fulltext(**n)) {
             let (k, v) = self.to.entry(index, &row, &key)?;
             out.push(Entry { index, key: k.into(), value: v.into(), alone: self.to.indexes[index].whole_key_is_unique(&row) });
         }
-        Ok((row, out))
+        Ok((row, key, out))
+    }
+
+    fn is_fulltext(&self, index: usize) -> bool {
+        self.to.table.indexes[index].kind == IndexKind::FullText
+    }
+
+    /// The row's words come into the FULLTEXT indexes that are made, or go.
+    async fn words(&self, cx: &Cx<'_>, into: &Tx, row: &[Value], key: &[u8], come: bool) -> Result<()> {
+        for &index in self.made.iter().filter(|n| self.is_fulltext(**n)) {
+            let mut care = Care::new(cx.budget.clone(), cx.killer);
+            let (old, new) = if come { (None, Some(row)) } else { (Some(row), None) };
+            crate::fulltext::change(into, &self.to, index, old, new, key, &mut care).await?;
+        }
+        Ok(())
     }
 
     async fn copied(&self, c: &Copy<'_>, cx: &mut Cx<'_>, stored: &Bytes) -> Result<Row> {
         let (from, to) = (&self.from, &self.to);
         let mut before = vec![Value::Null; from.types.len()];
-        from.fill(stored, &self.wanted, &mut before)?;
+        from.fill(stored, &self.wanted, &mut before, &mut cx.env.work)?;
         let mut row = Vec::with_capacity(to.types.len());
         for ((column, ty), source) in to.table.columns.iter().zip(to.types.iter()).zip(&c.sources) {
             row.push(match source {
@@ -415,7 +431,14 @@ impl<'a> Maker<'a> {
                 None => Value::Null,
                 Some(s) => {
                     let v = &before[*s];
-                    if from.types[*s] == *ty { v.clone() } else { cast::store(v, &from.types[*s], ty, &column.name, cx.env)? }
+                    if from.types[*s] == *ty {
+                        v.clone()
+                    } else {
+                        cast::store(v, &from.types[*s], ty, &column.name, cx.env).map_err(|e| match e.code {
+                            1406 => Error::new(1265, format!("Data truncated for column '{}' at row {}", column.name, cx.env.row)),
+                            _ => e,
+                        })?
+                    }
                 }
             });
             if row.last().is_some_and(Value::is_null) && !column.nullable && column.generated.is_none() && !column.auto_increment {
@@ -447,10 +470,12 @@ impl<'a> Maker<'a> {
             for n in 0..batch.len() {
                 rows += 1;
                 cx.env.row = rows;
-                for e in self.entries(cx, batch.key(n), batch.value(n)).await?.1 {
+                let (row, key, entries) = self.entries(cx, batch.key(n), batch.value(n)).await?;
+                for e in entries {
                     count[e.index] += 1;
                     into.load(e.key, Some(e.value)).await.map_err(from_store)?;
                 }
+                self.words(cx, into, &row, &key, true).await?;
             }
             tokio::task::yield_now().await;
         }
@@ -490,7 +515,7 @@ impl<'a> Maker<'a> {
                 return Ok(Error::new(1062, format!("Duplicate entry for key '{}.{}'", self.to.table.name, self.to.table.indexes[index].name)));
             }
             for n in 0..batch.len() {
-                let (row, entries) = self.entries(cx, batch.key(n), batch.value(n)).await?;
+                let (row, _, entries) = self.entries(cx, batch.key(n), batch.value(n)).await?;
                 for e in entries {
                     if e.index != index || !e.alone {
                         continue;
@@ -567,9 +592,11 @@ impl Made {
                     continue;
                 }
                 if let Some(stored) = before {
-                    for e in m.entries(cx, k, &stored).await?.1 {
+                    let (row, key, entries) = m.entries(cx, k, &stored).await?;
+                    for e in entries {
                         into.load(e.key, None).await.map_err(from_store)?;
                     }
+                    m.words(cx, into, &row, &key, false).await?;
                 }
                 self.at.insert(k.clone(), None);
                 if after.is_some() {
@@ -583,7 +610,7 @@ impl Made {
             let after = self.moments[now].tx.multi_get(some).await.map_err(from_store)?;
             for (k, stored) in some.iter().zip(after) {
                 let Some(stored) = stored else { continue };
-                let (row, entries) = m.entries(cx, k, &stored).await?;
+                let (row, key, entries) = m.entries(cx, k, &stored).await?;
                 let mut taken = None;
                 for (n, e) in entries.iter().enumerate() {
                     if e.alone && into.get(&e.key).await.map_err(from_store)?.is_some() {
@@ -593,6 +620,7 @@ impl Made {
                     into.load(e.key.clone(), Some(e.value.clone())).await.map_err(from_store)?;
                 }
                 let Some(n) = taken else {
+                    m.words(cx, into, &row, &key, true).await?;
                     self.at.insert(k.clone(), Some(now));
                     continue;
                 };
@@ -621,7 +649,7 @@ impl Session {
     /// Everything ALTER TABLE makes, while others use the table as `lock` lets them. When it returns
     /// they don't any more, and all that is left to do is to put the definition and commit.
     pub(crate) async fn make_beside<'c>(&self, engine: &'c Engine, name: &Name, old: &Table, x: &mut Altered, rules: &Rules, lock: Mode, env: &mut Env, held: &mut Vec<Held>) -> Result<(Change<'c>, u64)> {
-        engine.catalog.sweep_temporary().await?;
+        engine.catalog.sweep().await?;
         let mut change = engine.catalog.change()?;
         if x.copy {
             x.table.id = change.new_table_id().await?;
@@ -691,11 +719,6 @@ impl Session {
         env.warnings = warnings;
         if x.copy {
             change.mark_temporary(x.table.id, false).await?;
-            // Rows without a key keep their numbers: the next ones come after them.
-            let (from, to) = (old.id as u64 | crate::statement::HIDDEN, x.table.id as u64 | crate::statement::HIDDEN);
-            let next = engine.db.counter(from).await.map_err(from_store)?.next();
-            let to = engine.db.counter(to).await.map_err(from_store)?;
-            to.set(next.max(to.next()));
         } else {
             for i in new_indexes(old, x) {
                 change.mark_unfinished(old.id, i, false).await?;
@@ -704,15 +727,23 @@ impl Session {
         Ok((change, rows))
     }
 
-    /// What was made for an ALTER TABLE that failed. What can't be dropped now is swept later.
+    /// What was made for an ALTER TABLE that failed. The catalog says whether it did: the note of what is made
+    /// goes in the commit that makes it the table's, and an error may come after that. What can't be dropped
+    /// now is swept later.
     pub(crate) async fn forget_made(&self, old: &Table, x: &Altered) {
         let forget = async {
             let change = self.engine.catalog.change()?;
             if x.copy {
-                change.drop_rows(&x.table)?;
+                if !change.is_marked(crate::catalog::keys::temporary(x.table.id)).await? {
+                    return Ok(());
+                }
+                change.drop_rows(&x.table).await?;
                 change.mark_temporary(x.table.id, false).await?;
             } else {
                 for i in new_indexes(old, x) {
+                    if !change.is_marked(crate::catalog::keys::unfinished(old.id, i)).await? {
+                        continue;
+                    }
                     change.drop_index(old.id, i)?;
                     change.mark_unfinished(old.id, i, false).await?;
                 }

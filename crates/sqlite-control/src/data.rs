@@ -23,7 +23,7 @@ type Front = (Arc<Sqlite>, Router);
 
 /// The data API of every database, for rolld's own port and the edge's hosts.
 pub fn router(s: Arc<Sqlite>) -> Router {
-    let api = s.engine.router(&s.address);
+    let api = s.server.router();
     Router::new().fallback(serve).with_state((s, api))
 }
 
@@ -75,9 +75,9 @@ async fn serve(State((s, api)): State<Front>, mut req: Request) -> Response {
     let path = own.path_and_query().map_or("/", |p| p.as_str());
     let Ok(forwarded) = format!("{FORWARDED}{path}").parse::<Uri>() else { return refused(StatusCode::BAD_REQUEST, "invalid", "a path roll can't read") };
     req.extensions_mut().insert(OriginalUri(forwarded));
-    run_on_owner(&s.control, &id, req, move |mut req: Request| async move {
+    let here = move |mut req: Request| async move {
         req.extensions_mut().insert(OriginalUri(own));
         run(api, req).await
-    })
-    .await
+    };
+    s.counted(&id, s.engine.cfg.body_bytes, req, |req| run_on_owner(&s.control, &id, req, here)).await
 }

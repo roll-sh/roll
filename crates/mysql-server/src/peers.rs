@@ -78,6 +78,13 @@ impl ByDatabase {
     }
 }
 
+/// Many at a time leave no room behind that nobody needs.
+pub(crate) fn shrink<V>(map: &mut HashMap<String, V>) {
+    if map.capacity() > 64 && map.len() < map.capacity() / 8 {
+        map.shrink_to(map.len() * 2);
+    }
+}
+
 impl Drop for Connections {
     fn drop(&mut self) {
         if let Some(all) = self.all.upgrade() {
@@ -85,6 +92,7 @@ impl Drop for Connections {
             // Somebody may have made a new one meanwhile.
             if map.get(&self.db).is_some_and(|w| w.strong_count() == 0) {
                 map.remove(&self.db);
+                shrink(&mut map);
             }
         }
     }
@@ -128,8 +136,8 @@ pub(crate) enum Why {
 
 pub(crate) struct Handle {
     pub id: u32,
-    /// COM_CHANGE_USER changes it.
-    pub user: Mutex<String>,
+    /// The name, and the account's id. COM_CHANGE_USER changes them.
+    pub user: Mutex<(String, u64)>,
     pub close: CancellationToken,
     /// Its session holds the database open.
     pub awake: AtomicBool,
@@ -198,7 +206,7 @@ impl Connections {
 
     /// Whose connection this is.
     pub(crate) fn user(&self, id: u32) -> Option<String> {
-        Some(self.by_id.lock().get(&id)?.user.lock().clone())
+        Some(self.by_id.lock().get(&id)?.user.lock().0.clone())
     }
 
     pub(crate) fn sleeping(&self) -> usize {
@@ -220,7 +228,7 @@ impl Connections {
 
     /// Close the connections of everybody or one user, all or just those whose session is awake.
     pub(crate) fn shut(&self, user: Option<&str>, awake: bool, why: Why) {
-        let some: Vec<_> = self.by_id.lock().values().filter(|h| user.is_none_or(|u| *h.user.lock() == u) && (!awake || h.awake.load(Ordering::SeqCst))).cloned().collect();
+        let some: Vec<_> = self.by_id.lock().values().filter(|h| user.is_none_or(|u| h.user.lock().0 == u) && (!awake || h.awake.load(Ordering::SeqCst))).cloned().collect();
         some.iter().for_each(|h| h.shut(why));
     }
 
@@ -228,19 +236,29 @@ impl Connections {
         self.by_id.lock().len()
     }
 
-    /// `None`: the database has `max` connections already, or one with this id, or the node has no place for
-    /// one more of its owner's.
-    pub(crate) fn add(self: &Arc<Self>, id: u32, user: &str, close: CancellationToken, max: usize) -> Option<Entry> {
+    /// An error if the database has `max` connections already, the account `most` (0: no limit of its
+    /// own), or the node no place for one more of its owner's.
+    pub(crate) fn add(self: &Arc<Self>, id: u32, (user, account): (&str, u64), close: CancellationToken, max: usize, most: usize) -> Result<Entry, SqlError> {
+        let too_many = || SqlError::new(1040, "08004", "Too many connections");
         let mut map = self.by_id.lock();
         if map.len() >= max || map.contains_key(&id) {
-            return None;
+            return Err(too_many());
         }
-        let handle = Arc::new(Handle { id, user: Mutex::new(user.to_string()), close, awake: AtomicBool::new(false), asleep: Mutex::default(), now: Mutex::default() });
-        let place = self.budgets.connections.take(&self.who.lock(), 1).ok()?;
+        few(&map, id, user, account, most)?;
+        let handle = Arc::new(Handle { id, user: Mutex::new((user.to_string(), account)), close, awake: AtomicBool::new(false), asleep: Mutex::default(), now: Mutex::default() });
+        let place = self.budgets.connections.take(&self.who.lock(), 1).map_err(|_| too_many())?;
         map.insert(id, handle.clone());
         drop(map);
-        Some(Entry { handle, of: self.clone(), _place: place })
+        Ok(Entry { handle, of: self.clone(), _place: place })
     }
+}
+
+/// Whether an account has room for the connection `id` beside its others.
+fn few(all: &HashMap<u32, Arc<Handle>>, id: u32, user: &str, account: u64, most: usize) -> Result<(), SqlError> {
+    if most > 0 && all.values().filter(|h| h.id != id && h.user.lock().1 == account).count() >= most {
+        return Err(SqlError::new(1226, "42000", format!("User '{user}' has exceeded the 'max_user_connections' resource (current value: {most})")));
+    }
+    Ok(())
 }
 
 /// A session asleep: a small value.
@@ -273,6 +291,15 @@ pub(crate) struct Entry {
     pub handle: Arc<Handle>,
     pub of: Arc<Connections>,
     _place: Hold,
+}
+
+impl Entry {
+    /// The connection is somebody else's from here on, if that account may have one more.
+    pub fn becomes(&self, user: &str, account: u64, most: usize) -> Result<(), SqlError> {
+        let all = self.of.by_id.lock();
+        *self.handle.user.lock() = (user.to_string(), account);
+        few(&all, self.handle.id, user, account, most)
+    }
 }
 
 impl Drop for Entry {

@@ -5,8 +5,11 @@ use crate::access::rights::Rights;
 use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
+use crate::exec;
 use crate::error::{from_parser, from_parser_in, from_store};
+use crate::bind::Grown;
 use crate::kept::{ENTRY, Kept, UserVars, parse};
+use crate::listed::Among;
 use crate::names::{Held, Mode, Name};
 use crate::processes::{Busy, Process, Running};
 use crate::status::Counts;
@@ -41,6 +44,8 @@ pub struct Session {
     pub(crate) user_vars: UserVars,
     /// Of the file that is being loaded.
     pub(crate) rows_before: u64,
+    /// While the rows of one INSERT go in some at a time.
+    pub(crate) among: Option<Among>,
     pub(crate) transaction: Transaction,
     /// The store ended the last one, which nobody used for long: the next statement is told.
     lost: bool,
@@ -65,6 +70,8 @@ pub struct Session {
     pub(crate) named: crate::access::named::Named,
     /// The running statement's text, and where it stood in the client's.
     pub(crate) text: (Vec<u8>, u32),
+    /// What the names in it have made of it.
+    pub(crate) grown: Grown,
     tally: Arc<Tally>,
 }
 
@@ -76,7 +83,8 @@ pub(crate) struct Transaction {
     /// BEGIN was said: it lasts until COMMIT whatever `autocommit` says.
     pub begun: bool,
     pub read_only: bool,
-    pub savepoints: Vec<(String, Savepoint)>,
+    /// By name; and whether nothing had been read, locked or written before it.
+    pub savepoints: Vec<(String, Savepoint, bool)>,
     /// Definitions it uses: they stay as they are until it ends.
     pub names: Vec<Held>,
     /// It changed rows, or locked them: not to be forgotten without a word.
@@ -137,7 +145,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), named: Default::default(), text: Default::default(), tally: Arc::default(),
         }
     }
@@ -161,6 +169,7 @@ impl Session {
             vars: self.vars.clone(),
             user_vars: UserVars::default(),
             rows_before: 0,
+            among: None,
             // Begun: none of its statements ends the transaction.
             transaction: Transaction { tx: t.tx.clone(), begun: true, read_only: t.read_only, ..Transaction::default() },
             // LOCK TABLES has what their statements use too, and no name is refused them.
@@ -171,6 +180,7 @@ impl Session {
             lost: false,
             named: Default::default(),
             text: self.text.clone(),
+            grown: Grown::new(self.engine.room.clone(), self.killer.clone()),
             programs: state,
             prepared: BTreeMap::new(),
             texts: Kept::new(self.engine.room.clone()),
@@ -280,7 +290,8 @@ impl Session {
     }
 
     /// Count what the session keeps and nothing else counts: its variables, warnings, savepoints and
-    /// tables' locks, its transaction's changes, and who it is. After every statement a client sends.
+    /// tables' locks, and who it is. After every statement a client sends. (The store counts what a transaction
+    /// changes and locks.)
     pub(crate) fn settle(&mut self) {
         let t = &self.transaction;
         let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
@@ -288,9 +299,8 @@ impl Session {
         // (Once more in the process list.)
         let n = size_of::<Session>() + 2 * login + self.vars.size() + text(&self.database)
             + self.warnings.kept.iter().map(|w| w.message.len() + ENTRY).sum::<usize>()
-            + t.savepoints.iter().map(|(n, _)| n.len() + ENTRY).sum::<usize>()
-            + (t.names.len() + self.locked.len()) * 2 * ENTRY + self.temporary.size()
-            + t.tx.as_ref().map_or(0, |tx| tx.memory());
+            + t.savepoints.iter().map(|(n, ..)| n.len() + ENTRY).sum::<usize>()
+            + (t.names.len() + self.locked.len()) * 2 * ENTRY + self.temporary.size();
         self.rest.is(n);
     }
 
@@ -522,7 +532,7 @@ impl Session {
         if env.now_utc == 0 {
             env.now_utc = now_micros();
         }
-        env.cancelled = Some(self.killer.flag());
+        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation::new(exec::work::Budget::new(self.engine.work.clone(), self.engine.room.clone()), self.killer.clone(), self.engine.turns.clone())));
         let i = &mut env.info;
         i.connection_id = self.login.connection_id as u64;
         i.user = format!("{}@{}", self.login.user, self.login.host);
@@ -588,7 +598,7 @@ impl Session {
         let known = self.engine.accounts.known().await?;
         let who = self.login.who();
         let account = match &self.login.access {
-            Access::Full => Account { who, grants: full(), ..Account::default() }.into(),
+            Access::Full | Access::Data => Account { who, grants: full(), ..Account::default() }.into(),
             Access::ReadOnly => Account { who, grants: read_only(), ..Account::default() }.into(),
             Access::Account { id, .. } => {
                 let found = known.get(&who).filter(|a| a.managed.map_or(a.id, |at| at as u64) == *id);
@@ -611,6 +621,14 @@ impl Session {
         self.may_change()?;
         if self.transaction.read_only && self.in_transaction() {
             return Err(Error::new(1792, "Cannot execute statement in a READ ONLY transaction."));
+        }
+        Ok(())
+    }
+
+    /// Before anything about accounts is changed, whoever's rights it is changed with.
+    pub(crate) fn may_change_accounts(&self) -> Result<()> {
+        if matches!(self.login.access, Access::Data | Access::ReadOnly) {
+            return Err(Error::new(1227, "Access denied; users and privileges are changed by who may administer the database"));
         }
         Ok(())
     }
@@ -649,6 +667,24 @@ impl Session {
             self.transaction.read_only = read_only.unwrap_or(self.vars.on("transaction_read_only"));
         }
         Ok(())
+    }
+
+    /// Nothing of the transaction was in the store yet when the savepoint was set, so going back there ends it:
+    /// its snapshot, its locks and its changes. The next read begins anew.
+    pub(crate) async fn begin_again(&mut self) -> Result<()> {
+        let Some(old) = self.transaction.tx.take() else { return Ok(()) };
+        self.transaction.next.0 = Some(old.isolation());
+        self.transaction.in_use = None;
+        self.transaction.holds = false;
+        let ended = match Arc::into_inner(old) {
+            Some(tx) => tx.rollback().await.map_err(from_store),
+            None => Ok(()),
+        };
+        self.engine.watched.ended(self.login.connection_id);
+        self.open_transaction()?;
+        let at = self.transaction.tx.as_ref().expect("just opened").savepoint();
+        self.transaction.savepoints.iter_mut().for_each(|s| s.1 = at);
+        ended
     }
 
     /// COMMIT, or the end of a statement by itself.
@@ -697,7 +733,7 @@ impl Session {
 }
 
 /// An isolation level by the name `transaction_isolation` has for it.
-fn level(name: &str) -> Isolation {
+pub(crate) fn level(name: &str) -> Isolation {
     [Isolation::ReadUncommitted, Isolation::ReadCommitted, Isolation::Serializable].into_iter().find(|i| level_name(*i) == name).unwrap_or(Isolation::RepeatableRead)
 }
 

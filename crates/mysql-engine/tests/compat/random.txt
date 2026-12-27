@@ -1,11 +1,17 @@
-2026-12-26, engine at 8366aee97c: 6,647 statements over random schemas (seeds from 21000, 22000 and 23000), each asked of MySQL 8.4.13 too.
-238 differ (3.6%); 10 more aren't counted, as MySQL answers them differently with its optimizer off.
+2026-12-27, engine of 14d018869a: 3,680 statements over random schemas (seeds from 41000 and 42000 as customers write them, 43000 anything
+the grammar allows), 457 of them writes. 1,528 queries answered rows, 36,614 in all. Half of the customers' schemas have foreign keys, also of a
+table to itself, triggers and cascades that change the row that is being changed.
+40 differ (1.1%); 9 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
+After every write all tables are compared, and each index of ours with its table: no index disagreed. Ours without its secondary indexes never
+answered differently.
 
- 160  1235: an aggregate function of an outer query's columns alone isn't supported
-  49  collations: 1267, 1270 or 1271 on one side only
-  25  a wrong value: decimals of IF, CASE and COALESCE, BIT, YEAR, dates out of NULLIF
-   2  WRONG ROWS: a BIT inside CONCAT_WS compared as text; a YEAR given 0.5 (BIT and YEAR store a decimal cut off, not rounded)
-   1  affected rows of REPLACE
-   1  1093 is missing
+  3  WRONG ROWS: a DATE beside a number with a time (2: MySQL drops the time), a malformed date in BETWEEN (1)
+ 13  a malformed date: 1525 or 1292 on one side only, or the one for the other
+ 12  1706 (a key changed under two names) comes too late or only when a row matches
+  9  what a transaction sees of another connection's change: on MySQL a first read by SET, DO, INSERT ... SELECT or an UPDATE's subquery takes
+     no snapshot; 1412 after another connection's ALTER
+  1  1292 is missing: a number's column beside a text that is none, in DELETE
+  1  1271 in a UNION with an aggregate of a constant
+  1  decimals of IF
 
-The run before, on d8789d39ec: 168 of 4,686 (3.6%).
+Not to be compared with the runs before, whose queries were others: 238 of 6,647 (3.6%) on 8366aee97c, 168 of 4,686 (3.6%) on d8789d39ec.

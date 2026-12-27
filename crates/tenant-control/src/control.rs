@@ -18,6 +18,10 @@ pub trait Engine: Send + Sync + 'static {
     fn create<'a>(&'a self, tenant: &'a str, keep: Duration) -> Fut<'a, Result<()>>;
     /// Store `to` as `from` was at a moment. `from` may be in use, here or elsewhere.
     fn branch<'a>(&'a self, from: &'a str, to: &'a str, at: At, keep: Duration) -> Fut<'a, Result<()>>;
+    /// `to` was just made from `from`, and nobody uses it yet: what of the product's own rows goes along.
+    fn inherit(&self, _from: &str, _to: &str) -> Result<()> {
+        Ok(())
+    }
     /// Let database `id` go on this node: its requests end, and what it acknowledged is stored.
     /// Nothing if it isn't open here.
     fn close<'a>(&'a self, id: &'a str) -> Fut<'a, anyhow::Result<()>>;
@@ -169,7 +173,11 @@ impl Control {
         let now = now_ms();
         self.catalog.insert(&Database { deleted_ms: Some(now), purge_ms: Some(now + MAKING_MS), ..d.clone() })?;
         if let Err(e) = data.await {
-            self.purge(&d).await;
+            // After an error of storage what was asked for may still arrive there, minutes later. The row stays, in the
+            // trash, and housekeeping deletes what has come by the time its hour is over.
+            if !matches!(e, Error::Internal(_) | Error::Uncertain(_)) {
+                self.purge(&d).await;
+            }
             return Err(e);
         }
         Ok(d)
@@ -219,8 +227,16 @@ impl Control {
         d.protected = s.protected.unwrap_or(false);
         let (tenant, keep) = (d.tenant.clone(), history(d.history_days));
         let d = self.make(d, async { self.engine.create(&tenant, keep).await }).await?;
-        self.catalog.undelete(&d.id)?;
+        self.made(&d)?;
         Ok(d)
+    }
+
+    /// What was made is there from now on.
+    fn made(&self, d: &Database) -> Result<()> {
+        match self.catalog.undelete(&d.id)? {
+            true => Ok(()),
+            false => Err(Error::Busy(format!("making {} took too long, and it was given up: nothing is left of it; try again", d.name))),
+        }
     }
 
     /// A copy of `d` as it was at `at_ms` (now without one), still in the trash.
@@ -230,7 +246,12 @@ impl Control {
         b.parent_at_ms = Some(at_ms.unwrap_or(b.created_ms));
         b.size_bytes = d.size_bytes;
         let (tenant, keep) = (b.tenant.clone(), history(b.history_days));
-        self.make(b, async { self.engine.branch(&d.tenant, &tenant, at_ms.map_or(At::Now, At::Ms), keep).await }).await
+        let id = b.id.clone();
+        let copied = async {
+            self.engine.branch(&d.tenant, &tenant, at_ms.map_or(At::Now, At::Ms), keep).await?;
+            self.engine.inherit(&d.id, &id)
+        };
+        self.make(b, copied).await
     }
 
     /// A new database with what `id` held at `at_ms`. No data is copied.
@@ -241,7 +262,7 @@ impl Control {
             self.purge(&b).await;
             return Err(Error::Internal(anyhow::anyhow!("the branch couldn't go in its parent's project, so it wasn't made: {e}")));
         }
-        self.catalog.undelete(&b.id)?;
+        self.made(&b)?;
         Ok(b)
     }
 
@@ -252,12 +273,14 @@ impl Control {
         let copy = self.copy(&d, suffixed(&d.name, "-before-restore"), Some(at_ms)).await?;
         // At home beside it, so that who may undelete it can.
         let placed = self.on_branch.get().map_or(Ok(()), |f| f(&d, &copy)).map_err(|e| Error::Internal(anyhow::anyhow!("nothing was restored: {e}")));
-        let swapped = placed.and_then(|()| self.catalog.swap(&d, &copy));
-        if !matches!(swapped, Ok(true)) {
+        if let Err(e) = placed {
             self.purge(&copy).await;
-            return swapped.and(Err(Error::Busy(format!("{} was changed by another restore just now; look at it, then try again", d.name))));
+            return Err(e);
         }
-        // It is done: from here on requests find the restored data. Whoever still has the old open
+        // (From here on the copy may be the database's data, also after an error: nothing is purged by what was read before. The
+        // copy's row says what it holds, and housekeeping deletes that.)
+        let swapped = self.catalog.swap(&d, &copy);
+        // Once it's done requests find the restored data. Whoever still has the old open
         // lets it go: this node now, and one that wrongly believes it owns the database when it
         // next writes, since opening the old data here refuses it.
         if let Err(e) = self.engine.close(&d.id).await {
@@ -267,6 +290,16 @@ impl Control {
             && let Err(e) = self.log.fence(&d.tenant).await
         {
             tracing::warn!(id, error = %e, "taking over what a database was before its restore failed");
+        }
+        // (That close said what the old data takes, under the id it had.)
+        self.usage.flush().await;
+        if matches!(swapped, Ok(true))
+            && let Err(e) = self.catalog.restored(&d.id, &copy.id)
+        {
+            tracing::warn!(id, error = %e, "moving what a database stored before its restore to the deleted one's bill failed");
+        }
+        if !swapped? {
+            return Err(Error::Busy(format!("{} was changed by another restore just now, or this one took too long: nothing was restored; look at it, then try again", d.name)));
         }
         Ok((self.catalog.live(id)?, copy.id))
     }
@@ -327,13 +360,20 @@ impl Control {
     /// Purge what has been in the trash long enough, and collect garbage if anything was written.
     /// Asks only the catalog when there is nothing to do.
     pub async fn housekeeping(&self) -> Result<()> {
+        // One that can't be purged now stays until the next time, and is in nobody's way.
+        let mut failed = 0;
         loop {
-            let due = self.catalog.due(100)?;
-            if due.is_empty() {
-                break;
+            // (They are the oldest.)
+            let (before, most) = (failed, 100 + failed);
+            let due = self.catalog.due(most)?;
+            for d in due.iter().skip(before) {
+                if let Err(e) = self.purge_now(d).await {
+                    tracing::warn!(id = d.id, error = %e, "purging a deleted database failed; trying again in an hour");
+                    failed += 1;
+                }
             }
-            for d in &due {
-                self.purge_now(d).await?;
+            if due.len() < most {
+                break;
             }
         }
         if self.catalog.garbage_due()? {

@@ -29,6 +29,8 @@ pub trait Engine: tenant_control::Engine {
     fn run<'a>(&'a self, d: &'a Database, q: Query) -> Fut<'a, Result<Answer>>;
     /// End the connections of a user that was changed or deleted: they are what it was.
     fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()>;
+    /// The users made through the API are others now: the database learns it if it is open.
+    fn users_changed<'a>(&'a self, id: &'a str) -> Fut<'a, ()>;
     /// What [`api`]'s info says of it: `mysql_version` and `limits`.
     fn info(&self) -> Value;
 }

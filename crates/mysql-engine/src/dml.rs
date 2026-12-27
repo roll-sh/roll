@@ -6,15 +6,18 @@
 use crate::walk::deep;
 use crate::bind::ViewCheck;
 use crate::bind::change::{Changing, Given, Insert, Source, Target};
-use crate::catalog::{DefaultValue, IndexKind, RowEvent, Table};
+use crate::catalog::{Column, DefaultValue, IndexKind, RowEvent, Table};
 use crate::error::from_store;
-use crate::exec::work::Charge;
+use crate::api::Killer;
+use crate::exec::work::{Budget, Charge};
 use crate::exec::{Cx, Expressions, Reader};
 use crate::bind::rules::Rules;
+use crate::fulltext::Care;
+use crate::listed::Among;
 use crate::family::{Family, Member, has_parents, tell_children};
 use crate::rows::Rows;
 use bytes::Bytes;
-use std::collections::BTreeMap;
+use std::sync::Arc;
 use kv_store::{Counter, DuplicateLock, Inserted, LockMode, TableLock};
 use mysql_types::{Collation, Env, Error, Kind, Result, Row, Type, Value, cast, value};
 
@@ -45,8 +48,12 @@ pub enum OnDuplicate {
 
 /// A table being written.
 pub struct Writer<'a> {
-    pub rows: &'a Rows,
-    pub tx: &'a kv_store::Tx,
+    rows: &'a Rows,
+    tx: &'a kv_store::Tx,
+    budget: Arc<Budget>,
+    killer: &'a Killer,
+    /// [`Member::alone`]: its rows need no locks.
+    alone: bool,
 }
 
 /// A key that is there already: which index, and the clustered key of its row.
@@ -55,20 +62,36 @@ pub struct Duplicate {
     key: Vec<u8>,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    pub fn new(rows: &'a Rows, cx: &Cx<'a>) -> Writer<'a> {
+        Writer { rows, tx: cx.tx, budget: cx.budget.clone(), killer: cx.killer, alone: false }
+    }
+
+    /// An entry with a new key. `once`: another row may have it.
+    async fn put(&self, index: usize, key: Bytes, value: Bytes, once: bool, lock: DuplicateLock) -> Result<Inserted> {
+        if !self.alone {
+            return self.tx.insert(&self.rows.indexes[index].span, key, value, lock).await.map_err(from_store);
+        }
+        // The dump's way: no locks to take or to wait for, and most entries have the row's own key in them.
+        if once && let Some(there) = self.tx.get(&key).await.map_err(from_store)? {
+            return Ok(Inserted::Duplicate(there));
+        }
+        self.tx.load(key, Some(value)).await.map_err(from_store)?;
+        Ok(Inserted::Yes)
+    }
+
     /// The whole row, in every index. On a duplicate, entries written before it stay: the caller
     /// goes back to its savepoint.
     pub async fn insert(&self, row: &[Value], key: Vec<u8>, mode: LockMode) -> Result<Result<(), Duplicate>> {
         self.rows.note(&key);
         let lock = |gap| DuplicateLock { mode, gap };
-        let first = &self.rows.indexes[0];
-        match self.tx.insert(&first.span, key.clone().into(), self.rows.encode(row), lock(false)).await.map_err(from_store)? {
+        match self.put(0, Bytes::copy_from_slice(&key), self.rows.encode(row), true, lock(false)).await? {
             Inserted::Yes => {}
             Inserted::Duplicate(_) => return Ok(Err(Duplicate { index: 0, key })),
         }
         for n in 1..self.rows.indexes.len() {
             if self.is_fulltext(n) {
-                self.change_words(n, BTreeMap::new(), crate::fulltext::entries(self.rows, n, row, &key)?).await?;
+                self.words(n, None, Some(row), &key).await?;
                 continue;
             }
             if let Err(d) = self.insert_entry(n, row, &key, lock(true)).await? {
@@ -82,22 +105,16 @@ impl Writer<'_> {
         self.rows.table.indexes[index].kind == IndexKind::FullText
     }
 
-    /// The words of a row in a FULLTEXT index. Its own lock is all they need: no other row has them.
-    async fn change_words(&self, index: usize, before: BTreeMap<Vec<u8>, Vec<u8>>, after: BTreeMap<Vec<u8>, Vec<u8>>) -> Result<()> {
-        debug_assert!(self.is_fulltext(index));
-        for k in before.keys().filter(|k| !after.contains_key(*k)) {
-            self.tx.load(k.clone().into(), None).await.map_err(from_store)?;
-        }
-        for (k, v) in after.into_iter().filter(|(k, v)| before.get(k) != Some(v)) {
-            self.tx.load(k.into(), Some(v.into())).await.map_err(from_store)?;
-        }
-        Ok(())
+    /// The words of a row in a FULLTEXT index.
+    async fn words(&self, index: usize, old: Option<&[Value]>, new: Option<&[Value]>, key: &[u8]) -> Result<()> {
+        let mut care = Care::new(self.budget.clone(), self.killer);
+        Box::pin(crate::fulltext::change(self.tx, self.rows, index, old, new, key, &mut care)).await
     }
 
     async fn insert_entry(&self, index: usize, row: &[Value], key: &[u8], lock: DuplicateLock) -> Result<Result<(), Duplicate>> {
         let (k, v) = self.rows.entry(index, row, key)?;
-        let entry: Bytes = k.into();
-        match self.tx.insert(&self.rows.indexes[index].span, entry.clone(), v.into(), lock).await.map_err(from_store)? {
+        let entry = Bytes::copy_from_slice(&k);
+        match self.put(index, entry.clone(), Bytes::copy_from_slice(&v), self.rows.indexes[index].whole_key_is_unique(row), lock).await? {
             Inserted::Yes => Ok(Ok(())),
             Inserted::Duplicate(there) => Ok(Err(Duplicate { index, key: self.rows.key_of_entry(&entry, &there)? })),
         }
@@ -123,7 +140,7 @@ impl Writer<'_> {
         self.rows.note(key);
         for n in 1..self.rows.indexes.len() {
             if self.is_fulltext(n) {
-                self.change_words(n, crate::fulltext::entries(self.rows, n, row, key)?, BTreeMap::new()).await?;
+                self.words(n, Some(row), None, key).await?;
                 continue;
             }
             let (k, _) = self.rows.entry(n, row, key)?;
@@ -140,15 +157,19 @@ impl Writer<'_> {
             self.delete(old, key).await?;
             return self.insert(new, new_key, LockMode::Shared).await;
         }
+        // Somebody changed the row since this transaction's snapshot. It sees the row now, because it changes it, and
+        // has to find it by every index: by entries that stay as they are, but which the snapshot hasn't got.
+        let unseen = self.rows.indexes.len() > 1 && self.tx.snapshot_at().is_some()
+            && self.tx.get(key).await.map_err(from_store)?.is_none_or(|seen| seen != self.rows.encode(old));
         for n in 1..self.rows.indexes.len() {
             if self.is_fulltext(n) {
                 if self.rows.indexes[n].parts.iter().any(|(at, _)| old[*at] != new[*at]) {
-                    self.change_words(n, crate::fulltext::entries(self.rows, n, old, key)?, crate::fulltext::entries(self.rows, n, new, key)?).await?;
+                    self.words(n, Some(old), Some(new), key).await?;
                 }
                 continue;
             }
             let (before, after) = (self.rows.entry(n, old, key)?, self.rows.entry(n, new, key)?);
-            if before == after {
+            if before == after && !unseen {
                 continue;
             }
             if before.0 == after.0 {
@@ -296,19 +317,21 @@ async fn passes(cx: &mut Cx<'_>, check: Option<&ViewCheck>, row: &[Value]) -> Re
     Ok(())
 }
 
-pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, numbering: Numbering) -> Result<Changed> {
+pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, numbering: Numbering, among: Option<&mut Among>) -> Result<Changed> {
     let table = i.table.clone();
     let tx = cx.tx;
     tx.lock_table(table.id as u64, TableLock::IntentionExclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
-    let w = Writer { rows: &me.rows, tx };
+    let w = Writer { alone: me.alone, ..Writer::new(&me.rows, cx) };
     let types = &me.rows.types;
     let defaults = Defaults::new(&table, types, cx.env)?;
     let mut expressions = Expressions::new(i.subqueries.clone());
     let mut out = Changed::default();
     // Numbers of rows that IGNORE left out: the next rows get them, and the last ones are lost.
-    let mut spare = std::collections::VecDeque::new();
+    let many = among.is_some();
+    let mut own = Among::default();
+    let Among { spare, nulls } = among.unwrap_or(&mut own);
     let auto = table.columns.iter().position(|c| c.auto_increment);
-    let single = mode != OnDuplicate::Ignore && matches!(&i.source, Source::Values(rows) if rows.len() == 1);
+    let single = !many && mode != OnDuplicate::Ignore && matches!(&i.source, Source::Values(rows) if rows.len() == 1);
     let fires = me.fires(true, RowEvent::Insert);
 
     // SELECT's rows are read whole before the first is written: the table may be its own source.
@@ -377,7 +400,10 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             if !given[at] {
                 row[at] = if fires { defaults.or_null(at) } else { defaults.of(at, &types[at], cx.env)? };
             } else if explicit_null[at] && !fires {
-                row[at] = not_null(Value::Null, c, &types[at], single, cx.env)?;
+                row[at] = if nulls.contains(&at) { zero(&types[at]) } else { not_null(Value::Null, c, &types[at], single, cx.env)? };
+                if row[at] != Value::Null && matches!(i.source, Source::Values(_)) && !nulls.contains(&at) {
+                    nulls.push(at);
+                }
             }
         }
         for (at, e) in &me.rules.defaults {
@@ -401,7 +427,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             required(&table, types, &mut row, single, cx.env)?;
         }
         if let (Some(at), Some(counter)) = (auto, &counter) {
-            row[at] = number(&row[at], &types[at], counter, numbering, &mut spare, &mut ids)?;
+            row[at] = number(&row[at], &types[at], counter, numbering, spare, &mut ids)?;
         }
 
         let mut derived = derive(cx, &me.rows, &me.rules, &mut row).await;
@@ -577,7 +603,7 @@ async fn about_to_update(cx: &mut Cx<'_>, me: &Member, old: &mut Row, new: &mut 
     generate(cx, &me.rows, &me.rules, new).await?;
     cx.fire(me, true, RowEvent::Update, Some(old), Some(new)).await?;
     required(&me.rows.table, &me.rows.types, new, false, cx.env)?;
-    let w = Writer { rows: &me.rows, tx: cx.tx };
+    let w = Writer::new(&me.rows, cx);
     let Some(now) = w.again(key).await? else { return Ok(false) };
     // What the statement doesn't change stays as the trigger's cascades left it.
     for ((new, old), now) in new.iter_mut().zip(old.iter()).zip(&now) {
@@ -591,7 +617,7 @@ async fn about_to_update(cx: &mut Cx<'_>, me: &Member, old: &mut Row, new: &mut 
 
 /// A row goes, and its children are told. It may have gone in its BEFORE trigger, with a cascade.
 async fn remove(cx: &mut Cx<'_>, family: &Family, me: &Member, old: &[Value], key: &[u8]) -> Result<()> {
-    let w = Writer { rows: &me.rows, tx: cx.tx };
+    let w = Writer::new(&me.rows, cx);
     let now = if me.fires(true, RowEvent::Delete) { w.again(key).await? } else { Some(old.to_vec()) };
     if let Some(now) = &now {
         w.delete(now, key).await?;
@@ -604,11 +630,33 @@ async fn generate(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, row: &mut Row) ->
     let mut expressions = Expressions::new(std::sync::Arc::from([]));
     for (at, e) in &rules.generated {
         let c = &rows.table.columns[*at];
-        let v = expressions.value(cx, e, row).await?;
-        let v = cast::store(&v, &e.ty, &rows.types[*at], &c.name, cx.env)?;
+        let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
+        let v = match expressions.value(cx, e, row).await {
+            Ok(v) => cast::store(&v, &e.ty, &rows.types[*at], &c.name, cx.env),
+            Err(e) => Err(e),
+        };
+        let v = if c.is_part() { of_an_index(v, &rows.table, c, warned, cx.env)? } else { v? };
         row[*at] = not_null(v, c, &rows.types[*at], true, cx.env)?;
     }
     Ok(())
+}
+
+/// What didn't go into a functional index as it is isn't shown: whoever makes one may not read the table.
+fn of_an_index(v: Result<Value>, t: &Table, c: &Column, warned: (usize, u64), env: &mut Env) -> Result<Value> {
+    let said = |row: u64| {
+        let index = t.indexes.iter().find(|i| i.parts.iter().any(|p| p.column == c.id)).map_or("", |i| &i.name);
+        format!("Data truncated for functional index '{index}' at row {}", row.max(1))
+    };
+    match v {
+        Err(e) if matches!(e.code, 1264 | 1265 | 1292 | 1366 | 1406 | 1411 | 1690) => Err(Error::new(3751, said(env.row))),
+        Ok(v) if env.warnings.count > warned.1 => {
+            env.warnings.kept.truncate(warned.0);
+            env.warnings.count = warned.1;
+            env.warn(3751, said(env.row));
+            Ok(v)
+        }
+        v => v,
+    }
 }
 
 /// The generated columns of a row that is about to be written, and then its CHECKs.
@@ -635,7 +683,7 @@ pub async fn derive(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, row: &mut Row) 
 /// is there again, as in InnoDB.
 async fn change_row(cx: &mut Cx<'_>, family: &Family, me: &Member, old: Option<&[Value]>, new: &mut Row, key: &[u8]) -> Result<()> {
     derive(cx, &me.rows, &me.rules, new).await?;
-    let w = Writer { rows: &me.rows, tx: cx.tx };
+    let w = Writer::new(&me.rows, cx);
     let done = match old {
         Some(old) => w.update(old, new, key).await?,
         None => w.insert(new, me.rows.key_again(new, key)?, LockMode::Shared).await?,
@@ -749,7 +797,7 @@ pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
                 let Some((mut old, key)) = s.row(&joined, several)? else { continue };
                 let first = s.at.first_slot;
                 if may_change(t, s, family) {
-                    let w = Writer { rows: &s.me.rows, tx };
+                    let w = Writer::new(&s.me.rows, cx);
                     let Some(now) = w.again(&key).await? else { continue };
                     old = now;
                     if !several {
@@ -806,7 +854,7 @@ pub async fn delete(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
             let here = tx.savepoint();
             // A cascade from another row of the statement may have taken it already, or changed it.
             if may_change(t, s, family) {
-                let w = Writer { rows: &s.me.rows, tx };
+                let w = Writer::new(&s.me.rows, cx);
                 let Some(now) = w.again(&key).await? else { continue };
                 old = now;
             }

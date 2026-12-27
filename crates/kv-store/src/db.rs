@@ -4,6 +4,7 @@ use crate::cache::{Cache, CacheStats};
 use crate::codec::{Value, put_bytes};
 use crate::locks::{Locks, TxId};
 use crate::merge::{Dropped, Head, NEWEST, Run};
+use crate::room::Room;
 use crate::table::{Table, TableRef};
 use crate::tree::*;
 use crate::tx::{Snapshot, Tx, TxInner};
@@ -136,9 +137,11 @@ impl Store {
             merging: Mutex::default(),
             ahead: Mutex::default(),
             is_gone: AtomicBool::new(false),
+            stored: Mutex::default(),
             gone: Mutex::default(),
             gone_now: Notify::new(),
             meter: OnceLock::new(),
+            room: OnceLock::new(),
         });
         while let Some(frame) = replay.next().await {
             let frame = frame?;
@@ -254,9 +257,13 @@ pub(crate) struct DbInner {
     /// those commits; [`NEWEST`] for one that is about to be.
     ahead: Mutex<Vec<(u64, Vec<String>)>>,
     is_gone: AtomicBool,
+    /// [`Db::stored_bytes`].
+    stored: Mutex<Option<(u64, u64)>>,
     gone: Mutex<Option<String>>,
     gone_now: Notify,
     meter: OnceLock<Box<dyn Fn(Used) + Send + Sync>>,
+    /// Whose memory its transactions' is.
+    pub room: OnceLock<Room>,
 }
 
 /// The task that merges tables, while there is one.
@@ -291,6 +298,14 @@ impl Db {
     /// Tell `f` what every transaction did, as it ends. Set once.
     pub fn meter(&self, f: impl Fn(Used) + Send + Sync + 'static) {
         let _ = self.0.meter.set(Box::new(f));
+    }
+
+    /// What open transactions keep in memory, their changes and their locks, is held in what `room`
+    /// gives, an empty hold each time. Set once, before the first of them.
+    pub fn counts_in(&self, room: impl Fn() -> budget::Hold + Send + Sync + 'static) {
+        let room: Room = Arc::new(room);
+        self.0.locks.lock().room = Some(room.clone());
+        let _ = self.0.room.set(room);
     }
 
     pub fn begin(&self, options: TxOptions) -> Result<Tx> {
@@ -367,6 +382,12 @@ impl Db {
         self.0.flush().await
     }
 
+    /// Bytes in object storage once it was closed: of its own making, and all it needs, history
+    /// included ([`tenant_log::Log::stored_bytes`], without asking).
+    pub fn stored_bytes(&self) -> Option<(u64, u64)> {
+        *self.0.stored.lock()
+    }
+
     /// Flush and forget it: nothing of it stays in memory. [`Error::Busy`] while transactions
     /// are open.
     pub async fn close(&self) -> Result<()> {
@@ -409,7 +430,7 @@ impl Db {
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             };
-            tenant.close_with(state).await?;
+            *db.stored.lock() = Some(tenant.close_with(state).await?);
             Ok(())
         }
         .await;

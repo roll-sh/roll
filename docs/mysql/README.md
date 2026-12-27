@@ -4,7 +4,8 @@ Serverless MySQL: an engine of roll's own in Rust that speaks MySQL 8.4's protoc
 is made in a moment, costs what it stores while nobody uses it, and can go back to any moment of its
 last days.
 
-It isn't on roll.sh yet: it waits for a security review of its own.
+It isn't on roll.sh yet: it waits for a security review of its own. A rolld of your own runs it when
+`ROLL_PRODUCTS` names `mysql`: no other setting starts it.
 
 ```sh
 roll mysql create shop            # prints DATABASE_URL
@@ -37,7 +38,9 @@ crates:
 What `mysql-control` decides:
 
 - **Users live in roll's catalog, not in the database**, so that a wrong password is refused without
-  waking it. `CREATE USER` and `GRANT` in SQL are errors that say so.
+  waking it. Those made with `CREATE USER` are in the
+  same table, with what checks their password and nothing else; what they may do is in the database
+  ([mysql-users.md](../databases/mysql-users.md)).
 - **Passwords are roll's own**, 170 random bits. Only `SHA256(SHA256(password))` is kept, what
   `caching_sha2_password` checks a login with, so a lost one is replaced, never read.
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
@@ -108,17 +111,39 @@ mysql "$DATABASE_URL" < shop.sql                                                
 
 `mysqldump` of 5.7, 8.0 and 8.4, MariaDB's `mariadb-dump`, phpMyAdmin's export and mydumper's files are loaded by
 `crates/mysql-engine/tests/dumps.rs`, and what is there then is compared with the real MySQL 8.4.13 after the same
-dump. What such files say that is a server's own matter is taken and changes nothing:
+dump. What becomes of the statements in it that aren't about a table's rows:
 
-- **`SET sql_log_bin`, `gtid_purged`, `gtid_next`**: there is no binary log. They keep their own values.
+| In a dump | Here |
+| --- | --- |
+| `SET sql_log_bin`, `gtid_purged`, `gtid_next` | there is no binary log: they keep their own values |
+| `SET terminology_use_previous`, `SET GLOBAL local_infile` | keep their own values |
+| `SET unique_checks = 0` | set, and a duplicate is an error all the same |
+| `SET NAMES`, `sql_mode`, `time_zone`, `foreign_key_checks`, `autocommit` and what else dumps save and set back | work as MySQL's |
+| `ALTER TABLE … DISABLE KEYS` and `ENABLE KEYS`, also inside `/*!40000 … */` | nothing: indexes are written with the rows |
+| `LOCK TABLES`, `UNLOCK TABLES`, `LOCK INSTANCE FOR BACKUP`, `FLUSH TABLES` | work: others wait |
+| `ENGINE=` InnoDB, MyISAM, MEMORY, HEAP or Aria | every table is the one kind there is, and says InnoDB; another name is error 1286 |
+| `ROW_FORMAT`, `KEY_BLOCK_SIZE`, `MAX_ROWS`, `MIN_ROWS`, `AVG_ROW_LENGTH`, `CHECKSUM`, `DELAY_KEY_WRITE`, `PACK_KEYS`, `STATS_PERSISTENT`, `STATS_AUTO_RECALC` | kept and shown again, and change nothing |
+| `ENCRYPTION=`, `STATS_SAMPLE_PAGES=` | taken and forgotten |
+| `TABLESPACE`, `DATA DIRECTORY`, `CONNECTION`, spatial types and indexes | an error that says so: the table would be another one |
+
 - **`DEFINER=…`** is kept as it is written, with a warning when there is no such user. What runs with a definer's
   rights (views, triggers, routines, unless they say `SQL SECURITY INVOKER`) is error 1449 until that user exists:
   `CREATE USER 'app'@'%'`, with the rights it had, before or after the load.
-- **`ENGINE=MyISAM`**, `DISABLE KEYS` and the like: every table is the one kind there is.
 - **An enabled event** of a dump is kept as `DISABLED`, with a warning: see above.
 - **MariaDB's own**: its `uca1400` collations become MySQL's `0900` ones, and the values it writes for generated
   columns are compared with what is computed. Its first line, about a sandbox mode, is for its own client: other
   `mysql` clients may stop at it, so leave it out (`tail -n +2`).
+
+**A long `INSERT … VALUES`** of literals, as dumps have them, is checked whole and then goes in about 32 KB of text at a
+time, as one statement: a megabyte of `(1,0,0,1,…)` takes a few megabytes of memory. With anything else among its
+values, `1 + 1` or `NOW()`, all of its rows are in memory at once, some hundred bytes for each value.
+
+**One large value** is in memory several times on its way in: in the command, in the statement and in the row. With 96 MB for
+a database a single literal can have about 19 MB; a larger one is error 1041, and `--hex-blob` doubles what a value takes in
+the text.
+
+**A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
+more. Load it in one transaction: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
 
 **A file of rows** (CSV, `mysqldump --tab`, `mysqlimport --local`) goes in with `LOAD DATA LOCAL INFILE`, in one
 transaction: `mysql --local-infile=1`, or the driver's own switch for it. As in MySQL, LOCAL takes a value that
@@ -152,6 +177,12 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 
 - `MATCH … AGAINST` finds the rows a transaction itself wrote. MySQL finds them after `COMMIT`.
 - A temporary table can be named twice in a query. MySQL answers 1137, "Can't reopen table".
+- An index of an expression changes no answer. With one, MySQL finds other rows for `DATE(created_at) = …` in a
+  session of another time zone than the writer's (`created_at` a TIMESTAMP), and misses rows of a `LEFT JOIN`. Here
+  such an index serves comparisons and `ORDER BY` of the expression as it is written, and isn't used where the kept
+  value could be another one: an expression of a TIMESTAMP, with `/` or with `WEEK(d)`, and tables on the side of an
+  outer join that may be missing. It can be made all the same; a DATETIME column, or a generated column that the query
+  names, is the way to have those served.
 - `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
   says nothing.
 
@@ -201,6 +232,26 @@ the last ones while the table is locked, in the commit that changes the definiti
   the `ALTER` fails with 1799; the writers go on.
 - `KILL`, an error or a duplicate leave the table as it was.
 
+What it can leave in storage, and who removes it:
+
+| It ends | Left behind | Gone |
+| --- | --- | --- |
+| before the note about it is stored | nothing | |
+| by an error, a duplicate, `KILL`, a lock it waited too long for | the entries made so far, or the copy | at once: the `ALTER` drops them before it answers |
+| with its node, or with its session's task | the same, and the note | when the database is loaded next, beside the first session's work, whoever that is and whatever they do |
+| while it uploads what it made | objects that no manifest names | by the log's garbage collection, a day later |
+| in its last commit | all of the change is there, or none of it and the note | as above |
+| well | the old rows, or the dropped index | with that commit |
+
+The note is stored before anything else is, and goes in the commit that changes the definition; the counter of
+`AUTO_INCREMENT` is in that commit too. Files of a large `ALTER` on the node's own disk go when it ends, and those of a
+node that crashed when it starts again. A branch or a restore to a moment in the middle of an `ALTER` has the note as
+well, and clears up its own. A database that nobody opens again after its node was lost in the middle of an `ALTER`
+keeps what was made, and is billed for it, until somebody does or it is deleted.
+
+"Gone" is gone for every reader. The bytes leave storage when the store next writes tables, which a drop makes it do;
+until the history's retention is over they stay for restores, as everything that is dropped does.
+
 Measured on a million rows of about 120 bytes with one index more, on four slow virtual processors, while eight
 connections updated rows (object storage in memory that answers a write after 30 ms; uploads include the updates'
 own commits):
@@ -230,7 +281,13 @@ one budget holds everything that clients make the node keep in memory:
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
-| A transaction's changes in memory (8 MB at most, then disk), temporary tables' definitions, warnings | after each statement |
+| A transaction's changes in memory | with each row, in steps of 64 KB, until they are committed and stored; with 8 MB they go to disk; with 256 KB when a quarter of the database's part is left, and with 64 KB when nothing is |
+| Row locks | before each is given, for the whole database, 64 MB at most (1206) |
+| Temporary tables' definitions, warnings | after each statement |
+| What names stand for: views, those in them, and the columns of every table | while the statement is planned |
+| The words of a row in a `FULLTEXT` index | while they are written: 32 MB at a time, a longer row in several rounds |
+| What `MATCH` looks for and finds | until the statement is over; it can't go to disk |
+| `information_schema`'s rows | as other rows: with 32 MB they go to disk |
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
@@ -240,9 +297,12 @@ one budget holds everything that clients make the node keep in memory:
 | Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
 | Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
 
-rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 4 GB the memory is 237 MB for the node and 96 MB for
-an owner or a database.
+rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 8 GB, the least it starts on, the memory is 500 MB
+for the node, 125 MB for an account and 96 MB for one of its databases. A plan's part (`free` a quarter, `pro` half)
+counts for both, down to 32 MB, which any database has.
 
+- The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
+  1116.
 - Over a bound the statement gets error 1041 (1114 for disk) and the connection goes on. A command that finds no room
   while it is still coming in ends its connection after the same error.
 - A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
@@ -315,6 +375,43 @@ Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small table
 0.04 to 0.11 ms in the median of each application, and 1.4 ms at most: 5,900 characters of Connector/J's about
 `information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
 reopen it: real statements whose planning alone takes over about 5 ms.
+
+### What a function may take
+
+A few words of SQL make a call that needs gigabytes or minutes. Two things hold for every built-in
+function (`mysql-types`, `work.rs`):
+
+**Memory is asked for first.** Whatever builds a value of 256 bytes or more takes that much from its statement
+before it does. A result and a document hold their part until the last copy is dropped, and give it back
+then. When there is no more the statement ends with 1041. The bounds are the statement's (256 MB for what
+its functions hold, and as much for what its operators do), and with all others those of its database,
+its owner and the node. A result over `max_allowed_packet` is NULL with 1301, as MySQL has it. A document
+is counted as it is in memory, which is up to thirty times its text.
+
+Not counted: what is less than 256 bytes (whoever keeps many values counts its rows), a text read as a number or a date, the error message that quotes a
+value, and a document's text on its way to the client, one value at a time.
+
+**Time is counted in steps**, and every so many of them (a millisecond at most in a release build, by estimate) the statement is asked
+whether it goes on: `KILL`, and a time limit, end a call in the middle.
+
+**Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
+another one. After that it runs in turns (`exec/turns.rs`): at once at most half as many such calls as there are
+processors for a database, and as many as processors for the node. Up to 32 of a database and 128 of the node
+wait for a turn; one more ends with 1041. A time limit is looked up by the call itself, and needs no free thread.
+
+| | Grows with | |
+| --- | --- | --- |
+| `LOCATE`, `INSTR`, `POSITION` | text + needle | in every collation |
+| `LIKE`, `JSON_SEARCH` | text × the longest part between two `%` that has a `_` in it; without `_`, text + pattern | |
+| `REPLACE`, `SUBSTRING_INDEX`, `FIND_IN_SET`, `TRIM` | text + pattern | |
+| `JSON_CONTAINS`, `JSON_OVERLAPS` | (a + b) × log b for numbers and strings; a × b for objects and arrays in arrays, in steps | |
+| `JSON_SET` and its like | the paths, and what moves behind an element that comes or goes | |
+| `JSON_EXTRACT` | what it finds, once for each path | |
+| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. Beyond, the same automaton is followed in steps | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
+| those that look around or refer back | 10 million tries and 32 for each byte of the text, then 3699 | |
+| `JSON_SCHEMA_VALID` | a million schemas applied to values, 200 in one another | |
+| `AES_ENCRYPT`, `AES_DECRYPT`, `COMPRESS`, `UNCOMPRESS` | the text, in steps; `cfb1` enciphers eight blocks for each byte | |
+| `AES_*` with `pbkdf2_hmac` | 65,535 rounds at most | |
 
 ## Tests
 

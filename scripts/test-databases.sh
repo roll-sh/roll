@@ -38,7 +38,7 @@ test_args() {
   return 1
 }
 # Programs of other people against roll sqlite's server, each at the version named here: libSQL's own
-# JavaScript client with Drizzle, Prisma, and libSQL's Go client. What can't be had is said, not passed.
+# JavaScript client with Drizzle, Prisma, libSQL's Go client, and two of Python's. What can't be had is said, not passed.
 if [[ $product == sqlite ]]; then
   # What's installed in a directory is kept while its versions stay the same.
   packages() {
@@ -76,6 +76,20 @@ if [[ $product == sqlite ]]; then
       export ROLL_TEST_GO=$dir/app
     else
       missing+=("libSQL's Go client (needs go and its module proxy)")
+    fi
+  fi
+  if [[ -z ${ROLL_TEST_PYTHON:-} ]]; then
+    dir=$TARGET/python-clients
+    wanted=(libsql==0.1.11 turso_serverless==0.1.0)
+    if [[ "$(cat "$dir/.versions" 2>/dev/null)" != "${wanted[*]}" ]] && python3 -m venv --clear "$dir" >/dev/null &&
+      "$dir/bin/pip" install -q --disable-pip-version-check --no-deps --only-binary :all: "${wanted[@]}"; then
+      echo "${wanted[*]}" > "$dir/.versions"
+    fi
+    if [[ "$(cat "$dir/.versions" 2>/dev/null)" == "${wanted[*]}" ]]; then
+      ROLL_TEST_PYTHON=$(cd "$dir" && pwd)/bin/python
+      export ROLL_TEST_PYTHON
+    else
+      missing+=("Python's clients (needs python3 with venv, and PyPI)")
     fi
   fi
   if ((${#missing[@]})); then

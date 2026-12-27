@@ -5,6 +5,10 @@ Two serverless databases for people and their agents, on the same fleet as roll'
 - **roll sqlite**: real SQLite (the public-domain library), many small databases, over HTTP.
 - **roll mysql**: an engine of roll's own in Rust that speaks MySQL 8.4's protocol and SQL.
 
+**Neither is released.** A rolld runs one only when `ROLL_PRODUCTS` names it, unlike every other product
+(`Product::UNRELEASED` in `crates/rolld/src/products.rs`), and a node without them binds, makes, asks and
+times nothing for them. What to settle before that changes: [switching-on.md](switching-on.md).
+
 Neither is on roll.sh yet (`ROLL_PRODUCTS` in `deploy/cloud/aws/roll-cloud.yaml` names neither): each
 waits for a security review of its own.
 
@@ -62,6 +66,44 @@ processes' own, not the databases'. (The processor time is the rest of rolld's: 
 sqlite takes 10 ms in 60 s, and after 3,000 databases none from the tenth second on.) The first answer of
 one that slept took 205 ms (the median of 20, worst 1.7 s), a process for its SQLite included; what
 object storage adds is in [sqlite-pages.md](sqlite-pages.md).
+
+**Measured for roll mysql** (2026-12-27, the same machine), whose clients hold connections open for days.
+`mysql-control/tests/idle.rs` with 10,000 databases, 1,000 connections and 60 s, the clients in a process of
+their own:
+
+| | Bytes held | Requests to object storage in 60 s | Processor time in 60 s |
+| --- | ---: | ---: | ---: |
+| 10,000 databases made, used once and asleep | 8,917 | none | 40 ms |
+| and 1,000 connections open and idle, each to a database of its own | 6,848 a connection | none | 20 ms |
+| 1,000 connections closed again (1,200 databases) | 3,751 | | |
+
+Nothing is loaded for an open connection. On a node of a cluster no lease is held either, 30 to 40 s after the
+last use; 3,000 databases left 2,643 bytes there. A client with `autocommit = 0` that reads once and forgets
+its transaction keeps its database loaded until the limit (`StoreOptions::tx_idle`, 10 minutes), then it sleeps,
+and the client's next statement runs without an error.
+
+A whole rolld with 10,000 roll mysql databases, beside one that never had any:
+
+| | never had one | had 10,000 | with 1,000 connections open |
+| --- | ---: | ---: | ---: |
+| Resident memory | 606 MB | 611 MB | 624 MB (the other 606) |
+| Processor time in 60 s | 2.9 s | 3.3 s | 1.8 s (the other 2.2) |
+| Databases loaded | | 0 | 0, from 15 s after their last statement |
+
+100 clients that forgot a transaction there: 100 databases loaded a minute later, none 639 s after they read.
+
+**The first answer after sleep**, from that rolld, object storage in a local directory (median of 20, worst):
+
+| | median | worst |
+| --- | ---: | ---: |
+| roll mysql, an open connection | 11 ms | 68 ms |
+| roll mysql, a new connection (four rounds) | 8 to 22 ms | 2.6 s |
+| roll mysql, the console | 15 ms | 170 ms |
+| roll sqlite, the console | 170 ms | 373 ms |
+
+roll sqlite's includes starting a process for the database's SQLite. How much of it that is, and how much of
+that is gVisor's, wasn't measured. One more round of 20 new connections to roll mysql, the first after
+10,000 databases, had a median of 202 ms; it didn't come back.
 
 ## The layers
 
@@ -161,7 +203,8 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   | 16 GB | 2 | 19 | 279 | 274 | 11 | 7, 32 MiB |
 
   **A node needs 8 GB for roll sqlite and roll mysql.** With less a BLOB of the largest size (16 MiB) fits no answer, and
-  one owner can keep the others from sending 16 MiB at once. rolld says so in its log when it starts.
+  one owner can keep the others from sending 16 MiB at once. rolld refuses to start them there, unless it's told to
+  (`ROLL_DATABASES_ON_SMALL_NODES=true`, for trying them out), and says so in its log then.
 - **An answer has room before it's made.** 128 KiB when its statement starts, or it's `busy` and nothing ran.
   Before it grows beyond that it waits in turn for room of the next size, no longer than the statement may run;
   without it only its own connection ends. Who waits holds only what is smaller, so nobody waits for each other:
@@ -199,12 +242,14 @@ products together may hold about a third of it, whatever clients ask.
 | Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql, sessions asleep apart: node, owner, database | … asleep |
 | --- | --- | --- | --- | --- | --- |
 | 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 79 MB | 237, 96, 96 MB | 59 MB |
-| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500, 125, 125 MB | 125 MB |
-| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000, 192, 192 MB | 250 MB |
+| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500, 125, 96 MB | 125 MB |
+| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000, 250, 125 MB | 250 MB |
 
 A worker counts as 8 MB there, what one of a small database takes; it may take up to its `Limits`. If all that is on a
-4 GB node is in use at once, that is 1.3 GB beside the other products': before roll sqlite and roll mysql are turned on
-for the fleet, its nodes should have 8 GB. The disk caches are 2 GB each (`ROLL_SQLITE_CACHE_MB`, `ROLL_MYSQL_CACHE_MB`)
+4 GB node is in use at once, that is 1.3 GB beside the other products': **rolld doesn't start either product on a node
+with less than 8 GB** unless `ROLL_DATABASES_ON_SMALL_NODES=true` says so, and then warns. Of roll mysql's memory a plan's
+part counts for one database too, down to 32 MB: with 8 GB a `free` account has 32 MB in all, `pro` 62, the whole 125. The
+disk caches are 2 GB each (`ROLL_SQLITE_CACHE_MB`, `ROLL_MYSQL_CACHE_MB`)
 of a node's 30 GB; `ROLL_MYSQL_SCRATCH_MB` (4 GB) bounds large transactions, the same again sorts and temporary
 results, and half of it cursors.
 
@@ -258,6 +303,58 @@ An imported SQLite file is looked at by SQLite in such a worker before it's comm
 - **Memory.** See the table above; when it ends, the kernel ends a worker first (`oom_score_adj`), not rolld.
 
 This is read from the template, the image and the code. It hasn't been tried on an instance of the fleet.
+
+### What to watch
+
+rolld writes two metrics a minute (namespace `RollCloud`, dimension `service` = `rolld`; docs/cloud/README.md):
+
+- **`StoreWait`**: how long the oldest write has been waiting for object storage, in ms. Some milliseconds are
+  ordinary. From about 10,000 on, this node can't store commits: clients wait, and are then told that nobody
+  knows what became of theirs.
+- **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
+  failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
+
+**Proposed alarms.** They aren't in `deploy/cloud/aws/roll-alerts.yaml`, which deploys, until the products are on
+the fleet:
+
+```yaml
+  DatabaseStoreAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-databases-store
+      AlarmDescription: A node hasn't been able to store commits of roll sqlite or roll mysql for two minutes. All nodes at once is S3; one alone is that node.
+      Namespace: RollCloud
+      MetricName: StoreWait
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 10000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+  DatabaseGarbageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-databases-garbage
+      AlarmDescription: Garbage of roll sqlite or roll mysql hasn't been collected for a day (docs/databases/garbage.md). Storage grows; no hurry of hours.
+      Namespace: RollCloud
+      MetricName: GarbageStoppedHours
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 24
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+```
+
+**The balancer's `/healthz` says nothing of it, on purpose.** It speaks for every product of the node. When S3 is
+down all nodes would fail it together, and the fleet would replace nodes that are well. And it wouldn't help
+one node that is cut off alone: a database is served by whoever has its lease, whichever node the client's
+connection came in on, so what would have to go is the lease. Nothing gives it up for this yet.
 
 ### kv-store
 
@@ -351,6 +448,26 @@ what, and what each crate does for it.
 - Unsupported SQL is an error that says so, never a wrong answer.
 - Every length or count from a peer is bounded by the bytes present.
 - Tests: one for each behaviour people rely on; answers compared with the real SQLite or MySQL.
+
+## Who pays for what is stored
+
+Every stored byte is on one database's bill, or on none for a while; never on two.
+
+- **What a database made itself and still needs**, its history included, is on its own bill, also while it lies
+  in the trash. A close says how much that is, without a request.
+- **What a branch shares with its parent** is the parent's. A branch pays only for what it wrote.
+- **After a restore** the database is a branch of what it was, and that lies in the trash as a deleted database of
+  the same owner: its bytes move there with it, on the day of the restore.
+- **What was made by one that doesn't need it any more** (it was purged, or let go of it) and is kept only for its
+  branches is on *their* bill: each object on the oldest of those that need it, at any depth. Nothing is split: a
+  part of an object would change on somebody's bill whenever somebody else's branch comes or goes.
+
+The last is worked out by the collection of garbage, which reads who needs what anyway (`Collected::kept`,
+`Catalog::keep`), once the time of what was let go of is over: a day later, about. Until then those bytes are on no
+bill, as everything that was just deleted. When the payer goes too, the next collection finds the next oldest. A
+database that sleeps costs nothing for it: no request and no timer; its bill has a new line on the day its share
+changes. It's the same in roll sqlite and roll mysql, whose stores both keep their objects by `tenant-log`'s
+manifests.
 
 ## What it costs, and proposed prices
 

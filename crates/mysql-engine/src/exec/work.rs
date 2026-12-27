@@ -4,13 +4,17 @@
 //! steps, so that a row costs no lock, and gives it back when it is over. An operator that can goes to
 //! disk before a limit is met; one that can't fails its statement.
 
+use super::turns::{self, Turns};
+use crate::api::Killer;
 use crate::kept::{Room, no_memory};
 use budget::{Hold, Share, Who};
-use mysql_types::{Error, Result, Row, Value};
+use mysql_types::{Error, Host, Result, Row, Value};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::runtime::RuntimeFlavor;
 
 #[derive(Clone, Debug)]
 pub struct WorkOptions {
@@ -38,6 +42,7 @@ pub struct Work {
     disk: Arc<budget::Budget>,
     /// What statements hold of the memory now.
     memory: AtomicUsize,
+    turns: Turns,
 }
 
 impl Work {
@@ -45,7 +50,7 @@ impl Work {
     /// would fail when it does.
     pub fn new(options: WorkOptions) -> io::Result<Arc<Work>> {
         tempfile::tempfile_in(&options.dir).map_err(|e| io::Error::new(e.kind(), format!("roll mysql's statements need a directory for their temporary files: {}: {e}", options.dir.display())))?;
-        Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0) }))
+        Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0), turns: Turns::default() }))
     }
 
     /// What statements hold now: bytes in memory, and on disk.
@@ -76,6 +81,30 @@ pub struct Budget {
 impl Budget {
     pub fn new(work: Arc<Work>, room: Option<Arc<dyn Room>>) -> Arc<Budget> {
         Arc::new(Budget { work, room, memory: AtomicUsize::new(0), disk: AtomicU64::new(0), taken: Mutex::default(), has: AtomicUsize::new(0), has_disk: AtomicU64::new(0), short: AtomicBool::new(false) })
+    }
+
+    /// So much more, or nothing and an error.
+    pub(crate) fn take(&self, bytes: usize) -> Result<()> {
+        let mine = self.memory.fetch_add(bytes, Relaxed) + bytes;
+        let most = self.work.options.statement_most;
+        let full = if mine > most {
+            Err(Error::new(1041, format!("Out of memory; the statement needs more than the {} MB one may have", most >> 20)))
+        } else if mine > self.has.load(Relaxed) {
+            self.grow(mine)
+        } else {
+            Ok(())
+        };
+        if full.is_err() {
+            self.memory.fetch_sub(bytes, Relaxed);
+        }
+        full
+    }
+
+    pub(crate) fn give(&self, bytes: usize) {
+        let left = self.memory.fetch_sub(bytes, Relaxed) - bytes;
+        if self.has.load(Relaxed) > left + 16 * STEP {
+            self.shrink();
+        }
     }
 
     /// Have room for `bytes` in all.
@@ -149,13 +178,13 @@ impl Charge {
     }
 
     pub fn add(&mut self, bytes: usize) -> Result<()> {
-        let o = &self.budget.work.options;
+        self.budget.take(bytes)?;
         self.bytes += bytes;
-        let mine = self.budget.memory.fetch_add(bytes, Relaxed) + bytes;
-        if mine > o.statement_most {
-            return Err(Error::new(1041, format!("Out of memory; the statement needs more than the {} MB one may have", o.statement_most >> 20)));
-        }
-        if mine > self.budget.has.load(Relaxed) { self.budget.grow(mine) } else { Ok(()) }
+        Ok(())
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn row(&mut self, row: &[Value]) -> Result<()> {
@@ -171,10 +200,7 @@ impl Charge {
     pub fn give(&mut self, bytes: usize) {
         let bytes = bytes.min(self.bytes);
         self.bytes -= bytes;
-        let left = self.budget.memory.fetch_sub(bytes, Relaxed) - bytes;
-        if self.budget.has.load(Relaxed) > left + 16 * STEP {
-            self.budget.shrink();
-        }
+        self.budget.give(bytes);
     }
 
     pub fn clear(&mut self) {
@@ -185,6 +211,60 @@ impl Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+/// What evaluation takes of its statement: crate `mysql_types`, "work". It lives as long as the last value
+/// that was made in it.
+pub(crate) struct Evaluation {
+    budget: Arc<Budget>,
+    killer: Killer,
+    /// The database's; the node's are [`Work`]'s.
+    turns: Arc<Turns>,
+    /// When others last had the thread.
+    given: Mutex<Instant>,
+}
+
+impl Evaluation {
+    pub fn new(budget: Arc<Budget>, killer: Killer, turns: Arc<Turns>) -> Evaluation {
+        Evaluation { budget, killer, turns, given: Mutex::new(Instant::now()) }
+    }
+
+    /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
+    fn give_way(&self) -> Result<()> {
+        if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+            tokio::task::block_in_place(|| {
+                // For the other thread to begin: without it this one would take the work back.
+                std::thread::sleep(Duration::from_micros(50));
+                turns::next(std::ptr::from_ref(self).addr(), &self.turns, &self.budget.work.turns, &self.killer)
+            })?;
+        }
+        self.rested();
+        Ok(())
+    }
+}
+
+impl Host for Evaluation {
+    fn take(&self, bytes: usize) -> Result<()> {
+        self.budget.take(bytes)
+    }
+
+    fn give(&self, bytes: usize) {
+        self.budget.give(bytes);
+    }
+
+    fn tick(&self) -> Result<()> {
+        self.killer.check()?;
+        let held = self.given.lock().unwrap().elapsed();
+        if held < turns::HOLD { Ok(()) } else { self.give_way() }
+    }
+
+    fn aside(&self) -> Result<()> {
+        self.give_way()
+    }
+
+    fn rested(&self) {
+        *self.given.lock().unwrap() = Instant::now();
     }
 }
 

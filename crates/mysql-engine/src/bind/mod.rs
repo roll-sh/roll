@@ -9,6 +9,7 @@
 
 pub mod change;
 mod expr;
+mod grown;
 mod json;
 mod partitions;
 pub mod parts;
@@ -18,6 +19,7 @@ mod view;
 mod window;
 pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
+pub use grown::Grown;
 
 use crate::access::account::Known;
 use crate::access::named::canonical;
@@ -33,7 +35,7 @@ use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
 use mysql_types::{Env, Error, Type, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub enum Fail {
     /// Relations to load, all that were met so far.
@@ -72,6 +74,7 @@ pub struct Settings<'a> {
     pub functions: &'a Functions,
     /// `CURRENT_USER()`, where it isn't the session's.
     pub user: Option<&'a str>,
+    pub grown: &'a Grown,
 }
 
 /// Whose rights names are bound with: the session's, and inside a view its definer's.
@@ -143,6 +146,10 @@ pub struct Binder<'a> {
     pub params: &'a [(Value, Type)],
     /// The blocks around what is being bound, the outermost first.
     blocks: Vec<Block>,
+    /// Binding is one piece of work: it looks for KILL, and lets others have the thread, by its expressions.
+    work: mysql_types::work::Work,
+    /// The columns of the catalog's tables named so far, by where the table is.
+    shapes: HashMap<usize, (Arc<crate::catalog::Table>, Arc<Columns>)>,
     /// Common table expressions in sight, the nearest last.
     ctes: Vec<Cte>,
     missing: Vec<Called>,
@@ -169,6 +176,8 @@ pub struct Binder<'a> {
     changing: bool,
     /// They are of the side of an outer join that may be missing.
     optional_side: bool,
+    /// Rows of an INSERT that came before those there are: an error says which it is of.
+    pub rows_before: usize,
     /// Kept for a view, which is stored with its names in full.
     pub resolved: Option<Resolved>,
     /// In a table's own definition.
@@ -239,7 +248,9 @@ struct Table {
     asks: Option<Name>,
     schema: Option<String>,
     alias: String,
-    columns: Vec<Column>,
+    columns: Arc<Columns>,
+    /// Those USING made one with another table's: the name alone doesn't mean these.
+    joined: BTreeSet<usize>,
     first_slot: usize,
     /// It is the side of an outer join that may be missing: all its columns can be NULL.
     optional: bool,
@@ -249,17 +260,32 @@ struct Table {
     merged: Option<view::Merged>,
 }
 
+/// A table's columns: one list for every place in a statement that names the table, which may be thousands.
+#[derive(Default)]
+struct Columns {
+    list: Vec<Column>,
+    /// Where they are, by their names in lower case.
+    places: OnceLock<HashMap<String, Vec<usize>>>,
+    _held: grown::Held,
+}
+
+impl std::ops::Deref for Columns {
+    type Target = [Column];
+    fn deref(&self) -> &[Column] {
+        &self.list
+    }
+}
+
 #[derive(Clone)]
 struct Column {
     name: String,
     ty: Type,
     strength: mysql_types::Coercibility,
     nullable: bool,
+    /// Without the alias, which is the table's.
     source: Option<Source>,
     /// Not in `*`: an invisible column.
     hidden: bool,
-    /// USING made it one with another table's: the name alone doesn't mean this one.
-    joined: bool,
 }
 
 impl<'a> Binder<'a> {
@@ -270,7 +296,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -527,17 +553,40 @@ fn find(b: &Block, name: &ast::ColumnName, clause: &str) -> Result<Option<(usize
         if !its {
             continue;
         }
-        for (j, c) in t.columns.iter().enumerate() {
-            if !same_name(&c.name, &name.name.name) || c.joined && name.table.is_none() {
-                continue;
+        let mut meet = |j: usize| {
+            if name.table.is_none() && t.joined.contains(&j) {
+                return Ok(());
             }
             if found.is_some() {
                 return Err(Error::new(1052, format!("Column '{}' in {clause} is ambiguous", written(name))));
             }
             found = Some((i, j));
+            Ok(())
+        };
+        if t.columns.len() > WIDE {
+            t.columns.places().get(&name.name.name.to_lowercase()).into_iter().flatten().try_for_each(|j| meet(*j))?;
+        } else {
+            (0..t.columns.len()).filter(|j| same_name(&t.columns[*j].name, &name.name.name)).try_for_each(meet)?;
         }
     }
     Ok(found)
+}
+
+/// A table with more columns has them by name: a query that names them all looks for each.
+const WIDE: usize = 32;
+
+impl Columns {
+    fn new(list: Vec<Column>, held: grown::Held) -> Arc<Columns> {
+        Arc::new(Columns { list, places: OnceLock::new(), _held: held })
+    }
+
+    fn places(&self) -> &HashMap<String, Vec<usize>> {
+        self.places.get_or_init(|| {
+            let mut all: HashMap<String, Vec<usize>> = HashMap::with_capacity(self.list.len());
+            self.list.iter().enumerate().for_each(|(j, c)| all.entry(c.name.to_lowercase()).or_default().push(j));
+            all
+        })
+    }
 }
 
 fn written(name: &ast::ColumnName) -> String {

@@ -1,0 +1,52 @@
+# Before roll sqlite and roll mysql are switched on
+
+A list for the day `ROLL_PRODUCTS` on the fleet names `sqlite` or `mysql`. Until then a node has nothing of
+them (README.md). None of it is done by the merge itself.
+
+## No way back behind the merge
+
+Once a project has a card of kind `sqlite` or `mysql`, an older rolld can't read that project: it doesn't
+know the kind, and **fails the whole list of projects**, not only that one. So a rollback goes no further
+back than the first release that knows both kinds. Have that release on every node, and settled, before the
+products are named. (Taking a product off `ROLL_PRODUCTS` again is safe: its cards stay, its routes answer
+404.)
+
+## The template and the port
+
+- MySQL's port, 3306 (`ROLL_EDGE_MYSQL`), needs a listener and a target group in
+  `deploy/cloud/aws/roll-cloud.yaml`, its security groups, and the container's port mappings.
+- It joins the listeners that two processes of a node share while one takes over from the other
+  (`rolld supervise`): try a swap with MySQL clients connected.
+- Nodes need 8 GB, and the room of README.md, "What a node needs". None of it was tried on an instance.
+
+## Who can reach them from that day
+
+- **A token with a rule for every product (`*`)** covers both at once, as it covers whatever product comes.
+- **Every project role** does too (`roll_auth::roles::MEMBER_PRODUCTS`), for the databases at home in that
+  project.
+
+There are no databases then, so nothing that exists is opened to anybody. What changes is that such a token
+may make some, which costs its owner money.
+
+**Proposed: keep both.** `*` means "whatever roll has", the tokens' page says so, and each product before
+these two came the same way. A list of exceptions would be a second meaning of `*` that nobody sees. In
+exchange, say it in the changelog before the day, with how to find such tokens (`access_checkup`), and hold
+new accounts to a number of databases from the start.
+
+## The certificate
+
+`*.sqlite.<region>.<domain>` and `*.mysql.<region>.<domain>` are a certificate of their own (`databases` in
+`Hostnames::cert_sets`), ordered as soon as a node of the edge runs one of the two. Public logs then show both
+names for good, so the first deploy that names a product announces it. It needs both names' DNS records.
+
+## Names
+
+`sqlite` and `mysql` are reserved for new owners, bots and MCP upstreams. Whoever has one keeps it: their
+pages, and connections to their upstream, go on (`TAKEN_LATE_NAMES`, `upstreams::name_shape`). A public page
+at `/sqlite` or `/mysql` needs that name free: look for such an owner first.
+
+## Also
+
+- The two alarms of README.md, "What to watch", go into `deploy/cloud/aws/roll-alerts.yaml`.
+- Prices are proposed, not decided. The security review comes first.
+- Take both out of `Product::UNRELEASED`, and their note out of docs/cloud/README.md, "Products".

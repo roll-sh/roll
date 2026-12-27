@@ -4,6 +4,7 @@
 use crate::sql::{Answer, Column, Params, Query, Rows, Statement, Value as Out, Warning, refused};
 use mysql_engine::{Access, Done, Engine, Login, Param, Session, Sink};
 use mysql_types::{Collation, Error, Kind, Type, Value, Zone};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tenant_control::Result;
@@ -12,46 +13,100 @@ use tenant_control::Result;
 pub const ANSWER_BYTES: usize = 8 << 20;
 /// For all of a query's statements together.
 pub const TIME: Duration = Duration::from_secs(30);
+/// How long what was stopped has to say what became of it: a commit on its way is waited for.
+const SETTLES: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+pub(crate) const MOVING: &str = "the database is moving to another node; try again";
 
-pub(crate) async fn run(engine: &Arc<Engine>, q: Query) -> Result<Answer> {
+/// `moved`: resolves when the database can't stay here any longer.
+pub(crate) async fn run(engine: &Arc<Engine>, q: Query, moved: impl Future<Output = ()>) -> Result<Answer> {
     let began = Instant::now();
     let login = Login {
         connection_id: u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1,
-        user: "roll".into(),
+        user: mysql_engine::ROLL.into(),
         host: "localhost".into(),
-        access: if q.read_only { Access::ReadOnly } else { Access::Full },
+        access: match q {
+            Query { read_only: true, .. } => Access::ReadOnly,
+            Query { accounts: true, .. } => Access::Full,
+            _ => Access::Data,
+        },
         database: q.schema.clone(),
         collation: Collation::DEFAULT.id(),
         ..Default::default()
     };
-    let mut session = engine.connect(login).await.map_err(|e| sql(e, 0))?;
-    let results = all(&mut session, &q).await;
-    // Rolls back what an error left open.
-    session.end().await;
-    Ok(Answer { results: results?, ms: began.elapsed().as_secs_f64() * 1e3 })
+    let mut session = engine.connect(login).await.map_err(|e| match e.code {
+        // (Nothing ran.)
+        1053 => tenant_control::Error::Busy(MOVING.into()),
+        _ => refused(e.message.clone(), e.code, e.sqlstate(), 0),
+    })?;
+    let killer = session.killer();
+    let mut work = Box::pin(async {
+        let results = all(&mut session, &q).await;
+        // Rolls back what an error left open.
+        session.end().await;
+        results
+    });
+    let (results, stopped) = tokio::select! {
+        results = &mut work => (results, None),
+        stopped = async {
+            tokio::select! {
+                () = tokio::time::sleep(TIME) => Stopped::Late,
+                () = moved => Stopped::Moved,
+            }
+        } => {
+            // Not dropped: a commit may have begun, and then its outcome is the answer. No other begins.
+            killer.kill_connection();
+            let results = tokio::time::timeout(SETTLES, &mut work).await;
+            (results.unwrap_or_else(|_| Err(Failed(0, Error::new(1053, UNSURE)))), Some(stopped))
+        }
+    };
+    let results = results.map_err(|e| failed(&q, e, stopped))?;
+    Ok(Answer { results, ms: began.elapsed().as_secs_f64() * 1e3 })
 }
 
-fn sql(e: Error, statement: usize) -> tenant_control::Error {
-    refused(e.message.clone(), e.code, e.sqlstate(), statement)
+/// Why a query was stopped.
+#[derive(Clone, Copy)]
+enum Stopped {
+    Late,
+    Moved,
 }
 
-async fn all(session: &mut Session, q: &Query) -> Result<Vec<Rows>> {
-    let until = tokio::time::Instant::now() + TIME;
+/// The statement that failed, and how.
+struct Failed(usize, Error);
+
+const UNSURE: &str = "the database moved to another node or its storage didn't answer, and what was just being committed may or may not be stored: look before you send it again";
+
+fn failed(q: &Query, Failed(statement, e): Failed, stopped: Option<Stopped>) -> tenant_control::Error {
+    use tenant_control::Error::{Busy, Uncertain};
+    // Whether it commits once, at its end. (A CALL or DDL can have done so before it was stopped.)
+    let undone = q.read_only || q.statements.iter().all(|s| starts(&s.sql, &["INSERT", "REPLACE", "UPDATE", "DELETE"]) || only_reads(&s.sql));
+    match (e.code, stopped) {
+        (1053, Some(Stopped::Late)) if q.read_only => late(statement),
+        (1053, _) if q.read_only => Busy(MOVING.into()),
+        (1053, _) => Uncertain(UNSURE.into()),
+        (1317 | 1927, Some(Stopped::Late)) => late(statement),
+        (1317 | 1927, Some(Stopped::Moved)) if undone => Busy(MOVING.into()),
+        (1317 | 1927, Some(Stopped::Moved)) => Uncertain(UNSURE.into()),
+        _ => refused(e.message.clone(), e.code, e.sqlstate(), statement),
+    }
+}
+
+fn late(statement: usize) -> tenant_control::Error {
+    refused("Query execution was interrupted, maximum statement execution time exceeded", 3024, "HY000", statement)
+}
+
+async fn all(session: &mut Session, q: &Query) -> Result<Vec<Rows>, Failed> {
     let together = q.statements.len() > 1;
     let mut left = ANSWER_BYTES;
     let mut results = Vec::with_capacity(q.statements.len());
     if together {
         let begin = if q.read_only { "START TRANSACTION READ ONLY" } else { "START TRANSACTION" };
-        one(session, &Statement::new(begin), &mut left).await.map_err(|e| sql(e, 0))?;
+        one(session, &Statement::new(begin), &mut left).await.map_err(|e| Failed(0, e))?;
     }
     for (n, s) in q.statements.iter().enumerate() {
-        // Dropped, a statement is over and rolled back.
-        let ran = tokio::time::timeout_at(until, one(session, s, &mut left)).await;
-        let ran = ran.unwrap_or_else(|_| Err(Error::new(3024, "Query execution was interrupted, maximum statement execution time exceeded")));
-        results.push(ran.map_err(|e| sql(e, n))?);
+        results.push(one(session, s, &mut left).await.map_err(|e| Failed(n, e))?);
     }
     if together {
-        one(session, &Statement::new("COMMIT"), &mut left).await.map_err(|e| sql(e, q.statements.len() - 1))?;
+        one(session, &Statement::new("COMMIT"), &mut left).await.map_err(|e| Failed(q.statements.len() - 1, e))?;
     }
     Ok(results)
 }
@@ -88,8 +143,10 @@ async fn one(session: &mut Session, s: &Statement, left: &mut usize) -> mysql_ty
     (rows.rows_read, rows.rows_written) = ((now.rows_read - before.rows_read) as i64, (now.rows_written - before.rows_written) as i64);
     if warnings > 0 {
         let mut room = 1 << 20;
-        let shown = Box::pin(one(session, &Statement::new("SHOW WARNINGS"), &mut room)).await?;
-        rows.warnings = shown.rows.into_iter().filter_map(warning).collect();
+        // (The statement is done, and maybe stored: that its warnings can't be had doesn't undo it.)
+        if let Ok(shown) = Box::pin(one(session, &Statement::new("SHOW WARNINGS"), &mut room)).await {
+            rows.warnings = shown.rows.into_iter().filter_map(warning).collect();
+        }
     }
     Ok(rows)
 }
@@ -106,9 +163,12 @@ fn warning(row: Vec<Out>) -> Option<Warning> {
 
 /// Whether stopping it half way leaves nothing undone.
 fn only_reads(sql: &str) -> bool {
-    let sql = sql.trim_start();
-    let word: String = sql.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-    sql.starts_with('(') || ["SELECT", "WITH", "TABLE", "VALUES", "SHOW"].iter().any(|w| word.eq_ignore_ascii_case(w))
+    sql.trim_start().starts_with('(') || starts(sql, &["SELECT", "WITH", "TABLE", "VALUES", "SHOW"])
+}
+
+fn starts(sql: &str, with: &[&str]) -> bool {
+    let word: String = sql.trim_start().chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    with.iter().any(|w| word.eq_ignore_ascii_case(w))
 }
 
 /// A statement's first result. (Only CALL has more of them.)
@@ -207,8 +267,13 @@ fn param(v: &Out) -> mysql_types::Result<Param> {
 }
 
 #[cfg(test)]
+#[path = "../../tenant-log/tests/common/mod.rs"]
+mod bucket;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use tenant_control::Error::{Busy, Uncertain};
     use mysql_types::{DateTime, Decimal};
 
     fn done() -> Done {
@@ -267,5 +332,42 @@ mod tests {
     fn a_number_no_integer_holds_is_refused() {
         assert_eq!(param(&Out::Integer(u64::MAX.into())).unwrap().value, Value::UInt(u64::MAX));
         assert_eq!(param(&Out::Integer(i128::from(u64::MAX) + 1)).unwrap_err().code, 1264);
+    }
+
+    /// "Try again" is only said of what isn't stored: whoever does it would have their row twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_database_that_moves_waits_for_a_commit_and_never_says_try_again_of_one() {
+        let bucket = bucket::Bucket::new(1, Default::default());
+        let log = tenant_log::Log::start("test", bucket.objects(), bucket::quick()).await.unwrap();
+        let store = kv_store::Store::new(log, Default::default()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let work = mysql_engine::Work::new(mysql_engine::WorkOptions::new(dir.path())).unwrap();
+        let options = mysql_engine::Options { store, tenant: "mysql/my-test".into(), work, directory: None, sleepers: None, room: None };
+        Engine::create(&options, crate::SCHEMA, Duration::from_secs(60)).await.unwrap();
+        let engine = Engine::open(options).await.unwrap();
+        let query = |sql: &str| Query { statements: vec![Statement::new(sql)], read_only: false, accounts: false, schema: Some(crate::SCHEMA.into()) };
+        let soon = || tokio::time::sleep(Duration::from_millis(300));
+        let rows = async || run(&engine, query("SELECT a FROM t"), std::future::pending()).await.unwrap().results.remove(0).rows.len();
+        run(&engine, query("CREATE TABLE t (a INT)"), std::future::pending()).await.unwrap();
+
+        // Stopped before it committed: nothing of it is there.
+        let r = run(&engine, query("INSERT INTO t SELECT SLEEP(30)"), soon()).await;
+        assert!(matches!(r, Err(Busy(_))), "{:?}", r.err());
+        assert_eq!(rows().await, 0);
+
+        // Its commit is on its way: it is waited for.
+        bucket.hold(Some(""));
+        let (r, ()) = tokio::join!(run(&engine, query("INSERT INTO t VALUES (1)"), soon()), async {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            bucket.hold(None);
+        });
+        assert_eq!(r.unwrap().results[0].affected_rows, 1);
+        assert_eq!(rows().await, 1);
+
+        // Nobody can tell what became of it.
+        bucket.hold(Some(""));
+        let r = run(&engine, query("INSERT INTO t VALUES (2)"), soon()).await;
+        assert!(matches!(r, Err(Uncertain(_))), "{:?}", r.err());
+        bucket.hold(None);
     }
 }

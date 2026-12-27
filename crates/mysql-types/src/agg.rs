@@ -10,9 +10,10 @@ use crate::decimal::{Decimal, MAX_PRECISION, MAX_SCALE};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::func::Arg;
-use crate::json::Json;
+use crate::json::{Doc, Json};
 use crate::types::{Kind, Type};
 use crate::value::Value;
+use crate::work::owned;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -196,7 +197,7 @@ impl State {
                 }
             }
             State::Bytes(b) => {
-                let x = cast::to_text(&args[0], &f.args[0], env);
+                let x = cast::text_of(&args[0], &f.args[0], env)?;
                 match b {
                     None => *b = Some(x.to_vec()),
                     Some(b) if b.len() != x.len() => return Err(Error::new(3513, "Binary operands of bitwise operators must be of equal length")),
@@ -238,7 +239,7 @@ impl State {
                     *best = args[0].clone();
                 }
             }
-            State::Array(a) => a.push(Arc::unwrap_or_clone(cast::to_json_scalar(&args[0], &f.args[0], env)?)),
+            State::Array(a) => a.push(collected(&args[0], &f.args[0], env)?),
             State::Object(m) => {
                 if args[0].is_null() {
                     return Err(Error::new(3158, "JSON documents may not contain NULL member names."));
@@ -247,7 +248,7 @@ impl State {
                     return Err(Error::new(3144, "Cannot create a JSON value from a string with CHARACTER SET 'binary'."));
                 }
                 let key = cast::to_collation(&args[0], &f.args[0], Collation::UTF8MB4_BIN, env)?;
-                m.push((String::from_utf8_lossy(&key).into(), Arc::unwrap_or_clone(cast::to_json_scalar(&args[1], &f.args[1], env)?)));
+                m.push((String::from_utf8_lossy(&key).into(), collected(&args[1], &f.args[1], env)?));
             }
         }
         Ok(())
@@ -341,13 +342,27 @@ impl State {
             State::Bits(b) => Value::UInt(*b),
             State::Bytes(Some(b)) => Value::bytes(b.clone()),
             State::Bytes(None) => Value::bytes(vec![if f.kind == Kinds::BitAnd { 0xff } else { 0 }; f.ty.length.min(511) as usize]),
-            State::Text { text, .. } => text.as_ref().map_or(Value::Null, |t| Value::bytes(t.clone())),
+            State::Text { text: None, .. } => Value::Null,
+            State::Text { text: Some(t), .. } => {
+                let held = env.work.take(t.len())?;
+                Value::Bytes(env.work.keep(t.clone().into(), held)?)
+            }
             State::One(v) => v.clone(),
             State::Array(a) if a.is_empty() => Value::Null,
-            State::Array(a) => bounded(Json::Array(a.clone()), env)?,
+            State::Array(a) => self.document(|| Json::Array(a.clone()), env)?,
             State::Object(m) if m.is_empty() => Value::Null,
-            State::Object(m) => bounded(Json::object(m.clone()), env)?,
+            State::Object(m) => self.document(|| Json::object(m.clone()), env)?,
         })
+    }
+
+    fn document(&self, make: impl FnOnce() -> Json, env: &mut Env) -> Result<Value> {
+        let size = self.heap_size();
+        env.work.step(1 + size / 32)?;
+        if size > env.max_allowed_packet {
+            return Err(Error::new(1301, format!("Result of json_binary::serialize() was larger than max_allowed_packet ({}) - truncated", env.max_allowed_packet)));
+        }
+        let held = env.work.take(size)?;
+        Ok(Value::Json(Arc::new(Doc::new(make(), held))))
     }
 
     /// Bytes it holds, about: what a query's memory limit counts.
@@ -362,11 +377,9 @@ impl State {
     }
 }
 
-fn bounded(j: Json, env: &Env) -> Result<Value> {
-    if j.heap_size() > env.max_allowed_packet {
-        return Err(Error::new(1301, format!("Result of json_binary::serialize() was larger than max_allowed_packet ({}) - truncated", env.max_allowed_packet)));
-    }
-    Ok(Value::Json(Arc::new(j)))
+/// A value in a group's document, which whoever keeps the group counts ([`State::heap_size`]).
+fn collected(v: &Value, t: &Type, env: &mut Env) -> Result<Json> {
+    Ok(owned(cast::to_json_scalar(v, t, env)?, &env.work)?.0)
 }
 
 /// Functions that only stand over a window; the aggregates do too, fed with the frame's rows.

@@ -2411,6 +2411,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/mysql/databases/{id}/usage", "mysql", R, one(PG, "mysql-database")),
     row("POST", "/v1/mysql/databases/{id}/query", "mysql", Act::Body(mysql_action), one(PG, "mysql-database"))
         .redacts_body(&["sql", "params", "statements"])
+        .capable(&[Action::Admin])
         .reads_with("read_only", "`roll mysql query --read-only`, the mysql_query tool, or `\"read_only\": true` in the body")
         .raises(Action::Write),
     row("GET", "/v1/mysql/databases/{id}/schema", "mysql", R, one(PG, "mysql-database")),

@@ -1,0 +1,243 @@
+//! What a short statement may cost its node: memory that is counted and bounded, and an end when it is
+//! killed. Each of these once took a gigabyte, or a minute.
+
+use async_trait::async_trait;
+use budget::{Budget, Hold, Share, Who};
+use kv_store::{Store, StoreOptions};
+use mysql_engine::{Access, ClientOptions, Column, Done, Engine, Login, Options, Room, Session, Sink, Work, WorkOptions};
+use mysql_types::{Result, Value};
+use pg_storage::{Objects, StorageConfig};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+use tenant_log::{Log, LogConfig};
+
+struct Counting;
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        PEAK.fetch_max(LIVE.fetch_add(l.size() as isize, Relaxed) + l.size() as isize, Relaxed);
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        LIVE.fetch_sub(l.size() as isize, Relaxed);
+        unsafe { System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// After KILL: a second, in a release build.
+const SOON: Duration = Duration::from_secs(5);
+
+/// What a database may have on a node of 4 GB.
+const SHARE: usize = 96 << 20;
+
+struct Of(Arc<Budget>);
+
+impl Room for Of {
+    fn hold(&self) -> Hold {
+        self.0.nothing(&self.who())
+    }
+    fn who(&self) -> Who {
+        Who::new("a", "a")
+    }
+}
+
+/// The text of every value, a tab between two and a line for a row.
+#[derive(Default)]
+struct Text(String);
+
+#[async_trait]
+impl Sink for Text {
+    async fn columns(&mut self, _: &[Column]) -> Result<()> {
+        Ok(())
+    }
+    async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()> {
+        for r in rows {
+            self.0 += &r.iter().map(|v| match v {
+                Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                Value::Int(n) => n.to_string(),
+                Value::UInt(n) => n.to_string(),
+                v => format!("{v:?}"),
+            }).collect::<Vec<_>>().join("\t");
+            self.0.push('\n');
+        }
+        Ok(())
+    }
+    async fn done(&mut self, _: &Done) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Node {
+    engine: Arc<Engine>,
+    room: Arc<Of>,
+    _dir: tempfile::TempDir,
+}
+
+impl Node {
+    async fn start() -> Node {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = dir.path().join("spill");
+        std::fs::create_dir(&spill).unwrap();
+        let work = Work::new(WorkOptions::new(spill.clone())).unwrap();
+        let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();
+        let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
+        let store = Store::new(log, StoreOptions { spill_dir: Some(spill), ..StoreOptions::default() }).unwrap();
+        store.create("mysql/a", Duration::from_secs(3600)).await.unwrap();
+        let room = Arc::new(Of(Budget::new(Share { node: 237 << 20, owner: SHARE, database: SHARE })));
+        let engine = Engine::open(Options { store, tenant: "mysql/a".into(), work, directory: None, sleepers: None, room: Some(room.clone()) }).await.unwrap();
+        let n = Node { engine, room, _dir: dir };
+        run(&mut n.session(None).await, "CREATE DATABASE test").await;
+        n
+    }
+
+    async fn session(&self, database: Option<&str>) -> Session {
+        let options = ClientOptions { multi_statements: true, ..ClientOptions::default() };
+        let login = Login { user: "app".into(), host: "localhost".into(), access: Access::Full, database: database.map(Into::into), collation: 255, options, ..Login::default() };
+        self.engine.connect(login).await.unwrap()
+    }
+}
+
+async fn run(s: &mut Session, sql: &str) -> String {
+    let mut sink = Text::default();
+    match s.execute(sql.as_bytes(), &mut sink).await {
+        Ok(()) => sink.0,
+        Err(e) => format!("{} {}", e.code, e.message),
+    }
+}
+
+/// Its answer, how many MB more there were at a time, and how long it took.
+async fn cost(s: &mut Session, sql: &str) -> (String, isize, Duration) {
+    let (before, began) = (LIVE.load(Relaxed), Instant::now());
+    PEAK.store(before, Relaxed);
+    let said = run(s, sql).await;
+    let (mb, took) = ((PEAK.load(Relaxed) - before) >> 20, began.elapsed());
+    println!("{mb:>5} MB {took:>10.2?}  {}  =>  {}", sql.chars().take(90).collect::<String>(), said.chars().take(90).collect::<String>().trim());
+    (said, mb, took)
+}
+
+/// How long it goes on once it is killed.
+async fn killed(n: &Node, sql: &str) -> Duration {
+    let mut s = n.session(Some("test")).await;
+    let (killer, text) = (s.killer(), sql.to_string());
+    let running = tokio::spawn(async move { run(&mut s, &text).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = Instant::now();
+    killer.kill_query();
+    let said = running.await.unwrap();
+    println!("{:.2?} after KILL: {}  =>  {}", began.elapsed(), sql.chars().take(90).collect::<String>(), said.chars().take(60).collect::<String>().trim());
+    assert!(said.starts_with("1317"), "it was over before: {}", said.chars().take(100).collect::<String>());
+    began.elapsed()
+}
+
+/// One after the other: they measure the same memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_statement_costs_no_more_than_its_database_has() {
+    let n = Node::start().await;
+    views_of_views(&n).await;
+    columns_of_many_tables(&n).await;
+    words(&n).await;
+    a_dump_of_flags(&n).await;
+    // Nothing of it is still counted.
+    let held = n.room.0.held();
+    assert!(held < 4 << 20, "{held}");
+}
+
+/// Each names the one before it twice, and is bound twice for it.
+async fn views_of_views(n: &Node) {
+    let mut s = n.session(Some("test")).await;
+    run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2); CREATE VIEW v0 AS SELECT COUNT(*) AS n FROM t").await;
+    for n in 1..=9 {
+        assert_eq!(run(&mut s, &format!("CREATE VIEW v{n} AS SELECT COUNT(*) AS n FROM v{} a JOIN v{} b", n - 1, n - 1)).await, if n < 9 { "" } else { TOO_MANY });
+    }
+    assert_eq!(run(&mut s, "SELECT * FROM v8").await, "1\n");
+    let (said, mb, took) = cost(&mut s, "EXPLAIN SELECT * FROM v8 a JOIN v8 b").await;
+    assert_eq!(said, TOO_MANY);
+    assert!(mb < 64 && took < Duration::from_secs(5), "{mb} MB in {took:?}");
+    // It is a statement's, not a program's or a connection's.
+    run(&mut s, "CREATE PROCEDURE p() BEGIN DECLARE i INT DEFAULT 0; WHILE i < 40 DO SELECT n + i INTO @n FROM v5; SET i = i + 1; END WHILE; END").await;
+    assert_eq!(run(&mut s, "CALL p(); SELECT @n").await, "40\n");
+    // Columns are counted too, however the tables are named.
+    let columns: Vec<String> = (0..1000).map(|i| format!("a_column_{i} INT")).collect();
+    run(&mut s, &format!("CREATE TABLE wide ({})", columns.join(", "))).await;
+    let many = vec!["(SELECT 1 FROM wide)"; 1000].join(", ");
+    assert_eq!(cost(&mut s, &format!("SELECT {many}")).await.0, format!("{}\n", ["Null"; 1000].join("\t")));
+    // (Views as wide, side by side: all of a block's tables are there together.)
+    run(&mut s, "CREATE VIEW w AS SELECT * FROM wide; CREATE VIEW w10 AS SELECT a.* FROM w a, w b, w c, w d, w e, w f, w g, w h, w i, w j").await;
+    let (said, mb, _) = cost(&mut s, "SELECT 1 FROM w10 a, w10 b, w10 c, w10 d, w10 e, w10 f, w10 g, w10 h, w10 i, w10 j, w10 k, w10 l, w10 m, w10 n, w10 o, w10 p, w10 q, w10 r").await;
+    assert!(said.starts_with("1041"), "{said}");
+    assert!(mb < 200, "{mb} MB");
+    let late = killed(n, &format!("SELECT {}", vec!["(SELECT 1 FROM wide)"; 6000].join(", "))).await;
+    assert!(late < SOON, "{late:?}");
+}
+
+const TOO_MANY: &str = "1116 Too many tables; the views a statement names may expand to 1000 views, those inside of them counted each time";
+
+async fn columns_of_many_tables(n: &Node) {
+    let mut s = n.session(Some("test")).await;
+    let columns: Vec<String> = (0..1000).map(|i| format!("a_column_with_a_name_{i} INT COMMENT 'something is said of it'")).collect();
+    for t in 0..40 {
+        assert_eq!(run(&mut s, &format!("CREATE TABLE c{t} ({})", columns.join(", "))).await, "");
+    }
+    let (said, mb, _) = cost(&mut s, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'test' AND table_name LIKE 'c%'").await;
+    assert_eq!(said, "40000\n");
+    assert!(mb < 64, "{mb} MB");
+    // One that is named is all that is made.
+    let (said, _, took) = cost(&mut s, "SELECT COUNT(*), MAX(column_name) FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 'c27'").await;
+    assert_eq!(said, "1000\ta_column_with_a_name_999\n");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let late = killed(n, "SELECT COUNT(*) FROM information_schema.columns a JOIN information_schema.statistics b").await;
+    assert!(late < SOON, "{late:?}");
+}
+
+/// What `mysqldump` makes of a table with small numbers: a megabyte in one statement, two bytes a value.
+async fn a_dump_of_flags(n: &Node) {
+    let mut s = n.session(Some("test")).await;
+    let columns: Vec<String> = (0..40).map(|i| format!("f{i} TINYINT NOT NULL")).collect();
+    run(&mut s, &format!("CREATE TABLE flags ({}); LOCK TABLES flags WRITE", columns.join(", "))).await;
+    let row = format!("({})", vec!["1"; 40].join(","));
+    let rows = (1 << 20) / (row.len() + 1);
+    let sql = format!("INSERT INTO `flags` VALUES {}", vec![row; rows].join(","));
+    let (said, mb, _) = cost(&mut s, &sql).await;
+    assert_eq!(said, "");
+    assert!(mb < 48, "{mb} MB");
+    assert_eq!(run(&mut s, "SELECT COUNT(*), CAST(SUM(f39) AS SIGNED) FROM flags; UNLOCK TABLES").await, format!("{rows}\t{rows}\n"));
+}
+
+async fn words(n: &Node) {
+    let mut s = n.session(Some("test")).await;
+    run(&mut s, "CREATE TABLE long_one (id INT PRIMARY KEY, b LONGTEXT, FULLTEXT KEY b (b)); CREATE TABLE pairs (id INT PRIMARY KEY, b LONGTEXT, FULLTEXT KEY b (b) WITH PARSER ngram)").await;
+    // The value is there several times: as the function's answer, the row's, and what is written.
+    let (said, mb, _) = cost(&mut s, "INSERT INTO long_one VALUES (1, REPEAT('a ', 6000000))").await;
+    assert_eq!(said, "");
+    assert!(mb < 80, "{mb} MB");
+    // Every word another one: the rounds find all of them.
+    let words: Vec<String> = (0..200_000).map(|i| format!("w{i:07}")).collect();
+    let (said, mb, _) = cost(&mut s, &format!("INSERT INTO long_one VALUES (2, '{}')", words.join(" "))).await;
+    assert_eq!(said, "");
+    assert!(mb < 80, "{mb} MB");
+    for w in ["w0000000", "w0123456", "w0199999", "\"w0100000 w0100001\"", "+w0000001 +w0199998"] {
+        assert_eq!(run(&mut s, &format!("SELECT id FROM long_one WHERE MATCH (b) AGAINST ('{w}' IN BOOLEAN MODE)")).await, "2\n", "{w}");
+    }
+    assert_eq!(run(&mut s, "UPDATE long_one SET b = 'w0000007 only' WHERE id = 2; SELECT COUNT(*) FROM long_one WHERE MATCH (b) AGAINST ('w0000008 w0199999'); SELECT id FROM long_one WHERE MATCH (b) AGAINST ('w0000007')").await, "0\n2\n");
+    let late = killed(n, "INSERT INTO pairs VALUES (1, REPEAT('xy zz', 12000000))").await;
+    assert!(late < SOON, "{late:?}");
+
+    // 200 articles, each with 200 words of its own.
+    run(&mut s, "CREATE TABLE d (id INT PRIMARY KEY, b TEXT, FULLTEXT KEY b (b))").await;
+    let articles: Vec<String> = (0..200).map(|d| format!("({d}, 'database {}')", (0..200).map(|w| format!("w{}", d * 200 + w)).collect::<Vec<_>>().join(" "))).collect();
+    run(&mut s, &format!("INSERT INTO d VALUES {}", articles.join(", "))).await;
+    let (said, mb, took) = cost(&mut s, "SELECT COUNT(*) FROM d WHERE MATCH (b) AGAINST ('database' WITH QUERY EXPANSION)").await;
+    assert_eq!(said, "200\n");
+    assert!(mb < 64 && took < Duration::from_secs(20), "{mb} MB in {took:?}");
+    // A long query is counted as well.
+    let (said, mb, _) = cost(&mut s, &format!("SELECT COUNT(*) FROM d WHERE MATCH (b) AGAINST ('{}' IN BOOLEAN MODE)", (0..500_000).map(|i| format!("w{i:07}")).collect::<Vec<_>>().join(" "))).await;
+    assert!(said.starts_with("1041"), "{said}");
+    assert!(mb < 200, "{mb} MB");
+}
