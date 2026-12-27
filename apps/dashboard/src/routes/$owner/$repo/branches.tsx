@@ -3,6 +3,7 @@ import { GitBranch, GitPullRequest, Search, Tag } from "lucide-react";
 import { useState } from "react";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
+import { listFind, listRow } from "@/components/repo/list-look";
 import { branchesHref, changeHref, changesetHref, commitsHref, compareHref, newReleaseHref, releaseHref, treeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { firstLine, shortId } from "@/lib/code-names";
@@ -52,24 +53,26 @@ function Branches() {
       <div className="flex flex-wrap items-center gap-3">
         <nav className="flex gap-1" aria-label="Branches and tags">
           <Link href={branchesHref(full)} aria-current={tab === "branches" ? "page" : undefined} className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[13px] ${tab === "branches" ? "bg-fg/[0.07] text-fg" : "text-muted hover:text-fg"}`}>
-            <GitBranch className="size-3.5" /> Branches <span className="font-mono text-[11.5px] text-subtle">{branches.length}</span>
+            <GitBranch className="size-3.5" /> Branches <span className="text-[12px] text-subtle tabular-nums">{branches.length}</span>
           </Link>
           <Link href={branchesHref(full, "tags")} aria-current={tab === "tags" ? "page" : undefined} className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[13px] ${tab === "tags" ? "bg-fg/[0.07] text-fg" : "text-muted hover:text-fg"}`}>
-            <Tag className="size-3.5" /> Tags <span className="font-mono text-[11.5px] text-subtle">{tags.length}</span>
+            <Tag className="size-3.5" /> Tags <span className="text-[12px] text-subtle tabular-nums">{tags.length}</span>
           </Link>
         </nav>
         <label className="relative ml-auto flex items-center">
           <Search className="pointer-events-none absolute left-2.5 size-3.5 text-subtle" />
-          <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={`Find a ${tab === "tags" ? "tag" : "branch"}`} aria-label={`Find a ${tab === "tags" ? "tag" : "branch"}`} className="h-8 w-60 rounded-lg border border-line bg-panel pr-2.5 pl-8 text-[13px] outline-none placeholder:text-subtle focus:border-line-2" />
+          <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={`Find a ${tab === "tags" ? "tag" : "branch"}`} aria-label={`Find a ${tab === "tags" ? "tag" : "branch"}`} className={`${listFind} w-56 pl-8`} />
         </label>
       </div>
       {list.length === 0 ? (
-        <p className="rounded-xl border border-line bg-panel px-4 py-8 text-center text-[13px] text-muted">{q.trim() ? `No ${tab === "tags" ? "tag" : "branch"} matches "${q.trim()}".` : tab === "tags" ? "No tags yet." : "No branches yet."}</p>
+        <p className="px-4 py-[10vh] text-center text-[13.5px] text-muted">{q.trim() ? `No ${tab === "tags" ? "tag" : "branch"} matches "${q.trim()}".` : tab === "tags" ? "No tags yet." : "No branches yet."}</p>
       ) : (
-        <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-panel">
+        <ul>
           {list.map((r) => (
-            <li key={r.name} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-[13px]">
-              <Link href={treeHref(full, r.name)} className="min-w-0 truncate font-mono text-[12.5px] font-medium hover:text-accent">
+            <li key={r.name} className={`group ${listRow} flex-wrap gap-y-1 text-[13px] max-sm:py-2`}>
+              {isTag(r.name) ? <Tag className="size-3.5 shrink-0 text-subtle" strokeWidth={1.5} /> : <GitBranch className="size-3.5 shrink-0 text-subtle" strokeWidth={1.5} />}
+              <span className="flex w-64 min-w-0 items-center gap-2 max-sm:w-auto">
+              <Link href={treeHref(full, r.name)} title={short(r.name)} className="min-w-0 truncate text-[13.5px] font-medium hover:underline">
                 {short(r.name)}
               </Link>
               {r.name === repo.default_branch && <span className="shrink-0 rounded bg-fg/[0.08] px-1.5 py-px text-[10.5px] text-muted">default</span>}
@@ -79,27 +82,28 @@ function Branches() {
                   <GitPullRequest className="size-3.5" strokeWidth={1.5} />#{changes[r.name].number}
                 </Link>
               )}
+              </span>
               {r.latest ? (
                 <span className="flex min-w-0 flex-1 items-center gap-2 text-muted max-sm:basis-full">
-                  <Portrait name={r.latest.author.name} size={18} />
+                  <span title={r.latest.author.name} className="flex">
+                    <Portrait name={r.latest.author.name} size={20} />
+                  </span>
                   <Link href={changesetHref(full, r.latest.id)} className="min-w-0 truncate hover:text-fg">
                     {firstLine(r.latest.message) || "(no message)"}
                   </Link>
-                  <span className="shrink-0 text-[12px] text-subtle">
-                    {r.latest.author.name} · {ago(r.latest.author.time, now)}
-                  </span>
                 </span>
               ) : (
                 <span className="flex-1 font-mono text-[11.5px] text-subtle">{shortId(r.changeset)}</span>
               )}
+              <span className="flex shrink-0 gap-3 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 max-sm:opacity-100 pointer-coarse:opacity-100">
               {isTag(r.name) &&
                 (hasRelease.has(short(r.name)) ? (
-                  <Link href={releaseHref(full, short(r.name))} className="shrink-0 text-[12px] text-subtle hover:text-fg">
+                  <Link href={releaseHref(full, short(r.name))} className="shrink-0 text-[12.5px] text-muted hover:text-fg">
                     Release
                   </Link>
                 ) : (
                   writer && (
-                    <Link href={newReleaseHref(full, short(r.name))} className="shrink-0 text-[12px] text-subtle hover:text-fg">
+                    <Link href={newReleaseHref(full, short(r.name))} className="shrink-0 text-[12.5px] text-muted hover:text-fg">
                       Make a release
                     </Link>
                   )
@@ -110,12 +114,12 @@ function Branches() {
                 <Link
                   href={isTag(r.name) ? compareHref(full, branchNames.has(short(r.name)) ? r.name : short(r.name), repo.default_branch) : compareHref(full, repo.default_branch, short(r.name))}
                   rel="nofollow"
-                  className="shrink-0 text-[12px] text-subtle hover:text-fg"
+                  className="shrink-0 text-[12.5px] text-muted hover:text-fg"
                 >
                   {isTag(r.name) ? "Since" : "Compare"}
                 </Link>
               )}
-              <Link href={commitsHref(full, r.name)} className="shrink-0 text-[12px] text-subtle hover:text-fg">
+              <Link href={commitsHref(full, r.name)} className="shrink-0 text-[12.5px] text-muted hover:text-fg">
                 Commits
               </Link>
               {/* Its files without git (GitHub's per-branch and per-tag Download ZIP). */}
@@ -123,11 +127,13 @@ function Branches() {
                 // A tag by its own name (the file's too, as a release's), unless a branch has it.
                 href={`${ROLL_API}/v1/code/repos/${full}/archive/${(isTag(r.name) && !branchNames.has(short(r.name)) ? short(r.name) : r.name).split("/").map(encodeURIComponent).join("/")}.zip`}
                 open={repo.visibility === "public"}
-                className="shrink-0 text-[12px] text-subtle hover:text-fg"
+                className="shrink-0 text-[12.5px] text-muted hover:text-fg"
                 title={`${short(r.name)}'s files as a ZIP`}
               >
                 ZIP
               </DownloadLink>
+              </span>
+              {r.latest && <span className="w-14 shrink-0 text-right text-[12.5px] text-subtle max-sm:hidden">{ago(r.latest.author.time, now)}</span>}
             </li>
           ))}
         </ul>

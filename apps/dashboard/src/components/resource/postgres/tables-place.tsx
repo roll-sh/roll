@@ -40,7 +40,7 @@ export function Tables() {
   if (asleep && (!all || (past && !others.value)))
     return (
       <Shell>
-        <Asleep>{all ? `${past} can be read while its compute runs.` : "Its tables can be read while its compute runs."}</Asleep>
+        <Asleep>{all ? `${past} can be read once it's awake.` : "Its tables can be read once it's awake."}</Asleep>
       </Shell>
     );
   const open = (called: string, of?: Looked) => {
@@ -272,7 +272,7 @@ function One({ listed, all, looked, look, open, again }: One) {
               </Say>
             ) : !rows ? (
               held && asleep ? (
-                <Asleep>{`The rows of ${table.name} can be read while its compute runs.`}</Asleep>
+                <Asleep>{`The rows of ${table.name} can be read once it's awake.`}</Asleep>
               ) : (
                 <Coming columns={table.columns.length} />
               )

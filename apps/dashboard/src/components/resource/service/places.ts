@@ -1,12 +1,12 @@
-import { ArchiveRestore, Bell, ChartNoAxesColumn, Clock, FileSearch, Globe, History, Inbox, Settings2, SquareTerminal } from "lucide-react";
+import { ArchiveRestore, Bell, Braces, ChartNoAxesColumn, Clock, Code2, Database, FileSearch, Globe, History, Inbox, LayoutDashboard, ScrollText, Settings2, SquareTerminal } from "lucide-react";
 import type { Place } from "../page";
 
 export const places: readonly Place[] = [
-  { id: "overview", name: "Overview", also: "up live state instances uses" },
-  { id: "code", name: "Code", some: true, needs: "contents", also: "function files edit source deploy request test try" },
-  { id: "data", name: "Data", some: true, also: "tables collections queues rows documents queries sql saved links" },
-  { id: "logs", name: "Logs", also: "output requests build errors crash exit" },
-  { id: "variables", name: "Variables", also: "environment env secrets values" },
+  { id: "overview", name: "Overview", icon: LayoutDashboard, also: "up live state instances uses" },
+  { id: "code", name: "Code", icon: Code2, some: true, needs: "contents", also: "function files edit source deploy request test try" },
+  { id: "data", name: "Data", icon: Database, some: true, also: "tables collections queues rows documents queries sql saved links" },
+  { id: "logs", name: "Logs", icon: ScrollText, also: "output requests build errors crash exit" },
+  { id: "variables", name: "Variables", icon: Braces, also: "environment env secrets values" },
   { id: "deployments", name: "Deployments", icon: History, more: true, column: 1710, also: "releases roll back rollback builds history" },
   { id: "numbers", name: "Numbers", icon: ChartNoAxesColumn, more: true, column: 1710, also: "metrics slow routes latency p99 instances visitors analytics traffic page speed vitals csp slo goal disk profiles flame cold starts prometheus" },
   { id: "alerts", name: "Alerts", icon: Bell, more: true, column: 1710, also: "problems incidents monitoring uptime checks heartbeats silence quiet thresholds notify down" },

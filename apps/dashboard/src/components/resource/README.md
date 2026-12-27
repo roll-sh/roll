@@ -1,13 +1,13 @@
 # The page of an opened card
 
 A click on a card of the canvas opens its page over the canvas. The frame is here and is the same for
-every kind: the top row, the address, ⌘K and keys, opening and closing, what's shown while something
+every kind: the places in the dashboard's sidebar, the top row, the address, ⌘K and keys, opening and closing, what's shown while something
 loads or can't. A kind brings its places and what's in them.
 
 ## Adding a kind
 
 1. `<kind>/places.ts` exports `places: readonly Place[]`. It's in the first load, so only names and
-   icons. The first is the overview; `more: true` puts one under "…".
+   icons (every place has one). The first is the overview; `more: true` puts one in the second group.
 2. `<kind>/page.tsx` exports `{ Page, before? } satisfies KindPage` by default. `Page` gets
    `{ card, project, can }` and answers with one `<ResourcePage places={{ overview: …, … }} />`.
 3. One line in `page.ts` (`loads`) and one in `places.ts` (`all`).
@@ -20,6 +20,10 @@ old page is deleted.
 
 ## Rules
 
+- **The sidebar holds the places** (`side.tsx`): it slides from everywhere there is to go to the opened
+  card's places, with the way back above them (`workspace/side-slide.tsx`, `side-places.tsx`). The top row says what's open and
+  how it does, and holds what can be done. Where the sidebar is away (a phone, hidden in the desktop app)
+  the places are tabs in the top row, and those with `more` under "…".
 - **The first frame waits for nothing.** `card` has the name, the state and the size. `useKnown` has
   what was heard last time and asks again behind it. Put it in `<Heard>`, which draws loading, no
   permission, offline and failed with "Try again".
@@ -86,7 +90,10 @@ old page is deleted.
 - **A place under "…" has its name over it**, because no tab is marked there: the frame writes it as the page's
   `<h1>` (`named.tsx`). What it takes from a kind is under "A place under …" below.
 - **`href`** on a place leads to a page of its own (`href: (ref) => "/" + ref`): a real link, in ⌘K and on
-  its number like the others. Back returns to the opened card.
+  its number like the others. Back returns to the opened card. A repository's own pages (`/acme/shop/changes`)
+  opened from a project stand beside the same places, under the same top row (`repo/frame.tsx`). A cookie
+  of the browser session remembers the project (`lib/repo-in-project.ts`), so a reload is drawn right on
+  the server. What's opened from its public front page is public too; Back from there is the dashboard again.
 - **`beside`** is a column next to whichever place is open: `beside={open && <Beside title="…" close={…}>…</Beside>}`.
   The place gets narrower and lays itself out again, so size what's in it by its container (`@container rb`,
   `cqw`), never by the window. On a phone the column has the whole place. Escape closes it first. The same

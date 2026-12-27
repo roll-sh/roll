@@ -4,18 +4,23 @@ import { shown } from "@/lib/shown";
 import { Link } from "@/components/link";
 import { useNavigate } from "@tanstack/react-router";
 import { codeApi, type CiUsage, type CiView, type Green, type Run, type RunList, type UsageAmounts } from "@/lib/code-api";
-import { decisionWords, formatMs, formatNanos, isLive, outcomeWords, runDuration, runFor, STAGE_LABEL, STAGES, STATUSES, type Tone } from "@/lib/ci-runs";
+import { decisionWords, formatMs, formatNanos, isLive, outcomeWords, runDuration, runFor, STAGE_LABEL, STAGES, STATUS_LABEL, STATUSES, type Tone } from "@/lib/ci-runs";
 import { monthKey, monthLabel, recentMonths } from "@/lib/ai-review";
 import { ago, formatDateTime } from "@/lib/time";
+import { Select } from "../agents/ui/select";
 import { Connecting, input, Panel } from "../ui";
+import { listHead, listRow } from "@/components/repo/list-look";
 import { runHref } from "@/components/repo/paths";
 import { CiEstimate } from "./ci-estimate";
 import { CiHealth } from "./ci-health";
 import { OutsideChip, WarmChip } from "./ci-runs";
+import { CheckStrips } from "./ci-strips";
 import { StarterChecks } from "./ci-starter";
 import { CheckIcon } from "./shared";
 
 const TONE: Record<Tone, string> = { ok: "text-ok", danger: "text-danger", busy: "text-accent", muted: "text-subtle" };
+/** No filter: a check can be called anything but this. */
+const ANY = " ";
 const DOCS = "https://github.com/roll-sh/roll/blob/main/docs/code/README.md#rolltoml";
 
 export interface RunsFilter {
@@ -40,29 +45,25 @@ function Row({ run, now }: { run: Run; now: number }) {
   const took = runDuration(run);
   const price = run.cost?.charged_to === "owner" ? formatNanos(run.cost.price_nanos) : run.cost ? "free" : null;
   return (
-    <li className="border-b border-line last:border-0">
-      <Link href={runHref(run.repo, run.number)} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-0.5 px-4 py-2.5 transition-colors hover:bg-fg/[0.03] sm:grid-cols-[auto_minmax(0,1fr)_7rem_5.5rem_5rem]">
+    <li>
+      <Link href={runHref(run.repo, run.number)} className={`${listRow} text-[12.5px] text-muted`}>
         <CheckIcon status={run.status} />
-        <span className="min-w-0">
-          <span className="flex min-w-0 items-center gap-2">
-            <span className="truncate font-mono text-[12.5px]" title={run.check}>
-              {run.check}
-            </span>
-            <span className="shrink-0 font-mono text-[11px] text-subtle">#{run.number}</span>
-            {run.outside && <OutsideChip />}
-          </span>
-          <span className="block truncate text-[11.5px] text-muted">
-            <span className={TONE[o.tone]}>{o.label}</span> · {d.label} · {runFor(run)}
-          </span>
+        <span className="min-w-0 shrink-0 truncate text-[13.5px] font-medium text-fg max-sm:max-w-32" title={`${run.check} #${run.number}`}>
+          {run.check}
         </span>
-        <span className="hidden justify-self-start sm:block">
+        <span className="min-w-0 flex-1 truncate">
+          {/* The mark says it passed, and that it ran goes without saying. */}
+          {o.label !== "passed" && <span className={TONE[o.tone]}>{o.label}, </span>}
+          {d.label !== "ran" && `${d.label}, `}
+          {runFor(run)}
+        </span>
+        {run.outside && <OutsideChip />}
+        <span className="max-sm:hidden">
           <WarmChip warm={run.warm} />
         </span>
-        <span className="hidden text-right font-mono text-[11.5px] text-subtle tabular-nums sm:block">
-          {took !== null ? formatMs(took) : isLive(run) ? <span className="text-accent">…</span> : "—"}
-          {price && <span className="block text-[10.5px]">{price}</span>}
-        </span>
-        <span className="text-right text-[11.5px] text-subtle" title={formatDateTime(run.created_at)}>
+        {price && <span className="shrink-0 text-subtle tabular-nums max-sm:hidden">{price}</span>}
+        <span className="w-16 shrink-0 text-right tabular-nums max-sm:hidden">{isLive(run) ? "" : took !== null ? formatMs(took) : ""}</span>
+        <span className="w-16 shrink-0 text-right text-subtle" title={formatDateTime(run.created_at)}>
           {ago(run.created_at, now)}
         </span>
       </Link>
@@ -99,46 +100,27 @@ export function RunsTab({ repo, list, checks, counters = null, green = null, fil
   useEffect(() => setChange(filter.change ?? ""), [filter.change]);
   const go = (patch: Partial<RunsFilter>) => navigate({ href: filterHref({ ...filter, before: undefined, ...patch }) });
   const filtered = !!(filter.check || filter.status || filter.stage || filter.change);
-  const sel = `${input} py-1 text-[12px]`;
   const knownChecks = useMemo(() => [...new Set([...checks, ...(filter.check ? [filter.check] : [])])].sort(), [checks, filter.check]);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-6">
       {!filtered && !filter.before && <CiHealth repo={repo} green={green} counters={counters} />}
+      {!filtered && !filter.before && !!runs?.runs.length && <CheckStrips repo={repo} runs={runs.runs} now={now} pick={(check) => go({ check })} />}
       {!filtered && !filter.before && !!list?.runs.length && <CiEstimate repo={repo} newest={list.runs[0]!.number} />}
+      <section aria-label="Runs">
       <form
-        className="flex flex-wrap items-center gap-2"
+        className={`${listHead} flex-wrap gap-y-1 py-1`}
         aria-label="Filter runs"
         onSubmit={(e: FormEvent) => {
           e.preventDefault();
           go({ change: change.trim().replace(/^#/, "") || undefined });
         }}
       >
-        <select value={filter.check ?? ""} onChange={(e) => go({ check: e.target.value || undefined })} className={sel} aria-label="Check">
-          <option value="">Every check</option>
-          {knownChecks.map((c) => (
-            <option key={c} value={c}>
-              {c}
-            </option>
-          ))}
-        </select>
-        <select value={filter.status ?? ""} onChange={(e) => go({ status: e.target.value || undefined })} className={sel} aria-label="Status">
-          <option value="">Any status</option>
-          {STATUSES.map((s) => (
-            <option key={s} value={s}>
-              {s}
-            </option>
-          ))}
-        </select>
-        <select value={filter.stage ?? ""} onChange={(e) => go({ stage: e.target.value || undefined })} className={sel} aria-label="Stage">
-          <option value="">Every stage</option>
-          {STAGES.map((s) => (
-            <option key={s} value={s}>
-              {STAGE_LABEL[s]}
-            </option>
-          ))}
-        </select>
-        <input value={change} onChange={(e) => setChange(e.target.value)} placeholder="Change #" aria-label="Change number" inputMode="numeric" className={`${sel} w-24 font-mono`} />
+        <h2 className="mr-1 text-[13px] font-medium">Runs</h2>
+        <Select label="Check" variant="ghost" value={filter.check ?? ANY} onChange={(v) => go({ check: v === ANY ? undefined : v })} options={[{ value: ANY, label: "Every check" }, ...knownChecks.map((c) => ({ value: c, label: c }))]} />
+        <Select label="Result" variant="ghost" value={filter.status ?? ANY} onChange={(v) => go({ status: v === ANY ? undefined : v })} options={[{ value: ANY, label: "Any result" }, ...STATUSES.map((s) => ({ value: s as string, label: STATUS_LABEL[s] }))]} />
+        <Select label="When it ran" variant="ghost" value={filter.stage ?? ANY} onChange={(v) => go({ stage: v === ANY ? undefined : v })} options={[{ value: ANY, label: "Any time" }, ...STAGES.map((s) => ({ value: s as string, label: STAGE_LABEL[s] }))]} />
+        <input value={change} onChange={(e) => setChange(e.target.value)} placeholder="Pull request #" aria-label="Pull request number" inputMode="numeric" className="h-7 w-32 rounded-md bg-transparent px-1.5 text-[12.5px] outline-none placeholder:text-muted hover:bg-fg/[0.06] focus:bg-fg/[0.06]" />
         {filtered && (
           <Link href="?" className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-muted hover:text-fg">
             <X className="size-3.5" /> Clear
@@ -152,22 +134,23 @@ export function RunsTab({ repo, list, checks, counters = null, green = null, fil
       </form>
 
       {!runs ? (
-        <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">
-          {filter.change ? `No change #${filter.change} in this repository.` : "Runs aren't available here."}
+        <p className="px-5 py-12 text-center text-[13px] text-muted">
+          {filter.change ? `No pull request #${filter.change} in this repository.` : "Runs aren't available here."}
         </p>
       ) : runs.runs.length === 0 ? (
         filtered || filter.before ? (
-          <p className="rounded-xl border border-line bg-panel px-5 py-12 text-center text-[13px] text-subtle">No runs match.</p>
+          <p className="px-5 py-12 text-center text-[13px] text-muted">No runs match.</p>
         ) : (
           <NoRuns repo={repo} hasChecks={checks.length > 0} />
         )
       ) : (
-        <ul className="overflow-hidden rounded-xl border border-line bg-panel">
+        <ul className="py-1">
           {runs.runs.map((r) => (
             <Row key={r.number} run={r} now={now} />
           ))}
         </ul>
       )}
+      </section>
 
       {(filter.before || runs?.next_before) && (
         <nav className="flex items-center justify-between text-[12.5px]" aria-label="Pages">
@@ -192,11 +175,11 @@ export function RunsTab({ repo, list, checks, counters = null, green = null, fil
 /** No runs yet: the checks the repo's own files suggest, ready to open as a change. */
 function NoRuns({ repo, hasChecks }: { repo: string; hasChecks: boolean }) {
   return (
-    <div className="rounded-xl border border-line bg-panel px-6 py-8">
+    <div className="px-3 py-6">
       <h2 className="text-[15px] font-medium">{hasChecks ? "No runs yet" : "No checks yet"}</h2>
       <p className="mt-2 max-w-2xl text-[13px] text-muted">
         {hasChecks
-          ? "Checks run on every change pushed to this repository, in the merge queue and on the default branch after a landing. They'll show here as they're decided and run."
+          ? "Checks run on every pull request, again in the queue before it lands, and once more after. Their results show here."
           : "When code changes, roll runs only the tests that change could have broken, and shows what it checked and what it didn't. Say what your tests are once, in roll.toml, and roll works out the rest."}
       </p>
       {!hasChecks && <StarterChecks repo={repo} />}
