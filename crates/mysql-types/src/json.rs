@@ -714,7 +714,7 @@ impl Parser<'_> {
         if depth > MAX_DEPTH {
             return Err(Error::new(3157, "The JSON document exceeds the maximum depth."));
         }
-        self.work.step(8)?;
+        self.work.step(32)?;
         match self.peek() {
             Some(b'n') => self.word("null", Json::Null),
             Some(b't') => self.word("true", Json::Bool(true)),

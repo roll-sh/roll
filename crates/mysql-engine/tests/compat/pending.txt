@@ -611,7 +611,6 @@ query/rollup bcf5061f columns
 query/rollup ffe90421 columns
 query/subqueries 03ca4a55 columns
 query/subqueries 04b5ecda columns
-query/subqueries 0a8346c0 columns
 query/subqueries 57633813 columns
 query/subqueries 60f511f1 columns
 query/subqueries 696976e0 columns
