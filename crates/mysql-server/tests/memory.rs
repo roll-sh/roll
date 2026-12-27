@@ -652,7 +652,7 @@ mod given_back {
         }
         let users = Users::default();
         let engine = mysql(store, &users);
-        let node = Node::new(Config { memory: memory.clone(), sleep_after, ..quick() }, Arc::new(Two(users)), engine);
+        let node = Node::new(Config { turn: Duration::ZERO, memory: memory.clone(), sleep_after, ..quick() }, Arc::new(Two(users)), engine);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(node.serve_listener(listener, None));
@@ -1045,6 +1045,31 @@ mod turns {
                 assert!(p.first() == Some(&0), "{size} MB, with {} held: {:?}", memory.held(), error(&p));
             }
             until("nothing is held", || memory.held() < 1 << 20).await;
+        });
+    }
+
+    /// The same with the real engine, which waits for what its statements work with: large texts, and sorts.
+    #[test]
+    fn many_statements_that_fit_alone_are_all_answered() {
+        alone(async {
+            let memory = Budget::new(bytes(96 << 20));
+            let addr = real(Config { memory: memory.clone(), sleep_after: Duration::from_secs(60), ..quick() }).await;
+            let all: Vec<_> = (0..150).map(|i| tokio::spawn(async move {
+                let mut c = Client::connect(addr, "app.my-1").await;
+                let began = Instant::now();
+                let said = c.query(&format!("SELECT LENGTH(CONCAT(REVERSE('{}'), {i}))", "x".repeat(1 << 20))).await;
+                (said.map(|r| r[0].parse::<usize>().unwrap() - (1 << 20) - i.to_string().len()), began.elapsed())
+            })).collect();
+            let (mut refused, mut slowest) = (Vec::new(), Duration::ZERO);
+            for t in all {
+                let (said, took) = t.await.unwrap();
+                slowest = slowest.max(took);
+                if said != Ok(0) {
+                    refused.push(said);
+                }
+            }
+            println!("150 statements with 1 MB of text in 96 MB: {} not answered, the slowest took {slowest:?}", refused.len());
+            assert!(refused.is_empty(), "{refused:?}");
         });
     }
 
