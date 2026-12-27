@@ -50536,3 +50536,10 @@ Open: a composite OUT or INOUT parameter that was never set is still a row of NU
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
 For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+## Constants and casts in what the planner proves (agent 371)
+
+- **Rows were lost** where the planner proved a scan empty or pruned a partition by the bytes of a constant, or through a cast as if it did nothing. `c = 'a'::bpchar AND c = 'a '::bpchar` found nothing, also in a join, UPDATE and DELETE; so did `CHECK (c = 'a')`
+  asked for `c = 'a '` with constraint_exclusion on, and a CHECK under a nondeterministic collation. A table partitioned by `x` was pruned for `x::varchar(1) = 'a'`, `ts::timestamp(0) = ..`, `f::float4 = ..` or `x::bpchar = ..` as if it said `x`.
+- `DataType::cast_keeps` says which casts leave a value and its comparison as they are; `partprune::strip` and `key_match` and `refute::same_operand` ask it. Two constants are compared by `refute::const_equal`: a bpchar's without its trailing spaces.
+- Not compared with 18.6: which of two failing conditions raises its error first (`f::int = 1.1 AND f::numeric(5,1) = 2`).
