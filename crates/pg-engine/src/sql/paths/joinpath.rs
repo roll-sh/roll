@@ -1337,8 +1337,13 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
 
     fn clause_sel_now(&self, c: &Clause, semi_inner: Option<(u32, f64)>) -> f64 {
         // (clause_selectivity_ext: a pseudoconstant clause, an outer query's value
-        // compared, gates the join and filters no rows.)
-        if crate::sql::binder::optimize::pseudo_gate(&c.expr) {
+        // compared, gates the join and filters no rows. One attached to an outer join is
+        // none: distribute_qual_to_rels gives it the join's relations.)
+        let attached = match c.sj {
+            Some(t) => self.sjs.get(t).is_some_and(|j| j.kind != JoinKind::Semi),
+            None => !self.general && c.on && !matches!(self.kind, JoinKind::Inner | JoinKind::Semi),
+        };
+        if !attached && crate::sql::binder::optimize::pseudo_gate(&c.expr) {
             return 1.0;
         }
         let mut s = self.clause_sel_raw(c, semi_inner);
@@ -8350,7 +8355,8 @@ impl Search<'_, '_, '_> {
                     }
                 }
                 // (Every join method's create function orders them.)
-                cond = crate::sql::binder::optimize::order_qual_clauses(cond, Some(self.secured()), self.pl.ctx);
+                let gates = !matches!(jt, Jt::Left | Jt::Right | Jt::Full | Jt::Anti | Jt::RightAnti);
+                cond = crate::sql::binder::optimize::order_qual_clauses(cond, Some(self.secured()), gates, self.pl.ctx);
                 // The columns of the clauses a parameterized inner scan enforces stay in
                 // the join's row (their attr_needed).
                 let mut kept = Vec::new();
@@ -8581,7 +8587,7 @@ impl Search<'_, '_, '_> {
                         .iter()
                         .map(|&c| remap(&self.clauses[c].expr, &layout))
                         .collect();
-                    let mut f = crate::sql::binder::optimize::order_qual_clauses(f, Some(self.secured()), self.pl.ctx);
+                    let mut f = crate::sql::binder::optimize::order_qual_clauses(f, Some(self.secured()), true, self.pl.ctx);
                     Plan::Filter {
                         input: Arc::new(plan),
                         pred: if f.len() == 1 { f.pop().unwrap() } else { Expr::And(f) },
@@ -10415,7 +10421,7 @@ impl Planner<'_, '_> {
             let mut sub = false;
             e.walk(&mut |x| sub |= matches!(x, Expr::Subquery(q) if !q.params.is_empty()));
             let cost = costs::qual_cost(&e)
-                + if sub { crate::sql::explain::subplan_costs(std::slice::from_ref(&e), self.ctx).1 } else { 0.0 };
+                + if sub { crate::sql::explain::subplan_costs(std::slice::from_ref(&e), &|_| false, self.ctx).1 } else { 0.0 };
             s.clauses.push(Clause {
                 expr: e,
                 leaves: leaves_mask,

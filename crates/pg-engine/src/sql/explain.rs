@@ -5782,6 +5782,11 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// Whether the `d`th row outside is one of this query level's (a lateral join's).
+    fn own_row(&self, d: usize) -> bool {
+        self.outer_depth.get(d - 1).is_none_or(|&l| l == self.depth)
+    }
+
     fn subquery(&mut self, s: &Subquery, cols: &[Name]) {
         let block_start = self.events.len();
         let params: Vec<String> = s
@@ -5795,15 +5800,7 @@ impl Builder<'_, '_> {
         let framed = !s.params.is_empty();
         // (Correlated: reading values of the enclosing level — its columns, or a
         // lateral join's row of that same level — not only those of levels further out.)
-        let level_param = s.params.iter().any(|p| {
-            let mut own = false;
-            p.walk(&mut |x| match x {
-                Expr::Col(..) => own = true,
-                Expr::Outer(d, ..) => own |= self.outer_depth.get(d - 1).is_none_or(|&l| l == self.depth),
-                _ => {}
-            });
-            own
-        });
+        let level_param = takes_own(s, &|d| self.own_row(d));
         if framed {
             let doms = s.params.iter().map(|p| match p { Expr::Col(i, _) => cols.get(*i).map_or(0, |n| n.domain), _ => 0 }).collect();
             self.outer.insert(0, params);
@@ -7945,7 +7942,7 @@ impl Builder<'_, '_> {
                     pt.total_cost += pt.rows * per;
                 }
                 // Sub-selects in the target list (cost_subplan), per row.
-                let (sp_startup, sp_per) = subplan_costs(exprs, self.ctx);
+                let (sp_startup, sp_per) = subplan_costs(exprs, &|d| self.own_row(d), self.ctx);
                 c.node.startup_cost += sp_startup;
                 c.node.total_cost += sp_startup + c.node.rows * sp_per;
                 if let Some((st, tot, w)) = injected {
@@ -10934,7 +10931,7 @@ impl Builder<'_, '_> {
                 // its target list's cost_subplan, as a SELECT list's.)
                 if c.node.is_scan() || c.node.is_join() {
                     let sets: Vec<Expr> = up.sets.iter().map(|(_, e)| e.clone()).collect();
-                    let (sp_startup, sp_per) = subplan_costs(&sets, self.ctx);
+                    let (sp_startup, sp_per) = subplan_costs(&sets, &|d| self.own_row(d), self.ctx);
                     c.node.startup_cost += sp_startup;
                     c.node.total_cost += sp_startup + c.node.rows * sp_per;
                     // (And for their operators, cost_qual_eval.)
@@ -15132,7 +15129,7 @@ impl Builder<'_, '_> {
         if !gating.is_empty() {
             if c.node.node_type == "Result" && c.node.children.is_empty() && quals.is_empty() {
                 // (create_group_result_path: the qual evaluated once, at startup.)
-                let (sp_startup, sp_per) = subplan_costs(&gating, self.ctx);
+                let (sp_startup, sp_per) = subplan_costs(&gating, &|d| self.own_row(d), self.ctx);
                 let once = sp_startup + sp_per + gating.iter().map(costs::qual_cost).sum::<f64>();
                 c.node.startup_cost += once;
                 c.node.total_cost += once;
@@ -17999,8 +17996,9 @@ impl Builder<'_, '_> {
             user: None,
             same_rel: false,
         };
-        // (A pseudoconstant qual gates the join: 1.0, clause_selectivity_ext.)
-        let filtering: Vec<Expr> = others.iter().filter(|q| !super::binder::optimize::pseudo_gate(q)).cloned().collect();
+        // (A pseudoconstant qual gates the join: 1.0, clause_selectivity_ext. An outer join's own is none.)
+        let gates = matches!(kind, JoinKind::Inner | JoinKind::Semi);
+        let filtering: Vec<Expr> = others.iter().filter(|q| !gates || !super::binder::optimize::pseudo_gate(q)).cloned().collect();
         let other_sel = est.clauses(&filtering);
         let fmt = self.ctx.fmt();
         let inner_sel: f64 = pairs
@@ -18081,8 +18079,8 @@ impl Builder<'_, '_> {
         let other_cost: f64 = others.iter().map(costs::qual_cost).sum();
         // (cost_qual_eval: a SubPlan in them costs its runs too, cost_subplan.)
         let key_exprs: Vec<Expr> = keys.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
-        let (key_sub_startup, key_sub) = subplan_costs(&key_exprs, self.ctx);
-        let (other_sub_startup, other_sub) = subplan_costs(&others, self.ctx);
+        let (key_sub_startup, key_sub) = subplan_costs(&key_exprs, &|d| self.own_row(d), self.ctx);
+        let (other_sub_startup, other_sub) = subplan_costs(&others, &|d| self.own_row(d), self.ctx);
         let (key_cost, other_cost) = (key_cost + key_sub, other_cost + other_sub);
         let input = |x: &ExNode| In {
             rows: x.rows,
@@ -21742,10 +21740,28 @@ impl PlanEstimate {
     }
 }
 
+/// Whether sub-select `s` is passed a value of the level it stands in (its columns, or a row `own` says is that level's), not
+/// only of the queries around that one, which are Params there.
+fn takes_own(s: &Subquery, own: &dyn Fn(usize) -> bool) -> bool {
+    let mut found = false;
+    for p in &s.params {
+        p.walk(&mut |x| match x {
+            Expr::Col(..) => found = true,
+            Expr::Outer(d, ..) => found |= own(*d),
+            _ => {}
+        });
+    }
+    found
+}
+
 /// cost_subplan for the sub-selects in `exprs`: (startup, per evaluation). A hashed one
 /// builds its table once; a correlated one runs each time (an EXISTS to its first row), and an
 /// uncorrelated ANY or ALL that can't hash reads its rows each time.
-pub(crate) fn subplan_costs(exprs: &[Expr], ctx: &ExecCtx) -> (f64, f64) {
+///
+/// One that takes no value of its own level's row (`takes_own`) isn't correlated there, whatever it takes of the queries around:
+/// an ANY's rows are hashed once, an ALL's kept, any other is an InitPlan, whose one run the top of the level pays for
+/// (SS_charge_for_initplans). `own`: whether `Outer(d, ..)` is of this level (a lateral join's row).
+pub(crate) fn subplan_costs(exprs: &[Expr], own: &dyn Fn(usize) -> bool, ctx: &ExecCtx) -> (f64, f64) {
     use crate::sql::expr::SubqueryKind as K;
     let (mut startup, mut per) = (0.0, 0.0);
     for x in exprs {
@@ -21757,7 +21773,7 @@ pub(crate) fn subplan_costs(exprs: &[Expr], ctx: &ExecCtx) -> (f64, f64) {
             if s.call.is_some() {
                 return;
             }
-            let correlated = !s.params.is_empty();
+            let correlated = takes_own(s, own);
             let hashed = !correlated && s.kind == K::Any && s.ops.iter().all(|o| o.name == "=");
             let ops = s.ops.len() as f64 * costs::CPU_OPERATOR_COST;
             if hashed {
@@ -21782,6 +21798,9 @@ pub(crate) fn subplan_costs(exprs: &[Expr], ctx: &ExecCtx) -> (f64, f64) {
                 let store = if keeps || !crate::sql::joins::JoinGucs::read(ctx).material { 0.0 } else { 2.0 * costs::CPU_OPERATOR_COST * est.rows };
                 startup += est.startup;
                 per += ops + 0.5 * (est.total - est.startup + store) + 0.5 * est.rows * costs::CPU_OPERATOR_COST;
+            } else {
+                // (An InitPlan's: a row comparison's operators are its condition's own.)
+                per += ops;
             }
         });
     }

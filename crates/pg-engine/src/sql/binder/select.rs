@@ -2819,7 +2819,7 @@ impl Binder<'_, '_> {
                 } else {
                     let mut parts = Vec::new();
                     optimize::conjuncts(h, &mut parts);
-                    optimize::and_all(optimize::order_qual_clauses(parts, None, self.ctx)).expect("a HAVING clause")
+                    optimize::and_all(optimize::order_qual_clauses(parts, None, false, self.ctx)).expect("a HAVING clause")
                 };
                 plan = Plan::Filter { input: Arc::new(plan), pred };
             }

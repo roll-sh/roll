@@ -50294,3 +50294,18 @@ Each row written reads the table, unless the first column has one of Postgres's 
 To keep such an index in its class's order: a dictionary per index from value to a label, made by a binary search with the function and written outside the transaction as a sequence's state is; entries keyed by the label then work as
 a collation's sort keys do, for the check, ranges and order alike. About 20 calls of the function a row at a million rows. Not done.
 Open (next, a370-16): ORDER BY, GROUP BY and DISTINCT by a type's made default class; a foreign key to such a key compares the values.
+The farm has an area `serializable` (`tools/serializable-stress.py`). Its shape `orders` is rv-a374-2's check: three transactions interleaved through 12 kinds of reads, and every serial order tried on a model; a short form with a fixed seed is
+`random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.
+
+## An outer join's condition over outer values only is ordered by its cost (agent 368, cand/a368-31, 2026-12-27)
+
+`h LEFT JOIN (SELECT 1 i FROM t WHERE 10 / (g.id - 2) > 0) l ON l.i > h.id`, g from the query around, divided by zero where 18.6 answers: a clause without columns was taken as costing nothing and asked first. That holds where it gates a node; one attached to an outer join is
+not marked pseudoconstant (distribute_qual_to_rels), so its evaluation is counted a row (`order_qual_clauses`, `gating`). Under a policy (security levels) it is leakproof as far as it reads values of the query around only: they are Params. A sub-select that takes values of the queries around only is an InitPlan and costs a row nothing, an ANY of that kind is hashed once (`subplan_costs`, `takes_own`), in the join's cost too. Golden `a368_outer_join_order`.
+
+**Open, an error where 18.6 answers** (agent 368, a368-34): the WHERE of a LEFT JOIN's nullable side goes up into the ON clause where that side is one FROM item, a table or a JOIN (remove_useless_results_recurse; with a comma list it stays and gates). Ours does it for one table and conditions of built-in functions only.
+`SELECT (SELECT count(*) FROM h LEFT JOIN (SELECT t.id i FROM t JOIN t b ON b.x = t.x WHERE 10 / (g.id - 2) > 0) l ON l.i > h.id + 9) FROM g`, g.id = 2: 22012. The same with one table and a user's STABLE function that raises, `WHERE ns(g.id)`. Written into the ON clause by hand, both answer as 18.6.
+`h a JOIN LATERAL (SELECT b.id FROM w b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM u z WHERE z.x = a.x + 999) AND 10 / (b.id - 2) + a.id > 0) l ON true` raises 22012 too, 18.6 gives no row (rv-a368-4).
+
+**18.6 is wrong here, don't follow it: on purpose not 18.6's** (found by h/folded.py; right in 18.7, 17.11 and 16.15). `o JOIN LATERAL (SELECT i.id FROM g LEFT JOIN LATERAL (SELECT i.id FROM t i WHERE i.e = coalesce(g.y, o.v) AND i.f <= o.v) i ON true) q ON true` loses and adds rows under default
+settings: the key of its Memoize is `COALESCE(g.y, o.v)`, and the scan's filter reads o.v as well. 18.7's key is `COALESCE(g.y, o.v), o.v`. Ours asks `f <= o.v` in the join above the Memoize, or has every value in the key. Test random_joins::a_memoize_answers_only_for_all_the_values_its_scan_reads. A random
+query that differs from 18.6 only there: ask 18.6 again with `enable_memoize = off` (run.py does, "vague").

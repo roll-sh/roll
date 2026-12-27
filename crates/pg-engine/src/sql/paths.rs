@@ -5836,7 +5836,7 @@ impl Planner<'_, '_> {
             let mut parts = Vec::new();
             crate::sql::binder::optimize::conjuncts(pred.clone(), &mut parts);
             let secured = Some(crate::sql::binder::optimize::level_secured(input));
-            *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, self.ctx));
+            *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, true, self.ctx));
         }
     }
 

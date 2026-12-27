@@ -251,16 +251,13 @@ fn reads_outer(e: &Expr) -> bool {
 /// as distribute_qual_to_rels places a pseudoconstant qual of an outer join's ON clause at
 /// its scope, not as a gating qual of the right side. (Not a policy that reads no column,
 /// `USING (is_member())`: a security qual of its relation, checked before the join's clauses.)
-fn joined_quals((mut corr, local): (Vec<Expr>, Vec<Expr>), anti: bool) -> (Vec<Expr>, Vec<Expr>) {
-    if corr.is_empty() || !anti {
-        return (corr, local);
-    }
-    let (free, local): (Vec<Expr>, Vec<Expr>) =
-        local.into_iter().partition(|e| {
-            e.columns().is_empty() && !e.has_outer_refs() && !crate::sql::explain::expr_volatile_deep(e) && !super::optimize::security_qual(e)
-        });
-    corr.extend(free);
-    (corr, local)
+fn joined_quals(parts: Vec<Expr>, anti: bool) -> (Vec<Expr>, Vec<Expr>) {
+    let anti = anti && parts.iter().any(reads_outer);
+    // (In the order written, which decides between conditions of one cost.)
+    parts.into_iter().partition(|e| {
+        reads_outer(e)
+            || anti && e.columns().is_empty() && !e.has_outer_refs() && !crate::sql::explain::expr_volatile_deep(e) && !super::optimize::security_qual(e)
+    })
 }
 
 /// The scan as the right side of the join: its own quals only, its path chosen again.
@@ -286,7 +283,7 @@ fn sub_rel(p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::D
         if let Some(f) = &s.filter {
             conjuncts(f.clone(), &mut parts);
         }
-        joined_quals(parts.into_iter().partition::<Vec<Expr>, _>(reads_outer), anti)
+        joined_quals(parts, anti)
     };
     if let Some(s) = plain_scan(p) {
         let (corr, local) = split(s);
@@ -307,7 +304,7 @@ fn sub_rel(p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::D
         if let Some(f) = filter {
             conjuncts(f.clone(), &mut parts);
         }
-        let (corr, local) = joined_quals(parts.into_iter().partition(reads_outer), anti);
+        let (corr, local) = joined_quals(parts, anti);
         let types = table.columns().iter().map(|(_, t)| t.clone()).collect();
         return Some((
             corr,
