@@ -1007,7 +1007,7 @@ async fn a_query_ends_when_its_time_is_over() {
     assert_eq!(c.run(&format!("SET max_execution_time = 50; {long}")).await, format!("ok 0\n{late}"));
     assert_eq!(c.run(&format!("SET max_execution_time = 0; {}", long.replace("SELECT", "SELECT /*+ MAX_EXECUTION_TIME(50) */"))).await, format!("ok 0\n{late}"));
     assert!(began.elapsed() < std::time::Duration::from_secs(5));
-    assert_eq!(c.run("SET max_execution_time = 50; DO SLEEP(0.2); SELECT 1").await, "ok 0\nok 0\n1");
+    assert_eq!(c.run("SET max_execution_time = 400; DO SLEEP(0.5); SELECT 1").await, "ok 0\nok 0\n1");
 }
 
 /// What 8.4.13 answers. Reads of a statement that sets or changes something lock the rows and take no snapshot.
@@ -1432,6 +1432,47 @@ async fn a_full_database_reads_and_makes_room() {
     assert_eq!(c.run("INSERT INTO fresh VALUES (1); CREATE INDEX i ON fresh (id)").await, "ok 1\nok 0");
 }
 
+/// What a program's variable, a parameter or a function's answer is given is as strict as a column; what is only
+/// looked at isn't. LIMIT looks at no row behind its last. As 8.4.13 answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_warns_and_what_fails() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE w (id INT PRIMARY KEY, s VARCHAR(20)); INSERT INTO w VALUES (1,'a'),(2,'b'),(3,'0'),(4,'0x'),(5,'c')").await;
+    for q in [
+        "CREATE FUNCTION f1() RETURNS INT DETERMINISTIC RETURN CAST('x' AS SIGNED)", "CREATE FUNCTION f2() RETURNS INT DETERMINISTIC BEGIN DECLARE a INT DEFAULT CAST('x' AS SIGNED); RETURN 3; END",
+        "CREATE FUNCTION g1() RETURNS INT DETERMINISTIC BEGIN IF CAST('x' AS SIGNED) = 0 THEN RETURN 5; END IF; RETURN 6; END", "CREATE PROCEDURE p1() BEGIN SELECT CAST('x' AS SIGNED), CAST('y' AS SIGNED); END",
+        "CREATE PROCEDURE p4() BEGIN DECLARE a INT; SELECT CAST('x' AS SIGNED); IF 1 THEN SET a = 2; END IF; DROP TABLE IF EXISTS nothere; END", "CREATE PROCEDURE p5() BEGIN SELECT CAST('x' AS SIGNED); SELECT 1; END",
+        "CREATE PROCEDURE p7() BEGIN DECLARE a INT; SET a = CAST('x' AS SIGNED); END", "CREATE PROCEDURE p9() BEGIN DECLARE a INT; SELECT CAST('x' AS SIGNED) INTO a; END", "CREATE PROCEDURE a3() BEGIN SET @u = 'x' + 1; END",
+        "CREATE PROCEDURE a10(x INT) BEGIN END", "CREATE TABLE d (m DECIMAL(5,2), i INT)", "INSERT INTO d VALUES (1.5, 1)", "CREATE TABLE r (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES r (id))", "INSERT INTO r VALUES (1, 1), (2, 1)",
+        "CREATE TABLE h (id INT, d DATETIME) PARTITION BY HASH (YEAR(d)) PARTITIONS 3",
+    ] {
+        assert!(c.run(q).await.starts_with("ok"), "{q}");
+    }
+    let bad = "1292 Truncated incorrect INTEGER value: 'x'";
+    for (sql, is) in [
+        ("SELECT f1()", bad), ("SELECT f2()", bad), ("SELECT g1()", "5"), ("CALL p7()", bad), ("CALL p9()", bad), ("CALL a3()", "ok 0"), ("CALL a10('x' + 1)", "1292 Truncated incorrect DOUBLE value: 'x'"),
+        ("CALL p1(); SELECT @@warning_count", "0|0\nok 0\n2"), ("CALL p4(); SELECT @@warning_count", "0\nok 0\n1"), ("CALL p5(); SELECT @@warning_count", "0\n1\nok 0\n0"),
+        ("SELECT id FROM w WHERE s = 0 LIMIT 1; SELECT @@warning_count", "1\n1"), ("SELECT id FROM w WHERE s = 0 LIMIT 1, 2; SELECT @@warning_count", "2\n3\n2"),
+        ("SELECT id, s + 0 FROM w LIMIT 1; SELECT @@warning_count", "1|0\n1"), ("SELECT id FROM w WHERE s = 0 ORDER BY id DESC LIMIT 2; SELECT @@warning_count", "5\n4\n2"),
+        ("DELETE IGNORE FROM w WHERE s < 10", "ok 5"),
+        ("SELECT m IN ('', 5) FROM d; SELECT @@warning_count", "0\n0"), ("DELETE FROM d WHERE m IN ('7.5', '')", "ok 0"), ("DELETE FROM d WHERE m IN ('7.5', 'x')", "1292 Truncated incorrect DOUBLE value: 'x'"),
+        ("SELECT CONCAT_WS(NULL, CAST('x' AS SIGNED)); SELECT @@warning_count", "NULL\n0"),
+        ("REPLACE INTO r VALUES (2, 1)", "ok 2"), ("REPLACE INTO r VALUES (2, 2)", "ok 2"),
+        ("ALTER TABLE h MODIFY d DATE", "ok 0"),
+    ] {
+        assert_eq!(c.run(sql).await, is, "{sql}");
+    }
+    for (sql, code) in [
+        ("REPLACE INTO r VALUES (1, 1)", "1451"), ("REPLACE INTO r VALUES (2, 1)", "1451"),
+        ("ALTER TABLE h MODIFY d TIMESTAMP", "1486"), ("ALTER TABLE h MODIFY d VARCHAR(20)", "1486"), ("ALTER TABLE h MODIFY d INT", "1486"),
+        ("CREATE TABLE u (id INT) PARTITION BY KEY (id) SUBPARTITION BY HASH (id) SUBPARTITIONS 2", "1500"),
+    ] {
+        let said = c.run(sql).await;
+        assert!(said.starts_with(code), "{sql}: {said}");
+    }
+}
+
 /// A language's order is an index's too: with it the same rows are found, in the same order, as without. (That
 /// the order is MySQL's is mysql-types' to know: `tests/orders.rs`.)
 #[tokio::test]
@@ -1456,4 +1497,30 @@ async fn an_index_has_its_languages_order() {
     c.run("CREATE TABLE u (w VARCHAR(9) COLLATE utf8mb4_german2_ci UNIQUE); INSERT INTO u VALUES ('ä')").await;
     assert_eq!(c.run("INSERT INTO u VALUES ('AE')").await, "1062 Duplicate entry 'AE' for key 'u.w'");
     assert_eq!(c.run("INSERT INTO u VALUES ('a')").await, "ok 1");
+}
+
+/// A search by the beginning of a text reads that part of an index, in every collation's order, and finds what
+/// reading the whole table does.
+#[tokio::test(flavor = "multi_thread")]
+async fn like_reads_the_range_its_pattern_begins_with() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let texts = ["", "a", "A", "ab", "aB", "áb", "abc", "abc ", "abd", "ab%", "ab_c", "b", "ba", "straße", "strasse", "Strand", "c", "ch", "cz", "č", "d", "日本", "日本語", " x", "x", "z\u{10ffff}", "\u{1}q", "ab\u{301}", "ab c"];
+    for (n, (ty, key)) in [
+        ("VARCHAR(20) COLLATE utf8mb4_0900_ai_ci", "v"), ("VARCHAR(20) COLLATE utf8mb4_0900_as_cs", "v DESC"), ("VARCHAR(20) COLLATE utf8mb4_bin", "v"), ("VARCHAR(20) COLLATE utf8mb4_general_ci", "v (2)"),
+        ("VARCHAR(20) COLLATE utf8mb4_unicode_ci", "n, v"), ("VARCHAR(20) COLLATE utf8mb4_cs_0900_ai_ci", "v"), ("TEXT COLLATE utf8mb4_0900_bin", "v (3) DESC"), ("VARBINARY(60)", "v"),
+    ].into_iter().enumerate() {
+        c.run(&format!("CREATE TABLE t{n} (id INT PRIMARY KEY, n INT NOT NULL, v {ty}, w INT, KEY k ({key}))")).await;
+        let rows: Vec<String> = texts.iter().enumerate().map(|(id, t)| format!("({id}, 1, '{t}', 0)")).collect();
+        assert_eq!(c.run(&format!("INSERT INTO t{n} VALUES {}, (100, 1, NULL, 0)", rows.join(", "))).await, "ok 30");
+        for pattern in ["a%", "ab%", "AB%", "ab", "ab_", "ab\\\\%%", "stras%", "straß%", "c%", "ch%", "č%", "日%", "日本", " %", "x %", "abc %", "%b", "", "\u{1}%", "z%", "áb%"] {
+            let ask = |index: &str| format!("SELECT id FROM t{n} FORCE INDEX ({index}) WHERE n = 1 AND v LIKE '{pattern}' ORDER BY id");
+            assert_eq!(c.run(&ask("k")).await, c.run(&ask("PRIMARY")).await, "{ty} ({key}): {pattern}");
+        }
+    }
+    c.run("CREATE TABLE names (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(100), more INT, KEY name (name)); SET cte_max_recursion_depth = 10000; INSERT INTO names (name, more) WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 5000) SELECT CONCAT(CHAR(97 + n % 26), CHAR(97 + n % 25), n), n FROM q; ANALYZE TABLE names").await;
+    let plan = c.run("EXPLAIN SELECT * FROM names WHERE name LIKE 'ab1%'").await;
+    assert!(plan.contains("|range|name|name|403|"), "{plan}");
+    let plan = c.run("EXPLAIN SELECT * FROM names WHERE name LIKE '%ab1%'").await;
+    assert!(plan.contains("|ALL|"), "{plan}");
 }

@@ -77,6 +77,8 @@ pub enum Takes {
     ToValue,
     /// Up to the first NULL, which is the answer.
     ToNull,
+    /// None after the first when that is NULL.
+    Given,
     /// The second or the third, as the first says.
     If,
     /// The one of that number.
@@ -96,6 +98,7 @@ impl Takes {
             "coalesce" | "ifnull" => Takes::ToValue,
             "if" => Takes::If,
             "elt" => Takes::Nth,
+            "concat_ws" => Takes::Given,
             "nullif" => Takes::ToFirstNull,
             "make_set" => Takes::Bits,
             "field" => Takes::ToEqual,
@@ -395,6 +398,8 @@ pub struct KeyRange {
     pub null_safe: Vec<bool>,
     pub low: Bound<Expr>,
     pub high: Bound<Expr>,
+    /// Instead of bounds: the LIKE whose pattern says how the next part begins.
+    pub like: Option<Expr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -49,12 +49,15 @@ pub struct Engine {
     full: std::sync::atomic::AtomicBool,
     /// [`Engine::sweep_soon`] was called.
     sweeps: std::sync::atomic::AtomicBool,
+    sweeping: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// GET_LOCK's names, which have nothing to do with tables'.
     pub(crate) user_locks: Arc<Names>,
     pub(crate) processes: Processes,
     pub(crate) room: Option<Arc<dyn Room>>,
     /// Its function calls that take long.
     pub(crate) turns: Arc<crate::exec::turns::Turns>,
+    /// What its statements hold of the memory.
+    pub(crate) held: crate::exec::place::All,
     pub(crate) status: Status,
 }
 
@@ -89,10 +92,12 @@ impl Engine {
             watched: Default::default(),
             full: Default::default(),
             sweeps: Default::default(),
+            sweeping: Default::default(),
             user_locks: Arc::new(Names::new("User lock")),
             processes: Processes::new(options.sleepers),
             room: options.room,
             turns: Arc::default(),
+            held: Default::default(),
             status: Status::default(),
         }))
     }
@@ -121,7 +126,8 @@ impl Engine {
         }
         let engine = self.clone();
         // An error is no session's: the next to make something tries again, or the engine's next life.
-        tokio::spawn(async move { drop(engine.catalog.sweep().await) });
+        let task = tokio::spawn(async move { drop(engine.catalog.sweep().await) });
+        *self.sweeping.lock().unwrap() = Some(task);
     }
 
     pub fn tenant(&self) -> &str {
@@ -165,6 +171,12 @@ impl Engine {
     /// Store everything and let go. Sessions must have ended or gone to sleep; statements of one
     /// that didn't fail from here on.
     pub async fn close(&self) -> Result<()> {
+        // What it hasn't swept yet the next life does: the notes are still there.
+        let sweeping = self.sweeping.lock().unwrap().take();
+        if let Some(task) = sweeping {
+            task.abort();
+            let _ = task.await;
+        }
         self.db.close().await.map_err(from_store)
     }
 

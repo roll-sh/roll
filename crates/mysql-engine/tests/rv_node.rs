@@ -2,7 +2,6 @@
 //! is a finding. Sizes are small on purpose: a client writes a larger number.
 //!
 //! Run in release, one at a time: `cargo test --release -p mysql-engine --test rv_node -- --test-threads=1 --nocapture`
-//! They measure, one at a time: `cargo test --release -p mysql-engine --test rv_node -- --test-threads=1 --nocapture`
 #![cfg(not(debug_assertions))]
 
 use async_trait::async_trait;
@@ -711,4 +710,162 @@ async fn s7_many_short_values() {
     let (list, _, a) = peak(&n, &format!("{} SELECT {} FROM q", numbers(256), short.join(", "))).await;
     let (sorted, _, b) = peak(&n, &format!("{} SELECT {} FROM q ORDER BY n DESC", numbers(256), short.join(", "))).await;
     assert!(list < MOST && sorted < MOST, "{list} MB for the list ({a}), {sorted} MB for the sorted one ({b})");
+}
+
+// -- third look
+
+/// How long another connection waits for a thread while this runs, and how long the machine itself stood still
+/// meanwhile (a thread of the system's that only sleeps): the longest of each.
+async fn others_wait(jobs: Vec<tokio::task::JoinHandle<String>>, most: Duration) -> (Duration, Duration, std::collections::BTreeMap<String, u32>) {
+    let rt = tokio::runtime::Handle::current();
+    let over = Arc::new(AtomicBool::new(false));
+    let o = over.clone();
+    let machine = std::thread::spawn(move || {
+        let mut longest = Duration::ZERO;
+        while !o.load(Relaxed) {
+            let at = Instant::now();
+            std::thread::sleep(Duration::from_millis(1));
+            longest = longest.max(at.elapsed());
+        }
+        longest
+    });
+    let o = over.clone();
+    let asks = std::thread::spawn(move || {
+        let mut longest = Duration::ZERO;
+        while !o.load(Relaxed) {
+            let asked = Instant::now();
+            let (said, hears) = std::sync::mpsc::channel();
+            rt.spawn(async move { drop(said.send(asked.elapsed())) });
+            longest = longest.max(hears.recv_timeout(Duration::from_secs(30)).unwrap_or(Duration::from_secs(30)));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        longest
+    });
+    let mut said = std::collections::BTreeMap::new();
+    let began = Instant::now();
+    for j in jobs {
+        let left = most.saturating_sub(began.elapsed());
+        let mut j = j;
+        let one = match tokio::time::timeout(left, &mut j).await {
+            Ok(one) => one.unwrap(),
+            Err(_) => { j.abort(); "still at work".into() }
+        };
+        *said.entry(one).or_insert(0) += 1;
+    }
+    over.store(true, Relaxed);
+    (asks.join().unwrap(), machine.join().unwrap(), said)
+}
+
+/// Many connections, as a pool of an application has them, each with a query that is some hundred milliseconds of
+/// functions: none of them is refused, and somebody else is served meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s8_many_at_once() {
+    let n = Arc::new(Node::start().await);
+    let mut s = n.session(Some("test")).await;
+    for q in ["SET cte_max_recursion_depth = 10000", "CREATE TABLE j (id INT PRIMARY KEY, j JSON)", "INSERT INTO j WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 200) SELECT n, CONCAT('[', REPEAT('{\"a\": 1, \"b\": \"text\"},', 300), n, ']') FROM q"] {
+        let said = run(&mut s, q).await;
+        assert_eq!(said, "0 rows");
+    }
+    let mut wrong = Vec::new();
+    for q in ["SELECT SUM(JSON_LENGTH(JSON_EXTRACT(j, '$[*].a'))), SUM(LENGTH(JSON_PRETTY(j))) FROM j", "SELECT SUM(LENGTH(JSON_PRETTY(j))) FROM j WHERE id < 40"] {
+        let began = Instant::now();
+        println!("alone: {} in {:?}: {q}", run(&mut s, q).await, began.elapsed());
+        for connections in [20, 60, 150] {
+            let began = Instant::now();
+            let jobs = (0..connections).map(|_| {
+                let n = n.clone();
+                tokio::spawn(async move { let mut s = n.session(Some("test")).await; run(&mut s, q).await })
+            }).collect();
+            let (longest, machine, said) = others_wait(jobs, Duration::from_secs(60)).await;
+            println!("{connections} at once: {:?}, another waits up to {longest:?} (the machine: {machine:?}): {said:?}", began.elapsed());
+            if said.len() != 1 || !said.contains_key("1 rows") {
+                wrong.push(format!("{connections} connections with {q}: {said:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Two of the same statement on a node's two threads: how long is nobody else served? Three times each, of which
+/// the least counts: what the machine does isn't the statement's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s9_two_of_each() {
+    let n = Arc::new(Node::start().await);
+    let mut s = n.session(Some("test")).await;
+    let columns: Vec<String> = (0..60).map(|c| format!("c{c} INT, KEY (c{c})")).collect();
+    for q in ["SET cte_max_recursion_depth = 1000000".to_string(), format!("CREATE TABLE a (id INT PRIMARY KEY, {})", columns.join(", ")), "CREATE TABLE t (id INT PRIMARY KEY, k INT, g INT, s VARCHAR(100), KEY k (k))".into(),
+        format!("INSERT INTO t {} SELECT n, n * 7919 % 100003, n % 10, CONCAT('Some text of row ', n * 7919 % 100003) FROM q", numbers(100_000)), "CREATE TABLE e (id INT PRIMARY KEY, s VARCHAR(50), i INT, KEY f1 ((LOWER(s))))".into()] {
+        let said = run(&mut s, &q).await;
+        assert!(said.ends_with("rows"), "{said}");
+    }
+    let list = |n: usize, f: &dyn Fn(usize) -> String, by: &str| (0..n).map(f).collect::<Vec<_>>().join(by);
+    let objects = |k: &str, n: usize| format!("CONCAT('[', REPEAT('{{\"{k}\":1}},', {n}), '1]')");
+    let r = |q: &str| q.to_string();
+    let mut late = Vec::new();
+    for (what, q) in [
+        ("LIKE with _", r("SET max_execution_time = 3000; SELECT REPEAT('a', 1000000) LIKE CONCAT('%', REPEAT('a', 3000), '_b%')")),
+        ("a document that is read", format!("SELECT JSON_LENGTH({})", objects("a", 100_000))),
+        ("JSON_OVERLAPS", format!("SELECT JSON_OVERLAPS({}, {})", objects("a", 12_000), objects("b", 12_000).replace(",'1]'", ",'2]'"))),
+        ("a search that finds nothing", r("SELECT LOCATE('needle', REPEAT('some text ', 3000000))")),
+        ("SHA2", r("SELECT SHA2(REPEAT('some text ', 3000000), 512)")),
+        ("REGEXP", r("SELECT REPEAT('ab', 1000000) REGEXP '(a|b)*c(a|b){50}d'")),
+        ("sort", r("SELECT s FROM t ORDER BY s")),
+        ("groups and their sums", r("SELECT g, s, COUNT(*) FROM t GROUP BY g, s WITH ROLLUP")),
+        ("a list in order", r("SET group_concat_max_len = 100000000; SELECT LENGTH(GROUP_CONCAT(s ORDER BY s)) FROM t")),
+        ("distinct values", r("SELECT COUNT(DISTINCT s), COUNT(DISTINCT k) FROM t")),
+        ("a window that slides", r("SELECT MAX(r) FROM (SELECT SUM(k) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) AS r FROM t) x")),
+        ("a join of one key", r("SELECT COUNT(*) FROM t a JOIN t b ON a.g = b.g WHERE a.id < 60")),
+        ("rows that are looked up", r("SELECT COUNT(*) FROM t a JOIN t b ON a.k = b.id WHERE a.s LIKE '%9%'")),
+        ("rows in a list", format!("EXPLAIN SELECT 1 FROM a WHERE (c1, c2) IN ({})", list(20_000, &|n| format!("({n}, {n})"), ","))),
+        ("a long IN", format!("EXPLAIN SELECT 1 FROM a WHERE c1 IN ({})", list(100_000, &|n| n.to_string(), ","))),
+        ("a long IN of an expression", format!("EXPLAIN SELECT 1 FROM e WHERE LOWER(s) IN ({})", list(50_000, &|n| format!("'v{n}'"), ","))),
+        ("subqueries", format!("EXPLAIN SELECT {} FROM a", list(2_000, &|n| format!("(SELECT MAX(c1) FROM a b WHERE b.c{} = a.c2)", n % 60), ", "))),
+        ("many rows", format!("INSERT IGNORE INTO e (id, s, i) VALUES {}", list(30_000, &|n| format!("({n}, 'V{n}', {n})"), ", "))),
+    ] {
+        let mut waits = Vec::new();
+        let mut shown = String::new();
+        for _ in 0..3 {
+            let jobs = (0..2).map(|_| {
+                let (n, q) = (n.clone(), q.clone());
+                tokio::spawn(async move { let mut s = n.session(Some("test")).await; run(&mut s, &q).await })
+            }).collect();
+            let began = Instant::now();
+            let (longest, machine, said) = others_wait(jobs, Duration::from_secs(40)).await;
+            shown = format!("{:.1?}, {said:?}", began.elapsed());
+            waits.push((longest, machine));
+        }
+        let least = waits.iter().map(|w| w.0).min().unwrap();
+        println!("{what}: another waits {:?} (the machine {:?}); {}", waits.iter().map(|w| w.0).collect::<Vec<_>>(), waits.iter().map(|w| w.1).collect::<Vec<_>>(), shown.chars().take(200).collect::<String>());
+        if least > Duration::from_millis(100) {
+            late.push((what, least));
+        }
+    }
+    assert!(late.is_empty(), "{late:#?}");
+}
+
+/// What one ordinary statement holds of its database's memory, and how many of them there may be at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s10_ordinary_ones_together() {
+    let n = Arc::new(Node::start().await);
+    let mut s = n.session(Some("test")).await;
+    for q in ["SET cte_max_recursion_depth = 10000", "CREATE TABLE j (id INT PRIMARY KEY, j JSON)", "INSERT INTO j WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 300) SELECT n, CONCAT('[', REPEAT('{\"a\": 1, \"b\": \"text\"},', 300), n, ']') FROM q",
+        "CREATE TABLE b (id INT PRIMARY KEY, b TEXT, n INT)", "INSERT INTO b WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 3000) SELECT n, REPEAT(CHAR(97 + n % 26), 8000), n FROM q"] {
+        assert_eq!(run(&mut s, q).await, "0 rows");
+    }
+    let mut wrong = Vec::new();
+    for q in ["SELECT SUM(n) FROM b", "SELECT id, b FROM b WHERE id < 200", "SELECT SUM(LENGTH(b)) FROM b", "SELECT SUM(LENGTH(UPPER(b))) FROM b WHERE id < 1000", "SELECT id, b FROM b ORDER BY n DESC LIMIT 20", "SELECT id, j FROM j WHERE id < 100", "SELECT id, j->>'$[1].b' FROM j WHERE id < 100", "SELECT SUM(JSON_LENGTH(j)) FROM j"] {
+        let (allocated, counted, _) = peak(&n, q).await;
+        for connections in [40, 150] {
+            let jobs = (0..connections).map(|_| {
+                let n = n.clone();
+                tokio::spawn(async move { let mut s = n.session(Some("test")).await; run(&mut s, q).await.replace(char::is_numeric, "") })
+            }).collect();
+            let (_, _, said) = others_wait(jobs, Duration::from_secs(50)).await;
+            println!("   {connections} at once: {said:?}");
+            if said.len() > 1 || said.keys().any(|k| k != " rows") {
+                wrong.push(format!("{q} holds {counted} MB counted, {allocated} allocated; {connections} at once: {said:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
