@@ -1001,3 +1001,59 @@ mod large {
         });
     }
 }
+
+/// Statements that would fit one after the other wait for each other, instead of being refused.
+mod turns {
+    use super::*;
+
+    /// `sleep <ms>` with a text of `size` bytes: what it is answered.
+    async fn send(addr: std::net::SocketAddr, ms: usize, size: usize) -> Vec<u8> {
+        let mut c = Client::connect(addr, "app.my-1").await;
+        let mut sent = Writer::default();
+        sent.packet(|o| {
+            o.extend_from_slice(format!("\x03sleep {ms} ").as_bytes());
+            o.resize(size, b'x');
+        });
+        // Whoever is refused hears it before all of it is sent.
+        let _ = c.io.write_all(&sent.out).await;
+        c.seq = (size / 0xff_ffff + 1) as u8;
+        c.recv().await.unwrap_or_default()
+    }
+
+    #[test]
+    fn many_large_commands_are_all_answered() {
+        alone(async {
+            let memory = Budget::new(bytes(96 << 20));
+            let s = server(Config { memory: memory.clone(), turn: Duration::from_secs(20), ..quick() }, None).await;
+            let all: Vec<_> = (0..150).map(|_| tokio::spawn(send(s.addr, 200, 1 << 20))).collect();
+            let (mut most, mut held) = (0, 0);
+            while !all.iter().all(|t| t.is_finished()) {
+                (most, held) = (most.max(s.counts.running.lock().len()), held.max(memory.held()));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut answered = 0;
+            for t in all {
+                answered += (t.await.unwrap().first() == Some(&0)) as usize;
+            }
+            println!("150 commands of 1 MB in 96 MB: {answered} answered, {most} at once, {} MB counted at most", held >> 20);
+            assert_eq!(answered, 150);
+            assert!((12..=24).contains(&most), "{most} at once, where their packets may have 24 MB");
+            // One that is larger than that goes alone.
+            let (large, small) = tokio::join!(send(s.addr, 10, 40 << 20), send(s.addr, 10, 1 << 20));
+            assert_eq!((large[0], small[0]), (0, 0));
+            until("nothing is held", || memory.held() < 1 << 20).await;
+        });
+    }
+
+    /// Those that wait for something else than memory don't shut the others out while there is room.
+    #[test]
+    fn a_turn_that_doesnt_come_is_no_refusal() {
+        alone(async {
+            let s = server(Config { memory: Budget::new(bytes(96 << 20)), turn: Duration::from_millis(300), ..quick() }, None).await;
+            let long: Vec<_> = (0..24).map(|_| tokio::spawn(send(s.addr, 90_000, 1 << 20))).collect();
+            until("they run", || s.counts.running.lock().len() >= 23).await;
+            assert_eq!(send(s.addr, 10, 1 << 20).await[0], 0);
+            long.iter().for_each(|t| t.abort());
+        });
+    }
+}
