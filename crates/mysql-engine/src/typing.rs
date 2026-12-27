@@ -250,7 +250,7 @@ impl Typing<'_> {
 
     /// `x BETWEEN low AND high`, whose three sides decide together what they compare as.
     pub fn between(self, x: Expr, mut low: Expr, mut high: Expr) -> Result<Expr> {
-        self.all_as_stored(vec![&mut low, &mut high], &x);
+        self.days(&mut low, &mut high, &x);
         let (low, high) = (self.fit(low, &x), self.fit(high, &x));
         // Up to a day that isn't there is up to the one after it, without that.
         let (from, to) = (self.after(&low, &x), self.after(&high, &x));
@@ -359,6 +359,39 @@ impl Typing<'_> {
             list.iter_mut().for_each(|e| self.as_stored(e, beside));
         }
         dates
+    }
+
+    /// The two bounds of a BETWEEN beside a column of days, constants of which one is a number: when both say a date,
+    /// they are dates, and 0 is the one before all others. When one says none all are numbers, and a date among
+    /// them is larger than whatever else there is (but for that of 0): as 8.4.13 has it, in 280 pairs.
+    fn days(self, low: &mut Expr, high: &mut Expr, x: &Expr) {
+        let constant_of = |e: &Expr| matches!(&e.kind, ExprKind::Const(v) if !v.is_null()) && (e.ty.is_numeric() || e.ty.is_string());
+        let column = matches!(x.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && matches!(x.ty.kind, Kind::Date | Kind::DateTime);
+        if !column || !constant_of(low) || !constant_of(high) || low.ty.is_string() && high.ty.is_string() {
+            return;
+        }
+        let number = |e: &Expr| {
+            let ExprKind::Const(v) = &e.kind else { return 0.0 };
+            let mut env = self.env.clone();
+            env.writing = false;
+            cast::to_f64(v, &e.ty, &mut env).unwrap_or(0.0)
+        };
+        let zero = |e: &Expr| e.ty.is_numeric() && number(e) == 0.0;
+        let dated = |e: &Expr| zero(e) || self.date_of(e).is_some() || self.after(e, x).is_some();
+        let dates = dated(low) && dated(high);
+        for e in [low, high] {
+            let none = DateTime { year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, micros: 0 };
+            *e = match dates {
+                true if zero(e) => constant(Value::DateTime(none), if x.ty.kind == Kind::Date { Type::new(Kind::Date) } else { Type::temporal(Kind::DateTime, 0) }),
+                true => {
+                    self.as_stored(e, x);
+                    continue;
+                }
+                false if !zero(e) && dated(e) => constant(Value::Int(i64::MAX), int_type(20)),
+                false if e.ty.is_string() => constant(Value::Real(number(e)), Type::double()),
+                false => continue,
+            };
+        }
     }
 
     /// A number like 20240230 says a day that its month hasn't got. Beside a column of days it lies between two days
