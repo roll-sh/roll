@@ -50204,3 +50204,13 @@ Found by the function mode, open (agent 365), 18.6 against ours:
 - `SELECT '0/0'::pg_lsn + 'NaN'::numeric`: 0A000; ours 22003 with the same words (`-` too: not checked).
 - `CREATE FUNCTION f5() RETURNS SETOF numrange LANGUAGE sql AS $$SELECT numrange(0, 1, 'x') FROM a WHERE ('[1]'::jsonb)::bool$$; SELECT * FROM f5()`: 42601 "invalid range bound flags"; ours 22023, of the other expression. Outside a function both give the same.
 - `CREATE FUNCTION f7() RETURNS void LANGUAGE plpgsql AS $$BEGIN SELECT FROM a; END$$; SELECT f7()`: 42601 "query has no destination for result data"; ours runs it.
+
+## A COPY's tag before its commit, a walsender's CopyDone, a golden that hung on a pause (agent 371, cand/a371-21, 2026-12-27)
+
+- **"COPY 2" and then the error**: `COPY d FROM stdin` (and `COPY (INSERT .. RETURNING) TO STDOUT`) sent its tag before the implicit transaction committed, so a deferred constraint's violation, a serialization failure or a commit
+  that couldn't be written came after the client had been told it went well. psql and libpq take the tag for the result. The last statement of a simple query commits first now (`server.rs`, `outcome(.., last)`), as every other
+  statement did. With the extended protocol the commit is Sync's, as in 18.6.
+- A walsender whose client said CopyDone while its temporary slot was being made read on past it and took the next message for part of the copy: the session ended.
+- Golden a162_stats_dead counted dead rows that a pause of the machine let vacuum take before it looked.
+- The farm runs `selfjoins`, and one shard asks its queries mostly inside functions (`FARM_FN`).
+Golden a371_copy_commit; logical_apply's test of CopyDone.

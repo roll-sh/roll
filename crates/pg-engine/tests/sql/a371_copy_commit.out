@@ -1,0 +1,32 @@
+> CREATE TABLE d (i int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)
+-- CREATE TABLE
+
+> COPY d FROM stdin
+>> 1
+>> 1
+ERROR 23505: duplicate key value violates unique constraint "d_pkey"
+DETAIL: Key (i)=(1) already exists.
+OBJECTS: schema=public table=d constraint=d_pkey
+
+> COPY (INSERT INTO d VALUES (2), (2) RETURNING i) TO STDOUT
+ERROR 23505: duplicate key value violates unique constraint "d_pkey"
+DETAIL: Key (i)=(2) already exists.
+OBJECTS: schema=public table=d constraint=d_pkey
+
+> SELECT count(*) FROM d
+count:int8
+0
+-- SELECT 1
+
+> COPY d FROM stdin
+>> 3
+-- COPY 1
+
+> SELECT count(*) FROM d
+count:int8
+1
+-- SELECT 1
+
+> DROP TABLE d
+-- DROP TABLE
+
