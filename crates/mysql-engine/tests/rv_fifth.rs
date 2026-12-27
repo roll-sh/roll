@@ -324,3 +324,104 @@ async fn e4_functions_begin_again() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Workers empty a queue that others fill, and each job is done once; and asking an empty one is cheap, however many
+/// jobs it has behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e5_a_queue_at_work() {
+    let mut wrong = Vec::new();
+    for (keys, key) in [("state", ", KEY s (state)"), ("state and time", ", KEY s (state, run_at)"), ("no key", "")] {
+        for how in ["FOR UPDATE SKIP LOCKED", "FOR UPDATE"] {
+            let s = std::sync::Arc::new(Server::start().await);
+            let mut c = s.connect(Some("test")).await;
+            all(&mut c, &format!("CREATE TABLE j (id INT AUTO_INCREMENT PRIMARY KEY, state VARCHAR(10) NOT NULL DEFAULT 'new', run_at INT NOT NULL DEFAULT 0, done_by INT, times INT NOT NULL DEFAULT 0{key}); CREATE TABLE did (job INT, KEY (job)); SET cte_max_recursion_depth = 100000;
+                INSERT INTO j (state, run_at) WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 5000) SELECT 'done', n FROM q; INSERT INTO j (run_at) WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 600) SELECT n FROM q; ANALYZE TABLE j")).await;
+            let began = Instant::now();
+            let mut workers = tokio::task::JoinSet::new();
+            for w in 0..4 {
+                let s = s.clone();
+                workers.spawn(async move {
+                    let mut c = s.connect(Some("test")).await;
+                    let (mut done, mut empty, mut again) = (0, 0, 0);
+                    while empty < 30 {
+                        c.run("BEGIN").await;
+                        let got = c.run(&format!("SELECT id FROM j WHERE state = 'new' ORDER BY id LIMIT 1 {how}")).await;
+                        let ok = match got.parse::<u32>() {
+                            Ok(id) => {
+                                empty = 0;
+                                let said = c.run(&format!("UPDATE j SET state = 'done', done_by = {w}, times = times + 1 WHERE id = {id}; INSERT INTO did VALUES ({id}); COMMIT")).await;
+                                done += !failed(&said) as u32;
+                                !failed(&said)
+                            }
+                            Err(_) if got.is_empty() => { empty += 1; tokio::time::sleep(Duration::from_millis(5)).await; false }
+                            Err(_) => { assert!(got.starts_with("1213"), "{got}"); false }
+                        };
+                        if !ok { again += 1; c.run("ROLLBACK").await; }
+                    }
+                    (done, again)
+                });
+            }
+            let mut fills = s.connect(Some("test")).await;
+            let mut longest = Duration::ZERO;
+            for k in 0..200 {
+                let at = Instant::now();
+                let said = fills.run(&format!("INSERT INTO j (run_at) VALUES ({k})")).await;
+                assert!(!failed(&said) || said.starts_with("1213"), "{said}");
+                longest = longest.max(at.elapsed());
+            }
+            let each = workers.join_all().await;
+            let took = began.elapsed();
+            let left = c.run("SELECT COUNT(*) FROM j WHERE state = 'new'").await;
+            let twice = c.run("SELECT COUNT(*) FROM j WHERE times > 1").await;
+            let sums = c.run("SELECT (SELECT COUNT(*) FROM did), (SELECT COUNT(DISTINCT job) FROM did), (SELECT SUM(times) FROM j)").await;
+            // Nothing is left: how long an answer of nothing takes, beside one of a table that is empty.
+            let mut ask = async |q: &str| {
+                let at = Instant::now();
+                for _ in 0..200 { assert!(!failed(&c.run(q).await)); }
+                at.elapsed() / 200
+            };
+            let (idle, plain) = (ask(&format!("SELECT id FROM j WHERE state = 'new' ORDER BY id LIMIT 1 {how}")).await, ask("SELECT 1").await);
+            let total: u32 = each.iter().map(|e| e.0).sum();
+            println!("key: {keys}, {how}: {total} jobs in {took:.1?} by {each:?}; left {left}, twice {twice}, {sums}; the longest INSERT {longest:.0?}; an empty queue answers in {idle:.0?} (SELECT 1: {plain:.0?})");
+            if left != "0" || twice != "0" || sums != format!("{total}|{total}|{total}") {
+                wrong.push(format!("key: {keys}, {how}: left {left}, twice {twice}, {sums}, {total} done"));
+            }
+            if !key.is_empty() && idle > Duration::from_millis(5) {
+                wrong.push(format!("key: {keys}, {how}: an empty queue answers in {idle:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A queue as it is after some weeks: the finished jobs come first, and those that wait are the last. (What 8.4.13
+/// locks there, by performance_schema.data_locks.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e6_the_next_job_behind_the_finished_ones() {
+    let mut wrong = Vec::new();
+    for (waiting, selects, updates) in [(0, 0, 0), (10, 10, 10), (150, 150, 150), (600, 600, 600), (3_000, 20_001, 3_000)] {
+        let s = Server::start().await;
+        let mut c = s.connect(Some("test")).await;
+        all(&mut c, &format!("CREATE TABLE j (id INT AUTO_INCREMENT PRIMARY KEY, state VARCHAR(10) NOT NULL DEFAULT 'new', run_at INT NOT NULL DEFAULT 0, KEY s (state, run_at)); SET cte_max_recursion_depth = 100000;
+            INSERT INTO j (state, run_at) WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 20000) SELECT 'done', n FROM q")).await;
+        if waiting > 0 {
+            all(&mut c, &format!("INSERT INTO j (run_at) WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < {waiting}) SELECT n FROM q")).await;
+        }
+        all(&mut c, "ANALYZE TABLE j").await;
+        for (q, theirs) in [("SELECT id FROM j WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", selects), ("UPDATE j SET run_at = -1 WHERE state = 'new' ORDER BY id LIMIT 1", updates)] {
+            all(&mut c, "BEGIN").await;
+            let at = Instant::now();
+            let said = c.run(q).await;
+            let took = at.elapsed();
+            let mut other = s.connect(Some("test")).await;
+            let free = other.run("SELECT id FROM j USE INDEX () WHERE id > 0 ORDER BY id FOR UPDATE SKIP LOCKED").await.lines().count();
+            all(&mut c, "ROLLBACK").await;
+            let locked = 20_000 + waiting - free;
+            println!("{waiting} wait behind 20,000: {locked} are locked (8.4.13: {theirs}) in {took:.1?}: {q}: {said:?}");
+            if locked > theirs * 2 + 20 {
+                wrong.push(format!("{waiting} wait: {locked} locked, not {theirs}, in {took:.1?}: {q}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
