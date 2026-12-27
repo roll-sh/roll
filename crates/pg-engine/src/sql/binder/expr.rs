@@ -2536,7 +2536,7 @@ impl Binder<'_, '_> {
         }
     }
 
-    fn user_operator(
+    pub(super) fn user_operator(
         &mut self,
         schema: Option<&str>,
         op: &str,
