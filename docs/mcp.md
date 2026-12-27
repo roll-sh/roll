@@ -92,7 +92,7 @@ search mode).
 
 `code_get_bot_access` reads a bot's repository grants, limited by the caller's own reach for bot
 tokens. `agents_list_sandboxes` and `agents_get_sandbox_usage` show inventory, rates and usage.
-`agents_create_sandbox` requires a size and accepts an optional name. The sandbox is deleted once nobody has used it for 7 days, unless `keep`.
+`agents_create_sandbox` requires a size and accepts an optional name. The sandbox is deleted once nobody has used it for 3 days, unless `keep`, or after 30 idle minutes with `temporary`.
 `agents_run_sandbox_command` runs a shell command on one, `agents_read_sandbox_run` follows one that takes longer, and
 `agents_list_sandbox_runs` and `agents_stop_sandbox_run` list and stop them. `agents_start_sandbox`, `agents_stop_sandbox`,
 `agents_update_sandbox` and `agents_delete_sandbox` target a sandbox ID. Updating changes the

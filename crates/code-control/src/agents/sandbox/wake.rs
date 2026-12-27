@@ -39,12 +39,28 @@ use crate::Code;
 use crate::agents::error;
 use crate::agents::store::{self as mirror, MachineRow};
 use agent_proto::automation::{Notice, NoticeLevel};
-use agent_proto::{CodeGrant, Command, ErrorCode, Reply, SandboxStatus};
+use agent_proto::{CodeGrant, Command, ErrorCode, MachineLifetime, Reply, SandboxStatus};
 
 impl Code {
-    /// How long a sandbox stays up with nothing going on: its own, else the server's (zero: for good).
+    /// How long a sandbox stays up with nothing going on: its lifetime's when it goes then, else its
+    /// own, else the server's (zero: for good).
     pub(crate) fn sandbox_idle(&self, s: &SandboxRow) -> std::time::Duration {
+        let lifetime = mirror::machine(self.db.sql(), &s.machine_id).ok().flatten().and_then(|m| m.temporary).map(|t| t.lifetime);
+        if let Some(MachineLifetime::IdleMinutes(m)) = lifetime {
+            return self.config.sandboxes.minute * m;
+        }
         s.idle_minutes.map_or(self.config.sandboxes.idle_stop, |m| std::time::Duration::from_secs(u64::from(m) * 60))
+    }
+
+    /// Whether the machine's sandbox is up, or on its way there.
+    pub(crate) fn sandbox_up(&self, machine_id: &str) -> bool {
+        match store::by_machine(self.db.sql(), machine_id) {
+            Ok(s) => s.is_none_or(|s| s.desired == Desired::Running && s.status != SandboxStatus::Failed),
+            Err(e) => {
+                tracing::warn!(machine = %machine_id, error = %e, "reading a machine's sandbox");
+                true
+            }
+        }
     }
 
     /// Whether a running sandbox goes to sleep now (and, if so, it's `asleep` already). Records
@@ -93,6 +109,10 @@ impl Code {
         tracing::info!(sandbox = %s.id, idle_s = (now - last) / 1000, stuck, "a sandbox goes to sleep");
         if stuck {
             self.stuck_notice(s, quiet, now);
+        }
+        // One that goes when it's idle: the expiry sweep looks for work on it, then deletes it.
+        if let Err(e) = mirror::idled(db, &s.machine_id) {
+            tracing::warn!(sandbox = %s.id, error = %e, "ending an idle sandbox's lifetime");
         }
         true
     }
