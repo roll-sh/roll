@@ -437,7 +437,7 @@ impl Cursor {
                         let rows = rows?;
                         // The plan holds the query, so the address stays its own while the statement runs.
                         if !lateral {
-                            let at = if cx.outer.is_empty() && cx.working.is_empty() { &mut cx.results } else { &mut block.derived };
+                            let at = if (cx.outer.is_empty() || query.free) && cx.working.is_empty() { &mut cx.results } else { &mut block.derived };
                             at.insert(key, rows.clone());
                         }
                         rows

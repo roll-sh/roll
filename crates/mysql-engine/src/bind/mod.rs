@@ -180,8 +180,13 @@ pub struct Binder<'a> {
     pub shared: bool,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
     varying: usize,
+    /// Common tables named so far that may differ at every evaluation.
+    varying_ctes: usize,
     /// Where the statement's first SELECT stands: the only one that may have SQL_CALC_FOUND_ROWS.
     first: Option<(u32, u32)>,
+    /// SELECTs, by where they stand, whose rows are one group because a query inside them asks for an aggregate of theirs:
+    /// known when they are bound again.
+    grouped: std::collections::HashSet<(u32, u32)>,
     /// It has given a user variable a value.
     pub assigns: bool,
     pub naming: Naming,
@@ -248,6 +253,11 @@ struct Block {
     window_names: Vec<(Ident, ast::WindowSpec)>,
     /// The select list, for names in GROUP BY, HAVING and ORDER BY: alias, and what it stands for.
     aliases: Vec<(String, ast::Expr)>,
+    /// Of the select list's items those that hold more than plain expressions, where they stand in the text: which key
+    /// one is, and what became of it, by its place in the list. A query in one is there once, however often it is named:
+    /// it would be bound and run twice for each level otherwise.
+    item_keys: Vec<((u32, u32), usize)>,
+    made: Vec<(usize, Phase, Expr)>,
     /// Tables whose rows a MATCH ranks, by first slot: where the row's clustered key goes. And what
     /// was searched for so far: the same MATCH twice is one search.
     row_keys: BTreeMap<usize, usize>,
@@ -325,7 +335,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, first: None, assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -490,8 +500,12 @@ impl Binder<'_> {
                 named(i) || matches!(&i.1.kind, ast::ExprKind::Column(c) if place.is_some() && find(b, c, clause).ok() == Some(place))
             });
         }
-        let Some(item) = item.map(|(_, e)| e.clone()) else { return Ok(None) };
+        let Some(item) = item else { return Ok(None) };
         let phase = b.phase;
+        if !b.collecting && let Some((.., made)) = b.made.iter().find(|(n, p, _)| std::ptr::eq(&b.aliases[*n], item) && *p == phase) {
+            return Ok(Some(made.clone()));
+        }
+        let item = item.1.clone();
         // A view keeps the column that is meant.
         if let (ast::ExprKind::Column(c), Some(r)) = (&item.kind, self.resolved.as_mut()) && let Some((t, c)) = find(self.blocks.last().unwrap(), c, clause)? {
             let t = &self.blocks.last().unwrap().tables[t];

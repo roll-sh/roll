@@ -147,7 +147,13 @@ impl Binder<'_> {
                 negate(self.types.between(a, l, h)?, *not)
             }
             A::InList { expr, list, not } => {
-                let found = if let A::Row(_) = expr.kind {
+                let once = match &expr.kind {
+                    A::Row(l) => self.rows_once(l, list)?,
+                    _ => None,
+                };
+                let found = if let Some(found) = once {
+                    found
+                } else if let A::Row(_) = expr.kind {
                     let pairs = list.iter().map(|r| self.compare_in(Compare::Eq, expr, r, true)).collect::<Bound<Vec<_>>>()?;
                     if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
                 } else {
@@ -391,6 +397,10 @@ impl Binder<'_> {
     /// In a block's groups: an expression that is a key as a whole. Columns find theirs by slot.
     fn group_key(&mut self, e: &ast::Expr) -> Bound<Option<Expr>> {
         let b = self.block();
+        if b.phase == Phase::Group && !b.collecting && let Some((_, n)) = b.item_keys.iter().find(|(at, _)| *at == (e.span.start, e.span.end)) {
+            let k = &b.keys[*n];
+            return Ok(Some(Expr { kind: ExprKind::Slot(*n), ty: k.ty.clone(), nullable: k.nullable || b.rollup, strength: k.strength }));
+        }
         if b.phase != Phase::Group || b.keys.iter().all(|k| matches!(k.kind, ExprKind::Slot(_))) {
             return Ok(None);
         }
@@ -398,6 +408,13 @@ impl Binder<'_> {
             return Ok(None);
         }
         let clause = b.clause;
+        // No key either, where it names an item that holds a query: that would be bound once more, and be another one.
+        if matches!(clause, "having clause" | "order clause") && !b.made.is_empty() {
+            let queried = |c: &ast::ColumnName| c.table.is_none() && b.made.iter().any(|(n, ..)| same_name(&b.aliases[*n].0, &c.name.name));
+            if walk::any(e, &mut |e| matches!(&e.kind, ast::ExprKind::Column(c) if queried(c))) {
+                return Ok(None);
+            }
+        }
         // A name of an enclosing block, or none: it isn't a key then, and is an error soon enough.
         let input = match self.during(clause, Phase::Input, |s| s.expr(e)) {
             Ok(input) => input,
@@ -472,6 +489,33 @@ impl Binder<'_> {
     /// `a op b`, where both may be rows.
     fn compare(&mut self, op: Compare, a: &ast::Expr, b: &ast::Expr) -> Bound<Expr> {
         self.compare_in(op, a, b, false)
+    }
+
+    /// `(a, b) IN ((c, d), …)` where a or b isn't a small thing, or not the same each time: bound once, and evaluated
+    /// once for a row.
+    fn rows_once(&mut self, left: &[ast::Expr], list: &[ast::Expr]) -> Bound<Option<Expr>> {
+        let rows: Vec<&Vec<ast::Expr>> = list.iter().filter_map(|r| if let ast::ExprKind::Row(r) = &r.kind { Some(r) } else { None }).filter(|r| r.len() == left.len()).collect();
+        // (What isn't such a row is an error, which the usual way says.)
+        if list.len() < 2 || rows.len() < list.len() {
+            return Ok(None);
+        }
+        let bound = self.exprs(left)?;
+        if left.iter().all(walk::is_plain) && bound.iter().all(Expr::is_light) {
+            return Ok(None);
+        }
+        let mut made = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut its = Vec::with_capacity(r.len());
+            for ((a, x), (b, mut y)) in left.iter().zip(&bound).zip(r.iter().zip(self.exprs(r)?)) {
+                // Only a constant becomes another one by what it stands beside. For anything else its type is enough.
+                let constant = matches!(x.kind, ExprKind::Const(_));
+                let mut beside = if constant { x.clone() } else { typing::column(0, x.ty.clone(), x.nullable) };
+                self.literals((a, &mut beside), (b, &mut y), Beside::Several)?;
+                its.push((constant.then_some(beside), y));
+            }
+            made.push(its);
+        }
+        Ok(Some(self.types.in_rows(bound, made)?))
     }
 
     fn compare_in(&mut self, op: Compare, a: &ast::Expr, b: &ast::Expr, listed: bool) -> Bound<Expr> {

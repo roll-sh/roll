@@ -258,12 +258,17 @@ impl Typing<'_> {
         let (low, high) = (from.unwrap_or(low), to.unwrap_or(high));
         let c = self.common(&[&x, &low, &high], "between")?;
         let [above, below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
+        let upto = if below_it { Compare::Lt } else { Compare::Le };
+        if !x.is_light() {
+            let nullable = x.nullable || low.nullable || high.nullable;
+            return Ok(truth(ExprKind::Holds(Box::new(x), vec![(Compare::Ge, low, By(above)), (upto, high, By(below))]), nullable));
+        }
         let one = |op, x: Expr, e: Expr, by| {
             let nullable = x.nullable || e.nullable;
             truth(ExprKind::Compare(op, Box::new(x), Box::new(e), By(by)), nullable)
         };
         let nullable = x.nullable || low.nullable || high.nullable;
-        Ok(truth(ExprKind::And(vec![one(Compare::Ge, x.clone(), low, above), one(if below_it { Compare::Lt } else { Compare::Le }, x, high, below)]), nullable))
+        Ok(truth(ExprKind::And(vec![one(Compare::Ge, x.clone(), low, above), one(upto, x, high, below)]), nullable))
     }
 
     /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
@@ -457,6 +462,17 @@ impl Typing<'_> {
             .map(|(a, b)| self.by(&a, &b, op.sql()).map(|by| (a, b, by)))
             .collect::<Result<_>>()?;
         Ok(truth(ExprKind::CompareRows(op, pairs), nullable))
+    }
+
+    /// `(a, b) IN ((c, d), …)`.
+    pub fn in_rows(self, left: Vec<Expr>, rows: Vec<Vec<(Option<Expr>, Expr)>>) -> Result<Expr> {
+        let nullable = left.iter().any(|e| e.nullable) || rows.iter().flatten().any(|(_, e)| e.nullable);
+        let pair = |a: &Expr, (own, right): (Option<Expr>, Expr)| {
+            let by = self.by(own.as_ref().unwrap_or(a), &right, Compare::Eq.sql())?;
+            Ok(crate::plan::RowPair { left: own, right, by })
+        };
+        let rows = rows.into_iter().map(|r| left.iter().zip(r).map(|(a, b)| pair(a, b)).collect()).collect::<Result<_>>()?;
+        Ok(truth(ExprKind::InRows(left, rows), nullable))
     }
 
     pub fn in_list(self, a: Expr, mut list: Vec<Expr>) -> Result<Expr> {

@@ -146,6 +146,11 @@ pub enum ExprKind {
     CompareRows(Compare, Vec<(Expr, Expr, By)>),
     /// Many constants are looked up at once: [`Values`].
     In(Box<Expr>, Vec<(Expr, By)>, Option<Arc<Values>>),
+    /// All of them hold for the one value: BETWEEN, where that isn't a small thing ([`Expr::is_light`]).
+    Holds(Box<Expr>, Vec<(Compare, Expr, By)>),
+    /// `(a, b) IN ((c, d), …)`: a and b are evaluated once. But a constant is one of its own beside each row, by the type
+    /// of what it is compared with.
+    InRows(Vec<Expr>, Vec<Vec<RowPair>>),
     /// `CASE WHEN a THEN b`: the values have this node's type.
     Case { whens: Vec<(Expr, Expr)>, otherwise: Option<Box<Expr>> },
     /// `CASE operand WHEN a THEN b`: the operand is evaluated once.
@@ -167,6 +172,14 @@ pub enum ExprKind {
     Exists(usize),
     /// `(left…) op ANY` or `ALL (nth)`; IN is `= ANY`.
     Quantified { op: Compare, all: bool, left: Vec<(Expr, By)>, query: usize },
+}
+
+/// One column of a row in a list: the left side's own constant for it, if it is one, and what it's compared with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowPair {
+    pub left: Option<Expr>,
+    pub right: Expr,
+    pub by: By,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +257,9 @@ pub struct Query {
     pub depth: usize,
     /// SQL_CALC_FOUND_ROWS: it gives all rows, of which so many are passed over and so many are the answer.
     pub counts: Option<(u64, u64)>,
+    /// A common table: it reads no row around it and is the same each time, so that a statement makes it once wherever it
+    /// is named. (One inside the next would be made twice for each level otherwise.)
+    pub free: bool,
 }
 
 /// More is refused: common tables that each name the one before nest without a high tree.
@@ -517,7 +533,7 @@ pub enum Edge {
 
 impl Query {
     pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
-        let mut q = Query { plain: None, root, width, columns, subqueries, depth: 0, counts: None };
+        let mut q = Query { plain: None, root, width, columns, subqueries, depth: 0, counts: None, free: false };
         q.measure();
         q
     }
@@ -588,6 +604,8 @@ impl Expr {
             Compare(_, a, b, _) => vec![a, b],
             CompareRows(_, pairs) => pairs.iter().flat_map(|(a, b, _)| [a, b]).collect(),
             In(e, l, _) => std::iter::once(&**e).chain(l.iter().map(|(e, _)| e)).collect(),
+            Holds(e, l) => std::iter::once(&**e).chain(l.iter().map(|(_, e, _)| e)).collect(),
+            InRows(l, rows) => l.iter().chain(rows.iter().flatten().flat_map(|p| p.left.iter().chain([&p.right]))).collect(),
             Case { whens, otherwise } => whens.iter().flat_map(|(a, b)| [a, b]).chain(otherwise.as_deref()).collect(),
             Switch { operand, whens, otherwise } => std::iter::once(&**operand)
                 .chain(whens.iter().flat_map(|(a, _, b)| [a, b]))
@@ -612,6 +630,8 @@ impl Expr {
             Compare(_, a, b, _) => [a, b].into_iter().for_each(|e| e.change(f)),
             CompareRows(_, pairs) => pairs.iter_mut().flat_map(|(a, b, _)| [a, b]).for_each(|e| e.change(f)),
             In(e, l, _) => std::iter::once(&mut **e).chain(l.iter_mut().map(|(e, _)| e)).for_each(|e| e.change(f)),
+            Holds(e, l) => std::iter::once(&mut **e).chain(l.iter_mut().map(|(_, e, _)| e)).for_each(|e| e.change(f)),
+            InRows(l, rows) => l.iter_mut().chain(rows.iter_mut().flatten().flat_map(|p| p.left.iter_mut().chain([&mut p.right]))).for_each(|e| e.change(f)),
             Case { whens, otherwise } => whens.iter_mut().flat_map(|(a, b)| [a, b]).chain(otherwise.as_deref_mut()).for_each(|e| e.change(f)),
             Switch { operand, whens, otherwise } => std::iter::once(&mut **operand)
                 .chain(whens.iter_mut().flat_map(|(a, _, b)| [a, b]))
@@ -623,6 +643,20 @@ impl Expr {
     /// This expression and everything under it. Its height is the parser's to bound.
     pub fn any(&self, f: &mut impl FnMut(&Expr) -> bool) -> bool {
         f(self) || self.children().into_iter().any(|c| deeper(|| c.any(f)))
+    }
+
+    /// It may stand in a plan twice: it is small, and gives one value however often it's asked. (What holds a copy of
+    /// itself in each level would double with each.)
+    pub fn is_light(&self) -> bool {
+        let mut left = 64usize;
+        !self.any(&mut |e| {
+            left = left.saturating_sub(1);
+            left == 0 || match &e.kind {
+                ExprKind::AssignUserVar(..) | ExprKind::UserLock(..) | ExprKind::Stored(..) => true,
+                ExprKind::Call { function, .. } => function.0.volatility() == mysql_types::func::Volatility::Volatile,
+                _ => false,
+            }
+        })
     }
 
     /// How many expressions it is made of, itself too.
