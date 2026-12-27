@@ -79,18 +79,19 @@ export function formatWait(s: number) {
   return m ? `${h}h ${m}m` : `${h}h`;
 }
 
-const batchVerb: Record<QueueBatch["state"], string> = { testing: "Testing", bisecting: "Bisecting", landing: "Landing" };
+const doing: Record<QueueBatch["state"], (n: number) => string> = {
+  testing: (n) => (n === 1 ? "Testing 1 pull request" : `Testing ${n} together`),
+  bisecting: (n) => `Finding which of ${n} broke it`,
+  landing: (n) => `Landing ${n}`,
+};
 
-/** The queue in a few words, for the tab's header. */
+/** The queue in a few words, for the page's heading. */
 export function queueHeadline(q: Pick<Queue, "state" | "paused" | "batch" | "stats">) {
   const waiting = q.stats.depth - (q.batch?.changes.length ?? 0);
-  const tail = waiting > 0 ? ` · ${waiting} waiting` : "";
-  if (q.batch) {
-    const n = q.batch.changes.length;
-    return `${batchVerb[q.batch.state]} a batch of ${n}${tail}${q.paused ? " · pausing after it" : ""}`;
-  }
+  const tail = waiting > 0 ? `, ${waiting} waiting` : "";
+  if (q.batch) return `${doing[q.batch.state](q.batch.changes.length)}${tail}${q.paused ? ", then it pauses" : ""}`;
   if (q.paused) return `Paused${tail}`;
-  return waiting > 0 ? `${waiting} waiting` : "Idle — nothing waiting";
+  return waiting > 0 ? `${waiting} waiting` : "Nothing is waiting";
 }
 
 /** Whether the queue is doing something worth the accent (and the mark). */

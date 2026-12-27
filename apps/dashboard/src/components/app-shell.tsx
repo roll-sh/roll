@@ -21,7 +21,7 @@ import { useFocusRescue } from "./agents/focus-rescue";
 import { NoticeHost } from "./notice-host";
 import { NewProjectHost } from "./workspace/new-project-open";
 import { NewBotHost } from "./bots/new-bot-open";
-import { openPalette, PaletteHost } from "./palette";
+import { PaletteHost } from "./palette";
 import { Sidebar } from "./workspace/sidebar";
 
 /**
@@ -41,6 +41,8 @@ export function AppShell({
   wide = false,
   full = false,
   crumbOnPhone = false,
+  flush = false,
+  sidebar = <Sidebar />,
   children,
 }: {
   crumb: ReactNode;
@@ -52,6 +54,10 @@ export function AppShell({
   full?: boolean;
   /** On a phone the crumb, not the logo: for a page with no title of its own (a project's canvas). */
   crumbOnPhone?: boolean;
+  /** The page brings its own column, gutters and `<main>` (a repository's pages in a project). */
+  flush?: boolean;
+  /** The sidebar with the places of what's opened in it (resource/side.tsx). */
+  sidebar?: ReactNode;
   children: ReactNode;
 }) {
   // A row deleted from the keyboard (its Remove asked first, then the row went): focus goes to its
@@ -86,7 +92,6 @@ export function AppShell({
       <Menu className="size-4" />
     </button>
   );
-  const sidebar = <Sidebar onSearch={(from) => openPalette(from ?? undefined)} />;
 
   return (
     <InShell.Provider value={true}>
@@ -140,6 +145,12 @@ export function AppShell({
                   <ContentBoundary>{children}</ContentBoundary>
                 </ShellMenu.Provider>
               </main>
+            ) : flush ? (
+              <div id="main" tabIndex={-1} className="flex min-w-0 flex-1 flex-col outline-none">
+                <ShellMenu.Provider value={menu}>
+                  <ContentBoundary>{children}</ContentBoundary>
+                </ShellMenu.Provider>
+              </div>
             ) : (
               <main id="main" tabIndex={-1} className={`mx-auto w-full flex-1 px-4 py-6 outline-none md:px-6 print:pb-0 ${column}`}>
                 <ContentBoundary>{children}</ContentBoundary>
@@ -178,7 +189,7 @@ function PhoneNav({ onClose, children }: { onClose: () => void; children: ReactN
   return (
     <div className="fixed inset-0 z-40 md:hidden" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="absolute inset-0 bg-(--scrim)" onClick={onClose} />
-      <aside ref={panel} role="dialog" aria-modal="true" aria-label="Navigation" tabIndex={-1} className="rise absolute inset-y-0 left-0 w-64 border-r border-line-2 bg-bg shadow-sheet outline-none">
+      <aside ref={panel} role="dialog" aria-modal="true" aria-label="Navigation" tabIndex={-1} className="rise absolute inset-y-0 left-0 w-64 border-r border-line-2 bg-bg shadow-sheet outline-none" onClick={(e) => (e.target as Element).closest("[data-goes]") && onClose()}>
         {children}
       </aside>
     </div>

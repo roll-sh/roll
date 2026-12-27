@@ -164,7 +164,7 @@ pub struct TemporaryRow {
     pub lifetime: MachineLifetime,
     /// When it was last used (a command sent to it, or the lifetime set), unix ms.
     pub used_at: i64,
-    /// The `ends()` its owner was told about an hour before.
+    /// The `ends()` its owner was told about ahead.
     pub warned: Option<i64>,
     /// Why it's past its time and still here.
     pub waiting: Option<String>,
@@ -368,7 +368,7 @@ pub fn temporary_machines(db: &code_sql::Db, owner_id: &str) -> code_sql::Result
 pub enum Claim {
     /// Nothing to do (kept, used again, gone, or already done).
     Nothing,
-    /// Tell its owner it goes in an hour (once per end).
+    /// Tell its owner it goes soon (once per end).
     Warn(MachineRow),
     /// It waits for `why`: tell its owner (once per reason).
     Wait(MachineRow),
@@ -376,11 +376,12 @@ pub enum Claim {
     Expire(MachineRow),
 }
 
-/// Claim the next step of a temporary machine's expiry: `blocked` says why it can't go now
+/// Claim the next step of a temporary machine's expiry: `warn_ms` says how long ahead its owner is
+/// told (`None`: never), and `blocked` says why it can't go now
 /// (read inside the write, on the record as it is). A warning is claimed once per end, a wait
 /// once per reason, an expiry once, and a claimed expiry is handed out again until the machine is
 /// gone, so a crash between the claim and the act repeats the act.
-pub fn claim_expiry(db: &code_sql::Db, id: &str, now: i64, warn_ms: i64, blocked: &dyn Fn(&Conn<'_>, &MachineRow) -> code_sql::Result<Option<String>>) -> code_sql::Result<Claim> {
+pub fn claim_expiry(db: &code_sql::Db, id: &str, now: i64, warn_ms: &dyn Fn(agent_proto::MachineLifetime) -> Option<i64>, blocked: &dyn Fn(&Conn<'_>, &MachineRow) -> code_sql::Result<Option<String>>) -> code_sql::Result<Claim> {
     db.write(|c| {
         let Some(m) = machine_on(c, id)?.filter(|m| !m.revoked) else { return Ok(Claim::Nothing) };
         let Some(t) = m.temporary.clone() else { return Ok(Claim::Nothing) };
@@ -389,7 +390,7 @@ pub fn claim_expiry(db: &code_sql::Db, id: &str, now: i64, warn_ms: i64, blocked
         }
         let ends = t.ends();
         if now < ends {
-            if now >= ends - warn_ms && t.warned != Some(ends) {
+            if warn_ms(t.lifetime).is_some_and(|ahead| now >= ends - ahead) && t.warned != Some(ends) {
                 c.execute("UPDATE agent_machines SET expiry_warned = ? WHERE id = ?", params![ends, id])?;
                 return Ok(Claim::Warn(m));
             }

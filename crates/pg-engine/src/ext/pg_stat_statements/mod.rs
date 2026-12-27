@@ -130,7 +130,8 @@ pub fn store(s: &SessionState, st: &Stmt, id: i64, j: &jumble::Jumble, level: u3
 /// are a function's parameters and variables.
 pub fn jumble_vars(s: &SessionState, node: &pg_query::NodeEnum, vars: &[(String, i32)]) -> (i64, jumble::Jumble) {
     let cat = s.db.catalog();
-    let path = s.search_path();
+    // (Only a query's text is normalized by it.)
+    let path = crate::catalog::names::SearchPath::engine(s.shared_search_path());
     let columns = |schema: Option<&str>, name: &str| -> Option<Vec<(String, String)>> {
         match cat.lookup(schema, name, &path).ok()?? {
             crate::catalog::Relation::Table(t) => {
@@ -142,7 +143,7 @@ pub fn jumble_vars(s: &SessionState, node: &pg_query::NodeEnum, vars: &[(String,
     // CALL's procedure: the user procedure of that name and number of parameters, when one.
     let procs = |schema: Option<&str>, name: &str, n: usize| -> Option<Vec<String>> {
         let ns = match schema {
-            Some(sc) => Some(cat.schema_by_name(sc)?.oid),
+            Some(sc) => Some(cat.schema_unchecked(sc)?.oid),
             None => None,
         };
         let mut found = cat.functions_named(name).filter(|f| {

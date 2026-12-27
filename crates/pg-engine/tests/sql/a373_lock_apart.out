@@ -1,0 +1,107 @@
+> CREATE TABLE t (id int PRIMARY KEY, v int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)
+-- INSERT 0 3
+
+> CREATE TABLE f (k int, id int)
+-- CREATE TABLE
+
+> INSERT INTO f VALUES (1, 1), (2, 2), (3, 3), (2, 9), (3, 4)
+-- INSERT 0 5
+
+> CREATE VIEW vg AS SELECT k, max(id) id FROM f GROUP BY k
+-- CREATE VIEW
+
+> SELECT id FROM t WHERE id IN (SELECT generate_series(1, 2) FROM vg q, f WHERE q.id >= t.id) ORDER BY 1 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> SELECT id FROM t WHERE id IN (SELECT generate_series(1, 2) FROM vg q, f) ORDER BY 1 FOR UPDATE SKIP LOCKED
+id:int4
+1
+2
+-- SELECT 2
+
+> SELECT id FROM t WHERE id IN (SELECT generate_series(q.k, q.k + 1) FROM (SELECT DISTINCT k FROM f) q JOIN f ON f.k = q.k WHERE q.k < t.id) ORDER BY 1 FOR UPDATE OF t
+id:int4
+2
+3
+-- SELECT 2
+
+> SELECT id FROM t WHERE id IN (SELECT generate_series(1, 2) FROM vg q, (SELECT id FROM f WHERE id < 3 FOR UPDATE) z) ORDER BY 1 FOR UPDATE
+id:int4
+1
+2
+-- SELECT 2
+
+> SELECT t.id, g FROM t, (SELECT generate_series(1, 2) g FROM vg q, (SELECT id FROM f WHERE id < 3 FOR UPDATE) z OFFSET 0) s WHERE s.g = t.id ORDER BY 1, 2 FOR UPDATE OF t
+id:int4 | g:int4
+1 | 1
+1 | 1
+1 | 1
+1 | 1
+1 | 1
+1 | 1
+2 | 2
+2 | 2
+2 | 2
+2 | 2
+2 | 2
+2 | 2
+-- SELECT 12
+
+> EXPLAIN (COSTS OFF) SELECT id FROM t WHERE id IN (SELECT generate_series(1, 2) FROM vg q, f WHERE q.id >= t.id) FOR UPDATE
+QUERY PLAN:text
+LockRows
+  ->  Nested Loop Semi Join
+        ->  Seq Scan on t
+        ->  Subquery Scan on "ANY_subquery"
+              Filter: (t.id = "ANY_subquery".generate_series)
+              ->  ProjectSet
+                    ->  Nested Loop
+                          ->  Seq Scan on f
+                          ->  Materialize
+                                ->  Subquery Scan on q
+                                      ->  HashAggregate
+                                            Group Key: f_1.k
+                                            Filter: (max(f_1.id) >= t.id)
+                                            ->  Seq Scan on f f_1
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM t, (SELECT q.id i FROM vg q, f OFFSET 0) s WHERE s.i = t.id FOR UPDATE OF t
+QUERY PLAN:text
+LockRows
+  ->  Hash Join
+        Hash Cond: (s.i = t.id)
+        ->  Subquery Scan on s
+              ->  Nested Loop
+                    ->  Seq Scan on f
+                    ->  Materialize
+                          ->  Subquery Scan on q
+                                ->  HashAggregate
+                                      Group Key: f_1.k
+                                      ->  Seq Scan on f f_1
+        ->  Hash
+              ->  Seq Scan on t
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM t, (SELECT q.id i FROM (SELECT id FROM f OFFSET 0) q, f OFFSET 0) s WHERE s.i = t.id FOR UPDATE
+QUERY PLAN:text
+LockRows
+  ->  Hash Join
+        Hash Cond: (s.i = t.id)
+        ->  Subquery Scan on s
+              ->  LockRows
+                    ->  Nested Loop
+                          ->  Subquery Scan on q
+                                ->  LockRows
+                                      ->  Seq Scan on f f_1
+                          ->  Materialize
+                                ->  Seq Scan on f
+        ->  Hash
+              ->  Seq Scan on t
+-- EXPLAIN
+

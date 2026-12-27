@@ -218,6 +218,16 @@ impl Binder<'_, '_> {
         cascaded: bool,
         shallow: bool,
     ) -> Result<std::result::Result<ViewBase, NotUpdatable>> {
+        self.as_bound(|b| b.view_update_layer_in(v, cols, cascaded, shallow))
+    }
+
+    fn view_update_layer_in(
+        &mut self,
+        v: &Arc<ViewDef>,
+        cols: bool,
+        cascaded: bool,
+        shallow: bool,
+    ) -> Result<std::result::Result<ViewBase, NotUpdatable>> {
         let fail = |why: &'static str| Ok(Err((v.name.clone(), why)));
         let Some(NodeEnum::SelectStmt(s)) = ast::parse_stmt(&v.query)?.node else {
             return fail(SINGLE);
@@ -264,7 +274,7 @@ impl Binder<'_, '_> {
         let cascade_down = cascaded || v.check_option.as_deref() == Some("cascaded");
         // The base relation: a table, or another automatically updatable view.
         let (base, inner_view, rel) =
-            match self.cat.find(schema, &rv.relname, &self.ctx.search_path) {
+            match self.cat.find(schema, &rv.relname, self.names_path())? {
                 Some(Relation::Table(t)) => {
                     let rel = table_rel(&t, &alias, None);
                     (t, None, rel)
@@ -584,6 +594,7 @@ pub(crate) fn with_view_defaults(s: &pb::InsertStmt, v: &ViewDef, defaults: &[Op
             .cloned()
             .flatten()
             .and_then(|d| ast::parse_expr(&d).ok())
+            .map(ast::bound_expr)
     };
     let missing: Vec<usize> = (0..v.columns.len())
         .filter(|k| !given.contains(k) && default(*k).is_some())

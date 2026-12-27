@@ -1,9 +1,10 @@
 import { Pencil, Plus } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 import { Markdown } from "./markdown";
+import { LabelName, labelLook } from "./label-marks";
 
 /** A failed save says why and keeps what was typed (it never closes the editor). */
-async function attempt(save: () => Promise<unknown>, setBusy: (b: boolean) => void, setError: (e: string | null) => void): Promise<boolean> {
+export async function attempt(save: () => Promise<unknown>, setBusy: (b: boolean) => void, setError: (e: string | null) => void): Promise<boolean> {
   setBusy(true);
   setError(null);
   try {
@@ -165,71 +166,6 @@ export function EditableBody({
   );
 }
 
-/**
- * Closing an issue the way it ended (GitHub's close reasons): completed (`done`), not planned
- * (`closed`), or a duplicate of another (`duplicate_of`, which closes it). A finished one reopens.
- */
-export function IssueClose({
-  open,
-  onState,
-  onDuplicate,
-}: {
-  open: boolean;
-  onState: (state: "open" | "done" | "closed") => Promise<unknown>;
-  onDuplicate: (number: number) => Promise<unknown>;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [dup, setDup] = useState<string | null>(null);
-  const run = (fn: () => Promise<unknown>) => void attempt(fn, setBusy, setError);
-  const note = error && <span className="text-[12px] text-danger">{error}</span>;
-  if (!open)
-    return (
-      <span className="inline-flex items-center gap-2">
-        <button type="button" disabled={busy} className={btn} onClick={() => run(() => onState("open"))}>
-          {busy ? "…" : "Reopen"}
-        </button>
-        {note}
-      </span>
-    );
-  if (dup !== null) {
-    const n = Number(dup.replace(/^#/, ""));
-    const ok = Number.isSafeInteger(n) && n > 0;
-    return (
-      <form
-        className="inline-flex flex-wrap items-center gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (ok) run(async () => (await onDuplicate(n), setDup(null)));
-        }}
-      >
-        <input autoFocus value={dup} onChange={(e) => setDup(e.target.value)} placeholder="#12" aria-label="Duplicate of issue number" inputMode="numeric" className="h-7 w-20 rounded-md border border-line-2 bg-bg px-2 font-mono text-[12.5px] outline-none focus:border-accent/60" />
-        <button type="submit" disabled={busy || !ok} className={btn}>
-          {busy ? "…" : "Close as duplicate"}
-        </button>
-        <button type="button" onClick={() => setDup(null)} className={btn}>
-          Cancel
-        </button>
-        {note}
-      </form>
-    );
-  }
-  return (
-    <span className="inline-flex flex-wrap items-center gap-2">
-      <button type="button" disabled={busy} className={btn} onClick={() => run(() => onState("done"))}>
-        {busy ? "…" : "Close as completed"}
-      </button>
-      <button type="button" disabled={busy} className={btn} onClick={() => run(() => onState("closed"))}>
-        Not planned
-      </button>
-      <button type="button" disabled={busy} className={btn} onClick={() => setDup("")}>
-        Duplicate…
-      </button>
-      {note}
-    </span>
-  );
-}
-
 /** Labels as a person types them: commas or spaces between, each at most 50 characters, 20 at most (the server's bounds). */
 export function parseLabels(text: string): string[] {
   return [...new Set(text.split(/[,\s]+/).map((l) => l.trim()).filter(Boolean))].slice(0, 20).map((l) => l.slice(0, 50));
@@ -254,8 +190,8 @@ export function LabelsField({ labels, canEdit, onSave, inline = false }: { label
       <span className="flex flex-wrap items-center gap-1.5">
         {labels.length ? (
           labels.map((l) => (
-            <span key={l} className="rounded-full border border-line px-2 py-px text-[12px] text-muted">
-              {l}
+            <span key={l} className={labelLook}>
+              <LabelName name={l} />
             </span>
           ))
         ) : (
@@ -295,33 +231,5 @@ export function LabelsField({ labels, canEdit, onSave, inline = false }: { label
         {error && <span className="text-[12px] text-danger">{error}</span>}
       </div>
     </form>
-  );
-}
-
-const PRIORITY_CLASS = ["text-danger", "text-fg", "text-muted", "text-subtle"];
-
-/** An issue's priority (P0 first), a picker for its writers. */
-export function PriorityField({ priority, canEdit, onSave }: { priority: number; canEdit: boolean; onSave: (priority: number) => Promise<unknown> }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const shown = <span className={`font-mono text-[12.5px] ${PRIORITY_CLASS[priority] ?? "text-muted"}`}>P{priority}</span>;
-  if (!canEdit) return shown;
-  return (
-    <span className="flex flex-wrap items-center gap-2">
-      <select
-        aria-label="Priority"
-        value={priority}
-        disabled={busy}
-        onChange={(e) => void attempt(() => onSave(Number(e.target.value)), setBusy, setError)}
-        className={`h-7 rounded-md border border-line-2 bg-panel px-1.5 font-mono text-[12.5px] outline-none focus:border-accent/60 ${PRIORITY_CLASS[priority] ?? "text-muted"}`}
-      >
-        {[0, 1, 2, 3].map((p) => (
-          <option key={p} value={p}>
-            P{p}
-          </option>
-        ))}
-      </select>
-      {error && <span className="text-[12px] text-danger">{error}</span>}
-    </span>
   );
 }

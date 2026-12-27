@@ -1806,8 +1806,8 @@ fn ssi_fetched_am(t: &Table, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<
     ssi_fetched(t, key, bytes, ctx)
 }
 
-/// SSI for a bitmap index scan (btgetbitmap, hashgetbitmap, gingetbitmap): SIRead locks on
-/// the index pages it reads (the whole index where those aren't modelled), and the
+/// SSI for a bitmap index scan (btgetbitmap, hashgetbitmap, gingetbitmap, gistgetbitmap): SIRead
+/// locks on the index pages it reads (the whole index where those aren't modelled), and the
 /// conflicts out to concurrent transactions' entries there.
 fn ssi_bitmap_index(
     t: &Table,
@@ -1844,6 +1844,19 @@ fn ssi_bitmap_index(
                 _ => None,
             }
         }
+        "gist" if !reads_entries(ix) => match point_query(ix, quals, &[], ctx)? {
+            // (Compared with a NULL: gistgetbitmap reads no page, !qual_ok.)
+            Some(q) if q.none => return Ok(()),
+            Some(q) => super::sizing::gist_model_of(&table, ix.oid, ctx)?.and_then(|view| {
+                let (g, _) = view.model.as_ref().as_ref()?;
+                let mut search = crate::catalog::gistsim::Search::new(0);
+                // (Which pages it reads doesn't hang on what a leaf's operator says.)
+                while search.next(g, &mut |k, leaf| q.test(k, leaf, &mut |_, _| true)).is_some() {}
+                ctx.sess.db.ssi.read_area(ctx.txn.borrow().id, ix.oid, q.area());
+                Some(search.read)
+            }),
+            None => None,
+        },
         _ => None,
     };
     let me = ctx.txn.borrow().id;
@@ -11124,6 +11137,38 @@ struct PointQuery {
 }
 
 impl PointQuery {
+    /// The points its conditions can hold for (`Ssi::read_area`): a box with every one of them in it.
+    fn area(&self) -> crate::txn::ssi::Area {
+        // (Twice the operators' EPSILON, so that rounding leaves none out.)
+        const EPS: f64 = 2.0e-6;
+        let mut a = crate::txn::ssi::Area::ALL;
+        for c in &self.conds {
+            // (min and max keep the other bound where one is a NaN.)
+            let mut within = |low: (f64, f64), high: (f64, f64)| {
+                a.low = (a.low.0.max(low.0), a.low.1.max(low.1));
+                a.high = (a.high.0.min(high.0), a.high.1.min(high.1));
+            };
+            let (least, most) = ((f64::NEG_INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::INFINITY));
+            match c {
+                PointCond::Pos("<<", p) => within(least, (p.x, f64::INFINITY)),
+                PointCond::Pos(">>", p) => within((p.x, f64::NEG_INFINITY), most),
+                PointCond::Pos("<<|" | "<^", p) => within(least, (f64::INFINITY, p.y)),
+                PointCond::Pos(_, p) => within((f64::NEG_INFINITY, p.y), most),
+                PointCond::Same(p) => within((p.x - EPS, p.y - EPS), (p.x + EPS, p.y + EPS)),
+                PointCond::InBox(q) => within((q.low.x, q.low.y), (q.high.x, q.high.y)),
+                PointCond::Within(q, _) => within((q.low.x - EPS, q.low.y - EPS), (q.high.x + EPS, q.high.y + EPS)),
+                // (No point at all: a box that is none.)
+                PointCond::Null(true) => {
+                    within(most, least);
+                    continue;
+                }
+                PointCond::Null(false) => {}
+            }
+            a.nulls = false;
+        }
+        a
+    }
+
     /// Whether a `<@ polygon / circle` condition runs its operator on each leaf.
     fn evaluates(&self) -> bool {
         self.conds.iter().any(|c| matches!(c, PointCond::Within(..)))
@@ -11201,6 +11246,11 @@ struct GistKeys {
     /// The index, and whether the scan takes SIRead locks on the pages it reads.
     index: u32,
     ssi: bool,
+    /// An unordered scan that takes them: its index and conditions, for what it registers as it
+    /// begins (`Ssi::read_area`).
+    begin: Option<Box<(Index, Vec<crate::sql::plan::IndexQual>)>>,
+    /// It has registered them.
+    area: bool,
     /// An unordered scan: the table, its index's history version (None: no history), and
     /// the dead entries returned from the leaf page read last (kill_prior_tuple: marked
     /// LP_DEAD once the scan reads another page).
@@ -11216,6 +11266,16 @@ impl GistKeys {
     fn take(&mut self, n: usize, ctx: &ExecCtx) -> Result<Vec<Vec<u8>>> {
         use crate::sql::expr::Expr;
         use crate::types::geo::{Geo, Point};
+        // (A NULL to compare with: gistgettuple reads no page, !qual_ok.)
+        if self.query.none {
+            return Ok(Vec::new());
+        }
+        if let Some(b) = self.begin.take() {
+            let me = ctx.txn.borrow().id;
+            ctx.sess.db.ssi.read_area(me, self.index, self.query.area());
+            self.area = true;
+            ssi_index_read(me, &b.0, &b.1, &[], ctx)?;
+        }
         let n = if self.query.evaluates() { 1 } else { n };
         let mut out = Vec::new();
         let mut err: Option<Error> = None;
@@ -11265,9 +11325,11 @@ impl GistKeys {
             for p in &pages {
                 ctx.txn.borrow_mut().predicate_lock_page(self.index, *p);
             }
-            let me = ctx.txn.borrow().id;
-            let size = self.model.model.as_ref().as_ref().map_or(0, |(g, _)| g.nblocks());
-            ctx.sess.db.ssi.read_pages(me, self.index, &pages, size)?;
+            if !self.area {
+                let me = ctx.txn.borrow().id;
+                let size = self.model.model.as_ref().as_ref().map_or(0, |(g, _)| g.nblocks());
+                ctx.sess.db.ssi.read_pages(me, self.index, &pages, size)?;
+            }
         }
         match err {
             Some(e) => Err(e),
@@ -11363,15 +11425,9 @@ struct BitmapRun {
     above: Option<Vec<bool>>,
 }
 
-/// The rows of a GiST index scan over a point_ops index (in its order), and the scan's
-/// filter without the conditions the index checked exactly. None: not modelled.
-fn gist_point_scan(
-    s: &ScanPlan,
-    ix: &Index,
-    quals: &[crate::sql::plan::IndexQual],
-    b: &IndexBounds,
-    ctx: &ExecCtx,
-) -> Result<Option<(Keys, Option<crate::sql::expr::Expr>)>> {
+/// The conditions and ordering operators of a scan of `ix`, a GiST index of points alone. None: not
+/// such an index, or a condition that isn't point_ops'.
+fn point_query(ix: &Index, quals: &[crate::sql::plan::IndexQual], order: &[crate::sql::plan::SortKey], ctx: &ExecCtx) -> Result<Option<PointQuery>> {
     use crate::sql::expr::Expr;
     use crate::types::DataType;
     use crate::types::geo::{GBox, Geo, Point};
@@ -11424,7 +11480,7 @@ fn gist_point_scan(
     }
     // The ordering operators: point <-> point.
     let mut origins = Vec::new();
-    for k in &b.order {
+    for k in order {
         match &k.expr {
             Expr::Call(def, args, _) if def.name == "<->" && args.len() == 2 => {
                 match geo(&eval(&args[1], &[], ctx)?) {
@@ -11436,7 +11492,20 @@ fn gist_point_scan(
             _ => return Ok(None),
         }
     }
-    let query = PointQuery { conds, origins, none };
+    Ok(Some(PointQuery { conds, origins, none }))
+}
+
+/// The rows of a GiST index scan over a point_ops index (in its order), and the scan's
+/// filter without the conditions the index checked exactly. None: not modelled.
+fn gist_point_scan(
+    s: &ScanPlan,
+    ix: &Index,
+    quals: &[crate::sql::plan::IndexQual],
+    b: &IndexBounds,
+    ctx: &ExecCtx,
+) -> Result<Option<(Keys, Option<crate::sql::expr::Expr>)>> {
+    use crate::sql::expr::Expr;
+    let Some(query) = point_query(ix, quals, &b.order, ctx)? else { return Ok(None) };
     // The filter without the conditions the index applied (exactly, for point_ops).
     let filter = s.filter.as_ref().and_then(|f| {
         let mut parts = Vec::new();
@@ -11460,7 +11529,9 @@ fn gist_point_scan(
     let search = crate::catalog::gistsim::Search::new(query.origins.len());
     let ssi = predicate_locked(&s.table, ctx);
     let kill = if query.origins.is_empty() { super::sizing::gist_log_version(s.table.oid, ix.oid, ctx).map(|v| (s.table.oid, v)) } else { None };
-    let keys = GistKeys { model, search, query, index: ix.oid, ssi, kill, dead: Vec::new() };
+    // (A KNN scan reads as far as it is asked to: known by its pages alone.)
+    let begin = (ssi && query.origins.is_empty() && !reads_entries(ix)).then(|| Box::new((ix.clone(), quals.to_vec())));
+    let keys = GistKeys { model, search, query, index: ix.oid, ssi, begin, area: false, kill, dead: Vec::new() };
     Ok(Some((Keys::Gist(Box::new(keys)), filter)))
 }
 

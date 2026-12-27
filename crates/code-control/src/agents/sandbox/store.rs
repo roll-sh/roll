@@ -143,6 +143,8 @@ pub struct SandboxRow {
     pub disk_max_gb: Option<u32>,
     /// Ports anyone with their address may open.
     pub public_ports: Vec<u16>,
+    /// Minutes with nothing going on after which it goes to sleep; `None`: the server's.
+    pub idle_minutes: Option<u32>,
 }
 
 /// The roll secrets environment a sandbox's env has values of, and which of its variables they
@@ -205,7 +207,7 @@ impl SandboxRow {
 
 const COLS: &str = "id, owner_id, machine_id, name, backend, backend_id, size, cpu, memory_gb, disk_gb, status, desired, sealed, error, \
                     created_at, updated_at, metered_at, deleted_at, last_active_at, secrets_by, secrets_from, secrets_dropped, secrets_unset, \
-                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target, env_scrub, copy_of, disk_max_gb, public_ports";
+                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target, env_scrub, copy_of, disk_max_gb, public_ports, idle_minutes";
 
 pub(crate) fn status_str(s: SandboxStatus) -> &'static str {
     match s {
@@ -262,6 +264,7 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
         copy_of: r.get(33)?,
         disk_max_gb: r.get::<_, Option<i64>>(34)?.and_then(|n| u32::try_from(n).ok()),
         public_ports: r.get::<_, Option<String>>(35)?.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+        idle_minutes: r.get::<_, Option<i64>>(36)?.and_then(|n| u32::try_from(n).ok()),
         account: r.get(27)?,
         project: r.get(28)?,
         plan_limit: r.get::<_, Option<String>>(29)?.and_then(|j| serde_json::from_str(&j).ok()),
@@ -397,6 +400,7 @@ pub struct NewSandbox<'a> {
     pub copy_of: Option<&'a str>,
     /// A bot's turn's own name for it ([`by_nonce`]), never shown.
     pub nonce: Option<&'a str>,
+    pub idle_minutes: Option<u32>,
 }
 
 /// The live sandbox of `owner_id` made with `nonce` (a bot's turn that asked for it before a crash).
@@ -430,7 +434,7 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
             return Ok(Created::TooManyMachines);
         }
         c.execute(
-            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0, ?, NULL, NULL)"),
+            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0, ?, NULL, NULL, ?)"),
             params![
                 n.id,
                 n.owner_id,
@@ -452,7 +456,8 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
                 n.rates.markup.0 as i64,
                 n.size.tier.as_str(),
                 n.project,
-                n.copy_of
+                n.copy_of,
+                n.idle_minutes.map(i64::from)
             ],
         )?;
         if let Some(nonce) = n.nonce {

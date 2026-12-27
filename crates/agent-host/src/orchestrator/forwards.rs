@@ -112,6 +112,8 @@ impl Host {
                     Err(e) => Err(format!("looking at port {port}: {e}")),
                 }
             }
+            TunnelTarget::Runs if !crate::ports::sandbox() => Err("roll runs commands on its sandboxes only".into()),
+            TunnelTarget::Runs => self.runs.port().await.map_err(|e| format!("listening for commands: {e}")),
         }
     }
 }

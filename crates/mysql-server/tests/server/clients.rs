@@ -54,7 +54,8 @@ async fn mysql_async_works_compressed_and_without_tls() {
 }
 
 /// `ROLL_MYSQL_CLIENT` is the path of MySQL 8.4's `mysql` (on the build machines
-/// `~/ref/mysql/bin/mysql`); without it this test has nothing to run.
+/// `~/ref/mysql/bin/mysql`); without it this test has nothing to run. It wants a `libncurses.so.6`, and they have
+/// only `libncursesw.so.6`: put a link of that name to it in a directory in `LD_LIBRARY_PATH`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_mysql_command_line_client_works() {
     let Ok(mysql) = std::env::var("ROLL_MYSQL_CLIENT") else {

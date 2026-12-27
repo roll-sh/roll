@@ -12,7 +12,7 @@ export function SortMenu({ q, href, fallback }: { q: string | undefined; href: (
     <Dropdown
       align="end"
       panelClassName="w-56 !p-1.5"
-      className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-[12.5px] text-muted transition hover:bg-fg/[0.06] hover:text-fg"
+      className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-[12.5px] whitespace-nowrap text-muted transition hover:bg-fg/[0.06] hover:text-fg"
       label={
         <>
           <ArrowDownUp className="size-3.5" strokeWidth={1.5} />

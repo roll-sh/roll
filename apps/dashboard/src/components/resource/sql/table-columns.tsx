@@ -63,7 +63,7 @@ export function TableColumns({ table, definitions, open }: { table: Table; defin
         {/* Without them it would look like a table that has none. */}
         {!detail && (asleep || error) && (
           <p className="pg-why">
-            {asleep ? "Its indexes and links can be read while its compute runs." : error instanceof ApiError && error.code === "busy" ? "The database is busy, so its indexes and links couldn't be read." : "Couldn't read its indexes and links."}{" "}
+            {asleep ? "Its indexes and links can be read once it's awake." : error instanceof ApiError && error.code === "busy" ? "The database is busy, so its indexes and links couldn't be read." : "Couldn't read its indexes and links."}{" "}
             {!asleep && (
               <button className="pg-follow" onClick={() => void again()}>
                 Try again

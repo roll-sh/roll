@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { lasted } from "../trace";
 import "./activity.css";
@@ -7,7 +7,8 @@ import "./activity.css";
 export function Again({ at, read }: { at: number; read: () => Promise<unknown> }) {
   const [asking, ask] = useState(false);
   const text = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
+  // (Its end runs before the ref is cleared; an effect's comes after, with a tick in between.)
+  useLayoutEffect(() => {
     const tell = () => {
       const s = (Date.now() - at) / 1000;
       text.current!.textContent = !at ? "" : s < 60 ? "Just read" : `Read ${lasted(Math.floor(s / 60) * 60)} ago`;

@@ -129,6 +129,7 @@ fn unique_index_ext(ctx: &ExecCtx, t: &Arc<Table>, cands: &[Cand]) -> Option<Vec
         if !(ix.unique || ix.primary)
             || !ix.valid
             || b.predicate.is_some()
+            || b.by_class.is_some()
             || b.constraint.as_ref().is_some_and(|c| c.deferral.0)
         {
             continue;

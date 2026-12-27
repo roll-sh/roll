@@ -63,6 +63,8 @@ DELETE /v1/code/agents/{owner}/machines/{machine}                               
 PATCH /v1/code/agents/{owner}/machines/{machine}                                a person's: naming a machine, its role, colour, tags and lifetime (a lifetime deletes a sandbox)
 GET /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
 PUT /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
+GET /v1/code/agents/{owner}/sandboxes/{id}/files                                raw bytes, not JSON: run_agent_sandbox_command reads files, `roll sandbox cp` brings them
+PUT /v1/code/agents/{owner}/sandboxes/{id}/files                                raw bytes, not JSON: run_agent_sandbox_command clones or writes files, `roll sandbox cp` sends them
 PUT /v1/code/agents/{owner}/sandboxes/{id}/ports/{port}                         a person's: whether anyone with its address may open what runs on a sandbox
 GET /v1/code/agents/{owner}/shares                                              a credential: a share link reads the thread without signing in
 DELETE /v1/code/agents/{owner}/shares/{id}                                      a person's: share links are made by people
