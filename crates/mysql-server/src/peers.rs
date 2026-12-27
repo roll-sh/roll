@@ -108,15 +108,8 @@ pub(crate) struct Counted {
     hold: Option<Box<Hold>>,
 }
 
-/// Again and again, by `until`: only so many wait in a budget's queue, and one more is refused at once.
-async fn by<T>(until: Until, mut ask: impl AsyncFnMut() -> Result<T, Full>) -> Result<T, Full> {
-    loop {
-        match ask().await {
-            Err(_) if Until::now() < until => tokio::time::sleep(Duration::from_millis(50)).await,
-            r => return r,
-        }
-    }
-}
+/// Only so many wait in a budget's queue, and one more is refused at once: it asks again after this long.
+const AGAIN: Duration = Duration::from_millis(50);
 
 impl Counted {
     /// `n` bytes at least, as soon as there is room for them.
@@ -127,8 +120,16 @@ impl Counted {
             return Err(Full::Database);
         }
         if let Some(more) = n.checked_sub(hold.size()).filter(|more| *more > 0) {
-            let more = by(until, async || hold.wait_more(more, until).await).await?;
-            hold.join(more);
+            loop {
+                match hold.wait_more(more, until).await {
+                    Ok(more) => {
+                        hold.join(more);
+                        break;
+                    }
+                    Err(_) if Until::now() < until => tokio::time::sleep(AGAIN).await,
+                    Err(full) => return Err(full),
+                }
+            }
         }
         Ok(())
     }
@@ -140,7 +141,13 @@ impl Counted {
             Budget::of_parts(Share { node: quarter, owner: quarter, database: quarter }, 1)
         });
         let who = Who::new(&self.of.db, &self.of.db);
-        by(until, async || all.wait(&who, n.min(all.share().database), until).await).await.ok()
+        loop {
+            match all.wait(&who, n.min(all.share().database), until).await {
+                Ok(place) => return Some(place),
+                Err(_) if Until::now() < until => tokio::time::sleep(AGAIN).await,
+                Err(_) => return None,
+            }
+        }
     }
 
     /// It is `n` bytes now, or stays what it was if there is no room for so many.
