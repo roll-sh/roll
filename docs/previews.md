@@ -3808,8 +3808,8 @@ rotation"), `unopened` how many no key here opens.
     `branch`, as the rule being edited says, so switching one to `branch` shows them at once),
     and names those that look like people's data and have no mask yet, each with a rule
     (`mask::suggest`). A scoped token sees only the resources its grant lets it read
-    (`Grant::allows`, `read` on `postgres:<ref>` and the rest): column names are the product's
-    metadata. The promise: **a suggested rule never fails the masking**, since a failed mask fails
+    (`Grant::allows`, `read` on `postgres:<ref>` and the rest), and a person's own token only
+    those they read themselves too: column names are the product's metadata. The promise: **a suggested rule never fails the masking**, since a failed mask fails
     the whole preview and "Add all" applies every one.
     - What's read, and what isn't. At most 2,000 columns per resource (`SUGGEST_COLUMNS_MAX`),
       each resource for at most 10 s (`SUGGEST_READ_FOR`). A Postgres parent whose compute

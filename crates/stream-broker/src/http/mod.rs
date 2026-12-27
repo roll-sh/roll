@@ -279,6 +279,12 @@ impl std::ops::Deref for Caller {
     }
 }
 
+/// A key that couldn't be looked up: it may well be good.
+fn ask_again(e: anyhow::Error) -> ApiError {
+    tracing::warn!(error = %format!("{e:#}"), "looking up an API key failed");
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the API key can't be checked right now: try again")
+}
+
 /// The API key in `Authorization` (Basic `user:secret`, or Bearer `user:secret`), verified. None
 /// for the operator.
 fn principal(api: &Api, headers: &Caller) -> ApiResult<Option<Credential>> {
@@ -296,7 +302,7 @@ fn principal(api: &Api, headers: &Caller) -> ApiResult<Option<Credential>> {
         return Err(unauthorized());
     };
     let (user, secret) = pair.split_once(':').ok_or_else(unauthorized)?;
-    let cred = api.b.credential(user).ok_or_else(unauthorized)?;
+    let cred = api.b.credential(user).map_err(ask_again)?.ok_or_else(unauthorized)?;
     if !api.b.plain.verify(&cred, secret) {
         return Err(unauthorized());
     }
@@ -305,9 +311,14 @@ fn principal(api: &Api, headers: &Caller) -> ApiResult<Option<Credential>> {
 
 /// The stream a data-plane request targets, checked against its API key.
 pub fn data_stream(api: &Api, headers: &Caller, key: &str) -> ApiResult<Arc<Stream>> {
+    Ok(data_stream_as(api, headers, key)?.0)
+}
+
+/// [`data_stream`], and the key it was opened with.
+fn data_stream_as(api: &Api, headers: &Caller, key: &str) -> ApiResult<(Arc<Stream>, Option<String>)> {
     let cred = principal(api, headers)?;
     let stream = api.b.find_stream(key).ok_or_else(|| ApiError::not_found(format!("stream {key} not found")))?;
-    match cred {
+    match &cred {
         Some(c) if c.stream_id == stream.id => {}
         Some(_) => return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden", "this API key belongs to another stream")),
         None if api.b.config.http_require_auth && !headers.operator => {
@@ -316,7 +327,7 @@ pub fn data_stream(api: &Api, headers: &Caller, key: &str) -> ApiResult<Arc<Stre
         None => {}
     }
     stream.usage.requests.fetch_add(1, Ordering::Relaxed);
-    Ok(stream)
+    Ok((stream, cred.map(|c| c.username)))
 }
 
 /// A large body, taken in only once the caller's key was checked (`data_stream`): extracted by the
@@ -601,7 +612,7 @@ async fn create_key(State(api): S, Path(key): Path<String>, body: Option<Json<Cr
 
 async fn delete_key(State(api): S, Path((key, username)): Path<(String, String)>) -> ApiResult<StatusCode> {
     let s = stream_of(&api, &key)?;
-    if !api.b.store.delete_credential(&s.id, &username).map_err(KafkaError::internal)? {
+    if !api.b.delete_key(&s, &username)? {
         return Err(ApiError::not_found(format!("key {username} not found")));
     }
     Ok(StatusCode::NO_CONTENT)

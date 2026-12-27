@@ -2378,15 +2378,15 @@ async fn suggest(AxState(e): S, Path(project): Path<String>) -> crate::Result<Js
 
 /// Columns of the project's data that look like people's data and aren't masked yet:
 /// `{suggestions: [{resource, path, rule, why}], unread: [{resource, why}]}`.
-/// A scoped token sees only resources its grant lets it read (the route's own check is
-/// `previews` read on the project): column names are the products' metadata.
-async fn mask_suggestions(AxState(e): S, Path(project): Path<String>, grant: Option<axum::Extension<roll_auth::Grant>>) -> crate::Result<Json<Value>> {
+/// A scoped token sees only resources its grant lets it read, and a person's own token only what
+/// their session reads too (the route's own check is `previews` read on the project): column names
+/// are the products' metadata.
+async fn mask_suggestions(AxState(e): S, Path(project): Path<String>, grant: Option<axum::Extension<roll_auth::Grant>>, session: Option<axum::Extension<roll_auth::SessionGrant>>) -> crate::Result<Json<Value>> {
     use roll_auth::scope::{Action, Outcome, Resource};
     let may_read = |kind: crate::Kind, r#ref: &str| {
-        grant.as_ref().is_none_or(|axum::Extension(g)| {
-            let resource = Resource { product: kind.as_str().into(), id: Some(r#ref.into()), project: Some(project.clone()), ..Default::default() };
-            g.allows(&resource, Action::Read) == Outcome::Allow
-        })
+        let resource = Resource { product: kind.as_str().into(), id: Some(r#ref.into()), project: Some(project.clone()), ..Default::default() };
+        let mut asked = grant.iter().map(|g| &g.0).chain(session.iter().map(|s| &s.0.0));
+        asked.all(|g| g.allows(&resource, Action::Read) == Outcome::Allow)
     };
     e.mask_suggestions(&project, may_read).await.map(Json)
 }

@@ -2483,6 +2483,14 @@ impl roll_workspace::People for People {
         Some(roll_workspace::Person { handle: u.handle, email: Some(u.email).filter(|e| !e.is_empty()), admin: u.admin })
     }
 
+    fn address(&self, user: &str) -> Result<Option<String>, String> {
+        match self.accounts.user(user) {
+            Ok(u) => Ok(Some(u.email).filter(|e| !e.is_empty())),
+            Err(roll_accounts::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn user_by_handle(&self, handle: &str) -> Option<String> {
         self.accounts.user_by_handle(handle).ok().flatten()
     }

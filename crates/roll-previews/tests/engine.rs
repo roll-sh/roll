@@ -2416,6 +2416,28 @@ async fn masked_postgres_is_masked_before_it_serves_and_new_rules_reach_it() {
     assert_eq!(e.engine.store.row(&p.id).unwrap().state, State::Ready);
 }
 
+/// Column names come only from what whoever asks may read: a person's own token within their
+/// session, however much the token itself says.
+#[tokio::test]
+async fn mask_suggestions_name_only_what_a_token_and_its_person_read() {
+    use tower::ServiceExt;
+    let e = env_with_search(json!({ "enabled": true }));
+    let col = |path: &str, ty: &str| roll_previews::mask::Column { path: path.into(), r#type: Some(ty.into()), ..Default::default() };
+    e.pg.columns.lock().insert("prj_db".into(), Ok(vec![col("public.users.email", "text")]));
+    e.search.columns.lock().insert("srch_logs".into(), Ok(vec![col("logs.user.email", "keyword")]));
+    let reads = |product: &str, kind| roll_auth::Grant { id: "g".into(), name: "g".into(), kind, scope: Arc::new(serde_json::from_value(json!([{ "product": product, "resources": "*", "actions": { "read": "allow" } }])).unwrap()), user: Some("usr_a".into()), ask_otherwise: false, consented: false };
+    for (token, session, sees) in [("*", "postgres", vec!["postgres:prj_db"]), ("search", "*", vec!["search:srch_logs"]), ("*", "*", vec!["postgres:prj_db", "search:srch_logs"])] {
+        let mut req = axum::http::Request::get(format!("/v1/previews/projects/{}/mask-suggestions", e.project)).body(axum::body::Body::empty()).unwrap();
+        req.extensions_mut().insert(reads(token, roll_auth::GrantKind::Token));
+        req.extensions_mut().insert(roll_auth::SessionGrant(reads(session, roll_auth::GrantKind::Session)));
+        let resp = roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        let mut seen: Vec<&str> = v["suggestions"].as_array().unwrap_or_else(|| panic!("{v}")).iter().filter_map(|s| s["resource"].as_str()).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, sees, "a token for {token}, a session for {session}");
+    }
+}
+
 /// Masking that's safe by default (Tonic, Neosync): where a parent has rules, a column of it that
 /// looks like people's data and has none is masked with the rule suggested for it, and the preview
 /// says so; `keep` leaves it as it is (and is never sent as a mask).
