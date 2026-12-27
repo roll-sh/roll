@@ -4,6 +4,7 @@
 //! steps, so that a row costs no lock, and gives it back when it is over. An operator that can goes to
 //! disk before a limit is met; one that can't fails its statement.
 
+use super::place::All;
 use super::turns::{self, Turns};
 use crate::api::Killer;
 use crate::kept::{Room, no_memory};
@@ -50,7 +51,12 @@ impl Work {
     /// would fail when it does.
     pub fn new(options: WorkOptions) -> io::Result<Arc<Work>> {
         tempfile::tempfile_in(&options.dir).map_err(|e| io::Error::new(e.kind(), format!("roll mysql's statements need a directory for their temporary files: {}: {e}", options.dir.display())))?;
-        Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0), turns: Turns::default() }))
+        Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0), turns: Turns::of_node() }))
+    }
+
+    /// The node's, of long calls.
+    pub fn turns(&self) -> &Turns {
+        &self.turns
     }
 
     /// What statements hold now: bytes in memory, and on disk.
@@ -76,11 +82,24 @@ pub struct Budget {
     has_disk: AtomicU64,
     /// Little is left for its database: whoever can goes to disk.
     short: AtomicBool,
+    /// The statement's, whose place in the memory this is a part of.
+    killer: Killer,
+    /// The database's: what all of its statements hold, and who waits off the worker threads.
+    database: Option<(All, Arc<Turns>)>,
 }
 
 impl Budget {
     pub fn new(work: Arc<Work>, room: Option<Arc<dyn Room>>) -> Arc<Budget> {
-        Arc::new(Budget { work, room, memory: AtomicUsize::new(0), disk: AtomicU64::new(0), taken: Mutex::default(), has: AtomicUsize::new(0), has_disk: AtomicU64::new(0), short: AtomicBool::new(false) })
+        Budget::with(work, room, Killer::default(), None)
+    }
+
+    /// A part of what the killer's statement may take.
+    pub fn of(engine: &crate::engine::Engine, killer: &Killer) -> Arc<Budget> {
+        Budget::with(engine.work.clone(), engine.room.clone(), killer.clone(), Some((engine.held.clone(), engine.turns.clone())))
+    }
+
+    fn with(work: Arc<Work>, room: Option<Arc<dyn Room>>, killer: Killer, database: Option<(All, Arc<Turns>)>) -> Arc<Budget> {
+        Arc::new(Budget { work, room, memory: AtomicUsize::new(0), disk: AtomicU64::new(0), taken: Mutex::default(), has: AtomicUsize::new(0), has_disk: AtomicU64::new(0), short: AtomicBool::new(false), killer, database })
     }
 
     /// So much more, or nothing and an error.
@@ -117,9 +136,19 @@ impl Budget {
         let mut now = bytes.next_multiple_of(STEP);
         if let Some(room) = &self.room {
             let hold = taken.0.get_or_insert_with(|| room.hold());
-            if hold.grow(now - has).is_err() {
+            let place = self.killer.place();
+            let all = self.database.as_ref().map(|(all, _)| all);
+            if place.grow(hold, now - has, all).is_err() {
                 now = bytes;
-                hold.grow(now - has).map_err(no_memory)?;
+                if let Err(full) = place.grow(hold, now - has, all) {
+                    let waited = !place.can_begin_again() && match &self.database {
+                        Some((_, turns)) => turns::until(turns, &self.work.turns, &self.killer, place.patience() / 3, || place.grow(hold, now - has, all).is_ok())?,
+                        None => false,
+                    };
+                    if !waited {
+                        return Err(no_memory(full));
+                    }
+                }
             }
             self.short.store(hold.is_short(), Relaxed);
         }
@@ -135,7 +164,7 @@ impl Budget {
         let (now, has) = (self.memory.load(Relaxed).next_multiple_of(STEP), self.has.load(Relaxed));
         if now < has {
             if let Some(hold) = &mut taken.0 {
-                hold.shrink_to(now);
+                self.killer.place().give(hold, has - now, self.database.as_ref().map(|(all, _)| all));
                 self.short.store(hold.is_short(), Relaxed);
             }
             self.has.store(now, Relaxed);
@@ -159,7 +188,11 @@ impl Budget {
 
 impl Drop for Budget {
     fn drop(&mut self) {
-        self.work.memory.fetch_sub(self.has.load(Relaxed), Relaxed);
+        let has = self.has.load(Relaxed);
+        self.work.memory.fetch_sub(has, Relaxed);
+        if let Some(hold) = &mut self.taken.lock().unwrap().0 {
+            self.killer.place().give(hold, has, self.database.as_ref().map(|(all, _)| all));
+        }
     }
 }
 
@@ -233,6 +266,7 @@ impl Evaluation {
     /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
     fn give_way(&self) -> Result<()> {
         if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+            self.killer.place().long();
             tokio::task::block_in_place(|| {
                 // For the other thread to begin: without it this one would take the work back.
                 std::thread::sleep(Duration::from_micros(50));

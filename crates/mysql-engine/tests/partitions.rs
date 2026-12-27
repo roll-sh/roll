@@ -134,6 +134,7 @@ async fn a_partitioned_table_answers_as_one_that_is_not() {
             assert!(c.run("ALTER TABLE parted ADD PARTITION PARTITIONS 3; ALTER TABLE parted COALESCE PARTITION 5").await.starts_with("ok 0\nok 0"));
         }
         both(&mut c, "SELECT * FROM @", way).await;
+        assert_eq!(c.run("CHECK TABLE parted").await, format!("p{n}.parted|check|status|OK"));
         assert!(c.run("ALTER TABLE parted REMOVE PARTITIONING").await.starts_with("ok "));
         both(&mut c, "SELECT * FROM @", way).await;
     }
