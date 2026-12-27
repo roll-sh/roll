@@ -760,12 +760,30 @@ fn validate_pipeline(p: &PipelineDef, siblings: &[Arc<AggDef>], parent: Option<&
     }
 }
 
+/// A level's aggregations and pipelines by name.
+struct Level<'a> {
+    aggs: HashMap<&'a str, &'a AggDef>,
+    pipelines: HashMap<&'a str, usize>,
+}
+
+impl<'a> Level<'a> {
+    fn of(aggs: &'a [Arc<AggDef>], pipelines: &'a [Arc<PipelineDef>]) -> Level<'a> {
+        // The first of a name counts.
+        Level {
+            aggs: aggs.iter().rev().map(|a| (a.name.as_str(), &**a)).collect(),
+            pipelines: pipelines.iter().enumerate().rev().map(|(i, p)| (p.name.as_str(), i)).collect(),
+        }
+    }
+}
+
 /// `resolvePipelineAggregatorOrder`: dependency order of a level's pipelines.
 pub fn resolve_order(aggs: &[Arc<AggDef>], pipelines: &[Arc<PipelineDef>]) -> std::result::Result<Vec<Arc<PipelineDef>>, String> {
-    let mut by_name = HashMap::new();
-    for (i, p) in pipelines.iter().enumerate() {
-        by_name.entry(p.name.as_str()).or_insert(i);
+    if pipelines.is_empty() {
+        return Ok(Vec::new());
     }
+    let level = Level::of(aggs, pipelines);
+    // What's below the aggregations that paths go through.
+    let mut below = HashMap::new();
     let mut ordered = Vec::with_capacity(pipelines.len());
     let mut done = vec![false; pipelines.len()];
     // The pipelines waiting for the one they read, each with the paths it has left, and their names.
@@ -787,7 +805,7 @@ pub fn resolve_order(aggs: &[Arc<AggDef>], pipelines: &[Arc<PipelineDef>]) -> st
             let Some((i, paths)) = waiting.last_mut() else { break };
             let p = &pipelines[*i];
             next = match paths.next() {
-                Some(path) => pipeline_read(&path, aggs, &by_name)?,
+                Some(path) => pipeline_read(&path, &level, &mut below)?,
                 None => {
                     done[*i] = true;
                     names.remove(p.name.as_str());
@@ -803,7 +821,7 @@ pub fn resolve_order(aggs: &[Arc<AggDef>], pipelines: &[Arc<PipelineDef>]) -> st
 
 /// Which of a level's pipelines the `buckets_path` `bp` reads (`None`: an aggregation, or the
 /// bucket itself).
-fn pipeline_read(bp: &str, aggs: &[Arc<AggDef>], pipelines: &HashMap<&str, usize>) -> std::result::Result<Option<usize>, String> {
+fn pipeline_read<'a>(bp: &str, level: &Level<'a>, below: &mut HashMap<*const AggDef, Level<'a>>) -> std::result::Result<Option<usize>, String> {
     // A malformed path fails the request's validation ("Invalid path element [.] in path
     // [.]", "Invalid path []"), as `AggregationPath.parse` does here in Elasticsearch.
     let path = AggPath::parse(bp).map_err(|e| e.reason)?;
@@ -811,8 +829,8 @@ fn pipeline_read(bp: &str, aggs: &[Arc<AggDef>], pipelines: &HashMap<&str, usize
     if bp == "_count" || bp == "_key" {
         return Ok(None);
     }
-    let Some(mut agg) = aggs.iter().find(|a| a.name == first.name) else {
-        return match pipelines.get(first.name.as_str()) {
+    let Some(&(mut agg)) = level.aggs.get(first.name.as_str()) else {
+        return match level.pipelines.get(first.name.as_str()) {
             Some(&i) => Ok(Some(i)),
             None => Err(format!("No aggregation found for path [{bp}]")),
         };
@@ -823,11 +841,12 @@ fn pipeline_read(bp: &str, aggs: &[Arc<AggDef>], pipelines: &HashMap<&str, usize
         if last && (el.name.eq_ignore_ascii_case("_key") || el.name == "_count") {
             break;
         }
-        if let Some(sub) = agg.subs.iter().find(|s| s.name == el.name) {
+        let subs = below.entry(std::ptr::from_ref(agg)).or_insert_with(|| Level::of(&agg.subs, &agg.pipelines));
+        if let Some(&sub) = subs.aggs.get(el.name.as_str()) {
             agg = sub;
             continue;
         }
-        if last && agg.pipelines.iter().any(|sp| sp.name == el.name) {
+        if last && subs.pipelines.contains_key(el.name.as_str()) {
             continue;
         }
         return Err(format!("No aggregation [{}] found for path [{bp}]", el.name));
@@ -835,10 +854,23 @@ fn pipeline_read(bp: &str, aggs: &[Arc<AggDef>], pipelines: &HashMap<&str, usize
     Ok(None)
 }
 
+/// Finds results' definitions by name. Results come in their definitions' order, so each is
+/// looked for on from the last one's.
+struct Defs<'a>(&'a [Arc<AggDef>], usize);
+
+impl<'a> Defs<'a> {
+    fn of(&mut self, name: &str) -> Option<&'a AggDef> {
+        let i = (self.1..self.0.len()).chain(0..self.1).find(|&i| *self.0[i].name == *name)?;
+        self.1 = i + 1;
+        Some(&self.0[i])
+    }
+}
+
 /// Applies pipelines to the top level of a final reduce.
 pub fn apply_top(aggs: &mut Aggs, defs: &[Arc<AggDef>], pipelines: &[Arc<PipelineDef>], ctx: &mut ReduceCtx<'_>) -> Result<()> {
+    let mut found = Defs(defs, 0);
     for agg in aggs.list.iter_mut() {
-        if let Some(def) = defs.iter().find(|d| *d.name == *agg.name) {
+        if let Some(def) = found.of(&agg.name) {
             reduce_pipelines(agg, def, ctx)?;
         }
     }
@@ -873,15 +905,17 @@ fn reduce_pipelines_inner(agg: &mut Agg, def: &AggDef, ctx: &mut ReduceCtx<'_>, 
         if let Some(m) = agg.value.multi_mut() {
             for i in 0..m.len() {
                 let bucket_aggs = m.aggs_mut(i);
+                let mut found = Defs(&def.subs, 0);
                 for sub in bucket_aggs.list.iter_mut() {
-                    if let Some(sd) = def.subs.iter().find(|d| *d.name == *sub.name) {
+                    if let Some(sd) = found.of(&sub.name) {
                         reduce_pipelines(sub, sd, ctx)?;
                     }
                 }
             }
         } else if let Some(a) = agg.value.single_aggs_mut() {
+            let mut found = Defs(&def.subs, 0);
             for sub in a.list.iter_mut() {
-                if let Some(sd) = def.subs.iter().find(|d| *d.name == *sub.name) {
+                if let Some(sd) = found.of(&sub.name) {
                     reduce_pipelines(sub, sd, ctx)?;
                 }
             }
