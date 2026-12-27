@@ -2832,9 +2832,12 @@ impl Ddl<'_, '_> {
                     .detail("The exclusion operator must be related to the index operator class for the constraint."));
             }
         }
-        if x.period.is_none() {
-            self.check_exclusion_partkey(t, &parts.columns, &x.ops)?;
-        }
+        let what = match x.period {
+            Some('p') => "PRIMARY KEY",
+            Some(_) => "UNIQUE",
+            None => "EXCLUDE",
+        };
+        self.check_exclusion_partkey(t, &parts.columns, &x.ops, what)?;
         let name = match x.name {
             Some(n) => {
                 if t.constraints.iter().any(|c| c.name == n) {
