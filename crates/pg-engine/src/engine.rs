@@ -3550,6 +3550,9 @@ impl Cluster for Engine {
         // Built-in templates bootstrap fresh storage, but a pending
         // prepared transaction still prevents using one as the source.
         let bootstrap = matches!(t, "template0" | "template1");
+        if let Some(e) = self.twophase.why_shut(src.oid) {
+            return Err(e);
+        }
         if (!bootstrap || self.twophase.in_database(src.oid) != 0)
             && let (n, p) = self.count_other_backends(src.oid)
             && n + p > 0
@@ -3682,12 +3685,8 @@ impl Cluster for Engine {
         self.publish(forget)
     }
 
-    fn rollback_unread(&self, db: u32, gid: &str) -> Result<()> {
-        // (Open, or shut for another one it can't read: this one is rolled back either way.)
-        match self.entry_of(db).and_then(|e| self.open_db(&e)) {
-            Err(e) if self.twophase.undo_discard(gid) => Err(e),
-            _ => Ok(()),
-        }
+    fn open_shut(&self, db: u32) -> Result<()> {
+        self.open_db(&self.entry_of(db)?).map(|_| ())
     }
 
     fn rename_database(&self, oid: u32, to: &str) -> Result<()> {
@@ -3699,6 +3698,9 @@ impl Cluster for Engine {
                 code::DUPLICATE_DATABASE,
                 format!("database \"{to}\" already exists"),
             ));
+        }
+        if let Some(e) = self.twophase.why_shut(entry.oid) {
+            return Err(e);
         }
         if let (n, p) = self.count_other_backends(entry.oid)
             && n + p > 0

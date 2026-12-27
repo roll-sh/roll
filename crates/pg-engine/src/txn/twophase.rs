@@ -101,6 +101,8 @@ pub struct TwoPhase {
     /// max_prepared_transactions.
     max: usize,
     list: Mutex<Vec<Gxact>>,
+    /// Held by a ROLLBACK PREPARED of one that can't be read, over the opening of its database that does it.
+    discards: Mutex<()>,
     /// Called with a database's oid before its first state record is stored (the engine
     /// records which databases to recover at startup).
     on_prepare: Box<dyn Fn(u32) + Send + Sync>,
@@ -108,7 +110,7 @@ pub struct TwoPhase {
 
 impl TwoPhase {
     pub fn new(max: usize, on_prepare: impl Fn(u32) + Send + Sync + 'static) -> TwoPhase {
-        TwoPhase { max, list: Mutex::new(Vec::new()), on_prepare: Box::new(on_prepare) }
+        TwoPhase { max, list: Mutex::new(Vec::new()), discards: Mutex::new(()), on_prepare: Box::new(on_prepare) }
     }
 
     /// A database's own (outside an engine): disabled, as the default setting is.
@@ -269,26 +271,36 @@ impl TwoPhase {
         shut.first().filter(|_| !shut.iter().any(|s| s.discard)).map(|s| s.why.clone())
     }
 
-    /// ROLLBACK PREPARED `gid` of one whose database is shut: that database, whose opening does it. None: it is one like any
-    /// other. For superusers alone: its witness doesn't vouch for the owner its record names.
-    pub fn discard(&self, gid: &str, superuser: bool) -> Result<Option<u32>> {
+    /// ROLLBACK PREPARED `gid` of one whose database is shut: `open` opens that database, which does it. Whether it is gone;
+    /// else it is none, or one like any other. For superusers alone: its witness doesn't vouch for the owner its record names.
+    pub fn discard(&self, gid: &str, superuser: bool, open: impl FnOnce(u32) -> Result<()>) -> Result<bool> {
+        if !self.list.lock().iter().any(|g| g.info.gid == gid && g.shut.is_some()) {
+            return Ok(false);
+        }
+        // (The second of two about the same one looks when the first is through: it finds none.)
+        let _one = self.discards.lock();
         let mut l = self.list.lock();
-        let Some(g) = l.iter_mut().find(|g| g.info.gid == gid) else { return Ok(None) };
-        let Some(s) = g.shut.as_mut() else { return Ok(None) };
+        let Some(g) = l.iter_mut().find(|g| g.info.gid == gid) else { return Ok(false) };
+        let (db, xid) = (g.info.db, g.info.xid);
+        let Some(s) = g.shut.as_mut() else { return Ok(false) };
         if !superuser {
             return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to finish prepared transaction")
                 .detail("It can't be read, nor can its owner be told for certain.")
                 .hint("Must be superuser."));
         }
         s.discard = true;
-        Ok(Some(g.info.db))
-    }
-
-    /// The opening of `gid`'s database didn't get to it: it stays as it was. Whether so.
-    pub fn undo_discard(&self, gid: &str) -> bool {
+        drop(l);
+        let opened = open(db);
         let mut l = self.list.lock();
-        let s = l.iter_mut().find(|g| g.info.gid == gid).and_then(|g| g.shut.as_mut());
-        s.map(|s| s.discard = false).is_some()
+        let Some(g) = l.iter_mut().find(|g| g.info.gid == gid && g.info.xid == xid) else {
+            // (Whether the database is open now, or shut for another one it can't read.)
+            return Ok(true);
+        };
+        // The opening didn't get to it, or could read it: it stays as it is.
+        if let Some(s) = g.shut.as_mut() {
+            s.discard = false;
+        }
+        opened.map(|()| false)
     }
 
     pub(super) fn discarding(&self, gid: &str) -> bool {
@@ -1666,7 +1678,32 @@ mod tests {
         let mut s = connect(&e, 1);
         for (g, left) in [("two", "one"), ("one", "")] {
             assert!(e.connect(3, "d", "postgres", "t").is_err());
-            s.query(&format!("ROLLBACK PREPARED '{g}'")).unwrap();
+            // What needs the database, or it to be nobody's, says why it is shut.
+            for sql in ["ALTER DATABASE d RENAME TO dd", "CREATE DATABASE dd TEMPLATE d"] {
+                let err = s.query(sql).err().unwrap();
+                assert!(err.code == "XX001" && err.message.contains("can't be read") && err.hint.is_some(), "{sql}: {}", err.message);
+            }
+            // An opening that doesn't get to it: nothing is said to be rolled back, and it stays.
+            let tp = s.state.db.twophase();
+            assert!(!tp.discard(g, true, |_| Ok(())).unwrap());
+            assert!(e.connect(3, "d", "postgres", "t").is_err());
+            // Several at once: one did it, for the others there is none.
+            let at = std::sync::Barrier::new(4);
+            let mut said: Vec<&str> = std::thread::scope(|t| {
+                let all: Vec<_> = (10..14)
+                    .map(|pid| {
+                        let (e, at) = (&e, &at);
+                        t.spawn(move || {
+                            let mut s = connect(e, pid);
+                            at.wait();
+                            code_of(&mut s, &format!("ROLLBACK PREPARED '{g}'"))
+                        })
+                    })
+                    .collect();
+                all.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            said.sort();
+            assert_eq!(said, ["", "42704", "42704", "42704"]);
             assert_eq!(get(&mut s, "SELECT gid FROM pg_prepared_xacts"), left);
         }
         let mut d = e.connect(3, "d", "postgres", "t").unwrap();
