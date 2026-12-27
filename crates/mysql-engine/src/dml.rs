@@ -6,7 +6,7 @@
 use crate::walk::deep;
 use crate::bind::ViewCheck;
 use crate::bind::change::{Changing, Given, Insert, Source, Target};
-use crate::catalog::{DefaultValue, IndexKind, RowEvent, Table};
+use crate::catalog::{Column, DefaultValue, IndexKind, RowEvent, Table};
 use crate::error::from_store;
 use crate::api::Killer;
 use crate::exec::work::{Budget, Charge};
@@ -630,11 +630,33 @@ async fn generate(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, row: &mut Row) ->
     let mut expressions = Expressions::new(std::sync::Arc::from([]));
     for (at, e) in &rules.generated {
         let c = &rows.table.columns[*at];
-        let v = expressions.value(cx, e, row).await?;
-        let v = cast::store(&v, &e.ty, &rows.types[*at], &c.name, cx.env)?;
+        let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
+        let v = match expressions.value(cx, e, row).await {
+            Ok(v) => cast::store(&v, &e.ty, &rows.types[*at], &c.name, cx.env),
+            Err(e) => Err(e),
+        };
+        let v = if c.is_part() { of_an_index(v, &rows.table, c, warned, cx.env)? } else { v? };
         row[*at] = not_null(v, c, &rows.types[*at], true, cx.env)?;
     }
     Ok(())
+}
+
+/// What didn't go into a functional index as it is isn't shown: whoever makes one may not read the table.
+fn of_an_index(v: Result<Value>, t: &Table, c: &Column, warned: (usize, u64), env: &mut Env) -> Result<Value> {
+    let said = |row: u64| {
+        let index = t.indexes.iter().find(|i| i.parts.iter().any(|p| p.column == c.id)).map_or("", |i| &i.name);
+        format!("Data truncated for functional index '{index}' at row {}", row.max(1))
+    };
+    match v {
+        Err(e) if matches!(e.code, 1264 | 1265 | 1292 | 1366 | 1406 | 1411 | 1690) => Err(Error::new(3751, said(env.row))),
+        Ok(v) if env.warnings.count > warned.1 => {
+            env.warnings.kept.truncate(warned.0);
+            env.warnings.count = warned.1;
+            env.warn(3751, said(env.row));
+            Ok(v)
+        }
+        v => v,
+    }
 }
 
 /// The generated columns of a row that is about to be written, and then its CHECKs.

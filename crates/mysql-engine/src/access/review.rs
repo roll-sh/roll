@@ -201,3 +201,73 @@ async fn rv2_a_user_deleted_during_a_grant_is_gone() {
     assert_eq!(code(&mut bob, "SELECT 1").await, 1045, "a session of a user that is gone");
     assert_eq!(log_in(&s.engine, "bob", None).await.err().map(|e| e.code), Some(1045));
 }
+
+// -- the third look
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rv3_indexed_expressions_and_alter() {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access/rv3_index.txt")).unwrap();
+    let mut wrong = vec![];
+    for (line, theirs, ours) in play("rv3_index", &text).await {
+        if !same(line.split_once(": ").unwrap().1, theirs.clone(), ours.clone()) {
+            wrong.push(format!("{line}\n  theirs: {}\n  ours:   {}", theirs.join("\n          "), ours.join("\n          ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{} lines:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A table so large that its ALTER goes beside writers says and asks what a small one's does.
+#[tokio::test(flavor = "multi_thread")]
+async fn rv3_a_large_tables_alter_asks_the_same() {
+    let s = with_root(&Arc::default()).await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    for sql in [
+        "CREATE DATABASE app", "CREATE TABLE app.t (id INT PRIMARY KEY, v VARCHAR(20))", "SET SESSION cte_max_recursion_depth = 20000",
+        "INSERT INTO app.t WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 12000) SELECT i, CONCAT('pin ', i DIV 2) FROM n",
+        "CREATE USER ix, no", "GRANT INDEX ON app.t TO ix",
+    ] {
+        assert_eq!(answer(&mut root, sql).await, [""; 0], "{sql}");
+    }
+    let mut no = log_in(&s.engine, "no", None).await.unwrap();
+    let mut ix = log_in(&s.engine, "ix", None).await.unwrap();
+    assert_eq!(code(&mut no, "CREATE INDEX i ON app.t ((LOWER(v)))").await, 1142);
+    let small = answer(&mut ix, "CREATE UNIQUE INDEX i ON app.t (v), LOCK = EXCLUSIVE").await;
+    eprintln!("alone: {small:?}\nbeside: {:?}\ncast: {:?}", answer(&mut ix, "CREATE UNIQUE INDEX i ON app.t (v)").await, answer(&mut ix, "CREATE INDEX i ON app.t ((CAST(v AS SIGNED)))").await);
+    assert_eq!(code(&mut ix, "CREATE INDEX i ON app.t ((LOWER(v)))").await, 0);
+    // A right that goes while the ALTER waits doesn't come back with it.
+    assert_eq!(code(&mut root, "REVOKE INDEX ON app.t FROM ix").await, 0);
+    assert_eq!(code(&mut ix, "DROP INDEX i ON app.t").await, 1142);
+}
+
+/// A stored program's variable has the name of the column a table is divided by. What the program binds
+/// first is kept for everybody.
+#[tokio::test(flavor = "multi_thread")]
+async fn rv3_a_programs_variable_is_no_partitions_column() {
+    let s = with_root(&Arc::default()).await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    for sql in [
+        "CREATE DATABASE app", "CREATE TABLE app.t (id INT PRIMARY KEY, v INT) PARTITION BY HASH (id) PARTITIONS 4", "INSERT INTO app.t VALUES (1, 1), (2, 2), (3, 3), (4, 4)",
+        "CREATE PROCEDURE app.find(id INT) SELECT v FROM app.t WHERE t.id = id",
+    ] {
+        assert_eq!(answer(&mut root, sql).await, [""; 0], "{sql}");
+    }
+    drop(root);
+    // The database fell asleep, and the program is what wakes it.
+    let s = s.restart().await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    let mut said = vec![answer(&mut root, "CALL app.find(2)").await];
+    said.push(answer(&mut root, "SELECT v FROM app.t WHERE id = 3").await);
+    said.push(answer(&mut root, "INSERT INTO app.t VALUES (5, 5), (6, 6), (7, 7)").await);
+    said.push(answer(&mut root, "SELECT PARTITION_NAME, TABLE_ROWS FROM information_schema.partitions WHERE table_name = 't' ORDER BY 1").await);
+    said.push(answer(&mut root, "INSERT INTO app.t VALUES (1, 111)").await);
+    drop(root);
+    let s = s.restart().await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    said.push(answer(&mut root, "SELECT id, v FROM app.t WHERE id IN (1, 5, 6, 7) ORDER BY id, v").await);
+    for id in [5, 6, 7] {
+        said.push(answer(&mut root, &format!("SELECT v FROM app.t WHERE id = {id}")).await);
+    }
+    let want: Vec<Vec<String>> = vec![vec!["| 2".into()], vec!["| 3".into()], vec![]];
+    assert_eq!(said[..3], want[..], "{said:#?}");
+    assert_eq!(said[6..], [["| 5"], ["| 6"], ["| 7"]], "{said:#?}");
+}

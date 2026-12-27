@@ -113,8 +113,9 @@ def main():
     assert all_of(other, "SELECT id FROM users") == [(1,)]
 
     # Rows one by one, and something else asked before the last.
-    many = c.execute("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 20000) SELECT i, 'a longer row' FROM s")
-    assert many.fetchone() == (1, "a longer row") and all_of(c, "SELECT 1") == [(1,)]
+    # (20 MB: more than is on its way at once.)
+    many = c.execute("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 20000) SELECT i, zeroblob(750) FROM s")
+    assert many.fetchone() == (1, bytes(750)) and all_of(c, "SELECT 1") == [(1,)]
     assert len(many.fetchall()) == 19999
 
     # Many at once. (Threads of one process don't help libsql: it keeps Python's lock while it waits for an answer.)
