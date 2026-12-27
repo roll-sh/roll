@@ -158,8 +158,7 @@ impl super::Binder<'_, '_> {
             if let crate::catalog::ConstraintKind::Check { expr, .. } = &c.kind
                 && c.validated
             {
-                let n = super::ast::parse_expr(expr)?;
-                match self.as_bound(|b| b.bind_over_table(t, &n, super::Clause::Check)) {
+                match super::ast::parse_expr(expr).and_then(|n| self.as_bound(|b| b.bind_over_table(t, &n, super::Clause::Check))) {
                     Ok(e) => out.push(e),
                     Err(e) => {
                         self.perms = saved;

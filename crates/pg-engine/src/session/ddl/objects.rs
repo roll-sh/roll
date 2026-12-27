@@ -1584,12 +1584,18 @@ impl Ddl<'_, '_> {
                                 Some(d) => {
                                     // Checked as the column's type takes it.
                                     let ty = nv.columns[i].1.clone();
+                                    // (ATExecColumnDefault: cooked without the query text, errors have no position; a bare NULL isn't kept.)
                                     let mut b = self.binder();
-                                    // (Cooked without the statement's text: errors carry no position.)
-                                    let e = b.bind_scalar(d, crate::sql::binder::Clause::Default);
-                                    let e = e.map_err(|e| super::table::default_error(e).without_position())?;
-                                    b.coerce_default(e, &ty, nv.domains.get(i).copied().flatten(), &cmd.name).map_err(Error::without_position)?;
-                                    Some(self.qualified_view_default(ast::deparse_expr(d)?, &ty, &cmd.name)?)
+                                    // (Analysed only: no call in it runs, evaluate_function is the planner's.)
+                                    b.unplanned = true;
+                                    b.bind_scalar(d, crate::sql::binder::Clause::Default)
+                                        .and_then(|e| b.coerce_default(e, &ty, nv.domains.get(i).copied().flatten(), &cmd.name))
+                                        .map_err(|e| super::table::default_error(e).without_position())?;
+                                    let none = nv.domains.get(i).copied().flatten().is_none() && self.is_null_default(d, &ty);
+                                    match none {
+                                        true => None,
+                                        false => Some(self.qualified_view_default(ast::deparse_expr(d)?, &ty, &cmd.name)?),
+                                    }
                                 }
                                 None => None,
                             };
@@ -3344,7 +3350,7 @@ impl Ddl<'_, '_> {
                     let e = c.raw_expr.as_deref().unwrap();
                     let x = b.bind_scalar(e, Clause::Default)?;
                     b.coerce_default(x, &base, base_domain, &name)?;
-                    d.default = Some(ast::deparse_expr(e)?);
+                    d.default = self.domain_default(e, &base, d.parent.is_some())?;
                 }
                 C::ConstrCheck => {
                     if c.is_no_inherit {

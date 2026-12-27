@@ -201,7 +201,7 @@ impl Ddl<'_, '_> {
                     // (Cooked without the statement's text: errors carry no position.)
                     let x = b.bind_scalar(e, Clause::Default).map_err(|e| super::table::default_error(e).without_position())?;
                     b.coerce_default(x, &d.base, d.parent.or(d.base_domain), &d.name).map_err(Error::without_position)?;
-                    nd.default = Some(ast::deparse_expr(e)?);
+                    nd.default = self.domain_default(e, &d.base, d.parent.is_some())?;
                 }
                 None => nd.default = None,
             },

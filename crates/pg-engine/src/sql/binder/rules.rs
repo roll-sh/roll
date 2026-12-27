@@ -442,9 +442,9 @@ fn command(n: &Node) -> char {
 /// Remove a DML statement's RETURNING (the triggering statement doesn't ask for one).
 fn strip_returning(n: &mut Node) {
     match n.node.as_mut() {
-        Some(NodeEnum::InsertStmt(s)) => s.returning_clause = None,
-        Some(NodeEnum::UpdateStmt(s)) => s.returning_clause = None,
-        Some(NodeEnum::DeleteStmt(s)) => s.returning_clause = None,
+        Some(NodeEnum::InsertStmt(s)) => ast::drop_returning(&mut s.returning_clause),
+        Some(NodeEnum::UpdateStmt(s)) => ast::drop_returning(&mut s.returning_clause),
+        Some(NodeEnum::DeleteStmt(s)) => ast::drop_returning(&mut s.returning_clause),
         _ => {}
     }
 }
@@ -1265,9 +1265,19 @@ impl Binder<'_, '_> {
             *list = out;
         };
         // What a view's column takes by default (build_column_default at the view).
+        let view_cat = self.cat.clone();
         let default = |name: &str| -> Result<Option<Node>> {
-            let k = v.columns.iter().position(|c| c.0 == name);
-            Ok(k.and_then(|k| v.defaults.get(k)?.as_deref()).map(ast::parse_expr).transpose()?.map(ast::bound_expr))
+            use super::views::ViewDefault;
+            let Some(k) = v.columns.iter().position(|c| c.0 == name) else { return Ok(None) };
+            Ok(match super::views::view_default(&view_cat, &v, k) {
+                Some(ViewDefault::Sql(d)) => Some(ast::bound_expr(ast::parse_expr(d)?)),
+                Some(ViewDefault::Text(d)) => {
+                    let oid = crate::catalog::system::type_oid(&view_cat, &v.columns[k].1);
+                    let ty = crate::catalog::identify::qualified_type(&view_cat, oid).unwrap_or_else(|| v.columns[k].1.display());
+                    Some(ast::bound_expr(ast::parse_expr(&format!("{}::{ty}", crate::sql::func::string::quote_literal_str(d)))?))
+                }
+                None => None,
+            })
         };
         let is_default = |n: &Node| matches!(inner(n), Some(NodeEnum::SetToDefault(_)));
         // A SET list: its columns those under the view's, their values too. Whether each has one.
@@ -1322,7 +1332,8 @@ impl Binder<'_, '_> {
         }
         match node.node.as_mut() {
             Some(NodeEnum::InsertStmt(s)) => {
-                let names: Vec<String> = if s.cols.is_empty() {
+                // (Each column with the element or field of it that is given.)
+                let mut names: Vec<(String, Vec<Node>)> = if s.cols.is_empty() {
                     let width = match s.select_stmt.as_deref().and_then(inner) {
                         Some(NodeEnum::SelectStmt(sel)) => match sel.values_lists.first().and_then(inner) {
                             Some(NodeEnum::List(l)) => l.items.len(),
@@ -1331,21 +1342,20 @@ impl Binder<'_, '_> {
                         },
                         _ => 0,
                     };
-                    v.columns.iter().take(width).map(|c| c.0.clone()).collect()
+                    v.columns.iter().take(width).map(|c| (c.0.clone(), Vec::new())).collect()
                 } else {
                     s.cols
                         .iter()
                         .filter_map(|c| match inner(c) {
-                            Some(NodeEnum::ResTarget(rt)) => Some(rt.name.clone()),
+                            Some(NodeEnum::ResTarget(rt)) => Some((rt.name.clone(), rt.indirection.clone())),
                             _ => None,
                         })
                         .collect()
                 };
                 // (A row takes the view's defaults, for DEFAULT and for the columns not given.)
-                let mut names = names;
                 let mut missing = Vec::new();
                 for (c, _) in &v.columns {
-                    if !names.contains(c)
+                    if !names.iter().any(|n| n.0 == *c)
                         && let Some(d) = default(c)?
                     {
                         missing.push((c.clone(), d));
@@ -1355,8 +1365,9 @@ impl Binder<'_, '_> {
                     Some(NodeEnum::SelectStmt(sel)) if !sel.values_lists.is_empty() => {
                         for row in &mut sel.values_lists {
                             let Some(NodeEnum::List(l)) = row.node.as_mut() else { continue };
-                            for (item, name) in l.items.iter_mut().zip(&names) {
+                            for (item, (name, path)) in l.items.iter_mut().zip(&names) {
                                 if is_default(item)
+                                    && path.is_empty()
                                     && let Some(d) = default(name)?
                                 {
                                     *item = d;
@@ -1379,14 +1390,21 @@ impl Binder<'_, '_> {
                     }
                     _ => {}
                 }
-                names.extend(missing.into_iter().map(|m| m.0));
-                let mut cols = Vec::new();
-                for name in &names {
+                names.extend(missing.into_iter().map(|m| (m.0, Vec::new())));
+                let mut cols: Vec<Node> = Vec::new();
+                let mut taken: Vec<(String, &str, bool)> = Vec::new();
+                for (name, path) in &names {
                     let Some(u) = under(name) else {
                         return Ok(None);
                     };
+                    // (The view shows it twice: rewriteTargetListIU at the relation under it.)
+                    if taken.iter().any(|t| t.0 == u && t.1 != name && !(t.2 && !path.is_empty())) {
+                        return Err(super::dml::assigned_twice(&u));
+                    }
+                    taken.push((u.clone(), name, !path.is_empty()));
                     cols.push(ast::mk(NodeEnum::ResTarget(Box::new(pb::ResTarget {
                         name: u,
+                        indirection: path.clone(),
                         location: -1,
                         ..Default::default()
                     }))));
@@ -2275,7 +2293,8 @@ impl Binder<'_, '_> {
             // Bind it over OLD / NEW.
             let saved_src = self.rule_src.replace(dummy.clone());
             let saved_reach = self.leave_statement();
-            let saved_v = std::mem::replace(&mut self.rule_validate, true);
+            // (Analysed, never planned: no call in it runs.)
+            let saved_v = (std::mem::replace(&mut self.rule_validate, true), std::mem::replace(&mut self.unplanned, true));
             let mut lvl = Level::new();
             lvl.barrier = true;
             self.levels.push(lvl);
@@ -2287,7 +2306,7 @@ impl Binder<'_, '_> {
                 _ => Err(crate::error::unsupported("this rule action")),
             };
             self.levels.pop();
-            self.rule_validate = saved_v;
+            (self.rule_validate, self.unplanned) = saved_v;
             self.back_in_statement(saved_reach);
             self.rule_src = saved_src;
             let (_, cols) = r?;

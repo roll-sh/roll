@@ -1,0 +1,844 @@
+> CREATE SCHEMA n8
+-- CREATE SCHEMA
+
+> SET search_path = n8
+-- SET
+
+> CREATE FUNCTION im(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RAISE NOTICE ''im %'', $1; RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION st(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RAISE NOTICE ''st %'', $1; RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vo(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RAISE NOTICE ''vo %'', $1; RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION bad(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 / 0'
+-- CREATE FUNCTION
+
+> CREATE TABLE t (id int, a int DEFAULT 1, b int DEFAULT 2, c int DEFAULT 3)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT id, a, b, c FROM t
+-- CREATE VIEW
+
+> CREATE VIEW w AS SELECT id, a, b, c FROM v
+-- CREATE VIEW
+
+> CREATE VIEW x AS SELECT c, b, a, id FROM w
+-- CREATE VIEW
+
+> ALTER VIEW v ALTER a SET DEFAULT im(10)
+-- ALTER VIEW
+
+> ALTER VIEW w ALTER a SET DEFAULT st(20)
+-- ALTER VIEW
+
+> ALTER VIEW v ALTER b SET DEFAULT vo(30)
+-- ALTER VIEW
+
+> ALTER VIEW w ALTER c SET DEFAULT bad(1)
+-- ALTER VIEW
+
+> ALTER VIEW x ALTER c SET DEFAULT im(50)
+-- ALTER VIEW
+
+> INSERT INTO v VALUES (1, 5, 6, 7)
+-- INSERT 0 1
+
+> INSERT INTO v (id, a) VALUES (2, 5)
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO v (id, a) SELECT 3, 5
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO v (id) VALUES (4), (5)
+NOTICE 00000: im 10
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 2
+
+> INSERT INTO v VALUES (6, DEFAULT, 6, 7), (7, 7, 7, 7)
+NOTICE 00000: im 10
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+-- INSERT 0 2
+
+> INSERT INTO v DEFAULT VALUES
+NOTICE 00000: im 10
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO w (id, c) VALUES (8, 8)
+NOTICE 00000: st 20
+CONTEXT: PL/pgSQL function st(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO w (id, a, c) VALUES (9, 9, 9)
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO w (id) VALUES (10)
+ERROR 22012: division by zero
+CONTEXT: SQL function "bad" statement 1
+
+> INSERT INTO w VALUES (11, DEFAULT, DEFAULT, 1), (12, 1, DEFAULT, 1)
+NOTICE 00000: st 20
+CONTEXT: PL/pgSQL function st(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 2
+
+> INSERT INTO x (id) VALUES (13)
+NOTICE 00000: im 50
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+NOTICE 00000: st 20
+CONTEXT: PL/pgSQL function st(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO x (id, c) SELECT 14, 14
+NOTICE 00000: st 20
+CONTEXT: PL/pgSQL function st(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO x (id, c, a) SELECT 15, 15, 15
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO x DEFAULT VALUES
+NOTICE 00000: im 50
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+NOTICE 00000: st 20
+CONTEXT: PL/pgSQL function st(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> UPDATE v SET a = 5 WHERE id = 1
+-- UPDATE 1
+
+> UPDATE v SET a = DEFAULT WHERE id = 1
+NOTICE 00000: im 10
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+-- UPDATE 1
+
+> UPDATE w SET c = 1, b = DEFAULT WHERE id = 1
+-- UPDATE 1
+
+> UPDATE w SET c = DEFAULT WHERE id = -1
+ERROR 22012: division by zero
+CONTEXT: SQL function "bad" statement 1
+
+> MERGE INTO v USING (VALUES (20)) s (q) ON id = q WHEN NOT MATCHED THEN INSERT (id, a) VALUES (q, q)
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- MERGE 1
+
+> MERGE INTO v USING (VALUES (21)) s (q) ON id = q WHEN NOT MATCHED THEN INSERT (id) VALUES (q)
+NOTICE 00000: im 10
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- MERGE 1
+
+> MERGE INTO x USING (VALUES (22)) s (q) ON id = q WHEN NOT MATCHED THEN INSERT (id, c, b, a) VALUES (q, q, q, q)
+-- MERGE 1
+
+> MERGE INTO x USING (VALUES (23)) s (q) ON id = q WHEN NOT MATCHED THEN INSERT (id, a) VALUES (q, DEFAULT)
+NOTICE 00000: im 50
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+NOTICE 00000: st 20
+CONTEXT: PL/pgSQL function st(integer) line 1 at RAISE
+NOTICE 00000: vo 30
+CONTEXT: PL/pgSQL function vo(integer) line 1 at RAISE
+-- MERGE 1
+
+> MERGE INTO x USING (VALUES (23)) s (q) ON id = q WHEN MATCHED THEN UPDATE SET c = DEFAULT, b = DEFAULT
+NOTICE 00000: im 50
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+-- MERGE 1
+
+> TABLE t ORDER BY id
+id:int4 | a:int4 | b:int4 | c:int4
+1 | 10 | NULL | 1
+2 | 5 | 30 | 3
+3 | 5 | 30 | 3
+4 | 10 | 30 | 3
+5 | 10 | 30 | 3
+6 | 10 | 6 | 7
+7 | 7 | 7 | 7
+8 | 20 | 30 | 8
+9 | 9 | 30 | 9
+11 | 20 | 30 | 1
+12 | 1 | 30 | 1
+13 | 20 | 30 | 50
+14 | 20 | 30 | 14
+15 | 15 | 30 | 15
+20 | 20 | 30 | 3
+21 | 10 | 30 | 3
+22 | 22 | 22 | 22
+23 | 20 | NULL | 50
+NULL | 10 | 30 | 3
+NULL | 20 | 30 | 50
+-- SELECT 20
+
+> EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO v (id, a) VALUES (2, 5)
+QUERY PLAN:text
+Insert on n8.t
+  ->  Result
+        Output: 2, 5, vo(30), 3
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO v (id) VALUES (2)
+NOTICE 00000: im 10
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+QUERY PLAN:text
+Insert on n8.t
+  ->  Result
+        Output: 2, 10, vo(30), 3
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO v (id) SELECT 2
+NOTICE 00000: im 10
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+QUERY PLAN:text
+Insert on n8.t
+  ->  Result
+        Output: 2, 10, vo(30), 3
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO x (id, a) VALUES (1, DEFAULT), (2, 3)
+NOTICE 00000: im 50
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+QUERY PLAN:text
+Insert on n8.t
+  ->  Values Scan on "*VALUES*"
+        Output: "*VALUES*".column1, "*VALUES*".column2, vo(30), 50
+-- EXPLAIN
+
+> TABLE t ORDER BY id
+id:int4 | a:int4 | b:int4 | c:int4
+1 | 10 | NULL | 1
+2 | 5 | 30 | 3
+3 | 5 | 30 | 3
+4 | 10 | 30 | 3
+5 | 10 | 30 | 3
+6 | 10 | 6 | 7
+7 | 7 | 7 | 7
+8 | 20 | 30 | 8
+9 | 9 | 30 | 9
+11 | 20 | 30 | 1
+12 | 1 | 30 | 1
+13 | 20 | 30 | 50
+14 | 20 | 30 | 14
+15 | 15 | 30 | 15
+20 | 20 | 30 | 3
+21 | 10 | 30 | 3
+22 | 22 | 22 | 22
+23 | 20 | NULL | 50
+NULL | 10 | 30 | 3
+NULL | 20 | 30 | 50
+-- SELECT 20
+
+> DROP SCHEMA n8 CASCADE
+NOTICE 00000: drop cascades to 8 other objects
+DETAIL: drop cascades to function im(integer)
+DETAIL: drop cascades to function st(integer)
+DETAIL: drop cascades to function vo(integer)
+DETAIL: drop cascades to function bad(integer)
+DETAIL: drop cascades to table t
+DETAIL: drop cascades to view v
+DETAIL: drop cascades to view w
+DETAIL: drop cascades to view x
+-- DROP SCHEMA
+
+> RESET search_path
+-- RESET
+
+> CREATE ROLE n9o
+-- CREATE ROLE
+
+> CREATE ROLE n9u
+-- CREATE ROLE
+
+> CREATE SCHEMA n9
+-- CREATE SCHEMA
+
+> GRANT ALL ON SCHEMA n9 TO n9o, n9u
+-- GRANT
+
+> SET search_path = n9
+-- SET
+
+> CREATE FUNCTION im(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RAISE NOTICE ''im %'', $1; RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION cl(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RAISE NOTICE ''cl %'', $1; RETURN $1; END'
+-- CREATE FUNCTION
+
+> REVOKE ALL ON FUNCTION cl FROM PUBLIC
+-- REVOKE
+
+> CREATE TABLE sec (x int)
+-- CREATE TABLE
+
+> INSERT INTO sec VALUES (7)
+-- INSERT 0 1
+
+> SET ROLE n9o
+-- SET
+
+> CREATE TABLE a (k int, s int)
+-- CREATE TABLE
+
+> CREATE TABLE b (k int, s int)
+-- CREATE TABLE
+
+> INSERT INTO b VALUES (1, 1)
+-- INSERT 0 1
+
+> GRANT ALL ON a TO n9u
+-- GRANT
+
+> RESET ROLE
+-- RESET
+
+> BEGIN
+-- BEGIN
+
+> CREATE RULE r AS ON INSERT TO a DO INSTEAD INSERT INTO b VALUES (NEW.k, NEW.s) RETURNING k, im(1)
+-- CREATE RULE
+
+> INSERT INTO a VALUES (1, 1)
+-- INSERT 0 1
+
+> INSERT INTO a VALUES (2, 2) RETURNING *
+NOTICE 00000: im 1
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+k:int4 | s:int4
+2 | 1
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> CREATE RULE r AS ON INSERT TO a DO INSTEAD INSERT INTO b VALUES (NEW.k, NEW.s) RETURNING k, 1 / 0
+-- CREATE RULE
+
+> INSERT INTO a VALUES (1, 1)
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> CREATE RULE r AS ON INSERT TO a DO INSTEAD INSERT INTO b VALUES (NEW.k, NEW.s) RETURNING k, (SELECT x FROM sec)
+-- CREATE RULE
+
+> SET ROLE n9u
+-- SET
+
+> INSERT INTO a VALUES (1, 1)
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> CREATE RULE r AS ON INSERT TO a DO INSTEAD INSERT INTO b VALUES (NEW.k, NEW.s) RETURNING k, (SELECT cl(1))
+-- CREATE RULE
+
+> SET ROLE n9u
+-- SET
+
+> INSERT INTO a VALUES (1, 1)
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> CREATE RULE r AS ON INSERT TO a DO INSTEAD INSERT INTO b VALUES (NEW.k, NEW.s) RETURNING k, cl(1)
+-- CREATE RULE
+
+> SET ROLE n9u
+-- SET
+
+> INSERT INTO a VALUES (1, 1)
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> CREATE RULE r AS ON UPDATE TO a DO INSTEAD UPDATE b SET s = NEW.s RETURNING k, im(NEW.k)
+-- CREATE RULE
+
+> INSERT INTO a VALUES (1, 1)
+-- INSERT 0 1
+
+> UPDATE a SET s = 2
+-- UPDATE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> CREATE RULE r AS ON UPDATE TO a DO INSTEAD UPDATE b SET s = NEW.s RETURNING k, (SELECT x FROM sec)
+-- CREATE RULE
+
+> INSERT INTO a VALUES (1, 1)
+-- INSERT 0 1
+
+> SET ROLE n9u
+-- SET
+
+> UPDATE a SET s = 2
+-- UPDATE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> CREATE RULE r AS ON DELETE TO a DO INSTEAD DELETE FROM b RETURNING k, im(4)
+-- CREATE RULE
+
+> INSERT INTO a VALUES (1, 1)
+-- INSERT 0 1
+
+> DELETE FROM a
+-- DELETE 1
+
+> DELETE FROM a RETURNING *
+NOTICE 00000: im 4
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+k:int4 | s:int4
+-- DELETE 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> CREATE VIEW v AS SELECT k, s FROM a
+-- CREATE VIEW
+
+> CREATE RULE r AS ON DELETE TO v DO INSTEAD DELETE FROM b RETURNING k, (SELECT max(x) FROM sec)
+-- CREATE RULE
+
+> GRANT ALL ON v TO n9u
+-- GRANT
+
+> SET ROLE n9u
+-- SET
+
+> DELETE FROM v
+-- DELETE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP SCHEMA n9 CASCADE
+NOTICE 00000: drop cascades to 5 other objects
+DETAIL: drop cascades to function im(integer)
+DETAIL: drop cascades to function cl(integer)
+DETAIL: drop cascades to table sec
+DETAIL: drop cascades to table a
+DETAIL: drop cascades to table b
+-- DROP SCHEMA
+
+> DROP OWNED BY n9o, n9u CASCADE
+-- DROP OWNED
+
+> DROP ROLE n9o, n9u
+-- DROP ROLE
+
+> RESET search_path
+-- RESET
+
+> CREATE SCHEMA n10
+-- CREATE SCHEMA
+
+> SET search_path = n10
+-- SET
+
+> CREATE TABLE t (id int, a int DEFAULT 1)
+-- CREATE TABLE
+
+> CREATE TABLE l (id int, a int, c int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT id, a, a + 1 AS c FROM t
+-- CREATE VIEW
+
+> CREATE VIEW w AS SELECT id, a, c FROM v
+-- CREATE VIEW
+
+> CREATE VIEW x AS SELECT id, a, c, id + 1 AS d FROM w
+-- CREATE VIEW
+
+> ALTER VIEW v ALTER c SET DEFAULT 5
+-- ALTER VIEW
+
+> ALTER VIEW w ALTER c SET DEFAULT 6
+-- ALTER VIEW
+
+> ALTER VIEW x ALTER c SET DEFAULT 7
+-- ALTER VIEW
+
+> INSERT INTO v (id) VALUES (1)
+ERROR 0A000: cannot insert into column "c" of view "v"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> INSERT INTO w (id) VALUES (1)
+ERROR 0A000: cannot insert into column "c" of view "v"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> INSERT INTO x (id) VALUES (1)
+ERROR 0A000: cannot insert into column "c" of view "v"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> INSERT INTO v (id, c) VALUES (1, 2)
+ERROR 0A000: cannot insert into column "c" of view "v"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> INSERT INTO w (id, c) VALUES (1, 2)
+ERROR 0A000: cannot insert into column "c" of view "v"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> CREATE RULE r AS ON INSERT TO v DO INSTEAD INSERT INTO l VALUES (NEW.id, NEW.a, NEW.c)
+-- CREATE RULE
+
+> INSERT INTO v (id) VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO w (id) VALUES (2)
+-- INSERT 0 1
+
+> INSERT INTO x (id) VALUES (3)
+-- INSERT 0 1
+
+> INSERT INTO x (id, c) VALUES (4, 4)
+-- INSERT 0 1
+
+> INSERT INTO w DEFAULT VALUES
+-- INSERT 0 1
+
+> INSERT INTO x DEFAULT VALUES
+-- INSERT 0 1
+
+> INSERT INTO x (id) SELECT 5
+-- INSERT 0 1
+
+> INSERT INTO x (id, a) VALUES (6, DEFAULT), (7, 7)
+-- INSERT 0 2
+
+> INSERT INTO x (id, d) VALUES (8, 8)
+ERROR 0A000: cannot insert into column "d" of view "x"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> ALTER VIEW x ALTER d SET DEFAULT 9
+-- ALTER VIEW
+
+> INSERT INTO x (id) VALUES (9)
+ERROR 0A000: cannot insert into column "d" of view "x"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> INSERT INTO w (id) VALUES (10)
+-- INSERT 0 1
+
+> ALTER VIEW x ALTER d DROP DEFAULT
+-- ALTER VIEW
+
+> TABLE l
+id:int4 | a:int4 | c:int4
+1 | NULL | 5
+10 | NULL | 6
+2 | NULL | 6
+3 | NULL | 7
+4 | NULL | 4
+5 | NULL | 7
+6 | NULL | 7
+7 | 7 | 7
+NULL | NULL | 6
+NULL | NULL | 7
+-- SELECT 10
+
+> DELETE FROM l
+-- DELETE 10
+
+> DROP RULE r ON v
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO t DO INSTEAD INSERT INTO l VALUES (NEW.id, NEW.a, 0)
+-- CREATE RULE
+
+> INSERT INTO v (id) VALUES (1)
+ERROR 0A000: cannot insert into column "c" of view "v"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> INSERT INTO w (id) VALUES (2)
+ERROR 0A000: cannot insert into column "c" of view "v"
+DETAIL: View columns that are not columns of their base relation are not updatable.
+
+> ALTER VIEW v ALTER c DROP DEFAULT
+-- ALTER VIEW
+
+> ALTER VIEW w ALTER c DROP DEFAULT
+-- ALTER VIEW
+
+> ALTER VIEW v ALTER a SET DEFAULT 8
+-- ALTER VIEW
+
+> INSERT INTO v (id) VALUES (3)
+-- INSERT 0 1
+
+> INSERT INTO w (id) VALUES (4)
+-- INSERT 0 1
+
+> INSERT INTO w (id) SELECT 5
+-- INSERT 0 1
+
+> INSERT INTO w DEFAULT VALUES
+-- INSERT 0 1
+
+> TABLE l
+id:int4 | a:int4 | c:int4
+3 | 8 | 0
+4 | 8 | 0
+5 | 8 | 0
+NULL | 8 | 0
+-- SELECT 4
+
+> DELETE FROM l
+-- DELETE 4
+
+> DROP RULE r ON t
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO w DO INSTEAD INSERT INTO l VALUES (NEW.id, NEW.a, NEW.c)
+-- CREATE RULE
+
+> INSERT INTO x (id) VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO x (id) SELECT 2
+-- INSERT 0 1
+
+> ALTER VIEW x ALTER a SET DEFAULT 4
+-- ALTER VIEW
+
+> INSERT INTO x (id) SELECT 3
+-- INSERT 0 1
+
+> INSERT INTO x DEFAULT VALUES
+-- INSERT 0 1
+
+> TABLE l
+id:int4 | a:int4 | c:int4
+1 | NULL | 7
+2 | NULL | 7
+3 | 4 | 7
+NULL | 4 | 7
+-- SELECT 4
+
+> DELETE FROM l
+-- DELETE 4
+
+> DROP RULE r ON w
+-- DROP RULE
+
+> CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO n10.l VALUES (NEW.id, NEW.a, NEW.c); RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE TRIGGER z INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION tg()
+-- CREATE TRIGGER
+
+> INSERT INTO v (id) VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO w (id) VALUES (2)
+-- INSERT 0 1
+
+> INSERT INTO x (id) VALUES (3)
+-- INSERT 0 1
+
+> INSERT INTO x (id) SELECT 4
+-- INSERT 0 1
+
+> INSERT INTO x DEFAULT VALUES
+-- INSERT 0 1
+
+> ALTER VIEW v ALTER c SET DEFAULT 55
+-- ALTER VIEW
+
+> INSERT INTO v (id) VALUES (5)
+-- INSERT 0 1
+
+> INSERT INTO w (id) SELECT 6
+-- INSERT 0 1
+
+> MERGE INTO v USING (VALUES (7)) s (q) ON id = q WHEN NOT MATCHED THEN INSERT (id) VALUES (q)
+-- MERGE 1
+
+> MERGE INTO x USING (VALUES (8)) s (q) ON id = q WHEN NOT MATCHED THEN INSERT (id) VALUES (q)
+-- MERGE 1
+
+> TABLE l
+id:int4 | a:int4 | c:int4
+1 | 8 | NULL
+2 | 8 | NULL
+3 | 4 | 7
+4 | 4 | 7
+5 | 8 | 55
+6 | 8 | 55
+7 | 8 | 55
+8 | 4 | 7
+NULL | 4 | 7
+-- SELECT 9
+
+> TABLE t
+id:int4 | a:int4
+-- SELECT 0
+
+> CREATE TABLE p (id int, w text, n int DEFAULT 3)
+-- CREATE TABLE
+
+> CREATE VIEW p1 AS SELECT id, w, n FROM p
+-- CREATE VIEW
+
+> CREATE VIEW p2 AS SELECT id, w, n FROM p1
+-- CREATE VIEW
+
+> ALTER VIEW p1 ALTER w SET DEFAULT 'p1'
+-- ALTER VIEW
+
+> ALTER VIEW p2 ALTER n SET DEFAULT 33
+-- ALTER VIEW
+
+> INSERT INTO p2 (id) VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO p2 (id) SELECT 3
+-- INSERT 0 1
+
+> INSERT INTO p2 DEFAULT VALUES
+-- INSERT 0 1
+
+> INSERT INTO p2 (id, w) SELECT 4, NULL
+-- INSERT 0 1
+
+> INSERT INTO p2 SELECT 5
+-- INSERT 0 1
+
+> MERGE INTO p2 USING (VALUES (6)) s (q) ON id = q WHEN NOT MATCHED THEN INSERT (id) VALUES (q)
+-- MERGE 1
+
+> MERGE INTO p2 USING (VALUES (7)) s (q) ON id = q WHEN NOT MATCHED THEN INSERT DEFAULT VALUES
+-- MERGE 1
+
+> WITH i AS (INSERT INTO p2 (id) SELECT 8 RETURNING *) SELECT * FROM i
+id:int4 | w:text | n:int4
+8 | p1 | 33
+-- SELECT 1
+
+> INSERT INTO p2 (id) VALUES (9) RETURNING *
+id:int4 | w:text | n:int4
+9 | p1 | 33
+-- INSERT 0 1
+
+> TABLE p
+id:int4 | w:text | n:int4
+1 | p1 | 33
+3 | p1 | 33
+4 | NULL | 33
+5 | p1 | 33
+6 | p1 | 33
+8 | p1 | 33
+9 | p1 | 33
+NULL | p1 | 33
+NULL | p1 | 33
+-- SELECT 9
+
+> CREATE RULE q AS ON INSERT TO p DO ALSO INSERT INTO l VALUES (NEW.id, NEW.n, -1)
+-- CREATE RULE
+
+> DELETE FROM p
+-- DELETE 9
+
+> DELETE FROM l
+-- DELETE 9
+
+> INSERT INTO p2 (id) VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO p2 (id) SELECT 3
+-- INSERT 0 1
+
+> INSERT INTO p2 DEFAULT VALUES
+-- INSERT 0 1
+
+> TABLE p
+id:int4 | w:text | n:int4
+1 | p1 | 33
+3 | p1 | 33
+NULL | p1 | 33
+-- SELECT 3
+
+> TABLE l
+id:int4 | a:int4 | c:int4
+1 | 33 | -1
+3 | 33 | -1
+NULL | 33 | -1
+-- SELECT 3
+
+> DROP SCHEMA n10 CASCADE
+NOTICE 00000: drop cascades to 9 other objects
+DETAIL: drop cascades to table t
+DETAIL: drop cascades to table l
+DETAIL: drop cascades to view v
+DETAIL: drop cascades to view w
+DETAIL: drop cascades to view x
+DETAIL: drop cascades to function tg()
+DETAIL: drop cascades to table p
+DETAIL: drop cascades to view p1
+DETAIL: drop cascades to view p2
+-- DROP SCHEMA
+
+> RESET search_path
+-- RESET
+

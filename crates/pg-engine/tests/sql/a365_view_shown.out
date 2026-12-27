@@ -1,0 +1,495 @@
+> CREATE SCHEMA a365shown
+-- CREATE SCHEMA
+
+> SET search_path = a365shown
+-- SET
+
+> SET client_min_messages = error
+-- SET
+
+> CREATE TABLE k (id int, k text, vc varchar(9), n numeric(5, 2), d text DEFAULT 'td')
+-- CREATE TABLE
+
+> CREATE VIEW k0 AS SELECT id, k, vc, n, d FROM k
+-- CREATE VIEW
+
+> CREATE TABLE forms (o int, form text)
+-- CREATE TABLE
+
+> INSERT INTO forms VALUES (1, 'k::text'), (2, 'a365shown.k0.k'), (3, '(k0).k'), (4, '(k0.*).k'), (5, 'vc::varchar(9)'), (6, 'vc::varchar'), (7, 'vc::text'), (8, 'k COLLATE "default"'), (9, 'k || '''''), (10, '(k)::text::text'), (11, 'n::numeric(5, 2)'), (12, 'n::numeric'), (13, 'CAST(k0.k AS text)'), (14, 'id::int8'), (15, '(SELECT k)'), (16, 'coalesce(k)')
+-- INSERT 0 16
+
+> CREATE FUNCTION tried(stmt text) RETURNS text LANGUAGE plpgsql AS 'DECLARE n int; BEGIN EXECUTE stmt; GET DIAGNOSTICS n = ROW_COUNT; RETURN n; EXCEPTION WHEN OTHERS THEN RETURN SQLERRM; END'
+-- CREATE FUNCTION
+
+> SELECT form, tried('CREATE OR REPLACE VIEW x' || o || ' AS SELECT ' || form || ' AS c, id AS i2 FROM k0') AS made, tried('INSERT INTO x' || o || ' (c) VALUES (''5'')') AS given, tried('INSERT INTO x' || o || ' (i2) VALUES (1)') AS other, tried('INSERT INTO x' || o || ' (c) SELECT c FROM x' || o || ' LIMIT 1') AS query, tried('MERGE INTO x' || o || ' USING (VALUES (1)) q (z) ON false WHEN NOT MATCHED THEN INSERT (i2) VALUES (9)') AS merged, tried('UPDATE x' || o || ' SET c = ''6''') AS updated FROM forms ORDER BY o
+form:text | made:text | given:text | other:text | query:text | merged:text | updated:text
+k::text | 0 | 1 | 1 | 1 | 1 | 4
+a365shown.k0.k | 0 | 1 | 1 | 1 | 1 | 8
+(k0).k | 0 | 1 | 1 | 1 | 1 | 12
+(k0.*).k | 0 | 1 | 1 | 1 | 1 | 16
+vc::varchar(9) | 0 | 1 | 1 | 1 | 1 | 20
+vc::varchar | 0 | cannot insert into column "c" of view "x6" | 1 | cannot insert into column "c" of view "x6" | 1 | cannot update column "c" of view "x6"
+vc::text | 0 | cannot insert into column "c" of view "x7" | 1 | cannot insert into column "c" of view "x7" | 1 | cannot update column "c" of view "x7"
+k COLLATE "default" | 0 | cannot insert into column "c" of view "x8" | 1 | cannot insert into column "c" of view "x8" | 1 | cannot update column "c" of view "x8"
+k || '' | 0 | cannot insert into column "c" of view "x9" | 1 | cannot insert into column "c" of view "x9" | 1 | cannot update column "c" of view "x9"
+(k)::text::text | 0 | 1 | 1 | 1 | 1 | 32
+n::numeric(5, 2) | 0 | 1 | 1 | 1 | 1 | 36
+n::numeric | 0 | cannot insert into column "c" of view "x12" | 1 | cannot insert into column "c" of view "x12" | 1 | cannot update column "c" of view "x12"
+CAST(k0.k AS text) | 0 | 1 | 1 | 1 | 1 | 42
+id::int8 | 0 | cannot insert into column "c" of view "x14" | 1 | cannot insert into column "c" of view "x14" | 1 | cannot update column "c" of view "x14"
+(SELECT k) | 0 | cannot insert into column "c" of view "x15" | 1 | cannot insert into column "c" of view "x15" | 1 | cannot update column "c" of view "x15"
+coalesce(k) | 0 | cannot insert into column "c" of view "x16" | 1 | cannot insert into column "c" of view "x16" | 1 | cannot update column "c" of view "x16"
+-- SELECT 16
+
+> SELECT table_name, column_name, is_updatable FROM information_schema.columns WHERE table_schema = 'a365shown' AND table_name ~ '^x' ORDER BY 1, 2
+table_name:name | column_name:name | is_updatable:varchar
+x1 | c | YES
+x1 | i2 | YES
+x10 | c | YES
+x10 | i2 | YES
+x11 | c | YES
+x11 | i2 | YES
+x12 | c | NO
+x12 | i2 | YES
+x13 | c | YES
+x13 | i2 | YES
+x14 | c | NO
+x14 | i2 | YES
+x15 | c | NO
+x15 | i2 | YES
+x16 | c | NO
+x16 | i2 | YES
+x2 | c | YES
+x2 | i2 | YES
+x3 | c | YES
+x3 | i2 | YES
+x4 | c | YES
+x4 | i2 | YES
+x5 | c | YES
+x5 | i2 | YES
+x6 | c | NO
+x6 | i2 | YES
+x7 | c | NO
+x7 | i2 | YES
+x8 | c | NO
+x8 | i2 | YES
+x9 | c | NO
+x9 | i2 | YES
+-- SELECT 32
+
+> CREATE TABLE t (id int, x int DEFAULT 1, n text)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT id, x, x AS x2 FROM t
+-- CREATE VIEW
+
+> ALTER VIEW v ALTER x2 SET DEFAULT 22
+-- ALTER VIEW
+
+> INSERT INTO v (id, x) VALUES (1, 5)
+ERROR 42601: multiple assignments to same column "x"
+
+> INSERT INTO v (id, x) SELECT 2, 5
+ERROR 42601: multiple assignments to same column "x"
+
+> INSERT INTO v (id) VALUES (3)
+-- INSERT 0 1
+
+> INSERT INTO v (id, x2) VALUES (6, 6)
+-- INSERT 0 1
+
+> ALTER VIEW v ALTER x SET DEFAULT 11
+-- ALTER VIEW
+
+> INSERT INTO v (id) VALUES (4)
+ERROR 42601: multiple assignments to same column "x"
+
+> INSERT INTO v DEFAULT VALUES
+ERROR 42601: multiple assignments to same column "x"
+
+> MERGE INTO v USING (VALUES (5)) q (i) ON false WHEN NOT MATCHED THEN INSERT (id, x) VALUES (i, 6)
+ERROR 42601: multiple assignments to same column "x"
+
+> TABLE t
+id:int4 | x:int4 | n:text
+3 | 22 | NULL
+6 | 6 | NULL
+-- SELECT 2
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> CREATE VIEW t1 AS SELECT id AS one, x AS two FROM t
+-- CREATE VIEW
+
+> CREATE VIEW t2 AS SELECT one, two, two AS again FROM t1
+-- CREATE VIEW
+
+> ALTER VIEW t2 ALTER again SET DEFAULT 3
+-- ALTER VIEW
+
+> INSERT INTO t2 (one, two) VALUES (1, 1)
+ERROR 42601: multiple assignments to same column "two"
+
+> INSERT INTO t2 (one) VALUES (2)
+-- INSERT 0 1
+
+> ALTER VIEW t1 ALTER two SET DEFAULT 4
+-- ALTER VIEW
+
+> INSERT INTO t2 (one) VALUES (3)
+-- INSERT 0 1
+
+> INSERT INTO t2 (two, again) VALUES (1, 1)
+ERROR 42601: multiple assignments to same column "two"
+
+> TABLE t
+id:int4 | x:int4 | n:text
+2 | 3 | NULL
+3 | 3 | NULL
+-- SELECT 2
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> CREATE RULE r AS ON INSERT TO t1 DO INSTEAD INSERT INTO t VALUES (NEW.one, NEW.two, 'rule')
+-- CREATE RULE
+
+> INSERT INTO t2 (one, two) VALUES (1, 1)
+ERROR 42601: multiple assignments to same column "two"
+
+> INSERT INTO t2 (one) VALUES (2)
+-- INSERT 0 1
+
+> INSERT INTO t2 (one, again) VALUES (3, 3)
+-- INSERT 0 1
+
+> INSERT INTO t2 (two, again) VALUES (1, 1)
+ERROR 42601: multiple assignments to same column "two"
+
+> TABLE t
+id:int4 | x:int4 | n:text
+2 | 3 | rule
+3 | 3 | rule
+-- SELECT 2
+
+> DROP TABLE t CASCADE
+-- DROP TABLE
+
+> CREATE SEQUENCE s
+-- CREATE SEQUENCE
+
+> CREATE TABLE o (a int, b int, c int)
+-- CREATE TABLE
+
+> CREATE VIEW ov AS SELECT c, b, a FROM o
+-- CREATE VIEW
+
+> ALTER VIEW ov ALTER a SET DEFAULT nextval('s')
+-- ALTER VIEW
+
+> ALTER VIEW ov ALTER b SET DEFAULT nextval('s')
+-- ALTER VIEW
+
+> ALTER VIEW ov ALTER c SET DEFAULT nextval('s')
+-- ALTER VIEW
+
+> CREATE TABLE od (a int DEFAULT nextval('s'), b int, c int DEFAULT nextval('s'), k int UNIQUE)
+-- CREATE TABLE
+
+> CREATE FUNCTION again() RETURNS void LANGUAGE sql AS 'SELECT setval(''a365shown.s'', 1, false)'
+-- CREATE FUNCTION
+
+> SELECT again()
+again:void
+NULL
+-- SELECT 1
+
+> INSERT INTO ov DEFAULT VALUES
+-- INSERT 0 1
+
+> INSERT INTO ov (c) VALUES (0)
+-- INSERT 0 1
+
+> INSERT INTO ov SELECT 0
+-- INSERT 0 1
+
+> INSERT INTO ov (c, b, a) VALUES (DEFAULT, DEFAULT, DEFAULT)
+-- INSERT 0 1
+
+> INSERT INTO ov (c, b, a) VALUES (DEFAULT, DEFAULT, DEFAULT), (DEFAULT, DEFAULT, DEFAULT)
+-- INSERT 0 2
+
+> INSERT INTO o (c, b, a) VALUES (nextval('s'), nextval('s'), nextval('s'))
+-- INSERT 0 1
+
+> INSERT INTO o (c, b, a) VALUES (nextval('s'), nextval('s'), nextval('s')), (nextval('s'), nextval('s'), nextval('s'))
+-- INSERT 0 2
+
+> INSERT INTO o (c, a) SELECT nextval('s'), nextval('s')
+-- INSERT 0 1
+
+> TABLE o
+a:int4 | b:int4 | c:int4
+1 | 2 | 3
+13 | 12 | 11
+16 | 15 | 14
+17 | 18 | 19
+22 | 21 | 20
+25 | 24 | 23
+27 | NULL | 26
+4 | 5 | 0
+6 | 7 | 0
+8 | 9 | 10
+-- SELECT 10
+
+> TRUNCATE o
+-- TRUNCATE TABLE
+
+> SELECT again()
+again:void
+NULL
+-- SELECT 1
+
+> MERGE INTO ov USING (VALUES (1)) q (i) ON false WHEN NOT MATCHED THEN INSERT (c) VALUES (0)
+-- MERGE 1
+
+> MERGE INTO o USING (VALUES (1)) q (i) ON false WHEN NOT MATCHED THEN INSERT (c, b, a) VALUES (nextval('s'), nextval('s'), nextval('s'))
+-- MERGE 1
+
+> MERGE INTO o USING (VALUES (1)) q (i) ON a = 1 WHEN MATCHED THEN UPDATE SET c = nextval('s'), a = nextval('s')
+-- MERGE 1
+
+> TABLE o
+a:int4 | b:int4 | c:int4
+3 | 4 | 5
+6 | 2 | 7
+-- SELECT 2
+
+> TRUNCATE o
+-- TRUNCATE TABLE
+
+> SELECT again()
+again:void
+NULL
+-- SELECT 1
+
+> INSERT INTO od (b, k) VALUES (nextval('s'), 1)
+-- INSERT 0 1
+
+> INSERT INTO od (k, b) VALUES (nextval('s') + 100, nextval('s'))
+-- INSERT 0 1
+
+> INSERT INTO od (k, b) SELECT 2, nextval('s')
+-- INSERT 0 1
+
+> INSERT INTO od (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET c = nextval('s'), b = nextval('s'), a = nextval('s')
+-- INSERT 0 1
+
+> UPDATE od SET c = nextval('s'), b = nextval('s'), a = DEFAULT WHERE k = 2
+-- UPDATE 1
+
+> MERGE INTO od USING (VALUES (7)) q (i) ON false WHEN NOT MATCHED THEN INSERT (k, b) VALUES (i, nextval('s'))
+-- MERGE 1
+
+> TABLE od
+a:int4 | b:int4 | c:int4 | k:int4
+13 | 14 | 15 | 1
+16 | 17 | 18 | 2
+19 | 20 | 21 | 7
+4 | 5 | 6 | 107
+-- SELECT 4
+
+> INSERT INTO o VALUES (1, 1, 1)
+-- INSERT 0 1
+
+> SELECT again()
+again:void
+NULL
+-- SELECT 1
+
+> UPDATE ov SET c = DEFAULT, b = DEFAULT, a = DEFAULT
+-- UPDATE 1
+
+> TABLE o
+a:int4 | b:int4 | c:int4
+1 | 2 | 3
+-- SELECT 1
+
+> UPDATE o SET (c, a) = (nextval('s'), nextval('s')), b = nextval('s')
+-- UPDATE 1
+
+> TABLE o
+a:int4 | b:int4 | c:int4
+4 | 5 | 6
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO od (k, b) VALUES (1, nextval('s'))
+QUERY PLAN:text
+Insert on a365shown.od
+  ->  Result
+        Output: nextval('s'::regclass), nextval('s'::regclass), nextval('s'::regclass), 1
+-- EXPLAIN
+
+> CREATE TYPE pr AS (x int, y text)
+-- CREATE TYPE
+
+> CREATE TABLE e (id int, j jsonb, p pr, a int[], ta text[])
+-- CREATE TABLE
+
+> CREATE TABLE lg (id int, j jsonb, p pr, a int[], ta text[])
+-- CREATE TABLE
+
+> CREATE VIEW e0 AS SELECT * FROM e
+-- CREATE VIEW
+
+> CREATE RULE i AS ON INSERT TO e0 DO INSTEAD INSERT INTO lg VALUES (NEW.id, NEW.j, NEW.p, NEW.a, NEW.ta)
+-- CREATE RULE
+
+> CREATE VIEW e1 AS SELECT ta AS t1, a AS a1, p AS p1, j AS j1, id AS i1 FROM e0
+-- CREATE VIEW
+
+> CREATE RULE i AS ON INSERT TO e DO ALSO INSERT INTO lg VALUES (NEW.id, NEW.j, NEW.p, NEW.a, NEW.ta)
+-- CREATE RULE
+
+> CREATE VIEW f1 AS SELECT * FROM e
+-- CREATE VIEW
+
+> INSERT INTO e0 (id, j['k']) VALUES (1, '7')
+-- INSERT 0 1
+
+> INSERT INTO e1 (i1, j1['k']) VALUES (2, '7')
+-- INSERT 0 1
+
+> INSERT INTO f1 (id, j['k']) VALUES (3, '7')
+-- INSERT 0 1
+
+> INSERT INTO e1 (i1, p1.y) VALUES (4, '(8,evil)')
+-- INSERT 0 1
+
+> INSERT INTO f1 (id, p.y) VALUES (5, '(8,evil)')
+-- INSERT 0 1
+
+> INSERT INTO e1 (i1, a1[2:3]) VALUES (6, '{8,9}')
+-- INSERT 0 1
+
+> INSERT INTO f1 (id, a[2:3]) VALUES (7, '{8,9}')
+-- INSERT 0 1
+
+> INSERT INTO e1 (i1, t1[2]) VALUES (8, '{q}')
+-- INSERT 0 1
+
+> INSERT INTO f1 (id, ta[2]) SELECT 9, '{q}'
+-- INSERT 0 1
+
+> INSERT INTO e1 (i1, a1[1], a1[2]) VALUES (10, 1, 2)
+-- INSERT 0 1
+
+> INSERT INTO f1 (id, a[1], a[2]) VALUES (11, 1, 2)
+-- INSERT 0 1
+
+> INSERT INTO e1 (i1, p1.x, p1.y) VALUES (12, 1, 'a'), (13, 2, 'b')
+-- INSERT 0 2
+
+> INSERT INTO e1 (i1, a1[1]) VALUES (14, DEFAULT)
+ERROR 0A000: cannot set an array element to DEFAULT (at 21)
+
+> ALTER VIEW e1 ALTER a1 SET DEFAULT '{4}'
+-- ALTER VIEW
+
+> INSERT INTO e1 (i1, a1[2]) VALUES (15, 5)
+-- INSERT 0 1
+
+> INSERT INTO e1 (i1) VALUES (16)
+-- INSERT 0 1
+
+> INSERT INTO f1 (id, a[1]) VALUES (17, 5) RETURNING *
+id:int4 | j:jsonb | p:user | a:int4[] | ta:text[]
+17 | NULL | NULL | {5} | NULL
+-- INSERT 0 1
+
+> TABLE lg ORDER BY id
+id:int4 | j:jsonb | p:user | a:int4[] | ta:text[]
+1 | {"k": 7} | NULL | NULL | NULL
+2 | {"k": 7} | NULL | NULL | NULL
+3 | {"k": 7} | NULL | NULL | NULL
+4 | NULL | (,"(8,evil)") | NULL | NULL
+5 | NULL | (,"(8,evil)") | NULL | NULL
+6 | NULL | NULL | [2:3]={8,9} | NULL
+7 | NULL | NULL | [2:3]={8,9} | NULL
+8 | NULL | NULL | NULL | [2:2]={"{q}"}
+9 | NULL | NULL | NULL | [2:2]={"{q}"}
+10 | NULL | NULL | {1,2} | NULL
+11 | NULL | NULL | {1,2} | NULL
+12 | NULL | (1,a) | NULL | NULL
+13 | NULL | (2,b) | NULL | NULL
+15 | NULL | NULL | [2:2]={5} | NULL
+16 | NULL | NULL | {4} | NULL
+17 | NULL | NULL | {5} | NULL
+-- SELECT 16
+
+> TABLE e ORDER BY id
+id:int4 | j:jsonb | p:user | a:int4[] | ta:text[]
+3 | {"k": 7} | NULL | NULL | NULL
+5 | NULL | (,"(8,evil)") | NULL | NULL
+7 | NULL | NULL | [2:3]={8,9} | NULL
+9 | NULL | NULL | NULL | [2:2]={"{q}"}
+11 | NULL | NULL | {1,2} | NULL
+17 | NULL | NULL | {5} | NULL
+-- SELECT 6
+
+> CREATE TABLE m (x int, y int)
+-- CREATE TABLE
+
+> CREATE VIEW m1 AS SELECT x AS two, x AS three, y AS four FROM m
+-- CREATE VIEW
+
+> CREATE VIEW m2 AS SELECT two AS a, two AS b, three AS c, four AS d FROM m1
+-- CREATE VIEW
+
+> INSERT INTO m1 (two, three) VALUES (1, 2)
+ERROR 42601: multiple assignments to same column "x"
+
+> INSERT INTO m2 (a, b) VALUES (1, 2)
+ERROR 42601: multiple assignments to same column "two"
+
+> INSERT INTO m2 (a, c) VALUES (1, 2)
+ERROR 42601: multiple assignments to same column "x"
+
+> INSERT INTO m2 VALUES (1, 2)
+ERROR 42601: multiple assignments to same column "two"
+
+> UPDATE m1 SET two = 1, three = 2
+ERROR 42601: multiple assignments to same column "x"
+
+> UPDATE m2 SET a = 1, b = 2
+ERROR 42601: multiple assignments to same column "two"
+
+> UPDATE m2 SET c = 1, b = 2
+ERROR 42601: multiple assignments to same column "x"
+
+> UPDATE m2 SET (a, d, b) = (1, 2, 3)
+ERROR 42601: multiple assignments to same column "two"
+
+> UPDATE m2 SET d = 1, d = 2
+ERROR 42601: multiple assignments to same column "d"
+
+> UPDATE m1 SET four = 1, two = 2, four = 3
+ERROR 42601: multiple assignments to same column "four"
+
+> MERGE INTO m2 USING (VALUES (1)) s (k) ON false WHEN NOT MATCHED THEN INSERT (a, b) VALUES (1, 2)
+ERROR 42601: multiple assignments to same column "two"
+
+> INSERT INTO m2 (d, a) VALUES (1, 1)
+-- INSERT 0 1
+
+> MERGE INTO m2 USING (VALUES (1)) s (k) ON d = k WHEN MATCHED THEN UPDATE SET a = 1, c = 2
+ERROR 42601: multiple assignments to same column "x"
+
+> UPDATE m SET x = 1, x = 2
+ERROR 42601: multiple assignments to same column "x"
+
+> DROP SCHEMA a365shown CASCADE
+-- DROP SCHEMA
+

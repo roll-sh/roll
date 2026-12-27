@@ -42202,6 +42202,32 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## What a write through a view or a rule stores and may read (agent 365, cand/a365-36c, 2026-12-27)
+
+- **Wrong data: an element or a field assigned through a view** (`UPDATE v SET a[1] = 99`, `c.y = ..`, ON CONFLICT and MERGE too) took the value it changes from the view's
+  column at the table's column number: with the columns in another order, another column's array was stored. `bind_set_list` takes the view's column (`vcol`).
+- **SET col = DEFAULT through a view** is the view's own column's default, else NULL (rewriteTargetListIU at the view first); it was the table's. For a new row every
+  view's defaults count, the outermost that has one first (`view_defaults`): INSERT .. SELECT, DEFAULT VALUES and a view over the one with the default took the table's.
+  A view column's default is its own, **else its type's** (a domain's, a made base type's: build_column_default), before the table's own (`views::view_default`): INSERT,
+  UPDATE, MERGE, ON CONFLICT, rules and INSTEAD OF triggers took the table's or NULL. It is a value given (`TableRules::of_views`): refused for a computed column, a
+  GENERATED ALWAYS identity and a generated column, by DEFAULT VALUES and SELECT too; no privilege on the column is asked for; OVERRIDING USER VALUE takes the table's own.
+  `DEFAULT NULL` of a domain over a base type is none (and of a view's column).
+- **A column's domain is asked before a row trigger runs** (`check_given`: BEFORE and INSTEAD OF; INSERT, UPDATE, MERGE, ON CONFLICT), as the plan forms the row: a trigger saw, and could
+  repair, a value 18.6 refuses. Open: a rule's action reads NEW's values unchecked, and PL/pgSQL's `NEW.col := x` isn't checked when it is assigned (a table's row is, when it is stored).
+- **The RETURNING of a rule's action the statement has no use for** went with what it needs: a role changed rows its SELECT policies hide, and without SELECT. It is marked, not
+  dropped (`ast::drop_returning`), and what it reads of the action's own target stays (`note_dropped_returning`).
+- From the reviews of a365-34 and -34b: a view's reads are kept apart from its sub-selects' (`Binder::view_reads`, by the level the relation is in scope at), so one over the same table asks
+  for no more than it reads; the view's system columns and ORDER BY count; a whole row is all columns of a view too, and a dropped column isn't one; a row lock through a view asks for
+  UPDATE on what its FROM reads, not on its sub-links' and CTEs' relations.
+- A view's default is bound only for a column that takes it (`asks_default`), at the outermost view that has one: a call in another one's ran while binding. A dropped RETURNING is only
+  analysed (`noted_level`, `unplanned`): no call in it runs, and what its sub-selects read isn't asked for. CREATE RULE and ALTER VIEW .. SET DEFAULT analyse too, and ran them.
+- **Which column a view's column is** (`column_shown`): one it names, a field of the relation's whole row, or a cast to the column's own type; a write two views up goes by it. Two of them over one column are two assignments, a default among
+  them too (`written_twice`), and the error names the column at the relation where the two are one (`met`).
+Goldens a365_view_writes, a365_view_columns, a365_view_defaults, a365_view_left_out, a365_view_shown. Open: a statement's RETURNING of some columns of a rule's list still plans the others (`RETURNING k`
+of `k, 1 / 0` fails, 18.6 doesn't look at it); COPY to a view runs an IMMUTABLE default's call before it refuses in 18.6; EXPLAIN of INSERT .. SELECT with a set-returning function or LIMIT
+shows no Subquery Scan on "*SELECT*" (tables too, older). INSERT through a view whose WHERE reads the view itself is refused (18.6 inserts); CREATE OR REPLACE VIEW v AS SELECT NULL::v is
+accepted (18.6 refuses). Also: a system column in a view a write goes through: `ctid` in its WHERE is 42703, as an output it is NULL (18.6: the value).
+
 ## What a view's query reads is asked for when something is written through it (agent 365, cand/a365-34, 2026-12-25)
 
 **A write through an automatically updatable view read any table.** `CREATE VIEW mine.v AS SELECT id, (SELECT w FROM secret WHERE k = pub.b) w FROM pub;
@@ -42275,7 +42301,6 @@ a ruled statement's WHERE stays a SubPlan where 18.6 joins it. Golden a365_rules
   table's (`Ddl::qualified_view_default`, `follow_renames`). Its columns are no columns of the statement's, in a MERGE neither.
 - What a view's WHERE reads is noted for the view while the target is set aside, too. An UPDATE rule refuses ON CONFLICT even disabled (matchLocks' hasUpdate), an INSERT rule only if it fires.
 Goldens a365_rules_rights, a365_rules_between, a365_rules_defaults.
-Wrong still, with or without rules: INSERT .. SELECT and DEFAULT VALUES through a view don't take its column defaults, and no INSERT takes those of a view further down (cand/a365-36b).
 Open: a SQL function's DELETE on a relation with a DO ALSO rule is refused ("DO ALSO rules are not supported .."), it is bound as a WITH item; 18.6 runs it.
 
 ## A user function's call runs for each row (agent 365, cand/a365-43, 2026-12-26)
