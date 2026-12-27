@@ -1,0 +1,6 @@
+-- a partition key over a function that is inlined to its argument is an expression, and depends on the function
+create schema pkc; set search_path = pkc; create function f(int) returns int language sql immutable as 'select $1'; create function g(int) returns int language sql immutable as 'select $1 + 1';
+create table a (k int, n int) partition by range (f(k)); create table a1 partition of a for values from (0) to (10); create table a2 partition of a for values from (10) to (20); create table b (k int) partition by list (g(k)); create table c (k int) partition by range ((k)); create table d (k int) partition by hash ((f(k)), k); create table e (k int) partition by range ((k::int)); create table h (k text) partition by range ((k collate "C"));
+select relname, pg_get_partkeydef(oid) from pg_class where relnamespace = 'pkc'::regnamespace and relkind = 'p' order by 1; insert into a values (1, 1), (15, 2); select tableoid::regclass, * from a order by k; select * from a where f(k) = 15; select * from a where k = 15; update a set k = 3 where k = 15 returning tableoid::regclass, *;
+alter table a add primary key (k); alter table a add unique (n); alter table a drop column k; drop function f(int); drop function g(int);
+drop table a, d; drop function f(int); drop function g(int) cascade; set client_min_messages = error; drop schema pkc cascade;
