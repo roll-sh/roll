@@ -50671,7 +50671,10 @@ statement's (`Prepared::bound`), a text's sent again (`ParamEntry`) and a simple
 builds bind it again each time and compare. OPEN, planned again after any DDL as before:
 PL/pgSQL's plans, statements that write to a partitioned table (`PartRouting::over`) or have an SQL function's body in them, wherever the call stands
 (`planepoch::note_sql_body`: a default, a trigger's WHEN, an operator, a cast, an aggregate, a policy), and whose regclass constant names nothing yet.
-A body's own plan is run only over the very catalog it was bound over (`Perms::current`): a higher version may be of DDL that was undone. A sequence read as
+What a statement is bound over fits if it is no older than the last lock (`Perms::current`) and wasn't taken back since: a ROLLBACK or ROLLBACK TO notes the
+versions of the transaction's own that go (`perms::Undone`, the session's), looked up for what was bound with such changes (`Bound::own`). So **others' DDL
+never makes a statement stale**, nor does the transaction's own catalog when it follows theirs. Own ones are neither shared (`shared_env`) nor moved on
+(`env_stands`, `passed_over`). Loops around `perms::lock` count by `perms::Rounds`: a cancel ends them, and the second round over one catalog throws what is kept away. A sequence read as
 a table is read when the statement runs (`seq_column`), not when it is bound.
 Different from 18.6 on purpose: a prepared statement looks its names up again after any DDL. 18.6 keeps what they
 meant until something of the plan is invalidated, so a table, view, sequence, function or type made later in a schema earlier in

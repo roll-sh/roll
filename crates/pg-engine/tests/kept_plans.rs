@@ -945,8 +945,9 @@ fn prepared_plans_stay_beside_ddl_that_is_not_theirs() {
     after(false, "CREATE TEMP TABLE tmp2 (a int)", true);
     after(true, "CREATE TEMP TABLE tmp2 (a int)", false);
     after(true, "CREATE TEMP TABLE tmp (a int)", true);
-    after(true, "BEGIN; CREATE TEMP TABLE own (a int)", true);
-    // (Published as it is: the plan's catalog.)
+    // (Over changes of the transaction's own, which may be undone, it is bound: `perms::Bound`. Published as they are, theirs is
+    // the plan's catalog.)
+    after(true, "BEGIN; CREATE TEMP TABLE own (a int)", false);
     after(true, "COMMIT", false);
     a.query("CREATE TEMP TABLE t AS SELECT 7 AS id, 70 AS v").unwrap();
     assert_eq!(one(&mut a, "EXECUTE s"), Some(Value::Int4(70)));
@@ -1186,6 +1187,220 @@ fn executions_beside_ddl_without_a_pause_count_one_plan_each() {
         stop.store(true, Ordering::Relaxed);
         done.unwrap_or_else(|e| std::panic::resume_unwind(e));
     });
+}
+
+/// A statement kept, run in a transaction with DDL of its own that is none of the statement's, then once more after that
+/// was undone, or committed: it ends, with the right answer. (Kept as bound over a catalog that is no more, it was bound
+/// again without an end, and no cancel was seen.)
+#[test]
+fn a_kept_statement_ends_after_ddl_that_was_undone() {
+    const MID: [(&str, &str); 9] = [
+        ("CREATE TABLE q (i int)", "ROLLBACK"),
+        ("CREATE TEMP TABLE q (i int)", "ROLLBACK"),
+        ("CREATE INDEX ui ON u (i)", "ROLLBACK"),
+        ("ANALYZE u", "ROLLBACK"),
+        ("CREATE INDEX ti ON t (b)", "ROLLBACK"),
+        ("SAVEPOINT s; CREATE TABLE q (i int)", "ROLLBACK TO s"),
+        ("CREATE TABLE q0 (i int); SAVEPOINT s; CREATE INDEX ui ON u (i)", "ROLLBACK TO s"),
+        ("CREATE TABLE q (i int); SAVEPOINT s; DROP TABLE q", "RELEASE s"),
+        ("CREATE TABLE q (i int)", "COMMIT"),
+    ];
+    let (done, ended) = std::sync::mpsc::channel();
+    let at = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let now = at.clone();
+    std::thread::spawn(move || {
+        for (mid, undo) in MID {
+            for write in [false, true] {
+                for how in ["EXECUTE", "named", "unnamed", "simple"] {
+                    *now.lock().unwrap() = format!("{mid}; {undo}; {how}, a write: {write}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut s = engine_session(open_store(dir.path()), "kept");
+                    s.query("CREATE TABLE t (a int PRIMARY KEY, b int); INSERT INTO t VALUES (1, 0); CREATE TABLE u (i int); INSERT INTO u VALUES (1)").unwrap();
+                    let sql = if write { "UPDATE t SET b = b + 1 WHERE a = 1 RETURNING b" } else { "SELECT b FROM t WHERE a = 1" };
+                    s.query(&format!("PREPARE k AS {sql}")).unwrap();
+                    let run = |s: &mut Session, n: i32| {
+                        let want = Value::Int4(if write { n } else { 0 });
+                        match how {
+                            "EXECUTE" => assert_eq!(one(s, "EXECUTE k"), Some(want), "{}", now.lock().unwrap()),
+                            "simple" => assert_eq!(one(s, sql), Some(want), "{}", now.lock().unwrap()),
+                            how => assert_eq!(ext(s, if how == "named" { "n" } else { "" }, sql, &[]).unwrap(), format!("{want:?}"), "{}", now.lock().unwrap()),
+                        }
+                    };
+                    for n in 1..=3 {
+                        run(&mut s, n);
+                    }
+                    s.query(&format!("BEGIN; {mid}")).unwrap();
+                    run(&mut s, 4);
+                    s.query(undo).unwrap();
+                    let kept = if undo == "ROLLBACK" || undo.contains("TO s") { 3 } else { 4 };
+                    run(&mut s, kept + 1);
+                    run(&mut s, kept + 2);
+                }
+            }
+        }
+        done.send(()).unwrap();
+    });
+    if let Err(e) = ended.recv_timeout(std::time::Duration::from_secs(120)) {
+        panic!("{e:?} at {}", at.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+/// Writers in transactions of many statements, whose locks are held already, while other sessions make and drop tables
+/// that are none of theirs: a plan several sessions share is moved on to a newer catalog by one while another is still in
+/// the older; and a transaction with changes of its own follows theirs, its catalog getting a new version. No statement is
+/// refused for that, nor (a debug build) taken for one bound before its locks.
+#[test]
+fn others_ddl_refuses_no_write() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    a.query("CREATE TABLE t (k int PRIMARY KEY, n int); INSERT INTO t SELECT g, 0 FROM generate_series(1, 40) g; CREATE TABLE grows (i int)").unwrap();
+    // What each transaction does first: nothing; a temporary table; a change of a table of its own; one undone; both.
+    const FIRST: [&str; 5] = [
+        "",
+        "CREATE TEMP TABLE mine (i int) ON COMMIT DROP",
+        "ALTER TABLE ownJ ADD c int; ALTER TABLE ownJ DROP c",
+        "SAVEPOINT s; CREATE TABLE goneJ (i int); ROLLBACK TO s",
+        "CREATE TEMP TABLE mine (i int) ON COMMIT DROP; SAVEPOINT s; ALTER TABLE ownJ ADD c int; ROLLBACK TO s",
+    ];
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let going = || std::time::Instant::now() < end;
+    let ran = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for (j, first) in (1..).zip(FIRST) {
+            let (db, cluster, ran) = (a.state.db.clone(), a.state.cluster.clone(), &ran);
+            scope.spawn(move || {
+                let mut s = Session::new(SessionState::new(db, cluster, "postgres", 4270 + j));
+                s.query(&format!("CREATE TABLE own{j} (i int); PREPARE u(int) AS UPDATE t SET n = n + 1 WHERE k = $1")).unwrap();
+                let first = first.replace('J', &j.to_string());
+                let mut n = 0;
+                while going() {
+                    s.query(&format!("BEGIN; {first}")).unwrap();
+                    for i in 0..20 {
+                        let sql = match i % 4 {
+                            0 => format!("EXECUTE u({j})"),
+                            1 => format!("INSERT INTO grows VALUES ({j})"),
+                            2 => format!("SELECT n FROM t WHERE k = {j} FOR UPDATE"),
+                            _ => format!("UPDATE t SET n = n + 1 WHERE k = {j}"),
+                        };
+                        s.query(&sql).unwrap_or_else(|e| panic!("{first}; {sql}: {} {}", e.code, e.message));
+                        ran.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    s.query("COMMIT").unwrap();
+                    n += 10;
+                }
+                assert_eq!(one(&mut s, &format!("SELECT n FROM t WHERE k = {j}")), Some(Value::Int4(n)), "{first}");
+            });
+        }
+        for j in 0..3 {
+            let (db, cluster) = (a.state.db.clone(), a.state.cluster.clone());
+            scope.spawn(move || {
+                let mut s = Session::new(SessionState::new(db, cluster, "postgres", 4280 + j));
+                while going() {
+                    s.query(&format!("CREATE TABLE z{j} (i int)")).unwrap();
+                    s.query(&format!("BEGIN; ALTER TABLE z{j} ADD x int; ROLLBACK")).unwrap();
+                    s.query(&format!("DROP TABLE z{j}")).unwrap();
+                }
+            });
+        }
+    });
+    assert!(ran.into_inner() > 100);
+}
+
+/// Transactions with DDL of their own again and again, kept, undone and released in any order, with kept statements of every
+/// kind between, beside sessions whose DDL commits all the time: each statement ends, with the right answer.
+#[test]
+fn kept_statements_among_own_ddl_undone_and_not() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    a.query("CREATE TABLE a (w int, k int, n int DEFAULT 0, PRIMARY KEY (w, k)); INSERT INTO a SELECT w, k, 0 FROM generate_series(1, 4) w, generate_series(1, 5) k; CREATE TABLE o (i int); INSERT INTO o VALUES (1), (2), (3);
+        CREATE FUNCTION f(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + count(*)::int FROM o'; CREATE FUNCTION pl(int, int) RETURNS int LANGUAGE plpgsql AS 'BEGIN UPDATE a SET n = n + 1 WHERE w = $1 AND k = $2; RETURN f(0); END';
+        CREATE FUNCTION pd(int) RETURNS int LANGUAGE plpgsql AS 'DECLARE r int; BEGIN BEGIN CREATE TABLE pdt (i int); PERFORM count(*) FROM a WHERE w = $1; RAISE EXCEPTION ''x''; EXCEPTION WHEN raise_exception THEN NULL; END; SELECT count(*) INTO r FROM a WHERE w = $1; RETURN r; END'").unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let going = move || std::time::Instant::now() < end;
+    let (done, ended) = std::sync::mpsc::channel();
+    let start = |n: i32| (a.state.db.clone(), a.state.cluster.clone(), 4290 + n);
+    for w in 1..=4 {
+        let ((db, cluster, pid), done) = (start(w), done.clone());
+        std::thread::spawn(move || {
+            let mut s = Session::new(SessionState::new(db, cluster, "postgres", pid));
+            let mut seed = (w as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut r = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            s.query(&format!("PREPARE u(int) AS UPDATE a SET n = n + 1 WHERE w = {w} AND k = $1; PREPARE s AS SELECT count(*)::int FROM a WHERE w = {w}")).unwrap();
+            let (mut want, mut made) = (0, 0);
+            while going() {
+                s.query("BEGIN").unwrap();
+                let (mut add, mut points, mut said) = (0, Vec::new(), Vec::new());
+                for _ in 0..2 + r(12) {
+                    made += 1;
+                    let k = 1 + r(5);
+                    let (sql, answer, more) = match r(20) {
+                        0 => (format!("CREATE TABLE m{w}_{made} (i int)"), None, 0),
+                        1 => (format!("CREATE TEMP TABLE tm{w}_{made} (i int)"), None, 0),
+                        2 => (format!("CREATE TABLE m{w}_{made} (i int); DROP TABLE m{w}_{made}"), None, 0),
+                        3 => (format!("CREATE VIEW v{w}_{made} AS SELECT 1"), None, 0),
+                        4 | 5 => {
+                            points.push(add);
+                            (format!("SAVEPOINT s{}", points.len() - 1), None, 0)
+                        }
+                        6 | 7 if !points.is_empty() => {
+                            let to = r(points.len() as u64) as usize;
+                            add = points[to];
+                            points.truncate(to + 1);
+                            (format!("ROLLBACK TO s{to}"), None, 0)
+                        }
+                        8 if !points.is_empty() => {
+                            points.pop();
+                            (format!("RELEASE s{}", points.len()), None, 0)
+                        }
+                        9..=11 => (format!("EXECUTE u({k})"), None, 1),
+                        12 | 13 => (format!("UPDATE a SET n = n + 1 WHERE w = {w} AND k = {k}"), None, 1),
+                        14 => (format!("SELECT pl({w}, {k})"), Some(3), 1),
+                        15 => (format!("SELECT pd({w})"), Some(5), 0),
+                        16 => (format!("SELECT count(*)::int FROM a WHERE w = {w}"), Some(5), 0),
+                        17 => (format!("CREATE TEMP TABLE ct{made} AS EXECUTE s; SELECT count FROM ct{made}"), Some(5), 0),
+                        _ => ("EXECUTE s".to_string(), Some(5), 0),
+                    };
+                    said.push(sql.clone());
+                    let got = s.query(&sql).unwrap_or_else(|e| panic!("{said:?}: {} {}", e.code, e.message));
+                    if let Some(answer) = answer {
+                        assert_eq!(got.last().unwrap().rows[0][0], Value::Int4(answer), "{said:?}");
+                    }
+                    add += more;
+                }
+                assert_eq!(one(&mut s, &format!("SELECT sum(n)::int FROM a WHERE w = {w}")), Some(Value::Int4(want + add)), "{said:?}");
+                match r(10) {
+                    0..=6 => {
+                        s.query("COMMIT").unwrap();
+                        want += add;
+                    }
+                    _ => drop(s.query("ROLLBACK").unwrap()),
+                }
+            }
+            assert!(want > 0);
+            done.send(w).unwrap();
+        });
+    }
+    for j in 0..2 {
+        let (db, cluster, pid) = start(10 + j);
+        std::thread::spawn(move || {
+            let mut s = Session::new(SessionState::new(db, cluster, "postgres", pid));
+            while going() {
+                s.query(&format!("CREATE TABLE z{j} (i int); DROP TABLE z{j}")).unwrap();
+                s.query(&format!("CREATE OR REPLACE FUNCTION h{j}() RETURNS int LANGUAGE sql AS 'SELECT 1'; COMMENT ON TABLE o IS '{j}'")).unwrap();
+                s.query(&format!("BEGIN; CREATE TABLE y{j} (i int); ROLLBACK")).unwrap();
+            }
+        });
+    }
+    drop(done);
+    let all: std::collections::BTreeSet<i32> = (0..4).filter_map(|_| ended.recv_timeout(std::time::Duration::from_secs(90)).ok()).collect();
+    assert_eq!(all, (1..=4).collect(), "the writers that ended well");
 }
 
 /// A subquery's row descriptor survives both custom and cached plans.

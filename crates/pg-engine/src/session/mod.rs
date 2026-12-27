@@ -32,6 +32,7 @@ use ddl::temp::TempDrop;
 use crate::error::{Error, Result, code};
 use crate::exec::{ExecCtx, Row, collect};
 use crate::sql::binder::ast::inner;
+use crate::sql::binder::perms::Rounds;
 use crate::sql::binder::{Binder, BoundQuery};
 use crate::sql::plan::{OutCol, Plan};
 use crate::txn::{Isolation, Txn};
@@ -589,6 +590,8 @@ pub struct Session {
     /// (`Store::pin_slot`, `Xids::xmin_slot`), made once.
     pin_slot: Option<Arc<crate::storage::PinSlot>>,
     xmin_slot: Option<Arc<crate::txn::xids::XminSlot>>,
+    /// The catalog versions its transactions took back.
+    undone: Arc<crate::sql::binder::perms::Undone>,
     /// Time the tracked statement spent that pg_stat_statements doesn't count
     /// (`finish_txn_untimed`).
     pgss_untimed: std::time::Duration,
@@ -761,6 +764,7 @@ impl Session {
             fast_slot: None,
             pin_slot: None,
             xmin_slot: None,
+            undone: Default::default(),
             pgss_untimed: Default::default(),
             pgss_workers: 0,
             pgss_copy: None,
@@ -1023,6 +1027,7 @@ impl Session {
         let pins = self.pin_slot.get_or_insert_with(|| self.state.db.store.pin_slot()).clone();
         let xmins = self.xmin_slot.get_or_insert_with(|| self.state.db.xids().xmin_slot()).clone();
         let mut txn = self.state.db.begin_in(iso, ro, self.cancel.clone(), Some(pins), Some(xmins));
+        txn.undone = self.undone.clone();
         txn.lock_peer = Some(self.state.lock_owner);
         let (db, owner) = (&self.state.db, self.state.lock_owner);
         txn.use_fast_slot(self.fast_slot.get_or_insert_with(|| db.locks.fast_slot(owner)).clone());
@@ -2295,11 +2300,15 @@ impl Session {
         let mut slot = p.bound.lock();
         let (v, .., b) = slot.as_mut().filter(|(_, sp, w, b)| sp == path && *w == who && !b.procs.deferred && !b.procs.ends)?;
         let reads = b.reads.get()?.downcast_ref::<plandeps::Reads>()?;
-        if !self.txn.as_ref()?.borrow().with_catalog(|cat| cat.version == version && reads.hold(cat)) {
+        let txn = self.txn.as_ref()?.borrow();
+        // (`env_stands`: not over changes of its own.)
+        let bound = txn.bound(version);
+        if bound.own || !txn.with_catalog(|cat| cat.version == version && reads.hold(cat)) {
             return None;
         }
         *v = version;
-        b.perms.bound_over(version);
+        b.perms.bound_over(bound);
+        drop(txn);
         let b = b.clone();
         drop(slot);
         self.passed_over += 1;
@@ -2588,9 +2597,21 @@ impl Session {
     /// in the total, five plans' average was six plans' costs over five, a fifth more, and a
     /// generic plan up to that much dearer than the custom ones was taken from the sixth
     /// execution on, where PostgreSQL goes on making custom plans (agent 361).
-    fn planned_again(&mut self, p: &Prepared, stmt: &Node, params: &[Value]) -> Result<Arc<BoundQuery>> {
+    /// (`rounds`: how often it was, `Rounds::again`.)
+    fn planned_again(&mut self, p: &Prepared, stmt: &Node, params: &[Value], rounds: &mut Rounds) -> Result<Arc<BoundQuery>> {
         Self::uncounted_plan(p);
+        self.bound_round(p, params, rounds)?;
         Ok(self.planned(p, stmt, params)?.0)
+    }
+
+    /// Statement `p` is bound once more, the same execution's: from its text, if what is kept for it didn't fit this
+    /// catalog before.
+    fn bound_round(&mut self, p: &Prepared, params: &[Value], rounds: &mut Rounds) -> Result<()> {
+        if self.with_ctx(params, |ctx| rounds.again(ctx))? {
+            *p.bound.lock() = None;
+            self.forget_plans(p);
+        }
+        Ok(())
     }
 
     /// The execution's latest plan isn't counted after all (`planned_again`).
@@ -2622,7 +2643,7 @@ impl Session {
             custom = c;
             Ok(bq)
         };
-        let bq = self.locked_plan(params, bind, |_, _| Ok(()))?;
+        let bq = self.locked_plan(p, params, bind, |_, _| Ok(()))?;
         Ok((bq, custom))
     }
 
@@ -2633,10 +2654,12 @@ impl Session {
     /// `named`: what is refused once that is locked, not after a wait for the rest.
     pub(super) fn locked_plan(
         &mut self,
+        p: &Prepared,
         params: &[Value],
         mut bind: impl FnMut(&mut Self) -> Result<Arc<BoundQuery>>,
         named: impl Fn(&Self, &BoundQuery) -> Result<()>,
     ) -> Result<Arc<BoundQuery>> {
+        let mut rounds = Rounds::default();
         loop {
             let bq = bind(self)?;
             if self.utility_snapshot.is_none() {
@@ -2647,6 +2670,7 @@ impl Session {
             if self.with_ctx(params, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
                 return Ok(bq);
             }
+            self.bound_round(p, params, &mut rounds)?;
         }
     }
 
@@ -2785,10 +2809,11 @@ impl Session {
         let mut locked_at = None;
         let given = params;
         let mut fused = true;
+        let mut rounds = Rounds::default();
         let (r, streams, sink, suspended, made, sent, parallel, workers, ae, ae_plan, ran, keyed) = loop {
             if !fused {
                 while !self.with_ctx(given, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
-                    bq = self.planned_again(p, own(p)?, given)?;
+                    bq = self.planned_again(p, own(p)?, given, &mut rounds)?;
                     lit_vals.clear();
                 }
                 if timed {
@@ -2931,7 +2956,7 @@ impl Session {
                 if streams {
                     self.row_sink = sink;
                 }
-                bq = self.planned_again(p, own(p)?, given)?;
+                bq = self.planned_again(p, own(p)?, given, &mut rounds)?;
                 lit_vals.clear();
                 fused = false;
                 continue;
