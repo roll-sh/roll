@@ -50443,3 +50443,21 @@ A planned LEFT JOIN whose sides were swapped has a projection over it, the condi
 Until that is decided its scan isn't given the classes with outer values (`subplan_classes`): of a policy `tenant = current_setting(..)` and `q.tenant = u.tenant` they made two clauses that read u, the pull-up took both into the join, and the scan, which puts a policy's clause back in its place, failed (XX000), or under a NOT EXISTS lost it and read the rows it hides (found by rv-a368-4). It waits,
 and gets them with the sub-select it is in, once the level around that is planned (`level_classes`). In a function's body no level around is planned: there it goes without. And `rhs_scan` makes no join's side of a scan that would lose a policy's
 clause, whatever took it there. Golden `a368_policy_nested_exists`.
+Until that is decided its scan isn't given the classes with outer values (`subplan_classes`): of a policy `tenant = current_setting(..)` and `q.tenant = u.tenant` they made two clauses that read u, the pull-up took both into the join, and the scan, which puts a policy's clause back in its place, failed (XX000; found by rv-a368-4). It waits,
+and gets them with the sub-select it is in, once the level around that is planned (`level_classes`). In a function's body no level around is planned: there it goes without. Golden `a368_policy_nested_exists`.
+
+## A value the row outside hasn't is an error, not a NULL (agent 368, cand/a368-33, 2026-12-27)
+
+`ExecCtx::outer_value` gave NULL for a number past the end of the row outside. No plan means that: the value is another row's, misread. A cursor's query runs under the row of the PL/pgSQL variables (often empty), a SQL function's under its arguments, so a value read one row off found a row there and became NULL:
+that is how cand/a368-29's fault was silent through a cursor, on checked builds too. XX000 "value .. of a row outside that has .." now, in every build. Two values of one row changed for each other it can't tell.
+- **"COPY 2" and then the error**: `COPY d FROM stdin` (and `COPY (INSERT .. RETURNING) TO STDOUT`) sent its tag before the implicit transaction committed, so a deferred constraint's violation, a serialization failure or a commit
+  that couldn't be written came after the client had been told it went well. psql and libpq take the tag for the result. The last statement of a simple query commits first now (`server.rs`, `outcome(.., last)`), as every other
+  statement did. With the extended protocol the commit is Sync's, as in 18.6.
+- A walsender reads what its client sends while it makes a slot, to see one that has gone. It read on after the client's CopyDone and refused the next command; that one ends the reading now, and after a stream nothing is read there
+  at all (streamingDoneReceiving).
+- Golden a162_stats_dead counts rows of the transactions not flushed yet: a pause of a second flushed them. It flushes them itself now.
+- The farm runs `selfjoins`, and one shard asks its queries mostly inside functions (`FARM_FN`).
+Golden a371_copy_commit; logical_apply's test of CopyDone.
+**GRANT and REVOKE on the system schemas** (a369-0y, 2026-12-27). On information_schema and pg_catalog both start from initdb's rights (`acl::initial_acl`):
+PUBLIC's USAGE stays until it is revoked, and a revoke takes effect. A database where USAGE on one of them was granted to a role before this has stored that
+schema's rights without PUBLIC's: GRANT USAGE .. TO PUBLIC puts them back (golden `a369_system_schemas`).

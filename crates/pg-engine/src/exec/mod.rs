@@ -2028,7 +2028,9 @@ impl<'a> ExecCtx<'a> {
         if i >= crate::sql::paths::deepen::OWN {
             return Err(crate::error::internal(format!("no join passes in column {}", i - crate::sql::paths::deepen::OWN)));
         }
-        Ok(o[idx].get(i).cloned().unwrap_or(Value::Null))
+        // (Nor is a number the row hasn't a NULL: the value is another row's. A cursor's query runs under the row of the
+        // PL/pgSQL variables, an empty one mostly, a SQL function's under its arguments: a value read one row off is met there.)
+        o[idx].get(i).cloned().ok_or_else(|| crate::error::internal(format!("value {i} of a row outside that has {}", o[idx].len())))
     }
 
     /// Run `f` with `row` as the innermost outer row (for subqueries and LATERAL).
