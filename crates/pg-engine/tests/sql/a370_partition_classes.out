@@ -1,0 +1,425 @@
+> create function a_cmp(int, int) returns int language sql immutable as 'select btint4cmp(abs($1), abs($2))'
+-- CREATE FUNCTION
+
+> create function a_lt(int, int) returns bool language sql immutable as 'select abs($1) < abs($2)'
+-- CREATE FUNCTION
+
+> create function a_le(int, int) returns bool language sql immutable as 'select abs($1) <= abs($2)'
+-- CREATE FUNCTION
+
+> create function a_eq(int, int) returns bool language sql immutable as 'select abs($1) = abs($2)'
+-- CREATE FUNCTION
+
+> create function a_ge(int, int) returns bool language sql immutable as 'select abs($1) >= abs($2)'
+-- CREATE FUNCTION
+
+> create function a_gt(int, int) returns bool language sql immutable as 'select abs($1) > abs($2)'
+-- CREATE FUNCTION
+
+> create operator |<| (leftarg = int, rightarg = int, function = a_lt, commutator = |>|)
+-- CREATE OPERATOR
+
+> create operator |<=| (leftarg = int, rightarg = int, function = a_le)
+-- CREATE OPERATOR
+
+> create operator |=| (leftarg = int, rightarg = int, function = a_eq, commutator = |=|)
+-- CREATE OPERATOR
+
+> create operator |>=| (leftarg = int, rightarg = int, function = a_ge)
+-- CREATE OPERATOR
+
+> create operator |>| (leftarg = int, rightarg = int, function = a_gt, commutator = |<|)
+-- CREATE OPERATOR
+
+> create function r_cmp(int, int) returns int language sql immutable as 'select btint4cmp($2, $1)'
+-- CREATE FUNCTION
+
+> create schema s1
+-- CREATE SCHEMA
+
+> create schema s2
+-- CREATE SCHEMA
+
+> create operator class s1.o for type int using btree as operator 1 |<|, operator 2 |<=|, operator 3 |=|, operator 4 |>=|, operator 5 |>|, function 1 a_cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> create operator class s2.o for type int using btree as operator 1 >, operator 2 >=, operator 3 =, operator 4 <=, operator 5 <, function 1 r_cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> create function h_mod(int, bigint) returns bigint language sql immutable as 'select ($1 % 2)::bigint'
+-- CREATE FUNCTION
+
+> create operator class s1.h for type int using hash as operator 1 =, function 2 h_mod(int, bigint)
+-- CREATE OPERATOR CLASS
+
+> create table ta (k int, n int) partition by range (k s1.o)
+-- CREATE TABLE
+
+> create table ta1 partition of ta for values from (0) to (10)
+-- CREATE TABLE
+
+> create table ta2 partition of ta for values from (10) to (100)
+-- CREATE TABLE
+
+> create table tr (k int, n int) partition by range (k s2.o)
+-- CREATE TABLE
+
+> create table tr1 partition of tr for values from (100) to (10)
+-- CREATE TABLE
+
+> create table tr2 partition of tr for values from (10) to (-100)
+-- CREATE TABLE
+
+> create table tl (k int) partition by list (k s1.o)
+-- CREATE TABLE
+
+> create table tl1 partition of tl for values in (1, 2)
+-- CREATE TABLE
+
+> create table th (k int) partition by hash (k s1.h)
+-- CREATE TABLE
+
+> create table th0 partition of th for values with (modulus 2, remainder 0)
+-- CREATE TABLE
+
+> create table th1 partition of th for values with (modulus 2, remainder 1)
+-- CREATE TABLE
+
+> create table td (k int, t text, v varchar) partition by range (k int4_ops, t text_ops, v text_pattern_ops, (k + 1) s1.o)
+-- CREATE TABLE
+
+> create view keys as select c.relname, pg_get_partkeydef(c.oid) def, (select string_agg(n.nspname || '.' || o.opcname, ' ' order by i) from unnest(p.partclass::oid[]) with ordinality u(c, i) join pg_opclass o on o.oid = u.c join pg_namespace n on n.oid = opcnamespace) classes from pg_partitioned_table p join pg_class c on c.oid = partrelid order by 1
+-- CREATE VIEW
+
+> select * from keys
+relname:name | def:text | classes:text
+ta | RANGE (k s1.o) | s1.o
+td | RANGE (k, t, v text_pattern_ops, ((k + 1)) s1.o) | pg_catalog.int4_ops pg_catalog.text_ops pg_catalog.text_pattern_ops s1.o
+th | HASH (k s1.h) | s1.h
+tl | LIST (k s1.o) | s1.o
+tr | RANGE (k s2.o) | s2.o
+-- SELECT 5
+
+> insert into ta values (-5, 1), (5, 2), (-50, 3), (50, 4)
+-- INSERT 0 4
+
+> insert into tr values (50, 1), (5, 2), (-5, 3)
+-- INSERT 0 3
+
+> insert into tl values (-1), (2)
+-- INSERT 0 2
+
+> insert into tl values (-3)
+ERROR 23514: no partition of relation "tl" found for row
+DETAIL: Partition key of the failing row contains (k) = (-3).
+OBJECTS: schema=public table=tl
+
+> insert into th values (1), (2), (3), (4)
+-- INSERT 0 4
+
+> create function places() returns setof text language sql as 'select tableoid::regclass || '' '' || k from ta union all select tableoid::regclass || '' '' || k from tr union all select tableoid::regclass || '' '' || k from tl union all select tableoid::regclass || '' '' || k from th order by 1'
+-- CREATE FUNCTION
+
+> select * from places()
+places:text
+ta1 -5
+ta1 5
+ta2 -50
+ta2 50
+th0 1
+th0 3
+th1 2
+th1 4
+tl1 -1
+tl1 2
+tr1 50
+tr2 -5
+tr2 5
+-- SELECT 13
+
+> alter operator class s1.o using btree rename to o9
+-- ALTER OPERATOR CLASS
+
+> alter operator class s2.o using btree set schema s1
+-- ALTER OPERATOR CLASS
+
+> alter operator class s1.h using hash rename to h9
+-- ALTER OPERATOR CLASS
+
+> select * from keys
+relname:name | def:text | classes:text
+ta | RANGE (k s1.o9) | s1.o9
+td | RANGE (k, t, v text_pattern_ops, ((k + 1)) s1.o9) | pg_catalog.int4_ops pg_catalog.text_ops pg_catalog.text_pattern_ops s1.o9
+th | HASH (k s1.h9) | s1.h9
+tl | LIST (k s1.o9) | s1.o9
+tr | RANGE (k s1.o) | s1.o
+-- SELECT 5
+
+> insert into ta values (-7, 5), (-70, 6)
+-- INSERT 0 2
+
+> insert into tr values (60, 5), (-7, 6)
+-- INSERT 0 2
+
+> insert into tl values (-2)
+-- INSERT 0 1
+
+> insert into tl values (-9)
+ERROR 23514: no partition of relation "tl" found for row
+DETAIL: Partition key of the failing row contains (k) = (-9).
+OBJECTS: schema=public table=tl
+
+> insert into th values (5), (6)
+-- INSERT 0 2
+
+> select * from places()
+places:text
+ta1 -5
+ta1 -7
+ta1 5
+ta2 -50
+ta2 -70
+ta2 50
+th0 1
+th0 3
+th0 5
+th1 2
+th1 4
+th1 6
+tl1 -1
+tl1 -2
+tl1 2
+tr1 50
+tr1 60
+tr2 -5
+tr2 -7
+tr2 5
+-- SELECT 20
+
+> explain (costs off) select * from ta where k |=| 7
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ta1 ta_1
+        Filter: (abs(k) = 7)
+  ->  Seq Scan on ta2 ta_2
+        Filter: (abs(k) = 7)
+-- EXPLAIN
+
+> explain (costs off) select * from ta where k |<| 5
+QUERY PLAN:text
+Append
+  ->  Seq Scan on ta1 ta_1
+        Filter: (abs(k) < 5)
+  ->  Seq Scan on ta2 ta_2
+        Filter: (abs(k) < 5)
+-- EXPLAIN
+
+> select * from ta where k |=| 7
+k:int4 | n:int4
+-7 | 5
+-- SELECT 1
+
+> alter operator class s1.o9 using btree rename to o
+ERROR 42710: operator class "o" for access method "btree" already exists in schema "s1"
+
+> alter operator class s1.o using btree rename to zz
+-- ALTER OPERATOR CLASS
+
+> alter operator class s1.o9 using btree rename to o
+-- ALTER OPERATOR CLASS
+
+> select * from keys
+relname:name | def:text | classes:text
+ta | RANGE (k s1.o) | s1.o
+td | RANGE (k, t, v text_pattern_ops, ((k + 1)) s1.o) | pg_catalog.int4_ops pg_catalog.text_ops pg_catalog.text_pattern_ops s1.o
+th | HASH (k s1.h9) | s1.h9
+tl | LIST (k s1.o) | s1.o
+tr | RANGE (k s1.zz) | s1.zz
+-- SELECT 5
+
+> create table ta3 partition of ta for values from (-100) to (200)
+-- CREATE TABLE
+
+> create table ta4 partition of ta for values from (-20) to (30)
+ERROR 42P17: partition "ta4" would overlap partition "ta2" (at 51)
+
+> create table tr3 partition of tr for values from (-100) to (-200)
+-- CREATE TABLE
+
+> create table ty (like ta) partition by range (k s1.zz)
+-- CREATE TABLE
+
+> select * from keys where relname = 'ty'
+relname:name | def:text | classes:text
+ty | RANGE (k s1.zz) | s1.zz
+-- SELECT 1
+
+> set search_path = s1, public
+-- SET
+
+> select * from keys where relname in ('ta', 'tr')
+relname:name | def:text | classes:text
+ta | RANGE (k o) | s1.o
+tr | RANGE (k zz) | s1.zz
+-- SELECT 2
+
+> reset search_path
+-- RESET
+
+> drop operator class s1.o using btree
+ERROR 2BP01: cannot drop operator class s1.o for access method btree because other objects depend on it
+DETAIL: table ta depends on operator class s1.o for access method btree
+DETAIL: table tl depends on operator class s1.o for access method btree
+DETAIL: table td depends on operator class s1.o for access method btree
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop operator class s1.zz using btree
+ERROR 2BP01: cannot drop operator class s1.zz for access method btree because other objects depend on it
+DETAIL: table tr depends on operator class s1.zz for access method btree
+DETAIL: table ty depends on operator class s1.zz for access method btree
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop operator family s1.h9 using hash
+ERROR 42704: operator family "s1.h9" does not exist for access method "hash"
+
+> drop schema s1
+ERROR 2BP01: cannot drop schema s1 because other objects depend on it
+DETAIL: operator family s1.o for access method btree depends on schema s1
+DETAIL: table ta depends on operator class s1.o for access method btree
+DETAIL: table tl depends on operator class s1.o for access method btree
+DETAIL: table td depends on operator class s1.o for access method btree
+DETAIL: operator class s1.zz for access method btree depends on schema s1
+DETAIL: table tr depends on operator class s1.zz for access method btree
+DETAIL: table ty depends on operator class s1.zz for access method btree
+DETAIL: operator family s1.h for access method hash depends on schema s1
+DETAIL: table th depends on operator class s1.h9 for access method hash
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> drop table ta, tl, td
+-- DROP TABLE
+
+> drop operator class s1.o using btree
+-- DROP OPERATOR CLASS
+
+> alter table tr rename to tr9
+-- ALTER TABLE
+
+> select * from keys
+relname:name | def:text | classes:text
+th | HASH (k s1.h9) | s1.h9
+tr9 | RANGE (k s1.zz) | s1.zz
+ty | RANGE (k s1.zz) | s1.zz
+-- SELECT 3
+
+> drop schema s1 cascade
+NOTICE 00000: drop cascades to 6 other objects
+DETAIL: drop cascades to operator family s1.o for access method btree
+DETAIL: drop cascades to operator class s1.zz for access method btree
+DETAIL: drop cascades to table tr9
+DETAIL: drop cascades to table ty
+DETAIL: drop cascades to operator family s1.h for access method hash
+DETAIL: drop cascades to table th
+-- DROP SCHEMA
+
+> select * from keys
+relname:name | def:text | classes:text
+-- SELECT 0
+
+> create function j_cmp(json, json) returns int language sql immutable as 'select btint4cmp(($1->>''a'')::int % 10, ($2->>''a'')::int % 10)'
+-- CREATE FUNCTION
+
+> create function j_lt(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) < 0'
+-- CREATE FUNCTION
+
+> create function j_le(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) <= 0'
+-- CREATE FUNCTION
+
+> create function j_eq(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) = 0'
+-- CREATE FUNCTION
+
+> create function j_ge(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) >= 0'
+-- CREATE FUNCTION
+
+> create function j_gt(json, json) returns bool language sql immutable as 'select j_cmp($1,$2) > 0'
+-- CREATE FUNCTION
+
+> create operator < (leftarg = json, rightarg = json, function = j_lt, commutator = >)
+-- CREATE OPERATOR
+
+> create operator <= (leftarg = json, rightarg = json, function = j_le)
+-- CREATE OPERATOR
+
+> create operator = (leftarg = json, rightarg = json, function = j_eq, commutator = =, merges)
+-- CREATE OPERATOR
+
+> create operator >= (leftarg = json, rightarg = json, function = j_ge)
+-- CREATE OPERATOR
+
+> create operator > (leftarg = json, rightarg = json, function = j_gt, commutator = <)
+-- CREATE OPERATOR
+
+> create operator class j_ops default for type json using btree as operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >, function 1 j_cmp(json, json)
+-- CREATE OPERATOR CLASS
+
+> create table pr (s json) partition by range (s)
+-- CREATE TABLE
+
+> create table pr1 partition of pr for values from ('{"a":3}') to ('{"a":5}')
+-- CREATE TABLE
+
+> insert into pr values ('{"a":14}')
+-- INSERT 0 1
+
+> insert into pr values ('{"a":15}')
+ERROR 23514: no partition of relation "pr" found for row
+DETAIL: Partition key of the failing row contains (s) = ({"a":15}).
+OBJECTS: schema=public table=pr
+
+> select tableoid::regclass, * from pr
+tableoid:regclass | s:json
+pr1 | {"a":14}
+-- SELECT 1
+
+> create table pl (s json) partition by list (s)
+-- CREATE TABLE
+
+> create table pl1 partition of pl for values in ('{"a":3}')
+-- CREATE TABLE
+
+> insert into pl values ('{"a":13}')
+-- INSERT 0 1
+
+> insert into pl values ('{"a":14}')
+ERROR 23514: no partition of relation "pl" found for row
+DETAIL: Partition key of the failing row contains (s) = ({"a":14}).
+OBJECTS: schema=public table=pl
+
+> select relname, def from (select c.relname, pg_get_partkeydef(c.oid) def, (select opcname from pg_opclass where oid = partclass[0]) from pg_partitioned_table p join pg_class c on c.oid = partrelid) s order by 1
+relname:name | def:text
+pl | LIST (s)
+pr | RANGE (s)
+-- SELECT 2
+
+> alter operator class j_ops using btree rename to j9
+-- ALTER OPERATOR CLASS
+
+> insert into pr values ('{"a":24}')
+-- INSERT 0 1
+
+> insert into pr values ('{"a":25}')
+ERROR 23514: no partition of relation "pr" found for row
+DETAIL: Partition key of the failing row contains (s) = ({"a":25}).
+OBJECTS: schema=public table=pr
+
+> select tableoid::regclass, * from pr
+tableoid:regclass | s:json
+pr1 | {"a":14}
+pr1 | {"a":24}
+-- SELECT 2
+
+> drop operator class j9 using btree
+ERROR 2BP01: cannot drop operator class j9 for access method btree because other objects depend on it
+DETAIL: table pr depends on operator class j9 for access method btree
+DETAIL: table pl depends on operator class j9 for access method btree
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
