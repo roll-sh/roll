@@ -463,15 +463,16 @@ impl crate::repl::walsender::Wire for Conn {
         self.fatal = true;
     }
 
+    fn leave(&mut self) {
+        self.fatal = true;
+        let _ = self.rd.get_ref().s.shutdown(std::net::Shutdown::Both);
+    }
+
     fn poll(&mut self, wait: std::time::Duration) -> std::io::Result<Option<(u8, Vec<u8>)>> {
         if !self.arrived(wait)? {
             return Ok(None);
         }
         self.read_message(any_limit)?.map(Some).ok_or_else(standby_eof)
-    }
-
-    fn gone(&mut self) -> bool {
-        self.arrived(std::time::Duration::ZERO).is_err()
     }
 }
 

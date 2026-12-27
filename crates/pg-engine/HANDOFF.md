@@ -50117,8 +50117,9 @@ deleted or updated between the export and the import was free to go: another ses
 table, btree and hash read the store's versions, which its pin keeps). pg_dump with several jobs reads by such snapshots. An export holds its snapshot's xmin until its transaction ends or fails (`Exported::xmin`), the import
 registers that one (ProcArrayInstallImportedXmin: `Xids::import`). A replication slot's snapshot (CREATE_REPLICATION_SLOT .. EXPORT_SNAPSHOT / USE_SNAPSHOT) holds one from before its consistent point.
 - The import takes its pin of the store's versions under the exports' lock too: an exporter that committed between the two let the versions go, and a plain scan missed rows (1 import of 4,100 at the same moment as the COMMIT;
-  with a sleep between them within 51). A slot's own snapshot is pinned under the commit lock, at its consistent point; by reading, no lost row was ever seen there.
+  with a sleep between them within 51). A slot's own snapshot is pinned under the commit lock, at its consistent point: pinned later, two updates of a row in
+  between took it from the first copy (rv-a371-5, with 3 ms of sleep there: 50 of 367 slots saw no rows; now 0 of 345; never seen without the sleep).
 - A slot's exported snapshot ends with the connection's next query, SQL or a replication command, and with the connection (`walsender::Exported`'s drop): only a replication command let it go before the last cure, and VACUUM was held back until a restart.
-- A replication connection closed while its new slot waits leaves no slot (`Wire::gone`), as in 18.6; the SQL function's does, as in 18.6.
+- A replication connection closed while its new slot waits, or that sent Terminate or anything else, ends and leaves no slot, as in 18.6 (what came is read before the slot is kept, waited or not, as ProcessRepliesIfAny does; a query sent right behind the creation is refused there too); the SQL function's does, as in 18.6.
 - Lock order: SSI's lock, then the exports', then the store's snapshots. Never call into SSI under the exports' lock.
 Tests app_concurrency::an_imported_snapshot_sees_its_rows (also `against_reference`), logical_apply::{a_slots_exported_snapshot_ends_with_the_next_query, a_slot_nobody_waits_for_any_more_goes}, xids::an_import_pins_before_the_export_goes.

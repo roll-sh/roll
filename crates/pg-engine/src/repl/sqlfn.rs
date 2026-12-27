@@ -78,7 +78,7 @@ pub struct Waiting<'a> {
     pub owner: u64,
     pub proc: u64,
     pub waits: locks::Waits<'a>,
-    /// Asked once the wait is over, before the slot is kept (a walsender's client has gone).
+    /// Asked after the wait, before the slot is kept (a walsender's client may have gone).
     pub then: &'a mut dyn FnMut() -> Result<()>,
 }
 

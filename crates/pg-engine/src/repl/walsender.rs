@@ -22,8 +22,8 @@ pub trait Wire {
     fn poll(&mut self, wait: Duration) -> std::io::Result<Option<(u8, Vec<u8>)>>;
     /// The connection ends once what is queued has gone out.
     fn end(&mut self);
-    /// Whether the client has closed the connection (what it sent before is read first).
-    fn gone(&mut self) -> bool;
+    /// The client has gone: nothing more is sent.
+    fn leave(&mut self);
 }
 
 /// What kind of walsender (the startup packet's `replication`).
@@ -381,10 +381,26 @@ fn create_slot(
         let mut waits = locks::Waits::new(locks::WaitPolicy::Block, &cancel);
         waits.lock_timeout = Some(settings.lock_timeout()).filter(|t| *t > 0).map(|t| Duration::from_millis(t as u64));
         waits.deadlock_timeout = Duration::from_millis(settings.hot().deadlock_timeout.max(1) as u64);
-        // (ProcessRepliesIfAny, as the slot's start is looked for in the WAL.)
-        let mut then = || match w.gone() {
-            true => Err(Error::new(code::CONNECTION_EXCEPTION, "unexpected EOF on standby connection").fatal()),
-            false => Ok(()),
+        // ProcessRepliesIfAny, as the slot's start is looked for in the WAL, waited or not: a
+        // client that has left, closing the connection or saying so first, keeps no slot and is
+        // told nothing; one that asks something else meanwhile is refused.
+        let mut then = || loop {
+            match w.poll(Duration::ZERO) {
+                Ok(None) => return Ok(()),
+                Ok(Some((b'd', _))) => {}
+                Ok(Some((b'c', _))) => w.put(b'c', &[]),
+                Ok(Some((b'X', _))) => {
+                    w.leave();
+                    return Err(Error::new(code::CONNECTION_EXCEPTION, "client ended the connection").fatal());
+                }
+                Ok(Some((t, _))) => {
+                    return Err(Error::new(code::PROTOCOL_VIOLATION, format!("invalid standby message type \"{}\"", t as char)).fatal());
+                }
+                Err(e) => {
+                    w.leave();
+                    return Err(Error::new(code::CONNECTION_EXCEPTION, e.to_string()).fatal());
+                }
+            }
         };
         let mut by = super::sqlfn::Waiting { owner: s.state.lock_owner, proc: s.state.lock_owner, waits, then: &mut then };
         super::sqlfn::create_logical(&db, r, pid, xid, &settings, &name, &plugin, temporary, two_phase, failover, &mut by)?

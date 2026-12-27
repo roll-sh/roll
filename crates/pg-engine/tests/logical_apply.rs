@@ -977,14 +977,20 @@ fn a_slot_nobody_waits_for_any_more_goes() {
     let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
     let mut o = e.connect(1, "postgres", "postgres", "t").unwrap();
     rows(&mut o, "CREATE TABLE t (i int)");
-    let mut w = e.connect(2, "postgres", "postgres", "t").unwrap();
-    rows(&mut w, "BEGIN; INSERT INTO t VALUES (1)");
-    let mut r = raw::Raw::connect(&addr, "postgres\0replication\0database");
-    r.send(b'Q', b"CREATE_REPLICATION_SLOT s LOGICAL test_decoding (SNAPSHOT 'export')\0");
-    let waits = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'transactionid'";
-    wait_for(&mut o, waits, &["[Int8(1)]".to_string()]);
-    drop(r);
-    rows(&mut w, "COMMIT");
-    wait_for(&mut o, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'walsender'", &["[Int8(0)]".to_string()]);
-    assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_replication_slots"), ["[Int8(0)]"]);
+    // (Closed at once; as a driver does it, Terminate first; and with another query behind.)
+    for said in [None, Some((b'X', &b""[..])), Some((b'Q', &b"SELECT 1\0"[..]))] {
+        let mut w = e.connect(2, "postgres", "postgres", "t").unwrap();
+        rows(&mut w, "BEGIN; INSERT INTO t VALUES (1)");
+        let mut r = raw::Raw::connect(&addr, "postgres\0replication\0database");
+        r.send(b'Q', b"CREATE_REPLICATION_SLOT s LOGICAL test_decoding (SNAPSHOT 'export')\0");
+        let waits = "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted";
+        wait_for(&mut o, waits, &["[Int8(1)]".to_string()]);
+        if let Some((t, body)) = said {
+            r.send(t, body);
+        }
+        drop(r);
+        rows(&mut w, "COMMIT");
+        wait_for(&mut o, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'walsender'", &["[Int8(0)]".to_string()]);
+        assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_replication_slots"), ["[Int8(0)]"], "{said:?}");
+    }
 }
