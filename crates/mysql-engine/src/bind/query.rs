@@ -308,7 +308,13 @@ impl Binder<'_> {
         let width = exprs.len();
         let mut by = Vec::with_capacity(order.len());
         for (n, o) in order.iter().enumerate() {
-            let at = match position(&o.expr, width, "order clause")? {
+            // The name of a window's result is that one: made once more it would be another.
+            let named = |c: &ast::ColumnName| c.table.is_none() && !self.is_local(c);
+            let window = match &o.expr.kind {
+                ast::ExprKind::Column(c) if named(c) => (0..width).find(|n| items[*n].aliased && items[*n].name.eq_ignore_ascii_case(&c.name.name) && window::has_window(&exprs[*n])),
+                _ => None,
+            };
+            let at = match position(&o.expr, width, "order clause")?.or(window) {
                 Some(at) => at,
                 None => {
                     let e = match self.during("order clause", phase, |b| b.expr(&o.expr)) {
@@ -325,7 +331,7 @@ impl Binder<'_> {
             if at >= width && s.options.distinct && self.settings.only_full_group_by {
                 let b = self.block();
                 // Over groups a slot is a key's, or an aggregate's.
-                let named = exprs[at].slots().first().and_then(|s| if groups { b.keys.get(*s)?.slots().first().copied() } else { Some(*s) });
+                let named = exprs[at].slots().first().and_then(|s| if groups { b.keys.get(*s)?.slots().first().copied() } else { Some(*s) }).filter(|s| *s < b.width);
                 let named = named.map_or(String::new(), |s| format!("'{}' ", b.name_of(s)));
                 return Err(Error::new(3065, format!("Expression #{} of ORDER BY clause is not in SELECT list, references column {named}which is not in SELECT list; this is incompatible with DISTINCT", n + 1)).into());
             }
