@@ -187,7 +187,7 @@ fn tree_here(b: &mut Binder, place: Place, n: &Node) -> Option<String> {
             let e = b.bind_expr(n)?;
             match place {
                 Place::Key(_) => Ok(e),
-                Place::Generated(_, ty, _) | Place::Default(ty, _) => b.coerce_assign(e, ty, ""),
+                Place::Generated(_, ty, _) | Place::Virtual(_, ty, ..) | Place::Default(ty, _) => b.coerce_assign(e, ty, ""),
                 _ => b.coerce_bool(e, "CHECK"),
             }
         })

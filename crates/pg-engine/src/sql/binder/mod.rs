@@ -2045,13 +2045,18 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// A table's virtual generated columns read as their expressions over its row (as the
     /// Postgres rewriter expands them), so a scan of a parent computes them its own way.
-    pub(crate) fn virtual_columns(&mut self, t: &Arc<Table>, rel: &mut ScopeRel) -> Result<()> {
+    /// (`sys`: where the system columns are in that row, else `tableoid` is `t`'s.)
+    pub(crate) fn virtual_columns(&mut self, t: &Arc<Table>, rel: &mut ScopeRel, sys: Option<usize>) -> Result<()> {
         if self.deparse {
             return Ok(());
         }
         for (i, c) in t.columns.iter().enumerate() {
             if let (true, false, Some(d)) = (c.virtual_gen, c.dropped, &c.generated) {
-                let e = self.bind_def_at(place::Place::Generated(t, &c.ty, &c.name), d)?;
+                let place = match sys {
+                    Some(sys) => place::Place::Virtual(t, &c.ty, &c.name, sys),
+                    None => place::Place::Generated(t, &c.ty, &c.name),
+                };
+                let e = self.bind_def_at(place, d)?;
                 // The column reads with its own collation, whatever the expression derives.
                 rel.cols[i].expr = match &c.collation {
                     Some(coll) if c.ty.collatable() => {
@@ -2062,6 +2067,15 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether a virtual generated column of `t` reads `tableoid` while `t` has members, whose rows have their own:
+    /// the scan has to carry it.
+    pub(crate) fn virtual_reads_tableoid(&self, t: &Table) -> bool {
+        (t.partkey.is_some() || !self.cat.children(t.oid).is_empty())
+            && t.columns.iter().filter(|c| c.virtual_gen && !c.dropped).filter_map(|c| c.generated.as_ref()).any(|d| {
+                d.look_expr().is_ok_and(|e| e.mentions_sys_column())
+            })
     }
 
     /// Put what the statement being bound has in reach aside, to bind a text that isn't its own: a view's query, a
@@ -2149,11 +2163,15 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// `bind_over_table` in the binder's own mode.
     pub(crate) fn bind_here_over(&mut self, t: &Arc<Table>, n: &pb::Node, clause: Clause) -> Result<Expr> {
+        let sys = (clause == Clause::Policy || self.deparse).then_some(t.columns.len());
+        self.bind_here_over_row(t, n, clause, sys)
+    }
+
+    /// `bind_here_over`, the row's system columns at `sys` (None: `tableoid` is `t`'s own).
+    pub(crate) fn bind_here_over_row(&mut self, t: &Arc<Table>, n: &pb::Node, clause: Clause, sys: Option<usize>) -> Result<Expr> {
         let mut rel = table_rel(t, &t.name, Some(self.cat.schema_name(t.schema).to_string()));
         self.own_columns(t, &mut rel)?;
-        if clause == Clause::Policy || self.deparse {
-            rel.sys_col = Some(t.columns.len());
-        }
+        rel.sys_col = sys;
         self.seeing_sys(n, |b| b.apart(Scope { rels: vec![rel] }, |b| b.in_clause(clause, |b| b.bind_expr(n))))
     }
 
