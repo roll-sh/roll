@@ -11,7 +11,6 @@ use crate::names::{Mode, Name};
 use crate::session::Session;
 use crate::walk::{self, Names};
 use mysql_parser::ast::{self, ColumnName, Ident, InsertSource, Join, NamedTable, SelectItem, SetItem, StatementKind as S, TriggerEvent, TriggerOrder, TriggerTime};
-use mysql_types::error::Level;
 use mysql_types::{Collation, Error, Result};
 
 impl From<ast::RoutineKind> for Kind {
@@ -33,7 +32,7 @@ impl Session {
     pub(crate) fn made(&mut self, definer: Option<&ast::Account>, database: Collation) -> Result<Made> {
         let definer = self.rights.definer(definer, &self.accounts)?;
         if self.accounts.complete && self.accounts.get(&definer).is_none() && definer != self.rights.who {
-            self.warnings.push(Level::Note, 1449, format!("The user specified as a definer ({}) does not exist", definer.quoted()));
+            self.remark(1449, format!("The user specified as a definer ({}) does not exist", definer.quoted()));
         }
         let text = |name: &str| self.vars.text(name).ok().flatten().unwrap_or_default();
         Ok(Made {
@@ -108,7 +107,7 @@ impl Session {
             if !c.if_not_exists {
                 return Err(Error::new(1359, "Trigger already exists"));
             }
-            self.warnings.push(Level::Note, 4099, format!("Trigger '{}' already exists on the table '{}'.'{on}'.", name.name, name.schema));
+            self.remark(4099, format!("Trigger '{}' already exists on the table '{}'.'{on}'.", name.name, name.schema));
             return Ok(());
         }
         let event = match c.event {
@@ -150,7 +149,7 @@ impl Session {
             if !if_exists {
                 return Err(e);
             }
-            self.warnings.push(Level::Note, e.code, e.message);
+            self.remark(e.code, e.message);
             return Ok(());
         };
         let table = Name { schema: n.schema.clone(), name: on };
@@ -193,7 +192,7 @@ impl Session {
             if !c.if_not_exists {
                 return Err(e);
             }
-            self.warnings.push(Level::Note, e.code, e.message);
+            self.remark(e.code, e.message);
             return Ok(());
         }
         let collation = self.collation_of(&n.schema).await?;
@@ -210,7 +209,7 @@ impl Session {
         }
         let returns = c.returns.as_ref().map(|t| typed(t, "")).transpose()?;
         if kind == Kind::Function && mysql_types::func::exists(&n.name) {
-            self.warnings.push(Level::Note, 1585, format!("This function '{}' has the same name as a native function", n.name));
+            self.remark(1585, format!("This function '{}' has the same name as a native function", n.name));
         }
         let made = self.made(c.definer.as_ref(), collation)?;
         let mut r = Routine {
@@ -249,7 +248,7 @@ impl Session {
             if !if_exists {
                 return Err(e);
             }
-            self.warnings.push(Level::Note, e.code, e.message);
+            self.remark(e.code, e.message);
             return Ok(());
         }
         self.put_routine(key, None).await?;

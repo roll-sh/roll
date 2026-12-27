@@ -151,7 +151,7 @@ impl Parser<'_> {
         if national {
             let utf8 = Ident { name: "utf8mb3".to_owned(), span: self.since(start) };
             charset =
-                Some(if self.eat_kw(Kw::BINARY) { Charset::NamedBinary(Some(utf8)) } else { Charset::Named(utf8) });
+                Some(if self.eat_kw(Kw::BINARY) { Charset::NamedBinary(Some(utf8)) } else { Charset::Short("utf8mb3") });
         } else if is_text(&kind) {
             charset = self.charset_of_type()?;
         }
@@ -279,7 +279,7 @@ impl Parser<'_> {
                     self.expect_any(&[Kw::CHAR, Kw::CHARACTER])?;
                 }
                 let length = self.length()?;
-                CastType::Char { length, charset: Some(Charset::Named(self.made_ident("utf8mb3"))) }
+                CastType::Char { length, charset: Some(Charset::Short("utf8mb3")) }
             }
             Kw::SIGNED | Kw::UNSIGNED => {
                 let _ = self.eat_any(&[Kw::INT, Kw::INTEGER, Kw::INT4]);

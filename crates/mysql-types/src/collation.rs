@@ -165,6 +165,15 @@ impl Collation {
         self.0.pad
     }
 
+    /// `SORTLEN`: how much longer than a text the server says its sort key may be.
+    pub fn sort_length(self) -> u64 {
+        match self.name() {
+            n if n.contains("_unicode_") => 8,
+            n if n.contains("_0900_") && !n.ends_with("_bin") => 0,
+            _ => 1,
+        }
+    }
+
     pub fn case_version(self) -> CaseVersion {
         if self.0.name.contains("_0900_") { CaseVersion::V9 } else { CaseVersion::V3 }
     }

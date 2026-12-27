@@ -166,7 +166,7 @@ impl Session {
                 all.sort_by_key(|c| c.name());
                 let rows = all.into_iter().map(|c| vec![
                     text(c.name()), text(c.charset().name()), Value::UInt(c.id() as u64), text(if c.is_default() { "Yes" } else { "" }),
-                    text("Yes"), Value::UInt(if c.pads() { 1 } else { 0 }), text(if c.pads() { "PAD SPACE" } else { "NO PAD" }),
+                    text("Yes"), Value::UInt(c.sort_length()), text(if c.pads() { "PAD SPACE" } else { "NO PAD" }),
                 ]).collect();
                 self.filtered(&[
                     text_column("Collation", 64), text_column("Charset", 64), int_column("Id"), text_column("Default", 3),
@@ -632,6 +632,30 @@ pub fn description(c: Charset) -> String {
         Charset::Utf16 => "UTF-16 Unicode",
         Charset::Utf16le => "UTF-16LE Unicode",
         Charset::Utf32 => "UTF-32 Unicode",
-        Charset::Byte(_) => return c.name().into(),
+        Charset::Byte(_) => match c.name() {
+            "armscii8" => "ARMSCII-8 Armenian",
+            "cp1250" => "Windows Central European",
+            "cp1251" => "Windows Cyrillic",
+            "cp1256" => "Windows Arabic",
+            "cp1257" => "Windows Baltic",
+            "cp850" => "DOS West European",
+            "cp852" => "DOS Central European",
+            "cp866" => "DOS Russian",
+            "dec8" => "DEC West European",
+            "geostd8" => "GEOSTD8 Georgian",
+            "greek" => "ISO 8859-7 Greek",
+            "hebrew" => "ISO 8859-8 Hebrew",
+            "hp8" => "HP West European",
+            "keybcs2" => "DOS Kamenicky Czech-Slovak",
+            "koi8r" => "KOI8-R Relcom Russian",
+            "koi8u" => "KOI8-U Ukrainian",
+            "latin2" => "ISO 8859-2 Central European",
+            "latin5" => "ISO 8859-9 Turkish",
+            "latin7" => "ISO 8859-13 Baltic",
+            "macce" => "Mac Central European",
+            "macroman" => "Mac West European",
+            "swe7" => "7bit Swedish",
+            other => return other.into(),
+        },
     }.into()
 }

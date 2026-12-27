@@ -31,7 +31,7 @@ pub fn create_table(schema: &str, c: &ast::CreateTable, cx: &mut Context) -> Res
 pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output], cx: &mut Context) -> Result<Table> {
     let mut t = Table { schema: schema.into(), name: c.name.name.name.clone(), version: 1, created_ms: cx.now_ms, ..Table::NONE };
     check_name(&t.name)?;
-    let collation = options(&mut t, &c.options, cx.collation)?;
+    let collation = options(&mut t, &c.options, cx.collation, cx.env)?;
     t.collation = collation.id();
 
     // Indexes come after all columns, in the order the server keeps: the primary key first, then
@@ -283,7 +283,7 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn options(t: &mut Table, list: &[TableOption], otherwise: Collation) -> Result<Collation> {
+pub fn options(t: &mut Table, list: &[TableOption], otherwise: Collation, env: &mut Env) -> Result<Collation> {
     let mut charset = None;
     let mut collate = None;
     for o in list {
@@ -292,8 +292,8 @@ pub fn options(t: &mut Table, list: &[TableOption], otherwise: Collation) -> Res
             TableOption::Engine(e) if e.name.eq_ignore_ascii_case("innodb") => {}
             TableOption::Engine(e) if ["myisam", "memory", "heap", "aria"].iter().any(|n| e.name.eq_ignore_ascii_case(n)) => {}
             TableOption::Engine(e) => return Err(Error::new(1286, format!("Unknown storage engine '{}'", e.name))),
-            TableOption::Charset(c) => charset = Some(Collation::default_of(crate::typing::charset(&c.name)?)),
-            TableOption::Collate(c) => collate = Some(Collation::by_name(&c.name)?),
+            TableOption::Charset(c) => charset = Some(Collation::default_of(crate::typing::defined_charset(&c.name, env)?)),
+            TableOption::Collate(c) => collate = Some(crate::typing::collation(&c.name, env)?),
             TableOption::Comment(c) => t.comment = String::from_utf8_lossy(c).into(),
             TableOption::RowFormat(f) => {
                 let name = match f {
@@ -494,16 +494,16 @@ pub fn data_type(d: &ast::DataType, name: &str, table: Collation, env: &mut Env)
     };
     let own = match (&d.charset, &d.collate) {
         (c, Some(collate)) => {
-            let collate = Collation::by_name(&collate.name)?;
+            let collate = crate::typing::collation(&collate.name, env)?;
             if let Some(c) = c {
-                let cs = charset_of(c, table)?.charset();
+                let cs = charset_of(c, table, env)?.charset();
                 if cs != collate.charset() {
                     return Err(Error::new(1253, format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", collate.name(), cs.name())));
                 }
             }
             Some(collate)
         }
-        (Some(c), None) => Some(charset_of(c, table)?),
+        (Some(c), None) => Some(charset_of(c, table, env)?),
         (None, None) => None,
     };
     let text = own.unwrap_or(table);
@@ -551,9 +551,7 @@ pub fn data_type(d: &ast::DataType, name: &str, table: Collation, env: &mut Env)
                 if *w > 255 {
                     return Err(Error::new(1439, format!("Display width out of range for column '{name}' (max = 255)")));
                 }
-                if !(*size == IntSize::Tiny && *w == 1) {
-                    env.warn(1681, "Integer display width is deprecated and will be removed in a future release.");
-                }
+                env.warn(1681, "Integer display width is deprecated and will be removed in a future release.");
                 // `TINYINT(1)` is what a BOOL is; other widths mean something with ZEROFILL alone.
                 if *zerofill || *size == IntSize::Tiny && *w == 1 {
                     t.length = *w;
@@ -616,11 +614,15 @@ pub fn data_type(d: &ast::DataType, name: &str, table: Collation, env: &mut Env)
     Ok((ty, textual && own.is_none()))
 }
 
-fn charset_of(c: &ast::Charset, table: Collation) -> Result<Collation> {
+fn charset_of(c: &ast::Charset, table: Collation, env: &mut Env) -> Result<Collation> {
     Ok(match c {
-        ast::Charset::Named(n) => Collation::default_of(crate::typing::charset(&n.name)?),
+        ast::Charset::Named(n) => Collation::default_of(crate::typing::defined_charset(&n.name, env)?),
+        ast::Charset::Short(n @ "utf8mb3") => {
+            env.warn(crate::typing::NATIONAL.0, crate::typing::NATIONAL.1);
+            Collation::default_of(crate::typing::charset(n)?)
+        }
         ast::Charset::Short(n) => Collation::default_of(crate::typing::charset(n)?),
-        ast::Charset::NamedBinary(Some(n)) => Collation::bin_of(crate::typing::charset(&n.name)?),
+        ast::Charset::NamedBinary(Some(n)) => Collation::bin_of(crate::typing::defined_charset(&n.name, env)?),
         ast::Charset::NamedBinary(None) => Collation::bin_of(table.charset()),
     })
 }

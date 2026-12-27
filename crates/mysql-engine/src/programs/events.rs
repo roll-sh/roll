@@ -7,7 +7,6 @@ use crate::ddl;
 use crate::names::Name;
 use crate::session::Session;
 use mysql_parser::{ast, print};
-use mysql_types::error::Level;
 use mysql_types::{Error, Kind as TypeKind, Result, Type, Value, cast, value};
 
 fn asleep() -> Error {
@@ -35,7 +34,7 @@ impl Session {
             if !c.if_not_exists {
                 return Err(e);
             }
-            self.warnings.push(Level::Note, e.code, e.message);
+            self.remark(e.code, e.message);
             return Ok(());
         }
         let schedule = self.schedule(&c.schedule).await?;
@@ -91,7 +90,7 @@ impl Session {
             if !if_exists {
                 return Err(unknown(&n));
             }
-            self.warnings.push(Level::Note, 1305, format!("Event {} does not exist", n.name));
+            self.remark(1305, format!("Event {} does not exist", n.name));
             return Ok(());
         }
         self.put_event(key, None).await
