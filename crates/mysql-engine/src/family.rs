@@ -154,6 +154,37 @@ fn scan(m: &Member, index: usize, prefix: Vec<u8>, mode: LockMode) -> LockScan {
     }
 }
 
+/// An UPDATE can't be made, for another row has its new key in the index number `index`. InnoDB goes from index to
+/// index, and in each of them looks for children before it looks for another row: 1451 when some refuse the change by
+/// then.
+pub async fn refused_before(family: &Family, m: &Member, old: &[Value], new: &[Value], index: usize, cx: &mut Cx<'_>) -> Result<()> {
+    let me = name_of(&m.rows.table);
+    for child in m.children.iter().filter(|_| family.checks).filter_map(|n| family.named(n)) {
+        for f in child.rows.table.foreign_keys.iter().filter(|f| parent_of(f) == me && matches!(f.on_update, Action::NoAction | Action::Restrict)) {
+            let columns = parent_columns(&m.rows.table, f);
+            if index_for(&m.rows.table, &columns).is_none_or(|(at, _)| at > index) {
+                continue;
+            }
+            let was = values_of(m, columns.iter().copied(), old);
+            let is = values_of(m, columns.iter().copied(), new);
+            if was.iter().any(|(v, _)| v.is_null()) {
+                continue;
+            }
+            let Some((at, key)) = entries(child, &f.columns, &was, cx)? else { continue };
+            if !is.iter().any(|(v, _)| v.is_null()) && entries(child, &f.columns, &is, cx)?.is_some_and(|(_, k)| k == key) {
+                continue;
+            }
+            // The row may be its own child, and isn't there any more.
+            let its = if name_of(&child.rows.table) == me { values_of(child, f.columns.iter().copied(), old) } else { vec![] };
+            let own = !its.is_empty() && !its.iter().any(|(v, _)| v.is_null()) && entries(child, &f.columns, &its, cx)?.is_some_and(|(_, k)| k == key);
+            if own || !children(child, at, key, cx).await?.0.is_empty() {
+                return Err(fails(family, 1451, "delete or update a parent row", &child.rows.table, f));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A row was deleted (`new` is `None`) or changed: what its children say to that. `above`: the tables of
 /// the changes that led to this one.
 pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], new: Option<&'s [Value]>, above: Vec<Name>, cx: &'s mut Cx<'_>) -> Deep<'s, Result<()>> {

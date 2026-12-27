@@ -12,7 +12,7 @@ use crate::exec::eval::{Scope, Stop};
 use crate::exec::place::LEAST;
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
-use crate::kept::{ENTRY, Kept};
+use crate::kept::{ENTRY, Kept, LONG_WORK};
 use crate::names::{Mode, Name};
 use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
@@ -85,8 +85,19 @@ impl Session {
     }
 
     async fn run_allowed(&mut self, s: &ast::Statement, text: &[u8], params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        if self.programs.nested.is_some() && programs::steps::commits(&s.kind) {
-            return Err(programs::ends_transaction());
+        if self.programs.nested.is_some() {
+            if programs::steps::commits(&s.kind) {
+                return Err(programs::ends_transaction());
+            }
+            // The statement around a function that only reads and computes can begin again; not after anything else.
+            let quiet = match &s.kind {
+                S::Query(q) => !matches!(&q.into, Some(ast::SelectInto::Vars(v)) if v.iter().any(|v| matches!(v, ast::IntoVar::User(_)))),
+                S::Set(items) => items.iter().all(|i| matches!(i, SetItem::Variable { scope: None, base, name, .. } if self.programs.has(base.as_ref(), name))),
+                _ => false,
+            };
+            if !quiet {
+                self.killer.place().no_way_back();
+            }
         }
         match &s.kind {
             S::Query(q) => match &q.into {
@@ -251,6 +262,7 @@ impl Session {
 
             S::AlterTable(a) if crate::partitions::answers_rows(a) => {
                 self.may_write()?;
+                self.engine.is_open()?;
                 self.commit().await?;
                 apart(|| self.maintain_partitions(a, more, sink)).await
             }
@@ -270,6 +282,7 @@ impl Session {
                 let mut _defines = None;
                 if !own {
                     self.may_define(&s.kind)?;
+                    self.engine.is_open()?;
                     self.commit().await?;
                     _defines = Some(self.lock_name(definitions(), Mode::Write).await?);
                     _writes = Some(self.lock_name(everything(), Mode::Write).await?);
@@ -284,6 +297,7 @@ impl Session {
             | S::SetRole(_) | S::SetDefaultRole { .. } | S::SetPassword(_) | S::Grant(_) | S::Revoke(_) => {
                 if !matches!(s.kind, S::SetRole(_)) {
                     self.may_write()?;
+                    self.engine.is_open()?;
                     self.commit().await?;
                 }
                 // On the heap, as all of the accounts' work: a statement's future is to stay small.
@@ -340,6 +354,12 @@ impl Session {
 
     // -- binding
 
+    /// [`Session::information`], which binds its own queries in turn, on a stack of its own.
+    #[inline(never)]
+    fn informed<'s>(&'s mut self, n: &'s Name, q: (&'s ast::Query, &'s Params)) -> Deep<'s, Result<Relation>> {
+        deep(self.information(n, Some(q)))
+    }
+
     /// Bind, loading what is named until all of it is there. Its names are locked in `mode` until
     /// the transaction ends.
     pub(crate) async fn bind(&mut self, env: &Env, params: &Params, mode: Mode, what: What<'_>) -> Result<Meant> {
@@ -356,6 +376,9 @@ impl Session {
         let grown = self.grown.mark();
         loop {
             self.grown.again(grown);
+            if self.text.0.len() > LONG_WORK {
+                crate::exec::turns::hand_on();
+            }
             let missing = {
                 let vars = &self.vars;
                 let accounts = &self.accounts.settings;
@@ -388,10 +411,6 @@ impl Session {
                     Ok(out) => {
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;
-                        // What it does shows elsewhere than in its rows: a variable, a lock, a function's own.
-                        if !own && b.varying > 0 {
-                            self.killer.place().no_way_back();
-                        }
                         drop(b);
                         self.transaction.holds |= locks;
                         if !own && !functions.is_empty() {
@@ -417,7 +436,7 @@ impl Session {
                 }
                 let found = match what {
                     // (In a stored program a name may be a variable, not a column.)
-                    What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(self.information(&n.name, Some((q, params))).await?)),
+                    What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(self.informed(&n.name, (q, params)).await?)),
                     // What a view is doesn't depend on rows; and the rows of COLUMNS depend on every view.
                     What::View(..) | What::Updatable(_) if crate::info::is_system(&n.name.schema) => Some(Arc::new(crate::info::shape(&n.name)?)),
                     _ => self.load(&n.name, mode, n.shared).await?,
@@ -493,7 +512,7 @@ impl Session {
         if e.any(&mut { waits }) {
             return Ok(None);
         }
-        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0 };
+        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0, shows: false };
         let out = scope.eval(&e, &[]);
         self.keep_env(env);
         match out {
@@ -517,9 +536,32 @@ impl Session {
     /// shared and at every level, and take no snapshot. In a function or a trigger it is as the statement around
     /// it reads.
     async fn small_query_as(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize, sets: bool) -> Result<(Vec<Row>, Vec<Output>)> {
-        let mut env = self.env();
-        let out = self.small_query_with(q, params, relations, enough, sets, &mut env).await;
-        self.keep_env(env);
+        // It may be a part of a statement that has a place already.
+        if self.programs.nested.is_some() || self.killer.place().is_taken() {
+            let mut env = self.env();
+            let out = self.small_query_with(q, params, relations, enough, sets, &mut env).await;
+            self.keep_env(env);
+            self.statement_ended(&out).await?;
+            return out;
+        }
+        let (mut tries, counted, said) = (0, self.tally.used(), self.warnings.clone());
+        let out = loop {
+            self.takes_place();
+            let mut env = self.env();
+            let out = self.small_query_with(q, params, relations.clone(), enough, sets, &mut env).await;
+            let Some(wanted) = self.may_begin_again(&out, tries) else {
+                self.keep_env(env);
+                break out;
+            };
+            tries += 1;
+            self.tally.back_to(counted);
+            let ready = self.start_over(&out, wanted, tries).await;
+            self.warnings = said.clone();
+            if let Err(e) = ready {
+                break Err(e);
+            }
+        };
+        self.leaves_place();
         self.statement_ended(&out).await?;
         out
     }
@@ -617,7 +659,7 @@ impl Session {
 
     fn takes_place(&mut self) {
         if self.programs.nested.is_none() {
-            self.killer.place().begin(self.transaction.begun && self.transaction.holds);
+            self.killer.place().begin(self.keeps_locks(), &self.engine.held);
         }
     }
 
@@ -636,6 +678,8 @@ impl Session {
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
     /// wanted, then most of the memory, and then all there is beside what sessions and transactions hold.
     async fn start_over<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
+        // What SET TRANSACTION said of the next transaction holds for this one until it is through.
+        let next = self.transaction.tx.as_ref().map(|t| (Some(t.isolation()), Some(self.transaction.read_only)));
         self.statement_ended(out).await?;
         self.warnings = self.fresh_warnings();
         self.killer.place().end();
@@ -646,6 +690,9 @@ impl Session {
         let place = self.killer.place();
         if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? {
             return Err(Error::new(1041, "Out of resources: too many statements are in long function calls at once"));
+        }
+        if let (Some(next), None) = (next, &self.transaction.tx) {
+            self.transaction.next = next;
         }
         Ok(())
     }
@@ -739,7 +786,7 @@ impl Session {
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
         let mut tree = Kept::of(&self.engine, &self.killer);
-        let parsed = self.parsed(&mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
+        let parsed = self.parsed(text.len(), &mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
         owning(parsed.height, self.described(parsed)).await
     }
 
@@ -837,6 +884,13 @@ impl Session {
             _ => unreachable!("bound as what it is"),
         };
         self.programs.may_change(&tables)?;
+        // A transaction that has written goes on, and what is in temporary tables goes with them.
+        if let Err(e) = self.engine.is_open()
+            && !self.transaction.tx.as_ref().is_some_and(|t| t.has_writes())
+            && !tables.iter().all(|t| self.temporary.table(&name_of(t)).is_some())
+        {
+            return Err(e);
+        }
         if !matches!(s.kind, S::Delete(_)) {
             self.engine.has_room(tables.first().map_or("", |t| &t.name))?;
         }
@@ -1214,6 +1268,7 @@ impl Session {
 /// A future on the heap that was made in a frame of its own. A match of many arms would keep room for
 /// each arm's in its own frame otherwise, and one statement is inside another when programs run.
 #[inline(never)]
+#[track_caller]
 pub(crate) fn apart<'s, F: Future<Output: 's> + Send + 's>(make: impl FnOnce() -> F) -> Deep<'s, F::Output> {
     deep(make())
 }
