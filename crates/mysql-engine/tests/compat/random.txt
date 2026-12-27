@@ -12,3 +12,11 @@ answered differently.
   2  how many decimals IF and CASE show
 
 Two connections change the same rows in a fifth of the writes, since a row disappeared that way. Not to be compared with earlier runs.
+
+Known, and left as they are (whoever finds them again needn't report them):
+  - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
+  - IF(1, y, 0.5) with the YEAR 0: 0000 there, 0 here.
+  - How many decimals are shown: SELECT 'a' UNION ALL SELECT 1/3 has 0.33333 there and 0.3333 here; IF(1, i, d) with an integer i, where one
+    row is read by its key.
+  - c IN (1, 100, n) and CASE c WHEN n with c = -1 and an unsigned n = 18446744073709551615: true there, false here and in every other form.
+  - An integer key beside 0.5 in an outer join (0.5 = t.id) finds the row 1 there.
