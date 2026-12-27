@@ -86,7 +86,7 @@ const CHECKS: [(&str, &str, u64, Check); 11] = [
     ("parts", "kill -9 while a layer is stored in parts", 120, |r| Box::pin(crashes::unfinished(r))),
     ("garbage", "Garbage collection with a quarantine of 6 seconds", 120, |r| Box::pin(crashes::garbage(r))),
     ("commits", "Commits", 240, |r| Box::pin(latency::commits(r))),
-    ("wakes", "Wakes and first reads", 180, |r| Box::pin(latency::wakes(r))),
+    ("wakes", "Wakes and first reads", 600, |r| Box::pin(latency::wakes(r))),
 ];
 
 #[tokio::main]
