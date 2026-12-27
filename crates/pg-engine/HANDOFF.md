@@ -50240,3 +50240,7 @@ Each row written reads the table, unless the first column has one of Postgres's 
 To keep such an index in its class's order: a dictionary per index from value to a label, made by a binary search with the function and written outside the transaction as a sequence's state is; entries keyed by the label then work as
 a collation's sort keys do, for the check, ranges and order alike. About 20 calls of the function a row at a million rows. Not done.
 Open (next, a370-16): ORDER BY, GROUP BY and DISTINCT by a type's made default class; a foreign key to such a key compares the values.
+
+**WHERE CURRENT OF over a tree** (a370-23, 2026-12-27; `Cursor::current_key`, execCurrentOf). A FOR UPDATE cursor over a partitioned table was refused for each partition but the first ("does not have a FOR UPDATE/SHARE reference to table"); in PL/pgSQL one without FOR UPDATE too.
+`Cursor::marks` are the tables the plan locks, once per reference (`marked_tables`), `simple` those it scans: a member that isn't there (left out by pruning) is an error, one that didn't give the row no match. Golden `a370_current_of`.
+Open: a cursor over a sub-select that has the FOR UPDATE itself gives no key (`marked_keyed_plan` doesn't go below a Barrier): refused, 18.6 takes it.
