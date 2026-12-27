@@ -25,11 +25,21 @@ pub fn for_the_log(e: &anyhow::Error) -> String {
 }
 
 /// Whether what is stored isn't what it was (an object is missing, a manifest can't be read, the log has a gap), and not only that
-/// storage didn't answer. Then trying again doesn't help, and somebody has to look.
+/// storage didn't answer, or that others were quicker each time. Then trying again doesn't help, and somebody has to look.
 pub fn is_damage(e: &anyhow::Error) -> bool {
+    !e.chain().any(passes)
+}
+
+fn passes(cause: &(dyn std::error::Error + 'static)) -> bool {
+    use crate::Error as L;
     use object_store::Error as E;
-    let answered = |e: &E| matches!(e, E::NotFound { .. } | E::AlreadyExists { .. } | E::Precondition { .. } | E::NotModified { .. });
-    !e.chain().any(|c| c.downcast_ref::<E>().is_some_and(|e| !answered(e)))
+    match (cause.downcast_ref::<L>(), cause.downcast_ref::<E>()) {
+        // (What is in it isn't among an error's causes itself.)
+        (Some(L::Storage(e)), _) => !is_damage(e),
+        (Some(L::Fenced(_) | L::Unknown(_)), _) => true,
+        (_, Some(e)) => !matches!(e, E::NotFound { .. } | E::AlreadyExists { .. } | E::Precondition { .. } | E::NotModified { .. }),
+        _ => cause.is::<pg_storage::Passing>(),
+    }
 }
 
 #[cfg(test)]
@@ -59,8 +69,12 @@ mod tests {
 
     #[test]
     fn storage_that_is_away_isnt_damage() {
-        let away = object_store::Error::Generic { store: "S3", source: "503 Slow Down".into() };
-        assert!(!is_damage(&Err::<(), _>(away).context("reading a manifest").unwrap_err()));
+        let away = || object_store::Error::Generic { store: "S3", source: "503 Slow Down".into() };
+        assert!(!is_damage(&Err::<(), _>(away()).context("reading a manifest").unwrap_err()));
+        assert!(!is_damage(&anyhow::Error::from(crate::Error::Storage(away().into())).context("opening it")), "as the log says it");
+        assert!(is_damage(&crate::Error::Storage(anyhow::anyhow!("the log goes from frame 3 to 5")).into()));
+        assert!(!is_damage(&crate::passing("sqlite/a is being opened over and over".into()).into()), "as the log says it");
+        assert!(!is_damage(&Err::<(), _>(anyhow::Error::from(pg_storage::Passing("a manifest is being written by another request".into()))).context("taking it").unwrap_err()));
         assert!(is_damage(&anyhow::anyhow!("dblog/t/sqlite/a/o/layer-1 is missing")));
         assert!(is_damage(&object_store::Error::NotFound { path: "a".into(), source: "404".into() }.into()));
         assert!(is_damage(&serde_json::from_str::<u8>("{").unwrap_err().into()));
