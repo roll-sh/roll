@@ -20,8 +20,10 @@ const EXPRESSIONS: [(&str, &str); 24] = [
 ];
 
 /// Around `SELECT id FROM t`.
-const QUERIES: [(&str, &str); 9] = [
+const QUERIES: [(&str, &str); 10] = [
     ("SELECT id FROM (", ") x"), ("(", ")"), ("SELECT 1 AS id UNION (", ")"), ("SELECT x.id FROM t LEFT JOIN (", ") x ON x.id = t.id"), ("WITH a AS (", ") SELECT id FROM a"),
+    // (The most steps of a plan for one level of text.)
+    ("SELECT DISTINCT MAX(x.id) + 0 AS id FROM (", ") x JOIN t ON t.id = x.id WHERE t.n > 0 GROUP BY t.s HAVING MAX(x.id) > 0 ORDER BY 1 LIMIT 9"),
     ("SELECT id FROM t WHERE id IN (", ")"), ("SELECT MAX(id) AS id FROM (", ") x GROUP BY id"), ("SELECT id FROM t WHERE id = ANY (", ")"), ("SELECT y.id FROM t, LATERAL (", ") y WHERE t.id = 1"),
 ];
 
