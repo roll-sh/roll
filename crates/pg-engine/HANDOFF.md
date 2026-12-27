@@ -50326,7 +50326,7 @@ schema ask for USAGE on it, as tables did, also in reg* input and the catalog fu
 - The path skips schemas its role may not use (`SearchPath::of_role`).
 - Who goes by the last part of a name calls `SearchPath::may_name` first: the compiler doesn't see that a schema was dropped. IF EXISTS skips what
   isn't there, never a missing right.
-- Stricter than 18.6 on purpose: another role's execution of a prepared statement, or of a PL/pgSQL function run before, looks its names up again.
+- Stricter than 18.6 on purpose: another role's execution of a prepared statement, or of a statement in a PL/pgSQL function run before, looks its names up again. (Not the types a function declares: a374-6.)
 - Open, older: EXCLUDE's and ORDER BY USING's operators and several collations go by the last part of their name; COPY TO under row security leaves generated columns out; CREATE SEQUENCE AS takes a domain; a stored
   COLLATE is shown without its schema (pg_dump), a partition key's inlined function as its body; information_schema shows everybody every table;
   GRANT ON ALL FUNCTIONS leaves out a range type's constructors; an error in EXECUTE's new plan or a cursor's OPEN has no position.
@@ -50349,6 +50349,24 @@ a collation's sort keys do, for the check, ranges and order alike. About 20 call
 Open (next, a370-16): ORDER BY, GROUP BY and DISTINCT by a type's made default class; a foreign key to such a key compares the values.
 The farm has an area `serializable` (`tools/serializable-stress.py`). Its shape `orders` is rv-a374-2's check: three transactions interleaved through 12 kinds of reads, and every serial order tried on a model; a short form with a fixed seed is
 `random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.
+
+## A PL/pgSQL function is compiled once in a session (agent 374, cand/a374-6, 2026-12-27)
+
+`plpgsql::func::PlFn` is PLpgSQL_function: the body, its signature, `variable_conflict`, `print_strict_params` and the types it declares, made as the function is validated or first called and kept in `SessionState::pl_fns` while its pg_proc row is the same
+`Arc` (any ALTER FUNCTION or CREATE OR REPLACE makes another, so it is compiled anew). Each call looked all of that up again; so a declared type followed the search path of the call, and extra_errors was read as a call began (18.6: at the statement).
+- A type is kept by its oid: renamed it is followed, dropped it is XX000 "cache lookup failed for type N". A composite type or `%ROWTYPE` is looked up by its name again when the catalog's entry of its relation is another one (`Declared::follow`, revalidate_rectypeid): after any
+  change, a rename, a move to another schema or an index too. The first version compared the old relation's columns only, and a table swapped in under the name was read by the old one's (rv-a374-6c). `table%ROWTYPE` is the table's own row type now, no anonymous one.
+  `variable%TYPE` is resolved as it runs.
+- The validator's compile is kept under the pg_proc row CREATE stored, like a call's: never by name and body (a function altered, made again or replaced by another session before its first call had the old one's types and rights). GRANT and REVOKE compile anew too (18.6
+  also after one that changes no right: it writes the row all the same).
+- One compile for each trigger, input collation and, where polymorphic, set of argument types (`Called`, CachedFunctionHashKey).
+- **Land this with or after agent 369's EXECUTE checks**: a column default, a CHECK, a trigger's WHEN, an operator, a cast, an aggregate and an index expression run a function without asking for EXECUTE; that each call compiled it, and so asked for USAGE on its declarations'
+  schemas, had stopped some of those by accident.
+- USAGE on the schemas its declarations name is asked of whoever compiles it in the session, as in 18.6: not of another role that calls it after (its statements' names are looked up for each role, a369-1u).
+- Not as 18.6: where a table was swapped or its type looked up anew, 18.6 can refuse the first statement with that variable (42804 "type of parameter N does not match that when preparing the plan"); ours answers. A body's string literals keep the standard_conforming_strings they were first
+  scanned under after an ALTER FUNCTION, too (18.6 scans them again). A changed argument type (ALTER TYPE RENAME) gives the function a new row here and compiles it anew.
+- Statements' plans were kept by function already (`FN_PLANS`); a role, setting or catalog change plans them anew, as before.
+Golden `plpgsql_compiled_once`.
 
 ## An outer join's condition over outer values only is ordered by its cost (agent 368, cand/a368-31, 2026-12-27)
 
@@ -50453,5 +50471,5 @@ A constant too long for a varchar(n), char(n), bit(n) or varbit(n) variable was 
 - Only an assignment binds its conversion into the expression (`coerce_pl`; `Compiled::Query::through_text` where the types have no assignment cast). A DEFAULT, a condition, a loop bound, RETURN and a composite value are evaluated in their own type and converted then
   (`eval_as`, `Interp::cast`, `exec_cast_value`): through text where there is no assignment cast, read without the type's modifier, which is applied after (5 is `00:00:05` for an interval, nothing for an `interval day`).
 - A condition's name catches every code it has (`string_data_right_truncation` is 22001 and 01004) and names errors alone, as plerrcodes.h does. For a release note: a stored function with `WHEN no_data` or `WHEN warning` fails when it is called (42704), as in 18.6; it was accepted.
-- cand/a365-47 and -54 change the same struct (`Compiled::Query`: `one_snapshot`, `cols` as an Arc) and the functions around it. Whoever lands second type-checks on the first.
+- cand/a365-47 and -54 change the same struct (`Compiled::Query`: `one_snapshot`, `cols` as an Arc) and the functions around it, a374-8 (an unset composite variable, a loop without rows) and a374-6 (`PlFn`, `cursor_defs`) the same file. Whoever lands second type-checks on the first.
 Golden `plpgsql_values_that_do_not_fit`.
