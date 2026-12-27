@@ -2288,7 +2288,7 @@ fn sequence_default(schema: &str, name: &str) -> String {
 
 impl Ddl<'_, '_> {
     /// A context to bind definitions over `cat` in, whose names (regclass input ...) are `cat`'s too.
-    fn over<'x>(&self, ctx: &'x crate::exec::ExecCtx, cat: &Arc<Catalog>) -> crate::exec::ExecCtx<'x> {
+    pub(super) fn over<'x>(&self, ctx: &'x crate::exec::ExecCtx, cat: &Arc<Catalog>) -> crate::exec::ExecCtx<'x> {
         let ctx = ctx.child_over(cat.clone());
         #[cfg(test)]
         super::stored_tests::before_binding(self);
@@ -2827,7 +2827,19 @@ impl Ddl<'_, '_> {
         let (Some(ix), Some(Some(ty))) = (self.cat.indexes.get(index), self.exclusion_types(t, *index).into_iter().nth(k)) else { return Ok(None) };
         let new = self.store_printed(Place::Exclude(&ty), text)?;
         if c.period.is_none() {
-            self.check_exclusion_operator(&ix.method, ix.columns.get(k).map_or(0, |c| c.opclass), &ty, &new)?;
+            // (CheckIndexCompatible asks first where the table isn't written anew, under the caller's search_path. PostgreSQL
+            // doesn't write it for text to citext, a cast without a function; this engine does.)
+            let was = match ix.columns.get(k).map(|c| &c.key) {
+                Some(IndexKey::Column(i)) => self.synced.tables.get(&t.oid).and_then(|t| t.columns.get(*i)).map(|c| c.ty.clone()),
+                _ => None,
+            };
+            let to = crate::catalog::system::type_oid(&self.cat, &ty);
+            let alike = was.is_some_and(|was| {
+                let from = crate::catalog::system::type_oid(&self.cat, &was);
+                self.cat.casts_all().iter().any(|k| (k.source, k.target, k.method) == (from, to, 'b'))
+            });
+            let named = alike || !self.rewrites.contains(&t.oid);
+            self.check_exclusion_operator(&ix.method, ix.columns.get(k).map_or(0, |c| c.opclass), &ty, &new, named)?;
         }
         Ok(Some(new))
     }
