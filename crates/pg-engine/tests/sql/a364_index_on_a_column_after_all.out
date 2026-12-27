@@ -1,0 +1,119 @@
+> CREATE FUNCTION same(i int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT i'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION same_box(b box) RETURNS box LANGUAGE sql IMMUTABLE AS 'SELECT b'
+-- CREATE FUNCTION
+
+> CREATE TABLE t (id int, v text)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT g, 'v' || g FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE INDEX t_same ON t (same(id))
+-- CREATE INDEX
+
+> CREATE TABLE b (id int, x box)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT g, box(point(g, g), point(g + 1, g + 1)) FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> CREATE INDEX b_same ON b USING gist (same_box(x))
+-- CREATE INDEX
+
+> VACUUM ANALYZE t, b
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT id FROM t WHERE id = 7
+QUERY PLAN:text
+Index Scan using t_same on t
+  Index Cond: (id = 7)
+-- EXPLAIN
+
+> SELECT id FROM t WHERE id = 7
+id:int4
+7
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT id FROM t WHERE same(id) = 7
+QUERY PLAN:text
+Index Scan using t_same on t
+  Index Cond: (id = 7)
+-- EXPLAIN
+
+> SELECT id FROM t WHERE same(id) = 7
+id:int4
+7
+-- SELECT 1
+
+> SELECT id, v FROM t WHERE id BETWEEN 5 AND 7 ORDER BY id
+id:int4 | v:text
+5 | v5
+6 | v6
+7 | v7
+-- SELECT 3
+
+> SELECT count(id), sum(id) FROM t WHERE id < 100
+count:int8 | sum:int8
+99 | 4950
+-- SELECT 1
+
+> SELECT x FROM b WHERE x && box '((3,3),(3.5,3.5))' ORDER BY id
+x:603
+(3,3),(2,2)
+(4,4),(3,3)
+-- SELECT 2
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SELECT count(id), max(id) FROM t
+count:int8 | max:int4
+2000 | 2000
+-- SELECT 1
+
+> SELECT id FROM t ORDER BY id LIMIT 3
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> SELECT x FROM b WHERE x && box '((3,3),(3.5,3.5))' ORDER BY id
+x:603
+(3,3),(2,2)
+(4,4),(3,3)
+-- SELECT 2
+
+> CREATE INDEX t_both ON t (same(id), id)
+-- CREATE INDEX
+
+> CREATE INDEX t_with ON t (same(id)) INCLUDE (id, v)
+-- CREATE INDEX
+
+> VACUUM t
+-- VACUUM
+
+> DROP INDEX t_same
+-- DROP INDEX
+
+> SELECT id FROM t WHERE id = 7
+id:int4
+7
+-- SELECT 1
+
+> SELECT id, v FROM t WHERE id = 7
+id:int4 | v:text
+7 | v7
+-- SELECT 1
+
+> DROP TABLE t, b
+-- DROP TABLE
+
+> DROP FUNCTION same(int), same_box(box)
+-- DROP FUNCTION
+
