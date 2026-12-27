@@ -471,3 +471,26 @@ async fn a_copy_and_its_counter_are_one_commit() {
     let mut c = s.connect(Some("test")).await;
     assert_eq!(c.run("INSERT INTO n (a) VALUES (4)").await, "ok 1 id 4");
 }
+
+/// A snapshot from before an ALTER has the rows it had, or says that it can't: never a row committed after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_from_before_an_alter() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    for (alter, columns) in [
+        ("ENGINE = InnoDB", "id, a, b"), ("ADD COLUMN c INT DEFAULT 7", "id, a, b, 7"), ("DROP COLUMN b", "id, a, 'x'"),
+        ("ADD KEY (a)", "id, a, b"), ("MODIFY a BIGINT", "id, a, b"), ("ORDER BY a", "id, a, b"),
+    ] {
+        other.run("DROP TABLE IF EXISTS e; CREATE TABLE e (id INT PRIMARY KEY, a INT, b VARCHAR(5)); INSERT INTO e VALUES (1, 10, 'x'), (2, 20, 'x')").await;
+        c.run("START TRANSACTION WITH CONSISTENT SNAPSHOT").await;
+        other.run("INSERT INTO e VALUES (3, 30, 'x'); UPDATE e SET a = 11 WHERE id = 1; DELETE FROM e WHERE id = 2").await;
+        let altered = other.run(&format!("ALTER TABLE e {alter}")).await;
+        assert!(altered.starts_with("ok"), "{alter}: {altered}");
+        let listed = columns.replace(", 7", ", c");
+        let seen = c.run(&format!("SELECT {listed} FROM e ORDER BY id")).await;
+        let rows = ["1|10|x", "2|20|x"].map(|r| if columns.ends_with('7') { format!("{r}|7") } else { r.into() }).join("\n");
+        assert!(seen == rows || seen.starts_with("1412 "), "{alter}: {seen}");
+        c.run("COMMIT").await;
+        assert_eq!(c.run("SELECT id, a FROM e ORDER BY id").await, "1|11\n3|30", "{alter}, afterwards");
+    }
+}
