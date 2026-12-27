@@ -192,6 +192,8 @@ pub struct ShardResult {
     /// The leaf weights highlighting builds to test which clauses match a hit, shared by
     /// the page's hits.
     pub match_weights: highlight::MatchWeights,
+    /// What the queries here hold, charged until the fetch phase is done with them.
+    pub held: crate::breaker::SharedReservation,
 }
 
 /// The outcome of a search before rendering.
@@ -1343,6 +1345,7 @@ pub fn query_phase(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, t:
                 timed_out: true,
                 runtime: None,
                 match_weights: Default::default(),
+                held: Default::default(),
             })
         }
         r => r,
@@ -1496,6 +1499,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
                 timed_out: false,
                 runtime: None,
                 match_weights: Default::default(),
+                held: qctx.held.clone(),
             });
         }
         let counter = if warm { &t.shard.counters.request_cache_hit } else { &t.shard.counters.request_cache_miss };
@@ -1532,9 +1536,9 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
     let mut agg_profiler: Option<Arc<search_aggs::profile::Profiler>> = None;
     let mut agg_collector = match aggs {
         Some(a) => {
-            let mut lookup = aggs::Lookup::new(cluster, st, t, &table, &searcher, req.now_ms).with_parent_fields(&src.fields).with_runtime_mappings(src.runtime_mappings.clone());
+            let mut lookup = aggs::Lookup::new(cluster, st, t, &table, &searcher, req.now_ms, &qctx.held).with_parent_fields(&src.fields).with_runtime_mappings(src.runtime_mappings.clone());
             if !src.rescore.is_empty() {
-                lookup = lookup.with_rescore(prepare_rescore(&QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()).in_remote(t.remote()), src));
+                lookup = lookup.with_rescore(prepare_rescore(&QueryCtx::new(cluster, st, &t.idx, &table, &searcher, req.now_ms, t.reader()).in_remote(t.remote()).holding(&qctx.held), src));
             }
             let max_buckets = st.metadata.cluster_setting("search.max_buckets").and_then(|v| v.parse::<usize>().ok());
             let max_buckets = match req.browser() {
@@ -1558,7 +1562,9 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
                 query: (post.is_none() && src.min_score.is_none()).then(|| q.clone()),
             };
             agg_profiler = opts.profiler.clone();
-            Some(a.collector(&lookup, &searcher, &opts).map_err(aggs::agg_error)?)
+            let c = a.collector(&lookup, &searcher, &opts).map_err(aggs::agg_error)?;
+            lookup.refused()?;
+            Some(c)
         }
         None => None,
     };
@@ -1622,6 +1628,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
             timed_out: false,
             runtime: None,
             match_weights: Default::default(),
+            held: qctx.held.clone(),
         });
     }
     // OpenSearch's query phase whether it gets there or not (`QueryPhase`): the count
@@ -2022,6 +2029,7 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         timed_out: false,
         runtime: None,
         match_weights: Default::default(),
+        held: qctx.held.clone(),
     })
 }
 
@@ -3337,7 +3345,8 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
     } else {
         None
     };
-    let suggest_out = match &src.suggest {
+    // The automata of its suggesters are charged as a query's are ([`QueryCtx::to_query`]).
+    let suggest_out = crate::breaker::charging_automata(|| cluster.breakers.request(cluster, &st), || EsResult::Ok(match &src.suggest {
         Some(sg) => {
             // `collapse` asks the fetch phase for its field as a doc value field
             // (`CollapseContext`), which completion options are fetched through too.
@@ -3377,7 +3386,7 @@ fn execute_targets(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -
             Some(out)
         }
         None => None,
-    };
+    }))??;
     Ok(SearchOutcome {
         took_ms: started.elapsed().as_millis() as u64,
         shards_total: targets.len(),

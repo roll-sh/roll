@@ -815,7 +815,7 @@ impl Compiler<'_> {
             }
             ExprKind::IsNull(x, neg) => (CE::IsNull(Box::new(self.compile(x)?.0), *neg), DataType::Boolean),
             ExprKind::Like(x, p, rlike, neg) => {
-                let m = Matcher::new(p, *rlike, self.src.sql).map_err(|msg| super::parser::parse_error(self.src, e.start, &msg))?;
+                let m = self.src.mem.charging_automata(|| Matcher::new(p, *rlike, self.src.sql))?.map_err(|msg| super::parser::parse_error(self.src, e.start, &msg))?;
                 (CE::Like(Box::new(self.compile(x)?.0), std::sync::Arc::new(m), *neg, at_of(self.src, e)), DataType::Boolean)
             }
             ExprKind::In(x, list, neg) => {

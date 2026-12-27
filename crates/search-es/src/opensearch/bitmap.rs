@@ -10,16 +10,23 @@
 //! (`Roaring64NavigableMap.serializePortable`, for `long` fields): a 64-bit count of 32-bit
 //! bitmaps, each preceded by its 32-bit high key. Everything is little endian.
 //!
-//! Every count is checked against the bytes actually present before anything is allocated,
-//! so a hostile bitmap can't make the decoder reserve more than its input size implies.
+//! Every count is checked against the bytes actually present before anything is allocated, and
+//! each container's numbers are counted ([`within`]) before they're written out.
 
+use crate::engine::fields::Kind;
 use crate::error::{EsError, EsResult};
+use crate::json::Value;
+use crate::search::query::{QueryCtx, kept_per_value, match_none};
+use search_index::QueryRef;
 
 const SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
 const SERIAL_COOKIE: u16 = 12347;
 const NO_OFFSET_THRESHOLD: usize = 4;
 const BITMAP_CONTAINER_BYTES: usize = 8192;
 const ARRAY_MAX: usize = 4096;
+
+/// The most numbers one bitmap may stand for, whatever `index.max_terms_count` allows.
+const MAX_VALUES: usize = 10_000_000;
 
 fn corrupt(what: &str) -> EsError {
     EsError::illegal_argument(format!("Failed to deserialize the bitmap: {what}"))
@@ -60,8 +67,26 @@ impl Reader<'_> {
     }
 }
 
+/// Asked for room for that many more numbers before they're written out.
+type Room<'a> = &'a mut dyn FnMut(usize) -> EsResult<()>;
+
+/// Room for `max` numbers over the whole bitmap (at most [`MAX_VALUES`]), `hold`ing each part of
+/// them.
+fn within(max: usize, hold: impl Fn(u64) -> EsResult<()>) -> impl FnMut(usize) -> EsResult<()> {
+    let max = max.min(MAX_VALUES);
+    let mut left = max;
+    move |n| {
+        left = left.checked_sub(n).ok_or_else(|| {
+            EsError::illegal_argument(format!(
+                "The number of terms in the bitmap has exceeded the allowed maximum of [{max}]. This maximum can be set by changing the [index.max_terms_count] index level setting, up to [{MAX_VALUES}]."
+            ))
+        })?;
+        hold(n as u64)
+    }
+}
+
 /// Decodes one 32-bit portable bitmap from `r`, calling `out` with each value in order.
-fn read32(r: &mut Reader<'_>, out: &mut dyn FnMut(u32)) -> EsResult<()> {
+fn read32(r: &mut Reader<'_>, room: Room<'_>, out: &mut dyn FnMut(u32)) -> EsResult<()> {
     let cookie = r.u32()?;
     let (size, runs) = if cookie == SERIAL_COOKIE_NO_RUNCONTAINER {
         let n = r.u32()? as usize;
@@ -91,18 +116,30 @@ fn read32(r: &mut Reader<'_>, out: &mut dyn FnMut(u32)) -> EsResult<()> {
         let is_run = runs.as_ref().is_some_and(|f| f[i / 8] & (1 << (i % 8)) != 0);
         if is_run {
             let n = r.u16()? as usize;
+            let mut runs = Vec::with_capacity(n.min(r.remaining() / 4));
+            // Runs are sorted and apart, so a container has at most its 65536 numbers.
+            let (mut next, mut count) = (0, 0);
             for _ in 0..n {
                 let start = u32::from(r.u16()?);
-                let len = u32::from(r.u16()?);
-                if start + len > 0xFFFF {
+                let end = start + u32::from(r.u16()?);
+                if end > 0xFFFF {
                     return Err(corrupt("run past the container"));
                 }
-                for v in start..=start + len {
-                    out(high | v);
+                if start < next {
+                    return Err(corrupt("runs overlap or aren't sorted"));
                 }
+                next = end + 1;
+                count += (next - start) as usize;
+                runs.push(start..next);
+            }
+            room(count)?;
+            for v in runs.into_iter().flatten() {
+                out(high | v);
             }
         } else if card > ARRAY_MAX {
             let words = r.take(BITMAP_CONTAINER_BYTES)?;
+            // The bits set, whatever cardinality the header says.
+            room(words.iter().map(|b| b.count_ones() as usize).sum())?;
             for (w, chunk) in words.as_chunks::<8>().0.iter().enumerate() {
                 let mut bits = u64::from_le_bytes(*chunk);
                 while bits != 0 {
@@ -113,6 +150,7 @@ fn read32(r: &mut Reader<'_>, out: &mut dyn FnMut(u32)) -> EsResult<()> {
             }
         } else {
             let values = r.take(card * 2)?;
+            room(card)?;
             for c in values.as_chunks::<2>().0 {
                 out(high | u32::from(u16::from_le_bytes(*c)));
             }
@@ -127,17 +165,17 @@ fn decode_base64(b64: &str) -> EsResult<Vec<u8>> {
 }
 
 /// The integers of a base64 32-bit portable bitmap (`integer`, `short`, `byte` fields).
-pub fn decode_ints(b64: &str) -> EsResult<Vec<i64>> {
+fn decode_ints(b64: &str, room: Room<'_>) -> EsResult<Vec<i64>> {
     let bytes = decode_base64(b64)?;
     let mut r = Reader { b: &bytes, pos: 0 };
     let mut out = Vec::new();
     // Roaring treats values as unsigned; Java's `int` view of the high half is negative.
-    read32(&mut r, &mut |v| out.push(i64::from(v as i32)))?;
+    read32(&mut r, room, &mut |v| out.push(i64::from(v as i32)))?;
     Ok(out)
 }
 
 /// The longs of a base64 64-bit portable bitmap (`long` fields).
-pub fn decode_longs(b64: &str) -> EsResult<Vec<i64>> {
+fn decode_longs(b64: &str, room: Room<'_>) -> EsResult<Vec<i64>> {
     let bytes = decode_base64(b64)?;
     let mut r = Reader { b: &bytes, pos: 0 };
     let maps = r.u64()?;
@@ -148,27 +186,47 @@ pub fn decode_longs(b64: &str) -> EsResult<Vec<i64>> {
     let mut out = Vec::new();
     for _ in 0..maps {
         let high = u64::from(r.u32()?) << 32;
-        read32(&mut r, &mut |v| out.push((high | u64::from(v)) as i64))?;
+        read32(&mut r, room, &mut |v| out.push((high | u64::from(v)) as i64))?;
     }
     Ok(out)
 }
 
-/// The values a `"value_type": "bitmap"` terms query matches on `field`: its one value (given,
-/// or read from the lookup document) decoded as a 64-bit bitmap for `long` fields and a 32-bit
-/// one for the others.
-pub fn terms(ctx: &crate::search::query::QueryCtx, field: &str, values: &[crate::json::Value]) -> EsResult<Vec<crate::json::Value>> {
-    use crate::json::Value;
+/// A `"value_type": "bitmap"` terms query on `field`: its one value (given, or read from the
+/// lookup document) decoded as a 64-bit bitmap for `long` fields and a 32-bit one for the
+/// others, at most `max` numbers (`index.max_terms_count`), and what `make` builds of them.
+/// The numbers are charged to the context ([`QueryCtx::held`]): their list while it's here, and
+/// what the query keeps of them.
+pub fn query(ctx: &QueryCtx, field: &str, values: &[Value], max: usize, make: impl FnOnce(&[Value]) -> EsResult<QueryRef>) -> EsResult<QueryRef> {
     let [Value::Str(b64)] = values else {
         return Err(EsError::illegal_argument("Invalid value for bitmap type: Expected a single base64 encoded serialized bitmap."));
     };
-    let long = ctx.field(field).is_some_and(|f| f.kind == crate::engine::fields::Kind::Long);
-    let ints = if long { decode_longs(b64)? } else { decode_ints(b64)? };
-    Ok(ints.into_iter().map(Value::from).collect())
+    let f = ctx.field(field);
+    let long = f.as_ref().is_some_and(|f| f.kind == Kind::Long);
+    let listed = std::mem::size_of::<Value>() as u64;
+    let kept = kept_per_value(f.as_deref());
+    let mut room = within(max, |n| ctx.held.add(ctx.cluster, ctx.st, n * (listed + kept), "<bitmap_terms>"));
+    let ints = if long { decode_longs(b64, &mut room)? } else { decode_ints(b64, &mut room)? };
+    if ints.is_empty() {
+        return Ok(match_none("empty bitmap"));
+    }
+    let values: Vec<Value> = ints.into_iter().map(Value::from).collect();
+    let q = make(&values)?;
+    let none = q.as_any().is::<search_index::query::MatchNoneQuery>();
+    ctx.held.release(values.len() as u64 * if none { listed + kept } else { listed });
+    Ok(q)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_ints(b64: &str) -> EsResult<Vec<i64>> {
+        super::decode_ints(b64, &mut within(MAX_VALUES, |_| Ok(())))
+    }
+
+    fn decode_longs(b64: &str) -> EsResult<Vec<i64>> {
+        super::decode_longs(b64, &mut within(MAX_VALUES, |_| Ok(())))
+    }
 
     // The bitmaps of OpenSearch's own `380_bitmap_filtering` and `381_bitmap_filtering_long`.
     #[test]

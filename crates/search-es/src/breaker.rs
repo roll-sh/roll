@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use search_aggs::memory::MemoryBudget;
+use search_codec::automaton::room;
 
 use crate::api::nodes::NodeMetrics;
 use crate::cluster::Cluster;
@@ -307,6 +308,25 @@ impl Breakers {
     }
 }
 
+/// A [`Reservation`] on the `request` breaker its holders share, for memory that outlives who
+/// charged it: given back when the last of them is dropped. Without a charge it takes nothing.
+#[derive(Clone, Default)]
+pub struct SharedReservation(Arc<parking_lot::Mutex<Option<Reservation>>>);
+
+impl SharedReservation {
+    /// [`Reservation::add`].
+    pub fn add(&self, cluster: &Cluster, st: &ClusterState, bytes: u64, label: &str) -> crate::error::EsResult<()> {
+        self.0.lock().get_or_insert_with(|| Reservation::new(cluster.breakers.request(cluster, st))).add(bytes, label)
+    }
+
+    /// [`Reservation::release`].
+    pub fn release(&self, bytes: u64) {
+        if let Some(r) = self.0.lock().as_mut() {
+            r.release(bytes);
+        }
+    }
+}
+
 /// Bytes reserved on a breaker, given back when dropped (a request's accounting is released
 /// when it finishes, however it finishes).
 pub struct Reservation {
@@ -338,6 +358,60 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.budget.release(self.bytes);
+    }
+}
+
+/// Runs `f` with the automata it builds (of wildcards, regular expressions and fuzzy words)
+/// charged to `budget`: what one takes to build before it's built, then its tables for as long
+/// as it's kept. A refusal is Elasticsearch's `circuit_breaking_exception`, whatever `f` made of
+/// the automaton it didn't get. Inside another call, the outer one charges and answers.
+pub fn charging_automata<T>(budget: impl FnOnce() -> Arc<MemoryBudget>, f: impl FnOnce() -> T) -> crate::error::EsResult<T> {
+    if room::is_open() {
+        return Ok(f());
+    }
+    let refused = Refusal::default();
+    let out = room::within(Arc::new(AutomatonRoom { budget: budget(), refused: refused.clone() }), f);
+    let refusal = refused.lock().take();
+    refusal.map_or(Ok(out), Err)
+}
+
+/// The first automaton's refusal.
+type Refusal = Arc<parking_lot::Mutex<Option<crate::error::EsError>>>;
+
+struct AutomatonRoom {
+    budget: Arc<MemoryBudget>,
+    refused: Refusal,
+}
+
+impl room::Room for AutomatonRoom {
+    fn open(&self) -> Box<dyn room::Account> {
+        Box::new(AutomatonAccount { held: Reservation::new(self.budget.clone()), refused: self.refused.clone() })
+    }
+
+    fn refused(&self) -> bool {
+        self.refused.lock().is_some()
+    }
+}
+
+struct AutomatonAccount {
+    held: Reservation,
+    refused: Refusal,
+}
+
+impl room::Account for AutomatonAccount {
+    fn hold(&mut self, bytes: usize) -> bool {
+        let bytes = bytes as u64;
+        if bytes <= self.held.bytes {
+            self.held.release(self.held.bytes - bytes);
+            return true;
+        }
+        match self.held.add(bytes - self.held.bytes, "<automaton>") {
+            Ok(()) => true,
+            Err(e) => {
+                self.refused.lock().get_or_insert(e);
+                false
+            }
+        }
     }
 }
 

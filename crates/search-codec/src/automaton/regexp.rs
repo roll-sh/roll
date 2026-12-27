@@ -32,9 +32,12 @@
 //!   and everything derived for [`Node`] recurse that deep and no deeper;
 //! - [`Node`] is dropped in a loop.
 
+use std::cell::RefCell;
+
 use super::cp::CpDfa;
 use super::dfa::{Budget, Dfa, TooComplex};
 use super::nfa::{MAX_CP, Nfa, regexp_case_variants};
+use super::room::Meter;
 
 /// Syntax flag: `&` intersection.
 pub const INTERSECTION: u32 = 0x0001;
@@ -628,27 +631,34 @@ pub fn compile_within(
     budget: &Budget,
 ) -> Result<Dfa, RegexpError> {
     let node = parse(pattern, flags, case_insensitive)?;
-    let cx = Cx { ci: case_insensitive, limit: work_limit, budget: *budget };
+    let meter = RefCell::new(Meter::open());
+    let cx = Cx { ci: case_insensitive, limit: work_limit, budget: *budget, meter: &meter };
     let mut nfa = Nfa::new();
     let (s, e) = build(&node, &mut nfa, &cx)?;
-    check_size(&nfa, &cx)?;
+    check_size(&mut nfa, &cx)?;
     nfa.set_start(s);
     nfa.set_accept(e, true);
-    Ok(Dfa::from_nfa_within(&nfa, work_limit, budget)?)
+    Ok(Dfa::metered(&nfa, work_limit, budget, meter.into_inner())?)
 }
 
 /// What a build carries down the tree.
 #[derive(Clone, Copy)]
-struct Cx {
+struct Cx<'a> {
     ci: bool,
     limit: u32,
     budget: Budget,
+    /// What the whole build has taken.
+    meter: &'a RefCell<Meter>,
 }
 
-/// Fails once `nfa` has grown past the budget ([`MAX_STATES`] for a query). Every [`build`]
-/// call checks first, so unrolling stops within one fragment of the budget.
-fn check_size(nfa: &Nfa, cx: &Cx) -> Result<(), RegexpError> {
-    if nfa.len() > cx.budget.states || nfa.edges() > cx.budget.transitions {
+/// Fails once `nfa` has grown past the budget ([`MAX_STATES`] for a query) or what there is
+/// room for. Every [`build`] call checks first, so unrolling stops within one fragment of the
+/// budget.
+fn check_size(nfa: &mut Nfa, cx: &Cx) -> Result<(), RegexpError> {
+    let bytes = nfa.heap_bytes();
+    let grown = bytes.saturating_sub(nfa.counted);
+    nfa.counted = bytes;
+    if nfa.len() > cx.budget.states || nfa.edges() > cx.budget.transitions || !cx.meter.borrow_mut().take(grown) {
         return Err(too_large(nfa.len(), nfa.transition_count(), cx.limit));
     }
     Ok(())
@@ -770,7 +780,7 @@ fn build(n: &Node, nfa: &mut Nfa, cx: &Cx) -> Result<(u32, u32), RegexpError> {
                     None => y,
                     Some(x) => {
                         let room = cx.budget.states.saturating_sub(nfa.len());
-                        match x.intersection(&y, room) {
+                        match x.intersection(&y, room, &mut cx.meter.borrow_mut()) {
                             Some(p) => p,
                             None => {
                                 let transitions = |d: &CpDfa| d.trans.iter().map(Vec::len).sum::<usize>();
@@ -789,7 +799,8 @@ fn build(n: &Node, nfa: &mut Nfa, cx: &Cx) -> Result<(u32, u32), RegexpError> {
         Node::Complement(a) => {
             // Lucene bounds `~` (DEPRECATED_COMPLEMENT) by the default limit, whatever the
             // query's max_determinized_states.
-            let d = sub_dfa(a, cx, super::dfa::DEFAULT_WORK_LIMIT)?.complement();
+            let d = sub_dfa(a, cx, super::dfa::DEFAULT_WORK_LIMIT)?;
+            let d = d.complement(&mut cx.meter.borrow_mut()).ok_or_else(|| too_large(d.accept.len(), d.trans.iter().map(Vec::len).sum(), cx.limit))?;
             if let Some(start) = d.embed(nfa, e) {
                 nfa.add_epsilon(s, start);
             }
@@ -826,10 +837,13 @@ fn reachable(nfa: &Nfa, base: usize, from: u32, to: u32) -> bool {
 fn sub_dfa(n: &Node, cx: &Cx, limit: u32) -> Result<CpDfa, RegexpError> {
     let mut nfa = Nfa::new();
     let (s, e) = build(n, &mut nfa, cx)?;
-    check_size(&nfa, cx)?;
+    check_size(&mut nfa, cx)?;
     nfa.set_start(s);
     nfa.set_accept(e, true);
-    Ok(CpDfa::determinize(&nfa, limit, cx.budget.dfa_states())?)
+    let mut meter = cx.meter.borrow_mut();
+    let dfa = CpDfa::determinize(&nfa, limit, cx.budget.dfa_states(), &mut meter)?;
+    meter.free(nfa.counted);
+    Ok(dfa)
 }
 
 /// Decimal strings whose value is in `[min, max]`: exactly `digits` long (zero padded) when
