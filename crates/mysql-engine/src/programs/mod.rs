@@ -83,6 +83,9 @@ pub struct Nested {
     above: Vec<Name>,
     /// The session holds the lock that keeps all writers out: itself too.
     frozen: bool,
+    /// The statement locks what it reads. So does what a program computes for it (SET, IF, RETURN), and not a
+    /// SELECT that stands there.
+    pub locks: bool,
 }
 
 struct Call {
@@ -340,8 +343,15 @@ impl Session {
         used.extend(around.into_iter().flat_map(|n| n.used.iter().cloned()));
         let above = around.into_iter().flat_map(|n| n.above.iter()).chain(self.programs.calls.iter().map(|c| &c.name)).cloned().collect();
         let frozen = self.locked.frozen() || around.is_some_and(|n| n.frozen);
-        let nested = Nested { now: env.now_utc, user: env.info.current_user.clone(), used, above, frozen };
+        let nested = Nested { now: env.now_utc, user: env.info.current_user.clone(), used, above, frozen, locks: false };
         Some(Box::new(self.nested(State { nested: Some(nested), ..State::default() })))
+    }
+
+    /// As the statement around it reads, so does what it calls.
+    pub(crate) fn reads_as(inner: &mut Option<Box<Session>>, locks: bool) {
+        if let Some(n) = inner.as_mut().and_then(|s| s.programs.nested.as_mut()) {
+            n.locks = locks;
+        }
     }
 
     pub(crate) fn outside(&mut self, inner: Option<Box<Session>>) {

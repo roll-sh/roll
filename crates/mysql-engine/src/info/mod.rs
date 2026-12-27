@@ -270,14 +270,14 @@ impl Session {
                         s("def"), s(&t.schema), s(&t.name), n(!i.is_unique() as u64), s(&t.schema), s(&i.name), n(at as u64 + 1),
                         opt(c.filter(|c| !c.is_part()).map(|c| s(&c.name))), opt((i.kind != IndexKind::FullText).then(|| s(if p.desc { "D" } else { "A" }))), n(t.distinct(i.id, at + 1).unwrap_or(0.0) as u64),
                         opt(p.prefix.map(|p| n(p as u64))), Value::Null, s(if c.is_some_and(|c| c.nullable) { "YES" } else { "" }),
-                        s(if i.kind == IndexKind::FullText { "FULLTEXT" } else { "BTREE" }), s(""), s(&i.comment), yes(!i.invisible), opt(c.and_then(|c| c.part()).map(s)),
+                        s(if i.kind == IndexKind::FullText { "FULLTEXT" } else { "BTREE" }), s(""), s(&i.comment), yes(!i.invisible), opt(c.and_then(|c| c.part()).map(|e| s(&e.replace('\'', "\\'")))),
                     ]);
                 }
             }).await?,
             "KEY_COLUMN_USAGE" => {
                 let rights = self.rights.clone();
                 let shown = |t: &Table, c: Option<&crate::catalog::Column>| {
-                    c.is_some_and(|c| !rights.column_shown(&Name { schema: t.schema.clone(), name: t.name.clone() }, &c.name).is_empty())
+                    c.is_some_and(|c| !c.is_part() && !rights.column_shown(&Name { schema: t.schema.clone(), name: t.name.clone() }, &c.name).is_empty())
                 };
                 self.each_index(rows, |t, i, out| {
                     if !i.is_unique() {

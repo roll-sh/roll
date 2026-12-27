@@ -75,7 +75,9 @@ impl Rows {
         }
         let mut out = Vec::new();
         codec::encode(&by_id, &self.stored, &mut out);
-        out.into()
+        // It stays in memory until it is in a table, and nobody counts what is to spare: a small row is copied
+        // without it. A large value has next to nothing.
+        if out.capacity() - out.len() > out.len() / 8 { Bytes::copy_from_slice(&out) } else { out.into() }
     }
 
     /// Some columns, by their places in a statement's row, as [`Rows::fill`] finds them.

@@ -3,18 +3,22 @@
 mod common;
 
 use common::*;
-use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::cell::Cell;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 use tenant_log::*;
 
-/// How long the machine was suspended (ms): the wall clock went on, the steady one didn't.
-static AWAY: AtomicI64 = AtomicI64::new(0);
+thread_local! {
+    /// How long the machine was suspended (ms): the wall clock went on, the steady one didn't. Each test has
+    /// a thread and a machine of its own.
+    static AWAY: Cell<i64> = const { Cell::new(0) };
+}
 
 /// A segment is sent again after 187 ms: while the first is stored, whatever the exact time. The book of
 /// garbage collection is full with a few keys.
 fn tune() {
     fn clock() -> i64 {
-        (Tuning::DEFAULT.clock)() + AWAY.load(Relaxed)
+        (Tuning::DEFAULT.clock)() + AWAY.get()
     }
     Tuning { clock, patience: Duration::from_millis(187), book: 300, ..Tuning::DEFAULT }.set();
 }
@@ -87,7 +91,7 @@ async fn an_owner_that_was_suspended_acknowledges_nothing() {
         two.collect_garbage().await.unwrap();
     }
     assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
-    AWAY.fetch_add(2 * 86_400_000, Relaxed);
+    AWAY.set(2 * 86_400_000);
     let told = old.durable(old.append(&[b"lost"]).unwrap()).await;
     assert!(told.is_err(), "acknowledged by a former owner");
     assert_eq!(texts(&mut two.open("kv/s").await.unwrap()).await.len(), 4);

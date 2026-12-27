@@ -2,7 +2,7 @@
 
 use crate::hrana::{Sql, Stored};
 use crate::{Caller, Config, Refused};
-use sqlite_worker::{Answer, Bounds, Budget, Conn, Error, Event, Hold, Ran, SqlError, Statement, Told, Value, row_size};
+use sqlite_worker::{Answer, Bounds, Budget, Conn, Counts, Error, Event, Hold, Ran, SqlError, Statement, Told, Value, row_size};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -49,9 +49,11 @@ pub struct Stream {
     /// SQL texts that a client stored for the stream (Hrana over HTTP).
     pub stored: Stored,
     conn: Option<Conn>,
+    /// What `last_insert_rowid()` and the like said when it gave its last connection back: they say it on the next one too.
+    counts: Counts,
     /// What all the connections it had read or wrote, until it's stored. They write it there themselves.
     told: Told,
-    /// Under which lease its connections were made ([`crate::Database::lease`]), and whether that is over.
+    /// Under which lease its connections were made since it last had none and nothing left to tell ([`crate::Database::lease`]), and whether that is over.
     lease: Option<i64>,
     moved: bool,
     /// Since when it holds the write lock.
@@ -70,7 +72,13 @@ pub struct Stream {
 impl Stream {
     pub fn new(caller: Caller, memory: Arc<Budget>, place: Option<Hold>) -> Self {
         let now = Instant::now();
-        Stream { caller, stored: Stored::default(), conn: None, told: Told::default(), lease: None, moved: false, writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
+        Stream { caller, stored: Stored::default(), conn: None, counts: Counts::default(), told: Told::default(), lease: None, moved: false, writing: None, dead: None, room: 0, until: now, last_used: now, memory, _place: place }
+    }
+
+    /// The same, for a client whose last one, which left nothing else behind, had come to these counts.
+    pub fn go_on_from(mut self, counts: Counts) -> Self {
+        self.counts = counts;
+        self
     }
 
     /// Before each request of a client, whose answer may take so much.
@@ -144,6 +152,21 @@ impl Stream {
         self.conn.is_some()
     }
 
+    /// Its connection has temporary tables, or settings of its client's (PRAGMA). SQLite's authorizer sees each.
+    fn session(&self) -> bool {
+        self.conn.as_ref().is_some_and(|c| c.state().session)
+    }
+
+    /// Whether a new one that goes on from its [`counts`](Self::counts) is no different from it: it has no transaction open, no
+    /// temporary tables, settings or stored SQL, and lost none.
+    pub fn renews(&self) -> bool {
+        self.dead.is_none() && self.autocommit() && !self.session() && self.stored.is_empty()
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.conn.as_ref().map_or(self.counts, |c| c.state().counts)
+    }
+
     /// When it's to be given up if its client says nothing until then.
     pub fn expires(&self, cfg: &Config) -> Instant {
         match self.writing {
@@ -152,11 +175,22 @@ impl Stream {
         }
     }
 
-    /// Give the connection back. A transaction that was open is rolled back, and the client is told.
+    /// Give the connection back while its client asks for nothing: all it told is stored and sent, so the next connection may be of
+    /// another lease.
+    pub fn pause(&mut self) {
+        self.expire();
+        self.lease = None;
+    }
+
+    /// Give the connection back. A transaction that was open is rolled back, and the client is told, as it is when something else goes
+    /// with the connection that the next one wouldn't have.
     pub fn expire(&mut self) {
         if !self.autocommit() {
             self.dead = Some(Failure::new("TRANSACTION_CLOSED", "the transaction was rolled back: its client was away for too long, or it held the write lock for too long"));
+        } else if self.session() {
+            self.dead = Some(Failure::new("STREAM_EXPIRED", "the stream's client was away for too long, and its temporary tables and settings (PRAGMA) are gone: this wasn't run. Connect again, and make them again"));
         }
+        self.counts = self.counts();
         self.conn = None;
         self.writing = None;
     }
@@ -180,7 +214,8 @@ impl Stream {
         }
         if self.conn.is_none() {
             match connect(&self.caller, &self.told).await {
-                Ok(c) => {
+                Ok(mut c) => {
+                    c.go_on_from(self.counts);
                     self.conn = Some(c);
                     self.lease = self.lease.or(Some(self.caller.database.lease().unwrap_or(-1)));
                     self.here()?;
@@ -246,7 +281,11 @@ impl Stream {
             return Err(e);
         }
         // (Last: what was read while the lease was good is true until then.)
-        self.here()
+        self.here()?;
+        if self.conn.is_none() {
+            self.lease = None;
+        }
+        Ok(())
     }
 }
 
@@ -334,6 +373,13 @@ pub fn both(a: Option<Hold>, b: Option<Hold>) -> Option<Hold> {
     }
 }
 
+/// Whether SQL is a SELECT for certain. (After WITH it may also write.)
+fn selects(sql: &str) -> bool {
+    let begins = |word: &str| sql.trim_start().get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    let writes = || ["insert", "update", "delete", "replace"].iter().any(|w| sql.as_bytes().windows(w.len()).any(|s| s.eq_ignore_ascii_case(w.as_bytes())));
+    begins("select") || begins("with") && !writes()
+}
+
 /// What the result of a step takes besides its rows.
 const STEP: usize = 256;
 
@@ -346,16 +392,22 @@ pub struct Run {
     running: Option<(u32, bool)>,
     ready: VecDeque<Entry>,
     failed: bool,
+    only_reads: bool,
 }
 
 impl Run {
     pub fn new(batch: Batch) -> Self {
-        Run { steps: batch.steps.into(), ended: vec![], running: None, ready: VecDeque::new(), failed: false }
+        Run { only_reads: batch.steps.iter().all(|s| selects(&s.asked.sql)), steps: batch.steps.into(), ended: vec![], running: None, ready: VecDeque::new(), failed: false }
     }
 
     /// Its steps, before it runs.
     pub fn steps(&self) -> usize {
         self.steps.len()
+    }
+
+    /// Whether all of it are SELECTs, so that it leaves its stream as it was.
+    pub fn only_reads(&self) -> bool {
+        self.only_reads
     }
 
     /// The step that failed, if the batch ended before its last one.

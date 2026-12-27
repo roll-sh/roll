@@ -18,8 +18,10 @@ use bytes::Bytes;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 /// A flush merges and folds along with it while that rewrites at most this many pages (64 MiB).
 const SMALL: u64 = 16 << 10;
@@ -55,7 +57,7 @@ pub(crate) fn tend(core: &Arc<Core>) {
             c.relief.notify_waiters();
         });
     }
-    if merge_due(&core.inner.lock().stack).is_some() && !core.merging.swap(true, SeqCst) {
+    if !resting(core) && merge_due(&core.inner.lock().stack).is_some() && !core.merging.swap(true, SeqCst) {
         let c = core.clone();
         core.spawn(async move {
             let done = merge(&c).await;
@@ -68,6 +70,12 @@ pub(crate) fn tend(core: &Arc<Core>) {
             c.relief.notify_waiters();
         });
     }
+}
+
+/// Whether rewriting layers failed lately. Storage that takes small objects and refuses large ones would
+/// be sent the same hundreds of MB after each commit. (No timer: a commit after the pause tries again.)
+fn resting(core: &Core) -> bool {
+    core.rest.lock().is_some_and(|(until, _)| Instant::now() < until)
 }
 
 /// Whether writers should wait for the flushes and merges behind them.
@@ -139,7 +147,7 @@ pub(crate) async fn flush(core: &Arc<Core>, all: bool) -> Result<bool> {
     }
     let mut take = first..last + 1;
     let mut fold = false;
-    if alone.is_some() {
+    if alone.is_some() && !resting(core) {
         let pages: usize = stack.runs[take.clone()].iter().filter_map(Run::mem).map(|m| m.pages().len()).sum();
         let below: Vec<&Arc<Layer>> = stack.runs[last + 1..].iter().filter_map(Run::layer).collect();
         let sizes: Vec<u32> = [pages as u32].into_iter().chain(below.iter().map(|l| l.meta.pages)).collect();
@@ -169,6 +177,17 @@ async fn merge(core: &Arc<Core>) -> Result<()> {
 /// Write the runs `take` anew as one layer, or `fold` them (then they are all there are down to the
 /// parts) into the parts, and put that in their place.
 async fn replace(core: &Arc<Core>, stack: &Stack, take: Range<usize>, fold: bool, may_stop: bool) -> Result<()> {
+    let rewrites = fold || stack.runs[take.clone()].iter().filter_map(Run::layer).any(|l| l.meta.data.is_none());
+    let done = write_anew(core, stack, take, fold, may_stop).await;
+    if rewrites && !matches!(done, Err(Error::Closed)) {
+        let mut rest = core.rest.lock();
+        // A second, then twice as long after each failure, up to about eight minutes.
+        *rest = done.is_err().then(|| rest.map_or(0, |(_, n)| (n + 1).min(9))).map(|n| (Instant::now() + Duration::from_secs(1 << n), n));
+    }
+    done
+}
+
+async fn write_anew(core: &Arc<Core>, stack: &Stack, take: Range<usize>, fold: bool, may_stop: bool) -> Result<()> {
     let taken = stack.runs[take.clone()].to_vec();
     let below = Stack { runs: stack.runs[take.start..].to_vec(), ..stack.clone() };
     let (to, count) = match &taken[0] {

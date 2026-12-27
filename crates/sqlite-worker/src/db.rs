@@ -4,7 +4,7 @@ use budget::{Budget, Full, Hold, Who};
 use crate::control::Order;
 use crate::process::{Pool, Worker};
 use crate::store::{self, Snapshot, Writer};
-use crate::wire::{self, Bounds, Column, Description, Done, FRAME, FromWorker, MAX_READ, PAGE, Ran, SqlError, State, Statement, ToWorker, Value, Version, columns_size};
+use crate::wire::{self, Bounds, Column, Counts, Description, Done, FRAME, FromWorker, MAX_READ, PAGE, Ran, SqlError, State, Statement, ToWorker, Value, Version, columns_size};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
@@ -216,6 +216,10 @@ impl Db {
                 None => {
                     let w = Arc::new(self.pool.take(&self.who).await?);
                     let mut s = self.state.lock();
+                    // (It may have been closed meanwhile. From here on `close` ends this one too.)
+                    if s.closed {
+                        return Err(Error::Closed);
+                    }
                     let newest = s.snapshots.values().next_back().expect("there is always one");
                     let _ = w.order(Order::Start { version: newest.version(), pages: newest.pages() }, None);
                     s.idle.clear();
@@ -228,7 +232,11 @@ impl Db {
                 s.next += 1;
                 s.next
             };
-            match worker.connect(id) {
+            let socket = worker.connect(id);
+            if self.state.lock().closed {
+                return Err(Error::Closed);
+            }
+            match socket {
                 Ok(socket) => return Ok(Link { id, requests: 0, socket: BufReader::with_capacity(16 << 10, socket), worker }),
                 Err(_) if again => again = false,
                 Err(e) => return Err(Error::Start(e)),
@@ -447,8 +455,8 @@ pub struct Conn {
     /// Since when, and whether it counts as a query: BEGIN and COMMIT around others don't.
     began: Instant,
     counts: bool,
-    /// Nothing ran on it since `connect`.
-    fresh: bool,
+    /// Nothing ran on it since `connect`: what its user's counts are.
+    fresh: Option<Counts>,
     read_only: bool,
     /// Every page it reads is the writer's: a database that is about to be there ([`Rewrite::ask`]).
     whole: bool,
@@ -542,7 +550,12 @@ impl Conn {
     fn new(link: Link, user: User, slot: Option<OwnedSemaphorePermit>, told: Told) -> Self {
         let now = Instant::now();
         let state = State { autocommit: true, ..State::default() };
-        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: true, read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, handed: false, pages: None, told, stop_at: now, kill_at: now, stopped: false, user, slot }
+        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: Some(Counts::default()), read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, handed: false, pages: None, told, stop_at: now, kill_at: now, stopped: false, user, slot }
+    }
+
+    /// Its user had another before, which had come to these counts: this one goes on from there. (Before anything runs on it.)
+    pub fn go_on_from(&mut self, counts: Counts) {
+        (self.fresh, self.state.counts) = (Some(counts), counts);
     }
 
     /// How the last request left it.
@@ -609,7 +622,8 @@ impl Conn {
     }
 
     pub async fn describe(&mut self, sql: String) -> Result<Description, Error> {
-        self.request(ToWorker::Describe { sql }, Bounds { read_only: true, time_ms: 10_000, answer_bytes: 0, truncate: false }).await?;
+        let fresh = std::mem::take(&mut self.fresh);
+        self.request(ToWorker::Describe { sql, fresh }, Bounds { read_only: true, time_ms: 10_000, answer_bytes: 0, truncate: false }).await?;
         match self.done().await? {
             Done::Described(d) => Ok(d),
             Done::Ran(_) => Err(self.lose()),
@@ -655,13 +669,19 @@ impl Conn {
     }
 
     async fn request(&mut self, message: ToWorker, bounds: Bounds) -> Result<(), Error> {
-        let Some(link) = &mut self.link else { return Err(Error::Lost("the connection was lost, and its transaction rolled back")) };
+        const LOST: Error = Error::Lost("the connection was lost, and its transaction rolled back");
+        // (A worker that is to be ended still answers for a moment: with what a database was before it was restored, say.)
+        if self.link.as_ref().is_some_and(|link| link.worker.dead()) {
+            self.lose();
+            return Err(LOST);
+        }
+        let Some(link) = &mut self.link else { return Err(LOST) };
         if self.busy {
             return Err(self.lose());
         }
         // (Its copy on the way to the worker.)
         let size = match &message {
-            ToWorker::Execute { statement: Statement { sql, .. }, .. } | ToWorker::Sequence { sql, .. } | ToWorker::Describe { sql } => sql.len().min(STORED),
+            ToWorker::Execute { statement: Statement { sql, .. }, .. } | ToWorker::Sequence { sql, .. } | ToWorker::Describe { sql, .. } => sql.len().min(STORED),
             _ => 0,
         };
         let db = &self.user.0;
