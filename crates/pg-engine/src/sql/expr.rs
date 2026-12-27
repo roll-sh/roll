@@ -1957,8 +1957,8 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
             ty,
         } => {
             let cur = eval(base, row, ctx)?;
-            let v = eval(value, row, ctx)?;
             if let Some(i) = field {
+                let v = eval(value, row, ctx)?;
                 let mut fields = match cur {
                     Value::Record(f) => (*f).clone(),
                     _ => vec![
@@ -1974,7 +1974,7 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                 return Ok(Value::Record(Arc::new(fields)));
             }
             if matches!(ty, DataType::Jsonb) {
-                return jsonb_assign(cur, subs, v, row, ctx);
+                return jsonb_assign(cur, subs, value, row, ctx);
             }
             let mut bounds = Vec::with_capacity(subs.len());
             for (lo, hi, slice) in subs {
@@ -1994,17 +1994,22 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                 };
                 bounds.push((int(lo)?, int(hi)?, *slice));
             }
+            // (The subscripts come before the value: ExecInitSubscriptingRef.)
+            let v = eval(value, row, ctx)?;
             if matches!(ty, DataType::Name) {
                 return name_assign(cur, &bounds, v);
             }
             if ty.fixed_elem().is_some() {
                 let Value::Geo(g) = cur else { return Ok(cur) };
-                if bounds.len() != 1 {
-                    bail!(ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts");
-                }
                 // A NULL element leaves a fixed-length value as it was.
                 if v.is_null() {
                     return Ok(Value::Geo(g));
+                }
+                if bounds.iter().any(|b| b.2) {
+                    bail!(FEATURE_NOT_SUPPORTED, "updates on slices of fixed-length arrays not implemented");
+                }
+                if bounds.len() != 1 {
+                    bail!(ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts");
                 }
                 return crate::types::geo::assign(&g, bounds[0].0.unwrap_or(0), &v);
             }
@@ -2162,7 +2167,7 @@ pub fn build_array(elem: DataType, vals: Vec<Value>, nested: bool) -> Result<Val
 fn jsonb_assign(
     cur: Value,
     subs: &[(Option<Expr>, Option<Expr>, bool)],
-    v: Value,
+    value: &Expr,
     row: &[Value],
     ctx: &ExecCtx,
 ) -> Result<Value> {
@@ -2185,7 +2190,7 @@ fn jsonb_assign(
             other => other.as_i64().map(|n| n.to_string()).unwrap_or_default(),
         });
     }
-    let value = match v {
+    let value = match eval(value, row, ctx)? {
         Value::Jsonb(j) => (*j).clone(),
         _ => crate::types::json::Jsonb::Null,
     };
@@ -2208,6 +2213,10 @@ fn array_assign(
     v: Value,
 ) -> Result<Value> {
     let slice = bounds.iter().any(|b| b.2);
+    // (array_set_slice: a NULL source changes nothing, whatever the bounds.)
+    if slice && v.is_null() {
+        return Ok(Value::Array(Arc::new(a)));
+    }
     // Per dimension: the target range [lo, hi].
     let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(bounds.len());
     for (d, (l, h, s)) in bounds.iter().enumerate() {
@@ -2230,6 +2239,13 @@ fn array_assign(
                 }
             }
         };
+        // (An empty array becomes one of these bounds, which may have nothing between them.)
+        if slice && a.dims.is_empty() && r.0 > r.1 {
+            if r.0 == r.1 + 1 {
+                return Ok(Value::Array(Arc::new(a)));
+            }
+            bail!(PROGRAM_LIMIT_EXCEEDED, "array size exceeds the maximum allowed (134217727)");
+        }
         if r.0 > r.1 {
             return Err(Error::new(
                 code::ARRAY_SUBSCRIPT_ERROR,
@@ -2240,7 +2256,6 @@ fn array_assign(
     }
     let src: Vec<Value> = if slice {
         match v {
-            Value::Null => return Ok(Value::Array(Arc::new(a))),
             Value::Array(s) => s.items.clone(),
             other => vec![other],
         }
