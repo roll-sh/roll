@@ -494,7 +494,7 @@ fn connector(cluster: &Arc<roll_cluster::Cluster>) -> anyhow::Result<nosql_contr
     Ok(Arc::new(move |to: nosql_control::cluster::HopTo| {
         let signer = signer.clone();
         Box::pin(async move {
-            let hop = roll_edge::splice::Hop { product: "cql".into(), tenant: to.db, client: to.client, sni: to.sni, hops: 0 };
+            let hop = roll_edge::splice::Hop { product: "cql".into(), tenant: to.db, client: to.client, sni: to.sni, login: None, hops: 0 };
             let io = roll_edge::splice::connect(&to.node, &signer, &hop).await?;
             Ok(Box::new(io) as Box<dyn nosql_server::conn::Io>)
         })

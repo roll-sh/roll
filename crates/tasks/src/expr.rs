@@ -9,8 +9,17 @@
 //!
 //! Paths read from the context object (`event`, `async`, …); a missing field is `null`.
 //! Operators: `!` `-` `*` `/` `%` `+` `-` `<` `<=` `>` `>=` `==` `!=` `&&` `||`, parentheses.
+//!
+//! Reading, evaluating and dropping one goes a level deeper on the stack for each level it nests, so
+//! [`parse`] refuses more than [`MAX_NESTING`] levels and [`MAX_OPERATORS`] operators. Every
+//! expression goes through it, when it's saved and each time a stored one is used.
 
 use serde_json::{Number, Value};
+
+/// How deep parentheses, `!` and a minus sign may nest.
+pub const MAX_NESTING: usize = 32;
+/// The most operators between values (`a && b == c` has two). `a + b + c + …` is a level deeper with each.
+pub const MAX_OPERATORS: usize = 250;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -124,6 +133,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    nesting: usize,
+    operators: usize,
 }
 
 impl Parser {
@@ -142,6 +153,17 @@ impl Parser {
         if self.eat(sym) { Ok(()) } else { Err(format!("expected {sym:?}")) }
     }
 
+    /// `inner` one level deeper.
+    fn nested(&mut self, inner: impl FnOnce(&mut Self) -> Result<Expr, String>) -> Result<Expr, String> {
+        if self.nesting == MAX_NESTING {
+            return Err(format!("the expression nests too deep: parentheses, ! and - can go {MAX_NESTING} levels deep"));
+        }
+        self.nesting += 1;
+        let e = inner(self);
+        self.nesting -= 1;
+        e
+    }
+
     fn binary(&mut self, level: usize) -> Result<Expr, String> {
         const LEVELS: [&[(&str, Op)]; 6] = [
             &[("||", Op::Or)],
@@ -158,6 +180,10 @@ impl Parser {
         'outer: loop {
             for (sym, op) in LEVELS[level] {
                 if self.eat(sym) {
+                    self.operators += 1;
+                    if self.operators > MAX_OPERATORS {
+                        return Err(format!("the expression is too long: it can have {MAX_OPERATORS} operators"));
+                    }
                     let right = self.binary(level + 1)?;
                     left = Expr::Bin(*op, Box::new(left), Box::new(right));
                     continue 'outer;
@@ -169,10 +195,10 @@ impl Parser {
 
     fn unary(&mut self) -> Result<Expr, String> {
         if self.eat("!") {
-            return Ok(Expr::Not(Box::new(self.unary()?)));
+            return Ok(Expr::Not(Box::new(self.nested(Self::unary)?)));
         }
         if self.eat("-") {
-            return Ok(Expr::Neg(Box::new(self.unary()?)));
+            return Ok(Expr::Neg(Box::new(self.nested(Self::unary)?)));
         }
         self.primary()
     }
@@ -221,7 +247,7 @@ impl Parser {
                 }
             },
             Tok::Sym("(") => {
-                let e = self.binary(0)?;
+                let e = self.nested(|p| p.binary(0))?;
                 self.expect(")")?;
                 Ok(e)
             }
@@ -230,8 +256,16 @@ impl Parser {
     }
 }
 
+/// `src` as an error quotes it: its start, when it's long.
+pub fn quoted(src: &str) -> String {
+    match src.char_indices().nth(200) {
+        Some((end, _)) => format!("{:?}…", &src[..end]),
+        None => format!("{src:?}"),
+    }
+}
+
 pub fn parse(src: &str) -> Result<Expr, String> {
-    let mut p = Parser { toks: lex(src)?, pos: 0 };
+    let mut p = Parser { toks: lex(src)?, pos: 0, nesting: 0, operators: 0 };
     if p.toks.is_empty() {
         return Err("empty expression".into());
     }
@@ -361,7 +395,7 @@ pub fn parse_match_path(src: &str) -> Result<Vec<Seg>, String> {
     let src = src.strip_prefix("event.").unwrap_or(src);
     match parse(src)? {
         Expr::Path(segs) => Ok(segs),
-        _ => Err(format!("{src:?} is not a field path")),
+        _ => Err(format!("{} is not a field path", quoted(src))),
     }
 }
 
@@ -424,6 +458,30 @@ mod tests {
         for bad in ["", "event.", "1 +", "(1", "a = b", "'open", "event.data[x]", "1 2", "#"] {
             assert!(parse(bad).is_err(), "{bad:?} should not parse");
         }
+    }
+
+    /// The most that's taken reads, evaluates and drops within half of a server thread's stack; one
+    /// more is refused, and so is far more.
+    #[test]
+    fn nesting_and_length_are_limited() {
+        let within = |src: String| std::thread::Builder::new().stack_size(1 << 20).spawn(move || parse(&src).map(|e| e.eval(&ctx()))).unwrap().join().unwrap();
+        let brackets = |n: usize| format!("{}1{}", "(".repeat(n), ")".repeat(n));
+        let sum = |n: usize| format!("1{}", " + 1".repeat(n));
+        assert_eq!(within(brackets(MAX_NESTING)), Ok(json!(1.0)));
+        assert_eq!(within(format!("{}true", "!".repeat(MAX_NESTING))), Ok(json!(true)));
+        assert_eq!(within(sum(MAX_OPERATORS)), Ok(json!(MAX_OPERATORS + 1)));
+        assert_eq!(within(format!("{}{}{}", "(".repeat(MAX_NESTING), sum(MAX_OPERATORS), ")".repeat(MAX_NESTING))), Ok(json!(MAX_OPERATORS + 1)));
+        // Beside one another they don't add up.
+        assert_eq!(within(vec!["!(1 == 2)"; 100].join(" && ")), Ok(json!(true)));
+        for n in [MAX_NESTING + 1, 100_000] {
+            for src in [brackets(n), "(".repeat(n), format!("{}1", "!".repeat(n)), format!("{}1", "-".repeat(n))] {
+                assert!(within(src).unwrap_err().contains("nests too deep"), "{n}");
+            }
+        }
+        for n in [MAX_OPERATORS + 1, 100_000] {
+            assert!(within(sum(n)).unwrap_err().contains("is too long"), "{n}");
+        }
+        assert!(quoted(&"(".repeat(100_000)).len() < 300);
     }
 
     #[test]

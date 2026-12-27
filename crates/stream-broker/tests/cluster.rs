@@ -5,6 +5,7 @@
 //! in process, as the edge does over its internal hop.
 //!
 //! - Kafka connections and HTTP requests through any node reach the stream's owner.
+//! - Deleting a key ends the connections and streams opened with it, through whichever node.
 //! - The owner dies: another node takes over within the lease, and every acknowledged record is
 //!   there.
 //! - A drain hands the stream off: an idempotent producer and a consumer see nothing but a
@@ -15,8 +16,12 @@
 
 mod common;
 
+use bytes::Bytes;
+use common::client::Conn;
 use common::{init_tracing, temp_dir, test_config};
 use futures::future::BoxFuture;
+use kafka_protocol::messages::{BrokerId, FetchRequest, SaslAuthenticateRequest, SaslHandshakeRequest, TopicName, fetch_request};
+use kafka_protocol::protocol::StrBytes;
 use rdkafka::ClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
@@ -53,6 +58,7 @@ macro_rules! on_every_backend {
 
 on_every_backend!(
     connections_and_requests_reach_the_owner,
+    a_deleted_key_ends_what_it_opened,
     the_owner_dies_and_no_acknowledged_record_is_lost,
     a_drain_hands_off_with_only_a_reconnect,
     a_transactions_offsets_are_there_after_a_takeover,
@@ -69,7 +75,7 @@ impl Splicer for InProcess {
         let owner = self.0.read().unwrap().get(&to.id).cloned();
         Box::pin(async move {
             let owner = owner.ok_or_else(|| std::io::Error::other(format!("node {} is gone", hop.stream)))?;
-            server::serve_spliced(owner, io, hop.first, hop.peer, &hop.stream, hop.advertised).await;
+            server::serve_spliced(owner, io, hop).await;
             Ok(())
         })
     }
@@ -353,6 +359,52 @@ async fn connections_and_requests_reach_the_owner(kind: Kind) {
         let open = s.topic("orders").and_then(|t| t.partition(0)).and_then(|p| p.loaded()).is_some();
         assert_eq!(open, n.id == owner.id, "node {}: only the owner opens partitions", n.id);
     }
+}
+
+/// A Kafka connection to `addr` signed in with a key, waiting a minute for the next record.
+async fn waiting(addr: &str, user: &str, secret: &str) -> Conn {
+    let s = |v: &str| StrBytes::from_string(v.to_string());
+    let mut c = Conn::connect(addr).await;
+    assert_eq!(c.call(1, &SaslHandshakeRequest::default().with_mechanism(s("PLAIN"))).await.error_code, 0);
+    let token = Bytes::from(format!("\0{user}\0{secret}"));
+    assert_eq!(c.call(2, &SaslAuthenticateRequest::default().with_auth_bytes(token)).await.error_code, 0);
+    let at = fetch_request::FetchPartition::default().with_fetch_offset(1).with_partition_max_bytes(1 << 20).with_current_leader_epoch(-1).with_last_fetched_epoch(-1);
+    let topic = fetch_request::FetchTopic::default().with_topic(TopicName(s("orders"))).with_partitions(vec![at]);
+    let next = FetchRequest::default().with_replica_id(BrokerId(-1)).with_max_wait_ms(60_000).with_min_bytes(1).with_max_bytes(1 << 20).with_session_epoch(-1).with_topics(vec![topic]);
+    c.send(12, &next).await;
+    c
+}
+
+/// Deleting a key ends what it opened, though all of it is only waiting: Kafka connections
+/// through the owner and through another node, and a `tail`. Another key's connection goes on.
+async fn a_deleted_key_ends_what_it_opened(kind: Kind) {
+    let Some(f) = Fleet::new(kind, "key") else { return };
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, via) = owner_and_other(&nodes);
+    assert!(http_produce(&via.http, "orders", "0").await.status().is_success());
+    let stream = owner.broker.find_stream("test").unwrap();
+    let (leaked, secret) = owner.broker.create_key(&stream, "leaked").unwrap();
+    let (kept, kept_secret) = owner.broker.create_key(&stream, "kept").unwrap();
+
+    let mut here = waiting(&owner.kafka, &leaked.username, &secret).await;
+    let mut there = waiting(&via.kafka, &leaked.username, &secret).await;
+    let mut other = waiting(&via.kafka, &kept.username, &kept_secret).await;
+    let web = reqwest::Client::new();
+    let tail = web.get(format!("{}/v1/streams/test/topics/orders/tail", via.http)).basic_auth(&leaked.username, Some(&secret)).send().await.unwrap();
+    assert!(tail.status().is_success());
+    eventually("everything open on the owner", T, || owner.broker.open.len() == 4).await;
+
+    let gone = web.delete(format!("{}/v1/streams/test/keys/{}", via.http, leaked.username)).send().await.unwrap();
+    assert!(gone.status().is_success());
+    let soon = Duration::from_secs(5);
+    assert!(tokio::time::timeout(soon, here.recv_frame()).await.expect("ends on the owner").is_none());
+    assert!(tokio::time::timeout(soon, there.recv_frame()).await.expect("ends through another node").is_none());
+    let said = tokio::time::timeout(soon, tail.text()).await.expect("the tail ends").unwrap();
+    assert!(said.contains("this API key was deleted"), "{said}");
+
+    assert!(http_produce(&via.http, "orders", "1").await.status().is_success());
+    assert!(tokio::time::timeout(soon, other.recv_frame()).await.expect("the other key still reads").is_some());
+    assert_eq!(owner.broker.open.len(), 1);
 }
 
 /// The owner dies with acknowledged records it hadn't uploaded as chunks yet: another node takes

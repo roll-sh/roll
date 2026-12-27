@@ -16,7 +16,7 @@
 //! every write that changes a linked group's people, or a link, settles their memberships in the
 //! same transaction ([`follow_group`]).
 
-use crate::members::{self, Actor, hash_token, normal_email, random, record};
+use crate::members::{self, Actor, hash_token, normal_email, out_since, random, record};
 use crate::{Error, Refusal, Result, Scope, Workspace, load, name_free, owner_of};
 use code_sql::{Conn, OptionalExtension, params};
 use roll_auth::roles::{self, Role};
@@ -576,12 +576,13 @@ struct Pending {
     role: String,
     expires_at: i64,
     created_by: String,
+    created_at: i64,
 }
 
 fn pending(c: &Conn<'_>, key: &str) -> Result<Option<Pending>> {
     let (filter, value) = if key.starts_with("oin_") { ("id", key.to_string()) } else { ("token_hash", hash_token(key)) };
-    Ok(c.query_row(&format!("SELECT id, org_id, user_id, email, role, expires_at, created_by FROM org_invites WHERE {filter} = ? AND state = 'pending'"), [value.as_str()], |r| {
-        Ok(Pending { id: r.get(0)?, org: r.get(1)?, user: r.get(2)?, email: r.get(3)?, role: r.get(4)?, expires_at: r.get(5)?, created_by: r.get(6)? })
+    Ok(c.query_row(&format!("SELECT id, org_id, user_id, email, role, expires_at, created_by, created_at FROM org_invites WHERE {filter} = ? AND state = 'pending'"), [value.as_str()], |r| {
+        Ok(Pending { id: r.get(0)?, org: r.get(1)?, user: r.get(2)?, email: r.get(3)?, role: r.get(4)?, expires_at: r.get(5)?, created_by: r.get(6)?, created_at: r.get(7)? })
     })
     .optional()?)
 }
@@ -1007,11 +1008,12 @@ impl Workspace {
     }
 
     /// Take `user` out of the org (the actor must be able to give their role), or, when `user` is
-    /// the actor, leave it.
+    /// the actor, leave it. Their open invites to it end too, whatever role they give.
     pub fn remove_org_member(&self, actor: &Actor, r: &str, user: &str) -> Result<()> {
         let leaving = actor.user.as_deref() == Some(user);
         let id = self.db.read(|c| org_for(c, actor.scope(), r))?;
         let signing = self.signing_org_owners(&id)?;
+        let address = self.address(user)?;
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             let Some(old) = role_in(c, &id, user)? else { return Err(Error::NotFound(format!("{user} isn't in the org"))) };
@@ -1025,8 +1027,13 @@ impl Workspace {
                 keeps_an_owner(c, &id, user, &signing)?;
             }
             c.execute("DELETE FROM org_members WHERE org_id = ? AND user_id = ?", [id.as_str(), user])?;
-            // Their pending invites stay, and stop working: an accept asks the inviter's rights now.
+            // The invites they made stay, and stop working: an accept asks the inviter's rights now.
             record(c, now, if leaving { "org.leave" } else { "org.remove" }, &id, actor, Some(user), json!({ "role": old }))?;
+            let open: Vec<String> = c.query("SELECT id FROM org_invites WHERE org_id = ?1 AND state = 'pending' AND expires_at > ?2 AND (user_id = ?3 OR email = ?4)", params![id, now, user, address], |r| r.get(0))?;
+            for invite in open {
+                c.execute("UPDATE org_invites SET state = 'revoked' WHERE id = ?", [invite.as_str()])?;
+                record(c, now, "org.invite_revoke", &id, actor, Some(user), json!({ "invite": invite, "why": "its person's membership ended" }))?;
+            }
             crate::shortcuts::forget_org(c, user, &id)?;
             lost(c, now, &id, actor, user)
         })?;
@@ -1194,7 +1201,15 @@ impl Workspace {
     pub fn my_org_invites(&self, user: &str) -> Result<Vec<OrgInvite>> {
         let email = self.person(user).and_then(|p| p.email).map(|e| e.to_ascii_lowercase());
         let now = self.db.now_ms()?;
-        let rows = self.db.read(|c| invite_rows(c, "i.state = 'pending' AND i.expires_at > ?1 AND (i.user_id = ?2 OR i.email = ?3)", params![now, user, email]))?;
+        let rows = self.db.read(|c| {
+            let mut open = vec![];
+            for i in invite_rows(c, "i.state = 'pending' AND i.expires_at > ?1 AND (i.user_id = ?2 OR i.email = ?3)", params![now, user, email])? {
+                if !out_since(c, &i.0.org, user, i.0.created_at)? {
+                    open.push(i);
+                }
+            }
+            Ok::<_, Error>(open)
+        })?;
         Ok(self.with_handles(rows))
     }
 
@@ -1230,6 +1245,9 @@ impl Workspace {
                 c.execute("UPDATE org_invites SET state = 'revoked', used_by = ?, used_at = ? WHERE id = ?", params![user, now, p.id])?;
                 record(c, now, "org.decline", &p.org, &actor, Some(user), json!({ "invite": p.id }))?;
                 return Ok(p.org);
+            }
+            if out_since(c, &p.org, user, p.created_at)? {
+                return Err(gone());
             }
             let row: Option<(String, Option<String>)> = c.query_row("SELECT role, direct FROM org_members WHERE org_id = ? AND user_id = ?", [p.org.as_str(), user], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             if let Some((r, d)) = &row {
