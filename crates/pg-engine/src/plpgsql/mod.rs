@@ -1797,12 +1797,7 @@ fn exec_cast_value(v: Value, from: &DataType, to: &DataType, ctx: &ExecCtx) -> R
     use crate::types::cast::{CastContext, cast_context, cast_value};
     // A made cast (assignment or implicit) converts by its function (get_cast_hashentry's
     // coerce_to_target_type).
-    if ctx
-        .catalog()
-        .casts
-        .values()
-        .any(|c| c.source == from.oid() && c.target == to.oid() && c.context != 'e')
-    {
+    if ctx.with_catalog(|cat| cat.casts.values().any(|c| c.source == from.oid() && c.target == to.oid() && c.context != 'e')) {
         let mut b = Binder::new(ctx, Vec::new());
         let e = b.coerce_assign(Expr::Const(v, from.clone()), to, "")?;
         return eval(&e, &[], ctx);
@@ -2073,6 +2068,8 @@ enum Compiled {
         simple: Option<Vec<Expr>>,
         /// Coercions of the result columns to the requested types.
         coerce: Option<Vec<Expr>>,
+        /// The one result column's type, when only its text converts to the requested one.
+        through_text: Option<DataType>,
         select: bool,
         /// Privileges it needs, checked each run (the plan is cached across callers).
         perms: Arc<crate::sql::binder::perms::Perms>,
@@ -3115,10 +3112,19 @@ impl<'c, 'a> Interp<'c, 'a> {
     ) -> Result<(Value, DataType)> {
         // Bound as `SELECT <expression>`; `shown` ends with the expression.
         let shift = shown.len() as isize - e.text.len() as isize - 7;
-        let c = self.spi(kind, shown, shift, |me| {
-            me.compile(e, false, target.map(std::slice::from_ref))
+        // (Nor is a composite variable's: exec_move_row takes it field by field.)
+        let assignment = kind == "PL/pgSQL assignment" && !matches!(target, Some(DataType::Row(_)));
+        let mut later = false;
+        let c = self.spi(kind, shown, shift, |me| match me.compile(e, false, target.map(std::slice::from_ref)) {
+            // (Only an assignment's conversion is part of the expression, and a constant's done as
+            // it is planned: any other value is converted once it is there, exec_cast_value.)
+            Err(_) if !assignment && target.is_some() => {
+                later = true;
+                me.compile(e, false, None)
+            }
+            c => c,
         })?;
-        let Compiled::Query { cols, .. } = &*c else {
+        let Compiled::Query { cols, simple, through_text, .. } = &*c else {
             return Err(Error::new(
                 code::SYNTAX_ERROR,
                 format!("query \"SELECT {}\" is not a SELECT", e.text),
@@ -3152,13 +3158,14 @@ impl<'c, 'a> Interp<'c, 'a> {
                 format!("query \"SELECT {}\" returned more than one row", e.text),
             ));
         }
-        Ok((
-            rows.into_iter()
-                .next()
-                .and_then(|r| r.into_iter().next())
-                .unwrap_or(Value::Null),
-            ty,
-        ))
+        let mut v = rows.into_iter().next().and_then(|r| r.into_iter().next()).unwrap_or(Value::Null);
+        if let Some(from) = through_text.as_ref().or_else(|| later.then_some(&cols[0].ty)) {
+            // (Its output and its input function immutable.)
+            let folds = || [(from, &DataType::Text), (&DataType::Text, &ty)].iter().all(|(a, b)| crate::sql::expr::cast_immutable(a, b));
+            let planned = assignment && matches!(simple.as_deref(), Some([Expr::Const(..)])) && folds();
+            v = if planned { self.spi(kind, shown, shift, |me| me.cast(v, from, &ty))? } else { self.cast(v, from, &ty)? };
+        }
+        Ok((v, ty))
     }
 
     fn eval_bool(&mut self, e: &PlExpr) -> Result<bool> {
@@ -3534,7 +3541,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             return Ok(Value::Record(Arc::new(out)));
         }
-        crate::types::cast::cast_value(v, from, to, self.cx().fmt(), false)
+        exec_cast_value(v, from, to, &self.cx())
     }
 
     /// Assign a result row to INTO / FOR targets.
@@ -5533,14 +5540,20 @@ fn simple_select(s: &pg_query::protobuf::SelectStmt) -> bool {
         && s.into_clause.is_none()
 }
 
-/// PL/pgSQL assignment: an assignment cast, else conversion through text.
-fn coerce_pl(b: &mut Binder, e: Expr, ty: &DataType, name: &str) -> Result<Expr> {
+/// PL/pgSQL assignment: an assignment cast. Where the types have none `e` stays as it is, and its
+/// type is given beside it: its value converts through text (`Interp::cast`).
+fn coerce_pl(b: &mut Binder, e: Expr, ty: &DataType, name: &str) -> Result<(Expr, Option<DataType>)> {
     if e.ty() == *ty {
-        return Ok(e);
+        return Ok((e, None));
     }
     match b.coerce_assign(e.clone(), ty, name) {
-        Ok(x) => Ok(x),
-        Err(err) => b.cast_explicit(e, ty).map_err(|_| err),
+        Ok(x) => Ok((x, None)),
+        // (Not a constant the cast itself refuses, too long for a varchar(n).)
+        Err(err) if matches!(err.code, code::DATATYPE_MISMATCH | code::CANNOT_COERCE) => {
+            let from = e.ty();
+            Ok((e, Some(from)))
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -5579,9 +5592,14 @@ fn bind_simple(
     }
     let mut out = Vec::new();
     let mut outcols = Vec::new();
+    let mut through_text = None;
     for (i, (e, name)) in exprs.into_iter().zip(cols).enumerate() {
         let e = match targets.and_then(|t| t.get(i)) {
-            Some(ty) => coerce_pl(b, e, ty, &name).map_err(internal_pos)?,
+            Some(ty) => {
+                let (e, from) = coerce_pl(b, e, ty, &name).map_err(internal_pos)?;
+                through_text = from;
+                e
+            }
             None if e.ty() == DataType::Unknown => b
                 .coerce_assign(e, &DataType::Text, &name)
                 .map_err(internal_pos)?,
@@ -5610,6 +5628,7 @@ fn bind_simple(
         cols: outcols,
         simple: Some(out),
         coerce: None,
+        through_text,
         select: true,
         perms: Arc::new(b.perms.clone()),
         simple_expr,
@@ -5638,6 +5657,7 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
             cols: Vec::new(),
             simple: None,
             coerce: None,
+            through_text: None,
             select: false,
             perms: Arc::new(Default::default()),
             simple_expr: false,
@@ -5668,14 +5688,14 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
                 }
                 _ => None,
             };
+            let mut through_text = None;
             let coerce = match targets {
                 Some(t) if t.len() == bq.cols.len() => {
                     let mut out = Vec::new();
                     for (i, (c, ty)) in bq.cols.iter().zip(t).enumerate() {
-                        out.push(
-                            coerce_pl(b, Expr::Col(i, c.ty.clone()), ty, &c.name)
-                                .map_err(internal_pos)?,
-                        );
+                        let (e, from) = coerce_pl(b, Expr::Col(i, c.ty.clone()), ty, &c.name).map_err(internal_pos)?;
+                        through_text = from;
+                        out.push(e);
                     }
                     Some(out)
                 }
@@ -5686,6 +5706,7 @@ fn bind_node(b: &mut Binder, node: Node, targets: Option<&[DataType]>) -> Result
                 cols: bq.cols.to_vec(),
                 simple,
                 coerce,
+                through_text,
                 select,
                 perms: bq.perms.clone(),
                 simple_expr: false,
@@ -5813,21 +5834,18 @@ pub fn do_body(d: &pg_query::protobuf::DoStmt) -> Result<String> {
 }
 
 fn matches_condition(c: &Condition, code: &str) -> bool {
-    let target = match c {
-        Condition::Name(n) if n == "others" => return code != "57014" && code != "P0004",
-        Condition::Name(n) => match condition_code(n) {
-            Some(c) => c,
-            None => return false,
-        },
-        Condition::SqlState(s) => s.as_str(),
+    let catches = |target: &str| {
+        if target.ends_with("000") { code.get(..2) == target.get(..2) } else { code == target }
     };
-    if target.ends_with("000") {
-        code.get(..2) == target.get(..2)
-    } else {
-        code == target
+    match c {
+        Condition::Name(n) if n == "others" => code != "57014" && code != "P0004",
+        // (Every code of that name: plpgsql_parse_err_condition.)
+        Condition::Name(n) => conditions::CONDITIONS.iter().any(|(name, c)| name == n && catches(c)),
+        Condition::SqlState(s) => catches(s),
     }
 }
 
+/// The code RAISE gives condition `name`: the first of that name (plpgsql_recognize_err_condition).
 pub fn condition_code(name: &str) -> Option<&'static str> {
     conditions::CONDITIONS
         .iter()
