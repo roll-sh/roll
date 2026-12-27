@@ -1099,6 +1099,8 @@ pub struct Binder<'b, 'a> {
     /// How the call whose body is bound next takes a composite result, when it runs its
     /// function (`bind_user_body` takes it).
     pub(crate) call_row: crate::sql::plan::CallRow,
+    /// The next body bound is a call's (`bind_called_body`), not one that is checked, looked through or run by its statements.
+    called: bool,
     pub(crate) procs: Procs,
     /// Values an earlier planning of the statement got for its PL/pgSQL calls, still valid
     /// (`Procs::calls`): taken instead of running them.
@@ -1417,6 +1419,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             skip_procs: false,
             nothing_runs: false,
             call_row: Default::default(),
+            called: false,
             procs: Procs::default(),
             proc_memo: None,
             from_stmt: None,

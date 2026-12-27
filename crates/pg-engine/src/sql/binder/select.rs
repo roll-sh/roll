@@ -9269,6 +9269,16 @@ fn has_subquery(e: &Expr) -> bool {
     found
 }
 
+/// The rows of a void function's `body` in FROM: the void value of the call that runs it, or of a void call put in its
+/// place; NULL beside a statement that only writes.
+fn void_rows(body: Plan, cols: &[OutCol]) -> Plan {
+    let v = match cols {
+        [c] if c.ty == DataType::Void => Expr::Col(0, DataType::Void),
+        _ => Expr::Const(Value::Null, DataType::Void),
+    };
+    Plan::Project { input: Arc::new(body), exprs: vec![v] }
+}
+
 /// A FROM call's body: its executor's frames are a function scan's too
 /// (`stack::PG_FUNCSCAN_FRAME`), whether the body runs with the statement or when called.
 fn mark_scan(p: &mut Plan) {
@@ -9306,7 +9316,7 @@ impl Binder<'_, '_> {
             };
             (plan, decl.into_iter().map(|(n, t)| OutCol::new(n, t)).collect())
         };
-        let (body, bcols) = match b.bind_user_body(fdef, args) {
+        let (body, bcols) = match b.bind_called_body(fdef, args) {
             Ok(x) if fdef.language != "sql" => x,
             Ok(x) => match b.beside_the_caller(|b| super::check_sql_retval(&b.cat, b.names_path(), fdef, Some(&x.1))) {
                 Ok(_) => x,
@@ -9387,18 +9397,8 @@ impl Binder<'_, '_> {
             *expand = Some(outs);
             return Ok((body, bcols));
         }
-        // A void result: what the body returns is thrown away (no rows of a SETOF
-        // one).
         if fdef.ret == DataType::Void {
-            let plan = if fdef.returns_set {
-                Plan::Empty { ncols: 1, cols: None, info: None }
-            } else {
-                Plan::Project {
-                    input: Arc::new(body),
-                    exprs: vec![Expr::Const(Value::Null, DataType::Void)],
-                }
-            };
-            return Ok((plan, vec![OutCol::new(name.clone(), DataType::Void)]));
+            return Ok((void_rows(body, &bcols), vec![OutCol::new(name.clone(), DataType::Void)]));
         }
         if cols.len() != bcols.len() {
             return Err(Error::new(
@@ -9506,10 +9506,10 @@ impl Binder<'_, '_> {
         if record && fdef.language == "plpgsql" {
             let mut f = fdef.clone();
             f.ret = crate::plpgsql::record_type(&cols);
-            let (body, _) = b.bind_user_body(&f, args)?;
+            let (body, _) = b.bind_called_body(&f, args)?;
             return Ok((body, cols));
         }
-        let (body, bcols) = b.bind_user_body(fdef, args)?;
+        let (body, bcols) = b.bind_called_body(fdef, args)?;
         // A SQL one that runs when called: its rows are the column definitions' too.
         if record && let Plan::PlCall { func, args, coll, scan, row, .. } = &body {
             let mut f = (**func).clone();
@@ -9527,6 +9527,9 @@ impl Binder<'_, '_> {
         }
         if fdef.language == "sql" {
             b.beside_the_caller(|b| super::check_sql_retval(&b.cat, b.names_path(), fdef, Some(&bcols)))?;
+        }
+        if fdef.ret == DataType::Void {
+            return Ok((void_rows(body, &bcols), vec![OutCol::new(fdef.name.clone(), DataType::Void)]));
         }
         if !record {
             cols = if !fdef.out_cols.is_empty() && fdef.out_cols.len() == bcols.len() {

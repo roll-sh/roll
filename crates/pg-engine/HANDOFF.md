@@ -42417,6 +42417,16 @@ A list of conditions on a row ends at the first that isn't true, a NULL as well 
 conditions itself (`session/cursor.rs` `step_qual`) stops there too now, and so do policies' and view's checks of a written row, MERGE's, a partial index's predicate as it is built, and a foreign table's local conditions. **Whatever
 decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a CHECK constraint, an aggregate's FILTER, a publication's row filter, PL/pgSQL's conditions. Test: object_rights `a_policy_that_is_null_hides_its_row_from_a_cursor`.
 
+## A void SQL function runs to its end, and a WITH's writes meet their relation's rules afresh (agent 365, cand/a365-51, 2026-12-27)
+
+- **A void SQL function's last statement is run to its end, every row and column of it computed, and nothing of it kept** (postquel_getnext is only lazy for a result): `SELECT f(x) FROM t` as its body raised 21000 from the second row on, and in FROM
+  its select list wasn't computed at all, nor a RETURNING list: a function called there for what it checks or writes didn't run. Such a body (`runs_to_its_end`: a SELECT, a RETURNING, any of a SETOF one, an empty one) is no part of the calling statement
+  any more, which could leave out what it doesn't read: the call runs it (`Plan::PlCall`, `call_sql`). An INSERT, UPDATE or DELETE without RETURNING is bound as before, and so is `SELECT g(x)` with g void too, which 18.6 inlines (`gives_void`). The result is NULL (an inlined call's is the value
+  of the function called, PL/pgSQL's an empty one, in FROM as well); SETOF void gives no row, and its body runs in FROM too: it was left out there.
+- `call_sql` keeps only the last statement's rows, and none of a void function's: the others are dropped as they come.
+- **A statement in a WITH that writes the relation the statement itself writes, or one of the same views**, was refused as recursion (42P17) where that relation has rules. RewriteQuery rewrites the WITH's queries first, with the events of the statements around it alone: `events_around`.
+Goldens a365_void_runs, a365_with_rules.
+
 ## Rules: the levels of the views above, and whose rights a condition reads with (agent 365, cand/a365-48, 2026-12-27)
 
 - **Through security barrier views to a view with rules, or with INSTEAD OF triggers**: the rows the rules' actions read (`modified_rows`) and the target's own (`bind_target`, MERGE's) come from that view's query, not a scan, and only a

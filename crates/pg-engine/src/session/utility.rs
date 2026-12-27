@@ -966,7 +966,7 @@ impl Session {
                         crate::session::ddl::execute_with_params(ctx, node, &ctas_types, &ctas_domains).map(|_| ())
                     }
                     Some(node) => crate::session::ddl::execute(ctx, node, "").map(|_| ()),
-                    None => crate::exec::run_discard(&plan.0, ctx),
+                    None => crate::exec::run_discard(&plan.0, ctx).map(|_| ()),
                 };
                 drop(worker_scans.take());
                 *ctx.instr.borrow_mut() = None;

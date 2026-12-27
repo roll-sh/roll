@@ -8923,8 +8923,9 @@ impl Binder<'_, '_> {
         let by_statement = std::mem::take(&mut self.sql_fn_statement);
         let inline = std::mem::take(&mut self.inline_body);
         let row = std::mem::take(&mut self.call_row);
+        let called = std::mem::take(&mut self.called);
         if std::mem::take(&mut self.body_here) {
-            return self.bind_user_body_in(fdef, written, args, by_statement, inline, row);
+            return self.bind_user_body_in(fdef, written, args, by_statement, inline, called, row);
         }
         // (Neither does parse analysis read it, nor a printer.)
         if self.closed_bodies || self.deparse {
@@ -8936,7 +8937,7 @@ impl Binder<'_, '_> {
         // (A body written as a string is read under the caller's path, whatever calls it.)
         let stored = (std::mem::take(&mut self.op_scope), std::mem::take(&mut self.stored_call));
         // (Names in it are its own: a definition's table ends here, and a SQL-standard body has one.)
-        let (r, _) = self.with_mode(super::decisions::Mode::of_body(fdef), |b| b.bind_user_body_in(fdef, written, args, by_statement, inline, row));
+        let (r, _) = self.with_mode(super::decisions::Mode::of_body(fdef), |b| b.bind_user_body_in(fdef, written, args, by_statement, inline, called, row));
         (self.op_scope, self.stored_call) = stored;
         r
     }
@@ -8948,6 +8949,7 @@ impl Binder<'_, '_> {
         args: &[Expr],
         by_statement: bool,
         inline: bool,
+        called: bool,
         row: CallRow,
     ) -> Result<(Plan, Vec<OutCol>)> {
         if fdef.language == "plpgsql"
@@ -8957,6 +8959,7 @@ impl Binder<'_, '_> {
             || (fdef.language == "sql" && crate::sql::parse::body_runs_by_statement(fdef))
             || (!by_statement && fdef.language == "sql" && self.body_writes_ruled_table(fdef))
             || (fdef.language == "sql" && !inline && self.bodies.contains(&fdef.oid))
+            || (called && !inline && runs_to_its_end(fdef))
         {
             return Ok(run_when_called(self, fdef, args, row));
         }
@@ -9820,7 +9823,7 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, Vec<OutCol>)> {
         let b = self;
         b.call_row = CallRow::Value;
-        let (body, bcols) = b.bind_user_body(fdef, args)?;
+        let (body, bcols) = b.bind_called_body(fdef, args)?;
         if fdef.language == "sql" {
             b.beside_the_caller(|b| check_sql_retval(&b.cat, b.names_path(), fdef, Some(&bcols)))?;
         }
@@ -9885,7 +9888,7 @@ impl Binder<'_, '_> {
         let b = self;
         let ret = fdef.ret.clone();
         b.call_row = CallRow::OrNone;
-        let (plan, mut cols) = b.bind_user_body(fdef, coerced)?;
+        let (plan, mut cols) = b.bind_called_body(fdef, coerced)?;
         if fdef.language == "sql" {
             b.beside_the_caller(|b| check_sql_retval(&b.cat, b.names_path(), fdef, Some(&cols)))?;
         }
@@ -10044,7 +10047,10 @@ impl Binder<'_, '_> {
             FnPlace::Scalar => self.inlining.contains(&f.oid),
             _ => self.bodies.contains(&f.oid),
         };
-        let inlined = !evaluated && !recursive && inlines(f, body, args, place);
+        let inlined = !evaluated && !recursive && inlines(f, body, args, place) && (f.ret != DataType::Void || self.gives_void(body));
+        if !inlined && runs_to_its_end(f) {
+            return None;
+        }
         // A call that isn't inlined of a function whose body is being bound runs its body
         // when called (`bind_user_body`), framing itself.
         if !inlined && self.bodies.contains(&f.oid) {
@@ -10078,6 +10084,24 @@ impl Binder<'_, '_> {
                     SqlFnAt::Statement(1)
                 },
             }
+        })
+    }
+
+    /// `bind_user_body` for a call of the function.
+    pub(crate) fn bind_called_body(&mut self, f: &crate::catalog::Function, args: &[Expr]) -> Result<(Plan, Vec<OutCol>)> {
+        self.called = true;
+        self.bind_user_body(f, args)
+    }
+
+    /// Whether the one column of a void function's `body` is void too, a call of another such function: only then
+    /// does `inline_function` take it (its exprType check).
+    fn gives_void(&self, body: Option<&Node>) -> bool {
+        let Some(NodeEnum::SelectStmt(s)) = body.and_then(inner) else { return false };
+        let Some(NodeEnum::ResTarget(t)) = s.target_list.first().and_then(inner) else { return false };
+        let Some(NodeEnum::FuncCall(c)) = t.val.as_deref().and_then(inner) else { return false };
+        names(&c.funcname).last().is_some_and(|n| {
+            self.cat.functions_named(n).any(|f| f.ret == DataType::Void && !f.returns_set)
+                || func::registry().funcs.get(&**n).is_some_and(|d| d.iter().any(|d| matches!(d.ret, func::Ret::Fixed(DataType::Void))))
         })
     }
 
@@ -10344,6 +10368,24 @@ pub(crate) fn check_sql_retval(
         return Err(mismatch("Final statement returns too few columns.".into()));
     }
     Ok(())
+}
+
+/// Whether SQL function `f` is a void one whose statement's rows are computed and thrown away, all of them
+/// (postquel_getnext, which stops at the first row of any other that isn't SETOF): nothing the calling statement leaves
+/// unread or stops reading may leave them out, so its call runs it (`Plan::PlCall`). One that writes and returns no
+/// rows runs to its end wherever it is bound.
+fn runs_to_its_end(f: &crate::catalog::Function) -> bool {
+    f.language == "sql"
+        && f.ret == DataType::Void
+        && !f.procedure
+        && crate::sql::parse::parse_body_quiet(f).is_ok_and(|s| match s.first().and_then(|s| s.stmt.as_deref()).and_then(inner) {
+            Some(NodeEnum::InsertStmt(s)) => f.returns_set || s.returning_clause.is_some(),
+            Some(NodeEnum::UpdateStmt(s)) => f.returns_set || s.returning_clause.is_some(),
+            Some(NodeEnum::DeleteStmt(s)) => f.returns_set || s.returning_clause.is_some(),
+            Some(NodeEnum::MergeStmt(s)) => f.returns_set || s.returning_clause.is_some(),
+            // (An empty body does nothing.)
+            _ => true,
+        })
 }
 
 /// Whether PostgreSQL's planner puts the body of SQL function `f` (one statement, `body`)

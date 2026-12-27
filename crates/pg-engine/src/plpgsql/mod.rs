@@ -1172,8 +1172,17 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                                 return Err(crate::session::cmdtag::not_allowed(tag));
                             }
                             crate::sql::binder::perms::check(&b.perms, ctx)?;
+                            // (Only the last statement's rows are kept, and none of a void function's.)
+                            let kept = final_stmt && f.ret != DataType::Void;
                             let run = || {
-                                ctx.with_outer(Rc::new(args.clone()), || collect(&plan, ctx, None))
+                                ctx.with_outer(Rc::new(args.clone()), || {
+                                    if kept {
+                                        let rows = collect(&plan, ctx, None)?;
+                                        Ok((rows.len() as u64, rows))
+                                    } else {
+                                        Ok((crate::exec::run_discard(&plan, ctx)?, Vec::new()))
+                                    }
+                                })
                             };
                             // auto_explain.log_nested_statements: the statement's own executor
                             // run (an inlined call has none).
@@ -1199,11 +1208,11 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                                 *ctx.instr.borrow_mut() = outer;
                                 i
                             });
-                            let rows = rows?;
+                            let (n, rows) = rows?;
                             if let Some(a) = &ae {
                                 sql_fn_explain(ctx, f, a, &plan, b.hidden_rtes, &args, instr.as_deref(), started);
                             }
-                            sql_fn_pgss(ctx, f, &text, rows.len() as u64, started);
+                            sql_fn_pgss(ctx, f, &text, n, started);
                             if final_stmt {
                                 last = (rows, cols);
                                 return sql_result(ctx, f, std::mem::take(&mut last)).map(Some);
@@ -1456,7 +1465,7 @@ fn sql_result(
         rows.truncate(1);
     }
     if f.ret == DataType::Void {
-        return Ok(if f.returns_set { rows } else { vec![vec![Value::Null]] });
+        return Ok(if f.returns_set { Vec::new() } else { vec![vec![Value::Null]] });
     }
     let ret = result_row(f);
     if rows.is_empty() && !f.returns_set {

@@ -2752,12 +2752,15 @@ pub fn for_rows(plan: &Arc<Plan>, ctx: &ExecCtx, f: impl FnOnce(&mut BoxNode) ->
 
 /// `collect` with each row dropped as it comes, none kept: EXPLAIN ANALYZE's run (its
 /// DestNone receiver; holding the rows, a million-row window's held 55 MB more than its plain
-/// run).
-pub fn run_discard(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<()> {
+/// run). How many there were.
+pub fn run_discard(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<u64> {
     let run = || ctx.statement(|| {
         let mut node = nodes::open_bounded(plan, None, ctx)?;
-        while node.next(ctx)?.is_some() {}
-        Ok(())
+        let mut n = 0;
+        while node.next(ctx)?.is_some() {
+            n += 1;
+        }
+        Ok(n)
     });
     if let crate::sql::plan::Plan::Context { frame, .. } = plan.as_ref() {
         ctx.temp_cleanup.statement_framed(ctx, frame.clone(), run)

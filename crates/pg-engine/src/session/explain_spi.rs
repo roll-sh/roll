@@ -133,7 +133,7 @@ pub(crate) fn explain(
         }
         let r = match &ctas {
             Some(node) => crate::session::ddl::execute(ctx, node, "").map(|_| ()),
-            None => crate::exec::run_discard(&plan.0, ctx),
+            None => crate::exec::run_discard(&plan.0, ctx).map(|_| ()),
         };
         drop(worker_scans);
         *ctx.instr.borrow_mut() = saved;
