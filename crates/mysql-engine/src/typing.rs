@@ -169,6 +169,10 @@ impl Typing<'_> {
         if matches!(name, "+" | "-" | "*" | "/" | "%" | "div" | "neg" | "round" | "abs" | "truncate") {
             args = args.into_iter().map(|a| self.as_number(a)).collect::<Result<_>>()?;
         }
+        if name == "if" {
+            let c = args.remove(0);
+            args.insert(0, self.as_position(c)?);
+        }
         let bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
         let constants = args.iter().map(|a| match &a.kind {
             ExprKind::Const(v) => Some(v.clone()),

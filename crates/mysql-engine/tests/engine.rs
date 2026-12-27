@@ -2354,6 +2354,7 @@ async fn a_chosen_enum_is_its_position_beside_a_number() {
         ("(CASE WHEN id < 9 THEN e END) + 0", "1,2,3,-"), ("(CASE WHEN id < 3 THEN e ELSE 'b' END) + 0", "1,2,0,0"), ("(CASE id WHEN 4 THEN 'x' ELSE e END) + 0", "1,2,3,0"), ("IF(id < 9, e, NULL) + 0", "1,2,3,-"), ("IF(id < 9, s, NULL) + 0", "2,3,1,-"), ("NULLIF(e, 'x') + 0", "1,2,3,-"), ("NULLIF(e, 'b') + 0", "1,-,3,-"),
         ("COALESCE(e, NULL) + 0", "0,0,0,-"), ("COALESCE(e, 'q') + 0", "0,0,0,0"), ("ABS(IF(id < 9, e, NULL))", "1,2,3,-"), ("CAST(IF(id < 9, e, NULL) AS UNSIGNED)", "0,0,0,-"), ("GREATEST(e, 'a') + 0", "0,0,0,-"), ("(SELECT x.e FROM e x WHERE x.id = e.id) + 0", "0,0,0,-"), ("IF(id < 9, CASE WHEN id < 9 THEN e END, NULL) + 0", "1,2,3,-"),
         ("IF(id < 9, e, NULL)", "z,b,a,-"), ("(CASE WHEN id < 9 THEN e END) = 2", "0,1,0,-"), ("COALESCE(e, 'q') = 2", "0,0,0,0"), ("IF(IF(id < 9, e, NULL), 'yes', 'no')", "yes,yes,yes,no"),
+        ("CASE WHEN IF(id < 9, e, NULL) THEN 'yes' ELSE 'no' END", "yes,yes,yes,no"), ("IF(id < 9, e, NULL) AND 1", "1,1,1,-"), ("NOT IF(id < 9, e, NULL)", "0,0,0,-"), ("IF(id < 9, e, NULL) IS TRUE", "1,1,1,0"), ("IF(id < 9, e, NULL) XOR 0", "1,1,1,-"),
     ] {
         let said = c.run(&format!("SELECT GROUP_CONCAT(IFNULL({e}, '-') ORDER BY id) FROM e")).await;
         if said.lines().next() != Some(theirs) {

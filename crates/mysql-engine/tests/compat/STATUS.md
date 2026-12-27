@@ -10,13 +10,13 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 9 | 25 | 71 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 9 | 24 | 70 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
-| 7 | 15 | 27 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
+| 7 | 16 | 28 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 11 | 28 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 12 | 42 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 12 | 38 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
@@ -126,7 +126,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 2 | no error where MySQL has 1210 | session/parameters: `SELECT id FROM t ORDER BY id LIMIT ?` |
 | 0 | 1 | 1 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1 | basic/prepared: `PREPARE two FROM 'SELECT 1; SELECT 2'` |
-| 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1  not prepared: 1235 | session/prepared_forms: `SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE n > ? ORDER BY id LIMIT ?` |
 | 0 | 1 | 1 | 1099 HY000 Table '…' was locked with a READ lock and can'… | session/locked_programs: `INSERT INTO t VALUES (2)` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'CAST-ing data to array of values' | types/json: `CREATE TABLE jm (id INT PRIMARY KEY, d JSON, KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY))))` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'JSON_STORAGE_SIZE()' | types/json: `SELECT JSON_PRETTY('{"a":[1,{"b":[]}],"c":{}}'), JSON_STORAGE_SIZE('{"a":1}')` |
@@ -182,7 +181,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 5081 of 5224 answers right (296 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 5161 of 5298 answers right (297 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -192,8 +191,8 @@ What applications meet first comes first (`before_on.txt`).
 | ---: | ---: | --- | --- |
 | 12 | 440 | information_schema.KEYWORDS, which Connector/J asks for: without it Hibernate doesn't start, so no Spring Boot application with JPA | apps/hibernate |
 | 0 | 21 | numbers that arrive as texts (PHP's, Node's decimals and large ids) are calculated with as floating point: WRONG DATA is stored past 15 digits, and ROUND('2.5') is 2 | session/parameters_exact |
-| 6 | 17 | a parameter beside a date that is no date ('', '0') becomes NULL: d NOT IN (?, ?) finds nothing, d <=> ? finds the rows with NULL | session/parameters_dates |
-| 2 | 16 | SQL_CALC_FOUND_ROWS can't be prepared; LAG(x, ?, ?) and NTH_VALUE(x, ?) refuse an offset that arrives as a text, as from PHP | session/prepared_forms |
+| 2 | 17 | a parameter beside a date that is no date ('', '2024-02-30') isn't NULL: d <=> ? must not find the rows with NULL, s < ? finds those before | session/parameters_dates |
+| 0 | 16 | LAG(x, ?, ?) and NTH_VALUE(x, ?) refuse an offset that arrives as a text, as from PHP | session/prepared_forms |
 | 1 | 24 | CREATE TABLE ... SELECT with parameters: they were NULL (silently wrong tables) | session/prepared_makes_tables |
 | 0 | 17 | ANY_VALUE(column) with GROUP BY: how applications live with ONLY_FULL_GROUP_BY | query/any_value |
 | 0 | 10 | SELECT DISTINCT over a window function, sorted by it: the connection was lost | query/distinct_windows |
@@ -241,8 +240,7 @@ Laravel                 works
 WordPress               works
 WooCommerce, Yoast SEO, Redirection, WP Statistics (engine of ce6b5a45fa)
                         work: the same output as on MySQL, line by line
-Hibernate 7.4           DOESN'T START (ce6b5a45fa): information_schema.KEYWORDS is missing. Past that (its metadata access switched off)
-                        its program runs to the end
+Hibernate 7.4           works (engine of b10a254620), with statements as texts and prepared on the server
 phpMyAdmin              works; 17 of 26 pages say the same as on MySQL, all those of a database or table among them. The 8 about the
                         server list what each has, such as its own users, engines and variables. The export
                         page wasn't tested: the script's request fails on MySQL too
@@ -326,6 +324,11 @@ Known, and left as they are (whoever finds them again needn't report them):
   - NOT (NOT (x <> ANY (...))), and every other comparison with ANY or ALL under two NOTs: MySQL answers another question (7 = ALL of 0, 1, 5 is
     true there). Held against the logic of three values, 222 of its 3,840 answers are wrong and none of ours.
   - d BETWEEN ? AND '2023-12-31 23:59:59.6' of a DATE, prepared: MySQL rounds the end to the next day and finds that too; here it doesn't.
+  - d = ? of a DATE or DATETIME, prepared, with '2024-02-30': MySQL finds the rows with NULL, here none is found.
+  - d NOT IN (?, ?) of a DATE, prepared, with what is no date ('', '0', '2024') finds nothing on both. MySQL finds rows if the other value has a
+    time of day ('2023-12-31 23:59:59.6'); here it stays nothing. Written into the text both find them.
+  - SELECT COALESCE(e, NULL) r ... UNION SELECT NULL ORDER BY r of an ENUM or SET (IF and CASE beside NULL too): MySQL sorts by the member's
+    position there, though it sorts the same expression as a text without the UNION. Here it's a text in both.
 ```
 
 | script | right | of | wrong columns only |
@@ -381,15 +384,16 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/stops_early | 135 | 140 | 4 |
 | query/subqueries | 40 | 40 | 8 |
 | query/with_changes | 23 | 23 | 1 |
+| session/calc_found_rows | 74 | 74 | 1 |
 | session/client_collations | 41 | 42 | 7 |
 | session/counts | 88 | 88 | 5 |
 | session/global_lock | 34 | 34 | 0 |
 | session/locked_programs | 32 | 33 | 3 |
 | session/old_names | 86 | 86 | 11 |
 | session/parameters | 19 | 22 | 2 |
-| session/parameters_dates | 11 | 17 | 0 |
+| session/parameters_dates | 15 | 17 | 0 |
 | session/parameters_exact | 21 | 21 | 2 |
-| session/prepared_forms | 14 | 16 | 11 |
+| session/prepared_forms | 16 | 16 | 11 |
 | session/prepared_makes_tables | 23 | 24 | 2 |
 | session/processes | 29 | 31 | 2 |
 | session/status | 20 | 21 | 1 |
