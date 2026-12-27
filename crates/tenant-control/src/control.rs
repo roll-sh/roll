@@ -87,9 +87,11 @@ fn alone(id: &str) -> Payer {
 /// The payer of database `id`; `None` for one that no account pays for (the operator's).
 pub type PaidBy = Box<dyn Fn(&str) -> std::result::Result<Option<Payer>, String> + Send + Sync>;
 
-/// How far back a database goes at most.
-fn keeps(d: &Database) -> Duration {
-    history(d.history_days).min(Duration::from_millis(d.history_ms.unwrap_or(i64::MAX) as u64))
+impl Database {
+    /// How far back it goes at most.
+    pub fn keeps(&self) -> Duration {
+        history(self.history_days).min(Duration::from_millis(self.history_ms.unwrap_or(i64::MAX) as u64))
+    }
 }
 
 /// What a caller may set.
@@ -210,6 +212,7 @@ impl Control {
         Ok(Some(Standing {
             plan, databases: held.databases, max_databases: l.databases, stored_bytes: held.stored_bytes, max_stored_bytes: l.stored_bytes,
             all_bytes: held.all_bytes, max_all_bytes: l.all_bytes(), stops_at_bytes: l.hard_bytes(),
+            stops_from_ms: self.catalog.stops(&account, l.hard_bytes())?.passed(held.all_bytes).filter(|ms| *ms < i64::MAX),
         }))
     }
 
@@ -229,7 +232,7 @@ impl Control {
                 if a.crowded(held) {
                     self.catalog.crowd(account)?;
                 }
-                a.room(held)
+                a.room(held, &self.catalog.stops(account, a.stops_at())?)
             }
             None => Room::default(),
         });
@@ -276,7 +279,7 @@ impl Control {
             for id in &ids {
                 // (By what it is to keep, not by what it still has: one that may not write lets go of nothing while it's open.)
                 let Some(d) = self.catalog.find(id)? else { continue };
-                if let Some(now) = self.engine.size_now(id, keeps(&d)) {
+                if let Some(now) = self.engine.size_now(id, d.keeps()) {
                     self.catalog.grows(id, now)?;
                 }
             }
@@ -478,17 +481,17 @@ impl Control {
         self.check(&d)?;
         // (No longer than its account has room for.)
         if d.history_days != old.history_days {
-            self.log.set_retention(&d.tenant, keeps(&d)).await?;
+            self.log.set_retention(&d.tenant, d.keeps()).await?;
         }
         self.catalog.update(&d)?;
         // A restore may have put its data elsewhere meanwhile, with the history it had.
         let now = self.catalog.live(id)?;
         if (&now.tenant, now.history_days, now.history_ms) != (&d.tenant, d.history_days, d.history_ms) {
-            self.log.set_retention(&now.tenant, keeps(&now)).await?;
+            self.log.set_retention(&now.tenant, now.keeps()).await?;
         }
         // What it kept longer than that counts no more from here on, though its space is free only after a collection of garbage.
         if d.history_days < old.history_days
-            && let Ok((_, own)) = self.log.weigh(&now.tenant, &[keeps(&now)]).await
+            && let Ok((_, own)) = self.log.weigh(&now.tenant, &[now.keeps()]).await
         {
             self.catalog.weighed(id, own.first().map_or(0, |b| crate::count(*b)))?;
             self.made_room(self.catalog.account_of(id)?.as_deref())?;

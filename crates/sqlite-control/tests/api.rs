@@ -567,7 +567,7 @@ async fn an_account_has_what_its_plan_gives() {
     let usage = n.ok("GET", &format!("{all}/{a}/usage"), Value::Null).await;
     let is = json!({
         "plan": "free", "databases": 2, "max_databases": 2, "stored_bytes": had, "max_stored_bytes": 2_000_000,
-        "all_bytes": usage["account"]["all_bytes"], "max_all_bytes": 20_000_000, "stops_at_bytes": 40_000_000,
+        "all_bytes": usage["account"]["all_bytes"], "max_all_bytes": 20_000_000, "stops_at_bytes": 40_000_000, "stops_from_ms": null,
     });
     assert_eq!((&usage["account"], &usage["cost"]), (&is, &Value::Null));
     // The other one's too, which is opened only now.

@@ -224,7 +224,7 @@ async fn an_account_has_what_its_plan_gives() {
 /// then nothing is written until there is room.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_account_that_rewrites_without_end_is_stopped() {
-    use tenant_control::{Allowance, Limits, Payer};
+    use tenant_control::{Allowance, Engine as _, Limits, Payer};
     let shared = Shared::new("mysql_stopped");
     let n = shared.node_that_flushes("a", 1 << 20).await;
     let c = &n.mysql.control;
@@ -263,8 +263,16 @@ async fn an_account_that_rewrites_without_end_is_stopped() {
     }
     middle.query_drop("INSERT INTO u VALUES (3)").await.unwrap();
     middle.query_drop("COMMIT").await.unwrap();
-    // A shorter history helps at once.
+    // A shorter history helps at once, and also after it was only read and closed.
+    drop((w, middle));
+    n.engine.close(&id).await.unwrap();
     n.ok("PATCH", &format!("/v1/mysql/databases/{id}"), json!({ "history_days": 0 })).await;
+    assert_eq!(n.console(&id, "SELECT COUNT(*) FROM t").await, json!([[300]]));
+    n.engine.close(&id).await.unwrap();
+    c.usage.flush().await;
+    let held = c.catalog.held("usr_a").unwrap();
+    assert!(held.all_bytes < 16_000_000, "{held:?}");
+    let mut w = n.connect(&url).await.unwrap();
     w.query_drop("DELETE FROM t").await.unwrap();
     assert_eq!(n.console(&id, "SELECT a FROM u ORDER BY a").await, json!([[1], [3]]));
 }
