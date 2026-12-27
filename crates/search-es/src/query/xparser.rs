@@ -18,9 +18,9 @@
 //! unknown-field suggestions, deprecated names and the "failed to parse field" wrapping.
 
 use crate::error::{EsError, EsResult};
-use crate::json::locate::{Seg, Target, locate, value_end};
+use crate::json::locate::{Seg, Target, Way};
 use crate::json::{Map, Number, Value};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 
 /// `XContentParser.Token`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +144,8 @@ pub struct XParser<'a> {
     finished: bool,
     src: Option<&'a [u8]>,
     owned_src: OnceCell<Vec<u8>>,
+    /// The last place looked up in the body, for the next one to go on from.
+    way: RefCell<Way>,
     base: Vec<Seg<'a>>,
     /// Deprecation warnings raised while parsing (Elasticsearch's `Warning` header texts).
     pub warnings: Vec<String>,
@@ -173,6 +175,7 @@ impl<'a> XParser<'a> {
             finished: false,
             src,
             owned_src: OnceCell::new(),
+            way: RefCell::default(),
             base,
             warnings: Vec::new(),
             depth: 0,
@@ -354,14 +357,14 @@ impl<'a> XParser<'a> {
     pub fn location_of(&self, rel: &[Seg<'_>]) -> (usize, usize) {
         let mut path: Vec<Seg<'_>> = self.path();
         path.extend_from_slice(rel);
-        locate(self.source(), &path, Target::Value).unwrap_or_else(|| self.token_location())
+        self.place(&path, Target::Value).unwrap_or_else(|| self.token_location())
     }
 
     /// Where the name of a field below the current token starts (`rel` ends with its key).
     pub fn name_location_of(&self, rel: &[Seg<'_>]) -> (usize, usize) {
         let mut path: Vec<Seg<'_>> = self.path();
         path.extend_from_slice(rel);
-        locate(self.source(), &path, Target::Name).unwrap_or_else(|| self.token_location())
+        self.place(&path, Target::Name).unwrap_or_else(|| self.token_location())
     }
 
     /// The current scalar's text as it appears in the body (Jackson keeps a number's original
@@ -383,7 +386,7 @@ impl<'a> XParser<'a> {
             } else {
                 None
             };
-            let span = span.or_else(|| crate::json::locate::value_span(src, &self.path()));
+            let span = span.or_else(|| self.way.borrow_mut().value_span(src, &self.path()));
             // The text must still be this value (a pipeline may have replaced it).
             if let Some((a, b)) = span
                 && let Ok(t) = std::str::from_utf8(&src[a..b])
@@ -396,34 +399,40 @@ impl<'a> XParser<'a> {
         self.value().to_es_string()
     }
 
+    fn place(&self, path: &[Seg], target: Target) -> Option<(usize, usize)> {
+        self.way.borrow_mut().locate(self.source(), path, target)
+    }
+
+    fn end_place(&self, path: &[Seg]) -> Option<(usize, usize)> {
+        self.way.borrow_mut().value_end(self.source(), path)
+    }
+
     /// Where the current token starts (`getTokenLocation()`).
     pub fn token_location(&self) -> (usize, usize) {
         let path = self.path();
-        let src = self.source();
         let loc = match self.tok {
-            Some(Token::FieldName) => locate(src, &path, Target::Name),
-            Some(Token::EndObject | Token::EndArray) => value_end(src, &path),
-            _ => locate(src, &path, Target::Value),
+            Some(Token::FieldName) => self.place(&path, Target::Name),
+            Some(Token::EndObject | Token::EndArray) => self.end_place(&path),
+            _ => self.place(&path, Target::Value),
         };
         loc.unwrap_or((1, 1))
     }
 
     /// Where the name of the current field starts (the field name before the current value).
     pub fn name_location(&self) -> (usize, usize) {
-        locate(self.source(), &self.path(), Target::Name).unwrap_or_else(|| self.token_location())
+        self.place(&self.path(), Target::Name).unwrap_or_else(|| self.token_location())
     }
 
     /// Just past the current token (Jackson's `getCurrentLocation()`).
     pub fn current_location(&self) -> (usize, usize) {
         let path = self.path();
-        let src = self.source();
         let loc = match self.tok {
-            Some(Token::FieldName) => locate(src, &path, Target::Name).map(|(l, c)| {
+            Some(Token::FieldName) => self.place(&path, Target::Name).map(|(l, c)| {
                 let name = self.current_name().unwrap_or("");
                 (l, c + name.len() + 2)
             }),
-            Some(Token::StartObject | Token::StartArray) => locate(src, &path, Target::Value).map(|(l, c)| (l, c + 1)),
-            _ => value_end(src, &path).map(|(l, c)| (l, c + 1)),
+            Some(Token::StartObject | Token::StartArray) => self.place(&path, Target::Value).map(|(l, c)| (l, c + 1)),
+            _ => self.end_place(&path).map(|(l, c)| (l, c + 1)),
         };
         loc.unwrap_or((1, 1))
     }
@@ -740,8 +749,8 @@ impl<'a> XParser<'a> {
                 )));
             }
         }
-        // Locations are found by scanning the body from its start (and a body parsed from a
-        // value is written out first), so they're only computed for the messages that use them.
+        // Locations are found by scanning the body (and a body parsed from a value is written
+        // out first), so they're only computed for the messages that use them.
         while let Some(name) = self.next_field_name() {
             let idx = fields.iter().position(|f| f.name == name || f.deprecated.contains(&name));
             // An unknown name is reported at the name, but only after its value token is read:

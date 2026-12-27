@@ -3,7 +3,7 @@
 
 use super::index_expressions;
 use crate::error::{EsError, EsResult};
-use crate::json::locate::{Seg, key_location};
+use crate::json::locate::{Seg, Way, key_location};
 use crate::json::{Map, Value};
 use crate::meta::aliases::parse_alias;
 use crate::meta::blocks::{self, Level};
@@ -14,6 +14,7 @@ use crate::obj;
 use crate::rest::{Ctx, Reply};
 use crate::xcontent::filter::glob_match;
 use crate::xpack::security::AliasAuth;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -188,15 +189,15 @@ fn declared_fields(kind: &str) -> &'static [&'static str] {
 /// (`[add] index doesn't support values of type: VALUE_NUMBER`), setter checks wrapped as
 /// `[add] failed to parse field [indices]` at the value's last token, numeric routings read as
 /// text, and deprecated routing names with a warning.
-fn parse_action(kind: &str, body: &Map, raw: Option<&[u8]>, path: &[Seg], warnings: &mut Vec<String>) -> Result<Action, ActionError> {
-    use crate::json::locate::{Target, locate, value_end};
+fn parse_action(kind: &str, body: &Map, raw: Option<&[u8]>, way: &RefCell<Way>, path: &[Seg], warnings: &mut Vec<String>) -> Result<Action, ActionError> {
+    use crate::json::locate::Target;
     fn field_path<'a>(path: &[Seg<'a>], f: &'a str) -> Vec<Seg<'a>> {
         let mut p = path.to_vec();
         p.push(Seg::Key(f));
         p
     }
-    let at = |f: &str| raw.and_then(|r| locate(r, &field_path(path, f), Target::Value));
-    let at_end = |f: &str| raw.and_then(|r| value_end(r, &field_path(path, f)));
+    let at = |f: &str| raw.and_then(|r| way.borrow_mut().locate(r, &field_path(path, f), Target::Value));
+    let at_end = |f: &str| raw.and_then(|r| way.borrow_mut().value_end(r, &field_path(path, f)));
     let xparse = |loc: Option<(usize, usize)>, msg: String| match loc {
         Some((l, c)) => EsError::x_content_parse(l, c, msg),
         None => EsError::new(400, "x_content_parse_exception", msg),
@@ -229,7 +230,7 @@ fn parse_action(kind: &str, body: &Map, raw: Option<&[u8]>, path: &[Seg], warnin
                         Value::Null => {
                             let mut p = field_path(path, f);
                             p.push(Seg::Index(i));
-                            let (l, c) = raw.and_then(|r| locate(r, &p, Target::Value)).unwrap_or((1, 1));
+                            let (l, c) = raw.and_then(|r| way.borrow_mut().locate(r, &p, Target::Value)).unwrap_or((1, 1));
                             return Err(setter_err(f, v, iae(&format!("Expected text at {l}:{c} but found VALUE_NULL"))));
                         }
                         other => return Err(type_err(f, other)),
@@ -382,6 +383,7 @@ fn parse_actions(body: &Map, raw: Option<&[u8]>, warnings: &mut Vec<String>) -> 
         None => EsError::new(400, "x_content_parse_exception", msg),
     };
     let mut actions = Vec::new();
+    let way = RefCell::default();
     for (k, v) in body {
         if k != "actions" {
             return Err(xparse(raw.and_then(|r| key_location(r, &[], k)), format!("[aliases] unknown field [{k}]")));
@@ -403,11 +405,10 @@ fn parse_actions(body: &Map, raw: Option<&[u8]>, warnings: &mut Vec<String>) -> 
             for (kind, inner) in am {
                 let mut path = base.clone();
                 path.push(Seg::Key(kind));
-                let value_loc = raw.and_then(|r| locate(r, &path, Target::Value));
                 match kind.as_str() {
                     "add" | "remove" | "remove_index" => {
                         let Value::Obj(inner) = inner else { continue };
-                        let action = parse_action(kind, inner, raw, &path, warnings).map_err(|(e, loc)| {
+                        let action = parse_action(kind, inner, raw, &way, &path, warnings).map_err(|(e, loc)| {
                             if e.kind == "x_content_parse_exception" {
                                 let mid = xparse(loc, format!("[alias_action] failed to parse field [{kind}]")).caused_by(e);
                                 xparse(loc, "[aliases] failed to parse field [actions]".into()).caused_by(mid)
@@ -419,7 +420,7 @@ fn parse_actions(body: &Map, raw: Option<&[u8]>, warnings: &mut Vec<String>) -> 
                     }
                     other => {
                         let e = xparse(raw.and_then(|r| key_location(r, &base, other)), format!("[alias_action] unknown field [{other}]"));
-                        return Err(xparse(value_loc, "[aliases] failed to parse field [actions]".into()).caused_by(e));
+                        return Err(xparse(raw.and_then(|r| locate(r, &path, Target::Value)), "[aliases] failed to parse field [actions]".into()).caused_by(e));
                     }
                 }
             }

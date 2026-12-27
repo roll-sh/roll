@@ -8,6 +8,7 @@
 //! `illegal_argument_exception`s where Elasticsearch throws them unwrapped (sub-aggregations under
 //! a metric, duplicate sibling names, the nesting limit).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::bucket;
@@ -161,8 +162,8 @@ pub enum AggKind {
     Adjacency(bucket::filters::AdjacencySpec),
 }
 
-/// Validates an embedded query at parse time (`query`, its path in the body).
-pub type QueryCheck<'a> = &'a dyn Fn(&Json, &[Seg]) -> Result<()>;
+/// Validates an embedded query at parse time (`query`, and what makes its path in the body).
+pub type QueryCheck<'a> = &'a dyn Fn(&Json, &dyn Fn() -> Vec<Seg>) -> Result<()>;
 
 /// Builds a `java.text.DecimalFormat` for a pattern.
 pub type DecimalFormatFactory<'a> = &'a dyn Fn(&str) -> Result<Arc<dyn crate::format::NumberFormatter>>;
@@ -265,6 +266,7 @@ type Level = (Vec<Arc<AggDef>>, Vec<Arc<PipelineDef>>);
 fn parse_level(p: &mut XParser<'_>, level: usize, opts: &ParseOptions<'_>) -> Result<Level> {
     let mut aggs: Vec<Arc<AggDef>> = Vec::new();
     let mut pipelines: Vec<Arc<PipelineDef>> = Vec::new();
+    let mut names = HashSet::new();
     loop {
         let t = p.next_token();
         match t {
@@ -356,7 +358,7 @@ fn parse_level(p: &mut XParser<'_>, level: usize, opts: &ParseOptions<'_>) -> Re
                 if subs.is_some() && type_name != "scripted_metric" && (is_metric(type_name) || matches!(type_name, "significant_text" | "frequent_item_sets" | "frequent_items")) {
                     return Err(AggError::illegal_argument(format!("Aggregator [{name}] of type [{type_name}] cannot accept sub-aggregations")));
                 }
-                if aggs.iter().any(|a| a.name == name) {
+                if !names.insert(name.clone()) {
                     return Err(AggError::illegal_argument(format!("Two sibling aggregations cannot have the same name: [{name}]")));
                 }
                 let (sub_aggs, sub_pipes) = subs.unwrap_or_default();
@@ -392,7 +394,7 @@ fn parse_type(p: &mut XParser<'_>, ty: &'static str, name: &str, opts: &ParseOpt
     }
     let mut check = |p: &XParser<'_>| -> Result<()> {
         if let Some(c) = opts.check_query {
-            c(p.value(), &p.path())?;
+            c(p.value(), &|| p.path())?;
         }
         Ok(())
     };
