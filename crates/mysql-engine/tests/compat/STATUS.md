@@ -101,8 +101,7 @@ In capitals: rows that are wrong.
 | 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
 | 0 | 2 | 3 | column definitions: extra binary, length of var_string, type longlong is long | types/json: `SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY, a VARCHAR` |
 | 0 | 2 | 3 | column definitions: extra no_default_value, length of blob, length of long, … | ddl/partitions: `SELECT partition_name, partition_ordinal_position, partition_method, partition_expression, partition_descripti` |
-| 0 | 2 | 2 | 1235 42000 This version of MySQL doesn'…'passwords of users made in SQL, on a server of its own without a control plane' | ddl/users: `CREATE USER 'bob'@'%' IDENTIFIED BY 'secret'` |
-| 0 | 2 | 2 | column definitions: no not_null | basic/prepared: `SELECT 'a' \|\| 'b'` |
+| 0 | 2 | 2 | 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters | ddl/users: `CREATE USER 'bob'@'%' IDENTIFIED BY 'secret'` |
 | 0 | 2 | 2 | column definitions: table | ddl/programs_more: `SELECT * FROM vf ORDER BY id` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'XA' | txn/implicit: `XA START 'x'` |
 | 0 | 1 | 2 | 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column '…'. | types/strict: `INSERT INTO s (j) VALUES ('{bad')` |
@@ -126,6 +125,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 3143 42000 Invalid JSON path expression. The error is around character position 0. | types/json: `SELECT JSON_EXTRACT('{"a":1}', 'a')` |
 | 0 | 1 | 1 | 3667 42000 Every table function must have an alias. | types/json_table: `SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$'))` |
 | 0 | 1 | 1 | 3691 HY000 Mismatched parenthesis in regular expression. | types/compare: `SELECT 'a' REGEXP '^A$', 'ab' RLIKE 'b', NULL REGEXP 'a', 'a' REGEXP '('` |
+| 0 | 1 | 1 | answer: extra warning 1449 | ddl/programs_more: `CREATE DEFINER = 'root'@'localhost' PROCEDURE who() SQL SECURITY INVOKER SELECT 1` |
 | 0 | 1 | 1 | answer: no warning 1052 | query/rollup: `SELECT IF(GROUPING(c), 'all', c) AS c, AVG(n), MIN(d), MAX(d) FROM s GROUP BY c WITH ROLLUP ORDER BY GROUPING(` |
 | 0 | 1 | 1 | answer: no warning 1235 | types/json: `SELECT d FROM j ORDER BY d, id` |
 | 0 | 1 | 1 | answer: no warning 1292 | types/strict: `INSERT INTO s (dt) VALUES ('2024-02-29'), (20240301), ('24-3-2'), ('2024-03-03 10:00:00')` |
@@ -153,6 +153,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: length of var_string, no no_default_value, type long is longlong | meta/show: `SHOW CHARACTER SET LIKE 'utf8%'` |
 | 0 | 1 | 1 | column definitions: length of var_string, table | query/joins: `SELECT * FROM a, LATERAL (SELECT y FROM b WHERE b.a_id = a.id ORDER BY y DESC LIMIT 1) l` |
 | 0 | 1 | 1 | column definitions: no binary | types/json_table: `SELECT JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY)` |
+| 0 | 1 | 1 | column definitions: no not_null | basic/prepared: `SELECT 'a' \|\| 'b'` |
 | 0 | 1 | 1 | column definitions: type long is longlong, type long_blob is blob | ddl/handlers: `CALL diag()` |
 | 0 | 1 | 1 | column definitions: type long_blob is null | basic/prepared: `SELECT @a, @b, @c, @nope, @n := @n + 1` |
 | 0 | 1 | 1 | column definitions: type longlong is long | basic/prepared: `SELECT @a := id FROM t ORDER BY id` |
@@ -166,7 +167,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2783 of 2870 answers right (371 of them with other column definitions). Areas: 2112 of 2189 answers right (166 of them with other column definitions).
+Applications: 2783 of 2870 answers right (371 of them with other column definitions). Areas: 2111 of 2189 answers right (165 of them with other column definitions).
 
 ### The programs themselves, on roll mysql
 
@@ -250,7 +251,7 @@ Not to be compared with the runs before, whose queries were others: 238 of 6,647
 | ddl/partitions | 214 | 214 | 12 |
 | ddl/partitions_fulltext | 18 | 18 | 0 |
 | ddl/programs | 32 | 34 | 4 |
-| ddl/programs_more | 88 | 90 | 15 |
+| ddl/programs_more | 87 | 90 | 15 |
 | ddl/routines | 142 | 144 | 10 |
 | ddl/routines_prepared | 10 | 10 | 2 |
 | ddl/triggers | 120 | 121 | 1 |
@@ -263,7 +264,7 @@ Not to be compared with the runs before, whose queries were others: 238 of 6,647
 | query/joins | 35 | 35 | 1 |
 | query/order | 32 | 32 | 2 |
 | query/rollup | 13 | 14 | 7 |
-| query/subqueries | 40 | 40 | 9 |
+| query/subqueries | 40 | 40 | 8 |
 | query/with_changes | 23 | 23 | 1 |
 | session/client_collations | 41 | 42 | 7 |
 | session/global_lock | 34 | 34 | 0 |
