@@ -1,0 +1,153 @@
+> SET client_min_messages = error
+-- SET
+
+> CREATE SCHEMA a365wo
+-- CREATE SCHEMA
+
+> SET search_path = a365wo
+-- SET
+
+> CREATE TABLE b (id int, x text)
+-- CREATE TABLE
+
+> CREATE FUNCTION st() RETURNS text LANGUAGE sql AS 'SELECT coalesce(string_agg(id || x, '' '' ORDER BY id), ''-'') FROM b'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tr(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE n int; s text; BEGIN DELETE FROM b; INSERT INTO b VALUES (1, 'a'), (2, 'b'), (3, 'c'); BEGIN EXECUTE q; GET DIAGNOSTICS n = ROW_COUNT; RETURN n || ' ' || st(); EXCEPTION WHEN others THEN RETURN sqlerrm; END; END $$
+-- CREATE FUNCTION
+
+> SELECT tr(q), q FROM unnest(ARRAY['WITH q AS (DELETE FROM b) UPDATE b SET x = ''z'' WHERE id = 2','WITH q AS (UPDATE b SET x = ''c'') UPDATE b SET x = ''z'' WHERE id = 2','WITH q AS (DELETE FROM b) DELETE FROM b WHERE id = 2','WITH q AS (UPDATE b SET x = ''c'') DELETE FROM b WHERE id = 2','WITH q AS (DELETE FROM b RETURNING id) UPDATE b SET x = ''z'' WHERE id = 2','WITH q AS (DELETE FROM b RETURNING id) UPDATE b SET x = ''z'' FROM q WHERE q.id = b.id','WITH q AS (UPDATE b SET x = ''c'' WHERE id = 2) UPDATE b SET x = ''z''','WITH q AS (DELETE FROM b), r AS (UPDATE b SET x = ''r'') SELECT 1','WITH q AS (DELETE FROM b WHERE id = 2) INSERT INTO b SELECT id + 3, x FROM b','WITH q AS (DELETE FROM b) MERGE INTO b USING (VALUES (2)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET x = ''m''']) q
+tr:text | q:text
+0 - | WITH q AS (DELETE FROM b RETURNING id) UPDATE b SET x = 'z' FROM q WHERE q.id = b.id
+1 - | WITH q AS (DELETE FROM b) DELETE FROM b WHERE id = 2
+1 1c 2z 3c | WITH q AS (UPDATE b SET x = 'c') UPDATE b SET x = 'z' WHERE id = 2
+1 1c 3c | WITH q AS (UPDATE b SET x = 'c') DELETE FROM b WHERE id = 2
+1 1r 2r 3r | WITH q AS (DELETE FROM b), r AS (UPDATE b SET x = 'r') SELECT 1
+1 2m | WITH q AS (DELETE FROM b) MERGE INTO b USING (VALUES (2)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET x = 'm'
+1 2z | WITH q AS (DELETE FROM b RETURNING id) UPDATE b SET x = 'z' WHERE id = 2
+1 2z | WITH q AS (DELETE FROM b) UPDATE b SET x = 'z' WHERE id = 2
+3 1a 3c 4a 5b 6c | WITH q AS (DELETE FROM b WHERE id = 2) INSERT INTO b SELECT id + 3, x FROM b
+3 1z 2z 3z | WITH q AS (UPDATE b SET x = 'c' WHERE id = 2) UPDATE b SET x = 'z'
+-- SELECT 10
+
+> CREATE VIEW v AS SELECT * FROM b
+-- CREATE VIEW
+
+> SELECT tr(q), q FROM unnest(ARRAY['WITH q AS (DELETE FROM b) UPDATE v SET x = ''z'' WHERE id = 2','WITH q AS (DELETE FROM v) UPDATE b SET x = ''z'' WHERE id = 2','WITH q AS (UPDATE v SET x = ''c'') UPDATE v SET x = ''z'' WHERE id = 2']) q
+tr:text | q:text
+1 1c 2z 3c | WITH q AS (UPDATE v SET x = 'c') UPDATE v SET x = 'z' WHERE id = 2
+1 2z | WITH q AS (DELETE FROM b) UPDATE v SET x = 'z' WHERE id = 2
+1 2z | WITH q AS (DELETE FROM v) UPDATE b SET x = 'z' WHERE id = 2
+-- SELECT 3
+
+> ALTER TABLE b ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON b USING (true)
+-- CREATE POLICY
+
+> SELECT tr('WITH q AS (DELETE FROM b) UPDATE b SET x = ''z'' WHERE id = 2')
+tr:text
+1 2z
+-- SELECT 1
+
+> CREATE UNIQUE INDEX ON b (id)
+-- CREATE INDEX
+
+> SELECT tr('WITH q AS (DELETE FROM b) UPDATE b SET x = ''z'' WHERE id = 2')
+tr:text
+1 2z
+-- SELECT 1
+
+> CREATE TABLE lg (x text)
+-- CREATE TABLE
+
+> CREATE RULE r AS ON UPDATE TO b DO ALSO DELETE FROM b WHERE x = 'z'
+-- CREATE RULE
+
+> SELECT tr('UPDATE b SET x = ''z'' WHERE id = 2')
+tr:text
+1 1a 2z 3c
+-- SELECT 1
+
+> DROP RULE r ON b
+-- DROP RULE
+
+> CREATE RULE r AS ON DELETE TO b DO ALSO UPDATE b SET x = 'kept'
+-- CREATE RULE
+
+> SELECT tr('DELETE FROM b WHERE id = 2')
+tr:text
+1 1kept 3kept
+-- SELECT 1
+
+> DROP RULE r ON b
+-- DROP RULE
+
+> CREATE TABLE big (id int PRIMARY KEY, x int, y text)
+-- CREATE TABLE
+
+> INSERT INTO big SELECT g, g % 7, repeat('y', 20) FROM generate_series(1, 20000) g
+-- INSERT 0 20000
+
+> CREATE INDEX ON big (x)
+-- CREATE INDEX
+
+> WITH q AS (DELETE FROM big WHERE id > 10) UPDATE big SET x = -1 WHERE id % 1000 = 0
+-- UPDATE 20
+
+> SELECT count(*), sum(id), count(*) FILTER (WHERE x = -1) FROM big
+count:int8 | sum:int8 | count:int8
+30 | 210055 | 20
+-- SELECT 1
+
+> SELECT count(*) FROM big WHERE x = -1
+count:int8
+20
+-- SELECT 1
+
+> SELECT count(*) FROM big WHERE id >= 1000
+count:int8
+20
+-- SELECT 1
+
+> WITH q AS (UPDATE big SET x = -2 WHERE id = 5) DELETE FROM big
+-- DELETE 30
+
+> SELECT * FROM big
+id:int4 | x:int4 | y:text
+-- SELECT 0
+
+> INSERT INTO big SELECT g, 1, 'n' FROM generate_series(1, 5000) g
+-- INSERT 0 5000
+
+> WITH q AS (DELETE FROM big WHERE id < 100), r AS (UPDATE big SET x = 2 WHERE id < 50 RETURNING id) SELECT count(*) FROM r
+count:int8
+49
+-- SELECT 1
+
+> SELECT count(*), min(id) FROM big
+count:int8 | min:int4
+4950 | 1
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM big WHERE id < 200
+-- DELETE 149
+
+> WITH q AS (DELETE FROM big) UPDATE big SET x = 3 WHERE id = 300
+-- UPDATE 1
+
+> SELECT * FROM big
+id:int4 | x:int4 | y:text
+300 | 3 | n
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP SCHEMA a365wo CASCADE
+-- DROP SCHEMA
+

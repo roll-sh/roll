@@ -6,7 +6,7 @@ install, or code you don't trust. Quick reads, edits, formatting and a single sm
 where you are.
 
 It costs money while it's awake, so leave none behind: **delete every sandbox you made as soon as
-its work is done.** One you forget goes to sleep by itself and is deleted after 7 days, but that's
+its work is done.** One you forget goes to sleep by itself and is deleted after 3 days, but that's
 the safety net, not the plan. If it has work that isn't pushed by then, it stays and the user is told,
 so push what's worth keeping.
 
@@ -15,7 +15,8 @@ so push what's worth keeping.
 | The work | Use |
 | --- | --- |
 | One command on the folder you're in | `roll sandbox run`: it makes a sandbox, runs, brings results back, deletes it |
-| Several commands, or the same build again and again | one sandbox, used for the whole task, deleted at the end |
+| Several commands in one sitting | `--temporary` (or `temporary` in the tool): deleted after 30 idle minutes |
+| A task you'll come back to, later or tomorrow | one sandbox, used for the whole task, deleted at the end. Idle, it sleeps and keeps what's installed |
 | Something the user asked to keep | `--keep` (or `keep` in the tool). Never on your own idea |
 
 Use one sandbox for one task, not one for each command. Before making one, look for yours:
@@ -30,7 +31,7 @@ roll sandbox run --get dist -- npm run build
 roll sandbox run --env NPM_TOKEN --timeout 20m -- 'npm ci && npm test'
 
 # Again and again on the same one: what's installed stays.
-roll sandbox create checkout-tests
+roll sandbox create checkout-tests --temporary
 roll sandbox run --in checkout-tests -- 'npm ci && npm test'
 roll sandbox exec checkout-tests -- 'tail -50 ~/app/test.log'
 roll sandbox rm checkout-tests
@@ -45,8 +46,8 @@ roll sandbox rm checkout-tests
 ## With tools
 
 1. `agents_list_sandboxes`: the sizes, prices, and the sandboxes there are.
-2. `agents_create_sandbox` with a size and a name that says what it's for. For one-time work also
-   `delete_after_hours: 1` and `idle_minutes: 5`.
+2. `agents_create_sandbox` with a size and a name that says what it's for, and
+   `temporary: true` unless you'll come back to it later.
 3. `agents_run_sandbox_command`. A command that takes longer than the call goes on: follow it with
    `agents_read_sandbox_run`. Never start it a second time to see how it's going.
 4. `agents_delete_sandbox` when you're done, whether or not it worked.

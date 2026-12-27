@@ -317,17 +317,24 @@ async fn gateway(code: Arc<Code>, slug: String, ip: Option<IpAddr>, req: Request
     let r = match code.cluster().cloned() {
         Some(cluster) if req.extensions().get::<roll_cluster::Forwarded>().is_none() => {
             let lease = format!("{}{owner_id}", crate::cluster::AGENTS_KEY);
-            let c = code.clone();
+            let (c, grace) = (code.clone(), crate::cluster::grace(&cluster));
             cluster
                 .dispatch(&lease, req, move |req, guard| async move {
-                    let resp = forward(&c, &owner_id, &key, &p, ip, req).await;
-                    crate::cluster::hold(resp, guard)
+                    let answer = forward(&c, &owner_id, &key, &p, ip, req);
+                    crate::cluster::hold_briefly(answer, guard, grace, Default::default()).await.unwrap_or_else(moving)
                 })
                 .await
         }
         _ => forward(&code, &owner_id, &key, &p, ip, req).await,
     };
     log(pattern, r.status(), started);
+    r
+}
+
+/// The model hadn't answered when the owner's agents moved to another server: clients send it again.
+fn moving() -> Response {
+    let mut r = error(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", "the gateway is moving to another server: try again");
+    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(1));
     r
 }
 

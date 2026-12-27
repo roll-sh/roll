@@ -24,6 +24,9 @@ pub trait Wire {
     fn end(&mut self);
     /// The client has gone: nothing more is sent.
     fn leave(&mut self);
+    /// The client has sent CopyDone on this connection, now or in a stream before
+    /// (streamingDoneReceiving): what it sends is a next command's from then on.
+    fn done_receiving(&mut self) -> &mut bool;
 }
 
 /// What kind of walsender (the startup packet's `replication`).
@@ -383,12 +386,19 @@ fn create_slot(
         waits.deadlock_timeout = Duration::from_millis(settings.hot().deadlock_timeout.max(1) as u64);
         // ProcessRepliesIfAny, as the slot's start is looked for in the WAL, waited or not: a
         // client that has left, closing the connection or saying so first, keeps no slot and is
-        // told nothing; one that asks something else meanwhile is refused.
+        // told nothing; one that asks something else meanwhile is refused. After its CopyDone,
+        // answered once, nothing more is read here.
         let mut then = || loop {
+            if *w.done_receiving() {
+                return Ok(());
+            }
             match w.poll(Duration::ZERO) {
                 Ok(None) => return Ok(()),
                 Ok(Some((b'd', _))) => {}
-                Ok(Some((b'c', _))) => w.put(b'c', &[]),
+                Ok(Some((b'c', _))) => {
+                    *w.done_receiving() = true;
+                    w.put(b'c', &[]);
+                }
                 Ok(Some((b'X', _))) => {
                     w.leave();
                     return Err(Error::new(code::CONNECTION_EXCEPTION, "client ended the connection").fatal());
@@ -644,6 +654,7 @@ fn stream_acquired(
                 }
                 b'd' => {}
                 b'c' => {
+                    *w.done_receiving() = true;
                     w.put(b'c', &[]);
                     if confirmed > saved {
                         save(r, db, &name, confirmed);

@@ -7,7 +7,8 @@
 
 Laid out under FARM_DIR (~/farm): pg/ (18.6 with its libraries, bundle.sh makes it), eng/<commit>/<kind>, tools/ (this
 directory's parent, or a link to it). Data: FARM_TMP (/tmp/farm). Ports: FARM_PORT (6000) for 18.6 and the next FARM_SHARDS
-(5) for the engines. FARM_TURN (240) seconds a turn. It ends by itself when the disk has less than FARM_MIN_FREE_GB (0) free,
+(5) for the engines. FARM_TURN (240) seconds a turn. FARM_FN (0.6): the share of its queries the first shard runs inside a
+function too (random-queries/functions.py; the others take that file's own share). It ends by itself when the disk has less than FARM_MIN_FREE_GB (0) free,
 or its data and output pass FARM_MAX_GB (0: no limit). It writes out/finds.jsonl (a line a difference, with the machine, the build and the time) and out/runs.jsonl
 (a line a shard's turn: area, seed, seconds, counts). collect.py on the other side fetches and empties both.
 
@@ -23,7 +24,7 @@ MIN_FREE_GB, MAX_GB = float(os.environ.get("FARM_MIN_FREE_GB", 0)), float(os.env
 PG_PORT, SHARDS = int(os.environ.get("FARM_PORT", 6000)), int(os.environ.get("FARM_SHARDS", 5))
 TURN, ENGINE_AGE, MAX_RSS_MB, MAX_DATA_MB = int(os.environ.get("FARM_TURN", 240)), 3600, 2600, 250
 # How often an area comes up. (The sets with one answer a build run once, see ONCE.)
-AREAS = {"everyday": 14, "classes": 4, "constructs": 5, "dml": 4, "passed": 3, "nested": 3, "equal": 3, "placed": 3, "deep": 4, "outer": 5, "items": 4, "joins": 3, "wide": 4, "ctes": 2, "images": 3, "kept": 4, "counted": 4, "rings": 3, "owners": 12, "keys": 6,
+AREAS = {"everyday": 14, "classes": 4, "constructs": 5, "dml": 4, "passed": 3, "nested": 3, "equal": 3, "placed": 3, "deep": 4, "outer": 5, "items": 4, "joins": 3, "wide": 4, "ctes": 2, "images": 3, "kept": 4, "counted": 4, "selfjoins": 4, "rings": 3, "owners": 12, "keys": 6,
          "types": 6, "nodes": 5, "ddl": 3, "beside": 4, "rights": 5, "unique": 1,
          "writers": 3, "serializable": 3, "orders": 3}
 ONCE = ["policies"]  # (On machine 1, or where FARM_ONCE is set.)
@@ -220,7 +221,8 @@ def shard(k, once):
             out, log = f"{TMP}/turn{k}.jsonl", f"{TMP}/turn{k}.log"
             open(out, "w").close()
             t0 = time.time()
-            p = sp.Popen(command(area, eng.port, seed, TURN, out), env=ENV, stdout=open(log, "w"), stderr=sp.STDOUT, start_new_session=True, cwd=TMP)
+            env = ENV if k else {**ENV, "RANDOM_QUERIES_FN": os.environ.get("FARM_FN", ".6")}
+            p = sp.Popen(command(area, eng.port, seed, TURN, out), env=env, stdout=open(log, "w"), stderr=sp.STDOUT, start_new_session=True, cwd=TMP)
             now[k] = (area, seed, int(t0), p)
             limit = t0 + (TURN + 150 if area not in ONCE else 3600)
             last, asleep = time.time(), 0

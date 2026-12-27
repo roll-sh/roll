@@ -341,12 +341,23 @@ pub fn used(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<MachineRow>>
     db.write(|c| {
         let Some(m) = machine_on(c, id)?.filter(|m| !m.revoked) else { return Ok(None) };
         let Some(t) = &m.temporary else { return Ok(None) };
-        if !matches!(t.lifetime, MachineLifetime::IdleHours(_)) || t.expired_at.is_some() || now - t.used_at < 60_000 {
+        if matches!(t.lifetime, MachineLifetime::At(_)) || t.expired_at.is_some() || now - t.used_at < 60_000 {
             return Ok(None);
         }
         let cursor = take_cursors(c, &m.owner_id, 1)?;
         c.execute("UPDATE agent_machines SET used_at = ?, expiry_waiting = NULL, cursor = ? WHERE id = ?", params![now, cursor as i64, id])?;
         c.query_row(&format!("SELECT {MACHINE_COLS} FROM agent_machines WHERE id = ?"), [id], machine_row).optional()
+    })
+}
+
+/// A sandbox went to sleep: one that lives while it's in use (`IdleMinutes`) is at its end now.
+/// Whether it is.
+pub fn idled(db: &code_sql::Db, id: &str) -> code_sql::Result<bool> {
+    let now = code_sql::now_ms();
+    db.write(|c| {
+        let Some(MachineLifetime::IdleMinutes(m)) = machine_on(c, id)?.filter(|m| !m.revoked).and_then(|m| m.temporary).map(|t| t.lifetime) else { return Ok(false) };
+        c.execute("UPDATE agent_machines SET used_at = ? WHERE id = ?", params![now - i64::from(m) * 60_000, id])?;
+        Ok(true)
     })
 }
 

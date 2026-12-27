@@ -155,13 +155,13 @@ pub(crate) fn machine_patch(b: &Value) -> Result<store::MachinePatch> {
         }
         Some(_) => return Err(Error::Invalid("tags is a list of strings".into())),
     };
-    // `temporary`: a lifetime ({"idle_hours": N} or {"at": ms}), or null (Keep).
+    // `temporary`: a lifetime ({"idle_minutes": N}, {"idle_hours": N} or {"at": ms}), or null (Keep).
     let lifetime = match o.get("temporary") {
         None => None,
         Some(Value::Null) => Some(None),
         Some(v) => {
             let l: agent_proto::MachineLifetime =
-                serde_json::from_value(v.clone()).map_err(|_| Error::Invalid("temporary is {\"idle_hours\": N} or {\"at\": <unix ms>}, or null to keep it".into()))?;
+                serde_json::from_value(v.clone()).map_err(|_| Error::Invalid("temporary is {\"idle_minutes\": N}, {\"idle_hours\": N} or {\"at\": <unix ms>}, or null to keep it".into()))?;
             let l = l.check().map_err(Error::Invalid)?;
             if let agent_proto::MachineLifetime::At(at) = l
                 && at <= code_sql::now_ms().max(0) as u64
@@ -353,6 +353,13 @@ async fn add_machine(State(code): S, caller: Caller, Path(owner): Path<String>, 
 async fn update_machine(State(code): S, caller: Caller, Path((owner, machine)): Path<(String, String)>, Body(b): Body) -> Result<Json<agent_proto::Machine>> {
     let o = manageable(&code, &caller, &owner)?;
     let patch = machine_patch(&b)?;
+    if let Some(Some(l)) = patch.lifetime {
+        // roll sees when a sandbox is idle, never a person's own machine.
+        if matches!(l, agent_proto::MachineLifetime::IdleMinutes(_)) && store::machine(code.db.sql(), &machine)?.is_some_and(|m| m.owner_id == o.id && m.sandbox.is_none()) {
+            return Err(Error::Invalid("only a sandbox can go after idle minutes; give your own machine idle_hours".into()));
+        }
+        code.agents.touch(&machine);
+    }
     let hub = code.agents.hub(&o.id);
     let _order = hub.order.lock().await;
     let m = match store::update_machine(code.db.sql(), &o.id, &machine, &patch)? {
