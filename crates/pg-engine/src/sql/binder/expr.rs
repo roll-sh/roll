@@ -1960,12 +1960,33 @@ impl Binder<'_, '_> {
             return Ok(out);
         };
         called.into_iter().for_each(|f| self.require_always(f));
-        // (Read by the array type's input function: domain_in asks for EXECUTE on what the checks call. A literal of a
-        // stored text was read when that was made.)
-        if !(self.bound_before && dc.runs_functions()) {
-            dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
-        }
+        // (Read by the array type's input function: domain_in asks for EXECUTE on what the checks call.)
+        self.check_literal(v, &dc, loc, |b| b.domain_coerce(d))?;
         Ok(Expr::CoerceToDomain(Box::new(out), dc))
+    }
+
+    /// `v`, just read from a literal at `loc`, against the domains in its type: `dc`, or as `again` binds them. The literal of
+    /// a stored text was read when that was made. What is bound to be shown (`deparse`) has calls that can't run, and only a
+    /// function's body as it is made is read there for the first time.
+    fn check_literal(
+        &self,
+        v: &Value,
+        dc: &crate::sql::expr::DomainCoerce,
+        loc: i32,
+        again: impl FnOnce(&mut Binder) -> Result<Option<Arc<crate::sql::expr::DomainCoerce>>>,
+    ) -> Result<()> {
+        if !self.deparse {
+            if !(self.bound_before && dc.runs_functions()) {
+                dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
+            }
+        } else if self.new_body {
+            let mut b = Binder::new(self.ctx, Vec::new());
+            b.cat = self.cat.clone();
+            if let Some(dc) = again(&mut b)? {
+                dc.check(v, self.ctx).map_err(|e| with_pos(e, loc))?;
+            }
+        }
+        Ok(())
     }
 
     /// The constraints values of a domain (or of an array of one) must meet (none, maybe:
@@ -2083,18 +2104,24 @@ impl Binder<'_, '_> {
     /// the type's input function, which PostgreSQL runs (and whose domains it checks) as the
     /// statement is analyzed; anything else is checked when it is evaluated.
     pub(crate) fn with_field_domains(&mut self, e: Expr, to: &DataType, literal: Option<i32>) -> Result<Expr> {
-        if self.deparse || matches!(&e, Expr::CoerceToDomain(_, d) if !d.fields.is_empty()) {
+        if self.deparse && !(self.new_body && literal.is_some()) || matches!(&e, Expr::CoerceToDomain(_, d) if !d.fields.is_empty()) {
             return Ok(e);
         }
         let Some(c) = self.composite_coerce(to)? else {
             return Ok(e);
         };
+        if self.deparse {
+            if let Expr::Const(v, _) = &e
+                && !v.is_null()
+            {
+                self.check_literal(v, &c, literal.unwrap_or(-1), |b| b.composite_coerce(to))?;
+            }
+            return Ok(e);
+        }
         Ok(match e {
             Expr::Const(v, t) if v.is_null() => Expr::Const(v, t),
             Expr::Const(v, t) if literal.is_some() && !self.unplanned => {
-                if !(self.bound_before && c.runs_functions()) {
-                    c.check(&v, self.ctx).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
-                }
+                self.check_literal(&v, &c, literal.unwrap_or(-1), |_| Ok(None))?;
                 Expr::Const(v, t)
             }
             e => Expr::CoerceToDomain(Box::new(e), c),
@@ -9144,6 +9171,7 @@ impl Binder<'_, '_> {
         // (Its text is looked up as whoever runs it; a parse tree was when it was made.)
         // (The one being made asks; those it calls were made before.)
         let creating = std::mem::take(&mut self.creating);
+        let outer_new = std::mem::replace(&mut self.new_body, creating);
         let r = self.asking(fdef.sql_body.is_none() || creating, |b| {
             if by_statement && b.body_writes_ruled_table(fdef) {
                 b.bind_statement(&body)
@@ -9157,6 +9185,7 @@ impl Binder<'_, '_> {
             }
         });
         self.creating = creating;
+        self.new_body = outer_new;
         match outer_inlining {
             Some(outer) => self.inlining = outer,
             None => {
