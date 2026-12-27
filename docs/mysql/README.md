@@ -45,6 +45,10 @@ What `mysql-control` decides:
   `caching_sha2_password` checks a login with, so a lost one is replaced, never read.
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
   today's users.
+- **Error 1030** ("Got error 168 … from storage engine") may end one query on a branch that keeps no history and whose
+  parent was deleted more than a day ago: what the branch no longer needs of its parent is deleted at once, and a query
+  that ran at that moment was still reading it. Ask again. Nothing that is stored is touched. (roll's own log says
+  "the object … is gone".)
 - Ids, the trash, restoring and usage are as [roll sqlite's](../sqlite/README.md#how-its-put-together).
 
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
@@ -272,6 +276,11 @@ in `tests/compat/pending.txt`.
 - `INSERT … SELECT` and `REPLACE … SELECT` read all their rows before the first is written. A user variable in the
   select list that a trigger of the table changes is therefore the same in every row; in MySQL it is what the trigger
   made of it. With `VALUES`, and in an `UPDATE`, it is that here too.
+- At `READ COMMITTED` a locking read, an `UPDATE` or a `DELETE` lets go of rows that don't fit its condition, also of
+  those it found through an index: a job queue's workers lock only the jobs they take. What the transaction had locked
+  or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
+  with fewer locks: MySQL keeps a row that it had to wait for and that then doesn't fit, and the index entry of a row
+  that `SKIP LOCKED` passed over, for which the worker that has the row then waits.
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
