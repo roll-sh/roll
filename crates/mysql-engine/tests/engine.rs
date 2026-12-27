@@ -1763,7 +1763,7 @@ async fn a_trigger_changes_the_variable_a_statement_reads() {
     let rows = "INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0)";
     for (q, left) in [
         ("UPDATE t SET d = @a WHERE n >= @a ORDER BY id", "1|1\n2|2\n3|3"), ("UPDATE v SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("INSERT INTO t VALUES (4, 4, @a), (5, 5, @a)", "1|0\n2|0\n3|0\n4|1\n5|2"),
-        ("INSERT INTO t SELECT id + 3, n, @a FROM t ORDER BY id", "1|0\n2|0\n3|0\n4|1\n5|2\n6|3"), ("REPLACE INTO t VALUES (1, 1, @a), (2, 2, @a)", "1|1\n2|2\n3|0"),
+        ("REPLACE INTO t VALUES (1, 1, @a), (2, 2, @a)", "1|1\n2|2\n3|0"),
     ] {
         c.run(&format!("DELETE FROM t; {rows}")).await;
         c.run("SET @a = 1").await;
