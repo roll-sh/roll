@@ -42322,6 +42322,7 @@ Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides
 - **A cursor over a query without FROM runs at its first FETCH**, like any other; only its constant calls run at OPEN (planning). OPEN takes an INSERT, UPDATE or DELETE with RETURNING, EXPLAIN and SHOW; one that writes runs at the first FETCH by a snapshot taken there.
 - **An argument list is read by one snapshot** (`several_reads`): OPEN's, CALL's, EXECUTE's of a prepared statement. A sub-select, aggregate, window or set-returning function in CALL's is refused by its clause's name (`Clause::Call`).
 Goldens a365_loop_fetch, a365_loop_portal.
+Landing: `plpgsql/mod.rs` is also changed by cand/a374-6 (`cursor_defs`, the interpreter holds the function), -7 (`through_text`) and -8 (no `empty_value`; golden plpgsql_unset_variables) and cand/a369-0f (`open_cursor`). Whoever lands second merges, compiles on the first and runs both goldens; `Compiled::Query`'s `cols` are an `Arc<[OutCol]>`.
 
 ## What a PL/pgSQL expression sees, and equal set-returning calls (agent 365, cand/a365-47, 2026-12-27)
 
