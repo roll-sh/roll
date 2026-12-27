@@ -1016,7 +1016,7 @@ fn match_clause(
     // order isn't theirs: no key range, the scan checks them on each row).
     if let Some(Some((_, ops))) = ii.order.get(col) {
         return match q {
-            Expr::Call(def, args, _) if args.len() == 2 && matches_key(&args[0], key) => {
+            Expr::Call(def, args, _) if args.len() == 2 && matches_key(&args[0], key) && collation_matches(ii, col, &[&args[0], &args[1]]) => {
                 let (_, s) = ops.iter().find(|(n, _)| n == def.name)?;
                 Some(IClause {
                     col,
@@ -3488,7 +3488,7 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
             desc: c.desc != backward,
             nulls_first: c.nulls_first != backward,
             cmp: ii.order.get(i).and_then(|o| o.as_ref()).map_or(0, |o| o.0),
-            coll: sort_key_coll(ii.kcolls.get(i).and_then(Option::as_ref)).map_or(0, |k| k.coll.oid),
+            coll: sort_key_coll(ii.kcolls.get(i).and_then(Option::as_ref)).map_or_else(|| another_order(&k.ty()), |k| k.coll.oid),
             ident: index_collation(ii, i).map(str::to_string),
         };
         // Only keys the query sorts or merges by have an equivalence class to be a
@@ -7464,7 +7464,7 @@ impl Planner<'_, '_> {
             return None;
         }
         let name = crate::sql::binder::optimize::output_collation(x, j)?;
-        let c = crate::types::collation::by_name(&self.cat, &name).filter(|c| !c.bytewise())?;
+        let c = crate::types::collation::for_order(&self.cat, &name, ty)?;
         let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
         Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
     }
@@ -8967,6 +8967,13 @@ fn bpchar_range_ok(ii: &IndexInfo, col: usize, kt: &DataType, vt: &DataType) -> 
     matches!((kt, vt), (DataType::Bpchar(_), DataType::Bpchar(_)))
         && !ii.pattern_ops(col)
         && ii.kcolls.get(col).and_then(Option::as_ref).is_some_and(|k| k.bpchar)
+}
+
+/// What stands for the collation of an index whose keys of type `ty` are in byte order, where the values' own order, which a merge
+/// join goes by, is another: citext's is the database's default collation. (A bare citext isn't merged by its index.) 0: the same.
+fn another_order(ty: &DataType) -> u32 {
+    let other = matches!(ty, DataType::Array(_)) && crate::types::collation::citext(ty) && crate::types::collation::default_unless_bytewise().is_some();
+    if other { u32::MAX } else { 0 }
 }
 
 /// An index key's collation as far as its order goes: none for a bpchar key without its
