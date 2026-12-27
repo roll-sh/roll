@@ -2376,9 +2376,10 @@ impl Ddl<'_, '_> {
                             format!("{what} on virtual generated columns are not supported"),
                         ));
                     }
+                    let compared: Vec<_> = cols.iter().map(|c| (*c, 0, None)).collect();
                     self.check_unique_partkey(
                         &t,
-                        &cols,
+                        &compared,
                         if primary { "PRIMARY KEY" } else { "UNIQUE" },
                     )?;
                     // ALTER TABLE ONLY: the partitions' columns must be NOT NULL already
@@ -2497,6 +2498,9 @@ impl Ddl<'_, '_> {
                     // until it is checked, too). Only `roll_pk_clustered` (or the legacy
                     // layout) keys rows by it.
                     let keyed = primary && pk_keys_rows(&t, deferrable)?;
+                    if keyed && t.pk_clustered() && cols.iter().any(|c| self.cat.made_order(self.cat.default_opclass(403, &t.columns[*c].ty)).is_some()) {
+                        return Err(pk_clustered_unusable(&t, "would have a primary key by an operator class of its own"));
+                    }
                     let id = if keyed { 0 } else { t.new_index_id(ix_oid) };
                     let index = Index {
                         oid: ix_oid,
@@ -2509,7 +2513,8 @@ impl Ddl<'_, '_> {
                                 key: IndexKey::Column(*c),
                                 desc: false,
                                 nulls_first: false,
-                                opclass: 0,
+                                // (A made default class, as it is now: the type's may be another one later.)
+                                opclass: Some(self.cat.default_opclass(403, &t.columns[*c].ty)).filter(|c| self.cat.made_order(*c).is_some()).unwrap_or(0),
                                 collation: None,
                                 stattarget: None,
                                 storage: None,
@@ -3947,6 +3952,8 @@ impl Ddl<'_, '_> {
         // Unique keys seen so far, with the data key of the row that had each first (its
         // values are read again for the error).
         let mut seen = UniqueKeys::default();
+        // (By a made operator class: every key, compared when the rows are read.)
+        let mut by_class: Vec<Vec<Value>> = Vec::new();
         // (Duplicates are keys equal under their collations, a nondeterministic one's too:
         // the same entry prefix.)
         let colls = dup_colls(&self.cat, t, &bix);
@@ -3986,7 +3993,9 @@ impl Ddl<'_, '_> {
                     return Err(crate::exec::dml::quadrant_error());
                 }
             }
-            if duplicate.is_none() && ix.unique && (ix.nulls_not_distinct || !vals.iter().any(Value::is_null)) {
+            if bix.by_class.is_some() {
+                by_class.push(vals.to_vec());
+            } else if duplicate.is_none() && ix.unique && (ix.nulls_not_distinct || !vals.iter().any(Value::is_null)) {
                 let first = seen.insert(unique_key(vals), dkey, |d| {
                     Ok(stored_values(d)?.map(|v| unique_key(&v)))
                 })?;
@@ -4023,7 +4032,7 @@ impl Ddl<'_, '_> {
         let ctx = self.ctx;
         let measures = self.measures_in_build(t, ix);
         let writes = (ix.method == "btree").then(|| crate::exec::sizing::heap_writes(t.oid, &ctx.sess.db)).flatten();
-        let parallel = match ((measures && ix.method == "btree") || (writes.is_some() && ix.id != 0)) && !quad {
+        let parallel = match ((measures && ix.method == "btree") || (writes.is_some() && ix.id != 0)) && !quad && bix.by_class.is_none() {
             true => match super::parbuild::index_workers(self, t, blocks.unwrap_or(0)) {
                 // A modelled row-id heap of at least 1 MiB can amortize a linked
                 // run even below the worker threshold. Keep small builds buffered.
@@ -4105,6 +4114,9 @@ impl Ddl<'_, '_> {
         drop(seen);
         if let Some(e) = duplicate {
             return Err(e);
+        }
+        if let Some(key) = crate::exec::dml::class_duplicate(&bix, by_class, self.ctx)? {
+            return Err(self.duplicate_key(t, &bix, &key, &ix.name));
         }
         sizes.finish(t, &bix, self.ctx)?;
         if serial {
@@ -4410,7 +4422,7 @@ impl Ddl<'_, '_> {
         let mut entries = RewriteEntries { data: Vec::new(), ends: Vec::new(), counts: Vec::with_capacity(rows.len()) };
         let mut indexes: Vec<_> = bixs.iter().map(|b| {
             let stores = crate::exec::scan::stores_entries(b) && !crate::ext::index_am::is_native(&self.cat, &b.index.method);
-            let columns = if stores && b.predicate.is_none() {
+            let columns = if stores && b.predicate.is_none() && b.by_class.is_none() {
                 b.keys.iter().map(|k| match k {
                     Expr::Col(i, _) if *i < new.columns.len() => Some(*i),
                     _ => None,
@@ -4426,6 +4438,8 @@ impl Ddl<'_, '_> {
             let dup = (b.index.unique && columns.is_none()).then(|| dup_colls(&self.cat, new, b));
             (b, stores, columns, dup, seen)
         }).collect();
+        // (Of a unique index by a made operator class: every key.)
+        let mut by_class: Vec<Vec<Vec<Value>>> = vec![Vec::new(); bixs.len()];
         for (okey, row) in rows {
             let nr = f(std::mem::take(row))?;
             let dkey = if stay {
@@ -4439,7 +4453,7 @@ impl Ddl<'_, '_> {
                 data_key(new, &nr, rowid)
             };
             let before = entries.ends.len();
-            for (bix, stores, columns, dup, seen) in &mut indexes {
+            for ((bix, stores, columns, dup, seen), all) in indexes.iter_mut().zip(&mut by_class) {
                 let ix = &bix.index;
                 if let Some(cols) = columns {
                     // A stored index has a nonzero id, so its unique key has the
@@ -4460,7 +4474,9 @@ impl Ddl<'_, '_> {
                 let Some(vals) = owner.index_values(bix, &nr)? else {
                     continue;
                 };
-                if let Some(colls) = dup
+                if bix.by_class.is_some() {
+                    all.push(vals.clone());
+                } else if let Some(colls) = dup
                     && (ix.nulls_not_distinct || !vals.iter().any(Value::is_null))
                     && !seen.insert(index_value_prefix(new, ix, &vals, colls))
                 {
@@ -4478,6 +4494,11 @@ impl Ddl<'_, '_> {
             *okey = dkey;
             *row = nr;
             entries.counts.push(entries.ends.len() - before);
+        }
+        for (bix, keys) in bixs.iter().zip(by_class) {
+            if let Some(key) = crate::exec::dml::class_duplicate(bix, keys, self.ctx)? {
+                return Err(self.duplicate_key(new, bix, &key, &bix.index.name));
+            }
         }
         Ok(entries)
     }
@@ -4613,6 +4634,9 @@ impl Ddl<'_, '_> {
             let Some(pk) = &pk else {
                 return Err(pk_clustered_unusable(&t, "has no primary key"));
             };
+            if pk.columns.iter().any(|c| self.cat.made_order(c.opclass).is_some()) {
+                return Err(pk_clustered_unusable(&t, "has a primary key by an operator class of its own"));
+            }
             if t.constraints.iter().any(|c| c.kind.index() == Some(pk.oid) && c.deferrable) {
                 return Err(pk_clustered_unusable(
                     &t,

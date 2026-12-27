@@ -1452,6 +1452,97 @@ pub enum ExclWait {
     Livelock,
 }
 
+/// What the entries in progress `exclusion_conflict` looks through are kept under: the exclusion constraint, or
+/// the unique index by a made operator class.
+fn exclusion_id(bix: &BoundIndex) -> u32 {
+    match (&bix.by_class, &bix.constraint) {
+        (None, Some(con)) => con.oid,
+        _ => bix.index.oid,
+    }
+}
+
+/// Two keys of a unique index by made operator classes (`BoundIndex::by_class`) compared: a class's column by its
+/// function, another by the bytes its entries have. None where a NULL keeps them apart.
+pub(crate) fn class_cmp(
+    bix: &BoundIndex,
+    by: &[Option<Arc<crate::types::collation::Collation>>],
+    a: &[Value],
+    b: &[Value],
+) -> Result<Option<std::cmp::Ordering>> {
+    use std::cmp::Ordering;
+    let mut distinct = false;
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let o = match (x.is_null(), y.is_null()) {
+            (true, true) => {
+                distinct |= !bix.index.nulls_not_distinct;
+                Ordering::Equal
+            }
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => match by.get(i).and_then(Option::as_ref) {
+                Some(c) => {
+                    let o = crate::catalog::partition::comparator_cmp(c, x, y);
+                    crate::catalog::partition::compared(Ok(o))?.unwrap_or_else(|| x.cmp_total(y))
+                }
+                None => {
+                    let kc = bix.colls.get(i).and_then(Option::as_ref);
+                    let (mut p, mut q) = (Vec::new(), Vec::new());
+                    encode_index_value(&mut p, x, false, false, kc);
+                    encode_index_value(&mut q, y, false, false, kc);
+                    p.cmp(&q)
+                }
+            },
+        };
+        if o != Ordering::Equal {
+            return Ok(Some(o));
+        }
+    }
+    Ok((!distinct).then_some(Ordering::Equal))
+}
+
+/// The first of the keys (in the order of their rows) of a new unique index by made operator classes that another
+/// one equals. (A merge sort of its own: the class's function can fail, and needn't be a total order, which the
+/// standard library's panics over.)
+pub(crate) fn class_duplicate(bix: &BoundIndex, keys: Vec<Vec<Value>>, ctx: &ExecCtx) -> Result<Option<Vec<Value>>> {
+    use std::cmp::Ordering;
+    let Some(by) = bix.by_class.as_deref() else { return Ok(None) };
+    let mut runs: Vec<Vec<usize>> = (0..keys.len()).map(|i| vec![i]).collect();
+    let mut twice: Option<usize> = None;
+    while runs.len() > 1 {
+        let mut merged = Vec::with_capacity(runs.len().div_ceil(2));
+        let mut pairs = runs.into_iter();
+        while let Some(a) = pairs.next() {
+            let Some(b) = pairs.next() else {
+                merged.push(a);
+                break;
+            };
+            ctx.check()?;
+            let mut out = Vec::with_capacity(a.len() + b.len());
+            let (mut i, mut j) = (0, 0);
+            while i < a.len() && j < b.len() {
+                match class_cmp(bix, by, &keys[a[i]], &keys[b[j]])? {
+                    Some(Ordering::Greater) => {
+                        out.push(b[j]);
+                        j += 1;
+                    }
+                    o => {
+                        if o == Some(Ordering::Equal) {
+                            twice = Some(twice.map_or(a[i], |t| t.min(a[i])));
+                        }
+                        out.push(a[i]);
+                        i += 1;
+                    }
+                }
+            }
+            out.extend_from_slice(&a[i..]);
+            out.extend_from_slice(&b[j..]);
+            merged.push(out);
+        }
+        runs = merged;
+    }
+    Ok(twice.and_then(|i| keys.into_iter().nth(i)))
+}
+
 /// Look for a row other than `own` whose key values conflict with `vals` under an exclusion
 /// constraint (every operator true). Returns the conflicting row's storage key and key values.
 /// check_exclusion_or_unique_constraint over a dirty snapshot: `entering` (the row's storage
@@ -1469,17 +1560,21 @@ pub fn exclusion_conflict(
     mode: ExclWait,
     ctx: &ExecCtx,
 ) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
-    let Some(con) = &bix.constraint else {
-        return Ok(None);
+    let by_class = bix.by_class.as_deref();
+    let ops: &[Expr] = match bix.constraint.as_ref().and_then(|c| c.exclusion.as_ref()) {
+        Some(ops) => ops,
+        None if by_class.is_some() => &[],
+        None => return Ok(None),
     };
-    let Some(ops) = &con.exclusion else {
-        return Ok(None);
-    };
-    if vals.iter().any(Value::is_null) {
+    let con = exclusion_id(bix);
+    if vals.iter().any(Value::is_null) && !(by_class.is_some() && bix.index.nulls_not_distinct) {
         return Ok(None);
     }
     // Whether another entry's key values conflict with ours (every operator true).
     let conflicts = |other: &[Value]| -> Result<bool> {
+        if let Some(by) = by_class {
+            return class_cmp(bix, by, vals, other).map(|o| o == Some(std::cmp::Ordering::Equal));
+        }
         if other.iter().any(Value::is_null) {
             return Ok(false);
         }
@@ -1501,19 +1596,38 @@ pub fn exclusion_conflict(
         };
         Ok(conflicts(&other)?.then_some(other))
     };
-    if let Some((k, token)) = entering {
-        ctx.txn.borrow_mut().hold_exclusion_entry(con.oid, k, Arc::new(vals.to_vec()), token)?;
+    // A unique index's entry goes in after the check, if no other writer's came meanwhile, as _bt_doinsert has it: two
+    // writers of equal keys that enter first and look then wait for each other. (A speculative one enters first: it
+    // gives its row up instead of waiting.)
+    let after = entering.filter(|(_, token)| by_class.is_some() && token.is_none() && mode == ExclWait::Wait);
+    if let Some((k, token)) = entering.filter(|_| after.is_none()) {
+        ctx.txn.borrow_mut().hold_exclusion_entry(con, k, Arc::new(vals.to_vec()), token)?;
     }
     let wait_context = |dkey: &[u8]| {
+        if by_class.is_some() {
+            let (key, rel) = entering.map_or((dkey, &t.name), |e| (e.0, &bix.index.name));
+            let (b, o) = row_tid(t, key, ctx);
+            return Some(format!("while inserting index tuple ({b},{o}) in relation \"{rel}\""));
+        }
         let (b, o) = row_tid(t, dkey, ctx);
         Some(format!("while checking exclusion constraint on tuple ({b},{o}) in relation \"{}\"", t.name))
     };
-    let by_value = con.leading_eq && bix.index.id != 0;
+    let by_value = bix.index.id != 0
+        && match by_class {
+            Some(by) => by.first().is_some_and(Option::is_none),
+            None => bix.constraint.as_ref().is_some_and(|c| c.leading_eq),
+        };
     'retry: loop {
         ctx.check()?;
         // Others' entries in progress (their rows aren't readable yet), taken before the
         // committed rows are read: a writer committing meanwhile is in one or the other.
-        let pending = ctx.txn.borrow().exclusion_entries(con.oid);
+        let (watched, pending) = match after {
+            Some(_) => {
+                let (w, pending) = ctx.txn.borrow().watch_exclusion(con);
+                (Some(w), pending)
+            }
+            None => (None, ctx.txn.borrow().exclusion_entries(con)),
+        };
         // Committed rows (and ours): only the leading `=` value's when it has one. A
         // conflicting one is a conflict whatever else is in progress (the scan's order
         // decides which Postgres meets first; it reports the same conflict, after waiting
@@ -1545,7 +1659,8 @@ pub fn exclusion_conflict(
                     _ => None,
                 })
                 .collect();
-            match super::search::candidates(t, bix, &conds, None, ctx)? {
+            let near = if by_class.is_some() { None } else { super::search::candidates(t, bix, &conds, None, ctx)? };
+            match near {
                 Some(super::search::Found::Keys(dkeys) | super::search::Found::Exact(dkeys)) => {
                     let mut rows = Vec::with_capacity(dkeys.len());
                     for dkey in dkeys {
@@ -1573,17 +1688,22 @@ pub fn exclusion_conflict(
         }
         if let Some((dkey, h)) = modified {
             let line = wait_context(&dkey);
+            drop(watched);
             ctx.txn.borrow_mut().wait_for_xact(h).map_err(|e| e.inner_context(line))?;
             ctx.waited();
             continue 'retry;
         }
+        // (Another writer's key values.)
+        fn entered<'a>(t: &Table, bix: &BoundIndex, kh: &'a crate::txn::locks::KeyHolder, ctx: &ExecCtx) -> Result<Option<std::borrow::Cow<'a, [Value]>>> {
+            Ok(match (&kh.row, &kh.stored) {
+                (Some(row), _) => Some(row.as_slice().into()),
+                (None, Some(row)) => index_values(bix, &decode_table_row(t, row)?, ctx)?.map(Into::into),
+                (None, None) => None,
+            })
+        }
         for (dkey, kh) in pending {
-            let recovered = match &kh.stored {
-                Some(row) => index_values(bix, &decode_table_row(t, row)?, ctx)?,
-                None => None,
-            };
-            let Some(other) = kh.row.as_deref().or(recovered.as_ref()) else { continue };
-            if own != Some(dkey.as_slice()) && conflicts(other)? {
+            let Some(other) = entered(t, bix, &kh, ctx)? else { continue };
+            if own != Some(dkey.as_slice()) && conflicts(&other)? {
                 let wait = match mode {
                     ExclWait::Wait => true,
                     ExclWait::NoWait => false,
@@ -1592,14 +1712,27 @@ pub fn exclusion_conflict(
                     ExclWait::Livelock => kh.token.is_some() && ctx.txn.borrow_mut().cur_xid() < kh.xid,
                 };
                 if !wait {
-                    let other = other.to_vec();
-                    return Ok(Some((dkey, other)));
+                    return Ok(Some((dkey, other.into_owned())));
                 }
                 let line = wait_context(&dkey);
+                drop(watched);
                 ctx.txn.borrow_mut().wait_for_key_holder(&kh, line)?;
                 ctx.waited();
                 continue 'retry;
             }
+        }
+        // (The class's function runs under no lock: what came in while it did is compared by itself.)
+        let mut seen = watched.as_ref().map_or(0, |w| w.seen);
+        while let Some((k, _)) = after {
+            let new = ctx.txn.borrow_mut().hold_exclusion_entry_after(con, k, Arc::new(vals.to_vec()), seen)?;
+            let Some((made, new)) = new else { break };
+            for (dkey, kh) in new {
+                ctx.check()?;
+                if own != Some(dkey.as_slice()) && entered(t, bix, &kh, ctx)?.map_or(Ok(false), |other| conflicts(&other))? {
+                    continue 'retry;
+                }
+            }
+            seen = made;
         }
         return Ok(None);
     }
@@ -1673,7 +1806,7 @@ fn index_conflict(
     form_existing: bool,
     ctx: &ExecCtx,
 ) -> Result<Option<(Vec<u8>, Option<Vec<Value>>)>> {
-    if bix.index.unique {
+    if bix.index.unique && bix.by_class.is_none() {
         return Ok(find_conflict(t, bix, vals, own, entering, dirty, form_existing, ctx)?
             .map(|k| (k, None)));
     }
@@ -1682,7 +1815,8 @@ fn index_conflict(
         Dirty::Partial => ExclWait::NoWait,
     };
     let entering = entering.and_then(|e| e.key).map(|k| (k, None));
-    Ok(exclusion_conflict(t, bix, vals, own, entering, mode, ctx)?.map(|(k, o)| (k, Some(o))))
+    // (A unique index's violation doesn't show the other row.)
+    Ok(exclusion_conflict(t, bix, vals, own, entering, mode, ctx)?.map(|(k, o)| (k, bix.by_class.is_none().then_some(o))))
 }
 
 fn index_violation(
@@ -4442,7 +4576,7 @@ fn index_entries_checked(
         {
             match spec {
                 Some((token, arbiter_of)) if arbiter_of(bix) => {
-                    if bix.index.unique {
+                    if bix.index.unique && bix.by_class.is_none() {
                         let nondet = unkeyed_nondet(t, bix, ctx);
                         let lk = unique_lock_key(t, bix, v, !nondet.is_empty());
                         let had = ctx.txn.borrow().holds_lock_mode(&lk, LockMode::Exclusive);
@@ -4458,7 +4592,7 @@ fn index_entries_checked(
                     } else {
                         // The speculative row's exclusion entry goes in first, as any
                         // writer's; given up with the row when it conflicts (`taken`).
-                        let con = bix.constraint.as_ref().map_or(0, |c| c.oid);
+                        let con = exclusion_id(bix);
                         let lk = crate::txn::locks::excl_entry_key(con, &p.dkey);
                         let had = ctx.txn.borrow().holds_lock_mode(&lk, LockMode::Exclusive);
                         let entering = Some((p.dkey.as_slice(), Some(token)));

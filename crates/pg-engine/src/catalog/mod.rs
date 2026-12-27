@@ -3339,6 +3339,8 @@ impl Catalog {
         (ix.unique || ix.primary)
             && (ix.valid || t.partkey.is_some())
             && ix.predicate.is_none()
+            // (By a made class its keys are unique under that class's `=`, not under the type's.)
+            && !ix.columns.iter().any(|c| self.made_order(c.opclass).is_some())
             && !t.constraints.iter().any(|c| c.deferrable && c.kind.index() == Some(ix.oid))
     }
 

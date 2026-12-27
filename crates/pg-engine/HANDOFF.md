@@ -50283,3 +50283,14 @@ schema ask for USAGE on it, as tables did, also in reg* input and the catalog fu
   what the user sent (`parse_live` reads that, `parse` what the engine kept). Do that again after a change here: it takes a print in `namespace`.
 Tests: goldens `a369_schema_usage`, `_rules` (what rules mix), `_ddl` (raw text beside stored), `_shown` (definitions a stranger reads), `_matrix` (ten kinds of
 stored expression under every statement), `_below` (relations under views), `_commands`, `a369_column_collate`.
+**A unique index by a made btree operator class** (a370-15, 2026-12-26). Its entries are in their values' own order, and that was asked for duplicates too: by a class of absolute values 5 and -5 both went in, CREATE UNIQUE INDEX
+took them, and ON CONFLICT found nothing. `BoundIndex::by_class` has the class's comparison now (`Catalog::index_made_order`: a made function, not one in C or an internal one: an extension's class has keys of its own), and
+such an index is checked as an exclusion constraint is (`dml::exclusion_conflict`, entries in progress under the index's oid): it waits for other writers of an equal key, whatever their value.
+But not entered first as an exclusion constraint's row is: that let several writers of one key wait for each other. The entry goes in after the check, if no other writer made one meanwhile (`Txn::hold_exclusion_entry_after`; those that came are compared by themselves, since
+the function can't run under a lock), and entries made since then stay in the lists when they end, until the one who looks is done (`watch_exclusion`: registered with its number in the step that reads the lists, let go before a wait; else nothing ever left them). A prepared transaction of a build before gets its entries at the start (`Catalog::class_unique_indexes`).
+On a partitioned table each partition key column has to be compared by the partition key's `=` and collation (`check_unique_partkey`, DefineIndex); an index made before that isn't is kept, and can hold equal keys in two partitions: damaged-tables.sql looks at one partition at a time.
+The build and a rewrite sort all keys by the function (`dml::class_duplicate`; its own merge sort, since the function can fail or be no order at all).
+Each row written reads the table, unless the first column has one of Postgres's classes. The index doesn't prove uniqueness to the planner (`Catalog::proves_unique`). `tools/damaged-tables.sql` names duplicates taken before.
+To keep such an index in its class's order: a dictionary per index from value to a label, made by a binary search with the function and written outside the transaction as a sequence's state is; entries keyed by the label then work as
+a collation's sort keys do, for the check, ranges and order alike. About 20 calls of the function a row at a million rows. Not done.
+Open (next, a370-16): ORDER BY, GROUP BY and DISTINCT by a type's made default class; a foreign key to such a key compares the values.

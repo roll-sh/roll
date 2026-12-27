@@ -903,9 +903,18 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
     t.wrote = true;
     db.xids().recover_running(info.xid, &subs);
     t.sub_committed = subs;
+    let cat = db.catalog();
+    let mut class_entries = Vec::new();
     for _ in 0..d.u64()? {
         let k = d.bytes()?.to_vec();
         let v = d.opt_bytes()?.map(Bytes::copy_from_slice);
+        // (A row of a table with a unique index by a made operator class.)
+        if v.is_some()
+            && !cat.opclasses.is_empty()
+            && let Some((table, [0, 0, 0, 0, _, ..])) = k.split_first_chunk().map(|(t, rest)| (u32::from_be_bytes(*t), rest))
+        {
+            class_entries.extend(cat.class_unique_indexes(table).map(|ix| super::locks::excl_entry_key(ix, &k)));
+        }
         if let Some(oid) = k.strip_prefix(super::SEQ_PREFIX) {
             t.seq_new.get_mut().get_or_insert_default().prepared.extend(oid.try_into().map(u32::from_be_bytes));
         }
@@ -940,6 +949,15 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         let k = d.bytes()?.to_vec();
         let xid = d.u64()?;
         db.locks.set_key_holder(&k, id, super::locks::KeyHolder { holder: id, xid, token: None, row: None, stored: None, row_key: None });
+    }
+    // (A build that checked those indexes by the values alone took no lock for their entries.)
+    for k in class_entries {
+        let k = super::LockKey::from_vec(k);
+        if !t.locks_held.contains_key(&(k.clone(), LockMode::Exclusive)) {
+            db.locks.acquire(k.as_slice(), id, id, LockMode::Exclusive, &nowait, &String::new)?;
+            t.lock_journal.push((k.clone(), LockMode::Exclusive));
+            t.locks_held.insert((k, LockMode::Exclusive), 0);
+        }
     }
     // Its rows' entries in exclusion constraints, which others' checks wait for. (They saw none after a
     // restart: a conflicting row went in.)

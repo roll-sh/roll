@@ -275,6 +275,7 @@ fn sized_by(cat: &Catalog, t: &Table, mut bound: impl FnMut(&Arc<Index>) -> Opti
             predicate: None,
             constraint: None,
             colls: Vec::new(),
+            by_class: None,
             col_list: std::sync::OnceLock::new(),
             as_owner: false,
             index: ix,

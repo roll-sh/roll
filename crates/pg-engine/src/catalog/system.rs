@@ -4348,7 +4348,11 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                                 o(if c.opclass != 0 {
                                     c.opclass
                                 } else {
-                                    t.as_ref().map_or(0, |t| default_opclass(method, t))
+                                    t.as_ref().map_or(0, |t| match default_opclass(method, t) {
+                                        // (A type without a class of Postgres's has a made one.)
+                                        0 => cat.default_opclass(method, t),
+                                        c => c,
+                                    })
                                 })
                             })
                             .collect(),

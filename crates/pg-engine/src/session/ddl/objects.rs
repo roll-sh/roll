@@ -482,17 +482,7 @@ impl Ddl<'_, '_> {
             false,
         )?;
         if s.unique {
-            let cols: Vec<usize> = parts
-                .columns
-                .iter()
-                .filter_map(|c| {
-                    if let IndexKey::Column(i) = c.key {
-                        Some(i)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let cols = super::partition::partkey_columns(&parts.columns);
             self.check_unique_partkey(&t, &cols, "UNIQUE")?;
         }
         let name_parts = parts.name_parts;
@@ -1936,6 +1926,13 @@ impl Ddl<'_, '_> {
                         continue;
                     };
                     if !b.index.nulls_not_distinct && vals.iter().any(Value::is_null) {
+                        continue;
+                    }
+                    if b.by_class.is_some() {
+                        let wait = crate::exec::dml::ExclWait::Wait;
+                        if crate::exec::dml::exclusion_conflict(t, b, &vals, None, None, wait, self.ctx)?.is_some() {
+                            return Err(crate::exec::dml::unique_violation(t, b, &vals, self.ctx));
+                        }
                         continue;
                     }
                     let prefix = crate::exec::scan::index_value_prefix(t, &b.index, &vals, &b.colls);
