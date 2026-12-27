@@ -1177,6 +1177,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                         node: None,
                         store: CteState::store(p, ctx),
                         dml: Some(p.clone()),
+                        failed: None,
                     }));
                     dml.push(st.clone());
                     st
@@ -1190,6 +1191,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                         node: Some(node),
                         store: CteState::store(p, ctx),
                         dml: None,
+                        failed: None,
                     }))
                 };
                 ctx.temp_cleanup.register_cte(&state);
@@ -10027,6 +10029,10 @@ impl HashJoinNode {
     /// first, nothing when that has no row (the inner side never ran), else the error (the
     /// outer side's own first, if it fails).
     fn outer_empty_or(&mut self, e: crate::error::Error, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
+        // (A cancel, a timeout, want of memory or disk is the statement's, whichever side it came in.)
+        if matches!(&e.code[..2], "57" | "53" | "58" | "XX") {
+            return Err(e);
+        }
         match self.left.next(ctx)? {
             None => Ok(None),
             Some(_) => Err(e),
@@ -10929,6 +10935,11 @@ impl HashJoinNode {
             && matches!(self.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Right)
             && self.inner_empty()
         {
+            // (ExecHashJoin has read the outer side's first row by now, where it does that before the build: what comes
+            // of it, an error say, comes whatever the inner side has.)
+            if self.reads_outer_first() && self.first.is_none() && !self.parallel_aware(ctx) {
+                self.first = self.left.next(ctx)?;
+            }
             return Ok(Break(None));
         }
         // An inner or semi join on one oid column: the outer side may leave out the rows of
@@ -11561,6 +11572,9 @@ pub struct CteState {
     store: super::tuplestore::Tuplestore,
     /// A data-modifying CTE not started yet.
     dml: Option<Arc<Plan>>,
+    /// What it failed with: every reader's error past the rows it has given, not the end of them (a hash join asks its
+    /// outer side again once its inner side has failed: `outer_empty_or`).
+    failed: Option<crate::error::Error>,
 }
 
 impl CteState {
@@ -11572,6 +11586,23 @@ impl CteState {
 
     pub(super) fn release(&mut self) {
         self.node.take();
+    }
+
+    /// Its next row, of those not stored yet.
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        if let Some(e) = &self.failed {
+            return Err(e.clone());
+        }
+        let r = self.start(ctx).and_then(|()| self.node.as_mut().map_or(Ok(None), |n| n.next(ctx)));
+        match &r {
+            Ok(Some(_)) => {}
+            Ok(None) => self.node = None,
+            Err(e) => {
+                self.failed = Some(e.clone());
+                self.node = None;
+            }
+        }
+        r
     }
 
     /// Start a data-modifying CTE's statement, if it hasn't been.
@@ -11635,11 +11666,8 @@ impl WithNode {
         }
         for st in std::mem::take(&mut self.dml).into_iter().rev() {
             let mut st = st.borrow_mut();
-            st.start(ctx)?;
-            if let Some(mut node) = st.node.take() {
-                while node.next(ctx)?.is_some() {
-                    ctx.check()?;
-                }
+            while st.next(ctx)?.is_some() {
+                ctx.check()?;
             }
         }
         Ok(None)
@@ -11698,21 +11726,11 @@ impl Node for CteScanNode {
         if let Some(r) = st.store.read(self.slot, ctx)? {
             return Ok(Some(r));
         }
-        st.start(ctx)?;
-        let next = match st.node.as_mut() {
-            Some(node) => node.next(ctx)?,
-            None => None,
-        };
-        match next {
-            Some(r) => {
-                st.store.put(r.clone(), Some(self.slot), ctx)?;
-                Ok(Some(r))
-            }
-            None => {
-                st.node = None;
-                Ok(None)
-            }
+        let next = st.next(ctx)?;
+        if let Some(r) = &next {
+            st.store.put(r.clone(), Some(self.slot), ctx)?;
         }
+        Ok(next)
     }
 }
 

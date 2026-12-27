@@ -42329,6 +42329,14 @@ Golden a365_with_order.
   doesn't show the Subquery Scan over a view's HashAggregate under a Hash.
 Golden a365_view_chains.
 
+## A WITH that fails is failed for all that read it (agent 365, cand/a365-58, 2026-12-27)
+
+- **`CteState::failed`**: a hash join whose inner side failed asks its outer side for a row (`outer_empty_or`: 18.6 would have read that side first, and without a row there never run the inner one). Where both read the same WITH, the outer one said it had no more, so the error was dropped and the join was empty:
+  a count of 0, nothing inserted, every row deleted by a NOT IN over it. The WITH gives its error to every reader now. Whatever is read by several nodes and can fail has to do the same.
+- A cancel, a timeout and want of memory or disk (57, 53, 58, XX) are never dropped there.
+- A hash join whose inner side has no rows reads the outer side's first row all the same where 18.6 reads it before the build (`reads_outer_first`): an error there was lost with it.
+Golden a365_with_fails.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:
