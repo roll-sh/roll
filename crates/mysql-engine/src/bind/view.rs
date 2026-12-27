@@ -82,6 +82,9 @@ pub fn mergeable<'q>(algorithm: &str, q: &'q ast::Query, changing: bool) -> Opti
 #[derive(Default)]
 struct Read(Vec<ast::ObjectName>);
 
+/// A view's columns, and the size of each.
+type Parts = (Vec<(Column, Expr)>, Vec<usize>);
+
 impl walk::Names for Read {
     fn column(&mut self, _: &mut ColumnName) {}
 
@@ -288,7 +291,7 @@ impl Binder<'_> {
     }
 
     /// The view's FROM, WHERE and select list, in a block of its own: its columns, and the size of each.
-    fn merged_parts(&mut self, s: &Select, v: &View, from: &mut From) -> Bound<(Vec<(Column, Expr)>, Vec<usize>)> {
+    fn merged_parts(&mut self, s: &Select, v: &View, from: &mut From) -> Bound<Parts> {
         let star = self.tables_of(&s.from, from)?;
         if let Some(f) = &s.filter {
             let e = self.during("where clause", Phase::Input, |b| b.expr(f))?;

@@ -603,9 +603,10 @@ pub fn text_type(bytes: u32, c: Collation) -> Type {
     Type::string(kind, length, c)
 }
 
-/// `CAST(v AS to)`, and the conversion of results that must be of one type. NULL stays.
+/// `CAST(v AS to)`, and the conversion of results that must be of one type. NULL stays. (Its errors name no column, as
+/// those of one inside an expression do.)
 pub fn cast(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Value> {
-    cast_as(v, from, to, "cast", env)
+    cast_as(v, from, to, "(null)", env)
 }
 
 /// [`cast`]; `what` is the expression, for messages that name it.

@@ -207,10 +207,6 @@ pub fn cast_to(arg: Arg, ty: Type, env: &Env) -> Result<Call> {
     let mut call = resolve("cast", vec![arg], env)?;
     call.coercibility = if ty.is_string() || ty.kind == Kind::Json { Coercibility::Implicit } else { Coercibility::Numeric };
     call.data = Some(Arc::new(ty.clone()));
-    if ty.kind == Kind::Decimal {
-        // 1264 names the column that it is, which the binder sets; inside an expression it has none.
-        call.text = "(null)".into();
-    }
     call.ty = match ty.kind {
         // CHAR(n) and BINARY(n) are as long as they turn out; without a length as long as the argument.
         Kind::Char | Kind::VarChar => {

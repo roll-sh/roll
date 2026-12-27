@@ -1751,7 +1751,7 @@ async fn numbers_of_another_type_lock_their_rows() {
     assert_eq!(c.run("SELECT id FROM i WHERE id = @n + 1 AND (@n := @n + 1) < 4 ORDER BY id").await, "1\n2\n3");
 }
 
-/// EXISTS asks for a row, and evaluates nothing of the select list. An error of a CAST names the column. (As 8.4.13.)
+/// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)
 #[tokio::test]
 async fn exists_evaluates_no_select_list() {
     let s = Server::start().await;
@@ -1763,7 +1763,6 @@ async fn exists_evaluates_no_select_list() {
     }
     assert_eq!(c.run("SELECT EXISTS (SELECT a FROM t LIMIT 0), EXISTS (SELECT a FROM t WHERE a = 5), EXISTS (SELECT a FROM t LIMIT 1 OFFSET 3), EXISTS (SELECT nosuch FROM t)").await, "1054 Unknown column 'nosuch' in 'field list'");
     assert_eq!(c.run("SELECT EXISTS (SELECT a FROM t LIMIT 0), EXISTS (SELECT a FROM t WHERE a = 5), EXISTS (SELECT a FROM t LIMIT 1 OFFSET 3)").await, "0|0|0");
-    assert_eq!(c.run("CREATE TABLE v AS SELECT CAST(a AS DECIMAL(12,3)) x FROM t").await, "1264 Out of range value for column 'x' at row 1");
     assert_eq!(c.run("UPDATE t SET b = CAST(a AS DECIMAL(12,3)) > 5").await, "1264 Out of range value for column '(null)' at row 1");
 }
 

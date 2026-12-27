@@ -394,14 +394,6 @@ impl Binder<'_> {
                 }
             }
         }
-        // An error of a CAST names the column that it is.
-        for (e, o) in exprs.iter_mut().zip(&columns) {
-            if let ExprKind::Call { function, .. } = &mut e.kind
-                && function.0.name() == "cast" && function.0.ty.kind == Kind::Decimal
-            {
-                Arc::make_mut(&mut function.0).text = o.name.clone();
-            }
-        }
         window::settle(&mut exprs, &mut windows, if groups { keys.len() + aggregates.len() } else { b.width });
 
         // A block that names this one in FROM may take it in, when it is a join and nothing more.
