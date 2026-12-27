@@ -117,7 +117,7 @@ async fn create_user(State(s): Me, Path(id): Path<String>, Body(b): Body<UserBod
     Users::check_name(&b.name)?;
     // A role, or in a branch a user that its parent made in SQL, is an account of the database's alone.
     if !s.users.knows(&id, &b.name)? {
-        let asked = Statement { sql: "SELECT COUNT(*) FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = '%'".into(), params: SqlParams::Positions(vec![Sql::Text(b.name.clone())]) };
+        let asked = Statement { sql: "SELECT COUNT(*) FROM information_schema.USER_ATTRIBUTES WHERE USER = ?".into(), params: SqlParams::Positions(vec![Sql::Text(b.name.clone())]) };
         let there = accounts(&s, &id, asked).await?;
         if there.results.first().and_then(|r| r.rows.first()?.first()).is_some_and(|n| *n != Sql::Integer(0)) {
             return Err(Error::conflict("exists", format!("the database has a user or a role {} already, made in SQL: DROP USER or DROP ROLE frees the name", b.name)));

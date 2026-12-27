@@ -78,6 +78,26 @@ async fn a_wrong_password_costs_a_look_at_the_users() {
     assert_eq!(asked.load(SeqCst), 0, "{took:?}");
 }
 
+/// Whoever may make users doesn't shut the API's out, whose password only the API changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_made_in_sql_isnt_in_the_way_of_the_apis() {
+    let shared = Shared::new("rv5_shadow");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("shop").await;
+    let mut admin = n.connect(&url).await.unwrap();
+    admin.query_drop(format!("CREATE USER maker IDENTIFIED BY '{ONE}'")).await.unwrap();
+    admin.query_drop("GRANT CREATE USER ON *.* TO maker").await.unwrap();
+    admin.query_drop("GRANT SELECT ON app.* TO maker").await.unwrap();
+    let mut maker = login(&n, &id, "maker", ONE).await.unwrap();
+    // Neither at an address of their own, nor the other way round.
+    let made = maker.query_drop(format!("CREATE USER app@'127.0.0.1' IDENTIFIED BY '{TWO}'")).await.map_err(code);
+    assert_eq!(made, Err(1396));
+    n.connect(&url).await.unwrap();
+    admin.query_drop(format!("CREATE USER clerk@'10.%' IDENTIFIED BY '{TWO}'")).await.unwrap();
+    let (status, said) = n.call("POST", &format!("/v1/mysql/databases/{id}/users"), json!({ "name": "clerk" })).await;
+    assert_eq!((status.as_u16(), &said["code"]), (409, &json!("exists")), "{said}");
+}
+
 /// COM_CHANGE_USER and COM_RESET_CONNECTION: nothing of whoever was there before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_user_has_their_own_rights_and_nothing_else() {
