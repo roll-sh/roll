@@ -29,7 +29,7 @@ In capitals: rows that are wrong.
 | 3 | 3 | 9 | column definitions: extra auto_increment, extra multiple_key, extra part_key, … | apps/django: `SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `shopapp_it` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
 | 2 | 7 | 13 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
-| 2 | 6 | 9 | column definitions: extra not_null | apps/pma: `SELECT CURRENT_USER()` |
+| 2 | 7 | 10 | column definitions: extra not_null | apps/pma: `SELECT CURRENT_USER()` |
 | 2 | 4 | 7 | column definitions: no no_default_value | apps/django: `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'shopap` |
 | 2 | 3 | 5 | column definitions: extra no_default_value, length of blob, length of longlong, … | apps/gorm: `SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column_type, col` |
 | 2 | 3 | 4 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
@@ -169,7 +169,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2809 of 2870 answers right (363 of them with other column definitions). Areas: 4852 of 4983 answers right (255 of them with other column definitions).
+Applications: 2809 of 2870 answers right (363 of them with other column definitions). Areas: 4918 of 5049 answers right (256 of them with other column definitions).
 
 ### What the applications' wrong answers are
 
@@ -331,5 +331,6 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/dates | 114 | 114 | 0 |
 | types/functions | 19 | 22 | 3 |
 | types/json | 21 | 29 | 13 |
+| types/json_deep | 66 | 66 | 1 |
 | types/json_table | 15 | 17 | 12 |
 | types/strict | 47 | 49 | 0 |

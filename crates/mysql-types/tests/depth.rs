@@ -127,7 +127,7 @@ fn the_deepest_runs_on_a_small_stack() {
             let copy = (***j).clone();
             assert!(j.compare(&copy).is_eq());
             let mut row = Vec::new();
-            codec::encode(&[d.clone()], &[t.clone()], &mut row);
+            codec::encode(std::slice::from_ref(&d), std::slice::from_ref(&t), &mut row);
             let mut back = Vec::new();
             codec::decode(&row.into(), &[t], &[0], &mut back).unwrap();
             assert_eq!(back, [Some(d)]);
