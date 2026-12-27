@@ -66,4 +66,44 @@ SELECT a.id, a.s::regclass, b.s::regclass FROM mt a JOIN mt b USING (id) ORDER B
 BEGIN; UPDATE mt SET v = v + 1 WHERE s = 'mt1'::regclass RETURNING id, v, w, s::regclass, old.s::regclass, new.s::regclass; UPDATE mt SET g = 8 WHERE id = 1 RETURNING s::regclass, old.s::regclass, new.s::regclass;
 INSERT INTO mt (id, g, v) VALUES (5, 1, 1), (6, 8, 1) RETURNING id, s::regclass, w; MERGE INTO mt USING (VALUES (5), (3)) q(i) ON q.i = mt.id WHEN MATCHED AND s = 'mt1'::regclass THEN UPDATE SET v = 5 WHEN MATCHED THEN DELETE RETURNING merge_action(), mt.id, s::regclass; DELETE FROM mt RETURNING id, s::regclass; ROLLBACK;
 SELECT * FROM mt_try('UPDATE mw SET v = 0', 'UPDATE mw SET g = 8', 'INSERT INTO mw (id, g, v) VALUES (7, 8, 1)', 'INSERT INTO mw (id, g, v) VALUES (7, 1, 1)');
-DROP TABLE mt CASCADE; DROP FUNCTION mt_try(text[]); REVOKE ALL ON SCHEMA public FROM regress_mt_ann; DROP ROLE regress_mt_ann;
+DROP TABLE mt CASCADE;
+-- Each text's own: a sub-select of a policy, a view, a function's body or the statement reads the system columns of what it
+-- reads, whatever the statement around it, or its target, has.
+CREATE TABLE mt(id int, v int, g int); INSERT INTO mt VALUES (1, 10), (2, 20); CREATE VIEW mw AS SELECT * FROM mt;
+CREATE TABLE mu(id int, s oid GENERATED ALWAYS AS (tableoid) VIRTUAL); CREATE TABLE mu1() INHERITS (mu); INSERT INTO mu VALUES (1); INSERT INTO mu1 VALUES (2);
+CREATE VIEW mv AS SELECT id, tableoid::regclass::text AS p, ctid AS c FROM mu; CREATE FUNCTION mf() RETURNS bigint LANGUAGE sql STABLE AS $$SELECT count(*) FROM mu WHERE tableoid = 'mu1'::regclass$$;
+CREATE TABLE mq AS TABLE mt; ALTER TABLE mq ENABLE ROW LEVEL SECURITY; GRANT ALL ON mq, mu, mv TO regress_mt_ann;
+SELECT t.* FROM (VALUES ('(SELECT max(id) FROM mu WHERE tableoid = ''mu1''::regclass)'), ('(SELECT max(id) FROM mu WHERE s = ''mu1''::regclass)'), ('(SELECT max(id) FROM mv WHERE p = ''mu1'' AND c IS NOT NULL)'), ('mf() * 2')) x(q),
+  (VALUES ('mt'), ('mw')) y(w), mt_try(format('UPDATE %s SET v = %s', w, q), format('UPDATE %s SET v = 0 WHERE id = %s', w, q), format('DELETE FROM %s WHERE id = %s', w, q), format('INSERT INTO %s VALUES (3, %s)', w, q),
+  format('MERGE INTO %1$s USING (VALUES (1), (5)) n(i) ON n.i = %1$s.id WHEN MATCHED THEN UPDATE SET v = %2$s WHEN NOT MATCHED THEN INSERT VALUES (i, %2$s)', w, q)) t;
+BEGIN; UPDATE mt SET v = mf() RETURNING *; UPDATE mw SET v = (SELECT id FROM mu WHERE s = 'mu1'::regclass) RETURNING *, (SELECT p FROM mv WHERE id = 2); DELETE FROM mt WHERE id = 1 RETURNING id, mf(), (SELECT s::regclass FROM mu WHERE id = 2);
+INSERT INTO mt VALUES (3, 3) RETURNING old.id, new.id, mf(), (SELECT p FROM mv WHERE id = 2); MERGE INTO mt USING (VALUES (2), (5)) n(i) ON n.i = mt.id WHEN MATCHED THEN UPDATE SET v = (SELECT count(*) FROM mv WHERE p = 'mu1') WHEN NOT MATCHED THEN INSERT VALUES (i, mf()) RETURNING mt.*, mf(); ROLLBACK;
+DELETE FROM mw USING mu WHERE mu.id = mw.id AND mu.tableoid = 'mu1'::regclass RETURNING mw.id, mu.tableoid::regclass; INSERT INTO mw VALUES (2, 20) RETURNING tableoid; INSERT INTO mw VALUES (2, 20);
+SELECT mt.id, (SELECT p FROM mv WHERE mv.id = mt.id), (SELECT s::regclass FROM mu WHERE mu.id = mt.id) FROM mt ORDER BY 1; SELECT mt.id, mu.s::regclass FROM mt JOIN mu USING (id) ORDER BY 1 FOR UPDATE OF mt;
+EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO mv (id) VALUES (3) RETURNING id, p; EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO mu VALUES (3) RETURNING tableoid::regclass, old.ctid, new.id;
+CREATE FUNCTION mt_policies(VARIADIC q text[]) RETURNS TABLE (at text, stmt int, got text) LANGUAGE plpgsql AS $$
+DECLARE x text; s text; i int;
+BEGIN
+  FOREACH x IN ARRAY q LOOP
+    EXECUTE 'CREATE POLICY p ON mq ' || x;
+    i := 0;
+    FOREACH s IN ARRAY ARRAY['UPDATE mq SET v = v + 1', 'UPDATE mq SET id = 1', 'INSERT INTO mq VALUES (1, 5)', 'INSERT INTO mq VALUES (2, 5)', 'DELETE FROM mq', 'MERGE INTO mq USING (VALUES (1), (2)) n(i) ON n.i = mq.id WHEN MATCHED THEN UPDATE SET v = 1'] LOOP
+      i := i + 1; at := x; stmt := i;
+      BEGIN
+        SET LOCAL ROLE regress_mt_ann; EXECUTE s; GET DIAGNOSTICS got = ROW_COUNT; RAISE EXCEPTION USING ERRCODE = 'ZZ000', MESSAGE = got;
+      EXCEPTION WHEN OTHERS THEN got := SQLSTATE || ' ' || SQLERRM;
+      END;
+      RETURN NEXT;
+    END LOOP;
+    DROP POLICY p ON mq;
+  END LOOP;
+END $$;
+SELECT stmt, got, at FROM mt_policies('USING (EXISTS (SELECT FROM mu WHERE mu.tableoid = ''mu1''::regclass AND mu.id = mq.id))', 'USING (true) WITH CHECK (EXISTS (SELECT FROM mu WHERE mu.s = ''mu1''::regclass AND mu.id = mq.id))',
+  'USING (EXISTS (SELECT FROM mv WHERE p = ''mu1'' AND mv.id = mq.id))', 'USING (mf() = 1 AND id = 2)', 'USING (EXISTS (SELECT FROM mu WHERE mu.ctid = ''(0,1)'' AND mu.id = mq.id) AND tableoid = ''mq''::regclass)');
+CREATE TABLE mn(id int); INSERT INTO mn VALUES (2); GRANT SELECT ON mn TO regress_mt_ann; SELECT stmt, got, at FROM mt_policies('USING (EXISTS (SELECT FROM mn WHERE mn.ctid = ''(0,1)'' AND mn.id = mq.id))', 'USING (true) WITH CHECK (id IN (SELECT id FROM mn WHERE ctid = ''(0,1)''))');
+CREATE POLICY r ON mq AS RESTRICTIVE USING (EXISTS (SELECT FROM mn WHERE mn.ctid = '(0,1)' AND mn.id = mq.id)); ALTER TABLE mn RENAME TO mm; SELECT stmt, got, at FROM mt_policies('USING (true)'); ALTER TABLE mm RENAME TO mn; DROP POLICY r ON mq;
+-- (Two policies: the second reads its row's own after the first read another table.)
+CREATE POLICY z ON mq USING (EXISTS (SELECT FROM mt WHERE mt.id = mq.id AND mt.id = 7)); GRANT SELECT ON mt TO regress_mt_ann; SELECT stmt, got, at FROM mt_policies('USING (tableoid = ''mq''::regclass AND ctid IS NOT NULL)');
+CREATE VIEW mw2 AS SELECT id, v, (SELECT count(*) FROM mu WHERE mu.tableoid = 'mu1'::regclass AND mu.id = mt.id) AS n FROM mt WHERE id IN (SELECT id FROM mu WHERE s = 'mu1'::regclass) WITH CHECK OPTION;
+BEGIN; UPDATE mw2 SET v = v + 1 WHERE n = 1 RETURNING *; INSERT INTO mw2 (id, v) VALUES (2, 1) RETURNING *; DELETE FROM mw2 RETURNING *; ROLLBACK; INSERT INTO mw2 (id, v) VALUES (1, 1); UPDATE mw2 SET id = 1;
+DROP TABLE mt, mu, mn, mq CASCADE; DROP FUNCTION mf(), mt_policies(text[]), mt_try(text[]); REVOKE ALL ON SCHEMA public FROM regress_mt_ann; DROP ROLE regress_mt_ann;
