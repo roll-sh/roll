@@ -19,6 +19,7 @@ mod control;
 mod error;
 mod history;
 mod limits;
+mod notice;
 pub mod sql;
 mod usage;
 
@@ -29,6 +30,7 @@ pub use control::{Control, Engine, Fut, InProject, OnBranch, OnPurged, PaidBy, P
 pub use error::{Error, Result, UNOPENED};
 pub use history::{Cuts, Shorter};
 pub use limits::{Allowance, Allowances, For, Held, Limits, Room, Standing};
+pub use notice::{Mail, Notify};
 pub use usage::{Day, Totals, Usage, Used, count};
 
 /// What tells the two products apart here.

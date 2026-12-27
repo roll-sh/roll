@@ -844,6 +844,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     auth.sessions(sessions.clone(), &accounts.config().api_url);
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
+    if let Some(d) = &databases {
+        d.mailed_by(&workspace, &accounts, &args.web_url);
+    }
     // roll code emails people what their inbox says (their settings choose), through their account.
     if let Some(c) = &code {
         c.code.set_mailbox(std::sync::Arc::new(code::AccountsMail(accounts.clone())));

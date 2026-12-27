@@ -121,6 +121,7 @@ pub struct Control {
     /// When and how far history is cut, if it is.
     pub(crate) cuts: Mutex<Option<Cuts>>,
     pub(crate) charges: OnceLock<(Prices, Charge)>,
+    pub(crate) notify: OnceLock<(String, crate::Notify)>,
     /// What an account's databases may do, and until when that is good to know.
     rooms: Mutex<HashMap<String, (Room, Instant)>>,
 }
@@ -146,7 +147,7 @@ impl Control {
             }));
             Self {
                 catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(),
-                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), rooms: Mutex::default(),
+                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), notify: OnceLock::new(), rooms: Mutex::default(),
             }
         })
     }
@@ -207,7 +208,11 @@ impl Control {
 
     /// What the account that pays for database `id` has, beside what its plan gives. `None`: nothing limits it.
     pub fn standing(&self, id: &str) -> Result<Option<Standing>> {
-        let Some(Allowance { account, plan, limits: Some(l), .. }) = self.allowance(For::Database(id))? else { return Ok(None) };
+        self.standing_of(For::Database(id))
+    }
+
+    pub(crate) fn standing_of(&self, of: For<'_>) -> Result<Option<Standing>> {
+        let Some(Allowance { account, plan, limits: Some(l), .. }) = self.allowance(of)? else { return Ok(None) };
         let held = self.catalog.held(&account)?;
         Ok(Some(Standing {
             plan, databases: held.databases, max_databases: l.databases, stored_bytes: held.stored_bytes, max_stored_bytes: l.stored_bytes,
@@ -564,6 +569,10 @@ impl Control {
             if due.len() < most {
                 break;
             }
+        }
+        // (Before who has room again is forgotten.)
+        if let Err(e) = self.tell_crowded().await {
+            tracing::warn!(product = self.product().name, error = %e, "accounts past their bound couldn't be looked at; trying again in an hour");
         }
         if let Err(e) = self.shorten().await {
             tracing::warn!(product = self.product().name, error = %e, "how far back databases go couldn't be looked at; trying again in an hour");

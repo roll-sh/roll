@@ -146,3 +146,47 @@ async fn a_smaller_plan_stops_it_seven_days_later() {
     assert_eq!(w.sql(REWRITE).await, StatusCode::BAD_REQUEST);
     assert_eq!(standing().await["stops_from_ms"], Value::Null);
 }
+
+/// Who pays is mailed when nothing new is made any more, long before nothing can be written: once in seven days, and only if it's so
+/// still. What couldn't be sent is sent an hour later.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_past_its_bound_is_mailed_once_in_seven_days() {
+    let w = World::new("stopped_mail", 400_000).await;
+    let c = &w.n.sqlite.control;
+    let (sent, down) = (Arc::new(parking_lot::Mutex::new(Vec::new())), Arc::new(AtomicI64::new(1)));
+    let (s, d) = (sent.clone(), down.clone());
+    c.notifies("https://roll.example/dashboard/sqlite".into(), Box::new(move |account, mail| {
+        let r = if d.load(Relaxed) > 0 { Err("no mail goes out".to_string()) } else { s.lock().push((account.to_string(), mail.clone())); Ok(()) };
+        Box::pin(async move { r })
+    }));
+    let hour = async || {
+        c.housekeeping().await.unwrap();
+        sent.lock().len()
+    };
+    let use_it = async |sql: &str| {
+        assert_eq!(w.sql(sql).await, StatusCode::OK);
+        w.minute().await;
+    };
+    use_it("SELECT 1").await;
+    assert_eq!(hour().await, 0, "it has room");
+    while w.held().all_bytes < 800_000 {
+        use_it(REWRITE).await;
+    }
+    use_it("SELECT 1").await;
+    assert_eq!(hour().await, 0, "it couldn't be sent");
+    down.store(0, Relaxed);
+    use_it("SELECT 1").await;
+    assert_eq!(hour().await, 1);
+    let (to, mail) = sent.lock()[0].clone();
+    assert!(to == "usr_a" && mail.subject.contains("close to their limit") && mail.text.contains("https://roll.example/dashboard/sqlite"), "{mail:?}");
+    use_it("SELECT 1").await;
+    assert_eq!(hour().await, 1, "it was told");
+    c.catalog.sql().execute("UPDATE notices SET sent_ms = sent_ms - 7 * 86400000", ()).unwrap();
+    use_it("SELECT 1").await;
+    assert_eq!(hour().await, 2);
+    // Room again, a week later.
+    c.catalog.sql().execute("UPDATE notices SET sent_ms = 0", ()).unwrap();
+    use_it("SELECT 1").await;
+    w.n.ok("PATCH", &format!("{ALL}/{}", w.id), json!({ "history_days": 0 })).await;
+    assert_eq!(hour().await, 2);
+}

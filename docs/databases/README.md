@@ -486,7 +486,7 @@ answered 503 for a minute and then took requests and stayed silent for another.
 - **What is open is read from memory as before**: over 500 reads of each product in each of the two minutes, and MySQL's client
   logged in anew 100 times. A read that needs storage waits, 30 s at most, and is then `uncertain`.
 - **A write waits, and then nobody knows**: 30 s in roll sqlite and 40 s in roll mysql's console, then `uncertain`
-  (error 1053 on a connection, after 60 s). No commit that was confirmed was lost, and none that was said not to be done was there.
+  (error 1053 on a connection, once the log's `answer` is over, 60 s). No commit that was confirmed was lost, and none that was said not to be done was there.
 - **After such a commit the database is given up**, and one that isn't open can't be opened: 503 `busy`, which may be tried again,
   and error 1105, "try again", for MySQL's clients. That comes after up to 13 s where storage answers 503, as the storage
   client tries by itself first, and after 30 s where it's silent. Making a database is a 500: it may be there.
@@ -616,11 +616,14 @@ roll's own accounts have no limit, and neither has a rolld without billing.
     one is next used or looked at. A bound of a larger plan ends on its own day, whatever plans come after it. The
     limits of the smaller plan (how many databases, how much they store) hold at once, and they refuse no delete. A database that
     moves to an account on a smaller plan gets no seven days: that account's own bound holds.
-  - From the first bound on, a database's page and its `usage` say how near it is.
+  - From the first bound on, a database's page and its `usage` say how near it is, and **who pays is mailed** (`notice.rs`): the
+    person, or the org's owners and admins, within an hour, and once in seven days at most for as long as it is so. The mail says
+    what stops at how many bytes, or from which day after a change to a smaller plan, and what helps. Where no mail is set up
+    (`ROLL_ACCOUNTS_MAIL_FROM`) nobody is mailed. An account that nobody uses or looks at isn't found, and nothing happens to it either.
 - **Not switched on: a shorter history past that bound** (`Cuts::NOW` in `crates/tenant-control/src/history.rs`). What is
   cut is gone for good, and it is somebody's way back, so it is switched on only when a review has read it again **and** a
-  mail goes out on the first of the seven days, to the person or to the org's owners and admins. That mail isn't written
-  yet. Neither is a condition for switching the products on. The first two rules are decided (2026-12-27), the others
+  mail goes out on the first of the seven days, to the person or to the org's owners and admins. The mail above goes out
+  on that day, but says nothing of history yet: it has to, before this is switched on. Neither is a condition for switching the products on. The first two rules are decided (2026-12-27), the others
   proposed:
   - **The last day always stays**, for every plan, whatever is stored.
   - **Seven days pass first**, from when the account was found past its bound: because its plan got smaller, or because it
