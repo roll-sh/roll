@@ -1134,7 +1134,7 @@ fn first(b: &QueryBody) -> Option<(&ast::Select, bool)> {
     match b {
         QueryBody::Select(s) => Some((s, false)),
         QueryBody::SetOperation(s) => first(&s.first),
-        QueryBody::Nested(q) => first(&q.body).map(|(s, _)| (s, true)),
+        QueryBody::Nested(q) => walk::deeper(|| first(&q.body)).map(|(s, _)| (s, true)),
         QueryBody::Values(_) | QueryBody::Table(_) => None,
     }
 }
