@@ -4,6 +4,7 @@ use crate::cache::{Cache, CacheStats};
 use crate::codec::{Value, put_bytes};
 use crate::locks::{Locks, TxId};
 use crate::merge::{Dropped, Head, NEWEST, Run};
+use crate::room::Room;
 use crate::table::{Table, TableRef};
 use crate::tree::*;
 use crate::tx::{Snapshot, Tx, TxInner};
@@ -24,6 +25,11 @@ use tokio::time::Instant;
 const BACKLOG_PIECES: usize = 512;
 /// A database closes without a flush while its log holds no more bytes than this.
 const ASLEEP: u64 = 64 << 10;
+/// A merge that takes longer lets the next one begin: its upload may hang, for the three minutes that
+/// the storage client waits.
+const MERGE_TURN: Duration = Duration::from_secs(30);
+/// Merges under way for each turn, those that take long included. Each may hold a table in memory.
+const MERGES_A_TURN: usize = 4;
 /// Tables whose indexes are fetched while a database opens.
 const PREFETCH: usize = 64;
 /// Keys of the store's own: AUTO_INCREMENT counters.
@@ -36,8 +42,9 @@ pub struct Store {
     pub(crate) cache: Arc<Cache>,
     pub(crate) options: StoreOptions,
     dbs: Mutex<HashMap<String, Weak<DbInner>>>,
-    /// Merges at a time.
+    /// Merges at a time, and with those that take long.
     merging: Semaphore,
+    all_merges: Semaphore,
     /// Unflushed bytes of all databases.
     unflushed: AtomicUsize,
     /// It became less.
@@ -73,6 +80,7 @@ impl Store {
             cache: Cache::new(log.objects().clone(), options.cache_bytes, options.disk_cache.clone())?,
             log,
             merging: Semaphore::new(options.merges.max(1)),
+            all_merges: Semaphore::new(options.merges.max(1) * MERGES_A_TURN),
             options,
             dbs: Mutex::default(),
             unflushed: AtomicUsize::new(0),
@@ -132,6 +140,7 @@ impl Store {
             gone: Mutex::default(),
             gone_now: Notify::new(),
             meter: OnceLock::new(),
+            room: OnceLock::new(),
         });
         while let Some(frame) = replay.next().await {
             let frame = frame?;
@@ -171,6 +180,14 @@ impl Store {
         }
         if dbs.is_empty() {
             dbs.shrink_to_fit();
+        }
+    }
+
+    /// Write out the database that holds most, of those that aren't at it already.
+    fn flush_largest(&self) {
+        let idle = self.open_dbs().into_iter().filter(|d| !d.flush_running.load(Acquire) && !d.is_gone.load(Acquire));
+        if let Some(db) = idle.max_by_key(|d| d.unflushed()) {
+            db.flush_in_background();
         }
     }
 
@@ -242,6 +259,8 @@ pub(crate) struct DbInner {
     gone: Mutex<Option<String>>,
     gone_now: Notify,
     meter: OnceLock<Box<dyn Fn(Used) + Send + Sync>>,
+    /// Whose memory its transactions' is.
+    pub room: OnceLock<Room>,
 }
 
 /// The task that merges tables, while there is one.
@@ -276,6 +295,14 @@ impl Db {
     /// Tell `f` what every transaction did, as it ends. Set once.
     pub fn meter(&self, f: impl Fn(Used) + Send + Sync + 'static) {
         let _ = self.0.meter.set(Box::new(f));
+    }
+
+    /// What open transactions keep in memory, their changes and their locks, is held in what `room`
+    /// gives, an empty hold each time. Set once, before the first of them.
+    pub fn counts_in(&self, room: impl Fn() -> budget::Hold + Send + Sync + 'static) {
+        let room: Room = Arc::new(room);
+        self.0.locks.lock().room = Some(room.clone());
+        let _ = self.0.room.set(room);
     }
 
     pub fn begin(&self, options: TxOptions) -> Result<Tx> {
@@ -394,7 +421,8 @@ impl Db {
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             };
-            Ok(tenant.close_with(state).await?)
+            tenant.close_with(state).await?;
+            Ok(())
         }
         .await;
         db.fail("it was closed");
@@ -502,9 +530,9 @@ impl DbInner {
             if dbs.iter().map(|d| d.0).sum::<usize>() <= o.memtables_bytes || self.unflushed() <= share {
                 break;
             }
-            if let Some((_, db)) = dbs.iter().max_by_key(|d| d.0) {
-                db.flush_in_background();
-            }
+            // This one too: the largest may be one whose uploads hang.
+            self.flush_in_background();
+            store.flush_largest();
             let _ = tokio::time::timeout(Duration::from_millis(100), flushed).await;
             self.check()?;
         }
@@ -744,10 +772,7 @@ impl DbInner {
         if full(self) || long_log(self) {
             self.flush_in_background();
         } else if self.store.unflushed.load(Relaxed) > o.memtables_bytes {
-            let dbs = self.store.open_dbs();
-            if let Some(db) = dbs.iter().max_by_key(|d| d.tree.read().mem.bytes()) {
-                db.flush_in_background();
-            }
+            self.store.flush_largest();
         }
     }
 
@@ -782,8 +807,20 @@ impl DbInner {
                 db.merging.lock().again = false;
                 while db.next_merge().is_some() {
                     // First its turn, then what to merge: meanwhile a flush may take tables along.
-                    let Ok(_turn) = db.store.merging.acquire().await else { return };
-                    if let Err(e) = db.merge().await {
+                    let Ok(_place) = db.store.all_merges.acquire().await else { return };
+                    let Ok(turn) = db.store.merging.acquire().await else { return };
+                    let merged = {
+                        let mut merge = std::pin::pin!(db.merge());
+                        tokio::select! {
+                            biased;
+                            r = &mut merge => r,
+                            () = tokio::time::sleep(MERGE_TURN) => {
+                                drop(turn);
+                                merge.await
+                            }
+                        }
+                    };
+                    if let Err(e) = merged {
                         if !db.is_gone.load(Acquire) {
                             // The next flush tries again.
                             tracing::warn!(id = db.id, error = %e, "couldn't merge a database's tables");

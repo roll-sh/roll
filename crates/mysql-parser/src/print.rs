@@ -735,7 +735,9 @@ impl Printer<'_> {
         let text = match ty {
             CastType::Binary(n) => format!("char{} {charset_word} binary", length(n)),
             CastType::Char { length: n, charset } => {
-                let charset = charset.as_ref().and_then(charset_text);
+                // A kept expression says what the session said without a word.
+                let own = self.style.charset.filter(|_| charset_word == "charset").map(str::to_owned);
+                let charset = charset.as_ref().and_then(charset_text).map(|c| c.to_string()).or(own);
                 format!("char{}{}", length(n), charset.map_or(String::new(), |c| format!(" {charset_word} {c}")))
             }
             CastType::Signed => "signed".to_owned(),

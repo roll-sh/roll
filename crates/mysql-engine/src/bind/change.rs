@@ -4,6 +4,7 @@ use super::*;
 use crate::catalog;
 use crate::plan::{Lock, Order, Wait};
 use crate::planner::{self, From, Item};
+use super::parts::{put_part, put_parts};
 use crate::typing;
 
 /// Rows to change. The query answers the whole row of the join, and then the clustered key of each
@@ -311,7 +312,11 @@ impl Binder<'_> {
                 None => None,
             };
 
+            f.local = matches!(self.settings.env.zone, mysql_types::Zone::Named(_));
             self.place_keys(&mut f.items)?;
+            let parts = self.part_values(&f.items)?;
+            put_parts(&mut f, &parts, self.types);
+            by.iter_mut().for_each(|o| put_part(&mut o.expr, &parts, self.types));
             let b = self.block();
             let width = b.width;
             let mut tables = Vec::with_capacity(changed.len());

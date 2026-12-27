@@ -1,6 +1,6 @@
 //! One statement: what kind it is, the transaction around it, and its answer.
 
-use crate::walk::{Deep, deep, deeper, owning};
+use crate::walk::{Deep, deep, roomy, owning};
 use crate::api::{Change, Column, ColumnFlags, Done, Sink};
 use crate::bind::change::{Insert, Target};
 use crate::bind::rules::Rules;
@@ -31,6 +31,12 @@ pub(crate) const HIDDEN: u64 = 1 << 32;
 
 type Params = [(Value, Type)];
 
+/// A statement begins in the transaction. One of a stored function or a trigger reads what the statement
+/// around it reads, also at READ COMMITTED.
+fn begun(tx: &kv_store::Tx, nested: bool) -> kv_store::Savepoint {
+    if nested { tx.savepoint() } else { tx.statement() }
+}
+
 impl Session {
     /// Run one statement and answer it. `text` is its own; `more`: another result follows.
     pub(crate) fn run<'s>(&'s mut self, s: &'s ast::Statement, text: &'s [u8], params: &'s Params, more: bool, sink: &'s mut dyn Sink) -> Deep<'s, Result<()>> {
@@ -40,10 +46,12 @@ impl Session {
             }
             self.text = (text.to_vec(), s.span.start);
             self.count_statement(&s.kind);
+            let grown = self.grown.mark();
             let out = match self.check_lost(&s.kind) {
                 Ok(()) => deep(self.dispatch(s, text, params, more, sink)).await,
                 Err(e) => Err(e),
             };
+            self.grown.back(grown);
             self.text = Default::default();
             self.transaction.in_use = None;
             if let Err(e) = &out {
@@ -82,9 +90,6 @@ impl Session {
             },
             S::Insert(_) | S::Update(_) | S::Delete(_) => {
                 self.may_write()?;
-                // What a transaction changes is counted after each statement: one that has too much already
-                // gets no more.
-                self.rest.set(self.rest.bytes() + ENTRY)?;
                 let done = apart(|| self.change(s, params, more)).await?;
                 sink.done(&done).await
             }
@@ -105,7 +110,6 @@ impl Session {
                 if *snapshot {
                     self.open_transaction()?;
                     self.transaction.tx.as_ref().expect("just opened").take_snapshot().map_err(from_store)?;
-                    self.takes_snapshot();
                 }
                 self.ok(more, sink).await
             }
@@ -334,7 +338,9 @@ impl Session {
         let own = matches!(what, What::Rules(_) | What::View(..) | What::Updatable(_));
         // Nor does LOCK TABLES say anything of what one is made of: `SHOW FIELDS FROM v` with `v` locked.
         let unlocked = TableLocks::default();
+        let grown = self.grown.mark();
         loop {
+            self.grown.again(grown);
             let missing = {
                 let vars = &self.vars;
                 let accounts = &self.accounts.settings;
@@ -359,9 +365,10 @@ impl Session {
                     locals: if own { None } else { self.programs.locals() },
                     functions: &functions,
                     user: None,
+                    grown: &self.grown,
                 };
                 let mut b = Binder::new(settings, &relations, params);
-                match deeper(|| what.bind(&mut b)) {
+                match roomy(self.text.0.len(), || what.bind(&mut b)) {
                     Ok(out) => {
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;
@@ -395,10 +402,10 @@ impl Session {
                     What::View(..) | What::Updatable(_) if crate::info::is_system(&n.name.schema) => Some(Arc::new(crate::info::shape(&n.name)?)),
                     _ => self.load(&n.name, mode, n.shared).await?,
                 };
-                if let (Some(at), true) = (self.transaction.snapshot_at, found.is_some()) {
-                self.engine.catalog.seen_since(&n.name, at)?;
-            }
-            relations.insert(n, found);
+                if let (Some(at), true) = (self.transaction.reads_at(), found.is_some()) {
+                    self.engine.catalog.seen_since(&n.name, at)?;
+                }
+                relations.insert(n, found);
             }
         }
     }
@@ -430,15 +437,6 @@ impl Session {
         }
         self.transaction.names.extend(held);
         Ok(found)
-    }
-
-    /// A query that is about to run in the transaction reads its snapshot from now on, at the levels
-    /// that keep one.
-    fn takes_snapshot(&mut self) {
-        let keeps = self.transaction.tx.as_ref().is_some_and(|tx| matches!(tx.isolation(), Isolation::RepeatableRead | Isolation::Serializable));
-        if keeps && self.transaction.snapshot_at.is_none() {
-            self.transaction.snapshot_at = Some(std::time::Instant::now());
-        }
     }
 
     /// Values of expressions beside no table: SET, DO, KILL.
@@ -500,8 +498,9 @@ impl Session {
         let plan = self.bind_with(env, params, Mode::Use, What::Query(q), relations).await?.query();
         self.open_transaction()?;
         let mut inner = self.inside(env, false);
+        let nested = self.programs.nested.is_some();
         let tx = self.transaction.tx.as_deref().expect("just opened");
-        let start = tx.statement();
+        let start = begun(tx, nested);
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
@@ -548,7 +547,9 @@ impl Session {
 
     pub(crate) async fn select(&mut self, q: &ast::Query, params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         let mut env = self.env();
+        let limit = self.time_limit(q);
         let out = self.select_with(q, params, &mut env, sink).await;
+        drop(limit);
         self.keep_env(env);
         let ended = self.statement_ended(&out).await;
         // First: a row the statement failed on may be lost.
@@ -556,6 +557,16 @@ impl Session {
         self.found_rows = out?;
         self.row_count = -1;
         sink.done(&self.done(more)).await
+    }
+
+    /// `max_execution_time`, or the query's own hint: for a SELECT of a client's, not of a program.
+    fn time_limit(&self, q: &ast::Query) -> Option<crate::api::TimeLimit> {
+        let own = match &q.body {
+            ast::QueryBody::Select(s) => s.hints.iter().find_map(|h| if let ast::Hint::MaxExecutionTime(ms) = h { Some(*ms) } else { None }),
+            _ => None,
+        };
+        let ms = own.unwrap_or_else(|| self.vars.number("max_execution_time"));
+        (ms > 0 && self.programs.nested.is_none()).then(|| self.killer.limit(std::time::Duration::from_millis(ms)))
     }
 
     async fn select_with(&mut self, q: &ast::Query, params: &Params, env: &mut Env, sink: &mut dyn Sink) -> Result<u64> {
@@ -588,8 +599,8 @@ impl Session {
         }
         let results = self.vars.results();
         let columns = columns(&plan, results);
-        self.takes_snapshot();
         let mut inner = self.inside(env, false);
+        let nested = self.programs.nested.is_some();
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
@@ -597,7 +608,7 @@ impl Session {
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
         cx.inner = inner.as_deref_mut();
-        let start = tx.statement();
+        let start = begun(tx, nested);
         let out = deep(send_rows(&mut cx, &plan, &columns, results.map(|c| c.charset()), window, sink)).await;
         let out = undone(tx, start, out);
         self.outside(inner);
@@ -623,7 +634,9 @@ impl Session {
         let mut columns = vec![];
         if let S::Query(q) = &parsed.statement.kind {
             let env = self.env();
+            let grown = self.grown.mark();
             let plan = self.bind(&env, &[], Mode::Use, What::Query(q)).await;
+            self.grown.back(grown);
             // The definitions it looked at are nobody's again: each run looks anew.
             self.statement_ended(&plan).await?;
             columns = self::columns(&plan?.query(), self.vars.results());
@@ -701,8 +714,9 @@ impl Session {
         self.open_transaction()?;
         self.transaction.holds = true;
         let mut inner = self.inside(env, family.members.values().any(|m| m.has_triggers));
+        let nested = self.programs.nested.is_some();
         let tx = self.transaction.tx.as_deref().expect("just opened");
-        let start = tx.statement();
+        let start = begun(tx, nested);
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.max_recursion = max_recursion;
@@ -715,7 +729,7 @@ impl Session {
                     _ if i.ignore => OnDuplicate::Ignore,
                     _ => OnDuplicate::Fail,
                 };
-                deep(dml::insert(&mut cx, b, &family, &family.members[&name_of(&b.table)], counters.0, counters.1, mode, numbering)).await
+                deep(dml::insert(&mut cx, b, &family, &family.members[&b.table.id], counters.0, counters.1, mode, numbering)).await
             }
             (Meant::Target(t), S::Update(u)) => deep(dml::update(&mut cx, t, &family, u.ignore)).await,
             (Meant::Target(t), S::Delete(d)) => deep(dml::delete(&mut cx, t, &family, d.ignore)).await,
@@ -769,20 +783,21 @@ impl Session {
     /// triggers of `tables` fire: a cascade fires none.
     async fn family(&mut self, env: &Env, tables: Vec<Arc<Table>>) -> Result<Family> {
         let checks = self.vars.on("foreign_key_checks");
-        let changed: Vec<Name> = tables.iter().map(|t| name_of(t)).collect();
+        let changed: Vec<u32> = tables.iter().map(|t| t.id).collect();
+        let is_temporary = |own: &crate::temporary::Temporary, t: &Table| own.table(&name_of(t)).is_some_and(|own| own.id == t.id);
         let mut family = Family { checks, ..Family::default() };
         let hides = |rights: &crate::access::rights::Rights, n: &Name| !rights.sees_table(n);
         // With each, whether its rows change: only then do its own children matter. A table met as a
         // parent first and as a child later is gone through again.
-        let mut seen: std::collections::HashMap<Name, bool> = tables.iter().map(|t| (name_of(t), true)).collect();
+        let mut seen: std::collections::HashMap<Name, bool> = tables.iter().filter(|t| !is_temporary(&self.temporary, t)).map(|t| (name_of(t), true)).collect();
         let mut next: Vec<_> = tables.into_iter().map(|t| (t, true)).collect();
         while let Some((t, changes)) = next.pop() {
             let me = name_of(&t);
-            if !changes && family.members.contains_key(&me) {
+            if !changes && family.members.contains_key(&t.id) {
                 continue;
             }
             // (A temporary table has no children: they are those of the table it hides.)
-            let temporary = self.temporary.table(&me).is_some_and(|own| own.id == t.id);
+            let temporary = is_temporary(&self.temporary, &t);
             let children = if checks && changes && !temporary { self.engine.catalog.children(&me).await?.to_vec() } else { vec![] };
             if checks {
                 for (n, changes) in children.iter().map(|n| (n.clone(), true)).chain(t.foreign_keys.iter().map(|f| (parent_of(f), false))) {
@@ -800,8 +815,14 @@ impl Session {
                 }
             }
             let rules = self.bind_rules(env, &t).await?;
-            let has_triggers = !t.triggers.is_empty() && changed.contains(&me);
-            family.members.insert(me, Arc::new(Member { rows: Rows::new(t)?, rules, children, has_triggers }));
+            let has_triggers = !t.triggers.is_empty() && changed.contains(&t.id);
+            let alone = self.locked.alone(&me);
+            let mut rows = Rows::new(t)?;
+            rows.noted = self.engine.watched.of(rows.table.id, self.login.connection_id);
+            if !temporary {
+                family.named.insert(me, rows.table.id);
+            }
+            family.members.insert(rows.table.id, Arc::new(Member { rows, rules, children, has_triggers, alone }));
         }
         Ok(family)
     }

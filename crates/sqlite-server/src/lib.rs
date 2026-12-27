@@ -22,7 +22,6 @@ pub use copy::{DumpFormat, dump, import};
 pub use query::{Query, QueryAnswer, QueryError, Statement, query};
 
 use axum::Router;
-use futures::StreamExt;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{FromRequestParts, Request};
 use axum::http::request::Parts;
@@ -173,6 +172,15 @@ impl AsRef<[u8]> for Held {
     }
 }
 
+/// What a route takes of a request's body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    /// All of it, before the route runs: at most so many bytes. A longer one is refused, at once if it says so.
+    Whole(usize),
+    /// An import's, as it comes: it may be as large as a database, and take as long.
+    Stream,
+}
+
 /// Goes with a request that came through [`Intake::enter`]. (It's never sent to another node, which counts its own.)
 #[derive(Clone, Copy)]
 struct Entered {
@@ -181,10 +189,9 @@ struct Entered {
 }
 
 impl Intake {
-    /// `run` a request for `who`'s database, once its body is here if that has at most `kept` bytes, whether it says so or not. Of a
-    /// longer one `run` gets a stream (for an import, or to send it on), which is counted and has its time too. The request keeps its
-    /// place until its client has the answer, or doesn't read on. One that came through here already just runs.
-    pub async fn enter<F: Future<Output = Response>>(&self, who: &Who, kept: usize, req: Request, run: impl FnOnce(Request) -> F) -> Response {
+    /// `run` a request for `who`'s database, with as much of its body as it `takes`. The request keeps its place until its client has the
+    /// answer, or doesn't read on. One that came through here already just runs.
+    pub async fn enter<F: Future<Output = Response>>(&self, who: &Who, takes: Takes, req: Request, run: impl FnOnce(Request) -> F) -> Response {
         if req.extensions().get::<Entered>().is_some() {
             return run(req).await;
         }
@@ -192,35 +199,31 @@ impl Intake {
             Ok(place) => place,
             Err(full) => return Refused::from(full).into_response(),
         };
-        let (mut parts, mut body) = req.into_parts();
-        let says = body.size_hint().exact();
-        let mut whole = false;
-        body = if says.is_some_and(|n| n > kept as u64) {
-            self.longer(who, None, body)
-        } else {
-            match self.gather(who, &mut body, kept).await {
-                Ok((bytes, hold, true)) => {
-                    whole = true;
-                    if says.is_none() {
-                        parts.headers.remove(header::TRANSFER_ENCODING);
+        let (mut parts, body) = req.into_parts();
+        let whole = takes != Takes::Stream;
+        let body = match takes {
+            Takes::Stream => self.stream(who, body),
+            Takes::Whole(most) => match self.body(who, body, most).await {
+                Ok((bytes, hold)) => {
+                    // (It may be sent on, as what it is now.)
+                    if parts.headers.remove(header::TRANSFER_ENCODING).is_some() {
                         parts.headers.insert(header::CONTENT_LENGTH, bytes.len().into());
                     }
                     Bytes::from_owner(Held(bytes, hold)).into()
                 }
-                Ok((bytes, hold, false)) => self.longer(who, Some(Bytes::from_owner(Held(bytes, hold))), body),
                 Err(e) => return e.into_response(),
-            }
+            },
         };
         parts.extensions.insert(Entered { whole });
         let answer = run(Request::from_parts(parts, body)).await;
         out::relayed(answer, place, Instant::now() + self.answer_time, self.read_time)
     }
 
-    /// A body that goes on as it comes, after its `first` bytes: each piece is counted for as long as anything has it.
-    fn longer(&self, who: &Who, first: Option<Bytes>, body: Body) -> Body {
+    /// A body that goes on as it comes: each piece is counted for as long as anything has it.
+    fn stream(&self, who: &Who, body: Body) -> Body {
         use http_body_util::BodyExt;
         let (memory, who, wait, until) = (self.memory.clone(), who.clone(), self.body_time, Instant::now() + self.answer_time);
-        let rest = futures::stream::unfold(Some(body), move |body| {
+        Body::from_stream(futures::stream::unfold(Some(body), move |body| {
             let (memory, who) = (memory.clone(), who.clone());
             async move {
                 let mut body = body?;
@@ -238,47 +241,38 @@ impl Intake {
                     };
                 }
             }
-        });
-        Body::from_stream(futures::stream::iter(first.map(Ok)).chain(rest))
+        }))
     }
 
     /// A body of at most `most` bytes.
     async fn body(&self, who: &Who, mut body: Body, most: usize) -> Result<(Bytes, Hold), Refused> {
-        match self.gather(who, &mut body, most).await? {
-            (bytes, hold, true) => Ok((bytes, hold)),
-            _ => Err(Refused::too_large("the request", most)),
-        }
-    }
-
-    /// What there is of a body, up to its end (`true`) or until it's more than `most` bytes.
-    async fn gather(&self, who: &Who, body: &mut Body, most: usize) -> Result<(Bytes, Hold, bool), Refused> {
         use http_body_util::BodyExt;
         let until = Instant::now() + self.body_time;
-        let says = body.size_hint().exact().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
-        let (mut all, mut held, mut whole) = (Vec::new(), self.memory.take(who, 0)?, false);
+        let says = body.size_hint().exact().map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        if says.is_some_and(|n| n > most) {
+            return Err(Refused::too_large("the request", most));
+        }
+        let (mut all, mut held) = (Vec::new(), self.memory.take(who, 0)?);
         loop {
             let frame = tokio::time::timeout_at(until, body.frame()).await.map_err(|_| Refused::late("the request's body took too long to arrive"))?;
-            let Some(frame) = frame else {
-                whole = true;
-                break;
-            };
+            let Some(frame) = frame else { break };
             let Ok(frame) = frame else { return Err(Refused::invalid("the request's body didn't arrive whole")) };
             let Ok(data) = frame.into_data() else { continue };
             let length = all.len() + data.len();
+            if length > most {
+                return Err(Refused::too_large("the request", most));
+            }
             if length > held.size() {
                 // (The buffer grows by half each time, up to what was announced: never by that alone.)
-                let size = length.max((held.size() / 2 * 3).min(says).min(most));
+                let size = length.max((held.size() / 2 * 3).min(says.unwrap_or(most)));
                 held.grow(size - held.size())?;
                 all.reserve_exact(size - all.len());
             }
             all.extend_from_slice(&data);
-            if length > most {
-                break;
-            }
         }
         all.shrink_to_fit();
         held.shrink_to(all.len());
-        Ok((all.into(), held, whole))
+        Ok((all.into(), held))
     }
 }
 
@@ -371,6 +365,8 @@ pub struct Server {
     streams: Arc<Budget>,
     sockets: Arc<Budget>,
     strangers: Arc<hrana::ws::Strangers>,
+    /// Whether it stops. Each WebSocket has a receiver for as long as it's there.
+    stopping: tokio::sync::watch::Sender<bool>,
     /// Streams of Hrana over HTTP between two requests, by their baton.
     waiting: parking_lot::Mutex<std::collections::HashMap<String, (stream::Stream, tokio::task::AbortHandle)>>,
 }
@@ -394,6 +390,7 @@ impl Server {
             streams: Budget::new(cfg.streams),
             sockets: Budget::new(cfg.sockets),
             strangers: hrana::ws::Strangers::new(cfg.strangers),
+            stopping: Default::default(),
             cfg,
             waiting: Default::default(),
         })
@@ -417,6 +414,14 @@ impl Server {
             .route("/dump", get(copy::dump_route))
             .route("/import", post(copy::import_route))
             .with_state(self.clone())
+    }
+
+    /// End every WebSocket, before the program that this is in does: what runs is answered first, and no new one is taken. Returns when
+    /// the last is gone, which takes no longer than a request may. (A client that hears nothing can't know what was done, and some
+    /// do it again.)
+    pub async fn close_sockets(&self) {
+        self.stopping.send_replace(true);
+        self.stopping.closed().await;
     }
 
     /// The way in for requests that arrive elsewhere on this node.

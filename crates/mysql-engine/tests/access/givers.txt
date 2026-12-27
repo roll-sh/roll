@@ -1,20 +1,4 @@
 # Giving, taking, and who has a name next.
-root: create database app_x
-root: create database appzx
-root: create table appzx.t (a int)
-root: insert into appzx.t values (1)
-root: create user lead, pal
-  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'lead, pal' at line 1
-root: grant select on `app\_x`.* to lead with grant option
-  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'lead with grant option' at line 1
-lead: grant select on app_x.* to pal
-  ! 1045 28000 Access denied for user 'lead'@'localhost' (using password: NO)
-lead/app_x: grant select on * to pal
-  ! 1045 28000 Access denied for user 'lead'@'localhost' (using password: NO)
-root: show grants for pal
-  ! 1141 42000 There is no such grant defined for user 'pal' on host '%'
-pal: select * from appzx.t
-  ! 1159 08S01 Got timeout reading communication packets
 root: create user keeper, plain, adm
 root: grant drop role on *.* to keeper
 keeper: drop role plain
@@ -53,19 +37,3 @@ hradm: create user maker
   ! 4006 HY000 Operation CREATE USER failed for 'maker'@'%' as it is referenced as a definer account in a view.
 hradm: rename user spare to maker
   ! 4006 HY000 Operation RENAME USER failed for 'maker'@'%' as it is referenced as a definer account in a view.
-root: set global partial_revokes = 1
-root: create database hr
-root: create table hr.pay (a int)
-root: insert into hr.pay values (1)
-root: create user both
-  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'both' at line 1
-root: grant select on *.* to both
-  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'both' at line 1
-root: grant select on hr.* to both
-  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'both' at line 1
-root: revoke select on hr.* from both
-  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'both' at line 1
-root: show grants for both
-  ! 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'both' at line 1
-both: select * from hr.pay
-  ! 1159 08S01 Got timeout reading communication packets

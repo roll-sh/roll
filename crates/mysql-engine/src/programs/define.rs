@@ -97,6 +97,9 @@ impl Session {
         if c.name.schema.as_ref().is_some_and(|s| s.name != table.schema) {
             return Err(Error::new(1435, "Trigger in wrong schema"));
         }
+        if self.temporary.get(&table).is_some() {
+            return Err(Error::new(1361, format!("Trigger's '{}' is view or temporary table", table.name)));
+        }
         let name = Name { schema: table.schema.clone(), name: c.name.name.name.clone() };
         let _name = self.lock_name(Kind::Trigger.name(&name.schema, &name.name), Mode::Alone).await?;
         let _table = self.lock_names(std::slice::from_ref(&table)).await?;
@@ -397,7 +400,7 @@ pub(crate) fn names_of(steps: &Steps, f: &mut impl Names) {
             What::Declare(d) => d.default.iter().for_each(|e| walk::expr(&mut e.clone(), f)),
             What::Operand(e) | What::Unless(e, _) | What::Return(e) => walk::expr(&mut e.clone(), f),
             What::Open(_, q) => walk::names(&mut (**q).clone(), f),
-            _ => {}
+            What::Enter { .. } | What::Jump(_) | What::Fetch(..) | What::Close(_) | What::NoCase | What::HandlerEnd => {}
         }
     }
 }
@@ -407,6 +410,9 @@ fn names_in(s: &S, f: &mut impl Names) {
     fn exprs<'a>(list: impl IntoIterator<Item = &'a ast::Expr>, f: &mut impl Names) {
         list.into_iter().for_each(|e| walk::expr(&mut e.clone(), f));
     }
+    fn with(w: &Option<ast::With>, f: &mut impl Names) {
+        w.iter().flat_map(|w| &w.tables).for_each(|t| walk::names(&mut t.query.clone(), f));
+    }
     let written = |t: &ast::ObjectName| NamedTable { name: t.clone(), partitions: vec![], alias: None, index_hints: vec![] };
     match s {
         S::Query(q) => walk::names(&mut q.clone(), f),
@@ -415,7 +421,7 @@ fn names_in(s: &S, f: &mut impl Names) {
                 match i {
                     SetItem::UserVar { value, .. } => exprs([value], f),
                     SetItem::Variable { value, .. } => exprs(value, f),
-                    _ => {}
+                    SetItem::Names { .. } | SetItem::Charset(_) => {}
                 }
             }
         }
@@ -430,14 +436,27 @@ fn names_in(s: &S, f: &mut impl Names) {
             exprs(i.on_duplicate.iter().map(|a| &a.value), f);
         }
         S::Update(u) => {
+            with(&u.with, f);
             u.tables.iter().for_each(|t| walk::table(&mut t.clone(), f));
             exprs(u.set.iter().map(|a| &a.value).chain(&u.filter).chain(&u.limit).chain(u.order_by.iter().map(|o| &o.expr)), f);
         }
         S::Delete(d) => {
+            with(&d.with, f);
             d.from.iter().for_each(|t| walk::table(&mut t.clone(), f));
             exprs(d.filter.iter().chain(&d.limit).chain(d.order_by.iter().map(|o| &o.expr)), f);
         }
-        _ => {}
+        S::Kill { id, .. } => exprs([&**id], f),
+        S::GetDiagnostics(g) => if let ast::DiagnosticsItems::Condition { number, .. } = &g.what {
+            exprs([number], f);
+        },
+        // None of an expression or a table's rows, or refused in a program before it runs.
+        S::LoadData(_) | S::Handler(_) | S::CreateDatabase { .. } | S::AlterDatabase { .. } | S::DropDatabase { .. } | S::CreateTable(_) | S::AlterTable(_) | S::DropTable { .. }
+        | S::TruncateTable(_) | S::RenameTable(_) | S::CreateIndex(_) | S::DropIndex { .. } | S::CreateView(_) | S::AlterView(_) | S::DropView { .. } | S::CreateTrigger(_)
+        | S::DropTrigger { .. } | S::CreateRoutine(_) | S::AlterRoutine { .. } | S::DropRoutine { .. } | S::CreateEvent(_) | S::AlterEvent(_) | S::DropEvent { .. } | S::CreateUser(_)
+        | S::AlterUser(_) | S::DropUser { .. } | S::RenameUser(_) | S::CreateRole { .. } | S::DropRole { .. } | S::SetRole(_) | S::SetDefaultRole { .. } | S::SetPassword(_) | S::Grant(_)
+        | S::Revoke(_) | S::Begin { .. } | S::Commit(_) | S::Rollback(_) | S::Savepoint(_) | S::RollbackTo(_) | S::ReleaseSavepoint(_) | S::SetTransaction { .. } | S::Xa(_)
+        | S::LockTables(_) | S::UnlockTables | S::LockInstance | S::UnlockInstance | S::Use(_) | S::Prepare { .. } | S::Execute { .. } | S::Deallocate(_) | S::Show(_) | S::Explain(_)
+        | S::Describe { .. } | S::Help(_) | S::TableMaintenance(_) | S::Flush { .. } | S::Program(_) | S::Unsupported(_) => {}
     }
 }
 

@@ -28,6 +28,10 @@ pub enum Error {
     /// rolled back.
     #[error("the changes of open transactions are too large: more than {0} bytes")]
     TooLarge(u64),
+    /// 1041: the database's part of the node's memory is used up ([`crate::Db::counts_in`]). The statement
+    /// is to be rolled back; the transaction can go on.
+    #[error("Out of memory: {0}")]
+    NoMemory(budget::Full),
     /// All databases' open transactions together changed more than the node keeps. This one is to be
     /// rolled back, and may go through later.
     #[error("this server has no room for a large transaction at the moment")]
@@ -69,9 +73,11 @@ pub struct StoreOptions {
     /// All databases' unflushed memory: over it, the largest is written out. At twice as much the
     /// commits of those databases wait that have more than their share of it, so that one whose
     /// tables storage doesn't take holds up only itself. (Its uploads end with the storage client's
-    /// own timeout and are tried again.)
+    /// own timeouts, 30 seconds for the log and manifests and three minutes for tables, and are tried
+    /// again.)
     pub memtables_bytes: usize,
-    /// Databases whose tables are merged at the same time.
+    /// Databases whose tables are merged at the same time. (One that takes longer than half a minute
+    /// doesn't count any more, up to four times as many.)
     pub merges: usize,
     /// A transaction's changes in memory; more spill to `spill_dir`.
     pub tx_memory: usize,

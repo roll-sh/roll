@@ -1,6 +1,7 @@
 //! What a database costs awake and asleep, and what survives.
 
 mod common;
+use budget::{Budget, Share, Who};
 use common::*;
 use kv_store::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -550,6 +551,88 @@ async fn the_node_bounds_what_all_transactions_spill() {
     assert_eq!(store.stats().spilled_bytes, 0);
 }
 
+/// What was undone is no change, on disk or not: nothing is committed, and nothing written for it.
+#[tokio::test]
+async fn a_transaction_that_undid_everything_commits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_b, store, db) = database(StoreOptions { tx_memory: 20 << 10, spill_dir: Some(dir.path().into()), ..Default::default() }).await;
+    let before = db.version();
+    let tx = begin(&db);
+    let start = tx.savepoint();
+    for i in 0..200 {
+        tx.load(key(i), Some(noise(i, 500))).await.unwrap();
+    }
+    assert!(tx.has_writes() && store.stats().spilled_bytes > 0);
+    tx.rollback_to(start).unwrap();
+    assert!(!tx.has_writes());
+    assert_eq!(all(&tx).await, []);
+    tx.commit().await.unwrap();
+    assert_eq!((db.version(), store.stats().spilled_bytes), (before, 0));
+    // One change after it is one.
+    let tx = begin(&db);
+    let start = tx.savepoint();
+    tx.load(key(1), Some("undone".into())).await.unwrap();
+    tx.rollback_to(start).unwrap();
+    tx.load(key(2), Some("kept".into())).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(db.version(), before + 1);
+    assert_eq!(all(&begin(&db)).await, [(key(2), "kept".into())]);
+}
+
+/// What open transactions keep is counted as they do it, their locks too: together they have what their
+/// database may have. One that finds no room loses its statement and goes on.
+#[tokio::test]
+async fn open_transactions_share_their_databases_memory() {
+    const MB: usize = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    for spills in [false, true] {
+        let (_b, store, db) = database(StoreOptions { spill_dir: spills.then(|| dir.path().into()), ..Default::default() }).await;
+        let all = Budget::new(Share { node: 64 * MB, owner: 8 * MB, database: 8 * MB });
+        let of = all.clone();
+        db.counts_in(move || of.nothing(&Who::new("a", "a")));
+        let (mut open, mut refused) = (Vec::new(), 0);
+        for t in 0..8 {
+            let tx = begin(&db);
+            for i in 0..30 {
+                let before = tx.savepoint();
+                match tx.insert(&index(), key(t * 100 + i), noise(i, 100_000), ROW).await {
+                    Ok(_) => {}
+                    Err(Error::NoMemory(_)) => {
+                        refused += 1;
+                        tx.rollback_to(before).unwrap();
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+                assert!(all.held() <= 8 * MB);
+            }
+            open.push(tx);
+        }
+        // 24 MB of changes: without a disk most find no room, with one all do.
+        assert_eq!((refused > 100, refused == 0, store.stats().spilled_bytes > 0), (!spills, spills, spills), "{refused} refused");
+        assert!(all.held() > 0);
+        let last = open.pop().unwrap();
+        last.commit().await.unwrap();
+        for tx in open {
+            tx.rollback().await.unwrap();
+        }
+        assert_eq!(all.held(), 0);
+        // Locks alone, of rows that are there. (Of others only the gap is locked, once.)
+        let tx = begin(&db);
+        for i in 0..2000 {
+            tx.load(key(10_000 + i), Some(noise(i, 10))).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        assert_eq!(all.held(), 0);
+        let tx = begin(&db);
+        for i in 0..2000 {
+            tx.get_locked(&index(), &key(10_000 + i), LockMode::Exclusive, OnLocked::Wait).await.unwrap();
+        }
+        assert!((200_000..2 * MB).contains(&all.held()), "{}", all.held());
+        drop(tx);
+        assert_eq!(all.held(), 0);
+    }
+}
+
 /// Storage takes tables slower than transactions come: they wait, and memory stays bounded.
 #[tokio::test(start_paused = true)]
 async fn writers_wait_when_the_node_is_behind() {
@@ -611,6 +694,124 @@ async fn databases_that_cant_be_written_out_hold_up_only_themselves() {
     tokio::time::timeout(Duration::from_secs(20), fill(&other, 300)).await.unwrap();
     assert!(stuck.iter().all(|s| !s.is_finished()));
     stuck.iter().for_each(|s| s.abort());
+}
+
+/// The node merges one database at a time, and that one's upload hangs.
+#[tokio::test(start_paused = true)]
+async fn a_merge_that_hangs_gives_its_turn_away() {
+    let bucket = Bucket::new(1, Faults::default());
+    let (_, store) = node(&bucket, StoreOptions { merges: 1, ..Default::default() }).await;
+    let mut dbs = Vec::new();
+    for id in ["mysql/stuck", "mysql/well"] {
+        store.create(id, DAY).await.unwrap();
+        let db = store.open(id).await.unwrap();
+        let tx = begin(&db);
+        for index in 1..=3u8 {
+            for i in 0..1000u32 {
+                tx.load([&[index][..], &i.to_be_bytes()].concat().into(), Some(noise(i, 100))).await.unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+        db.flush().await.unwrap();
+        dbs.push(db);
+    }
+    bucket.hold(Some("mysql/stuck/o/"));
+    let dropped = Span::prefix(vec![2]);
+    for db in &dbs {
+        // The table has to be written again without the rows in its middle.
+        let tx = begin(db);
+        tx.drop_range(&dropped).unwrap();
+        tx.commit().await.unwrap();
+        db.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let rows = async |db: &Db| db.estimate(&dropped.clone().into()).await.unwrap().rows;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    // (At the edges of a range half a block is counted.)
+    assert!(rows(&dbs[0]).await > 900, "its merge was to hang");
+    assert!(rows(&dbs[1]).await < 200, "the other one waits for it");
+    // It goes on when storage does.
+    bucket.hold(None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(rows(&dbs[0]).await < 200);
+}
+
+/// A scan reads for seconds; meanwhile a row is inserted into its range, committed, and moved out of
+/// memory into a table. When it locks, it has to notice that commit all the same.
+#[tokio::test(start_paused = true)]
+async fn a_scan_notices_commits_that_are_in_tables_already() {
+    let options = StoreOptions { block_bytes: 512, ..Default::default() };
+    let (bucket, store, db) = database(options.clone()).await;
+    let tx = begin(&db);
+    for n in 0..400 {
+        tx.load(key(n * 2), Some(noise(n, 100))).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    // (Closing alone leaves so little in the log.)
+    db.flush().await.unwrap();
+    db.close().await.unwrap();
+    drop((db, store));
+    let mut waited = 0;
+    for n in (101..141).step_by(2) {
+        let id = format!("mysql/b{n}");
+        let (log, store) = node(&bucket, options.clone()).await;
+        log.branch("mysql/a", &id, tenant_log::At::Now, DAY).await.unwrap();
+        let db = store.open(&id).await.unwrap();
+        // The rows from there on are in memory; those before it, where the gap begins, may not be.
+        begin(&db).get(&key(n + 1)).await.unwrap().unwrap();
+        bucket.faults.lock().latency = Duration::from_secs(20);
+        let one = std::sync::Arc::new(begin(&db));
+        let reader = one.clone();
+        let reads = tokio::spawn(async move { reader.get_locked(&index(), &key(n), LockMode::Exclusive, OnLocked::Wait).await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        bucket.faults.lock().latency = Duration::ZERO;
+        if reads.is_finished() {
+            continue;
+        }
+        waited += 1;
+        let two = begin(&db);
+        insert(&two, n, "new").await.unwrap();
+        two.commit().await.unwrap();
+        db.flush().await.unwrap();
+        assert!(!reads.is_finished());
+        let first = reads.await.unwrap();
+        let again = one.get_locked(&index(), &key(n), LockMode::Exclusive, OnLocked::Wait).await.unwrap();
+        assert_eq!(first, again, "not there, locked, and there");
+    }
+    assert!(waited > 0, "nothing was read from storage");
+}
+
+/// Who waited for an insert that was undone holds the lock on a key without a row. Another one may
+/// lock the gap that key is in, but not insert there before the first is through.
+#[tokio::test]
+async fn a_lock_on_a_row_that_never_was_keeps_others_out() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    fill(&db, 3).await;
+    let undone = begin(&db);
+    insert(&undone, 100, "undone").await.unwrap();
+    let first = std::sync::Arc::new(begin(&db));
+    let waits = tokio::spawn({
+        let first = first.clone();
+        async move { first.get_locked(&index(), &key(100), LockMode::Exclusive, OnLocked::Wait).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waits.is_finished());
+    undone.rollback().await.unwrap();
+    assert_eq!(waits.await.unwrap(), None);
+    let second = begin(&db);
+    let scan = LockScan { index: index(), range: KeyRange::new(key(50), key(200)), direction: Direction::Forward, mode: LockMode::Exclusive, on_locked: OnLocked::Wait, semi_consistent: false };
+    let mut c = second.scan_locked(scan).unwrap();
+    assert!(c.next().await.unwrap().is_none());
+    drop(c);
+    let second = tokio::spawn(async move {
+        insert(&second, 100, "second").await.unwrap();
+        second.commit().await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!second.is_finished(), "it inserted where another one has a lock");
+    std::sync::Arc::into_inner(first).unwrap().rollback().await.unwrap();
+    second.await.unwrap();
+    assert!(begin(&db).get(&key(100)).await.unwrap().is_some());
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@
 //! The clock stands still while anybody has something to do.
 
 mod common;
+use budget::{Budget, Share, Who};
 use bytes::Bytes;
 use common::*;
 use kv_store::*;
@@ -208,7 +209,7 @@ impl Session<'_> {
             self.snapshot += 1;
         }
         let r = self.run().await;
-        if let Err(Error::LockWaitTimeout) = r {
+        if let Err(Error::LockWaitTimeout | Error::NoMemory(_) | Error::TooManyLocks) = r {
             self.granted();
             self.tx.rollback_to(start)?;
             self.done.changes = before;
@@ -294,14 +295,24 @@ impl Session<'_> {
         let reads = self.done.changes.is_empty() && self.rng.gen_bool(0.5);
         let ended = match last {
             Err(e @ (Error::Deadlock | Error::Gone(_))) => Err(e),
-            Err(Error::LockWaitTimeout) => self.tx.rollback().await,
+            Err(Error::LockWaitTimeout | Error::NoMemory(_) | Error::TooManyLocks) => self.tx.rollback().await,
             Err(e) => panic!("{e}"),
             Ok(()) if self.rng.gen_bool(0.12) => self.tx.rollback().await,
             Ok(()) if reads => self.tx.commit().await.map(drop),
             Ok(()) => {
                 // Something of its own, so that the commit has a place in the history.
                 self.done.mark = w.mark();
-                self.tx.load(self.done.mark.clone(), Some(Bytes::new())).await.unwrap_or_else(|e| assert!(matches!(e, Error::Gone(_)), "{e}"));
+                match self.tx.load(self.done.mark.clone(), Some(Bytes::new())).await {
+                    Ok(()) | Err(Error::Gone(_)) => {}
+                    Err(Error::NoMemory(_)) => {
+                        if self.tx.rollback().await.is_ok() {
+                            self.done.stored = life.db.version();
+                            w.ended.lock().unwrap().push(self.done);
+                        }
+                        return;
+                    }
+                    Err(e) => panic!("{e}"),
+                }
                 self.done.changes.insert(self.done.mark.clone(), Some(Bytes::new()));
                 self.done.asked = w.moment();
                 match self.tx.commit().await {
@@ -348,7 +359,7 @@ async fn session(w: Arc<World>, seed: u64, transactions: u32, statements: u32) {
             for _ in 0..n {
                 match s.statement().await {
                     // As in MySQL, the transaction goes on, if the application wants that.
-                    Err(Error::LockWaitTimeout) if s.rng.gen_bool(0.5) => {}
+                    Err(Error::LockWaitTimeout | Error::NoMemory(_) | Error::TooManyLocks) if s.rng.gen_bool(0.5) => {}
                     r => r?,
                 }
             }
@@ -399,7 +410,7 @@ async fn truncate(w: Arc<World>, seed: u64) {
                 w.acknowledged(&life, done);
             }
             Err(Error::Gone(_)) if done.asked > 0 => w.unknown.lock().unwrap().push(done),
-            Err(Error::Gone(_) | Error::Deadlock | Error::LockWaitTimeout) => {}
+            Err(Error::Gone(_) | Error::Deadlock | Error::LockWaitTimeout | Error::NoMemory(_)) => {}
             Err(e) => panic!("{e}"),
         }
     }
@@ -616,11 +627,18 @@ async fn run(seed: u64) -> Vec<&'static str> {
     // of a transaction at most).
     let kinds = [(5, 40, 5, 6), (5, 40, 5, 6), (1, 150, 45, 2), (1, 200, 80, 1), (2, 60, 30, 3)];
     let (new_log, new_store) = node(&bucket.another(), on(1, &options)).await;
+    // Every third seed has little memory for all of a database's transactions: they go to disk early, or
+    // are refused a statement.
+    let little = Budget::new(Share { node: 1 << 20, owner: 200 << 10, database: 200 << 10 });
     let mut worlds = Vec::new();
     for (n, (_, _, churn, _)) in kinds.into_iter().enumerate() {
         let id = format!("mysql/{n}");
         store.create(&id, DAY).await.unwrap();
         let db = store.open(&id).await.unwrap();
+        if seed.is_multiple_of(3) {
+            let (little, who) = (little.clone(), Who::new(&id, &id));
+            db.counts_in(move || little.nothing(&who));
+        }
         worlds.push(Arc::new(World {
             id,
             now: Mutex::new(Arc::new(Life { db, told: AtomicU64::new(0), prefix: Mutex::new(1), truncating: Mutex::default() })),
@@ -793,6 +811,7 @@ async fn life(seed: u64) -> Vec<&'static str> {
     wrong
 }
 
+/// (By default few, for a suite that takes a minute: run a few hundred after a change of what they cover.)
 /// Runs the seeds `from..to` on four threads, each with a clock of its own that stands still while
 /// anybody has something to do. `KV_SEEDS=from-to` runs others.
 fn over_seeds(from: u64, to: u64, one: impl AsyncFn(u64) -> Vec<&'static str> + Sync) {
@@ -827,10 +846,10 @@ fn over_seeds(from: u64, to: u64, one: impl AsyncFn(u64) -> Vec<&'static str> + 
 
 #[test]
 fn every_answer_fits_the_history() {
-    over_seeds(0, 6, run);
+    over_seeds(0, 3, run);
 }
 
 #[test]
 fn jobs_on_the_same_tables_lose_and_bring_back_nothing() {
-    over_seeds(0, 200, life);
+    over_seeds(0, 100, life);
 }

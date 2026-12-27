@@ -309,24 +309,28 @@ impl Catalog {
         Ok(written > collected && collected + EVERY_MS < now_ms() || next > 0 && next < now_ms())
     }
 
-    /// A collection that began at `began` ended, and has more to do at `next_ms`.
-    pub(crate) fn collected(&self, began: i64, next_ms: Option<i64>) -> Result<()> {
+    /// A collection that began at `began` ended, and has more to do at `next_ms`. `all`: it left nothing
+    /// alone that it should have looked at.
+    pub(crate) fn collected(&self, began: i64, next_ms: Option<i64>, all: bool) -> Result<()> {
         self.db.write(|c| {
-            c.execute("DELETE FROM jobs WHERE name IN ('garbage_next', 'garbage_stopped')", params![])?;
+            c.execute("DELETE FROM jobs WHERE name = 'garbage_next'", params![])?;
+            if all {
+                c.execute("DELETE FROM jobs WHERE name = 'garbage_stopped'", params![])?;
+            }
             mark_at(c, "garbage", began)?;
             next_ms.map_or(Ok(()), |at| mark_at(c, "garbage_next", at.max(began + DAY_MS / 4)))
         })?;
         Ok(())
     }
 
-    /// It stopped, and will until somebody has looked (docs/databases/garbage.md).
+    /// It failed, or left something alone until somebody has looked (docs/databases/garbage.md).
     pub(crate) fn garbage_stopped(&self) -> Result<()> {
         self.db.execute("INSERT INTO jobs (name, at_ms) VALUES ('garbage_stopped', ?1) ON CONFLICT (name) DO NOTHING", params![now_ms()])?;
         Ok(())
     }
 
-    /// Since when garbage collection has been stopped (Unix ms): for whoever runs roll, until it's
-    /// put right.
+    /// Since when some garbage hasn't been collected (Unix ms): for whoever runs roll, until it's put
+    /// right. A failure of storage counts from the first, so an alarm should wait for a day.
     pub fn garbage_stopped_ms(&self) -> Result<Option<i64>> {
         Ok(self.db.query_row("SELECT at_ms FROM jobs WHERE name = 'garbage_stopped'", params![], |r| r.get(0)).optional()?)
     }

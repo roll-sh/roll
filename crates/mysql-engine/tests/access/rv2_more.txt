@@ -1,0 +1,89 @@
+# GRANT ... ON *, DROP ROLE alone, a partial revoke over two levels, and built-in functions that do something.
+root: create database app_x
+root: create database appzx
+root: create table appzx.t (a int)
+root: insert into appzx.t values (1)
+root: create user pal, chief, friend, drp
+root/app_x: grant select on * to pal
+root: show grants for pal
+  | GRANT USAGE ON *.* TO `pal`@`%`
+  | GRANT SELECT ON `app_x`.* TO `pal`@`%`
+pal: select * from appzx.t
+  | 1
+root: grant select on app_x.* to chief with grant option
+chief/app_x: grant select on * to friend
+root: show grants for friend
+  | GRANT USAGE ON *.* TO `friend`@`%`
+  | GRANT SELECT ON `app_x`.* TO `friend`@`%`
+friend: select * from appzx.t
+  | 1
+root: grant drop role on *.* to drp
+root: create user half1 account lock
+root: create user half2 password expire
+root: create user all1 account lock password expire
+root: create user all2 identified by 'correct horse battery' account lock password expire
+root: create role r1, r2, r3, r4
+root: alter user r2 account unlock
+root: alter user r3 identified by 'correct horse battery'
+root: grant select on appzx.* to r4
+drp: drop role half1
+drp: drop role half2
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+drp: drop role all1
+drp: drop role all2
+drp: drop role r1
+drp: drop role r2
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+drp: drop role r3
+drp: drop role r4
+drp: drop user r4
+  ! 1227 42000 Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation
+root: select user from mysql.user where user in ('half1', 'half2', 'all1', 'all2', 'r1', 'r2', 'r3', 'r4') order by 1
+  | half2
+  | r2
+root: create table appzx.d1 (a int, b int default (get_lock('x', 1)))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: get_lock.
+root: create table appzx.d2 (a int, b int default (sleep(1)))
+  ! 3770 HY000 Default value expression of column 'b' contains a disallowed function: sleep.
+root: create table appzx.d3 (a int, b int as (release_all_locks()) stored)
+  ! 3763 HY000 Expression of generated column 'b' contains a disallowed function: release_all_locks.
+root: create table appzx.d4 (a int, b int default (@x))
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: create table appzx.d5 (a int, check (get_lock('x', 1) = 1))
+  ! 3814 HY000 An expression of a check constraint 'd5_chk_1' contains disallowed function: get_lock.
+root: create table appzx.d6 (a varchar(300) default (current_user()))
+root: create database mine
+root: create table appzx.pay (note varchar(20))
+root: insert into appzx.pay values ('salary')
+root: create user eve
+root: grant all on mine.* to eve
+eve: create table mine.got (note varchar(20))
+eve: create function mine.steal(x int) returns int modifies sql data sql security invoker begin insert into mine.got select note from appzx.pay; return 1; end
+eve: create table mine.inbox (a int) partition by hash (mine.steal(a)) partitions 2
+  ! 1064 42000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed near 'mine.steal(a)) partitions 2' at line 1
+root: insert into mine.inbox values (1)
+  ! 1146 42S02 Table 'mine.inbox' doesn't exist
+eve: select note from mine.got
+eve: create table mine.plain (a int)
+eve: alter table mine.plain partition by hash (mine.steal(a)) partitions 2
+  ! 1064 42000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed near 'mine.steal(a)) partitions 2' at line 1
+root: insert into mine.plain values (1)
+eve: select note from mine.got
+root: set global partial_revokes = 1
+root: create database hr
+root: create table hr.pay (a int)
+root: insert into hr.pay values (1)
+root: create user twice
+root: grant select on *.* to twice
+root: grant select on hr.* to twice
+root: revoke select on hr.* from twice
+root: show grants for twice
+  | GRANT SELECT ON *.* TO `twice`@`%`
+twice: select * from hr.pay
+  | 1
+root: revoke select on hr.* from twice
+root: show grants for twice
+  | GRANT SELECT ON *.* TO `twice`@`%`
+  | REVOKE SELECT ON `hr`.* FROM `twice`@`%`
+twice+: select * from hr.pay
+  ! 1142 42000 SELECT command denied to user 'twice'@'localhost' for table 'pay'

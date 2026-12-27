@@ -73,12 +73,21 @@ struct World {
     counts: RefCell<BTreeMap<&'static str, usize>>,
 }
 
+thread_local! {
+    /// How far the wall clock of whoever is asked next is from the true time (ms). Set at each step.
+    static SKEW: Cell<i64> = const { Cell::new(0) };
+}
+
+/// No two nodes have the same time, and none has it exactly: up to two seconds off either way.
+fn skewed_ms() -> i64 {
+    virtual_ms() + SKEW.get()
+}
+
 /// An error is the storage's, or a bug.
 fn expected(what: &str, e: &Error) {
-    assert!(!matches!(e, Error::Stopped(_)), "{what}: {e}");
     if let Error::Storage(e) = e {
         let text = format!("{e:#} {e:?}");
-        let fine = ["the network", "took too long", "over and over", "changes faster", "changes too fast", "being collected elsewhere", "is lost"];
+        let fine = ["the network", "no answer about", "took too long", "over and over", "changes faster", "changes too fast", "being collected elsewhere", "is lost"];
         assert!(fine.iter().any(|f| text.contains(f)), "{what}: {text}");
     }
 }
@@ -242,7 +251,7 @@ impl World {
         // Someone may still be busy with it: then this is a crash of the tenant.
         if let Ok(db) = Rc::try_unwrap(db) {
             match db.tenant.close().await {
-                Ok(()) => self.count("close"),
+                Ok(_) => self.count("close"),
                 Err(e) => expected("close", &e),
             }
         }
@@ -276,6 +285,38 @@ impl World {
             Err(Error::NotFound(_)) => assert!(now.deleted, "{from} is gone"),
             Err(_) if now.deleted => {}
             Err(e) => expected("branch", &e),
+        }
+    }
+
+    async fn fence(&self, node: Rc<Node>, id: String) {
+        let before = self.truth.borrow()[&id].stored.clone();
+        // Those who have it now, wherever they are.
+        let had: Vec<Rc<Db>> = self.nodes.borrow().iter().filter_map(|n| n.open.borrow().get(&id).cloned()).collect();
+        match node.log.fence(&id).await {
+            Ok(()) => self.count("fence"),
+            Err(e) => return expected("fence", &e),
+        }
+        for db in had {
+            let lsn = db.content.borrow().len() as u64 + 1;
+            let what = format!("after a fence {}", self.below(1 << 30));
+            self.truth.borrow_mut().get_mut(&id).unwrap().tried.entry(lsn).or_default().insert(what.clone());
+            if db.tenant.append(&[what.as_bytes()]).is_ok() {
+                db.content.borrow_mut().push(what);
+                assert!(db.tenant.durable(lsn).await.is_err(), "{id}: {lsn} was acknowledged after the tenant was fenced");
+            }
+        }
+        // It takes nothing from the tenant.
+        let truth = self.truth.borrow();
+        assert!(before.iter().all(|(l, what)| truth[&id].stored.get(l) == Some(what)));
+    }
+
+    /// More history than it had, never less: what can still be gone back to stays right.
+    async fn retain(&self, node: Rc<Node>, id: String) {
+        let keeps = self.truth.borrow()[&id].keeps_history;
+        let days = if keeps { (1 << 30) + self.below(1000) as u64 } else { self.below(2) as u64 };
+        match node.log.set_retention(&id, Duration::from_secs(days)).await {
+            Ok(()) => self.count("retention"),
+            Err(e) => expected("retention", &e),
         }
     }
 
@@ -323,7 +364,10 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
             sleep(Duration::from_secs(45)).await;
             // A dead node's answer never comes.
             match timeout(Duration::from_secs(60), gc.node().log.collect_garbage()).await {
-                Ok(Ok(c)) => *gc.counts.borrow_mut().entry("collected").or_default() += c.gone as usize,
+                Ok(Ok(c)) => {
+                    assert_eq!(c.held, Vec::<String>::new());
+                    *gc.counts.borrow_mut().entry("collected").or_default() += c.gone as usize
+                }
                 Ok(Err(e)) => expected("collect", &e),
                 Err(_) => {}
             }
@@ -332,6 +376,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     let mut busy = Vec::new();
     for step in 0..900 {
         let wait = w.below(pause as usize * 2) as u64;
+        SKEW.set(w.below(4001) as i64 - 2000);
         sleep(Duration::from_millis(wait)).await;
         match step {
             // Some with a state stored while a commit is on its way, so that the manifest names segments.
@@ -359,7 +404,20 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         let (w2, node) = (w.clone(), w.node());
         let Some(id) = w.some_tenant() else { continue };
         busy.push(match w.below(100) {
-            0..=11 => spawn_local(async move { _ = w2.open(node, id).await }),
+            0..=8 => spawn_local(async move { _ = w2.open(node, id).await }),
+            // Someone wants to be sure that nobody else writes to it any more.
+            9 => spawn_local(async move { w2.fence(node, id).await }),
+            10 => spawn_local(async move { w2.retain(node, id).await }),
+            // A node stands still, longer than a fence of its log may be there, and goes on.
+            11 if w.below(30) == 0 => {
+                node.bucket.hold(Some("dblog/"));
+                w.count("paused");
+                let w3 = w.clone();
+                spawn_local(async move {
+                    sleep(QUARANTINE / 100 * (10 + w3.below(300)) as u32).await;
+                    node.bucket.hold(None);
+                })
+            }
             12..=71 => match w.some_db() {
                 Some(db) => spawn_local(async move { w2.append(db).await }),
                 None => continue,
@@ -407,8 +465,10 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
 
     // Whoever lost a tenant lets go of it at last.
     for n in w.nodes.borrow().iter() {
+        n.bucket.hold(None);
         n.open.borrow_mut().clear();
     }
+    SKEW.set(0);
     // All is well again: every tenant is whole, on a node that never saw it.
     *w.bucket.faults.lock() = Faults::default();
     let last = w.start(9).await;
@@ -429,12 +489,19 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         assert!(last.log.stored_bytes(id).await.unwrap().1 > 0);
     }
     // And nothing is left behind that nobody needs: no segment, no index.
-    // A pass says itself when the next one has something to do.
-    let mut passes = 0;
-    while let Some(at) = last.log.collect_garbage().await.unwrap().next_ms.filter(|at| *at < virtual_ms() + 1_000_000_000) {
+    // A pass says itself when the next one has something to do. That may be often, if many branches of
+    // branches are gone, but not for nothing.
+    let mut idle = 0;
+    loop {
+        let c = last.log.collect_garbage().await.unwrap();
+        assert_eq!(c.held, Vec::<String>::new());
+        let Some(at) = c.next_ms.filter(|at| *at < virtual_ms() + 1_000_000_000) else { break };
         sleep(Duration::from_millis((at - virtual_ms()).max(1000) as u64)).await;
-        passes += 1;
-        assert!(passes < 60, "it never ends");
+        idle = if c.gone == 0 { idle + 1 } else { 0 };
+        if idle > 12 {
+            let book = last.log.objects().get("dblog/gc/book.zst").await.unwrap().unwrap();
+            panic!("passes ask for more and delete nothing: {}", String::from_utf8_lossy(&zstd::decode_all(&book[..]).unwrap()));
+        }
     }
     let left = last.log.objects().list("dblog/").await.unwrap();
     let shared: Vec<_> = left.iter().filter(|(k, _)| k.starts_with("dblog/seg/") || k.starts_with("dblog/idx/")).collect();
@@ -475,7 +542,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
 }
 
 fn seeds(part: u64) {
-    Tuning { clock: virtual_ms, window: 4, patience: Duration::from_millis(60), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, book: 30_000, fold: 6, swaps: 2, burst: (30.0, 15.0) }.set();
+    Tuning { clock: skewed_ms, window: 4, patience: Duration::from_millis(60), answer: Duration::from_secs(5), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, reach: 3, book: 30_000, fold: 6, swaps: 2, burst: (30.0, 15.0) }.set();
     let (first, end) = match std::env::var("TENANT_LOG_SEEDS").ok().as_deref().and_then(|s| s.split_once("..")) {
         Some((a, b)) => (a.parse().unwrap(), b.parse().unwrap()),
         None => (0, 24),

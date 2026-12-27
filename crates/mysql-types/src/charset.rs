@@ -208,7 +208,7 @@ impl Charset {
     }
 
     pub fn decode_lossy(self, b: &[u8]) -> Cow<'_, str> {
-        if self.is_utf8() { String::from_utf8_lossy(b) } else { Cow::Owned(self.iter(b).collect()) }
+        if self.is_utf8() || self.is_ascii_based() && b.is_ascii() { String::from_utf8_lossy(b) } else { Cow::Owned(self.iter(b).collect()) }
     }
 
     /// `s` in this character set, `?` for what it hasn't got.
@@ -241,7 +241,7 @@ impl Charset {
         if b.is_ascii() && self.is_ascii_based() && to.is_ascii_based() {
             return (b.to_vec(), false);
         }
-        let mut out = Vec::with_capacity(b.len());
+        let mut out = Vec::with_capacity(self.size_in(b, to));
         let (mut at, mut lost) = (0, false);
         while at < b.len() {
             let got = self.next(&b[at..]);
@@ -252,6 +252,18 @@ impl Charset {
             at += got.map_or(self.min_len(), |(_, n)| n);
         }
         (out, lost)
+    }
+
+    /// The bytes [`Charset::convert`] makes of a long text; a short one's own length.
+    pub fn size_in(self, b: &[u8], to: Charset) -> usize {
+        if b.len() < crate::work::LARGE || to == Charset::Binary || self == to || self == Charset::Binary || b.is_ascii() && self.is_ascii_based() && to.is_ascii_based() {
+            return b.len();
+        }
+        let mut one = Vec::with_capacity(4);
+        self.iter(b).map(|c| {
+            one.clear();
+            if to.push(c, &mut one) { one.len() } else { to.min_len() }
+        }).sum()
     }
 
     /// Upper (or lower) case, a character at a time; bytes of `binary` stay.

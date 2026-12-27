@@ -1,15 +1,14 @@
 //! Control flow, hashes, addresses, UUIDs, and what a session knows of itself.
 
-use super::string::{ascii, bytes, from_hex, hex_text, int, made, small_int, string, system, text, too_long, utf8};
+use super::string::{ascii, bytes, from_hex, hex_text, int, made, small_int, string, system, text, word};
 use super::{Call, Def, Volatility, def};
 use crate::cast;
 use crate::collation::Collation;
-use crate::compare::{Comparator, unify};
+use crate::compare::{Coercibility, Comparator, unify};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::types::{Kind, NOT_FIXED, Type};
 use crate::value::Value;
-use bytes::Bytes;
 use roll_crypto::legacy::{Use, md5, sha1};
 use roll_crypto::sha2::Digest;
 use std::cmp::Ordering;
@@ -34,27 +33,27 @@ pub(super) static DEFS: &[Def] = &[
     def("name_const", 2, 2, |c, e| { unified(c, &[1], e)?; c.nullable = true; Ok(()) }, |_, a, _| Ok(a[1].clone())).nulls(),
     def("cast", 1, 1, |_, _| Ok(()), |c, a, e| cast::cast_as(&a[0], c.arg(0), c.data::<Type>().expect("cast_to binds it"), &c.text, e)).nulls(),
     def("convert using", 1, 1, |_, _| Ok(()), using),
-    def("md5", 1, 1, |c, e| ascii(c, 32, e), |c, a, e| Ok(made(c, &hex_text(&md5(Use::Mysql, bytes(c, a, 0, e)), false)))),
-    def("sha1", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)), false)))),
-    def("sha", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)), false)))),
+    def("md5", 1, 1, |c, e| ascii(c, 32, e), |c, a, e| Ok(made(c, &hex_text(&md5(Use::Mysql, bytes(c, a, 0, e)?), false)))),
+    def("sha1", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)?), false)))),
+    def("sha", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)?), false)))),
     def("sha2", 2, 2, |c, e| { let n = match super::string::known(c, 1) { Some(384) => 96, Some(512) | None => 128, Some(224) => 56, _ => 64 }; ascii(c, n, e) }, sha2),
     def("random_bytes", 1, 1, |c, _| string(c, 1024, Collation::BINARY), random_bytes).vol(Volatility::Volatile),
     def("compress", 1, 1, |c, _| { let n = cast::text_width(c.arg(0)).saturating_mul(4).saturating_add(120); string(c, n, Collation::BINARY) }, compress),
     def("uncompress", 1, 1, |c, _| string(c, super::string::LONGEST, Collation::BINARY), uncompress),
-    def("uncompressed_length", 1, 1, small_int::<10>, |c, a, e| { let b = bytes(c, a, 0, e); Ok(Value::Int(b.first_chunk::<4>().filter(|_| b.len() > 4).map_or(0, |n| (u32::from_le_bytes(*n) & 0x3fff_ffff) as i64))) }),
-    def("uuid", 0, 0, |c, _| system(c, 36), |_, _, _| Ok(Value::str(&uuid_text(&uuid_v1())))).vol(Volatility::Volatile),
+    def("uncompressed_length", 1, 1, small_int::<10>, |c, a, e| { let b = bytes(c, a, 0, e)?; Ok(Value::Int(b.first_chunk::<4>().filter(|_| b.len() > 4).map_or(0, |n| (u32::from_le_bytes(*n) & 0x3fff_ffff) as i64))) }),
+    def("uuid", 0, 0, |c, _| { system(c, 36)?; c.coercibility = Coercibility::Literal; c.nullable = true; Ok(()) }, |_, _, _| Ok(Value::str(&uuid_text(&uuid_v1())))).vol(Volatility::Volatile),
     def("uuid_short", 0, 0, |c, _| { c.ty = Type::int(Kind::BigInt, true); c.nullable = false; Ok(()) }, |_, _, _| Ok(Value::UInt(uuid_short()))).vol(Volatility::Volatile),
-    def("is_uuid", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(parse_uuid(&bytes(c, a, 0, e)).is_some()))),
+    def("is_uuid", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(parse_uuid(&bytes(c, a, 0, e)?).is_some()))),
     def("uuid_to_bin", 1, 2, |c, _| string(c, 16, Collation::BINARY), uuid_to_bin),
     def("bin_to_uuid", 1, 2, |c, e| ascii(c, 36, e), bin_to_uuid),
     def("inet_aton", 1, 1, |c, _| { c.ty = Type { length: 21, ..Type::int(Kind::BigInt, true) }; Ok(()) }, inet_aton),
     def("inet_ntoa", 1, 1, |c, e| ascii(c, 31, e), inet_ntoa),
     def("inet6_aton", 1, 1, |c, _| string(c, 16, Collation::BINARY), inet6_aton),
     def("inet6_ntoa", 1, 1, |c, e| ascii(c, 39, e), inet6_ntoa),
-    def("is_ipv4", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(utf8(c, a, 0, e).parse::<Ipv4Addr>().is_ok()))),
-    def("is_ipv6", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(utf8(c, a, 0, e).parse::<Ipv6Addr>().is_ok()))),
-    def("is_ipv4_compat", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(<[u8; 16]>::try_from(&bytes(c, a, 0, e)[..]).is_ok_and(|b| b[..12] == [0; 12] && u32::from_be_bytes([b[12], b[13], b[14], b[15]]) > 1)))),
-    def("is_ipv4_mapped", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(<[u8; 16]>::try_from(&bytes(c, a, 0, e)[..]).is_ok_and(|b| Ipv6Addr::from(b).to_ipv4_mapped().is_some())))),
+    def("is_ipv4", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(word(c, a, 0, e)?.parse::<Ipv4Addr>().is_ok()))),
+    def("is_ipv6", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(word(c, a, 0, e)?.parse::<Ipv6Addr>().is_ok()))),
+    def("is_ipv4_compat", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(<[u8; 16]>::try_from(&bytes(c, a, 0, e)?[..]).is_ok_and(|b| b[..12] == [0; 12] && u32::from_be_bytes([b[12], b[13], b[14], b[15]]) > 1)))),
+    def("is_ipv4_mapped", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(<[u8; 16]>::try_from(&bytes(c, a, 0, e)?[..]).is_ok_and(|b| Ipv6Addr::from(b).to_ipv4_mapped().is_some())))),
     def("connection_id", 0, 0, |c, _| { c.ty = Type { length: 21, ..Type::int(Kind::BigInt, true) }; c.nullable = false; Ok(()) }, |_, _, e| Ok(Value::UInt(e.info.connection_id))).vol(Volatility::Statement),
     def("user", 0, 0, |c, _| system(c, 288), |_, _, e| Ok(Value::str(&e.info.user))).vol(Volatility::Statement),
     def("session_user", 0, 0, |c, _| system(c, 288), |_, _, e| Ok(Value::str(&e.info.user))).vol(Volatility::Statement),
@@ -221,7 +220,7 @@ fn interval(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 
 fn sha2(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     use roll_crypto::sha2::{Sha224, Sha256, Sha384, Sha512};
-    let b = bytes(c, a, 0, env);
+    let b = bytes(c, a, 0, env)?;
     Ok(made(c, &match int(c, a, 1, env)? {
         224 => hex_text(&Sha224::digest(&b), false),
         0 | 256 => hex_text(&Sha256::digest(&b), false),
@@ -245,12 +244,20 @@ fn random_bytes(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn compress(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let b = bytes(c, a, 0, env);
+    let b = bytes(c, a, 0, env)?;
     if b.is_empty() {
         return Ok(Value::Bytes(b));
     }
+    // What can't be made smaller gets a few bytes for each 16 KB.
+    env.work.build(b.len() + b.len() / 1000 + 64)?;
     let mut z = flate2::write::ZlibEncoder::new((b.len() as u32).to_le_bytes().to_vec(), flate2::Compression::default());
-    let done = z.write_all(&b).and_then(|_| z.finish());
+    for part in b.chunks(CHUNK) {
+        env.work.step(part.len())?;
+        if z.write_all(part).is_err() {
+            return Ok(Value::Null);
+        }
+    }
+    let done = z.finish();
     Ok(done.map_or(Value::Null, |mut out| {
         // One that would end in a space gets a dot, so that a CHAR column can't cut it.
         if out.last() == Some(&b' ') {
@@ -261,7 +268,7 @@ fn compress(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn uncompress(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let b = bytes(c, a, 0, env);
+    let b = bytes(c, a, 0, env)?;
     if b.is_empty() {
         return Ok(Value::Bytes(b));
     }
@@ -276,15 +283,25 @@ fn uncompress(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         return Ok(Value::Null);
     }
     let mut out = Vec::new();
-    // Never more than the header says, whatever the stream holds.
-    match flate2::read::ZlibDecoder::new(body).take(n as u64 + 1).read_to_end(&mut out) {
-        Ok(got) if got <= n => Ok(Value::bytes(out)),
-        _ => {
-            env.warn(1259, "ZLIB: Input data corrupted");
-            Ok(Value::Null)
+    // Never more than the header says, whatever the stream holds. A byte more than that is one too many.
+    let mut z = flate2::read::ZlibDecoder::new(body).take(n as u64 + 1);
+    loop {
+        let more = env.work.room(out.len(), out.capacity(), CHUNK.min(n + 1 - out.len().min(n + 1)).max(1))?;
+        out.reserve_exact(more);
+        env.work.step(CHUNK / 8)?;
+        match z.by_ref().take(CHUNK as u64).read_to_end(&mut out) {
+            Ok(0) if out.len() <= n => return Ok(Value::bytes(out)),
+            Ok(1..) if out.len() <= n => {}
+            _ => {
+                env.warn(1259, "ZLIB: Input data corrupted");
+                return Ok(Value::Null);
+            }
         }
     }
 }
+
+/// So much is packed or unpacked before the statement is asked whether it goes on.
+const CHUNK: usize = 256 << 10;
 
 fn uuid_v1() -> [u8; 16] {
     // 100 ns since 15 October 1582, never the same twice in a process; the node is random.
@@ -331,7 +348,7 @@ fn parse_uuid(b: &[u8]) -> Option<[u8; 16]> {
 }
 
 fn uuid_to_bin(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let b = bytes(c, a, 0, env);
+    let b = bytes(c, a, 0, env)?;
     let Some(u) = parse_uuid(&b) else {
         return Err(Error::new(1411, format!("Incorrect string value: '{}' for function uuid_to_bin", cast::shown(&b, c.arg(0)))));
     };
@@ -340,7 +357,7 @@ fn uuid_to_bin(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn bin_to_uuid(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let b = bytes(c, a, 0, env);
+    let b = bytes(c, a, 0, env)?;
     let Ok(u) = <[u8; 16]>::try_from(&b[..]) else {
         return Err(Error::new(1411, format!("Incorrect string value: '{}' for function bin_to_uuid", cast::shown(&b, c.arg(0)))));
     };
@@ -367,7 +384,7 @@ fn wrong_address(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 
 /// `10.0.5.9`, and the short forms: `10.1` is 10.0.0.1.
 fn inet_aton(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let s = utf8(c, a, 0, env);
+    let s = word(c, a, 0, env)?;
     let parts: Option<Vec<u64>> = s.split('.').map(|p| p.parse::<u8>().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit())).map(u64::from)).collect();
     match parts.as_deref() {
         Some([init @ .., last]) if init.len() <= 3 => {
@@ -379,7 +396,7 @@ fn inet_aton(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 fn inet6_aton(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
-    let s = utf8(c, a, 0, env);
+    let s = word(c, a, 0, env)?;
     if let Ok(v4) = s.parse::<Ipv4Addr>() {
         return Ok(Value::bytes(v4.octets().to_vec()));
     }
@@ -393,7 +410,7 @@ fn inet6_ntoa(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     if !c.arg(0).is_binary() {
         return wrong_address(c, a, env);
     }
-    let b = bytes(c, a, 0, env);
+    let b = bytes(c, a, 0, env)?;
     if let Ok(v4) = <[u8; 4]>::try_from(&b[..]) {
         return Ok(made(c, &Ipv4Addr::from(v4).to_string()));
     }
@@ -421,12 +438,3 @@ fn last_insert_id(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     Ok(Value::UInt(n))
 }
 
-/// Text in the call's collation, or NULL when it passes max_allowed_packet.
-pub(super) fn bounded(c: &Call, b: Vec<u8>, env: &mut Env) -> Value {
-    if too_long(c, b.len(), env) { Value::Null } else { Value::Bytes(Bytes::from(b)) }
-}
-
-/// Argument `i` as UTF-8, by way of the call's collation.
-pub(super) fn as_utf8(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<String> {
-    Ok(c.collation.charset().decode_lossy(&text(c, a, i, env)?).into_owned())
-}

@@ -55,8 +55,10 @@ wait for the next connection.
   refused when it wakes. (MySQL leaves both open.)
 - Deleting a user of the API: the control plane calls `Node::disconnect(db, Some(user))`, and
   `Engine::users_changed()` if the database is loaded.
-- A new password ends nothing, as in MySQL and as [http-api.md](../mysql/http-api.md) says. A session
-  asleep is checked against the account's id, not its password.
+- **A new password ends the connections of the old one**, whichever way it was changed: the API, as
+  [http-api.md](../mysql/http-api.md) says, or `ALTER USER`. (MySQL leaves them open.) A leaked password is
+  the usual reason to change one. The node that serves the database closes them; a session asleep, there or
+  on another node, is compared with today's password when it wakes, and refused.
 
 ## Passwords
 
@@ -88,24 +90,35 @@ or a role, and nobody logs in as it. MySQL would let anybody in.
 parser doesn't compile until somebody says what it needs, and a test says one of each kind as a user
 who may do nothing. It runs first, so a refusal doesn't tell whether a table is there. What a query
 names is asked about by the binder, with the same `Rights`, before the table is looked up, and
-column by column where the user has no more.
+column by column where the user has no more. That goes for the tables of INSERT, UPDATE and DELETE too:
+`Named` (below) is for definitions, `LOCK TABLES` and the like, and the binder asks where it finds the
+table.
 
 - **A name is made whole once.** `t` may be a table of the current database, or of the one its trigger or
   foreign key is in. `Rights::allow` says which it is, asks about that one, and answers the names it
   asked about (`access/named.rs`); locks and changes take a name from there and nowhere else. One that
   nobody asked about is an error.
+- **Rights belong to names**, not to tables. A statement that waited for a lock acts on whatever has the
+  name when its turn comes, though another table had it when it was asked for: who may read `a` reads what
+  was `b` after `RENAME TABLE a TO c, b TO a`. A MySQL 8.4 does the same, for SELECT and UPDATE. So a
+  rename or a swap is also a grant, and needs ALTER and DROP on the old name and CREATE and INSERT on the new.
 - **A temporary table** is its session's, and gives no right to the table that everybody calls so: GRANT,
   RENAME, CREATE VIEW and all else that acts on the shared one asks for grants on that. A view, a
   foreign key and the lists never mean a session's own table.
-- **A table's definition** has no stored functions (3770, 3763, 3814): they would run as whoever writes a row.
+- **A table's definition** (defaults, generated columns, CHECK) is evaluated by whoever writes a row, so it
+  has nothing of a writer's session but what the server allows there: no stored functions, variables,
+  subqueries, `SLEEP` or locks (3770, 3763, 3814 and their like). Each kind of expression is allowed or
+  refused by name, and of functions those that are always the same are allowed and the others listed
+  (`bind/rules.rs`): a new one that isn't always the same is refused until somebody lists it.
 - **A view** is read with its definer's rights (its account's grants and default roles), or the
   reader's with `SQL SECURITY INVOKER`. EXPLAIN of a view asks for SHOW VIEW and for all that is behind
   it.
 - **A change through a view** is asked about twice: of the user, on the view and its columns, and of the
   view's definer, on the table and the columns behind them (and so on for a view of a view).
 - **Stored programs** run with their definer's rights, or the caller's with `SQL SECURITY INVOKER`;
-  triggers always with their definer's, who needs TRIGGER on the table and rights on the columns of OLD and
-  NEW whenever one fires. In a view it is the view's definer who calls a function. Who
+  triggers always with their definer's, who needs TRIGGER on the table whenever one fires, and rights on a
+  column of OLD or NEW wherever a statement names it: the binder asks there, so there is no list of
+  places that could miss one. In a view it is the view's definer who calls a function. Who
   makes a routine may call and change it, and what was granted on it goes when it is dropped.
 - `DEFINER = somebody else` asks for SET_ANY_DEFINER. An account that a view or program runs as is made,
   dropped or renamed only by who has ALLOW_NONEXISTENT_DEFINER (4006), with a warning.
@@ -151,15 +164,16 @@ Users of the API are safe from that.
 
 **`wire` (mysql-server)**
 
-- `Catalog::lookup(db, user)` answers all records of that name, and `LoginRecord::choose` picks by the
-  client's address (from the PROXY header, where there is one).
+- `Catalog::lookup(db, user)` answers all records of that name (`Known`), and `LoginRecord::choose` picks by
+  the client's address (from the PROXY header, where there is one). Asked again whenever a session wakes:
+  it has to be the same account with the same password.
 - A record whose verifier is none, or that is locked, is a wrong password. `require_tls` on a plain
-  connection too. `max_connections` is for that account, 0 for no limit of its own.
+  connection too. `max_connections` is for that account on one node (1226), 0 for no limit of its own.
 - Carry `host` and `id` (`Start`, `Resume`) to `Access::Account`, for users of the API with
   `host: "%"` and `id: created_ms`. `Access::Full` and `ReadOnly` are only for roll's own requests.
 - `Options::directory` is the control plane's, made for that database.
 - A user's name may have a dot in it: take what follows the last one for a database only when it looks
-  like an id (`my-` and 12 characters).
+  like an id (`my-`, then small letters and digits).
 
 **`control` (mysql-control)**
 

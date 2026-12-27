@@ -148,6 +148,96 @@ async fn a_batch_that_committed_never_says_try_again() {
     assert_eq!(n["results"][0]["rows"], json!([[2]]));
 }
 
+/// After a COMMIT whose end isn't known, nothing says that the transaction was rolled back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_may_be_kept_is_never_called_rolled_back() {
+    let _turn = TURN.lock().await;
+    let (node, at) = start(|c| c.statement_time = Duration::from_secs(4)).await;
+    assert_eq!(post(at, "/query", "full", json!({ "sql": "CREATE TABLE t(b)" })).await.0, 200);
+    let mut ws = with_stream(at).await;
+    let on = |sql: &str| json!({ "type": "execute", "stream_id": 1, "stmt": { "sql": sql } });
+    ask(&mut ws, 2, on("BEGIN IMMEDIATE")).await;
+    // (So large that its pages are handed over before the commit, which then waits for storage longer than a statement may.)
+    assert_eq!(ask(&mut ws, 3, on("INSERT INTO t VALUES (randomblob(15000000))")).await["type"], "response_ok");
+    node.bucket.hold(Some("/o/"));
+    let (commit, next) = (ask(&mut ws, 4, on("COMMIT")).await, ask(&mut ws, 5, on("SELECT 1")).await);
+    node.bucket.hold(None);
+    println!("commit: {}, then {}", commit["error"], next["error"]);
+    assert_eq!((&commit["error"]["code"], &next["error"]["code"]), (&json!("uncertain"), &json!("STREAM_CLOSED")));
+    assert!(!next["error"]["message"].as_str().unwrap().contains("rolled back"));
+}
+
+/// A cursor's later steps don't say "busy" after an earlier one committed, whatever else its client asked for in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_that_committed_never_says_busy() {
+    let _turn = TURN.lock().await;
+    let (node, at) = start(|c| c.stream_idle = Duration::from_secs(60)).await;
+    assert_eq!(post(at, "/query", "full", json!({ "sql": "CREATE TABLE t(n)" })).await.0, 200);
+    let db = node.a.open().await.unwrap();
+    let bounds = sqlite_worker::Bounds { read_only: true, time_ms: 1000, answer_bytes: 32 << 20, truncate: false };
+    let mut ws = with_stream(at).await;
+    let step = |sql: &str| json!({ "stmt": { "sql": sql } });
+    let steps = [step("INSERT INTO t VALUES (1)"), step("SELECT 1")];
+    ask(&mut ws, 2, json!({ "type": "open_cursor", "stream_id": 1, "cursor_id": 1, "batch": { "steps": steps } })).await;
+    // (The INSERT's beginning and end.)
+    ask(&mut ws, 3, json!({ "type": "fetch_cursor", "cursor_id": 1, "max_count": 2 })).await;
+    let between = ask(&mut ws, 4, json!({ "type": "execute", "stream_id": 1, "stmt": { "sql": "SELECT 2" } })).await;
+    assert_eq!(between["error"]["code"], "CURSOR_OPEN");
+    // Now there is no room for any answer of the database: its clients haven't read theirs.
+    let mut held = vec![];
+    for size in [100_000, 30_000] {
+        while let Ok(a) = db.connect().await.unwrap().execute(sqlite_worker::Statement::new(format!("SELECT randomblob({size})"), vec![]), bounds).await {
+            held.push(a);
+        }
+    }
+    let a = ask(&mut ws, 5, json!({ "type": "fetch_cursor", "cursor_id": 1, "max_count": 10 })).await;
+    println!("cursor: {} answers are held, then {}", held.len(), a["response"]["entries"]);
+    assert_eq!(a["response"]["entries"][0]["error"]["code"], "NOT_RUN");
+}
+
+/// Before the server stops, its WebSockets are closed: what runs is answered, and no new one is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_stops_answers_first() {
+    let _turn = TURN.lock().await;
+    let (node, at) = start(|_| {}).await;
+    assert_eq!(post(at, "/query", "full", json!({ "sql": "CREATE TABLE t(n)" })).await.0, 200);
+    let (mut works, mut quiet, mut stranger) = (with_stream(at).await, with_stream(at).await, socket(at).await.unwrap());
+    let _awake = node.a.open().await.unwrap().connect().await.unwrap();
+    node.bucket.faults.lock().latency = Duration::from_secs(1);
+    works.send(Message::text(json!({ "type": "request", "request_id": 2, "request": { "type": "execute", "stream_id": 1, "stmt": { "sql": "INSERT INTO t VALUES (1)" } } }).to_string())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let start = Instant::now();
+    let server = node.server.get().unwrap().clone();
+    let mut stops = tokio::spawn(async move { server.close_sockets().await });
+    assert!(tokio::time::timeout(Duration::from_millis(300), &mut stops).await.is_err(), "it waits for what runs");
+    let done = hear_one(&mut works).await;
+    println!("stop: after {:?}: {done:?}", start.elapsed());
+    assert!(done.to_text().unwrap().contains("response_ok"), "{done:?}");
+    for ws in [&mut works, &mut quiet, &mut stranger] {
+        let end = hear_one(ws).await;
+        assert!(matches!(&end, Message::Close(Some(c)) if u16::from(c.code) == 1001), "{end:?}");
+    }
+    tokio::time::timeout(Duration::from_secs(5), stops).await.expect("every socket is gone").unwrap();
+    assert!(socket(at).await.is_err());
+    // (Requests over HTTP are for whoever serves them to end.)
+    node.bucket.faults.lock().latency = Duration::ZERO;
+    assert_eq!(post(at, "/query", "full", json!({ "sql": "SELECT count(*) FROM t" })).await.1["results"][0]["rows"], json!([[1]]));
+}
+
+/// A WebSocket with a stream, and one request on it.
+async fn with_stream(at: SocketAddr) -> Socket {
+    let mut ws = socket(at).await.unwrap();
+    ws.send(Message::text(r#"{"type":"hello","jwt":"full"}"#)).await.unwrap();
+    hear_one(&mut ws).await;
+    ask(&mut ws, 1, json!({ "type": "open_stream", "stream_id": 1 })).await;
+    ws
+}
+
+async fn ask(ws: &mut Socket, id: i32, request: J) -> J {
+    ws.send(Message::text(json!({ "type": "request", "request_id": id, "request": request }).to_string())).await.unwrap();
+    serde_json::from_str(hear_one(ws).await.to_text().unwrap()).unwrap()
+}
+
 /// A socket that we end answers first what was asked for on it; and a request for which there is no room fails alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_socket_never_ends_with_an_answer_pending() {
@@ -416,7 +506,7 @@ async fn every_way_in_is_the_same() {
                 let status = r.await.unwrap().status();
                 (status, "answered").into_response()
             };
-            intake.enter(&Who::new("a", "a"), 4 << 20, req, on).await
+            intake.enter(&Who::new("a", "a"), Takes::Whole(4 << 20), req, on).await
         }
     });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -437,7 +527,13 @@ async fn every_way_in_is_the_same() {
         assert!(some.starts_with(b"HTTP/1.1 408"));
         assert_eq!(node.pool.memory().held(), 0);
     }
-    // A longer one goes on as it comes, whole, and is counted for as long as anything has it.
+    // One that announces too much is refused before any of it comes.
+    let mut s = tokio::net::TcpStream::connect(other).await.unwrap();
+    s.write_all(b"POST /query HTTP/1.1\r\nhost: x\r\ncontent-length: 5000000\r\n\r\n").await.unwrap();
+    let mut some = [0; 100];
+    let _ = tokio::time::timeout(Duration::from_millis(900), s.read(&mut some)).await.expect("it's refused at once").unwrap();
+    assert!(some.starts_with(b"HTTP/1.1 413"));
+    // An import goes on as it comes, whole, and is counted for as long as anything has it.
     let (tx, rx) = tokio::sync::oneshot::channel();
     let memory = node.pool.memory().clone();
     let pieces = futures::stream::iter((0..50).map(|n| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![n as u8; 100_000]))));
@@ -447,14 +543,14 @@ async fn every_way_in_is_the_same() {
         let _ = tx.send((memory.held(), all.concat()));
         ().into_response()
     };
-    node.intake.get().unwrap().enter(&Who::new("a", "a"), 1 << 20, req, run).await;
+    node.intake.get().unwrap().enter(&Who::new("a", "a"), Takes::Stream, req, run).await;
     let (held, all) = rx.await.unwrap();
     assert!(held >= 5_000_000 && all == (0..50).flat_map(|n| vec![n as u8; 100_000]).collect::<Vec<_>>(), "{held}");
     assert_eq!(node.pool.memory().held(), 0);
     // One that went through it already isn't counted twice on this node.
     let server = Server::new(node.clone(), &node.pool, Config { requests: Share { node: 1, owner: 1, database: 1 }, ..Default::default() });
     let req = axum::extract::Request::post("/query").header("authorization", "Bearer full").body(r#"{"sql":"SELECT 1"}"#.into()).unwrap();
-    let answer = server.intake().enter(&Who::new("a", "a"), 1 << 20, req, |req| async { tower::ServiceExt::oneshot(server.router(), req).await.unwrap() }).await;
+    let answer = server.intake().enter(&Who::new("a", "a"), Takes::Whole(1 << 20), req, |req| async { tower::ServiceExt::oneshot(server.router(), req).await.unwrap() }).await;
     assert_eq!(answer.status(), 200);
 }
 
@@ -507,6 +603,18 @@ async fn an_import_is_told_from_its_commit() {
     });
     println!("import: closed while it was being stored: {r:?}");
     assert_eq!(r.unwrap(), 2 * 4096);
+}
+
+/// SQL that ends the import's transaction by itself: never "nothing was imported". (A byte order mark is a space to SQLite.)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_knows_its_own_commit() {
+    let _turn = TURN.lock().await;
+    let (node, at) = start(|_| {}).await;
+    let sql = "\u{feff}CREATE TABLE t(n); \u{feff}COMMIT; INSERT INTO t VALUES (1); INSERT INTO nowhere VALUES (1);";
+    let r = import(&node.a.open().await.unwrap(), "application/sql", sql.into(), &Default::default()).await;
+    println!("import: with a hidden COMMIT: {r:?}");
+    assert_eq!(r.unwrap_err().code, "sql");
+    assert_eq!(post(at, "/query", "full", json!({ "sql": "SELECT count(*) FROM sqlite_schema" })).await.1["results"][0]["rows"], json!([[0]]));
 }
 
 /// A cursor that breaks off doesn't look whole.

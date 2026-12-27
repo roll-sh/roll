@@ -11,8 +11,8 @@ source scripts/lib/gate.sh
 
 product=${1:-}
 case "$product" in
-  sqlite) CRATES=(tenant-log tenant-control sqlite-store sqlite-worker sqlite-server sqlite-control) ;;
-  mysql) CRATES=(tenant-log tenant-control kv-store mysql-parser mysql-types mysql-proto mysql-engine mysql-server mysql-control) ;;
+  sqlite) CRATES=(budget tenant-log tenant-control sqlite-store sqlite-worker sqlite-server sqlite-control) ;;
+  mysql) CRATES=(budget tenant-log tenant-control kv-store mysql-parser mysql-types mysql-proto mysql-engine mysql-server mysql-control) ;;
   *) echo "usage: scripts/test-databases.sh sqlite|mysql [--force]" >&2; exit 2 ;;
 esac
 shift
@@ -37,19 +37,63 @@ test_args() {
   [[ $1:$2:$3 == roll-cli:roll:bin ]] && { ARGS=(databases::); return 0; }
   return 1
 }
-# libSQL's own JavaScript client and Drizzle against roll sqlite's server, at these versions.
-if [[ $product == sqlite && -z ${ROLL_TEST_LIBSQL:-} ]]; then
-  dir=$TARGET/libsql-client
-  packages=(@libsql/client@0.18.0 drizzle-orm@0.45.4)
-  if [[ "$(cat "$dir/.versions" 2>/dev/null)" != "${packages[*]}" ]] && command -v npm >/dev/null; then
+# Programs of other people against roll sqlite's server, each at the version named here: libSQL's own
+# JavaScript client with Drizzle, Prisma, libSQL's Go client, and two of Python's. What can't be had is said, not passed.
+if [[ $product == sqlite ]]; then
+  # What's installed in a directory is kept while its versions stay the same.
+  packages() {
+    local dir=$1
+    shift
+    [[ "$(cat "$dir/.versions" 2>/dev/null)" == "$*" ]] && return 0
+    command -v npm >/dev/null && command -v node >/dev/null || return 1
     mkdir -p "$dir"
-    npm install --prefix "$dir" --no-save --no-audit --no-fund --ignore-scripts "${packages[@]}" >/dev/null && echo "${packages[*]}" > "$dir/.versions"
+    npm install --prefix "$dir" --no-save --no-audit --no-fund --ignore-scripts "$@" >/dev/null && echo "$*" > "$dir/.versions"
+  }
+  missing=()
+  if [[ -z ${ROLL_TEST_LIBSQL:-} ]]; then
+    if packages "$TARGET/libsql-client" @libsql/client@0.18.0 drizzle-orm@0.45.4; then
+      ROLL_TEST_LIBSQL=$(cd "$TARGET/libsql-client" && pwd)
+      export ROLL_TEST_LIBSQL
+    else
+      missing+=("libSQL's JavaScript client and Drizzle (needs node, npm and its registry)")
+    fi
   fi
-  if [[ -f $dir/.versions ]] && command -v node >/dev/null; then
-    ROLL_TEST_LIBSQL=$(cd "$dir" && pwd)
-    export ROLL_TEST_LIBSQL
-  else
-    skipped="sqlite: NOT TESTED: libSQL's JavaScript client and Drizzle against the server (needs node and npm, and the npm registry)"
+  if [[ -z ${ROLL_TEST_PRISMA:-} ]]; then
+    dir=$TARGET/prisma-client
+    if packages "$dir" prisma@7.10.1 @prisma/client@7.10.1 @prisma/adapter-libsql@7.10.1 && cp crates/sqlite-server/tests/js/prisma/* "$dir" &&
+      (cd "$dir" && export CHECKPOINT_DISABLE=1 && npx --no-install prisma generate >/dev/null &&
+        npx --no-install prisma migrate diff --from-empty --to-schema schema.prisma --script > migration.sql && [[ -s migration.sql ]]); then
+      ROLL_TEST_PRISMA=$(cd "$dir" && pwd)
+      export ROLL_TEST_PRISMA
+    else
+      missing+=("Prisma (needs node, npm and its registry)")
+    fi
+  fi
+  if [[ -z ${ROLL_TEST_GO:-} ]]; then
+    mkdir -p "$TARGET/go-client"
+    dir=$(cd "$TARGET/go-client" && pwd)
+    if command -v go >/dev/null && (cd crates/sqlite-server/tests/go && go build -o "$dir/app" .); then
+      export ROLL_TEST_GO=$dir/app
+    else
+      missing+=("libSQL's Go client (needs go and its module proxy)")
+    fi
+  fi
+  if [[ -z ${ROLL_TEST_PYTHON:-} ]]; then
+    dir=$TARGET/python-clients
+    wanted=(libsql==0.1.11 turso_serverless==0.1.0)
+    if [[ "$(cat "$dir/.versions" 2>/dev/null)" != "${wanted[*]}" ]] && python3 -m venv --clear "$dir" >/dev/null &&
+      "$dir/bin/pip" install -q --disable-pip-version-check --no-deps --only-binary :all: "${wanted[@]}"; then
+      echo "${wanted[*]}" > "$dir/.versions"
+    fi
+    if [[ "$(cat "$dir/.versions" 2>/dev/null)" == "${wanted[*]}" ]]; then
+      ROLL_TEST_PYTHON=$(cd "$dir" && pwd)/bin/python
+      export ROLL_TEST_PYTHON
+    else
+      missing+=("Python's clients (needs python3 with venv, and PyPI)")
+    fi
+  fi
+  if ((${#missing[@]})); then
+    skipped=$(printf 'sqlite: NOT TESTED against the server: %s\n' "${missing[@]}")
     echo "$skipped" >&2
   fi
 fi

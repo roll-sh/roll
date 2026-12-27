@@ -1,19 +1,16 @@
 //! Triggers at work.
 
 use super::run::{Answers, broken};
-use super::define::names_of;
-use super::steps::{self, Place, What};
+use super::steps::{self, Place};
 use super::{Entry, Frame, Program, Scope, TriggerRow, read};
 use crate::access::privilege::Privileges;
 use crate::catalog::programs::Kind;
 use crate::catalog::{RowEvent, Trigger};
 use crate::exec::Cx;
 use crate::family::{Member, name_of};
-use crate::names::Name;
 use crate::session::Session;
-use crate::walk::Names;
 use futures::future::BoxFuture;
-use mysql_parser::ast::{ColumnName, Join, NamedTable, SelectItem, SetItem, Statement, StatementKind};
+use mysql_parser::ast::StatementKind;
 use mysql_types::{Error, Result, Row, Value};
 use std::sync::Arc;
 
@@ -23,43 +20,9 @@ impl Trigger {
             let source = format!("CREATE TRIGGER t BEFORE INSERT ON t FOR EACH ROW {}", self.body).into_bytes();
             let StatementKind::CreateTrigger(c) = read(&source, &self.made)?.kind else { return Err(broken()) };
             let steps = steps::compile(&c.body, Place::Trigger, &[])?;
-            let mut row = RowUse::default();
-            for s in &steps.steps {
-                let What::Run(Statement { kind: StatementKind::Set(items), .. }) = &s.what else { continue };
-                for i in items {
-                    if let SetItem::Variable { base: Some(b), name, .. } = i
-                        && b.name.eq_ignore_ascii_case("new")
-                    {
-                        row.0.push((name.name.clone(), Privileges::UPDATE));
-                    }
-                }
-            }
-            names_of(&steps, &mut row);
-            row.0.sort();
-            row.0.dedup();
-            Ok(Program { steps, source, row: row.0 })
+            Ok(Program { steps, source })
         })
     }
-}
-
-/// The columns of its row that a trigger reads and sets.
-#[derive(Default)]
-struct RowUse(Vec<(String, Privileges)>);
-
-impl Names for RowUse {
-    fn column(&mut self, name: &mut ColumnName) {
-        if let (Some(t), None) = (&name.table, &name.schema)
-            && (t.name.eq_ignore_ascii_case("new") || t.name.eq_ignore_ascii_case("old"))
-        {
-            self.0.push((name.name.name.clone(), Privileges::SELECT));
-        }
-    }
-
-    fn table(&mut self, _: &mut NamedTable) {}
-
-    fn items(&mut self, _: &mut Vec<SelectItem>) {}
-
-    fn join(&mut self, _: &mut Join) {}
 }
 
 impl Member {
@@ -95,14 +58,6 @@ impl Cx<'_> {
 }
 
 impl Session {
-    /// The trigger just entered is its definer's, who must have TRIGGER on the table still, and may do
-    /// with its rows no more than they may themselves: whoever writes to the table runs it.
-    fn may_fire(&self, table: &Name) -> Result<()> {
-        self.rights.on_shared(table, Privileges::TRIGGER)?;
-        let program = &self.programs.calls.last().expect("just entered").program;
-        program.row.iter().try_for_each(|(column, wanted)| self.rights.shared_column(table, column, *wanted))
-    }
-
     /// The triggers of a time and an event, one after the other; and NEW as they leave it.
     fn triggers(&mut self, mut row: TriggerRow) -> BoxFuture<'_, Result<Option<Row>>> {
         Box::pin(async move {
@@ -118,7 +73,9 @@ impl Session {
                 };
                 // It has no parameters, and its blocks count from there all the same.
                 self.enter(entry, program, Frame { row: Some(row), scopes: vec![Scope::default()], ..Frame::default() })?;
-                let out = match self.may_fire(&name_of(&table)) {
+                // It is its definer's now, who must have TRIGGER on the table still. (What it does with the
+                // row is asked where it does it.)
+                let out = match self.rights.on_shared(&name_of(&table), Privileges::TRIGGER) {
                     Ok(()) => self.steps(&mut Answers::nobody("trigger")).await,
                     Err(e) => Err(e),
                 };

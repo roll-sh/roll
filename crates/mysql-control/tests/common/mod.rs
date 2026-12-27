@@ -43,16 +43,21 @@ impl Shared {
     }
 
     pub async fn node(&self, name: &str, cluster: Option<Arc<Cluster>>) -> Node {
-        let catalog = Catalog::open(self.db.clone(), PRODUCT).unwrap();
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(self.dir.path().join("objects"))).unwrap();
+        self.node_on(name, cluster, objects, StoreOptions::default(), Config::default().grace).await
+    }
+
+    /// On object storage of the caller's.
+    pub async fn node_on(&self, name: &str, cluster: Option<Arc<Cluster>>, objects: pg_storage::Objects, options: StoreOptions, grace: Duration) -> Node {
+        let catalog = Catalog::open(self.db.clone(), PRODUCT).unwrap();
         let log = Log::start(name, objects, Default::default()).await.unwrap();
-        let store = Store::new(log.clone(), StoreOptions::default()).unwrap();
+        let store = Store::new(log.clone(), options).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let address = Address::Shared { host: "127.0.0.1".into(), port, tls: false };
         let usage = Usage::new(catalog.clone());
         let soon = Duration::from_millis(300);
-        let cfg = Config { sleep_after: soon, unload_after: soon, scratch: self.dir.path().into(), ..Default::default() };
+        let cfg = Config { sleep_after: soon, unload_after: soon, grace, scratch: self.dir.path().into(), ..Default::default() };
         let users = Users::open(catalog.clone(), address.clone()).unwrap();
         let engine = Engine::start(log.clone(), store, Work::new(WorkOptions::new(self.dir.path())).unwrap(), cfg, catalog.clone(), usage.clone(), users);
         let front = Front::new(&engine, cluster.clone()).unwrap();

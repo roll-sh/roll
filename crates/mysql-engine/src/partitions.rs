@@ -274,7 +274,7 @@ impl Partitioning {
 }
 
 /// The columns of an expression the server printed: the names in quotes that aren't text.
-fn names_in(expr: &str) -> Vec<String> {
+pub fn names_in(expr: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = expr;
     while let Some(at) = rest.find('`') {
@@ -692,6 +692,8 @@ impl Function {
                         Place::Over => return Ok(Some(vec![])),
                         Place::Under => None,
                         Place::At(v) => Some(if *included { v } else { beside(&v, 1).unwrap_or(v) }),
+                        // Rather one partition too many.
+                        Place::Beside(v, _) => Some(v),
                     };
                     if let Some(v) = v {
                         from = self.edge(row.clone(), *column, near(v, ty, -1), itself, env)?.unwrap_or_default();
@@ -706,6 +708,7 @@ impl Function {
                         Place::Under => return Ok(Some(vec![])),
                         Place::Over => None,
                         Place::At(v) => Some((*included, v)),
+                        Place::Beside(v, _) => Some((true, v)),
                     };
                     if let Some((included, v)) = v {
                         let under = if included { None } else { beside(&v, -1) };

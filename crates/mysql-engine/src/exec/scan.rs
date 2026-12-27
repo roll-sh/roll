@@ -6,9 +6,10 @@ use crate::error::from_store;
 use crate::plan::{self, Access, Scan, Wait};
 use crate::rows::{Rows, Wanted};
 use bytes::Bytes;
-use kv_store::{Cursor, Direction, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
+use kv_store::{Cursor, Direction, Isolation, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
 use mysql_types::codec::{KeyPart, encode_key};
-use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, cast};
+use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, Zone, cast};
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -171,7 +172,9 @@ impl ScanCursor {
         let mut out = Vec::with_capacity(batch.len());
         // The snapshot still has the entries of rows this transaction changed itself, beside their new
         // ones: then an entry counts only when it is the one its row has now.
-        let own = self.scan.index != 0 && cx.tx.has_writes();
+        // And what others have written is read as it is, an entry before its row or after it.
+        let uncommitted = self.scan.index != 0 && cx.tx.isolation() == Isolation::ReadUncommitted;
+        let own = self.scan.index != 0 && cx.tx.has_writes() || uncommitted;
         let through = own || self.scan.index != 0 && !self.scan.covering;
         let mut found = VecDeque::new();
         // Rows are fetched by a few megabytes at a time, whatever each of them turns out to have.
@@ -191,11 +194,11 @@ impl ScanCursor {
             let mut row = self.base.clone();
             match found.pop_front() {
                 Some(Some(stored)) if own && !self.is_entry(&stored, key, value)? => continue,
-                Some(None) if own => continue,
-                Some(Some(stored)) => self.fill(&stored, &mut row)?,
+                Some(None) if own || uncommitted => continue,
+                Some(Some(stored)) => self.fill(&stored, &mut row, cx)?,
                 // An entry without its row: both are written in one transaction, and read in one snapshot.
                 Some(None) => return Err(Error::new(1712, format!("Index {} is corrupted", self.scan.table.indexes[self.scan.index].name))),
-                None => self.fill_from(key, value, &mut row)?,
+                None => self.fill_from(key, value, &mut row, cx)?,
             }
             if let Some(slot) = self.scan.key_slot {
                 row[slot] = Value::bytes(if self.scan.index == 0 { key.to_vec() } else { self.rows.key_of_entry(key, value)? });
@@ -230,13 +233,13 @@ impl ScanCursor {
             let mut row = self.base.clone();
             let mut row_key = entry.key.clone();
             if self.scan.index == 0 {
-                self.fill(&entry.value, &mut row)?;
+                self.fill(&entry.value, &mut row, cx)?;
             } else {
                 // The entry is locked, and then its row, whatever the index has.
                 let key = self.rows.key_of_entry(&entry.key, &entry.value)?;
                 let found = cx.tx.get_locked(&self.rows.indexes[0].span, &key, mode(lock), on_locked(lock));
                 match cx.killer.guard(std::pin::pin!(found)).await?.map_err(from_store)? {
-                    Some(stored) => self.fill(&stored, &mut row)?,
+                    Some(stored) => self.fill(&stored, &mut row, cx)?,
                     None => continue,
                 }
                 row_key = key.into();
@@ -254,15 +257,15 @@ impl ScanCursor {
         Ok(out)
     }
 
-    fn fill(&self, stored: &Bytes, row: &mut Row) -> Result<()> {
-        self.rows.fill(stored, &self.wanted, &mut row[self.scan.first_slot..])
+    fn fill(&self, stored: &Bytes, row: &mut Row, cx: &mut Cx<'_>) -> Result<()> {
+        self.rows.fill(stored, &self.wanted, &mut row[self.scan.first_slot..], &mut cx.env.work)
     }
 
-    fn fill_from(&self, key: &[u8], value: &Bytes, row: &mut Row) -> Result<()> {
+    fn fill_from(&self, key: &[u8], value: &Bytes, row: &mut Row, cx: &mut Cx<'_>) -> Result<()> {
         let own = &mut row[self.scan.first_slot..];
         match self.scan.index {
-            0 => self.rows.fill(value, &self.wanted, own),
-            n => self.rows.decode_entry(n, key, value, &self.scan.columns, own),
+            0 => self.rows.fill(value, &self.wanted, own, &mut cx.env.work),
+            n => self.rows.decode_entry(n, key, value, &self.scan.columns, own, &mut cx.env.work),
         }
     }
 }
@@ -282,6 +285,8 @@ fn on_locked(l: plan::Lock) -> OnLocked {
 /// Where a value lies among those a key part can have.
 pub enum Place {
     At(Value),
+    /// The part can't have the value itself. This is the one next to it, and whether it is above.
+    Beside(Value, bool),
     /// Under all of them, above all of them.
     Under,
     Over,
@@ -303,10 +308,28 @@ pub fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> 
     Ok(match to.kind {
         Kind::Decimal => {
             let d = cast::to_decimal(v, from, env)?;
-            match d.fits(to.length, to.scale) {
-                true => Place::At(Value::Decimal(d.round(to.scale).unwrap_or(d))),
-                false if d.is_negative() => Place::Under,
-                false => Place::Over,
+            let kept = d.round(to.scale).unwrap_or(d);
+            match kept.cmp(&d) {
+                _ if !kept.fits(to.length, to.scale) => if d.is_negative() { Place::Under } else { Place::Over },
+                Ordering::Equal => Place::At(Value::Decimal(kept)),
+                c => Place::Beside(Value::Decimal(kept), c.is_gt()),
+            }
+        }
+        // With all its digits, and with those the part has.
+        Kind::DateTime | Kind::Timestamp | Kind::Date | Kind::Time if from.is_temporal() => {
+            let kind = if to.kind == Kind::Time { Kind::Time } else { Kind::DateTime };
+            let whole = cast::cast(v, from, &Type::temporal(kind, 6), env)?;
+            let kept = cast::cast(&whole, &Type::temporal(kind, 6), &Type::temporal(kind, to.scale), env)?;
+            let own = cast::cast(&whole, &Type::temporal(kind, 6), to, env)?;
+            let c = match (&kept, &whole) {
+                (Value::DateTime(a), Value::DateTime(b)) => a.cmp(b),
+                (Value::Time(a), Value::Time(b)) => a.cmp(b),
+                _ => Ordering::Equal,
+            };
+            match own {
+                Value::Null => Place::Under,
+                own if c.is_eq() => Place::At(own),
+                own => Place::Beside(own, c.is_gt()),
             }
         }
         _ if to.is_string() => Place::At(Value::Bytes(cast::to_collation(v, from, to.collation, env)?)),
@@ -317,6 +340,16 @@ pub fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> 
             v => Place::At(v),
         },
     })
+}
+
+/// A clock that is put back goes through some local times twice: a bound of UTC is as far out as that can
+/// be, and the condition stays.
+fn apart(v: Value, is_low: bool, env: &Env) -> Value {
+    const MOST: i64 = 3 * 3600 * 1_000_000;
+    match (v, &env.zone) {
+        (Value::Timestamp(t), Zone::Named(_)) => Value::Timestamp(if is_low { t - MOST } else { t + MOST }),
+        (v, _) => v,
+    }
 }
 
 /// The key of a range's equal parts; `None` when no entry can have it.
@@ -359,9 +392,17 @@ fn range(prefix: Vec<u8>, part: Option<&KeyPart>, low: Option<(Value, &Type, boo
         }
         Ok(match place(&v, ty, &part.ty, env)? {
             Place::At(v) => {
+                let v = if part.ty.kind == Kind::Timestamp { apart(v, is_low, env) } else { v };
                 let mut k = prefix.clone();
                 encode_key(&v, part, &mut k)?;
                 Some(Some((k, included)))
+            }
+            // What is above the value begins with the next one, or after the one before.
+            Place::Beside(v, above) => {
+                let v = if part.ty.kind == Kind::Timestamp { apart(v, is_low, env) } else { v };
+                let mut k = prefix.clone();
+                encode_key(&v, part, &mut k)?;
+                Some(Some((k, above == is_low)))
             }
             // Under all: no bound for a lower one, and nothing is left for an upper one.
             Place::Under if is_low => Some(None),

@@ -188,7 +188,7 @@ async fn answers_of_a_server() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_load_that_broke_off_is_begun_again() {
     let name = "mysqldump-8.0";
-    let server = ours::Server::start().await;
+    let server = ours::Server::with([("root", "root", false)]).await;
     let dump = std::fs::read(dir().join(format!("{name}.sql"))).unwrap();
     let all = statements(&dump);
     let at = all.iter().position(|(_, s)| s.starts_with(b"INSERT INTO `orders`")).unwrap();
@@ -225,7 +225,7 @@ async fn check(name: &str) {
         std::fs::write(expected, load(&url, name).await.replace("ENGINE=MyISAM", "ENGINE=InnoDB").replace("root`@`localhost", "root`@`%")).unwrap();
         return;
     }
-    let server = ours::Server::start().await;
+    let server = ours::Server::with([("root", "root", false)]).await;
     let is = load(&server.url, name).await;
     if mode == "ours" && mariadbs {
         std::fs::write(expected, is).unwrap();

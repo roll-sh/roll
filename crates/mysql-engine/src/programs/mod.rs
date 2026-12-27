@@ -52,8 +52,6 @@ pub struct Program {
     pub steps: Steps,
     /// The text its statements' spans are places in.
     pub source: Vec<u8>,
-    /// A trigger's: what it does with the columns of its row.
-    row: Vec<(String, Privileges)>,
 }
 
 /// What a session knows of the programs it runs.
@@ -196,6 +194,11 @@ impl TriggerRow {
 }
 
 impl Frame {
+    /// The row a trigger is about.
+    pub fn row(&self) -> Option<&TriggerRow> {
+        self.row.as_ref()
+    }
+
     /// The variable of a name, the nearest; or a trigger's `NEW.a`. `None`: the name is something else.
     pub fn value(&self, name: &ColumnName) -> Result<Option<(Value, Type)>> {
         let Some(table) = &name.table else {
@@ -457,6 +460,7 @@ impl Session {
             return Err(Error::new(1362, "Updating of NEW row is not allowed in after trigger"));
         }
         let (ty, column) = (row.types[at].clone(), row.table.columns[at].name.clone());
+        self.rights.shared_column(&name_of(&row.table), &column, Privileges::UPDATE)?;
         let v = self.converted(v, from, &ty, &column)?;
         if let Some(r) = self.programs.call().frame.row.as_mut().and_then(|r| r.new.as_mut()) {
             r[at] = v;

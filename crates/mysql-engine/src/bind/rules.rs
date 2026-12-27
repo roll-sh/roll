@@ -3,8 +3,10 @@
 
 use super::*;
 use crate::catalog::{self, DefaultValue};
+use crate::userlocks::LockCall;
 use crate::walk;
 use mysql_parser::ast::StatementKind;
+use mysql_types::func::Volatility;
 
 /// By place in the row, in the columns' order.
 #[derive(Default)]
@@ -24,6 +26,106 @@ impl Rules {
     }
 }
 
+/// Where an expression of a definition stands, by the name of the column or the constraint. Whoever
+/// writes to the table evaluates it, and it may be somebody else's: nothing of the writer's session is
+/// in it that the server doesn't allow there too.
+pub(super) enum Definition {
+    Default(String),
+    Generated(String),
+    Check(String),
+    /// A functional index's, by the index's name.
+    Part(String),
+}
+
+/// Built-in functions that say something else each time, or to each session, and may be called all the
+/// same. Whatever isn't always the same and isn't here is refused.
+const IN_DEFAULTS: &str = "connection_id curdate current_role current_user curtime database now rand random_bytes roles_graphml \
+    statement_digest statement_digest_text sysdate unix_timestamp user utc_date utc_time utc_timestamp uuid uuid_short";
+const IN_CHECKS: &str = "random_bytes statement_digest statement_digest_text sysdate";
+
+pub(super) fn is_query(e: &ast::ExprKind) -> bool {
+    matches!(e, ast::ExprKind::Subquery(_) | ast::ExprKind::Exists(_) | ast::ExprKind::InQuery { .. } | ast::ExprKind::Quantified { .. })
+}
+
+impl Definition {
+    fn starts(&self) -> String {
+        match self {
+            Definition::Default(c) => format!("Default value expression of column '{c}'"),
+            Definition::Generated(c) => format!("Expression of generated column '{c}'"),
+            Definition::Check(c) => format!("An expression of a check constraint '{c}'"),
+            Definition::Part(i) => format!("Expression of functional index '{i}'"),
+        }
+    }
+
+    fn disallowed(&self, function: &str) -> Error {
+        let (code, a) = match self {
+            Definition::Part(_) => return self.nothing_else(),
+            Definition::Default(_) => (3770, "a "),
+            Definition::Generated(_) => (3763, "a "),
+            Definition::Check(_) => (3814, ""),
+        };
+        Error::new(code, format!("{} contains {a}disallowed function: {function}.", self.starts()))
+    }
+
+    /// A subquery's or a parameter's error.
+    pub fn nothing_else(&self) -> Error {
+        let (code, a) = match self {
+            Definition::Default(_) => (3769, "a "),
+            Definition::Generated(_) => (3102, "a "),
+            Definition::Check(_) => (3815, ""),
+            Definition::Part(_) => (3758, "a "),
+        };
+        Error::new(code, format!("{} contains {a}disallowed function.", self.starts()))
+    }
+
+    /// What else than a function may stand there, before it is bound.
+    pub fn takes(&self, e: &ast::ExprKind) -> Result<(), Error> {
+        use ast::ExprKind as A;
+        match e {
+            A::UserVar(_) | A::AssignUserVar { .. } | A::SystemVar { .. } => Err(match self {
+                Definition::Part(_) => self.nothing_else(),
+                Definition::Default(c) | Definition::Generated(c) => Error::new(3772, format!("Default value expression of column '{c}' cannot refer user or system variables.")),
+                Definition::Check(_) => Error::new(3816, format!("{} cannot refer to a user or system variable.", self.starts())),
+            }),
+            A::Param(_) => Err(self.nothing_else()),
+            A::Match { .. } => Err(self.disallowed("match")),
+            A::Values(_) => Err(self.disallowed("values")),
+            // (Those that say so themselves; functions: `calls`; and subqueries, once they are bound.)
+            A::Subquery(_) | A::Exists(_) | A::InQuery { .. } | A::Quantified { .. } | A::Aggregate(_) | A::Window(_) | A::Func { .. } => Ok(()),
+            A::Literal(_) | A::Column(_) | A::And(_) | A::Or(_) | A::Not(_) | A::Unary { .. } | A::Binary { .. } | A::IsNull { .. } | A::IsTruth { .. } | A::Between { .. }
+            | A::InList { .. } | A::Like { .. } | A::MemberOf { .. } | A::Row(_) | A::Case { .. } | A::Cast { .. } | A::ConvertUsing { .. } | A::Collate { .. } | A::DateAdd { .. }
+            | A::TimestampDiff { .. } | A::Extract { .. } | A::GetFormat { .. } | A::Trim { .. } | A::Char { .. } | A::WeightString { .. } | A::JsonValue(_) | A::Default(_) => Ok(()),
+        }
+    }
+
+    pub fn calls(&self, name: &ast::ObjectName) -> Result<(), Error> {
+        let quoted = crate::show::quoted;
+        let f = name.name.name.to_ascii_lowercase();
+        if let Some(s) = &name.schema {
+            return Err(self.disallowed(&format!("{}.{}", quoted(&s.name), quoted(&name.name.name))));
+        }
+        let own = LockCall::by_name(&f).is_some();
+        if !own && !Typing::is_builtin(&f) {
+            return Err(self.disallowed(&quoted(&name.name.name)));
+        }
+        let among = |list: &str| list.split_whitespace().any(|n| n == f);
+        let may = match mysql_types::func::volatility(&f) {
+            _ if own => false,
+            Some(Volatility::Immutable) => true,
+            _ => match self {
+                Definition::Default(_) => among(IN_DEFAULTS),
+                Definition::Generated(_) | Definition::Part(_) => false,
+                Definition::Check(_) => among(IN_CHECKS),
+            },
+        };
+        match &f[..] {
+            _ if may => Ok(()),
+            "version" | "icu_version" => Err(self.disallowed(&format!("{f}()"))),
+            _ => Err(self.disallowed(&f)),
+        }
+    }
+}
+
 impl Binder<'_> {
     pub fn rules(&mut self, table: &Arc<catalog::Table>) -> Bound<Rules> {
         let mut out = Rules::default();
@@ -37,16 +139,21 @@ impl Binder<'_> {
             self.add_table(table, table.name.clone(), Some(table.schema.clone()))?;
             for (at, c) in table.columns.iter().enumerate() {
                 if let Some(DefaultValue::Expr(text)) = &c.default {
-                    self.refuses = Some((3770, format!("Default value expression of column '{}' contains a disallowed function", c.name)));
+                    self.definition = Some(Definition::Default(c.name.clone()));
                     out.defaults.push((at, self.kept(text, "default value expression")?));
                 }
                 if let Some(g) = &c.generated {
-                    self.refuses = Some((3763, format!("Expression of generated column '{}' contains a disallowed function", c.name)));
-                    out.generated.push((at, self.kept(&g.expr, "generated column function")?));
+                    let index = table.indexes.iter().find(|i| g.part && i.parts.iter().any(|p| p.column == c.id));
+                    let (its, clause) = match index {
+                        Some(i) => (Definition::Part(i.name.clone()), "functional index"),
+                        None => (Definition::Generated(c.name.clone()), "generated column function"),
+                    };
+                    self.definition = Some(its);
+                    out.generated.push((at, self.kept(&g.expr, clause)?));
                 }
             }
             for c in &table.checks {
-                self.refuses = Some((3814, format!("An expression of a check constraint '{}' contains disallowed function", c.name)));
+                self.definition = Some(Definition::Check(c.name.clone()));
                 let e = self.kept(&c.expr, CHECK).map_err(|e| match e {
                     Fail::Error(e) if e.code == 1054 => {
                         let column = e.message.split('\'').nth(1).unwrap_or_default().to_string();
@@ -60,12 +167,9 @@ impl Binder<'_> {
             }
             Ok(())
         })();
-        self.refuses = None;
-        let b = self.blocks.pop().unwrap();
+        self.definition = None;
+        self.blocks.pop();
         bound?;
-        if !b.subqueries.is_empty() {
-            return Err(Error::unsupported("a subquery in a table's definition").into());
-        }
         Ok(out)
     }
 

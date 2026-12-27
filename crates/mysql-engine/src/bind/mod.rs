@@ -9,14 +9,17 @@
 
 pub mod change;
 mod expr;
+mod grown;
 mod json;
 mod partitions;
+pub mod parts;
 mod query;
 pub mod rules;
 mod view;
 mod window;
 pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
+pub use grown::Grown;
 
 use crate::access::account::Known;
 use crate::access::named::canonical;
@@ -32,7 +35,7 @@ use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
 use mysql_types::{Env, Error, Type, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub enum Fail {
     /// Relations to load, all that were met so far.
@@ -71,6 +74,7 @@ pub struct Settings<'a> {
     pub functions: &'a Functions,
     /// `CURRENT_USER()`, where it isn't the session's.
     pub user: Option<&'a str>,
+    pub grown: &'a Grown,
 }
 
 /// Whose rights names are bound with: the session's, and inside a view its definer's.
@@ -170,9 +174,8 @@ pub struct Binder<'a> {
     optional_side: bool,
     /// Kept for a view, which is stored with its names in full.
     pub resolved: Option<Resolved>,
-    /// In a table's own definition, which can't have a stored function: it would run for whoever writes
-    /// to the table, as them. The error of one there, without its name.
-    refuses: Option<(u16, String)>,
+    /// In a table's own definition.
+    definition: Option<rules::Definition>,
 }
 
 struct Cte {
@@ -240,6 +243,9 @@ struct Table {
     schema: Option<String>,
     alias: String,
     columns: Vec<Column>,
+    /// Where they are, by their names in lower case.
+    places: OnceLock<HashMap<String, Vec<usize>>>,
+    _held: grown::Held,
     first_slot: usize,
     /// It is the side of an outer join that may be missing: all its columns can be NULL.
     optional: bool,
@@ -270,7 +276,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, resolved: None, refuses: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -312,10 +318,21 @@ impl<'a> Binder<'a> {
         out
     }
 
+    /// A program's variable, or what a trigger's row has in a column that its definer may read: whoever
+    /// writes to the table runs it.
+    fn local(&self, name: &ast::ColumnName) -> Bound<Option<(Value, Type)>> {
+        let Some(frame) = self.settings.locals else { return Ok(None) };
+        let found = frame.value(name)?;
+        if let (Some(_), Some(row), Some(_)) = (&found, frame.row(), &name.table) {
+            self.settings.reader.rights.shared_column(&crate::family::name_of(&row.table), &name.name.name, Privileges::SELECT)?;
+        }
+        Ok(found)
+    }
+
     /// The slot of a column, looked for from the innermost block out.
     fn column(&mut self, name: &ast::ColumnName) -> Bound<Expr> {
         // A program's variable goes before a column of its name.
-        if let Some((v, ty)) = self.settings.locals.map(|f| f.value(name)).transpose()?.flatten() {
+        if let Some((v, ty)) = self.local(name)? {
             return Ok(typing::constant(v, ty));
         }
         let clause = self.block().clause;
@@ -516,17 +533,36 @@ fn find(b: &Block, name: &ast::ColumnName, clause: &str) -> Result<Option<(usize
         if !its {
             continue;
         }
-        for (j, c) in t.columns.iter().enumerate() {
-            if !same_name(&c.name, &name.name.name) || c.joined && name.table.is_none() {
-                continue;
+        let mut meet = |j: usize| {
+            if t.columns[j].joined && name.table.is_none() {
+                return Ok(());
             }
             if found.is_some() {
                 return Err(Error::new(1052, format!("Column '{}' in {clause} is ambiguous", written(name))));
             }
             found = Some((i, j));
+            Ok(())
+        };
+        if t.columns.len() > WIDE {
+            t.places().get(&name.name.name.to_lowercase()).into_iter().flatten().try_for_each(|j| meet(*j))?;
+        } else {
+            (0..t.columns.len()).filter(|j| same_name(&t.columns[*j].name, &name.name.name)).try_for_each(meet)?;
         }
     }
     Ok(found)
+}
+
+/// A table with more columns has them by name: a query that names them all looks for each.
+const WIDE: usize = 32;
+
+impl Table {
+    fn places(&self) -> &HashMap<String, Vec<usize>> {
+        self.places.get_or_init(|| {
+            let mut all: HashMap<String, Vec<usize>> = HashMap::with_capacity(self.columns.len());
+            self.columns.iter().enumerate().for_each(|(j, c)| all.entry(c.name.to_lowercase()).or_default().push(j));
+            all
+        })
+    }
 }
 
 fn written(name: &ast::ColumnName) -> String {

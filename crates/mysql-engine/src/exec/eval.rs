@@ -120,10 +120,16 @@ impl Scope<'_> {
                 }
                 truth(self.compare_rows(*op, &values)?)
             }
-            ExprKind::In(a, list) => {
+            ExprKind::In(a, list, values) => {
                 let x = self.eval(a, row)?;
                 if x.is_null() {
                     return Ok(Value::Null);
+                }
+                if let Some(v) = values {
+                    let mut key = Vec::new();
+                    super::key_part(&x, &a.ty, &v.by, self.env, &mut key)?;
+                    let found = v.keys.contains(&key);
+                    return Ok(truth(if !found && v.null { None } else { Some(found) }));
                 }
                 let mut null = false;
                 for (b, by) in list {

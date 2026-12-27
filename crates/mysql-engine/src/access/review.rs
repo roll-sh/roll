@@ -122,3 +122,51 @@ async fn rv_a_new_password_is_kept_or_refused() {
     let said = code(&mut root, "ALTER USER shop IDENTIFIED BY 'another horse battery' DEFAULT ROLE NONE").await;
     assert!(said != 0 || kept() != before, "OK, and the old password still opens the database");
 }
+
+// -- the second look
+
+/// A control plane whose users change while a statement about accounts is being stored.
+#[derive(Default)]
+struct Meanwhile {
+    records: Records,
+    engine: std::sync::OnceLock<Arc<Engine>>,
+    now: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl Directory for Meanwhile {
+    async fn managed(&self) -> Result<Vec<Managed>> {
+        self.records.managed().await
+    }
+
+    async fn put(&self, login: LoginRecord) -> Result<()> {
+        if self.now.swap(false, Ordering::AcqRel) {
+            self.records.managed.lock().unwrap().retain(|m| m.name != "bob");
+            self.engine.get().unwrap().users_changed();
+        }
+        self.records.put(login).await
+    }
+
+    async fn remove(&self, id: u64) -> Result<()> {
+        self.records.remove(id).await
+    }
+}
+
+/// A user of the API is deleted while another statement stores an account: the user is gone all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn rv2_a_user_deleted_during_a_grant_is_gone() {
+    let d = Arc::new(Meanwhile::default());
+    d.records.managed.lock().unwrap().extend([
+        Managed { name: "app".into(), read_only: false, created_ms: 5 }, Managed { name: "bob".into(), read_only: false, created_ms: 6 },
+    ]);
+    let s = Server::start_with(Some(d.clone())).await;
+    assert!(d.engine.set(s.engine.clone()).is_ok());
+    let mut app = log_in(&s.engine, "app", None).await.unwrap();
+    let mut bob = log_in(&s.engine, "bob", None).await.unwrap();
+    assert_eq!(code(&mut app, "CREATE USER alice").await, 0);
+    d.now.store(true, Ordering::Release);
+    assert_eq!(code(&mut app, "ALTER USER alice ACCOUNT LOCK").await, 0);
+    assert!(!d.now.load(Ordering::Acquire), "bob was deleted meanwhile");
+    assert_eq!(code(&mut bob, "SELECT 1").await, 1045, "a session of a user that is gone");
+    assert_eq!(log_in(&s.engine, "bob", None).await.err().map(|e| e.code), Some(1045));
+}

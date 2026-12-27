@@ -7,7 +7,7 @@ use crate::collation::Collation;
 use crate::decimal::Decimal;
 use crate::env::Env;
 use crate::error::{Error, Level, Result};
-use crate::json::Json;
+use crate::json::{Doc, Json};
 use crate::temporal::{self, DateTime, MAX_TIME, MICROS, Time, days_in_month};
 use crate::types::{Kind, NOT_FIXED, Type};
 use crate::value::{Value, part, text, timestamp_local};
@@ -116,7 +116,7 @@ pub fn to_f64(v: &Value, t: &Type, env: &mut Env) -> Result<f64> {
             }
             r
         }
-        Value::Json(j) => match &**j {
+        Value::Json(j) => match &***j {
             Json::Bool(b) => *b as u8 as f64,
             Json::String(s) => {
                 let (r, all) = parse_real(s.as_bytes());
@@ -166,7 +166,7 @@ pub fn to_decimal(v: &Value, t: &Type, env: &mut Env) -> Result<Decimal> {
             }
             d
         }
-        Value::Json(j) => match &**j {
+        Value::Json(j) => match &***j {
             Json::Bool(b) => (*b as i64).into(),
             Json::Int(n) => (*n).into(),
             Json::UInt(n) => (*n).into(),
@@ -208,7 +208,7 @@ pub fn to_i128(v: &Value, t: &Type, env: &mut Env) -> Result<i128> {
             }
             n
         }
-        Value::Json(j) => match &**j {
+        Value::Json(j) => match &***j {
             Json::Bool(b) => *b as i128,
             Json::Int(n) => *n as i128,
             Json::UInt(n) => *n as i128,
@@ -259,10 +259,45 @@ pub fn to_text(v: &Value, t: &Type, env: &Env) -> Bytes {
     if !ascii {
         return b;
     }
-    if t.kind == Kind::Json || !cs.is_ascii_based() {
-        return Bytes::from(crate::charset::Charset::Utf8mb4.convert(&b, if t.kind == Kind::Json { crate::charset::Charset::Utf8mb4 } else { cs }).0);
+    if t.kind != Kind::Json && !cs.is_ascii_based() {
+        return Bytes::from(crate::charset::Charset::Utf8mb4.convert(&b, cs).0);
     }
     b
+}
+
+/// [`to_text`] for whatever goes on with the text: a document's is taken from the statement's memory.
+pub fn text_of(v: &Value, t: &Type, env: &mut Env) -> Result<Bytes> {
+    let Value::Json(j) = v else { return Ok(to_text(v, t, env)) };
+    let (s, held) = j.text(&mut env.work)?;
+    env.work.keep(Bytes::from(s), held)
+}
+
+/// `b` in another character set, and whether something was lost.
+fn converted(b: &[u8], from: crate::charset::Charset, to: crate::charset::Charset, env: &mut Env) -> Result<(Bytes, bool)> {
+    let held = env.work.take(from.size_in(b, to))?;
+    let (out, lost) = from.convert(b, to);
+    Ok((env.work.keep(Bytes::from(out), held)?, lost))
+}
+
+/// Text of a character set in UTF-8, with what a copy takes of the statement's memory.
+pub fn in_utf8<'a>(b: &'a [u8], cs: crate::charset::Charset, env: &Env) -> Result<Utf8<'a>> {
+    // Of a character set that isn't UTF-8 a byte is three at most, as a byte that is no text is.
+    let copied = b.len() >= crate::work::LARGE && if cs.is_ascii_based() { !b.is_ascii() && std::str::from_utf8(b).is_err() } else { true };
+    let held = env.work.take(if copied { b.len() * 3 } else { 0 })?;
+    Ok(Utf8 { text: if cs == crate::charset::Charset::Binary { String::from_utf8_lossy(b) } else { cs.decode_lossy(b) }, _held: held })
+}
+
+pub struct Utf8<'a> {
+    text: std::borrow::Cow<'a, str>,
+    _held: crate::work::Held,
+}
+
+impl std::ops::Deref for Utf8<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
 }
 
 /// The collation [`to_text`]'s result has.
@@ -277,17 +312,17 @@ pub fn text_collation(t: &Type, env: &Env) -> Collation {
 
 /// A value's text in `c`'s character set. 3854 when it can't hold a character.
 pub fn to_collation(v: &Value, t: &Type, c: Collation, env: &mut Env) -> Result<Bytes> {
-    let b = to_text(v, t, env);
+    let b = text_of(v, t, env)?;
     let from = text_collation(t, env).charset();
     let to = c.charset();
     if from == to || to == crate::charset::Charset::Binary || from.is_ascii_based() && to.is_ascii_based() && b.is_ascii() {
         return Ok(b);
     }
-    let (out, lost) = from.convert(&b, to);
+    let (out, lost) = converted(&b, from, to, env)?;
     if lost {
         return Err(Error::new(3854, format!("Cannot convert string '{}' from {} to {}", hex_shown(&b), from.name(), to.name())));
     }
-    Ok(Bytes::from(out))
+    Ok(out)
 }
 
 /// Up to six bytes as messages show those that aren't text: `\xE9a`.
@@ -423,7 +458,7 @@ fn read_datetime(v: &Value, t: &Type, env: &mut Env) -> Option<(DateTime, bool)>
             let micros = d.round(6).ok()?.to_scaled(6)?;
             number_datetime(u64::try_from(micros / MICROS as i128).ok()?, (micros % MICROS as i128) as u32, env)
         }
-        Value::Json(j) => match &**j {
+        Value::Json(j) => match &***j {
             Json::Date(d) | Json::DateTime(d) => Some((*d, false)),
             Json::Time(x) => read_datetime(&Value::Time(*x), t, env),
             Json::String(s) => from_parsed(s.as_bytes(), env),
@@ -478,7 +513,7 @@ fn read_time(v: &Value, t: &Type, env: &Env) -> Option<(Time, bool)> {
             let whole = temporal::time_of_number(i64::try_from(micros / MICROS as i128).ok()?)?;
             Some((Time(whole.0 + (micros % MICROS as i128) as i64), false))
         }
-        Value::Json(j) => match &**j {
+        Value::Json(j) => match &***j {
             Json::Time(x) => Some((*x, false)),
             Json::DateTime(d) => Some((Time(d.time_part()), false)),
             Json::Date(_) => Some((Time(0), false)),
@@ -489,8 +524,8 @@ fn read_time(v: &Value, t: &Type, env: &Env) -> Option<(Time, bool)> {
 }
 
 /// An SQL value as a JSON scalar (no parsing: a text is a JSON string).
-pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Json>> {
-    Ok(Arc::new(match v {
+pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Doc>> {
+    Ok(Arc::new(Doc::from(match v {
         Value::Null => Json::Null,
         // TRUE and FALSE, and what a condition gives.
         Value::Int(n) if t.kind == Kind::BigInt && t.length == 1 => Json::Bool(*n != 0),
@@ -512,8 +547,12 @@ pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Json>> {
         Value::Json(j) => return Ok(j.clone()),
         Value::Bytes(b) if t.is_binary() => Json::Opaque(protocol_type(t), b.clone()),
         Value::Bytes(b) if t.kind == Kind::Geometry => Json::Opaque(255, b.clone()),
-        Value::Bytes(b) => Json::string(t.charset().decode_lossy(b)),
-    }))
+        Value::Bytes(b) => {
+            let held = env.work.take(b.len())?;
+            let s = Json::string(&*in_utf8(b, t.charset(), env)?);
+            return Ok(Arc::new(Doc::new(s, held)));
+        }
+    })))
 }
 
 /// The protocol's number of a binary string type.
@@ -529,10 +568,13 @@ fn protocol_type(t: &Type) -> u8 {
 }
 
 /// Storing into a JSON column: a text is parsed, bytes can't be one.
-pub fn to_json(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Json>> {
+pub fn to_json(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Doc>> {
     match v {
         Value::Bytes(_) if t.is_binary() => Err(Error::new(3144, "Cannot create a JSON value from a string with CHARACTER SET 'binary'.")),
-        Value::Bytes(b) if t.is_string() => Json::parse(&t.charset().decode_lossy(b)).map(Arc::new),
+        Value::Bytes(b) if t.is_string() => {
+            let s = in_utf8(b, t.charset(), env)?;
+            Json::parse_in(&s, &mut env.work).map(Arc::new)
+        }
         _ => to_json_scalar(v, t, env),
     }
 }
@@ -679,9 +721,11 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
                     env.warn(1301, format!("Result of cast_as_binary() was larger than max_allowed_packet ({}) - truncated", env.max_allowed_packet));
                     return Ok(Value::Null);
                 }
-                let mut p = out.to_vec();
+                let held = env.work.take(to.length as usize)?;
+                let mut p = Vec::with_capacity(to.length as usize);
+                p.extend_from_slice(&out);
                 p.resize(to.length as usize, 0);
-                out = Bytes::from(p);
+                out = env.work.keep(Bytes::from(p), held)?;
             }
             Value::Bytes(out)
         }
@@ -699,17 +743,17 @@ pub fn in_function(mut e: Error, name: &str) -> Error {
 
 /// `CONVERT(x USING cs)`: what the character set hasn't got becomes `?`.
 pub fn convert_lossy(v: &Value, from: &Type, to: Collation, env: &mut Env) -> Result<Bytes> {
-    let b = to_text(v, from, env);
+    let b = text_of(v, from, env)?;
     let cs = text_collation(from, env).charset();
     if cs == to.charset() || to == Collation::BINARY {
         return Ok(b);
     }
-    let (out, lost) = cs.convert(&b, to.charset());
+    let (out, lost) = converted(&b, cs, to.charset(), env)?;
     if lost && cs == crate::charset::Charset::Binary {
         env.strict(1300, format!("Invalid {} character string: '{}'", to.charset().name(), hex_plain(&b)))?;
-        return Ok(Bytes::from(out[..to.charset().valid_len(&out)].to_vec()));
+        return Ok(out.slice(..to.charset().valid_len(&out)));
     }
-    Ok(Bytes::from(out))
+    Ok(out)
 }
 
 fn hex_plain(b: &[u8]) -> String {
@@ -726,6 +770,7 @@ fn hex_plain(b: &[u8]) -> String {
 pub fn year_beside(v: &Value, t: &Type, env: &Env) -> Option<u64> {
     let (n, text) = match v {
         Value::Null => return None,
+        Value::Json(j) if matches!(***j, Json::Array(_) | Json::Object(_)) => return None,
         Value::Json(_) => return year_beside(&Value::Bytes(to_text(v, t, env)), &Type::varchar(0, Collation::UTF8MB4_BIN), env),
         _ if t.is_temporal() => return None,
         Value::Real(r) if *r >= 0.0 => (r.trunc() as i128, false),
@@ -819,7 +864,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             if to.unsigned { Value::UInt(c as u64) } else { Value::Int(c as i64) }
         }
         Kind::Year | Kind::Bit if matches!(v, Value::Json(_)) => {
-            return store(&Value::Bytes(to_text(v, from, env)), &Type::varchar(0, Collation::UTF8MB4_BIN), to, name, env);
+            return store(&Value::Bytes(text_of(v, from, env)?), &Type::varchar(0, Collation::UTF8MB4_BIN), to, name, env);
         }
         Kind::Year => {
             let mut zero = false;
@@ -1160,7 +1205,7 @@ fn round_micros(x: i64, fsp: u8, truncate: bool) -> i64 {
 
 fn json_number(v: &Value, from: &Type, what: &str, name: &str, env: &mut Env) -> Result<f64> {
     let Value::Json(j) = v else { return to_f64(v, from, env) };
-    match &**j {
+    match &***j {
         Json::Bool(b) => Ok(*b as u8 as f64),
         Json::String(s) => {
             let (r, all) = parse_real(s.as_bytes());
@@ -1181,7 +1226,7 @@ fn json_number(v: &Value, from: &Type, what: &str, name: &str, env: &mut Env) ->
 
 fn to_json_decimal(v: &Value, from: &Type, name: &str, env: &mut Env) -> Result<Decimal> {
     match v {
-        Value::Json(j) if j.number().is_some() || matches!(**j, Json::Bool(_)) => to_decimal(v, from, env),
+        Value::Json(j) if j.number().is_some() || matches!(***j, Json::Bool(_)) => to_decimal(v, from, env),
         _ => Ok(Decimal::from_f64(json_number(v, from, "DECIMAL", name, env)?).unwrap_or(Decimal::ZERO)),
     }
 }
@@ -1228,17 +1273,17 @@ fn set_bits(b: &[u8], t: &Type, members: &[Arc<[u8]>], all: u64) -> (u64, bool) 
 }
 
 fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Result<Bytes> {
-    let b = to_text(v, from, env);
+    let b = text_of(v, from, env)?;
     let (cs, target) = (text_collation(from, env).charset(), to.charset());
     let mut out = b.clone();
     if cs != target && target != crate::charset::Charset::Binary && cs != crate::charset::Charset::Binary {
-        let (conv, lost) = cs.convert(&b, target);
+        let (conv, lost) = converted(&b, cs, target, env)?;
         if lost {
             let bad = first_lost(&b, cs, target);
             let m = format!("Incorrect string value: '{}' for column '{name}' at row {}", hex_shown(&b[bad..]), env.row);
             env.strict(1366, m)?;
         }
-        out = Bytes::from(conv);
+        out = conv;
     } else if target != crate::charset::Charset::Binary {
         let ok = target.valid_len(&out);
         if ok < out.len() {
