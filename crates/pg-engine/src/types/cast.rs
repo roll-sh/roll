@@ -570,6 +570,9 @@ fn cast_value_here(
         (Value::Int4(_) | Value::Int8(_), T::Money) => {
             Value::Money(v.as_i64().unwrap().checked_mul(100).ok_or_else(|| int_range_error(&T::Int8))?)
         }
+        (Value::Numeric(n), T::Money) if !n.is_finite() => {
+            bail!(FEATURE_NOT_SUPPORTED, "cannot convert {} to bigint", if n.is_nan() { "NaN" } else { "infinity" })
+        }
         (Value::Numeric(n), T::Money) => Value::Money(
             n.mul(&Numeric::from_i64(100))
                 .to_i64_round()
