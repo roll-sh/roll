@@ -109,9 +109,12 @@ async fn half_a_body_is_counted_and_given_up_on_every_way_in() {
                 let mut said = halves.join_all().await;
                 said.sort();
                 println!("{what}, chunked: {chunked}: {said:?}");
-                let (body_time, (refused, late)) = (Duration::from_secs(30), said.split_first().unwrap());
-                assert!(refused.0 < body_time && (refused.1.is_empty() || refused.1.contains("503")), "{what}, chunked: {chunked}: one is too many: {refused:?}");
-                assert!(late.iter().all(|(after, said)| *after >= body_time && said.contains("408")), "{what}, chunked: {chunked}: two are given up: {late:?}");
+                let body_time = Duration::from_secs(30);
+                let refused = said.iter().filter(|(after, said)| *after < body_time && (said.is_empty() || said.contains("503"))).count();
+                let late = said.iter().filter(|(after, said)| *after >= body_time && said.contains("408")).count();
+                assert_eq!(refused + late, 3, "{what}, chunked: {chunked}: each is refused or given up: {said:?}");
+                // (One that doesn't say its length has room for half as much again as came, so that two may be too many.)
+                assert!(refused == 1 || chunked && refused == 2, "{what}, chunked: {chunked}: three are too many: {said:?}");
             });
         }
     }
