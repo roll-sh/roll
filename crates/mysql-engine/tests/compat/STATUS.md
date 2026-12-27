@@ -48,7 +48,6 @@ In capitals: rows that are wrong.
 | 1 | 2 | 3 | column definitions: extra blob, length of blob, length of var_string | apps/drizzle: `select * from INFORMATION_SCHEMA.VIEWS WHERE table_schema = 'drizzle'` |
 | 1 | 2 | 3 | column definitions: extra no_default_value, length of long | apps/gorm: `SELECT TABLE_NAME, COLUMN_NAME, INDEX_NAME, NON_UNIQUE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA =` |
 | 1 | 2 | 3 | column definitions: no timestamp | apps/nodeorms: `select * from `k` where `label` like 'a%' or `n` is null order by `id` asc limit 1` |
-| 1 | 2 | 2 | answer: ORDER OF ROWS | apps/nodeorms: `SHOW INDEX FROM `Books`` |
 | 1 | 2 | 2 | column definitions: charset, extra no_default_value, length of datetime, … | apps/pma: `SELECT `EVENT_SCHEMA` AS `Db`, `EVENT_NAME` AS `Name`, `DEFINER` AS `Definer`, `TIME_ZONE` AS `Time zone`, `EV` |
 | 1 | 2 | 2 | column definitions: extra binary, length of var_string, no no_default_value, … | apps/nodeorms: `SELECT `Author`.*, `Books`.`id` AS `Books.id`, `Books`.`title` AS `Books.title`, `Books`.`price` AS `Books.pri` |
 | 1 | 1 | 9 | column definitions: extra on_update_now, extra timestamp | apps/typeorm: `SELECT `User`.`id` AS `User_id`, `User`.`age` AS `User_age`, `User`.`balance` AS `User_balance`, `User`.`kind`` |
@@ -74,6 +73,7 @@ In capitals: rows that are wrong.
 | 1 | 1 | 2 | column definitions: length of longlong, length of var_string, no not_null, … | apps/pma: `SHOW REPLICA STATUS` |
 | 1 | 1 | 2 | column definitions: length of newdecimal | apps/wordpress: `SELECT SUM(data_length) AS data_length, SUM(index_length) AS index_length FROM information_schema.TABLES where` |
 | 1 | 1 | 2 | no error where MySQL has 1449 | apps/tools: `LOCK TABLES `a` READ /*!32311 LOCAL */,`b` READ /*!32311 LOCAL */,`v` READ /*!32311 LOCAL */` |
+| 1 | 1 | 1 | answer: ORDER OF ROWS | apps/nodeorms: `SHOW INDEX FROM `Books`` |
 | 1 | 1 | 1 | column definitions: charset, extra binary, length of datetime | apps/django: `SELECT `shopapp_cat`.`id`, `shopapp_cat`.`name`, `shopapp_cat`.`up_id`, COUNT(`shopapp_item`.`id`) AS `n`, SUM` |
 | 1 | 1 | 1 | column definitions: charset, extra binary, length of datetime, … | apps/pma: `SELECT *, `TABLE_SCHEMA` AS `Db`, `TABLE_NAME` AS `Name`, `TABLE_TYPE` AS `TABLE_TYPE`, `ENGINE` AS `Engine`, ` |
 | 1 | 1 | 1 | column definitions: charset, extra blob, length of blob, … | apps/pma: `SELECT `ROUTINE_SCHEMA` AS `Db`, `SPECIFIC_NAME` AS `Name`, `ROUTINE_TYPE` AS `Type`, `DEFINER` AS `Definer`, ` |
@@ -169,7 +169,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2809 of 2870 answers right (363 of them with other column definitions). Areas: 4851 of 4983 answers right (255 of them with other column definitions).
+Applications: 2809 of 2870 answers right (363 of them with other column definitions). Areas: 4852 of 4983 answers right (255 of them with other column definitions).
 
 ### What the applications' wrong answers are
 
@@ -195,7 +195,7 @@ The applications' answers that differ in more than a column's description, sorte
 ### The programs themselves, on roll mysql
 
 ```text
-2026-12-27, engine of 4fc45df5c1, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
+2026-12-27, engine of cdd293dbdd, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
 through derived tables 250 deep.
 
 Django                  works
@@ -225,24 +225,25 @@ MySQL Connector/J       runs through, 20 lines differ
 ### Random queries
 
 ```text
-2026-12-27, engine of 4fc45df5c1: 6,103 statements over random schemas (seeds from 91000 and 92000 as customers write them, 93000 and five
-older ones anything the grammar allows), 822 of them writes. 2,044 queries answered rows, 84,250 in all. MySQL has its binary log on.
-8 differ (0.1%); 5 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
+2026-12-27, engine of cdd293dbdd: 22,267 statements over random schemas (seeds from 111000 and 112000 as customers write them, 113000 anything
+the grammar allows), 3,150 of them writes. 8,383 queries answered rows, 526,545 in all. MySQL has its binary log on.
+106 differ (0.5%); 31 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
 After every write all tables are compared, and each index of ours with its table: no index disagreed. Ours without its secondary indexes never
-answered differently.
+answered differently. A fifth of the conditions on texts are LIKE, mostly ranges of an index: none of them differs.
 
-  0  wrong rows, but for the one with a BIT inside CONCAT_WS, which UNION takes for another text
-  2  how many decimals IF and CASE show
-  1  DELETE IGNORE stops at 1292, which IGNORE makes a warning
-  1  1267 is missing
-  1  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
-  2  known or not determined: a BIT in CASE, which of 'e' and 'é' stands for their group
+  2  WRONG ROWS: BETWEEN with 0 or a malformed date below and a number with a time above
+ 75  collations, nearly all in what no customer writes: which of 1267, 1270 and 1271 is said, or none here
+  9  1412 after another connection's ALTER: ours goes on where the rows stayed as they were (docs/mysql, "What a transaction sees")
+  8  how many decimals IF, CASE and NULLIF show, and a BIT in them
+  4  1265 for a date with something behind it, where MySQL says 1292
+  3  which of two errors comes first; a malformed constant in a list, where MySQL's answer changes with an index
+  3  1140 is missing or comes before another error
+  2  known: a DELETE of two tables, a trigger's cascade that takes rows of the statement (docs/mysql, "Better on purpose")
 
-Words in the languages' collations (random/words.rs), engine of aca272a395: 10,619 statements over 100 collations, 1,292 of them writes; 7,862
-answered rows, 141,189 in all. 10 differ, 17 more aren't counted. No index disagreed with its table.
+Words in the languages' collations (random/words.rs), the same engine: 16,086 statements over 100 collations, 1,891 of them writes; 12,010
+answered rows, 251,279 in all. 38 differ, 20 more aren't counted. No index disagreed with its table.
 
-  1  WRONG ROWS: a range over the first characters of a column (KEY (a(1))) misses 'aů' beside 'áne' in utf8mb4_sk_0900_as_cs
-  9  FIND_IN_SET finds '' where the list has ' ', in the collations that otherwise don't count spaces at the end
+ 38  FIND_IN_SET finds '' where the list has ' ', in the collations that otherwise don't count spaces at the end
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
@@ -327,7 +328,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/choices | 11 | 11 | 0 |
 | types/collations | 37 | 38 | 1 |
 | types/compare | 20 | 25 | 3 |
-| types/dates | 113 | 114 | 0 |
+| types/dates | 114 | 114 | 0 |
 | types/functions | 19 | 22 | 3 |
 | types/json | 21 | 29 | 13 |
 | types/json_table | 15 | 17 | 12 |

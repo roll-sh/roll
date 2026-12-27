@@ -765,7 +765,6 @@ types/compare cd11d6bb columns
 types/compare cfa53547 answer
 types/compare da0bb784 answer
 types/compare df1b85d2 columns
-types/dates 31e34859 answer
 types/functions 0c74153b answer
 types/functions 1424d077 columns
 types/functions 6afee2ba columns

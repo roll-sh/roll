@@ -320,8 +320,8 @@ pub fn parse_datetime(s: &[u8]) -> Option<Parsed<DateTime>> {
                 i += 1;
             }
             if k > 0 && s.get(i) == Some(&b'.') {
-                if k > 3 {
-                    odd.get_or_insert((i, '.', ':'));
+                if k != 3 {
+                    odd.get_or_insert((i, '.', if k < 3 { '-' } else { ':' }));
                 }
                 i += s[i..].iter().take_while(|b| **b == b'.').count();
             }
