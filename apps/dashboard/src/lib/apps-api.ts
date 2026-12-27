@@ -1125,6 +1125,8 @@ export interface Environment extends EnvironmentSummary {
       masked: boolean;
       /** It started empty: its Redis or search cluster is protected, and nobody who may open it said to copy it (`copies`). */
       empty?: true;
+      /** Columns its database hides more of than the previews' rules do: what it hides stayed hidden. */
+      masks_kept?: string[];
     }[];
     /** Links the project's previews leave out: no copy of them here, never production's. */
     left_out: { kind: LinkKind; ref: string; why: string }[];

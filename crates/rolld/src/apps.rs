@@ -1167,7 +1167,11 @@ impl Resources for RollResources {
                 // What roll previews masked in it (names only, counted) and under which rules:
                 // what `Store::env_protected` reads against `Self::mask_digest` now.
                 let m = engine.masked_branch(project, b.kind(), r#ref, name, mode).await?;
-                (m.branched, Some(serde_json::json!({ "fields": m.masked.len(), "rules": m.digest })))
+                let mut masked = serde_json::json!({ "fields": m.masked.len(), "rules": m.digest });
+                if !m.masks_kept.is_empty() {
+                    masked["kept"] = m.masks_kept.into();
+                }
+                (m.branched, Some(masked))
             }
             None if self.previews_here => anyhow::bail!("roll previews hasn't started yet, and a branch's data mode and masks are the project's previews settings"),
             None => (b.branch(r#ref, name, roll_previews::Mode::Branch).await?, None),
