@@ -263,7 +263,7 @@ pub struct JsonTable {
     pub alias: Ident,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum JsonTableColumn {
     Ordinality(Ident),
     /// `name ty PATH '…' … ON EMPTY … ON ERROR`
@@ -277,6 +277,21 @@ pub enum JsonTableColumn {
     /// `name ty EXISTS PATH '…'`
     Exists { name: Ident, ty: DataType, path: Vec<u8> },
     Nested { path: Vec<u8>, columns: Vec<JsonTableColumn> },
+}
+
+/// By hand: each level asks for stack.
+impl Clone for JsonTableColumn {
+    fn clone(&self) -> JsonTableColumn {
+        use JsonTableColumn::*;
+        match self {
+            Ordinality(name) => Ordinality(name.clone()),
+            Path { name, ty, path, on_empty, on_error } => {
+                Path { name: name.clone(), ty: ty.clone(), path: path.clone(), on_empty: on_empty.clone(), on_error: on_error.clone() }
+            }
+            Exists { name, ty, path } => Exists { name: name.clone(), ty: ty.clone(), path: path.clone() },
+            Nested { path, columns } => Nested { path: path.clone(), columns: crate::deeper(|| columns.clone()) },
+        }
+    }
 }
 
 /// INSERT, and REPLACE.

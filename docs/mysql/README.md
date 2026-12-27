@@ -401,11 +401,21 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
 
 - Queries in one another, by subquery, derived or common table or view, are 64 at most with the outermost one. More is
   error 1473, as in MySQL.
-- Anything else nests 256 levels: error 1436 beyond. MySQL takes thousands of an expression's. Conditions with `AND` and
-  `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
+- Anything else nests 256 levels, in a view, a program or a table's definition too: error 1436 beyond. Conditions with
+  `AND` and `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
+- A view's columns take the place of their names in what reads it, so that conditions on them find an index. Where views
+  build on each other that can double with each. One whose columns would be over 128 levels high, or of over 4,000 parts
+  that other views brought, is read as a table of its own instead. Every copy is counted first: error 1041 without room.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
   arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
   sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
+
+**Left for later: longer sums.** A flat `a + b + c …` of over 250 columns is refused, where MySQL 8.4.13 took 3,000. (It took
+at least 4,096 levels of nearly every expression, and its process ended on 8,000.) There are two ways. The limit of the
+parser (`Mode::max_depth`) goes from 256 to 1,000: one number, and what a level that fails has to drop grows with it, so the
+parser's `deeper` has to ask for more, and every test of depth has to hold anew. Or a chain of one operator becomes one flat
+node, as `AND` and `OR` are, for `+`, `-`, `*` and `||`: no more depth, but a new kind of node for the binder, the types
+(each step has its own scale and rounding, `1 - 2 - 3` its order), the evaluation and what is printed.
 
 Whoever writes a walk through a tree gives it such a call on each level. What a call asks for is twice what is used until
 the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half of that, and one that needs more ends there.

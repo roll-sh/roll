@@ -202,7 +202,6 @@ impl Binder<'_> {
     pub(super) fn kept(&mut self, text: &str, clause: &'static str) -> Bound<Expr> {
         let sql = format!("DO {text}");
         let parsed = mysql_parser::parse(sql.as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
-        walk::check_kept(parsed.height)?;
         let StatementKind::Do(list) = &parsed.statement.kind else { return Err(Error::new(1033, "Incorrect information in the catalog: an expression").into()) };
         // (Nor does a view that is being made note its names: places in this text are others in its own.)
         let (locals, text, resolved) = (self.settings.locals.take(), std::mem::take(&mut self.settings.text), self.resolved.take());

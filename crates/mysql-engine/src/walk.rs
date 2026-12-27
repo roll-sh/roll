@@ -110,17 +110,6 @@ const LEVEL_STACK: usize = 1 << 20;
 /// a stack for each of them, and the kernel's work is many times theirs. And less than a worker has in all.
 pub const STEP_STACK: usize = 3 << 19;
 pub const MORE_STACK: usize = 8 << 20;
-/// The highest tree kept in a definition: a view is part of other statements, whose height isn't its own.
-const KEPT: u32 = 64;
-
-/// 1436 for a definition whose tree is too high to be kept.
-pub fn check_kept(height: u32) -> Result<(), mysql_types::Error> {
-    if height > KEPT {
-        return Err(mysql_types::Error::new(1436, format!("Thread stack overrun: a definition may nest {KEPT} levels")));
-    }
-    Ok(())
-}
-
 /// Calls `f`, which takes a tree of this height apart.
 #[track_caller]
 pub fn tall<T>(height: u32, f: impl FnOnce() -> T) -> T {

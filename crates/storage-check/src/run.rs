@@ -140,6 +140,9 @@ impl Run {
     pub fn process(&self, what: &str, part: &str, node: &str, requests: u64) -> Result<Process> {
         let mut c = Command::new(std::env::current_exe()?);
         c.args(["other", what, "--prefix", &self.prefix, "--part", part, "--node", node]).args(["--requests", &requests.to_string()]);
+        if self.place.endpoint.as_ref().is_none_or(|e| e.contains("amazonaws.com")) {
+            c.arg("--aws");
+        }
         let mut child = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn()?;
         let out = BufReader::new(child.stdout.take().context("its output")?).lines();
         self.meter.lend(requests, OTHERS_BYTES);

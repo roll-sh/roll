@@ -164,6 +164,10 @@ pub struct Binder<'a> {
     views: u32,
     /// Where those are, to know one that names itself.
     above: Vec<usize>,
+    /// The nodes of other views' columns that were copied into this one's, while it is bound among its reader's
+    /// tables: it can still be a table of its own. `large` once they were too many.
+    copied: Option<usize>,
+    large: bool,
     /// What is bound is a view's own query, though no view is around it.
     pub shared: bool,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
@@ -315,7 +319,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -397,6 +401,7 @@ impl<'a> Binder<'a> {
             for inner in &mut self.blocks[at + 1..] {
                 inner.reads.insert(at);
             }
+            self.copies(at, table, column)?;
             let b = &mut self.blocks[at];
             let input = b.input(table, column);
             if up > 0 && b.phase == Phase::Input {
