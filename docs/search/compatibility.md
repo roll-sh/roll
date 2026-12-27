@@ -3546,8 +3546,12 @@ the rest are skipped by the tests' own prerequisites.
     most 1,000 views (roll's own).
   - **PPL:** the same pre-scan with 300 levels, and 1,000 chained operators per expression
     (roll's own).
-  - **KQL, PromQL, `query_string` and `simple_query_string`:** 300 levels (roll's own;
-    Elasticsearch and OpenSearch fail with a `StackOverflowError` somewhere deeper).
+  - **KQL and PromQL:** 300 levels (roll's own; Elasticsearch and OpenSearch fail with a
+    `StackOverflowError` somewhere deeper).
+  - **`query_string` and `simple_query_string`:** 50 levels of groups. In `simple_query_string`
+    every change between `+` and `|` is a level too (roll's own). A list of words joined by one
+    operator is one level, however long it is.
+  - **`intervals`:** rules nest 40 levels (roll's own).
 - **Painless memory per execution.** One Painless execution may hold at most the node's
   `--search-script-memory-mb` (`ROLL_SEARCH_SCRIPT_MEMORY_MB`, 64 MiB on roll's hosted
   nodes; 0 turns it off). It's an operator setting, and no cluster or index setting can raise
