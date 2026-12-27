@@ -2,6 +2,8 @@
 //! is a finding. Sizes are small on purpose: a client writes a larger number.
 //!
 //! Run in release, one at a time: `cargo test --release -p mysql-engine --test rv_node -- --test-threads=1 --nocapture`
+//! They measure, one at a time: `cargo test --release -p mysql-engine --test rv_node -- --test-threads=1 --nocapture`
+#![cfg(not(debug_assertions))]
 
 use async_trait::async_trait;
 use budget::{Budget, Hold, Share, Who};
