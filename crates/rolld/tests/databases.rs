@@ -160,8 +160,8 @@ async fn a_database_that_moves_leaves_its_old_projects_logins_behind() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accounts_plan_says_how_many_databases_it_has() {
     let home = tempfile::tempdir().unwrap();
-    // (Billing on, and nobody asked: Stripe's address is a port that nobody listens on.)
-    let billing = [("ROLL_STRIPE_SECRET_KEY", "sk_test_databases"), ("ROLL_STRIPE_WEBHOOK_SECRET", "whsec_databases"), ("ROLL_STRIPE_API_URL", "http://127.0.0.1:9")];
+    // (Orgs are roll code's. Billing is on, and nobody asked: Stripe's address is a port that nobody listens on.)
+    let billing = [("ROLL_PRODUCTS", "sqlite,mysql,code"), ("ROLL_STRIPE_SECRET_KEY", "sk_test_databases"), ("ROLL_STRIPE_WEBHOOK_SECRET", "whsec_databases"), ("ROLL_STRIPE_API_URL", "http://127.0.0.1:9")];
     let rolld = start_with(home.path(), &billing).await;
     let ask = async |method: Method, path: &str, body: Value| {
         let (status, v) = rolld.api(method, ADMIN, path, body).await;
