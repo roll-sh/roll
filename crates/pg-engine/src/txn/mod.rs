@@ -792,6 +792,7 @@ impl Database {
             lock_journal: room.journal,
             shared_holds: Vec::new(),
             needs_roles: Vec::new(),
+            unplaced: Vec::new(),
             fast_slot: std::sync::OnceLock::new(),
             row_locks: room.rows,
             unique_keys_taken: 0,
@@ -1426,6 +1427,9 @@ pub struct TxnState {
     /// Of a prepared transaction found at a start: the roles that what it made refers to. (One prepared by
     /// a build without locks on them may find one gone.)
     pub needs_roles: Vec<u32>,
+    /// Partitioned tables a build before `Catalog::places_checked` made in this prepared transaction, by an operator class it
+    /// may have followed or not: in the order before until the first login has looked (`Engine::place_prepared`).
+    pub unplaced: Vec<u32>,
     /// Its backend's fast-path slot for weak relation locks (`locks::FastSlot`), once looked up.
     fast_slot: std::sync::OnceLock<Option<Arc<locks::FastSlot>>>,
     /// Rows locked (or written) here, with the depth that locked them.
