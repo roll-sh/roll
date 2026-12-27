@@ -29,6 +29,16 @@ impl std::error::Error for Gone {}
 /// Sent once this much has collected.
 const SEND_AT: usize = 32 << 10;
 
+/// A file that a statement reads from its client.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum File {
+    No,
+    /// It is asked for, and the client may not have all of that yet: it will send the file whatever becomes of the
+    /// statement.
+    Asked,
+    Comes,
+}
+
 /// Takes a statement's results. For each: [`Results::columns`], [`Results::row`]s with
 /// [`Results::room`] between them and [`Results::done`]; or [`Results::done`] alone for a statement
 /// without rows. An error is returned, not written.
@@ -44,11 +54,10 @@ pub struct Results<'c> {
     rows: bool,
     /// A cursor was asked for, and what it holds.
     cursor: Option<Stash>,
-    /// The client is sending a file.
-    file: bool,
+    file: File,
     /// The number the answer's first packet has.
     seq: u8,
-    /// Where the last row begins in what waits to be sent, and its first packet's number.
+    /// Where the last row begins in what waits to be sent, and its first packet's number: the [`Output::end`] before it.
     last: (usize, u8),
     /// Why no more rows are taken, when that isn't the client's doing.
     failed: Option<SqlError>,
@@ -57,7 +66,7 @@ pub struct Results<'c> {
 impl<'c> Results<'c> {
     pub(crate) fn new(out: &'c mut Output, input: &'c Mutex<Input>, listener: &'c Notify, capabilities: u32, max_packet: usize) -> Results<'c> {
         let seq = out.packets.seq;
-        Results { out, input, listener, capabilities, binary: false, max_packet, rows: false, cursor: None, file: false, seq, last: (0, seq), failed: None }
+        Results { out, input, listener, capabilities, binary: false, max_packet, rows: false, cursor: None, file: File::No, seq, last: (0, seq), failed: None }
     }
 
     pub(crate) fn binary_rows(mut self, cursor: Option<Stash>) -> Self {
@@ -85,6 +94,7 @@ impl<'c> Results<'c> {
         } else if self.capabilities & cap::DEPRECATE_EOF == 0 {
             self.out.packets.packet(|o| response::eof(o, 0, status));
         }
+        self.last = self.out.end();
     }
 
     /// One row, which `fill` writes; nothing of it stays if that fails.
@@ -92,14 +102,11 @@ impl<'c> Results<'c> {
         if let Some(stash) = &mut self.cursor {
             return stash.push(fill);
         }
-        let packets = &mut self.out.packets;
-        let (at, seq) = (packets.out.len(), packets.seq);
-        self.last = (at, seq);
+        self.last = self.out.end();
         let mut r = Ok(());
-        packets.packet(|o| r = fill(o));
+        self.out.packets.packet(|o| r = fill(o));
         if r.is_err() {
-            packets.out.truncate(at);
-            packets.seq = seq;
+            self.out.cut(self.last);
         }
         r
     }
@@ -119,10 +126,8 @@ impl<'c> Results<'c> {
         }
         if let Err(full) = self.out.count() {
             // The row that is too much isn't sent; those before it may have been.
-            let (at, seq) = self.last;
-            self.out.packets.out.truncate(at);
+            self.out.cut(self.last);
             self.out.packets.out.shrink_to(SEND_AT);
-            self.out.packets.seq = seq;
             self.failed = Some(no_memory(full));
             return Err(Gone);
         }
@@ -138,24 +143,37 @@ impl<'c> Results<'c> {
         } else if self.cursor.is_none() {
             self.out.packets.packet(|o| done.end_of_rows(o, capabilities));
         }
+        self.last = self.out.end();
     }
 
     /// `LOAD DATA LOCAL`: ask the client for the file `name`, which [`Results::file_chunk`] reads.
     /// Only of a client that said it sends files ([`cap::LOCAL_FILES`]).
     pub async fn open_file(&mut self, name: &[u8]) -> Result<(), Gone> {
         self.out.packets.packet(|o| response::local_file(o, name));
-        self.out.flush().await?;
-        self.listener.notify_one();
-        let mut input = self.input.lock().await;
-        input.packets.seq = self.out.packets.seq;
-        input.frames = self.out.frames;
-        self.file = true;
+        self.file = File::Asked;
+        self.asked().await
+    }
+
+    /// The client has what asks it for the file.
+    async fn asked(&mut self) -> Result<(), Gone> {
+        if self.file == File::Asked {
+            if self.out.flush().await.is_err() {
+                self.file = File::No;
+                return Err(Gone);
+            }
+            self.listener.notify_one();
+            let mut input = self.input.lock().await;
+            input.packets.seq = self.out.packets.seq;
+            input.frames = self.out.frames;
+            self.file = File::Comes;
+        }
         Ok(())
     }
 
     /// The file's next bytes; `None` at its end.
     pub async fn file_chunk(&mut self) -> Result<Option<Bytes>, Gone> {
-        if !self.file {
+        self.asked().await?;
+        if self.file == File::No {
             return Ok(None);
         }
         let mut input = self.input.lock().await;
@@ -165,13 +183,13 @@ impl<'c> Results<'c> {
         };
         match chunk {
             Ok(c) if c.is_empty() => {
-                self.file = false;
+                self.file = File::No;
                 self.out.answer(input.packets.seq, input.frames);
                 Ok(None)
             }
             Ok(c) => Ok(Some(c)),
             Err(_) => {
-                self.file = false;
+                self.file = File::No;
                 self.out.gone = true;
                 Err(Gone)
             }
@@ -190,7 +208,7 @@ impl<'c> Results<'c> {
         // The rows are gone, whatever became of them.
         self.out.beside = 0;
         let _ = self.out.count();
-        while self.file {
+        while self.file != File::No {
             // The client sends all of its file, whatever became of the statement.
             if self.file_chunk().await.is_err() {
                 return None;
@@ -209,8 +227,7 @@ impl<'c> Results<'c> {
         };
         if unsent {
             // A cursor's columns, which nobody has seen.
-            self.out.packets.out.clear();
-            self.out.packets.seq = self.seq;
+            self.out.cut((0, self.seq));
         }
         self.out.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
         None

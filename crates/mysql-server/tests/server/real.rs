@@ -9,7 +9,7 @@ use tenant_log::Log;
 use tokio::net::{TcpListener, TcpStream};
 
 /// A node with two databases, `my-1` and `my-2`.
-async fn node() -> (Arc<Node<Mysql>>, Arc<Log>, std::net::SocketAddr) {
+pub async fn node() -> (Arc<Node<Mysql>>, Arc<Log>, std::net::SocketAddr) {
     node_with(Default::default()).await
 }
 
