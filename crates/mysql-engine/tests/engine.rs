@@ -1524,3 +1524,30 @@ async fn like_reads_the_range_its_pattern_begins_with() {
     let plan = c.run("EXPLAIN SELECT * FROM names WHERE name LIKE '%ab1%'").await;
     assert!(plan.contains("|ALL|"), "{plan}");
 }
+
+/// An index of an expression has a column nobody made: what is wrong with a value there is told of the index, as
+/// 8.4.13 does, and the column's own name isn't said anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_of_an_expression_is_told_of_by_its_name() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE e (id INT PRIMARY KEY, s VARCHAR(20), d VARCHAR(20), KEY k1 ((CAST(s AS SIGNED))), KEY k2 ((CAST(d AS DATE)))); INSERT INTO e VALUES (1, '5', '2024-01-02'), (2, '6', '2024-01-03'); CREATE TABLE g (id INT, s VARCHAR(20)); INSERT INTO g VALUES (1, 'zz')").await;
+    let (k1, k2) = ("Warning|3751|Data truncated for functional index 'k1' at row 1", "Warning|3751|Data truncated for functional index 'k2' at row 1");
+    for (sql, is) in [
+        ("INSERT INTO e VALUES (7, 'abc', '2024-01-01')", "3751 Data truncated for functional index 'k1' at row 1".to_string()),
+        ("INSERT IGNORE INTO e VALUES (8, 'abc', 'xyz'); SHOW WARNINGS", format!("ok 1\n{k1}\n{k2}")),
+        ("UPDATE IGNORE e SET s = 'q' WHERE id = 1; SHOW WARNINGS", format!("ok 1\n{k1}")),
+        ("SET sql_mode = ''; INSERT INTO e VALUES (9, 'abc', 'xyz'); SHOW WARNINGS; SET sql_mode = DEFAULT", format!("ok 0\nok 1\n{k1}\n{k2}\nok 0")),
+        ("ALTER TABLE g ADD KEY gk ((CAST(s AS SIGNED)))", "3751 Data truncated for functional index 'gk' at row 1".into()),
+    ] {
+        assert_eq!(c.run(sql).await, is, "{sql}");
+    }
+    for sql in [
+        "SELECT id FROM e WHERE CAST(s AS SIGNED) = 'x'", "SELECT id FROM e WHERE CAST(d AS DATE) = 'x'", "SELECT id FROM e WHERE CAST(d AS DATE) = '2024-01-02x'", "SELECT id FROM e WHERE CAST(d AS DATE) IN ('x', '2024-01-02')",
+        "SELECT id FROM e WHERE CAST(d AS DATE) BETWEEN 'x' AND 'y'", "DELETE FROM e WHERE CAST(d AS DATE) = 'x'", "UPDATE e SET id = id + 10 WHERE CAST(s AS SIGNED) = 'x'", "ALTER TABLE e ADD UNIQUE KEY u ((CAST(d AS DATE)))",
+        "CREATE UNIQUE INDEX gu ON g ((UPPER(s))); INSERT INTO g VALUES (2, 'ZZ')", "EXPLAIN SELECT id FROM e WHERE CAST(s AS SIGNED) = 5",
+    ] {
+        let said = format!("{}\n{}", c.run(sql).await, c.run("SHOW WARNINGS").await);
+        assert!(!said.contains('\0'), "{sql}: {said:?}");
+    }
+}
