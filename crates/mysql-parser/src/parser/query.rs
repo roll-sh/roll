@@ -822,7 +822,7 @@ fn join_up(
         && let Some(join) = joins.next()
     {
         let (right, on) = match join.on {
-            Some((on, end)) if end > *read + 1 => (join_up(tables, joins, end, read, span), Some(on)),
+            Some((on, end)) if end > *read + 1 => (crate::deeper(|| join_up(tables, joins, end, read, span)), Some(on)),
             Some((on, _)) => (take(tables, read), Some(on)),
             None => (take(tables, read), None),
         };

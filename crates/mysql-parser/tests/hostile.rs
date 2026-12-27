@@ -116,6 +116,7 @@ fn depth_is_an_error_not_an_overflow() {
             ("SELECT ", "(", "1", ") IN (1, 2)"),
             ("SELECT ", "a IN (1, (", "1", ")+1)"),
             ("SELECT * FROM t WHERE ", "((", "1", ") = 1 AND b) OR c"),
+            ("SELECT ", "(1, ", "1", ") = (1, 1)"),
             ("SELECT ", "concat(", "1", ")"),
             ("SELECT ", "interval(1, ", "1", ")"),
             ("SELECT ", "interval (", "1", ") day + a"),
