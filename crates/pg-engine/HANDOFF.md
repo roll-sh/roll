@@ -50535,3 +50535,10 @@ the scan asks every condition of the rows again.
   collation still narrows nothing, so `EXCLUDE USING gist (t WITH =)` under one stays quadratic.
 - Goldens a371_spgist_text (every operator after each kind of write, a transaction's own rows, a collation where `w1` = `W1`), a371_partial_access (nearest first and DELETE over a partial index).
 - **Session areas** `indexes`, `rebuilds` (the engine alone), `keptrights`, `parsed` (beside 18.6) in random-sessions/run.py and the farm; `tools/random-sessions.py <binary>` runs the first two without 18.6, 90 seconds a head in the full suite.
+
+## Constants and casts in what the planner proves (agent 371)
+
+- **Rows were lost** where the planner proved a scan empty or pruned a partition by the bytes of a constant, or through a cast as if it did nothing. `c = 'a'::bpchar AND c = 'a '::bpchar` found nothing, also in a join, UPDATE and DELETE; so did `CHECK (c = 'a')`
+  asked for `c = 'a '` with constraint_exclusion on, and a CHECK under a nondeterministic collation. A table partitioned by `x` was pruned for `x::varchar(1) = 'a'`, `ts::timestamp(0) = ..`, `f::float4 = ..` or `x::bpchar = ..` as if it said `x`.
+- `DataType::cast_keeps` says which casts leave a value and its comparison as they are; `partprune::strip` and `key_match` and `refute::same_operand` ask it. Two constants are compared by `refute::const_equal`: a bpchar's without its trailing spaces.
+- Not compared with 18.6: which of two failing conditions raises its error first (`f::int = 1.1 AND f::numeric(5,1) = 2`).

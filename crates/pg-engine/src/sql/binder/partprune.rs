@@ -299,11 +299,7 @@ struct Gen<'a> {
 fn strip(e: &Expr) -> &Expr {
     match e {
         Expr::Relabel(x, _) | Expr::Collate(x, _, _) => strip(x),
-        Expr::Cast(x, from, to, false)
-            if from.is_string() && to.is_string() && !matches!(to, DataType::Bpchar(_)) =>
-        {
-            strip(x)
-        }
+        Expr::Cast(x, from, to, false) if from.is_string() && from.cast_keeps(to) => strip(x),
         // (int4 and oid are binary coercible: `(x::oid)::integer` is two RelabelTypes over
         // the int4 `x`.)
         Expr::Cast(x, DataType::Oid, DataType::Int4, _)
@@ -346,7 +342,7 @@ fn key_match(operand: &Expr, key: &Expr) -> bool {
     }
     match o {
         Expr::Cast(inner, from, to, _) => {
-            strip(inner).same_as(k) && family(from).is_some() && family(from) == family(to)
+            strip(inner).same_as(k) && family(from).is_some() && family(from) == family(to) && from.cast_keeps(to)
         }
         _ => false,
     }
@@ -1511,7 +1507,7 @@ pub fn const_conflict(quals: &[Expr]) -> bool {
             _ => None,
         }
     }
-    let mut seen: Vec<(&Expr, &Value, Option<&str>)> = Vec::new();
+    let mut seen: Vec<(&Expr, &Value, Option<&str>, bool)> = Vec::new();
     for q in quals {
         let Expr::Call(def, args, _) = q else { continue };
         if def.name != "=" || args.len() != 2 || def.coll.as_ref().is_some_and(|c| !c.deterministic) {
@@ -1526,16 +1522,17 @@ pub fn const_conflict(quals: &[Expr]) -> bool {
         if v.is_null() || x.is_volatile() || x.columns().is_empty() {
             continue;
         }
-        for (y, w, c) in &seen {
+        let blank = super::refute::blank_padded(q);
+        for (y, w, c, padded) in &seen {
             if y.same_as(x)
                 && *c == coll
                 && std::mem::discriminant(*w) == std::mem::discriminant(v)
-                && w.cmp_total(v) != Ordering::Equal
+                && super::refute::const_equal(w, v, blank || *padded) == Some(false)
             {
                 return true;
             }
         }
-        seen.push((x, v, coll));
+        seen.push((x, v, coll, blank));
     }
     false
 }
