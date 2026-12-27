@@ -25,6 +25,18 @@ pub(super) enum By {
     Together,
 }
 
+/// Where a parameter stands that has to be a date.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Sits {
+    /// Beside nothing that it is compared with: whoever takes it says what is wrong with it.
+    #[default]
+    Free,
+    /// It is compared with one other: a day that its month hasn't got lies after the last one.
+    One,
+    /// In a list or between two: that is no date there.
+    Several,
+}
+
 pub(super) fn whole(unsigned: bool) -> Type {
     Type { length: 21, ..Type::int(Kind::BigInt, unsigned) }
 }
@@ -111,7 +123,7 @@ impl Binder<'_> {
     }
 
     /// Parameter `n`, now that its type is known.
-    pub(super) fn parameter(&mut self, at: ast::Span, n: u32, want: &Type) -> Bound<Expr> {
+    pub(super) fn parameter(&mut self, at: ast::Span, n: u32, want: &Type, sits: Sits) -> Bound<Expr> {
         self.says(n, want);
         let Some((v, ty)) = self.params.get(n as usize) else {
             if self.settings.executes == PREPARE {
@@ -119,35 +131,76 @@ impl Binder<'_> {
             }
             return Err(query::unbound(self.settings.executes).into());
         };
+        let sent = || typing::constant(v.clone(), ty.clone());
+        if v.is_null() && want.is_string() {
+            return Ok(typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)));
+        }
+        if want.has_date() && sits != Sits::Free && !self.skipped {
+            return self.day(at, sent(), sits);
+        }
         if !matches!(want.kind, Kind::BigInt | Kind::Decimal | Kind::Double) {
-            return Ok(typing::constant(v.clone(), ty.clone()));
+            return Ok(sent());
         }
         let mut env = self.types.env.clone();
         env.warnings.clear();
         let (made, made_ty, wrong) = number(v, ty, want, &mut env)?;
         if let Some(what) = wrong {
             let message = format!("Truncated incorrect {what} value: '{}'", String::from_utf8_lossy(&cast::to_text(v, ty, &env)));
-            // An error only where a row gets to it: `COALESCE(m, ?)` doesn't while `m` has a value.
             if self.types.env.writing && self.types.env.mode.strict {
-                return Ok(self.types.cast(typing::constant(v.clone(), ty.clone()), want.clone())?);
+                // An error only where a row gets to it: `COALESCE(m, ?)` doesn't while `m` has a value.
+                return if self.skipped { Ok(self.types.cast(sent(), want.clone())?) } else { Err(Error::new(1292, message).into()) };
             }
             self.note(at, 1292, message);
         }
         Ok(typing::constant(made, made_ty))
     }
 
+    /// A parameter that is compared with a date.
+    fn day(&mut self, at: ast::Span, sent: Expr, sits: Sits) -> Bound<Expr> {
+        let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
+        let number = matches!(v, Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_));
+        if !number && !sent.ty.is_string() || v.is_null() {
+            return Ok(sent);
+        }
+        let mut env = self.types.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        let text = cast::to_text(v, &sent.ty, &env);
+        // (The zero date is one.)
+        if text.trim_ascii().starts_with(b"0000") || cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut env).is_ok() {
+            return Ok(sent);
+        }
+        // `2024-02-30` as the number it is: it has a place among the days.
+        let digits: Vec<u8> = match text.split(|c| *c == b'-').collect::<Vec<_>>()[..] {
+            [y, m, d] if y.len() == 4 && m.len() == 2 && d.len() == 2 => [y, m, d].concat(),
+            _ => text.to_vec(),
+        };
+        if let (Sits::One, Some(n)) = (sits, std::str::from_utf8(&digits).ok().and_then(|s| s.parse::<i64>().ok())) {
+            let e = typing::constant(Value::Int(n), typing::int_type(digits.len() as u32));
+            if self.types.is_after_a_day(&e) {
+                return Ok(e);
+            }
+        }
+        let message = format!("Incorrect datetime value: '{}'", String::from_utf8_lossy(&text));
+        if self.types.env.writing && self.types.env.mode.strict {
+            return Err(Error::new(1292, message).into());
+        }
+        self.note(at, 1292, message);
+        Ok(typing::constant(Value::Null, Type::temporal(Kind::DateTime, 0)))
+    }
+
     /// What is still open gets this type.
-    fn settle(&mut self, e: &ast::Expr, ty: Type) -> Bound<Expr> {
-        self.wanted = Some(ty);
+    fn settle(&mut self, e: &ast::Expr, ty: Type, sits: Sits) -> Bound<Expr> {
+        (self.wanted, self.sits) = (Some(ty), sits);
         let bound = self.half(e);
-        self.wanted = None;
+        (self.wanted, self.sits) = (None, Sits::Free);
         bound
     }
 
     /// A value: one column. A row is only good for comparisons.
     pub(super) fn expr(&mut self, e: &ast::Expr) -> Bound<Expr> {
         match self.half(e) {
-            Err(Fail::Open(ty)) => self.settle(e, *ty),
+            Err(Fail::Open(ty)) => self.settle(e, *ty, Sits::Free),
             bound => bound,
         }
     }
@@ -155,7 +208,7 @@ impl Binder<'_> {
     /// [`Binder::expr`] where something of type `want` belongs, if `e` has no type by itself.
     pub(super) fn expr_as(&mut self, e: &ast::Expr, want: &Type) -> Bound<Expr> {
         match self.half(e) {
-            Err(Fail::Open(_)) => { let ty = beside(want, self.text_type()); self.settle(e, ty) }
+            Err(Fail::Open(_)) => { let ty = beside(want, self.text_type()); self.settle(e, ty, Sits::Free) }
             bound => bound,
         }
     }
@@ -167,8 +220,9 @@ impl Binder<'_> {
 
     /// Operands of one operation, in their order. Open itself when all of them are: `default` then.
     pub(super) fn open_operands(&mut self, list: &[&ast::Expr], wanted: Option<Type>, default: Type, by: By) -> Bound<Vec<Expr>> {
+        let sits = std::mem::take(&mut self.sits);
         if let Some(ty) = wanted {
-            return list.iter().map(|e| self.settle(e, ty.clone())).collect();
+            return list.iter().map(|e| self.settle(e, ty.clone(), sits)).collect();
         }
         let mut out = Vec::with_capacity(list.len());
         for e in list {
@@ -192,7 +246,7 @@ impl Binder<'_> {
         };
         out.into_iter().zip(list).map(|(x, e)| match x {
             Some(x) => Ok(x),
-            None => self.settle(e, ty.clone()),
+            None => self.settle(e, ty.clone(), sits),
         }).collect()
     }
 
@@ -219,9 +273,10 @@ impl Binder<'_> {
         let all: Vec<&ast::Expr> = list.iter().collect();
         let text = self.text_type();
         match (name, &all[..]) {
-            ("coalesce" | "ifnull" | "greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
+            ("coalesce" | "ifnull", _) => self.looking_later(|b| b.open_operands(&all, wanted, text, By::Together)),
+            ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
             ("if", [c, a, b]) => {
-                let mut two = self.open_operands(&[a, b], wanted, text, By::Together)?;
+                let mut two = self.looking_later(|s| s.open_operands(&[a, b], wanted, text, By::Together))?;
                 two.insert(0, self.truth(c)?);
                 Ok(two)
             }
@@ -234,6 +289,14 @@ impl Binder<'_> {
                 list.iter().enumerate().map(|(n, e)| self.expr_as(e, &takes(name, n).unwrap_or_else(|| text.clone()))).collect()
             }
         }
+    }
+
+    /// For arguments that aren't all evaluated.
+    fn looking_later<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let around = std::mem::replace(&mut self.skipped, true);
+        let out = f(self);
+        self.skipped = around;
+        out
     }
 
     pub(super) fn amount(&mut self, e: &ast::Expr, unit: IntervalUnit) -> Bound<Expr> {
@@ -277,7 +340,7 @@ impl Binder<'_> {
         if let ast::ExprKind::Param(n) = e.kind {
             let ty = beside(to, self.text_type());
             let text = self.text_type();
-            let e = self.parameter(e.span, n, &text)?;
+            let e = self.parameter(e.span, n, &text, Sits::Free)?;
             self.says(n, &ty);
             return Ok(e);
         }
@@ -295,7 +358,7 @@ fn takes(name: &str, n: usize) -> Option<Type> {
         ("round" | "truncate" | "format" | "left" | "right" | "repeat" | "lpad" | "rpad" | "sha2" | "week" | "yearweek" | "get_lock", 1)
             | ("substring" | "substr" | "mid" | "insert", 1 | 2) | ("substring_index" | "locate", 2) | ("regexp_instr" | "regexp_substr", 2..) | ("regexp_replace", 3..)
             | ("elt" | "make_set" | "export_set" | "benchmark", 0) | ("export_set", 4) | ("maketime", 0 | 1)
-            | ("conv" | "bin" | "oct" | "inet_ntoa" | "space" | "char" | "makedate" | "from_days" | "period_add" | "period_diff" | "interval" | "last_insert_id", _) => whole(false),
+            | ("conv", 1 | 2) | ("bin" | "oct" | "inet_ntoa" | "space" | "char" | "makedate" | "from_days" | "period_add" | "period_diff" | "interval" | "last_insert_id", _) => whole(false),
         ("year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "microsecond" | "dayofweek" | "weekday" | "dayofyear" | "week" | "yearweek" | "quarter" | "dayname"
             | "monthname" | "last_day" | "date_format" | "time_format" | "unix_timestamp" | "to_days" | "to_seconds" | "convert_tz" | "timestamp" | "time", 0) | ("datediff", _) => date(),
         ("date", 0) => Type::new(Kind::Date),

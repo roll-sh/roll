@@ -1,7 +1,7 @@
 //! Expressions.
 
 use super::*;
-use super::params::By;
+use super::params::{By, Sits};
 use crate::catalog::{DefaultValue, ProgramKind};
 use crate::plan::{self, Compare, Order, StoredCall};
 use crate::userlocks::LockCall;
@@ -43,7 +43,7 @@ impl Binder<'_> {
 
     fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
         use ast::ExprKind as A;
-        let wanted = self.wanted.take();
+        let (wanted, sits) = (self.wanted.take(), std::mem::take(&mut self.sits));
         if let Some(key) = self.group_key(e)? {
             return Ok(key);
         }
@@ -60,7 +60,7 @@ impl Binder<'_> {
                 self.literal(l)?
             }
             A::Param(n) => match wanted {
-                Some(ty) => self.parameter(e.span, *n, &ty)?,
+                Some(ty) => self.parameter(e.span, *n, &ty, sits)?,
                 None => return Err(Fail::Open(Box::new(Type::varchar(0, self.types.env.collation)))),
             },
             A::Column(name) => self.column(name)?,
@@ -162,6 +162,7 @@ impl Binder<'_> {
             }
             A::Between { expr, low, high, not } => {
                 let text = Type::varchar(0, self.types.env.collation);
+                self.sits = Sits::Several;
                 let Ok([mut a, mut l, mut h]) = <[Expr; 3]>::try_from(self.operands(&[expr, low, high], text, By::First)?) else { unreachable!("three") };
                 self.literals((expr, &mut a), (low, &mut l), Beside::Between)?;
                 self.literals((expr, &mut a), (high, &mut h), Beside::Between)?;
@@ -174,6 +175,7 @@ impl Binder<'_> {
                 } else {
                     let text = Type::varchar(0, self.types.env.collation);
                     let all: Vec<&ast::Expr> = std::iter::once(&**expr).chain(list).collect();
+                    self.sits = Sits::Several;
                     let mut bound = self.operands(&all, text, By::First)?;
                     let mut a = bound.remove(0);
                     // Among numbers a text that is none is an error only when a row gets to it.
@@ -216,7 +218,10 @@ impl Binder<'_> {
                 sure(ExprKind::Exists(n))
             }
             A::Case { operand, whens, otherwise } => {
-                let (mut of, mut made, last) = self.cases(operand.as_deref(), whens, otherwise.as_deref(), wanted)?;
+                let around = std::mem::replace(&mut self.skipped, true);
+                let bound = self.cases(operand.as_deref(), whens, otherwise.as_deref(), wanted);
+                self.skipped = around;
+                let (mut of, mut made, last) = bound?;
                 if let (Some(written), Some(o)) = (operand, &mut of) {
                     for ((e, _), (when, _)) in made.iter_mut().zip(whens) {
                         self.literals((written, o), (when, e), Beside::Between)?;
@@ -541,7 +546,7 @@ impl Binder<'_> {
                 if l.len() != r.len() {
                     return Err(Error::new(1241, format!("Operand should contain {} column(s)", l.len())).into());
                 }
-                let mut pairs = l.iter().zip(r).map(|(x, y)| self.pair(x, y)).collect::<Bound<Vec<_>>>()?;
+                let mut pairs = l.iter().zip(r).map(|(x, y)| { self.sits = if listed { Sits::Several } else { Sits::One }; self.pair(x, y) }).collect::<Bound<Vec<_>>>()?;
                 let at = if listed { Beside::Several } else { Beside::One };
                 for ((x, y), (a, b)) in pairs.iter_mut().zip(l.iter().zip(r)) {
                     self.literals((a, x), (b, y), at)?;
@@ -554,6 +559,7 @@ impl Binder<'_> {
             }
             (A::Row(_), _) | (_, A::Row(_)) => Err(Error::unsupported("a row compared with a subquery").into()),
             _ => {
+                self.sits = Sits::One;
                 let (mut x, mut y) = self.pair(a, b)?;
                 self.literals((a, &mut x), (b, &mut y), Beside::One)?;
                 Ok(self.types.compare(op, x, y)?)

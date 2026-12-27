@@ -2121,6 +2121,24 @@ async fn a_parameter_has_the_type_of_what_stands_beside_it() {
         c.run("ROLLBACK").await;
         assert_eq!(is, left, "{q} with {v}");
     }
+    // One that is wrong is an error at once, but where nobody looks at it.
+    c.run("ALTER TABLE a ADD da DATE, ADD dt DATETIME; UPDATE a SET da = '2024-01-31', dt = '2024-01-31 10:00:00'").await;
+    let bad = "1292 Truncated incorrect INTEGER value: 'x'";
+    for (q, v, said) in [
+        ("b = 1 WHERE id = 1 OR b = ?", "'x'", bad), ("b = 1 WHERE id = 7 AND b = ?", "'x'", bad), ("b = 1 WHERE b IN (1, ?)", "'x'", bad), ("b = 1 WHERE NULLIF(b, ?) IS NOT NULL", "'x'", bad), ("b = GREATEST(b, ?)", "'x'", bad),
+        ("b = 1 WHERE COALESCE(b, ?) > 1", "'x'", "ok 1"), ("b = IF(id = 1, 9, b + ?)", "'x'", "ok 1"), ("b = CASE id WHEN 1 THEN 9 WHEN ? THEN 8 END", "'x'", "ok 1"),
+        ("b = 1 WHERE da < ?", "'20240230'", "ok 1"), ("b = 1 WHERE da < ?", "'2024-02-30'", "ok 1"), ("b = 1 WHERE da < ?", "'x'", "1292 Incorrect datetime value: 'x'"), ("b = 1 WHERE da IN (?, '2000-01-01')", "'20240230'", "1292 Incorrect datetime value: '20240230'"),
+        ("b = 1 WHERE dt BETWEEN ? AND '2030-01-01'", "'2024-02-30'", "1292 Incorrect datetime value: '2024-02-30'"), ("b = 1 WHERE dt BETWEEN ? AND '2030-01-01'", "'2024-01-31'", "ok 1"),
+    ] {
+        c.run(&format!("SET @v = {v}; PREPARE s FROM 'UPDATE a SET {}'; BEGIN", q.replace('\'', "''"))).await;
+        let is = c.run("EXECUTE s USING @v").await;
+        c.run("ROLLBACK").await;
+        assert_eq!(is, said, "{q} with {v}");
+    }
+    for (q, v, rows) in [("dt > ?", "'x'", ""), ("dt <= ?", "'2024-02-30'", "1"), ("da = ?", "'2024-02-30'", ""), ("dt > ?", "'0000-00-00'", "1"), ("COALESCE(da, ?) IS NOT NULL", "'x'", "1"), ("CONV(?, 16, 10) = 255", "'ff'", "1")] {
+        c.run(&format!("SET @v = {v}; PREPARE s FROM 'SELECT id FROM a WHERE {q}'")).await;
+        assert_eq!(c.run("EXECUTE s USING @v").await, rows, "{q} with {v}");
+    }
 }
 
 /// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)

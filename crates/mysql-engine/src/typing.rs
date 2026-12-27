@@ -394,6 +394,11 @@ impl Typing<'_> {
         }
     }
 
+    /// An integer like 20240230: a day that its month hasn't got.
+    pub fn is_after_a_day(self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Const(Value::Int(n)) if !self.env.mode.allow_invalid_dates && u64::try_from(*n).ok().and_then(datetime_of_number).is_some_and(|d| !d.has_zero_part() && !d.is_real()))
+    }
+
     /// A number like 20240230 says a day that its month hasn't got. Beside a column of days it lies between two days
     /// there are: this is the later one.
     fn after(self, e: &Expr, beside: &Expr) -> Option<Expr> {
