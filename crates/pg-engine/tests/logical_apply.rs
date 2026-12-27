@@ -996,3 +996,43 @@ fn a_slot_nobody_waits_for_any_more_goes() {
         assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_replication_slots"), ["[Int8(0)]"], "{said:?}");
     }
 }
+
+/// What a client sends behind CREATE_REPLICATION_SLOT in one packet, as 18.6 takes it: its first
+/// CopyDone is answered and ends the reading, so what follows is the next command; without one a
+/// query there is refused. After a stream the connection reads nothing there at all.
+#[test]
+fn copy_done_behind_a_slots_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path(), &[], &[("wal_level", "logical")]);
+    let addr = pg_engine::server::spawn(e.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let mut o = e.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut o, "SELECT pg_create_logical_replication_slot('before', 'test_decoding')");
+    let message = |t: u8, body: &[u8]| [&[t][..], &(body.len() as u32 + 4).to_be_bytes(), body].concat();
+    let (q, c) = (message(b'Q', b"SELECT 1\0"), message(b'c', b""));
+    let cases: [(bool, Vec<u8>, &str, i64); 5] = [
+        (false, [c.clone(), q.clone()].concat(), "cTDCZTDCZ", 1),
+        (false, [c.clone(), c.clone()].concat(), "cTDCZ", 1),
+        (false, q.clone(), "E", 0),
+        (true, q.clone(), "TDCZTDCZ", 1),
+        (true, c.clone(), "TDCZ", 1),
+    ];
+    for (streamed, behind, want, left) in cases {
+        let mut r = raw::Raw::connect(&addr, "postgres\0replication\0database");
+        if streamed {
+            r.send(b'Q', b"START_REPLICATION SLOT before LOGICAL 0/0\0");
+            assert_eq!(r.next_within(Duration::from_secs(20)).map(|m| m.0), Some(b'W'));
+            r.send(b'c', b"");
+            r.read();
+        }
+        let make = message(b'Q', b"CREATE_REPLICATION_SLOT s LOGICAL test_decoding (SNAPSHOT 'nothing')\0");
+        r.send_raw(&[make, behind].concat());
+        let mut got = String::new();
+        while let Some((t, _)) = r.next_within(Duration::from_millis(1500)) {
+            got.push(t as char);
+        }
+        assert_eq!(got, want, "streamed before: {streamed}");
+        assert_eq!(rows(&mut o, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 's'"), [format!("[Int8({left})]")]);
+        drop(r);
+        rows(&mut o, "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 's'");
+    }
+}

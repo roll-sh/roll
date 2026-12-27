@@ -443,6 +443,8 @@ struct Conn {
     repl: Option<crate::repl::walsender::Mode>,
     /// The snapshot its last CREATE_REPLICATION_SLOT exported.
     exported: Option<crate::repl::walsender::Exported>,
+    /// The walsender's client has sent CopyDone (`Wire::done_receiving`).
+    done_receiving: bool,
     /// ErrorResponses sent so far.
     errors: u64,
     /// A message was cut off where an error stopped reading it (COPY FROM STDIN's
@@ -461,6 +463,10 @@ impl crate::repl::walsender::Wire for Conn {
 
     fn end(&mut self) {
         self.fatal = true;
+    }
+
+    fn done_receiving(&mut self) -> &mut bool {
+        &mut self.done_receiving
     }
 
     fn leave(&mut self) {
@@ -1070,6 +1076,7 @@ fn handle(
         sent: Vec::new(),
         repl: None,
         exported: None,
+        done_receiving: false,
         errors: 0,
         sync_lost: false,
         log: crate::log::Conn::new(peer, stream.local_addr().ok(), false),
