@@ -340,10 +340,10 @@ impl tenant_control::Engine for Engine {
         }
     }
 
-    fn size_now(&self, id: &str) -> Option<SizeNow> {
+    fn size_now(&self, id: &str, keeps: Duration) -> Option<SizeNow> {
         let (db, was) = self.opened(id)?;
         let size = db.size_now() as i64;
-        Some(SizeNow { size, grown: size - was, own: db.own_now().map(count) })
+        Some(SizeNow { size, grown: size - was, own: db.own_now(keeps).map(count) })
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {

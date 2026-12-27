@@ -284,14 +284,6 @@ impl Control {
         Err(crate::Error::Busy(format!("{} changes all the time", d.id)))
     }
 
-    /// After a collection of garbage: what the databases store whose history was shortened.
-    pub(crate) async fn weigh_shortened(&self) -> Result<()> {
-        for d in self.catalog.shortened()? {
-            self.weigh_asleep(&d).await?;
-        }
-        Ok(())
-    }
-
     /// Tell the catalog what `d` stores now. One that sleeps says it by itself only when it's next used; one in use, on whichever
     /// node, says it when it closes.
     async fn weigh_asleep(&self, d: &One) -> Result<()> {

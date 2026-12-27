@@ -623,6 +623,8 @@ costs nothing for it.
 
 - **What**: queries, rows read, rows written, commits, wakes, and the bytes on its bill (above). While a database is open,
   what it grew by is an estimate, and its next close says the number.
+- **A database that sleeps** gets smaller while its history grows old. The collection of garbage says so (`Collected::shorter`),
+  and its bill follows from that day on.
 - **Who paid**: the account when the day ended. A database that goes to another project is on that one's bill from that
   day on, also while it sleeps. When a whole project goes to somebody else, it's seen at the database's next use, or by
   the next daily pass.

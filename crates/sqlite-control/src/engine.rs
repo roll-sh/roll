@@ -441,10 +441,10 @@ impl tenant_control::Engine for Engine {
         });
     }
 
-    fn size_now(&self, id: &str) -> Option<SizeNow> {
+    fn size_now(&self, id: &str, keeps: Duration) -> Option<SizeNow> {
         self.look(id, |o| {
             let size = size_of(o.db.store())?;
-            Some(SizeNow { size, grown: size - o.was, own: o.db.store().own_now().map(count) })
+            Some(SizeNow { size, grown: size - o.was, own: o.db.store().own_now(keeps).map(count) })
         })
     }
 

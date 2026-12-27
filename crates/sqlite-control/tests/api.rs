@@ -461,6 +461,48 @@ async fn garbage_that_is_held_back_is_told_until_it_is_put_right() {
     assert_eq!(collect().await, None);
 }
 
+/// A database that sleeps while its history grows old is on the bill with what it has left, not with what it closed with.
+/// But what it said since the collection began is newer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sleeping_database_is_billed_for_the_history_it_still_has() {
+    let mut shared = common::Shared::new("sqlite_asleep");
+    shared.log.quarantine = std::time::Duration::from_secs(2);
+    let n = shared.node("test").await;
+    let c = &n.sqlite.control;
+    let mut ids = Vec::new();
+    for name in ["sleeps", "was used since"] {
+        let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": name.replace(' ', "-") })).await;
+        let id = d["id"].as_str().unwrap().to_string();
+        let sql = async |sql: &str| n.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": sql })).await;
+        sql("CREATE TABLE t (a)").await;
+        sql("INSERT INTO t VALUES (randomblob(200000))").await;
+        for _ in 0..5 {
+            sql("UPDATE t SET a = randomblob(200000)").await;
+            n.sqlite.engine.close(&id).await.unwrap();
+        }
+        ids.push(id);
+    }
+    c.usage.flush().await;
+    let stored = |id: &str| c.usage.totals(id, 1).unwrap().storage_bytes;
+    let before = [stored(&ids[0]), stored(&ids[1])];
+    assert!(before[0] > 1_000_000, "{before:?}");
+    c.catalog.sql().execute("UPDATE databases SET last_used_ms = ?2 WHERE id = ?1", code_sql::params![&ids[1], now_ms() + 3_600_000]).unwrap();
+    // (As if its days were over.)
+    for id in &ids {
+        c.log.set_retention(&format!("sqlite/{id}"), std::time::Duration::ZERO).await.unwrap();
+    }
+    let less = async {
+        while stored(&ids[0]) > 500_000 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            c.catalog.sql().execute("DELETE FROM jobs WHERE name = 'garbage'", ()).unwrap();
+            c.housekeeping().await.unwrap();
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(40), less).await.expect("its bill follows");
+    assert_eq!(stored(&ids[0]) as u64, c.log.stored_bytes(&format!("sqlite/{}", ids[0])).await.unwrap().0);
+    assert_eq!(stored(&ids[1]), before[1]);
+}
+
 /// A node whose clock is ahead purges nothing that was undeleted on another at the last moment; and once it has begun nobody
 /// undeletes what is going.
 #[tokio::test]
@@ -523,7 +565,11 @@ async fn an_account_has_what_its_plan_gives() {
     let had = n.sqlite.control.catalog.held("usr_a").unwrap().stored_bytes;
     assert!((3_000_000..4_000_000).contains(&had), "{had}");
     let usage = n.ok("GET", &format!("{all}/{a}/usage"), Value::Null).await;
-    assert_eq!((&usage["account"], &usage["cost"]), (&json!({ "plan": "free", "databases": 2, "max_databases": 2, "stored_bytes": had, "max_stored_bytes": 2_000_000 }), &Value::Null));
+    let is = json!({
+        "plan": "free", "databases": 2, "max_databases": 2, "stored_bytes": had, "max_stored_bytes": 2_000_000,
+        "all_bytes": usage["account"]["all_bytes"], "max_all_bytes": 20_000_000, "stops_at_bytes": 40_000_000,
+    });
+    assert_eq!((&usage["account"], &usage["cost"]), (&is, &Value::Null));
     // The other one's too, which is opened only now.
     let c = c["id"].as_str().unwrap();
     let (_, full) = sql(c, "CREATE TABLE t AS SELECT randomblob(1000000) AS a").await;
@@ -704,6 +750,9 @@ async fn an_account_that_rewrites_without_end_is_stopped() {
 
     // A shorter history helps at once.
     n.ok("PATCH", &format!("{all}/{a}"), json!({ "history_days": 0 })).await;
+    assert_eq!(sql(&a, rewrite).await.0, StatusCode::OK, "{:?}", c.catalog.held("usr_a"));
+    // (And a minute later, by what it has in memory.)
+    c.usage.flush().await;
     assert_eq!(sql(&a, rewrite).await.0, StatusCode::OK, "{:?}", c.catalog.held("usr_a"));
     // And so does deleting one for good, while its being in the trash doesn't.
     fill(&b).await;
