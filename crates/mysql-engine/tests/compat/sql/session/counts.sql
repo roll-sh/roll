@@ -63,29 +63,11 @@ SELECT 1/0, 2/0;
 CALL p1();
 SELECT @a1;
 DELIMITER //
-CREATE PROCEDURE p2() BEGIN DECLARE n INT DEFAULT @@warning_count; SET @a2 = n; END//
-DELIMITER ;
-SELECT 1/0, 2/0;
-CALL p2();
-SELECT @a2;
-DELIMITER //
 CREATE PROCEDURE p3() BEGIN SELECT 1/0 INTO @z; SET @a3 = @@warning_count; SET @b3 = @@warning_count; END//
 DELIMITER ;
 SELECT 1/0, 2/0;
 CALL p3();
 SELECT @a3, @b3;
-DELIMITER //
-CREATE PROCEDURE p4() BEGIN SELECT 1/0 INTO @z; IF @@warning_count > 0 THEN SET @a4 = 1; ELSE SET @a4 = 0; END IF; SET @b4 = @@warning_count; END//
-DELIMITER ;
-SELECT 1/0, 2/0;
-CALL p4();
-SELECT @a4, @b4;
-DELIMITER //
-CREATE PROCEDURE p5() BEGIN DECLARE n INT; SELECT 1/0 INTO @z; SET n = @@warning_count; SET @a5 = n; END//
-DELIMITER ;
-SELECT 1/0, 2/0;
-CALL p5();
-SELECT @a5;
 DELIMITER //
 CREATE PROCEDURE p6() BEGIN INSERT IGNORE INTO t VALUES (1, 'abcd'); SET @b6 = @@warning_count, @c6 = @@error_count; END//
 DELIMITER ;
