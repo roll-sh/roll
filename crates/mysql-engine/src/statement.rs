@@ -400,7 +400,8 @@ impl Session {
                     env,
                     reader: &reader,
                     database: self.database.as_deref(),
-                    text: (&self.text.0, self.text.1),
+                    // What is old in a prepared text was said when it was prepared.
+                    text: if self.executes.is_empty() { (&self.text.0, self.text.1) } else { (&[], 0) },
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     executes: self.executes,

@@ -43,7 +43,7 @@ pub struct Session {
     pub(crate) counts: Counts,
     pub(crate) vars: Vars,
     pub(crate) user_vars: UserVars,
-    /// What runs the prepared statement: `EXECUTE`, or the protocol's `mysqld_stmt_execute`.
+    /// What runs the prepared statement: `EXECUTE`, or the protocol's `mysqld_stmt_execute`. Empty while none does.
     pub(crate) executes: &'static str,
     /// Of the file that is being loaded.
     pub(crate) rows_before: u64,
@@ -155,7 +155,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "EXECUTE", rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "", rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, new_password: None,
         }
     }
@@ -179,7 +179,7 @@ impl Session {
             tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
-            user_vars: UserVars::default(), executes: "EXECUTE",
+            user_vars: UserVars::default(), executes: "",
             rows_before: 0,
             among: None,
             // Begun: none of its statements ends the transaction.

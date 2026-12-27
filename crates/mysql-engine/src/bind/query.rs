@@ -43,7 +43,10 @@ impl Binder<'_> {
             // All its rows are asked for.
             Some(at) => {
                 self.first = Some(Resolved::key(at));
-                let window = match q.limit.as_ref().map(|l| self.limit(l)).transpose()? {
+                self.blocks.push(Block::default());
+                let limit = q.limit.as_ref().map(|l| self.limit(l)).transpose();
+                self.blocks.pop();
+                let window = match limit? {
                     None => (0, u64::MAX),
                     Some(l) => (l.offset.as_ref().map_or(Ok(0), number)?, number(&l.count)?),
                 };
