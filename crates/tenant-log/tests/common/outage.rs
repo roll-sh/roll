@@ -66,7 +66,7 @@ impl Outage {
 impl ObjectStore for Outage {
     async fn put_opts(&self, to: &Path, body: PutPayload, opts: PutOptions) -> Result<PutResult> {
         let refused = self.all.asks(&self.all.writes);
-        if refused.is_err() && self.all.lands.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() && self.inner.put_opts(to, body.clone(), opts.clone()).await.is_ok() {
+        if refused.is_err() && self.all.lands.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() && self.inner.put_opts(to, body.clone(), opts.clone()).await.is_ok() {
             self.all.landed.fetch_add(1, SeqCst);
         }
         refused?;
