@@ -454,9 +454,15 @@ impl Scope<'_> {
         let made = mysql_types::cast::cast(&v, &e.ty, ty, self.env)?;
         // A document may be long, but the text of one that a function made may not: a text in a document in a text …
         // doubles with each.
-        if let (Value::Json(_), Value::Bytes(b), ExprKind::Call { function, .. }) = (&v, &made, &e.kind) && b.len() > self.env.max_allowed_packet {
+        let made_by = match &e.kind {
+            ExprKind::Call { function, .. } => Some(function.0.name()),
+            // (Of which function isn't known any more.)
+            ExprKind::Const(_) => Some("cast_as_char"),
+            _ => None,
+        };
+        if let (Value::Json(_), Value::Bytes(b), Some(name)) = (&v, &made, made_by) && b.len() > self.env.max_allowed_packet {
             let max = self.env.max_allowed_packet;
-            self.env.warn(1301, format!("Result of {}() was larger than max_allowed_packet ({max}) - truncated", function.0.name()));
+            self.env.warn(1301, format!("Result of {name}() was larger than max_allowed_packet ({max}) - truncated"));
             return Ok(Value::Null);
         }
         Ok(made)
