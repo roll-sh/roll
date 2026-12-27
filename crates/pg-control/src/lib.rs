@@ -4,9 +4,13 @@
 //! compute is started on the first connection, resized live by CPU load, and stopped when idle.
 
 pub mod api;
+pub mod cluster;
 pub mod compute;
 pub mod config;
 pub mod control;
+pub mod driver;
+pub mod engine;
+mod forks;
 pub mod history;
 pub mod ids;
 pub mod reconciler;

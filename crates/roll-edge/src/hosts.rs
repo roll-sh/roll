@@ -54,7 +54,8 @@ pub enum Host {
     Origin,
     /// `s3.<region>.roll.site` (path style), `<bucket>.s3.<region>.roll.site` (virtual host).
     S3 { bucket: Option<String> },
-    /// `chg-<id>.roll.site`: a code preview (the whole label).
+    /// `chg-<id>.roll.site`: a code preview; `sbx-<machine>-<port>.roll.site`: a sandbox's port (the
+    /// whole label).
     Preview(String),
     /// `<bucket>.roll.site`: a public bucket or site (served by the CDN Worker).
     Site(String),
@@ -176,7 +177,7 @@ impl Hostnames {
                 return label(slug).map_or(Host::Unknown, Host::App);
             }
             return match label(sub) {
-                Some(l) if l.starts_with("chg-") => Host::Preview(l),
+                Some(l) if l.starts_with("chg-") || l.starts_with("sbx-") => Host::Preview(l),
                 Some(l) => Host::Site(l),
                 None => Host::Unknown,
             };
@@ -265,6 +266,7 @@ mod tests {
             ("s3.us-east-1.roll.site", Host::S3 { bucket: None }),
             ("my.bucket.s3.us-east-1.roll.site", Host::S3 { bucket: Some("my.bucket".into()) }),
             ("chg-abc.roll.site", Host::Preview("chg-abc".into())),
+            ("sbx-7f3k-3000.roll.site", Host::Preview("sbx-7f3k-3000".into())),
             ("photos.roll.site", Host::Site("photos".into())),
             ("web-acme.up.roll.site", Host::App("web-acme".into())),
             ("a.b.up.roll.site", Host::Unknown),

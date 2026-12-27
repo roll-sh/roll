@@ -147,7 +147,8 @@ pub struct Explain { pub custom_analyzer: bool, pub charfilters: Vec<CharFiltere
 pub struct IndexOptions { pub version: IndexVersion, pub max_ngram_diff: i32, pub max_shingle_diff: i32,
                           pub scripts: Option<Arc<dyn ScriptHost>>,        // `condition` / `predicate_token_filter`
                           pub synonym_sets: Option<Arc<dyn SynonymSets>>,  // `synonyms_set`
-                          pub max_token_count: usize, pub index_name: Option<String> }   // Default: ES defaults
+                          pub max_token_count: usize, pub index_name: Option<String>,
+                          pub new: bool }                                  // a new index's: `MAX_FILTERS`   // Default: ES defaults
 pub trait ScriptHost: Send + Sync { fn compile_predicate(&self, script: &Value) -> Result<Arc<dyn TokenPredicate>, AnalysisError>; }
 pub trait TokenPredicate: Send + Sync { fn test(&self, token: &ScriptToken<'_>) -> Result<bool, AnalysisError>; }
 pub trait SynonymSets: Send + Sync { fn rules(&self, set: &str) -> Option<Vec<String>>; }   // Solr-format rules

@@ -568,7 +568,7 @@ async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + 
 impl Member {
     /// Give a connection to `node`, whose answer it is then to serve it. An error: it didn't take it.
     async fn hand_over(&self, resume: &Resume, node: &str, hops: u8) -> std::io::Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
-        let hop = Hop { product: PRODUCT.into(), tenant: resume.database().into(), client: resume.peer(), sni: None, hops };
+        let hop = Hop { product: PRODUCT.into(), tenant: resume.database().into(), client: resume.peer(), sni: None, login: None, hops };
         let offered = async {
             let mut owner = splice::connect(node, &self.signer, &hop).await?;
             self.seal.send(resume, &self.cluster.config().advertise_url, node, &mut owner).await?;

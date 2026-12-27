@@ -845,6 +845,11 @@ pub async fn run(api: &Api, as_json: bool, cmd: Storage) -> anyhow::Result<()> {
                 let v = api.get("/v1/storage/cdn/worker?secrets=true").await?;
                 if !as_json {
                     for (k, val) in v["vars"].as_object().into_iter().flatten() {
+                        // Never a line to set a key from when the answer came without it.
+                        if let Some(why) = v["left_out"][k].as_str() {
+                            eprintln!("{k}: {why}");
+                            continue;
+                        }
                         println!("{k}={}", val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string()));
                     }
                     for n in v["secrets"].as_array().into_iter().flatten() {

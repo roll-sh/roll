@@ -469,3 +469,87 @@ fn a_heap_model_dropped_while_index_models_are_built() {
     drop(s);
     eng.shutdown();
 }
+
+/// A kept GiST model gives each written row the entry with the row's key, whatever the keys and the
+/// writes are: never another one, which would only show as a model made again after every write
+/// (`amkeep::same_key`). And its scans find what a sequential scan finds.
+#[test]
+fn gist_model_entries_have_their_rows_keys() {
+    use pg_engine::exec::sizing::GIST_KEYS;
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let [mut s, mut other] = [1, 2].map(|pid| eng.connect(pid, "postgres", "postgres", "t").unwrap());
+    let points = "(ARRAY[point(i % 30, i / 30), point('-0', i % 7), point(0, '-0'), point(3, 4), point('Infinity', i), point(i, '-Infinity'), NULL])[1 + abs(i) % 7]";
+    let nans = points.replace("point(3, 4)", "point('NaN', 1), point(i, 'NaN')").replace("% 7]", "% 8]");
+    let ranges = "(ARRAY[int4range(i, i + 9), int4range(i, i), int4range(NULL, i), int4range(i, NULL), int4range(NULL, NULL), int4range(i, i + 2, '[]'), NULL])[1 + abs(i) % 7]";
+    let times = {
+        let t = "('2026-01-01Z'::timestamptz + i * interval '7 min')";
+        format!("(ARRAY[tstzrange({t}, {t} + interval '1 h'), 'empty', tstzrange(NULL, {t}), tstzrange({t}, 'infinity'), tstzrange('-infinity', {t}, '[]'), tstzrange({t}, {t}, '[]'), NULL])[1 + abs(i) % 7]")
+    };
+    let cases = [
+        ("point", points, "USING gist (v)", "v <@ box '((-1,-1),(9,9))'"),
+        ("point", &nans, "USING gist (v)", "NaN"),
+        ("int4range", ranges, "USING gist (v)", "v && int4range(20, 60)"),
+        ("tstzrange", &times, "USING gist (v)", "v && tstzrange('2026-01-01 03:00Z', '2026-01-01 09:00Z')"),
+        ("int4range", ranges, "USING gist (v) WHERE n < 5", "v && int4range(20, 60) AND n < 5"),
+        ("int4range", ranges, "USING gist (int4range(lower(v), upper(v)))", "int4range(lower(v), upper(v)) && int4range(20, 60)"),
+    ];
+    for (k, (ty, value, index, cond)) in cases.into_iter().enumerate() {
+        let t = format!("g{k}");
+        let run = |s: &mut Session, sql: &str| {
+            s.query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        };
+        run(&mut s, &format!("CREATE TABLE {t} (id int PRIMARY KEY, v {ty}, n int DEFAULT 0) WITH (fillfactor = 60, autovacuum_enabled = off)"));
+        run(&mut s, &format!("INSERT INTO {t} SELECT i, {value}, i % 9 FROM generate_series(1, 700) i; CREATE INDEX {t}_v ON {t} {index}; ANALYZE {t}"));
+        // (NaN: only the keys. A NaN point inserted costs PostgreSQL's searches a page of rows as well: its
+        // parent's box has a NaN bound, which no comparison but float8's own takes for the greatest.)
+        let nan = cond == "NaN";
+        let cond = if nan { "v <@ box '((-1,-1),(9,9))'" } else { cond };
+        let look = |s: &mut Session, after: &str| {
+            let mut found = [("off", "on"), ("on", "off")].map(|(seq, ix)| {
+                run(s, &format!("SET enable_seqscan = {seq}; SET enable_indexscan = {ix}; SET enable_bitmapscan = off"));
+                rows(s, &format!("SELECT id FROM (SELECT id FROM {t} WHERE {cond} OFFSET 0) x ORDER BY id"))
+            });
+            assert!(nan || std::mem::take(&mut found[0]) == found[1], "{t} {index}: {after}");
+            assert_eq!(GIST_KEYS[1].load(Relaxed), 0, "{t} {index}: an entry of another key after {after}");
+        };
+        look(&mut s, "the build");
+        let same = GIST_KEYS[0].load(Relaxed);
+        let set = |shift: i32, w: &str| format!("UPDATE {t} SET v = (SELECT {value} FROM (SELECT {t}.id + {shift}) x(i)) WHERE {w}");
+        let writes = [
+            format!("INSERT INTO {t} SELECT i, {value}, i % 9 FROM generate_series(701, 760) i"),
+            set(3, "id % 11 = 1"),
+            format!("UPDATE {t} SET n = n + 1 WHERE id % 5 = 2"),
+            format!("UPDATE {t} SET n = 9 - n WHERE id % 13 = 0"),
+            set(700, "id = 40"),
+            format!("DELETE FROM {t} WHERE id % 17 = 3"),
+            format!("BEGIN; {}; UPDATE {t} SET n = n + 1 WHERE id < 90; ROLLBACK", set(1, "id < 60")),
+            set(2, "id < 60"),
+            format!("UPDATE {t} SET v = v WHERE id < 100"),
+            format!("VACUUM {t}"),
+            format!("INSERT INTO {t} SELECT i, {value}, i % 9 FROM generate_series(801, 840) i"),
+            set(5, "id % 6 = 1"),
+            set(5, "id % 6 = 1"),
+        ];
+        for w in &writes {
+            // (By this session, whose next search takes the commit in, and by another one.)
+            run(if w.len() % 2 == 0 { &mut s } else { &mut other }, w);
+            look(&mut s, w);
+        }
+        // A transaction's own writes over the kept model.
+        run(&mut s, "BEGIN");
+        for w in [set(4, "id % 7 = 2"), format!("UPDATE {t} SET n = n + 1 WHERE id % 4 = 0"), format!("INSERT INTO {t} SELECT i, {value}, 1 FROM generate_series(901, 930) i"), format!("DELETE FROM {t} WHERE id % 19 = 4")] {
+            run(&mut s, &w);
+            look(&mut s, &format!("own {w}"));
+        }
+        run(&mut s, "SAVEPOINT a");
+        run(&mut s, &set(9, "id % 3 = 0"));
+        look(&mut s, "in a savepoint");
+        run(&mut s, "ROLLBACK TO a");
+        look(&mut s, "ROLLBACK TO");
+        run(&mut s, "COMMIT");
+        look(&mut s, "the commit");
+        assert!(GIST_KEYS[0].load(Relaxed) > same + 300, "{t} {index}: keys compared");
+    }
+}

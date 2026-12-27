@@ -149,7 +149,10 @@ describe("Needs you", () => {
   it("never answers a card with its own buttons by a number key: 1 on a platform delete does nothing", async () => {
     const del = request({
       kind: "approval",
-      platform: { approval: "apr_1", tool: "redis_delete_database", product: "redis", action: "delete", resource: "rds_1", outside: false },
+      platform: {
+        approval: "apr_1", tool: "redis_delete_database", product: "redis", action: "delete", resource: "rds_1", outside: false, partial: false,
+        call: { does: "Delete a Redis database", method: "DELETE", route: "/v1/redis/databases/{id}", path: "/v1/redis/databases/rds_1", args: null, size: 0, covers: null, because: null },
+      },
       title: "@rev asks to: delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)",
       body: "delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)",
       options: [{ id: "approve", label: "Approve", primary: true }, { id: "decline", label: "Decline", primary: false }],
@@ -175,6 +178,7 @@ describe("Needs you", () => {
     expect(screen.getByText("Waits for @bob's yes")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Yes" })).toBeNull();
     expect(screen.queryByRole("button", { name: "No" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Open the request" })).toBeNull();
   });
 
   it("answers a request with choices in words alone", async () => {

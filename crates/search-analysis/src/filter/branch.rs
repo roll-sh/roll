@@ -16,6 +16,7 @@ use crate::component::{
 };
 use crate::error::{AnalysisError, Result};
 use crate::settings::Settings;
+use crate::stack::go_on;
 use crate::stream::{Filter, TokenStream, Upstream};
 use crate::token::{Tok, attr};
 use crate::{ScriptToken, TokenPredicate};
@@ -28,7 +29,7 @@ enum State {
 }
 
 /// What a conditional reads from: its input stream plus its predicate.
-trait Below {
+trait Below: Send {
     fn next(&mut self, t: &mut Tok) -> bool;
     fn end(&mut self, t: &mut Tok);
     /// The conditional's `shouldFilter()` for the token in `t`.
@@ -169,6 +170,9 @@ impl Cond {
     }
 
     fn next<B: Below + ?Sized>(&mut self, below: &mut B, t: &mut Tok) -> bool {
+        if crate::stack::used() {
+            return go_on(|| self.next(below, t));
+        }
         self.st.last_filtered = false;
         if t.error.is_some() {
             return false;
@@ -220,6 +224,9 @@ impl Cond {
     }
 
     fn end<B: Below + ?Sized>(&mut self, below: &mut B, t: &mut Tok) {
+        if crate::stack::used() {
+            return go_on(|| self.end(below, t));
+        }
         if !self.st.has_end_state {
             t.clear_for_end();
             below.end(t);
@@ -432,7 +439,8 @@ impl FilterFactory for BuiltCondition {
 }
 
 /// Enters a referring filter, failing on a reference cycle (`ReferringFilterResolver.enter`).
-fn enter(name: &Arc<str>, referring: &[Arc<str>]) -> Result<Vec<Arc<str>>> {
+fn enter(name: &Arc<str>, prev: &ChainParts<'_>) -> Result<Vec<Arc<str>>> {
+    let referring = prev.referring;
     if referring.iter().any(|r| r == name) {
         let path: Vec<&str> = referring.iter().map(|r| &**r).collect();
         return Err(AnalysisError::illegal(format!(
@@ -440,6 +448,7 @@ fn enter(name: &Arc<str>, referring: &[Arc<str>]) -> Result<Vec<Arc<str>>> {
             path.join(", ")
         )));
     }
+    prev.count.enter(name, referring.len())?;
     let mut v = referring.to_vec();
     v.push(name.clone());
     Ok(v)
@@ -453,6 +462,8 @@ fn resolve_chain(
     names: &[String],
     undefined: &dyn Fn(&str) -> AnalysisError,
 ) -> Result<Vec<NamedFilter>> {
+    // A branch without filters is one of the multiplexer's too.
+    prev.count.inside(names.len().max(1))?;
     let mut existing: Vec<NamedFilter> = prev.filters.to_vec();
     let mut out = Vec::new();
     for n in names {
@@ -464,6 +475,7 @@ fn resolve_chain(
             tokenizer: prev.tokenizer,
             filters: &existing,
             referring: path,
+            count: prev.count,
         };
         let f = match f.factory.chain_aware(&parts, resolve)? {
             Some(factory) => NamedFilter {
@@ -510,7 +522,7 @@ impl FilterFactory for ConditionFactory {
         prev: &ChainParts<'_>,
         resolve: FilterResolver<'_>,
     ) -> Result<Option<Arc<dyn FilterFactory>>> {
-        let path = enter(&self.name, prev.referring)?;
+        let path = enter(&self.name, prev)?;
         let name = self.name.clone();
         let filters = resolve_chain(prev, resolve, &path, &self.filters, &|f| {
             AnalysisError::illegal(format!(
@@ -793,7 +805,7 @@ impl FilterFactory for MultiplexerFactory {
         prev: &ChainParts<'_>,
         resolve: FilterResolver<'_>,
     ) -> Result<Option<Arc<dyn FilterFactory>>> {
-        let path = enter(&self.name, prev.referring)?;
+        let path = enter(&self.name, prev)?;
         let name = self.name.clone();
         let undefined = |f: &str| {
             AnalysisError::illegal(format!(

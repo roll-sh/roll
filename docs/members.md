@@ -93,7 +93,7 @@ Concretely, for roll secrets:
 | --- | --- | --- | --- |
 | names, versions, history, audit log | yes | yes | yes |
 | values (`reveal`) | no (D2) | in its environments (D3) | everywhere (D4) |
-| set, change, rollback, promote into | no | in its environments; a protected environment opens a change request | yes |
+| set, change, rollback (unless it deletes a key or brings a link back), promote into | no | in its environments; a protected environment opens a change request | yes |
 | delete secrets, environments | no | no | yes |
 | protection, approvals, syncs, links, tokens, identities, sinks, purge | no | no | yes |
 | review a change request | no | no | yes, or when named as an approver |
@@ -174,7 +174,9 @@ after a link made this environment protected"), and an admin's redeploy lifts it
 restart or a takeover keeps them, made of none of the environment's variables. A deployment
 records whether its environment was protected when its person made it (`protected_at_deploy`),
 and one that already was is never held: production deployed by an admin who was demoted since
-goes on. What apps
+goes on. Nor is one held because roll can't tell right now (`Apps::maker_deploys` answers
+`unavailable`): what runs is kept, nothing else starts, and it's asked again
+(docs/apps/README.md, "Variables that can't be read"). What apps
 keeps per project (notifications, the status page, limits, signing, domains) is its admins'.
 
 | | viewer | developer | admin and owner |
@@ -376,9 +378,10 @@ What this means for members:
 2. An address without a roll account also needs an account. The default (D5) is that the invite
    waits for an operator or admin, because only an admin gives someone new an account (docs/accounts.md, "Who can sign in" and "The beta"). Once
    approved, one link creates the account and accepts the project invite.
-3. The invited person signs in and **accepts** (`POST /v1/workspace/invites/{token}/accept`). This
-   takes a session only, never a token. Accepting checks that the signed-in address is the
-   invite's. Until it's accepted, nobody else sees the person in the member list, so an invite
+3. The invited person signs in and **accepts** or declines (`POST /v1/workspace/invites/{invite}/accept`,
+   by the invite's id from their own list, `GET /v1/workspace/invites`, or by the link's token). This
+   takes a session only, never a token. Whether the signed-in address is the invite's is checked
+   first: somebody else's invite is the same 404 as none. Until it's accepted, nobody else sees the person in the member list, so an invite
    can't be used to look up who has an account.
 4. The answer to an invite never says whether the address has an account (as accounts' email
    start doesn't).
@@ -413,6 +416,7 @@ After the write, it acts on what the person made:
 | backups, gateways, ACME bindings, sinks, notify URLs, rotators, outside databases and directories they set up | stop | `maker_reaches(by, [admin on the project])` on every use |
 | keys they bound to hosts, placeholders made for their consumers | stop swapping (a read still gets a placeholder, never the value) | each swap asks again: the binding's `set_by` may still `admin` its folder, a placeholder's maker may still `reveal` there |
 | their pending invites | revoked, or those their new role no longer gives | in the same write |
+| open invites to them | revoked, whatever role they give; one made afterwards works | in the same write, by their account's address; one it can't find that way is refused when it's accepted, being older than their leaving |
 | their personal overrides | stay (only they read them) | not v1 |
 | approvals they gave on open change requests | no longer count | gates are checked as they are when applied |
 | change requests they opened, approved or not | refused when applied (409 `stale`), and marked stale | `apply_request` asks again whether the author may still make each change, as they are then |
@@ -508,9 +512,9 @@ All are under `/v1/workspace`, and each has a catalogue row (`crates/roll-access
 | `DELETE /projects/{id}/invites/{invite}` | workspace `admin`, `{id}` | 204 |
 | `PUT /projects/{id}/homes/{kind}/{ref}` | workspace `admin`, `{id}`, plus `admin` outright on the resource | `{kind, ref, project}` |
 | `GET /roles` | any grant (`AnyGrant`) | the built-in roles and their rules, for the builder and the members page |
-| `GET /invites` | a person's session only | the signed-in person's pending invites |
-| `POST /invites/{token}/accept` | a person's session only | 200 `Member` |
-| `POST /invites/{token}/decline` | a person's session only | 204 |
+| `GET /invites` | a person's session only | the signed-in person's pending invites, each with `inviter`: the handle of who sent it, or null |
+| `POST /invites/{invite}/accept` | a person's session only | 200 `Member`; `{invite}` is its id or its link's token |
+| `POST /invites/{invite}/decline` | a person's session only | 204 |
 
 - The last three are a person's alone, like `/v1/accounts`. They go in permissions.md's
   "Classification" table, as roll's other person-only routes do.

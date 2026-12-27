@@ -2,6 +2,7 @@
 //! transaction when it first writes (or asks for one), and remembered as running, committed
 //! or aborted for snapshots and pg_xact_status().
 
+use super::aborted::Aborted;
 use crate::error::{Error, Result, code};
 use crate::types::snapshot::Snapshot;
 use parking_lot::Mutex;
@@ -12,11 +13,8 @@ pub const FIRST_NORMAL_XID: u64 = 3;
 /// Where a new cluster's ids start: Postgres's initdb leaves the next id (and the frozen
 /// horizon, datfrozenxid) here, its own transactions frozen and their status gone.
 pub const INITDB_XID: u64 = 745;
-/// How many aborted transactions to remember (older ones read as committed).
-const ABORTED_KEPT: usize = 65536;
 /// How many of the newest ids' states `status` reads without the state's mutex (`Recent`).
 const RECENT: usize = 4096;
-const _: () = assert!(RECENT < ABORTED_KEPT);
 
 /// The newest ids' states, read without the state's mutex: a slot per id modulo its size,
 /// holding (id << 2) | state, written under the mutex as an id is assigned (running), ends
@@ -65,6 +63,9 @@ pub struct Exported {
     pub ts: u64,
     pub serializable: bool,
     pub read_only: bool,
+    /// Its xmin, held back for whoever imports it, whatever the exporter does since. None: the exporting
+    /// transaction has failed, importing it is refused (its file goes with the ROLLBACK).
+    pub xmin: Option<SnapshotXmin>,
     /// Keeps the snapshot's versions while it's exported.
     pub pin: crate::storage::SnapshotPin,
 }
@@ -76,9 +77,9 @@ struct State {
     running: BTreeSet<u64>,
     /// The running ones that are subtransactions' (a snapshot's subxip, not its xip).
     subs: BTreeSet<u64>,
-    aborted: BTreeSet<u64>,
-    /// In `complete_from..next`, every id was assigned or recovered
-    /// here and every abort is still recorded.
+    /// Every one since the start: an ended id that isn't here committed.
+    aborted: Aborted,
+    /// In `complete_from..next`, every id was assigned or recovered here.
     complete_from: u64,
     /// Failed syncs, by database and commit timestamp. Like the abort
     /// history, needed only when reopening within the same engine.
@@ -118,8 +119,8 @@ pub struct Xids {
     /// `xmin_now` as of the state's last change (`publish`), stored before `completions`
     /// counts it: what a session registers in its slot (`register_snapshot_in`).
     run_now: std::sync::atomic::AtomicU64,
-    /// Past startup, recovery gaps and the highest abort, even if it
-    /// was forgotten. Below run_now these ids must have committed.
+    /// Past startup, recovery gaps and the highest abort. Below run_now
+    /// these ids must have committed.
     committed_from: std::sync::atomic::AtomicU64,
     /// The sessions' slots of registered xmins (`xmin_slot`), which `publish` reads.
     slots: Mutex<Vec<std::sync::Arc<XminShared>>>,
@@ -272,7 +273,7 @@ impl Xids {
                 reserved: next,
                 running: BTreeSet::new(),
                 subs: BTreeSet::new(),
-                aborted: BTreeSet::new(),
+                aborted: Aborted::default(),
                 complete_from: next,
                 uncertain: Vec::new(),
                 latest_completed: next - 1,
@@ -398,7 +399,7 @@ impl Xids {
             }
             if *ts <= prefix {
                 for &x in ids {
-                    aborted.remove(&x);
+                    aborted.remove(x);
                     if let Some(r) = &self.recent && r.get(x).is_some() {
                         r.set(x, Recent::COMMITTED);
                     }
@@ -410,7 +411,21 @@ impl Xids {
 
     /// Transaction `xid` committed or aborted.
     pub fn finish(&self, xid: u64, committed: bool) {
+        self.finish_all(std::iter::once(xid), committed);
+    }
+
+    /// A transaction's or subtransaction's ids `ids` (its children's with its own) ended, at once.
+    pub fn finish_all(&self, ids: impl Iterator<Item = u64>, committed: bool) {
         let mut s = self.state.lock();
+        for xid in ids {
+            self.end(&mut s, xid, committed);
+        }
+        // (`run_now` first: a registration that reads this count reads that xmin.)
+        self.publish(&s);
+        self.completions.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    fn end(&self, s: &mut State, xid: u64, committed: bool) {
         s.running.remove(&xid);
         s.subs.remove(&xid);
         if let Some(r) = &self.recent {
@@ -421,15 +436,8 @@ impl Xids {
             // before publish lets run_now advance past this xid.
             self.committed_from.fetch_max(xid + 1, std::sync::atomic::Ordering::Relaxed);
             s.aborted.insert(xid);
-            if s.aborted.len() > ABORTED_KEPT && let Some(lost) = s.aborted.pop_first() {
-                // A long-running transaction can abort out of xid order.
-                s.complete_from = s.complete_from.max(lost + 1);
-            }
         }
         s.latest_completed = s.latest_completed.max(xid);
-        // (`run_now` first: a registration that reads this count reads that xmin.)
-        self.publish(&s);
-        self.completions.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// A prepared transaction recovered at startup: its id and its subtransactions' are
@@ -438,7 +446,7 @@ impl Xids {
         let mut s = self.state.lock();
         for &x in std::iter::once(&xid).chain(subs) {
             s.running.insert(x);
-            s.aborted.remove(&x);
+            s.aborted.remove(x);
             if let Some(r) = &self.recent {
                 r.set(x, Recent::RUNNING);
             }
@@ -459,6 +467,18 @@ impl Xids {
     pub fn oldest_running(&self) -> u64 {
         let s = self.state.lock();
         s.running.first().copied().unwrap_or(s.next)
+    }
+
+    /// Every id running now, subtransactions' too: the newest ones as well, which a snapshot's
+    /// `xip` doesn't list (they are past its xmax).
+    pub fn all_running(&self) -> Vec<u64> {
+        self.state.lock().running.iter().copied().collect()
+    }
+
+    /// Leave in `ids` those still running.
+    pub fn keep_running(&self, ids: &mut Vec<u64>) {
+        let s = self.state.lock();
+        ids.retain(|x| s.running.contains(x));
     }
 
     /// How many transaction ends there have been (`completions`). A transaction's writes are
@@ -685,6 +705,46 @@ impl Xids {
             .map(|e| (e.db_oid, e.ts, e.serializable, e.read_only))
     }
 
+    /// Transaction `owner` of database `db` has failed: nobody can import its snapshots any more.
+    pub fn exports_over(&self, db: u64, owner: u64) {
+        for e in self.exported.lock().values_mut().filter(|e| e.db == db && e.owner == owner) {
+            e.xmin = None;
+        }
+    }
+
+    /// The xmin of exported snapshot `id`, registered for transaction `owner` too
+    /// (ProcArrayInstallImportedXmin): with one of today's, pruning would go past what the snapshot
+    /// sees. With it what `pin` keeps the store's versions by. None: its transaction has failed.
+    pub fn import<T>(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        slot: Option<&std::sync::Arc<XminSlot>>,
+        owner: Option<u64>,
+        pin: impl FnOnce() -> T,
+    ) -> Option<(SnapshotXmin, T)> {
+        // (The export holds both back until this one does: under the lock it goes by.)
+        let exported = self.exported.lock();
+        let held = exported.get(id)?.xmin.as_ref()?;
+        Some((self.register_as(held, slot, owner), pin()))
+    }
+
+    /// The xmin `held` holds back, registered once more, for transaction `owner`.
+    pub fn register_as(self: &std::sync::Arc<Self>, held: &SnapshotXmin, slot: Option<&std::sync::Arc<XminSlot>>, owner: Option<u64>) -> SnapshotXmin {
+        let xmin = held.xmin;
+        let seen = self.completions.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(slot) = slot.filter(|s| std::sync::Arc::ptr_eq(&s.xids, self)) {
+            slot.add(xmin, owner);
+            return SnapshotXmin { table: None, xmin, owner, seen, slot: Some(slot.clone()) };
+        }
+        let mut s = self.state.lock();
+        *s.snapshots.entry(xmin).or_default() += 1;
+        if let Some(o) = owner {
+            s.owners.entry(o).or_default().push(xmin);
+        }
+        self.publish(&s);
+        SnapshotXmin { table: Some(self.clone()), xmin, owner, seen, slot: None }
+    }
+
     /// How many snapshots transaction `owner` of database `db` exported.
     pub fn exported_by(&self, db: u64, owner: u64) -> usize {
         self.exported
@@ -711,7 +771,7 @@ impl Xids {
 
     /// Consecutive ids known to have committed, starting at `xid`. An
     /// empty range gives no permission to reuse a heap slot. Unlike
-    /// pg_xact_status, never assume a forgotten abort committed.
+    /// pg_xact_status, never assume that an id from before the start committed.
     pub(crate) fn committed_run(&self, xid: u64) -> std::ops::Range<u64> {
         let Some(recent) = &self.recent else { return xid..xid };
         if let Some(status) = recent.get(xid) {
@@ -728,7 +788,7 @@ impl Xids {
         // A page can have a different updater for every line pointer.
         // Stop at the first exception, including xid itself if necessary.
         let running = s.running.range(xid..).next().copied().unwrap_or(s.next);
-        let aborted = s.aborted.range(xid..).next().copied().unwrap_or(s.next);
+        let aborted = s.aborted.next_from(xid).unwrap_or(s.next);
         xid..running.min(aborted)
     }
 
@@ -746,7 +806,7 @@ impl Xids {
         }
         Ok(if s.running.contains(&xid) {
             "in progress"
-        } else if s.aborted.contains(&xid) {
+        } else if s.aborted.contains(xid) {
             "aborted"
         } else {
             "committed"
@@ -803,13 +863,14 @@ mod tests {
         assert!(ids.committed_run(running).is_empty());
         assert!(ids.committed_run(ids.next()).is_empty());
 
-        // The general status API assumes an evicted abort committed.
-        // Slot reuse must decline it, even after an older id finishes.
-        for _ in 0..ABORTED_KEPT {
+        // However many aborted since, an aborted id stays so.
+        for _ in 0..70_000 {
             ids.finish(ids.assign(), false);
         }
         ids.finish(early, false);
-        assert_eq!(ids.status(aborted).unwrap(), "committed");
+        assert_eq!(ids.status(aborted).unwrap(), "aborted");
+        assert_eq!(ids.status(early).unwrap(), "aborted");
+        assert_eq!(ids.status(committed).unwrap(), "committed");
         assert!(ids.committed_run(aborted).is_empty());
         assert_eq!(ids.committed_run(later), later..running);
     }
@@ -831,5 +892,26 @@ mod tests {
         assert!(ids.committed_run(writer).is_empty());
         ids.recovered(1, 7);
         assert_eq!(ids.committed_run(writer), writer..ids.next());
+    }
+
+    /// An import holds back the store's versions before the export can go: a row the snapshot
+    /// sees could be dropped between the two.
+    #[test]
+    fn an_import_pins_before_the_export_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::Store::open(dir.path(), crate::storage::StoreOptions { background: false, ..Default::default() }).unwrap();
+        let ids = std::sync::Arc::new(Xids::new(100, |_| {}));
+        let xmin = Some(ids.register_snapshot_of(Some(7)));
+        ids.export(
+            "e".into(),
+            Exported { db: 1, owner: 7, db_oid: 5, ts: 0, serializable: false, read_only: false, xmin, pin: store.pin(0) },
+        );
+        let got = ids.import("e", None, Some(8), || {
+            assert!(ids.exported.try_lock().is_none(), "the export can go while its versions are pinned");
+            store.pin(0)
+        });
+        assert!(got.is_some());
+        ids.exports_over(1, 7);
+        assert!(ids.import("e", None, Some(8), || ()).is_none());
     }
 }

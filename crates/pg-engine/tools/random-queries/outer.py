@@ -29,6 +29,9 @@ class Schema:
             o += [f"CREATE INDEX ON {t} ({c})" for c in r.sample(["x", "y", "y, x", "id, x", "x) WHERE (y > 1"], r.choice([0, 0, 1, 2]))]
         o += ["CREATE TABLE pa (id int PRIMARY KEY, x int, y int) PARTITION BY RANGE (id)", "CREATE TABLE pa1 PARTITION OF pa FOR VALUES FROM (MINVALUE) TO (4)",
               "CREATE TABLE pa2 PARTITION OF pa FOR VALUES FROM (4) TO (MAXVALUE)", f"INSERT INTO pa SELECT i, nullif(i % 5, 4), i % 3 FROM generate_series(1, {r.choice([0, 3, 9, 16])}) i"]
+        if r.random() < .6:
+            # (Each column of a type of its own: a value read by another's number is an error of the checked build, deepen::assert_numbered.)
+            o = [q.replace(" x int, y int", " x bigint, y smallint") for q in o]
         return o + [f"{r.choice(['', 'VACUUM '])}ANALYZE {t}" for t in BASE + ["pa"] if r.random() < .35]
 
 

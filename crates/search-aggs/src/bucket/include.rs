@@ -1,16 +1,19 @@
 //! `include` / `exclude` of terms-like aggregations (Elasticsearch's `IncludeExclude`): Lucene
 //! regular expressions, exact value lists and hash partitions.
 //!
-//! Regexes compile to byte DFAs (`search-codec`'s Lucene `RegExp` port, `ALL` flags) once at
-//! parse time; `include - exclude` is a DFA intersection with the complement. For ordinal
-//! fields the accepted terms are resolved per segment dictionary (an intersection walk that
-//! skips dead prefixes) into a bit set, so collection tests one bit per value.
+//! Reading a request checks the regexes' length and syntax. The first shard that filters by them
+//! compiles them, once for the search, to one byte DFA (`search-codec`'s Lucene `RegExp` port,
+//! `ALL` flags): `include - exclude` is one expression, `include` and (`&`) not (`~`) `exclude`.
+//! For ordinal fields the accepted terms are resolved per segment dictionary (an intersection
+//! walk that skips dead prefixes) into a bit set, so collection tests one bit per value.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use search_codec::automaton::{Automaton, Dfa};
-use search_codec::automaton::regexp;
+use search_codec::automaton::dfa::DEFAULT_WORK_LIMIT;
+use search_codec::automaton::regexp::{self, Node};
+use search_codec::automaton::{Automaton, Budget, Dfa, TooComplex, room, steps};
 use search_codec::points::encode;
 
 use crate::error::{AggError, Result};
@@ -21,6 +24,22 @@ use crate::xparser::{Token, XParser};
 
 const HASH_PARTITIONING_SEED: u32 = 31;
 
+/// The steps it takes to read a byte of a regex again.
+const READ: u64 = 16;
+
+/// The most a byte of a regex takes once it's read: a node in a list, whose old place is still
+/// held while it moves to one twice as large.
+const NODE_BYTES: usize = 3 * std::mem::size_of::<Node>();
+
+/// What the shards of a search share of one [`IncludeExclude`]'s regexes.
+#[derive(Debug, Default)]
+struct Compiled {
+    /// `include` minus `exclude` as one DFA, once a shard has asked for it.
+    automaton: Option<Result<Arc<Dfa>>>,
+    /// The steps left to compile them, once a shard has tried.
+    steps: Option<u64>,
+}
+
 /// A parsed `include` / `exclude`.
 #[derive(Clone, Debug)]
 pub struct IncludeExclude {
@@ -30,45 +49,104 @@ pub struct IncludeExclude {
     pub exclude_values: Option<BTreeSet<Vec<u8>>>,
     /// `(partition, num_partitions)`.
     pub partition: Option<(i32, i32)>,
-    /// `include` minus `exclude` as one DFA (regex-based only).
-    automaton: Option<Arc<Dfa>>,
+    /// How many regex-based ones the request holds ([`XParser::patterns`]).
+    patterns: Arc<AtomicUsize>,
+    /// The regexes compiled (regex-based only).
+    compiled: Arc<Mutex<Compiled>>,
 }
 
-fn compile_regexp(pattern: &str) -> Result<Dfa> {
-    regexp::compile(pattern, regexp::ALL, false, search_codec::automaton::dfa::DEFAULT_WORK_LIMIT).map_err(|e| match e {
+fn regexp_error(e: regexp::RegexpError) -> AggError {
+    match e {
         regexp::RegexpError::Syntax(s) => AggError::illegal_argument(s),
         regexp::RegexpError::TooComplex(t) => AggError::new(400, "too_complex_to_determinize_exception", t.to_string()),
-    })
+    }
+}
+
+fn too_long(n: usize) -> AggError {
+    regexp_error(TooComplex { states: n, transitions: n, limit: DEFAULT_WORK_LIMIT }.into())
+}
+
+fn parse_regexp(pattern: &str) -> Result<Node> {
+    // At most as long as the states it may have.
+    if pattern.len() > regexp::MAX_STATES {
+        return Err(too_long(pattern.len()));
+    }
+    regexp::parse(pattern, regexp::ALL, false).map_err(regexp_error)
+}
+
+/// A regex as the request gives it: only its length and its syntax are checked here.
+fn parse_pattern(p: &mut XParser<'_>) -> Result<String> {
+    let pattern = p.text()?;
+    parse_regexp(&pattern)?;
+    p.patterns.fetch_add(1, Ordering::Relaxed);
+    Ok(pattern)
 }
 
 impl IncludeExclude {
-    fn build(
-        include: Option<String>,
-        exclude: Option<String>,
-        include_values: Option<BTreeSet<Vec<u8>>>,
-        exclude_values: Option<BTreeSet<Vec<u8>>>,
-    ) -> Result<IncludeExclude> {
-        let automaton = if include.is_some() || exclude.is_some() {
-            let inc = match &include {
-                Some(p) => compile_regexp(p)?,
-                None => compile_regexp(".*")?,
-            };
-            let a = match &exclude {
-                Some(p) => Dfa::intersection(&inc, &compile_regexp(p)?.complement()),
-                None => inc,
-            };
-            Some(Arc::new(a))
-        } else {
-            None
-        };
-        Ok(IncludeExclude { include, exclude, include_values, exclude_values, partition: None, automaton })
+    fn new(p: &XParser<'_>) -> IncludeExclude {
+        IncludeExclude {
+            include: None,
+            exclude: None,
+            include_values: None,
+            exclude_values: None,
+            partition: None,
+            patterns: p.patterns.clone(),
+            compiled: Arc::default(),
+        }
+    }
+
+    /// The DFA of the regexes, if there are any.
+    fn automaton(&self) -> Result<Option<Arc<Dfa>>> {
+        if !self.is_regex_based() {
+            return Ok(None);
+        }
+        let mut kept = self.compiled.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(automaton) = &kept.automaton {
+            return automaton.clone().map(Some);
+        }
+        let automaton = self.compile(&mut kept.steps);
+        // Without room for it this shard fails, and the next one tries again with the steps left.
+        if !room::refused() {
+            kept.automaton = Some(automaton.clone());
+        }
+        automaton.map(Some)
+    }
+
+    /// Compiles the regexes, which are counted in the shard's [`room`]. Those of one request
+    /// share the states and the work one of them alone may take, and all tries the same `steps`
+    /// ([`steps::REQUEST`]).
+    fn compile(&self, steps: &mut Option<u64>) -> Result<Arc<Dfa>> {
+        let read: usize = [&self.include, &self.exclude].into_iter().flatten().map(String::len).sum();
+        let sharing = self.patterns.load(Ordering::Relaxed).max(1);
+        let steps = steps.get_or_insert(steps::REQUEST / sharing as u64);
+        if *steps == 0 {
+            return Err(too_long(read));
+        }
+        // What they're read into, held until they're compiled.
+        let mut nodes = room::current().map(|r| r.open());
+        if nodes.as_mut().is_some_and(|n| !n.hold(read * NODE_BYTES)) {
+            return Err(too_long(read));
+        }
+        let mut expression = self.include.as_deref().map_or(Ok(Node::AnyString), parse_regexp)?;
+        if let Some(exclude) = &self.exclude {
+            expression = Node::Intersection(vec![expression, Node::Complement(Box::new(parse_regexp(exclude)?))]);
+        }
+        let Budget { states, transitions, .. } = Budget::QUERY;
+        let budget = Budget { states: states / sharing, transitions: transitions / sharing, ..Budget::QUERY };
+        // Up to ten have Lucene's limit each.
+        let work_limit = DEFAULT_WORK_LIMIT / u32::try_from(sharing.div_ceil(10)).unwrap_or(u32::MAX);
+        let compiled = steps::within(steps, || regexp::compile_node(&expression, false, work_limit, &budget));
+        if room::refused() {
+            *steps = steps.saturating_sub(read as u64 * READ);
+        }
+        compiled.map(Arc::new).map_err(regexp_error)
     }
 
     /// `parseInclude` (the parser is on the value).
     pub fn parse_include(p: &mut XParser<'_>) -> Result<IncludeExclude> {
         match p.token() {
-            Token::String => IncludeExclude::build(Some(p.text()?), None, None, None),
-            Token::StartArray => IncludeExclude::build(None, None, Some(parse_set(p)?), None),
+            Token::String => Ok(IncludeExclude { include: Some(parse_pattern(p)?), ..IncludeExclude::new(p) }),
+            Token::StartArray => Ok(IncludeExclude { include_values: Some(parse_set(p)?), ..IncludeExclude::new(p) }),
             Token::StartObject => {
                 let mut partition = None;
                 let mut num = None;
@@ -91,7 +169,7 @@ impl IncludeExclude {
                 if partition < 0 || partition >= num {
                     return Err(AggError::illegal_argument(format!("Partition must be >=0 and < numPartition which is {num}")));
                 }
-                Ok(IncludeExclude { include: None, exclude: None, include_values: None, exclude_values: None, partition: Some((partition, num)), automaton: None })
+                Ok(IncludeExclude { partition: Some((partition, num)), ..IncludeExclude::new(p) })
             }
             t => Err(AggError::illegal_argument(format!("Unrecognized token for an include [{t}]"))),
         }
@@ -100,8 +178,8 @@ impl IncludeExclude {
     /// `parseExclude`.
     pub fn parse_exclude(p: &mut XParser<'_>) -> Result<IncludeExclude> {
         match p.token() {
-            Token::String => IncludeExclude::build(None, Some(p.text()?), None, None),
-            Token::StartArray => IncludeExclude::build(None, None, None, Some(parse_set(p)?)),
+            Token::String => Ok(IncludeExclude { exclude: Some(parse_pattern(p)?), ..IncludeExclude::new(p) }),
+            Token::StartArray => Ok(IncludeExclude { exclude_values: Some(parse_set(p)?), ..IncludeExclude::new(p) }),
             t => Err(AggError::illegal_argument(format!("Unrecognized token for an exclude [{t}]"))),
         }
     }
@@ -115,7 +193,10 @@ impl IncludeExclude {
                 if i.partition.is_some() {
                     return Err(AggError::illegal_argument("Cannot specify any excludes when using a partition-based include"));
                 }
-                Ok(Some(IncludeExclude::build(i.include, e.exclude, i.include_values, e.exclude_values)?))
+                if i.is_regex_based() && e.is_regex_based() {
+                    i.patterns.fetch_sub(1, Ordering::Relaxed);
+                }
+                Ok(Some(IncludeExclude { exclude: e.exclude, exclude_values: e.exclude_values, compiled: Arc::default(), ..i }))
             }
         }
     }
@@ -166,7 +247,7 @@ impl IncludeExclude {
                 }
             }
         };
-        Ok(StringFilter::SetAndRegex { valids: parse(&self.include_values)?, invalids: parse(&self.exclude_values)?, automaton: self.automaton.clone() })
+        Ok(StringFilter::SetAndRegex { valids: parse(&self.include_values)?, invalids: parse(&self.exclude_values)?, automaton: self.automaton()? })
     }
 
     /// `convertToLongFilter(format)`.
@@ -374,5 +455,11 @@ mod tests {
         assert!(p.is_partition_based());
         assert_eq!(parse_inc(r#"{"partition":3,"num_partitions":3}"#).unwrap_err().reason, "Partition must be >=0 and < numPartition which is 3");
         assert!(parse_inc(r#""[""#).is_err());
+        // Too long to be read.
+        let long = format!("\"{}\"", "a".repeat(regexp::MAX_STATES + 1));
+        assert_eq!(parse_inc(&long).unwrap_err().kind, "too_complex_to_determinize_exception");
+        // Read, and refused once it's needed.
+        let too_complex = parse_inc(r#""[ac]*a[ac]{50,200}""#).unwrap();
+        assert_eq!(too_complex.string_filter(&DocValueFormat::Raw).err().unwrap().kind, "too_complex_to_determinize_exception");
     }
 }

@@ -29,7 +29,7 @@ fn unix_now() -> i64 {
 }
 
 impl Host {
-    fn pool_host(&self) -> Res<&crate::config::PoolHost> {
+    pub(super) fn pool_host(&self) -> Res<&crate::config::PoolHost> {
         self.config.pool.as_ref().ok_or_else(|| Fail::Invalid("this machine can't host a pool: its config.toml has no [pool] naming the proxy".into()))
     }
 

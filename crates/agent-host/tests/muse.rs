@@ -110,7 +110,7 @@ impl Replay {
         log.write(json!({ "start": {
             "args": env(ARGS).unwrap_or_default().split_whitespace().collect::<Vec<_>>(),
             "cwd": std::env::current_dir().unwrap(),
-            "env": { "MUSE_NO_AUTO_UPDATE": env("MUSE_NO_AUTO_UPDATE"), "META_API_KEY": env("META_API_KEY") },
+            "env": { "MUSE_NO_AUTO_UPDATE": env("MUSE_NO_AUTO_UPDATE"), "META_API_KEY": env("META_API_KEY"), "MUSE_EXPERIMENTAL_MEMORY": env("MUSE_EXPERIMENTAL_MEMORY") },
         } }));
         Ok(Replay { entries, minted, bound: HashMap::new(), ids: HashMap::new(), cursor: 0, consumed: HashSet::new(), held: Vec::new(), out })
     }
@@ -1182,10 +1182,11 @@ async fn env_child() {
     assert_eq!(std::env::var("META_API_KEY").as_deref(), Ok("inherited"));
     let dir = tempfile::tempdir().unwrap();
     let transcript = synthetic(dir.path(), "env", &opening(RuntimeMode::FullAccess));
-    let (session, _rx) = start(&dir, &transcript, RuntimeMode::FullAccess, |_| {}).await.unwrap();
+    let (session, _rx) = start(&dir, &transcript, RuntimeMode::FullAccess, |cfg| cfg.no_memory = true).await.unwrap();
     session.close().await;
     let env = &started(&raw_log(&dir))["env"];
     assert_eq!((env["META_API_KEY"].clone(), env["MUSE_NO_AUTO_UPDATE"].clone()), (Value::Null, json!("1")));
+    assert_eq!(env["MUSE_EXPERIMENTAL_MEMORY"], "0");
 
     // Unless the provider's config sets one.
     let dir = tempfile::tempdir().unwrap();
@@ -1194,7 +1195,9 @@ async fn env_child() {
     cfg.env.push(("META_API_KEY".into(), "configured".into()));
     let (session, _rx) = Muse::new(cfg).start(session_config(dir.path(), RuntimeMode::FullAccess)).await.unwrap();
     session.close().await;
-    assert_eq!(started(&raw_log(&dir))["env"]["META_API_KEY"], "configured");
+    let env = &started(&raw_log(&dir))["env"];
+    assert_eq!(env["META_API_KEY"], "configured");
+    assert!(env["MUSE_EXPERIMENTAL_MEMORY"].is_null(), "a person's session keeps Muse's memory: {env}");
 }
 
 #[test]

@@ -327,6 +327,9 @@ pub(crate) enum Need {
     Admin,
     /// Reveal on a folder.
     Reveal(String, String),
+    /// May see a value (sensitive: `true`) there ([`Caller::sees`]), and isn't a channel
+    /// (reminders).
+    Sees(String, String, bool),
     /// Sees which keys are decoys ([`Secrets::sees_decoys`]).
     Decoys,
     /// Doesn't, or isn't sparing them (reminders): a decoy's leak, staleness and disuse, as any key's.
@@ -344,13 +347,13 @@ pub(crate) struct Raw {
     needs: Vec<Need>,
     /// The detail for a caller who may not reveal the finding's folder.
     unrevealed: Option<String>,
-    /// The folders its detail names, between its two halves: each only to a caller who may read
-    /// it (by environment), and the finding only while one is.
+    /// The environments its detail names, between its two halves: each only to a caller who may
+    /// know of it, and the finding only while one is.
     also: Option<Also>,
 }
 
-/// A detail's first half, the folders (environment, path) it names between, and its second half.
-type Also = (String, Vec<(String, String)>, String);
+/// A detail's first half, the environments it names between with what each needs, and its second half.
+type Also = (String, Vec<(String, Need)>, String);
 
 impl Raw {
     fn new(finding: Finding, needs: Vec<Need>) -> Raw {
@@ -479,7 +482,8 @@ struct Asker<'a> {
     secrets: &'a Secrets,
     project: &'a str,
     caller: &'a Caller,
-    /// Reminders: a decoy's staleness is listed as any key's.
+    /// `false`: reminders, whose readers roll doesn't know. A decoy's staleness is listed as any
+    /// key's, and no value is said to be another's.
     exempt: bool,
     decoys: std::cell::OnceCell<bool>,
 }
@@ -494,6 +498,7 @@ impl Asker<'_> {
             Need::Whole => c.allows(Action::Read, &Scope::whole(p)),
             Need::Admin => c.allows(Action::Admin, &Scope::whole(p)),
             Need::Reveal(e, at) => c.allows(Action::Reveal, &Scope::at(p, e, at)),
+            Need::Sees(e, at, sensitive) => self.exempt && (!sensitive || c.runtime) && c.sees(p, e, at, &[]),
             Need::Decoys => decoys(),
             Need::NotDecoys => !self.exempt || !decoys(),
             Need::WholeView => whole_view(c),
@@ -511,8 +516,8 @@ impl Asker<'_> {
         {
             f.detail = d.clone();
         }
-        if let Some((before, folders, after)) = &r.also {
-            let named: BTreeSet<&str> = folders.iter().filter(|(e, at)| self.caller.allows(Action::Read, &Scope::at(self.project, e, at))).map(|(e, _)| e.as_str()).collect();
+        if let Some((before, others, after)) = &r.also {
+            let named: BTreeSet<&str> = others.iter().filter(|(_, n)| self.may(n)).map(|(e, _)| e.as_str()).collect();
             if named.is_empty() {
                 return None;
             }
@@ -800,8 +805,9 @@ impl Secrets {
         // Plain keys (configuration, `names::PLAIN`) are never exposed, weak or in the browser.
         let config = |tags: &str| crate::names::plain(&from_json::<Vec<String>>(tags));
         // Stored values of unprotected environments, by fingerprint: where a protected one's also is.
-        // (environment, folder) of each: access is checked where the copy actually is.
-        let mut unprotected: HashMap<&str, BTreeSet<(&str, &str)>> = HashMap::new();
+        // (environment, folder, sensitive) of each: access is checked where the copy actually is.
+        let sensitive = |tags: &str| crate::names::sensitive(&from_json::<Vec<String>>(tags));
+        let mut unprotected: HashMap<&str, BTreeSet<(&str, &str, bool)>> = HashMap::new();
         for (env_id, at, _, fp, link, refs, .., tags, _, _) in &rows {
             if let Some(e) = slug.get(env_id.as_str())
                 && !e.protected
@@ -810,7 +816,7 @@ impl Secrets {
                 && refs.as_deref().is_none_or(|r| r == "[]")
                 && *fp != empty
             {
-                unprotected.entry(fp.as_str()).or_default().insert((e.slug.as_str(), at.as_str()));
+                unprotected.entry(fp.as_str()).or_default().insert((e.slug.as_str(), at.as_str(), sensitive(tags)));
             }
         }
         let mut out: Vec<Raw> = vec![];
@@ -904,8 +910,9 @@ impl Secrets {
                 && *fp != empty
                 && let Some(others) = unprotected.get(fp.as_str())
             {
-                let others = others.iter().map(|(o, at)| (o.to_string(), at.to_string())).collect();
-                out.push(Raw { also: Some(("also in ".into(), others, String::new())), ..raw(Issue::Exposed, String::new(), vec![]) });
+                let others = others.iter().map(|(o, at, s)| (o.to_string(), Need::Sees(o.to_string(), at.to_string(), *s))).collect();
+                let sees = Need::Sees(e.slug.clone(), path.clone(), sensitive(tags));
+                out.push(Raw { also: Some(("also in ".into(), others, String::new())), ..raw(Issue::Exposed, String::new(), vec![sees]) });
             }
             let decoy = decoys.contains(&(env_id.clone(), path.clone(), key.clone()));
             let changes_alone = link.as_deref().is_none_or(|l| l.contains("\"mode\":\"managed\""));
@@ -944,7 +951,7 @@ impl Secrets {
             let names: HashMap<String, String> = self.public_cert_refs(project)?.into_iter().collect();
             for (r, protected) in &held {
                 let Some(others) = keyed.get(r) else { continue };
-                let others: Vec<(String, String)> = others.iter().map(|(o, at)| (o.to_string(), at.to_string())).collect();
+                let others: Vec<(String, Need)> = others.iter().map(|(o, at)| (o.to_string(), folder(o, at))).collect();
                 for (env, (path, key, _)) in protected {
                     let name = names.get(r).map_or(r.as_str(), String::as_str);
                     let mut raw = Raw::new(found(Issue::Exposed, *env, *path, *key, ""), vec![folder(env, path)]);

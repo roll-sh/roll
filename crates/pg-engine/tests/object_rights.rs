@@ -165,3 +165,183 @@ fn compare(script: &Script) {
         panic!("differs (all of it: {}):\n{}", path(script, "actual").display(), shown.join("\n"));
     }
 }
+
+/// A policy that isn't true of a row, NULL as well as false, keeps it from everything else the statement asks: through a
+/// cursor of any kind too, however it moves. (A row whose policy is true is asked: the same reads fail then.)
+#[test]
+fn a_policy_that_is_null_hides_its_row_from_a_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = common::open_store(dir.path());
+    let mut s = common::engine_session(store.clone(), "cursors");
+    let mut run = |q: &str| s.query(q).map(|_| ()).map_err(|e| format!("{e:?}"));
+    for q in [
+        "CREATE ROLE reader; CREATE TABLE b (id int PRIMARY KEY, tenant int, x text, z int)",
+        "INSERT INTO b VALUES (1, 1, 'shown', 1), (2, 2, 'hidden', 0), (3, NULL, 'hidden', 0), (4, 1, 'shown', 1); ANALYZE b",
+        "ALTER TABLE b ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON b USING (tenant = current_setting('app.tenant', true)::int)",
+        "CREATE FUNCTION seen(text) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN IF $1 = 'hidden' THEN RAISE EXCEPTION 'a hidden row'; END IF; RETURN true; END $$",
+        "CREATE FUNCTION seen_cheap(text) RETURNS bool LANGUAGE plpgsql IMMUTABLE COST 0.0000001 AS $$ BEGIN IF $1 = 'hidden' THEN RAISE EXCEPTION 'a hidden row'; END IF; RETURN true; END $$",
+        "GRANT ALL ON b TO reader",
+    ] {
+        run(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    }
+    let mut reads = Vec::new();
+    for cond in ["seen(x)", "seen_cheap(x)", "1 / z > 0", "id > 0 AND seen(x)"] {
+        let q = format!("SELECT * FROM b WHERE {cond}");
+        for (kind, order) in [
+            ("CURSOR", ""), ("NO SCROLL CURSOR", ""), ("SCROLL CURSOR", ""), ("BINARY CURSOR", ""), ("CURSOR WITH HOLD", ""),
+            ("SCROLL CURSOR", " ORDER BY id"), ("SCROLL CURSOR", " LIMIT 5"), ("CURSOR", " FOR UPDATE"),
+        ] {
+            let moves = match kind.starts_with("SCROLL") {
+                true => "MOVE LAST FROM c; FETCH BACKWARD ALL FROM c; FETCH FIRST FROM c; FETCH ABSOLUTE 2 FROM c; FETCH RELATIVE -1 FROM c; MOVE FORWARD ALL FROM c; FETCH PRIOR FROM c",
+                false => "FETCH 1 FROM c; MOVE 1 FROM c; FETCH ALL FROM c",
+            };
+            reads.push(format!("BEGIN; DECLARE c {kind} FOR {q}{order}; {moves}; CLOSE c; COMMIT"));
+        }
+        reads.push(format!("BEGIN; DECLARE c CURSOR FOR {q}; FETCH 1 FROM c; UPDATE b SET z = z WHERE CURRENT OF c; MOVE ALL FROM c; ROLLBACK"));
+        reads.push(q);
+    }
+    run("SET ROLE reader").unwrap();
+    // The setting absent (every row's policy is NULL), then one tenant's (NULL for the row without one).
+    for set in ["", "SET app.tenant = 1"] {
+        run(set).unwrap();
+        for r in &reads {
+            // (No row to stand on.)
+            if set.is_empty() && r.contains("CURRENT OF") {
+                continue;
+            }
+            run(r).unwrap_or_else(|e| panic!("a hidden row was seen ({set}) by {r}: {e}"));
+        }
+    }
+    run("SET app.tenant = 2").unwrap();
+    for r in &reads {
+        let e = run(r).expect_err(&format!("a shown row wasn't read by {r}: it says nothing of hidden ones"));
+        assert!(e.contains("a hidden row") || e.contains("division by zero"), "{r}: {e}");
+        run("ROLLBACK").unwrap();
+    }
+}
+
+/// A security barrier view hides its rows from a write's conditions whatever kind of view with rules is below it: one
+/// read as its table, or planned apart (a grouping, a set operation, a window, a WITH query, a LIMIT), and whichever way
+/// the barrier's condition can go. The function fails on a hidden row, and, IMMUTABLE and cheap, is asked as early as may be.
+/// (With that row shown each of the writes does fail.)
+#[test]
+fn a_barrier_over_any_view_with_rules_hides_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = common::open_store(dir.path());
+    let mut s = common::engine_session(store.clone(), "levels");
+    let mut writes = Vec::new();
+    let mut run = |q: String| {
+        s.query(&q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    };
+    run("CREATE FUNCTION seen(text) RETURNS bool LANGUAGE plpgsql IMMUTABLE COST 0.0000001 AS \
+         $$ BEGIN IF $1 LIKE '%hidden%' THEN RAISE EXCEPTION 'a hidden row'; END IF; RETURN true; END $$"
+        .into());
+    run("CREATE TABLE base (id int, w text, x text); INSERT INTO base VALUES (1, 'bo', 'hidden'), (2, 'bm', 'mine'); \
+         CREATE TABLE lg (t text); CREATE TABLE oth (k int); INSERT INTO oth VALUES (1), (2)"
+        .into());
+    let below = [
+        ("pla", "SELECT * FROM base"),
+        ("bar", "SELECT * FROM base WHERE id > 0"),
+        ("fun", "SELECT id, w, x || '' AS x FROM base"),
+        ("dis", "SELECT DISTINCT id, w, x FROM base"),
+        ("grp", "SELECT id, w, x FROM base GROUP BY id, w, x"),
+        ("win", "SELECT id, w, x, row_number() OVER (PARTITION BY id, w, x) AS n FROM base"),
+        ("uni", "SELECT * FROM base UNION ALL SELECT * FROM base WHERE id < 0"),
+        ("uns", "SELECT * FROM base UNION SELECT * FROM base"),
+        ("joi", "SELECT b.* FROM base b JOIN oth ON k = id"),
+        ("cte", "WITH q AS MATERIALIZED (SELECT * FROM base) SELECT * FROM q"),
+        ("srf", "SELECT id, w, x, generate_series(1, 1) AS g FROM base"),
+        ("ord", "SELECT * FROM base ORDER BY id DESC"),
+        ("lim", "SELECT * FROM base OFFSET 0"),
+    ];
+    let conditions = [
+        "lower(w) = 'bm'",
+        "w = 'bm'",
+        "w = 'bm' AND lower(w) = 'bm'",
+        "w = (SELECT max(b.w) FROM base b WHERE b.w < 'bn')",
+        "(SELECT true) AND lower(w) = 'bm'",
+    ];
+    for (kind, query) in below {
+        let with = if kind == "bar" { " WITH (security_barrier)" } else { "" };
+        run(format!("CREATE VIEW {kind}0{with} AS {query}"));
+        run(format!("CREATE RULE u AS ON UPDATE TO {kind}0 DO INSTEAD INSERT INTO lg VALUES (old.x || new.x)"));
+        run(format!("CREATE RULE d AS ON DELETE TO {kind}0 DO INSTEAD INSERT INTO lg VALUES (old.x)"));
+        for (i, condition) in conditions.iter().enumerate() {
+            let v = format!("{kind}_{i}");
+            run(format!("CREATE VIEW {v} WITH (security_barrier) AS SELECT id, w, x FROM {kind}0 WHERE {condition}"));
+            run(format!("CREATE VIEW {v}_up WITH (security_barrier) AS SELECT id, w, x FROM {v} WHERE upper(x) <> 'Q'"));
+            for t in [v.clone(), format!("{v}_up")] {
+                for write in [
+                    format!("UPDATE {t} SET x = 'n' WHERE seen(x)"),
+                    format!("UPDATE {t} SET x = 'n' FROM oth WHERE k = id AND seen(x)"),
+                    format!("DELETE FROM {t} WHERE seen(x)"),
+                    format!("DELETE FROM {t} USING oth WHERE seen(x) AND k = id"),
+                ] {
+                    run(write.clone());
+                    run(format!("EXPLAIN ANALYZE {write}"));
+                    writes.push(write);
+                }
+            }
+        }
+    }
+    let logged = s.query("SELECT count(*) > 0 AND count(*) FILTER (WHERE t LIKE '%hidden%') = 0 FROM lg").unwrap();
+    assert_eq!(format!("{:?}", logged.last().unwrap().rows), "[[Bool(true)]]");
+    s.query("UPDATE base SET w = 'bm'").unwrap();
+    for w in &writes {
+        let read = s.query(w).is_err_and(|e| format!("{e:?}").contains("a hidden row"));
+        assert!(read, "the row wasn't read, now that it is shown, by {w}: it says nothing of a hidden one");
+    }
+}
+
+/// A security barrier view's condition that reads no column of a row (who asks, a setting, another table) hides every row
+/// or none: with it false no write's condition sees one, over a view with rules read as its tables, over a table with rules,
+/// with other tables joined, planned for a run or for EXPLAIN ANALYZE. With it true each of them does (the same statements
+/// fail then: they'd show a row seen).
+#[test]
+fn a_barrier_condition_without_columns_hides_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = common::open_store(dir.path());
+    let mut s = common::engine_session(store.clone(), "gates");
+    let mut run = |q: &str| s.query(q).map(|_| ()).map_err(|e| format!("{e:?}"));
+    for q in [
+        "CREATE TABLE perm (a bool); INSERT INTO perm VALUES (false); CREATE TABLE lg (t text); CREATE TABLE oth (k int); INSERT INTO oth VALUES (1), (2)",
+        "CREATE FUNCTION may_s() RETURNS bool LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN (SELECT a FROM perm); END $$",
+        "CREATE FUNCTION may_v() RETURNS bool LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN (SELECT a FROM perm); END $$",
+        "CREATE FUNCTION seen(text) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'a row seen'; END $$",
+        "CREATE FUNCTION seen_cheap(text) RETURNS bool LANGUAGE plpgsql IMMUTABLE COST 0.0000001 AS $$ BEGIN RAISE EXCEPTION 'a row seen'; END $$",
+        "CREATE TABLE base (id int, x text); INSERT INTO base VALUES (1, 'one'), (2, 'two')",
+        "CREATE TABLE ruled (id int, x text); INSERT INTO ruled TABLE base",
+        "CREATE VIEW pulled AS SELECT b.id, b.x FROM base b, (SELECT 1 AS one) q WHERE one = 1",
+        "CREATE VIEW joined AS SELECT b.id, b.x FROM base b JOIN oth ON k = b.id",
+        "CREATE VIEW lateral_ AS SELECT b.id, l.x FROM base b, LATERAL (SELECT b.x OFFSET 0) l",
+        "CREATE VIEW united AS SELECT * FROM base UNION ALL SELECT * FROM base",
+        "CREATE VIEW grouped AS SELECT id, max(x) AS x FROM base GROUP BY id",
+    ] {
+        run(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    }
+    let gates = ["may_s()", "may_v()", "(SELECT a FROM perm)", "EXISTS (SELECT FROM perm WHERE a)", "(SELECT may_v())"];
+    let mut writes = Vec::new();
+    for below in ["pulled", "joined", "lateral_", "united", "grouped", "ruled"] {
+        run(&format!("CREATE RULE u AS ON UPDATE TO {below} DO INSTEAD INSERT INTO lg VALUES (old.x)")).unwrap();
+        run(&format!("CREATE RULE d AS ON DELETE TO {below} DO INSTEAD INSERT INTO lg VALUES (old.x)")).unwrap();
+        for (i, gate) in gates.iter().enumerate() {
+            let v = format!("{below}_{i}");
+            run(&format!("CREATE VIEW {v} WITH (security_barrier) AS SELECT id, x FROM {below} WHERE {gate}")).unwrap();
+            for f in ["seen", "seen_cheap"] {
+                writes.push(format!("DELETE FROM {v} WHERE {f}(x)"));
+                writes.push(format!("DELETE FROM {v} USING oth WHERE k = id AND {f}(x)"));
+                writes.push(format!("UPDATE {v} SET x = 'n' FROM oth WHERE k = id AND {f}(x)"));
+                writes.push(format!("WITH q AS (SELECT 'n' AS n) UPDATE {v} SET x = n FROM q WHERE {f}({v}.x)"));
+            }
+        }
+    }
+    let explained: Vec<String> = writes.iter().map(|w| format!("EXPLAIN ANALYZE {w}")).collect();
+    writes.extend(explained);
+    for w in &writes {
+        run(w).unwrap_or_else(|e| panic!("a hidden row was seen by {w}: {e}"));
+    }
+    run("UPDATE perm SET a = true").unwrap();
+    for w in &writes {
+        assert!(run(w).is_err_and(|e| e.contains("a row seen")), "shown rows weren't read by {w}: it says nothing of hidden ones");
+    }
+}

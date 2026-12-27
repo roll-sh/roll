@@ -1,7 +1,10 @@
-//! Foreign keys' actions beside other sessions' changes of the referencing rows. (An action locked a row, waited for
-//! the transaction that had changed it, and wrote back the copy it had read before the wait: committed updates were
-//! lost, and rows that had moved to another parent went with the old one. What each action does step by step:
-//! `ddl_scenarios/actions_wait.txt`.)
+//! What a statement does with rows that others change while it waits for them, under load. Foreign keys' actions beside
+//! other sessions' changes of the referencing rows, and statements with joins and sub-selects
+//! (`a_row_changed_meanwhile_is_asked_again`).
+//!
+//! (An action locked a row, waited for the transaction that had changed it, and wrote back the copy it had read before
+//! the wait: committed updates were lost, and rows that had moved to another parent went with the old one. A join, and a
+//! condition on xmin, weren't asked again after a wait. Step by step: `ddl_scenarios/actions_wait.txt`, `asked_again.txt`.)
 use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::session::Session;
 use pg_engine::types::Value;
@@ -120,6 +123,96 @@ fn load() {
             assert_eq!(by(&mut s, "off"), by(&mut s, "on"), "{t}: the index on {col} and the table");
         }
         s.query("RESET enable_seqscan; RESET enable_bitmapscan").unwrap();
+    }
+    drop(s);
+    e.shutdown();
+}
+
+/// Rows move between groups, open and closed ones; others change and delete the rows of the open groups, through joins,
+/// sub-selects, MERGE, a view, row security and FOR UPDATE. Nobody touches a row that is in a closed group by then: a
+/// trigger, which sees the row as it is, says so. And the count each row keeps of its changes is theirs.
+#[test]
+fn a_row_changed_meanwhile_is_asked_again() {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(changed_rows).unwrap().join().unwrap();
+}
+
+fn changed_rows() {
+    const ROWS: u64 = 12;
+    let dir = tempfile::tempdir().unwrap();
+    let settings = vec![("deadlock_timeout".into(), "20ms".into())];
+    let e = Engine::open(EngineOptions { data_dir: dir.path().to_path_buf(), sync: false, password: None, settings, ..Default::default() }).unwrap();
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(&format!(
+        "CREATE TABLE grp(k int, open bool, m int); INSERT INTO grp VALUES (1, true, 1), (2, true, 2), (3, false, 3), (4, false, 4), (1, true, 5);
+         CREATE TABLE t(id int, k int, n int NOT NULL DEFAULT 0, u int); CREATE UNIQUE INDEX ON t(id); CREATE INDEX ON t(k);
+         CREATE TABLE part(id int, k int, n int NOT NULL DEFAULT 0, u int) PARTITION BY RANGE (id); CREATE TABLE part1 PARTITION OF part FOR VALUES FROM (0) TO (5); CREATE TABLE part2 PARTITION OF part DEFAULT;
+         INSERT INTO t SELECT i, 1 + i % 4 FROM generate_series(1, {ROWS}) i; INSERT INTO part SELECT id, k FROM t;
+         CREATE FUNCTION asks() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             IF NOT EXISTS (SELECT FROM grp WHERE grp.k = OLD.k AND open) THEN RAISE 'a row of closed group % changed', OLD.k USING ERRCODE = 'U0002'; END IF;
+             IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; NEW.u := OLD.n; RETURN NEW; END $$;
+         CREATE TRIGGER t1 BEFORE UPDATE OF n OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION asks(); CREATE TRIGGER t1 BEFORE UPDATE OF n OR DELETE ON part FOR EACH ROW EXECUTE FUNCTION asks();
+         CREATE VIEW opened AS SELECT * FROM t WHERE k IN (SELECT k FROM grp WHERE open);
+         CREATE ROLE asked; GRANT ALL ON t, part, grp, opened TO asked; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (k < 3) WITH CHECK (true)"
+    ))
+    .unwrap();
+    let statements = [
+        "UPDATE {t} SET n = n + 1 FROM grp WHERE grp.k = {t}.k AND open AND id = {i}",
+        "UPDATE {t} SET n = n + 1 FROM (SELECT DISTINCT k FROM grp WHERE open) g WHERE g.k = {t}.k AND id BETWEEN {i} AND {i} + 1",
+        "UPDATE {t} SET n = n + 1 WHERE k IN (SELECT k FROM grp WHERE open) AND id = {i}",
+        "UPDATE {t} SET n = n + 1 WHERE EXISTS (SELECT FROM grp WHERE grp.k = {t}.k AND open) AND id = {i}",
+        "UPDATE {t} SET n = n + 1 FROM (VALUES (1), (2)) g(k) LEFT JOIN grp ON grp.k = g.k WHERE g.k = {t}.k AND id = {i}",
+        "UPDATE {t} SET n = n + 1 WHERE k < 3 AND id = {i}",
+        "MERGE INTO {t} USING (SELECT DISTINCT k FROM grp WHERE open) g ON g.k = {t}.k AND id = {i} WHEN MATCHED THEN UPDATE SET n = n + 1",
+        "WITH g AS MATERIALIZED (SELECT DISTINCT k FROM grp WHERE open), l AS (SELECT id FROM {t}, g WHERE g.k = {t}.k AND id = {i} FOR UPDATE OF {t}) UPDATE {t} SET n = n + 1 FROM l WHERE l.id = {t}.id",
+        "UPDATE opened SET n = n + 1 WHERE id = {i}",
+        "DELETE FROM {t} USING grp WHERE grp.k = {t}.k AND open AND id = {i}",
+        "DELETE FROM {t} WHERE k IN (SELECT k FROM grp WHERE open) AND id = {i}",
+    ];
+    let wrote = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for w in 0..8u64 {
+            let (e, wrote) = (&e, &wrote);
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn_scoped(scope, move || {
+                    let mut s = e.connect(10 + w as i32, "postgres", "postgres", "t").unwrap();
+                    if w % 4 == 3 {
+                        s.query("SET ROLE asked").unwrap();
+                    }
+                    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ (w + 1) * 7919;
+                    let mut rnd = |n: u64| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x % n
+                    };
+                    for _ in 0..250 {
+                        let (i, t) = (1 + rnd(ROWS), ["t", "part"][rnd(2) as usize]);
+                        let sql = match w {
+                            0 => format!("BEGIN; UPDATE {t} SET k = 1 + (k + {}) % 4 WHERE id = {i}; COMMIT", rnd(4)),
+                            1 => format!("BEGIN; UPDATE {t} SET k = {} WHERE id = {i}; UPDATE {t} SET k = {} WHERE id = {}; COMMIT", 1 + rnd(4), 1 + rnd(4), 1 + rnd(ROWS)),
+                            2 => format!("INSERT INTO {t} SELECT {i}, {} WHERE NOT EXISTS (SELECT FROM {t} WHERE id = {i})", 1 + rnd(4)),
+                            // (Under its role the policy is the condition, too.)
+                            7 if rnd(2) == 0 => format!("UPDATE t SET n = n + 1 WHERE id = {i}"),
+                            _ => statements[rnd(statements.len() as u64) as usize].replace("{t}", t).replace("{i}", &i.to_string()),
+                        };
+                        match s.query(&sql) {
+                            Ok(_) => {
+                                wrote.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(err) => {
+                                assert!(["40P01", "23505"].contains(&err.code), "{sql}: {err:?}");
+                                let _ = s.query("ROLLBACK");
+                            }
+                        }
+                    }
+                })
+                .unwrap();
+        }
+    });
+    assert!(wrote.load(Ordering::Relaxed) > 1000, "too few statements: {wrote:?}");
+    for t in ["t", "part"] {
+        assert_eq!(ints(&mut s, &format!("SELECT count(*) FROM {t} WHERE u IS DISTINCT FROM nullif(n - 1, -1)")), [0], "{t}: a change on top of another's");
     }
     drop(s);
     e.shutdown();

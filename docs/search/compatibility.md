@@ -270,6 +270,9 @@ ranked in the README's [Next](README.md#next), item 37.
   whatever the field's format (`date_numeric_query_value.json`), OpenSearch 3.9.0 reads its
   digits through the field's format, so `gte: 2019` on a default date field is the year 2019
   and a `yyyy-MM-dd` field refuses `3` (`os_date_numeric_query_value.json`).
+- A `terms` query's bitmap (`"value_type": "bitmap"`): roll counts its numbers against
+  `index.max_terms_count` (at most 10,000,000 of them, however high it's set), and refuses one
+  whose runs overlap or aren't sorted.
 - Index State Management (`_plugins/_ism/*` and `_opendistro/_ism/*`): policy CRUD with the
   plugin's normalized form, sequence-number concurrency and every validation message,
   `ism_template` conflicts and auto-management of new indices and backing indices, and
@@ -277,7 +280,8 @@ ranked in the README's [Next](README.md#next), item 37.
   `os_ism.json` (115 steps from a fresh OpenSearch 3.9.0). Every cluster state change is
   swept like the plugin's coordinator (resized, restored, rolled-over and data stream indices
   are managed or released; templates apply to indices created after their last update;
-  exclusion patterns; the restricted config index), templates are validated and conflict
+  exclusion patterns; the restricted config index), templates are validated (a pattern over 255
+  bytes is refused too, roll's own bound: an index's name is no longer) and conflict
   checked by pattern-automaton intersection, explain-all and the policy list honour
   `size`/`from`/`sortField`/`sortOrder`/`queryString` with the plugin's errors, and the action
   parsers' validations match (`os_fixes_r4.json`, 363 steps). Policies run: a job scheduler
@@ -2747,6 +2751,12 @@ Checked against Elasticsearch 9.5.5 (captures in
   64-bit hash never answer for each other, the second is evaluated. (The filter cache compared
   two fixed 64-bit hashes before; the second, foldhash at a public seed, is no obstacle to
   someone choosing both filters.)
+- The `include` and `exclude` patterns of a search's aggregations are compiled once for all its
+  shards and together take the size and the work one pattern may: past those the shards fail
+  with `too_complex_to_determinize_exception`. A pattern longer than that many states is refused
+  with it as it's read. What they take is charged to the `request` breaker before it's built, and
+  until the search is answered. A shard without room for them fails, and the next one tries again
+  with the work that is left.
 - The shard request cache charges each entry what it holds (its aggregations and key) until it
   goes, and the cluster's entries together hold at most `indices.requests.cache.size` (1% of the
   node's budget), the least recently used going first. Searches on a point in time don't use
@@ -2759,6 +2769,17 @@ Checked against Elasticsearch 9.5.5 (captures in
   budget). Stored `_tasks` results hold at most 64 MiB per cluster on `request` and the node's
   budget (a by-query result keeps its first 100 `failures`, with `failures_truncated` counting
   the rest).
+- What a search's `terms` queries hold beyond their request (a looked-up document and its values,
+  a bitmap's numbers, a `flattened` field's key before each value) is charged to `request` until
+  the search is answered.
+- What matching a wildcard, a regular expression, a fuzzy word or a term in any case takes is
+  charged to `request` before it's built and until the search is answered, in a query, a
+  suggester and ES|QL's `LIKE` and `RLIKE`. A regular expression in a query takes at most the
+  work a search's `include` and `exclude` patterns may, and so do the patterns of an ES|QL query
+  together. A heavier one is refused with `too_complex_to_determinize_exception` (ES|QL: `Pattern
+  was too complex to determinize`), also where Elasticsearch would answer it: an `RLIKE` that
+  looks for some 500 quite different names anywhere in a value, for example. A stored
+  `percolator` query with a pattern too large to build matches nothing.
 - roll's differences in the `request` breaker, because one node serves many clusters:
   - everything charged to it (aggregations, ES|QL, kept results and contexts, buffered
     `_msearch` responses, snapshot transfers) is also charged to the node's budget, which only
@@ -2776,6 +2797,13 @@ Checked against Elasticsearch 9.5.5 (captures in
     or a percentage of the node's budget, `25%` by default; `-1` for none). The setting still
     reads and writes as on Elasticsearch (`-1` included); `_nodes/stats` and
     `_cat/circuit_breaker` show the effective limit, and refusals carry it as `bytes_limit`.
+- An answer's hits (inner hits too), `_mget`'s documents and rendered aggregations are charged to
+  `request` a MiB at a time while they're built and until they're written: an answer under a MiB
+  never asks for any. So are a shard's aggregation results of a MiB or more, before they're built
+  and until they're reduced, and the empty buckets a histogram's reduce fills in.
+- A text an aggregation prints with every bucket (its `format`, a `range` or `filters` bucket's
+  key, `other_bucket_key`, `separator`, a `composite` source's name) has at most 4,096
+  characters, else a 400 `illegal_argument_exception`; Elasticsearch has no limit.
 
 ## OpenTelemetry (`_otlp`, and OTLP over gRPC, an extension)
 
@@ -3528,19 +3556,30 @@ the rest are skipped by the tests' own prerequisites.
 
 - Query languages nest only so deep, because a stack overflow aborts a node every tenant
   shares:
-  - **ES|QL, SQL and EQL:** Elasticsearch's own limits and messages, counted as it counts them.
-    Before parsing, parentheses (every `(`, `FORK`'s included) plus each run of `NOT`s and
-    signs may nest 300, 250 and 250 levels. ES|QL also bounds the expression tree's height at
-    300 (an operator chain is as tall as it is long).
+  - **ES|QL, SQL and EQL:** counted as Elasticsearch counts them, with its messages. Before
+    parsing, parentheses (every `(`, `FORK`'s included) plus each run of `NOT`s and signs may
+    nest 300 levels in ES|QL (Elasticsearch's own limit), 150 in SQL and 50 in EQL
+    (Elasticsearch allows 250 in both). Whatever else nests in an expression is held to the
+    same number as it parses; there `NOT (` is two levels. ES|QL also bounds the expression
+    tree's height at 300 (an operator chain is as tall as it is long).
   - **SQL and EQL operator chains:** Elasticsearch doesn't bound these. roll allows trees up to
     1,000 levels (SQL) and 1,000 chained operators in one expression (EQL), because the trees
     are walked and dropped recursively.
+  - **SQL and ES|QL copies:** what a statement repeats as it's parsed may take 16 MiB together
+    (roll's own): the left side of `BETWEEN` and of a list of `LIKE` or `RLIKE` patterns, a
+    `SELECT` alias that's grouped by (its name too), a parameter used again.
   - **ES|QL subqueries and views:** these nest at most 16 levels, and one query splices at
     most 1,000 views (roll's own).
-  - **PPL:** the same pre-scan with 300 levels, and 1,000 chained operators per expression
-    (roll's own).
-  - **KQL, PromQL, `query_string` and `simple_query_string`:** 300 levels (roll's own;
-    Elasticsearch and OpenSearch fail with a `StackOverflowError` somewhere deeper).
+  - **PPL:** the same count with 50 levels, 1,000 chained operators per expression, 1,000 terms
+    after `search`, and searches in brackets 16 levels deep (roll's own).
+  - **KQL and PromQL:** 300 levels (roll's own; Elasticsearch and OpenSearch fail with a
+    `StackOverflowError` somewhere deeper).
+  - **`query_string` and `simple_query_string`:** 50 levels of groups. In `simple_query_string`
+    every change between `+` and `|` is a level too (roll's own). A list of words joined by one
+    operator is one level, however long it is.
+  - **`intervals`:** rules nest 40 levels (roll's own).
+  - **Text and `intervals` queries stored deeper than that:** a percolator query is passed over,
+    and a search through an alias or a role with such a filter is a 400.
 - **Painless memory per execution.** One Painless execution may hold at most the node's
   `--search-script-memory-mb` (`ROLL_SEARCH_SCRIPT_MEMORY_MB`, 64 MiB on roll's hosted
   nodes; 0 turns it off). It's an operator setting, and no cluster or index setting can raise
@@ -3594,6 +3633,16 @@ the rest are skipped by the tests' own prerequisites.
   429 `circuit_breaking_exception`; a refused document's partial postings stay charged until
   its buffer goes. `index.analyze.max_token_count` goes up to 100,000 and
   `index.highlight.max_analyzed_offset` to 10,000,000 (Elasticsearch: `Integer.MAX_VALUE`).
+- An analyzer or normalizer of a new index or template, and the one an `_analyze` request brings,
+  has at most 1,000 char and token filters. Those inside its `multiplexer` and `condition` filters
+  count wherever they are named (at most 100,000 over the analyzers of an index), and these two go
+  at most 100 deep into one another. Past it, a 400 `illegal_argument_exception` naming the
+  analyzer and the limit (Elasticsearch has none). Indices made before the limit keep their
+  analyzers, up to 1,000 deep into one another and 1,000,000 inside others in an index (past that
+  the index doesn't open: requests for it say why, and it can be deleted). A clone, split or
+  shrink of one, a change of its analysis settings, an index made from an older template and one
+  restored from an Elasticsearch snapshot count as new. `_analyze` with `explain` lists at most
+  1,000,000 tokens over the tokenizer and all filters.
 - An Elasticsearch-flavor cluster holds at most 1,000 open points in time (roll's own;
   Elasticsearch has no limit). The 1,001st fails as OpenSearch 3.9 refuses one past
   `search.max_open_pit_context` (a 429 `rejected_execution_exception`), which

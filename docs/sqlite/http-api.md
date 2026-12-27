@@ -157,7 +157,8 @@ interface Usage {
   // What the account that pays for it has of roll sqlite, and may have. null: nothing limits it. Its data as it is now, without history.
   account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number;
              // With all history and the trash. Past `max_all_bytes` nothing new is made, and past `stops_at_bytes` nothing is written.
-             all_bytes: number; max_all_bytes: number; stops_at_bytes: number } | null;
+             // `stops_from_ms`: it is past that already and may write until then, as its plan was a larger one. Otherwise null.
+             all_bytes: number; max_all_bytes: number; stops_at_bytes: number; stops_from_ms: number | null } | null;
 }
 
 // One statement, or several as one transaction (all of them, or none).

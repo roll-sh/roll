@@ -67,7 +67,7 @@ async fn targets_and_replication() {
     control.set_notifier(server.notifier.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
-    tokio::spawn(async move { axum::serve(l, s3_control::api::router(control)).await.unwrap() });
+    tokio::spawn(async move { axum::serve(l, s3_control::api::router(control).layer(axum::Extension(roll_auth::Unheld))).await.unwrap() });
     let t = T { api, server, http: Client::new(), _dirs: dirs };
 
     let b = client(&b_endpoint);

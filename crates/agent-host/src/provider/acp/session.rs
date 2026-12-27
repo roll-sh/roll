@@ -161,7 +161,9 @@ pub(super) async fn open(
     // Antigravity 1.4.5 takes instructions as its system prompt's tail on every activation.
     let meta = match antigravity {
         true => antigravity::session_meta(init.version.as_deref(), instructions.as_deref()),
-        false => None,
+        // Claude Code's own settings go over the home's and the project's files. Its agent passes
+        // them on; others leave a name that isn't theirs alone.
+        false => cfg.no_memory.then(|| json!({ "claudeCode": { "options": { "settings": { "env": { "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1" } } } } })),
     };
     if antigravity && antigravity::appends_system_prompt(init.version.as_deref()) {
         instructions = None;

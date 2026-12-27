@@ -123,6 +123,7 @@ impl SessionRow<'_> {
             user: Some(self.by.user.clone()),
             connection: None,
             rule: None,
+            outcome: None,
         }
     }
 }
@@ -255,6 +256,7 @@ impl roll_auth::AuditLog for Products {
             user: by.user.clone(),
             connection: by.connection.as_deref().map(str::to_string),
             rule: None,
+            outcome: None,
         };
         write(&self.0, row);
     }

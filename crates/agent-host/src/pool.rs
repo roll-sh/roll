@@ -351,7 +351,7 @@ pub(crate) mod sockets {
 
     /// `0100007F:1F90`: the address as the kernel's words in this machine's byte order, the port
     /// as a number.
-    fn parse(s: &str) -> Option<SocketAddr> {
+    pub(crate) fn parse(s: &str) -> Option<SocketAddr> {
         let (ip, port) = s.split_once(':')?;
         let port = u16::from_str_radix(port, 16).ok()?;
         let word = |w: &str| u32::from_str_radix(w, 16).ok().map(u32::to_ne_bytes);

@@ -326,12 +326,14 @@ fn array_to_string(a: &[Value], c: &FnCtx) -> Result<Value> {
     }
     let sep = text_arg(&a[1]);
     let null_str = a.get(2).and_then(|v| v.as_str());
+    let ty = c.arg_type(0);
+    let elem = x.elem_as(&ty);
     let parts: Vec<String> = x
         .items
         .iter()
         .filter_map(|v| match v {
             Value::Null => null_str.map(|s| s.to_string()),
-            v => Some(format_value(v, &x.elem, c.exec.fmt())),
+            v => Some(format_value(v, elem, c.exec.fmt())),
         })
         .collect();
     Ok(text(parts.join(sep)))

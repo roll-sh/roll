@@ -106,8 +106,8 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/groups/{group}/members/{user}", put(add_group_member).delete(remove_group_member))
         .route("/v1/workspace/roles", get(roles))
         .route("/v1/workspace/invites", get(my_invites))
-        .route("/v1/workspace/invites/{token}/accept", post(accept))
-        .route("/v1/workspace/invites/{token}/decline", post(decline))
+        .route("/v1/workspace/invites/{invite}/accept", post(accept))
+        .route("/v1/workspace/invites/{invite}/decline", post(decline))
         .route("/v1/workspace/projects/{id}/transfer", post(transfer))
         .route("/v1/workspace/shortcuts", get(shortcuts))
         .route("/v1/workspace/shortcuts/{kind}/{ref}", put(add_shortcut).delete(remove_shortcut))
@@ -507,16 +507,17 @@ async fn my_invites(State(ws): S, me: Caller) -> crate::Result<Response> {
     Ok(Json(blocking(ws, move |ws| ws.my_invites(&user)).await?).into_response())
 }
 
-async fn accept(State(ws): S, me: Caller, Path(token): Path<String>) -> crate::Result<Response> {
+/// `{invite}` is its id (`pin_…`) or the link's token (`rlv_…`).
+async fn accept(State(ws): S, me: Caller, Path(invite): Path<String>) -> crate::Result<Response> {
     let user = me.session_person()?.to_string();
     let ip = me.ip.clone();
-    Ok(Json(blocking(ws, move |ws| ws.accept(&user, &token, ip)).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| ws.accept(&user, &invite, ip)).await?).into_response())
 }
 
-async fn decline(State(ws): S, me: Caller, Path(token): Path<String>) -> crate::Result<StatusCode> {
+async fn decline(State(ws): S, me: Caller, Path(invite): Path<String>) -> crate::Result<StatusCode> {
     let user = me.session_person()?.to_string();
     let ip = me.ip.clone();
-    blocking(ws, move |ws| ws.decline(&user, &token, ip)).await?;
+    blocking(ws, move |ws| ws.decline(&user, &invite, ip)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -7,14 +7,15 @@
 //! settings. `_analyze` with inline components resolves differently (see [`Scope`]), as
 //! Elasticsearch does.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use crate::analyzer::{Analyzer, AnalyzerSpec, Normalizer};
 use crate::analyzers::{self, POSITION_INCREMENT_GAP};
 use crate::component::{
-    ChainParts, CharFilterFactory, FilterFactory, NamedCharFilter, NamedFilter, NamedTokenizer,
-    SynonymRole, TokenizerFactory,
+    ChainParts, CharFilterFactory, Count, FilterFactory, Limits, NamedCharFilter, NamedFilter,
+    NamedTokenizer, SynonymRole, TokenizerFactory,
 };
 use crate::error::{AnalysisError, Result};
 use crate::registry::{self, Ctx};
@@ -339,9 +340,10 @@ impl Analysis {
             .iter()
             .map(|(n, s)| (n.as_str(), s))
             .collect();
+        let inside = Cell::new(0);
         for name in &providers {
             if custom.contains(name) {
-                let a = analysis.build_custom(name, groups[name.as_str()])?;
+                let a = analysis.build_custom(name, groups[name.as_str()], &inside)?;
                 analyzers.insert(name.clone(), a);
             }
         }
@@ -577,8 +579,17 @@ impl Analysis {
         }
     }
 
-    /// `CustomAnalyzerProvider`.
-    fn build_custom(&self, name: &str, s: &Settings) -> Result<Analyzer> {
+    /// How many filters the analyzers of these settings may have.
+    fn limits(&self) -> Limits {
+        if self.inner.opts.new {
+            Limits::NEW
+        } else {
+            Limits::EXISTING
+        }
+    }
+
+    /// `CustomAnalyzerProvider`. `inside` counts the filters inside other filters over the index.
+    fn build_custom(&self, name: &str, s: &Settings, inside: &Cell<usize>) -> Result<Analyzer> {
         let pos_gap = s.get_int("position_increment_gap", POSITION_INCREMENT_GAP)?;
         let offset_gap = s.get_int("offset_gap", -1)?;
         let Some(tk) = s.get("tokenizer") else {
@@ -598,8 +609,12 @@ impl Analysis {
                     e
                 }
             })?;
+        let char_filter_names = s.list_or_empty("char_filter");
+        let filter_names = s.list_or_empty("filter");
+        let own = char_filter_names.len() + filter_names.len();
+        let count = Count::new(name, own, self.limits(), inside)?;
         let mut char_filters = Vec::new();
-        for cf in s.list_or_empty("char_filter") {
+        for cf in char_filter_names {
             let c = self
                 .resolve(Kind::CharFilter, &cf, Scope::Index)
                 .map(Component::char_filter)
@@ -615,7 +630,7 @@ impl Analysis {
             char_filters.push(c);
         }
         let mut filters: Vec<NamedFilter> = Vec::new();
-        for f in s.list_or_empty("filter") {
+        for f in filter_names {
             let nf = self
                 .resolve(Kind::Filter, &f, Scope::Index)
                 .map(Component::filter)
@@ -628,7 +643,7 @@ impl Analysis {
                         e
                     }
                 })?;
-            let nf = self.chain_aware(nf, &char_filters, &tokenizer, &filters, false)?;
+            let nf = self.chain_aware(nf, &char_filters, &tokenizer, &filters, &count, false)?;
             filters.push(nf);
         }
         AnalyzerSpec {
@@ -651,6 +666,7 @@ impl Analysis {
         char_filters: &[NamedCharFilter],
         tokenizer: &NamedTokenizer,
         previous: &[NamedFilter],
+        count: &Count<'_>,
         ad_hoc: bool,
     ) -> Result<NamedFilter> {
         let parts = ChainParts {
@@ -658,6 +674,7 @@ impl Analysis {
             tokenizer,
             filters: previous,
             referring: &[],
+            count,
         };
         let resolve = |n: &str| self.filter_by_name(n, ad_hoc);
         Ok(match f.factory.chain_aware(&parts, &resolve)? {
@@ -676,8 +693,12 @@ impl Analysis {
                 "Custom normalizer [{name}] cannot configure a tokenizer"
             )));
         }
+        let char_filter_names = s.list_or_empty("char_filter");
+        let filter_names = s.list_or_empty("filter");
+        let own = char_filter_names.len() + filter_names.len();
+        Count::new(name, own, self.limits(), &Cell::new(0))?;
         let mut char_filters = Vec::new();
-        for cf in s.list_or_empty("char_filter") {
+        for cf in char_filter_names {
             let c = self.resolve(Kind::CharFilter, &cf, Scope::Index).map(Component::char_filter).map_err(|e| {
                 if e.reason.starts_with("failed to find") {
                     AnalysisError::illegal(format!("Custom normalizer [{name}] failed to find char_filter under name [{cf}]"))
@@ -693,7 +714,7 @@ impl Analysis {
             char_filters.push(c);
         }
         let mut filters = Vec::new();
-        for f in s.list_or_empty("filter") {
+        for f in filter_names {
             let nf = self
                 .resolve(Kind::Filter, &f, Scope::Index)
                 .map(Component::filter)
@@ -742,6 +763,9 @@ impl Analysis {
             Scope::AdHocIndex
         };
         let normalizer = tokenizer.is_none();
+        let own = char_filters.len() + filters.len();
+        let inside = Cell::new(0);
+        let count = Count::new("__custom__", own, Limits::NEW, &inside)?;
         let get = |kind: Kind, nod: &crate::analyze::NameOrDefinition| -> Result<Component> {
             match nod {
                 crate::analyze::NameOrDefinition::Name(n) => self.resolve(kind, n, scope),
@@ -774,7 +798,7 @@ impl Analysis {
                     nf.name
                 )));
             }
-            let nf = self.chain_aware(nf, &cfs, &tokenizer, &fs, true)?;
+            let nf = self.chain_aware(nf, &cfs, &tokenizer, &fs, &count, true)?;
             fs.push(nf);
         }
         AnalyzerSpec {

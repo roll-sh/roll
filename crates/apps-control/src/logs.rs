@@ -10,6 +10,7 @@ use pg_storage::Objects;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::broadcast;
 
 /// Lines kept in memory per log.
@@ -250,17 +251,30 @@ impl LogHub {
     }
 
     pub fn sink(self: &Arc<Self>, key: impl Into<String>, stream: Stream) -> LogSink {
-        LogSink { hub: self.clone(), key: Arc::from(key.into()), stream, instance: None, deployment: None, redact: None, steps: None }
+        LogSink { hub: self.clone(), key: Arc::from(key.into()), stream, instance: None, deployment: None, redact: None, steps: None, unkept: None }
     }
 
     /// From now on `key`'s lines have `deployment`'s secret `values` taken out, with the values of
     /// the few deployments before it (an old instance still draining prints too).
-    pub fn redact(&self, key: &str, deployment: &str, mut values: Vec<String>) {
+    pub fn redact(&self, key: &str, deployment: &str, values: Vec<String>) {
+        self.mask(key, deployment, values, false);
+    }
+
+    /// [`Self::redact`], and what was taken out for `deployment` until now still is.
+    pub fn redact_too(&self, key: &str, deployment: &str, values: Vec<String>) {
+        self.mask(key, deployment, values, true);
+    }
+
+    fn mask(&self, key: &str, deployment: &str, mut values: Vec<String>, too: bool) {
         // Each as a JSON string holds it too (an OTLP record, a span's attribute, written as JSON).
         let escaped: Vec<String> = values.iter().filter_map(|v| serde_json::to_string(v).ok().map(|j| j[1..j.len() - 1].to_string()).filter(|j| j != v)).collect();
         values.extend(escaped);
         let mut all = self.redactions.lock();
         let r = all.entry(key.to_string()).or_default();
+        if too && let Some((_, had)) = r.by.iter().find(|(d, _)| d == deployment) {
+            let more: Vec<String> = had.iter().filter(|v| !values.contains(v)).cloned().collect();
+            values.extend(more);
+        }
         r.by.retain(|(d, _)| d != deployment);
         r.by.push((deployment.to_string(), values));
         if r.by.len() > REDACT_DEPLOYMENTS {
@@ -560,6 +574,35 @@ fn prefix(key: &str) -> String {
     format!("apps/logs/{}/", key.replace(':', "/"))
 }
 
+/// Whether what an instance prints isn't kept: while roll doesn't know its values, nothing can
+/// take them out of it. Counts the lines that weren't.
+#[derive(Default)]
+pub struct Unkept {
+    on: AtomicBool,
+    lines: AtomicU64,
+}
+
+impl Unkept {
+    pub fn on(&self) {
+        self.on.store(true, Ordering::SeqCst);
+    }
+
+    /// Kept from here on: how many lines weren't.
+    pub fn off(&self) -> u64 {
+        self.on.store(false, Ordering::SeqCst);
+        self.count()
+    }
+
+    /// How many lines weren't kept since the last time it was asked.
+    pub fn count(&self) -> u64 {
+        self.lines.swap(0, Ordering::SeqCst)
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+}
+
 /// Where a build's or an instance's output goes: one log, one stream.
 #[derive(Clone)]
 pub struct LogSink {
@@ -572,6 +615,8 @@ pub struct LogSink {
     redact: Option<Arc<str>>,
     /// A build's steps, read from its lines as written ([`crate::build_steps`]).
     steps: Option<Arc<parking_lot::Mutex<crate::build_steps::BuildSteps>>>,
+    /// While it's on, the app's own lines aren't kept.
+    unkept: Option<Arc<Unkept>>,
 }
 
 impl LogSink {
@@ -602,7 +647,18 @@ impl LogSink {
         LogSink { steps: Some(steps), ..self.clone() }
     }
 
+    /// The same sink, keeping none of the app's own lines while `unkept` is on.
+    pub fn unless(&self, unkept: Arc<Unkept>) -> LogSink {
+        LogSink { unkept: Some(unkept), ..self.clone() }
+    }
+
     pub fn line(&self, text: impl AsRef<str>) {
+        if matches!(self.stream, Stream::Stdout | Stream::Stderr)
+            && let Some(u) = self.unkept.as_ref().filter(|u| u.is_on())
+        {
+            u.lines.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
         let mut text = text.as_ref().trim_end_matches(['\r', '\n']).to_string();
         if let Some(r) = &self.redact {
             text = text.replace(&**r, "…");

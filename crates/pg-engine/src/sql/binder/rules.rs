@@ -661,7 +661,7 @@ impl Binder<'_, '_> {
         let plan = match inputs.len() {
             0 => Plan::Empty { ncols: 0, cols: None, info: None },
             1 => Arc::try_unwrap(inputs.pop().unwrap()).unwrap_or_else(|a| (*a).clone()),
-            _ => Plan::Append { inputs, inh: None, alias: None, pw: None },
+            _ => Plan::Append { inputs, inh: None, alias: None, pw: None, tree: None },
         };
         (plan, cols.unwrap_or_default())
     }
@@ -941,7 +941,7 @@ impl Binder<'_, '_> {
                         self.over_target(noted, |b| b.statement_rows(n, &table, oid, false))?
                     };
                     let source = match &r.qual {
-                        Some(q) => self.rule_qual_rows(source, q)?,
+                        Some(q) => self.rule_qual_rows(source, q, owner)?,
                         None => source,
                     };
                     let mut got = self.bind_rule_action(&node, source, owner, qsrc)?;
@@ -1012,7 +1012,7 @@ impl Binder<'_, '_> {
             let (mut plan, cols) = self.over_target(noted, |b| b.bind_plain(n))?;
             for r in &quals {
                 if let Some(q) = &r.qual {
-                    self.add_inverted_qual(&mut plan, q, &table)?;
+                    self.add_inverted_qual(&mut plan, q, &table, owner)?;
                 }
             }
             let p = Piece {
@@ -1654,7 +1654,12 @@ impl Binder<'_, '_> {
                 if full && !b.written_through.barriers.is_empty() {
                     let rel = b.scope().rels[0].clone();
                     let above = b.view_barriers(&rel)?;
-                    plan = super::optimize::add_view_security(&b.cat, plan, above);
+                    // (The target's alone, whatever is joined to it.)
+                    let view = b.cat.views.contains_key(&table.oid);
+                    plan = at_first(plan, items.len(), &mut |p| match view {
+                        true => super::optimize::add_view_barriers(&b.cat, p, above.clone()),
+                        false => super::optimize::add_view_security(&b.cat, p, above.clone()),
+                    });
                 }
                 if let Some(w) = where_ {
                     let pred = b.in_clause(Clause::Where, |b| b.bind_expr(w))?;
@@ -1702,18 +1707,21 @@ impl Binder<'_, '_> {
     }
 
     /// `source` limited to the rows where the rule's WHERE condition holds.
-    fn rule_qual_rows(&mut self, mut source: RuleSource, qual: &str) -> Result<RuleSource> {
+    fn rule_qual_rows(&mut self, mut source: RuleSource, qual: &str, owner: u32) -> Result<RuleSource> {
         let n = ast::parse_expr(qual)?;
         let rels = self.rule_rels(&source, false);
-        let pred = self.bind_over_rels(rels, &n)?;
+        let pred = self.bind_over_rels(rels, &n, Some(owner))?;
         let plan = Arc::try_unwrap(std::mem::replace(&mut source.plan, Arc::new(Plan::One)))
             .unwrap_or_else(|a| (*a).clone());
         source.plan = Arc::new(super::optimize::add_filter(&self.cat, plan, pred));
         Ok(source)
     }
 
-    /// A boolean condition over the given scope, in a level of its own.
-    fn bind_over_rels(&mut self, rels: Vec<ScopeRel>, n: &Node) -> Result<Expr> {
+    /// A rule's condition over the given scope, in a level of its own. `owner`: the rule's, with whose rights it
+    /// reads what it names (setRuleCheckAsUser: its sub-selects' relations; None: only looked at, as it is made).
+    /// Its functions are called by whoever runs the statement, as an action's are.
+    fn bind_over_rels(&mut self, rels: Vec<ScopeRel>, n: &Node, owner: Option<u32>) -> Result<Expr> {
+        let saved_as = owner.map(|o| self.check_as.replace(o));
         let mut lvl = Level::new();
         lvl.barrier = true;
         lvl.scope = Scope { rels };
@@ -1725,23 +1733,26 @@ impl Binder<'_, '_> {
         })();
         self.back_in_statement(saved_reach);
         self.levels.pop();
+        if let Some(role) = saved_as {
+            self.check_as = role;
+        }
         r
     }
 
     /// The statement kept beside qualified INSTEAD rules runs only for rows their
     /// condition isn't true for (`AddInvertedQual`).
-    fn add_inverted_qual(&mut self, plan: &mut Plan, qual: &str, rel: &Arc<Table>) -> Result<()> {
+    fn add_inverted_qual(&mut self, plan: &mut Plan, qual: &str, rel: &Arc<Table>, owner: u32) -> Result<()> {
         let n = ast::parse_expr(qual)?;
         match plan {
             Plan::With { body, .. } => {
                 let mut b = (**body).clone();
-                self.add_inverted_qual(&mut b, qual, rel)?;
+                self.add_inverted_qual(&mut b, qual, rel, owner)?;
                 *body = Arc::new(b);
             }
             Plan::Append { inputs, .. } => {
                 for i in inputs.iter_mut() {
                     let mut b = (**i).clone();
-                    self.add_inverted_qual(&mut b, qual, rel)?;
+                    self.add_inverted_qual(&mut b, qual, rel, owner)?;
                     *i = Arc::new(b);
                 }
             }
@@ -1778,7 +1789,7 @@ impl Binder<'_, '_> {
                         }
                     })
                     .collect();
-                let pred = self.bind_over_rels(vec![expr_rel("new", rel, new)], &n)?;
+                let pred = self.bind_over_rels(vec![expr_rel("new", rel, new)], &n, Some(owner))?;
                 let src = (*ip.source).clone();
                 ip.source = Arc::new(super::optimize::add_filter(
                     &self.cat,
@@ -1837,6 +1848,7 @@ impl Binder<'_, '_> {
                 let pred = self.bind_over_rels(
                     vec![expr_rel("old", rel, old), expr_rel("new", rel, new)],
                     &n,
+                    Some(owner),
                 )?;
                 let src = (*up.source).clone();
                 up.source = Arc::new(super::optimize::add_filter(
@@ -1855,7 +1867,7 @@ impl Binder<'_, '_> {
                             .map_or_else(|| Expr::null(c.ty.clone()), |j| Expr::Col(j, c.ty.clone()))
                     })
                     .collect();
-                let pred = self.bind_over_rels(vec![expr_rel("old", rel, old)], &n)?;
+                let pred = self.bind_over_rels(vec![expr_rel("old", rel, old)], &n, Some(owner))?;
                 let src = (*dp.source).clone();
                 dp.source = Arc::new(super::optimize::add_filter(
                     &self.cat,
@@ -2176,7 +2188,7 @@ impl Binder<'_, '_> {
                     _ => true,
                 })
                 .collect();
-            self.bind_over_rels(rels, q)?;
+            self.bind_over_rels(rels, q, None)?;
         }
         let (q_old, q_new) = match (&qual_sql, event) {
             (Some(q), _) => {
@@ -2589,6 +2601,28 @@ impl Binder<'_, '_> {
         self.check_rule(&table, r.event, qual.as_ref(), &actions, r.instead)
             .map(|_| ())
     }
+}
+
+/// `f` of the first of the `n` FROM items `plan` joins one after another; where the joins aren't there as they
+/// were bound, of them all.
+fn at_first(plan: Plan, n: usize, f: &mut dyn FnMut(Plan) -> Plan) -> Plan {
+    let mut p = &plan;
+    for _ in 1..n {
+        match p {
+            Plan::Join { left, .. } => p = left,
+            _ => return f(plan),
+        }
+    }
+    fn go(plan: Plan, n: usize, f: &mut dyn FnMut(Plan) -> Plan) -> Plan {
+        match plan {
+            Plan::Join { kind, left, right, cond, hash, params, nleft, nright, meta } if n > 1 => {
+                let l = Arc::try_unwrap(left).unwrap_or_else(|a| (*a).clone());
+                Plan::Join { kind, left: Arc::new(go(l, n - 1, f)), right, cond, hash, params, nleft, nright, meta }
+            }
+            p => f(p),
+        }
+    }
+    go(plan, n, f)
 }
 
 /// Apply `f` to the fields of every column reference in `n`.

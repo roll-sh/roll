@@ -276,9 +276,7 @@ pub fn intervals_query(ctx: &QueryCtx, i: &crate::query::full_text::Intervals) -
         return Err(EsError::illegal_argument(format!("Can only use interval queries on text fields - not on [{}] which is of type [{}]", f.name, f.ty)));
     }
     let src = interval_source(ctx, &f, &i.source, 0)?;
-    if let Some(e) = src.first_error() {
-        return Err(EsError::illegal_argument(e));
-    }
+    hold(&src, 0)?;
     Ok(arc(search_index::query::IntervalQuery::new(f.number, src)))
 }
 
@@ -290,8 +288,8 @@ fn analyzer_for(ctx: &QueryCtx, f: &FieldInfo, name: Option<&str>) -> EsResult<s
 }
 
 /// How deep an interval query's sources may nest: Lucene's iterators, and the walks over them,
-/// recurse once per level.
-const MAX_INTERVAL_DEPTH: usize = 128;
+/// recurse once per level, which has to fit in half of a small stack.
+const MAX_INTERVAL_DEPTH: usize = 40;
 
 /// `held` and the sources `s` is made of: past [`MAX_SOURCES`](search_index::query::intervals::MAX_SOURCES)
 /// in one query, or nested too deep, it isn't built.
@@ -301,7 +299,7 @@ fn hold(s: &search_index::query::IntervalsSource, held: usize) -> EsResult<usize
     }
     let (n, depth) = s.size();
     if depth > MAX_INTERVAL_DEPTH {
-        return Err(EsError::illegal_argument(format!("Interval rules nest deeper than {MAX_INTERVAL_DEPTH} levels")));
+        return Err(EsError::illegal_argument(format!("Interval rules nest deeper than {MAX_INTERVAL_DEPTH} levels, put fewer rules inside one another")));
     }
     if held + n > search_index::query::intervals::MAX_SOURCES {
         return Err(EsError::illegal_argument(format!("Interval rules make more than {} sources", search_index::query::intervals::MAX_SOURCES)));

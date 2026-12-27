@@ -108,6 +108,11 @@ impl SharedLocks {
         SharedHold { all: self.clone(), held, depth }
     }
 
+    /// The databases a lock may be waited for in.
+    pub fn databases(&self) -> Vec<Arc<Database>> {
+        self.all.lock().dbs()
+    }
+
     /// Lock shared object `key` in `mode` for `txn` until it ends.
     pub fn lock(self: &Arc<Self>, txn: &mut TxnState, key: &[u8], mode: LockMode) -> Result<()> {
         let what = || "a shared object".to_string();

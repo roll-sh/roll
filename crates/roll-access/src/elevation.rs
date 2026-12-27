@@ -419,6 +419,7 @@ impl Access {
             user: Some(if by.starts_with("usr_") { by.to_string() } else { requester }),
             connection: None,
             rule: None,
+            outcome: None,
         });
     }
 

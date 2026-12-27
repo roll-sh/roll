@@ -1,0 +1,794 @@
+> CREATE SCHEMA a365calls
+-- CREATE SCHEMA
+
+> SET search_path = a365calls
+-- SET
+
+> SET client_min_messages = error
+-- SET
+
+> CREATE SEQUENCE n
+-- CREATE SEQUENCE
+
+> CREATE TABLE src (a int)
+-- CREATE TABLE
+
+> CREATE TABLE dst (a int, b int)
+-- CREATE TABLE
+
+> CREATE TABLE places (id int, place text, stmt text)
+-- CREATE TABLE
+
+> DO $$ DECLARE l text; v text; BEGIN FOREACH v IN ARRAY '{VOLATILE,STABLE,IMMUTABLE}'::text[] LOOP
+> EXECUTE format('CREATE FUNCTION p%1$s() RETURNS int LANGUAGE plpgsql %2$s AS ''BEGIN RETURN nextval(''''a365calls.n''''); END''; CREATE FUNCTION p%1$s(int) RETURNS int LANGUAGE plpgsql %2$s AS ''BEGIN RETURN nextval(''''a365calls.n'''') + 0 * $1; END''', lower(left(v, 1)), v);
+> EXECUTE format('CREATE FUNCTION q%1$s() RETURNS int LANGUAGE sql %2$s AS ''SELECT nextval(''''a365calls.n'''')::int''; CREATE FUNCTION q%1$s(int) RETURNS int LANGUAGE sql %2$s AS ''SELECT nextval(''''a365calls.n'''')::int + 0 * $1''', lower(left(v, 1)), v);
+> EXECUTE format('CREATE FUNCTION d%1$s() RETURNS int LANGUAGE sql %2$s SECURITY DEFINER AS ''SELECT nextval(''''a365calls.n'''')::int''; CREATE FUNCTION d%1$s(int) RETURNS int LANGUAGE sql %2$s SECURITY DEFINER AS ''SELECT nextval(''''a365calls.n'''')::int + 0 * $1''', lower(left(v, 1)), v); END LOOP; END $$
+-- DO
+
+> CREATE TABLE def (a int, b int DEFAULT pv())
+-- CREATE TABLE
+
+> CREATE TABLE def7 (a int, b int DEFAULT pv(7))
+-- CREATE TABLE
+
+> CREATE TABLE defq (a int, b int DEFAULT qv())
+-- CREATE TABLE
+
+> CREATE TABLE defd (a int, b int DEFAULT dv(7))
+-- CREATE TABLE
+
+> CREATE TABLE chk (a int CHECK (pv(7) > 0), b int CHECK (ps(7) > 0))
+-- CREATE TABLE
+
+> CREATE TABLE trg (a int, b int)
+-- CREATE TABLE
+
+> CREATE TABLE gen (a int, b int GENERATED ALWAYS AS (pi(a)) STORED)
+-- CREATE TABLE
+
+> CREATE FUNCTION noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE TRIGGER z BEFORE INSERT ON trg FOR EACH ROW WHEN (pv(7) > 0) EXECUTE FUNCTION noop()
+-- CREATE TRIGGER
+
+> CREATE FUNCTION reset() RETURNS void LANGUAGE sql AS 'DELETE FROM a365calls.src; INSERT INTO a365calls.src VALUES (1), (2), (3), (4); DELETE FROM a365calls.dst; INSERT INTO a365calls.dst VALUES (1, 0), (2, 0), (3, 0); SELECT setval(''a365calls.n'', 1, false)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION got() RETURNS text LANGUAGE sql AS 'SELECT nextval(''a365calls.n'') - 1 || ''/'' || (SELECT count(DISTINCT b) FROM a365calls.dst WHERE b <> 0)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tried(how text, stmt text) RETURNS text LANGUAGE plpgsql AS $f$
+> DECLARE body text := replace(stmt, 'X', 'vx');
+> BEGIN
+>   PERFORM a365calls.reset();
+>   CASE how
+>     WHEN 'execute' THEN EXECUTE replace(stmt, 'X', '7');
+>     WHEN 'using' THEN EXECUTE replace(stmt, 'X', '$1') USING 7;
+>     WHEN 'do' THEN EXECUTE format('DO $d$ DECLARE vx int := 7; BEGIN %s; END $d$', body);
+>     WHEN 'plpgsql' THEN EXECUTE format('CREATE OR REPLACE FUNCTION a365calls.f(vx int) RETURNS void LANGUAGE plpgsql AS $d$ BEGIN %s; END $d$', body); PERFORM a365calls.f(7);
+>     WHEN 'sql' THEN EXECUTE format('CREATE OR REPLACE FUNCTION a365calls.g(vx int) RETURNS void LANGUAGE sql AS $d$ %s $d$', body); PERFORM a365calls.g(7);
+>     WHEN 'procedure' THEN EXECUTE format('CREATE OR REPLACE PROCEDURE a365calls.pr(vx int) LANGUAGE plpgsql AS $d$ BEGIN %s; END $d$', body); CALL a365calls.pr(7);
+>     WHEN 'trigger' THEN EXECUTE format('CREATE OR REPLACE FUNCTION a365calls.t() RETURNS trigger LANGUAGE plpgsql AS $d$ DECLARE vx int := 7; BEGIN %s; RETURN NULL; END $d$', body); CREATE TEMP TABLE tt (a int); CREATE TRIGGER z AFTER INSERT ON tt FOR EACH ROW EXECUTE FUNCTION a365calls.t(); INSERT INTO tt VALUES (1); DROP TABLE tt;
+>     WHEN 'loop' THEN EXECUTE format('DO $d$ DECLARE vx int := 7; BEGIN FOR i IN 1..8 LOOP %s; END LOOP; END $d$', body);
+>     WHEN 'cursor' THEN EXECUTE format('DO $d$ DECLARE vx int := 7; r record; BEGIN FOR r IN %s LOOP INSERT INTO a365calls.dst VALUES (9, r.b); END LOOP; END $d$', regexp_replace(body, '^INSERT INTO dst (\(b\) )?', ''));
+>   END CASE;
+>   RETURN a365calls.got();
+> END $f$
+-- CREATE FUNCTION
+
+> INSERT INTO places VALUES
+> (1, 'values', 'INSERT INTO dst VALUES (1, @), (2, @), (3, @)'), (2, 'select list', 'INSERT INTO dst SELECT a, @ AS b FROM src'), (3, 'update', 'UPDATE dst SET b = @ FROM src WHERE src.a = dst.a'),
+> (4, 'merge insert', 'MERGE INTO dst USING src ON false WHEN NOT MATCHED THEN INSERT VALUES (src.a, @)'), (5, 'merge update', 'MERGE INTO dst USING src ON src.a = dst.a WHEN MATCHED THEN UPDATE SET b = @'),
+> (6, 'returning', 'WITH r AS (UPDATE dst SET b = 0 RETURNING @ AS b) INSERT INTO dst (b) SELECT b FROM r'), (7, 'on conflict', 'INSERT INTO dst SELECT a, @ FROM src ON CONFLICT DO NOTHING'),
+> (8, 'limit', 'INSERT INTO dst (b) SELECT @ AS b FROM src LIMIT 2'), (9, 'order by', 'INSERT INTO dst (b) SELECT @ AS b FROM src ORDER BY 1 DESC'), (10, 'case', 'INSERT INTO dst (b) SELECT CASE WHEN a > 2 THEN @ ELSE 0 END AS b FROM src'),
+> (11, 'aggregate', 'INSERT INTO dst (b) SELECT sum(@)::int AS b FROM src'), (12, 'filter', 'INSERT INTO dst (b) SELECT count(*) FILTER (WHERE @ > 0)::int AS b FROM src'), (13, 'window', 'INSERT INTO dst (b) SELECT sum(@) OVER (ORDER BY a)::int AS b FROM src'),
+> (14, 'where', 'INSERT INTO dst (b) SELECT a AS b FROM src WHERE @ > 0'), (15, 'where, after another', 'INSERT INTO dst (b) SELECT a AS b FROM src WHERE a > 2 AND @ > 0'), (16, 'having', 'INSERT INTO dst (b) SELECT a AS b FROM src GROUP BY a HAVING @ > 0'),
+> (17, 'join', 'INSERT INTO dst (b) SELECT x.a AS b FROM src x JOIN src y ON x.a = y.a AND @ > 0'), (18, 'left join', 'INSERT INTO dst (b) SELECT x.a AS b FROM src x LEFT JOIN src y ON x.a = y.a AND @ > 0'),
+> (19, 'FROM query', 'INSERT INTO dst (b) SELECT q.b FROM (SELECT @ AS b FROM src) q'), (20, 'WITH', 'INSERT INTO dst (b) WITH q AS MATERIALIZED (SELECT @ AS b FROM src) SELECT q.b FROM q, src'), (21, 'lateral', 'INSERT INTO dst (b) SELECT z.b FROM src x, LATERAL (SELECT @ + 0 * x.a AS b OFFSET 0) z'),
+> (22, 'union all', 'INSERT INTO dst (b) SELECT @ AS b FROM src UNION ALL SELECT @ FROM src'), (23, 'function in FROM', 'INSERT INTO dst (b) SELECT f AS b FROM src, @ f'), (24, 'argument', 'INSERT INTO dst (b) SELECT abs(@) AS b FROM src'),
+> 
+> (30, 'initplan', 'INSERT INTO dst (b) SELECT (SELECT @) AS b FROM src'), (31, 'initplan in where', 'INSERT INTO dst (b) SELECT a AS b FROM src WHERE a > 0 * (SELECT @)'), (32, 'correlated', 'INSERT INTO dst (b) SELECT (SELECT @ + 0 * y.a) AS b FROM src y'),
+> (33, 'initplan of a correlated one', 'INSERT INTO dst (b) SELECT (SELECT max(x.a) FROM src x WHERE x.a <= (SELECT @ + 100 * y.a)) AS b FROM src y'), (34, 'another', 'INSERT INTO dst (b) SELECT (SELECT sum(x.a)::int FROM src x WHERE x.a <= (SELECT max(z.a) + 0 * @ FROM src z WHERE z.a <= y.a)) AS b FROM src y'),
+> (35, 'condition of a correlated one', 'INSERT INTO dst (b) SELECT (SELECT max(x.a) FROM src x WHERE x.a <= y.a AND @ > 0) AS b FROM src y')
+-- INSERT 0 30
+
+> SELECT how, place, string_agg(f || ' ' || tried(how, replace(stmt, '@', f)), ', ' ORDER BY o) FROM places, unnest('{do,plpgsql,sql,trigger,using}'::text[]) WITH ORDINALITY h (how, ho), unnest('{pv(),pv(7),pv(X),qv(X),dv(7)}'::text[]) WITH ORDINALITY u (f, o) GROUP BY ho, how, id, place ORDER BY id, ho
+how:text | place:text | string_agg:text
+do | values | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+plpgsql | values | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+sql | values | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+trigger | values | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+using | values | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+do | select list | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | select list | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | select list | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | select list | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | select list | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | update | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+plpgsql | update | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+sql | update | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+trigger | update | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+using | update | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+do | merge insert | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | merge insert | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | merge insert | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | merge insert | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | merge insert | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | merge update | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+plpgsql | merge update | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+sql | merge update | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+trigger | merge update | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+using | merge update | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+do | returning | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+plpgsql | returning | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+sql | returning | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+trigger | returning | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+using | returning | pv() 3/3, pv(7) 3/3, pv(X) 3/3, qv(X) 3/3, dv(7) 3/3
+do | on conflict | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | on conflict | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | on conflict | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | on conflict | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | on conflict | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | limit | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+plpgsql | limit | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+sql | limit | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+trigger | limit | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+using | limit | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+do | order by | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | order by | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | order by | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | order by | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | order by | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | case | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+plpgsql | case | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+sql | case | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+trigger | case | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+using | case | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+do | aggregate | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+plpgsql | aggregate | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+sql | aggregate | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+trigger | aggregate | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+using | aggregate | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+do | filter | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+plpgsql | filter | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+sql | filter | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+trigger | filter | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+using | filter | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+do | window | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | window | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | window | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | window | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | window | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | where | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | where | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | where | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | where | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | where | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | where, after another | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+plpgsql | where, after another | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+sql | where, after another | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+trigger | where, after another | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+using | where, after another | pv() 2/2, pv(7) 2/2, pv(X) 2/2, qv(X) 2/2, dv(7) 2/2
+do | having | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | having | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | having | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | having | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | having | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | join | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | join | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | join | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | join | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | join | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | left join | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | left join | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | left join | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | left join | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | left join | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | FROM query | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | FROM query | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | FROM query | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | FROM query | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | FROM query | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | WITH | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | WITH | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | WITH | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | WITH | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | WITH | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | lateral | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | lateral | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | lateral | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | lateral | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | lateral | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | union all | pv() 8/8, pv(7) 8/8, pv(X) 8/8, qv(X) 8/8, dv(7) 8/8
+plpgsql | union all | pv() 8/8, pv(7) 8/8, pv(X) 8/8, qv(X) 8/8, dv(7) 8/8
+sql | union all | pv() 8/8, pv(7) 8/8, pv(X) 8/8, qv(X) 8/8, dv(7) 8/8
+trigger | union all | pv() 8/8, pv(7) 8/8, pv(X) 8/8, qv(X) 8/8, dv(7) 8/8
+using | union all | pv() 8/8, pv(7) 8/8, pv(X) 8/8, qv(X) 8/8, dv(7) 8/8
+do | function in FROM | pv() 1/1, pv(7) 1/1, pv(X) 1/1, qv(X) 1/1, dv(7) 1/1
+plpgsql | function in FROM | pv() 1/1, pv(7) 1/1, pv(X) 1/1, qv(X) 1/1, dv(7) 1/1
+sql | function in FROM | pv() 1/1, pv(7) 1/1, pv(X) 1/1, qv(X) 1/1, dv(7) 1/1
+trigger | function in FROM | pv() 1/1, pv(7) 1/1, pv(X) 1/1, qv(X) 1/1, dv(7) 1/1
+using | function in FROM | pv() 1/1, pv(7) 1/1, pv(X) 1/1, qv(X) 1/1, dv(7) 1/1
+do | argument | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | argument | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | argument | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | argument | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | argument | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | initplan | pv() 1/1, pv(7) 1/1, pv(X) 1/1, qv(X) 1/1, dv(7) 1/1
+plpgsql | initplan | pv() 1/1, pv(7) 1/1, pv(X) 1/1, qv(X) 1/1, dv(7) 1/1
+sql | initplan | pv() 1/1, pv(7) 1/1, pv(X) 1/1, qv(X) 1/1, dv(7) 1/1
+trigger | initplan | pv() 1/1, pv(7) 1/1, pv(X) 1/1, qv(X) 1/1, dv(7) 1/1
+using | initplan | pv() 1/1, pv(7) 1/1, pv(X) 1/1, qv(X) 1/1, dv(7) 1/1
+do | initplan in where | pv() 1/4, pv(7) 1/4, pv(X) 1/4, qv(X) 1/4, dv(7) 1/4
+plpgsql | initplan in where | pv() 1/4, pv(7) 1/4, pv(X) 1/4, qv(X) 1/4, dv(7) 1/4
+sql | initplan in where | pv() 1/4, pv(7) 1/4, pv(X) 1/4, qv(X) 1/4, dv(7) 1/4
+trigger | initplan in where | pv() 1/4, pv(7) 1/4, pv(X) 1/4, qv(X) 1/4, dv(7) 1/4
+using | initplan in where | pv() 1/4, pv(7) 1/4, pv(X) 1/4, qv(X) 1/4, dv(7) 1/4
+do | correlated | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | correlated | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | correlated | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | correlated | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | correlated | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | initplan of a correlated one | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+plpgsql | initplan of a correlated one | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+sql | initplan of a correlated one | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+trigger | initplan of a correlated one | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+using | initplan of a correlated one | pv() 4/1, pv(7) 4/1, pv(X) 4/1, qv(X) 4/1, dv(7) 4/1
+do | another | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+plpgsql | another | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+sql | another | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+trigger | another | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+using | another | pv() 4/4, pv(7) 4/4, pv(X) 4/4, qv(X) 4/4, dv(7) 4/4
+do | condition of a correlated one | pv() 10/4, pv(7) 10/4, pv(X) 10/4, qv(X) 10/4, dv(7) 10/4
+plpgsql | condition of a correlated one | pv() 10/4, pv(7) 10/4, pv(X) 10/4, qv(X) 10/4, dv(7) 10/4
+sql | condition of a correlated one | pv() 10/4, pv(7) 10/4, pv(X) 10/4, qv(X) 10/4, dv(7) 10/4
+trigger | condition of a correlated one | pv() 10/4, pv(7) 10/4, pv(X) 10/4, qv(X) 10/4, dv(7) 10/4
+using | condition of a correlated one | pv() 10/4, pv(7) 10/4, pv(X) 10/4, qv(X) 10/4, dv(7) 10/4
+-- SELECT 150
+
+> SELECT how, place, string_agg(f || ' ' || tried(how, replace(stmt, '@', f)), ', ' ORDER BY o) FROM places, unnest('{do,sql,execute}'::text[]) WITH ORDINALITY h (how, ho), unnest('{ps(),ps(7),ds(X)}'::text[]) WITH ORDINALITY u (f, o) WHERE id IN (1, 2, 3, 4, 10, 11, 14, 15, 16, 19, 24, 30, 32, 33, 34, 35) GROUP BY ho, how, id, place ORDER BY id, ho
+how:text | place:text | string_agg:text
+do | values | ps() 3/3, ps(7) 3/3, ds(X) 3/3
+sql | values | ps() 3/3, ps(7) 3/3, ds(X) 3/3
+execute | values | ps() 3/3, ps(7) 3/3, ds(X) 3/3
+do | select list | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+sql | select list | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+execute | select list | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+do | update | ps() 3/3, ps(7) 3/3, ds(X) 3/3
+sql | update | ps() 3/3, ps(7) 3/3, ds(X) 3/3
+execute | update | ps() 3/3, ps(7) 3/3, ds(X) 3/3
+do | merge insert | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+sql | merge insert | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+execute | merge insert | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+do | case | ps() 2/2, ps(7) 2/2, ds(X) 2/2
+sql | case | ps() 2/2, ps(7) 2/2, ds(X) 2/2
+execute | case | ps() 2/2, ps(7) 2/2, ds(X) 2/2
+do | aggregate | ps() 4/1, ps(7) 4/1, ds(X) 4/1
+sql | aggregate | ps() 4/1, ps(7) 4/1, ds(X) 4/1
+execute | aggregate | ps() 4/1, ps(7) 4/1, ds(X) 4/1
+do | where | ps() 1/4, ps(7) 1/4, ds(X) 1/4
+sql | where | ps() 1/4, ps(7) 1/4, ds(X) 1/4
+execute | where | ps() 1/4, ps(7) 1/4, ds(X) 1/4
+do | where, after another | ps() 1/2, ps(7) 1/2, ds(X) 1/2
+sql | where, after another | ps() 1/2, ps(7) 1/2, ds(X) 1/2
+execute | where, after another | ps() 1/2, ps(7) 1/2, ds(X) 1/2
+do | having | ps() 1/4, ps(7) 1/4, ds(X) 1/4
+sql | having | ps() 1/4, ps(7) 1/4, ds(X) 1/4
+execute | having | ps() 1/4, ps(7) 1/4, ds(X) 1/4
+do | FROM query | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+sql | FROM query | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+execute | FROM query | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+do | argument | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+sql | argument | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+execute | argument | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+do | initplan | ps() 1/1, ps(7) 1/1, ds(X) 1/1
+sql | initplan | ps() 1/1, ps(7) 1/1, ds(X) 1/1
+execute | initplan | ps() 1/1, ps(7) 1/1, ds(X) 1/1
+do | correlated | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+sql | correlated | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+execute | correlated | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+do | initplan of a correlated one | ps() 4/1, ps(7) 4/1, ds(X) 4/1
+sql | initplan of a correlated one | ps() 4/1, ps(7) 4/1, ds(X) 4/1
+execute | initplan of a correlated one | ps() 4/1, ps(7) 4/1, ds(X) 4/1
+do | another | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+sql | another | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+execute | another | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+do | condition of a correlated one | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+sql | condition of a correlated one | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+execute | condition of a correlated one | ps() 4/4, ps(7) 4/4, ds(X) 4/4
+-- SELECT 48
+
+> SELECT how, place, string_agg(f || ' ' || tried(how, replace(stmt, '@', f)), ', ' ORDER BY o) FROM places, unnest('{do,execute}'::text[]) WITH ORDINALITY h (how, ho), unnest('{pi(7),pi(X)}'::text[]) WITH ORDINALITY u (f, o) WHERE id IN (1, 2, 3, 4, 11, 14, 30, 33) GROUP BY ho, how, id, place ORDER BY id, ho
+how:text | place:text | string_agg:text
+do | values | pi(7) 3/3, pi(X) 3/3
+execute | values | pi(7) 3/3, pi(X) 3/3
+do | select list | pi(7) 1/1, pi(X) 1/1
+execute | select list | pi(7) 1/1, pi(X) 1/1
+do | update | pi(7) 1/1, pi(X) 1/1
+execute | update | pi(7) 1/1, pi(X) 1/1
+do | merge insert | pi(7) 1/1, pi(X) 1/1
+execute | merge insert | pi(7) 1/1, pi(X) 1/1
+do | aggregate | pi(7) 1/1, pi(X) 1/1
+execute | aggregate | pi(7) 1/1, pi(X) 1/1
+do | where | pi(7) 1/4, pi(X) 1/4
+execute | where | pi(7) 1/4, pi(X) 1/4
+do | initplan | pi(7) 1/1, pi(X) 1/1
+execute | initplan | pi(7) 1/1, pi(X) 1/1
+do | initplan of a correlated one | pi(7) 1/1, pi(X) 1/1
+execute | initplan of a correlated one | pi(7) 1/1, pi(X) 1/1
+-- SELECT 16
+
+> SELECT how, place, string_agg(f || ' ' || tried(how, replace(stmt, '@', f)), ', ' ORDER BY o) FROM places, unnest('{loop,cursor}'::text[]) WITH ORDINALITY h (how, ho), unnest('{pv(),pv(X),dv(7)}'::text[]) WITH ORDINALITY u (f, o) WHERE id IN (2, 10, 11, 15, 19, 21, 30, 33) OR how = 'loop' AND id IN (1, 3, 4, 5) GROUP BY ho, how, id, place ORDER BY id, ho
+how:text | place:text | string_agg:text
+loop | values | pv() 24/24, pv(X) 24/24, dv(7) 24/24
+loop | select list | pv() 32/32, pv(X) 32/32, dv(7) 32/32
+cursor | select list | pv() 4/4, pv(X) 4/4, dv(7) 4/4
+loop | update | pv() 24/3, pv(X) 24/3, dv(7) 24/3
+loop | merge insert | pv() 32/32, pv(X) 32/32, dv(7) 32/32
+loop | merge update | pv() 24/3, pv(X) 24/3, dv(7) 24/3
+loop | case | pv() 16/16, pv(X) 16/16, dv(7) 16/16
+cursor | case | pv() 2/2, pv(X) 2/2, dv(7) 2/2
+loop | aggregate | pv() 32/8, pv(X) 32/8, dv(7) 32/8
+cursor | aggregate | pv() 4/1, pv(X) 4/1, dv(7) 4/1
+loop | where, after another | pv() 16/2, pv(X) 16/2, dv(7) 16/2
+cursor | where, after another | pv() 2/2, pv(X) 2/2, dv(7) 2/2
+loop | FROM query | pv() 32/32, pv(X) 32/32, dv(7) 32/32
+cursor | FROM query | pv() 4/4, pv(X) 4/4, dv(7) 4/4
+loop | lateral | pv() 32/32, pv(X) 32/32, dv(7) 32/32
+cursor | lateral | pv() 4/4, pv(X) 4/4, dv(7) 4/4
+loop | initplan | pv() 8/8, pv(X) 8/8, dv(7) 8/8
+cursor | initplan | pv() 1/1, pv(X) 1/1, dv(7) 1/1
+loop | initplan of a correlated one | pv() 32/1, pv(X) 32/1, dv(7) 32/1
+cursor | initplan of a correlated one | pv() 4/1, pv(X) 4/1, dv(7) 4/1
+-- SELECT 20
+
+> SELECT how, t, tried(how, format('INSERT INTO %s (a) VALUES (1), (2), (3); INSERT INTO dst (b) SELECT b FROM %1$s; DELETE FROM %1$s', t)) AS rows, tried(how, format('INSERT INTO %s (a) SELECT a FROM src; INSERT INTO dst (b) SELECT b FROM %1$s; DELETE FROM %1$s', t)) AS query, tried(how, format('INSERT INTO %s (a) VALUES (1), (2), (3); UPDATE %1$s SET a = a + 1%s; INSERT INTO dst (b) SELECT b FROM %1$s; DELETE FROM %1$s', t, CASE WHEN t LIKE 'def%' THEN ', b = DEFAULT' END)) AS updated, tried(how, format('MERGE INTO %s t USING src ON false WHEN NOT MATCHED THEN INSERT (a) VALUES (src.a); INSERT INTO dst (b) SELECT b FROM %1$s; DELETE FROM %1$s', t)) AS merged FROM unnest('{def,def7,defq,defd,chk,trg,gen}'::text[]) WITH ORDINALITY x (t, o), unnest('{do,sql,procedure,execute}'::text[]) WITH ORDINALITY h (how, ho) ORDER BY o, ho
+how:text | t:text | rows:text | query:text | updated:text | merged:text
+do | def | 3/3 | 4/4 | 6/3 | 4/4
+sql | def | 3/3 | 4/4 | 6/3 | 4/4
+procedure | def | 3/3 | 4/4 | 6/3 | 4/4
+execute | def | 3/3 | 4/4 | 6/3 | 4/4
+do | def7 | 3/3 | 4/4 | 6/3 | 4/4
+sql | def7 | 3/3 | 4/4 | 6/3 | 4/4
+procedure | def7 | 3/3 | 4/4 | 6/3 | 4/4
+execute | def7 | 3/3 | 4/4 | 6/3 | 4/4
+do | defq | 3/3 | 4/4 | 6/3 | 4/4
+sql | defq | 3/3 | 4/4 | 6/3 | 4/4
+procedure | defq | 3/3 | 4/4 | 6/3 | 4/4
+execute | defq | 3/3 | 4/4 | 6/3 | 4/4
+do | defd | 3/3 | 4/4 | 6/3 | 4/4
+sql | defd | 3/3 | 4/4 | 6/3 | 4/4
+procedure | defd | 3/3 | 4/4 | 6/3 | 4/4
+execute | defd | 3/3 | 4/4 | 6/3 | 4/4
+do | chk | 6/0 | 8/0 | 12/0 | 8/0
+sql | chk | 6/0 | 8/0 | 12/0 | 8/0
+procedure | chk | 6/0 | 8/0 | 12/0 | 8/0
+execute | chk | 6/0 | 8/0 | 12/0 | 8/0
+do | trg | 3/0 | 4/0 | 3/0 | 4/0
+sql | trg | 3/0 | 4/0 | 3/0 | 4/0
+procedure | trg | 3/0 | 4/0 | 3/0 | 4/0
+execute | trg | 3/0 | 4/0 | 3/0 | 4/0
+do | gen | 3/3 | 4/4 | 6/3 | 4/4
+sql | gen | 3/3 | 4/4 | 6/3 | 4/4
+procedure | gen | 3/3 | 4/4 | 6/3 | 4/4
+execute | gen | 3/3 | 4/4 | 6/3 | 4/4
+-- SELECT 28
+
+> SELECT reset()
+reset:void
+NULL
+-- SELECT 1
+
+> INSERT INTO def (a) VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> SELECT count(DISTINCT b), nextval('n') FROM def
+count:int8 | nextval:int8
+3 | 4
+-- SELECT 1
+
+> DELETE FROM def
+-- DELETE 3
+
+> PREPARE p (int) AS INSERT INTO def7 (a) SELECT a FROM src WHERE a <= $1
+-- PREPARE
+
+> EXECUTE p(3)
+-- INSERT 0 3
+
+> EXECUTE p(4)
+-- INSERT 0 4
+
+> SELECT count(*), count(DISTINCT b) FROM def7
+count:int8 | count:int8
+7 | 7
+-- SELECT 1
+
+> DELETE FROM def7
+-- DELETE 7
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT a, pv(7) > 0 AS ran, dv() - lag(a, 0) OVER () > 0 AS other FROM src
+-- DECLARE CURSOR
+
+> FETCH 2 FROM c
+a:int4 | ran:bool | other:bool
+1 | t | t
+2 | t | t
+-- FETCH 2
+
+> FETCH 2 FROM c
+a:int4 | ran:bool | other:bool
+3 | t | t
+4 | t | t
+-- FETCH 2
+
+> COMMIT
+-- COMMIT
+
+> SELECT nextval('n')
+nextval:int8
+20
+-- SELECT 1
+
+> CREATE ROLE a365calls_u
+-- CREATE ROLE
+
+> GRANT ALL ON SCHEMA a365calls TO a365calls_u
+-- GRANT
+
+> GRANT ALL ON ALL TABLES IN SCHEMA a365calls TO a365calls_u
+-- GRANT
+
+> GRANT ALL ON SEQUENCE n TO a365calls_u
+-- GRANT
+
+> CREATE TABLE pol (a int, b int)
+-- CREATE TABLE
+
+> GRANT ALL ON pol TO a365calls_u
+-- GRANT
+
+> INSERT INTO pol VALUES (1, 0), (2, 0), (3, 0), (4, 0)
+-- INSERT 0 4
+
+> ALTER TABLE pol ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE FUNCTION asked(stmt text) RETURNS text LANGUAGE plpgsql AS 'DECLARE r text; BEGIN PERFORM setval(''a365calls.n'', 1, false); SET LOCAL ROLE a365calls_u; EXECUTE stmt; EXECUTE format(''DO $d$ BEGIN %s; END $d$'', regexp_replace(stmt, ''^SELECT'', ''PERFORM'')); RESET ROLE; RETURN nextval(''a365calls.n'') - 1; END'
+-- CREATE FUNCTION
+
+> CREATE POLICY p ON pol USING (ps(7) > 0)
+-- CREATE POLICY
+
+> SELECT asked('SELECT * FROM pol'), asked('UPDATE pol SET b = 1'), asked('INSERT INTO pol VALUES (9, 9), (10, 10)'), asked('DELETE FROM pol WHERE a > 8')
+asked:text | asked:text | asked:text | asked:text
+8 | 16 | 4 | 4
+-- SELECT 1
+
+> ALTER POLICY p ON pol USING (pv(7) > 0)
+-- ALTER POLICY
+
+> SELECT asked('SELECT * FROM pol'), asked('INSERT INTO pol VALUES (9, 9), (10, 10)'), asked('DELETE FROM pol WHERE a > 8')
+asked:text | asked:text | asked:text
+8 | 4 | 4
+-- SELECT 1
+
+> ALTER POLICY p ON pol USING (true) WITH CHECK (ps(7) > 0)
+-- ALTER POLICY
+
+> SELECT asked('SELECT * FROM pol'), asked('UPDATE pol SET b = 1'), asked('INSERT INTO pol VALUES (9, 9), (10, 10)'), asked('DELETE FROM pol WHERE a > 8')
+asked:text | asked:text | asked:text | asked:text
+0 | 8 | 4 | 0
+-- SELECT 1
+
+> ALTER POLICY p ON pol USING (ps(7) > 0) WITH CHECK (true)
+-- ALTER POLICY
+
+> CREATE POLICY r ON pol AS RESTRICTIVE USING (ps() > 0)
+-- CREATE POLICY
+
+> SELECT asked('SELECT * FROM pol'), asked('UPDATE pol SET b = 1')
+asked:text | asked:text
+16 | 24
+-- SELECT 1
+
+> CREATE VIEW polv AS SELECT * FROM dst WHERE ps(7) > 0 WITH CHECK OPTION
+-- CREATE VIEW
+
+> SELECT reset()
+reset:void
+NULL
+-- SELECT 1
+
+> INSERT INTO polv VALUES (1, 1), (2, 2), (3, 3)
+-- INSERT 0 3
+
+> SELECT nextval('n') - 1
+?column?:int8
+3
+-- SELECT 1
+
+> SELECT reset()
+reset:void
+NULL
+-- SELECT 1
+
+> DO $$ BEGIN INSERT INTO polv SELECT generate_series(1, 3), 5; END $$
+-- DO
+
+> SELECT nextval('n') - 1
+?column?:int8
+3
+-- SELECT 1
+
+> DROP POLICY r ON pol
+-- DROP POLICY
+
+> CREATE FUNCTION twice() RETURNS boolean LANGUAGE plpgsql AS 'BEGIN RETURN nextval(''a365calls.n'') <= 2; END'
+-- CREATE FUNCTION
+
+> ALTER POLICY p ON pol USING (true) WITH CHECK (twice())
+-- ALTER POLICY
+
+> GRANT SELECT ON pol TO a365calls_u
+-- GRANT
+
+> SET ROLE a365calls_u
+-- SET
+
+> SELECT setval('n', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> DO $$ BEGIN INSERT INTO pol SELECT generate_series(1, 5); END $$
+ERROR 42501: new row violates row-level security policy for table "pol"
+CONTEXT: SQL statement "INSERT INTO pol SELECT generate_series(1, 5)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> SELECT nextval('n') - 1
+?column?:int8
+3
+-- SELECT 1
+
+> SELECT setval('n', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> INSERT INTO pol SELECT generate_series(1, 5)
+ERROR 42501: new row violates row-level security policy for table "pol"
+
+> SELECT nextval('n') - 1
+?column?:int8
+3
+-- SELECT 1
+
+> SELECT setval('n', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> DO $$ BEGIN UPDATE pol SET b = 7; END $$
+ERROR 42501: new row violates row-level security policy for table "pol"
+CONTEXT: SQL statement "UPDATE pol SET b = 7"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> SELECT setval('n', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> DO $$ BEGIN INSERT INTO pol VALUES (6, 6), (7, 7); END $$
+-- DO
+
+> RESET ROLE
+-- RESET
+
+> SELECT count(*), count(*) FILTER (WHERE b = 7) FROM pol
+count:int8 | count:int8
+6 | 1
+-- SELECT 1
+
+> DROP TABLE pol
+-- DROP TABLE
+
+> DROP OWNED BY a365calls_u
+-- DROP OWNED
+
+> DROP ROLE a365calls_u
+-- DROP ROLE
+
+> CREATE ROLE a365calls_s
+-- CREATE ROLE
+
+> GRANT ALL ON SCHEMA a365calls TO a365calls_s
+-- GRANT
+
+> CREATE FUNCTION open_now() RETURNS boolean LANGUAGE plpgsql STABLE AS 'BEGIN RETURN current_setting(''a365.ok'', true) = ''y''; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION open_for(int) RETURNS boolean LANGUAGE sql STABLE AS 'SELECT current_setting(''a365.ok'', true) = ''y'' AND $1 = 7'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sets() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''a365.ok'', CASE WHEN NEW.a = 1 THEN ''y'' ELSE ''n'' END, false); RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION turn(int) RETURNS text LANGUAGE sql AS 'SELECT set_config(''a365.ok'', CASE WHEN $1 = 1 THEN ''y'' ELSE ''n'' END, false)'
+-- CREATE FUNCTION
+
+> CREATE TABLE st (a int, b text)
+-- CREATE TABLE
+
+> CREATE TABLE sq (a int, b text)
+-- CREATE TABLE
+
+> CREATE TRIGGER z BEFORE INSERT OR UPDATE ON st FOR EACH ROW EXECUTE FUNCTION sets()
+-- CREATE TRIGGER
+
+> ALTER TABLE st ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> ALTER TABLE sq ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE TABLE vt (a int, b text)
+-- CREATE TABLE
+
+> CREATE VIEW vs AS SELECT * FROM vt WHERE open_now() WITH CHECK OPTION
+-- CREATE VIEW
+
+> CREATE VIEW vs7 AS SELECT * FROM vt WHERE open_for(7) WITH CHECK OPTION
+-- CREATE VIEW
+
+> CREATE TRIGGER z BEFORE INSERT ON vt FOR EACH ROW EXECUTE FUNCTION sets()
+-- CREATE TRIGGER
+
+> GRANT ALL ON st, sq, vt, vs, vs7 TO a365calls_s
+-- GRANT
+
+> CREATE FUNCTION refused(stmt text) RETURNS text LANGUAGE plpgsql AS $f$
+> DECLARE r text := ''; f text;
+> BEGIN
+>   FOREACH f IN ARRAY ARRAY[stmt, format('DO $d$ BEGIN %s; END $d$', stmt)] LOOP
+>     PERFORM set_config('a365.ok', 'y', false);
+>     BEGIN SET LOCAL ROLE a365calls_s; EXECUTE f; RESET ROLE; r := r || 'stored '; EXCEPTION WHEN insufficient_privilege OR with_check_option_violation THEN r := r || 'refused '; END;
+>   END LOOP;
+>   RETURN r || (SELECT count(*) FROM st) || ' ' || (SELECT count(*) FROM sq) || ' ' || (SELECT count(*) FROM vt);
+> END $f$
+-- CREATE FUNCTION
+
+> CREATE POLICY p ON st USING (true) WITH CHECK (open_now())
+-- CREATE POLICY
+
+> CREATE POLICY p ON sq USING (true) WITH CHECK (open_now())
+-- CREATE POLICY
+
+> SELECT refused('INSERT INTO st SELECT generate_series(1, 5)'), refused('INSERT INTO st VALUES (1), (2)'), refused('INSERT INTO sq SELECT g, turn(g) FROM generate_series(1, 5) g'), refused('INSERT INTO vs SELECT generate_series(1, 5)'), refused('INSERT INTO vs7 SELECT generate_series(1, 5)'), refused('INSERT INTO st VALUES (1)')
+refused:text | refused:text | refused:text | refused:text | refused:text | refused:text
+refused refused 0 0 0 | refused refused 0 0 0 | refused refused 0 0 0 | refused refused 0 0 0 | refused refused 0 0 0 | stored stored 2 0 0
+-- SELECT 1
+
+> ALTER POLICY p ON st WITH CHECK (open_for(7))
+-- ALTER POLICY
+
+> ALTER POLICY p ON sq WITH CHECK (open_for(7))
+-- ALTER POLICY
+
+> SELECT refused('INSERT INTO st SELECT generate_series(1, 5)'), refused('INSERT INTO sq SELECT g, turn(g) FROM generate_series(1, 5) g'), refused('MERGE INTO st USING generate_series(1, 5) g ON false WHEN NOT MATCHED THEN INSERT (a) VALUES (g)')
+refused:text | refused:text | refused:text
+refused refused 2 0 0 | refused refused 2 0 0 | refused refused 2 0 0
+-- SELECT 1
+
+> DELETE FROM st
+-- DELETE 2
+
+> INSERT INTO st VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> INSERT INTO sq VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> ALTER POLICY p ON st USING (open_for(7)) WITH CHECK (true)
+-- ALTER POLICY
+
+> ALTER POLICY p ON sq USING (open_now()) WITH CHECK (true)
+-- ALTER POLICY
+
+> SELECT refused('UPDATE st SET b = 1'), refused('UPDATE sq SET b = turn(a)')
+refused:text | refused:text
+stored stored 3 3 0 | refused refused 3 3 0
+-- SELECT 1
+
+> SELECT * FROM st ORDER BY 1
+a:int4 | b:text
+1 | 1
+2 | 1
+3 | 1
+-- SELECT 3
+
+> SELECT * FROM sq ORDER BY 1
+a:int4 | b:text
+1 | NULL
+2 | NULL
+3 | NULL
+-- SELECT 3
+
+> DROP POLICY p ON st
+-- DROP POLICY
+
+> DROP POLICY p ON sq
+-- DROP POLICY
+
+> CREATE POLICY p ON st USING (open_for(7))
+-- CREATE POLICY
+
+> CREATE POLICY p ON sq USING (open_now())
+-- CREATE POLICY
+
+> UPDATE st SET b = NULL
+-- UPDATE 3
+
+> UPDATE sq SET b = NULL
+-- UPDATE 3
+
+> SELECT refused('UPDATE st SET b = 2'), refused('UPDATE sq SET b = turn(a)'), refused('INSERT INTO st SELECT generate_series(1, 5)')
+refused:text | refused:text | refused:text
+refused refused 3 3 0 | refused refused 3 3 0 | refused refused 3 3 0
+-- SELECT 1
+
+> SELECT * FROM st ORDER BY 1
+a:int4 | b:text
+1 | NULL
+2 | NULL
+3 | NULL
+-- SELECT 3
+
+> SELECT * FROM sq ORDER BY 1
+a:int4 | b:text
+1 | NULL
+2 | NULL
+3 | NULL
+-- SELECT 3
+
+> DROP TABLE st, sq, vt CASCADE
+-- DROP TABLE
+
+> DROP OWNED BY a365calls_s
+-- DROP OWNED
+
+> DROP ROLE a365calls_s
+-- DROP ROLE
+
+> CREATE FUNCTION token() RETURNS text LANGUAGE sql AS 'SELECT md5(random()::text)'
+-- CREATE FUNCTION
+
+> CREATE TABLE keys (id int, t text DEFAULT token())
+-- CREATE TABLE
+
+> CREATE FUNCTION make(int) RETURNS void LANGUAGE sql AS 'INSERT INTO a365calls.keys (id) SELECT generate_series(1, $1)'
+-- CREATE FUNCTION
+
+> SELECT make(20)
+make:void
+NULL
+-- SELECT 1
+
+> DO $$ BEGIN INSERT INTO keys SELECT a, token() FROM src; UPDATE keys SET t = token() WHERE id < 5; END $$
+-- DO
+
+> SELECT count(*), count(DISTINCT t) FROM keys
+count:int8 | count:int8
+24 | 24
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365calls CASCADE
+-- DROP SCHEMA
+

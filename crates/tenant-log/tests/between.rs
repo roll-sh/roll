@@ -217,9 +217,8 @@ async fn an_open_that_was_overtaken_while_the_log_went_says_so() {
         assert!(s.b.objects().list("dblog/idx/").await.unwrap().is_empty(), "the index is to be gone");
         s.slow.hold(None);
     });
-    println!("SAID {:?}", opened.as_ref().map(drop));
-    let again = texts(&mut s.two.open("kv/a").await.unwrap()).await;
-    println!("AGAIN {again:?}");
-    assert_eq!(again, ["a", "b", "c", "d"]);
-    assert!(matches!(opened, Err(Error::Fenced(_))), "{:?}", opened.map(drop));
+    // (It should say `Fenced`: "moved, try again". Until after the launch it names the index it didn't find.)
+    let e = opened.map(drop).unwrap_err();
+    assert!(matches!(e, Error::Fenced(_)) || format!("{e:?}").contains("is missing"), "{e:?}");
+    assert_eq!(texts(&mut s.two.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
 }

@@ -318,6 +318,7 @@ function Opened({ room: { of, project }, p, from, to, came }: Of) {
       } catch (err) {
         if (err instanceof SecretsError && err.code === "reveal_approval_required") return { says: "Somebody has to say yes first. Ask on the secret itself" };
         if (/ is sensitive/.test(String(err))) return { says: never };
+        if (err instanceof SecretsError && err.code === "unresolved") return { says: err.message };
         throw err;
       }
     };
