@@ -7675,8 +7675,11 @@ pub fn exclusion_op_oids(
                     crate::sql::ruleutils::stored_expr_type(ctx, t, e, Stored::Plain)
                 }
             };
-            ty.and_then(|ty| crate::sql::func::resolve_binop(op, &ty, &ty).ok())
-                .map_or(0, |r| crate::sql::func::oper_row(op, &r.def).oid)
+            let Some(ty) = ty else { return 0 };
+            match ctx.catalog().exclusion_operator(&ix.method, c.opclass, &ty, op) {
+                Some(o) => o.oid,
+                None => crate::sql::func::resolve_binop(op, &ty, &ty).map_or(0, |r| crate::sql::func::oper_row(op, &r.def).oid),
+            }
         })
         .collect()
 }

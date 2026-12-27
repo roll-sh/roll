@@ -145,6 +145,8 @@ pub(super) struct PendingExclusion {
     /// IndexElem nodes, with their operators.
     elems: Vec<pb::Node>,
     ops: Vec<String>,
+    /// The schema each operator is written with (`OPERATOR(s.=)`).
+    op_schemas: Vec<Option<String>>,
     including: Vec<pb::Node>,
     predicate: Option<pb::Node>,
     options: Vec<pb::Node>,
@@ -1721,6 +1723,7 @@ impl Ddl<'_, '_> {
             name,
             method: "gist".into(),
             elems,
+            op_schemas: vec![None; ops.len()],
             ops,
             including: c.including.clone(),
             predicate: None,
@@ -1783,6 +1786,7 @@ impl Ddl<'_, '_> {
             C::ConstrExclusion => {
                 let mut elems = Vec::new();
                 let mut ops = Vec::new();
+                let mut op_schemas = Vec::new();
                 for x in &c.exclusions {
                     let Some(NodeEnum::List(pair)) = inner(x) else {
                         continue;
@@ -1796,6 +1800,7 @@ impl Ddl<'_, '_> {
                     elems.push(elem.clone());
                     let op = names(&op.items);
                     self.search_path().may_name(&self.cat, &op)?;
+                    op_schemas.push(op.iter().rev().nth(1).cloned());
                     ops.push(op.last().cloned().unwrap_or_default());
                 }
                 Pending::Exclusion(Box::new(PendingExclusion {
@@ -1807,6 +1812,7 @@ impl Ddl<'_, '_> {
                     },
                     elems,
                     ops,
+                    op_schemas,
                     including: c.including.clone(),
                     predicate: c.where_clause.as_deref().cloned(),
                     options: c.options.clone(),
@@ -2761,7 +2767,7 @@ impl Ddl<'_, '_> {
         }
         // WITHOUT OVERLAPS: the operators come from the opclasses (always `=` and `&&`).
         let checked_ops = if x.period.is_some() { &[][..] } else { &x.ops[..] };
-        for ((op, ty), col) in checked_ops.iter().zip(&parts.key_types).zip(&parts.columns) {
+        for (((op, ty), col), schema) in checked_ops.iter().zip(&parts.key_types).zip(&parts.columns).zip(&x.op_schemas) {
             let res = crate::sql::func::resolve_binop(op, ty, ty)?;
             // (An extension's type has its own.)
             let own = self.cat.type_operator(ty, op).map(|o| (o.oid, o.schema));
@@ -2781,12 +2787,17 @@ impl Ddl<'_, '_> {
                 Error::new(code::WRONG_OBJECT_TYPE, format!("operator {shown} is not a member of operator family \"{family}\""))
                     .detail("The exclusion operator must be related to the index operator class for the constraint.")
             };
-            // (citext falls to btree_gist's class for text, which has text's operators.)
-            if let Some((own, _)) = own
-                && let Some(c) = self.cat.key_opclass(method, col.opclass, ty)
-                && !self.cat.opmembers.values().any(|m| m.family == c.family && !m.func && m.object == own)
-            {
-                return Err(not_member(self.cat.opfamilies.get(&c.family).map_or(c.name.as_str(), |f| f.name.as_str())));
+            // (citext falls to btree_gist's class for text, which has text's operators.) The one the name
+            // stands for here: the class's own, unless the path finds another before it.
+            if let Some(c) = self.cat.key_opclass(method, col.opclass, ty) {
+                let meant = self.cat.exclusion_operator(method, col.opclass, ty, op).filter(|o| match schema {
+                    Some(s) => self.cat.schema_name(o.schema) == s,
+                    None => own.is_some() || self.cat.exclusion_op_shown(Some(o), op, ty, &self.ctx.search_path) == *op,
+                });
+                let oid = meant.map_or_else(|| crate::sql::func::oper_row(op, &res.def).oid, |o| o.oid);
+                if !self.cat.opmembers.values().any(|m| m.family == c.family && !m.func && m.object == oid) {
+                    return Err(not_member(self.cat.opfamilies.get(&c.family).map_or(c.name.as_str(), |f| f.name.as_str())));
+                }
             }
             let opclass = if col.opclass != 0 {
                 col.opclass
@@ -2798,6 +2809,18 @@ impl Ddl<'_, '_> {
             else {
                 continue;
             };
+            // (One of the user's own the name stands for here is in none of PostgreSQL's families.)
+            let made = match schema {
+                Some(s) => (s != "pg_catalog").then(|| s.clone()),
+                None if self.cat.operators.is_empty() => None,
+                None => self.cat.operator_schema(op, ty, true, &self.ctx.search_path).filter(|s| *s != crate::catalog::PG_CATALOG_OID).map(|s| self.cat.schema_name(s).to_string()),
+            };
+            if own.is_none() && let Some(s) = made {
+                let family = system::OPFAMILIES.iter().find(|f| f.0 == family).map_or(opcname, |f| f.2);
+                let shown = format!("{s}.{op}({0},{0})", ty.without_typmod().display());
+                return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("operator {shown} is not a member of operator family \"{family}\""))
+                    .detail("The exclusion operator must be related to the index operator class for the constraint."));
+            }
             if !exclusion_op_in_family(method, opcname, op) {
                 let fname = system::OPFAMILIES
                     .iter()

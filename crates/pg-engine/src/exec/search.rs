@@ -145,7 +145,10 @@ fn intersect_posting(a: &[u32], b: &Posting) -> Vec<u32> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
+    /// A range by its bounds, a multirange by its first and last one.
     Range,
+    /// An inet or cidr by the first and last address of its network.
+    Net,
     Geo,
     Scalar,
 }
@@ -187,18 +190,25 @@ fn fits(ty: &DataType, v: &Value) -> bool {
     )
 }
 
+/// Whether a range type's bounds are ordered as their `ord_key`s are.
+fn ordered_bounds(rt: &crate::types::range::RangeType) -> bool {
+    rt.subtype_opclass.is_none() && (ordered_scalar(&rt.subtype) || matches!(rt.subtype, DataType::Numeric(_)))
+}
+
 fn shape(bix: &BoundIndex) -> Option<Shape> {
     let mut dim = None;
     let mut parts = Vec::new();
     let tys: Vec<DataType> = bix.keys.iter().map(|k| k.ty()).collect();
     for (i, ty) in tys.iter().enumerate() {
         let kind = match ty {
-            DataType::Range(rt) if matches!(rt.oid, 3904 | 3926 | 3908 | 3910 | 3912) => Some(Kind::Range),
+            DataType::Range(rt) | DataType::Multirange(rt) if ordered_bounds(rt) => Some(Kind::Range),
+            DataType::Inet | DataType::Cidr => Some(Kind::Net),
             DataType::Point | DataType::GBox | DataType::Polygon | DataType::Circle => Some(Kind::Geo),
             _ => None,
         };
         match kind {
-            Some(k) if dim.is_none_or(|(_, d)| d == Kind::Scalar) => dim = Some((i, k)),
+            // (A range tells more rows apart than a network beside it.)
+            Some(k) if dim.is_none_or(|(_, d)| d == Kind::Scalar || d == Kind::Net && k != Kind::Net) => dim = Some((i, k)),
             Some(_) => {}
             None => {
                 // (Byte-equal exactly when `=`: no collations, no -0, no numeric scales.)
@@ -235,6 +245,8 @@ fn ord_key(v: &Value) -> Option<u64> {
         Value::Float8(x) => f(*x),
         // (By its span, as interval_cmp orders intervals: a float's key, as near as an f64 is.)
         Value::Interval(iv) => f(iv.cmp_key() as f64),
+        // (Two next to each other may be one f64, but never the other way round.)
+        Value::Numeric(n) => f(n.to_f64()),
         _ => None,
     }
 }
@@ -261,17 +273,39 @@ fn geo_box(v: &Value, fuzz: bool) -> Option<((u64, u64), (u64, u64))> {
     Some(((k(w(lx, -1.0))?, k(w(hx, 1.0))?), (k(w(ly, -1.0))?, k(w(hy, 1.0))?)))
 }
 
-/// A range's bounds as keys (unbounded: the ends of the key space); None: empty.
-fn range_keys(v: &Value) -> Option<Option<(u64, u64)>> {
-    let Value::Range(r) = v else { return None };
-    if r.empty {
-        return Some(None);
+/// The first and last address of an inet's or cidr's network, IPv4's before IPv6's (of those the first 63 bits).
+fn net_keys(v: &Value) -> Option<(u64, u64)> {
+    let Value::Inet(a, bits) = v else { return None };
+    match a.len() {
+        4 => {
+            let (x, host) = (u32::from_be_bytes(a[..4].try_into().ok()?), u32::MAX.checked_shr(*bits as u32).unwrap_or(0));
+            Some(((x & !host) as u64, (x | host) as u64))
+        }
+        16 => {
+            let (x, host) = (u64::from_be_bytes(a[..8].try_into().ok()?), u64::MAX.checked_shr(*bits as u32).unwrap_or(0));
+            let key = |x: u64| 1 << 63 | x >> 1;
+            Some((key(x & !host), key(x | host)))
+        }
+        _ => None,
     }
-    let lo = match &r.lower {
+}
+
+/// A range's bounds as keys (unbounded: the ends of the key space), a multirange's outermost ones; None: empty.
+fn range_keys(v: &Value) -> Option<Option<(u64, u64)>> {
+    let (first, last) = match v {
+        Value::Range(r) if !r.empty => (&**r, &**r),
+        Value::Range(_) => return Some(None),
+        Value::Multirange(m) => match (m.first(), m.last()) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return Some(None),
+        },
+        _ => return None,
+    };
+    let lo = match &first.lower {
         None => 0,
         Some(b) => ord_key(b)?,
     };
-    let hi = match &r.upper {
+    let hi = match &last.upper {
         None => u64::MAX,
         Some(b) => ord_key(b)?,
     };
@@ -304,6 +338,10 @@ fn place(sh: &Shape, vals: &[Value]) -> Place {
         Kind::Range => match range_keys(v) {
             Some(Some(x)) => Place::At(part, x, all),
             Some(None) => Place::Empty(part),
+            None => Place::Always,
+        },
+        Kind::Net => match net_keys(v) {
+            Some(x) => Place::At(part, x, all),
             None => Place::Always,
         },
         Kind::Geo => match geo_box(v, false) {
@@ -373,7 +411,7 @@ fn narrow(q: &mut Query, kind: Kind, op: &str, arg: &Value) {
         Kind::Range => {
             // An element (`@>` a value) is the range [v, v].
             let a = match arg {
-                Value::Range(_) => match range_keys(arg) {
+                Value::Range(_) | Value::Multirange(_) => match range_keys(arg) {
                     Some(Some(a)) => a,
                     // (Empty, or bounds without keys: nothing narrows.)
                     _ => return,
@@ -412,6 +450,24 @@ fn narrow(q: &mut Query, kind: Kind, op: &str, arg: &Value) {
                 ">>" | "&>" => {
                     q.x.lo_min(if op == ">>" { a.1 } else { a.0 });
                     q.empties = false;
+                }
+                _ => return,
+            }
+        }
+        Kind::Net => {
+            let Some((lo, hi)) = net_keys(arg) else { return };
+            match op {
+                "&&" => {
+                    q.x.lo_max(hi);
+                    q.x.hi_min(lo);
+                }
+                "=" | "<<" | "<<=" => {
+                    q.x.lo_min(lo);
+                    q.x.hi_max(hi);
+                }
+                ">>" | ">>=" => {
+                    q.x.lo_max(lo);
+                    q.x.hi_min(hi);
                 }
                 _ => return,
             }

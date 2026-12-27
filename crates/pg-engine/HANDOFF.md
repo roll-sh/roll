@@ -50340,10 +50340,13 @@ query that differs from 18.6 only there: ask 18.6 again with `enable_memoize = o
   answer by one's own operators; expression indexes aren't matched; without the extension's schema on the path citext's `=` in a CHECK is text's. Scripts: a369's shadow.sql, sp2.sql and rls.sql in ~/.cache/a371/a371-23.
 - OPEN: `EXCLUDE USING gist (t gist_trgm_ops WITH %)` and any operator an extension or a user made is refused (42883, before too): the constraint keeps the operator's name alone, resolved by the reader's search_path.
 - An operator class of one's own whose `=` finds 5 and -5 equal (`EXCLUDE USING btree (i mine.by_abs WITH OPERATOR(mine.=))`) let both in: the entry of the same value was looked for. Its rows are compared one by one now
-  (`Catalog::equal_has_key`), as a unique index by such a class is (a370). OPEN: the operator's schema isn't kept, so conexclop and
-  pg_get_constraintdef say pg_catalog's `=` (the query below doesn't find such a table's duplicates), and a `WITH =` that is no member of the class is taken for the member of
-  that name where 18.6 refuses it (42809).
+  (`Catalog::equal_has_key`), as a unique index by such a class is (a370). The class's operator is what conexclop, pg_get_constraintdef
+  and pg_dump name (`WITH OPERATOR(mine.=)` where the path finds another `=` first), and an operator that is no member of the class is refused, `WITH =` too (42809).
 - `EXCLUDE USING gist` over citext is refused as in 18.6 (btree_gist's class for text has no citext operator); it was accepted and compared by case or not as the search_path was. One that exists keeps citext's `=`.
+- numrange, multiranges, ranges of a type of one's own (ordered by its default class, without a collation) and inet have a place in the search structure too (`Kind::Range`, `Kind::Net`): each row written under such a constraint, and
+  each scan by such an index, read the whole table. A numeric bound is keyed by its nearest f64, an IPv6 address by its first 63 bits: a few candidates more, never one less.
+- A partition's index over an expression is named as 18.6 names it (`a::text` is `a`, before `expr`). OPEN: regoperator writes a built-in operator the path hides without its schema.
+- ADD PRIMARY KEY .. WITHOUT OVERLAPS over an empty range and an overlap names the empty one (23514), 18.6 the one it meets first.
 - Cost: an INSERT into `EXCLUDE USING gist (t WITH =)` with t under a nondeterministic collation, or into `USING spgist (t WITH =)`, still reads the table (18.6 searches the index); another column that narrows (a range) keeps it
   fast. Entries keyed under the collation would need another entry format for GiST; SP-GiST's come with a371-11.
 - **Tables that hold duplicates already** (made since exclusion constraints came): nothing checks them at the start. This finds them, one row a pair (psql, `\gexec` runs the queries it makes):
@@ -50367,11 +50370,13 @@ FROM pg_constraint n JOIN pg_class p ON p.oid = n.conrelid AND p.relkind = 'p' J
 WHERE n.conexclop IS NOT NULL AND NOT EXISTS (SELECT FROM pg_constraint c WHERE c.conparentid = n.oid AND c.conrelid = i.inhrelid AND c.conexclop = n.conexclop)
 ORDER BY 1, 2, 3;
 ```
-Goldens a371_excl_equal, a371_excl_partitions. Random constraints beside 18.6: `tools/random-sessions/excl.py <engine port> <18.6 port> <seconds> <seed>`; seconds of each write by the number of rows: `excl_grow.py <port> <rows..>`.
+Goldens a371_excl_equal, a371_excl_partitions, a371_excl_types. Random constraints beside 18.6: `tools/random-sessions/excl.py <engine port> <18.6 port> <seconds> <seed>`; seconds of each write by the number of rows: `excl_grow.py <port> <rows..>`.
 
 ## A GIN search that left a condition out was taken for exact (agent 371, cand/a371-24, 2026-12-27)
 
 `gin (a, t)` with btree_gin, `a @> '{1}' AND t = 'X'` under a nondeterministic collation: 80 rows for 40. A search structure can't take a condition under such a collation, and `search_conds` left it out without a word;
 `element_candidates` then found every condition it was given exact, and rows of `Found::Exact` aren't checked again. The conditions are a type now (`search::Conds`): what is left out (a nondeterministic collation, or no
 operator with an argument) makes it not whole, and only a whole one can be exact. Only GIN over arrays, jsonb and tsvector ever says exact: trigrams, Grid, Zones and points check each row.
+A condition written the other way round (`'{X}'::text[] COLLATE ci = ta`, a join's `k.x = t`) lost its collation as the planner turned it (`IndexInfo::commutator` looked the operator up anew), and was searched by bytes: rows were
+missing (cand/a371-27).
 Golden a371_gin_part_decided. Random indexes and conditions, by index, by table and by 18.6: `tools/random-sessions/gin.py`.
