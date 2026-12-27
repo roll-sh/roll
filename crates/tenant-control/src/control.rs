@@ -221,6 +221,11 @@ impl Control {
         yes
     }
 
+    /// Accounts of which it's known whether they may grow (tests: none while idle).
+    pub fn accounts_known(&self) -> usize {
+        self.grows.lock().len()
+    }
+
     /// Databases that did something in the last minute: what they store counts, and they grow no more once their
     /// account has all it may.
     fn used(&self, ids: &[String]) -> Result<()> {
