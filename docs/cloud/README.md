@@ -682,7 +682,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_SYSTEM_DATABASE` | the system database's URL | catalogs and accounts for every product; roll code's data unless `ROLL_CODE_DATABASE` is set; roll streams' catalog (schema `streams`) |
 | `ROLL_SYSTEM_DB_CONNECTIONS` | 7 (the stack's `SystemDbConnections`) | node-wide cap including both processes during a swap (see "Shared state"). Unset leaves each product's default in effect |
 | `ROLL_STREAM_ACK_LINGER_MS` | `50` | how long a stream's owner gathers appends before writing its write-ahead log object: `acks=all` latency against S3 PUTs (at most one per busy stream per round) |
-| `ROLL_PRODUCTS` | `redis,streams,tasks,storage,nosql,queues,code,search` | the products the node runs (see "Products"); Postgres is off until its engine runs in process |
+| `ROLL_PRODUCTS` | `postgres,redis,streams,tasks,storage,nosql,queues,code,search` | the products the node runs (see "Products") |
 | `ROLL_S3_BUCKET`, `AWS_REGION` | `roll-cloud-data-<account>`, `us-east-1` | all product data, under per-product prefixes |
 | `ROLL_SECRET_KEY` | from Secrets Manager | seals owners' keys, the stored certificates, accounts' TOTP seeds and search clusters' stored secrets (watch passwords, connector and Fleet secrets) |
 | `ROLL_ADMIN_TOKEN` | from Secrets Manager | the operator token every control-plane API accepts |
@@ -692,8 +692,9 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_ACCOUNTS_GOOGLE_CLIENT_ID`, `_SECRET` | `GoogleOAuthClientId`, the secret from Secrets Manager | sign-in with Google (OpenID Connect); off unless both are set |
 | `ROLL_DASHBOARD_ORIGIN` | `https://roll.sh` | the only origin CORS allows |
 | `ROLL_EDGE` | `1` | public listeners with TLS, SNI routing and PROXY protocol |
-| `ROLL_PG_ENGINE` | unset | roll's own engine for Postgres' computes: a built `roll-engine`'s path, or `s3://<data bucket>` for the build this rolld names ("Postgres on the fleet"). Unset: PostgreSQL in Docker, on a node of its own only |
-| `ROLL_PG_TRIAL` | unset | Postgres answers anyone but roll's admins as a product that's off |
+| `ROLL_PG_ENGINE` | `s3://<DataBucket>` | roll's own engine for Postgres' computes: a built `roll-engine`'s path, or `s3://<data bucket>` for the build this rolld names ("Postgres on the fleet"). Unset: PostgreSQL in Docker, on a node of its own only |
+| `ROLL_PG_TRIAL` | `1` | Postgres answers anyone but roll's admins as a product that's off |
+| `ROLL_MEM_PER_CU` | `256` | a Postgres compute's memory per CU, in MB: one that takes more than its largest size allows is ended |
 | `ROLL_POSTGRES_TENANT_SUPERUSER` | unset (off behind the edge) | whether tenants may hold a Postgres project's superuser; off here: SQL runs as the branch's own role and the proxy refuses the superuser's logins (docs/permissions.md, "Postgres SQL") |
 | `ROLL_PG_COMPUTE_NETWORKS` | `10.251.0.0/16` | the range Postgres projects' networks take a /26 each from; one the nodes don't route ("Postgres computes' networks") |
 | `ROLL_PREVIEWS_NETWORKS` | `10.253.0.0/16` | the range each preview's own network (a project that limits egress) takes a /26 from; one the nodes don't route, clear of Postgres' and apps' (docs/previews.md, "Egress") |
@@ -942,7 +943,7 @@ against it, then removes everything it created (all named `roll-cloud-e2e-*`).
 
 ### Open items
 
-- **Postgres on the fleet** is built and off in the stack (`ROLL_PRODUCTS`): roll's engine isn't
+- **Postgres on the fleet** is on for roll's admins alone (`ROLL_PG_TRIAL`): roll's engine isn't
   ready for customers yet (`crates/pg-engine/README.md`). "Postgres on the fleet" lists what's
   missing around it.
 - **Isolated work** hasn't run against AWS, and a Fargate sandbox's home doesn't survive a sleep
