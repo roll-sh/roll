@@ -161,7 +161,7 @@ async fn show<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>) -> Re
     let c = p.control();
     let d = c.catalog.find(&id)?.ok_or_else(|| crate::catalog::no_such(&id))?;
     let from = c.restorable_from_ms(&d).await.inspect_err(|e| tracing::warn!(id, error = %e, "reading how far back a database goes failed")).ok();
-    let v = with(view(&*p, &d), json!({ "restorable_from_ms": from, "branches": c.catalog.branches(&id)? }));
+    let v = with(view(&*p, &d), json!({ "restorable_from_ms": from, "branches": c.catalog.branches(&id)?, "shorter": c.shorter_soon(&d)? }));
     Ok(Json(with(v, p.detail(&d)?)))
 }
 
