@@ -148,7 +148,8 @@ impl Secrets {
     }
 
     /// Add devices to a CA's inventory, or replace the label and end of those on it (admin,
-    /// audited).
+    /// audited). A device on it gets certificates until its end, so one that's new or gets longer
+    /// asks a session for a recent proof; a label and an earlier end don't.
     pub fn add_acme_devices(&self, project: &str, ca: &str, add: AddDevices, caller: &Caller) -> Result<DevicesAdded> {
         let ca_name = self.devices_ca(project, ca, caller)?;
         if add.devices.is_empty() || add.devices.len() > DEVICES_PER_CALL {
@@ -174,6 +175,14 @@ impl Secrets {
         let out = self.db.write(|c| {
             let count = |c: &code_sql::Conn<'_>| c.query_row("SELECT COUNT(*) FROM acme_devices WHERE ca_id = ?", [ca], |r| r.get::<_, i64>(0));
             let before = count(c)?;
+            if let Err(refused) = caller.need_fresh_at("letting a device get certificates", "in this project") {
+                for (id, (_, end)) in &rows {
+                    let was: Option<Option<i64>> = c.query_row("SELECT expires_at FROM acme_devices WHERE ca_id = ? AND identifier = ?", params![ca, id], |r| r.get(0)).optional()?;
+                    if was.is_none_or(|was| was.is_some_and(|was| end.is_none_or(|end| end > was))) {
+                        return Err(refused);
+                    }
+                }
+            }
             let mut serials = vec![];
             for (id, (label, expires_at)) in &rows {
                 c.execute(

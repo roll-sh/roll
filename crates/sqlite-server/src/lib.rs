@@ -85,11 +85,18 @@ pub struct Refused {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    /// Another node has the database: here it stays refused, so a WebSocket is closed, for its client to connect there.
+    pub elsewhere: bool,
 }
 
 impl Refused {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Refused { status, code, message: message.into() }
+        Refused { status, code, message: message.into(), elsewhere: false }
+    }
+
+    /// Nothing ran: another node has the database.
+    pub fn elsewhere() -> Self {
+        Refused { elsewhere: true, ..Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "the database is on another node now: connect again") }
     }
 
     pub fn unauthorized() -> Self {

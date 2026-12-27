@@ -11,7 +11,7 @@
 //! the window's end), `closed_at` (the closing digest is signed: no recovery), `purged_at` (its
 //! rows are gone; only the key and registries wait).
 
-use crate::access::{Action, Caller, Everything, Scope};
+use crate::access::{Action, Caller, Everything, Scope, Takes};
 use crate::chain::{self, Digest};
 use crate::{Error, Result, Secrets, audit, names};
 use code_sql::{OptionalExtension, params};
@@ -202,7 +202,8 @@ impl Secrets {
     }
 
     /// Answer the workspace's deletes (rolld and the tests call it once): refuse one that would
-    /// destroy secrets unless a secrets admin confirms, then keep them for the window. The hooks
+    /// destroy secrets unless a secrets admin confirms, then keep them for the window. And its
+    /// moves: a resource's new home ends the logins its former one made (moves.rs). The hooks
     /// hold the store weakly: the workspace outlives nothing it was handed.
     pub fn watch_workspace(self: &std::sync::Arc<Self>) {
         let weak = std::sync::Arc::downgrade(self);
@@ -221,6 +222,13 @@ impl Secrets {
                 tracing::error!(project = %d.project.id, "keeping a deleted project's secrets for recovery failed: {e}");
             }
         }));
+        let weak = std::sync::Arc::downgrade(self);
+        self.workspace.on_homed(Box::new(move |kind, r#ref, _, _| {
+            let Some(s) = weak.upgrade() else { return };
+            if let Err(e) = s.end_moved(Some((kind.as_str(), r#ref))) {
+                tracing::error!(kind = kind.as_str(), "ending the logins a resource's former project made failed (the sweeper tries again): {e}");
+            }
+        }));
     }
 
     /// Whether the workspace may delete `project` (named `name`) for this request: yes when it
@@ -237,6 +245,7 @@ impl Secrets {
         if !caller.allows(Action::Admin, &Scope::project(project)) {
             return Err(Error::Forbidden(format!("{name} holds secrets: only an admin of its secrets may delete it")));
         }
+        caller.kept(Action::Delete, &Scope::project(project))?;
         let what = held.describe();
         let confirm = axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(&request.uri).ok().and_then(|q| q.0.get("confirm").cloned());
         if confirm.as_deref() != Some(name) && confirm.as_deref() != Some(project) {
@@ -391,6 +400,7 @@ impl Secrets {
         if !self.may_recover(project, caller)? {
             return Err(unknown());
         }
+        caller.kept(Action::Admin, &Scope::project(project).takes(Takes::All))?;
         match state {
             Some((Some(_), None)) => {}
             Some((Some(_), Some(_))) => return Err(Error::Gone(format!("{project}'s recovery window ended: its secrets were purged"))),
@@ -469,7 +479,16 @@ impl Secrets {
             for project in due {
                 // Its workspace project is back (a recovery that stopped between its two steps):
                 // that recovery is finished, not the project closed.
-                if self.workspace.get(roll_workspace::Scope::All, &project).is_ok() {
+                let back = match self.workspace.get(roll_workspace::Scope::All, &project) {
+                    Ok(_) => true,
+                    Err(roll_workspace::Error::NotFound(_)) => false,
+                    // Not known isn't gone, and a close is for good: the next sweep asks again.
+                    Err(e) => {
+                        tracing::warn!(%project, "not closing a deleted project whose window ended, since the workspace can't say whether it's back: {e}");
+                        continue;
+                    }
+                };
+                if back {
                     let roll = Caller::consumer("roll:sweeper");
                     self.db.write(|c| {
                         if c.execute("UPDATE projects SET forgotten_at = NULL, purge_at = NULL, forgotten_by = NULL WHERE project_id = ? AND forgotten_at IS NOT NULL AND closed_at IS NULL", [&project])? == 1 {

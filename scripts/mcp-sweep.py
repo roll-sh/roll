@@ -74,6 +74,12 @@ def rpc(method, params, token=None):
     return out
 
 
+def timed_out(e):
+    """Whether a call failed only for taking longer than `rpc` waits, as on a busy machine. Anything
+    else (a cut or refused connection, an HTTP error, an answer that isn't JSON) is a failure."""
+    return isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
+
+
 listed = rpc("tools/list", {})["result"]
 tools = listed["tools"]
 # What a client takes in before it does anything (docs/mcp.md, "Toolsets"): the tools and their size.
@@ -662,7 +668,7 @@ def journey_ship_from_github():
         try:
             return rpc("tools/call", {"name": name, "arguments": args}).get("result", {})
         except Exception as e:
-            jslow.append(f"journey ship_from_github: {name}: {e}")
+            (jslow if timed_out(e) else jfails).append(f"journey ship_from_github: {name}: {e}")
             return None
     def done():
         for f in jslow:
@@ -772,7 +778,9 @@ if "--writes" in sys.argv:
         try:
             res = rpc("tools/call", {"name": t["name"], "arguments": args})
         except Exception as e:
-            wslow.append(f"{t['name']}: {e}")
+            (wslow if timed_out(e) else wfails).append(f"{t['name']}: {e}")
+            if isinstance(getattr(e, "reason", None), ConnectionRefusedError):
+                break  # rolld is gone: every call after it would say the same
             continue
         wran += 1
         bad = judge(t["name"], res)

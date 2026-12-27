@@ -352,7 +352,7 @@ impl Session {
                     let _ = tx.send(ok);
                 });
                 match queue {
-                    Some(q) => l.vh.publish_to_queue(q, Arc::new(msg), Some(ticket)).await?,
+                    Some(q) => l.vh.publish_to_queue(q, Arc::new(msg.as_sent()), Some(ticket)).await?,
                     None => {
                         let exchange = msg.exchange.clone();
                         let out = l.vh.publish(&exchange, msg, Some(ticket)).await?;

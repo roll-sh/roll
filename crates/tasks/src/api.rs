@@ -189,8 +189,8 @@ async fn publish(State(t): S, Json(req): Json<PublishRequest>) -> Result<(Status
 }
 
 async fn batch(State(t): S, Json(reqs): Json<Vec<PublishRequest>>) -> Result<(StatusCode, Json<Value>), TaskError> {
-    if reqs.len() > 1000 {
-        return Err(TaskError::Invalid("at most 1000 messages per batch".into()));
+    if reqs.len() > roll_auth::tasks::MAX_BATCH {
+        return Err(TaskError::Invalid(format!("at most {} messages per batch", roll_auth::tasks::MAX_BATCH)));
     }
     let mut results = Vec::with_capacity(reqs.len());
     for r in reqs {
@@ -227,17 +227,17 @@ async fn publish_raw(
 ) -> Result<(StatusCode, Json<Value>), TaskError> {
     let mut req = PublishRequest::default();
     let dest = destination.trim_start_matches('/');
-    if dest.starts_with("http://") || dest.starts_with("https://") || dest.starts_with("http:/") || dest.starts_with("https:/") {
+    if let Some(topic) = roll_auth::tasks::topic_in_path(&destination) {
+        req.topic = Some(topic.to_string());
+    } else if !dest.is_empty() {
         // Some proxies squash `//`; put it back, and keep the destination's query string.
         let fixed = if dest.contains("://") { dest.to_string() } else { dest.replacen(":/", "://", 1) };
         req.url = Some(match uri.query() {
             Some(q) => format!("{fixed}?{q}"),
             None => fixed,
         });
-    } else if !dest.is_empty() {
-        req.topic = Some(dest.to_string());
     }
-    req.queue = header_str(&headers, "roll-queue").map(String::from);
+    req.queue = roll_auth::tasks::queue_in_headers(&headers).map(String::from);
     req.method = header_str(&headers, "roll-method").map(String::from);
     req.delay = header_str(&headers, "roll-delay").map(|s| crate::schedule::parse_duration_ms(s).map(Dur)).transpose().map_err(TaskError::Invalid)?;
     req.not_before = header_str(&headers, "roll-not-before").map(|s| crate::engine::parse_time(s).map(Time)).transpose().map_err(TaskError::Invalid)?;

@@ -1,6 +1,7 @@
 //! One request: addressing, auth, routing and the common response headers.
 
 use crate::auth::{self, Auth};
+use crate::cluster::Asked;
 use crate::response::{self, Reply};
 use crate::{Server, bucket, cors, object, post};
 use axum::body::Body;
@@ -21,6 +22,8 @@ pub(crate) struct Ctx {
     pub raw_query: String,
     pub query: Vec<(String, String)>,
     pub headers: HeaderMap,
+    /// A form upload's fields (POST Object), once its signature and policy are checked.
+    pub form: Option<Vec<(String, String)>>,
     pub bucket: Option<String>,
     pub key: Option<String>,
     /// The bucket came from the `Host` header (virtual-host style).
@@ -57,6 +60,21 @@ impl Ctx {
 
     pub fn h(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// What the request asks for as the `x-amz-*` header `name`: a form upload says it in its
+    /// fields (`acl` for `x-amz-acl`), and its headers don't count.
+    pub fn asked(&self, name: &str) -> Option<&str> {
+        let Some(form) = &self.form else { return self.h(name) };
+        let field = match name {
+            "x-amz-acl" => "acl",
+            // What `post::upload` applies (a storage class as little as a PUT does). It ignores every
+            // other field (a copy source, a grant, a checksum), so a policy mustn't believe one.
+            "x-amz-website-redirect-location" | "x-amz-storage-class" => name,
+            n if ["x-amz-server-side-encryption", "x-amz-object-lock-", "x-amz-meta-"].iter().any(|p| n.starts_with(p)) => n,
+            _ => return None,
+        };
+        crate::post::field(form, field).map(str::trim)
     }
 
     /// Every header as text (lossy), for signing and metadata.
@@ -152,8 +170,11 @@ pub(crate) async fn dispatch(server: Arc<Server>, peer: Option<IpAddr>, req: Req
     let (mut parts, body) = req.into_parts();
     let raw_path = parts.uri.path().to_string();
     let mut raw_query = parts.uri.query().unwrap_or_default().to_string();
+    let asked = parts.extensions.remove::<Asked>().is_some();
     // The CDN's usage reports.
     let body = match crate::cdn::intercept(&server, &parts.method, &raw_path, &parts.headers, body).await {
+        // Another method is refused before its secret is looked at.
+        Ok(r) if asked => return Asked::answer(parts.method == Method::POST && r.status() != StatusCode::FORBIDDEN),
         Ok(r) => return r,
         Err(body) => body,
     };
@@ -177,6 +198,7 @@ pub(crate) async fn dispatch(server: Arc<Server>, peer: Option<IpAddr>, req: Req
         raw_path,
         raw_query,
         headers: parts.headers,
+        form: None,
         bucket: None,
         key: None,
         vhost: false,
@@ -194,6 +216,10 @@ pub(crate) async fn dispatch(server: Arc<Server>, peer: Option<IpAddr>, req: Req
             ctx.bucket = b;
             ctx.key = k;
             ctx.vhost = vhost;
+            if asked {
+                // Signed, and the signature holds. A form's and an STS call's needs the body.
+                return Asked::answer(crate::accesspoint::resolve(&mut ctx).is_ok() && matches!(auth::authenticate(&ctx), Ok(Some(_))));
+            }
             // Who's asking, for the events the request's changes record.
             let origin = s3_store::Origin { source_ip: peer.map(|p| p.to_string()), request_id: Some(request_id.clone()), ..Default::default() };
             match crate::accesspoint::resolve(&mut ctx) {
@@ -201,6 +227,7 @@ pub(crate) async fn dispatch(server: Arc<Server>, peer: Option<IpAddr>, req: Req
                 Err(e) => Err(e),
             }
         }
+        Err(_) if asked => return Asked::answer(false),
         Err(e) => Err(e),
     };
     // A change may have queued events or replication (durable by now): dispatch them now

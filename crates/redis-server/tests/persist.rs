@@ -4,7 +4,9 @@ use bytes::Bytes;
 use redis_engine::{Client, Config, Reply};
 use redis_server::Database;
 use redis_server::persist::{self, Objects, Shipper, ShipperConfig, Until};
+use std::future::Future;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 fn objects(name: &str) -> Objects {
@@ -19,6 +21,549 @@ fn cfg() -> ShipperConfig {
 fn run(db: &Database, c: &mut Client, line: &str) -> Reply {
     let args: Vec<Bytes> = line.split(' ').map(|s| Bytes::copy_from_slice(s.as_bytes())).collect();
     db.engine(0).call(c, &args).unwrap_reply()
+}
+
+/// Polls `f` until it has waited more than `n` times, then drops it, as the request of a client
+/// that hung up is. True: it ended before that.
+async fn cut_off<F: Future>(f: F, n: usize) -> bool {
+    let mut f = std::pin::pin!(f);
+    let mut left = n;
+    std::future::poll_fn(|cx| match f.as_mut().poll(cx) {
+        Poll::Ready(_) => Poll::Ready(true),
+        Poll::Pending if left == 0 => Poll::Ready(false),
+        Poll::Pending => {
+            left -= 1;
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Polls `f` until it has waited `n` times. True: it ended before that.
+async fn waits<F: Future>(mut f: std::pin::Pin<&mut F>, n: usize) -> bool {
+    let mut left = n;
+    std::future::poll_fn(|cx| match f.as_mut().poll(cx) {
+        Poll::Ready(_) => Poll::Ready(true),
+        Poll::Pending if left == 0 => Poll::Ready(false),
+        Poll::Pending => {
+            left -= 1;
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// What storage holds of `id`: the keys it lacks, or why it can't be loaded.
+async fn lacks(o: &Objects, id: &str, keys: &[&str]) -> Option<String> {
+    let back = Database::new(id, Config::default(), 1);
+    if let Err(e) = persist::restore_at(o, id, &back, Until::LATEST, None).await {
+        return Some(format!("{id} can't be loaded: {e}"));
+    }
+    let mut c = Client::new(1);
+    let gone: Vec<_> = keys.iter().filter(|k| run(&back, &mut c, &format!("EXISTS {k}")) != Reply::Int(1)).collect();
+    (!gone.is_empty()).then(|| format!("{id} lost {gone:?}"))
+}
+
+/// One flush carries the writes of every database on the node, and requests call it (a branch, an
+/// unload). A client that hangs up during one takes nothing with it, wherever the flush was: here
+/// it writes a segment, finds its log fenced, names a new log in every manifest and writes again.
+#[tokio::test]
+async fn a_flush_cut_off_anywhere_loses_nothing() {
+    let ids = ["a", "b", "c", "d", "e"];
+    let mut lost = Vec::new();
+    for n in 0.. {
+        let o = objects("cut-flush");
+        let shipper = Shipper::start("n1", o.clone(), cfg()).await.unwrap();
+        let dbs = ids.map(|id| Database::new(id, Config::default(), 1));
+        let mut c = Client::new(1);
+        for db in &dbs {
+            shipper.attach(db, Default::default()).await.unwrap();
+        }
+        persist::fence_log(&o, &shipper.log(), shipper.last_seq()).await.unwrap();
+        // Enough to be compressed on a thread of its own.
+        run(&dbs[0], &mut c, &format!("SET big {}", "x".repeat(100 << 10)));
+        for db in &dbs {
+            run(db, &mut c, "SET before 1");
+        }
+        let ended = cut_off(shipper.flush(), n).await;
+        // What was on its way to storage arrives.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for db in &dbs {
+            run(db, &mut c, "SET after 1");
+        }
+        shipper.flush().await.unwrap();
+        for db in &dbs {
+            let told = shipper.durable(&db.id).map(|d| *d.borrow());
+            if told != Some(db.stream_offset()) {
+                lost.push(format!("cut at wait {n}: {} is no longer stored", db.id));
+            }
+            // Everything a client was told is stored.
+            if let Some(what) = lacks(&o, &db.id, &["before", "after"]).await {
+                lost.push(format!("cut at wait {n}: {what}"));
+            }
+        }
+        if ended {
+            break;
+        }
+    }
+    assert!(lost.is_empty(), "\n{}", lost.join("\n"));
+}
+
+/// A manifest write whose caller went away is still this node's own: the next one doesn't take it
+/// for another node's and drop the database.
+#[tokio::test]
+async fn a_manifest_write_cut_off_anywhere_keeps_the_database() {
+    let mut lost = Vec::new();
+    for n in 0.. {
+        let o = objects("cut-manifest");
+        let shipper = Shipper::start("n1", o.clone(), cfg()).await.unwrap();
+        let db = Database::new("a", Config::default(), 1);
+        shipper.attach(&db, Default::default()).await.unwrap();
+        let mut c = Client::new(1);
+        run(&db, &mut c, "SET before 1");
+        shipper.flush().await.unwrap();
+        let ended = cut_off(shipper.write_manifests(true), n).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        run(&db, &mut c, "SET between 1");
+        shipper.flush().await.unwrap();
+        shipper.write_manifests(true).await.unwrap();
+        run(&db, &mut c, "SET after 1");
+        shipper.flush().await.unwrap();
+        if shipper.durable("a").is_none() {
+            lost.push(format!("cut at wait {n}: taken for another node's"));
+        }
+        if let Some(what) = lacks(&o, "a", &["before", "between", "after"]).await {
+            lost.push(format!("cut at wait {n}: {what}"));
+        }
+        if ended {
+            break;
+        }
+    }
+    assert!(lost.is_empty(), "\n{}", lost.join("\n"));
+}
+
+/// A manifest written while a segment is on its way (a branch, a snapshot) doesn't say it covers
+/// that segment: after a crash the next owner still looks for it.
+#[tokio::test]
+async fn a_manifest_written_during_a_flush_hides_no_segment() {
+    let mut lost = Vec::new();
+    for n in 0..8 {
+        let o = objects("during-flush");
+        let shipper = Shipper::start("n1", o.clone(), cfg()).await.unwrap();
+        let db = Database::new("a", Config::default(), 1);
+        shipper.attach(&db, Default::default()).await.unwrap();
+        let mut c = Client::new(1);
+        run(&db, &mut c, "SET k 1");
+        {
+            let mut flush = std::pin::pin!(shipper.flush());
+            if !cut_off(flush.as_mut(), n).await {
+                shipper.write_manifests(true).await.unwrap();
+                flush.await.unwrap();
+            }
+        }
+        assert_eq!(*shipper.durable("a").unwrap().borrow(), db.stream_offset(), "clients are told it's stored");
+        // The node dies here, before it writes another manifest.
+        if let Some(what) = lacks(&o, "a", &["k"]).await {
+            lost.push(format!("written at wait {n} of the flush: {what}"));
+        }
+    }
+    assert!(lost.is_empty(), "\n{}", lost.join("\n"));
+}
+
+/// A flush that fails or panics halfway (here: in the hook for a database taken over) puts what it
+/// took back, says nothing is stored that isn't, and leaves the next flush free to go.
+#[tokio::test]
+async fn a_flush_that_panics_puts_the_writes_back() {
+    let o = objects("panic-flush");
+    let old = Shipper::start("n1", o.clone(), cfg()).await.unwrap();
+    old.on_fenced(|id| panic!("{id} was taken over"));
+    let (a, b) = (Database::new("a", Config::default(), 1), Database::new("b", Config::default(), 1));
+    for d in [&a, &b] {
+        old.attach(d, Default::default()).await.unwrap();
+    }
+    let new = Shipper::start("n2", o.clone(), cfg()).await.unwrap();
+    let a2 = Database::new("a", Config::default(), 1);
+    let m = persist::restore(&o, &a2, None).await.unwrap();
+    new.attach(&a2, m).await.unwrap();
+
+    let mut c = Client::new(1);
+    run(&a, &mut c, "SET before 1");
+    run(&b, &mut c, "SET before 1");
+    let s = old.clone();
+    let first = tokio::spawn(async move { s.flush().await }).await;
+    assert!(!matches!(first, Ok(Ok(()))));
+    assert_eq!(*old.durable("b").unwrap().borrow(), 0, "nothing is stored yet");
+    run(&b, &mut c, "SET after 1");
+    tokio::time::timeout(Duration::from_secs(5), old.flush()).await.expect("the next flush gets its turn").unwrap();
+    assert_eq!(*old.durable("b").unwrap().borrow(), b.stream_offset());
+    assert_eq!(lacks(&o, "b", &["before", "after"]).await, None);
+}
+
+/// A database asked to unload by a request whose client hangs up (a delete, a restore) is asleep in
+/// the end or serves again, wherever the unload was: nobody waits on it for ever, and nothing
+/// written to it afterwards stays in memory alone.
+#[tokio::test]
+async fn an_unload_cut_off_anywhere_loses_nothing() {
+    use redis_server::node::{DbSpec, Node, NodeConfig, SnapshotPolicy, StaticCatalog};
+    let mut wrong = Vec::new();
+    // With and without the idle check coming round to the database before its next client.
+    for idle_check in [false, true] {
+        for n in 0.. {
+            let o = objects("cut-unload");
+            let codec: Arc<dyn persist::SnapshotCodec> = Arc::new(StringCodec);
+            let node = async |name: &str| {
+                let shipper = Shipper::start(name, o.clone(), ShipperConfig { codec: Some(codec.clone()), ..cfg() }).await.unwrap();
+                let snapshots = SnapshotPolicy { unload_segments: 0, ..Default::default() };
+                Node::new(Arc::new(StaticCatalog::default()), Some(shipper), NodeConfig { idle_timeout: None, snapshots, ..Default::default() })
+            };
+            let first = node("n1").await;
+            let spec = DbSpec::new("a", "pw");
+            let mut c = Client::new(1);
+            let db = first.open(&spec).await.unwrap();
+            run(&db, &mut c, "SET stored 1");
+            first.shipper.as_ref().unwrap().flush().await.unwrap();
+            run(&db, &mut c, "SET buffered 1");
+            drop(db);
+            let ended = cut_off(first.unload("a"), n).await;
+            // What was on its way to storage arrives.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if idle_check {
+                let _ = first.unload("a").await;
+            }
+            match tokio::time::timeout(Duration::from_secs(2), first.open(&spec)).await {
+                Ok(db) => {
+                    run(&db.unwrap(), &mut c, "SET after 1");
+                    if let Err(e) = first.unload("a").await {
+                        wrong.push(format!("cut at wait {n}: it can't unload any more: {e}"));
+                    }
+                    let db = node("n2").await.open(&spec).await.unwrap();
+                    for k in ["stored", "buffered", "after"] {
+                        if run(&db, &mut c, &format!("EXISTS {k}")) != Reply::Int(1) {
+                            wrong.push(format!("cut at wait {n}: `{k}` is lost"));
+                        }
+                    }
+                }
+                Err(_) => wrong.push(format!("cut at wait {n}: the next client waits for ever")),
+            }
+            if ended {
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A restore or a branch whose client hangs up, wherever it was: the database is what it was or what
+/// it was put back to, a branch that's there is whole, and the server's other database keeps all.
+#[tokio::test]
+async fn a_restore_or_branch_cut_off_anywhere_loses_nothing() {
+    use redis_server::node::{DbSpec, Node, NodeConfig, StaticCatalog};
+    let mut wrong = Vec::new();
+    for restore in [true, false] {
+        let what = if restore { "restore" } else { "branch" };
+        for n in 0.. {
+            let o = objects("cut-restore");
+            let shipper = Shipper::start("n1", o.clone(), cfg()).await.unwrap();
+            let node = Node::new(Arc::new(StaticCatalog::default()), Some(shipper.clone()), NodeConfig { idle_timeout: None, ..Default::default() });
+            let spec = DbSpec::new("a", "pw");
+            let mut c = Client::new(1);
+            let (a, b) = (node.open(&spec).await.unwrap(), node.open(&DbSpec::new("b", "pw")).await.unwrap());
+            run(&a, &mut c, "SET k old");
+            let before = moment().await;
+            run(&a, &mut c, "SET k new");
+            run(&b, &mut c, "SET buffered 1");
+            drop(a);
+            let ended = if restore {
+                cut_off(node.restore_in_place("a", Until::time(before), None, WEEK_MS), n).await
+            } else {
+                cut_off(node.branch("a", "child", Until::LATEST), n).await
+            };
+            // What was on its way to storage arrives.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            run(&b, &mut c, "SET after 1");
+            shipper.flush().await.unwrap();
+            wrong.extend(lacks(&o, "b", &["buffered", "after"]).await.map(|w| format!("{what} cut at wait {n}: {w}")));
+            if !restore && (ended || persist::read_manifest(&o, "child").await.unwrap().is_some()) {
+                wrong.extend(lacks(&o, "child", &["k"]).await.map(|w| format!("{what} cut at wait {n}: {w}")));
+            }
+            match tokio::time::timeout(Duration::from_secs(2), node.open(&spec)).await {
+                Ok(db) => {
+                    let db = db.unwrap();
+                    let k = run(&db, &mut c, "GET k");
+                    let (old, new) = (k == Reply::bulk(b"old"), k == Reply::bulk(b"new"));
+                    if !(if ended { old == restore && new != restore } else { new || (restore && old) }) {
+                        wrong.push(format!("{what} cut at wait {n}: k is {k:?}"));
+                    }
+                    run(&db, &mut c, "SET more 1");
+                    drop(db);
+                    if let Err(e) = node.unload("a").await {
+                        wrong.push(format!("{what} cut at wait {n}: it can't unload any more: {e}"));
+                    }
+                    wrong.extend(lacks(&o, "a", &["k", "more"]).await.map(|w| format!("{what} cut at wait {n}: {w}")));
+                }
+                Err(_) => wrong.push(format!("{what} cut at wait {n}: the next client waits for ever")),
+            }
+            if ended {
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A client that comes while the database is on its way out waits for that to end, without
+/// spinning; one that finds it closed with nothing at work on it is told so.
+#[tokio::test]
+async fn a_client_waiting_on_a_closed_database_uses_no_cpu() {
+    use redis_server::directory::{AuthRequest, Directory};
+    use redis_server::node::{DbSpec, Node, NodeConfig, StaticCatalog};
+    let shipper = Shipper::start("n1", objects("closed"), cfg()).await.unwrap();
+    let catalog = Arc::new(StaticCatalog::default());
+    let spec = DbSpec::new("a", "pw");
+    catalog.insert(spec.clone());
+    let node = Node::new(catalog, Some(shipper), NodeConfig { idle_timeout: None, ..Default::default() });
+    // A request is still running, so the unload is halfway when its caller goes.
+    let running = node.authenticate(AuthRequest { user: None, password: b"a_pw", sni: None, client: None, command: b"auth" }).await.unwrap();
+    assert!(!cut_off(node.evict("a"), 0).await);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut polls = 0;
+    {
+        let mut open = std::pin::pin!(node.open(&spec));
+        let counted = std::future::poll_fn(|cx| {
+            polls += 1;
+            open.as_mut().poll(cx).map(drop)
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(300), counted).await.is_err(), "it's still on its way out");
+    }
+    assert!(polls < 50, "looked {polls} times in 300 ms");
+    drop(running);
+    let db = tokio::time::timeout(Duration::from_secs(5), node.open(&spec)).await.expect("in once the unload ended").unwrap();
+    db.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(tokio::time::timeout(Duration::from_secs(5), node.open(&spec)).await.expect("an answer").is_err());
+}
+
+/// Storage kept a manifest of this node's but its answer was lost (a timeout, a broken connection),
+/// so the node doesn't know the version. That's no other node's: the database stays, with what
+/// isn't stored yet.
+#[tokio::test]
+async fn a_manifest_whose_answer_was_lost_is_still_this_nodes() {
+    for new_log_since in [false, true] {
+        let o = objects("lost-answer");
+        let shipper = Shipper::start("n1", o.clone(), cfg()).await.unwrap();
+        let db = Database::new("a", Config::default(), 1);
+        shipper.attach(&db, Default::default()).await.unwrap();
+        let mut c = Client::new(1);
+        run(&db, &mut c, "SET before 1");
+        shipper.flush().await.unwrap();
+        // What the node would write now.
+        let stored = persist::read_manifest(&o, "a").await.unwrap().unwrap();
+        let next = persist::Manifest { node: stored.node.clone(), after_seq: shipper.last_seq(), version: stored.version, ..shipper.manifest("a").unwrap() };
+        assert!(persist::replace_manifest(&o, "a", &next).await.unwrap());
+        if new_log_since {
+            persist::fence_log(&o, &shipper.log(), shipper.last_seq()).await.unwrap();
+        }
+        run(&db, &mut c, "SET buffered 1");
+        shipper.flush().await.unwrap();
+        shipper.write_manifests(true).await.unwrap();
+        run(&db, &mut c, "SET after 1");
+        shipper.flush().await.unwrap();
+        assert!(shipper.durable("a").is_some(), "taken for another node's (new log since: {new_log_since})");
+        assert_eq!(lacks(&o, "a", &["before", "buffered", "after"]).await, None);
+    }
+}
+
+/// A database another node had meanwhile comes back: what this node still held of its first stay
+/// (and what that stay's last connection writes) doesn't mix with the new one.
+#[tokio::test]
+async fn a_database_that_comes_back_brings_nothing_of_its_first_stay() {
+    let o = objects("comes-back");
+    let (n1, n2) = (Shipper::start("n1", o.clone(), cfg()).await.unwrap(), Shipper::start("n2", o.clone(), cfg()).await.unwrap());
+    let mut c = Client::new(1);
+    let load = async |s: &Arc<Shipper>| {
+        let db = Database::new("a", Config::default(), 1);
+        let m = persist::restore(&o, &db, None).await.unwrap();
+        s.attach(&db, m).await.unwrap();
+        db
+    };
+    let first = load(&n1).await;
+    run(&first, &mut c, "SET unstored 1");
+    let elsewhere = load(&n2).await;
+    run(&elsewhere, &mut c, "SET meanwhile 1");
+    n2.detach(&elsewhere).await.unwrap();
+    n1.write_manifests(true).await.unwrap();
+    assert!(n1.durable("a").is_none(), "another node had it");
+    let back = load(&n1).await;
+    run(&first, &mut c, "SET late 1");
+    run(&back, &mut c, "SET after 1");
+    n1.flush().await.unwrap();
+    assert_eq!(lacks(&o, "a", &["meanwhile", "after"]).await, None);
+    n1.detach(&back).await.unwrap();
+    let db = Database::new("a", Config::default(), 1);
+    persist::restore(&o, &db, None).await.unwrap();
+    assert_eq!(run(&db, &mut c, "EXISTS unstored late"), Reply::Int(0));
+}
+
+/// Two nodes that load a database at the same moment read the same manifest. One gets it, whichever
+/// comes first; if the answer to its claim is lost neither does. The other never takes the
+/// stored manifest for its own.
+#[tokio::test]
+async fn of_two_nodes_that_load_at_once_only_one_gets_the_database() {
+    for (first, answer_lost) in [(0, false), (1, false), (0, true), (1, true)] {
+        let o = objects("load-at-once");
+        let nodes = [Shipper::start("n1", o.clone(), cfg()).await.unwrap(), Shipper::start("n2", o.clone(), cfg()).await.unwrap()];
+        let mut c = Client::new(1);
+        let db = Database::new("a", Config::default(), 1);
+        nodes[0].attach(&db, Default::default()).await.unwrap();
+        run(&db, &mut c, "SET before 1");
+        nodes[0].detach(&db).await.unwrap();
+
+        let load = async || {
+            let db = Database::new("a", Config::default(), 1);
+            let m = persist::restore(&o, &db, None).await.unwrap();
+            (db, m)
+        };
+        let (winner, loser) = (&nodes[first], &nodes[1 - first]);
+        let ((won, m), (lost, same)) = (load().await, load().await);
+        assert_eq!(m.version, same.version);
+        if answer_lost {
+            // What its attach stores.
+            let claim = persist::Manifest { node: Some(winner.log()), after_seq: winner.last_seq(), ..m };
+            assert!(persist::replace_manifest(&o, "a", &claim).await.unwrap());
+        } else {
+            winner.attach(&won, m).await.unwrap();
+        }
+        assert!(loser.attach(&lost, same).await.is_err());
+        run(&lost, &mut c, "SET losers 1");
+        loser.flush().await.unwrap();
+        loser.write_manifests(true).await.unwrap();
+        assert!(loser.durable("a").is_none());
+        let mut keys = vec!["before"];
+        if !answer_lost {
+            run(&won, &mut c, "SET after 1");
+            winner.flush().await.unwrap();
+            winner.write_manifests(true).await.unwrap();
+            assert!(winner.durable("a").is_some());
+            keys.push("after");
+        }
+        // The other one asks again: now it's the owner, and the first sees that.
+        let (db, m) = load().await;
+        loser.attach(&db, m).await.unwrap();
+        winner.write_manifests(true).await.unwrap();
+        assert!(winner.durable("a").is_none());
+        assert_eq!(lacks(&o, "a", &keys).await, None, "first {first}, answer lost: {answer_lost}");
+        assert_eq!(run(&db, &mut c, "EXISTS losers"), Reply::Int(0));
+    }
+}
+
+/// The expiry pass writes while the database goes to sleep, after its last writes were stored. The
+/// next client wakes it before the next flush: what that pass left doesn't get between the
+/// client's writes.
+#[tokio::test]
+async fn a_wake_right_after_an_unload_keeps_its_writes() {
+    let mut wrong = Vec::new();
+    for n in 0.. {
+        let o = objects("wake-after-unload");
+        let shipper = Shipper::start("n1", o.clone(), cfg()).await.unwrap();
+        let mut c = Client::new(1);
+        let first = Database::new("a", Config::default(), 1);
+        shipper.attach(&first, Default::default()).await.unwrap();
+        run(&first, &mut c, "SET before 1");
+        let ended = {
+            let mut unload = std::pin::pin!(shipper.detach(&first));
+            let ended = waits(unload.as_mut(), n).await;
+            if !ended {
+                run(&first, &mut c, "SET late 1");
+                unload.await.unwrap();
+            }
+            ended
+        };
+        let back = Database::new("a", Config::default(), 1);
+        let m = persist::restore(&o, &back, None).await.unwrap();
+        shipper.attach(&back, m).await.unwrap();
+        run(&back, &mut c, "SET a-longer-key-than-the-late-one 1");
+        shipper.flush().await.unwrap();
+        shipper.detach(&back).await.unwrap();
+        if let Some(e) = lacks(&o, "a", &["before", "a-longer-key-than-the-late-one"]).await {
+            wrong.push(format!("written at wait {n} of the unload: {e}"));
+        }
+        if ended {
+            break;
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A snapshot that's slow to store is one of the database it was taken of: not of the one an
+/// earlier time was restored into meanwhile.
+#[tokio::test]
+async fn a_slow_snapshot_isnt_recorded_in_a_restored_database() {
+    use redis_server::node::{DbSpec, Node, NodeConfig, SnapshotPolicy, StaticCatalog};
+    let mut wrong = Vec::new();
+    for n in 0.. {
+        let o = objects("slow-snapshot");
+        let codec: Arc<dyn persist::SnapshotCodec> = Arc::new(StringCodec);
+        let shipper = Shipper::start("n1", o.clone(), ShipperConfig { codec: Some(codec.clone()), ..cfg() }).await.unwrap();
+        let snapshots = SnapshotPolicy { unload_segments: usize::MAX, ..Default::default() };
+        let node = Node::new(Arc::new(StaticCatalog::default()), Some(shipper.clone()), NodeConfig { idle_timeout: None, snapshots, ..Default::default() });
+        let spec = DbSpec::new("a", "pw");
+        let mut c = Client::new(1);
+        let db = node.open(&spec).await.unwrap();
+        run(&db, &mut c, "SET kept 1");
+        // The first one is where the history begins.
+        shipper.snapshot(&db, i64::MAX / 2).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let at = redis_engine::util::now_ms();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        run(&db, &mut c, "SET undone 1");
+        shipper.flush().await.unwrap();
+        let mut snapshot = Box::pin(shipper.snapshot(&db, i64::MAX / 2));
+        let ended = waits(snapshot.as_mut(), n).await;
+        node.restore_in_place("a", Until::time(at), None, WEEK_MS).await.unwrap();
+        let back = node.open(&spec).await.unwrap();
+        if ended {
+            drop(snapshot);
+        } else {
+            let _ = snapshot.await;
+        }
+        run(&back, &mut c, "SET after 1");
+        drop((db, back));
+        node.unload("a").await.unwrap();
+        let back = Database::new("a", Config::default(), 1);
+        match persist::restore(&o, &back, Some(&*codec)).await {
+            Err(e) => wrong.push(format!("restored at wait {n} of the snapshot: it can't be loaded: {e}")),
+            Ok(_) => {
+                let has = run(&back, &mut c, "MGET kept undone after");
+                if has != Reply::Array(vec![Reply::bulk(b"1"), Reply::Nil, Reply::bulk(b"1")]) {
+                    wrong.push(format!("restored at wait {n} of the snapshot: kept, undone, after are {has:?}"));
+                }
+            }
+        }
+        if ended {
+            break;
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A database that serves again after an unload that failed still drops keys whose time is up,
+/// without anybody asking for them.
+#[tokio::test]
+async fn a_database_that_serves_again_still_expires_keys() {
+    use std::sync::atomic::Ordering;
+    let db = Database::new("a", Config::default(), 1);
+    db.start_cron();
+    db.closed.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    db.closed.store(false, Ordering::SeqCst);
+    let mut c = Client::new(1);
+    run(&db, &mut c, "SET k 1 PX 50");
+    for _ in 0..50 {
+        if db.total_keys() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("still there after 5 s");
 }
 
 #[tokio::test]

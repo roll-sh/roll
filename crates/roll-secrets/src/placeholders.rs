@@ -9,7 +9,7 @@
 //! sensitive key only when the binding lets untrusted consumers use it. Every swap checks it all
 //! again: nothing here is cached but the audit's once-a-minute counts ([`Uses`]).
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::consumers::ResourceRef;
 use crate::links::Mode;
 use crate::proxy::{PREFIX, Place, Position, Refusal, Swap};
@@ -415,7 +415,7 @@ impl Secrets {
         // Lasting access where approved reveals are asked: an approval for exactly these hosts.
         let to = hosts.hosts.join(", ");
         let l = crate::reveal_requests::Lasting::new("hosts", key, slug, [path.clone()], Some(vec![key.to_string()]), to);
-        let lasted = caller.need_lasting(&Scope::at(project, slug, &path), "binding a key to hosts its value is sent to as you", l)?;
+        let lasted = caller.need_lasting(&Scope::at(project, slug, &path).key(key), "binding a key to hosts its value is sent to as you", l)?;
         let now = self.db.now_ms()?;
         let held = self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
@@ -860,7 +860,7 @@ impl Secrets {
             let mut out = vec![];
             for (id, project, env, path, consumer) in rows {
                 if let Some((p, who)) = caller
-                    && (project != p || !who.allows(Action::Delete, &Scope::at(&project, &env, &path)))
+                    && (project != p || !who.allows(Action::Delete, &Scope::at(&project, &env, &path).takes(Takes::Nothing)))
                 {
                     continue;
                 }
@@ -904,8 +904,9 @@ impl Secrets {
         let found: Option<(String, String, Option<i64>)> = self.db.read(|c| {
             c.query_row("SELECT e.slug, p.path, p.revoked_at FROM placeholders p JOIN environments e ON e.id = p.env_id WHERE p.project_id = ? AND p.id = ?", [project, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
         })?;
-        let (environment, path, revoked_at) = found.filter(|(e, path, _)| caller.allows(Action::Read, &Scope::at(project, e, path))).ok_or_else(|| Error::NotFound(format!("no placeholder {id}")))?;
-        caller.need(Action::Delete, &Scope::at(project, &environment, &path))?;
+        let (environment, path, revoked_at) = found.filter(|(e, path, _)| caller.allows(Action::Read, &Scope::at(project, e, path).takes(Takes::Nothing))).ok_or_else(|| Error::NotFound(format!("no placeholder {id}")))?;
+        // Ending one deletes nothing that's kept there: no guardrail stops it.
+        caller.need(Action::Delete, &Scope::at(project, &environment, &path).takes(Takes::Nothing))?;
         if revoked_at.is_none() && self.end_placeholders("id = ?", id, Some((project, caller)))? > 0 {
             Ok(())
         } else {

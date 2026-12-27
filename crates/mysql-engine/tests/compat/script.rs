@@ -4,6 +4,8 @@
 //! -- volatile: CREATE_TIME        the next statement's columns whose values differ each time
 //! -- unordered                    the next statement's rows come in no order (SELECTs without
 //! -- ordered                      ORDER BY are unordered by themselves)
+//! -- unasked                      nobody asks SHOW WARNINGS after the next statement: that changes what
+//!                                 FOUND_ROWS(), @@warning_count and the like say then
 //! s2: BEGIN;                      in session s2 (s1 when nothing is said)
 //! s2 waits: UPDATE t SET a = 1;   it has to wait for another session
 //! s2 finishes;                    now it has its answer
@@ -25,6 +27,7 @@ pub struct Statement {
     pub sql: String,
     pub volatile: Vec<String>,
     pub ordered: bool,
+    pub unasked: bool,
     /// Names the statement in records and in pending.txt, also after others were added around it.
     pub id: String,
 }
@@ -36,6 +39,7 @@ pub fn parse(text: &str) -> Vec<Statement> {
         let (session, kind, sql) = session(&sql);
         let mut volatile = Vec::new();
         let mut ordered = is_ordered(&sql);
+        let mut unasked = false;
         for hint in hints {
             if let Some(names) = hint.strip_prefix("volatile:") {
                 volatile.extend(names.split_whitespace().map(str::to_lowercase));
@@ -43,12 +47,14 @@ pub fn parse(text: &str) -> Vec<Statement> {
                 ordered = false;
             } else if hint == "ordered" {
                 ordered = true;
+            } else if hint == "unasked" {
+                unasked = true;
             }
         }
         let key = format!("{session} {kind:?} {sql}");
         let nth = seen.entry(key.clone()).and_modify(|n| *n += 1).or_insert(0);
         let id = format!("{:08x}", fnv(&format!("{key} {nth}")));
-        out.push(Statement { session, kind, sql, volatile, ordered, id });
+        out.push(Statement { session, kind, sql, volatile, ordered, unasked, id });
     }
     out
 }

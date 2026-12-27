@@ -163,6 +163,8 @@ static VARS: &[Var] = &[
     var("lock_wait_timeout", "31536000", Int(1, 31536000), Both),
     var("locked_in_memory", "OFF", Fixed, Global),
     var("log_bin", "OFF", Fixed, ReadOnly),
+    // Functions are taken without DETERMINISTIC, and a dump may say so with SET GLOBAL.
+    var("log_bin_trust_function_creators", "ON", Taken, Global),
     var("long_query_time", "10.000000", Text, Both),
     var("low_priority_updates", "OFF", Bool, Both),
     var("lower_case_file_system", "OFF", Fixed, ReadOnly),

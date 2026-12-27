@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { resolveColor } from "./color";
+import { useDrawing } from "./drawing";
 import type { MarkState } from "./engine";
 import { horizonBands, horizonSvg } from "./geometry";
 import { colors } from "./tokens";
@@ -77,7 +78,7 @@ export function HorizonMark({
     wakeRef.current();
   }, [state]);
 
-  useEffect(() => {
+  useDrawing((guard) => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
@@ -122,7 +123,7 @@ export function HorizonMark({
     let visible = true;
     const k = (size / 100) * dpr;
 
-    const draw = (ms: number) => {
+    const draw = guard((ms: number) => {
       const now = ms / 1000;
       const { state: st, t0 } = stateRef.current;
       const age = now - t0;
@@ -211,12 +212,12 @@ export function HorizonMark({
         return;
       }
       raf = requestAnimationFrame(draw);
-    };
-    const wake = () => {
+    });
+    const wake = guard(() => {
       if (raf || !visible) return;
       ink = resolveColor(getComputedStyle(canvas).color);
       raf = requestAnimationFrame(draw);
-    };
+    });
     wakeRef.current = wake;
 
     const onMove = (e: PointerEvent) => {
@@ -262,7 +263,8 @@ export function HorizonMark({
       document.documentElement.removeEventListener("pointerleave", onLeave);
     };
     // With reduced motion the canvas draws a single frame, so re-run when the state changes.
-  }, [size, reach, accent, interactive, reducedMotion, reducedMotion ? state : null]);
+    // Stopped, the still mark is back.
+  }, [size, reach, accent, interactive, reducedMotion, reducedMotion ? state : null], () => setDrawn(false));
 
   return (
     <canvas

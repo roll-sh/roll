@@ -19,6 +19,12 @@ pub fn roomy<T>(length: usize, f: impl FnOnce() -> T) -> T {
     if length > 4 << 10 { stacker::maybe_grow(3 << 19, 8 << 20, f) } else { deeper(f) }
 }
 
+/// Calls `f`, which goes into the parts of an expression for a row, one after the other: like [`roomy`], for what is
+/// asked so often that it has to be cheap when there is stack enough.
+pub fn ahead<T>(f: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(768 << 10, 4 << 20, f)
+}
+
 /// Trees higher than this get a stack for all their levels at once ([`tall`]): cloning, comparing and
 /// dropping them are the compiler's code, which asks for none.
 const TALL: u32 = 32;

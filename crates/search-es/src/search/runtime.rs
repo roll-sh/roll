@@ -842,7 +842,7 @@ pub fn sort_as_doc_values(vals: &mut [RtValue]) {
 /// Values as the `fields` option prints them.
 pub fn render(f: &RtField, values: &[RtValue], format: Option<&str>) -> EsResult<Vec<Value>> {
     let fmt = match format {
-        Some(p) if f.ty == RtType::Date => Arc::new(crate::time::DateFormatter::new(p).map_err(EsError::illegal_argument)?),
+        Some(p) if f.ty == RtType::Date => Arc::new(crate::time::DateFormatter::of_request(p).map_err(EsError::illegal_argument)?),
         _ => f.format.clone(),
     };
     Ok(values

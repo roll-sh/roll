@@ -4,6 +4,7 @@
 use crate::{DAY_MS, Day, Error, Product, RECOVER_DAYS, Result, Used};
 use code_sql::{Db, OptionalExtension, Row, now_ms, params};
 use serde::Serialize;
+use tenant_log::Kept;
 
 /// A database, as every node knows it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -261,6 +262,13 @@ impl Catalog {
         Ok(self.db.query(&format!("SELECT {COLS} FROM databases WHERE purge_ms <= ?1 ORDER BY purge_ms LIMIT {limit}"), [now_ms()], database)?)
     }
 
+    /// `d` is purged now, if it's deleted still, holds what it held, and its time in the trash ends at `due_ms` at the latest. Nobody
+    /// can undelete it from here on, and it's due until it's forgotten.
+    pub fn condemn(&self, d: &Database, due_ms: i64) -> Result<bool> {
+        let sql = "UPDATE databases SET purge_ms = 0 WHERE id = ?1 AND tenant = ?2 AND deleted_ms IS NOT NULL AND purge_ms <= ?3";
+        Ok(self.db.execute(sql, params![d.id, d.tenant, due_ms])? > 0)
+    }
+
     /// Forget a deleted database: its row and its usage. `also` deletes the product's own rows of
     /// it, in the same transaction.
     pub fn forget(&self, id: &str, also: impl Fn(&code_sql::Conn<'_>) -> code_sql::Result<()>) -> Result<()> {
@@ -309,14 +317,14 @@ impl Catalog {
 
     /// What a collection of garbage found: of each tenant named here, the bytes that others need and it doesn't,
     /// and who pays for them. Tenants of another product are that one's to take.
-    pub fn keep(&self, found: &[(String, Vec<(String, u64)>)]) -> Result<()> {
+    pub fn keep(&self, found: &[Kept]) -> Result<()> {
         let mine = format!("{}/", self.product.name);
-        let found: Vec<_> = found.iter().filter(|(of, _)| of.starts_with(&mine)).collect();
+        let found: Vec<_> = found.iter().filter(|k| k.of.starts_with(&mine)).collect();
         if found.is_empty() {
             return Ok(());
         }
         self.db.write(|c| {
-            for (of, by) in &found {
+            for Kept { of, by } in &found {
                 let mut payers = c.query("SELECT payer FROM kept WHERE made_by = ?1", [of], |r| r.get::<_, String>(0))?;
                 c.execute("DELETE FROM kept WHERE made_by = ?1", [of])?;
                 for (payer, bytes) in by {

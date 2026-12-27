@@ -197,27 +197,14 @@ impl Session {
                 *mode = Mode::Alone;
             }
         }
-        // A transaction can still have one of them and want another. It goes first: nothing is lost here, for nothing
-        // was read yet.
-        let held = 'again: loop {
-            let mut held = Vec::with_capacity(modes.len());
-            for (n, mode) in &modes {
-                match self.lock_name(n.clone(), *mode).await {
-                    Ok(lock) => held.push(lock),
-                    Err(e) if e.code == 1213 && !held.is_empty() => {
-                        drop(held);
-                        self.killer.check()?;
-                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                        continue 'again;
-                    }
-                    Err(e) => return Err(e),
-                }
-                if self.engine.catalog.relation(&n.schema, &n.name).await?.is_none() {
-                    return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)));
-                }
+        let mut held = Vec::with_capacity(modes.len());
+        for (n, mode) in modes {
+            let lock = self.lock_name(n.clone(), mode).await?;
+            if self.engine.catalog.relation(&n.schema, &n.name).await?.is_none() {
+                return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)));
             }
-            break held;
-        };
+            held.push(lock);
+        }
         (self.locked.tables, self.locked.held) = (wanted, held);
         Ok(())
     }

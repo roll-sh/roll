@@ -224,6 +224,54 @@ async fn a_node_without_the_lease_answers_nothing() {
     assert!(told.as_ref().is_err() || told.as_ref().is_ok_and(|r| r == &[1]), "{told:?}");
 }
 
+/// A client is told of its commit when object storage has it, not before; and if the node dies until then,
+/// the row isn't there and nobody was told that it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_is_told_only_once_it_is_stored() {
+    let (_w, mut all, id, url) = pair("mysql_told_stored").await;
+    let at = owner(&all, &id).await;
+    let mut c = all[at].node.connect(&url).await.unwrap();
+    c.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
+    all[at].bucket.hold(Some("dblog/"));
+    let told = timeout(MS * 700, c.query_drop("INSERT INTO t VALUES (2)")).await;
+    assert!(told.is_err(), "it isn't stored, and the client was told {told:?}");
+    all.remove(at).die();
+    let mut c = timeout(MS * 15_000, async {
+        loop {
+            match all[0].node.connect(&url).await {
+                Ok(c) => return c,
+                Err(_) => sleep(MS * 50).await,
+            }
+        }
+    })
+    .await
+    .expect("the other node takes over");
+    assert_eq!(rows(&mut c).await, [1]);
+}
+
+/// What such a node still has of the database is another's to write. (Storage would refuse most of it. But
+/// who has the database now may have opened it without a write, and the old owner's would throw it out.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_without_the_lease_writes_nothing_more() {
+    let (_w, all, id, url) = pair("mysql_lost_writes").await;
+    let at = owner(&all, &id).await;
+    let mut c = all[at].node.connect(&url).await.unwrap();
+    // More than go into the manifest: a close in good order has to write that.
+    for n in 1..6 {
+        c.query_drop(format!("INSERT INTO t VALUES ({n})")).await.unwrap();
+    }
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("INSERT INTO t VALUES (9)").await.unwrap();
+    let puts = || all[at].node.mysql.control.log.stats().puts;
+    all[at].cluster.fault_freeze(true);
+    let before = puts();
+    timeout(MS * 15_000, async { while all[at].node.engine.in_use(&id) { sleep(MS * 10).await } }).await.expect("it lets the database go");
+    sleep(MS * 300).await;
+    assert_eq!(puts(), before, "it wrote after its lease was over");
+    timeout(MS * 15_000, async { while all[1 - at].node.connect(&url).await.is_err() { sleep(MS * 50).await } }).await.unwrap();
+    assert_eq!(rows(&mut all[1 - at].node.connect(&url).await.unwrap()).await, [1, 2, 3, 4, 5]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_that_dies_without_a_word() {
     let (_w, mut all, id, url) = pair("mysql_dead_node").await;
@@ -610,6 +658,9 @@ async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
                 let gone = |ports: &Mutex<Vec<u16>>, port| ports.lock().unwrap().retain(|p| *p != port);
                 let port = m.node.port;
                 if what == 0 {
+                    // With commits on their way: nobody may have been told of one that never arrives.
+                    m.bucket.hold(Some("dblog/"));
+                    sleep(MS * rng.gen_range(50..400)).await;
                     m.die();
                     gone(&ports, port);
                 } else {
@@ -748,4 +799,52 @@ async fn a_query_whose_database_moves_isnt_told_to_try_again() {
 async fn a_query_that_takes_too_long_isnt_told_that_it_was_interrupted() {
     let (status, said, stored) = query_that_hangs("mysql_query_long", false).await;
     assert!(!stored || status.is_success() || said["code"] == "uncertain", "the row is stored, and the answer was {status} {said}");
+}
+
+// -- connections that only pass through a node
+
+/// A node that leaves, and through which a client of another node's database is connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_leaves_lets_what_goes_through_it_end() {
+    let (_w, mut all, id, url) = pair("mysql_leaves_between").await;
+    let at = owner(&all, &id).await;
+    let mut c = all[1 - at].node.connect(&url).await.unwrap();
+    c.query_drop("DO 1").await.unwrap();
+    let runs = tokio::spawn(async move { c.query_first::<i64, _>("SELECT SLEEP(1.5)").await });
+    sleep(MS * 300).await;
+    all.remove(1 - at).leave().await;
+    let r = timeout(MS * 5000, runs).await.unwrap().unwrap();
+    assert!(r.is_ok(), "a statement that had 3 s of grace was cut: {r:?}");
+}
+
+/// The owner's process stands still (its machine is paused, or its network gone): no connection to it
+/// breaks. Another node has the database soon; who came through that one, and asked something?
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_of_a_node_that_stands_still_is_told() {
+    let (_w, all, id, url) = pair("mysql_stands_still").await;
+    let at = owner(&all, &id).await;
+    let other = &all[1 - at];
+    let mut through = other.node.connect(&url).await.unwrap();
+    through.query_drop("DO 1").await.unwrap();
+    all[at].cluster.fault_freeze(true);
+    all[at].bucket.die();
+    let r = all[at].runtime.as_ref().unwrap();
+    for _ in 0..2 {
+        r.spawn(async { std::thread::sleep(MS * 25_000) });
+    }
+    let began = Instant::now();
+    let asks = tokio::spawn(async move { (through.query_drop("DO 1").await.is_ok(), Instant::now()) });
+    let (mut tries, mut new) = (0, None);
+    while new.is_none() && began.elapsed() < MS * 20_000 {
+        tries += 1;
+        if let Ok(Ok(mut c)) = timeout(MS * 15_000, other.node.connect(&url)).await
+            && c.query_drop("DO 1").await.is_ok()
+        {
+            new = Some(began.elapsed());
+        }
+    }
+    let r = timeout((began + MS * 20_000).saturating_duration_since(Instant::now()), asks).await;
+    let old = r.map(|r| r.unwrap()).map(|(ok, at)| (ok, at.duration_since(began)));
+    eprintln!("STILL: a new client is served after {new:?} ({tries} tries); the one that was connected: {old:?}");
+    assert!(old.is_ok(), "20 s later the client that was connected still waits; new ones are served since {new:?}");
 }

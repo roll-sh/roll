@@ -16,7 +16,7 @@ use crate::lexer::{error_display, tokenize_lazy, Tok, Token};
 
 pub fn parse(src: &str) -> Result<Source, CompileError> {
     let (toks, lex_error) = tokenize_lazy(src);
-    let mut p = Parser { src, toks, pos: 0, empty_lambda: false, lex_error, pred: 0 };
+    let mut p = Parser { src, toks, pos: 0, empty_lambda: false, lex_error, pred: 0, #[cfg(test)] steps: 0 };
     let out = p.source()?;
     if let Some(e) = p.lex_error.take() {
         return Err(e);
@@ -43,6 +43,9 @@ struct Parser<'a> {
     /// its first `noncondexpression`). A syntax error under one is a no-viable-alternative
     /// error at the token where every alternative died, never an input mismatch.
     pred: u32,
+    /// Tokens taken, those taken again after going back included.
+    #[cfg(test)]
+    steps: usize,
 }
 
 type PResult<T> = Result<T, CompileError>;
@@ -65,6 +68,10 @@ impl<'a> Parser<'a> {
     }
     fn bump(&mut self) -> Token {
         let t = self.toks[self.pos];
+        #[cfg(test)]
+        {
+            self.steps += 1;
+        }
         if t.kind != Tok::Eof {
             self.pos += 1;
         }
@@ -750,12 +757,17 @@ impl<'a> Parser<'a> {
     fn postfix_chain_after_primary(&mut self) -> PResult<Expr> {
         let loc = self.at();
         let chain = self.chain()?;
+        Ok(self.post_step(loc, chain))
+    }
+
+    /// The `++` / `--` after a chain that starts at `loc`, if there is one.
+    fn post_step(&mut self, loc: u32, chain: Expr) -> Expr {
         match self.kind() {
             Tok::Incr | Tok::Decr => {
                 let op = if self.bump().kind == Tok::Incr { Op::Add } else { Op::Sub };
-                Ok(Expr { loc, kind: ExprKind::Assign { lhs: Box::new(chain), rhs: Box::new(self.one(loc)), op: Some(op), post: true } })
+                Expr { loc, kind: ExprKind::Assign { lhs: Box::new(chain), rhs: Box::new(self.one(loc)), op: Some(op), post: true } }
             }
-            _ => Ok(chain),
+            _ => chain,
         }
     }
 
@@ -813,20 +825,43 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         if next == Tok::LBrace && !dims {
-            // `(x)[i]` is a brace access on `x` when that parses (ANTLR prefers that
-            // alternative); otherwise it is a cast of a list/map initializer
-            let save = self.pos;
-            let attempt = self.postfix_chain_after_primary();
-            if attempt.is_ok() {
-                return Ok(Some(attempt?));
-            }
-            self.pos = save;
+            return self.index_or_cast().map(Some);
         }
         self.bump();
         let ty = self.decltype_text()?;
         self.bump();
         let child = self.unary_not_addsub()?;
         Ok(Some(Expr { loc, kind: ExprKind::Explicit { ty, child: Box::new(child) } }))
+    }
+
+    /// `(x)[…` with a type's name in the parentheses: a brace access on `x` when the brackets
+    /// hold one expression (ANTLR prefers that alternative), otherwise a cast of a list/map
+    /// initializer. Both take the same tokens, so the brackets are read once and what stands in
+    /// them decides.
+    fn index_or_cast(&mut self) -> PResult<Expr> {
+        let loc = self.at();
+        let open = self.pos;
+        let prefix = self.primary()?;
+        let brace = self.at();
+        let init = if matches!(self.la(1), Tok::RBrace | Tok::Colon) {
+            self.list_or_map()?
+        } else {
+            self.bump();
+            let first = self.expression()?;
+            if self.eat(Tok::RBrace) {
+                let access = Expr { loc: brace, kind: ExprKind::Brace { prefix: Box::new(prefix), index: Box::new(first) } };
+                let chain = self.postfixes(access)?;
+                return Ok(self.post_step(loc, chain));
+            }
+            self.list_or_map_from(brace, first)?
+        };
+        let chain = self.postfixes(init)?;
+        let child = self.post_step(brace, chain);
+        let end = self.pos;
+        self.pos = open + 1;
+        let ty = self.decltype_text()?;
+        self.pos = end;
+        Ok(Expr { loc, kind: ExprKind::Explicit { ty, child: Box::new(child) } })
     }
 
     fn chain(&mut self) -> PResult<Expr> {
@@ -1046,6 +1081,11 @@ impl<'a> Parser<'a> {
             return Ok(Expr { loc, kind: ExprKind::MapInit(Vec::new()) });
         }
         let first = self.expression()?;
+        self.list_or_map_from(loc, first)
+    }
+
+    /// The rest of a list or map initializer after its first expression.
+    fn list_or_map_from(&mut self, loc: u32, first: Expr) -> PResult<Expr> {
         if self.eat(Tok::Colon) {
             let v = self.expression()?;
             let mut pairs = vec![(first, v)];
@@ -1244,6 +1284,51 @@ mod tests {
         assert_eq!(s.stmts.len(), 3);
         let s = parse("return new int[] {1, 2}[0]").unwrap();
         assert!(matches!(&s.stmts[0].kind, StmtKind::Return(Some(Expr { kind: ExprKind::Brace { .. }, .. }))));
+    }
+
+    #[test]
+    fn brackets_after_a_name_in_parentheses() {
+        let one = |src: &str| match parse(src).unwrap().stmts.remove(0).kind {
+            StmtKind::Return(Some(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        let e = one("return (x.y)[0][1]");
+        let ExprKind::Brace { prefix, .. } = &e.kind else { panic!("{e:?}") };
+        assert!(matches!(prefix.kind, ExprKind::Brace { .. }), "{e:?}");
+        let e = one("return (x)[0]++");
+        assert!(matches!(&e.kind, ExprKind::Assign { lhs, post: true, .. } if matches!(lhs.kind, ExprKind::Brace { .. })), "{e:?}");
+        for (src, name) in [("return (List)[]", "List"), ("return (java.util.List)[1, 2]", "java.util.List"), ("return (Map)[:]", "Map"), ("return (Map)['a': 1, 'b': 2]", "Map")] {
+            let e = one(src);
+            let ExprKind::Explicit { ty, child } = &e.kind else { panic!("{e:?}") };
+            assert_eq!((e.loc, ty.as_str(), child.loc as usize), (7, name, 9 + name.len()), "{src}");
+            assert!(matches!(child.kind, ExprKind::ListInit(_) | ExprKind::MapInit(_)), "{e:?}");
+        }
+        // the postfix belongs to the initializer
+        let e = one("return (def)[1, 2].size()");
+        assert!(matches!(e.kind, ExprKind::Explicit { .. }), "{e:?}");
+        let e = one("return (List)[1, 2].size()");
+        assert!(matches!(&e.kind, ExprKind::Explicit { child, .. } if matches!(child.kind, ExprKind::Call { .. })), "{e:?}");
+        assert_eq!(err("return (x)[1, 2"), (15, "unexpected end of script.".into()));
+        assert_eq!(err("return (x)[1;"), (12, "invalid sequence of tokens near [';'].".into()));
+        assert_eq!(err("return (x)[0]."), (14, "unexpected end of script.".into()));
+    }
+
+    #[test]
+    fn nested_brackets_are_read_once() {
+        let n = 16;
+        for (src, ok) in [
+            (format!("return {}", "(a)[".repeat(n)), false),
+            (format!("return {}1{}", "(a)[".repeat(n), "]".repeat(n)), true),
+            (format!("return {}1{}", "(a)[".repeat(n), ", 2]".repeat(n)), true),
+            (format!("return {}1{}", "(a)[".repeat(n), ": 2]".repeat(n)), true),
+        ] {
+            let (toks, lex_error) = tokenize_lazy(&src);
+            let len = toks.len();
+            let mut p = Parser { src: &src, toks, pos: 0, empty_lambda: false, lex_error, pred: 0, steps: 0 };
+            assert_eq!(p.source().is_ok(), ok, "{src}");
+            // a cast's type is read again
+            assert!(p.steps <= 2 * len, "{} steps for {len} tokens: {src}", p.steps);
+        }
     }
 
     #[test]

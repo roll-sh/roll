@@ -58,6 +58,7 @@ function renderer(repo?: string) {
                         {inline(c, false, true)}
                       </td>
                     ))}
+                    {row.length < b.head.length && <td colSpan={b.head.length - row.length} />}
                   </tr>
                 ))}
               </tbody>

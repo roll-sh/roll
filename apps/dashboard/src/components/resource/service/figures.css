@@ -1,7 +1,4 @@
 /* The Numbers place: every question with its answer in a column, and the picked one in full beside it. */
-.an-page {
-  padding-bottom: 0;
-}
 .an-fixed {
   color: var(--muted);
 }

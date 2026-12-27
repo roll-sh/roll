@@ -56,7 +56,8 @@ Its default `--jwt-secret` is Supabase's local development secret.
 ### `@roll/storage`
 
 This is storage-js pointed at roll, plus roll's extras under `.roll`. It re-exports everything
-from `@supabase/storage-js`.
+from `@supabase/storage-js`. It isn't published yet: `packages/storage/README.md` says how to
+install it from this repository.
 
 ```ts
 import { createClient } from "@roll/storage";
@@ -267,7 +268,8 @@ Folder = { name, id: null, updated_at: null, created_at: null, last_accessed_at:
   not have access to it"`.
 - The token is an HS256 JWT in Supabase's format: `{url: "<bucket>/<key>", scope: "download" |
   "upload", iat, exp}`, plus `versionId` for a version and `owner` and `upsert` for uploads. It's
-  signed with a key derived from the deployment's key and bound to its path and scope. A
+  signed with a key derived from the deployment's key, one for downloads and another for uploads,
+  and bound to its path and scope. A
   download token without a scope (Supabase's older format) is accepted for downloads only.
 - An upload through a signed URL belongs to the signer (`owner` in the token).
 - `transform` in the body (`{width, height, resize, quality, format}`, checked like the render
@@ -371,7 +373,12 @@ are served from the edge at `<CDN>/storage/v1/...`:
   the CDN answers them 404, and the origin refuses CDN requests for them too.
 - **Tokens are checked at the edge** with the API's signed-URL key (published to the Worker as
   `ROLL_CDN_JWT_SECRET`, `hex:<64 hex digits>`): a bad, expired or other object's token is 403
-  there and never reaches roll. The origin checks it again.
+  there and never reaches roll. The origin checks it again. Upload URLs have another key, which
+  the Worker never gets.
+- **Keep the Worker's secrets like passwords.** Whoever has `ROLL_CDN_JWT_SECRET` can open any file
+  of every bucket, private ones and those without the CDN too, and whoever has
+  `ROLL_CDN_PRESIGN_SECRET` any file of the buckets with the CDN on. roll can't change either one
+  yet. Changing the first will end every signed download URL there is.
 - **The origin** is this API, reached with `X-Roll-CDN-Auth` (the shared secret, or 403). Such a
   request is anonymous or token-only (an `apikey` or `Authorization` is dropped, so a copy never
   depends on who first asked), only for the routes above, only for buckets with the CDN on; its
@@ -736,7 +743,8 @@ PATCH  /v1/storage/buckets/{name}  { …, file_size_limit?: number | string | nu
                                      allowed_mime_types?: [string] | null }      → Bucket
 ```
 
-- The project and its keys are created on first use.
+- The project and its keys are created on first use. Reading them takes a grant's `admin` and
+  `reveal`: the service key does everything in the account.
 - `/v1/storage/api` and its key and auth routes are the operator's. A signed-in IAM user gets
   403 `OperatorOnly`. The rules routes are authorized as `s3:GetBucketPolicy` and
   `s3:PutBucketPolicy` on the bucket.

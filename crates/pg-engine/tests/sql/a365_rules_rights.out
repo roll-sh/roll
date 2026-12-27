@@ -1,0 +1,1368 @@
+> create schema a365rr_a
+-- CREATE SCHEMA
+
+> grant usage on schema a365rr_a to public
+-- GRANT
+
+> set search_path = a365rr_a
+-- SET
+
+> create role a365rr_own1
+-- CREATE ROLE
+
+> create role a365rr_own2
+-- CREATE ROLE
+
+> create role a365rr_own3
+-- CREATE ROLE
+
+> create role a365rr_usr
+-- CREATE ROLE
+
+> create role a365rr_sec
+-- CREATE ROLE
+
+> create table bt(id int primary key, a int, s text)
+-- CREATE TABLE
+
+> insert into bt select g, g, 'secret'||g from generate_series(1,5) g
+-- INSERT 0 5
+
+> alter table bt owner to a365rr_own1
+-- ALTER TABLE
+
+> create table lg(a int, who text)
+-- CREATE TABLE
+
+> alter table lg owner to a365rr_own1
+-- ALTER TABLE
+
+> create view v1 as select id, a, s from bt
+-- CREATE VIEW
+
+> alter view v1 owner to a365rr_own1
+-- ALTER VIEW
+
+> create rule ri as on insert to v1 do instead insert into lg values (new.a, current_user||'/ins')
+-- CREATE RULE
+
+> create rule rd as on delete to v1 do instead insert into lg values (old.a, current_user||'/del')
+-- CREATE RULE
+
+> create rule ru as on update to v1 where new.a < 0 do instead nothing
+-- CREATE RULE
+
+> create rule ru2 as on update to v1 do instead insert into lg values (new.a, old.s)
+-- CREATE RULE
+
+> create view v2 as select a, id, s from v1
+-- CREATE VIEW
+
+> alter view v2 owner to a365rr_own2
+-- ALTER VIEW
+
+> create view v3 as select id, a as aa, s from v2
+-- CREATE VIEW
+
+> alter view v3 owner to a365rr_own3
+-- ALTER VIEW
+
+> grant insert, update, delete on v3 to a365rr_usr
+-- GRANT
+
+> grant select (id, aa) on v3 to a365rr_usr
+-- GRANT
+
+> set role a365rr_usr
+-- SET
+
+> insert into v3(id, aa) values (10, 10)
+ERROR 42501: permission denied for view v2
+
+> delete from v3 where id = 1
+ERROR 42501: permission denied for view v2
+
+> update v3 set aa = 7 where id = 2
+ERROR 42501: permission denied for view v2
+
+> update v3 set aa = 7 where s = 'secret2'
+ERROR 42501: permission denied for view v3
+
+> reset role
+-- RESET
+
+> select * from lg order by 1, 2
+a:int4 | who:text
+-- SELECT 0
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> grant select, insert, update, delete on v1 to a365rr_own2
+-- GRANT
+
+> grant select, insert, update, delete on v2 to a365rr_own3
+-- GRANT
+
+> set role a365rr_usr
+-- SET
+
+> insert into v3(id, aa) values (10, 10)
+-- INSERT 0 1
+
+> delete from v3 where id = 1
+-- DELETE 0
+
+> update v3 set aa = 7 where id = 2
+-- UPDATE 0
+
+> update v3 set aa = 8 where s = 'secret2'
+ERROR 42501: permission denied for view v3
+
+> delete from v3 where s = 'secret3'
+ERROR 42501: permission denied for view v3
+
+> update v3 set aa = 9 where id = 2 returning s
+ERROR 0A000: cannot perform UPDATE RETURNING on relation "v1"
+HINT: You need an unconditional ON UPDATE DO INSTEAD rule with a RETURNING clause.
+
+> insert into v3(id, aa) values (1, 1) returning id
+ERROR 0A000: cannot perform INSERT RETURNING on relation "v1"
+HINT: You need an unconditional ON INSERT DO INSTEAD rule with a RETURNING clause.
+
+> insert into v3(id) values (3)
+-- INSERT 0 1
+
+> insert into v2(a) values (5)
+ERROR 42501: permission denied for view v2
+
+> insert into v1(a) values (5)
+ERROR 42501: permission denied for view v1
+
+> insert into lg values (1)
+ERROR 42501: permission denied for table lg
+
+> select * from lg
+ERROR 42501: permission denied for table lg
+
+> delete from bt
+ERROR 42501: permission denied for table bt
+
+> reset role
+-- RESET
+
+> select * from lg order by 1, 2
+a:int4 | who:text
+1 | a365rr_usr/del
+7 | secret2
+10 | a365rr_usr/ins
+NULL | a365rr_usr/ins
+-- SELECT 4
+
+> select count(*) from bt
+count:int8
+5
+-- SELECT 1
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> revoke all on v1 from a365rr_own2
+-- REVOKE
+
+> grant select (id), delete on v1 to a365rr_own2
+-- GRANT
+
+> grant insert (id) on v1 to a365rr_own2
+-- GRANT
+
+> set role a365rr_usr
+-- SET
+
+> delete from v3 where id = 1
+ERROR 42501: permission denied for view v1
+
+> delete from v3 where aa = 1
+ERROR 42501: permission denied for view v1
+
+> insert into v3(id) values (4)
+-- INSERT 0 1
+
+> insert into v3(aa) values (4)
+ERROR 42501: permission denied for view v1
+
+> update v3 set aa = 1 where id = 1
+ERROR 42501: permission denied for view v1
+
+> reset role
+-- RESET
+
+> select * from lg order by 1, 2
+a:int4 | who:text
+NULL | a365rr_usr/ins
+-- SELECT 1
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> grant all on v1 to a365rr_own2
+-- GRANT
+
+> alter view v2 set (security_invoker = true)
+-- ALTER VIEW
+
+> set role a365rr_usr
+-- SET
+
+> delete from v3 where id = 1
+ERROR 42501: permission denied for view v1
+
+> insert into v3(aa) values (4)
+ERROR 42501: permission denied for view v1
+
+> reset role
+-- RESET
+
+> grant all on v2 to a365rr_usr
+-- GRANT
+
+> set role a365rr_usr
+-- SET
+
+> insert into v2(a) values (6)
+ERROR 42501: permission denied for view v1
+
+> delete from v2 where id = 2
+ERROR 42501: permission denied for view v1
+
+> reset role
+-- RESET
+
+> select * from lg order by 1, 2
+a:int4 | who:text
+-- SELECT 0
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> create function me() returns text language plpgsql as $$ begin return current_user; end $$
+-- CREATE FUNCTION
+
+> alter view v2 set (security_invoker = false)
+-- ALTER VIEW
+
+> create function tell(int) returns int language plpgsql as $$ begin raise notice 'as %, %', current_user, $1; return $1; end $$
+-- CREATE FUNCTION
+
+> set role a365rr_usr
+-- SET
+
+> insert into v3(id, s) values (1, me())
+-- INSERT 0 1
+
+> update v3 set aa = tell(aa) where tell(id) = 2
+NOTICE 00000: as a365rr_usr, 1
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: as a365rr_usr, 2
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: as a365rr_usr, 2
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: as a365rr_usr, 3
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: as a365rr_usr, 4
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: as a365rr_usr, 5
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+-- UPDATE 0
+
+> delete from v3 where tell(id) = 3
+NOTICE 00000: as a365rr_usr, 1
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: as a365rr_usr, 2
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: as a365rr_usr, 3
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: as a365rr_usr, 4
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+NOTICE 00000: as a365rr_usr, 5
+CONTEXT: PL/pgSQL function tell(integer) line 1 at RAISE
+-- DELETE 0
+
+> reset role
+-- RESET
+
+> select * from lg order by 1, 2
+a:int4 | who:text
+2 | secret2
+3 | a365rr_usr/del
+NULL | a365rr_usr/ins
+-- SELECT 3
+
+> reset role
+-- RESET
+
+> drop schema a365rr_a cascade
+NOTICE 00000: drop cascades to 7 other objects
+DETAIL: drop cascades to table bt
+DETAIL: drop cascades to table lg
+DETAIL: drop cascades to view v1
+DETAIL: drop cascades to view v2
+DETAIL: drop cascades to view v3
+DETAIL: drop cascades to function me()
+DETAIL: drop cascades to function tell(integer)
+-- DROP SCHEMA
+
+> drop owned by a365rr_own1, a365rr_own2, a365rr_own3, a365rr_usr, a365rr_sec cascade
+-- DROP OWNED
+
+> drop role a365rr_own1, a365rr_own2, a365rr_own3, a365rr_usr, a365rr_sec
+-- DROP ROLE
+
+> create schema a365rr_b
+-- CREATE SCHEMA
+
+> grant usage on schema a365rr_b to public
+-- GRANT
+
+> set search_path = a365rr_b
+-- SET
+
+> create role a365rr_o1
+-- CREATE ROLE
+
+> create role a365rr_o2
+-- CREATE ROLE
+
+> create role a365rr_o3
+-- CREATE ROLE
+
+> create role a365rr_u1
+-- CREATE ROLE
+
+> create table bt(id int primary key, a int, s text)
+-- CREATE TABLE
+
+> insert into bt select g, g*10, 'secret'||g from generate_series(1,6) g
+-- INSERT 0 6
+
+> alter table bt owner to a365rr_o1
+-- ALTER TABLE
+
+> create table allowed(id int, a int, owner_only text)
+-- CREATE TABLE
+
+> insert into allowed values (1,10,'x'),(2,20,'y'),(3,30,'z')
+-- INSERT 0 3
+
+> alter table allowed owner to a365rr_o2
+-- ALTER TABLE
+
+> create table other(id int, b int)
+-- CREATE TABLE
+
+> insert into other values (1,1),(2,2),(5,5)
+-- INSERT 0 3
+
+> alter table other owner to a365rr_u1
+-- ALTER TABLE
+
+> create table lg(n serial, a int, who text)
+-- CREATE TABLE
+
+> alter table lg owner to a365rr_o1
+-- ALTER TABLE
+
+> create view v1 as select id, a, s from bt
+-- CREATE VIEW
+
+> alter view v1 owner to a365rr_o1
+-- ALTER VIEW
+
+> create rule ri as on insert to v1 do instead insert into lg(a, who) values (new.a, current_user||'/ins/'||coalesce(new.s,'-'))
+-- CREATE RULE
+
+> create rule rd as on delete to v1 do instead insert into lg(a, who) values (old.a, current_user||'/del')
+-- CREATE RULE
+
+> create rule ru as on update to v1 do instead insert into lg(a, who) values (new.a, old.s||'/'||new.id)
+-- CREATE RULE
+
+> create view v2 as select a as aa, id as i, s from v1 where id in (select id from allowed where allowed.a < 100)
+-- CREATE VIEW
+
+> alter view v2 owner to a365rr_o2
+-- ALTER VIEW
+
+> create view v3 as select i as id, aa as a, s from v2 where exists (select 1 from allowed w where w.id = i and w.a = aa) or i > 5 with check option
+-- CREATE VIEW
+
+> alter view v3 owner to a365rr_o3
+-- ALTER VIEW
+
+> grant usage on sequence lg_n_seq to public
+-- GRANT
+
+> grant select, insert, update, delete on v1 to a365rr_o2
+-- GRANT
+
+> grant select, insert, update, delete on v2 to a365rr_o3
+-- GRANT
+
+> grant select on allowed to a365rr_o3
+-- GRANT
+
+> delete from v3
+-- DELETE 0
+
+> delete from v3 where id in (select id from other)
+-- DELETE 0
+
+> delete from v3 where exists (select 1 from other where id = v3.id and a > 10)
+-- DELETE 0
+
+> update v3 set a = (select b from other where other.id = v3.id) where id < 3
+-- UPDATE 0
+
+> update v3 x set a = 5 from other o where o.id = x.id
+-- UPDATE 0
+
+> delete from v3 using other where other.id = v3.id
+-- DELETE 0
+
+> insert into v3 values (1, 10, 'q')
+-- INSERT 0 1
+
+> insert into v3 values (2, 11, 'q')
+-- INSERT 0 1
+
+> insert into v2(aa, i) values (1, 1)
+-- INSERT 0 1
+
+> insert into v3(id, a) select id, b*10 from other where id < 3
+-- INSERT 0 2
+
+> with allowed(id, a) as (select 6, 60) delete from v3 where id in (select id from allowed)
+-- DELETE 0
+
+> with allowed(id, a) as (select 6, 60) delete from v2
+-- DELETE 0
+
+> select a, who from lg order by 1, 2
+a:int4 | who:text
+1 | postgres/ins/-
+1 | secret1/1
+2 | secret2/2
+5 | secret1/1
+5 | secret2/2
+10 | postgres/del
+10 | postgres/del
+10 | postgres/del
+10 | postgres/del
+10 | postgres/ins/-
+10 | postgres/ins/q
+11 | postgres/ins/q
+20 | postgres/del
+20 | postgres/del
+20 | postgres/del
+20 | postgres/del
+20 | postgres/del
+20 | postgres/ins/-
+30 | postgres/del
+30 | postgres/del
+-- SELECT 20
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> revoke all on v1 from a365rr_o2
+-- REVOKE
+
+> revoke all on v2 from a365rr_o3
+-- REVOKE
+
+> revoke all on allowed from a365rr_o3
+-- REVOKE
+
+> grant insert, update, delete on v3 to a365rr_u1
+-- GRANT
+
+> grant select on v3 to a365rr_u1
+-- GRANT
+
+> grant select, insert, update, delete on v1 to a365rr_o2
+-- GRANT
+
+> grant select, insert, update, delete on v2 to a365rr_o3
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> delete from v3
+ERROR 42501: permission denied for table allowed
+
+> reset role
+-- RESET
+
+> grant select(id) on allowed to a365rr_o3
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> delete from v3
+ERROR 42501: permission denied for table allowed
+
+> reset role
+-- RESET
+
+> grant select(a) on allowed to a365rr_o3
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> delete from v3
+-- DELETE 0
+
+> update v3 set a = 7 where id in (select id from other)
+-- UPDATE 0
+
+> insert into v3 values (1, 10, 'q')
+-- INSERT 0 1
+
+> insert into v3 values (3, 11, 'q')
+-- INSERT 0 1
+
+> select count(*) from allowed
+ERROR 42501: permission denied for table allowed
+
+> reset role
+-- RESET
+
+> select a, who from lg order by 1, 2
+a:int4 | who:text
+7 | secret1/1
+7 | secret2/2
+10 | a365rr_u1/del
+10 | a365rr_u1/ins/q
+11 | a365rr_u1/ins/q
+20 | a365rr_u1/del
+30 | a365rr_u1/del
+-- SELECT 7
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> alter table allowed enable row level security
+-- ALTER TABLE
+
+> create policy p2 on allowed to a365rr_o2 using (true)
+-- CREATE POLICY
+
+> create policy p3 on allowed to a365rr_o3 using (id = 2)
+-- CREATE POLICY
+
+> grant select on allowed to a365rr_u1
+-- GRANT
+
+> create policy pu on allowed to a365rr_u1 using (id = 3)
+-- CREATE POLICY
+
+> set role a365rr_u1
+-- SET
+
+> delete from v3
+-- DELETE 0
+
+> reset role
+-- RESET
+
+> select a, who from lg order by 1, 2
+a:int4 | who:text
+20 | a365rr_u1/del
+-- SELECT 1
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> alter table bt enable row level security
+-- ALTER TABLE
+
+> alter table bt force row level security
+-- ALTER TABLE
+
+> create policy p1 on bt to a365rr_o1 using (id <> 2)
+-- CREATE POLICY
+
+> set role a365rr_u1
+-- SET
+
+> delete from v3
+-- DELETE 0
+
+> delete from v3 where id < 6
+-- DELETE 0
+
+> reset role
+-- RESET
+
+> select a, who from lg order by 1, 2
+a:int4 | who:text
+-- SELECT 0
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> create table rt(id int, a int, s text)
+-- CREATE TABLE
+
+> insert into rt select g, g, 's'||g from generate_series(1,5) g
+-- INSERT 0 5
+
+> alter table rt owner to a365rr_o1
+-- ALTER TABLE
+
+> create rule rtl as on delete to rt do also insert into lg(a, who) values (old.a, 'gone '||current_user)
+-- CREATE RULE
+
+> create rule rtu as on update to rt where new.a > 100 do instead insert into lg(a, who) values (new.a, 'big')
+-- CREATE RULE
+
+> create rule rti as on insert to rt do also insert into lg(a, who) values (new.a, 'in')
+-- CREATE RULE
+
+> create view w1 as select id, a, s from rt where id < 5
+-- CREATE VIEW
+
+> alter view w1 owner to a365rr_o2
+-- ALTER VIEW
+
+> create view w2 as select a, id from w1
+-- CREATE VIEW
+
+> alter view w2 owner to a365rr_o3
+-- ALTER VIEW
+
+> grant select, insert, update, delete on w1 to a365rr_o3
+-- GRANT
+
+> grant insert, update, delete, select(id) on w2 to a365rr_u1
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> delete from w2 where id = 1
+ERROR 42501: permission denied for table rt
+
+> reset role
+-- RESET
+
+> grant delete on rt to a365rr_o2
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> delete from w2 where id = 1
+ERROR 42501: permission denied for table rt
+
+> delete from w2
+-- DELETE 4
+
+> reset role
+-- RESET
+
+> grant select(id, a) on rt to a365rr_o2
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> delete from w2 where id = 1
+ERROR 42501: permission denied for table rt
+
+> reset role
+-- RESET
+
+> grant select on rt to a365rr_o2
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> delete from w2 where id = 1
+-- DELETE 0
+
+> reset role
+-- RESET
+
+> select * from rt order by 1
+id:int4 | a:int4 | s:text
+5 | 5 | s5
+-- SELECT 1
+
+> select a, who from lg order by 1, 2
+a:int4 | who:text
+1 | gone a365rr_u1
+2 | gone a365rr_u1
+3 | gone a365rr_u1
+4 | gone a365rr_u1
+-- SELECT 4
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> alter table rt enable row level security
+-- ALTER TABLE
+
+> create policy q2 on rt to a365rr_o2 using (id <> 2) with check (id <> 9)
+-- CREATE POLICY
+
+> create policy q3 on rt to a365rr_u1 using (true)
+-- CREATE POLICY
+
+> grant update(a), insert(a, id) on rt to a365rr_o2
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> delete from w2
+-- DELETE 0
+
+> update w2 set a = 200 where id = 4
+-- UPDATE 0
+
+> update w2 set a = 50 where id = 4
+-- UPDATE 0
+
+> update w2 set id = 3
+ERROR 42501: permission denied for table rt
+
+> insert into w2 values (5, 5)
+-- INSERT 0 1
+
+> insert into w2 values (5, 9)
+ERROR 42501: new row violates row-level security policy for table "rt"
+
+> insert into w2 values (6, 6) returning id
+id:int4
+6
+-- INSERT 0 1
+
+> insert into w2 values (6, 6) returning a
+ERROR 42501: permission denied for view w2
+
+> reset role
+-- RESET
+
+> select * from rt order by 1
+id:int4 | a:int4 | s:text
+5 | 5 | s5
+5 | 5 | NULL
+6 | 6 | NULL
+-- SELECT 3
+
+> select a, who from lg order by 1, 2
+a:int4 | who:text
+5 | in
+6 | in
+-- SELECT 2
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> alter view w1 set (security_invoker = true)
+-- ALTER VIEW
+
+> set role a365rr_u1
+-- SET
+
+> delete from w2 where id = 4
+ERROR 42501: permission denied for table rt
+
+> reset role
+-- RESET
+
+> grant select, insert, update, delete on w1, rt to a365rr_u1
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> delete from w2 where id = 5
+-- DELETE 0
+
+> insert into w2 values (3, 3)
+-- INSERT 0 1
+
+> delete from w2 where id = 3
+-- DELETE 1
+
+> reset role
+-- RESET
+
+> select * from rt order by 1
+id:int4 | a:int4 | s:text
+5 | 5 | s5
+5 | 5 | NULL
+6 | 6 | NULL
+-- SELECT 3
+
+> select a, who from lg order by 1, 2
+a:int4 | who:text
+3 | gone a365rr_u1
+3 | in
+-- SELECT 2
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> create view y1 as select id, a, s from bt
+-- CREATE VIEW
+
+> alter view y1 owner to a365rr_o1
+-- ALTER VIEW
+
+> create rule yu as on update to y1 do instead insert into lg(a, who) values (new.a, 'y')
+-- CREATE RULE
+
+> create rule yi as on insert to y1 do instead insert into lg(a, who) values (new.a, 'yi')
+-- CREATE RULE
+
+> create rule yd as on delete to y1 do instead insert into lg(a, who) values (old.a, 'yd')
+-- CREATE RULE
+
+> grant update(id), insert(id) on y1 to a365rr_u1
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> update y1 set id = 3
+-- UPDATE 0
+
+> update y1 set a = 3
+ERROR 42501: permission denied for view y1
+
+> update y1 set id = 3 where id = 1
+ERROR 42501: permission denied for view y1
+
+> update y1 set id = a
+ERROR 42501: permission denied for view y1
+
+> insert into y1(id) values (1)
+-- INSERT 0 1
+
+> insert into y1(a) values (1)
+ERROR 42501: permission denied for view y1
+
+> insert into y1 values (1, 2)
+ERROR 42501: permission denied for view y1
+
+> delete from y1
+ERROR 42501: permission denied for view y1
+
+> reset role
+-- RESET
+
+> grant select(id), delete on y1 to a365rr_u1
+-- GRANT
+
+> set role a365rr_u1
+-- SET
+
+> update y1 set id = 3 where id = 1
+-- UPDATE 0
+
+> update y1 set id = a
+ERROR 42501: permission denied for view y1
+
+> delete from y1 where id = 1
+-- DELETE 0
+
+> delete from y1 where a = 1
+ERROR 42501: permission denied for view y1
+
+> delete from y1 where y1 is null
+ERROR 42501: permission denied for view y1
+
+> reset role
+-- RESET
+
+> select a, who from lg order by 1, 2
+a:int4 | who:text
+10 | y
+10 | y
+10 | yd
+30 | y
+40 | y
+50 | y
+60 | y
+NULL | yi
+-- SELECT 8
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> drop owned by a365rr_o1, a365rr_o2, a365rr_o3, a365rr_u1 cascade
+-- DROP OWNED
+
+> drop role a365rr_o1, a365rr_o2, a365rr_o3, a365rr_u1
+-- DROP ROLE
+
+> create schema a365rr_c
+-- CREATE SCHEMA
+
+> grant usage on schema a365rr_c to public
+-- GRANT
+
+> set search_path = a365rr_c
+-- SET
+
+> create table t(id int, a int, s text)
+-- CREATE TABLE
+
+> insert into t select g, g*10, 's'||g from generate_series(1,6) g
+-- INSERT 0 6
+
+> create table lg(n serial, a int, s text)
+-- CREATE TABLE
+
+> create table o(id int, a int, i int)
+-- CREATE TABLE
+
+> insert into o values (1,1,1),(2,2,2),(6,6,6)
+-- INSERT 0 3
+
+> create function see(text) returns bool language plpgsql cost 0.0001 as $$ begin raise notice 'saw %', $1; return true; end $$
+-- CREATE FUNCTION
+
+> create view r1 as select * from t
+-- CREATE VIEW
+
+> create rule rd as on delete to r1 do instead insert into lg(a, s) values (old.a, old.s)
+-- CREATE RULE
+
+> create rule ru as on update to r1 do instead insert into lg(a, s) values (new.a, old.s||'>'||new.s)
+-- CREATE RULE
+
+> create rule ri as on insert to r1 do instead insert into lg(a, s) values (new.a, new.s)
+-- CREATE RULE
+
+> create view b1 with (security_barrier) as select s, id as i, a from r1 where id > 2
+-- CREATE VIEW
+
+> create view b2 as select i as id, a as i, s from b1 where a < 60
+-- CREATE VIEW
+
+> create view b3 with (security_barrier) as select * from b2 where i <> 40
+-- CREATE VIEW
+
+> create table u(id int, a int, s text)
+-- CREATE TABLE
+
+> insert into u select g, g*10, 's'||g from generate_series(1,6) g
+-- INSERT 0 6
+
+> create rule ua as on delete to u do also insert into lg(a, s) values (old.a, old.s)
+-- CREATE RULE
+
+> create rule uu as on update to u where old.id = 4 do instead nothing
+-- CREATE RULE
+
+> create view c1 with (security_barrier) as select s, id as i, a from u where id > 2
+-- CREATE VIEW
+
+> create view c2 as select i as id, a as i, s from c1 where a < 60
+-- CREATE VIEW
+
+> create view c3 with (security_barrier) as select * from c2 where i <> 40
+-- CREATE VIEW
+
+> delete from c3 where see(s) and id = 3
+NOTICE 00000: saw s3
+CONTEXT: PL/pgSQL function see(text) line 1 at RAISE
+NOTICE 00000: saw s3
+CONTEXT: PL/pgSQL function see(text) line 1 at RAISE
+-- DELETE 1
+
+> update c3 set s = 'y' where see(s)
+NOTICE 00000: saw s5
+CONTEXT: PL/pgSQL function see(text) line 1 at RAISE
+-- UPDATE 1
+
+> update c2 set s = 'z' where see(s) returning *
+ERROR 0A000: cannot perform UPDATE RETURNING on relation "u"
+HINT: You need an unconditional ON UPDATE DO INSTEAD rule with a RETURNING clause.
+
+> delete from c1 where see(s) returning i, s
+NOTICE 00000: saw s4
+CONTEXT: PL/pgSQL function see(text) line 1 at RAISE
+NOTICE 00000: saw s6
+CONTEXT: PL/pgSQL function see(text) line 1 at RAISE
+NOTICE 00000: saw y
+CONTEXT: PL/pgSQL function see(text) line 1 at RAISE
+NOTICE 00000: saw s4
+CONTEXT: PL/pgSQL function see(text) line 1 at RAISE
+NOTICE 00000: saw s6
+CONTEXT: PL/pgSQL function see(text) line 1 at RAISE
+NOTICE 00000: saw y
+CONTEXT: PL/pgSQL function see(text) line 1 at RAISE
+i:int4 | s:text
+4 | s4
+5 | y
+6 | s6
+-- DELETE 3
+
+> select * from u order by 1
+id:int4 | a:int4 | s:text
+1 | 10 | s1
+2 | 20 | s2
+-- SELECT 2
+
+> select a, s from lg order by 1, 2
+a:int4 | s:text
+30 | s3
+40 | s4
+50 | y
+60 | s6
+-- SELECT 4
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> create view d1 as select a as id, id as a, s from r1
+-- CREATE VIEW
+
+> create view d2 as select id as a, a as i, s as id from d1
+-- CREATE VIEW
+
+> delete from d1 where id in (select id * 10 from o)
+-- DELETE 0
+
+> delete from d1 where exists (select 1 from o where o.id = d1.a and a > 10)
+-- DELETE 0
+
+> delete from d1 where exists (select 1 from o where id = d1.a and a = id)
+-- DELETE 0
+
+> delete from d1 where a = (select max(a) from o)
+-- DELETE 0
+
+> delete from d1 where a = (select max(a) from o where o.id < d1.id)
+-- DELETE 0
+
+> delete from d2 where i in (select i from o where a = 1)
+-- DELETE 0
+
+> delete from d2 x where x.i in (select x.i from o x where x.a = 1)
+-- DELETE 0
+
+> delete from d2 where i = (with d2(i) as (values (3)) select i from d2)
+-- DELETE 0
+
+> update d2 set a = (select a from o where o.i = d2.i), id = (select id::text from o where o.id = d2.i) where i in (select id from o)
+-- UPDATE 0
+
+> delete from d2 using o where d2.i = o.i and o.id = 2
+-- DELETE 0
+
+> delete from d2 using o d1 where d2.i = d1.i and d1.a = 1
+-- DELETE 0
+
+> delete from a365rr_c.d2 where a365rr_c.d2.i = 3 and d2.a = 30
+-- DELETE 0
+
+> update d2 as old set a = old.a + 1 where old.i = 1
+-- UPDATE 0
+
+> insert into d2(a, i) select a, i from o where i < 3
+-- INSERT 0 2
+
+> insert into d2(a, i) select i, a from (select a as i, i as a from o) q
+-- INSERT 0 3
+
+> insert into d2 values ((select max(a) from o), 5, 'k')
+-- INSERT 0 1
+
+> prepare p(int) as delete from d2 where i = $1 and id = 's'||$1
+-- PREPARE
+
+> execute p(3)
+-- DELETE 0
+
+> execute p(4)
+-- DELETE 0
+
+> do $$ declare i int := 5; a int := 1; id text := 'q'; begin delete from d2 where d2.i = 5; begin delete from d2 where i = 1; exception when others then raise notice '%', sqlerrm; end; end $$
+NOTICE 00000: column reference "i" is ambiguous
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> select a, s from lg order by 1, 2
+a:int4 | s:text
+1 | s1>1
+1 | NULL
+1 | NULL
+2 | s2>2
+2 | NULL
+2 | NULL
+6 | k
+6 | s6>6
+6 | NULL
+10 | s1
+10 | s1
+10 | s1
+10 | s1
+10 | s1
+11 | s1>s1
+20 | s2
+20 | s2
+20 | s2
+30 | s3
+30 | s3
+30 | s3
+40 | s4
+50 | s5
+60 | s6
+60 | s6
+60 | s6
+60 | s6
+-- SELECT 27
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> create view e1 as select q.y as id, q.z, x from r1 as q(x, y, z) where q.y > 10 and x < 6
+-- CREATE VIEW
+
+> delete from e1 where id = 30
+-- DELETE 0
+
+> update e1 set z = 'n' where id = 20 returning 1
+ERROR 0A000: cannot perform UPDATE RETURNING on relation "r1"
+HINT: You need an unconditional ON UPDATE DO INSTEAD rule with a RETURNING clause.
+
+> create view e2 as select a365rr_c.r1.id, r1.a from a365rr_c.r1 where a365rr_c.r1.a > 20 and r1.id < 5
+-- CREATE VIEW
+
+> delete from e2 where id = 4
+-- DELETE 0
+
+> create view e3 as select id, a from r1 r where r.a > 20 and r.id < 5
+-- CREATE VIEW
+
+> delete from e3 where id = 4
+-- DELETE 0
+
+> alter view r1 rename to r0
+-- ALTER VIEW
+
+> alter view r0 rename column a to aaa
+-- ALTER VIEW
+
+> delete from e1
+-- DELETE 0
+
+> delete from e2 where a = 30
+-- DELETE 0
+
+> delete from e3 where e3.a = 30
+-- DELETE 0
+
+> delete from b3 where id = 3
+-- DELETE 0
+
+> delete from d2 where a = 20
+-- DELETE 0
+
+> select a, s from lg order by 1, 2
+a:int4 | s:text
+20 | s2
+20 | s2
+30 | s3
+30 | s3
+30 | s3
+30 | s3
+30 | s3
+40 | s4
+40 | s4
+40 | s4
+50 | s5
+-- SELECT 11
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> create table w(id int, a int, s text)
+-- CREATE TABLE
+
+> insert into w select g, g, 'w' from generate_series(1,4) g
+-- INSERT 0 4
+
+> create view w1 as select q.y as id, q.x from w as q(x, y) where q.y > 1
+-- CREATE VIEW
+
+> create view w2 as select a365rr_c.w.id, a from w where w.id < 4 and a365rr_c.w.a > 0 with check option
+-- CREATE VIEW
+
+> delete from w1 where id = 4 returning *
+id:int4 | x:int4
+4 | 4
+-- DELETE 1
+
+> update w1 set id = 5 where x = 3 returning *
+id:int4 | x:int4
+5 | 3
+-- UPDATE 1
+
+> insert into w1 values (7, 8) returning *
+id:int4 | x:int4
+7 | 8
+-- INSERT 0 1
+
+> insert into w2 values (9, 9)
+ERROR 44000: new row violates check option for view "w2"
+DETAIL: Failing row contains (9, 9, null).
+
+> insert into w2 values (0, 1) returning *
+id:int4 | a:int4
+0 | 1
+-- INSERT 0 1
+
+> alter table w rename to ww
+-- ALTER TABLE
+
+> alter table ww rename column a to b
+-- ALTER TABLE
+
+> update w2 set a = 6 where id = 1 returning *
+id:int4 | a:int4
+1 | 6
+-- UPDATE 1
+
+> insert into w1 values (7, 9)
+-- INSERT 0 1
+
+> update w1 set x = 70 where id = 9 returning *
+id:int4 | x:int4
+-- UPDATE 0
+
+> select * from ww order by 1, 2
+id:int4 | b:int4 | s:text
+0 | 1 | NULL
+1 | 6 | w
+2 | 2 | w
+3 | 5 | w
+8 | 7 | NULL
+9 | 7 | NULL
+-- SELECT 6
+
+> create table pa(id int, a int)
+-- CREATE TABLE
+
+> create table ch() inherits (pa)
+-- CREATE TABLE
+
+> insert into pa values (1, 1)
+-- INSERT 0 1
+
+> insert into ch values (2, 2)
+-- INSERT 0 1
+
+> create rule pr as on delete to pa do also insert into lg(a, s) values (old.a, 'pa')
+-- CREATE RULE
+
+> create view po as select * from only pa
+-- CREATE VIEW
+
+> create view pp as select * from po
+-- CREATE VIEW
+
+> create view pq as select * from pa
+-- CREATE VIEW
+
+> create view pz as select * from pq
+-- CREATE VIEW
+
+> delete from pp
+-- DELETE 1
+
+> delete from pz
+-- DELETE 1
+
+> select * from pa
+id:int4 | a:int4
+-- SELECT 0
+
+> select a, s from lg order by 1, 2
+a:int4 | s:text
+1 | pa
+2 | pa
+-- SELECT 2
+
+> truncate lg
+-- TRUNCATE TABLE
+
+> create table ok(id int)
+-- CREATE TABLE
+
+> insert into ok values (1), (2)
+-- INSERT 0 2
+
+> create view f1 as select id, a, s from t
+-- CREATE VIEW
+
+> create rule f as on insert to f1 do also insert into lg(a, s) values (new.a, new.s)
+-- CREATE RULE
+
+> create view f2 as select a as id, id as a, s from f1 where a in (select id * 10 from ok) with local check option
+-- CREATE VIEW
+
+> create view f3 as select * from f2 where exists (select 1 from ok where id = a) with cascaded check option
+-- CREATE VIEW
+
+> insert into f3 values (10, 1, 'k')
+-- INSERT 0 1
+
+> insert into f3 values (10, 5, 'k')
+ERROR 44000: new row violates check option for view "f3"
+DETAIL: Failing row contains (5, 10, k).
+
+> insert into f3 values (50, 1, 'k')
+ERROR 44000: new row violates check option for view "f2"
+DETAIL: Failing row contains (1, 50, k).
+
+> insert into f2 values (20, 9, 'k')
+-- INSERT 0 1
+
+> insert into f2 values (21, 2, 'k')
+ERROR 44000: new row violates check option for view "f2"
+DETAIL: Failing row contains (2, 21, k).
+
+> update f3 set id = 20 where id = 10 and s = 'k' returning *
+id:int4 | a:int4 | s:text
+20 | 1 | k
+-- UPDATE 1
+
+> select * from t order by 1, 2, 3
+id:int4 | a:int4 | s:text
+1 | 10 | s1
+1 | 20 | k
+2 | 20 | s2
+3 | 30 | s3
+4 | 40 | s4
+5 | 50 | s5
+6 | 60 | s6
+9 | 20 | k
+-- SELECT 8
+
+> select a, s from lg order by 1, 2
+a:int4 | s:text
+10 | k
+20 | k
+-- SELECT 2
+

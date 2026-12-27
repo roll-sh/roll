@@ -375,6 +375,14 @@ pub struct Purged {
 /// How long a purged cluster is kept in `search_purged`: the longest usage window, a month more.
 pub const PURGED_KEPT_S: i64 = 400 * 86_400;
 
+/// How long a deleted cluster's name is held for whoever had it: clients that still have its address
+/// go on sending there, and another tenant's cluster would answer them.
+pub const NAME_HELD_S: i64 = 90 * 86_400;
+
+/// The operator, among those a name is held for ([`Store::insert_by`]): a person's id or a project's
+/// is never empty.
+pub const OPERATORS: &str = "";
+
 /// The start of the UTC month `now_s` (Unix seconds) is in.
 pub fn month_start(now_s: i64) -> i64 {
     // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm), and back.
@@ -505,7 +513,7 @@ pub enum Over {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inserted {
     Yes,
-    /// The name (or id) is taken.
+    /// The name (or id) is taken, or held for whoever had it ([`NAME_HELD_S`]).
     Taken,
     Over(Over),
 }
@@ -776,6 +784,15 @@ pub fn analytics_cell_queries(res: i64) -> usize {
     if res >= 86_400 { ANALYTICS_DAY_CELL_QUERIES } else { 0 }
 }
 
+/// The columns that say who may reach a cluster and how often: a branch starts with its parent's.
+pub const REACH: [&str; 3] = ["ip_allowlist", "cors", "browser_per_minute"];
+
+/// `columns` (some of [`REACH`]) as its parent's row has them, for the `SET` of an update of a branch.
+fn from_parent(columns: &[&str]) -> String {
+    let set: Vec<String> = columns.iter().map(|c| format!("{c} = (SELECT p.{c} FROM search_clusters p WHERE p.id = search_clusters.parent_id)")).collect();
+    set.join(", ")
+}
+
 fn allowlist_json(rules: &[IpRule]) -> String {
     serde_json::to_string(rules).expect("rules serialize")
 }
@@ -863,6 +880,9 @@ impl Store {
         )?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS search_purged_owner ON search_purged (owner, purged_at)")?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS search_purged_at ON search_purged (purged_at)")?;
+        // Deleted clusters' names, held for the tenant that had them ([`NAME_HELD_S`]). Those deleted
+        // before are read once, by the first node with this table, so a name let go stays free.
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS search_held_names (name TEXT PRIMARY KEY, cluster_id TEXT NOT NULL, tenant TEXT NOT NULL, held_until INTEGER NOT NULL)")?;
         // Clusters from before per-cluster windows keep the node's (`history_s` NULL); nothing
         // expired on its own; nothing kept beyond the latest commit points was counted.
         db.add_column("search_clusters", "history_s", "INTEGER")?;
@@ -901,6 +921,7 @@ impl Store {
         db.add_column("search_clusters", "delete_began", "INTEGER")?;
         db.add_column("search_clusters", "delete_undone", "INTEGER")?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS search_clusters_purge ON search_clusters (purge_at) WHERE deleted_at IS NOT NULL")?;
+        hold_names_from_before(&db)?;
         // Credentials revoked while their cluster was deleted, for its restore to revoke.
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_revokes (cluster_id TEXT NOT NULL, credential TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (cluster_id, credential))")?;
         // Remote clusters' credentials (`cluster.remote.<alias>.credentials`): a cross-cluster
@@ -1119,19 +1140,36 @@ impl Store {
     /// Postgres `SERIALIZABLE`, which re-runs one of two racing creates), so two creates at the
     /// cap can't both pass.
     pub async fn insert(&self, c: &SearchCluster, caps: Caps) -> anyhow::Result<Inserted> {
-        self.insert_row(c, caps, None)
+        self.insert_by(c, &held_for(c), caps).await
     }
 
-    /// [`Store::insert`] for a branch that is still to be copied: the row has the name, hidden from
+    /// [`Store::insert`] for `by`: the project and the person it's made for ([`OPERATORS`]: the
+    /// operator), who may take a name again that's held for one of them.
+    pub(crate) async fn insert_by(&self, c: &SearchCluster, by: &[String], caps: Caps) -> anyhow::Result<Inserted> {
+        self.insert_row(c, by, caps, None, &[])
+    }
+
+    /// [`Store::insert_by`] for a whole copy of its parent: who may reach it is the parent's as it is
+    /// now ([`REACH`]), not as it was before the copy.
+    pub(crate) async fn insert_copy(&self, c: &SearchCluster, by: &[String], caps: Caps) -> anyhow::Result<Inserted> {
+        self.insert_row(c, by, caps, None, &REACH)
+    }
+
+    /// [`Store::insert_by`] for a branch that is still to be copied: the row has the name, hidden from
     /// lookups under `claim` (made at `now`) until [`Store::finish_making`]. It doesn't count toward
-    /// its owner's caps before that, so they're checked again there.
-    pub async fn insert_making(&self, c: &SearchCluster, caps: Caps, claim: &str, now: i64) -> anyhow::Result<Inserted> {
-        self.insert_row(c, caps, Some((claim, now)))
+    /// its owner's caps before that, so they're checked again there. A name held for them stays held
+    /// until then too, so a branch that isn't finished gives it to nobody else.
+    pub(crate) async fn insert_making(&self, c: &SearchCluster, by: &[String], caps: Caps, claim: &str, now: i64) -> anyhow::Result<Inserted> {
+        self.insert_row(c, by, caps, Some((claim, now)), &[])
     }
 
-    fn insert_row(&self, c: &SearchCluster, caps: Caps, making: Option<(&str, i64)>) -> anyhow::Result<Inserted> {
+    fn insert_row(&self, c: &SearchCluster, by: &[String], caps: Caps, making: Option<(&str, i64)>, parents: &[&str]) -> anyhow::Result<Inserted> {
         let password = self.stored_password(c);
+        let now = crate::meter::now_ms() / 1000;
         let r = self.db.write(|x| {
+            if name_held(x, &c.name, by, None, now)? {
+                return Ok(Inserted::Taken);
+            }
             if let Some(owner) = c.counted_toward()
                 && let Some(over) = over_caps(x, owner, c.idle_timeout_s, caps)?
             {
@@ -1174,6 +1212,11 @@ impl Store {
             )?;
             if let Some((claim, now)) = making {
                 x.execute("UPDATE search_clusters SET deleting = 1, claim = ?2, claimed_at = ?3, stored_as = name WHERE id = ?1", params![c.id, claim, now])?;
+            } else {
+                x.execute("DELETE FROM search_held_names WHERE name = ?1", params![c.name])?;
+            }
+            if !parents.is_empty() {
+                x.execute(&format!("UPDATE search_clusters SET {} WHERE id = ?1", from_parent(parents)), params![c.id])?;
             }
             Ok::<_, code_sql::Error>(Inserted::Yes)
         });
@@ -1181,6 +1224,18 @@ impl Store {
             Err(e) if e.is_unique_violation() => Ok(Inserted::Taken),
             r => Ok(r?),
         }
+    }
+
+    /// Whether `name` is held for someone who isn't one of `by` ([`Store::insert_by`]).
+    pub(crate) async fn name_held(&self, name: &str, by: &[String]) -> anyhow::Result<bool> {
+        let now = crate::meter::now_ms() / 1000;
+        Ok(self.db.read(|x| name_held(x, name, by, None, now))?)
+    }
+
+    /// Lets go of a deleted cluster's name; `false` when it wasn't held.
+    pub(crate) async fn free_name(&self, name: &str) -> anyhow::Result<bool> {
+        let now = crate::meter::now_ms() / 1000;
+        Ok(self.db.write(|x| x.execute("DELETE FROM search_held_names WHERE name = ?1 AND held_until > ?2", params![name, now]))? > 0)
     }
 
     /// Whether one more cluster of `owner` (`idle_timeout_s`: its setting) is past one of `caps`,
@@ -1649,8 +1704,9 @@ impl Store {
     }
 
     /// Makes a branch inserted by [`Store::insert_making`] live, if `claim` still holds it, unless
-    /// its owner is at one of `caps`: `Ok(Ok(false))` when the claim was lost.
-    pub async fn finish_making(&self, id: &str, claim: &str, caps: Caps) -> anyhow::Result<Result<bool, Over>> {
+    /// its owner is at one of `caps`: `Ok(Ok(false))` when the claim was lost. `parents`: which of
+    /// [`REACH`] it takes from its parent as it is now, a change made during the copy included.
+    pub async fn finish_making(&self, id: &str, claim: &str, caps: Caps, parents: &[&str]) -> anyhow::Result<Result<bool, Over>> {
         Ok(self.db.write(|x| {
             let row: Option<(Option<String>, i64)> = x
                 .query_row(&format!("SELECT COALESCE(owner, made_by), idle_timeout_s FROM search_clusters WHERE id = ?1 AND claim = ?2 AND {MAKING}"), params![id, claim], |r| {
@@ -1663,10 +1719,14 @@ impl Store {
             {
                 return Ok(Err(over));
             }
+            let parents = if parents.is_empty() { String::new() } else { format!(", {}", from_parent(parents)) };
             let n = x.execute(
-                &format!("UPDATE search_clusters SET deleting = 0, claim = NULL, claimed_at = NULL, stored_as = NULL WHERE id = ?1 AND claim = ?2 AND {MAKING}"),
+                &format!("UPDATE search_clusters SET deleting = 0, claim = NULL, claimed_at = NULL, stored_as = NULL{parents} WHERE id = ?1 AND claim = ?2 AND {MAKING}"),
                 params![id, claim],
             )?;
+            if n == 1 {
+                x.execute("DELETE FROM search_held_names WHERE name = (SELECT name FROM search_clusters WHERE id = ?1)", params![id])?;
+            }
             Ok(Ok(n == 1))
         })?)
     }
@@ -1737,7 +1797,8 @@ impl Store {
     /// Keeps a deleted cluster for restoring until `purge_at`: its storage is under `stored_as` now,
     /// and lookups stop seeing it. The row keeps its name, under claim `claim`, until what is still
     /// stored there is cleared ([`Store::release_claim`] frees it): nothing new is made under it
-    /// before. `false` when `claim` ([`Store::hide`]) doesn't hold it any more.
+    /// before, and after it only by its own tenant for [`NAME_HELD_S`]. `false` when `claim`
+    /// ([`Store::hide`]) doesn't hold it any more.
     /// Its web crawlers' site verifications go at once (a restored cluster starts without them),
     /// so nothing re-checks a deleted cluster's sites or counts its pending ones.
     pub async fn mark_deleted(&self, id: &str, stored_as: &str, claim: &str, at: i64, purge_at: i64) -> anyhow::Result<bool> {
@@ -1749,6 +1810,7 @@ impl Store {
             )?;
             if n == 1 {
                 x.execute("DELETE FROM search_crawler_sites WHERE cluster_id = ?1", params![id])?;
+                hold_name(x, id, at)?;
             }
             Ok::<_, code_sql::Error>(n)
         })?;
@@ -1824,7 +1886,7 @@ impl Store {
                             return Ok(Claim::Busy);
                         }
                         let taken: Option<i64> = x.query_row("SELECT 1 FROM search_clusters WHERE name = ?1", params![name], |r| r.get(0)).optional()?;
-                        if taken.is_some() {
+                        if taken.is_some() || name_held(x, name, &[tenant_of(x, id)?], Some(id), now)? {
                             return Ok(Claim::Taken);
                         }
                     }
@@ -1887,6 +1949,8 @@ impl Store {
                  restored_at = ?3, expires_at = NULL WHERE id = ?1 AND claim = ?2 AND deleted_at IS NOT NULL",
                 params![id, claim, at],
             )?;
+            // Back under its own name, that's no longer held; under another, the one it had still is.
+            x.execute("DELETE FROM search_held_names WHERE name = (SELECT name FROM search_clusters WHERE id = ?1 AND deleted_at IS NULL)", params![id])?;
             Ok(Ok(n == 1))
         })?)
     }
@@ -2124,6 +2188,7 @@ impl Store {
                  ON CONFLICT (cluster_id) DO NOTHING",
                 params![id, now],
             )?;
+            hold_name(x, id, now)?;
             x.execute("DELETE FROM search_clusters WHERE id = ?1", params![id])?;
             x.execute("DELETE FROM search_export_targets WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_export_target_streams WHERE cluster_id = ?1", params![id])?;
@@ -2799,6 +2864,73 @@ impl Store {
     }
 }
 
+/// Whom new cluster `c`'s name may be held for, as its row says it ([`Store::insert_by`]).
+fn held_for(c: &SearchCluster) -> Vec<String> {
+    let known: Vec<String> = c.project_id.iter().chain(c.counted_toward().map(str::to_string).as_ref()).cloned().collect();
+    if known.is_empty() { vec![OPERATORS.to_string()] } else { known }
+}
+
+/// Whose a cluster is for its name (`c`, with its parent `p`): its project, a branch's its parent's
+/// (a branch is recorded there only later), else its owner or who made it, else the operator.
+const NAME_TENANT: &str = "COALESCE(c.project_id, p.project_id, c.owner, c.made_by, '')";
+const NAME_FROM: &str = "FROM search_clusters c LEFT JOIN search_clusters p ON p.id = c.parent_id";
+
+fn tenant_of(x: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<String> {
+    x.query_row(&format!("SELECT {NAME_TENANT} {NAME_FROM} WHERE c.id = ?1"), params![id], |r| r.get(0))
+}
+
+/// Whether `name` is held at `now` (Unix seconds) for another tenant than those of `by`; never from
+/// cluster `own`, whose name it was.
+fn name_held(x: &code_sql::Conn<'_>, name: &str, by: &[String], own: Option<&str>, now: i64) -> code_sql::Result<bool> {
+    let held: Option<(String, String)> =
+        x.query_row("SELECT tenant, cluster_id FROM search_held_names WHERE name = ?1 AND held_until > ?2", params![name, now], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    Ok(held.is_some_and(|(tenant, cluster)| own != Some(cluster.as_str()) && !by.contains(&tenant)))
+}
+
+/// Holds the name cluster `id` has, or had when its row is a deleted one's, from `at` (Unix seconds)
+/// for its tenant.
+fn hold_name(x: &code_sql::Conn<'_>, id: &str, at: i64) -> code_sql::Result<()> {
+    x.execute("DELETE FROM search_held_names WHERE held_until <= ?1", params![at])?;
+    x.execute(
+        &format!(
+            "INSERT INTO search_held_names (name, cluster_id, tenant, held_until) SELECT COALESCE(c.deleted_name, c.name), c.id, {NAME_TENANT}, CAST(?2 AS BIGINT) {NAME_FROM} WHERE c.id = ?1
+             ON CONFLICT (name) DO UPDATE SET cluster_id = excluded.cluster_id, tenant = excluded.tenant, held_until = excluded.held_until"
+        ),
+        params![id, at + NAME_HELD_S],
+    )?;
+    Ok(())
+}
+
+/// Holds the names of clusters deleted before names were held, once for the catalog: the newest of
+/// each name, unless another cluster has it again (its own row keeps it until its storage is cleared).
+fn hold_names_from_before(db: &Db) -> code_sql::Result<()> {
+    let now = db.now_ms()? / 1000;
+    db.write(|x| {
+        if x.execute("INSERT INTO search_node_settings (k, v) VALUES ('names_held_from', ?1) ON CONFLICT (k) DO NOTHING", params![now])? == 0 {
+            return Ok::<_, code_sql::Error>(());
+        }
+        let mut gone: Vec<(String, String, String, i64)> = x.query(
+            &format!("SELECT c.deleted_name, c.id, {NAME_TENANT}, c.deleted_at {NAME_FROM} WHERE c.deleted_at > ?1 AND c.deleted_name IS NOT NULL"),
+            params![now - NAME_HELD_S],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        gone.extend(x.query(
+            "SELECT name, cluster_id, COALESCE(project_id, owner, made_by, ''), deleted_at FROM search_purged WHERE deleted_at > ?1",
+            params![now - NAME_HELD_S],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?);
+        gone.sort_by_key(|(_, _, _, at)| std::cmp::Reverse(*at));
+        for (name, id, tenant, at) in gone {
+            x.execute(
+                "INSERT INTO search_held_names (name, cluster_id, tenant, held_until) SELECT ?1, ?2, ?3, CAST(?4 AS BIGINT) WHERE NOT EXISTS (SELECT 1 FROM search_clusters WHERE name = ?1 AND id <> ?2)
+                 ON CONFLICT (name) DO NOTHING",
+                params![name, id, tenant, at + NAME_HELD_S],
+            )?;
+        }
+        Ok(())
+    })
+}
+
 /// Whether `owner` may have one more always-on cluster: `None` unless `idle_timeout_s` is 0, the
 /// cap is set, and (for an existing cluster `id`) it isn't always-on already, so a cluster that
 /// already is keeps its other settings changeable when the cap is lowered.
@@ -3029,25 +3161,25 @@ pub(crate) mod tests {
         let owned = |id: &str, name: &str| SearchCluster { owner: Some("usr_h".into()), ..cluster(id, name) };
         let caps = Caps { clusters: 1, ..Caps::NONE };
         let half = owned("srch_h1", "half");
-        assert_eq!(s.insert_making(&half, caps, "m1", 100).await.unwrap(), Inserted::Yes);
+        assert_eq!(s.insert_making(&half, &held_for(&half), caps, "m1", 100).await.unwrap(), Inserted::Yes);
         assert!(s.get("srch_h1").await.unwrap().is_none() && s.by_name("half").await.unwrap().is_none() && s.id_of("srch_h1").unwrap().is_none());
         assert!(s.name_holder("half").await.unwrap().is_some_and(|h| h.going));
         assert_eq!(s.insert(&owned("srch_h2", "half"), Caps::NONE).await.unwrap(), Inserted::Taken);
         // Another one was made meanwhile: the cap decides when it's done.
         assert_eq!(s.insert(&owned("srch_h2", "whole"), caps).await.unwrap(), Inserted::Yes);
-        assert!(matches!(s.finish_making("srch_h1", "m1", caps).await.unwrap(), Err(Over::Clusters { .. })));
-        assert!(!s.finish_making("srch_h1", "other", Caps::NONE).await.unwrap().unwrap() && !s.drop_making("srch_h1", "other").await.unwrap());
+        assert!(matches!(s.finish_making("srch_h1", "m1", caps, &[]).await.unwrap(), Err(Over::Clusters { .. })));
+        assert!(!s.finish_making("srch_h1", "other", Caps::NONE, &[]).await.unwrap().unwrap() && !s.drop_making("srch_h1", "other").await.unwrap());
         // Its server died: whoever finds it takes it over, and it loses it.
         assert!(s.left_hidden(100).await.unwrap().is_empty() && !s.claim_hidden("srch_h1", "m2", 200, 100).await.unwrap());
         assert_eq!(s.left_hidden(101).await.unwrap().iter().map(|(c, to)| (c.id.as_str(), to.as_deref())).collect::<Vec<_>>(), [("srch_h1", Some("half"))]);
         assert!(s.claim_hidden("srch_h1", "m2", 200, 101).await.unwrap() && !s.renew_claim("srch_h1", "m1", 300).await.unwrap());
-        assert!(!s.finish_making("srch_h1", "m1", Caps::NONE).await.unwrap().unwrap());
+        assert!(!s.finish_making("srch_h1", "m1", Caps::NONE, &[]).await.unwrap().unwrap());
         s.drop_claim("srch_h1", "m2").await.unwrap();
         assert_eq!(s.left_hidden(0).await.unwrap().len(), 1, "let go: the next one's at once");
         assert!(s.claim_hidden("srch_h1", "m3", 200, 0).await.unwrap() && s.drop_making("srch_h1", "m3").await.unwrap());
         assert!(s.name_holder("half").await.unwrap().is_none());
-        assert_eq!(s.insert_making(&half, Caps::NONE, "m4", 100).await.unwrap(), Inserted::Yes);
-        assert!(s.finish_making("srch_h1", "m4", Caps::NONE).await.unwrap().unwrap());
+        assert_eq!(s.insert_making(&half, &held_for(&half), Caps::NONE, "m4", 100).await.unwrap(), Inserted::Yes);
+        assert!(s.finish_making("srch_h1", "m4", Caps::NONE, &[]).await.unwrap().unwrap());
         assert!(s.get("srch_h1").await.unwrap().is_some() && !s.drop_making("srch_h1", "m4").await.unwrap());
         assert!(s.name_holder("half").await.unwrap().is_some_and(|h| !h.going && h.of.as_deref() == Some("usr_h")));
 
@@ -3086,6 +3218,47 @@ pub(crate) mod tests {
         assert!(s.claim_hidden("srch_f", "d2", 30_000, 20_001).await.unwrap() && s.show("srch_f", "d2", 30_000, true).await.unwrap());
         assert_eq!(s.storage_byte_seconds("srch_f", 10_000, 30_100).await.unwrap(), 160.0 * 3000.0 + 100.0 * 3000.0);
         s.delete("srch_f").await.unwrap();
+    }
+
+    /// A deleted cluster's name is held for its tenant for 90 days, whether its data is kept or
+    /// gone at once, and those deleted before there were held names are read once.
+    async fn held_names(s: &Store) {
+        let now = crate::meter::now_ms() / 1000;
+        let of = |id: &str, name: &str, owner: Option<&str>| SearchCluster { owner: owner.map(str::to_string), ..cluster(id, name) };
+        let ann = of("srch_h", "held", Some("usr_ann"));
+        let bob = of("srch_i", "held", Some("usr_bob"));
+        assert_eq!(s.insert(&ann, Caps::NONE).await.unwrap(), Inserted::Yes);
+        // As it was before: deleted with nothing held.
+        assert!(s.hide("srch_h", "d", None, now, true).await.unwrap());
+        assert!(s.mark_deleted("srch_h", "deleted_srch_h_x", "d", now, now + 100).await.unwrap());
+        s.db.write(|x| {
+            x.execute("DELETE FROM search_held_names", params![])?;
+            x.execute("DELETE FROM search_node_settings WHERE k = 'names_held_from'", params![])
+        })
+        .unwrap();
+        // Read while its own row still has the name, which goes once its storage is cleared.
+        hold_names_from_before(&s.db).unwrap();
+        s.release_claim("srch_h", "d").await.unwrap();
+        assert_eq!(s.insert(&bob, Caps::NONE).await.unwrap(), Inserted::Taken);
+        // Her own branch may have it, but one that isn't finished doesn't let it go.
+        let hers = of("srch_k", "held", Some("usr_ann"));
+        assert_eq!(s.insert_making(&bob, &held_for(&bob), Caps::NONE, "m", now).await.unwrap(), Inserted::Taken);
+        assert_eq!(s.insert_making(&hers, &held_for(&hers), Caps::NONE, "m", now).await.unwrap(), Inserted::Yes);
+        assert!(s.drop_making("srch_k", "m").await.unwrap());
+        assert_eq!(s.insert(&bob, Caps::NONE).await.unwrap(), Inserted::Taken);
+        assert!(s.free_name("held").await.unwrap());
+        hold_names_from_before(&s.db).unwrap();
+        assert!(!s.free_name("held").await.unwrap(), "one let go isn't held again by the next start");
+        assert_eq!(s.insert(&bob, Caps::NONE).await.unwrap(), Inserted::Yes);
+        // Gone at once: held too, until its 90 days are over.
+        s.delete("srch_i").await.unwrap();
+        assert_eq!(s.claim_deleted("srch_h", "r", Some("held"), now, 0).await.unwrap(), Claim::Taken, "a restore takes no other tenant's");
+        assert_eq!(s.insert(&of("srch_j", "held", None), Caps::NONE).await.unwrap(), Inserted::Taken, "the operator's own clusters neither");
+        s.db.write(|x| x.execute("UPDATE search_held_names SET held_until = ?1", params![now - 1])).unwrap();
+        assert_eq!(s.insert(&of("srch_j", "held", None), Caps::NONE).await.unwrap(), Inserted::Yes);
+        s.delete("srch_j").await.unwrap();
+        assert_eq!(s.claim_deleted("srch_h", "p", None, now + 200, 0).await.unwrap(), Claim::Claimed { reserved: "deleted_srch_h_x".into() });
+        assert!(s.finish_purge("srch_h", "p").await.unwrap());
     }
 
     async fn metrics_and_slowlog_rings(s: &Store) {
@@ -3156,6 +3329,7 @@ pub(crate) mod tests {
     async fn all(s: &Store) {
         crud(s).await;
         deleted_claims(s).await;
+        held_names(s).await;
         hidden_rows(s).await;
         hidden_time_is_free(s).await;
         usage_totals(s).await;

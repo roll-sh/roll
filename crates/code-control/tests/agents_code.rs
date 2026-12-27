@@ -790,6 +790,34 @@ async fn a_persons_machine_works_on_their_orgs_repos() {
     let (s, c) = a.req("GET", &format!("{APP}/changes/{change}"), None, Some(ADMIN)).await;
     assert_eq!((s, c["branch"].as_str()), (StatusCode::OK, Some(worktree.branch.as_str())), "{c}");
 
+    // main broke after its last green commit: a new thread starts at that commit, not at the head.
+    let r = a.code.find_repo("acme", "app").unwrap();
+    let green = a.code.store.resolve(&r.id, "main").unwrap().unwrap();
+    a.code.set_green(&r, &green).unwrap();
+    let (s, v) = a.req("POST", &format!("{APP}/land"), Some(json!({ "message": "oops", "files": { "broken.txt": { "content": "x\n" } } })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = a.req("POST", &format!("{APP}/work"), Some(json!({ "title": "main is broken", "labels": ["broken-main"] })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = cmd(json!({ "type": "thread.create", "project": project, "provider": "codex", "worktree": true, "title": "Next" })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let next = agent_proto::ThreadId(v["id"].as_str().unwrap().to_string());
+    let mut base = None;
+    for _ in 0..500 {
+        let (_, state) = as_ada("GET", "/v1/code/agents/ada/state".into(), None).await;
+        let state: agent_proto::State = serde_json::from_value(state).unwrap();
+        base = state.entities.into_iter().find_map(|m| match m.entity {
+            Entity::Thread(t) if t.id == next => t.worktree,
+            _ => None,
+        });
+        if base.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let base = base.expect("the second thread's worktree");
+    assert_eq!(base.base, a.code.store.derive_git(&r.id, &green).unwrap().0.hex());
+    assert!(!Path::new(&base.path).join("broken.txt").exists());
+
     // Read only: it still clones, but doesn't publish.
     set(Some(RepoPermission::Read));
     let (s, v) = cmd(clone.clone()).await;

@@ -79,6 +79,15 @@ impl DeviceAttest {
         self.no_binding && self.on()
     }
 
+    /// Whether it takes a device or an account that `was` refuses, for what a session proves who it
+    /// is to allow (docs/secrets.md, "Step-up").
+    pub(crate) fn lets_more_in(&self, was: &DeviceAttest) -> bool {
+        // An allowlist: none is any app's.
+        let wider = |now: &Option<Vec<String>>, was: &Option<Vec<String>>| was.as_ref().is_some_and(|was| now.as_ref().is_none_or(|now| now.iter().any(|x| !was.contains(x))));
+        let android = self.android && (!was.android || (was.require_strongbox && !self.require_strongbox) || wider(&self.android_packages, &was.android_packages) || wider(&self.android_signers, &was.android_signers));
+        android || (self.apple && !was.apple) || (self.without_binding() && !was.without_binding())
+    }
+
     pub(crate) fn takes(&self, format: &str) -> bool {
         match format {
             "apple" => self.apple,
@@ -830,6 +839,28 @@ mod tests {
             assert_eq!(&got, fingerprint, "{format}");
         }
         Roots::vendors();
+    }
+
+    #[test]
+    fn settings_let_more_in_only_when_they_take_what_was_refused() {
+        let set = |json: &str| serde_json::from_str::<DeviceAttest>(json).unwrap();
+        let one = r#"{"android":true,"android_packages":["com.example.a"]}"#;
+        for (was, now, more) in [
+            ("{}", r#"{"android":true}"#, true),
+            (r#"{"apple":true}"#, r#"{"apple":true,"no_binding":true}"#, true),
+            (r#"{"android":true,"require_strongbox":true}"#, r#"{"android":true}"#, true),
+            (r#"{"android":true}"#, r#"{"android":true,"require_strongbox":true}"#, false),
+            (one, r#"{"android":true}"#, true),
+            (one, r#"{"android":true,"android_packages":["com.example.a","com.example.b"]}"#, true),
+            (r#"{"android":true,"android_packages":["com.example.a","com.example.b"]}"#, one, false),
+            (r#"{"android":true,"android_signers":["aa"]}"#, r#"{"android":true,"android_signers":["bb"]}"#, true),
+            (r#"{"android":true}"#, one, false),
+            (one, one, false),
+            (one, r#"{"apple":true}"#, true),
+            (r#"{"apple":true,"android":true,"no_binding":true}"#, "{}", false),
+        ] {
+            assert_eq!(set(now).lets_more_in(&set(was)), more, "{was} to {now}");
+        }
     }
 
     #[test]

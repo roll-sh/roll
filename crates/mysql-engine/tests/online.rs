@@ -356,9 +356,6 @@ async fn keys(s: &Server) -> (std::collections::BTreeMap<Vec<u8>, usize>, usize)
     (tables, notes)
 }
 
-/// kv-store lets dropped rows go from storage though nothing is written after the drop: from its next push on.
-const STORE_LETS_GO: bool = false;
-
 /// Whatever ends an ALTER, and whenever, nothing of it stays stored: not in the store's keys and not in the bytes
 /// that are paid for. An error or KILL clears up at once, what a node that is gone left goes when the database is
 /// loaded next, though nobody alters anything again.
@@ -418,7 +415,7 @@ async fn an_alter_that_ends_early_leaves_nothing_stored() {
             assert_eq!((tables.values().copied().collect::<Vec<_>>(), notes), (vec![16384], 0), "{what}: one table with one index");
             let now;
             (s, now) = s.stored_bytes().await;
-            assert!(!STORE_LETS_GO || now < before + before / 4, "{what}: {before} bytes before, {now} after");
+            assert!(now < before + before / 4, "{what}: {before} bytes before, {now} after");
         }
     }
     // And one that ends well leaves the new table alone.
@@ -428,13 +425,13 @@ async fn an_alter_that_ends_early_leaves_nothing_stored() {
     assert_eq!(keys(&s).await.0.values().copied().collect::<Vec<_>>(), [16384]);
     let now;
     (s, now) = s.stored_bytes().await;
-    assert!(!STORE_LETS_GO || now < before + before / 2, "after an ALTER: {before} bytes before, {now} after");
+    assert!(now < before + before / 2, "after an ALTER: {before} bytes before, {now} after");
     let mut c = s.connect(Some("test")).await;
     c.run("DROP TABLE t").await;
     c.0.end().await;
     let now;
     (_, now) = s.stored_bytes().await;
-    assert!(!STORE_LETS_GO || now < before / 4, "after DROP TABLE: {before} bytes before, {now} after");
+    assert!(now < before / 4, "after DROP TABLE: {before} bytes before, {now} after");
 }
 
 /// Several begin at once in a database that was just loaded: none takes another's for leftovers.
@@ -495,4 +492,28 @@ async fn a_snapshot_from_before_an_alter() {
         c.run("COMMIT").await;
         assert_eq!(c.run("SELECT id, a FROM e ORDER BY id").await, "1|11\n3|30", "{alter}, afterwards");
     }
+}
+
+/// Loading a database and reading from it writes nothing, whatever is looked for at its beginning. (The first time
+/// what was counted of the new rows may still be stored.)
+#[tokio::test]
+async fn a_wake_that_only_reads_writes_nothing() {
+    let mut s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    table(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b VARCHAR(20))").await;
+    c.0.end().await;
+    let mut puts = Vec::new();
+    for _ in 0..4 {
+        s = s.restart().await;
+        let before = s.log.stats();
+        let mut c = s.connect(Some("test")).await;
+        assert_eq!(c.run("SELECT a FROM t WHERE id = 77").await.lines().count(), 1);
+        c.0.end().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s = s.restart().await;
+        let after = s.log.stats();
+        println!("{} puts, {} gets", after.puts - before.puts, after.gets - before.gets);
+        puts.push(after.puts - before.puts);
+    }
+    assert_eq!(puts[1..], [0, 0, 0], "{puts:?}");
 }

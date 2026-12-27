@@ -75,6 +75,8 @@ pub(crate) struct TxInner {
     tally: Arc<Tally>,
     /// What it said when this began.
     began: Used,
+    /// Tables whose counters go with it, unless that was undone.
+    counters: Mutex<Vec<u64>>,
 }
 
 /// What came of asking for a lock.
@@ -143,6 +145,7 @@ impl TxInner {
             began: o.tally.used(),
             tally: o.tally,
             db,
+            counters: Mutex::default(),
         })
     }
 
@@ -382,7 +385,10 @@ impl TxInner {
             return Err(Error::NoRoom);
         }
         let keys = rows.iter().map(|r| r.0.clone()).collect();
-        let run = writes::spill(self.db.store.clone(), rows).await?;
+        let run = {
+            let _room = self.db.store.work.spill(options.tx_memory.max(1)).await;
+            writes::spill(self.db.store.clone(), rows).await?
+        };
         let (runs, undone) = {
             let mut st = self.state.lock();
             if st.writes.n != n {
@@ -707,6 +713,14 @@ impl Tx {
         self.0.write(key, value.map_or(Value::Delete, Value::Put)).await
     }
 
+    /// The table's AUTO_INCREMENT counter goes at commit, with whatever is done later with a
+    /// [`crate::Counter`] that somebody still has. The table's id isn't used again.
+    pub async fn drop_counter(&self, table: u64) -> Result<()> {
+        let _call = self.0.call()?;
+        self.0.counters.lock().push(table);
+        self.0.write(crate::db::counter_key(table), Value::Delete).await
+    }
+
     /// Drop every row of an index at commit, whatever its size (DROP and TRUNCATE TABLE), those too
     /// that this transaction wrote before; until then it still reads them. Nobody else uses the
     /// index, and its keys aren't used again: a truncated table gets a new prefix.
@@ -763,6 +777,13 @@ impl Tx {
             return Ok(db.visible());
         }
         db.ready().await?;
+        let mut counters = std::mem::take(&mut *tx.counters.lock());
+        for i in (0..counters.len()).rev() {
+            // Undone since, with its statement.
+            if !matches!(tx.own(&crate::db::counter_key(counters[i])).await?, Some(Value::Delete)) {
+                counters.swap_remove(i);
+            }
+        }
         let (rows, drops) = {
             let mut st = tx.state.lock();
             let rows = st.writes.runs.is_empty().then(|| st.writes.take_rows());
@@ -780,8 +801,9 @@ impl Tx {
                     tx.own_heads(&Bytes::new(), &end, false, 1024, 64, &mut heads);
                     heads
                 };
-                let tables = tx.db.write_unversioned(heads, &drops).await?;
-                let lsn = tx.db.commit_tables(tables, ranges).await?;
+                let bytes = tx.state.lock().writes.disk_bytes() as usize;
+                let tables = tx.db.write_unversioned(heads, bytes, &drops).await?;
+                let lsn = tx.db.commit_tables(tables, ranges, &counters).await?;
                 drop((call, me));
                 tx.db.stored(lsn).await?;
                 tx.db.count(Used { commits: 1, ..Used::default() });
@@ -791,9 +813,12 @@ impl Tx {
             // It broke off, nobody knows where.
             .unwrap_or_else(|e| Err(db.fail(&format!("a large commit: {e}"))));
         };
-        let commit = Commit { rows, drops: ranges, tables: Vec::new() };
-        let body = commit.encode()?;
-        let lsn = db.append(&body, commit.rows, commit.drops)?;
+        let lsn = {
+            // Its encoding goes before the wait for storage.
+            let commit = Commit { rows, drops: ranges, tables: Vec::new() };
+            let body = commit.encode()?;
+            db.append(&body, commit.rows, commit.drops, &counters)?
+        };
         // The log has them in memory until they are stored.
         let _counted = std::mem::take(&mut tx.state.lock().counted);
         drop(call);

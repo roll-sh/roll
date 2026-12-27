@@ -327,6 +327,7 @@ impl Session {
         // What the query names is what there was before.
         let plan = match &c.query {
             Some(q) => {
+                self.engine.has_room(&table.name)?;
                 let mut env = self.env();
                 env.writing = true;
                 Some(self.bind_query(&env, q).await?)
@@ -657,6 +658,9 @@ impl Session {
 
         // What goes through the rows, and may take long.
         let work = x.copy || online::has_new_index(&old, &x) || checks && !x.new_keys.is_empty();
+        if work {
+            self.engine.has_room(&old.name)?;
+        }
         let renamed = name_of(&x.table) != name;
         if work && renamed && way.said {
             return Err(Error::unsupported("LOCK=NONE or SHARED of an ALTER TABLE that goes through a table's rows and renames it"));
@@ -733,14 +737,34 @@ impl Session {
         change.commit().await
     }
 
-    /// The AUTO_INCREMENT counter goes on where it was, or where it was told to: never under what is used.
-    /// Before the commit, which stores it.
+    /// The AUTO_INCREMENT counter goes on where it was, or where it was told to: never under what is used. So does
+    /// the one that numbers the rows of a table without a key, which keep their numbers in a copy.
+    /// Before the commit, which stores them.
     pub(crate) async fn go_on_counting(&self, old: &Table, x: &Altered) -> Result<()> {
-        let before = if old.auto_increment().is_some() { Some(self.engine.db.counter(old.id as u64).await.map_err(from_store)?.next()) } else { None };
-        let next = x.auto_increment.into_iter().chain(before.filter(|_| x.copy)).max();
-        if let Some(n) = next.filter(|n| *n > 1) {
+        if x.copy {
+            self.count_on(&[old], &[&x.table]).await?;
+        }
+        if let Some(n) = x.auto_increment.filter(|n| *n > 1) {
             let counter = self.engine.db.counter(x.table.id as u64).await.map_err(from_store)?;
             counter.set(n.max(counter.next()));
+        }
+        Ok(())
+    }
+
+    /// Rows of the tables `from` are now in those of `to`: none of these gives a number, of AUTO_INCREMENT or of a
+    /// row without a key, that one of them may have. To be called before the commit that puts the rows there.
+    pub(crate) async fn count_on(&self, from: &[&Table], to: &[&Table]) -> Result<()> {
+        type Counts = fn(&Table) -> bool;
+        let both: [(u64, Counts); 2] = [(0, |t| t.auto_increment().is_some()), (crate::statement::HIDDEN, |t| t.clustered().kind == IndexKind::Hidden)];
+        for (which, counts) in both {
+            let mut next = 1;
+            for t in from.iter().filter(|t| counts(t)) {
+                next = next.max(self.engine.db.counter(t.id as u64 | which).await.map_err(from_store)?.next());
+            }
+            for t in to.iter().filter(|t| next > 1 && counts(t)) {
+                let counter = self.engine.db.counter(t.id as u64 | which).await.map_err(from_store)?;
+                counter.set(next.max(counter.next()));
+            }
         }
         Ok(())
     }

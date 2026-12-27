@@ -1072,22 +1072,31 @@ async fn a_read_with_its_writes_seq_never_reads_a_replica_without_the_write() {
         let (status, headers, list) = r.send("GET", LIST, None, &after).await;
         assert_eq!((status, r.forwarded(), keys_in(&list)), (200, before + 1, both.clone()));
         assert!(headers.get("x-roll-region").is_none(), "the home's answer");
-        // The replica catches up while the read waits: answered here.
-        let dir = r.dir.path().to_path_buf();
-        let home = r.home.clone();
-        let catch_up = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            // The next beat, then the replica replays it.
-            tokio::task::spawn_blocking(move || {
-                home.beacon_beat().unwrap();
-                replicate(&dir)
-            })
-            .await
-            .unwrap();
-        });
-        let (status, headers, list) = r.send("GET", LIST, None, &after).await;
-        catch_up.await.unwrap();
-        assert_eq!((status, r.forwarded(), keys_in(&list)), (200, before + 1, both.clone()));
+        // The replica catches up while the read waits: answered here. On a busy machine it may take
+        // longer than a read waits, and the home answers, as it should: then with a newer write.
+        let mut here = None;
+        for n in 2..22 {
+            let v = serde_json::json!({ "value": format!("sk_live_{n}") });
+            let (status, headers, v) = r.send("PUT", "/environments/production/secrets/API_KEY", Some(v), &[]).await;
+            assert_eq!(status, 200, "{v}");
+            let seq = headers["x-roll-seq"].to_str().unwrap().to_string();
+            r.home.beacon_beat().unwrap();
+            let dir = r.dir.path().to_path_buf();
+            let catch_up = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::task::spawn_blocking(move || replicate(&dir)).await.unwrap();
+            });
+            let before = r.forwarded();
+            let (status, headers, list) = r.send("GET", LIST, None, &[("x-roll-min-seq", seq.as_str())]).await;
+            catch_up.await.unwrap();
+            let local = headers.get("x-roll-region").is_some();
+            assert_eq!((status, r.forwarded(), keys_in(&list)), (200, before + usize::from(!local), both.clone()));
+            if local {
+                here = Some((seq, headers));
+                break;
+            }
+        }
+        let (seq, headers) = here.expect("a read that waited was answered from the replica");
         assert_eq!(headers["x-roll-region"].to_str().unwrap(), "us-west-2");
         assert!(headers["x-roll-seq"].to_str().unwrap().parse::<u64>().unwrap() >= seq.parse::<u64>().unwrap());
     } else {
@@ -1131,7 +1140,9 @@ async fn a_read_region_that_cannot_reach_the_home_stops_serving_within_ten_secon
     assert_eq!(r.send("GET", LIST, None, &[]).await.0, 200);
 }
 
-/// The region's spooled batches, by number: (number, path).
+/// The region's spooled batches, by number: (number, path). A read's two rows (when its keys were
+/// last read, then its audit row) may fall into two of them: the writer closes one 50 ms after its
+/// first row.
 fn batches(spool: &std::path::Path) -> Vec<(u64, std::path::PathBuf)> {
     let region = spool.join("secrets/spool/us-west-2");
     let mut out = Vec::new();
@@ -1164,12 +1175,13 @@ async fn a_read_regions_reveals_land_on_the_one_chain_and_verify() {
         assert!(v.to_string().contains("postgres://a"), "{path}: {v}");
     }
     assert_eq!(r.forwarded(), 0, "nothing went home");
-    assert_eq!(batches(spool.path()).len(), 3, "each read answered once its batch was stored");
+    assert!(batches(spool.path()).len() >= 3, "each read answered once its batch was stored");
     // Spooled, not yet the home's: the chain has the write's rows only.
     let before = r.rows("secrets.");
     assert!(before.iter().all(|e| e.region.is_none()) && !before.iter().any(|e| e.action == "secrets.reveal"));
     let m = r.merge();
-    assert_eq!((m.batches, m.rows, m.breaks.len()), (3, 6, 0), "each read's audit row and its keys' last read");
+    assert!(m.batches >= 3, "{}", m.batches);
+    assert_eq!((m.rows, m.breaks.len()), (6, 0), "each read's audit row and its keys' last read");
     assert_eq!(r.merge().rows, 0, "a merge that runs again appends nothing");
     let merged: Vec<_> = r.rows("secrets.").into_iter().filter(|e| e.region.is_some()).collect();
     let actions: Vec<&str> = merged.iter().map(|e| e.action.as_str()).collect();
@@ -1209,25 +1221,30 @@ async fn a_spool_batch_edited_or_missing_is_reported_and_never_appended() {
     let r = Regions::spooled(Arc::new(roll_region::spool::Dir::new(spool.path()).unwrap())).await;
     const REVEAL: &str = "/environments/production/secrets/DB_URL/value";
     assert_eq!(r.send("GET", REVEAL, None, &[]).await.0, 200);
-    assert_eq!(r.merge().batches, 1, "batch 1 merged: the node's cursor names the project");
+    let first = r.merge().batches;
+    assert!(first >= 1, "the first read merged: the node's cursor names the project");
     for _ in 0..4 {
         assert_eq!(r.send("GET", REVEAL, None, &[]).await.0, 200);
     }
     let b = batches(spool.path());
-    assert_eq!(b.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
-    // Batch 2 edited (its MAC no longer checks), 3 deleted, 4 replaced by a copy of 1.
-    let two = std::fs::read_to_string(&b[1].1).unwrap();
-    std::fs::write(&b[1].1, two.replace("revealed DB_URL", "revealed nothing")).unwrap();
-    std::fs::remove_file(&b[2].1).unwrap();
-    std::fs::copy(&b[0].1, &b[3].1).unwrap();
+    let last = b.len() as u64;
+    assert!(b.iter().map(|(n, _)| *n).eq(1..=last), "{b:?}");
+    // The batches with the four later reveals' rows: the first edited (its MAC no longer checks),
+    // the second deleted, the third replaced by a copy of batch 1.
+    let revealed: Vec<_> = b.iter().skip(first as usize).filter(|(_, path)| std::fs::read_to_string(path).unwrap().contains("revealed DB_URL")).collect();
+    let [edited, missing, replayed, _] = revealed[..] else { panic!("each reveal's row in a batch of its own: {b:?}") };
+    let was = std::fs::read_to_string(&edited.1).unwrap();
+    std::fs::write(&edited.1, was.replace("revealed DB_URL", "revealed nothing")).unwrap();
+    std::fs::remove_file(&missing.1).unwrap();
+    std::fs::copy(&b[0].1, &replayed.1).unwrap();
     let m = r.merge();
     let whys: Vec<(u64, &str)> = m.breaks.iter().map(|b| (b.batch, b.why.as_str())).collect();
-    assert_eq!(whys, [(2, "edited"), (3, "missing"), (4, "replayed")]);
-    assert_eq!(m.batches, 1, "batch 5 follows, and only it");
+    assert_eq!(whys, [(edited.0, "edited"), (missing.0, "missing"), (replayed.0, "replayed")]);
+    assert_eq!(m.batches, last - first - 3, "the others still merge, and only they");
     let again = r.merge();
     assert_eq!((again.batches, again.breaks.len()), (0, 0), "reported once, appended never");
     let reveals = r.rows("secrets.reveal");
-    assert_eq!(reveals.len(), 2, "batches 1 and 5: {reveals:?}");
+    assert_eq!(reveals.len(), 2, "the first and the last: {reveals:?}");
     assert!(!r.rows("secrets.").iter().any(|e| e.summary.contains("nothing")), "the edited row never landed");
     let gaps = r.rows("audit.spool_gap");
     assert_eq!(gaps.len(), 3, "a row for each break in the project's chain: {gaps:?}");
@@ -1235,10 +1252,37 @@ async fn a_spool_batch_edited_or_missing_is_reported_and_never_appended() {
     let health = r.home.health().unwrap();
     let broken = health["region"]["spool"]["spool_broken"].as_array().cloned().unwrap_or_default();
     assert_eq!(broken.len(), 3, "{health}");
-    assert_eq!(health["region"]["spool"]["regions"]["us-west-2"]["nodes"][0]["batch"], 5, "{health}");
+    assert_eq!(health["region"]["spool"]["regions"]["us-west-2"]["nodes"][0]["batch"], last, "{health}");
     r.home.sweep_audit_chain(i64::MAX / 2).unwrap();
     let v = r.home.verify_audit(&r.project, Default::default(), &Caller::operator()).unwrap();
     assert!(v.ok, "the breaks are rows on the chain, not breaks in it: {v:?}");
+}
+
+/// A read's two rows may fall into two batches, the first with nothing but when its keys were last
+/// read. A break right after such a batch, or right before one, still has its row in the chain of
+/// the project the keys are in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_break_beside_a_batch_with_no_audit_row_is_in_its_projects_chain() {
+    let spool = scratch();
+    let r = Regions::spooled(Arc::new(roll_region::spool::Dir::new(spool.path()).unwrap())).await;
+    for (node, edited) in [("after-one", 2), ("before-one", 1)] {
+        let w = roll_region::spool::Writer::start(r.spool.clone().unwrap(), spool_keys(), roll_secrets::region::SPOOL_PRODUCT, "us-west-2", node).unwrap();
+        for _ in 0..2 {
+            let read = serde_json::json!({ "kind": "read", "project": r.project, "rows": [], "by": "usr_root", "at": 1 });
+            w.submit_wait(read, std::time::Duration::from_secs(10)).unwrap();
+        }
+        let run = w.node();
+        let (_, path) = batches(spool.path()).into_iter().find(|(n, path)| *n == edited && path.parent().unwrap().ends_with(&run)).unwrap();
+        let was = std::fs::read_to_string(&path).unwrap();
+        assert!(was.contains("usr_root"));
+        std::fs::write(&path, was.replace("usr_root", "usr_lee")).unwrap();
+        let m = r.merge();
+        assert_eq!((m.batches, m.breaks.len(), m.breaks[0].batch), (1, 1, edited), "{node}");
+        let gaps: Vec<_> = r.rows("audit.spool_gap").into_iter().filter(|g| g.summary.contains(&run)).collect();
+        assert_eq!(gaps.len(), 1, "{node}: {gaps:?}");
+        assert_eq!(r.merge().breaks.len(), 0, "told once");
+    }
+    assert_eq!(r.rows("audit.spool_gap").len(), 2);
 }
 
 /// A node's newest batches deleted, with nothing after them: the home kept the node's high-water
@@ -1249,23 +1293,24 @@ async fn a_nodes_newest_batches_deleted_after_the_home_heard_of_them_are_missing
     let r = Regions::spooled(Arc::new(roll_region::spool::Dir::new(spool.path()).unwrap())).await;
     const REVEAL: &str = "/environments/production/secrets/DB_URL/value";
     assert_eq!(r.send("GET", REVEAL, None, &[]).await.0, 200);
-    assert_eq!(r.merge().batches, 1);
+    let first = r.merge().batches;
     for _ in 0..2 {
         assert_eq!(r.send("GET", REVEAL, None, &[]).await.0, 200);
     }
-    // The node's next beacon ask tells the home it stored batch 3; then 2 and 3 go.
+    // The node's next beacon ask tells the home what it stored since; then all of that goes.
     r.region.poll().await;
     let b = batches(spool.path());
-    assert_eq!(b.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2, 3]);
-    for (_, path) in &b[1..] {
+    let last = b.len() as u64;
+    assert!(last >= first + 2 && b.iter().map(|(n, _)| *n).eq(1..=last), "{b:?}");
+    for (_, path) in &b[first as usize..] {
         std::fs::remove_file(path).unwrap();
     }
     let m = r.merge();
     let whys: Vec<(u64, u64, &str)> = m.breaks.iter().map(|b| (b.batch, b.through, b.why.as_str())).collect();
-    assert_eq!(whys, [(2, 3, "missing")]);
+    assert_eq!(whys, [(first + 1, last, "missing")]);
     assert_eq!(r.merge().breaks.len(), 0, "reported once");
     let gaps = r.rows("audit.spool_gap");
-    assert!(gaps.len() == 1 && gaps[0].summary.contains("batches 2–3"), "{gaps:?}");
+    assert!(gaps.len() == 1 && gaps[0].summary.contains(&format!("batches {}–{last}", first + 1)), "{gaps:?}");
 }
 
 /// A store the test holds shut: a put waits until it's opened, or fails while it's down.
@@ -1318,7 +1363,8 @@ async fn audit_required_answers_only_once_the_batch_is_stored() {
     *held.open.lock().unwrap() = true;
     held.opened.notify_all();
     let (status, _, v) = asked.await.unwrap();
-    assert_eq!((status, batches(spool.path()).len()), (200, 1), "{v}");
+    assert_eq!(status, 200, "{v}");
+    assert!(batches(spool.path()).iter().any(|(_, path)| std::fs::read_to_string(path).unwrap().contains("revealed DB_URL")), "answered with its row stored");
     assert_eq!(v["value"], "postgres://a");
     held.down.store(true, std::sync::atomic::Ordering::SeqCst);
     let (status, _, v) = r.send("GET", REVEAL, None, &[]).await;
@@ -1372,8 +1418,9 @@ async fn a_key_rotation_waits_for_a_read_regions_spool_to_drain_and_a_retired_re
     let spool = scratch();
     let store = Arc::new(Dark { dir: roll_region::spool::Dir::new(spool.path()).unwrap(), fail_gets: 0.into() });
     let r = Regions::spooled(store.clone()).await;
-    // A reveal in the region, its batch MACed under the old key; then the home rotates.
+    // A reveal in the region, its rows MACed under the old key; then the home rotates.
     assert_eq!(r.send("GET", "/environments/production/secrets/DB_URL/value", None, &[]).await.0, 200);
+    let waits = batches(spool.path()).len();
     let (old, new) = ("k".repeat(32), "n".repeat(32));
     let home = node_keyed(r.dir.path(), r.ws.clone(), Default::default(), None, Keyring::new(&new, Some(&old)).unwrap());
     home.set_spool_regions(vec!["us-west-2".into()]);
@@ -1391,10 +1438,10 @@ async fn a_key_rotation_waits_for_a_read_regions_spool_to_drain_and_a_retired_re
     assert!(home.merge_spool(&reader).is_err());
     let h = home.health().unwrap();
     let w = region(&h);
-    assert_eq!((h["resealed"] != "all", &w["waiting"]["batches"], &w["waiting"]["not_current"], &w["drained"]), (true, &1.into(), &1.into(), &false.into()), "{h}");
+    assert_eq!((h["resealed"] != "all", &w["waiting"]["batches"], &w["waiting"]["not_current"], &w["drained"]), (true, &waits.into(), &waits.into(), &false.into()), "{h}");
     assert!(w["waiting"]["oldest_at"].is_i64() && h["region"]["spool"]["drained_since"].is_null(), "{h}");
     // Merged, but the region's node may still write under the old key.
-    assert_eq!(home.merge_spool(&reader).unwrap().batches, 1);
+    assert_eq!(home.merge_spool(&reader).unwrap().batches as usize, waits);
     assert_eq!(rows("secrets.reveal").len(), 1);
     let h = home.health().unwrap();
     assert_ne!(h["resealed"], "all", "{h}");

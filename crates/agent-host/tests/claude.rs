@@ -620,11 +620,13 @@ fn launch_flags_follow_the_session_config() {
 }
 
 /// A bot's session (docs/code/bots.md §7.1): the user's settings only and roll's MCP servers
-/// only, so the checkout can't add hooks, settings or servers. Without it, the project's own.
+/// only, so the checkout can't add hooks, settings or servers, and Claude Code's own memory off
+/// (§7.8). A person's: the project's own too, and their memory as they set it.
 fn an_isolated_session_takes_only_the_users_config() {
     block_on(async {
         let mut o = opts(RuntimeMode::AutoEdit);
         o.isolated = true;
+        o.no_memory = true;
         o.mcp = vec![McpServer { name: "roll".into(), url: "http://localhost:9/v1/code/mcp".into(), headers: vec![] }];
         let mut r = Replay::start("recorded/basic", o).await;
         r.send_text("Reply with exactly: ok").await;
@@ -633,6 +635,8 @@ fn an_isolated_session_takes_only_the_users_config() {
         let args = &r.launches()[0];
         assert!(has_flags(args, &["--setting-sources", "user"]), "{args:?}");
         assert!(args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");
+        let settings = |args: &[String]| serde_json::from_str::<Value>(&args[args.iter().position(|a| a == "--settings").unwrap() + 1]).unwrap();
+        assert_eq!(settings(args)["env"], json!({"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}));
         let mut r = Replay::start("recorded/basic", opts(RuntimeMode::AutoEdit)).await;
         r.send_text("Reply with exactly: ok").await;
         r.turn().await;
@@ -640,6 +644,7 @@ fn an_isolated_session_takes_only_the_users_config() {
         let args = &r.launches()[0];
         assert!(has_flags(args, &["--setting-sources", "user,project,local"]), "{args:?}");
         assert!(!args.iter().any(|a| a == "--strict-mcp-config"), "{args:?}");
+        assert_eq!(settings(args), json!({"showThinkingSummaries": true}));
     });
 }
 
@@ -719,6 +724,7 @@ struct Opts {
     /// The machine's "Auto-compact after" (`ProviderConfig::auto_compact_window`).
     auto_compact_window: Option<u64>,
     isolated: bool,
+    no_memory: bool,
 }
 
 impl Opts {
@@ -801,6 +807,7 @@ impl Replay {
             isolated: o.isolated,
             provider: None,
             no_web: false,
+            no_memory: o.no_memory,
         };
         let (session, rx) = claude.start(cfg.clone()).await.unwrap();
         Self { claude, cfg, session, rx, events: Vec::new(), prompts, argv, deltas: false, refs: false, context: false, _dir: dir, cwd }

@@ -430,13 +430,134 @@ async fn a_drop_between_neighbours_is_carried_out_once() {
     tx.drop_range(&Span::prefix(vec![2])).unwrap();
     tx.commit().await.unwrap();
     db.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let before = log.stats();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(log.stats(), before, "it goes on and on");
-    assert!(log.stats().puts < 20, "{before:?}");
+    let quiet = async {
+        loop {
+            let before = log.stats();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if log.stats() == before {
+                return before;
+            }
+        }
+    };
+    let used = tokio::time::timeout(Duration::from_secs(20), quiet).await.expect("it goes on and on");
+    assert!(used.puts < 20, "{used:?}");
     let left = rows(&begin(&db), KeyRange::new(vec![1], vec![4]), ScanOptions::default()).await;
     assert_eq!((left.len(), left.iter().any(|r| r.0[0] == 2)), (2000, false));
+}
+
+/// A dropped table goes from storage also if nothing is ever written after it: while the database is
+/// awake, or at its next wake. Then waking writes nothing again.
+#[tokio::test]
+async fn what_was_dropped_goes_though_nothing_follows() {
+    // (rows of a neighbour in the same table, somebody still reads from before the drop, closed at once)
+    for (neighbours, reads, hurry) in [(0u32, false, true), (0, false, false), (0, true, false), (10, false, true), (10, false, false), (10, true, false)] {
+        let what = format!("neighbours {neighbours}, reads {reads}, hurry {hurry}");
+        let bucket = Bucket::new(1, Faults::default());
+        let (log, store) = node(&bucket, StoreOptions::default()).await;
+        store.create("mysql/a", Duration::ZERO).await.unwrap();
+        let mut db = store.open("mysql/a").await.unwrap();
+        let tx = begin(&db);
+        for (index, n) in [(1u8, neighbours), (2, 5000)] {
+            for i in 0..n {
+                tx.load([&[index][..], &i.to_be_bytes()].concat().into(), Some(noise(i, 100))).await.unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+        db.flush().await.unwrap();
+        let reader = begin(&db);
+        let mut c = reads.then(|| reader.scan(Span::prefix(vec![2]).into(), ScanOptions::default()).unwrap());
+        let tx = begin(&db);
+        tx.drop_range(&Span::prefix(vec![2])).unwrap();
+        tx.commit().await.unwrap();
+        if let Some(c) = &mut c {
+            // Longer than any flush: what it reads stays.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!c.next_batch().await.unwrap().is_empty(), "{what}");
+        }
+        drop(c);
+        reader.rollback().await.unwrap();
+        if !hurry {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        for wake in 0..5 {
+            db.close().await.unwrap();
+            if wake > 1 {
+                let before = log.stats().puts;
+                store.open("mysql/a").await.unwrap().close().await.unwrap();
+                assert_eq!(log.stats().puts, before, "it writes at every wake: {what}");
+            }
+            db = store.open("mysql/a").await.unwrap();
+            assert_eq!(all(&begin(&db)).await.len(), neighbours as usize, "{what}");
+        }
+        for _ in 0..3 {
+            log.collect_garbage().await.unwrap();
+        }
+        let stored = log.stored_bytes("mysql/a").await.unwrap().0;
+        assert!(stored < 20_000, "{stored} bytes are left of 500,000: {what}");
+    }
+}
+
+/// A neighbour's hung upload has all the memory to write tables with, just when a database has to go to another
+/// node. It goes without writing them: nothing is lost, the next wake writes them once, and after that waking
+/// to read writes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_close_doesnt_wait_for_a_neighbours_upload() {
+    let bucket = Bucket::new(1, Faults::default());
+    // (Any flush takes all of its part.)
+    let (log, store) = node(&bucket, StoreOptions { work_bytes: 64 << 10, ..Default::default() }).await;
+    let mut dbs = Vec::new();
+    for id in ["mysql/stuck", "mysql/well"] {
+        store.create(id, DAY).await.unwrap();
+        let db = store.open(id).await.unwrap();
+        fill(&db, 3000).await;
+        dbs.push(db);
+    }
+    let (well, stuck) = (dbs.pop().unwrap(), dbs.pop().unwrap());
+    bucket.hold(Some("mysql/stuck"));
+    tokio::spawn(async move { stuck.flush().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let began = Instant::now();
+    well.close().await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+    bucket.hold(None);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let mut puts = Vec::new();
+    for _ in 0..3 {
+        let before = log.stats().puts;
+        let db = store.open("mysql/well").await.unwrap();
+        assert_eq!(all(&begin(&db)).await.len(), 3000);
+        db.close().await.unwrap();
+        puts.push(log.stats().puts - before);
+    }
+    assert!(puts[0] > 0 && puts[1..] == [0, 0], "writes of three wakes that only read: {puts:?}");
+}
+
+/// A dropped table's counter goes with it, whoever still counts on; and it stays if that was undone.
+#[tokio::test]
+async fn a_dropped_tables_counter_goes() {
+    let (_b, store, db) = database(StoreOptions::default()).await;
+    let (a, b) = (db.counter(7).await.unwrap(), db.counter(8).await.unwrap());
+    a.take(10, 1, 1, u64::MAX).unwrap();
+    b.take(20, 1, 1, u64::MAX).unwrap();
+    let tx = begin(&db);
+    insert(&tx, 1, "x").await.unwrap();
+    tx.commit().await.unwrap();
+    let tx = begin(&db);
+    let before = tx.savepoint();
+    tx.drop_counter(8).await.unwrap();
+    tx.rollback_to(before).unwrap();
+    // Not stored yet when its table goes.
+    a.take(1, 1, 1, u64::MAX).unwrap();
+    tx.drop_counter(7).await.unwrap();
+    tx.commit().await.unwrap();
+    a.take(1, 1, 1, u64::MAX).unwrap();
+    b.take(1, 1, 1, u64::MAX).unwrap();
+    let tx = begin(&db);
+    insert(&tx, 2, "y").await.unwrap();
+    tx.commit().await.unwrap();
+    db.close().await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    assert_eq!((db.counter(7).await.unwrap().next(), db.counter(8).await.unwrap().next()), (1, 22));
 }
 
 #[tokio::test]

@@ -1,0 +1,523 @@
+> create extension citext
+-- CREATE EXTENSION
+
+> create collation nd (provider = icu, locale = 'und-u-ks-level1', deterministic = false)
+-- CREATE COLLATION
+
+> create type ndrange as range (subtype = text, collation = nd)
+-- CREATE TYPE
+
+> create type ct as (a int, b numeric)
+-- CREATE TYPE
+
+> create type cx as (a text collate nd, b int[])
+-- CREATE TYPE
+
+> create function parts(n int, typ text, vals text[]) returns table (v text, part text, eq text, among text, generic text) language plpgsql as $$
+> declare i int; r text; c text := case when typ in ('ct', 'cx') then '::' || typ else '' end; begin
+>   execute format('create table h%s (k %s, n int) partition by hash (k)', n, typ);
+>   for i in 0 .. 2 loop execute format('create table h%1$s_%2$s partition of h%1$s for values with (modulus 3, remainder %2$s)', n, i); end loop;
+>   foreach r in array vals loop execute format('insert into h%s values (%L, %s)', n, r, array_position(vals, r)); end loop;
+>   foreach v in array vals loop
+>     execute format('select string_agg(distinct right(tableoid::regclass::text, 1), '' ''), string_agg(n::text, '' '' order by n) from h%s where k = %L%s', n, v, c) into part, eq;
+>     execute format('select string_agg(n::text, '' '' order by n) from h%s where k in (%L%s, null)', n, v, c) into among;
+>     execute format('select string_agg(h.n::text, '' '' order by h.n) from (select k from h%1$s where n = %2$s) o join h%1$s h on h.k = o.k', n, array_position(vals, v)) into generic;
+>     return next;
+>   end loop; end $$
+-- CREATE FUNCTION
+
+> select * from parts(1, 'char(3) collate nd', '{b,B,"b  ",c,á,abc}')
+v:text | part:text | eq:text | among:text | generic:text
+B | 2 | 1 2 3 | 1 2 3 | 1 2 3
+abc | 1 | 6 | 6 | 6
+b   | 2 | 1 2 3 | 1 2 3 | 1 2 3
+b | 2 | 1 2 3 | 1 2 3 | 1 2 3
+c | 1 | 4 | 4 | 4
+á | 0 | 5 | 5 | 5
+-- SELECT 6
+
+> select * from parts(2, 'bpchar collate nd', '{b,"B ","b  ",c,á}')
+v:text | part:text | eq:text | among:text | generic:text
+B  | 2 | 1 2 3 | 1 2 3 | 1 2 3
+b   | 2 | 1 2 3 | 1 2 3 | 1 2 3
+b | 2 | 1 2 3 | 1 2 3 | 1 2 3
+c | 1 | 4 | 4 | 4
+á | 0 | 5 | 5 | 5
+-- SELECT 5
+
+> select * from parts(3, 'text collate nd', '{b,B,"b ",c}')
+v:text | part:text | eq:text | among:text | generic:text
+B | 2 | 1 2 | 1 2 | 1 2
+b  | 1 | 3 | 3 | 3
+b | 2 | 1 2 | 1 2 | 1 2
+c | 1 | 4 | 4 | 4
+-- SELECT 4
+
+> select * from parts(4, 'bpchar', '{b,"b  ",B,c}')
+v:text | part:text | eq:text | among:text | generic:text
+B | 1 | 3 | 3 | 3
+b   | 0 | 1 2 | 1 2 | 1 2
+b | 0 | 1 2 | 1 2 | 1 2
+c | 2 | 4 | 4 | 4
+-- SELECT 4
+
+> select * from parts(5, 'citext', '{a,A,b,c,d}')
+v:text | part:text | eq:text | among:text | generic:text
+A | 2 | 1 2 | 1 2 | 1 2
+a | 2 | 1 2 | 1 2 | 1 2
+b | 0 | 3 | 3 | 3
+c | 2 | 4 | 4 | 4
+d | 0 | 5 | 5 | 5
+-- SELECT 5
+
+> select * from parts(6, 'int4range', '{"[1,3)","(0,2]",empty,"[2,9)","(,5)","[7,)","(,)"}')
+v:text | part:text | eq:text | among:text | generic:text
+(,) | 2 | 7 | 7 | 7
+(,5) | 2 | 5 | 5 | 5
+(0,2] | 2 | 1 2 | 1 2 | 1 2
+[1,3) | 2 | 1 2 | 1 2 | 1 2
+[2,9) | 2 | 4 | 4 | 4
+[7,) | 0 | 6 | 6 | 6
+empty | 2 | 3 | 3 | 3
+-- SELECT 7
+
+> select * from parts(7, 'numrange', '{"[1,2)","[1.0,2.00)","(1,2]",empty,"[2,9)"}')
+v:text | part:text | eq:text | among:text | generic:text
+(1,2] | 2 | 3 | 3 | 3
+[1,2) | 0 | 1 2 | 1 2 | 1 2
+[1.0,2.00) | 0 | 1 2 | 1 2 | 1 2
+[2,9) | 1 | 5 | 5 | 5
+empty | 2 | 4 | 4 | 4
+-- SELECT 5
+
+> select * from parts(8, 'ndrange', '{"[a,b)","[A,B)","[b,c)",empty}')
+v:text | part:text | eq:text | among:text | generic:text
+[A,B) | 2 | 1 2 | 1 2 | 1 2
+[a,b) | 2 | 1 2 | 1 2 | 1 2
+[b,c) | 0 | 3 | 3 | 3
+empty | 2 | 4 | 4 | 4
+-- SELECT 4
+
+> select * from parts(9, 'nummultirange', '{"{[1,2)}","{[1.0,2.0)}","{}","{[1,2),[3,4)}"}')
+v:text | part:text | eq:text | among:text | generic:text
+{[1,2),[3,4)} | 2 | 4 | 4 | 4
+{[1,2)} | 1 | 1 2 | 1 2 | 1 2
+{[1.0,2.0)} | 1 | 1 2 | 1 2 | 1 2
+{} | 0 | 3 | 3 | 3
+-- SELECT 4
+
+> select * from parts(10, 'ct', '{"(1,1.0)","(1,1)","(2,1)","(,)","(1,)"}')
+v:text | part:text | eq:text | among:text | generic:text
+(,) | 2 | 4 | 4 | 4
+(1,) | 1 | 5 | 5 | 5
+(1,1) | 0 | 1 2 | 1 2 | 1 2
+(1,1.0) | 0 | 1 2 | 1 2 | 1 2
+(2,1) | 1 | 3 | 3 | 3
+-- SELECT 5
+
+> select * from parts(11, 'cx', '{"(a,\"{1,2}\")","(A,\"{1,2}\")","(b,{})","(,)"}')
+v:text | part:text | eq:text | among:text | generic:text
+(,) | 2 | 4 | 4 | 4
+(A,"{1,2}") | 2 | 1 2 | 1 2 | 1 2
+(a,"{1,2}") | 2 | 1 2 | 1 2 | 1 2
+(b,{}) | 0 | 3 | 3 | 3
+-- SELECT 4
+
+> select * from parts(12, 'char(3)[] collate nd', '{"{b}","{\"B  \"}","{c}","{}"}')
+v:text | part:text | eq:text | among:text | generic:text
+{"B  "} | 0 | 1 2 | 1 2 | 1 2
+{b} | 0 | 1 2 | 1 2 | 1 2
+{c} | 2 | 3 | 3 | 3
+{} | 0 | 4 | 4 | 4
+-- SELECT 4
+
+> select * from parts(13, 'int4range[]', '{"{\"[1,3)\"}","{\"(0,2]\"}","{empty}"}')
+v:text | part:text | eq:text | among:text | generic:text
+{"(0,2]"} | 0 | 1 2 | 1 2 | 1 2
+{"[1,3)"} | 0 | 1 2 | 1 2 | 1 2
+{empty} | 0 | 3 | 3 | 3
+-- SELECT 3
+
+> explain (costs off) select n from h1 where k = 'B'
+QUERY PLAN:text
+Seq Scan on h1_2 h1
+  Filter: (k = 'B'::bpchar)
+-- EXPLAIN
+
+> set plan_cache_mode = force_generic_plan
+-- SET
+
+> prepare q(int4range) as select n from h6 where k = $1
+-- PREPARE
+
+> explain (analyze, costs off, timing off, summary off, buffers off) execute q('(0,2]')
+QUERY PLAN:text
+Append (actual rows=2.00 loops=1)
+  Subplans Removed: 2
+  ->  Seq Scan on h6_2 h6_1 (actual rows=2.00 loops=1)
+        Filter: (k = $1)
+        Rows Removed by Filter: 4
+-- EXPLAIN
+
+> reset plan_cache_mode
+-- RESET
+
+> update h1 set n = n + 10 where k = 'B' returning n
+n:int4
+11
+12
+13
+-- UPDATE 3
+
+> delete from h2 where k = 'B' returning n
+n:int4
+1
+2
+3
+-- DELETE 3
+
+> select count(*) from h2
+count:int8
+2
+-- SELECT 1
+
+> create table u (k char(3) collate nd primary key, n int) partition by hash (k)
+-- CREATE TABLE
+
+> create table u0 partition of u for values with (modulus 2, remainder 0)
+-- CREATE TABLE
+
+> create table u1 partition of u for values with (modulus 2, remainder 1)
+-- CREATE TABLE
+
+> insert into u values ('b', 1), ('c', 1)
+-- INSERT 0 2
+
+> insert into u values ('B', 5) on conflict (k) do update set n = u.n + excluded.n returning *
+k:bpchar | n:int4
+b   | 6
+-- INSERT 0 1
+
+> insert into u values ('B', 5)
+ERROR 23505: duplicate key value violates unique constraint "u1_pkey"
+DETAIL: Key (k)=(B  ) already exists.
+OBJECTS: schema=public table=u1 constraint=u1_pkey
+
+> create table f (k char(3) collate nd references u)
+-- CREATE TABLE
+
+> insert into f values ('B'), ('C')
+-- INSERT 0 2
+
+> delete from u where k = 'b'
+ERROR 23503: update or delete on table "u1" violates foreign key constraint "f_k_fkey_2" on table "f"
+DETAIL: Key (k)=(b  ) is still referenced from table "f".
+OBJECTS: schema=public table=f constraint=f_k_fkey_2
+
+> create table hm (k money) partition by hash (k)
+ERROR 42704: data type money has no default operator class for access method "hash"
+HINT: You must specify a hash operator class or define a default hash operator class for the data type.
+
+> create table hb (k bit(3)) partition by hash (k)
+ERROR 42704: data type bit has no default operator class for access method "hash"
+HINT: You must specify a hash operator class or define a default hash operator class for the data type.
+
+> create table hv (k tsvector) partition by hash (k)
+ERROR 42704: data type tsvector has no default operator class for access method "hash"
+HINT: You must specify a hash operator class or define a default hash operator class for the data type.
+
+> create table hj (k json) partition by hash (k)
+ERROR 42704: data type json has no default operator class for access method "hash"
+HINT: You must specify a hash operator class or define a default hash operator class for the data type.
+
+> create table hr (k money) partition by range (k)
+-- CREATE TABLE
+
+> create extension ltree
+-- CREATE EXTENSION
+
+> create extension hstore
+-- CREATE EXTENSION
+
+> create extension isn
+-- CREATE EXTENSION
+
+> create extension cube
+-- CREATE EXTENSION
+
+> create type cl as (p ltree, h hstore, c citext, d numeric[])
+-- CREATE TYPE
+
+> select * from parts(14, 'ltree', '{a.b,a,"",a.b.c,b,Top.Science}')
+v:text | part:text | eq:text | among:text | generic:text
+ | 1 | 3 | 3 | 3
+Top.Science | 0 | 6 | 6 | 6
+a | 0 | 2 | 2 | 2
+a.b | 0 | 1 | 1 | 1
+a.b.c | 0 | 4 | 4 | 4
+b | 1 | 5 | 5 | 5
+-- SELECT 6
+
+> select * from parts(15, 'hstore', '{a=>1,"a=>1, b=>2","",b=>NULL}')
+v:text | part:text | eq:text | among:text | generic:text
+ | 0 | 3 | 3 | 3
+a=>1 | 2 | 1 | 1 | 1
+a=>1, b=>2 | 2 | 2 | 2 | 2
+b=>NULL | 1 | 4 | 4 | 4
+-- SELECT 4
+
+> select * from parts(16, 'ltree[]', '{"{a.b,c}","{}","{a}"}')
+v:text | part:text | eq:text | among:text | generic:text
+{a.b,c} | 2 | 1 | 1 | 1
+{a} | 1 | 3 | 3 | 3
+{} | 0 | 2 | 2 | 2
+-- SELECT 3
+
+> create table h17 (k cl, n int) partition by hash (k)
+-- CREATE TABLE
+
+> create table h17_0 partition of h17 for values with (modulus 3, remainder 0)
+-- CREATE TABLE
+
+> create table h17_1 partition of h17 for values with (modulus 3, remainder 1)
+-- CREATE TABLE
+
+> create table h17_2 partition of h17 for values with (modulus 3, remainder 2)
+-- CREATE TABLE
+
+> insert into h17 select row(('a.b' || g)::ltree, hstore('k', g::text), 'X' || g, array[g * 1.10]), g from generate_series(1, 9) g
+ERROR 42846: cannot cast type record to cl (at 24)
+
+> select tableoid::regclass, string_agg(n::text, ' ' order by n) from h17 group by 1 order by 1
+tableoid:regclass | string_agg:text
+-- SELECT 0
+
+> select n from h17 where k = row('a.b7'::ltree, 'k=>7'::hstore, 'x7', '{7.7}')::cl
+n:int4
+-- SELECT 0
+
+> create domain d_range as int4range
+-- CREATE DOMAIN
+
+> create domain d_mr as int4multirange
+-- CREATE DOMAIN
+
+> create domain d_dr as d_range
+-- CREATE DOMAIN
+
+> create domain d_arr as int[]
+-- CREATE DOMAIN
+
+> create domain d_ct as ct
+-- CREATE DOMAIN
+
+> create domain d_char as char(5)
+-- CREATE DOMAIN
+
+> create domain d_cit as citext
+-- CREATE DOMAIN
+
+> create domain d_ra as int4range[]
+-- CREATE DOMAIN
+
+> create type mr as range (subtype = money)
+-- CREATE TYPE
+
+> do $$ declare t text; w text; r text; v text; begin
+>  for t, v in values ('d_range', '[1,2)'), ('d_mr', '{[1,2)}'), ('d_dr', '[1,2)'), ('d_arr', '{1,2}'), ('d_ct', '(1,2)'), ('d_char', 'ab'), ('d_cit', 'Ab'), ('d_ra', '{"[1,2)"}'), ('isbn13', '978-0-393-04002-9'), ('upc', '012345678905'), ('xid8', '1'), ('money', '1'), ('mr', '[1,2)'), ('bit(3)', '101'), ('varbit', '101'), ('tsvector', 'a'), ('json', '1'), ('point', '(1,1)'), ('cube', '(1)'), ('ltree', 'a.b'), ('oidvector', '1 2'), ('int2vector', '1 2'), ('timetz', '10:00+01') loop
+>   foreach w in array array['bare', 'row', 'array', 'row in row'] loop
+>    begin
+>     r := 'table'; if w like 'row%' then execute format('create type w1 as (n int, x %s)', t); execute 'create type w2 as (m int, y w1)'; end if;
+>     execute format('create table h (k %s) partition by hash (k)', case w when 'bare' then t when 'row' then 'w1' when 'array' then t || '[]' else 'w2' end);
+>     r := 'partition'; for i in 0 .. 2 loop execute format('create table h_%1$s partition of h for values with (modulus 3, remainder %1$s)', i); end loop;
+>     r := 'insert'; execute 'insert into h values (null)'; execute 'update h set k = k';
+>     execute format('insert into h values (%s)', case w when 'bare' then format('%L::%s', v, t) when 'row' then format('row(1, %L::%s)::w1', v, t) when 'array' then format('array[%L::%s]', v, t) else format('row(1, row(1, %L::%s)::w1)::w2', v, t) end);
+>     execute 'select tableoid::regclass::text from h where k is not null' into r; raise exception using errcode = 'ZZZZZ', message = r;
+>    exception when others then raise info '% | % | % %', t, w, case sqlstate when 'ZZZZZ' then '' else r || ': ' || sqlstate end, sqlerrm; end;
+>   end loop; end loop; end $$
+INFO 00000: d_range | bare |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_range | row | insert: 42883 could not identify an extended hash function for type d_range
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_range | array | insert: 42883 could not identify an extended hash function for type d_range
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_range | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_mr | bare |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_mr | row | insert: 42883 could not identify an extended hash function for type d_mr
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_mr | array | insert: 42883 could not identify an extended hash function for type d_mr
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_mr | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_dr | bare |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_dr | row | insert: 42883 could not identify an extended hash function for type d_dr
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_dr | array | insert: 42883 could not identify an extended hash function for type d_dr
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_dr | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_arr | bare |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_arr | row |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_arr | array |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_arr | row in row |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_ct | bare |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_ct | row |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_ct | array |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_ct | row in row |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_char | bare |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_char | row |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_char | array |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_char | row in row |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_cit | bare |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_cit | row |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_cit | array |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_cit | row in row |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_ra | bare |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_ra | row |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_ra | array |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: d_ra | row in row |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: isbn13 | bare | partition: 42P17 operator class "isbn13_ops" of access method hash is missing support function 2 for type isbn13
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: isbn13 | row | insert: 42883 could not identify an extended hash function for type isbn13
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: isbn13 | array | insert: 42883 could not identify an extended hash function for type isbn13
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: isbn13 | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: upc | bare | partition: 42P17 operator class "upc_ops" of access method hash is missing support function 2 for type upc
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: upc | row | insert: 42883 could not identify an extended hash function for type upc
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: upc | array | insert: 42883 could not identify an extended hash function for type upc
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: upc | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: xid8 | bare |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: xid8 | row |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: xid8 | array |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: xid8 | row in row |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: money | bare | table: 42704 data type money has no default operator class for access method "hash"
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: money | row | insert: 42883 could not identify an extended hash function for type money
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: money | array | insert: 42883 could not identify an extended hash function for type money
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: money | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: mr | bare | insert: 42883 could not identify a hash function for type money
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: mr | row | insert: 42883 could not identify an extended hash function for type mr
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: mr | array | insert: 42883 could not identify an extended hash function for type mr
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: mr | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: bit(3) | bare | table: 42704 data type bit has no default operator class for access method "hash"
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: bit(3) | row | insert: 42883 could not identify an extended hash function for type bit
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: bit(3) | array | insert: 42883 could not identify an extended hash function for type bit
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: bit(3) | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: varbit | bare | table: 42704 data type bit varying has no default operator class for access method "hash"
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: varbit | row | insert: 42883 could not identify an extended hash function for type bit varying
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: varbit | array | insert: 42883 could not identify an extended hash function for type bit varying
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: varbit | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: tsvector | bare | table: 42704 data type tsvector has no default operator class for access method "hash"
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: tsvector | row | insert: 42883 could not identify an extended hash function for type tsvector
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: tsvector | array | insert: 42883 could not identify an extended hash function for type tsvector
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: tsvector | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: json | bare | table: 42704 data type json has no default operator class for access method "hash"
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: json | row | insert: 42883 could not identify an extended hash function for type json
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: json | array | insert: 42883 could not identify an extended hash function for type json
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: json | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: point | bare | table: 42704 data type point has no default operator class for access method "hash"
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: point | row | insert: 42883 could not identify an extended hash function for type point
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: point | array | insert: 42883 could not identify an extended hash function for type point
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: point | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: cube | bare | table: 42704 data type cube has no default operator class for access method "hash"
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: cube | row | insert: 42883 could not identify an extended hash function for type cube
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: cube | array | insert: 42883 could not identify an extended hash function for type cube
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: cube | row in row | insert: 42883 could not identify an extended hash function for type w1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: ltree | bare |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: ltree | row |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: ltree | array |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: ltree | row in row |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: oidvector | bare |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: oidvector | row |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: oidvector | array |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: oidvector | row in row |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: int2vector | bare |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: int2vector | row |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: int2vector | array |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: int2vector | row in row |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: timetz | bare |  h_2
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: timetz | row |  h_1
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: timetz | array |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+INFO 00000: timetz | row in row |  h_0
+CONTEXT: PL/pgSQL function inline_code_block line 11 at RAISE
+-- DO
+

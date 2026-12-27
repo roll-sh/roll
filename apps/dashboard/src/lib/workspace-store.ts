@@ -11,8 +11,9 @@ import { servicesApi } from "./apps-services";
 import type { FileAccess } from "./linkable";
 import { operatorHeaders } from "./code-token";
 import { inWords } from "./error-text";
+import { forgetAsks } from "./html-asks";
 import { inTime, listed, NoAnswer } from "./in-time";
-import { ApiError, ROLL_API } from "./roll-api";
+import { ApiError, apiUrl, ROLL_API, Unreachable } from "./roll-api";
 import { monthIn } from "./spend-days";
 import { streamSse } from "./sse";
 import { LIVE_FEED, workspaceApi, type LiveEvent, type PlacedResource, type ResourceKind, type SpendDays, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
@@ -20,7 +21,6 @@ import { setCards } from "./workspace-cards";
 import { applyLive } from "./workspace-live";
 import { noticeFailed } from "./notice";
 import {
-  createResource,
   askedAlone,
   freeSpot,
   KIND_BLURB,
@@ -211,6 +211,8 @@ function set(next: Partial<WorkspaceState>) {
 }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** What a card says of its failure. A mistake in this page's own code has no words for a person: the card says only that it failed. */
+const cardText = (e: unknown) => (e instanceof TypeError && !(e instanceof Unreachable) ? "" : errorText(e));
 
 /** A resource its product made that couldn't be put in the project: `ref` exists. */
 export class PlaceError extends Error {
@@ -220,7 +222,7 @@ export class PlaceError extends Error {
     /** What it's called, when that isn't what was asked for. */
     readonly called?: string,
   ) {
-    super(errorText(cause));
+    super(cardText(cause));
   }
 }
 
@@ -247,7 +249,7 @@ async function makeOnce(projectId: string, kind: ResourceKind, name: string, lik
   if (lost) tell?.({ lost: false });
   for (let tries = 1; ; tries++) {
     try {
-      return { name, ...(await createResource(kind, name, projectId, like)) };
+      return { name, ...(await (await import("./make-resource")).createResource(kind, name, projectId, like)) };
     } catch (e) {
       const taken = (e as { status?: number }).status === 409 && /already exists|isn't free/.test(errorText(e));
       if (!(e instanceof NoAnswer) && !taken) throw e;
@@ -389,6 +391,8 @@ export function loadWorkspace(): Promise<void> {
         (p) => p.next,
         () => null,
       );
+      // Asked for by the page's HTML they'd be as old as the head, or older.
+      forgetAsks(apiUrl("/v1/workspace/projects"));
       const projects = await inTime(() => workspaceApi.projects());
       const late = Promise.all([begins, new Promise((go) => setTimeout(go, LATE_MS))]).then(([soFar]) => soFar());
       // Read again, it has them all until the new ones are here.
@@ -605,6 +609,8 @@ function readAgain({ read, views }: Awaited<ReturnType<typeof loadKinds>>) {
 async function applyEvents(events: LiveEvent[]): Promise<void> {
   if (!events.length || state.status !== "ready") return;
   const first = applyLive(state.projects, events, (k) => state.inventory.has(k), (k) => touching.has(k));
+  // A list from before the event doesn't have what it's about.
+  forgetAsks();
   const [read, fetched] = await Promise.all([
     first.kinds.size ? loadKinds(first.kinds).catch(() => null) : null,
     Promise.all([...first.read].map((id) => workspaceApi.project(id).catch(() => null))),
@@ -858,7 +864,7 @@ export const workspace = {
           workspace.unstage(projectId, s.id);
           if (link) await servicesApi.link(link.service, link.kind, ref, undefined, undefined, link.access).catch((e: unknown) => unlinked.push(`${name} was made, but not linked: ${inWords(errorText(e))}`));
         } catch (e) {
-          workspace.updateStaged(projectId, s.id, { phase: "failed", error: errorText(e), ...(e instanceof PlaceError ? { ref: e.ref } : {}) });
+          workspace.updateStaged(projectId, s.id, { phase: "failed", error: cardText(e), ...(e instanceof PlaceError ? { ref: e.ref } : {}) });
         }
       }),
     );

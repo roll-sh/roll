@@ -505,7 +505,7 @@ indices from the copy. A failure before the record changes nothing and removes t
 ## Deleting and restoring
 
 A cluster's storage is keyed by its name (`search/c/<name>/`), and a deleted cluster's name is
-free once the delete is done, so a delete moves the storage aside (`search-control` `Control::delete`):
+free for its own tenant once the delete is done, so a delete moves the storage aside (`search-control` `Control::delete`):
 
 1. **Delete.** The cluster is claimed by this delete (`claim`, renewed while it runs), hidden,
    locked out and unloaded (flushed). Its storage
@@ -514,7 +514,9 @@ free once the delete is done, so a delete moves the storage aside (`search-contr
    transaction, its row becomes deleted, with `deleted_name`, `deleted_at` and `purge_at`
    (`--search-deleted-retention-days`, 7), if the claim still holds. Then the commit points under
    the old name are removed, and only then does the row's `name` take the kept name, which frees
-   the real one: nothing made, branched or restored under it, on whichever node, can go with
+   the real one. It's held from other tenants for 90 days (`search_held_names`: the project's it
+   was, else its owner's or maker's, else the operator's; a branch's is its parent's project's), and
+   a branch that takes it lets the hold go only once it's finished. Nothing made, branched or restored under it, on whichever node, can go with
    them. The row flip is the commit point: before it the cluster still exists and the copy is
    removed; after it, leftovers under the old name keep the name taken until the sweep below
    has cleared them. With a window of 0 nothing is copied: the row flips, due to be purged, and

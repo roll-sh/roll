@@ -172,10 +172,11 @@ async fn set() {
 
 #[tokio::test]
 async fn branch_reset_restore() {
-    let seen = requests(&["branch", "app-prod", "--name", "pr-482", "--at", "2026-10-20 08:00", "--schema-only", "--expires", "1800000000", "--read-only"]).await;
+    let seen = requests(&["branch", "app-prod", "--name", "pr-482", "--at", "2026-10-20 08:00", "--schema-only", "--expires", "1800000000", "--read-only", "--own-logins"]).await;
     let s = one(&seen);
     assert_eq!((s.method.as_str(), s.path.as_str()), ("POST", "/v1/nosql/databases/nk3v9q2m7xa1/branches"));
-    assert_eq!(s.body, json!({ "name": "pr-482", "at": 1_792_483_200, "schema_only": true, "expires_at": 1_800_000_000, "read_only": true }));
+    assert_eq!(s.body, json!({ "name": "pr-482", "at": 1_792_483_200, "schema_only": true, "expires_at": 1_800_000_000, "read_only": true, "own_logins": true }));
+    assert_eq!(one(&requests(&["rotate-password", "app-prod", "--own-logins"]).await).body, json!({ "own_logins": true }));
     let seen = requests(&["branch", "app-prod", "--name", "pr-1"]).await;
     assert_eq!(one(&seen).body, json!({ "name": "pr-1" }));
     let before = now();

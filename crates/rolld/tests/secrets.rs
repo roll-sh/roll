@@ -1267,6 +1267,11 @@ async fn a_database_only_on_the_canvas_keeps_its_project() {
     assert!(status == 409 && said.contains("still home to NoSQL database feed:"), "{status} {said}");
     let homes = format!("/v1/workspace/projects/{}/homes", p.id);
     assert_eq!(r.get(&homes).await, json!([{ "kind": "nosql", "ref": db, "name": "feed" }]));
+    // Also among many that are gone, as a project's previews leave them.
+    for n in 0..60 {
+        r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/nosql/ndb_gone{n}", p.id), Some(json!({ "x": 0, "y": 0 }))).await;
+    }
+    assert_eq!(r.get(&homes).await, json!([{ "kind": "nosql", "ref": db, "name": "feed" }]));
     r.call(reqwest::Method::DELETE, &format!("/v1/nosql/databases/{db}"), None).await;
     // The deployment's own Tasks server is nobody's to delete, on whatever canvas it is.
     let jobs = r.post("/v1/tasks/servers", json!({ "name": "jobs" })).await["id"].as_str().unwrap().to_string();
@@ -2746,6 +2751,321 @@ async fn a_bootstrap_token_is_exchanged_once_and_a_spent_credential_ends_its_mac
     r.call(reqwest::Method::DELETE, &format!("{p}/identities/{id}/machines/{}", three["chain"].as_str().unwrap()), None).await;
     assert_eq!(login(secret(&three)).await.0, 401, "a revoked machine's credential stops at once");
     assert_eq!(r.get(&format!("{p}/identities/{id}/machines")).await[0]["state"], "revoked");
+}
+
+/// A project under roll's guardrails (the policy's `never`, docs/permissions.md, "Guardrails"), and
+/// the two they hold alike: a token whose rules allow everything, and an admin's own session, which
+/// no rule decides.
+struct Guardrailed {
+    r: Rolld,
+    /// The project's id, and its routes in roll secrets.
+    project: String,
+    p: String,
+    token: String,
+    cookie: String,
+    csrf: String,
+}
+
+/// What a request was answered: the status, the body (its text when it isn't JSON), and the
+/// guardrails that took something out of it.
+struct Answer {
+    status: u16,
+    body: Value,
+    left_out: Option<String>,
+}
+
+impl Guardrailed {
+    const DASHBOARD: &str = "https://roll.sh";
+
+    async fn new() -> Guardrailed {
+        let home = Arc::new(tempfile::tempdir().unwrap());
+        let outbox = home.path().join("outbox");
+        let r = Rolld::start_in(home, "search", false, &[("ROLL_ACCOUNTS_OUTBOX", outbox.to_str().unwrap()), ("ROLL_DASHBOARD_ORIGIN", Self::DASHBOARD)], "/v1/info").await;
+        let cookie = sign_in(&r, &outbox).await;
+        let session = || async { r.http.get(format!("{}/v1/accounts/session", r.api)).header("cookie", &cookie).send().await.unwrap().json::<Value>().await.unwrap() };
+        let ada = session().await["user"]["id"].as_str().unwrap().to_string();
+        r.call(reqwest::Method::PATCH, &format!("/v1/accounts/users/{ada}"), Some(json!({ "admin": true }))).await;
+        let csrf = session().await["csrf"].as_str().unwrap().to_string();
+        let project = Project::new(&r).await.id;
+        let all = json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "reveal": "allow", "write": "allow", "delete": "allow", "admin": "allow" } }]);
+        let token = r.post("/v1/access/tokens", json!({ "name": "ci", "rules": all })).await["token"].as_str().unwrap().to_string();
+        let p = format!("/v1/secrets/projects/{project}");
+        Guardrailed { r, project, p, token, cookie, csrf }
+    }
+
+    /// A change of `env` by the operator, whom no guardrail holds.
+    async fn set(&self, env: &str, ops: Value) {
+        self.r.post(&format!("{}/environments/{env}/changes", self.p), json!({ "ops": ops })).await;
+    }
+
+    async fn never(&self, entries: Value) {
+        self.r.call(reqwest::Method::PUT, "/v1/access/policy", Some(json!({ "never": entries }))).await;
+    }
+
+    /// `path` as the admin's session, else as the token.
+    async fn ask(&self, admin: bool, method: reqwest::Method, path: &str, body: Option<Value>) -> Answer {
+        let req = self.r.http.request(method, format!("{}{path}", self.r.api)).header("accept", "application/json");
+        let mut req = if admin { req.header("cookie", &self.cookie).header("origin", Self::DASHBOARD).header("x-roll-csrf", &self.csrf) } else { req.bearer_auth(&self.token) };
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let a = req.send().await.unwrap();
+        let status = a.status().as_u16();
+        let left_out = a.headers().get("roll-policy-left-out").map(|v| v.to_str().unwrap().to_string());
+        let text = a.text().await.unwrap();
+        Answer { status, body: serde_json::from_str(&text).unwrap_or(Value::String(text)), left_out }
+    }
+
+    /// Refused by a guardrail, in words that hold `says`.
+    async fn refused(&self, admin: bool, method: reqwest::Method, path: &str, body: Option<Value>, says: &str) {
+        let a = self.ask(admin, method.clone(), path, body).await;
+        assert!((a.status, a.body["code"].as_str()) == (403, Some("policy_never")) && a.body.to_string().contains(says), "admin {admin}: {method} {path}: {} {}", a.status, a.body);
+    }
+
+    /// Goes through; its answer.
+    async fn passes(&self, admin: bool, method: reqwest::Method, path: &str, body: Option<Value>) -> Answer {
+        let a = self.ask(admin, method.clone(), path, body).await;
+        assert!(a.status < 300, "admin {admin}: {method} {path}: {} {}", a.status, a.body);
+        a
+    }
+}
+
+/// A guardrail about one environment or folder of roll secrets (docs/permissions.md, "Guardrails")
+/// holds what a request takes in without naming it, for a token and an admin's session alike: a
+/// backup, a value that references the environment, its delete and one of a folder above, a key's
+/// history, a rename out of the guardrail, the project's own delete, a freeze lifted. What's beside
+/// it stays open, names too, and so does renaming what goes by `preview` either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guardrail_on_an_environment_holds_what_takes_it_in_without_naming_it() {
+    use reqwest::Method;
+    let g = Guardrailed::new().await;
+    let (r, p, project) = (&g.r, &g.p, &g.project);
+    g.set("production", json!([{ "op": "set", "key": "DB_URL", "value": "fake-live-url" }, { "op": "set", "key": "OLD", "value": "fake-old" }, { "op": "set", "key": "OLDER", "value": "fake-older" }, { "op": "set", "key": "PASSWORD", "value": "fake-live-password", "path": "/app/db" }])).await;
+    g.set("staging", json!([{ "op": "set", "key": "PLAIN", "value": "fake-plain" }, { "op": "set", "key": "COPY", "value": "${production.DB_URL}" }])).await;
+    g.never(json!([
+        { "product": "secrets", "actions": ["reveal"], "environments": ["production"] },
+        { "product": "secrets", "actions": ["delete"], "environments": ["production"], "paths": ["/app/db"] },
+        { "product": "secrets", "actions": ["admin"], "environments": ["development"] },
+        { "product": "secrets", "actions": ["write"], "environments": ["preview"] },
+    ]))
+    .await;
+    r.post(&format!("{p}/environments"), json!({ "slug": "try-1", "base": "development" })).await;
+    // An incident's freeze of a folder there, and nothing else cut.
+    let frozen = format!("{p}/environments/development/reach/cut-off?path=/");
+    let freeze = json!({ "why": "fake incident", "freeze": true, "tokens": false, "identities": false, "leases": false, "placeholders": false, "shares": false, "syncs": false, "backups": false });
+    r.post(&frozen, freeze).await;
+
+    let recipient = json!({ "recipient": roll_secrets::crypto::public_key(&[7u8; 32]) });
+    for admin in [false, true] {
+        let copy = json!({ "ops": [{ "op": "set", "key": "MINE", "value": "${production.DB_URL}" }] });
+        for (method, path, body, says) in [
+            (Method::POST, format!("{p}/backup"), Some(recipient.clone()), "every environment of the project"),
+            (Method::POST, format!("{p}/environments/staging/changes"), Some(copy), "never reveal secrets in production"),
+            (Method::DELETE, format!("{p}/environments/production?confirm=production"), None, "every folder of the environment"),
+            (Method::DELETE, format!("{p}/environments/production/folders?path=/app"), None, "everything under the folder"),
+            (Method::POST, format!("{p}/environments/production/secrets/PASSWORD/purge?path=/app/db"), Some(json!({})), "never delete secrets"),
+            (Method::PATCH, format!("{p}/environments/production?confirm=live"), Some(json!({ "slug": "live" })), "renamed to live"),
+            (Method::DELETE, format!("/v1/workspace/projects/{project}?confirm=shop"), None, "every environment of the project"),
+            (Method::DELETE, frozen.clone(), None, "in development"),
+        ] {
+            g.refused(admin, method, &path, body, says).await;
+        }
+        // Beside it: the names there, a delete outside the folder.
+        let names = g.passes(admin, Method::GET, &format!("{p}/environments/production/secrets?path=/"), None).await.body.to_string();
+        assert!(names.contains("DB_URL") && !names.contains("fake-live"), "admin {admin}: {names}");
+        let old = if admin { "OLD" } else { "OLDER" };
+        g.passes(admin, Method::DELETE, &format!("{p}/environments/production/secrets/{old}?path=/"), None).await;
+    }
+    // Only an admin's session renames one: a preview is held under its new name as well.
+    g.passes(true, Method::PATCH, &format!("{p}/environments/try-1?confirm=try-2"), Some(json!({ "slug": "try-2" }))).await;
+    // The operator's own token is break-glass, and with no guardrail about secrets nothing is held.
+    r.call(Method::DELETE, &frozen, None).await;
+    r.post(&format!("{p}/backup"), recipient.clone()).await;
+    g.never(json!([{ "product": "search", "actions": ["delete"] }])).await;
+    g.passes(false, Method::POST, &format!("{p}/backup"), Some(recipient)).await;
+}
+
+/// Values a folder takes from a place a guardrail closes (a reference, an import, its base, another
+/// project's share) are left out of every read of it, and the answer says which and why; its own
+/// values come as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn values_from_a_place_a_guardrail_closes_are_left_out_and_said() {
+    use reqwest::Method;
+    let g = Guardrailed::new().await;
+    let (r, p) = (&g.r, &g.p);
+    let other = r.post("/v1/workspace/projects", json!({ "name": "platform" })).await["id"].as_str().unwrap().to_string();
+    let theirs = format!("/v1/secrets/projects/{other}/environments/production");
+    r.post(&format!("{theirs}/changes"), json!({ "path": "/shared", "ops": [{ "op": "set", "key": "SHARED", "value": "fake-live-shared" }] })).await;
+    r.call(Method::PUT, &format!("{theirs}/exports?path=/shared"), Some(json!([{ "project": g.project }]))).await;
+    g.set("production", json!([{ "op": "set", "key": "DB_URL", "value": "fake-live-url" }, { "op": "set", "key": "IMPORTED", "value": "fake-live-imported", "path": "/lib" }])).await;
+    g.set("staging", json!([{ "op": "set", "key": "BASED", "value": "fake-live-based" }])).await;
+    g.set("development", json!([{ "op": "set", "key": "PLAIN", "value": "fake-plain" }, { "op": "set", "key": "COPY", "value": "${production.DB_URL}" }])).await;
+    let imports = json!([{ "environment": "production", "path": "/lib" }, { "project": other, "environment": "production", "path": "/shared" }]);
+    r.call(Method::PUT, &format!("{p}/environments/development/imports?path=/"), Some(imports)).await;
+    let preview = json!({ "slug": "pr-7", "base": "staging", "labels": { "pr": "7" }, "secrets": [{ "op": "set", "key": "MINE", "value": "fake-mine" }] });
+    r.post(&format!("{p}/environments"), preview).await;
+    g.never(json!([{ "product": "secrets", "actions": ["reveal"], "environments": ["production", "staging"] }])).await;
+
+    let (dev, pr) = (format!("{p}/environments/development"), format!("{p}/environments/pr-7"));
+    for admin in [false, true] {
+        let a = g.passes(admin, Method::GET, &format!("{dev}/values?path=/"), None).await.body;
+        assert!(a["values"]["PLAIN"] == "fake-plain" && !a.to_string().contains("fake-live"), "admin {admin}: {a}");
+        for key in ["COPY", "IMPORTED", "SHARED"] {
+            let said = a["problems"].as_array().unwrap().iter().find(|x| x["key"] == key).unwrap_or_else(|| panic!("admin {admin}: {key} isn't said: {a}"));
+            assert!(said["problem"].as_str().unwrap().contains("never reveal secrets in production"), "admin {admin}: {said}");
+        }
+        let a = g.passes(admin, Method::GET, &format!("{pr}/values?path=/"), None).await.body;
+        assert!(a["values"]["MINE"] == "fake-mine" && !a.to_string().contains("fake-live") && a["problems"][0]["key"] == "BASED", "admin {admin}: {a}");
+        // Every other way to the same values: a file, what changed since, one key.
+        for (method, path) in [(Method::GET, "values?path=/&format=dotenv"), (Method::POST, "values/delta?path=/"), (Method::GET, "secrets/COPY/value?path=/")] {
+            let a = g.passes(admin, method.clone(), &format!("{dev}/{path}"), None).await.body;
+            assert!(!a.to_string().contains("fake-live"), "admin {admin}: {method} {path}: {a}");
+        }
+        for key in ["IMPORTED", "SHARED"] {
+            g.refused(admin, Method::GET, &format!("{dev}/secrets/{key}/value?path=/"), None, "never reveal secrets in production").await;
+        }
+    }
+    // An agent's tool reads the same route.
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "secrets_get_values", "arguments": { "project": g.project, "env": "development" } } });
+    let a = g.passes(false, Method::POST, "/v1/mcp", Some(call)).await.body.to_string();
+    assert!(a.contains("fake-plain") && !a.contains("fake-live"), "{a}");
+}
+
+/// Copying out of a folder that holds a key a guardrail closes is refused whole and names the way
+/// round: ask for the keys. So is an undo that would delete what may not be deleted, or bring back a
+/// reference to it, and an import or a base that would hand it on from behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_takes_in_a_key_a_guardrail_closes_is_refused() {
+    use reqwest::Method;
+    let g = Guardrailed::new().await;
+    let p = &g.p;
+    g.set("production", json!([{ "op": "set", "key": "DB_URL", "value": "fake-live-url" }, { "op": "set", "key": "OLD", "value": "fake-old" }, { "op": "set", "key": "OLDER", "value": "fake-older" }])).await;
+    let first = g.r.get(&format!("{p}/environments/production/changes")).await[0]["seq"].as_i64().unwrap();
+    g.set("production", json!([{ "op": "set", "key": "NEW", "value": "fake-new" }])).await;
+    // Development shows the key through an import, and once referenced it.
+    g.set("development", json!([{ "op": "set", "key": "COPY", "value": "${production.DB_URL}" }])).await;
+    let referenced = g.r.get(&format!("{p}/environments/development/changes")).await[0]["seq"].as_i64().unwrap();
+    g.set("development", json!([{ "op": "set", "key": "COPY", "value": "fake-own" }])).await;
+    g.r.call(Method::PUT, &format!("{p}/environments/development/imports?path=/"), Some(json!([{ "environment": "production", "path": "/" }]))).await;
+    g.never(json!([
+        { "product": "secrets", "actions": ["reveal"], "environments": ["production"], "keys": ["DB_URL"] },
+        { "product": "secrets", "actions": ["delete"], "environments": ["production"] },
+    ]))
+    .await;
+    for admin in [false, true] {
+        let promote = format!("{p}/environments/staging/promote?from=production");
+        for body in [json!({}), json!({ "dry_run": true }), json!({ "keys": ["DB_URL"] })] {
+            g.refused(admin, Method::POST, &promote, Some(body), "never reveal secrets").await;
+        }
+        let key = if admin { "OLD" } else { "OLDER" };
+        g.passes(admin, Method::POST, &promote, Some(json!({ "keys": [key] }))).await;
+        let import = json!([{ "environment": "production", "path": "/" }]);
+        g.refused(admin, Method::PUT, &format!("{p}/environments/staging/imports?path=/"), Some(import), "never reveal secrets").await;
+        g.refused(admin, Method::POST, &format!("{p}/environments/production/rollback"), Some(json!({ "to": first })), "never delete secrets").await;
+        g.refused(admin, Method::POST, &format!("{p}/environments/development/rollback"), Some(json!({ "to": referenced })), "never reveal secrets").await;
+        let behind = json!([{ "environment": "development", "path": "/" }]);
+        g.refused(admin, Method::PUT, &format!("{p}/environments/staging/imports?path=/"), Some(behind), "never reveal secrets").await;
+        g.refused(admin, Method::POST, &format!("{p}/environments"), Some(json!({ "slug": "pr-7", "base": "development" })), "never reveal secrets").await;
+        let onwards = format!("{p}/environments/staging/promote?from=development");
+        g.refused(admin, Method::POST, &onwards, Some(json!({ "keys": ["DB_URL"] })), "never reveal secrets").await;
+        let plan = g.passes(admin, Method::POST, &onwards, Some(json!({ "dry_run": true }))).await;
+        assert!(plan.left_out.as_deref().is_some_and(|said| said.contains("never reveal secrets")), "admin {admin}: {}", plan.body);
+        let delete = json!({ "ops": [{ "op": "delete", "key": "NEW" }] });
+        g.refused(admin, Method::POST, &format!("{p}/environments/production/changes"), Some(delete), "never delete secrets").await;
+    }
+    let staging = g.r.get(&format!("{p}/environments/staging/values?path=/")).await;
+    assert_eq!(staging["values"], json!({ "OLD": "fake-old", "OLDER": "fake-older" }), "{staging}");
+}
+
+/// A guardrail on reading one environment: a list over the project goes on without it for a token
+/// and says so (to an agent too), and isn't shortened for an admin; a question about the place
+/// itself is refused to both, and a list that can't leave a part out to the token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lists_go_on_without_an_environment_a_guardrail_keeps_from_reading_and_say_so() {
+    use reqwest::Method;
+    let g = Guardrailed::new().await;
+    let p = &g.p;
+    g.set("production", json!([{ "op": "set", "key": "DB_URL", "value": "fake-live-url" }, { "op": "set", "key": "LIVE_ONLY", "value": "fake-live-only" }])).await;
+    g.set("staging", json!([{ "op": "set", "key": "DB_URL", "value": "fake-url" }])).await;
+    g.never(json!([{ "product": "secrets", "actions": ["read"], "environments": ["production"] }])).await;
+    let places = |a: &Answer| a.body["places"].as_array().unwrap().iter().map(|x| x["environment"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+    let rows = |a: &Answer| a.body.as_array().unwrap().iter().filter_map(|x| x["environment"].as_str().map(String::from)).collect::<std::collections::BTreeSet<_>>();
+    let both = std::collections::BTreeSet::from(["production".to_string(), "staging".to_string()]);
+    let one = std::collections::BTreeSet::from(["staging".to_string()]);
+    for admin in [false, true] {
+        for path in ["compare?from=staging&to=production", "audit?env=production"] {
+            g.refused(admin, Method::GET, &format!("{p}/{path}"), None, "never read secrets in production").await;
+        }
+        let search = g.passes(admin, Method::GET, "/v1/secrets/search?key=DB_URL", None).await;
+        let audit = g.passes(admin, Method::GET, &format!("{p}/audit"), None).await;
+        let grid = g.passes(admin, Method::GET, &format!("{p}/grid?path=/"), None).await;
+        assert_eq!(places(&search), if admin { both.clone() } else { one.clone() }, "admin {admin}: {}", search.body);
+        assert_eq!(grid.body.to_string().contains("LIVE_ONLY"), admin, "admin {admin}: {}", grid.body);
+        assert!(rows(&audit).contains("staging") && rows(&audit).contains("production") == admin, "admin {admin}: {}", audit.body);
+        for a in [&search, &audit, &grid] {
+            assert_eq!(a.left_out.as_deref().map(|s| s.contains("never[0] never read secrets in production")), (!admin).then_some(true), "admin {admin}: {:?}", a.left_out);
+        }
+    }
+    // Share links are the whole project's: a token gets none of them, an admin all.
+    g.refused(false, Method::GET, &format!("{p}/shares"), None, "whole project").await;
+    g.passes(true, Method::GET, &format!("{p}/shares"), None).await;
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "secrets_find", "arguments": { "key": "DB_URL" } } });
+    let a = g.passes(false, Method::POST, "/v1/mcp", Some(call)).await.body;
+    let text = a["result"]["content"].to_string();
+    assert!(text.contains("staging") && text.contains("left out by roll's policy (never[0] never read secrets in production"), "{a}");
+}
+
+/// Nothing a guardrail closes is handed on to act later: a sync of a folder that references it, a
+/// share with another project, a key's hosts, a gateway, a request to fill it in. What was made
+/// before can still be paused and ended, never resumed or pushed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_sends_values_on_later_never_starts_past_a_guardrail_and_can_always_end() {
+    use reqwest::Method;
+    let g = Guardrailed::new().await;
+    let (r, p) = (&g.r, &g.p);
+    let other = r.post("/v1/workspace/projects", json!({ "name": "platform" })).await["id"].clone();
+    g.set("production", json!([{ "op": "set", "key": "DB_URL", "value": "fake-live-url" }])).await;
+    g.set("development", json!([{ "op": "set", "key": "COPY", "value": "${production.DB_URL}" }, { "op": "set", "key": "PLAIN", "value": "fake-plain" }])).await;
+    // A name nothing answers to: no push leaves the machine.
+    let target = json!({ "url": "https://hooks.example.invalid/roll", "recipient": roll_secrets::crypto::public_key(&[7u8; 32]) });
+    let sync = |keys: Value| json!({ "environment": "development", "path": "/", "kind": "webhook", "keys": keys, "target": target });
+    let (syncs, asks) = (format!("{p}/syncs"), format!("{p}/environments/production/value-requests?path=/"));
+    let mut before = vec![];
+    for _ in 0..2 {
+        let made = r.post(&syncs, sync(Value::Null)).await["id"].as_str().unwrap().to_string();
+        before.push((made, r.post(&asks, json!({ "keys": ["DB_URL"] })).await["id"].as_str().unwrap().to_string()));
+    }
+    g.never(json!([
+        { "product": "secrets", "actions": ["reveal"], "environments": ["production"] },
+        { "product": "secrets", "actions": ["write", "delete"], "environments": ["production"], "keys": ["DB_URL"] },
+    ]))
+    .await;
+    for (admin, (made, asked)) in [false, true].into_iter().zip(before) {
+        let (made, reveal) = (format!("{syncs}/{made}"), "never reveal secrets in production");
+        for (method, path, body, says) in [
+            (Method::POST, syncs.clone(), Some(sync(Value::Null)), reveal),
+            (Method::POST, syncs.clone(), Some(sync(json!(["COPY"]))), reveal),
+            (Method::POST, format!("{made}/run"), None, reveal),
+            (Method::PUT, format!("{p}/environments/production/exports?path=/"), Some(json!([{ "project": other }])), reveal),
+            (Method::PUT, format!("{p}/environments/production/secrets/DB_URL/hosts?path=/"), Some(json!({ "hosts": ["api.example.com"] })), reveal),
+            (Method::POST, format!("{p}/gateways"), Some(json!({ "name": "office", "token": false })), reveal),
+            (Method::POST, asks.clone(), Some(json!({ "keys": ["DB_URL"] })), "never write, delete secrets"),
+        ] {
+            g.refused(admin, method, &path, body, says).await;
+        }
+        // Decoys are planted from a session, never a token.
+        if admin {
+            let decoy = json!({ "kind": "rlt", "key": "DB_URL" });
+            g.refused(admin, Method::POST, &format!("{p}/environments/production/decoys"), Some(decoy), "never write, delete secrets").await;
+        }
+        // The folder's own values may go: a sync of those alone.
+        let own = g.passes(admin, Method::POST, &syncs, Some(sync(json!(["PLAIN"])))).await.body["id"].as_str().unwrap().to_string();
+        g.passes(admin, Method::PATCH, &made, Some(json!({ "paused": true }))).await;
+        g.refused(admin, Method::PATCH, &made, Some(json!({ "paused": false })), reveal).await;
+        for path in [made, format!("{syncs}/{own}"), format!("{p}/value-requests/{asked}")] {
+            g.passes(admin, Method::DELETE, &path, None).await;
+        }
+    }
 }
 
 /// Invite `ada@example.com` with the operator's token and sign in by email code (from the

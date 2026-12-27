@@ -21,6 +21,7 @@ pub struct T {
     pub anon: String,
     pub service: String,
     pub http: reqwest::Client,
+    clock: s3_store::Clock,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -53,7 +54,14 @@ pub async fn start_on(dir: tempfile::TempDir, backend: Arc<dyn Backend>) -> T {
 }
 
 pub async fn start_on_with(dir: tempfile::TempDir, backend: Arc<dyn Backend>, f: impl FnOnce(&mut s3_server::Config)) -> T {
-    let store = Store::open(store_config(dir.path()), backend.clone()).await.unwrap();
+    start_at(dir, backend, s3_store::system_clock(), f).await
+}
+
+/// [`start_on_with`], by `clock`.
+pub async fn start_at(dir: tempfile::TempDir, backend: Arc<dyn Backend>, clock: s3_store::Clock, f: impl FnOnce(&mut s3_server::Config)) -> T {
+    let mut kept = store_config(dir.path());
+    kept.clock = clock.clone();
+    let store = Store::open(kept, backend.clone()).await.unwrap();
     store.ensure_key(ACCESS, ACCESS_SECRET, "admin").await.unwrap();
     let account = store.default_account_id();
     let project = store.set_api_auth(&account, AuthUpdate { jwt_secret: Some(Some(Secret::new(SECRET))), ..Default::default() }).await.unwrap();
@@ -76,7 +84,7 @@ pub async fn start_on_with(dir: tempfile::TempDir, backend: Arc<dyn Backend>, f:
             let _ = s3_api::serve(apil, a).await;
         }),
     ];
-    T { dir, backend, store, server, api, url, s3, account, anon: project.anon_key.expose().to_string(), service: project.service_key.expose().to_string(), http: reqwest::Client::new(), tasks }
+    T { dir, backend, store, server, api, url, s3, account, anon: project.anon_key.expose().to_string(), service: project.service_key.expose().to_string(), http: reqwest::Client::new(), clock, tasks }
 }
 
 impl T {
@@ -84,14 +92,14 @@ impl T {
     /// gateway restart).
     pub async fn restart(mut self) -> T {
         let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
-        let backend = self.backend.clone();
+        let (backend, clock) = (self.backend.clone(), self.clock.clone());
         for t in self.tasks.drain(..) {
             t.abort();
             let _ = t.await;
         }
         self.store.close().await;
         drop(self);
-        start_on(dir, backend).await
+        start_at(dir, backend, clock, |_| {}).await
     }
 }
 
