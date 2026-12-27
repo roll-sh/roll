@@ -511,7 +511,7 @@ impl Session {
         if e.any(&mut { waits }) {
             return Ok(None);
         }
-        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0 };
+        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0, shows: false };
         let out = scope.eval(&e, &[]);
         self.keep_env(env);
         match out {
