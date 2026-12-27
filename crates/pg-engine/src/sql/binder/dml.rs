@@ -161,6 +161,8 @@ impl Binder<'_, '_> {
                 }
                 None => None,
             };
+            // (A clustered primary key's entries are its rows' data keys: by bytes.)
+            let colls = if ix.id == 0 { Vec::new() } else { key_colls(&self.cat, t, &ix, &keys) };
             let constraint = match t
                 .constraints
                 .iter()
@@ -171,33 +173,52 @@ impl Binder<'_, '_> {
                         ConstraintKind::Exclusion { ops, .. } => {
                             let n = keys.len();
                             let mut out = Vec::with_capacity(n);
+                            // (The pair's columns are no table's: outside every query level, or the
+                            // table's columns of those numbers lend them their domains.)
+                            let levels = std::mem::take(&mut self.levels);
                             for (i, op) in ops.iter().enumerate() {
+                                // (Under the index column's collation: index_recheck_constraint.)
                                 let ty = keys[i].ty();
-                                out.push(self.binop(
-                                    op,
-                                    Expr::Col(i, ty.clone()),
-                                    Expr::Col(n + i, ty),
-                                    -1,
-                                )?);
+                                let side = |c: usize| match ty.collatable() {
+                                    true => Expr::Collate(Box::new(Expr::Col(c, ty.clone())), key_collation(t, &ix.columns[i], &keys[i]), -1),
+                                    false => Expr::Col(c, ty.clone()),
+                                };
+                                // (Its operator class's operator, whatever one of that name the
+                                // reader's search_path finds: 18.6 keeps its oid, conexclop.)
+                                let own = self.cat.exclusion_operator(&ix.method, ix.columns[i].opclass, &keys[i].ty(), op);
+                                out.push(match own {
+                                    Some(o) => {
+                                        let schema = self.cat.schema_name(o.schema).to_string();
+                                        self.user_operator(Some(&schema), op, Some(side(i)), side(n + i), -1)
+                                            .and_then(|e| e.ok_or_else(|| crate::error::internal("an exclusion constraint's operator is gone")))
+                                    }
+                                    None => self.builtin_binop(op, side(i), side(n + i)),
+                                });
                             }
-                            Some(out)
+                            self.levels = levels;
+                            Some(out.into_iter().collect::<Result<Vec<_>>>()?)
                         }
                         _ => None,
                     };
                     let leading_eq = matches!(&con.kind, ConstraintKind::Exclusion { ops, .. } if ops.first().is_some_and(|o| o == "="));
+                    // (A btree's and a hash index's entries are keyed under the collation. A GiST
+                    // index's by the value's bytes; no other method keeps any.)
+                    let by_first_value = leading_eq
+                        && ix.id != 0
+                        && matches!(ix.method.as_str(), "btree" | "hash" | "gist")
+                        && (colls.first().is_some_and(Option::is_some) || equal_by_bytes(&self.cat, t, &ix.columns[0], &keys[0]));
                     Some(Arc::new(IndexConstraint {
                         oid: con.oid,
                         name: con.name.clone(),
                         deferral: con.deferral(),
                         exclusion,
                         leading_eq,
+                        by_first_value,
                         without_overlaps: con.without_overlaps(),
                     }))
                 }
                 None => None,
             };
-            // (A clustered primary key's entries are its rows' data keys: by bytes.)
-            let colls = if ix.id == 0 { Vec::new() } else { key_colls(&self.cat, t, &ix, &keys) };
             out.push(BoundIndex {
                 colls,
                 index: ix,
@@ -3920,8 +3941,7 @@ pub(crate) fn key_colls(
             let ty = k.ty();
             let bpchar = matches!(ty, DataType::Bpchar(_));
             let coll = if ty.collatable() {
-                let name = c.collation.clone().or_else(|| expr_collation(t, k)).unwrap_or_else(|| "default".into());
-                let coll = collation::by_name(cat, &name)?;
+                let coll = collation::by_name(cat, &key_collation(t, c, k))?;
                 match bpchar {
                     true => Some(coll).filter(|c| !c.bytewise() || !c.deterministic || trims),
                     false if trims => collation::for_strings(coll, &ty),
@@ -3953,6 +3973,28 @@ pub(crate) fn column_key_colls(
         })
         .collect();
     key_colls(cat, t, ix, &keys)
+}
+
+/// The collation of index column `c`, whose key is `k`: its COLLATE, else what the key derives.
+fn key_collation(t: &Table, c: &crate::catalog::IndexColumn, k: &Expr) -> String {
+    c.collation.clone().or_else(|| expr_collation(t, k)).unwrap_or_else(|| "default".into())
+}
+
+/// Whether two values of index column `c` (key `k`) are equal exactly when they are keyed as the
+/// same bytes without a `KeyColl`: not under a nondeterministic collation, nor a bpchar without a
+/// length, whose trailing spaces don't count, nor what holds one of those.
+fn equal_by_bytes(cat: &crate::catalog::Catalog, t: &Table, c: &crate::catalog::IndexColumn, k: &Expr) -> bool {
+    use crate::types::collation;
+    let ty = k.ty();
+    match ty {
+        DataType::Enum(..) => true,
+        DataType::Bpchar(m) => m >= 0 && collation::by_name(cat, &key_collation(t, c, k)).is_some_and(|c| c.deterministic),
+        _ if !ty.equal_keys() => false,
+        _ if ty.collatable() => {
+            collation::by_name(cat, &key_collation(t, c, k)).is_some_and(|c| c.deterministic && collation::for_strings(c, &ty).is_none_or(|c| c.deterministic))
+        }
+        _ => collation::for_type(cat, &ty).is_none(),
+    }
 }
 
 /// The collation of an index expression without a COLLATE clause of its own (as far as it

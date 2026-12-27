@@ -1508,7 +1508,6 @@ pub fn exclusion_conflict(
         let (b, o) = row_tid(t, dkey, ctx);
         Some(format!("while checking exclusion constraint on tuple ({b},{o}) in relation \"{}\"", t.name))
     };
-    let by_value = con.leading_eq && bix.index.id != 0;
     'retry: loop {
         ctx.check()?;
         // Others' entries in progress (their rows aren't readable yet), taken before the
@@ -1519,7 +1518,7 @@ pub fn exclusion_conflict(
         // decides which Postgres meets first; it reports the same conflict, after waiting
         // for the others when they come first), unless a transaction in progress is
         // deleting or updating it: then what that one does decides.
-        let rows: Vec<(Vec<u8>, bytes::Bytes)> = if by_value {
+        let rows: Vec<(Vec<u8>, bytes::Bytes)> = if con.by_first_value {
             let prefix = index_value_prefix(t, &bix.index, &vals[..1], &bix.colls);
             let dkeys: Vec<Vec<u8>> = ctx
                 .txn
@@ -1541,7 +1540,13 @@ pub fn exclusion_conflict(
                 .iter()
                 .enumerate()
                 .filter_map(|(i, op)| match op {
-                    crate::sql::expr::Expr::Call(def, args, _) if args.len() == 2 => Some((i, def.name, vals[i].clone())),
+                    // (Values that differ in bytes are equal under a nondeterministic collation:
+                    // a structure can't narrow by them.)
+                    crate::sql::expr::Expr::Call(def, args, _)
+                        if args.len() == 2 && def.coll.as_ref().is_none_or(|c| c.deterministic) =>
+                    {
+                        Some((i, def.name, vals[i].clone()))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -2127,6 +2132,7 @@ impl RiCon {
                 if old[*p].is_null() {
                     return true;
                 }
+                let _coll = period_coll(&self.child, *p, ctx);
                 return !same(scalar, old, new)
                     || !period_within(&new[*p], &period_ranges(&old[*p]));
             }
@@ -2385,6 +2391,12 @@ fn period_type(ty: &DataType) -> Option<Arc<crate::types::range::RangeType>> {
     }
 }
 
+/// While it lives, bounds compare as those of period column `col` of `t` do (its range type's
+/// collation): held around every comparison of periods below.
+fn period_coll(t: &Table, col: usize, ctx: &ExecCtx) -> crate::types::range::CollGuard<'static> {
+    crate::types::range::under(crate::types::collation::for_type(&ctx.catalog(), &t.columns[col].ty))
+}
+
 /// `a && b` for ranges or multiranges.
 fn period_overlaps(a: &Value, b: &Value) -> bool {
     let (a, b) = (period_ranges(a), period_ranges(b));
@@ -2439,7 +2451,7 @@ fn period_agg(
     let Some(rt) = cols.last().and_then(|c| period_type(&parent.columns[*c].ty)) else {
         return Ok(None);
     };
-    let _coll = crate::types::range::under(crate::types::collation::for_type(&ctx.catalog(), &parent.columns[*cols.last().unwrap_or(&0)].ty));
+    let _coll = period_coll(parent, *cols.last().unwrap_or(&0), ctx);
     let mut all = Vec::new();
     let mut any = false;
     for (leaf, lcols, rows) in scan_tree(parent, cols, &key, &types, ctx, false)? {
@@ -2497,6 +2509,7 @@ pub fn check_fk_period(
     }
     let period = &vals[vals.len() - 1];
     let covered = {
+        let _coll = period_coll(parent, ref_columns[vals.len() - 1], ctx);
         let _owner = ri::as_owner(Asked(0, Query::Check), parent, ref_columns, Does::Lock, |cat| ri_check_period_query(cat, parent, ref_columns), ctx)?;
         period_agg(parent, ref_columns, &vals, &column_types(t, columns), period, ctx)?.is_some_and(|agg| period_within(period, &agg))
     };
@@ -2533,7 +2546,7 @@ fn fk_parent_period(
     let Some(rt) = period_type(&t.columns[ref_columns[n - 1]].ty) else {
         return Ok(());
     };
-    let _coll = crate::types::range::under(crate::types::collation::for_type(&cat, &t.columns[ref_columns[n - 1]].ty));
+    let _coll = period_coll(t, ref_columns[n - 1], ctx);
     let old_period = &oldvals[n - 1];
     let from = column_types(t, ref_columns);
     let mut replacement = None;

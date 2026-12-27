@@ -2891,6 +2891,12 @@ impl Ddl<'_, '_> {
             }
         }
         let options = super::objects::index_options(&self.cat, method, &x.options)?;
+        // (Under ONLY with partitions there, invalid until each has one attached.)
+        let mut partitions = if t.partkey.is_some() { self.cat.partitions(t.oid) } else { Vec::new() };
+        let lacking = self.only && !partitions.is_empty();
+        if self.only {
+            partitions.clear();
+        }
         let ix_oid = self.cat.alloc_oid();
         let index = Index {
             oid: ix_oid,
@@ -2904,7 +2910,7 @@ impl Ddl<'_, '_> {
             nulls_not_distinct: false,
             predicate: parts.predicate,
             method: method.into(),
-            valid: true,
+            valid: !lacking,
             options,
             parent: 0,
             clustered: false,
@@ -2932,15 +2938,30 @@ impl Ddl<'_, '_> {
         if existing {
             self.build_index(t, &index)?;
             self.check_xmin_after_build(t, index.oid, None)?;
-            self.as_owner(t.owner, |d| d.validate_exclusion(t, ix_oid, &name))?;
         } else {
             crate::exec::sizing::index_created(t.oid, ix_oid, crate::exec::sizing::models_build(&index.method), self.ctx);
+        }
+        // Partitions get theirs, down the tree (not under ONLY).
+        for p in partitions {
+            if let Some(part) = self.cat.tables.get(&p).cloned() {
+                let part = self.clone_index(t, &index, (*part).clone(), true)?;
+                self.cat.put_table(part);
+            }
         }
         Ok(())
     }
 
-    /// Existing rows must not conflict with each other under a new exclusion constraint. (As the table's owner:
-    /// IndexCheckExclusion is in index_build.)
+    /// IndexCheckExclusion, for a table whose rows or whose index's values are new: where index
+    /// `ix_oid` is an exclusion constraint's (or a WITHOUT OVERLAPS key's), they must not conflict
+    /// with each other. (As the table's owner: it is in index_build.)
+    fn check_exclusion(&mut self, t: &Table, ix_oid: u32) -> Result<()> {
+        let con = t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Exclusion { index, .. } if index == ix_oid));
+        match con.filter(|_| t.partkey.is_none()).map(|k| k.name.clone()) {
+            Some(name) => self.as_owner(t.owner, |d| d.validate_exclusion(t, ix_oid, &name)),
+            None => Ok(()),
+        }
+    }
+
     fn validate_exclusion(&self, t: &Table, ix_oid: u32, name: &str) -> Result<()> {
         let ta = Arc::new(t.clone());
         let mut b = self.binder();
@@ -3937,9 +3958,10 @@ impl Ddl<'_, '_> {
         Ok(BuiltAt { read, since: if moved { 0 } else { committed } })
     }
 
-    /// Fill a new index from the table's rows, checking uniqueness.
+    /// Fill a new index from the table's rows, checking uniqueness and its exclusion constraint.
     pub(super) fn build_index(&mut self, t: &Table, ix: &Index) -> Result<()> {
-        self.build_index_from(t, ix, None).map(|_| ())
+        self.build_index_from(t, ix, None)?;
+        self.check_exclusion(t, ix.oid)
     }
 
     /// The same build from a CLUSTER's rows when the parallel btree build can take
@@ -5708,14 +5730,20 @@ impl Ddl<'_, '_> {
             }
         }
         self.cat.put_table(t.into_table());
+        // (Every index of a rewritten table is built again, REINDEX_REL_CHECK_CONSTRAINTS, and each
+        // over a column of a new type: its exclusion constraint's rows as they are now.)
         for oid in rewritten {
             if let Some(t) = self.cat.tables.get(&oid).cloned() {
                 self.rebuild_invalid_indexes(&t, true)?;
+                for &i in &t.indexes {
+                    self.check_exclusion(&t, i)?;
+                }
             }
         }
         for (oid, i) in std::mem::take(&mut self.type_built) {
             if let Some(t) = self.cat.tables.get(&oid).cloned() {
                 self.rebuild_if_invalid(&t, i)?;
+                self.check_exclusion(&t, i)?;
             }
         }
         // Values of its row type stored elsewhere take its new columns.
@@ -9853,7 +9881,7 @@ impl Ddl<'_, '_> {
                 if reuse {
                     let node = self.cat.filenodes.get(&ix).copied().unwrap_or(ix);
                     self.cat.filenodes.insert(new, node);
-                } else if tb.partkey.is_none() && self.cat.index(new).is_some_and(|i| !i.valid) {
+                } else if tb.partkey.is_none() {
                     self.type_built.push((tb.oid, new));
                 }
                 let mut new_con = 0;
@@ -9888,6 +9916,9 @@ impl Ddl<'_, '_> {
                     let Some(cnew) = self.renumber_index(ct, old.oid) else {
                         continue;
                     };
+                    if ct.partkey.is_none() {
+                        self.type_built.push((ct.oid, cnew));
+                    }
                     // (Made anew by DefineIndex's recursion: no comment comes along.)
                     self.cat.drop_comments(cnew);
                     self.cat.drop_comments(old.oid);
@@ -10813,13 +10844,7 @@ impl Ddl<'_, '_> {
                             d.build_index(&t, &ix)?;
                         }
                         let oid = ix.oid;
-                        // (index_build: IndexCheckExclusion. Its constraint's rows may conflict where
-                        // the index was left invalid, or a function of the constraint has changed.)
-                        let excl = t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Exclusion { index, .. } if index == oid)).map(|k| k.name.clone());
                         d.cat.put_index(Index { valid: true, not_ready: false, dead: false, ..ix });
-                        if let Some(name) = excl.filter(|_| !concurrently) {
-                            d.validate_exclusion(&t, oid, &name)?;
-                        }
                         if !was_valid {
                             d.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
                         }

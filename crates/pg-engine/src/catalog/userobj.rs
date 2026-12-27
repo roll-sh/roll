@@ -728,6 +728,23 @@ impl Catalog {
         })
     }
 
+    /// The operator `op` an exclusion constraint has on an index column of type `ty` and operator class
+    /// `opclass` (0: the type's default) of access method `method`, where it is an extension's or a
+    /// user's: of the class's family. None: pg_catalog's.
+    pub fn exclusion_operator(&self, method: &str, opclass: u32, ty: &crate::types::DataType, op: &str) -> Option<std::sync::Arc<super::Operator>> {
+        let am = self.access_method_by_name(method).map_or_else(|| super::system::access_method_oid(method), |a| a.oid);
+        let class = if opclass != 0 { opclass } else { self.default_opclass(am, ty) };
+        let class = self.opclasses.values().find(|c| c.oid == class)?;
+        let ops = || {
+            self.opmembers
+                .values()
+                .filter(|m| m.family == class.family && !m.func)
+                .filter_map(|m| self.operators.get(&m.object))
+                .filter(|o| o.name == op && o.left.as_ref().is_some_and(|l| l.same_base(&o.right)))
+        };
+        ops().find(|o| o.right.same_base(ty)).or_else(|| ops().find(|o| o.right.oid() == class.intype)).cloned()
+    }
+
     /// GetDefaultOpClass: the default operator class of access method `am` for a key of
     /// type `ty` (0 if none): a made one for the type, else Postgres's.
     pub fn default_opclass(&self, am: u32, ty: &crate::types::DataType) -> u32 {
