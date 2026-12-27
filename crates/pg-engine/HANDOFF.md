@@ -50346,7 +50346,6 @@ OPEN: UPDATE, DELETE and MERGE with a sequence in FROM / USING, or in an IN or E
 
 **WHERE CURRENT OF over a tree** (a370-23, 2026-12-27; `Cursor::current_key`, execCurrentOf). A FOR UPDATE cursor over a partitioned table was refused for each partition but the first ("does not have a FOR UPDATE/SHARE reference to table"); in PL/pgSQL one without FOR UPDATE too.
 `Cursor::marks` are the tables the plan locks, once per reference (`marked_tables`), `simple` those it scans: a member that isn't there (left out by pruning) is an error, one that didn't give the row no match. Golden `a370_current_of`.
-Open: a cursor over a sub-select that has the FOR UPDATE itself gives no key (`marked_keyed_plan` doesn't go below a Barrier): refused, 18.6 takes it.
 
 ## The columns kept for an equality a constant took the place of, of a semi join in a group (agent 368, cand/a368-35, 2026-12-27)
 
@@ -50430,7 +50429,6 @@ Known: `tsvector_cmp` returns 1 where 18.6 returns 31 (the sign is right). Test:
 was made: its parameters have their types' or domains' collations, whatever the call's (`own_collations`). Golden `a370_function_collations`.
 JSON: after a prepared DROP TABLE of a table with a trigger the server didn't start. Read a stored record into a catalog (`persist::apply_record`, which knows
 each tag's form), then compare: its JSON lacks the fields made since it was written. **A new map or set needs a line in `twophase::tests::KINDS`** (a statement that writes it), else the test fails and names it.
-WHERE CURRENT OF: UPDATE or DELETE ONLY of a partitioned table is an error (18.6: no row); a DELETE from one without partitions and a cursor over a sub-select with OFFSET 0 are refused; a FOR UPDATE cursor over a UNION ALL view isn't.
 **What an older build would misread** (a370-12, 2026-12-26). The new hash of partitions (a370-9) and the order of some classes (`partition::col_reordered`) put rows where a build before doesn't look, and nothing told it: a class whose function is in C
 (citext_pattern_ops, in a database whose default collation isn't by bytes), which those didn't call, and one whose function is Postgres's bttextcmp or bpcharcmp under another name, which they called under the database's default collation, not the key's.
 text_pattern_ops, varchar_pattern_ops and bpchar_pattern_ops too, where the key's collation isn't by bytes: such keys went by it. They go by bytes now, as the operators do since a371-22.
@@ -50462,3 +50460,5 @@ Known, older (rv-a370-1b, 2026-12-27): a range type over a domain with a collati
 though ORDER BY and an index had it before 'b'. The binder gives them the call's collation (`citext_collated`; a call without one runs under the default), and `cmp_values` sorts citext under a COLLATE of its own as its index always did. So in arrays (`k < ANY (array)`, max of a citext[]).
 A made aggregate's functions run under the call's collation (aggcollid; `user_agg`): they took the collations of the table's columns 1, 2 .. by number, so `my_max(b)` over a table whose first column was COLLATE "en-US-x-icu" went by that.
 Not changed: RANGE partitions of a citext column or key with a COLLATE of its own go by the default collation, as their rows lie (18.6: by the key's). They aren't pruned by another. What was computed before stays: a CHECK, a stored generated column, an index's predicate or expression with such a comparison (REINDEX).
+A cursor's sub-select that is planned by itself is gone through (`keyed_plan`, a Barrier), and a target without a scan (ONLY a partitioned table, or one without partitions) has no row (a370-31).
+WHERE CURRENT OF takes a FOR UPDATE cursor over a UNION ALL view, which 18.6 refuses ("does not have a FOR UPDATE/SHARE reference").
