@@ -10123,6 +10123,13 @@ impl Planner<'_, '_> {
                         })
                         .expect("remapping a PlaceHolderVar");
                 }
+                if general {
+                    let mut leaf_of = vec![usize::MAX; gw];
+                    for (i, (lp, off)) in raw_leaves.iter().enumerate() {
+                        leaf_of[*off..off + crate::sql::binder::plan_width(lp)].fill(i);
+                    }
+                    outerjoins::place_merged_clauses(&mut raw_clauses, &mut clause_meta, &mut sjs, &group_phvs, &leaf_of);
+                }
                 // (remove_self_join_rel: a clause that is over the kept relation alone now, a PlaceHolderVar evaluated there among
                 // what it reads, restricts it. Left a join's, nothing would say that the scan has to give its columns.)
                 self.restrict_items(&mut raw_leaves, &mut raw_clauses, &mut clause_meta, &group_phvs, &laterals, general);

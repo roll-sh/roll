@@ -50049,3 +50049,11 @@ a policy's. `ec_scan_constants` makes one `column = constant` of the equalities 
 - (cand/a368-27b) `merge_self_join` keeps each condition's level through the merge; of two equal ones, whichever way round, the lower one's stays, asked once. A scroll cursor asks the scan's conditions itself (`split_qual`): the scan is none under row
   security then, which checked builds took for a policy gone. Golden `a368_policy_cursors`.
 - NEXT: a condition that carries its level with it, as RestrictInfo.security_level, instead of lists beside the filter. OPEN, speed: under a policy `g = id` 18.6 reaches a row by the index on id, ours reads the table.
+
+## A clause that is over one table only since self-join elimination is the outer join's (agent 368, cand/a368-25, 2026-12-26)
+
+`g LEFT JOIN LATERAL (SELECT a.id i FROM (SELECT id, g.x k, e FROM t) a JOIN u ON u.id = a.id JOIN t c ON c.id = a.id WHERE c.e = a.k) l ON true` lost the rows of g without a match, silently and by default (UPDATE, INSERT and MERGE from such a
+join lost writes). `place_lateral_placeholders` gives a clause over one item that reads a value from outside it to the outer join above, but it runs when the group is gathered; `c.e = a.k` is over one item only once a and c are one table.
+It stayed an inner join's clause and was checked above the LEFT JOIN. `place_merged_clauses`, right after the elimination, puts the value itself (`g.x`) into the clause, which says then that it is between two items, and makes it the condition
+of the lowest outer or semi join with the item on its right side and the value on its left. With both on one side it is an inner join's: only checked builds refused that before ("a join's clause reads column .., which its side .. drops").
+- Golden `a368_merged_lateral`.

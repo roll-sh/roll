@@ -453,6 +453,88 @@ fn place_lateral_placeholders(
     }
 }
 
+/// `place_lateral_placeholders` once self-join elimination made one item of two: a clause between them that
+/// reads a PlaceHolderVar of a value from outside (`c.e = a.k`, a.k = g.x, a and c one table now) is over one
+/// item only from here on, and needs g's too, which the PlaceHolderVar doesn't say. It reads the value itself now, and is
+/// the condition of the lowest outer or semi join that has the item on its right side and the value on its left; left an
+/// inner join's it would be checked above an outer join, and take the rows without a match away. With both on one side of
+/// every such join it is an inner join's clause between the two.
+pub(super) fn place_merged_clauses(
+    clauses: &mut [(Expr, bool)],
+    meta: &mut [(Option<usize>, u32, u32)],
+    sjs: &mut [Sj],
+    phvs: &[(usize, Expr, u32, u32)],
+    leaf_of: &[usize],
+) {
+    let at = phv_eval_at(phvs, leaf_of);
+    let lateral = phv_lateral(phvs, leaf_of);
+    if lateral.iter().all(|l| *l == 0) {
+        return;
+    }
+    let items = |e: &Expr| {
+        e.columns().iter().fold(0u32, |m, &g| {
+            m | match leaf_of.get(g) {
+                Some(&l) if l != usize::MAX => 1u32 << l.min(31),
+                _ => at.iter().find(|(c, _)| *c == g).map_or(0, |x| x.1),
+            }
+        })
+    };
+    for ((e, on), m) in clauses.iter_mut().zip(meta.iter_mut()) {
+        let it = items(e);
+        let read: Vec<usize> = {
+            let cols = e.columns();
+            (0..phvs.len()).filter(|&k| lateral[k] & !at[k].1 != 0 && cols.contains(&phvs[k].0)).collect()
+        };
+        // (Where the values come from that aren't the item's.)
+        let from = read.iter().fold(0u32, |m, &k| m | lateral[k] & !at[k].1);
+        // (Checked above an outer join that nulls the item: the PlaceHolderVar, NULL there with it.)
+        if *on || m.0.is_some() || m.2 != 0 || it.count_ones() != 1 || from == 0 {
+            continue;
+        }
+        let above = sjs.iter().position(|s| matches!(s.kind, JoinKind::Left | JoinKind::Anti | JoinKind::Semi) && it & !s.syn_r == 0 && from & !s.syn_r != 0);
+        *e = std::mem::replace(e, Expr::Const(crate::types::Value::Null, crate::types::DataType::Unknown))
+            .transform(&mut |x| {
+                Ok(match x {
+                    Expr::Col(g, t) => match read.iter().find(|&&k| phvs[k].0 == g) {
+                        Some(&k) => phvs[k].1.clone(),
+                        None => Expr::Col(g, t),
+                    },
+                    x => x,
+                })
+            })
+            .expect("a value put in");
+        let now = items(e) | it;
+        let Some(j) = above else {
+            let below: Vec<Sj> = sjs.iter().filter(|s| it & s.syn_r == 0).cloned().collect();
+            let (req, nullable) = delay(now, &below);
+            *m = (None, req, nullable);
+            continue;
+        };
+        // (make_outerjoininfo: the join needs what its condition reads, and the outer joins below that null it.)
+        let (left, right) = (sjs[j].syn_l, sjs[j].syn_r);
+        let (mut min_l, mut min_r) = (sjs[j].min_l | now & left, sjs[j].min_r | now & right);
+        for o in &sjs[..j] {
+            if min_l & o.syn_r != 0 && o.syn_r & !left == 0 {
+                min_l |= o.syn_l | o.syn_r;
+            }
+            if min_r & o.syn_r != 0 && o.syn_r & !right == 0 {
+                min_r |= o.syn_l | o.syn_r;
+            }
+        }
+        (sjs[j].min_l, sjs[j].min_r) = (min_l & !min_r, min_r);
+        *on = true;
+        *m = (Some(j), if sjs[j].kind == JoinKind::Semi { now } else { now | min_l | min_r }, 0);
+    }
+    // (Every clause of an outer join is checked where the join is.)
+    for m in meta.iter_mut() {
+        if let Some(j) = m.0
+            && sjs[j].kind != JoinKind::Semi
+        {
+            m.1 |= sjs[j].min_l | sjs[j].min_r;
+        }
+    }
+}
+
 /// A filter whose clauses can move into a join group: no volatile function, no sublink.
 pub(in crate::sql::paths) fn absorbable(pred: &Expr) -> bool {
     let mut ok = !pred.is_volatile();
