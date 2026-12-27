@@ -189,7 +189,8 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
             return (!old_order).then(|| crate::types::collation::for_type(cat, &k.ty)).flatten();
         }
         // (No collation of its own: the database default's.)
-        let c = crate::types::collation::by_name(cat, &key_collation(t, k))?;
+        // (A citext's under the default one whatever the key's: so its rows have always been placed. 18.6 takes the key's.)
+        let c = crate::types::collation::by_name(cat, &if citext(&k.ty) { "default".into() } else { key_collation(t, k) })?;
         match &k.ty {
             // (bpchar without its trailing spaces; a hash key's hash drops them itself.)
             DataType::Array(_) | DataType::Bpchar(_) if !old_order && key.strategy != PartStrategy::Hash => {

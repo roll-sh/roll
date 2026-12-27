@@ -1016,7 +1016,7 @@ fn match_clause(
     // order isn't theirs: no key range, the scan checks them on each row).
     if let Some(Some((_, ops))) = ii.order.get(col) {
         return match q {
-            Expr::Call(def, args, _) if args.len() == 2 && matches_key(&args[0], key) => {
+            Expr::Call(def, args, _) if args.len() == 2 && matches_key(&args[0], key) && collation_matches(ii, col, &[&args[0], &args[1]]) => {
                 let (_, s) = ops.iter().find(|(n, _)| n == def.name)?;
                 Some(IClause {
                     col,
@@ -7411,7 +7411,7 @@ impl Planner<'_, '_> {
             return None;
         }
         let name = crate::sql::binder::optimize::output_collation(x, j)?;
-        let c = crate::types::collation::by_name(&self.cat, &name).filter(|c| !c.bytewise())?;
+        let c = crate::types::collation::for_order(&self.cat, &name, ty)?;
         let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
         Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
     }
