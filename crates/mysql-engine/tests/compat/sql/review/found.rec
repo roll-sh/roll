@@ -1,0 +1,582 @@
+>>> c794a960 s1 CREATE TABLE t (id INT PRIMARY KEY, g INT, v VARCHAR(10), KEY (g))
+  ok 0
+>>> 2bc79cd1 s1 INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 2, 'd'), (5, 3, 'e'), (6, NULL, 'f')
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 2f5f24bc s1 SELECT SQL_CALC_FOUND_ROWS id INTO @x FROM t WHERE id > 4 ORDER BY id LIMIT 1
+  ok 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 4a2aca87 s1 SELECT FOUND_ROWS(), @x
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# @x longlong(21) charset 63 binary
+  = FOUND_ROWS() | @x
+  2 | 5
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 4f6424f6 s1 SELECT SQL_CALC_FOUND_ROWS id INTO @x FROM t WHERE id > 40 LIMIT 1
+  ok 0
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+  warning 1329 No data - zero rows fetched, selected, or processed
+>>> 492ac8f4 s1 SELECT FOUND_ROWS(), @x
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# @x longlong(21) charset 63 binary
+  = FOUND_ROWS() | @x
+  0 | 5
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> fb5a4608 s1 SELECT SQL_CALC_FOUND_ROWS id INTO @x FROM t ORDER BY id LIMIT 1 OFFSET 3
+  ok 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 4c2acdad s1 SELECT FOUND_ROWS(), @x
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# @x longlong(21) charset 63 binary
+  = FOUND_ROWS() | @x
+  6 | 4
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 42fbfb04 s1 SELECT SQL_CALC_FOUND_ROWS id INTO @x FROM t ORDER BY id LIMIT 3
+  error 1172 42000 Result consisted of more than one row
+>>> 4b2acc1a s1 SELECT FOUND_ROWS(), @x
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+# @x longlong(21) charset 63 binary
+  = FOUND_ROWS() | @x
+  1 | 1
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 33ba28ad s1 SELECT SQL_CALC_FOUND_ROWS id, FOUND_ROWS() AS f FROM t ORDER BY id LIMIT 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# f longlong(21) charset 63 not_null binary
+  = id | f
+  1 | 1
+  rows 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> dfb944e3 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  6
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 4c9177ff s1 SELECT SQL_CALC_FOUND_ROWS g FROM t UNION SELECT g + 1 FROM t ORDER BY g LIMIT 2
+# g longlong(12) charset 63
+  = g
+  \N
+  1
+  rows 2
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> deb94350 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  5
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> ddedeca9 s1 SELECT SQL_CALC_FOUND_ROWS g FROM t UNION ALL SELECT g FROM t ORDER BY g LIMIT 1, 2
+# g long(11) charset 63
+  = g
+  \N
+  1
+  rows 2
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> e1b94809 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  12
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> d0541504 s1 (SELECT SQL_CALC_FOUND_ROWS id FROM t) UNION ALL (SELECT id FROM t) LIMIT 2
+# id long(11) charset 63 not_null
+  = id
+  1
+  6
+  rows 2
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> e0b94676 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  12
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 8cb200c2 s1 (SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 2) UNION ALL (SELECT id FROM t LIMIT 3) LIMIT 1
+# id long(11) charset 63 not_null
+  = id
+  6
+  rows 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> e3b94b2f s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  5
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> d5904480 s1 SELECT SQL_CALC_FOUND_ROWS id FROM t EXCEPT SELECT 1 ORDER BY id LIMIT 1
+# id longlong(11) charset 63 not_null
+  = id
+  2
+  rows 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> e2b9499c s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  5
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 39cd281f s1 SELECT SQL_CALC_FOUND_ROWS DISTINCT g FROM t ORDER BY g LIMIT 2
+# g long(11) charset 63 multiple_key part_key from test.t
+  = g
+  \N
+  1
+  rows 2
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> e5b94e55 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  4
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> d6f1b9ce s1 SELECT SQL_CALC_FOUND_ROWS g, COUNT(*) FROM t GROUP BY g WITH ROLLUP LIMIT 2
+# g long(11) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = g | COUNT(*)
+  1 | 2
+  \N | 1
+  rows 2
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> e4b94cc2 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  5
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 30591fae s1 SELECT SQL_CALC_FOUND_ROWS COUNT(*) FROM t LIMIT 0
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  rows 0
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> e7b9517b s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  1
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 01baf189 s1 SELECT SQL_CALC_FOUND_ROWS 1 LIMIT 0
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  rows 0
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> e6b94fe8 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  1
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> ab9db9e5 s1 SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE 0 LIMIT 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> fda51020 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  0
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 6f73f75b s1 SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE id = 3 LIMIT 5, 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> fea511b3 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  1
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> bdd654c0 s1 SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 2, 18446744073709551615
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  6
+  rows 4
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> ffa51346 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  6
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 0a40f715 s1 SELECT SQL_CALC_FOUND_ROWS id, ROW_NUMBER() OVER (ORDER BY id DESC) AS r FROM t ORDER BY id LIMIT 1
+# id long(11) charset 63 not_null no_default_value from test.t
+# r longlong(21) charset 63 not_null unsigned
+  = id | r
+  1 | 6
+  rows 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 00a514d9 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  6
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> db043b67 s1 SELECT SQL_CALC_FOUND_ROWS a.id, b.id FROM t a JOIN t b ON a.g = b.g ORDER BY 1, 2 LIMIT 2
+# id long(11) charset 63 not_null no_default_value from test.a (t.id)
+# id long(11) charset 63 not_null no_default_value from test.b (t.id)
+  = id | id
+  1 | 1
+  1 | 2
+  rows 2
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 01a5166c s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  9
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> aa9e5d98 s1 SET sql_select_limit = 2
+  ok 0
+>>> bfcb136c s1 SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 02a517ff s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  6
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 0f0e1482 s1 SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  rows 3
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 03a51992 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  6
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> d8e30c9f s1 SET sql_select_limit = DEFAULT
+  ok 0
+>>> 1ac39729 s1 SELECT SQL_CALC_FOUND_ROWS nosuch FROM t LIMIT 1
+  error 1054 42S22 Unknown column 'nosuch' in 'field list'
+>>> 04a51b25 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  1
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 7ea514c9 s1 SELECT EXISTS (SELECT SQL_CALC_FOUND_ROWS 1 FROM t)
+  error 1234 42000 Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'
+>>> aca3ad65 s1 CREATE VIEW w AS SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 2
+  ok 0
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> a85e7173 s1 SELECT * FROM w
+# id long(11) charset 63 not_null no_default_value from test.w (t.id)
+  = id
+  1
+  2
+  rows 2
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 05a51cb8 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  2
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> c8ce73ce s1 SELECT SQL_CALC_FOUND_ROWS * FROM w ORDER BY id LIMIT 1
+# id long(11) charset 63 not_null no_default_value from test.w (t.id)
+  = id
+  1
+  rows 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 06a51e4b s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  2
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> bf1c8f8a s1 SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE g = 1 ORDER BY id LIMIT 1 FOR UPDATE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 8facb1bb s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  2
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 330de8b9 s2 SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  3
+  4
+  5
+  6
+  rows 4
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 96e33866 s1 CREATE PROCEDURE p() BEGIN DECLARE n INT DEFAULT 0; DECLARE x INT; DECLARE done INT DEFAULT 0; DECLA
+  ok 0
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 230cb2bd s1 CREATE PROCEDURE r(k INT) BEGIN PREPARE i FROM 'SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE id > ? OR
+  ok 0
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> d4596097 s1 CREATE FUNCTION f() RETURNS INT READS SQL DATA BEGIN DECLARE a INT; SELECT SQL_CALC_FOUND_ROWS id IN
+  ok 0
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 142f088f s1 CALL p()
+# n long(11) charset 63
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = n | FOUND_ROWS()
+  3 | 6
+  rows 1
+  ok 0
+>>> c6a3f154 s1 CALL r(1)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = id
+  2
+  rows 1
+  = FOUND_ROWS()
+  5
+  rows 1
+  ok 0
+>>> 39e7ae95 s1 CALL r(4)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = id
+  5
+  rows 1
+  = FOUND_ROWS()
+  2
+  rows 1
+  ok 0
+>>> 399a82cc s1 CALL r(9)
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = id
+  rows 0
+  = FOUND_ROWS()
+  0
+  rows 1
+  ok 0
+>>> 92142804 s1 SELECT id FROM t WHERE id < 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> fdb85d01 s1 SELECT f()
+# f() long(11) charset 63
+  = f()
+  6
+  rows 1
+>>> 8eacb028 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  1
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> e917ecb4 s1 INSERT INTO t SELECT SQL_CALC_FOUND_ROWS id + 10, g, v FROM t ORDER BY id LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 97b2165c s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  7
+  rows 1
+>>> 0890da6b s1 CREATE TABLE u AS SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
+>>> 5a149ee4 s1 SHOW TABLES LIKE 'u'
+# Tables_in_test (u) var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_test (u)
+  u
+  rows 1
+>>> c1f9fcae s1 PREPARE s FROM 'SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT ?'
+  ok 0 Statement prepared
+  warnings 1
+>>> 37646494 s1 SET @l = NULL
+  ok 0
+>>> 6a06f39e s1 EXECUTE s USING @l
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> e73f3fb9 s1 SET @l = '2'
+  ok 0
+>>> 6b06f531 s1 EXECUTE s USING @l
+  error 1210 HY000 Incorrect arguments to EXECUTE
+>>> c3294d93 s1 SET @l = -1
+  ok 0
+>>> 6806f078 s1 EXECUTE s USING @l
+  error 1690 22003 unsigned integer value is out of range in 'EXECUTE'
+>>> 7387e46c s1 SET @l = 1
+  ok 0
+>>> 6906f20b s1 EXECUTE s USING @l
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 91acb4e1 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  7
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 4a6562f8 s1 ALTER TABLE t ADD COLUMN z INT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 6e06f9ea s1 EXECUTE s USING @l
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+>>> 90acb34e s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  7
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 36feeeff s1 SELECT 1 + '1x'
+# 1 + '1x' double(23,31) charset 63 not_null binary
+  = 1 + '1x'
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1x'
+>>> 801afdbd s1 PREPARE s FROM 'SELECT 1'
+  ok 0 Statement prepared
+  warnings 0
+>>> b550e942 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  0 | 0
+  rows 1
+>>> a4355a2c s1 PREPARE s FROM 'SELECT BINARY ''a'''
+  ok 0 Statement prepared
+  warnings 1
+>>> 895b5ad8 s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  1
+  rows 1
+>>> a22bd0f8 s1 PREPARE s FROM 'SELECT nosuch FROM t'
+  error 1054 42S22 Unknown column 'nosuch' in 'field list'
+  warnings 0
+>>> a348cd0a s1 SHOW COUNT(*) ERRORS
+# @@session.error_count longlong(21) charset 63 unsigned binary
+  = @@session.error_count
+  1
+  rows 1
+>>> 7e5cbf85 s1 PREPARE s FROM 'SELEKT 1'
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELEKT 1' at line 1
+  warnings 0
+>>> b699d2fc s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1064 | You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELEKT 1' at line 1
+  rows 1
+>>> 1c1c0813 s1 PREPARE s FROM 'SELECT CONVERT(''a'' USING utf8mb3), BINARY ''b'''
+  ok 0 Statement prepared
+  warnings 2
+>>> 400fb08e s1 GET DIAGNOSTICS @n = NUMBER
+  ok 0
+>>> 3be5d836 s1 SELECT @n
+# @n longlong(21) charset 63 unsigned binary
+  = @n
+  2
+  rows 1
+>>> c7393f7e s1 EXECUTE s
+# CONVERT('a' USING utf8mb3) var_string(4,31) charset 255
+# BINARY 'b' var_string(4,31) charset 63 binary
+  = CONVERT('a' USING utf8mb3) | BINARY 'b'
+  a | b
+  rows 1
+>>> edb5c2f5 s1 PREPARE s FROM '/* one */ SELECT id+1, id + 2 FROM t WHERE id = 1'
+  ok 0 Statement prepared
+>>> c8394111 s1 EXECUTE s
+# id+1 longlong(12) charset 63 not_null binary
+# id  +  2 longlong(12) charset 63 not_null binary
+  = id+1 | id  +  2
+  2 | 3
+  rows 1
+>>> 4f221e2c s1 PREPARE s FROM ' -- two SELECT v AS ''x'', concat( v , ''y'' ) FROM t WHERE id = 1'
+  ok 0 Statement prepared
+>>> c5393c58 s1 EXECUTE s
+# x var_string(40) charset 255 from test.t (t.v)
+# concat( v , 'y' ) var_string(44,31) charset 255
+  = x | concat( v , 'y' )
+  a | ay
+  rows 1
+>>> 9097df93 s1 PREPARE s FROM '/* a comment that is long enough to matter */ CREATE VIEW x AS SELECT id+1, concat( 
+  ok 0 Statement prepared
+>>> c6393deb s1 EXECUTE s
+  ok 0
+>>> bb8514f8 s1 SHOW CREATE VIEW x
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  x | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `x` AS select (`t`.`id` + 1) AS `id+1`,concat(`t`.`v`,'y') AS `c` from `t` where (`t`.`id` < 3) | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> ebaa5792 s1 SELECT * FROM x
+# id+1 longlong(12) charset 63 not_null binary
+# c var_string(44,31) charset 255
+  = id+1 | c
+  2 | ay
+  3 | by
+  rows 2
+>>> 61601df7 s1 PREPARE s FROM '/* a comment that is long enough to matter */ CREATE TABLE m (a INT DEFAULT (1 + 2),
+  ok 0 Statement prepared
+>>> cb3945ca s1 EXECUTE s
+  ok 0
+>>> 09ac5ed8 s1 SHOW CREATE TABLE m
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  m | CREATE TABLE `m` (\n  `a` int DEFAULT ((1 + 2)),\n  `b` int GENERATED ALWAYS AS ((`a` * 2)) STORED,\n  `c` varchar(20) DEFAULT NULL COMMENT 'said',\n  KEY `functional_index` (((`a` + `b`))),\n  CONSTRAINT `m_chk_1` CHECK ((`a` > 0))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2b68a553 s1 PREPARE s FROM '/* a comment that is long enough to matter */ INSERT INTO m (a, c) VALUES (?, ''é'')
+  ok 0 Statement prepared
+>>> 4fe038a4 s1 SET @a = 5, @b = 'b'
+  ok 0
+>>> 5284991b s1 EXECUTE s USING @a, @b
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 36762dfd s1 SELECT * FROM m ORDER BY a
+# a long(11) charset 63 from test.m
+# b long(11) charset 63 from test.m
+# c var_string(80) charset 255 from test.m
+  = a | b | c
+  5 | 10 | é
+  7 | 14 | seven
+  8 | 16 | b
+  rows 3
+>>> 37cbff1a s1 PREPARE s FROM '/* a comment that is long enough to matter */ INSERT INTO m (a) VALUES (-1)'
+  ok 0 Statement prepared
+>>> cc39475d s1 EXECUTE s
+  error 3819 HY000 Check constraint 'm_chk_1' is violated.
+>>> c5c95080 s1 PREPARE s FROM '/* a comment */ SELECT id FROM t WHERE nosuch = 1'
+  error 1054 42S22 Unknown column 'nosuch' in 'where clause'
+>>> 50aaeca6 s1 PREPARE s FROM '/* a comment */ SELECT id FROM t WHERE id = = 1'
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '= 1' at line 1
+>>> 9d73a428 s1 PREPARE s FROM '/*!80000 SELECT */ /* x */ id+1 FROM t WHERE id = 2 /* end */'
+  ok 0 Statement prepared
+>>> c93942a4 s1 EXECUTE s
+# id+1 longlong(12) charset 63 not_null binary
+  = id+1
+  3
+  rows 1

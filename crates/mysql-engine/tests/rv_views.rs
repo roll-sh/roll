@@ -147,3 +147,122 @@ async fn v3_views_still_use_indexes() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A view of a long sum is taken into its reader: that must never refuse a statement which a table of its own would let
+/// through, nor answer anything else. Alone and on one another, and with a reader that is high itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v4_high_views_answer_as_tables() {
+    let heights = [(60, 1), (120, 1), (127, 1), (130, 1), (200, 1), (240, 1), (60, 3), (100, 5), (120, 4), (200, 2), (200, 3), (240, 2), (240, 3), (50, 12)];
+    let mut each = tokio::task::JoinSet::new();
+    for part in 0..3 {
+        each.spawn(async move { high_views(&heights.into_iter().skip(part).step_by(3).collect::<Vec<_>>()).await });
+    }
+    let wrong: Vec<String> = each.join_all().await.into_iter().flatten().collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+async fn high_views(heights: &[(usize, usize)]) -> Vec<String> {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    all(&mut c, "SET cte_max_recursion_depth = 5000; SET max_execution_time = 10000; CREATE TABLE t (id INT PRIMARY KEY, n BIGINT, k INT, KEY k (k)); INSERT INTO t WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 500) SELECT n, n % 50, n % 100 FROM q; CREATE TABLE into_it (id INT PRIMARY KEY, a BIGINT)").await;
+    all(&mut c, "CREATE FUNCTION f(x BIGINT) RETURNS BIGINT NO SQL RETURN x + 1").await;
+    let sum = |of: &str, n: usize| format!("{of}{}", " + 1".repeat(n));
+    let (mut wrong, mut asked, mut slowest) = (Vec::new(), 0, (Duration::ZERO, String::new()));
+    for &(high, on) in heights {
+        let all_of = Instant::now();
+        for i in 1..=20 { c.run(&format!("DROP VIEW IF EXISTS v{i}")).await; }
+        let mut below = "(SELECT id, n AS a, k FROM t) z".to_string();
+        let mut made = String::new();
+        for i in 1..=on {
+            made = c.run(&format!("CREATE VIEW v{i} AS SELECT id, {} AS a, k FROM {below}", sum("a", high))).await;
+            below = format!("v{i}");
+        }
+        if failed(&made) {
+            println!("{high} on {on}: the view isn't made: {}", made.chars().take(120).collect::<String>());
+            continue;
+        }
+        all(&mut c, &format!("DROP TABLE IF EXISTS w; CREATE TABLE w (id INT PRIMARY KEY, a BIGINT, k INT, KEY k (k)); INSERT INTO w SELECT id, n + {}, k FROM t", high * on)).await;
+        for own in [0, 40, 100, 200] {
+            let a = sum("a", own);
+            for q in [
+                format!("SELECT id, {a} AS x FROM @ WHERE k = 77 ORDER BY id"), format!("SELECT id FROM @ WHERE {a} > 40 AND k = 7 ORDER BY id"), format!("SELECT {a} AS x, COUNT(*) FROM @ GROUP BY x ORDER BY x"), format!("SELECT SUM({a}), MAX(a) FROM @"),
+                format!("SELECT id FROM @ ORDER BY {a} DESC, id LIMIT 5"), format!("SELECT x.id, y.id FROM @ x JOIN @ y ON x.a = y.a WHERE x.id = 5 AND y.id < 200 AND x.a < {} ORDER BY 1, 2", a.replacen('a', "y.a + 5", 1)), format!("SELECT id, SUM({a}) OVER (PARTITION BY k ORDER BY id) AS r FROM @ WHERE k < 5 ORDER BY id"),
+                format!("SELECT id FROM t WHERE id < 50 AND n < (SELECT {a} FROM @ q WHERE q.id = t.id) ORDER BY id"), format!("SELECT {a} FROM @ WHERE id = 3 UNION SELECT a FROM @ WHERE id = 4"), format!("SELECT DISTINCT {a} FROM @ ORDER BY 1 LIMIT 3"), format!("SELECT f({a}) FROM @ WHERE id = 5"),
+                format!("SELECT SQL_CALC_FOUND_ROWS {a} AS x FROM @ ORDER BY id LIMIT 1"), format!("INSERT INTO into_it SELECT id, {a} FROM @ WHERE k = 9"), format!("UPDATE t JOIN @ q ON q.id = t.id SET t.k = {a} WHERE t.id = 8", a = a.replacen('a', "q.a", 1)), format!("DELETE t FROM t JOIN @ q ON q.id = t.id WHERE q.a = {a}", a = sum("t.n", own)),
+            ] {
+                let change = !q.starts_with("SELECT");
+                let mut both = Vec::new();
+                for from in [format!("v{on}"), "w".into()] {
+                    if change { all(&mut c, "BEGIN").await; }
+                    let began = Instant::now();
+                    let mut said = c.run(&q.replace('@', &from)).await;
+                    if began.elapsed() > Duration::from_secs(1) { println!("{high} on {on}, the reader {own}, {from}: {:.1?}: {}", began.elapsed(), q.chars().take(90).collect::<String>()); }
+                    if from != "w" && began.elapsed() > slowest.0 { slowest = (began.elapsed(), format!("{high} on {on}, {own}: {}", q.chars().take(60).collect::<String>())); }
+                    if change {
+                        said += &c.run("SELECT SUM(id * 7 + n * 3 + k), COUNT(*) FROM t").await;
+                        said += &c.run("SELECT SUM(id * a), COUNT(*) FROM into_it").await;
+                        c.run("ROLLBACK").await;
+                    }
+                    both.push(said);
+                }
+                asked += 1;
+                if both[0] != both[1] {
+                    wrong.push(format!("{high} on {on}, the reader {own}: {}…: {:?}, not {:?}", q.chars().take(70).collect::<String>(), both[0].chars().take(110).collect::<String>(), both[1].chars().take(60).collect::<String>()));
+                }
+            }
+        }
+        println!("{high} on {on}: {:.1?}, {asked} asked so far, {} wrong; the slowest {:.1?}: {}", all_of.elapsed(), wrong.len(), slowest.0, slowest.1);
+    }
+    wrong
+}
+
+/// How long a statement over a high view is planned, and how long another connection waits meanwhile. (A measurement:
+/// it only prints.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn v5_planning_high_views() {
+    let s = std::sync::Arc::new(Server::start().await);
+    let mut c = s.connect(Some("test")).await;
+    all(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT, k INT, KEY k (k)); INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)").await;
+    let sum = |of: &str, n: usize| format!("{of}{}", " + 1".repeat(n));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The one worker is both's: what the other waits is what the statement doesn't pause.
+    let longest = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let (s2, l2, o2) = (s.clone(), longest.clone(), stop.clone());
+    let other = tokio::spawn(async move {
+        let mut c = s2.connect(Some("test")).await;
+        while !o2.load(std::sync::atomic::Ordering::Relaxed) {
+            let began = Instant::now();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            c.run("SELECT 1").await;
+            let mut l = l2.lock().unwrap();
+            *l = l.max(began.elapsed());
+        }
+    });
+    for (high, on) in [(60, 1), (120, 1), (200, 1), (240, 1), (120, 2), (200, 2), (100, 4), (100, 5), (200, 3)] {
+        for i in 1..=5 { c.run(&format!("DROP VIEW IF EXISTS v{i}")).await; }
+        let mut below = "(SELECT id, n AS a, k FROM t) z".to_string();
+        for i in 1..=on {
+            let said = c.run(&format!("CREATE VIEW v{i} AS SELECT id, {} AS a, k FROM {below}", sum("a", high))).await;
+            assert!(!failed(&said), "{said}");
+            below = format!("v{i}");
+        }
+        for own in [0, 100, 200] {
+            let a = sum("a", own);
+            for (what, q) in [("a row", format!("SELECT id, {a} AS x FROM v{on} WHERE k = 2")), ("a sum", format!("SELECT SUM({a}), MAX(a) FROM v{on}")), ("a join", format!("SELECT x.id FROM v{on} x JOIN v{on} y ON x.a = y.a WHERE x.id = 1 AND x.a < {}", a.replacen('a', "y.a + 5", 1))), ("a subquery", format!("SELECT id FROM t WHERE n < (SELECT {a} FROM v{on} q WHERE q.id = t.id)"))] {
+                let mut best = (Duration::MAX, Duration::MAX);
+                let mut said = String::new();
+                for _ in 0..3 {
+                    *longest.lock().unwrap() = Duration::ZERO;
+                    let began = Instant::now();
+                    said = c.run(&q).await;
+                    best.0 = best.0.min(began.elapsed());
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                    best.1 = best.1.min(*longest.lock().unwrap());
+                }
+                println!("{:>4} high, the reader {own:>3}, {what:<10}: {:>8.1?}, another waits {:>8.1?}{}", high * on, best.0, best.1, if failed(&said) { format!(": {}", said.chars().take(90).collect::<String>()) } else { String::new() });
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    other.await.unwrap();
+}
