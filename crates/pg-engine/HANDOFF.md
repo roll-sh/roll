@@ -42268,8 +42268,8 @@ a ruled statement's WHERE stays a SubPlan where 18.6 joins it. Golden a365_rules
   (`view_roles`: rights and policies of its role, none of the statement's WITH items or PL/pgSQL variables).
 - **A DO ALSO rule on a view in the middle hid the rules below it**: the statement that stays went straight to the table (`rewritten_below`; a DELETE a DO INSTEAD rule further down takes really
   deleted). ON CONFLICT is refused by an UPDATE rule of the table however many views above. An INSERT that rules take doesn't ask the views' check options.
-- A security barrier view's WHERE is a security qual there too (`WrittenThrough::barriers`): the statement's functions saw the rows it hides. **On purpose not 18.6's**: over a view with an INSTEAD
-  rule 18.6 loses that condition altogether and the rule's action gets the hidden rows; here they stay hidden.
+- A security barrier view's WHERE is a security qual there too (`WrittenThrough::barriers`): the statement's functions saw the rows it hides. Over a view with an INSTEAD
+  rule too: the rule's action doesn't get them.
 - A view whose query gives its relation's columns other names (`FROM t q(x, y)`), or names them by schema, or whose relation was renamed since, is written through.
 - **A view's column default** had its names as written (`ALTER VIEW .. SET DEFAULT f()`): it meant whichever f the writer's search path has, and a rename lost it. Qualified and followed now, as a
   table's (`Ddl::qualified_view_default`, `follow_renames`). Its columns are no columns of the statement's, in a MERGE neither.
@@ -42312,6 +42312,27 @@ decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a 
 - **What a rewritten statement's WITH writes is a statement of its own** (cand/a365-52): the views written through (`written_through`: whose rights, their conditions and check options) are the outer write's alone, so `modified_rows` binds the WITH's
   items without them, as `Binder::writing` does. The rights and policies of the table such an item names are asked for the role that runs it. Golden a365_with_writes, with its control: the same writes once the policy lets the rows through.
 Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides_its_rows`, `a_barrier_condition_without_columns_hides_every_row`, each with a control: the same writes must fail where the row is shown.
+
+## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
+
+**A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:
+
+- **A window's volatile PARTITION BY / ORDER BY key** was computed again for each comparison (`sum(id) OVER (PARTITION BY nextval('s') % 2)` gave every row a partition of its own). The binder computes it below the windows, once for
+  each row, in the order the target list has it, and every equal expression above (the select list, ORDER BY, DISTINCT ON, the calls' arguments) reads that column (`Expr::read_as`: set_upper_references). Not in a stored definition.
+- **A volatile grouping key** likewise, as the aggregation opens (`nodes::keys_once`): it was computed again for each grouping set and in `sum(k)` over `GROUP BY k`. The plan as EXPLAIN reads it is unchanged.
+- **A DISTINCT / ORDER BY aggregate over something volatile** sorts its own values; its input isn't sorted for it (`agg::volatile_keys`; make_pathkeys_for_groupagg): sorted by one value, it was fed another.
+- **ExecReScan** (`exec/kept.rs`): a plan run for one outer row after another (a correlated sub-select, LATERAL, a recursive term) reads again what 18.6 has in a tuplestore or a hash table while nothing below it reads has changed:
+  a FROM item's function, a WITH query, a hashed grouping, DISTINCT or set operation, the hashed side of a hash join, a nested loop's Materialize. Only where running it can be seen (`explain::plan_observable`), WITH queries always.
+  What a plan reads: values of enclosing rows, each followed to the row it first comes from (`Passed`: a sub-select hands an outer query's value down as its own parameter; 18.6 passes that query's Param), and the WITH queries above it.
+  A Sort, a Limit, a sub-select in FROM are run again, as in 18.6.
+- An InitPlan with a WITH query of its own (`(SELECT f())`, f's body a WITH) was run for each row inside another query: `reads_cte` counts only WITH queries from outside.
+- **HAVING over a volatile grouping key** stays there (`having_to_where`): in WHERE it computed the key once more for each row.
+- **A clause without a column over a DISTINCT subquery** stays above it, a One-Time Filter (`push_into_level`), as over a grouping.
+- Open, JSON_TABLE: a volatile PASSING argument is computed for each of its evaluations in 18.6 (3 values drawn over two rows), once here.
+- Open, a join's inner side without a Materialize: 18.6 runs it again for each outer row (18 values drawn for our 9), we read it once. Open, EXPLAIN VERBOSE: `sum(((nv() % 2)))` over `GROUP BY nv() % 2` shows one pair of parentheses less.
+- Open: 18.6 charges a volatile window key's expression again in the WindowAgg's own target (total cost 4.27 for our 2.76 over 6 rows).
+- Open: a hash join's table of more than one batch and a hashed grouping that spilled are built again by 18.6, kept here; several window aggregates over volatile arguments are computed one call after another, 18.6 row by row.
+Golden a365_once.
 
 ## Each call of a SQL function is a run of its own (agent 365, cand/a365-45, 2026-12-27)
 

@@ -2852,6 +2852,46 @@ impl Binder<'_, '_> {
             }
         }
 
+        // A window's volatile PARTITION BY / ORDER BY keys are computed once for each row,
+        // below the sort by them (make_window_input_target), the windows' comparisons and
+        // every equal expression above reading that value.
+        if !self.deparse && windows.iter().flat_map(WindowCall::key_exprs).any(Expr::is_volatile) {
+            let nin = width(&plan);
+            let keys: Vec<Expr> = windows.iter().flat_map(WindowCall::key_exprs).map(Expr::uncollated).filter(|k| k.is_volatile()).cloned().collect();
+            // (In the order the target list has them: the select list's, the ORDER BY's, the
+            // windows'.)
+            let mut made: Vec<Expr> = Vec::new();
+            for e in tgt_exprs.iter().chain(&order_exprs).chain(&on_exprs).chain(
+                windows.iter().flat_map(|w| w.order_by.iter().chain(&w.partition_by).map(|k| &k.expr)),
+            ) {
+                let e = e.uncollated();
+                if keys.iter().any(|k| k.same_as(e)) && !made.iter().any(|m| m.same_as(e)) {
+                    made.push(e.clone());
+                }
+            }
+            let mut exprs: Vec<Expr> = crate::sql::paths::analyzejoins::col_types(&plan).into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect();
+            exprs.resize_with(nin, || Expr::Const(Value::Null, DataType::Unknown));
+            exprs.extend(made.iter().map(|m| m.unwritten().clone()));
+            plan = Plan::Project { input: Arc::new(plan), exprs };
+            let read = |e: Expr| e.read_as(&made, nin);
+            tgt_exprs = tgt_exprs.into_iter().map(read).collect();
+            order_exprs = order_exprs.into_iter().map(read).collect();
+            on_exprs = on_exprs.into_iter().map(read).collect();
+            for sr in &mut srfs {
+                sr.args = std::mem::take(&mut sr.args).into_iter().map(read).collect();
+            }
+            for w in &mut windows {
+                w.args = std::mem::take(&mut w.args).into_iter().map(read).collect();
+                for k in w.partition_by.iter_mut().chain(&mut w.order_by) {
+                    k.expr = read(k.expr.clone());
+                }
+                if let WinFunc::Agg(a) = &mut w.func {
+                    a.args = std::mem::take(&mut a.args).into_iter().map(read).collect();
+                    a.filter = a.filter.take().map(read);
+                }
+            }
+        }
+
         // Window functions.
         if !windows.is_empty() {
             let nin = width(&plan);
@@ -8646,7 +8686,8 @@ fn having_to_where(
         if sub
             || coll_conflict
             || p.is_volatile()
-            || cols.iter().any(|&k| k >= ng || nullable(&k))
+            // (A volatile key is one value for the group's row: in WHERE it would be another.)
+            || cols.iter().any(|&k| k >= ng || nullable(&k) || groups[k].is_volatile())
         {
             keep.push(p);
             continue;

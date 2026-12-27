@@ -15445,7 +15445,7 @@ impl Builder<'_, '_> {
             .iter()
             .zip(&relabeled)
             .map(|(g, &r)| {
-                (!plain_col(g) && !g.columns().is_empty())
+                (!plain_col(g) && (!g.columns().is_empty() || g.is_volatile()))
                     || (sets.is_some() && matches!(g, Expr::Const(..)))
                     || r
             })
@@ -17289,10 +17289,17 @@ impl Builder<'_, '_> {
                 cur.output = junk.iter().map(|j| j.0.clone()).chain(rest).collect();
             }
         }
-        // (A reference to a computed key: wrapped.)
+        // (A reference to a computed key: wrapped. A volatile one is a column of the input.)
+        let made: Vec<(String, String)> = c
+            .internal
+            .iter()
+            .zip(&c.exported)
+            .filter(|(i, e)| self.o.verbose && i.full != e.full)
+            .map(|(i, e)| (self.pick(i, Cx::Output), self.pick(e, Cx::Output)))
+            .collect();
         let refer = |out: &[String]| -> Vec<String> {
             out.iter()
-                .map(|o| junk.iter().find(|j| j.0 == *o).map_or_else(|| o.clone(), |j| j.1.clone()))
+                .map(|o| junk.iter().chain(&made).find(|j| j.0 == *o).map_or_else(|| o.clone(), |j| j.1.clone()))
                 .collect()
         };
         // VERBOSE: a WindowAgg below another returns its input's columns, then the calls

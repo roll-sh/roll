@@ -903,6 +903,42 @@ impl Expr {
         f(e)
     }
 
+    /// A sort or grouping key's expression as it was written: below the relabellings and the
+    /// collations the binder put around it to compare by (a COLLATE of the query's stays: it
+    /// makes another expression).
+    pub fn uncollated(&self) -> &Expr {
+        let mut e = self;
+        while let Expr::Collate(x, _, ..=-1) | Expr::Relabel(x, _) = e {
+            e = x;
+        }
+        e
+    }
+
+    /// What there is to compute of a key: what a COLLATE of the query's is over.
+    pub fn unwritten(&self) -> &Expr {
+        match self {
+            Expr::Collate(x, ..) => x,
+            e => e,
+        }
+    }
+
+    /// The expression with every part equal to one of `made` read as the column that holds
+    /// it, `made[i]` (its `unwritten`) at `at + i` (set_upper_references, over a target list
+    /// with more than columns).
+    pub fn read_as(self, made: &[Expr], at: usize) -> Expr {
+        fn go(e: Expr, made: &[Expr], at: usize) -> Expr {
+            if let Some(i) = made.iter().position(|m| m.same_as(&e)) {
+                let col = Expr::Col(at + i, e.ty());
+                return match e {
+                    Expr::Collate(_, c, l) => Expr::Collate(Box::new(col), c, l),
+                    _ => col,
+                };
+            }
+            crate::stack::grow(|| e.map_children(&mut |c| Ok(go(c, made, at)))).expect("nothing here fails")
+        }
+        go(self, made, at)
+    }
+
     /// Columns of the current row this expression reads.
     pub fn columns(&self) -> Vec<usize> {
         let mut out = Vec::new();

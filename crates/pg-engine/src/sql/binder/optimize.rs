@@ -1726,14 +1726,20 @@ pub(crate) fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Pl
                 keys,
             }
         }
+        // (A clause that reads no column isn't one of the subquery's: a One-Time Filter above.)
         Plan::Distinct { input, on, order, hashed, nondet } => {
+            let (above, below): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|p| p.columns().is_empty());
             let i = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
-            Plan::Distinct {
-                input: Arc::new(push_into_level(cat, i, parts)),
+            let d = Plan::Distinct {
+                input: Arc::new(if below.is_empty() { i } else { push_into_level(cat, i, below) }),
                 on,
                 order,
                 hashed,
                 nondet,
+            };
+            match and_all(above) {
+                Some(p) => add_filter(cat, d, p),
+                None => d,
             }
         }
         Plan::Agg { input, groups, sets: None, aggs } if !groups.is_empty() => {

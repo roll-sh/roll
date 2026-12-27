@@ -18,6 +18,7 @@ pub mod nearest;
 pub mod need;
 pub mod parallel_part;
 mod heaporder;
+mod kept;
 pub mod parscan;
 pub mod partial;
 pub mod planref;
@@ -691,6 +692,10 @@ pub struct ExecCtx<'a> {
     /// The role whose USAGE privileges `search_path` was filtered by.
     path_role: u32,
     outer: RefCell<Vec<Rc<Row>>>,
+    /// The plan running now runs for one outer row after another (`kept`).
+    reruns: std::cell::Cell<bool>,
+    /// The rows of `outer` some of whose values are a row's further out (`kept::Passed`).
+    passed: RefCell<Vec<(Rc<Row>, Rc<kept::Passed>)>>,
     case_vals: RefCell<Vec<Value>>,
     subq_cache: RefCell<HashMap<usize, Rc<Vec<Row>>>>,
     /// STABLE calls a scan's run-time keys ran as it bound them (`bind_call`), by subquery id:
@@ -1157,6 +1162,10 @@ struct Subplans {
     /// Scalar and EXISTS SubPlans' rows by their parameters' values, for the plan and
     /// snapshot each was made for (`memo_rows`).
     memo: HashMap<usize, SubplanMemo>,
+    /// What plans run again for another outer row keep of their runs, by the plan's address.
+    kept: HashMap<usize, kept::Kept>,
+    /// Where each one's parameters come from (`kept::passed`), by subquery id.
+    passed: HashMap<usize, Option<Rc<kept::Passed>>>,
 }
 
 /// `ExecCtx::subplans`: its drop is one test of the pointer, inlined, the box's own out of
@@ -1322,9 +1331,26 @@ pub(crate) fn written_reads_enclosing(p: &crate::sql::plan::Plan) -> bool {
     anywhere(p, 0, true, &|_| false, &|x, d| matches!(x, crate::sql::expr::Expr::Outer(l, ..) if *l > d))
 }
 
-/// Whether `p` reads a CTE.
+/// Whether `p` reads a CTE of a WITH above it.
 fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
-    anywhere(p, 0, false, &|p| matches!(p, crate::sql::plan::Plan::CteScan { .. }), &|_, _| false)
+    use crate::sql::plan::Plan;
+    let (read, own) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    anywhere(
+        p,
+        0,
+        false,
+        &|p| {
+            match p {
+                Plan::CteScan { id, .. } => read.borrow_mut().push(*id),
+                Plan::With { ctes, .. } => own.borrow_mut().extend(ctes.iter().map(|c| c.0)),
+                _ => {}
+            }
+            false
+        },
+        &|_, _| false,
+    );
+    let own = own.into_inner();
+    read.into_inner().iter().any(|id| !own.contains(id))
 }
 
 /// A statement starts: its waits' limits from the session's settings (lock_timeout,
@@ -1396,6 +1422,8 @@ impl<'a> ExecCtx<'a> {
             search_path,
             path_role,
             outer: RefCell::new(Vec::new()),
+            reruns: Default::default(),
+            passed: RefCell::default(),
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
@@ -1529,9 +1557,10 @@ impl<'a> ExecCtx<'a> {
     /// while `f` runs, and its own again after it, however it ends. (`run` is made when there is something to keep:
     /// most calls of a function neither keep anything nor come from a statement that did.)
     pub fn in_run<T>(&self, run: &mut Option<Box<Run>>, f: impl FnOnce() -> T) -> T {
-        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>);
+        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>, bool);
         impl Drop for Back<'_, '_> {
             fn drop(&mut self) {
+                self.0.reruns.set(self.2);
                 if self.1.is_some() || !self.0.keeps_nothing() {
                     self.0.swap_run(self.1.get_or_insert_default());
                 }
@@ -1540,7 +1569,7 @@ impl<'a> ExecCtx<'a> {
         if run.is_some() || !self.keeps_nothing() {
             self.swap_run(run.get_or_insert_default());
         }
-        let _back = Back(self, run);
+        let _back = Back(self, run, self.reruns.replace(false));
         f()
     }
 
@@ -1620,6 +1649,8 @@ impl<'a> ExecCtx<'a> {
             search_path: self.search_path.clone(),
             path_role: self.path_role,
             outer: RefCell::new(Vec::new()),
+            reruns: Default::default(),
+            passed: RefCell::default(),
             case_vals: RefCell::new(Vec::new()),
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
@@ -2156,9 +2187,9 @@ impl<'a> ExecCtx<'a> {
             m.rows.as_ref().is_some_and(|r| r.len() < SUBPLAN_MEMO_KEYS)
         };
         if !keep {
-            return Ok(Some(Rc::new(self.with_outer(Rc::new(params), || self.subplan_rows(s, limit))?)));
+            return Ok(Some(Rc::new(self.with_outer_again(Rc::new(params), self.passed_to(s).as_ref(), || self.subplan_rows(s, limit))?)));
         }
-        let rows = Rc::new(self.with_outer(Rc::new(params.clone()), || self.subplan_rows(s, limit))?);
+        let rows = Rc::new(self.with_outer_again(Rc::new(params.clone()), None, || self.subplan_rows(s, limit))?);
         if let Some(m) = self.subplans().memo.get_mut(&s.id).and_then(|m| m.rows.as_mut()) {
             m.insert(params, rows.clone());
         }
@@ -2274,7 +2305,7 @@ impl<'a> ExecCtx<'a> {
         for p in &s.params {
             params.push(eval(p, row, self)?);
         }
-        self.with_outer(Rc::new(params), || self.subplan_rows(s, limit))
+        self.with_outer_again(Rc::new(params), self.passed_to(s).as_ref(), || self.subplan_rows(s, limit))
     }
 
     /// `collect` of a correlated SubPlan's plan under the outer row pushed now, through the
