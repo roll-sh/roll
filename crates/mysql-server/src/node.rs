@@ -32,6 +32,9 @@ pub struct Config {
     pub sleep_after: Duration,
     /// A database unloads this long after its last session went to sleep.
     pub unload_after: Duration,
+    /// How often a database that is in use without a break is asked whether it still is where it was opened
+    /// ([`Engine::is_current`]), and who pays for it. Others are when somebody opens them.
+    pub look_again: Duration,
     /// The longest a connection whose session can't sleep may stay without a command, whatever its
     /// `wait_timeout` says (Rails asks for 25 days): it holds a lock, and with it the database loaded.
     pub max_wait: Duration,
@@ -75,6 +78,7 @@ impl Default for Config {
             require_tls: false,
             sleep_after: Duration::from_secs(10),
             unload_after: Duration::from_secs(5),
+            look_again: Duration::from_secs(30),
             max_wait: Duration::from_secs(86_400),
             handshake_timeout: Duration::from_secs(10),
             max_handshakes: 1024,
@@ -311,7 +315,16 @@ impl<E: Engine> Node<E> {
             let slot = self.loaded.lock().entry(id.to_string()).or_insert_with(|| Arc::new(Slot { id: id.to_string(), state: tokio::sync::Mutex::new(State::New), uses: AtomicUsize::new(0), released: Mutex::new(Instant::now()) })).clone();
             let state = slot.state.lock().await;
             match &*state {
-                State::Open { db, leaving, tenure, .. } if !leaving.is_cancelled() => return Ok(self.lease(&slot, db, leaving, tenure.as_ref())),
+                State::Open { db, leaving, tenure, .. } if !leaving.is_cancelled() => {
+                    let lease = self.lease(&slot, db, leaving, tenure.as_ref());
+                    drop(state);
+                    if self.engine.is_current(id, &lease.db).await {
+                        return Ok(lease);
+                    }
+                    let leaving = lease.leaving.clone();
+                    drop(lease);
+                    self.let_go(&slot, leaving, "its data is elsewhere now").await;
+                }
                 State::Open { .. } => {
                     // Moving away. Once it is gone, ask where it is now.
                     drop(state);
@@ -386,6 +399,18 @@ impl<E: Engine> Node<E> {
                     None => std::future::pending().await,
                 }
             };
+            // Connections that never fall silent ask for nothing anew.
+            let looks = async {
+                loop {
+                    tokio::time::sleep(node.cfg.look_again).await;
+                    if !node.engine.is_current(&watched.id, &db).await {
+                        return;
+                    }
+                    if let Some(of) = node.peers.get(&watched.id) {
+                        of.belongs_to(node.catalog.payer(&watched.id).await);
+                    }
+                }
+            };
             tokio::select! {
                 // In this order: an unload looks to `lost` like a takeover, from when it begins.
                 biased;
@@ -394,15 +419,20 @@ impl<E: Engine> Node<E> {
                     drop(db);
                     node.move_away(&watched, leaving, tenure).await
                 }
-                _ = db.lost() => {
-                    tracing::warn!(db = watched.id, "mysql: another node took the database over");
-                    leaving.cancel();
-                    node.disconnect_awake(&watched.id, Why::Shutdown);
-                    node.close(&watched, Close::Lost).await;
-                }
+                _ = db.lost() => node.let_go(&watched, leaving, "another node took it over").await,
+                _ = looks => node.let_go(&watched, leaving, "its data is elsewhere now").await,
             }
         });
         Ok(Some(lease))
+    }
+
+    /// What is open isn't the database any more: nothing of it is written, and who is in the middle of
+    /// something there hears so.
+    async fn let_go(&self, slot: &Arc<Slot<E>>, leaving: CancellationToken, why: &str) {
+        tracing::warn!(db = slot.id, why, "mysql: a database is let go");
+        leaving.cancel();
+        self.disconnect_awake(&slot.id, Why::Shutdown);
+        self.close(slot, Close::Lost).await;
     }
 
     fn forget(&self, slot: &Arc<Slot<E>>) {
