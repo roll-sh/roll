@@ -395,8 +395,8 @@ struct Args {
     #[command(flatten)]
     region: region::RegionArgs,
     /// Products this node runs, comma-separated: postgres, redis, streams, tasks, storage, nosql,
-    /// queues, code, apps, search, packages, sqlite, mysql (default: all; packages needs code). `--no-<product>`
-    /// and `--<product>-only` narrow it.
+    /// queues, code, apps, search, packages, sqlite, mysql (default: all but sqlite and mysql, which aren't released
+    /// yet; packages needs code). `--no-<product>` and `--<product>-only` narrow it.
     #[arg(long, env = "ROLL_PRODUCTS", value_enum, value_delimiter = ',')]
     products: Option<Vec<Product>>,
     /// `text`, or `json`: one JSON object per line, with an access line per HTTP request and
@@ -574,7 +574,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Regions (docs/secrets/multi-region.md): off unless ROLL_REGION is set.
     let regions = region::Settings::resolve(&args.region)?;
     let on = match &regions {
-        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::all())?,
+        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::released())?,
         _ => args.products()?,
     };
     // A read region's system database is its replica: every product's pool on it is read-only,

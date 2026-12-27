@@ -10,7 +10,8 @@ pub mod eval;
 mod join;
 mod scan;
 mod sort;
-mod spill;
+pub mod spill;
+pub mod turns;
 mod window;
 pub mod work;
 
@@ -91,6 +92,7 @@ impl<'a> Cx<'a> {
         if self.since.elapsed() >= SLICE {
             tokio::task::yield_now().await;
             self.since = Instant::now();
+            self.env.work.rested();
         }
         Ok(())
     }
@@ -357,7 +359,7 @@ impl Cursor {
             Op::One => ready(vec![self.base.clone()], None),
             Op::Nothing => Ok(State::Done),
             Op::Scan(s) => Ok(State::Scan(Box::new(ScanCursor::open(s.clone(), &self.base, cx, block).await?))),
-            Op::Rows { first_slot, rows } => ready(self.placed(*first_slot, rows), None),
+            Op::Rows { slots, rows } => Ok(State::Placed(Reader::new(rows.clone()), slots.start)),
             Op::JsonTable { doc, table } => {
                 let v = block.value(cx, doc, &self.base).await?;
                 let mut charge = cx.charge();

@@ -7,6 +7,7 @@ use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prep
 use crate::engine::Engine;
 use crate::exec;
 use crate::error::{from_parser, from_parser_in, from_store};
+use crate::bind::Grown;
 use crate::kept::{ENTRY, Kept, UserVars, parse};
 use crate::names::{Held, Mode, Name};
 use crate::processes::{Busy, Process, Running};
@@ -66,6 +67,8 @@ pub struct Session {
     pub(crate) named: crate::access::named::Named,
     /// The running statement's text, and where it stood in the client's.
     pub(crate) text: (Vec<u8>, u32),
+    /// What the names in it have made of it.
+    pub(crate) grown: Grown,
     tally: Arc<Tally>,
 }
 
@@ -138,7 +141,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), named: Default::default(), text: Default::default(), tally: Arc::default(),
         }
     }
@@ -172,6 +175,7 @@ impl Session {
             lost: false,
             named: Default::default(),
             text: self.text.clone(),
+            grown: Grown::new(self.engine.room.clone(), self.killer.clone()),
             programs: state,
             prepared: BTreeMap::new(),
             texts: Kept::new(self.engine.room.clone()),
@@ -523,7 +527,7 @@ impl Session {
         if env.now_utc == 0 {
             env.now_utc = now_micros();
         }
-        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation { budget: exec::work::Budget::new(self.engine.work.clone(), self.engine.room.clone()), killer: self.killer.clone() }));
+        env.work = mysql_types::Work::on(Arc::new(exec::work::Evaluation::new(exec::work::Budget::new(self.engine.work.clone(), self.engine.room.clone()), self.killer.clone(), self.engine.turns.clone())));
         let i = &mut env.info;
         i.connection_id = self.login.connection_id as u64;
         i.user = format!("{}@{}", self.login.user, self.login.host);

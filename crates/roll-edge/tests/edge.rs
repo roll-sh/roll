@@ -105,7 +105,7 @@ fn xff(h: &HeaderMap) -> String {
 #[tokio::test]
 async fn https_routes_by_host_and_tells_handlers_the_client() {
     let hosts = hosts();
-    let cert = roll_edge::tls::self_signed(&hosts.all_cert_names()).unwrap();
+    let cert = roll_edge::tls::self_signed(&hosts.all_cert_names(true)).unwrap();
     let store = CertStore::new();
     store.install(&cert.parse().unwrap());
 
@@ -262,7 +262,7 @@ async fn a_renewed_certificate_is_served_without_a_restart() {
     let _ = std::fs::remove_dir_all(&dir);
     let objects = Objects::new(&StorageConfig::Local(dir.clone())).unwrap();
     let sealer = Sealer::new("0123456789abcdef0123456789abcdef").unwrap();
-    let sets = hosts().cert_sets();
+    let sets = hosts().cert_sets(true);
     let issuer = Arc::new(ShortLived::default());
     let manager = |store: &Arc<CertStore>, issuer: Option<Arc<dyn Issuer>>, singleton: Arc<dyn Singleton>| CertManager::new(objects.clone(), sealer.clone(), store.clone(), sets.clone(), issuer, singleton);
 
@@ -332,7 +332,7 @@ async fn healthz_follows_serving_and_draining() {
 #[tokio::test]
 async fn a_draining_node_closes_a_kept_connection_with_its_answer() {
     let hosts = hosts();
-    let cert = roll_edge::tls::self_signed(&hosts.all_cert_names()).unwrap();
+    let cert = roll_edge::tls::self_signed(&hosts.all_cert_names(true)).unwrap();
     let store = CertStore::new();
     store.install(&cert.parse().unwrap());
     let api = axum::Router::new().route("/", get(|| async { "answer" }));

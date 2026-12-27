@@ -722,7 +722,8 @@ header.
 ### Products
 
 `ROLL_PRODUCTS` (`--products`) is a comma list of `postgres`, `redis`, `streams`, `tasks`,
-`storage`, `nosql`, `queues`, `code` and `search`; unset, every product runs. The older switches are
+`storage`, `nosql`, `queues`, `code`, `apps`, `search`, `packages`, `sqlite` and `mysql`; unset, every
+product runs but `sqlite` and `mysql`, which aren't released: only naming them starts them. The older switches are
 shorthands over the same set: `--no-storage`, `--no-queues`, `--no-nosql` and `--no-search` take
 one out, and `--code-only`, `--queues-only`, `--nosql-only` and `--search-only` mean
 `ROLL_PRODUCTS=<that one>`

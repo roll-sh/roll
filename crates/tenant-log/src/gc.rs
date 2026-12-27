@@ -7,13 +7,13 @@
 use crate::manifest::{self, Manifest, Place, Run, TENANTS, child_key, keys_in, made_ms, manifest_key, now_ms, parse_key};
 use crate::ranges::Ranges;
 use crate::segment::{self, Entry, Fence, Index, Note, index_key, segment_key};
-use crate::tuning::tuning;
+use crate::tuning::{HashMap, HashSet, tuning};
 use crate::{Collected, Error, Result};
 use anyhow::Context;
 use futures::{StreamExt, TryStreamExt};
 use pg_storage::{ObjectVersion, Objects};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// What the passes know. Swapped by each: of two at a time one gives up before it deletes anything.
@@ -258,7 +258,7 @@ impl Manifests<'_> {
 
     async fn needs(&mut self, id: &str) -> Result<Option<&HashSet<String>>> {
         if !self.needs.contains_key(id) {
-            let (mut keys, mut next, mut all) = (HashSet::new(), vec![id.to_string()], true);
+            let (mut keys, mut next, mut all) = (HashSet::default(), vec![id.to_string()], true);
             while let Some(id) = next.pop() {
                 self.load([id.clone()]).await?;
                 all &= !self.held.tenants.contains_key(&id);
@@ -276,7 +276,7 @@ impl Manifests<'_> {
 
     /// Whose objects may be needed by someone who can't tell, or isn't known to need them.
     async fn kept(&mut self) -> Result<HashSet<String>> {
-        let (mut kept, mut next): (HashSet<String>, Vec<String>) = (HashSet::new(), self.held.tenants.keys().cloned().collect());
+        let (mut kept, mut next): (HashSet<String>, Vec<String>) = (HashSet::default(), self.held.tenants.keys().cloned().collect());
         while let Some(id) = next.pop() {
             if kept.insert(id.clone()) {
                 self.load([id.clone()]).await?;
@@ -397,6 +397,10 @@ impl Reader<'_> {
             if !mine.indexes.read.contains(b) && self.room() {
                 self.bytes += book.take(index.notes, quarantine);
                 mine.indexes.read.add(b, b);
+            }
+            // Its notes are the segments' too, also of one that was to go in a pass that died, or that wasn't
+            // listed yet when the index was read.
+            if mine.indexes.read.contains(b) {
                 mine.segments.read.add(of_block(b).0, of_block(b).1);
             }
         }
@@ -491,7 +495,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         objects.list_each(prefix, of).await?;
     }
     book.logs.retain(|l, _| logs.contains_key(l));
-    let mut reader = Reader { objects, named: HashMap::new(), held: Held::default(), bytes: book.bytes() };
+    let mut reader = Reader { objects, named: HashMap::default(), held: Held::default(), bytes: book.bytes() };
     for (log, (segments, indexes)) in &logs {
         let go = reader.log(log, segments, indexes, &mut book, now, quarantine).await?;
         if !go.0.is_empty() || !go.1.is_empty() {
@@ -506,7 +510,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     }
 
     // Keys whose time is over, by whose they are: only it and its branches can need them.
-    let mut manifests = Manifests { objects, read: HashMap::new(), needs: HashMap::new(), held };
+    let mut manifests = Manifests { objects, read: HashMap::default(), needs: HashMap::default(), held };
     // Those of the last pass once more: it may not have got to them.
     let repeated = std::mem::take(&mut book.doomed);
     let mut due: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -535,7 +539,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             if needs.contains(&key) {
                 continue;
             }
-            let mut all = HashSet::from([key.clone()]);
+            let mut all = HashSet::from_iter([key.clone()]);
             // It may name others, which were needed only for it. It's gone if an earlier pass got so far.
             if manifest::lists(&key)
                 && let Some(raw) = objects.get(&key).await?
@@ -619,7 +623,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             for k in std::mem::take(&mut m.dropped) {
                 book.drop(k, now);
             }
-            m.made = rand::random();
+            m.made = (tuning().random)();
             shorter.push((id.clone(), m.clone(), version));
             // It may not come to that: see again.
             book.look(&id, now + quarantine.max(1), false);

@@ -1103,8 +1103,9 @@ fn pinned_row(r: &code_sql::Row<'_>) -> code_sql::Result<Pinned> {
 }
 
 /// An upstream's name: what its tools are listed under (`<name>__<tool>`), so lowercase letters,
-/// digits and `-`, starting with a letter, and never a roll product's own prefix.
-pub fn name_problem(name: &str) -> Option<String> {
+/// digits and `-`, starting with a letter. All that is asked of one that is there already: a product
+/// of roll's that came later has its name now.
+pub fn name_shape(name: &str) -> Option<String> {
     let shaped = !name.is_empty()
         && name.len() <= NAME_MAX
         && name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -1113,8 +1114,16 @@ pub fn name_problem(name: &str) -> Option<String> {
     if !shaped {
         return Some(format!("an upstream's name is 1 to {NAME_MAX} lowercase letters, digits and -, starting with a letter"));
     }
+    None
+}
+
+/// What's wrong with a new upstream's name: its shape, or that it's a roll product's own prefix.
+pub fn name_problem(name: &str) -> Option<String> {
+    if let Some(why) = name_shape(name) {
+        return Some(why);
+    }
     if name == "roll" || roll_auth::scope::PRODUCTS.contains(&name) {
-        return Some(format!("{name} is one of roll's own tool prefixes"));
+        return Some(format!("{name} is one of roll's own tool prefixes: give it another name"));
     }
     None
 }
@@ -2421,6 +2430,7 @@ mod tests {
         let held = |pinned_action, action| Pinned { name: "t".into(), definition: Value::Null, hash: String::new(), pinned_action, curation: Curation { action, ..Curation::default() } }.action();
         assert_eq!((held(Action::Write, Some(Action::Delete)), held(Action::Delete, Some(Action::Write)), held(Action::Read, None)), (Action::Delete, Action::Delete, Action::Read));
         assert!(name_problem("github").is_none() && name_problem("postgres").is_some() && name_problem("git_hub").is_some() && name_problem("Git").is_some());
+        assert!(name_shape("mysql").is_none() && name_shape("my_sql").is_some() && name_problem("mysql").is_some());
         assert!(tool_name_ok("create_issue") && !tool_name_ok("a/b") && !tool_name_ok(""));
         // A template's read names a URI it stands for, and nothing past it.
         assert!(template_matches("gh://{owner}/{repo}", "gh://acme/site") && template_matches("file:///{+path}", "file:///a/b.md"));

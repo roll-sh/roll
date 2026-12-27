@@ -324,7 +324,7 @@ impl Edge {
             true => Some(CertJobs::new(e, storage, args.deployment_key())?),
             false => None,
         };
-        load_certificates(e, &hosts, jobs.as_ref(), &store, singleton.clone(), apps_tls)?;
+        load_certificates(e, &hosts, p.sqlite.is_some() || p.mysql.is_some(), jobs.as_ref(), &store, singleton.clone(), apps_tls)?;
         // After a deployment-key rotation, the ACME account key sealed again (certificates are at
         // their renewal): only a node that seals with the new key does anything.
         if let Some(account) = jobs.as_ref().and_then(|j| j.account.clone()) {
@@ -599,10 +599,10 @@ async fn reseal_acme_account(account: Arc<roll_edge::acme::AcmeAccount>) {
     }
 }
 
-fn load_certificates(e: &EdgeArgs, hosts: &Hostnames, jobs: Option<&CertJobs>, store: &Arc<CertStore>, singleton: Arc<dyn Singleton>, apps_tls: AppsTls) -> anyhow::Result<()> {
+fn load_certificates(e: &EdgeArgs, hosts: &Hostnames, databases: bool, jobs: Option<&CertJobs>, store: &Arc<CertStore>, singleton: Arc<dyn Singleton>, apps_tls: AppsTls) -> anyhow::Result<()> {
     if let Some(dir) = &e.cert_dir {
         let mut d = roll_edge::tls::CertDir::new(dir);
-        d.ensure_self_signed(&hosts.all_cert_names())?;
+        d.ensure_self_signed(&hosts.all_cert_names(databases))?;
         d.reload(store)?;
         tokio::spawn(d.watch(store.clone(), Duration::from_secs(5)));
         return Ok(());
@@ -624,7 +624,7 @@ fn load_certificates(e: &EdgeArgs, hosts: &Hostnames, jobs: Option<&CertJobs>, s
             None
         }
     };
-    let manager = Arc::new(CertManager::new(jobs.objects.clone(), jobs.sealer.clone(), store.clone(), hosts.cert_sets(), issuer, singleton));
+    let manager = Arc::new(CertManager::new(jobs.objects.clone(), jobs.sealer.clone(), store.clone(), hosts.cert_sets(databases), issuer, singleton));
     tokio::spawn(manager.run(Duration::from_secs(e.cert_poll_s.max(1))));
     Ok(())
 }
