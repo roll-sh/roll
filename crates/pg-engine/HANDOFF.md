@@ -50377,11 +50377,23 @@ wrong (CREATE TABLE AS, ALTER TABLE, CREATE INDEX that waited beside others' com
 the extension's: its head says how to compare with a new database (`-v all=1`). No rows for a database with every bundled extension, here and on 18.6. An upgrade doesn't repair by itself: what somebody added with ALTER EXTENSION ... ADD looks the same.
 ALTER EXTENSION ... ADD / DROP takes a collation, a server, a foreign-data wrapper and an event trigger now, and a base type's array type goes with it (`ExecAlterExtensionContentsRecurse`): without them not all could be let go.
 
-**Open, older.** ALTER EXTENSION ... ADD / DROP doesn't ask who owns the object, for tables, functions and most kinds (18.6: 42501 "must be owner of .."); the kinds added here do. Array types of enums, domains, ranges and composites, and tables' row types,
-aren't members here (18.6 records them): only a count of pg_depend shows it.
+**Open, older.** Array types of enums, domains, ranges and composites, and tables' row types, aren't members here (18.6 records them): only a count of pg_depend shows it.
 Tests: `an_extension_has_only_what_its_script_made` (tests/ddl_merge.rs), isolation spec roll-create-extension, golden a375_extension_members.
 
 ## `(expr).*` in a view is written back column by column (agent 368, cand/a368-40, 2026-12-27)
 
 `pg_get_viewdef` of `CREATE VIEW v AS SELECT (t).* FROM t`, `(b.c).*` of a composite column, `(f(1)).*` of a function that returns a row: one column, `SELECT c AS u`, and the names of those after it shifted, without an error, so pg_dump restored another view. (The view itself answered right: it is run from what was
 written.) `ruleutils::bind_select` had `*` and `rel.*` only. Rules and BEGIN ATOMIC bodies too. Golden `a368_row_star_stored` makes each view again from its text. **Open**: `INSERT INTO l VALUES ((new.c).*)` in a rule is refused, 42804.
+
+## ALTER EXTENSION ... ADD / DROP asks who owns the object (agent 375, cand/a375-2, 2026-12-27; RIGHTS, DATA LOSS)
+
+**What was wrong.** Only the extension's owner was asked for, not the object's (`check_object_ownership`), for relations, routines, types, operators, schemas, text search dictionaries and configurations; for a conversion its schema's owner was let through too. A
+trusted extension needs no more than CREATE on the database, and an extension's members go with it: so its owner could have another role's objects dropped, tables with their rows. 16 of the 21 kinds asked for; 18.6: 0.
+**Now** `member_address` gives each object with a `Checked` (rights.rs), without which the command has no `Done`: a kind that isn't asked for doesn't compile. It asks as COMMENT does (`object_right`, check_object_ownership there too). A relation is locked
+SHARE UPDATE EXCLUSIVE first and looked at after that, and has to be of the kind the command says ("t" is not a view). Kinds that can't be members are 42P17 before anything else is looked at, as in 18.6.
+To let go what an earlier build recorded (`tools/extension-members.sql`) takes the object's owner who owns the extension as well, or a superuser, as in 18.6.
+**What was taken that way before**: `tools/extension-members.sql` lists every member that is another role's than the extension's owner's (or the initial superuser's, whose a trusted extension's objects are), in whatever schema, with the statement that
+lets it go: run it before the extension's owner drops the extension. That also finds more of what CREATE EXTENSION took beside other sessions (above).
+On purpose not 18.6's: adding a built-in object, a table's row type or an array type is 0A000 (it was taken and forgotten at the next DDL), and so is adding to plpgsql, which a superuser could.
+Tests: tests/data/object_rights.sql, "alter extension: add, drop": every kind from six logins, recorded from 18.6. Golden a375_extension_owner (and that DROP EXTENSION doesn't reach
+what was refused).

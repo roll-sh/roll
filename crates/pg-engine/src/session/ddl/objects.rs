@@ -5040,7 +5040,7 @@ impl Ddl<'_, '_> {
             super::event_trigger::collect_comment(&self.cat, kind, oid, 0);
             return Ok(may.done("COMMENT"));
         }
-        // (Each with who may: check_object_ownership. None: `comment_right` asks by the object found.)
+        // (Each with who may: check_object_ownership. None: `object_right` asks by the object found.)
         let (oid, sub, may) = match kind {
             O::ObjectTable
             | O::ObjectView
@@ -5192,21 +5192,7 @@ impl Ddl<'_, '_> {
                 let Some(NodeEnum::ObjectWithArgs(owa)) = obj.and_then(inner) else {
                     return Ok(Done::unchanged("COMMENT"));
                 };
-                match self.find_routine(owa, kind)? {
-                    Some(f) => (f.oid, 0, None),
-                    None => {
-                        // Built-in functions, by their signature as regprocedure takes it.
-                        let sig = self.function_sig(owa);
-                        let names = crate::catalog::names::CatalogNames::new(
-                            Arc::new(self.cat.clone()),
-                            self.search_path().clone(),
-                        );
-                        match crate::types::text::NameResolver::procedure_oid(&names, &sig) {
-                            Ok(oid) if oid < crate::catalog::FIRST_USER_OID => (oid, 0, None),
-                            _ => return Err(self.no_routine(owa, kind)),
-                        }
-                    }
-                }
+                (self.routine_address(owa, kind)?, 0, None)
             }
             O::ObjectRole => {
                 let n = list().pop().unwrap_or_default();
@@ -5392,7 +5378,7 @@ impl Ddl<'_, '_> {
                     Some(NodeEnum::ObjectWithArgs(owa)) => names(&owa.objname).join("."),
                     _ => list().join("."),
                 };
-                self.comment_right(kind, oid, &shown)?
+                self.object_right(kind, oid, &shown)?
             }
         };
         self.cat.drop_comment(oid, sub);
@@ -5405,8 +5391,22 @@ impl Ddl<'_, '_> {
         Ok(may.done("COMMENT"))
     }
 
-    /// check_object_ownership for COMMENT.
-    fn comment_right(&self, kind: pb::ObjectType, oid: u32, shown: &str) -> Result<Checked> {
+    /// The routine `owa` names, a built-in one too.
+    pub(super) fn routine_address(&mut self, owa: &pb::ObjectWithArgs, kind: pb::ObjectType) -> Result<u32> {
+        if let Some(f) = self.find_routine(owa, kind)? {
+            return Ok(f.oid);
+        }
+        // Built-in functions, by their signature as regprocedure takes it.
+        let sig = self.function_sig(owa);
+        let names = crate::catalog::names::CatalogNames::new(Arc::new(self.cat.clone()), self.search_path().clone());
+        match crate::types::text::NameResolver::procedure_oid(&names, &sig) {
+            Ok(oid) if oid < crate::catalog::FIRST_USER_OID => Ok(oid),
+            _ => Err(self.no_routine(owa, kind)),
+        }
+    }
+
+    /// check_object_ownership for COMMENT and ALTER EXTENSION ... ADD / DROP.
+    pub(super) fn object_right(&self, kind: pb::ObjectType, oid: u32, shown: &str) -> Result<Checked> {
         use pb::ObjectType as O;
         match kind {
             O::ObjectColumn
@@ -5485,7 +5485,7 @@ impl Ddl<'_, '_> {
             }
             O::ObjectRole => self.may_comment_role(oid),
             // (The others are asked where they are found: a kind without a check is nobody's.)
-            _ => Err(crate::error::internal("COMMENT without a check of who may")),
+            _ => Err(crate::error::internal("an object without a check of who may")),
         }
     }
 
