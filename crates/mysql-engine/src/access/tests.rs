@@ -167,7 +167,7 @@ async fn users_and_privileges_are_the_servers() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access");
     let mut plays = vec![];
     for name in [
-        "grants", "users", "roles", "columns", "partial", "meta", "denied", "more", "names", "siblings", "temporary", "triggers", "functions", "hidden", "definers", "definitions", "givers", "patterns", "rv2_same", "rv2_triggers", "rv2_more",
+        "grants", "users", "roles", "columns", "partial", "meta", "denied", "more", "names", "siblings", "temporary", "triggers", "functions", "hidden", "definers", "definitions", "givers", "patterns", "rv2_same", "rv2_triggers", "rv2_more", "new_row", "divided_types",
     ] {
         let text = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap();
         plays.push(tokio::spawn(async move { play(name, &text).await }));
@@ -284,6 +284,9 @@ async fn the_first_user_has_what_a_customer_may_have() {
         // Its name and password are the API's.
         ("ALTER USER app IDENTIFIED BY 'correct horse battery'", 1396), ("SET PASSWORD = 'correct horse battery'", 1396), ("DROP USER reader", 1396),
         ("RENAME USER reader TO writer", 1396), ("ALTER USER reader ACCOUNT LOCK", 1396), ("DROP USER roll", 1396), ("CREATE USER 'roll'@'10.%'", 1396),
+        // Nor can another account be that user for whoever comes from one address.
+        ("CREATE USER app@'10.1.2.3' IDENTIFIED BY 'correct horse battery'", 1396), ("CREATE USER IF NOT EXISTS reader@localhost", 1396), ("CREATE ROLE app@'10.%'", 1396),
+        ("RENAME USER shop TO app@'10.%'", 1396), ("CREATE USER IF NOT EXISTS app IDENTIFIED BY 'correct horse battery'", 0), ("CREATE USER App@'10.%' IDENTIFIED BY 'correct horse battery'", 0),
     ] {
         assert_eq!(code(&mut app, sql).await, want, "{sql}");
     }
@@ -360,6 +363,14 @@ async fn a_change_of_an_account_is_felt_at_once_and_stays() {
     let mut b = log_in(&s.engine, "b", None).await.unwrap();
     assert_eq!(code(&mut a, "SET ROLE r").await, 0);
     assert_eq!(code(&mut a, "SELECT * FROM app.t").await, 0);
+    // A password that expires while a connection sleeps is asked for at the next login, not when it wakes.
+    assert_eq!(code(&mut root, "ALTER USER b PASSWORD EXPIRE").await, 0);
+    let access = b.login().access.clone();
+    let mut b = s.engine.wake(b.sleep().map_err(|_| ()).unwrap(), access).await.unwrap();
+    assert_eq!(code(&mut b, "INSERT INTO app.t VALUES (0)").await, 0);
+    assert_eq!(log_in(&s.engine, "b", None).await.err().map(|e| e.code), Some(1862));
+    assert_eq!(code(&mut b, "DELETE FROM app.t").await, 1142);
+    assert_eq!(code(&mut root, "TRUNCATE app.t").await, 0);
     // Asleep it keeps its roles.
     let mut a = s.engine.wake(a.sleep().map_err(|_| ()).unwrap(), log_in(&s.engine, "a", None).await.unwrap().login().access.clone()).await.unwrap();
     assert_eq!(code(&mut a, "SELECT * FROM app.t").await, 0);

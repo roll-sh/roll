@@ -17,7 +17,7 @@ mod local_sse;
 mod s3;
 
 pub use local::LocalBackend;
-pub use s3::S3Backend;
+pub use s3::{S3Backend, abort_uploads};
 
 /// A body: chunks of bytes, or the I/O error that ended it.
 pub type ByteStream = BoxStream<'static, std::io::Result<Bytes>>;

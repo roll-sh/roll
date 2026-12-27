@@ -160,7 +160,7 @@ impl<'c> Results<'c> {
         }
         let mut input = self.input.lock().await;
         let chunk = tokio::select! {
-            c = input.recv(self.max_packet, Instant::now() + Duration::from_secs(120)) => c,
+            c = input.recv(self.max_packet, Instant::now() + Duration::from_secs(120), None) => c,
             _ = self.out.close.cancelled() => Err(Broken::Gone),
         };
         match chunk {
@@ -258,10 +258,13 @@ impl Stash {
         if self.failed.is_some() {
             return Err(Gone);
         }
-        while self.rows.len() >= BLOCK || all && !self.rows.is_empty() {
-            let rest = self.rows.split_off(self.rows.len().min(BLOCK));
-            let block = std::mem::replace(&mut self.rows, rest);
-            let len = block.len();
+        let end = if all { self.rows.len() } else { self.rows.len() / BLOCK * BLOCK };
+        if end == 0 {
+            return Ok(());
+        }
+        // (A row may have 64 MB: what is left isn't moved for each block.)
+        let rows = std::mem::take(&mut self.rows);
+        for block in rows[..end].chunks(BLOCK) {
             let counted = match self.of.cursor_block() {
                 Ok(c) => c,
                 Err(full) => {
@@ -269,9 +272,9 @@ impl Stash {
                     return Err(Gone);
                 }
             };
-            self.failed = match self.disk.write(block, counted).await {
+            self.failed = match self.disk.write(block.to_vec(), counted).await {
                 Ok(b) => {
-                    self.blocks.push_back((b, len));
+                    self.blocks.push_back((b, block.len()));
                     continue;
                 }
                 Err(e) => {
@@ -281,6 +284,7 @@ impl Stash {
             };
             return Err(Gone);
         }
+        self.rows = rows[end..].to_vec();
         Ok(())
     }
 

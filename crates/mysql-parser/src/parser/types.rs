@@ -78,7 +78,7 @@ impl Parser<'_> {
                 Kw::INT | Kw::INTEGER | Kw::INT4 => self.int(IntSize::Int)?,
                 Kw::BIGINT | Kw::INT8 => self.int(IntSize::Big)?,
                 Kw::BOOL | Kw::BOOLEAN => {
-                    TypeKind::Int { size: IntSize::Tiny, width: Some(1), unsigned: false, zerofill: false }
+                    TypeKind::Int { size: IntSize::Bool, width: Some(1), unsigned: false, zerofill: false }
                 }
                 Kw::SERIAL => TypeKind::Int { size: IntSize::Big, width: None, unsigned: true, zerofill: false },
                 Kw::DECIMAL | Kw::DEC | Kw::NUMERIC | Kw::FIXED => {
@@ -151,7 +151,7 @@ impl Parser<'_> {
         if national {
             let utf8 = Ident { name: "utf8mb3".to_owned(), span: self.since(start) };
             charset =
-                Some(if self.eat_kw(Kw::BINARY) { Charset::NamedBinary(Some(utf8)) } else { Charset::Named(utf8) });
+                Some(if self.eat_kw(Kw::BINARY) { Charset::NamedBinary(Some(utf8)) } else { Charset::Short("utf8mb3") });
         } else if is_text(&kind) {
             charset = self.charset_of_type()?;
         }
@@ -195,7 +195,7 @@ impl Parser<'_> {
         self.in_parens(|p| {
             p.list(|p| match p.tok.kind {
                 Tok::Hex | Tok::Bit => match p.literal()? {
-                    Literal::Hex { value, .. } | Literal::Bit { value, .. } => Ok(value),
+                    Literal::Hex { value, .. } | Literal::Bit { value, .. } => Ok(value.into()),
                     _ => Err(p.error()),
                 },
                 _ => p.string(),
@@ -279,7 +279,7 @@ impl Parser<'_> {
                     self.expect_any(&[Kw::CHAR, Kw::CHARACTER])?;
                 }
                 let length = self.length()?;
-                CastType::Char { length, charset: Some(Charset::Named(self.made_ident("utf8mb3"))) }
+                CastType::Char { length, charset: Some(Charset::Short("utf8mb3")) }
             }
             Kw::SIGNED | Kw::UNSIGNED => {
                 let _ = self.eat_any(&[Kw::INT, Kw::INTEGER, Kw::INT4]);

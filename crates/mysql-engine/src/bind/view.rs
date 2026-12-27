@@ -91,7 +91,7 @@ impl Binder<'_> {
     pub(super) fn view(&mut self, v: &View, name: Name, alias: String, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
         self.settings.grown.view()?;
         let mut tree = vec![];
-        let mut room = |n: usize| self.settings.grown.hold(n).map(|h| tree.push(h)).is_ok();
+        let mut room = |n: usize, literals: usize| self.settings.grown.hold(n + literals).map(|h| tree.push(h)).is_ok();
         let parsed = mysql_parser::parse_within(v.query.as_bytes(), &mysql_parser::Mode::default(), &mut room)
             .map_err(|e| if e.code == 1041 { crate::error::from_parser(e) } else { invalid(&name) })?;
         walk::check_kept(parsed.height)?;
@@ -239,7 +239,7 @@ impl Binder<'_> {
         let tables = first..b.tables.len();
         let (columns, exprs) = columns.into_iter().unzip();
         b.tables.push(Table {
-            of: None, asks: None, schema: Some(name.schema.clone()), alias: alias.into(), columns: Columns::new(columns, held), joined: BTreeSet::new(), first_slot: usize::MAX, optional: false, hidden: false,
+            of: None, asks: None, asks_by: None, schema: Some(name.schema.clone()), alias: alias.into(), columns: Columns::new(columns, held), joined: BTreeSet::new(), first_slot: usize::MAX, optional: false, hidden: false,
             merged: Some(Merged { exprs, tables, items: first_item..items.len(), updatable, check, all, name: name.clone(), rights: inside.settings.reader.rights.clone() }),
         });
         Ok(true)

@@ -50,13 +50,16 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
-  - A move waits up to 10 seconds for what runs and for open transactions, then ends them; new commands
-    of that database wait as long. So one client that is idle inside a transaction can hold up the others
-    for 10 seconds.
+  - A move waits up to 10 seconds for statements and transactions, then ends them; new commands of that
+    database wait as long. A client that is silent inside a transaction for 3 seconds of it loses its connection
+    (and the transaction), so that it doesn't hold up the others longer (`mysql_server::Config`, `idle_grace`).
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
+  - A node that stops lets connections that only pass through it end like its own: a statement has the same
+    10 seconds.
   - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
-    run out. A commit nobody answered may be stored or not, as with any lost connection.
+    run out. If it only stands still, or its network is cut, those who wait for its answer hear of it about then
+    (a `LOOK` every 2 seconds at the list of members, only while an answer is awaited). A commit nobody answered may be stored or not, as with any lost connection.
   - Storage decides which commits count; the lease decides who may answer. A node whose lease has run out
     says nothing more, not even what it has just read.
 - Behind the edge MySQL's port is 3306 (`ROLL_EDGE_MYSQL`), and only TLS is let in. rolld's own port
@@ -116,6 +119,7 @@ dump. What becomes of the statements in it that aren't about a table's rows:
 | In a dump | Here |
 | --- | --- |
 | `SET sql_log_bin`, `gtid_purged`, `gtid_next` | there is no binary log: they keep their own values |
+| `CREATE FUNCTION` without `DETERMINISTIC`, `NO SQL` or `READS SQL DATA` | taken. MySQL refuses it (error 1418) while it writes a binary log, unless `log_bin_trust_function_creators` is on; here is no log that it could spoil |
 | `SET terminology_use_previous`, `SET GLOBAL local_infile` | keep their own values |
 | `SET unique_checks = 0` | set, and a duplicate is an error all the same |
 | `SET NAMES`, `sql_mode`, `time_zone`, `foreign_key_checks`, `autocommit` and what else dumps save and set back | work as MySQL's |
@@ -143,7 +147,8 @@ a database a single literal can have about 19 MB; a larger one is error 1041, an
 the text.
 
 **A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
-more. Load it in one transaction: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
+more. Load it in one transaction for each table: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
+A dump of 3,100 rows took 2 s that way, and 143 s as it was (object storage in memory).
 
 **A file of rows** (CSV, `mysqldump --tab`, `mysqlimport --local`) goes in with `LOAD DATA LOCAL INFILE`, in one
 transaction: `mysql --local-infile=1`, or the driver's own switch for it. As in MySQL, LOCAL takes a value that
@@ -185,6 +190,34 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   names, is the way to have those served.
 - `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
   says nothing.
+- `UPDATE … ORDER BY` and `DELETE … ORDER BY` go through all their rows, also when a trigger deletes some of them
+  through a foreign key's cascade. MySQL stops at the first row that is gone, leaves the later ones as they were and
+  says nothing. An `UPDATE` whose own row goes that way is error 1452; MySQL writes it all the same, without its parent.
+- `DELETE c, p FROM c JOIN p …` deletes every row that the join finds. Where `c` refers to `p` with `ON DELETE SET NULL`,
+  MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
+  in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
+
+## Collations
+
+`utf8mb4` and `utf8mb3` have MySQL's collations but for those below, with its names, numbers and padding. A language's own
+(`utf8mb4_german2_ci`, `utf8mb4_sv_0900_ai_ci`) are the common table and what the language changes of it: rules in the
+syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 7 KB of data. A language's
+table is made when one of its collations is first used, once for the node, and is a few kilobytes.
+
+`mysql-types/tests/orders.rs` holds each of them against MySQL 8.4.13 over 2,500 words: their order, weights, `=`, `LIKE`,
+`LOCATE`, `REPLACE` and both cases.
+
+**An order doesn't change once it is out**, as indexes are kept in it: `tests/orders/keys.txt` has a sum of each
+collation's keys, and a test fails when one is another. Whoever has to change one gives its keys a version, which an
+index has from when it was made (none is the first), and makes the older ones anew.
+
+Where two or three characters are one letter (`ch` in Czech, `dzs` in Hungarian), texts are ordered by the letter, and LIKE
+goes by the characters, as in MySQL: `'ch' LIKE 'c%'` holds. A script that comes first (Cyrillic in Russian) is moved in front
+of the others.
+
+Not there yet, and refused with 1235: Japanese (`ja_0900`) and Chinese (`zh_0900`), `utf8mb3_general_mysql500_ci` and
+`utf8mb3_tolower_ci`; the languages' collations of ucs2, utf16 and utf32; and the character sets big5, cp932, eucjpms, euckr,
+gb18030, gb2312, gbk, sjis, swe7, tis620 and ujis.
 
 ## Transactions nobody uses
 
@@ -201,6 +234,26 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   and where rows, tables or names are locked (`FOR UPDATE`, `FOR SHARE`, `LOCK TABLES`, `GET_LOCK`): whoever asks
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
+
+## What a transaction sees
+
+What MySQL 8.4.13 does as it is by default, with its binary log on. The answers are recorded in
+`crates/mysql-engine/tests/compat/sql/txn/` (`snapshots`, `unchanged`, `changed_twice`); what ours doesn't do yet is
+in `tests/compat/pending.txt`.
+
+- At `REPEATABLE READ` the snapshot begins at the first plain `SELECT`, not at `BEGIN`; with
+  `START TRANSACTION WITH CONSISTENT SNAPSHOT` at once.
+- What a statement reads in order to change something isn't a plain read, also inside a function or trigger that it
+  calls: `SET @n = (SELECT …)`, `DO`, `INSERT … SELECT`, a subquery in `UPDATE` or `DELETE`. It reads the newest
+  committed rows, locks them, and begins no snapshot.
+- Locking reads and changes work on the newest committed row. What the transaction changed itself is seen in its
+  snapshot, whoever changed the row before. An `UPDATE` that finds the row as it is to be changes nothing: the
+  snapshot's row stays.
+- `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
+  savepoint.
+- **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
+  before. Here a read goes on in its snapshot where the rows and indexes stayed as they were (a column added or
+  dropped, `ENGINE=InnoDB`), and answers 1412 where the table was written anew or has a new index.
 
 ## Changing a table that is in use
 
@@ -276,7 +329,7 @@ one budget holds everything that clients make the node keep in memory:
 
 | What | Counted |
 | --- | --- |
-| A command | from its first byte until its statement is over |
+| A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
@@ -303,8 +356,15 @@ counts for both, down to 32 MB, which any database has.
 
 - The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
   1116.
-- Over a bound the statement gets error 1041 (1114 for disk) and the connection goes on. A command that finds no room
-  while it is still coming in ends its connection after the same error.
+- A statement that would fit by itself isn't refused because others have the memory (`exec/place.rs`). As long as it has
+  sent nothing and changed nothing that shows, it goes back to where it began, gives back what it holds, waits in the
+  budget's queue for a larger place, and runs again in that: for twice what it had wanted, then for three quarters of the
+  database's memory, then for all there is beside what sessions and transactions keep. It waits up to 30 s each time,
+  or 2 s in a transaction that has locks; `KILL` and `max_execution_time` end that. One that can't begin again (it has
+  sent rows, set a variable, taken a named lock, called a stored function or one like UUID(), or fires triggers) waits a
+  third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
+- Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
+  command that finds no room while it is still coming in ends its connection after the same error.
 - A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
   is what is held.
 - Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
@@ -397,7 +457,10 @@ whether it goes on: `KILL`, and a time limit, end a call in the middle.
 **Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
 another one. After that it runs in turns (`exec/turns.rs`): at once at most half as many such calls as there are
 processors for a database, and as many as processors for the node. Up to 32 of a database and 128 of the node
-wait for a turn; one more ends with 1041. A time limit is looked up by the call itself, and needs no free thread.
+wait for a turn on a thread. The statement of one more begins again if it can, as one that finds no memory does, and
+waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
+takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
+limit is looked up by the call itself, and needs no free thread.
 
 | | Grows with | |
 | --- | --- | --- |
@@ -407,7 +470,7 @@ wait for a turn; one more ends with 1041. A time limit is looked up by the call 
 | `JSON_CONTAINS`, `JSON_OVERLAPS` | (a + b) × log b for numbers and strings; a × b for objects and arrays in arrays, in steps | |
 | `JSON_SET` and its like | the paths, and what moves behind an element that comes or goes | |
 | `JSON_EXTRACT` | what it finds, once for each path | |
-| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. Beyond, the same automaton is followed in steps | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
+| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. A pattern whose whole automaton fits in 64 KB (`error`, `timeout after [0-9]+ ms`; not one with `\b`), asked where it matches and not what its groups are, it searches in up to 32 MB: 10 MB took 13 to 50 ms. Beyond, the same automaton is followed in steps, about 50 ms for each MB for short ones | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
 | those that look around or refer back | 10 million tries and 32 for each byte of the text, then 3699 | |
 | `JSON_SCHEMA_VALID` | a million schemas applied to values, 200 in one another | |
 | `AES_ENCRYPT`, `AES_DECRYPT`, `COMPRESS`, `UNCOMPRESS` | the text, in steps; `cfb1` enciphers eight blocks for each byte | |

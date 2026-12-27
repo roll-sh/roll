@@ -346,6 +346,62 @@ async fn a_connection_leaves_nothing_to_the_next() {
     assert_eq!(one(&mut c, "PRAGMA encoding").await, text("UTF-8"));
 }
 
+/// A database that may not grow any further is still there for all that doesn't make it larger.
+#[tokio::test]
+async fn a_database_that_may_not_grow() {
+    let db = open(|_| {}).await;
+    let (mut c, mut other) = (db.connect().await.unwrap(), db.connect().await.unwrap());
+    let fill = |n: u32| format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {n}) INSERT INTO t(b) SELECT randomblob(1000) FROM s");
+    c.sequence(format!("CREATE TABLE t(id INTEGER PRIMARY KEY, b); CREATE INDEX i ON t(b); CREATE TABLE u(n); {}", fill(2000)), BOUNDS).await.unwrap();
+    // (`snapshot` is of what is stored.)
+    c.settle().await.unwrap();
+    let pages = db.store().snapshot().unwrap().pages();
+    // (Said again and again it isn't more each time.)
+    for _ in 0..3 {
+        db.may_grow(false);
+        for c in [&mut c, &mut other] {
+            let e = run(c, &fill(500)).await.unwrap_err();
+            assert_eq!((code_name(e.code), e.message.starts_with("the database may not grow any further")), ("SQLITE_FULL", true), "{e}");
+        }
+        while run(&mut c, "INSERT INTO t(b) VALUES (randomblob(3000))").await.is_ok() {}
+    }
+    assert!(run(&mut c, "CREATE TABLE more AS SELECT * FROM t").await.is_err());
+    other.settle().await.unwrap();
+    let now = db.store().snapshot().unwrap().pages();
+    let most = pages.next_multiple_of(16);
+    assert!(now <= most, "{pages} pages, then {now}");
+    assert_eq!(one(&mut other, "SELECT count(*) FROM t WHERE id <= 2000").await, int(2000));
+    run(&mut other, "UPDATE t SET b = 1 WHERE id = 1").await.unwrap();
+    for i in 0..10 {
+        run(&mut c, &format!("DELETE FROM t WHERE id % 10 = {i} AND id > 100")).await.unwrap();
+    }
+    run(&mut c, "DROP TABLE u").await.unwrap();
+    // What was freed can be used.
+    run(&mut other, &fill(1000)).await.unwrap();
+    other.settle().await.unwrap();
+    let now = db.store().snapshot().unwrap().pages();
+    assert!(now <= most, "{pages} pages, then {now}");
+    run(&mut c, "VACUUM").await.unwrap();
+    assert_eq!(one(&mut c, "PRAGMA integrity_check").await, text("ok"));
+    db.may_grow(true);
+    run(&mut c, &fill(3000)).await.unwrap();
+    c.settle().await.unwrap();
+    drop((c, other));
+    // Nor does it grow by being opened again and again.
+    let most = db.store().snapshot().unwrap().pages().next_multiple_of(16);
+    let mut db = db;
+    for _ in 0..4 {
+        let store = db.store().clone();
+        assert!(db.try_close());
+        db = Db::open(&Pool::new(Config::new(Program::test())), store, |_| {}).unwrap();
+        db.may_grow(false);
+        let mut c = db.connect().await.unwrap();
+        while run(&mut c, "INSERT INTO t(b) VALUES (randomblob(3000))").await.is_ok() {}
+        c.settle().await.unwrap();
+        assert!(db.store().snapshot().unwrap().pages() <= most);
+    }
+}
+
 /// Once a database is closed nothing is answered from it, also on a connection that was open: it may be another one's data now.
 #[tokio::test]
 async fn a_closed_database_answers_nobody() {

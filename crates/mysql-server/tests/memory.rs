@@ -167,7 +167,8 @@ async fn real(cfg: Config) -> std::net::SocketAddr {
     addr
 }
 
-/// Connections, each running one 20 MB statement, under a limit of 128 MB: how many run.
+/// Connections, each running one 20 MB statement, under a limit of 128 MB: how many run. (Who is refused
+/// has a second to read why, and is still a connection until then.)
 async fn running(byte: bool) -> usize {
     let s = server(Config { memory: Budget::new(bytes(128 << 20)), ..quick() }, None).await;
     let mut all = Vec::new();
@@ -175,7 +176,7 @@ async fn running(byte: bool) -> usize {
         let mut c = Client::connect(s.addr, "app.my-1").await;
         let mut sent = Writer::default();
         sent.packet(|o| {
-            o.extend_from_slice(b"\x03sleep 15000 ");
+            o.extend_from_slice(b"\x03sleep 90000 ");
             o.resize(20 << 20, b'x');
         });
         // Who is refused is closed before all of it is sent.
@@ -188,7 +189,8 @@ async fn running(byte: bool) -> usize {
         }
         all.push(c);
     }
-    s.node.connections("my-1")
+    until("who was refused is gone", || s.node.connections("my-1") == s.counts.running.lock().len()).await;
+    s.counts.running.lock().len()
 }
 
 /// A command counts for as long as it is held, not until the next byte comes.
@@ -197,7 +199,9 @@ fn a_running_statements_text_stays_counted() {
     alone(async {
         let (plain, byte) = (running(false).await, running(true).await);
         println!("20 MB statements that run at once under 128 MB: {plain}; with one more byte sent each: {byte}");
-        assert!(byte <= 6, "{byte} of them, {} MB", byte * 20);
+        for n in [plain, byte] {
+            assert!((3..=6).contains(&n), "{n} of them, {} MB", n * 20);
+        }
     });
 }
 
@@ -243,8 +247,10 @@ fn types_of_a_refused_execute_are_counted() {
 /// Long data in many small parameters.
 #[test]
 fn long_data_counts_what_it_takes() {
-    alone(async {
-        let s = server(Config { memory: Budget::new(bytes(1 << 20)), ..quick() }, None).await;
+    // Where there is room for them, and where there isn't.
+    for mb in [16, 1] {
+    alone(async move {
+        let s = server(Config { memory: Budget::new(bytes(mb << 20)), ..quick() }, None).await;
         let mut c = Client::connect(s.addr, "app.my-1").await;
         let params = 60_000u32;
         c.command(&[b"\x16echo ".as_slice(), &vec![b'?'; params as usize]].concat()).await;
@@ -266,8 +272,25 @@ fn long_data_counts_what_it_takes() {
         assert_eq!(c.ask(b"\x0e").await[0], 0);
         let kept = LIVE.load(SeqCst) - before;
         println!("60,000 parameters of one byte take {kept} bytes, counted as 60,000");
-        assert!(kept < MB, "{kept} bytes, counted as 60,000");
+        assert!(kept < if mb == 1 { MB } else { 16 * MB }, "{kept} bytes, counted as 60,000");
+
+        // The execute finds each of them, and none by looking through all.
+        let mut body = vec![0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0];
+        body.extend(std::iter::repeat_n(0, params.div_ceil(8) as usize));
+        body.push(1);
+        body.extend(std::iter::repeat_n([0xfc, 0], params as usize).flatten());
+        let began = Instant::now();
+        c.command(&body).await;
+        let said = c.recv().await.unwrap();
+        if mb == 1 {
+            assert_eq!(error(&said).0, 1041);
+            return;
+        }
+        assert_ne!(said[0], 0xff, "{:?}", error(&said));
+        println!("60,000 parameters sent ahead are found in {:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 1 }), "{:?}", began.elapsed());
     });
+    }
 }
 
 /// The statements an awake session has prepared.
@@ -421,7 +444,7 @@ fn a_statement_takes_about_what_is_counted() {
         c.query("CREATE TABLE d.t (a INT PRIMARY KEY, b INT, s VARCHAR(100))").await.unwrap();
         let rows = |n: usize, row: &dyn Fn(usize) -> String| format!("INSERT INTO d.t VALUES {}", (0..n).map(row).collect::<Vec<_>>().join(","));
         for (what, sql) in [
-            ("small rows", rows(8_000, &|i| format!("({i},1,'')"))),
+            ("small rows", rows(3_000, &|i| format!("({i},1,'')"))),
             ("rows of 100", rows(3_000, &|i| format!("({},1,'{}')", 100_000 + i, "x".repeat(80)))),
             ("IN", format!("SELECT COUNT(*) FROM d.t WHERE b IN ({})", (0..20_000).map(|i| i.to_string()).collect::<Vec<_>>().join(","))),
             ("OR", format!("SELECT COUNT(*) FROM d.t WHERE b = 0{}", " OR b = 1".repeat(1_500))),
@@ -611,11 +634,15 @@ mod given_back {
 
     impl Catalog for Two {
         fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
-            Box::pin(async move { Ok(Known { who: Some(budget::Who::new(&format!("owner of {db}"), db)), ..self.0.lookup(db, user).await? }) })
+            self.0.lookup(db, user)
+        }
+
+        fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
+            Box::pin(async move { Some(budget::Who::new(&format!("owner of {db}"), db)) })
         }
     }
 
-    async fn two(memory: &Arc<Budget>, sleep_after: Duration) -> std::net::SocketAddr {
+    pub async fn two(memory: &Arc<Budget>, sleep_after: Duration) -> std::net::SocketAddr {
         let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
         let log = tenant_log::Log::start("node", bucket, Default::default()).await.unwrap();
         let store = kv_store::Store::new(log, Default::default()).unwrap();
@@ -787,6 +814,248 @@ mod given_back {
                 println!("IN of {n}: {} KB of text, {} KB at most, counted {} KB ({} %)", sql.len() >> 10, peak >> 10, counted >> 10, 100 * counted / peak);
                 assert!(peak < 3 * counted);
             }
+        });
+    }
+}
+
+/// Values of many megabytes, which are there as often as they have to be, and counted.
+mod large {
+    use super::given_back::two;
+    use super::*;
+
+    const FILE: usize = (16 << 20) - 1;
+
+    /// `COM_STMT_EXECUTE` of statement `id` with one blob, which is in it or was sent ahead.
+    fn execute(id: u8, blob: Option<&[u8]>) -> Vec<u8> {
+        let mut body = vec![0x17, id, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0xfc, 0];
+        if let Some(b) = blob {
+            body.push(0xfd);
+            body.extend_from_slice(&(b.len() as u32).to_le_bytes()[..3]);
+            body.extend_from_slice(b);
+        }
+        body
+    }
+
+    async fn prepare(c: &mut Client, sql: &str) {
+        c.command(&[b"\x16", sql.as_bytes()].concat()).await;
+        let ok = c.recv().await.unwrap();
+        assert_eq!(ok[0], 0, "{ok:?}");
+        // Its parameters' and its columns' definitions.
+        let old = c.caps & cap::DEPRECATE_EOF == 0;
+        for n in [u16::from_le_bytes([ok[7], ok[8]]), u16::from_le_bytes([ok[5], ok[6]])] {
+            for _ in 0..n + (old && n > 0) as u16 {
+                c.recv().await.unwrap();
+            }
+        }
+    }
+
+    async fn ahead(c: &mut Client, id: u8, blob: &[u8]) {
+        for piece in blob.chunks(1 << 20) {
+            c.command(&[&[0x18, id, 0, 0, 0, 0, 0][..], piece].concat()).await;
+        }
+    }
+
+    /// [`real`] whose large transactions have a place on disk, as rolld's have.
+    async fn spilling(cfg: Config, dir: &std::path::Path) -> std::net::SocketAddr {
+        let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
+        let log = tenant_log::Log::start("node", bucket, Default::default()).await.unwrap();
+        let store = kv_store::Store::new(log, kv_store::StoreOptions { spill_dir: Some(dir.into()), ..Default::default() }).unwrap();
+        store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
+        let users = Arc::new(Users::default());
+        let node = Node::new(cfg, users.clone(), mysql(store, &users));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(node.serve_listener(listener, None));
+        addr
+    }
+
+    /// `run`, and the most that was counted meanwhile in MB.
+    async fn counted<T>(memory: &Arc<Budget>, run: impl Future<Output = T>) -> (T, usize) {
+        let (memory, over) = (memory.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let done = over.clone();
+        let watch = std::thread::spawn(move || {
+            let mut most = 0;
+            while !done.load(SeqCst) {
+                most = most.max(memory.held());
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            most >> 20
+        });
+        let out = run.await;
+        over.store(true, SeqCst);
+        (out, watch.join().unwrap())
+    }
+
+    /// The most a MEDIUMBLOB takes, where a database has 96 MB as on a node of 8 GB, in every way clients send it.
+    #[test]
+    fn a_file_of_16_mb_goes_in() {
+        alone(async {
+            let (memory, dir) = (Budget::new(bytes(96 << 20)), tempfile::tempdir().unwrap());
+            let addr = spilling(Config { memory: memory.clone(), ..quick() }, dir.path()).await;
+            let mut c = Client::connect(addr, "app.my-1").await;
+            for sql in ["CREATE DATABASE d", "USE d", "CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, b LONGBLOB)"] {
+                c.query(sql).await.unwrap();
+            }
+            prepare(&mut c, "INSERT INTO f (b) VALUES (?)").await;
+            let file = vec![b'x'; FILE];
+            let text = String::from_utf8(file.clone()).unwrap();
+            let mut refused = Vec::new();
+            for (way, sql) in [
+                ("a string", format!("INSERT INTO f (b) VALUES ('{text}')")),
+                ("a string with an escape", format!("INSERT INTO f (b) VALUES ('\\0{}')", &text[1..])),
+                ("hex", format!("INSERT INTO f (b) VALUES (0x{})", "78".repeat(FILE))),
+            ] {
+                let (said, most) = counted(&memory, c.query(&sql)).await;
+                println!("{way:>24}: {most:>3} MB counted, {said:?}");
+                refused.extend(said.is_err().then_some(way));
+            }
+            let body = execute(1, Some(&file));
+            let (said, most) = counted(&memory, c.ask(&body)).await;
+            println!("{:>24}: {most:>3} MB counted, {}", "a parameter", said[0]);
+            refused.extend((said[0] != 0).then_some("a parameter"));
+            let (said, most) = counted(&memory, async {
+                ahead(&mut c, 1, &file).await;
+                c.ask(&execute(1, None)).await
+            }).await;
+            println!("{:>24}: {most:>3} MB counted, {}", "a parameter sent ahead", said[0]);
+            refused.extend((said[0] != 0).then_some("a parameter sent ahead"));
+            assert!(refused.is_empty(), "refused: {refused:?}");
+            assert_eq!(c.query("SELECT COUNT(*), SUM(LENGTH(b)) FROM f").await.unwrap(), ["5", &(5 * FILE).to_string()]);
+        });
+    }
+
+    /// Many at a time: what is there is what is counted, who finds no room is told so, and others go on.
+    #[test]
+    fn parameters_are_counted_for_as_long_as_they_are_there() {
+        for early in [false, true] {
+            alone(async move {
+                const EACH: usize = 6 << 20;
+                let memory = Budget::new(Share { node: 128 << 20, owner: 48 << 20, database: 48 << 20 });
+                let addr = two(&memory, Duration::from_secs(60)).await;
+                let mut other = Client::connect(addr, "app.my-2").await;
+                let mut all = Vec::new();
+                for _ in 0..12 {
+                    let mut c = Client::connect(addr, "app.my-1").await;
+                    prepare(&mut c, "SELECT SLEEP(3), LENGTH(?)").await;
+                    all.push(c);
+                }
+                let blob = vec![b'x'; EACH];
+                let body = execute(1, (!early).then_some(&blob[..]));
+                let before = LIVE.load(SeqCst);
+                for c in &mut all {
+                    if early {
+                        ahead(c, 1, &blob).await;
+                    }
+                    c.command(&body).await;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let (there, counted) = ((LIVE.load(SeqCst) - before) / MB, memory.held() >> 20);
+                assert_eq!(other.query("SELECT 1").await.unwrap(), ["1"]);
+                let mut ran = 0;
+                for c in &mut all {
+                    let r = c.result().await;
+                    match r.iter().find(|p| p[0] == 0xff) {
+                        Some(e) => assert_eq!(error(e).0, 1041),
+                        None => ran += 1,
+                    }
+                }
+                println!("12 parameters of 6 MB, sent ahead: {early}: {there} MB there, {counted} MB counted, {ran} ran");
+                assert!(ran >= 3 && ran < 12, "{ran} of 12 ran");
+                assert!(there <= counted as isize + 4, "{there} MB, counted as {counted}");
+            });
+        }
+    }
+
+    /// What a session keeps of a statement is its own: the packet it came in is gone.
+    #[test]
+    fn nothing_keeps_a_large_packet() {
+        alone(async {
+            let memory = Budget::new(bytes(256 << 20));
+            let addr = real(Config { memory: memory.clone(), ..quick() }).await;
+            let mut c = Client::connect(addr, "app.my-1").await;
+            for sql in ["CREATE DATABASE d", "USE d", "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(100))", "CREATE PROCEDURE p(x TEXT) SET @p = x"] {
+                c.query(sql).await.unwrap();
+            }
+            let long = "x".repeat(FILE);
+            let mut kept = Vec::new();
+            for sql in [
+                "SET @a = 'small', @n = LENGTH('…')", "SET @b = CONCAT('a', LEFT('…', 5))", "SET @c = LEFT('…', 5)", "PREPARE s FROM 'SELECT 1' /* … */",
+                "SELECT GET_LOCK('a', 0), LENGTH('…')", "CREATE TABLE u (id INT DEFAULT 5, s VARCHAR(9) DEFAULT 'abc' COMMENT 'said') /* … */",
+                "CALL p(CONCAT('b', RIGHT('…', 3)))", "BEGIN", "SAVEPOINT one /* … */", "INSERT INTO t VALUES (1, 'a'), (2, LEFT('…', 9))", "UPDATE t SET s = 'b' WHERE s <> '…'",
+                "SELECT * FROM t WHERE s = '…'", "SELECT nothing FROM t WHERE s = '…'", "SET @d = '1' + (SELECT COUNT(*) FROM t WHERE s <> '…')",
+            ] {
+                let text = sql.replace('…', &long);
+                // Now and before are measured alike: with the client's text there.
+                let before = LIVE.load(SeqCst);
+                let said = c.query(&text).await;
+                assert!(said.is_ok() || sql.contains("nothing"), "{sql}: {said:?}");
+                // Its uploads and its answer are over.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let more = LIVE.load(SeqCst) - before;
+                println!("{more:>10} bytes more after {sql}");
+                if more > 2 * MB {
+                    kept.push((sql, more));
+                }
+            }
+            assert!(kept.is_empty(), "{kept:?}");
+        });
+    }
+}
+
+/// Statements that would fit one after the other wait for each other, instead of being refused.
+mod turns {
+    use super::*;
+
+    /// `sleep <ms>` with a text of `size` bytes: what it is answered.
+    async fn send(addr: std::net::SocketAddr, ms: usize, size: usize) -> Vec<u8> {
+        let mut c = Client::connect(addr, "app.my-1").await;
+        let mut sent = Writer::default();
+        sent.packet(|o| {
+            o.extend_from_slice(format!("\x03sleep {ms} ").as_bytes());
+            o.resize(size, b'x');
+        });
+        // Whoever is refused hears it before all of it is sent.
+        let _ = c.io.write_all(&sent.out).await;
+        c.seq = (size / 0xff_ffff + 1) as u8;
+        c.recv().await.unwrap_or_default()
+    }
+
+    #[test]
+    fn many_large_commands_are_all_answered() {
+        alone(async {
+            let memory = Budget::new(bytes(48 << 20));
+            let s = server(Config { memory: memory.clone(), turn: Duration::from_secs(20), ..quick() }, None).await;
+            let all: Vec<_> = (0..100).map(|_| tokio::spawn(send(s.addr, 1500, 1 << 20))).collect();
+            let (mut most, mut held) = (0, 0);
+            while !all.iter().all(|t| t.is_finished()) {
+                (most, held) = (most.max(s.counts.running.lock().len()), held.max(memory.held()));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut answered = 0;
+            for t in all {
+                answered += (t.await.unwrap().first() == Some(&0)) as usize;
+            }
+            println!("100 commands of 1 MB in 48 MB: {answered} answered, {most} at once, {} MB counted at most", held >> 20);
+            assert_eq!(answered, 100);
+            assert!((6..=12).contains(&most) && held < 16 << 20, "{most} at once with {held} bytes, where their packets may have 12 MB");
+            // One that is larger than that goes alone.
+            let (large, small) = tokio::join!(send(s.addr, 10, 17 << 20), send(s.addr, 10, 1 << 20));
+            for (size, p) in [(17, large), (1, small)] {
+                assert!(p.first() == Some(&0), "{size} MB, with {} held: {:?}", memory.held(), error(&p));
+            }
+            until("nothing is held", || memory.held() < 1 << 20).await;
+        });
+    }
+
+    /// Those that wait for something else than memory don't shut the others out while there is room.
+    #[test]
+    fn a_turn_that_doesnt_come_is_no_refusal() {
+        alone(async {
+            let s = server(Config { memory: Budget::new(bytes(96 << 20)), turn: Duration::from_millis(300), ..quick() }, None).await;
+            let long: Vec<_> = (0..24).map(|_| tokio::spawn(send(s.addr, 90_000, 1 << 20))).collect();
+            until("they run", || s.counts.running.lock().len() >= 23).await;
+            assert_eq!(send(s.addr, 10, 1 << 20).await[0], 0);
+            long.iter().for_each(|t| t.abort());
         });
     }
 }

@@ -2,11 +2,20 @@
 
 use crate::plan::{By, Compare, Expr, ExprKind, Function, Values};
 use mysql_parser::ast::{self, AggregateFunc, IntervalUnit, TemporalKind};
-use mysql_types::compare::{Comparator, mix};
+use mysql_types::compare::{As, Comparator, mix};
 use mysql_types::func::{self, Arg, Volatility};
-use mysql_types::temporal::{parse_datetime, parse_time};
-use mysql_types::{Charset, Coercibility, Collation, Env, Error, Kind, Result, Type, Value, cast, compare};
+use mysql_types::temporal::{datetime_of_number, parse_datetime, parse_time};
+use mysql_types::{Charset, Coercibility, Collation, DateTime, Env, Error, Kind, Result, Type, Value, cast, compare};
 use std::sync::Arc;
+
+/// It is a number, or may choose one.
+fn may_be_number(e: &Expr) -> bool {
+    e.ty.is_numeric() || match &e.kind {
+        ExprKind::Call { function, args } => function.0.name() == "if" && args[1..].iter().any(may_be_number),
+        ExprKind::Case { whens, otherwise } => whens.iter().map(|w| &w.1).chain(otherwise.as_deref()).any(may_be_number),
+        _ => false,
+    }
+}
 
 /// Types expressions as a statement's settings say.
 #[derive(Clone, Copy)]
@@ -64,6 +73,34 @@ pub fn charset(name: &str) -> Result<Charset> {
     Charset::by_name(name)
 }
 
+/// What the server warns of where a statement names this character set.
+pub fn old_charset(name: &str) -> Option<(u16, &'static str)> {
+    if name.eq_ignore_ascii_case("utf8") {
+        return Some((3719, "'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous."));
+    }
+    name.eq_ignore_ascii_case("utf8mb3").then_some((1287, "'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead"))
+}
+
+/// And of `NCHAR` and `N'text'`.
+pub const NATIONAL: (u16, &str) = (3720, "NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.");
+
+/// A collation by the name a definition gives it.
+pub fn collation(name: &str, env: &mut Env) -> Result<Collation> {
+    let c = Collation::by_name(name)?;
+    if c.charset() == Charset::Utf8mb3 {
+        env.warn(3778, format!("'{}' is a collation of the deprecated character set UTF8MB3. Please consider using UTF8MB4 with an appropriate collation instead.", c.name()));
+    }
+    Ok(c)
+}
+
+/// And a character set.
+pub fn defined_charset(name: &str, env: &mut Env) -> Result<Charset> {
+    if let Some((code, message)) = old_charset(name) {
+        env.warn(code, message);
+    }
+    charset(name)
+}
+
 /// A constant that can't be written in the character set of what it is put beside.
 fn lost(e: &Expr, c: Collation) -> bool {
     match &e.kind {
@@ -115,6 +152,9 @@ impl Typing<'_> {
                 self.literal(a, b, None, Beside::One)?;
             }
         }
+        if matches!(name, "+" | "-" | "*" | "/" | "%" | "div" | "neg" | "round" | "abs" | "truncate") {
+            args = args.into_iter().map(|a| self.as_number(a)).collect::<Result<_>>()?;
+        }
         let bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
         let constants = args.iter().map(|a| match &a.kind {
             ExprKind::Const(v) => Some(v.clone()),
@@ -130,7 +170,28 @@ impl Typing<'_> {
                 _ => {}
             }
         }
-        Ok(Expr { kind: ExprKind::Call { function: Function(Arc::new(bound)), args }, ty, nullable, strength })
+        Ok(Expr { kind: ExprKind::Call { function: Function::new(bound), args }, ty, nullable, strength })
+    }
+
+    /// `IF(b, a / b, 'none') + 0` counts with the quotient there is and not with its text, which has fewer
+    /// digits: a choice between numbers and texts is one between numbers where a number is asked for.
+    pub fn as_number(self, e: Expr) -> Result<Expr> {
+        let one = |e: Expr| self.cast(self.as_number(e)?, Type::new(Kind::Double));
+        if !e.ty.is_string() {
+            return Ok(e);
+        }
+        match e.kind {
+            ExprKind::Call { function, mut args } if function.0.name() == "if" && args[1..].iter().any(may_be_number) => {
+                let (b, a) = (args.pop().expect("three"), args.pop().expect("three"));
+                // (CASE looks only at what it chooses: the other text warns of nothing.)
+                self.case(None, vec![(args.remove(0), one(a)?)], Some(one(b)?))
+            }
+            ExprKind::Case { whens, otherwise } if whens.iter().map(|w| &w.1).chain(otherwise.as_deref()).any(may_be_number) => {
+                let whens = whens.into_iter().map(|(w, r)| Ok((w, one(r)?))).collect::<Result<_>>()?;
+                self.case(None, whens, otherwise.map(|e| one(*e)).transpose()?)
+            }
+            kind => Ok(Expr { kind, ..e }),
+        }
     }
 
     /// Whether a name is a built-in's, as a call may have it.
@@ -142,7 +203,25 @@ impl Typing<'_> {
 
     /// A constant that is no date is like none here: where it is an error, [`Typing::literal`] said so.
     fn by(self, a: &Expr, b: &Expr, what: &str) -> Result<By> {
-        Ok(By(Comparator::new(&arg(a), &arg(b), self.common(&[a, b], what)?).lenient()))
+        Ok(self.by_in(a, b, self.common(&[a, b], what)?))
+    }
+
+    fn by_in(self, a: &Expr, b: &Expr, c: Collation) -> By {
+        By(Comparator::new(&arg(a), &arg(b), c).lenient())
+    }
+
+    /// One of several that a value is compared with, all in one collation. Beside a date a number is a number there,
+    /// not the date it may say, unless `dates`: all of them say one.
+    fn by_one_of(self, a: &Expr, b: &Expr, c: Collation, dates: bool, several: bool) -> By {
+        let mut by = self.by_in(a, b, c);
+        // Among several a text beside a DECIMAL is a DOUBLE, and an empty one is 0 without a word.
+        if several && a.ty.kind == Kind::Decimal && b.ty.is_string() {
+            by.0.by = As::Real;
+        }
+        if a.ty.has_date() && b.ty.is_numeric() && !dates {
+            by.0.by = if b.ty.is_real() { As::Real } else { As::Decimal };
+        }
+        by
     }
 
     /// How values of two expressions compare, whatever for.
@@ -173,6 +252,10 @@ impl Typing<'_> {
     pub fn between(self, x: Expr, mut low: Expr, mut high: Expr) -> Result<Expr> {
         self.all_as_stored(vec![&mut low, &mut high], &x);
         let (low, high) = (self.fit(low, &x), self.fit(high, &x));
+        // Up to a day that isn't there is up to the one after it, without that.
+        let (from, to) = (self.after(&low, &x), self.after(&high, &x));
+        let below_it = to.is_some();
+        let (low, high) = (from.unwrap_or(low), to.unwrap_or(high));
         let c = self.common(&[&x, &low, &high], "between")?;
         let [above, below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
         let one = |op, x: Expr, e: Expr, by| {
@@ -180,12 +263,18 @@ impl Typing<'_> {
             truth(ExprKind::Compare(op, Box::new(x), Box::new(e), By(by)), nullable)
         };
         let nullable = x.nullable || low.nullable || high.nullable;
-        Ok(truth(ExprKind::And(vec![one(Compare::Ge, x.clone(), low, above), one(Compare::Le, x, high, below)]), nullable))
+        Ok(truth(ExprKind::And(vec![one(Compare::Ge, x.clone(), low, above), one(if below_it { Compare::Lt } else { Compare::Le }, x, high, below)]), nullable))
     }
 
     /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
     /// an index of the column can be asked for it.
-    pub fn compare(self, op: Compare, a: Expr, b: Expr) -> Result<Expr> {
+    pub fn compare(self, mut op: Compare, mut a: Expr, mut b: Expr) -> Result<Expr> {
+        use Compare::{Ge, Gt, Le, Lt};
+        if let (Lt | Le | Gt | Ge, Some(next)) = (op, self.after(&b, &a)) {
+            (op, b) = (if matches!(op, Lt | Le) { Lt } else { Ge }, next);
+        } else if let (Lt | Le | Gt | Ge, Some(next)) = (op, self.after(&a, &b)) {
+            (op, a) = (if matches!(op, Lt | Le) { Le } else { Gt }, next);
+        }
         let b = self.fit(b, &a);
         let a = self.fit(a, &b);
         let by = self.by(&a, &b, op.sql())?;
@@ -215,7 +304,7 @@ impl Typing<'_> {
             env.writing = false;
             cast::to_time(v, &e.ty, &mut env)?;
             None
-        } else if column.is_some() && at != Beside::Between && kind != Kind::Year && (beside.ty.is_integer() || beside.ty.is_real()) {
+        } else if column.is_some() && at != Beside::Between && kind != Kind::Year && (beside.ty.is_integer() || beside.ty.is_real() || kind == Kind::Decimal && at == Beside::Several) {
             return cast::to_f64(v, &e.ty, &mut env).map(drop);
         } else if column.is_some() && at != Beside::Between && kind == Kind::Decimal {
             return cast::to_decimal(v, &e.ty, &mut env).map(drop);
@@ -263,11 +352,30 @@ impl Typing<'_> {
         }
     }
 
-    /// Of several constants one that is no date makes numbers of all of them.
-    fn all_as_stored(self, mut list: Vec<&mut Expr>, beside: &Expr) {
-        if beside.ty.has_date() && list.iter().all(|e| self.date_of(e).is_some()) {
+    /// Of several constants one that is no date makes numbers of all of them. Whether they are dates.
+    fn all_as_stored(self, mut list: Vec<&mut Expr>, beside: &Expr) -> bool {
+        let dates = beside.ty.has_date() && list.iter().all(|e| self.date_of(e).is_some() || self.after(e, beside).is_some());
+        if dates {
             list.iter_mut().for_each(|e| self.as_stored(e, beside));
         }
+        dates
+    }
+
+    /// A number like 20240230 says a day that its month hasn't got. Beside a column of days it lies between two days
+    /// there are: this is the later one.
+    fn after(self, e: &Expr, beside: &Expr) -> Option<Expr> {
+        let ExprKind::Const(v @ (Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::Real(_))) = &e.kind else { return None };
+        let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && matches!(beside.ty.kind, Kind::Date | Kind::DateTime);
+        if !column || self.env.mode.allow_invalid_dates {
+            return None;
+        }
+        let mut env = self.env.clone();
+        env.writing = false;
+        let n = cast::to_decimal(v, &e.ty, &mut env).ok()?.truncate(0).ok()?.to_scaled(0)?;
+        let d = datetime_of_number(u64::try_from(n).ok()?).filter(|d| !d.has_zero_part() && !d.is_real())?;
+        let (year, month) = if d.month == 12 { (d.year + 1, 1) } else { (d.year, d.month + 1) };
+        let next = DateTime { year, month, day: 1, hour: 0, minute: 0, second: 0, micros: 0 };
+        Some(constant(Value::DateTime(next), if beside.ty.kind == Kind::Date { Type::new(Kind::Date) } else { Type::temporal(Kind::DateTime, 0) }))
     }
 
     /// A constant beside a column of years is a year, `1` as 2001, if it can be. (A year that was computed,
@@ -328,16 +436,18 @@ impl Typing<'_> {
         {
             list.iter_mut().for_each(|e| self.year(e, &a));
         }
-        if list.len() > 1 {
-            self.all_as_stored(list.iter_mut().collect(), &a);
-        }
+        // (Among texts and dates a number isn't one, whatever it says.)
+        let numbers = list.iter().all(|e| e.ty.is_numeric());
+        let dates = list.len() == 1 || numbers && self.all_as_stored(list.iter_mut().collect(), &a);
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
-        self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
+        let c = self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
+        let several = list.len() > 1;
         let list: Vec<_> = list.into_iter().map(|b| {
             // (A list of years is compared by rules of its own.)
             let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
-            self.by(&a, &b, " IN ").map(|by| (b, by))
-        }).collect::<Result<_>>()?;
+            let by = self.by_one_of(&a, &b, c, dates, several);
+            (b, by)
+        }).collect();
         let values = self.values(&a, &list)?;
         Ok(truth(ExprKind::In(Box::new(a), list, values), nullable))
     }
@@ -383,8 +493,11 @@ impl Typing<'_> {
         let kind = match operand {
             None => ExprKind::Case { whens, otherwise },
             Some(o) => {
-                self.common(&std::iter::once(&o).chain(whens.iter().map(|(w, _)| w)).collect::<Vec<_>>(), "case")?;
-                let whens = whens.into_iter().map(|(w, r)| self.by(&o, &w, "case").map(|by| (w, by, r))).collect::<Result<_>>()?;
+                let c = self.common(&std::iter::once(&o).chain(whens.iter().map(|(w, _)| w)).collect::<Vec<_>>(), "case")?;
+                let whens = whens.into_iter().map(|(w, r)| {
+                    let by = self.by_one_of(&o, &w, c, false, false);
+                    (w, by, r)
+                }).collect();
                 ExprKind::Switch { operand: Box::new(o), whens, otherwise }
             }
         };

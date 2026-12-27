@@ -37,6 +37,29 @@ pub async fn docker_with_env(args: &[&str], env: &[(String, String)]) -> anyhow:
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Where roll's watcher and its report go in a watched check's container.
+pub const WATCHER: &str = "/.roll/watch";
+pub const WATCHED: &str = "/.roll/used";
+
+/// `/.roll` with the watcher in it, writable to whoever the image runs as (the report goes
+/// there): a tar for the container's `/`.
+pub fn watcher_tar(watcher: &[u8]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    for (path, kind, mode, data) in [(".roll/", tar::EntryType::Directory, 0o777, &[][..]), (".roll/watch", tar::EntryType::Regular, 0o755, watcher)] {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_mode(mode);
+        h.set_size(data.len() as u64);
+        b.append_data(&mut h, path, data).expect("a tar in memory");
+    }
+    b.into_inner().expect("a tar in memory")
+}
+
+/// The watcher's arguments for a check in `/workspace`.
+pub fn watched_args(setup: Option<&str>, run: &str) -> Vec<String> {
+    vec![WATCHED.into(), "/workspace".into(), setup.unwrap_or("").into(), run.into()]
+}
+
 /// Variables the docker CLI reads itself: a job's must not reach its environment.
 pub fn docker_reads(k: &str) -> bool {
     let u = k.to_ascii_uppercase();

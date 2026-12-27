@@ -26,6 +26,8 @@ struct Caller {
     grant: Option<roll_auth::Grant>,
     session: Option<roll_auth::Grant>,
     ip: Option<String>,
+    /// What a guardrail keeps where it is, from rolld's gate.
+    fixed: roll_auth::Fixed,
 }
 
 impl<St: Send + Sync> FromRequestParts<St> for Caller {
@@ -38,6 +40,7 @@ impl<St: Send + Sync> FromRequestParts<St> for Caller {
             grant: roll_auth::Grant::on(ext).cloned(),
             session: roll_auth::SessionGrant::on(ext).cloned(),
             ip: ext.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()),
+            fixed: roll_auth::Fixed::on(ext),
         })
     }
 }
@@ -65,7 +68,7 @@ impl Caller {
         };
         // An admin's session acts as the operator, everything.
         let grant = self.grant.as_ref().filter(|g| self.user().is_some() || g.kind != roll_auth::GrantKind::Session).map(|g| (*g.scope).clone());
-        Actor { id, user: self.user().map(str::to_string), grant, session: self.session.as_ref().map(|g| (*g.scope).clone()), ip: self.ip.clone() }
+        Actor { id, user: self.user().map(str::to_string), grant, session: self.session.as_ref().map(|g| (*g.scope).clone()), ip: self.ip.clone(), fixed: self.fixed.clone() }
     }
 
 
@@ -300,7 +303,7 @@ async fn homes(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Resul
 async fn place(State(ws): S, me: Caller, Path((id, kind, r#ref)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
     let kind = Kind::parse(&kind)?;
     let PlaceBody { x, y } = body(&b)?;
-    Ok(Json(blocking(ws, move |ws| ws.place(me.scope(), &id, kind, &r#ref, x, y)).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| ws.place_unless(me.scope(), &id, kind, &r#ref, x, y, &me.fixed)).await?).into_response())
 }
 
 /// Only where cards stand: whoever may do this may not add, take off, rename or connect anything.
@@ -317,7 +320,7 @@ async fn arrange(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) -> 
 
 async fn remove(State(ws): S, me: Caller, Path((id, kind, r#ref)): Path<(String, String, String)>) -> crate::Result<StatusCode> {
     let kind = Kind::parse(&kind)?;
-    blocking(ws, move |ws| ws.remove(me.scope(), &id, kind, &r#ref)).await?;
+    blocking(ws, move |ws| ws.remove_unless(me.scope(), &id, kind, &r#ref, &me.fixed)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

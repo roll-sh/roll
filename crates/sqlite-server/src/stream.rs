@@ -221,8 +221,8 @@ impl Stream {
                     self.here()?;
                 }
                 Err(e) => {
-                    self.dead = Some(closed());
-                    return Err(e);
+                    (self.moved, self.dead) = (e.elsewhere, Some(closed()));
+                    return Err(e.into());
                 }
             }
         }
@@ -296,7 +296,7 @@ fn closed() -> Failure {
 }
 
 /// A connection of the caller's database, which is woken if it sleeps.
-async fn connect(caller: &Caller, told: &Told) -> Result<Conn, Failure> {
+async fn connect(caller: &Caller, told: &Told) -> Result<Conn, Refused> {
     match caller.database.open().await?.connect_for(told).await {
         // It was closed under everybody in between: restored, or gone to another node.
         Err(Error::Closed) => Ok(caller.database.open().await?.connect_for(told).await?),

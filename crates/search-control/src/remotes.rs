@@ -112,8 +112,9 @@ fn os_ceiling(access: Option<&Value>, local: &str) -> Result<Value> {
 /// Who a link the operator (or an admin) made was made by.
 pub const OPERATOR: &str = "operator";
 
-/// Whether a link's maker may still administer its target ([`Control::set_link_makers`]).
-pub type LinkMakers = std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Whether a link's maker may still administer its target ([`Control::set_link_makers`]). `Err`:
+/// it couldn't be looked up, which is no answer.
+pub type LinkMakers = std::sync::Arc<dyn Fn(&str, &str) -> std::result::Result<bool, String> + Send + Sync>;
 
 /// The answer for a target the caller can't link to: the same as for one that doesn't exist.
 fn no_target(name: &str) -> ControlError {
@@ -174,7 +175,7 @@ impl Links for ControlLinks {
         };
         // Made for this target (a name may have been deleted and taken since), by someone who
         // may still administer it.
-        if !c.link_holds(&row, &l, &t).await {
+        if c.link_holds(&row, &l, &t).await != Ok(true) {
             return Err(unreachable(None));
         }
         let Some(encoded) = c.open_remote_credentials(&row) else { return Err(unreachable(Some("its credentials can't be opened on this node"))) };
@@ -221,7 +222,7 @@ impl Control {
             return true;
         }
         for r in self.store.remotes(&local.id).await.unwrap_or_default() {
-            if self.link_holds(&r, local, target).await {
+            if self.link_holds(&r, local, target).await == Ok(true) {
                 return true;
             }
         }
@@ -238,21 +239,22 @@ impl Control {
     /// Whether link `row` of `local` still reaches `target`: made for that very cluster, both
     /// linkable, and by someone who may still administer it (the operator; a person as roll-access
     /// decides now; a link made before makers were kept, only between clusters of one owner).
-    pub async fn link_holds(&self, row: &RemoteLink, local: &SearchCluster, target: &SearchCluster) -> bool {
+    /// `Err`: that couldn't be looked up. Nothing crosses the link then, and nothing ends for good.
+    pub async fn link_holds(&self, row: &RemoteLink, local: &SearchCluster, target: &SearchCluster) -> std::result::Result<bool, String> {
         if row.target_id != target.id || row.cluster_id != local.id || !linkable(local, target) {
-            return false;
+            return Ok(false);
         }
-        match row.made_by.as_deref() {
+        Ok(match row.made_by.as_deref() {
             None => local.owner == target.owner,
             Some(OPERATOR) => true,
             Some(maker) => match self.link_makers.get() {
                 Some(f) => {
                     let (f, maker, id) = (f.clone(), maker.to_string(), target.id.clone());
-                    tokio::task::spawn_blocking(move || f(&maker, &id)).await.unwrap_or(false)
+                    tokio::task::spawn_blocking(move || f(&maker, &id)).await.map_err(|e| e.to_string())??
                 }
                 None => target.owner.as_deref() == Some(maker),
             },
-        }
+        })
     }
 
     /// Opens a remote's sealed credentials (`None`: sealed under another key, or tampered with).
@@ -279,7 +281,7 @@ impl Control {
         for r in self.store.remotes(&c.id).await? {
             let target = self.get(&r.target_id).await.ok();
             let connected = match &target {
-                Some(t) => self.link_holds(&r, &c, t).await,
+                Some(t) => self.link_holds(&r, &c, t).await == Ok(true),
                 None => false,
             };
             out.push(json!({

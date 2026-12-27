@@ -37,3 +37,4 @@ next-env.d.ts
 __pycache__/
 deploy/cloud/.prebuilt/
 deploy/agent/.prebuilt/
+deploy/ci-runner/.prebuilt/

@@ -8,6 +8,7 @@ use wkey::{WK, WKey};
 pub mod locks;
 pub mod multixact;
 pub mod procs;
+pub mod sharedlocks;
 mod sink;
 pub(crate) mod spill;
 pub mod ssi;
@@ -241,6 +242,9 @@ pub struct Database {
     /// outside the database is keyed by.
     pub instance: u64,
     pub store: Arc<Store>,
+    /// Held while the database is brought up to this build's formats, before its first session
+    /// (`Engine::upgrade_index_keys`): logins of this database wait for it, no other's.
+    pub upgrading: Mutex<()>,
     catalog: crate::published::Published<Catalog>,
     pub locks: LockManager,
     /// Its serializable transactions' predicate locks and rw-conflicts.
@@ -297,7 +301,7 @@ pub struct Database {
     pub pgstat_pruned_at: AtomicU64,
     /// System catalogs' rows generated for its sessions' statements, for the next ones that
     /// read them under the same catalog, roles, path and settings (`catalog::system::rows`).
-    pub sys_rows: Mutex<crate::catalog::system::SysRowsCache>,
+    pub sys_rows: crate::catalog::system::SharedRows,
     /// When DETACH PARTITION ... CONCURRENTLY's first transaction committed, by partition
     /// (a marked partition missing here was marked before this process opened the
     /// database: every snapshot sees it). `u64::MAX` while that commit is under way.
@@ -369,7 +373,7 @@ impl Database {
                     // format 4 without its indexes): every record rewritten, in one commit,
                     // after the upgrades of objects stored before their oids.
                     c.reindex();
-                    c.catalog_format = persist::CATALOG_FORMAT;
+                    c.catalog_format = persist::RECORDS_FORMAT;
                     store.commit(persist::writes_new(&c)?, |_| Ok(()))?;
                 } else {
                     // Format 4 had no relation directory records: made from every relation
@@ -377,7 +381,7 @@ impl Database {
                     // record: a crash leaves format 4 whole or format 5 whole).
                     if c.catalog_format == 4 {
                         crate::catalog::reldir::fill(&mut c);
-                        c.catalog_format = persist::CATALOG_FORMAT;
+                        c.catalog_format = persist::RECORDS_FORMAT;
                     }
                     // What `open_upgrades` brought up to date is stored now: later commits
                     // write only what they change.
@@ -460,6 +464,7 @@ impl Database {
             oid,
             instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             store,
+            upgrading: Mutex::new(()),
             catalog: crate::published::Published::new(Arc::new(catalog)),
             locks: LockManager::default(),
             ssi: Default::default(),
@@ -483,7 +488,7 @@ impl Database {
             relfiles: Default::default(),
             pgstat: Mutex::new(Default::default()),
             pgstat_pruned_at: AtomicU64::new(0),
-            sys_rows: Mutex::new(Default::default()),
+            sys_rows: Default::default(),
             detach_marks: Mutex::new(HashMap::new()),
             spgist_roots: Mutex::new(HashMap::new()),
             detach_views: Mutex::new(Vec::new()),
@@ -751,6 +756,8 @@ impl Database {
             locks_held: room.held,
             table_used: false,
             lock_journal: room.journal,
+            shared_holds: Vec::new(),
+            needs_roles: Vec::new(),
             fast_slot: std::sync::OnceLock::new(),
             row_locks: room.rows,
             unique_keys_taken: 0,
@@ -797,6 +804,7 @@ impl Database {
             entry_deletes_bytes: 0,
             entry_deletes_direct: None,
             entry_deletes_plain: false,
+            patched: None,
             rewrite: None,
             rdels: Vec::new(),
             gen_fresh: true,
@@ -1365,6 +1373,11 @@ pub struct TxnState {
     table_used: bool,
     /// The order they were taken in (released by ROLLBACK TO in reverse).
     lock_journal: Vec<HeldLock>,
+    /// Those on shared objects that the other databases' lock managers hold for it.
+    pub shared_holds: Vec<sharedlocks::SharedHold>,
+    /// Of a prepared transaction found at a start: the roles that what it made refers to. (One prepared by
+    /// a build without locks on them may find one gone.)
+    pub needs_roles: Vec<u32>,
     /// Its backend's fast-path slot for weak relation locks (`locks::FastSlot`), once looked up.
     fast_slot: std::sync::OnceLock<Option<Arc<locks::FastSlot>>>,
     /// Rows locked (or written) here, with the depth that locked them.
@@ -1469,6 +1482,9 @@ pub struct TxnState {
     entry_deletes_direct: Option<bool>,
     /// The statement's runs of them get no filters (`plain_entry_deletes`).
     entry_deletes_plain: bool,
+    /// A concurrent index build's changes of entries (`patch_entry`), and its commit leaves
+    /// those out whose entry another commit wrote after this snapshot.
+    patched: Option<(u64, std::collections::HashSet<Vec<u8>>)>,
     /// A table's rows as a bulk DELETE's scan wrote them again (`storage::rewrite`): given to
     /// the store with the commit, when the transaction's writes in the table are then that
     /// statement's deletions alone (`rewrite_runs`); dropped with it otherwise.
@@ -2461,6 +2477,20 @@ impl TxnState {
         self.record(key, value, false);
         self.wrote = true;
         self.cur_xid();
+    }
+
+    /// Entry `key` of an index being built concurrently gets value `value` (None: goes), as
+    /// the table's rows are at this transaction's snapshot (`Ddl::validate_index`). The
+    /// table's writers maintain the index meanwhile and don't wait for this. So the commit
+    /// leaves the change out where one of them has written the entry since: what that did is
+    /// newer. One that commits later writes over it.
+    pub fn patch_entry(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        let at = self.snapshot_ts;
+        let p = self.patched.get_or_insert_with(|| (at, Default::default()));
+        debug_assert_eq!(p.0, at, "all of a commit's changes as of one snapshot");
+        p.1.insert(key.clone());
+        // (Not spilled, however much it is: the commit has to look at each.)
+        self.buffer(key, value.map(Bytes::from));
     }
 
     /// The journal position the next write takes.
@@ -4563,6 +4593,11 @@ impl TxnState {
         self.locks_held.contains_key(&HeldKey(key, mode))
     }
 
+    /// How many subtransactions it is in.
+    fn depth(&self) -> usize {
+        self.savepoints.len()
+    }
+
     /// The backend this transaction's locks belong to.
     pub fn lock_proc(&self) -> u64 {
         locks::proc_of(self.id, self.lock_peer)
@@ -5163,6 +5198,11 @@ impl TxnState {
         self.db.store.changed_after(key, self.snapshot_ts)
     }
 
+    /// Whether its own DDL changed the catalog it sees.
+    pub fn has_own_catalog(&self) -> bool {
+        self.catalog.is_some()
+    }
+
     /// The open savepoints (subtransactions).
     pub fn savepoint_depth(&self) -> usize {
         self.savepoints.len()
@@ -5360,6 +5400,7 @@ impl TxnState {
         for d in self.locks_held.values_mut() {
             *d = (*d).min(i);
         }
+        self.shared_holds.iter_mut().for_each(|h| h.depth = h.depth.min(i));
         for (_, d) in &mut self.row_locks {
             *d = (*d).min(i);
         }
@@ -5608,6 +5649,7 @@ impl TxnState {
         if repl.is_some() {
             writes.push((placeholder.clone(), None));
         }
+        let patched = self.patched.take();
         let est_undo = &self.est_undo;
         let told = std::cell::Cell::new(false);
         let publish = self.publish;
@@ -5641,6 +5683,15 @@ impl TxnState {
             if !publish && let Some(c) = catalog.borrow().as_deref() {
                 db.last_local.fetch_max(c.version, Ordering::AcqRel);
             }
+            if let Some((since, entries)) = &patched {
+                let mut newer = std::collections::HashSet::new();
+                for k in entries {
+                    if store.changed_after(k, *since)? {
+                        newer.insert(k);
+                    }
+                }
+                writes.retain(|w| !newer.contains(&w.0));
+            }
             if strict {
                 for k in &keys {
                     if db.overtaken(store, k, since(k))? {
@@ -5662,7 +5713,7 @@ impl TxnState {
             // (Under the commit lock, before the writes are visible: `watch`. Range
             // deletions and linked runs change rows the writes don't list.)
             told.set(true);
-            db.watch.committing(writes);
+            db.watch.committing(writes, store.assigned_ts() + 1);
             for (k, _) in writes.iter().filter(|w| crate::storage::rdel::is_marker(&w.0)) {
                 db.watch.committing_table(TxnState::marker_table(k));
             }
@@ -5862,6 +5913,7 @@ impl TxnState {
     /// journal held `journal_len`): heavyweight ones, then their row locks and transaction
     /// locks.
     fn release_locks_above(&mut self, i: usize, journal_len: usize) {
+        self.shared_holds.retain(|h| h.depth <= i);
         while self.lock_journal.len() > journal_len {
             let k = self.lock_journal.pop().unwrap();
             self.locks_held.remove(&k);
@@ -5904,8 +5956,19 @@ impl TxnState {
     }
 
     /// An error aborted the running (sub)transaction (AbortTransaction /
-    /// AbortSubTransaction): its locks go now, not when the block is rolled back.
+    /// AbortSubTransaction): it has aborted for everyone, and its locks go, now, not when the block is
+    /// rolled back. (The ids first, as ProcArrayEndTransaction comes before the locks' release: whoever
+    /// gets a row's lock next must not take what this one wrote for the row's newest version.)
     pub fn release_aborted_locks(&mut self) {
+        let xids = self.db.xids();
+        let ids = match self.savepoints.last() {
+            Some(sp) => (&sp.committed, sp.xid),
+            None => (&self.sub_committed, self.xid),
+        };
+        // (They stay here for the rollback, which ends them again: no difference.)
+        for &x in ids.0.iter().chain([&ids.1]).filter(|&&x| x != 0) {
+            xids.finish(x, false);
+        }
         self.rollback_rewrites(self.savepoints.len(), self.savepoints.last().map_or(0, |sp| sp.est_undo_len));
         match self.savepoints.len().checked_sub(1) {
             Some(i) => {
@@ -5944,6 +6007,7 @@ impl TxnState {
         let mut keys: smallvec::SmallVec<[LockKey; 8]> = self.locks_held.drain().map(|((k, _), _)| k).collect();
         keys.extend(self.xact_locks.drain(..).map(|x| LockKey::from_slice(&locks::xact_key_bytes(x))));
         self.lock_journal.clear();
+        self.shared_holds.clear();
         self.db.locks.release_with_rows(self.id, keys, self.row_locks.drain(..).map(|(k, _)| k));
     }
 

@@ -69,6 +69,35 @@ struct Manifest {
 
 const FORMAT: u32 = 1;
 
+impl Dropped {
+    /// The table holds nothing that this doesn't hide.
+    fn has_all_of(&self, t: &Table) -> bool {
+        t.meta.versions.1 < self.version && t.meta.first >= self.from && t.meta.last < self.to
+    }
+}
+
+impl Tree {
+    /// About how many bytes the database is: its tables and large values as they are stored, and the rows that
+    /// aren't yet. Not what a drop has taken already, though it may lie there a moment longer.
+    pub fn size(&self) -> u64 {
+        let written = self.levels.tables().chain(self.frozen.iter().flat_map(|f| f.tables.iter().flat_map(|r| r.iter())));
+        let ours: Vec<&Arc<Table>> = written.filter(|t| !self.drops.iter().any(|d| d.has_all_of(t))).collect();
+        let tables: u64 = ours.iter().map(|t| t.meta.size).sum();
+        let large: u64 = large_sizes(ours.iter().copied()).values().sum();
+        let rows = |m: &Mem| m.row_bytes().saturating_sub(self.drops.iter().map(|d| m.row_bytes_of(&d.from, &d.to, d.version)).sum());
+        tables + large + (rows(&self.mem) + self.frozen.iter().map(|f| rows(&f.mem)).sum::<usize>()) as u64
+    }
+
+    /// `l` are the tables from now on, without what nobody sees.
+    pub fn tidied(&mut self, mut l: Levels, oldest: u64) {
+        l.tidy(oldest, &self.claimed);
+        l.change += 1;
+        let later = self.drops.iter().filter(|d| d.version > l.covered);
+        self.drops = Arc::new(l.drops.iter().chain(later).cloned().collect());
+        self.levels = Arc::new(l);
+    }
+}
+
 impl Levels {
     pub fn runs(&self) -> impl Iterator<Item = &Run> {
         self.level0.iter().chain(&self.deep)
@@ -154,7 +183,7 @@ impl Levels {
             return;
         }
         for run in self.level0.iter_mut().chain(&mut self.deep) {
-            let gone = |t: &Arc<Table>| due.iter().any(|d| t.meta.versions.1 < d.version && t.meta.first >= d.from && t.meta.last < d.to);
+            let gone = |t: &Arc<Table>| due.iter().any(|d| d.has_all_of(t));
             if run.iter().any(gone) {
                 *run = Arc::new(run.iter().filter(|t| !gone(t)).cloned().collect());
             }
@@ -163,6 +192,11 @@ impl Levels {
         let mut drops = std::mem::take(&mut self.drops);
         drops.retain(|d| d.version > oldest || self.tables().chain(claimed.values()).any(|t| t.is_cut_by(&d.from, &d.to, d.version)));
         self.drops = drops;
+    }
+
+    /// Whether there is a table that [`Levels::tidy`] would forget.
+    pub fn has_gone(&self, oldest: u64) -> bool {
+        self.drops.iter().any(|d| d.version <= oldest && self.tables().any(|t| d.has_all_of(t)))
     }
 
     fn pick(&self, oldest: u64, table_bytes: usize) -> Option<Job> {
@@ -216,8 +250,13 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn tables(&self) -> impl Iterator<Item = &Arc<Table>> {
+    pub fn tables(&self) -> impl Iterator<Item = &Arc<Table>> + Clone {
         self.above.iter().flat_map(|r| r.iter()).chain(&self.under)
+    }
+
+    /// How many are read side by side.
+    pub fn runs(&self) -> usize {
+        self.above.len() + usize::from(!self.under.is_empty())
     }
 
     /// Nothing to merge with: the table only moves.
@@ -384,6 +423,8 @@ pub struct Out<'a> {
     pub options: &'a crate::StoreOptions,
     /// Objects of large values that are mostly unused: what is used of them moves.
     pub sparse: HashSet<String>,
+    /// About how much is written.
+    pub bytes: usize,
     /// The sizes of the objects of large values the input uses.
     pub sizes: BTreeMap<String, u64>,
     /// A transaction's own changes: only the newest of each key, which doesn't say its version, and
@@ -401,7 +442,7 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
     let mut merge = Merge::new(heads, false);
     let (mut key, mut versions) = (Vec::new(), Vec::new());
     let mut tables = Vec::new();
-    let mut table = TableWriter::new(out.options.block_bytes);
+    let mut table = TableWriter::new(out.options.block_bytes, out.bytes.min(out.options.table_bytes));
     let mut large = LargeWriter { out, object: None, bytes: Vec::new() };
     // Every drop that is so old that nobody sees behind it has been carried out in what is written.
     let carried_out = keep.map_or(0, |k| k.drops.iter().map(|d| d.version).filter(|v| *v <= k.oldest()).max().unwrap_or(0));
@@ -419,7 +460,7 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
         }
         if table.size() >= out.options.table_bytes {
             large.flush().await?;
-            tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes)), carried_out, out).await?);
+            tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes, out.bytes.min(out.options.table_bytes))), carried_out, out).await?);
         }
         for (version, value) in versions.drain(..) {
             let version = if out.own.is_some() { 0 } else { version };
@@ -455,7 +496,8 @@ async fn store(table: TableWriter, dropped: u64, out: &Out<'_>) -> Result<Arc<Ta
         meta.index = Bytes::new();
     }
     if bytes.len() <= inline {
-        meta.inline = bytes;
+        // (It stays, and what it was written in is larger.)
+        meta.inline = Bytes::copy_from_slice(&bytes);
     } else {
         meta.object = out.tenant.new_key("table");
         out.cache.objects().put(&meta.object, bytes).await?;

@@ -139,6 +139,27 @@ async fn locks_end_with_their_connection_and_stay_in_their_database() {
     until("all is unloaded", || node.loaded() == 0).await;
 }
 
+/// Who is killed or has left waits for nothing any more: not for the next of a statement's waits either.
+#[tokio::test]
+async fn a_connection_that_is_over_ends_all_of_its_statement() {
+    let (node, _log, addr) = node().await;
+    let mut a = Client::connect(addr, "app.my-1").await;
+    for leaves in [true, false] {
+        let mut c = Client::connect(addr, "reader.my-1").await;
+        c.command(b"\x03SELECT SLEEP(100), SLEEP(100), SLEEP(100)").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(a.query("SELECT COUNT(*) FROM performance_schema.processlist WHERE STATE = 'User sleep'").await.unwrap(), ["1"]);
+        if leaves {
+            drop(c);
+        } else {
+            // From outside, as it is for one that wakes: the engine isn't told whom it is about.
+            node.disconnect("my-1", Some("reader"));
+            assert_eq!(c.recv().await, None);
+        }
+        until("it is over", || node.connections("my-1") == 1).await;
+    }
+}
+
 /// KILL ends a connection at any moment: as it falls asleep, as it wakes, while it sends to a client
 /// that doesn't read.
 #[tokio::test]
@@ -249,11 +270,57 @@ async fn users_made_in_sql_log_in_as_their_account() {
     a.query("ALTER USER 'first.last' IDENTIFIED BY 'A-new-0ne-for-everybody'").await.unwrap();
     assert_eq!(one.query("SELECT COUNT(*) FROM d.t").await.unwrap_err().0, 1045);
     assert_eq!(as_user("first.last").await.err().unwrap().0, 1045);
-    // The same name again is another account.
     a.query(&format!("ALTER USER 'first.last' IDENTIFIED BY '{made}'")).await.unwrap();
-    let mut one = as_user("first.last").await.unwrap();
+    drop(one);
+    until("only `app` is there", || node.connections("my-1") == 1).await;
+    // Who changes their own password stays, and wakes with the new one; their other connection doesn't.
+    let (mut one, mut two) = (as_user("first.last").await.unwrap(), as_user("first.last").await.unwrap());
+    until("all sleep", || node.loaded() == 0).await;
+    one.query("ALTER USER USER() IDENTIFIED BY 'My-0wn-new-password'").await.unwrap();
+    until("all sleep", || node.loaded() == 0).await;
+    assert_eq!(one.query("SELECT CURRENT_USER()").await.unwrap(), ["first.last@%"]);
+    assert_eq!(two.query("SELECT 1 + 1").await.unwrap_err().0, 1045);
+    one.query(&format!("SET PASSWORD = '{made}'")).await.unwrap();
+    // An account's connections are closed by its name and its id. (`app` was made at 1.)
+    node.disconnect_account("my-1", "app", 2);
+    a.query("SELECT 1 + 1").await.unwrap();
+    let mut third = Client::connect(addr, "app.my-1").await;
+    node.disconnect_account("my-1", "app", 1);
+    assert_eq!((third.recv().await, a.recv().await), (None, None));
+    let mut a = Client::connect(addr, "app.my-1").await;
+
+    // The same name again is another account.
     until("all sleep", || node.loaded() == 0).await;
     a.query("DROP USER 'first.last'").await.unwrap();
     a.query(&format!("CREATE USER 'first.last' IDENTIFIED BY '{made}'")).await.unwrap();
     assert_eq!(one.query("SELECT CURRENT_USER()").await.unwrap_err().0, 1045);
+
+    // An IPv4 client on a socket for both is written as one.
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let its = node.clone();
+    tokio::spawn(async move {
+        if let Some((io, resume)) = its.accept(Box::new(server), "[::ffff:10.1.2.3]:1000".parse().unwrap(), None).await {
+            its.serve(io, resume).await;
+        }
+    });
+    let mut c = Client::with(client, CAPS, "app.my-1", None).await.unwrap();
+    assert_eq!(c.query("SELECT USER()").await.unwrap(), ["app@10.1.2.3"]);
+}
+
+/// How many warnings an answer says there are: a driver asks for them until there are none.
+#[tokio::test]
+async fn what_shows_the_warnings_has_none_itself() {
+    let (_node, _log, addr) = node().await;
+    let mut c = Client::connect(addr, "app.my-1").await;
+    let mut count = async |sql: &str| {
+        c.command(&[b"\x03", sql.as_bytes()].concat()).await;
+        let end = c.result().await.pop().unwrap();
+        // An OK in an EOF's place: nothing affected, no id, the status, the count. Or an EOF: the count, the status.
+        assert_eq!(end[0], 0xfe);
+        if end.len() == 5 { end[1] } else { end[5] }
+    };
+    assert_eq!(count("SELECT 1 / 0").await, 1);
+    for sql in ["SHOW WARNINGS", "SHOW ERRORS", "SHOW COUNT(*) WARNINGS", "SHOW WARNINGS"] {
+        assert_eq!(count(sql).await, 0, "{sql}");
+    }
 }

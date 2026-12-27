@@ -153,6 +153,28 @@ message is never lost, and throughput rises with load instead of falling.
   publishes again. It can never lose a confirmed message.
 - **Acks** are written without waiting for an fsync. A lost ack means a redelivery, and the
   next durable write persists it.
+- **What a queue passes on by itself** (a message that ran out, fell due in a delayed exchange or
+  is over the queue's length) waits while its vhost is put together, and from the moment it stops
+  (`gate.rs`): the queue it leads to may not be there. It stays in the log until every queue and
+  binding is.
+- A dead-lettered message leaves its queue once every queue it goes to has it (`queue/letters.rs`),
+  and a message in an `x-delayed-message` exchange leaves that once it's due and stored. A write that
+  failed is tried again after a second, then less and less often, at least once a minute. After a
+  crash in between the message is in the first queue again, so it can arrive twice, or be handed out
+  there once more. Up to 1,024 per queue (or 64 MB) are on their way; the others wait in the log, and
+  the queue goes on meanwhile. Its vhost doesn't sleep with one on its way, but one that has been tried
+  in vain for about two minutes waits there until the vhost is next used. From then on the queue's
+  own length and size limits hold for its letters too: a `reject-publish` queue takes no more
+  messages once they fill it, any other gives up the oldest letters, logged and counted. Without a
+  limit they add to what's stored, like messages nobody reads.
+- A message that couldn't be stored isn't kept once its sender has been told so: it's sent again.
+  A duplicate (`x-message-deduplication`, on a queue or an exchange) is confirmed when the first one
+  is stored, and one that couldn't be stored makes nothing a duplicate.
+- A dead letter that leads nowhere or that a full queue refuses is dropped, as in RabbitMQ: it's
+  logged and counted. With `x-dead-letter-strategy: at-least-once` (a quorum queue with
+  `x-overflow: reject-publish`) it stays and is tried again. It counts towards the queue's length, and
+  the queue doesn't expire before it has left. With another queue type or overflow the strategy is
+  at-most-once, as in RabbitMQ.
 
 - classic and quorum queues share one engine; quorum adds delivery limits (default 20, like
   RabbitMQ 4), persists every message and tracks `x-delivery-count`.

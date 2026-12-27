@@ -139,9 +139,11 @@ async fn an_open_that_hung_while_the_log_went_does_not_miss_frames() {
     let hung = tokio::spawn(async move { two.open("kv/a").await.map(|o| (o, two)) });
     tokio::time::sleep(Duration::from_millis(50)).await;
     three.open("kv/a").await.unwrap().tenant.close().await.unwrap();
+    // A fence is gone after thirty of its quarantines.
+    let gc = Log::start("gc", b.objects(), LogConfig { quarantine: Duration::from_millis(20), ..quick() }).await.unwrap();
     for _ in 0..6 {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        three.collect_garbage().await.unwrap();
+        gc.collect_garbage().await.unwrap();
     }
     assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
     slow.hold(None);
@@ -172,4 +174,31 @@ async fn an_object_that_was_put_back_stays() {
     log.objects().put(&key, bytes("x")).await.unwrap();
     let pass = log.collect_garbage().await;
     assert!(log.objects().exists(&key).await.unwrap(), "put back, named by a manifest, and deleted again; the pass said {pass:?}");
+}
+
+/// The create of a branch gets no answer for long and is given up, and the branch deleted. Then the create
+/// arrives. It makes no database that nobody knows of, and what stood in its way goes too.
+#[tokio::test(start_paused = true)]
+async fn a_branch_whose_create_lands_after_it_was_given_up_is_not_left_behind() {
+    let b = Bucket::new(1, Faults::default());
+    let slow = b.another();
+    let cfg = || LogConfig { quarantine: Duration::ZERO, ..quick() };
+    let log = Log::start("n", slow.late(), cfg()).await.unwrap();
+    let other = Log::start("m", b.objects(), cfg()).await.unwrap();
+    log.create("kv/a", state(0, &[]), LONG).await.unwrap();
+    slow.hold(Some("kv/b/manifest"));
+    assert!(matches!(log.branch("kv/a", "kv/b", At::Now, LONG).await, Err(Error::Storage(_))));
+    other.delete("kv/b").await.unwrap();
+    slow.hold(None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(matches!(other.open("kv/b").await, Err(Error::NotFound(_))), "a database nobody knows of");
+    other.delete("kv/b").await.unwrap();
+    // Nor does the parent wait for a branch that never was.
+    other.delete("kv/a").await.unwrap();
+    for _ in 0..6 {
+        other.collect_garbage().await.unwrap();
+        // The next millisecond, by the wall clock.
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(b.objects().list("dblog/t/").await.unwrap(), []);
 }

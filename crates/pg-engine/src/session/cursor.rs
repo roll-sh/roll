@@ -177,8 +177,9 @@ impl Lazy {
         plan: Arc<Plan>,
         outer: Rc<Row>,
         coerce: Option<Vec<Expr>>,
-        kept: crate::exec::Kept,
+        mut kept: crate::exec::Kept,
     ) -> Lazy {
+        kept.closed_asked = ctx.closed_asked.borrow().clone();
         Lazy {
             plan,
             node: None,
@@ -201,6 +202,12 @@ impl Lazy {
     pub fn in_routine(mut self, ctx: &ExecCtx) -> Result<Lazy> {
         self.snap = ctx.routine_command(|| Ok(ctx.cursor_snapshot()))?;
         Ok(self)
+    }
+
+    /// Its rights were asked for in another context.
+    pub fn allowed(mut self, perms: &crate::sql::binder::perms::Perms) -> Lazy {
+        self.kept.closed_asked.extend(perms.closed());
+        self
     }
 
     /// With parameters ($n) for the query.

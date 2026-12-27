@@ -1,6 +1,8 @@
 # REINDEX CONCURRENTLY in its transactions (ReindexRelationConcurrently's phases):
 # - a row a writer commits while a copy's build reads the table, after its snapshot, is in the
 #   index once the copy has taken its place (validate_index adds its entry);
+# - the entries of rows changed or deleted meanwhile go: an index scan finds none of their old
+#   values, whoever wrote them: before the index was maintained, or as it was being validated;
 # - a transaction holding a snapshot older than the build's commit makes the statement wait
 #   before the swap (WaitForOlderSnapshots);
 # - a transaction that used the table before the swap makes the statement wait before the old
@@ -50,6 +52,7 @@ step s1check    { SELECT c.relname, i.indisvalid, i.indisready FROM pg_index i J
 step s1checkmv  { SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT c.relname, i.indisvalid, i.indisready, (SELECT id FROM rc_mv WHERE v = 7) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'rc_mv'::regclass; }
 step s1findw    { SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT id FROM rc_t WHERE rc_wait(v) = 1000; }
 step s1findp    { SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT id FROM rc_t WHERE v = 1000; }
+step s1all       { SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off; SELECT id, v FROM rc_t WHERE rc_wait(v) < 14 ORDER BY rc_wait(v); SELECT id, v FROM rc_t WHERE rc_wait(v) > 98 ORDER BY rc_wait(v); }
 
 session s2
 step s2lock     { SELECT pg_advisory_lock(4243); }
@@ -60,6 +63,10 @@ step s2ins      { INSERT INTO rc_t VALUES (2000, 2000); }
 step s2commit   { COMMIT; }
 step s2flag     { INSERT INTO rc_flag VALUES (1); }
 step s2dup      { INSERT INTO rc_t VALUES (5, 5); }
+step s2change   { UPDATE rc_t SET v = v + 5000 WHERE id BETWEEN 5 AND 8; UPDATE rc_t SET id = id WHERE id = 3; DELETE FROM rc_t WHERE id = 9; }
+step s2row      { UPDATE rc_t SET v = v + 700 WHERE id = 12; }
+step s2row2     { UPDATE rc_t SET v = v + 7 WHERE id = 12; }
+step s2again    { UPDATE rc_t SET v = v + 1 WHERE id IN (5, 12); UPDATE rc_t SET v = 6 WHERE id = 6; DELETE FROM rc_t WHERE id IN (7, 11); }
 
 session s3
 step s3rr       { BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM rc_t; }
@@ -67,7 +74,11 @@ step s3begin    { BEGIN; SELECT count(*) FROM rc_t WHERE id = 5; }
 step s3commit   { COMMIT; }
 
 session s4
+step s4begin    { BEGIN; }
+step s4row      { UPDATE rc_t SET v = v + 70 WHERE id = 12; }
+step s4write    { UPDATE rc_t SET v = v + 6000 WHERE id BETWEEN 10 AND 12; DELETE FROM rc_t WHERE id = 13; INSERT INTO rc_t VALUES (3000, 3000); }
 step s4vacuum   { VACUUM rc_t; }
+step s4commit   { COMMIT; }
 step s4check    { SELECT c.relname, i.indisvalid, i.indisready FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'rc_t'::regclass ORDER BY 1; }
 
 # The build waits on the advisory lock after its snapshot; the row inserted then is added by
@@ -90,3 +101,12 @@ permutation s1rt s1check s2dup
 permutation s3rr s2lock s1rw s4vacuum s2unlock s3commit s1check
 # A materialized view's index, with an older snapshot held.
 permutation s3rr s1rmv s3commit s1checkmv
+# Rows changed and deleted while the build reads the table: their old values are no longer found.
+permutation s2lock s1rw s2change s2unlock s1check s1all
+# The same by a transaction that ends only when the index is maintained already.
+permutation s2lock s1rw s4begin s4write s2unlock s4commit s1check s1all
+# And by one that maintains the index, while the validation has read the rows but not committed.
+permutation s2lock s1rw s2change s4begin s4write s2unlock s2lock s4commit s2again s2unlock s1check s1all
+# An UPDATE that began before the index was maintained waits for a row of one that then maintains
+# it, and goes on after it: what that one put in the index goes too.
+permutation s2lock s1rw(s4row) s2begin s2row s4row s2unlock s2row2 s2commit s1check s1all

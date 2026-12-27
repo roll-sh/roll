@@ -33,6 +33,8 @@ both databases share is [docs/databases/README.md](../databases/README.md).
 | `deleted` | 409 | the database is deleted: undelete it first |
 | `not_deleted` | 409 | undeleting a database that isn't deleted |
 | `not_empty` | 409 | importing a SQLite file into a database that has tables |
+| `limit_reached` | 409 | the account has as many databases, or stores as much, as its plan gives ([what an account may have](../databases/README.md#what-an-account-may-have)); `error` says which. Once it stores that much, a write is refused as `sql`, `SQLITE_FULL` |
+| `spend_cap_reached` | 402 | making a database or a branch once the account reached its spend cap (never while there are no prices) |
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
 | `busy` | 503 | the database is moving to another node or too many requests wait for it, and nothing was done: `Retry-After` |
@@ -86,11 +88,10 @@ interface Info {
     max_answer_bytes: number;        // one query's answer, and one row; less on a small node
     max_statement_ms: number;
   };
-  pricing: Pricing;
+  pricing: Pricing | null;           // null: there are no prices yet, and nothing is charged
 }
 
 interface Pricing {
-  proposed: true;                    // not decided yet: show it as an estimate
   usd_per_gb_month: number;          // stored, history included
   usd_per_million_rows_read: number;
   usd_per_million_rows_written: number;
@@ -149,7 +150,9 @@ interface Usage {
   wakes: number;                     // times it was opened from object storage
   storage_bytes: number;             // now: data and kept history. Not what it shares with its parent, until that is gone for good
   by_day: { day: string /* "2026-12-26", UTC */; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[]; // days without use are left out
-  cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
+  cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices
+  // What the account that pays for it has of roll sqlite, and may have. null: nothing limits it. Its data as it is now, without history.
+  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number } | null;
 }
 
 // One statement, or several as one transaction (all of them, or none).
@@ -253,6 +256,6 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | --- | --- |
 | `read` | the lists, one database, its branches, token list, usage and schema; `query` with `read_only: true`; `dump` |
 | `write` | create, branch, change, undelete, `import`; any other `query` |
-| `delete` | delete, restore; a `query` that says `DROP`; `import` of SQL text (with `write`) |
+| `delete` | delete, restore; a `query` that says `DROP` (with `write`); `import` of SQL text (with `write`) |
 | `reveal` | make a token (one with full access needs `write` too). Creating a database or a branch answers its first token only to a caller who may `reveal` too: for another, `auth.token` is `"[redacted]"` |
 | `admin` | revoke a token; `protected` |

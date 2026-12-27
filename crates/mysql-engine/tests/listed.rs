@@ -6,6 +6,7 @@
 #[path = "compat/ours.rs"]
 mod ours;
 #[path = "compat/target.rs"]
+#[allow(dead_code)]
 mod target;
 
 use futures::StreamExt;
@@ -70,7 +71,7 @@ fn cases() -> Vec<(&'static str, Vec<String>)> {
         ("a wrong number of values in all", around(&[FLAGS], insert("INSERT INTO f", |n| format!("({n},1)")), &[WHAT])),
         ("a table and a column that aren't there", vec![FLAGS.into(), insert("INSERT INTO nothing", plain), insert("INSERT INTO f (id, a, z)", plain), WHAT.into()]),
         ("a syntax error in the last row", around(&[FLAGS], insert("INSERT INTO f", but(ROWS, "(1,2,)")), &[WHAT])),
-        ("a duplicate late", around(&[FLAGS], insert("INSERT INTO f", but(1_600, "(1600,1,1500)")), &[WHAT])),
+        ("a duplicate late", around(&[FLAGS], insert("INSERT INTO f", but(1_600, "(1600,1,1500)")), &[WHAT, "INSERT INTO f (a) VALUES (1)", "SELECT LAST_INSERT_ID()"])),
         ("IGNORE", around(
             &[FLAGS, "INSERT INTO f VALUES (30, 1, 30), (1600, 1, 1600)", "SET max_error_count = 3"],
             insert("INSERT IGNORE INTO f", |n| match n { 1_900 => "(1900,300,1900)".into(), _ => plain(n) }),
@@ -136,7 +137,7 @@ async fn answers(url: &str) -> String {
         let mut c = target::connect(url, &database).await.unwrap();
         let mut out = format!("== {what}\n");
         for sql in statements {
-            let reply = c.run(&sql, &[], true).await;
+            let reply = c.run(&sql, &[], true, false).await;
             let _ = writeln!(out, "> {}{}\n{}", sql.chars().take(110).collect::<String>(), if sql.len() > 110 { " …" } else { "" }, reply.text.trim_end());
         }
         c.leave().await;

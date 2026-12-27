@@ -33,7 +33,7 @@ pub struct Databases {
     pub mysql_listener: Option<TcpListener>,
 }
 
-/// What the two products may hold of this node's memory, whatever clients ask: about a third of it
+/// What the two products may hold of this node's memory, whatever clients ask: up to two fifths of it
 /// for both together, beside what else rolld runs (docs/databases/README.md, "What a node gives away").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Room {
@@ -43,6 +43,8 @@ struct Room {
     workers: sqlite_worker::Share,
     /// Each of roll sqlite's pages, roll mysql's blocks, and its commits that aren't in tables yet.
     cache: usize,
+    /// What roll mysql writes tables in: flushes, merges, large transactions.
+    work: usize,
     /// What roll mysql's connections, sessions and statements hold; past its part a statement goes to disk.
     mysql: budget::Share,
     /// Its sessions that sleep.
@@ -62,6 +64,7 @@ impl Room {
             clients: sqlite_worker::Share { node: node << 20, owner: (node / 2).max(database) << 20, database: database << 20 },
             workers: sqlite_worker::Share { node: workers, owner: (workers / 4).max(4), database: 4 },
             cache: (mb / 48).clamp(32, 256) << 20,
+            work: (mb / 32).clamp(128, 1024) << 20,
             mysql: budget::Share { node: mysql << 20, owner: (mysql / 4).max(mysql_database) << 20, database: mysql_database << 20 },
             mysql_asleep: budget::Share { node: asleep << 20, owner: (asleep / 8).max(8) << 20, database: (asleep / 16).max(8) << 20 },
         }
@@ -99,6 +102,32 @@ fn catalog(args: &Args, home: &Path, clustered: bool, product: tenant_control::P
         code_sql::Db::open_sqlite(&home.join(format!("{}.db", product.name)), code_sql::SqliteOptions::default())?
     };
     Ok(Catalog::open(db, product)?)
+}
+
+/// The account a project's databases are on the bill of. The operator's are on nobody's.
+fn account_of(ws: &Workspace, project: &str) -> Result<Option<String>, String> {
+    use roll_workspace::orgs::Namespace;
+    Ok(match ws.namespace(project).map_err(|e| e.to_string())? {
+        Namespace::Operator => None,
+        Namespace::Person(a) | Namespace::Org(a) => Some(a),
+    })
+}
+
+fn usage(i: tenant_control::Item) -> roll_billing::Usage {
+    roll_billing::Usage {
+        key: i.key,
+        account: i.account,
+        product: i.product.into(),
+        // (All of its databases together.)
+        resource: i.product.into(),
+        description: i.description,
+        quantity: i.quantity,
+        unit: i.unit.into(),
+        amount_nanos: (i.usd * roll_billing::money::NANOS_PER_USD as f64).round() as i64,
+        asleep_gb_ms: 0,
+        at_ms: i.at_ms,
+        floor: None,
+    }
 }
 
 impl Databases {
@@ -151,7 +180,7 @@ impl Databases {
                 statement_disk: disk / 4,
                 ..mysql_engine::WorkOptions::new(&scratch)
             })?;
-            let options = kv_store::StoreOptions { spill_bytes: disk / 4, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
+            let options = kv_store::StoreOptions { spill_bytes: disk / 4, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache / 2, work_bytes: room.work, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
             let store = kv_store::Store::new(log.clone(), options)?;
             let address = match domain("mysql") {
                 Some(d) => mysql_control::Address::Domain(d),
@@ -166,6 +195,8 @@ impl Databases {
             let mysql = Mysql::new(catalog, usage, log.clone(), engine.clone(), region, address)?;
             let control = Arc::downgrade(&mysql.control);
             engine.paid_by(move |id| control.upgrade().map_or_else(|| tenant_control::Payer { account: id.into(), percent: 100 }, |c| c.payer(id)));
+            let control = Arc::downgrade(&mysql.control);
+            engine.grows_if(move |account| control.upgrade().is_none_or(|c| c.may_grow(account)));
             Some(mysql)
         } else {
             None
@@ -209,17 +240,75 @@ impl Databases {
     /// The account that pays for a database is its project's: a person, or an org. Its plan says how much
     /// of a node it may take. Without billing every account has the whole of one account's share.
     pub fn paid_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
-        use roll_workspace::orgs::Namespace;
         for (kind, control) in self.controls() {
-            let (ws, billing) = (workspace.clone(), billing.clone());
+            let (ws, plans) = (workspace.clone(), billing.clone());
             control.paid_by(Box::new(move |id| {
                 let Some(project) = ws.home_of(kind, id).map_err(|e| e.to_string())? else { return Ok(None) };
-                let account = match ws.namespace(&project).map_err(|e| e.to_string())? {
-                    Namespace::Operator => return Ok(None),
-                    Namespace::Person(a) | Namespace::Org(a) => a,
-                };
-                let plan = billing.as_ref().map(|b| b.terms_of(&account).map(|t| t.plan.id)).transpose().map_err(|e| e.to_string())?;
+                let Some(account) = account_of(&ws, &project)? else { return Ok(None) };
+                let plan = plans.as_ref().map(|b| b.terms_of(&account).map(|t| t.plan.id)).transpose().map_err(|e| e.to_string())?;
                 Ok(Some(tenant_control::Payer { account, percent: percent_of(plan.as_deref()) }))
+            }));
+            let ws = workspace.clone();
+            control.payers(Box::new(move || {
+                let mut of = HashMap::new();
+                let mut all = HashMap::new();
+                for h in ws.homes(kind).map_err(|e| e.to_string())? {
+                    if !of.contains_key(&h.project) {
+                        of.insert(h.project.clone(), account_of(&ws, &h.project)?);
+                    }
+                    if let Some(account) = &of[&h.project] {
+                        all.insert(h.r#ref, account.clone());
+                    }
+                }
+                Ok(all)
+            }));
+            // One that goes to another project while it sleeps is on the new one's bill from that day.
+            let c = Arc::downgrade(&control);
+            workspace.on_homed(Box::new(move |k, id, _, _| {
+                if k == kind && let Some(c) = c.upgrade() && let Err(e) = c.find_payer(id) {
+                    tracing::warn!(id, error = e, "who pays for a database that moved is found within a day");
+                }
+            }));
+            if let (Some(prices), Some(billing)) = (tenant_control::PRICES, billing.clone()) {
+                control.charges(prices, Box::new(move |items| {
+                    let billing = billing.clone();
+                    Box::pin(async move { billing.record(&items.into_iter().map(usage).collect::<Vec<_>>()).await.map_err(|e| e.to_string()) })
+                }));
+            }
+        }
+    }
+
+    /// What an account may have is its plan's, of each product by itself. Without billing nothing is limited, nor are
+    /// roll's own accounts.
+    pub fn limited_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
+        use tenant_control::{Allowance, For, Limits, PRICES};
+        let Some(billing) = billing else { return };
+        for (kind, control) in self.controls() {
+            let (ws, billing) = (workspace.clone(), billing.clone());
+            let product = control.product();
+            control.allowances(Box::new(move |of| {
+                let project = match of {
+                    For::Project(p) => p.map(str::to_string),
+                    For::Database(id) => ws.home_of(kind, id).map_err(|e| e.to_string())?,
+                    For::Account(_) => None,
+                };
+                let account = match (of, project) {
+                    (For::Account(a), _) => a.to_string(),
+                    (_, None) => return Ok(None),
+                    (_, Some(p)) => match account_of(&ws, &p)? {
+                        None => return Ok(None),
+                        Some(a) => a,
+                    },
+                };
+                let plan = billing.terms_of(&account).map_err(|e| e.to_string())?.plan.id;
+                let limits = if billing.unlimited(&account).map_err(|e| e.to_string())? { None } else { Limits::of(product, &plan) };
+                // (What isn't charged for is under no cap.)
+                let capped = PRICES.is_some() && match billing.check_spend(&account) {
+                    Ok(()) => false,
+                    Err(roll_billing::Error::SpendCap(_)) => true,
+                    Err(e) => return Err(e.to_string()),
+                };
+                Ok(Some(Allowance { account, plan, limits, capped }))
             }));
         }
     }
@@ -239,7 +328,7 @@ impl Databases {
             access.on_leaked(roll_auth::credentials::SQLITE_TOKEN_PREFIX, move |secret, _| said("a roll sqlite token", s.tokens().revoke_leaked(secret)));
         }
         if let Some(m) = self.mysql.clone() {
-            access.on_leaked(roll_auth::credentials::MYSQL_PASSWORD_PREFIX, move |secret, _| said("a roll mysql user's password", m.users.revoke_leaked(secret)));
+            access.on_leaked(roll_auth::credentials::MYSQL_PASSWORD_PREFIX, move |secret, _| said("a roll mysql user's password", m.revoke_leaked(secret)));
         }
     }
 
@@ -262,10 +351,14 @@ impl Databases {
 
     /// What other nodes forward here (their databases are open on this one).
     pub fn internal(&self, router: axum::Router) -> axum::Router {
-        match &self.sqlite {
-            Some(s) if s.control.cluster().is_some() => router.merge(sqlite_control::data::internal_router(s.clone())),
-            _ => router,
+        let mut router = router;
+        if let Some(s) = self.sqlite.as_ref().filter(|s| s.control.cluster().is_some()) {
+            router = router.merge(sqlite_control::data::internal_router(s.clone()));
         }
+        if let Some(m) = self.mysql.as_ref().filter(|m| m.control.cluster().is_some()) {
+            router = router.merge(mysql_control::api::internal_router(m.clone()));
+        }
+        router
     }
 
     /// While rolld's API finishes its requests: a client whose socket just breaks can't know whether its last
@@ -287,10 +380,15 @@ impl Databases {
         }
     }
 
-    pub async fn shutdown(&self) -> anyhow::Result<()> {
-        // Connections end and databases are let go, which their counts are of.
-        if let Some(f) = &self.mysql_front {
-            f.shutdown().await;
+    /// Stores what is left to store, within `limit`. What databases acknowledged is stored already.
+    pub async fn shutdown(&self, limit: Duration) -> anyhow::Result<()> {
+        // Connections end and databases are let go, which their counts are of. A statement that still
+        // runs doesn't take the time those counts and the log need: letting go runs on beside them.
+        if let Some(f) = self.mysql_front.clone() {
+            let ends = tokio::spawn(async move { f.shutdown().await });
+            if tokio::time::timeout(limit.saturating_sub(LAST), ends).await.is_err() {
+                tracing::warn!("mysql: some connections still run at shutdown; they end with the process");
+            }
         }
         for (_, c) in self.controls() {
             c.shutdown().await;
@@ -308,6 +406,9 @@ fn percent_of(plan: Option<&str>) -> u8 {
         _ => 100,
     }
 }
+
+/// What [`Databases::shutdown`] keeps of its time for the counts and the log.
+const LAST: Duration = Duration::from_secs(4);
 
 /// How long a client may take to send a request's headers.
 const HEADERS: Duration = Duration::from_secs(30);
@@ -436,8 +537,8 @@ mod tests {
     fn what_a_node_gives_away_fits_it() {
         for mb in [3_800, 8_000, 16_000, 64_000] {
             let r = Room::of(mb);
-            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
-            assert!(all as u64 <= mb * 35 / 100, "{all} MB of {mb}");
+            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20) * 3 / 2 + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
+            assert!(all as u64 <= mb * 40 / 100, "{all} MB of {mb}");
             assert!(r.mysql.database >= 96 << 20 && r.mysql.owner >= r.mysql.database && r.mysql.node >= 2 * r.mysql.owner);
             assert!(mb < LEAST_MB || r.mysql.owner > r.mysql.database, "a plan's part is one of the owner's");
             assert_eq!(large_enough(Some(mb), false).is_ok(), mb > 7_500);

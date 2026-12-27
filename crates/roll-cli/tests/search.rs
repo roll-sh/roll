@@ -104,7 +104,7 @@ async fn clusters_and_requests() {
     // A failing API call exits non-zero with the API's reason.
     let out = e.roll_with(&["search", "clusters", "create", "app"], None).await;
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("a search cluster named app already exists"), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("That name isn't free"), "{out:?}");
     let out = e.roll_with(&["search", "clusters", "show", "nope"], None).await;
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("no search cluster nope"), "{out:?}");

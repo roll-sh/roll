@@ -4,6 +4,7 @@
 use crate::{DAY_MS, Day, Error, Product, RECOVER_DAYS, Result, Used};
 use code_sql::{Db, OptionalExtension, Row, now_ms, params};
 use serde::Serialize;
+use tenant_log::Kept;
 
 /// A database, as every node knows it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -103,7 +104,10 @@ impl Catalog {
     /// The catalog on `db`, its tables made if they aren't there.
     pub fn open(db: Db, product: Product) -> Result<Self> {
         db.ensure_schema(SCHEMA)?;
-        db.add_column("usage_days", "kept_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("usage_days", "kept_bytes", "BIGINT NOT NULL DEFAULT 0")?;
+        db.add_column("usage_days", "growing_bytes", "BIGINT NOT NULL DEFAULT 0")?;
+        db.add_column("usage_days", "account", "TEXT")?;
+        Self::add_accounts(&db)?;
         Ok(Self { db, product })
     }
 
@@ -114,14 +118,6 @@ impl Catalog {
 
     pub fn product(&self) -> Product {
         self.product
-    }
-
-    pub fn insert(&self, d: &Database) -> Result<()> {
-        self.db.execute(
-            &format!("INSERT INTO databases ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
-            params![d.id, d.name, d.region, d.tenant, d.parent_id, d.parent_at_ms, d.history_days, d.protected, d.size_bytes, d.created_ms, d.last_used_ms, d.deleted_ms, d.purge_ms],
-        )?;
-        Ok(())
     }
 
     /// The database `id`, deleted ones too.
@@ -227,7 +223,7 @@ impl Catalog {
 
     /// Out of the trash; false when it isn't there (or its days there are over).
     pub fn undelete(&self, id: &str) -> Result<bool> {
-        Ok(self.db.execute("UPDATE databases SET deleted_ms = NULL, purge_ms = NULL WHERE id = ?1 AND purge_ms > ?2", params![id, now_ms()])? > 0)
+        Ok(self.db.write(|c| undelete(c, id))?)
     }
 
     /// Swap the data of `d` and `other` (a deleted database): what `d` held goes to the trash with
@@ -261,15 +257,24 @@ impl Catalog {
         Ok(self.db.query(&format!("SELECT {COLS} FROM databases WHERE purge_ms <= ?1 ORDER BY purge_ms LIMIT {limit}"), [now_ms()], database)?)
     }
 
-    /// Forget a deleted database: its row and its usage. `also` deletes the product's own rows of
-    /// it, in the same transaction.
+    /// `d` is purged now, if it's deleted still, holds what it held, and its time in the trash ends at `due_ms` at the latest. Nobody
+    /// can undelete it from here on, and it's due until it's forgotten.
+    pub fn condemn(&self, d: &Database, due_ms: i64) -> Result<bool> {
+        let sql = "UPDATE databases SET purge_ms = 0 WHERE id = ?1 AND tenant = ?2 AND deleted_ms IS NOT NULL AND purge_ms <= ?3";
+        Ok(self.db.execute(sql, params![d.id, d.tenant, due_ms])? > 0)
+    }
+
+    /// Forget a deleted database. Its days stay, for the bills they are on ([`Control::bill`](crate::Control::bill)). `also`
+    /// deletes the product's own rows of it, in the same transaction.
     pub fn forget(&self, id: &str, also: impl Fn(&code_sql::Conn<'_>) -> code_sql::Result<()>) -> Result<()> {
         self.db.write(|c| {
             also(c)?;
             mark(c, "written")?;
             // (Who pays for it from now on says the next collection.)
             c.execute("DELETE FROM kept WHERE payer = (SELECT tenant FROM databases WHERE id = ?1)", [id])?;
-            c.execute("DELETE FROM usage_days WHERE id = ?1", [id])?;
+            if has_days(c, id)? {
+                stores(c, id, Some(0))?;
+            }
             c.execute("DELETE FROM databases WHERE id = ?1", [id])?;
             Ok::<_, code_sql::Error>(())
         })?;
@@ -279,7 +284,6 @@ impl Catalog {
     /// Add what databases did to today. Rows of databases that were purged meanwhile are dropped.
     pub(crate) fn record(&self, used: &[(String, Used)]) -> Result<()> {
         let now = now_ms();
-        let day = now.div_euclid(DAY_MS);
         self.db.write(|c| {
             mark(c, "written")?;
             for (id, u) in used {
@@ -290,16 +294,11 @@ impl Catalog {
                 if known == 0 {
                     continue;
                 }
-                // A day without a size of its own starts from the last one known.
+                let day = stores(c, id, u.stored_bytes)?;
                 c.execute(
-                    "INSERT INTO usage_days (id, day, queries, rows_read, rows_written, commits, wakes, stored_bytes, kept_bytes)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?7, ?8, COALESCE(?6, (SELECT u.stored_bytes FROM usage_days u WHERE u.id = ?1 AND u.day < ?2 ORDER BY u.day DESC LIMIT 1), 0),
-                       COALESCE((SELECT u.kept_bytes FROM usage_days u WHERE u.id = ?1 AND u.day < ?2 ORDER BY u.day DESC LIMIT 1), 0))
-                     ON CONFLICT (id, day) DO UPDATE SET queries = usage_days.queries + excluded.queries,
-                       rows_read = usage_days.rows_read + excluded.rows_read, rows_written = usage_days.rows_written + excluded.rows_written,
-                       commits = usage_days.commits + excluded.commits, wakes = usage_days.wakes + excluded.wakes,
-                       stored_bytes = COALESCE(?6, usage_days.stored_bytes)",
-                    params![id, day, u.queries, u.rows_read, u.rows_written, u.stored_bytes, u.commits, u.wakes],
+                    "UPDATE usage_days SET queries = queries + ?3, rows_read = rows_read + ?4, rows_written = rows_written + ?5, commits = commits + ?6, wakes = wakes + ?7
+                     WHERE id = ?1 AND day = ?2",
+                    params![id, day, u.queries, u.rows_read, u.rows_written, u.commits, u.wakes],
                 )?;
             }
             Ok::<_, code_sql::Error>(())
@@ -309,14 +308,14 @@ impl Catalog {
 
     /// What a collection of garbage found: of each tenant named here, the bytes that others need and it doesn't,
     /// and who pays for them. Tenants of another product are that one's to take.
-    pub fn keep(&self, found: &[(String, Vec<(String, u64)>)]) -> Result<()> {
+    pub fn keep(&self, found: &[Kept]) -> Result<()> {
         let mine = format!("{}/", self.product.name);
-        let found: Vec<_> = found.iter().filter(|(of, _)| of.starts_with(&mine)).collect();
+        let found: Vec<_> = found.iter().filter(|k| k.of.starts_with(&mine)).collect();
         if found.is_empty() {
             return Ok(());
         }
         self.db.write(|c| {
-            for (of, by) in &found {
+            for Kept { of, by } in &found {
                 let mut payers = c.query("SELECT payer FROM kept WHERE made_by = ?1", [of], |r| r.get::<_, String>(0))?;
                 c.execute("DELETE FROM kept WHERE made_by = ?1", [of])?;
                 for (payer, bytes) in by {
@@ -338,7 +337,7 @@ impl Catalog {
     /// it was, which says what it stored when the first began.
     pub(crate) fn days(&self, id: &str, from: i64) -> Result<Vec<Day>> {
         Ok(self.db.query(
-            "SELECT day, queries, rows_read, rows_written, commits, wakes, stored_bytes + kept_bytes FROM usage_days
+            "SELECT day, queries, rows_read, rows_written, commits, wakes, stored_bytes + growing_bytes + kept_bytes FROM usage_days
              WHERE id = ?1 AND day >= COALESCE((SELECT MAX(b.day) FROM usage_days b WHERE b.id = ?1 AND b.day < ?2), ?2) ORDER BY day",
             params![id, from],
             |r| Ok(Day { day: r.get(0)?, queries: r.get(1)?, rows_read: r.get(2)?, rows_written: r.get(3)?, commits: r.get(4)?, wakes: r.get(5)?, stored_bytes: r.get(6)? }),
@@ -388,21 +387,47 @@ fn move_bill(c: &code_sql::Conn<'_>, id: &str, was: &str) -> code_sql::Result<()
     if let Some(stored) = stored.filter(|b| *b > 0) {
         stores(c, was, Some(stored))?;
     }
-    stores(c, id, Some(0))
+    stores(c, id, Some(0)).map(drop)
 }
 
-/// From today on database `id` stores `own` bytes of its own (`None`: what it did), and pays for what is
-/// [kept](Catalog::keep) for its tenant.
-fn stores(c: &code_sql::Conn<'_>, id: &str, own: Option<i64>) -> code_sql::Result<()> {
-    let day = now_ms().div_euclid(DAY_MS);
+pub(crate) fn insert(c: &code_sql::Conn<'_>, d: &Database) -> code_sql::Result<()> {
     c.execute(
-        "INSERT INTO usage_days (id, day, queries, rows_read, rows_written, commits, wakes, stored_bytes, kept_bytes)
-         VALUES (?1, ?2, 0, 0, 0, 0, 0, COALESCE(?3, (SELECT u.stored_bytes FROM usage_days u WHERE u.id = ?1 AND u.day < ?2 ORDER BY u.day DESC LIMIT 1), 0),
-           COALESCE((SELECT CAST(SUM(k.bytes) AS BIGINT) FROM kept k JOIN databases d ON d.tenant = k.payer WHERE d.id = ?1), 0))
-         ON CONFLICT (id, day) DO UPDATE SET stored_bytes = COALESCE(?3, usage_days.stored_bytes), kept_bytes = excluded.kept_bytes",
+        &format!("INSERT INTO databases ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
+        params![d.id, d.name, d.region, d.tenant, d.parent_id, d.parent_at_ms, d.history_days, d.protected, d.size_bytes, d.created_ms, d.last_used_ms, d.deleted_ms, d.purge_ms],
+    )
+    .map(drop)
+}
+
+/// False: it isn't there, or its time in the trash is over.
+pub(crate) fn undelete(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<bool> {
+    Ok(c.execute("UPDATE databases SET deleted_ms = NULL, purge_ms = NULL WHERE id = ?1 AND purge_ms > ?2", params![id, now_ms()])? > 0)
+}
+
+/// From today on database `id` stores `own` bytes of its own (`None`: what it did, and what it has
+/// [grown by](Catalog::grows) since), and pays for what is [kept](Catalog::keep) for its tenant. Whoever pays for it
+/// has the whole day on their bill. Answers today.
+pub(crate) fn stores(c: &code_sql::Conn<'_>, id: &str, own: Option<i64>) -> code_sql::Result<i64> {
+    let day = now_ms().div_euclid(DAY_MS);
+    let last = |what: &str| format!("COALESCE((SELECT u.{what} FROM usage_days u WHERE u.id = ?1 AND u.day < ?2 ORDER BY u.day DESC LIMIT 1), 0)");
+    c.execute(
+        &format!(
+            "INSERT INTO usage_days (id, day, queries, rows_read, rows_written, commits, wakes, stored_bytes, growing_bytes, kept_bytes, account)
+             VALUES (?1, ?2, 0, 0, 0, 0, 0, COALESCE(?3, {}), CASE WHEN CAST(?3 AS BIGINT) IS NULL THEN {} ELSE 0 END,
+               COALESCE((SELECT CAST(SUM(k.bytes) AS BIGINT) FROM kept k JOIN databases d ON d.tenant = k.payer WHERE d.id = ?1), 0),
+               (SELECT d.account FROM databases d WHERE d.id = ?1))
+             ON CONFLICT (id, day) DO UPDATE SET stored_bytes = COALESCE(?3, usage_days.stored_bytes),
+               growing_bytes = CASE WHEN CAST(?3 AS BIGINT) IS NULL THEN usage_days.growing_bytes ELSE 0 END,
+               kept_bytes = excluded.kept_bytes, account = excluded.account",
+            last("stored_bytes"), last("growing_bytes"),
+        ),
         params![id, day, own],
     )?;
-    Ok(())
+    Ok(day)
+}
+
+/// Whether database `id` ever did anything: only then it is on a bill.
+pub(crate) fn has_days(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<bool> {
+    Ok(c.query_row("SELECT 1 FROM usage_days WHERE id = ?1 LIMIT 1", [id], |r| r.get::<_, i64>(0)).optional()?.is_some())
 }
 
 /// `written`: a database was; `garbage`: it was collected.

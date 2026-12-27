@@ -10,6 +10,7 @@ use crate::kept::Kept;
 use crate::session::Session;
 use crate::statement::{begun, undone};
 use crate::walk;
+use bytes::Bytes;
 use mysql_parser::ast::{Expr, ExprKind, Insert, InsertSource, Span, Statement, StatementKind};
 use mysql_types::{Env, Result, Type, Value};
 use std::collections::VecDeque;
@@ -27,8 +28,8 @@ pub struct Among {
 }
 
 /// Where in the text the rows are that come next.
-struct Rows<'t> {
-    text: &'t [u8],
+struct Rows {
+    text: Bytes,
     at: usize,
     most: usize,
     tree: Kept,
@@ -36,21 +37,13 @@ struct Rows<'t> {
 
 impl Session {
     pub(crate) async fn insert_listed(&mut self, i: &Insert, span: Span, params: &[(Value, Type)], env: &mut Env) -> Result<Changed> {
-        // What is warned of by its place in the text can only be in ON DUPLICATE KEY UPDATE (VALUES(a) is), and
-        // is said once: the text is there while the first rows are bound.
-        let mut copy = Kept::new(self.engine.room.clone());
-        let text = if i.on_duplicate.is_empty() {
-            std::mem::take(&mut self.text)
-        } else {
-            copy.set(self.text.0.len())?;
-            self.text.clone()
-        };
-        let its = Span { start: span.start - text.1, end: span.end - text.1 };
+        let text = self.text.clone();
+        let its = (span.start - text.1) as usize..(span.end - text.1) as usize;
         // A subquery there is answered once for the statement.
         let whole = i.on_duplicate.iter().any(|a| walk::any(&a.value, &mut |e: &Expr| {
             matches!(e.kind, ExprKind::Subquery(_) | ExprKind::Exists(_) | ExprKind::InQuery { .. } | ExprKind::Quantified { .. })
         }));
-        let rows = Rows { text: its.of(&text.0), at: 0, most: if whole { usize::MAX } else { SOME }, tree: Kept::new(self.engine.room.clone()) };
+        let rows = Rows { text: text.0.slice(its), at: 0, most: if whole { usize::MAX } else { SOME }, tree: Kept::of(&self.engine, &self.killer) };
         let some = Insert { source: InsertSource::Values(vec![]), ..i.clone() };
         let around = (self.rows_before, self.among.replace(Among::default()));
         let out = self.insert_some(some, rows, params, env).await;
@@ -59,7 +52,7 @@ impl Session {
         out
     }
 
-    async fn insert_some(&mut self, i: Insert, mut rows: Rows<'_>, params: &[(Value, Type)], env: &mut Env) -> Result<Changed> {
+    async fn insert_some(&mut self, i: Insert, mut rows: Rows, params: &[(Value, Type)], env: &mut Env) -> Result<Changed> {
         let mut s = Statement { kind: StatementKind::Insert(Box::new(i)), span: Span::default() };
         self.open_transaction()?;
         self.transaction.holds = true;
@@ -68,6 +61,8 @@ impl Session {
         self.rows_before = 0;
         while let Some(n) = self.read_some(&mut s, &mut rows)? {
             let done = self.change_with(&s, params, env).await;
+            // What is warned of by its place in the text can only be in ON DUPLICATE KEY UPDATE (VALUES(a) is),
+            // and is said once: the text was there while the first rows were bound.
             self.text = Default::default();
             match done {
                 Ok(c) => {
@@ -93,7 +88,7 @@ impl Session {
     }
 
     /// The next rows become the statement's: how many they are.
-    fn read_some(&self, s: &mut Statement, rows: &mut Rows<'_>) -> Result<Option<u64>> {
+    fn read_some(&self, s: &mut Statement, rows: &mut Rows) -> Result<Option<u64>> {
         if rows.at == rows.text.len() {
             return Ok(None);
         }
@@ -101,7 +96,7 @@ impl Session {
         // Those before go first, and what was counted of them.
         i.source = InsertSource::Values(vec![]);
         rows.tree.is(0);
-        let (values, next) = crate::kept::rows(&rows.text[rows.at..], &self.parser(), rows.most, &mut rows.tree).map_err(from_parser)?;
+        let (values, next) = crate::kept::rows(&rows.text.slice(rows.at..), &self.parser(), rows.most, &mut rows.tree).map_err(from_parser)?;
         rows.at += next;
         let n = values.len() as u64;
         i.source = InsertSource::Values(values);
@@ -109,7 +104,7 @@ impl Session {
     }
 
     /// The statement's rows, `n` of them, and all after them, only bound.
-    async fn bind_some(&mut self, s: &mut Statement, rows: &mut Rows<'_>, mut n: u64, params: &[(Value, Type)], env: &Env) -> Result<()> {
+    async fn bind_some(&mut self, s: &mut Statement, rows: &mut Rows, mut n: u64, params: &[(Value, Type)], env: &Env) -> Result<()> {
         loop {
             self.killer.check()?;
             let StatementKind::Insert(i) = &s.kind else { unreachable!("an INSERT") };

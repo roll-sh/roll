@@ -922,7 +922,7 @@ impl<'a> QueryCtx<'a> {
             Q::Kql(k) => self.to_query(&super::kql::rewrite(self, k)?),
             Q::Wrapper(w) => {
                 let v = crate::json::parse(&w.source)?.unwrap_or(Value::Null);
-                let (inner, _) = crate::query::parse_query(&v, None, &[])?;
+                let (inner, _) = crate::query::parse_query_at(w.depth, &v, None, &[])?;
                 self.to_query(&inner)
             }
             other => super::extra::to_query(self, other),
@@ -1869,7 +1869,9 @@ pub fn calculate_msm(optional: i32, spec: &str) -> EsResult<i32> {
             let (n, rest) = part.split_once('<').ok_or_else(bad)?;
             let n: i32 = n.trim().parse().map_err(|_| bad())?;
             if optional > n {
-                result = calculate_msm(optional, rest)?;
+                // A condition's own value is a number or a percentage: like Elasticsearch, what
+                // follows another `<` isn't read.
+                result = calculate_msm(optional, rest.split('<').next().unwrap_or_default())?;
             } else {
                 break;
             }
@@ -1906,6 +1908,7 @@ mod tests {
         assert_eq!(calculate_msm(2, "200%").unwrap(), 4);
         assert_eq!(calculate_msm(2, "-5").unwrap(), 0);
         assert!(calculate_msm(2, "x").is_err());
+        assert_eq!(calculate_msm(5, "2<3<4").unwrap(), 3);
     }
 
     #[test]

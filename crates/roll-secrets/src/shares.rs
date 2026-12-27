@@ -7,7 +7,7 @@
 //! at the last one or at expiry. Opening is a `POST`, so a link unfurler (a chat's preview) can't
 //! use it up.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::{Error, Result, Secrets, audit, names};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -104,11 +104,14 @@ impl Secrets {
                 let path = names::path(&f.path)?;
                 // A malformed key would never meet a key cut-off (`cutoff.rs`) that ends the share.
                 names::key(&f.key)?;
-                caller.need(Action::Reveal, &Scope::at(project, &f.environment, &path))?;
+                // The grant's over the folder, a guardrail's on the one key it shares.
+                let at = Scope::at(project, &f.environment, &path);
+                caller.kept(Action::Reveal, &at.key(&f.key))?;
+                caller.need(Action::Reveal, &at.takes(Takes::Nothing))?;
                 Some(ShareFrom { environment: f.environment, path, key: f.key })
             }
             None => {
-                caller.need(Action::Reveal, &Scope::project(project))?;
+                caller.need(Action::Reveal, &Scope::project(project).takes(Takes::Named))?;
                 None
             }
         };

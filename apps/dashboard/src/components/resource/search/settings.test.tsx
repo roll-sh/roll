@@ -4,7 +4,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { ConfirmHost } from "@/components/confirm-dialog";
 import { notifyTokenChanged } from "@/lib/code-token";
 import type { SearchCluster } from "@/lib/search-api";
-import { createResource } from "@/lib/workspace-resources";
+import { createResource } from "@/lib/make-resource";
 import type { Can } from "../page";
 import { First } from "./connect";
 import { SearchHere, useBranches } from "./data";

@@ -33,6 +33,7 @@
 
 pub mod batch;
 mod durable;
+pub mod group;
 mod pg;
 mod sqlite;
 pub mod translate;
@@ -99,6 +100,30 @@ impl Error {
             Error::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => e.code == rusqlite::ErrorCode::ConstraintViolation,
             Error::Postgres(_) => self.code().is_some_and(|c| c.starts_with("23")),
             _ => false,
+        }
+    }
+}
+
+impl Error {
+    /// The database answered, and refused a statement or a value: nothing was written, and the
+    /// same write without it may go through. Not a lost connection, a wait that ran out, or a
+    /// conflict that outlasted its retries.
+    pub(crate) fn is_statement(&self) -> bool {
+        match self {
+            Error::Postgres(_) => self.code().is_some_and(|c| !["08", "40", "53", "57", "58"].iter().any(|class| c.starts_with(class))),
+            Error::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => e.code == rusqlite::ErrorCode::ConstraintViolation || e.code == rusqlite::ErrorCode::Unknown,
+            Error::Sqlite(_) | Error::NoRows | Error::Conversion(_) | Error::Other(_) => true,
+            Error::CommitUnknown(_) | Error::PoolTimeout(_) | Error::ReadOnly(_) => false,
+        }
+    }
+
+    /// The same error, for another caller of the write it ended.
+    pub(crate) fn again(&self) -> Error {
+        match self {
+            Error::CommitUnknown(s) => Error::CommitUnknown(s.clone()),
+            Error::PoolTimeout(d) => Error::PoolTimeout(*d),
+            Error::ReadOnly(s) => Error::ReadOnly(s.clone()),
+            e => Error::Other(e.to_string()),
         }
     }
 }

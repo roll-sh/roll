@@ -590,27 +590,38 @@ impl Code {
         let cached = match self.readmes.get(&key) {
             Some(v) => v,
             None => {
+                let mut plain = false;
                 let file = match self.file_within(r, &cs, &path, 2 << 20)? {
                     true => self.store.read_file(&r.id, &cs, &path).await?,
                     false => None,
                 };
                 let v = match file {
                     Some(f) if f.data.len() <= 2 << 20 => {
-                        let text = String::from_utf8_lossy(&f.data);
-                        let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                        let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string();
                         let web = format!("{}/{}", self.config.web_url.trim_end_matches('/'), r.full_name());
                         let raw = format!("{}/v1/code/repos/{}", self.config.api_url.trim_end_matches('/'), r.full_name());
-                        let base = LinkBase { web: &web, raw: &raw, rev, dir };
-                        let html = if render::is_markdown(&path) {
-                            render::markdown(&text, &base)
+                        let (rev, name) = (rev.to_string(), path.clone());
+                        let turn = if render::is_markdown(&path) {
+                            let turn = ROOM.draw(f.data.len() > diff_room::LONG_README, diff_room::PLAIN).await?;
+                            // None came free: its source, this once.
+                            plain = turn.is_none();
+                            turn
                         } else {
-                            format!("<pre>{}</pre>", ammonia::clean_text(&text))
+                            None
                         };
+                        let html = tokio::task::spawn_blocking(move || {
+                            let _turn = turn;
+                            let text = String::from_utf8_lossy(&f.data);
+                            let base = LinkBase { web: &web, raw: &raw, rev: &rev, dir: &dir };
+                            if render::is_markdown(&name) && !plain { render::markdown(&text, &base) } else { render::source(&text) }
+                        })
+                        .await
+                        .map_err(|e| Error::Internal(e.into()))?;
                         Some((path.clone(), html))
                     }
                     _ => None,
                 };
-                if v.as_ref().is_none_or(|(_, h)| h.len() <= CACHED_RENDER_MAX) {
+                if !plain && v.as_ref().is_none_or(|(_, h)| h.len() <= CACHED_RENDER_MAX) {
                     self.readmes.put(key, v.clone());
                 }
                 v
@@ -651,7 +662,9 @@ impl Code {
                         let web = format!("{}/{}", self.config.web_url.trim_end_matches('/'), r.full_name());
                         let raw = format!("{}/v1/code/repos/{}", self.config.api_url.trim_end_matches('/'), r.full_name());
                         let rev = rev.to_string();
+                        let turn = ROOM.draw(f.data.len() > diff_room::LONG_NOTEBOOK, diff_room::READ).await?;
                         let cells = tokio::task::spawn_blocking(move || {
+                            let _turn = turn;
                             let base = LinkBase { web: &web, raw: &raw, rev: &rev, dir: &dir };
                             notebook_cells(&f.data, &base)
                         })
@@ -920,12 +933,25 @@ impl Code {
 
     /// `full`: when the node is busy with other diffs.
     pub(crate) async fn changeset_json(&self, r: &RepoRow, cs: &ChangesetId, full: Full) -> Result<Value> {
+        // A commit of very many files takes a turn, held until its answer is made. A long record
+        // isn't read before it.
+        let (store, repo, id) = (self.store.clone(), r.id.clone(), *cs);
+        let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+            let record = store.record_bytes(&repo, &id)?;
+            if record > diff_room::LONG_RECORD {
+                return Ok(usize::MAX);
+            }
+            Ok(store.meta(&repo, &id)?.map_or(0, |m| m.cs.files.keys().map(code_store::change_bytes).sum()))
+        })
+        .await
+        .map_err(|e| Error::Internal(e.into()))??;
+        let turn = if bytes > diff_room::LONG { ROOM.turn(bytes, full).await? } else { None };
         // Several reads of the database a file, in turn: off the async threads.
         let (store, repo, id) = (self.store.clone(), r.id.clone(), *cs);
-        let (info, diffs) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let (info, diffs, _turn) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             // Make sure the git commit exists, so `git_commit` is never null for API reads.
             store.derive_git(&repo, &id)?;
-            Ok((store.info(&repo, &id)?, store.diff(&repo, &id)?))
+            Ok((store.info(&repo, &id)?, store.diff(&repo, &id)?, turn))
         })
         .await
         .map_err(|e| Error::Internal(e.into()))??;
@@ -1008,17 +1034,27 @@ impl Code {
         let from = if three { mb.unwrap_or(b) } else { b };
         // Up to 250 changesets and every folder that differs, a database read each: off the async threads.
         let (store, repo) = (self.store.clone(), r.id.clone());
-        let (changesets, diffs) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let (changesets, short) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let mut changesets = Vec::with_capacity(line.ids.len());
             for id in &line.ids {
                 if let Some(info) = store.info(&repo, id)? {
                     changesets.push(summary(&info));
                 }
             }
-            Ok((changesets, store.compare(&repo, &from, &h)?))
+            Ok((changesets, store.compare_within(&repo, &from, &h, diff_room::LONG)?))
         })
         .await
         .map_err(|e| Error::Internal(e.into()))??;
+        // Two trees far apart take every turn, which goes along to the end of the comparing, also when
+        // the reader went away.
+        let (diffs, _turn) = match short {
+            Some(diffs) => (diffs, None),
+            None => {
+                let turn = ROOM.turn(usize::MAX, diff_room::READ).await?;
+                let (store, repo) = (self.store.clone(), r.id.clone());
+                tokio::task::spawn_blocking(move || anyhow::Ok((store.compare(&repo, &from, &h)?, turn))).await.map_err(|e| Error::Internal(e.into()))??
+            }
+        };
         let mut diffs = self.similar_renames(r, renames(diffs), diff_room::READ).await?;
         let total = diffs.len();
         diffs.truncate(MAX_COMPARE_FILES);
@@ -1074,8 +1110,8 @@ fn notebook_cells(data: &[u8], base: &LinkBase) -> Option<Value> {
         _ => String::new(),
     };
     let cells = nb.get("cells")?.as_array()?;
-    // The pictures the cells may show, all told: as much as the notebook holds.
-    let mut budget = NOTEBOOK_MAX_BYTES;
+    // What the cells may take, all told; their pictures as much as the notebook holds.
+    let mut room = render::Room::new(NOTEBOOK_MAX_BYTES);
     let out: Vec<Value> = cells
         .iter()
         .take(NOTEBOOK_MAX_CELLS)
@@ -1095,7 +1131,7 @@ fn notebook_cells(data: &[u8], base: &LinkBase) -> Option<Value> {
                     }
                 }
             }
-            Value::String(render::markdown_with(&text(c.get("source").unwrap_or(&Value::Null)), base, &attachments, &mut budget))
+            Value::String(render::markdown_with(&text(c.get("source").unwrap_or(&Value::Null)), base, &attachments, &mut room))
         })
         .collect();
     Some(Value::Array(out))

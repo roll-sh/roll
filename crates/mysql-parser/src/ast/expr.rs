@@ -1,5 +1,6 @@
 //! Expressions.
 
+use bytes::Bytes;
 use super::*;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -99,11 +100,12 @@ pub enum Literal {
     /// With an exponent, as written: `1e3`. It parses as an `f64`, and is finite.
     Float(String),
     /// Escapes undone and neighbours joined. `charset` is an introducer (`_utf8mb4'…'`, `N'…'`).
-    String { value: Vec<u8>, charset: Option<Ident> },
+    /// (A long one may be a part of the text: [`crate::parse_shared`].)
+    String { value: Bytes, charset: Option<Ident> },
     /// `X'4D79'` and `0x4D79`.
-    Hex { value: Vec<u8>, charset: Option<Ident> },
+    Hex { value: Bytes, charset: Option<Ident> },
     /// `b'101'` and `0b101`, as big-endian bytes; `bits` is how many digits were written.
-    Bit { value: Vec<u8>, bits: u32, charset: Option<Ident> },
+    Bit { value: Bytes, bits: u32, charset: Option<Ident> },
     /// `DATE '…'`, `TIME '…'`, `TIMESTAMP '…'` and ODBC's `{d '…'}`.
     Temporal { kind: TemporalKind, value: Vec<u8> },
 }
@@ -159,7 +161,7 @@ impl BinaryOp {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CastType {
     Binary(Option<u64>),
-    /// `charset`, when there is one, is [`Charset::Named`]; `binary` would make it `Binary`.
+    /// `charset`, when there is one, is [`Charset::Named`], or NATIONAL's; `binary` would make it `Binary`.
     Char { length: Option<u64>, charset: Option<Charset> },
     Signed,
     Unsigned,
@@ -182,7 +184,7 @@ pub enum Charset {
     /// `BINARY` after a type (`CHAR(10) CHARACTER SET x BINARY`, `CHAR(10) BINARY`): the set's
     /// `_bin` collation.
     NamedBinary(Option<Ident>),
-    /// `ASCII` (latin1) and `UNICODE` (ucs2), `BYTE` (binary), by the set they stand for.
+    /// `ASCII` (latin1), `UNICODE` (ucs2), `BYTE` (binary) and NATIONAL (utf8mb3), by the set they stand for.
     Short(&'static str),
 }
 

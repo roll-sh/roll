@@ -2,21 +2,103 @@
 
 use futures::future::BoxFuture;
 use std::pin::Pin;
+use std::panic::Location;
 use std::task::{Context, Poll};
 use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, ObjectName, Over, Query, QueryBody, SelectItem, TableRef, TableRefKind, WindowSpec};
 
+/// Calls `f` with at least `least` bytes of stack before it, on a new one of `more` if there are fewer. `least` is
+/// twice what the longest way takes from here to the next that asks, unoptimised. Debug builds hold it to that with
+/// `ROLL_STACK=tight`: every `f` has half of `least` then and no more, whatever thread it is on. And with
+/// `ROLL_STACK=measure` they say which steps took more until the next that asks.
+#[track_caller]
+pub fn stack<T>(least: usize, more: usize, f: impl FnOnce() -> T) -> T {
+    stack_at(Location::caller(), least, more, f)
+}
+
+/// The same, asked for by `_at`.
+fn stack_at<T>(_at: &'static Location<'static>, least: usize, more: usize, f: impl FnOnce() -> T) -> T {
+    #[cfg(debug_assertions)]
+    if let Some(mode) = watched::MODE.as_deref() {
+        return watched::stack(mode, _at, least, more, f);
+    }
+    stacker::maybe_grow(least, more, f)
+}
+
+#[cfg(debug_assertions)]
+mod watched {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::panic::Location;
+    use std::sync::{LazyLock, Mutex};
+
+    pub static MODE: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("ROLL_STACK").ok().filter(|m| m == "tight" || m == "measure"));
+    type Step = (&'static Location<'static>, &'static Location<'static>);
+    /// The most that was taken between two that ask.
+    static MOST: LazyLock<Mutex<HashMap<Step, usize>>> = LazyLock::new(Default::default);
+
+    #[derive(Clone, Copy)]
+    struct Before {
+        at: &'static Location<'static>,
+        left: usize,
+        least: usize,
+    }
+
+    thread_local!(static BEFORE: Cell<Option<Before>> = const { Cell::new(None) });
+
+    /// Whoever asked before is it again, though `f` panics.
+    struct Back(Option<Before>);
+
+    impl Drop for Back {
+        fn drop(&mut self) {
+            BEFORE.set(self.0);
+        }
+    }
+
+    pub fn stack<T>(mode: &str, at: &'static Location<'static>, least: usize, more: usize, f: impl FnOnce() -> T) -> T {
+        if mode == "tight" {
+            return stacker::grow(least / 2, f);
+        }
+        let before = BEFORE.get();
+        if let (Some(b), Some(left)) = (before, stacker::remaining_stack()) {
+            let took = b.left.saturating_sub(left);
+            if took > b.least / 2 {
+                let mut most = MOST.lock().unwrap();
+                let known = most.entry((b.at, at)).or_default();
+                if took > *known + (16 << 10) {
+                    *known = took;
+                    eprintln!("ROLL_STACK {} KB of {} KB: {} -> {}", took >> 10, b.least >> 10, b.at, at);
+                }
+            }
+        }
+        let _back = Back(before);
+        stacker::maybe_grow(least, more, || {
+            BEFORE.set(stacker::remaining_stack().map(|left| Before { at, left, least }));
+            f()
+        })
+    }
+}
+
 /// Calls `f`, which goes one level deeper into something, on more stack if little is left. A tree is at
 /// most 256 levels high (`mysql_parser::Mode::max_depth`), and some of our frames are large.
+#[track_caller]
 pub fn deeper<T>(f: impl FnOnce() -> T) -> T {
     // More than any of our frames takes, unoptimised, with what it calls before it comes here again.
-    stacker::maybe_grow(384 << 10, 4 << 20, f)
+    stack(384 << 10, 4 << 20, f)
 }
 
 /// Calls `f`, which goes into the many parts of a long statement one after the other: each of them would
 /// be given a stack of its own by [`deeper`], and the kernel takes its time for that, if this one ends
 /// just where they begin. A short statement isn't worth one.
+#[track_caller]
 pub fn roomy<T>(length: usize, f: impl FnOnce() -> T) -> T {
-    if length > 4 << 10 { stacker::maybe_grow(3 << 19, 8 << 20, f) } else { deeper(f) }
+    if length > 4 << 10 { stack(3 << 19, 8 << 20, f) } else { deeper(f) }
+}
+
+/// Calls `f`, which goes into the parts of an expression for a row, one after the other: like [`roomy`], for what is
+/// asked so often that it has to be cheap when there is stack enough.
+#[track_caller]
+pub fn ahead<T>(f: impl FnOnce() -> T) -> T {
+    stack(768 << 10, 4 << 20, f)
 }
 
 /// Trees higher than this get a stack for all their levels at once ([`tall`]): cloning, comparing and
@@ -24,8 +106,11 @@ pub fn roomy<T>(length: usize, f: impl FnOnce() -> T) -> T {
 const TALL: u32 = 32;
 /// Enough for the highest tree there can be, unoptimised.
 const TALL_STACK: usize = 24 << 20;
-/// What a statement and its large steps should have before them, whatever called them.
-const STEP_STACK: usize = 1 << 20;
+/// What a statement and its large steps should have before them, whatever called them: clearly more than anything asks
+/// for that is done for every value or row ([`ahead`]). Or one that began with a little more than that would fetch
+/// a stack for each of them, and the kernel's work is many times theirs. And less than a worker has in all.
+pub const STEP_STACK: usize = 3 << 19;
+pub const MORE_STACK: usize = 8 << 20;
 /// The highest tree kept in a definition: a view is part of other statements, whose height isn't its own.
 const KEPT: u32 = 64;
 
@@ -38,8 +123,9 @@ pub fn check_kept(height: u32) -> Result<(), mysql_types::Error> {
 }
 
 /// Calls `f`, which takes a tree of this height apart.
+#[track_caller]
 pub fn tall<T>(height: u32, f: impl FnOnce() -> T) -> T {
-    if height > TALL { stacker::maybe_grow(TALL_STACK, TALL_STACK + (4 << 20), f) } else { f() }
+    if height > TALL { stack(TALL_STACK, TALL_STACK + (4 << 20), f) } else { f() }
 }
 
 /// A future that polls others inside it to any depth: a plan's steps, cascades. Without it a query of
@@ -49,22 +135,27 @@ pub struct Deep<'s, T> {
     inner: Option<BoxFuture<'s, T>>,
     /// What it needs before it, and what it is given when there is less.
     stack: (usize, usize),
+    /// Who made it.
+    at: &'static Location<'static>,
 }
 
 /// One level of something that nests.
+#[track_caller]
 pub fn nested<'s, T>(f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
-    Deep { inner: Some(Box::pin(f)), stack: (384 << 10, 4 << 20) }
+    Deep { inner: Some(Box::pin(f)), stack: (384 << 10, 4 << 20), at: Location::caller() }
 }
 
 /// A future too large for what may be left of a stack: a statement, and each of its large steps.
+#[track_caller]
 pub fn deep<'s, T>(f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
-    Deep { inner: Some(Box::pin(f)), stack: (STEP_STACK, 8 << 20) }
+    Deep { inner: Some(Box::pin(f)), stack: (STEP_STACK, MORE_STACK), at: Location::caller() }
 }
 
 /// A future that owns a tree of this height.
+#[track_caller]
 pub fn owning<'s, T>(height: u32, f: impl Future<Output = T> + Send + 's) -> Deep<'s, T> {
-    let stack = if height > TALL { (TALL_STACK, TALL_STACK + (8 << 20)) } else { (STEP_STACK, 8 << 20) };
-    Deep { inner: Some(Box::pin(f)), stack }
+    let stack = if height > TALL { (TALL_STACK, TALL_STACK + (8 << 20)) } else { (STEP_STACK, MORE_STACK) };
+    Deep { inner: Some(Box::pin(f)), stack, at: Location::caller() }
 }
 
 impl<T> Future for Deep<'_, T> {
@@ -72,8 +163,9 @@ impl<T> Future for Deep<'_, T> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let (least, more) = self.stack;
+        let at = self.at;
         let inner = self.inner.as_mut().expect("polled before it is dropped");
-        stacker::maybe_grow(least, more, || inner.as_mut().poll(cx))
+        stack_at(at, least, more, || inner.as_mut().poll(cx))
     }
 }
 
@@ -82,7 +174,7 @@ impl<T> Drop for Deep<'_, T> {
     fn drop(&mut self) {
         let (least, more) = self.stack;
         if let Some(inner) = self.inner.take() {
-            stacker::maybe_grow(least, more, || drop(inner));
+            stack_at(self.at, least, more, || drop(inner));
         }
     }
 }

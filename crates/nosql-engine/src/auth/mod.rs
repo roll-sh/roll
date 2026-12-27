@@ -30,9 +30,10 @@
 //! # Bootstrap
 //!
 //! At open, a database put back to an earlier state stores the login it was given for its superuser
-//! first (`nosql_storage::manifest::Manifest::login`): nobody gets in with the one of then. The
-//! initial superuser is created when missing; then, in the Cassandra dialect and
-//! only when no role exists, the default `cassandra`/`cassandra` superuser
+//! first (`nosql_storage::manifest::Manifest::login`): nobody gets in with the one of then. A copy
+//! with logins of its own takes every other role's password away with it. The initial superuser is
+//! created when missing; then, in the Cassandra dialect and only when no role exists, the default
+//! `cassandra`/`cassandra` superuser
 //! (`CassandraRoleManager.setupDefaultRole`, written at timestamp 0, also with
 //! `AllowAllAuthenticator` as on the image). ScyllaDB has no default superuser; its `driver`
 //! service level is written at timestamp 0 so a later DROP stays dropped.
@@ -70,6 +71,7 @@ use crate::Database;
 use crate::config::DbConfig;
 use crate::error::{Error, Result};
 use crate::hooks::{Hooks, WriteObserver};
+use crate::response::Param;
 use crate::schema::Table;
 use crate::session::{AuthStep, SessionState};
 use messages as m;
@@ -140,6 +142,32 @@ async fn store_hash(db: &Arc<Database>, s: &Snapshot, role: &str, hash: &str) ->
     store::apply(db, vec![write], Some(db.clock.now_micros())).await
 }
 
+/// Takes the password of every role but `role` away: none gets in until it's given one (`ALTER ROLE`).
+/// Their hashes, each also a role's Alternator secret, and the one `role` had before can't be read out
+/// of the table either: it's compacted, as a superuser reads what a later write only shadows
+/// (`MUTATION_FRAGMENTS`).
+async fn only_password_of(
+    db: &Arc<Database>,
+    s: &Snapshot,
+    role: &str,
+    roles: &nosql_storage::table::Table,
+) -> Result<()> {
+    let ks = tables::names(db.dialect()).keyspace;
+    for r in s.roles.values() {
+        if r.name == role || r.salted_hash.is_none() {
+            continue;
+        }
+        // Over one that a node whose clock was ahead wrote, too.
+        db.clock.advance_past(r.hash_written.unwrap_or(0));
+        let cql = format!("UPDATE {ks}.roles SET salted_hash = ? WHERE role = ?");
+        let write = Write::new(cql, vec![Param::Null, p_text(&r.name)]);
+        store::apply(db, vec![write], Some(db.clock.now_micros())).await?;
+    }
+    let failed = |e: anyhow::Error| Error::server(format!("compacting {ks}.roles: {e:#}"));
+    roles.flush().await.map_err(failed)?;
+    roles.compact_major().await.map_err(failed)
+}
+
 /// A new hash of `password` in the dialect's format, computed off the async workers.
 pub(crate) async fn hash_password(db: &Database, password: &str) -> String {
     new_hash(
@@ -173,16 +201,16 @@ pub async fn bootstrap(db: &Arc<Database>) -> Result<()> {
     );
     if let Some(login) = db.store().login() {
         store_hash(db, &s, &login.role, &login.hash).await?;
-        let stored = async {
-            let roles = db
-                .schema()
-                .table(ks, "roles")
-                .and_then(|t| db.store().get_table(t.table_id()));
-            db.store()
-                .login_stored(&*roles.ok_or_else(|| anyhow::anyhow!("no roles table"))?)
-                .await
-        };
-        stored
+        let roles = db
+            .schema()
+            .table(ks, "roles")
+            .and_then(|t| db.store().get_table(t.table_id()))
+            .ok_or_else(|| Error::server("storing the superuser's login: no roles table"))?;
+        if login.own {
+            only_password_of(db, &s, &login.role, &roles).await?;
+        }
+        db.store()
+            .login_stored(&roles)
             .await
             .map_err(|e| Error::server(format!("storing the superuser's login: {e:#}")))?;
         s = store::reload(db).await?;

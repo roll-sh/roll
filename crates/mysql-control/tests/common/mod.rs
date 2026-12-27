@@ -57,11 +57,13 @@ impl Shared {
         let address = Address::Shared { host: "127.0.0.1".into(), port, tls: false };
         let usage = Usage::new(catalog.clone());
         let soon = Duration::from_millis(300);
-        let cfg = Config { sleep_after: soon, unload_after: soon, grace, scratch: self.dir.path().into(), ..Default::default() };
+        let cfg = Config { sleep_after: soon, unload_after: soon, look_again: 3 * soon, grace, scratch: self.dir.path().into(), ..Default::default() };
         let users = Users::open(catalog.clone(), address.clone()).unwrap();
         let engine = Engine::start(log.clone(), store, Work::new(WorkOptions::new(self.dir.path())).unwrap(), cfg, catalog.clone(), usage.clone(), users);
         let front = Front::new(&engine, cluster.clone()).unwrap();
         let mysql = Mysql::new(catalog, usage, log, engine.clone(), "local", address).unwrap();
+        let control = Arc::downgrade(&mysql.control);
+        engine.grows_if(move |account| control.upgrade().is_none_or(|c| c.may_grow(account)));
         if let Some(c) = cluster {
             mysql.control.join(c);
         }

@@ -26,8 +26,9 @@ impl PartialOrd for MemKey {
     }
 }
 
-/// What a row costs beside its bytes.
-const OVERHEAD: usize = 112;
+/// What a row costs beside its bytes: its place in the list, and what the allocator keeps for a key and a
+/// value of their own (measured: `tests/memory.rs`).
+const OVERHEAD: usize = 168;
 
 #[derive(Default)]
 pub struct Mem {
@@ -46,6 +47,20 @@ impl Mem {
 
     pub fn bytes(&self) -> usize {
         self.bytes.load(Relaxed)
+    }
+
+    /// The bytes of the rows themselves, about what they are in a table before it's packed.
+    pub fn row_bytes(&self) -> usize {
+        self.bytes().saturating_sub(self.map.len() * OVERHEAD)
+    }
+
+    /// The same of the rows in `from..to` that are older than `version`: it looks at each.
+    pub fn row_bytes_of(&self, from: &Bytes, to: &Bytes, version: u64) -> usize {
+        if from >= to {
+            return 0;
+        }
+        let range = (Bound::Included(MemKey { key: from.clone(), version: u64::MAX }), Bound::Excluded(MemKey { key: to.clone(), version: u64::MAX }));
+        self.map.range::<MemKey, _>(range).filter(|e| e.key().version < version).map(|e| e.key().key.len() + e.value().size()).sum()
     }
 
     pub fn is_empty(&self) -> bool {

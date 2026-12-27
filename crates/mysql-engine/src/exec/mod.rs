@@ -11,6 +11,7 @@ mod join;
 mod scan;
 mod sort;
 pub mod spill;
+pub(crate) mod place;
 pub mod turns;
 mod window;
 pub mod work;
@@ -41,6 +42,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Sort in one piece, and let others have the thread meanwhile. (Rows of ORDER BY go to a thread of their own.)
+fn sort_by<T>(all: &mut [T], work: &mut mysql_types::Work, mut compare: impl FnMut(&T, &T) -> std::cmp::Ordering) -> Result<()> {
+    let mut ended = Ok(());
+    all.sort_by(|a, b| {
+        if ended.is_ok() {
+            ended = work.step(16);
+        }
+        compare(a, b)
+    });
+    ended
+}
+
 /// Rows a cursor gives at once, about.
 pub const BATCH: usize = 256;
 /// So long a statement works before others have a turn: a thread is every database's.
@@ -63,6 +76,8 @@ pub struct Cx<'a> {
     /// Plain reads lock what they read (SERIALIZABLE in a transaction).
     pub lock_reads: bool,
     pub budget: Arc<Budget>,
+    /// The database's, of long calls.
+    turns: Arc<turns::Turns>,
     /// Since when it has its thread.
     since: Instant,
     /// `cte_max_recursion_depth`
@@ -80,7 +95,7 @@ pub struct Cx<'a> {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, engine: &Engine) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::new(engine.work.clone(), engine.room.clone()), since: Instant::now(), max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::of(engine, killer), turns: engine.turns.clone(), since: Instant::now(), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
     }
@@ -91,6 +106,10 @@ impl<'a> Cx<'a> {
         self.killer.check()?;
         if self.since.elapsed() >= SLICE {
             tokio::task::yield_now().await;
+            let place = self.killer.place();
+            if place.is_long() {
+                place.take_turn(&self.turns, self.budget.work.turns(), self.killer).await?;
+            }
             self.since = Instant::now();
             self.env.work.rested();
         }
@@ -209,10 +228,10 @@ impl Block {
             // What is evaluated again warns again.
             let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
             let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0 };
-            let out = match what {
+            let out = crate::walk::ahead(|| match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
-            };
+            });
             let stop = match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
@@ -236,13 +255,13 @@ impl Block {
                     done.push(cx.call(&call, args).await?);
                 }
                 Stop::Search(s) => drop(self.search(cx, &s, row).await?),
-                Stop::Needs(n, want) => {
+                Stop::Needs(wanted) => for (n, want) in wanted {
                     let query = self.subqueries[n].query.clone();
                     cx.outer.push(row.to_vec());
                     let answer = answer(cx, &query, want).await;
                     cx.outer.pop();
                     self.answers[n] = Some(answer?);
-                }
+                },
             }
         }
     }
@@ -294,6 +313,8 @@ struct Cursor {
     node: Arc<Node>,
     base: Row,
     state: State,
+    /// So many rows are asked of it at most, by a LIMIT: it looks at none behind them.
+    enough: u64,
 }
 
 enum State {
@@ -322,7 +343,7 @@ enum State {
 
 impl Cursor {
     fn new(node: Arc<Node>, base: Row) -> Cursor {
-        Cursor { node, base, state: State::New }
+        Cursor { node, base, state: State::New, enough: u64::MAX }
     }
 
     fn input(&self, node: &Arc<Node>) -> Box<Cursor> {
@@ -348,7 +369,8 @@ impl Cursor {
                 self.state = self.start(cx, block).await?;
             }
             let out = self.step(cx, block).await?;
-            if out.is_none() {
+            self.enough = self.enough.saturating_sub(out.as_ref().map_or(0, |r| r.len() as u64));
+            if out.is_none() || self.enough == 0 {
                 self.state = State::Done;
             }
             Ok(out)
@@ -400,7 +422,11 @@ impl Cursor {
                 })
             }
             Op::Filter { input, .. } => Ok(State::Over(self.input(input))),
-            Op::Project { input, .. } => Ok(State::Made(self.input(input), Vec::new().into_iter())),
+            Op::Project { input, .. } => {
+                let mut input = self.input(input);
+                input.enough = self.enough;
+                Ok(State::Made(input, Vec::new().into_iter()))
+            }
             Op::NestedLoop { left, .. } => Ok(State::Loop(Box::new(Loop::new(*self.input(left))))),
             Op::HashJoin { left, right, keys, .. } => {
                 let (left, right) = (*self.input(left), *self.input(right));
@@ -465,7 +491,9 @@ impl Cursor {
                 if left == 0 {
                     return Ok(State::Done);
                 }
-                Ok(State::Limit { input: self.input(input), skip, left })
+                let mut input = self.input(input);
+                input.enough = skip.saturating_add(left);
+                Ok(State::Limit { input, skip, left })
             }
             Op::Set { first, rest } => {
                 if rest.iter().all(|(op, all, _)| *op == SetOp::Union && *all) {
@@ -538,7 +566,10 @@ impl Cursor {
             }
             (State::Sorted(rows), Op::Sort { by, .. }) => rows.batch(by).await,
             (State::Groups(g), Op::Aggregate { aggregates, .. }) => g.batch(aggregates, cx.env).await,
-            (State::Scan(s), _) => s.next(cx, block).await,
+            (State::Scan(s), _) => {
+                s.enough = usize::try_from(self.enough).unwrap_or(usize::MAX);
+                s.next(cx, block).await
+            }
             (State::Over(input), Op::Filter { on, .. }) => {
                 while let Some(rows) = input.next(cx, block).await? {
                     cx.killer.check()?;
@@ -546,6 +577,9 @@ impl Cursor {
                     for r in rows {
                         if block.all_hold(cx, on, &r).await? {
                             out.push(r);
+                            if out.len() as u64 >= self.enough {
+                                break;
+                            }
                         }
                     }
                     if !out.is_empty() {

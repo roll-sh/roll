@@ -6,6 +6,14 @@ process holds, if asked), the digest that moves when the values would, a watch t
 follows it and renews dynamic leases, one key's record and stored value, and one key's
 writes. Standard library only.
 
+## Install
+
+```sh
+go get github.com/roll-sh/roll/sdk/go/secrets@main
+```
+
+## Use
+
 ```go
 // ROLL_API_URL and ROLL_TOKEN (a roll token with a rule on the project; a person's own
 // sign-in, `roll login`'s, also reads their personal overrides), or ROLL_IDENTITY

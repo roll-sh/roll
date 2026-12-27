@@ -1,7 +1,10 @@
 /** What roll sqlite's and roll mysql's control APIs have in common (docs/sqlite/http-api.md, docs/mysql/http-api.md). */
 
-import { holding, serverlessApi, serverlessPath, type ServerlessKind } from "./serverless-databases";
+import type { MysqlMade } from "./mysql-api";
+import { holdsPassword } from "./new-password";
 import { call } from "./roll-api";
+import { serverlessApi, serverlessPath, type ServerlessKind } from "./serverless-databases";
+import type { SqliteMade } from "./sqlite-api";
 
 /** Moments are Unix milliseconds. */
 export interface ServerlessDb {
@@ -31,8 +34,6 @@ export interface ServerlessDetail {
   branches: number;
 }
 export interface ServerlessPricing {
-  /** Not decided yet: an estimate. */
-  proposed: boolean;
   usd_per_gb_month: number;
   usd_per_million_rows_read: number;
   usd_per_million_rows_written: number;
@@ -42,7 +43,8 @@ export interface ServerlessInfo {
   tls: boolean;
   defaults: { history_days: number };
   limits: { max_history_days: number; /** How long a deleted one can be brought back. */ recover_days: number; max_answer_bytes: number; max_statement_ms: number; /** Of one database: roll mysql's only. */ max_connections?: number };
-  pricing: ServerlessPricing;
+  /** Null: nothing is charged yet. */
+  pricing: ServerlessPricing | null;
 }
 export interface ServerlessUsage {
   id: string;
@@ -56,7 +58,10 @@ export interface ServerlessUsage {
   storage_bytes: number;
   /** Days (UTC) without use are left out. */
   by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
-  cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
+  /** Null while there are no prices. */
+  cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null;
+  /** What the account that pays for it has of this product, and may have. Null: nothing limits it. */
+  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number } | null;
 }
 export interface Restored<Db> {
   database: Db;
@@ -91,6 +96,25 @@ export interface SqlAnswer<R extends SqlResult> {
 }
 /** The most statements one query takes. */
 export const MOST_STATEMENTS = 100;
+
+/** What the server writes where this person may not see a password or a token. */
+const REDACTED = "[redacted]";
+/** The token or the password in the answer that made it, which is the only one that has it. */
+const secretOf = (made: Partial<SqliteMade> & Partial<MysqlMade>) => {
+  const secret = made.auth?.token ?? made.user?.password;
+  return secret === REDACTED ? undefined : secret;
+};
+/** Makes one, and keeps what signs in to it for its page, which shows it once (lib/new-password.ts). */
+async function holding<T extends { id: string }>(make: () => Promise<T>): Promise<T> {
+  const hold = holdsPassword();
+  const made = await make();
+  hold(made.id, secretOf(made as Partial<SqliteMade> & Partial<MysqlMade>));
+  return made;
+}
+type MadeOf = { sqlite: SqliteMade; mysql: MysqlMade };
+/** Makes one. With `projectId`, in that workspace project (`X-Roll-Project`), as Redis' is. */
+export const makeDatabase = <K extends ServerlessKind>(kind: K, name: string, projectId?: string) =>
+  holding(() => call<MadeOf[K]>("POST", serverlessPath(kind), { name }, projectId ? { "x-roll-project": projectId } : undefined));
 
 /** The calls both have, for one of them. */
 export function controlApi<Db extends ServerlessDb, Detail extends Db & ServerlessDetail, Made extends Db, Result extends SqlResult, Schema>(kind: ServerlessKind) {

@@ -178,6 +178,7 @@ fn session_config(cwd: &Path) -> SessionConfig {
         isolated: false,
         provider: None,
         no_web: false,
+        no_memory: false,
     }
 }
 
@@ -402,12 +403,14 @@ async fn simple() {
 }
 
 /// A bot's session (docs/code/bots.md §7.1): the checkout isn't trusted, so its `.codex/` config
-/// doesn't load and its `AGENTS.md` isn't read; roll's MCP server is still there.
+/// doesn't load and its `AGENTS.md` isn't read, and Codex's own memories are off (§7.8); roll's MCP
+/// server is still there. A person's session says nothing about memories.
 #[tokio::test]
 async fn an_isolated_session_runs_without_project_trust() {
     let mut cwd = None;
     let mut h = Harness::open_with("simple", |c| {
         c.isolated = true;
+        c.no_memory = true;
         c.mcp = vec![agent_host::provider::McpServer { name: "roll".into(), url: "http://localhost:9/v1/code/mcp".into(), headers: vec![] }];
         cwd = Some(c.cwd.to_string_lossy().into_owned());
     })
@@ -418,6 +421,13 @@ async fn an_isolated_session_runs_without_project_trust() {
     assert_eq!(start["config"]["projects"], json!({ cwd.unwrap(): { "trust_level": "untrusted" } }));
     assert_eq!(start["config"]["project_doc_max_bytes"], 0);
     assert_eq!(start["config"]["mcp_servers.roll"]["url"], "http://localhost:9/v1/code/mcp");
+    for key in ["features.memories", "memories.use_memories", "memories.generate_memories"] {
+        assert_eq!(start["config"][key], false, "{key}");
+    }
+    let mut h = Harness::open("simple").await;
+    h.turn("Respond with the following text: fixture simple ok").await;
+    let (_, log) = h.finish().await;
+    assert!(!sent(&log, "thread/start")[0]["config"].to_string().contains("memories"));
 }
 
 #[tokio::test]

@@ -10,8 +10,8 @@ use crate::catalog::programs::Kind;
 use crate::catalog::{Relation, same_name};
 use crate::names::Name;
 use crate::session::{Session, now_micros};
-use mysql_parser::ast::{self, AuthOption, AuthSecret, Grant, PasswordExpire, PrivilegeKind, PrivilegeLevel, RevokeWhat, RoleChoice, RoutineKind, Setting, StatementKind as S, TlsRequirement, UserOptions};
 use mysql_types::error::Level;
+use mysql_parser::ast::{self, AuthOption, AuthSecret, Grant, PasswordExpire, PrivilegeKind, PrivilegeLevel, RevokeWhat, RoleChoice, RoutineKind, Setting, StatementKind as S, TlsRequirement, UserOptions};
 use mysql_types::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -135,12 +135,16 @@ fn mandatory(role: &Who) -> Error {
     Error::new(3628, format!("The role {role} is a mandatory role and can't be revoked or dropped. The restriction can be lifted by excluding the role identifier from the global variable mandatory_roles."))
 }
 
-fn check_name(who: &Who) -> Result<()> {
+fn check_name(known: &Known, who: &Who) -> Result<()> {
     if who.user.is_empty() {
         return Err(Error::unsupported("anonymous users"));
     }
     if who.user == ROLL {
         return Err(Error::new(1396, format!("Operation CREATE USER failed for {}: the name is roll's own", who.quoted())));
+    }
+    // Whoever comes from a narrower host than `%` would be that account and not the API's, whose password they have.
+    if known.accounts.values().any(|a| a.managed.is_some() && a.who.user == who.user && a.who.host != who.host) {
+        return Err(Error::new(1396, format!("Operation CREATE USER failed for {}: roll made a user of this name, which is that one from every host", who.quoted())));
     }
     if who.user.contains('\0') || who.host.contains('\0') {
         return Err(Error::new(1470, "A user's name can't have the character NUL in it"));
@@ -307,7 +311,7 @@ impl Session {
                 let mut there = vec![];
                 for u in &c.users {
                     let who = named(&u.account, &me);
-                    check_name(&who)?;
+                    check_name(&d.new, &who)?;
                     if u.discard_old {
                         return Err(Error::unsupported("DISCARD OLD PASSWORD"));
                     }
@@ -328,7 +332,7 @@ impl Session {
             S::CreateRole { if_not_exists, roles } => {
                 let mut there = vec![];
                 for who in names(roles) {
-                    check_name(&who)?;
+                    check_name(&d.new, &who)?;
                     if self.is_new(&d, &who, *if_not_exists, &mut there) {
                         let a = Account { who: who.clone(), id: new_id(), password_ms: now_ms(), locked: true, expired: true, ..Account::default() };
                         d.new.accounts.insert(who, a.into());
@@ -375,7 +379,12 @@ impl Session {
         let end: Vec<Who> = d.old.accounts.iter().filter(|(who, a)| {
             d.new.accounts.get(*who).is_none_or(|n| n.id != a.id || n.locked && !a.locked || n.password_ms != a.password_ms)
         }).map(|(who, _)| who.clone()).collect();
+        let own = match self.login.access {
+            crate::Access::Account { id, .. } => d.password_of(id),
+            _ => None,
+        };
         d.commit().await?;
+        self.new_password = own.or(self.new_password);
         engine.processes.end(&end, self.login().connection_id);
         self.renew_rights().await
     }
@@ -384,7 +393,7 @@ impl Session {
     fn is_new(&mut self, d: &Draft<'_>, who: &Who, if_not_exists: bool, there: &mut Vec<Who>) -> bool {
         match d.new.get(who).is_none() {
             true => return true,
-            false if if_not_exists => self.warnings.push(Level::Note, 3163, format!("Authorization ID {} already exists.", who.quoted())),
+            false if if_not_exists => self.remark(3163, format!("Authorization ID {} already exists.", who.quoted())),
             false => there.push(who.clone()),
         }
         false
@@ -392,7 +401,7 @@ impl Session {
 
     fn is_gone(&mut self, who: &Who, if_exists: bool, missing: &mut Vec<Who>) {
         match if_exists {
-            true => self.warnings.push(Level::Note, 3162, format!("Authorization ID {} does not exist.", who.quoted())),
+            true => self.remark(3162, format!("Authorization ID {} does not exist.", who.quoted())),
             false => missing.push(who.clone()),
         }
     }
@@ -472,7 +481,7 @@ impl Session {
         let mut wrong = vec![];
         for (from, to) in pairs {
             let (from, to) = (named(from, me), named(to, me));
-            check_name(&to)?;
+            check_name(&d.new, &to)?;
             if d.new.accounts.values().any(|a| a.roles.iter().any(|(r, _)| *r == from)) || d.new.is_mandatory(&from) {
                 return Err(Error::new(3532, "Renaming of a role identifier is forbidden"));
             }

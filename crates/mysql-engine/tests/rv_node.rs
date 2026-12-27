@@ -247,7 +247,9 @@ async fn silence(node: &Node, sql: &str) -> (Duration, Duration, String) {
     longest.store(0, Relaxed);
     let mut s = node.session(Some("test")).await;
     let began = Instant::now();
-    let said = run(&mut s, sql).await;
+    // On the one worker there is, which what takes long may hand on; the test itself has a thread of its own.
+    let asked = sql.to_string();
+    let said = tokio::spawn(async move { run(&mut s, &asked).await }).await.unwrap();
     let took = began.elapsed();
     tokio::time::sleep(Duration::from_millis(5)).await;
     beat.abort();
@@ -257,7 +259,7 @@ async fn silence(node: &Node, sql: &str) -> (Duration, Duration, String) {
 }
 
 /// On one thread, as each statement has one of the node's two.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn n8_a_statement_gives_way_to_others() {
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;
@@ -491,7 +493,7 @@ async fn pauses(n: &Node, all: Vec<(&'static str, String)>) -> Vec<(String, Dura
     late
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn s1_operators() {
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;
@@ -546,7 +548,7 @@ async fn s1_operators() {
     assert!(late.is_empty(), "{late:#?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn s2_alter() {
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;
@@ -582,7 +584,7 @@ async fn s2_alter() {
 }
 
 /// One call may take minutes, and asks now and then whether it was killed: does its thread serve anybody else?
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn s3_one_call() {
     let n = Node::start().await;
     let list = |k: &str, n: usize| format!("CONCAT('[', REPEAT('{{\"{k}\":1}},', {n}), '1]')");
@@ -632,7 +634,7 @@ async fn s4_calls_on_every_thread() {
 }
 
 /// Statements that take long to plan: how long without a pause, and whether KILL ends them.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn s5_planning() {
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;

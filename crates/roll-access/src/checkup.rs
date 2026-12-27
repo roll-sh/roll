@@ -17,7 +17,7 @@ pub const SCAN_BATCH: usize = 200;
 /// One thing to look at, most serious first by kind.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Finding {
-    /// `suspended`, `pending`, `unapproved`, `review_due`, `everything`, `refused_identity`,
+    /// `suspended`, `pending`, `unapproved`, `review_due`, `everything`, `matches_nothing`, `refused_identity`,
     /// `never_expires`, `secret_client`, `unused`, `narrower`, `roams`, `over_cap` or `no_sponsor`.
     pub kind: &'static str,
     /// In words, for the person.
@@ -25,7 +25,7 @@ pub struct Finding {
     /// What fixes it: `tighten`, `expire`, `revoke`, `limit_addresses`, `limit_rate`, `rotate_client` (to a key
     /// or CI's own identity), `rotate_identity` (to a CI identity that names one project or
     /// repository), `approve` (an admin's decision on a person's pending token), `resume`,
-    /// `confirm` (its sponsor's review) or `sponsor` (an admin names who answers for it).
+    /// `edit` (its rules), `confirm` (its sponsor's review) or `sponsor` (an admin names who answers for it).
     pub fix: &'static str,
 }
 
@@ -54,10 +54,10 @@ pub struct Over {
 }
 
 /// The findings that are their own news: roll alerts them itself when they happen (`suspended`,
-/// `review_due`), or they'd be news about every old token at once (`no_sponsor`, and `over_cap`
-/// when an admin sets a cap), so the hourly
+/// `review_due`), or they'd be news about every old token at once (`no_sponsor`, `matches_nothing`,
+/// and `over_cap` when an admin sets a cap), so the hourly
 /// look at the checkup (`Access::checkup_alerts`) leaves them out.
-pub const NOT_NEWS: [&str; 4] = ["suspended", "review_due", "no_sponsor", "over_cap"];
+pub const NOT_NEWS: [&str; 5] = ["suspended", "review_due", "no_sponsor", "over_cap", "matches_nothing"];
 
 /// A machine client, as the checkup sees it.
 pub struct Machine {
@@ -98,6 +98,10 @@ pub fn findings(g: &Grant, seen: &Seen, now: i64) -> Vec<Finding> {
     };
     if everything(&g.rules) {
         out.push(Finding { kind: "everything", why: "it may delete, reveal or administer every product's resources without asking".into(), fix: "tighten" });
+    }
+    // What it says it's limited to isn't there: someone counts on a rule that does nothing.
+    if let Some((i, why)) = crate::never_match::first(&g.rules) {
+        out.push(Finding { kind: "matches_nothing", why: format!("its rule {} doesn't do what it says: {why}", i + 1), fix: "edit" });
     }
     // A CI identity the shared-issuer rule refuses now: its next sign-in fails, so say so before
     // what only might go wrong.

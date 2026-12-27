@@ -74,13 +74,13 @@ fn match_segs(pat: &[&str], segs: &[&str]) -> bool {
 fn seg_match(p: &[u8], s: &[u8]) -> bool {
     let (mut pi, mut si, mut star, mut mark) = (0, 0, None::<usize>, 0);
     while si < s.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
-            pi += 1;
-            si += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
+        if pi < p.len() && p[pi] == b'*' {
             star = Some(pi);
             mark = si;
             pi += 1;
+        } else if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
         } else if let Some(st) = star {
             pi = st + 1;
             mark += 1;
@@ -114,6 +114,7 @@ mod tests {
         assert!(matches("docs/*.md", "docs/a.md"));
         assert!(!matches("docs/*.md", "docs/x/a.md"));
         assert!(matches("src/?.rs", "src/a.rs"));
+        assert!(matches("src/*.rs", "src/*x.rs") && matches("src/**", "src/*/a") && !matches("src/*.rs", "src/*x.md"));
         assert!(matches("/README.md", "README.md"));
         assert!(!matches("", "x"));
         // Whole names (branches): no file-name rule.

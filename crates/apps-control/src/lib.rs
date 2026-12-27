@@ -1688,7 +1688,14 @@ impl Apps {
             }
         }
         let cap = (svc.template.is_some() && ephemeral == Some(true)).then(|| crate::store::PreviewCap { project: svc.project.clone(), cap: self.cfg.template_previews, node: self.cfg.template_previews_node, mark });
-        let row = self.db(move |s| s.put_environment_capped(&id, &env_s, branch.as_ref().map(|b| b.as_deref()), ephemeral, &slugs, ports, cap.as_ref())).await?;
+        let mut row = self.db(move |s| s.put_environment_capped(&id, &env_s, branch.as_ref().map(|b| b.as_deref()), ephemeral, &slugs, ports, cap.as_ref())).await?;
+        // A roll code repo's production takes a push once its checks pass. A repo with no checks
+        // has nothing to wait for, so its pushes deploy at once.
+        if new && !row.ephemeral && env == PRODUCTION && matches!(svc.source, Source::Repo { .. }) {
+            let (sid, e) = (svc.id.clone(), env.to_string());
+            self.db(move |s| s.set_wait_for_ci(&sid, &e, true)).await?;
+            row.wait_for_ci = true;
+        }
         // A new environment's secrets have somewhere to go (best effort: none is no secrets).
         if new && !row.ephemeral
             && let Err(err) = self.deps.secrets.ensure(&svc.project, env).await

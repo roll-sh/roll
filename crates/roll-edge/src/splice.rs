@@ -63,7 +63,9 @@ impl Hop {
     }
 }
 
-/// Notice within two minutes that the other end vanished without a word.
+/// Notice within two minutes that the other end vanished without a word. (Not by `TCP_USER_TIMEOUT` when
+/// something is on its way: that also ends a connection whose client reads slowly, for whom the owner's
+/// answers wait here. The product has to look whether the other node still is.)
 fn keep_alive(tcp: &TcpStream) {
     let often = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15)).with_retries(4);
     if let Err(e) = socket2::SockRef::from(tcp).set_tcp_keepalive(&often) {

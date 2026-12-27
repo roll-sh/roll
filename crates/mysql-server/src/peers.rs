@@ -2,12 +2,13 @@
 //! while these sleep.
 
 use crate::engine::{Interrupt, SqlError};
-use budget::{Budget, Full, Hold, Who};
+use budget::{Budget, Full, Hold, Share, Who};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
+use tokio::time::Instant as Until;
 use tokio_util::sync::CancellationToken;
 
 /// One database's connections on this node.
@@ -20,6 +21,8 @@ pub struct Connections {
     /// The database and who pays for it, as the last login or waking had it.
     who: Mutex<Who>,
     budgets: Arc<Budgets>,
+    /// A quarter of the database's memory, for the packets of its large commands: made for the first of them.
+    packets: OnceLock<Arc<Budget>>,
     /// Commands they sent.
     pub(crate) questions: AtomicU64,
     pub(crate) since: Instant,
@@ -59,7 +62,7 @@ impl ByDatabase {
             c.belongs_to(who);
             return c;
         }
-        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), who: Mutex::new(who.unwrap_or_else(|| Who::new(db, db))), budgets: self.budgets.clone(), questions: AtomicU64::new(0), since: Instant::now() });
+        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), who: Mutex::new(who.unwrap_or_else(|| Who::new(db, db))), budgets: self.budgets.clone(), packets: OnceLock::new(), questions: AtomicU64::new(0), since: Instant::now() });
         map.insert(db.to_string(), Arc::downgrade(&c));
         c
     }
@@ -105,7 +108,48 @@ pub(crate) struct Counted {
     hold: Option<Box<Hold>>,
 }
 
+/// Only so many wait in a budget's queue, and one more is refused at once: it asks again after this long.
+const AGAIN: Duration = Duration::from_millis(50);
+
 impl Counted {
+    /// `n` bytes at least, as soon as there is room for them.
+    pub async fn wait(&mut self, n: usize, until: Until) -> Result<(), Full> {
+        let hold = self.hold.get_or_insert_with(|| Box::new(self.of.hold()));
+        // There never will be.
+        if n > hold.of_database().0 {
+            return Err(Full::Database);
+        }
+        if let Some(more) = n.checked_sub(hold.size()).filter(|more| *more > 0) {
+            loop {
+                match hold.wait_more(more, until).await {
+                    Ok(more) => {
+                        hold.join(more);
+                        break;
+                    }
+                    Err(_) if Until::now() < until => tokio::time::sleep(AGAIN).await,
+                    Err(full) => return Err(full),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A place among the packets of the database's large commands. `None`: it didn't come free.
+    pub async fn turn(&self, n: usize, until: Until) -> Option<Hold> {
+        let all = self.of.packets.get_or_init(|| {
+            let quarter = (self.of.hold().of_database().0 / 4).max(1);
+            Budget::of_parts(Share { node: quarter, owner: quarter, database: quarter }, 1)
+        });
+        let who = Who::new(&self.of.db, &self.of.db);
+        loop {
+            match all.wait(&who, n.min(all.share().database), until).await {
+                Ok(place) => return Some(place),
+                Err(_) if Until::now() < until => tokio::time::sleep(AGAIN).await,
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// It is `n` bytes now, or stays what it was if there is no room for so many.
     pub fn set(&mut self, n: usize) -> Result<(), Full> {
         if n == 0 {
@@ -150,6 +194,8 @@ pub(crate) struct Handle {
 struct Now {
     /// Ends the statement that runs.
     interrupt: Option<Interrupt>,
+    /// Between two commands: since the last one that asked for something.
+    idle: Option<tokio::time::Instant>,
     why: Option<Why>,
 }
 
@@ -157,6 +203,20 @@ impl Handle {
     /// What a statement about to run is interrupted by; `None` when it is over.
     pub fn runs(&self, interrupt: Option<Interrupt>) {
         self.now.lock().interrupt = interrupt;
+    }
+
+    pub fn idle(&self, since: Option<tokio::time::Instant>) {
+        self.now.lock().idle = since;
+    }
+
+    /// Close it if it waits for its client's next command, and has for so long. (A command that comes
+    /// just then isn't begun.)
+    fn shut_idle(&self, long: Duration, why: Why) {
+        let mut now = self.now.lock();
+        if now.idle.is_some_and(|since| since.elapsed() >= long) {
+            now.why.get_or_insert(why);
+            self.close.cancel();
+        }
     }
 
     pub fn why(&self) -> Option<Why> {
@@ -228,8 +288,17 @@ impl Connections {
 
     /// Close the connections of everybody or one user, all or just those whose session is awake.
     pub(crate) fn shut(&self, user: Option<&str>, awake: bool, why: Why) {
-        let some: Vec<_> = self.by_id.lock().values().filter(|h| user.is_none_or(|u| h.user.lock().0 == u) && (!awake || h.awake.load(Ordering::SeqCst))).cloned().collect();
+        self.shut_if(why, |h| user.is_none_or(|u| h.user.lock().0 == u) && (!awake || h.awake.load(Ordering::SeqCst)));
+    }
+
+    pub(crate) fn shut_if(&self, why: Why, which: impl Fn(&Handle) -> bool) {
+        let some: Vec<_> = self.by_id.lock().values().filter(|h| which(h)).cloned().collect();
         some.iter().for_each(|h| h.shut(why));
+    }
+
+    /// Close those whose session is awake, holding something, and whose client says nothing for so long.
+    pub(crate) fn shut_idle(&self, long: Duration, why: Why) {
+        self.by_id.lock().values().filter(|h| h.awake.load(Ordering::SeqCst)).for_each(|h| h.shut_idle(long, why));
     }
 
     pub fn count(&self) -> usize {

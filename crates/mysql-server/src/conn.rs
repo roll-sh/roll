@@ -1,6 +1,6 @@
 //! One client's connection on its database's owner: commands in, results out, asleep in between.
 
-use crate::engine::{Database, Engine, Interrupt, Session, Settings, SqlError, Start};
+use crate::engine::{Database, Engine, Interrupt, Sent, Session, Settings, SqlError, Start};
 use crate::io::{Broken, Input, Io, Wire};
 use crate::login::{CHARSET, denied, protocol};
 use crate::node::{Lease, Node, OpenError};
@@ -179,7 +179,13 @@ impl<E: Engine> Node<E> {
         wire.output.answer(seq, frames);
         let input = wire.input.get_mut();
         (input.plain, input.raw) = (plain, raw);
-        let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max_connections as usize, most as usize) {
+        // One whose session comes along had its place where it was, and is in the middle of its work: it isn't
+        // refused here for those who logged in meanwhile.
+        let (max, of_account) = match session {
+            Rest::New { .. } => (max_connections as usize, most as usize),
+            Rest::Asleep { .. } => (usize::MAX, 0),
+        };
+        let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max, of_account) {
             Ok(entry) => entry,
             Err(e) => {
                 wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
@@ -213,7 +219,10 @@ impl<E: Engine> Node<E> {
             if !matches!(next, Next::Go) {
                 return Box::pin(conn.over(next)).await;
             }
-            next = match conn.idle().await {
+            conn.entry.handle.idle(Some(conn.used));
+            let came = conn.idle().await;
+            conn.entry.handle.idle(None);
+            next = match came {
                 Next::Go => Box::pin(conn.command()).await,
                 over => over,
             };
@@ -459,7 +468,7 @@ impl<E: Engine> Conn<E> {
             return Err(Stop::Close(Some(denied(&self.user, self.peer, true))));
         };
         (self.most, self.max_connections) = (account.most, account.max_connections);
-        self.entry.of.belongs_to(account.who);
+        self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
         let closed = self.entry.handle.close.clone();
         let opened = tokio::select! {
             biased;
@@ -504,7 +513,7 @@ impl<E: Engine> Conn<E> {
         let max = self.settings.max_allowed_packet.max(16 << 10);
         let payload = tokio::select! {
             biased;
-            p = input.recv(max, Instant::now() + PATIENCE) => p,
+            p = input.recv(max, Instant::now() + PATIENCE, Some(self.node.cfg.turn)) => p,
             _ = self.entry.handle.close.cancelled() => return Next::Close(None),
         };
         self.wire.output.answer(input.packets.seq, input.frames);
@@ -524,11 +533,12 @@ impl<E: Engine> Conn<E> {
             return Next::Close(None);
         }
         self.entry.of.questions.fetch_add(1, Ordering::Relaxed);
+        self.wire.input.get_mut().run();
         let mut asks_nothing = false;
         let r = match Command::decode(&payload, self.capabilities) {
             Ok(command) => {
                 asks_nothing = matches!(command, Command::Ping) || matches!(command, Command::Query(sql) if is_select_1(sql));
-                self.answer(command).await
+                self.answer(command, &payload).await
             }
             Err(_) => Err(Error::Malformed.into()),
         };
@@ -544,8 +554,8 @@ impl<E: Engine> Conn<E> {
         }
         drop(payload);
         let went = &mut self.wire.output.went;
-        match &self.life {
-            Life::Awake { lease, .. } => lease.traffic(std::mem::take(&mut self.wire.input.get_mut().came), std::mem::take(went)),
+        match &mut self.life {
+            Life::Awake { session, .. } => session.traffic(std::mem::take(&mut self.wire.input.get_mut().came), std::mem::take(went)),
             _ => self.wire.output.tenure = None,
         }
         self.wire.shrink(false);
@@ -570,7 +580,8 @@ impl<E: Engine> Conn<E> {
         self.wire.output.packets.packet(|o| done.end_of_rows(o, self.capabilities));
     }
 
-    async fn answer(&mut self, command: Command<'_>) -> Result<(), Stop> {
+    /// `payload` is the packet that `command` is made of.
+    async fn answer(&mut self, command: Command<'_>, payload: &Bytes) -> Result<(), Stop> {
         match command {
             Command::Quit => return Err(Stop::Close(None)),
             Command::Ping => self.ok(&[]),
@@ -580,7 +591,7 @@ impl<E: Engine> Conn<E> {
                     return Ok(());
                 }
                 self.wake().await?;
-                self.statement(Work::Query(sql)).await;
+                self.statement(Work::Query(sql), Sent::new(std::iter::once(payload.clone()))).await;
             }
             Command::Prepare(sql) => {
                 self.wake().await?;
@@ -588,7 +599,7 @@ impl<E: Engine> Conn<E> {
             }
             Command::Execute { statement, body } => {
                 self.wake().await?;
-                self.execute(statement, body).await?;
+                self.execute(statement, body, payload).await?;
             }
             Command::LongData { statement, param, data } => self.long_data(statement, param, data),
             Command::CloseStatement(id) => {
@@ -659,14 +670,18 @@ impl<E: Engine> Conn<E> {
 
     /// Take over what the last command changed in the session.
     fn settled(&mut self) {
-        if let Life::Awake { session, .. } = &self.life {
+        if let Life::Awake { session, .. } = &mut self.life {
+            // It is asked for again when the session wakes.
+            if let Some(verifier) = session.new_password() {
+                self.stamp = auth::stamp(&verifier);
+            }
             let settings = session.settings();
             self.obey(settings);
         }
     }
 
     /// Run a statement of a session that is awake, listening meanwhile whether the client leaves.
-    async fn statement(&mut self, work: Work<'_>) {
+    async fn statement(&mut self, work: Work<'_>, sent: Sent) {
         let Life::Awake { session, .. } = &mut self.life else { return };
         let handle = self.entry.handle.clone();
         let interrupt = session.interrupt();
@@ -685,8 +700,8 @@ impl<E: Engine> Conn<E> {
         let multi = self.capabilities & cap::MULTI_STATEMENTS != 0;
         let run = async {
             match &work {
-                Work::Query(sql) => session.query(sql, multi, &mut results).await,
-                Work::Execute { statement, params, .. } => session.execute(*statement, params, &mut results).await,
+                Work::Query(sql) => session.query(sql, &sent, multi, &mut results).await,
+                Work::Execute { statement, params, .. } => session.execute(*statement, params, &sent, &mut results).await,
             }
         };
         let r = tokio::select! {
@@ -705,7 +720,7 @@ impl<E: Engine> Conn<E> {
             } => match never {},
         };
         let r = match (r, handle.why()) {
-            (Err(e), Some(Why::Shutdown)) if e.code == 1317 => Err(shutdown()),
+            (Err(e), Some(Why::Shutdown)) if e.code == 1317 || e.code == CONNECTION_KILLED => Err(shutdown()),
             (Err(e), why) if e.code == CONNECTION_KILLED || e.code == 1317 && why == Some(Why::Killed) => {
                 results.give_up();
                 handle.runs(None);
@@ -748,16 +763,18 @@ impl<E: Engine> Conn<E> {
         self.statements.get_mut(&id).ok_or_else(|| SqlError::new(1243, "HY000", format!("Unknown prepared statement handler ({id}) given to mysql_stmt_precheck")))
     }
 
-    async fn execute(&mut self, id: u32, body: &[u8]) -> Result<(), Stop> {
+    async fn execute(&mut self, id: u32, body: &[u8], payload: &Bytes) -> Result<(), Stop> {
         let capabilities = self.capabilities;
         // It is counted until the statement is over.
-        let sent = self.long.remove(&id);
+        let mut long = self.long.remove(&id);
         let s = self.statement_mut(id)?;
         s.cursor = None;
-        if let Some(e) = sent.as_ref().and_then(|l| l.failed.clone()) {
+        if let Some(e) = long.as_ref().and_then(|l| l.failed.clone()) {
             return Err(e.into());
         }
-        let read = Execute::decode(body, capabilities, s.params as usize, &mut s.types, |i| sent.as_ref()?.data.get(&(i as u16)).map(|d| &d[..]));
+        let ahead: BTreeMap<u16, Bytes> = long.as_mut().map(|l| std::mem::take(&mut l.data)).into_iter().flatten().map(|(n, d)| (n, d.into())).collect();
+        let sent = Sent::new(std::iter::once(payload).chain(ahead.values()).cloned());
+        let read = Execute::decode(body, capabilities, s.params as usize, &mut s.types, |i| ahead.get(&(i as u16)).map(|d| &d[..]));
         // They stay with the statement whatever becomes of this.
         let fits = s.count();
         if fits.is_err() {
@@ -769,7 +786,8 @@ impl<E: Engine> Conn<E> {
             BadExecute::Arguments => SqlError::new(1210, "HY000", "Incorrect arguments to mysqld_stmt_execute"),
         })?;
         fits.map_err(no_memory)?;
-        self.statement(Work::Execute { statement: id, params, cursor }).await;
+        self.statement(Work::Execute { statement: id, params, cursor }, sent).await;
+        drop(long);
         Ok(())
     }
 
@@ -782,10 +800,10 @@ impl<E: Engine> Conn<E> {
         if long.failed.is_some() {
             return;
         }
-        // Its buffer grows as a Vec does, but only once there is room for that.
+        // Its buffer grows by a quarter: it is there, and counted, until the execute is over.
         let has = long.data.get(&param).map(|d| (d.len(), d.capacity()));
         let (len, capacity) = has.unwrap_or_default();
-        let wanted = if len + data.len() > capacity { (len + data.len()).max(2 * capacity).max(8) } else { capacity };
+        let wanted = if len + data.len() > capacity { (len + data.len()).max(capacity + capacity / 4).max(8) } else { capacity };
         let held = long.held + wanted - capacity + if has.is_none() { PARAM } else { 0 };
         long.failed = if param >= params {
             Some(SqlError::new(1210, "HY000", "Incorrect arguments to mysql_stmt_precheck"))

@@ -199,7 +199,8 @@ async fn logins() {
                 "ONE",
                 "False",
                 "",
-                "CREATE ROLE a WITH PASSWORD = 'a' AND LOGIN = true",
+                // The reference keeps the password (`crate::passwords`).
+                "CREATE ROLE a (password set, login = true)",
                 "cassandra"
             ]),
         ]
@@ -217,6 +218,52 @@ async fn logins() {
         vec![
             row(&["AUTH", "", "False", "", "LOGIN", "a"]),
             row(&["AUTH", "", "True", "", "LOGIN", "a"]),
+        ]
+    );
+}
+
+/// A request's own keyspace says which tables its texts mean, whatever the session's is: the login
+/// tables are known by it, in a batch and in a statement that can't be prepared.
+#[tokio::test]
+async fn a_requests_own_keyspace_counts() {
+    let store = Store::start(
+        nosql_storage::test_objects("audit_ks"),
+        small_store_config(),
+    )
+    .await
+    .unwrap();
+    let mut h = H::on_config(store, auth_config("db", Dialect::Scylla)).await;
+    h.s.authenticate(&plain("cassandra", "cassandra"))
+        .await
+        .unwrap();
+    h.ok(KS).await;
+    h.ok("USE ks").await;
+    set(&mut h, "audit_tables", "system.roles").await;
+    set(&mut h, "audit_categories", "DML").await;
+    const WHERE_ROWS: &str =
+        "SELECT category, keyspace_name, table_name, operation FROM audit.audit_log";
+    let mut seen = 0;
+    new_rows(&mut h, WHERE_ROWS, &mut seen).await;
+    let params = || QueryParams {
+        keyspace: Some("system".into()),
+        ..Default::default()
+    };
+    let batch = crate::response::Batch {
+        kind: crate::response::BatchKind::Unlogged,
+        statements: vec![crate::response::BatchStatement::Query {
+            text: "UPDATE roles SET salted_hash = 'x' WHERE role = 'a'".into(),
+            values: vec![],
+        }],
+        params: params(),
+    };
+    h.s.batch(batch).await.unwrap();
+    let nope = "INSERT INTO roles (role, salted_hash, nope) VALUES ('a', 'x', 'y')";
+    h.s.query(nope, params()).await.unwrap_err();
+    assert_eq!(
+        new_rows(&mut h, WHERE_ROWS, &mut seen).await,
+        vec![
+            row(&["DML", "system", "roles", "UPDATE roles"]),
+            row(&["DML", "system", "roles", "INSERT INTO roles"]),
         ]
     );
 }

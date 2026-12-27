@@ -53,6 +53,28 @@ async fn a_write_acknowledged_after_a_restore_is_there() {
     assert_eq!(n.data(token, "SELECT count(*) FROM t").await.1["results"][0]["rows"][0][0], 0);
 }
 
+/// A node that has open what a database was before a restore answers nobody from it, though it believes that it may: neither on a
+/// connection from before, nor on a new one. (Two nodes that don't know of each other: a lease that went astray.)
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_before_a_restore_is_read_nowhere() {
+    let shared = Shared::new("sqlite_before");
+    let (x, y) = (shared.node("x").await, shared.node("y").await);
+    let d = y.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
+    assert_eq!(y.data(token, "CREATE TABLE t (a)").await.0, 200);
+    let then = now_ms();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(y.data(token, "INSERT INTO t VALUES (1)").await.0, 200);
+    let count = "SELECT count(*) FROM t";
+    let begun = y.stream(token, &Value::Null, "BEGIN").await;
+    let read = y.stream(token, &begun["baton"], count).await;
+    assert_eq!(read["results"][0]["response"]["result"]["rows"][0][0]["value"], "1");
+    x.ok("POST", &format!("/v1/sqlite/databases/{id}/restore"), json!({ "at_ms": then })).await;
+    let read = y.stream(token, &read["baton"], count).await;
+    assert_eq!(read["code"], "uncertain", "{read}");
+    assert_eq!(y.data(token, count).await.1["results"][0]["rows"][0][0], 0);
+}
+
 /// A token that is revoked while a request is on its way opens nothing any more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revoked_token_takes_no_write() {

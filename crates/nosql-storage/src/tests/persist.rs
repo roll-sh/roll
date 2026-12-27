@@ -449,6 +449,58 @@ async fn a_structure_branch_never_goes_back_to_an_earlier_life() {
     }
 }
 
+/// A branch made again has its parent's rows and none of its own, flushed or only logged, also after a
+/// crash. Nothing leads back to before, and it's done although its numbered copy can't be stored.
+#[tokio::test]
+async fn a_branch_made_again_has_nothing_of_its_own() {
+    let objects = crate::test_objects("persist-made-again");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("parent", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    put(&db, T1, 1, 1, "parent", 1).await;
+    let name = "madeagain";
+    s.branch("parent", name, None).await.unwrap();
+    for (t, copy_fails) in [(2_000, false), (3_000, true)] {
+        clock.set_s(t);
+        let b = s.open(name, DbConfig::default()).await.unwrap();
+        attach(&b).await;
+        put(&b, T1, 1, 2, "flushed", 2).await;
+        b.flush().await.unwrap();
+        put(&b, T1, 1, 3, "logged", 3).await;
+        // Its log is stored and its tables aren't flushed: a crash.
+        b.checkpoint().await.unwrap();
+        drop(b);
+        assert!(s.abandon(name).await);
+        // Left by a deletion that broke off, in a life with more states than this one.
+        let before = manifest::read_manifest(&objects, name).await.unwrap().unwrap();
+        let last = before.version + 40;
+        let left = manifest::Manifest { version: last, ..before };
+        objects.put(&manifest::version_key(name, last), serde_json::to_vec(&left).unwrap().into()).await.unwrap();
+
+        clock.set_s(t + 500);
+        let copies = manifest::versions_prefix(name);
+        if copy_fails {
+            crate::failpoint::arm(&copies);
+        }
+        let done = s.rebranch("parent", name, None, None, None).await;
+        crate::failpoint::disarm(&copies);
+        done.unwrap();
+        let now = manifest::read_manifest(&objects, name).await.unwrap().unwrap();
+        let kept: Vec<u64> = manifest::list_versions(&objects, name).await.unwrap().into_iter().map(|(v, _)| v).collect();
+        assert_eq!(kept, if copy_fails { vec![] } else { vec![now.version] });
+        assert!(now.version > last, "{} after {last}", now.version);
+        assert!(manifest::manifest_at(&objects, name, &now, (t + 100) * 1_000).await.unwrap().is_none(), "a way back");
+        for opened in ["first", "after a crash"] {
+            let b = s.open(name, DbConfig::default()).await.unwrap();
+            attach(&b).await;
+            assert_eq!(get(&b, T1, 1).await, vec![(1, "parent".into())], "{opened}, copy fails: {copy_fails}");
+            drop(b);
+            assert!(s.abandon(name).await);
+        }
+    }
+}
+
 #[tokio::test]
 async fn point_in_time_branch_and_restore() {
     let objects = crate::test_objects("persist-pitr");
@@ -496,8 +548,12 @@ async fn point_in_time_branch_and_restore() {
     let u = s.open("undo", DbConfig::default()).await.unwrap();
     attach(&u).await;
     assert_eq!(get(&u, T1, 1).await, vec![(1, "t4000-overwrite".into()), (2, "t2000".into()), (3, "t3000".into())]);
-    // Too old.
-    assert!(s.branch("d1", "ancient", Some(10)).await.is_err());
+    // Older than its first stored state: a database gives that one, still empty; a branch has none.
+    s.branch("d1", "ancient", Some(10)).await.unwrap();
+    let a = s.open("ancient", DbConfig::default()).await.unwrap();
+    attach(&a).await;
+    assert_eq!(get(&a, T1, 1).await, vec![]);
+    assert!(s.branch("undo", "older", Some(10)).await.is_err());
 }
 
 #[tokio::test]
@@ -698,9 +754,13 @@ async fn manifest_versions_by_time() {
     let v = manifest::manifest_at(&objects, "d", &current, 350_000).await.unwrap().unwrap();
     assert_eq!(v.written_ms, 300_000);
     assert_eq!(v.tables[&T1].sstables.len(), 3);
-    assert!(manifest::manifest_at(&objects, "d", &current, 5_000).await.unwrap().is_none());
     let empty = manifest::manifest_at(&objects, "d", &current, 50_000).await.unwrap().unwrap();
     assert_eq!(empty.written_ms, 10_000);
+    // Asked for a moment before its first state was stored: that state. A branch has none there.
+    assert_eq!(manifest::manifest_at(&objects, "d", &current, 5_000).await.unwrap().unwrap(), empty);
+    s.branch("d", "b", None).await.unwrap();
+    let branch = manifest::read_manifest(&objects, "b").await.unwrap().unwrap();
+    assert!(manifest::manifest_at(&objects, "b", &branch, 5_000).await.unwrap().is_none());
     assert!(empty.tables.values().all(|t| t.sstables.is_empty()), "{:?}", empty.tables);
     // Reopening a database that has a manifest adds no version.
     s.unload("d").await.unwrap();
@@ -886,6 +946,251 @@ async fn a_closed_database_whose_storage_hangs_keeps_no_other_from_waking() {
     assert_eq!(get(&db, T1, 1).await, vec![(1, "before".into()), (2, "after".into())]);
 }
 
+/// The lazy writer had the database in hand when it was unloaded: it stores no manifest any more. A
+/// reset or a restore has read the one it takes the place of by then.
+#[tokio::test]
+async fn an_unloaded_database_writes_no_manifest() {
+    let objects = crate::test_objects("persist-put-away");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("putaway", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    put(&db, T1, 1, 1, "before", 1).await;
+    s.unload("putaway").await.unwrap();
+    let stored = async || objects.version(&manifest::manifest_key("putaway")).await.unwrap().unwrap().e_tag;
+    let left = stored().await;
+    clock.set_s(2_000);
+    assert!(manifest::is_fenced(&db.write_manifest(false).await.unwrap_err()));
+    assert_eq!(stored().await, left);
+}
+
+/// Storage kept a manifest of this node's but its answer was lost (a timeout, a broken connection),
+/// so the node doesn't know the version. That's no other node's: the database goes on, whichever
+/// of a `sync` write and the next manifest finds it.
+#[tokio::test]
+async fn a_manifest_whose_answer_was_lost_is_still_this_nodes() {
+    for sync_write_first in [false, true] {
+        let objects = crate::test_objects("persist-lost-answer");
+        let clock = TestClock::new(1_000_000);
+        let s = store(&objects, "n1", &clock).await;
+        let db = s.open("lostanswer", DbConfig { durability: Durability::Sync, ..Default::default() }).await.unwrap();
+        attach(&db).await;
+        put(&db, T1, 1, 1, "before", 1).await;
+        // What the node would write now.
+        let (stored, v) = manifest::read_manifest_versioned(&objects, "lostanswer").await.unwrap().unwrap();
+        manifest::swap_manifest(&objects, "lostanswer", &manifest::Manifest { written_ms: stored.written_ms + 1, ..stored }, false, Some(&v)).await.unwrap();
+        if !sync_write_first {
+            db.write_manifest(true).await.unwrap();
+        }
+        put(&db, T1, 1, 2, "after", 1).await;
+        db.write_manifest(true).await.unwrap();
+        assert!(!db.is_fenced());
+        // The node dies.
+        drop(db);
+        drop(s);
+        let s = store(&objects, "n2", &clock).await;
+        let db = s.open("lostanswer", DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        assert_eq!(get(&db, T1, 1).await, vec![(1, "before".into()), (2, "after".into())]);
+    }
+}
+
+/// A database this node let go of without writing it out (its unload kept failing) and opens again:
+/// the writes still in the buffer are there. If another node had it in between, they're not.
+#[tokio::test]
+async fn a_database_that_comes_back_finds_what_was_still_buffered() {
+    for had_elsewhere in [false, true] {
+        let objects = crate::test_objects("persist-comes-back");
+        let clock = TestClock::new(1_000_000);
+        let (s1, s2) = (store(&objects, "n1", &clock).await, store(&objects, "n2", &clock).await);
+        let db = s1.open("comesback", DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        put(&db, T1, 1, 1, "buffered", 1).await;
+        drop(db);
+        let mut rows = vec![];
+        if had_elsewhere {
+            let db = s2.open("comesback", DbConfig::default()).await.unwrap();
+            attach(&db).await;
+            put(&db, T1, 1, 2, "elsewhere", 1).await;
+            drop(db);
+            s2.unload("comesback").await.unwrap();
+            rows.push((2, "elsewhere".to_string()));
+        } else {
+            rows.push((1, "buffered".to_string()));
+        }
+        s1.abandon("comesback").await;
+        let db = s1.open("comesback", DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        put(&db, T1, 1, 3, "after", 1).await;
+        rows.push((3, "after".to_string()));
+        assert_eq!(get(&db, T1, 1).await, rows, "had elsewhere: {had_elsewhere}");
+        // Stored, and the node dies: the log says the same.
+        s1.shipper.flush().await.unwrap();
+        drop(db);
+        drop(s1);
+        let s = store(&objects, "n3", &clock).await;
+        let db = s.open("comesback", DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        assert_eq!(get(&db, T1, 1).await, rows, "after a crash, had elsewhere: {had_elsewhere}");
+    }
+}
+
+/// Two nodes that open a database at the same moment read the same manifest (or none) and both
+/// claim it. At most one gets it, whichever comes first and also when the answer to its claim is
+/// lost: the other never takes the stored manifest for its own.
+#[tokio::test]
+async fn of_two_openings_at_once_only_one_gets_the_database() {
+    for case in 0..8 {
+        let (existed, first, answer_lost) = (case & 1 > 0, (case >> 1) & 1, case & 4 > 0);
+        let id = format!("atonce{case}");
+        let what = format!("existed: {existed}, first: {first}, answer lost: {answer_lost}");
+        let objects = crate::test_objects("persist-at-once");
+        let clock = TestClock::new(1_000_000);
+        let nodes = [store(&objects, "n1", &clock).await, store(&objects, "n2", &clock).await];
+        let mut rows = vec![];
+        if existed {
+            let db = nodes[0].open(&id, DbConfig::default()).await.unwrap();
+            attach(&db).await;
+            put(&db, T1, 1, 1, "before", 1).await;
+            drop(db);
+            nodes[0].unload(&id).await.unwrap();
+            rows.push((1, "before".to_string()));
+        }
+        let key = manifest::manifest_key(&id);
+        let held = crate::failpoint::hold(&key);
+        let open = |node: usize| {
+            let (s, id) = (nodes[node].clone(), id.clone());
+            tokio::spawn(async move { s.open(&id, DbConfig::default()).await })
+        };
+        let one = open(first);
+        while held.count() < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let other = open(1 - first);
+        while held.count() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Both have read it.
+        let answer = format!("answer:{key}");
+        if answer_lost {
+            crate::failpoint::arm(&answer);
+        }
+        held.let_one();
+        while !one.is_finished() && held.count() < 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        crate::failpoint::disarm(&answer);
+        // The first claim is stored, and nothing after it: now the other one's.
+        held.let_one();
+        while !other.is_finished() && held.count() < 4 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        held.let_all();
+        let (one, other) = (one.await.unwrap(), other.await.unwrap());
+        assert!(!(one.is_ok() && other.is_ok()), "both have it. {what}");
+        assert_eq!(one.is_ok(), !answer_lost, "{what}");
+        if let Some((node, db)) = one.ok().map(|db| (first, db)).or(other.ok().map(|db| (1 - first, db))) {
+            attach(&db).await;
+            put(&db, T1, 1, 2, "after", 1).await;
+            db.write_manifest(true).await.unwrap();
+            drop(db);
+            nodes[node].unload(&id).await.unwrap();
+            rows.push((2, "after".to_string()));
+        }
+        let db = nodes[1 - first].open(&id, DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        assert_eq!(get(&db, T1, 1).await, rows, "{what}");
+    }
+}
+
+/// A database another node deleted and made anew under its id, restored in place or gave a new
+/// login isn't its old owner's, though it has been opened as often as the old one had.
+#[tokio::test]
+async fn a_database_made_anew_isnt_its_old_owners() {
+    for how in ["made anew", "restored", "given a login"] {
+        let objects = crate::test_objects("persist-anew");
+        let clock = TestClock::new(1_000_000);
+        let (s1, s2) = (store(&objects, "n1", &clock).await, store(&objects, "n2", &clock).await);
+        let old = s1.open("anew", DbConfig::default()).await.unwrap();
+        attach(&old).await;
+        old.write_manifest(true).await.unwrap();
+        clock.set_s(2_000);
+        put(&old, T1, 1, 1, "old", 1).await;
+        match how {
+            "restored" => drop(s2.restore_at("anew", 1_500_000, None).await.unwrap()),
+            "given a login" => s2.sign_in_with("anew", manifest::Login { role: "app".into(), hash: "hash".into(), own: true }).await.unwrap(),
+            _ => {
+                s2.delete_database("anew").await.unwrap();
+                assert!(s2.create("anew").await.unwrap());
+            }
+        }
+        let new = s2.open("anew", DbConfig::default()).await.unwrap();
+        attach(&new).await;
+        put(&new, T1, 1, 2, "new", 1).await;
+        let e = old.write_manifest(true).await.expect_err("the old owner wrote over the new database");
+        assert!(manifest::is_fenced(&e) && old.is_fenced());
+        new.write_manifest(true).await.unwrap();
+        drop(new);
+        s2.unload("anew").await.unwrap();
+        let new = s2.open("anew", DbConfig::default()).await.unwrap();
+        attach(&new).await;
+        let mut rows = get(&new, T1, 1).await;
+        if how == "given a login" {
+            // What it holds stays, so the old owner's row is there if its log was stored by then.
+            rows.retain(|(c, _)| *c != 1);
+        }
+        assert_eq!(rows, vec![(2, "new".into())], "{how}");
+    }
+}
+
+/// A table is truncated and the manifest's numbered copy can't be stored. It's made up for later, as
+/// it was: a restore to just after the truncate doesn't bring the rows back.
+#[tokio::test]
+async fn a_history_copy_that_failed_is_stored_later() {
+    let objects = crate::test_objects("persist-copy-later");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("copylater", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    put(&db, T1, 1, 1, "truncated", 1).await;
+    db.flush().await.unwrap();
+    clock.set_s(2_000);
+    let armed = manifest::versions_prefix("copylater");
+    crate::failpoint::arm(&armed);
+    assert!(db.truncate(T1).await.is_err());
+    crate::failpoint::disarm(&armed);
+    clock.set_s(3_000);
+    s.maintain().await.unwrap();
+    clock.set_s(4_000);
+    put(&db, T1, 1, 2, "after", 4).await;
+    db.flush().await.unwrap();
+    s.restore_at("copylater", 2_500_000, Some("copylater-back")).await.unwrap();
+    let back = s.open("copylater-back", DbConfig::default()).await.unwrap();
+    attach(&back).await;
+    assert_eq!(get(&back, T1, 1).await, vec![]);
+}
+
+/// The old owner of a branch still had a numbered copy to make up for when another node reset it.
+/// It doesn't store it any more: the branch can't go back to before the reset.
+#[tokio::test]
+async fn a_history_copy_isnt_made_up_for_after_a_reset() {
+    let objects = crate::test_objects("persist-copy-reset");
+    let clock = TestClock::new(1_000_000);
+    let (s1, s2) = (store(&objects, "n1", &clock).await, store(&objects, "n2", &clock).await);
+    s1.create("cr-parent").await.unwrap();
+    s1.branch("cr-parent", "cr-child", None).await.unwrap();
+    let old = s1.open("cr-child", DbConfig::default()).await.unwrap();
+    attach(&old).await;
+    let armed = manifest::versions_prefix("cr-child");
+    crate::failpoint::arm(&armed);
+    assert!(old.write_manifest(true).await.is_err());
+    crate::failpoint::disarm(&armed);
+    s2.rebranch("cr-parent", "cr-child", None, None, None).await.unwrap();
+    let versions = manifest::list_versions(&objects, "cr-child").await.unwrap();
+    assert!(manifest::is_fenced(&old.write_manifest(true).await.unwrap_err()));
+    assert_eq!(manifest::list_versions(&objects, "cr-child").await.unwrap(), versions);
+}
+
 /// The manifest is stored, its numbered copy isn't (storage answered with an error): an error to
 /// whoever asked, but still this node's manifest.
 #[tokio::test]
@@ -901,4 +1206,177 @@ async fn a_history_copy_that_fails_keeps_the_database() {
     crate::failpoint::disarm(&armed);
     db.write_manifest(true).await.unwrap();
     assert!(!db.is_fenced());
+}
+
+/// Waits until `held` has as many writes as it should.
+async fn came(held: &crate::failpoint::Held, n: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while held.count() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("nothing came");
+}
+
+/// A flush puts its rows into an SSTable first and records it next. A manifest written between the
+/// two must not say that the log isn't needed: after a crash the rows would be in neither.
+#[tokio::test]
+async fn a_manifest_written_before_a_flush_is_recorded_keeps_the_log() {
+    let objects = crate::test_objects("persist-between");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("between", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    put(&db, T1, 1, 1, "written", 1).await;
+    let held = crate::failpoint::hold("record:between:Flushed");
+    let table = db.get_table(T1).unwrap();
+    let flush = tokio::spawn(async move { table.flush().await });
+    came(&held, 1).await;
+    s.shipper.flush().await.unwrap();
+    db.write_manifest(false).await.unwrap();
+    // The node dies.
+    flush.abort();
+    drop(db);
+    drop(s);
+    let s = store(&objects, "n2", &clock).await;
+    let db = s.open("between", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    assert_eq!(get(&db, T1, 1).await, vec![(1, "written".into())]);
+}
+
+/// A flush given up before it was recorded: the next one records it, though there's nothing left to
+/// write out.
+#[tokio::test]
+async fn a_flush_given_up_is_recorded_by_the_next() {
+    let objects = crate::test_objects("persist-given-up");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("givenup", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    put(&db, T1, 1, 1, "written", 1).await;
+    let held = crate::failpoint::hold("record:givenup:Flushed");
+    let table = db.get_table(T1).unwrap();
+    let flush = tokio::spawn(async move { table.flush().await });
+    came(&held, 1).await;
+    flush.abort();
+    let _ = flush.await;
+    held.let_all();
+    db.flush().await.unwrap();
+    assert_eq!(db.manifest().tables[&T1].sstables.len(), 1);
+    assert_eq!(db.manifest().tables[&T1].flushed_lsn, db.next_lsn() - 1);
+}
+
+/// A compaction and a flush that end together: whichever is recorded last, the manifest has the
+/// SSTables of both.
+#[tokio::test]
+async fn a_compaction_recorded_after_a_flush_keeps_its_rows() {
+    let objects = crate::test_objects("persist-both");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("both", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    let table = db.get_table(T1).unwrap();
+    for c in 1..=2 {
+        put(&db, T1, 1, c, "old", 1).await;
+        table.flush().await.unwrap();
+    }
+    let held = crate::failpoint::hold("record:both:Compacted");
+    let compaction = tokio::spawn({
+        let (table, inputs) = (table.clone(), table.state().sstables.clone());
+        async move { table.compact_these(inputs, 0, u64::MAX).await }
+    });
+    came(&held, 1).await;
+    put(&db, T1, 1, 3, "new", 1).await;
+    table.flush().await.unwrap();
+    held.let_all();
+    compaction.await.unwrap().unwrap();
+    s.shipper.flush().await.unwrap();
+    // The node dies.
+    drop(table);
+    drop(db);
+    drop(s);
+    let s = store(&objects, "n2", &clock).await;
+    let db = s.open("both", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    assert_eq!(get(&db, T1, 1).await, vec![(1, "old".into()), (2, "old".into()), (3, "new".into())]);
+}
+
+/// A branch made on another node than the one that has the parent: with what that one stored since
+/// it wrote the parent's manifest.
+#[tokio::test]
+async fn a_branch_made_elsewhere_has_the_parents_newest_rows() {
+    let objects = crate::test_objects("persist-elsewhere");
+    let clock = TestClock::new(1_000_000);
+    let owner = store(&objects, "n1", &clock).await;
+    let db = owner.open("busy", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    clock.set_s(1_000);
+    put(&db, T1, 1, 1, "flushed", 1).await;
+    db.flush().await.unwrap();
+    clock.set_s(2_000);
+    put(&db, T1, 1, 2, "stored", 1).await;
+    owner.shipper.flush().await.unwrap();
+    clock.set_s(3_000);
+    put(&db, T1, 1, 3, "newest", 1).await;
+    owner.shipper.flush().await.unwrap();
+    let other = store(&objects, "n2", &clock).await;
+    for (name, at, rows) in [("busy-now", None, 3), ("busy-then", Some(2_500_000), 2)] {
+        other.branch("busy", name, at).await.unwrap();
+        let b = other.open(name, DbConfig::default()).await.unwrap();
+        attach(&b).await;
+        let got = get(&b, T1, 1).await;
+        assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), (1..=rows).collect::<Vec<_>>(), "{name}: {got:?}");
+    }
+    // A branch that's there already, reset by a node that doesn't have the parent.
+    other.rebranch("busy", "busy-then", None, None, None).await.unwrap();
+    let b = other.open("busy-then", DbConfig::default()).await.unwrap();
+    attach(&b).await;
+    let want: Vec<(u32, String)> = [(1, "flushed"), (2, "stored"), (3, "newest")].map(|(c, v)| (c, v.to_string())).into();
+    assert_eq!(get(&b, T1, 1).await, want, "reset");
+    // Emptied and written again while a branch is on its way: never the rows of both.
+    let held = crate::failpoint::hold("source:busy");
+    let branch = tokio::spawn({
+        let other = other.clone();
+        async move { other.branch("busy", "busy-truncated", None).await }
+    });
+    came(&held, 1).await;
+    db.truncate(T1).await.unwrap();
+    put(&db, T1, 1, 4, "after", 5).await;
+    owner.shipper.flush().await.unwrap();
+    held.let_all();
+    branch.await.unwrap().unwrap();
+    let b = other.open("busy-truncated", DbConfig::default()).await.unwrap();
+    attach(&b).await;
+    assert_eq!(get(&b, T1, 1).await, vec![(4, "after".into())]);
+}
+
+/// Storage that doesn't answer for one database holds up no other: not its opening, nor its
+/// unloading, nor a branch of it.
+#[tokio::test]
+async fn a_database_whose_storage_hangs_holds_up_no_other() {
+    let objects = crate::test_objects("persist-alone");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("stuck", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    drop(db);
+    let held = crate::failpoint::hold(&manifest::manifest_key("stuck"));
+    let unload = tokio::spawn({
+        let s = s.clone();
+        async move { s.unload("stuck").await }
+    });
+    came(&held, 1).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let db = s.open("free", DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        drop(db);
+        s.branch("free", "free-branch", None).await.unwrap();
+        s.unload("free").await.unwrap();
+        s.delete_database("free").await.unwrap();
+    })
+    .await
+    .expect("another database waits");
+    held.let_all();
+    assert!(unload.await.unwrap().unwrap());
 }

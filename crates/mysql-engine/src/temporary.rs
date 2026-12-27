@@ -11,6 +11,7 @@ use crate::error::from_store;
 use crate::kept::ENTRY;
 use crate::names::Name;
 use crate::session::Session;
+use crate::walk::deep;
 use mysql_parser::ast;
 use mysql_types::{Collation, Error, Result};
 use std::collections::HashMap;
@@ -126,7 +127,7 @@ impl Session {
             0
         } else {
             let rules = self.define_rules(&mut x.table).await?;
-            let made = self.make_alone(&engine, &old, &mut x, &rules, &mut env).await;
+            let made = deep(self.make_alone(&engine, &old, &mut x, &rules, &mut env)).await;
             self.keep_env(env);
             let (mut change, copied) = made?;
             change.mark_temporary(x.table.id, true).await?;
@@ -179,7 +180,7 @@ impl crate::catalog::store::Catalog {
         let change = self.change()?;
         for id in left {
             change.tx.drop_range(&kv_store::Span::prefix(crate::catalog::keys::table(id))).map_err(from_store)?;
-            change.tx.load(crate::catalog::keys::stats(id).into(), None).await.map_err(from_store)?;
+            change.drop_counts(id).await?;
             change.mark_temporary(id, false).await?;
         }
         for (table, index) in indexes {

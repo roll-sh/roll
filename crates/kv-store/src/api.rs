@@ -76,6 +76,11 @@ pub struct StoreOptions {
     /// own timeouts, 30 seconds for the log and manifests and three minutes for tables, and are tried
     /// again.)
     pub memtables_bytes: usize,
+    /// Memory for whatever writes tables, of all databases together: a quarter for flushes, a quarter for
+    /// large transactions' files, half for merges. Who finds none waits (`work.rs`). A merge takes up to
+    /// two `table_bytes` and 32 MB, so with less than four times that one of them alone goes over it. Work
+    /// whose uploads hang may hold half as much again.
+    pub work_bytes: usize,
     /// Databases whose tables are merged at the same time. (One that takes longer than half a minute
     /// doesn't count any more, up to four times as many.)
     pub merges: usize,
@@ -112,6 +117,7 @@ impl Default for StoreOptions {
             disk_cache: None,
             memtable_bytes: 16 << 20,
             memtables_bytes: 256 << 20,
+            work_bytes: 512 << 20,
             merges: 2,
             tx_memory: 8 << 20,
             spill_dir: None,
@@ -330,6 +336,12 @@ impl Tally {
     /// All until now (without commits).
     pub fn used(&self) -> Used {
         Used { rows_read: self.read.load(Relaxed), rows_written: self.written.load(Relaxed), commits: 0 }
+    }
+
+    /// What was counted since `then` isn't: a statement begins again, for no fault of its own.
+    pub fn back_to(&self, then: Used) {
+        self.read.store(then.rows_read, Relaxed);
+        self.written.store(then.rows_written, Relaxed);
     }
 }
 

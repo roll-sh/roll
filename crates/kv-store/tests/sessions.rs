@@ -72,7 +72,7 @@ struct Life {
     told: AtomicU64,
     /// The first byte of the table's keys. A dropped one isn't used again.
     prefix: Mutex<u8>,
-    /// A truncation under way: its commit's mark, and the prefix before.
+    /// A truncation under way: its commit's mark, and the prefix before. (See also [`World::restored`].)
     truncating: Mutex<Option<(Bytes, u8)>>,
 }
 
@@ -90,6 +90,8 @@ struct World {
     /// Where a node took it over: the marks it found, and the last version.
     taken: Mutex<Option<(BTreeSet<Bytes>, Version)>>,
     over: AtomicBool,
+    /// Databases that are this one as it was at a version, made while it was in use.
+    restored: Mutex<Vec<(String, Version)>>,
 }
 
 impl World {
@@ -372,7 +374,8 @@ async fn session(w: Arc<World>, seed: u64, transactions: u32, statements: u32) {
 
 /// TRUNCATE TABLE, now and then: at once, so that merges of its rows are still under way, or with
 /// rows for the new one.
-async fn truncate(w: Arc<World>, seed: u64) {
+/// Some of the time it is restored at once to just before that, while flushes and merges go on.
+async fn truncate(w: Arc<World>, log: Arc<Log>, seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     while !w.over.load(SeqCst) {
         sleep(Duration::from_millis(rng.gen_range(100..1500))).await;
@@ -408,11 +411,22 @@ async fn truncate(w: Arc<World>, seed: u64) {
                 done.version = version;
                 life.truncating.lock().unwrap().take_if(|t| t.0 == done.mark);
                 w.acknowledged(&life, done);
+                if rng.gen_bool(0.3) {
+                    restore(&w, &log, version - 1).await;
+                }
             }
             Err(Error::Gone(_)) if done.asked > 0 => w.unknown.lock().unwrap().push(done),
             Err(Error::Gone(_) | Error::Deadlock | Error::LockWaitTimeout | Error::NoMemory(_)) => {}
             Err(e) => panic!("{e}"),
         }
+    }
+}
+
+/// Make a database that is this one as it was. (It may be written faster than it can be read.)
+async fn restore(w: &World, log: &Arc<Log>, at: Version) {
+    let id = format!("{}-back{}", w.id, w.moment());
+    if log.branch(&w.id, &id, At::Lsn(at), DAY).await.is_ok() {
+        w.restored.lock().unwrap().push((id, at));
     }
 }
 
@@ -427,7 +441,8 @@ async fn take_over(w: Arc<World>, log: Arc<Log>, to: Arc<Store>, after: Duration
     if w.over.load(SeqCst) {
         return;
     }
-    log.fence(&w.id).await.unwrap();
+    // (Storage may take too long over it.)
+    while log.fence(&w.id).await.is_err() {}
     let db = to.open(&w.id).await.unwrap();
     let (found, version) = (marks(&db).await, db.version());
     let was = w.life();
@@ -622,6 +637,8 @@ async fn run(seed: u64) -> Vec<&'static str> {
         ..Default::default()
     };
     let (_, store) = node(&bucket, on(0, &options)).await;
+    // A third node, which only looks.
+    let (looks, elsewhere) = node(&bucket.another(), on(2, &options)).await;
     // Databases of one node share its turn to merge. Crowded ones, and some with one session, whose
     // large transactions come one after the other: (sessions, transactions of each, churn, statements
     // of a transaction at most).
@@ -649,6 +666,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
             unknown: Mutex::default(),
             taken: Mutex::default(),
             over: AtomicBool::new(false),
+            restored: Mutex::default(),
         }));
     }
     let weather = tokio::spawn({
@@ -664,7 +682,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
     let mut sessions = Vec::new();
     for (i, w) in worlds.iter().enumerate() {
         let seed = seed * 1000 + i as u64 * 100;
-        helpers.push(tokio::spawn(truncate(w.clone(), seed + 99)));
+        helpers.push(tokio::spawn(truncate(w.clone(), looks.clone(), seed + 99)));
         helpers.push(tokio::spawn({
             let (w, mut rng) = (w.clone(), StdRng::seed_from_u64(seed + 98));
             async move {
@@ -700,7 +718,6 @@ async fn run(seed: u64) -> Vec<&'static str> {
     weather.abort();
     bucket.faults.lock().speed = 0;
     let mut wrong = Vec::new();
-    let (_, elsewhere) = node(&bucket, on(2, &options)).await;
     for w in &worlds {
         let (life, moved) = (w.life(), w.taken.lock().unwrap().is_some());
         let mut commits = std::mem::take(&mut *w.commits.lock().unwrap());
@@ -724,6 +741,26 @@ async fn run(seed: u64) -> Vec<&'static str> {
         }
         life.db.close().await.unwrap();
         compare(&elsewhere.open(&w.id).await.unwrap(), want, &dropped, &mut wrong).await;
+        // What was restored meanwhile has the state of its moment, and so has what is restored now, from the
+        // history: to around truncations, and anywhere.
+        let mut back = std::mem::take(&mut *w.restored.lock().unwrap());
+        let mut around: Vec<Version> = commits.iter().filter(|c| c.dropped.is_some()).map(|c| c.version - 1).collect();
+        around.push(commits[commits.len() / 2].version);
+        around.sort_unstable();
+        around.dedup();
+        for at in around.into_iter().step_by(3) {
+            let id = format!("{}-then{at}", w.id);
+            looks.branch(&w.id, &id, At::Lsn(at), DAY).await.unwrap();
+            back.push((id, at));
+        }
+        let before = wrong.len();
+        for (id, at) in &back {
+            let empty = Map::new();
+            let then = states.iter().rev().find(|s| s.0 <= *at).map_or(&empty, |s| &s.1);
+            let gone: Vec<Span> = commits.iter().filter(|c| c.version <= *at).filter_map(|c| c.dropped.clone()).collect();
+            compare(&elsewhere.open(id).await.unwrap(), then, &gone, &mut wrong).await;
+        }
+        eprintln!("seed {seed}: {} restores, {} wrong", back.len(), wrong.len() - before);
     }
     wrong
 }
@@ -814,6 +851,73 @@ async fn life(seed: u64) -> Vec<&'static str> {
 /// (By default few, for a suite that takes a minute: run a few hundred after a change of what they cover.)
 /// Runs the seeds `from..to` on four threads, each with a clock of its own that stands still while
 /// anybody has something to do. `KV_SEEDS=from-to` runs others.
+/// The one who drops the wrong table, and wants it back as it was just before. Large transactions, rows of small
+/// tables and drops in any order, all while the first flush still has much to write; and then restores to before
+/// each of the drops, one after the other, as what is stored changes.
+async fn wrong_tables(seed: u64) -> Vec<&'static str> {
+    let (dir, mut rng, ms) = (tempfile::tempdir().unwrap(), StdRng::seed_from_u64(seed), Duration::from_millis);
+    let bucket = Bucket::new(seed, Faults::default());
+    let options = StoreOptions { tx_memory: 8 << 10, spill_dir: Some(dir.path().into()), ..Default::default() };
+    let (log, store) = node(&bucket, options).await;
+    store.create("mysql/a", DAY).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    let mut want = Map::new();
+    let load = async |want: &mut Map, rng: &mut StdRng, table: u8, rows: std::ops::Range<u32>, size: usize| {
+        let tx = db.begin(TxOptions::default()).unwrap();
+        for n in rows {
+            let v = Bytes::from((0..size).map(|_| rng.r#gen()).collect::<Vec<u8>>());
+            tx.load(row(table, n), Some(v.clone())).await.unwrap();
+            want.insert(row(table, n), v);
+        }
+        tx.commit().await.unwrap()
+    };
+    for n in 0..rng.gen_range(10..50) {
+        load(&mut want, &mut rng, 100, n * 5..n * 5 + 5, 1000).await;
+    }
+    bucket.faults.lock().speed = rng.gen_range(50_000..200_000);
+    load(&mut want, &mut rng, 101, 0..12, 1000).await;
+    // That is on its way, for a second or a few. Everything after it overtakes it.
+    sleep(ms(20)).await;
+    bucket.faults.lock().speed = 0;
+    // Each table is one time there: its number isn't used again.
+    let (mut table, mut dropped, mut drops) = (1u8, Vec::new(), Vec::new());
+    for _ in 0..rng.gen_range(3..12) {
+        match rng.gen_range(0..4) {
+            0 | 1 => {
+                let rows = rng.gen_range(1..8);
+                load(&mut want, &mut rng, table, 0..rows, 100).await;
+            }
+            2 => _ = load(&mut want, &mut rng, 102, 0..12, 1000).await,
+            _ => {
+                let gone = Span::prefix(vec![table]);
+                let tx = db.begin(TxOptions::default()).unwrap();
+                tx.drop_range(&gone).unwrap();
+                drops.push((tx.commit().await.unwrap() - 1, want.clone(), dropped.clone()));
+                want.retain(|k, _| *k < gone.start || *k >= gone.end);
+                dropped.push(gone);
+                table += 1;
+            }
+        }
+        sleep(ms(rng.gen_range(0..300))).await;
+    }
+    let mut back = Vec::new();
+    for n in 0..6 {
+        for (at, ..) in &drops {
+            let id = format!("mysql/a-{at}-{n}");
+            log.branch("mysql/a", &id, At::Lsn(*at), DAY).await.unwrap();
+            back.push(id);
+        }
+        sleep(ms(rng.gen_range(200..2000) * (n + 1))).await;
+    }
+    sleep(ms(60_000)).await;
+    let mut wrong = Vec::new();
+    compare(&db, &want, &dropped, &mut wrong).await;
+    for (id, (_, want, dropped)) in back.iter().zip(drops.iter().cycle()) {
+        compare(&store.open(id).await.unwrap(), want, dropped, &mut wrong).await;
+    }
+    wrong
+}
+
 fn over_seeds(from: u64, to: u64, one: impl AsyncFn(u64) -> Vec<&'static str> + Sync) {
     let (from, to) = std::env::var("KV_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((from, to));
     let next = AtomicU64::new(from);
@@ -852,4 +956,9 @@ fn every_answer_fits_the_history() {
 #[test]
 fn jobs_on_the_same_tables_lose_and_bring_back_nothing() {
     over_seeds(0, 100, life);
+}
+
+#[test]
+fn a_dropped_table_comes_back_with_a_restore() {
+    over_seeds(0, 60, wrong_tables);
 }

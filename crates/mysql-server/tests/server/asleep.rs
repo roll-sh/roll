@@ -125,6 +125,40 @@ async fn a_long_wait_timeout_is_for_those_asleep() {
     assert_eq!(b.query("select 1").await.unwrap(), ["1"]);
 }
 
+/// A KILL that comes in the middle of falling asleep or waking counts, also for a statement that waits
+/// for its session.
+#[tokio::test]
+async fn a_kill_between_awake_and_asleep_is_heard() {
+    let s = server(quick(), None).await;
+    for wakes in [false, true] {
+        *s.counts.slow.lock() = Duration::ZERO;
+        let mut c = Client::connect(s.addr, "app.my-1").await;
+        if wakes {
+            asleep(&s).await;
+        }
+        *s.counts.slow.lock() = Duration::from_millis(300);
+        if wakes {
+            c.command(b"\x03sleep 15000").await;
+        }
+        until("it is in the middle of it", || s.counts.between.load(SeqCst) == 1).await;
+        s.node.disconnect("my-1", Some("app"));
+        let over = tokio::time::timeout(Duration::from_secs(3), c.recv()).await;
+        assert_eq!(over.expect("it is closed"), None);
+        until("nothing is left of it", || s.node.connections("my-1") == 0 && s.counts.running.lock().is_empty()).await;
+    }
+}
+
+/// A database whose closing went wrong opens again.
+#[tokio::test]
+async fn a_database_opens_after_its_closing_panicked() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    s.counts.breaks.store(true, SeqCst);
+    until("it broke", || s.counts.closed.load(SeqCst) == 1).await;
+    let again = tokio::time::timeout(Duration::from_secs(3), c.query("select 1, 2")).await;
+    assert_eq!(again.expect("it is opened").unwrap(), ["1", "2"]);
+}
+
 #[tokio::test]
 async fn a_node_that_stops_ends_what_must_end() {
     let s = server(quick(), None).await;
@@ -336,6 +370,38 @@ async fn a_database_that_is_lost_is_let_go_at_once_and_nothing_written() {
         // The transaction had its time only where the database was being handed over.
         assert_eq!(began.elapsed() < Duration::from_millis(600), lost, "{:?}", began.elapsed());
     }
+}
+
+/// While a database is being handed over, everybody who wants it waits for those who hold something. A
+/// client that says nothing holds them up for less long than one that works.
+#[tokio::test]
+async fn a_silent_transaction_holds_a_move_up_for_less_long() {
+    let s = server(Config { grace: Duration::from_secs(20), idle_grace: Duration::from_millis(600), ..quick() }, None).await;
+    let owner = Until::default();
+    s.node.set_owner(Arc::new(owner.clone()));
+    let (mut silent, mut works, mut runs) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    silent.query("begin").await.unwrap();
+    works.query("begin").await.unwrap();
+    // It was silent before: that isn't held against it.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    runs.command(b"\x03sleep 1800").await;
+    let began = std::time::Instant::now();
+    owner.ending.cancel();
+    let working = async {
+        while began.elapsed() < Duration::from_millis(1500) {
+            works.query("select 5").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(works);
+    };
+    let silent = async {
+        assert_eq!(silent.recv().await, None);
+        began.elapsed()
+    };
+    let (silent, (), runs) = tokio::join!(silent, working, runs.recv());
+    assert!(silent > Duration::from_millis(500) && silent < Duration::from_millis(1400), "{silent:?}");
+    assert_eq!(runs.unwrap()[0], 0, "the statement ends well");
+    until("it is unloaded", || s.node.loaded() == 0).await;
 }
 
 /// Another node may have newer commits: nothing more is said of the database, not even the end of what

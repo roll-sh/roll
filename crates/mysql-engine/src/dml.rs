@@ -428,6 +428,10 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         }
         if let (Some(at), Some(counter)) = (auto, &counter) {
             row[at] = number(&row[at], &types[at], counter, numbering, spare, &mut ids)?;
+            if mode == OnDuplicate::Ignore {
+                // The client is told the last one given, if any row went in: also when that one didn't.
+                out.given_id = ids.given_id.or(out.given_id);
+            }
         }
 
         let mut derived = derive(cx, &me.rows, &me.rules, &mut row).await;
@@ -474,6 +478,9 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 out.changed += 1;
                 out.made_id = out.made_id.or(ids.made_id);
                 out.given_id = ids.given_id.or(out.given_id);
+                if let (Some(at), Some(counter)) = (auto, &counter) {
+                    after(&row[at], counter);
+                }
                 cx.fire(me, false, RowEvent::Insert, None, Some(&mut row)).await?;
                 break;
             };
@@ -492,8 +499,9 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             // Only the last of the unique keys is changed in place: a row found by one before it goes and
             // comes again, the same or not.
             let last = d.index == table.indexes.iter().rposition(|i| i.is_unique()).unwrap_or(0);
-            if mode == OnDuplicate::Replace && last && old == row {
-                // The same row again: nothing is to be done, and it isn't called a duplicate.
+            if mode == OnDuplicate::Replace && last && old == row && me.children.is_empty() {
+                // The same row again: nothing is to be done, and it isn't called a duplicate. (One that others may
+                // refer to goes and comes: it may refer to itself, and is refused then.)
                 out.duplicates -= 1;
                 out.affected += 1;
                 break;
@@ -520,6 +528,9 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             passes(cx, i.check.as_ref(), &both).await?;
             if both != old || !there {
                 change_row(cx, family, me, there.then_some(&old[..]), &mut both, &d.key).await?;
+                if let (Some(at), Some(counter)) = (auto, &counter) {
+                    after(&both[at], counter);
+                }
                 out.affected += 2;
                 out.changed += 1;
                 // The client is told the number of the row that was there.
@@ -545,6 +556,23 @@ pub struct Numbering {
     pub rows_before: u64,
 }
 
+fn positive(v: &Value) -> Option<u64> {
+    match v {
+        Value::Int(n) => u64::try_from(*n).ok(),
+        Value::UInt(n) => Some(*n),
+        Value::Real(r) => Some(*r as u64),
+        _ => None,
+    }
+}
+
+/// A row is there with this number, whoever chose it: the next ones come after it. (One that was refused
+/// uses up no number that was given by hand, and one that is rolled back does.)
+fn after(v: &Value, counter: &Counter) {
+    if let Some(n) = positive(v) {
+        counter.at_least(n);
+    }
+}
+
 /// An AUTO_INCREMENT column's value: NULL and 0 ask for the next one.
 fn number(v: &Value, ty: &Type, counter: &Counter, by: Numbering, spare: &mut std::collections::VecDeque<u64>, out: &mut Changed) -> Result<Value> {
     let max = if ty.is_real() { 1 << 53 } else { ty.int_range().1 };
@@ -554,16 +582,14 @@ fn number(v: &Value, ty: &Type, counter: &Counter, by: Numbering, spare: &mut st
         _ => Value::Int(n as i64),
     };
     let given = match v {
-        Value::Null => None,
         Value::Int(0) | Value::UInt(0) if !by.zero_is_value => None,
-        Value::Int(n) if *n <= 0 => return Ok(v.clone()),
-        Value::Int(n) => Some(*n as u64),
-        Value::UInt(n) => Some(*n),
-        Value::Real(r) => Some(*r as u64),
-        _ => None,
+        Value::Int(n) if *n <= 0 => {
+            out.given_id = Some(*n as u64);
+            return Ok(v.clone());
+        }
+        _ => positive(v),
     };
     if let Some(n) = given {
-        counter.at_least(n);
         out.given_id = Some(n);
         return Ok(of(n));
     }
@@ -591,7 +617,9 @@ pub async fn fill_defaults(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, sources:
 
 /// A copied row's AUTO_INCREMENT value: its own, or the next.
 pub fn next_number(v: &Value, ty: &Type, counter: &Counter) -> Result<Value> {
-    number(v, ty, counter, Numbering { increment: 1, offset: 1, zero_is_value: true, rows_before: 0 }, &mut Default::default(), &mut Changed::default())
+    let n = number(v, ty, counter, Numbering { increment: 1, offset: 1, zero_is_value: true, rows_before: 0 }, &mut Default::default(), &mut Changed::default())?;
+    after(&n, counter);
+    Ok(n)
 }
 
 /// What BEFORE UPDATE makes of a row, and of the row there is: [`change_row`] comes after it. `false`:
@@ -777,7 +805,8 @@ impl Side<'_> {
     }
 }
 
-pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) -> Result<Changed> {
+/// `numbered`: of each table the AUTO_INCREMENT column and its counter, if it may get another value.
+pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, numbered: &[Option<(usize, Counter)>], ignore: bool) -> Result<Changed> {
     let tx = cx.tx;
     let several = t.query.width > t.tables[0].table.columns.len() + 1;
     let mut sides = sides(cx, t, family).await?;
@@ -832,6 +861,9 @@ pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
                         continue;
                     }
                     out.changed += 1;
+                    if let Some((at, counter)) = &numbered[n] {
+                        after(&new[*at], counter);
+                    }
                 }
                 cx.fire(s.me, false, RowEvent::Update, Some(&old), Some(&mut new)).await?;
             }

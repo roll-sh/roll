@@ -356,8 +356,31 @@ async fn keys(s: &Server) -> (std::collections::BTreeMap<Vec<u8>, usize>, usize)
     (tables, notes)
 }
 
-/// kv-store lets dropped rows go from storage though nothing is written after the drop: from its next push on.
-const STORE_LETS_GO: bool = false;
+/// CHECK TABLE reads the rows and the indexes: an entry that is missing or another one is told of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_finds_an_index_that_lost_an_entry() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(20), KEY a (a), UNIQUE KEY b (b, a)); INSERT INTO t VALUES (1, 5, 'x'), (2, NULL, 'y'), (3, 5, NULL)").await;
+    assert_eq!(c.run("CHECK TABLE t").await, "test.t|check|status|OK");
+    let tx = s.engine.stored().begin(Default::default()).unwrap();
+    let mut rows = tx.scan(kv_store::Span::prefix(vec![16]).into(), Default::default()).unwrap();
+    let mut entries: std::collections::BTreeMap<Vec<u8>, Vec<bytes::Bytes>> = Default::default();
+    loop {
+        let b = rows.next_batch().await.unwrap();
+        if b.is_empty() {
+            break;
+        }
+        b.iter().for_each(|(k, _)| entries.entry(k[1..9].to_vec()).or_default().push(k.to_vec().into()));
+    }
+    // The rows, and then the two indexes, the unique one first.
+    let its: Vec<_> = entries.into_values().filter(|e| e.len() == 3).collect();
+    let its = &its[its.len() - 3..];
+    tx.load(its[1][0].clone(), None).await.unwrap();
+    tx.load(its[2][0].clone(), Some(bytes::Bytes::from_static(&[0, 0, 9]))).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(c.run("CHECK TABLE t").await, "test.t|check|Warning|InnoDB: Index 'b' contains 2 entries, should be 3.\ntest.t|check|Warning|InnoDB: Index 'a' has entries that aren't those of the rows.\ntest.t|check|error|Corrupt");
+}
 
 /// Whatever ends an ALTER, and whenever, nothing of it stays stored: not in the store's keys and not in the bytes
 /// that are paid for. An error or KILL clears up at once, what a node that is gone left goes when the database is
@@ -418,7 +441,7 @@ async fn an_alter_that_ends_early_leaves_nothing_stored() {
             assert_eq!((tables.values().copied().collect::<Vec<_>>(), notes), (vec![16384], 0), "{what}: one table with one index");
             let now;
             (s, now) = s.stored_bytes().await;
-            assert!(!STORE_LETS_GO || now < before + before / 4, "{what}: {before} bytes before, {now} after");
+            assert!(now < before + before / 4, "{what}: {before} bytes before, {now} after");
         }
     }
     // And one that ends well leaves the new table alone.
@@ -428,13 +451,13 @@ async fn an_alter_that_ends_early_leaves_nothing_stored() {
     assert_eq!(keys(&s).await.0.values().copied().collect::<Vec<_>>(), [16384]);
     let now;
     (s, now) = s.stored_bytes().await;
-    assert!(!STORE_LETS_GO || now < before + before / 2, "after an ALTER: {before} bytes before, {now} after");
+    assert!(now < before + before / 2, "after an ALTER: {before} bytes before, {now} after");
     let mut c = s.connect(Some("test")).await;
     c.run("DROP TABLE t").await;
     c.0.end().await;
     let now;
     (_, now) = s.stored_bytes().await;
-    assert!(!STORE_LETS_GO || now < before / 4, "after DROP TABLE: {before} bytes before, {now} after");
+    assert!(now < before / 4, "after DROP TABLE: {before} bytes before, {now} after");
 }
 
 /// Several begin at once in a database that was just loaded: none takes another's for leftovers.

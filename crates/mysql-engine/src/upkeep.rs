@@ -1,15 +1,16 @@
 //! ANALYZE, CHECK, OPTIMIZE and REPAIR TABLE, and the statistics the planner goes by.
 
-use crate::api::{Column, ColumnFlags, Sink};
+use crate::api::{Column, ColumnFlags, Killer, Sink};
 use crate::catalog::{IndexKind, Relation, Stats, Table, keys};
 use crate::error::from_store;
 use crate::names::{Mode, Name};
 use crate::session::Session;
 use crate::statement::text_column;
-use kv_store::{Db, KeyRange, ScanOptions, Span, TxOptions};
+use kv_store::{Db, Isolation, KeyRange, ScanOptions, Span, TxOptions};
 use mysql_parser::ast::{MaintenanceTask as T, TableMaintenance};
 use mysql_types::codec::encode_key;
 use mysql_types::{Error, Kind, Result, Type, Value};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// Entries of an index that are looked at: enough for a guess, and a fraction of a second.
@@ -75,6 +76,77 @@ pub async fn sample(db: &Db, t: &Table, most: usize) -> Result<Stats> {
     Ok(out)
 }
 
+/// How many entries, and the sum of their hashes: the same for the same entries in any order.
+#[derive(Default, PartialEq)]
+struct Seen {
+    entries: u64,
+    sum: u64,
+}
+
+impl Seen {
+    fn add(&mut self, key: &[u8], value: &[u8]) {
+        let mut h = std::hash::DefaultHasher::new();
+        (key, value).hash(&mut h);
+        self.entries += 1;
+        self.sum = self.sum.wrapping_add(h.finish());
+    }
+}
+
+/// CHECK TABLE: every row is read, and every index has the entries that the rows make, no fewer and no others. What
+/// is wrong, a line for each index. (Not of a FULLTEXT index, whose entries are the rows' words.)
+async fn check(db: &Db, t: &Arc<Table>, killer: &Killer) -> Result<Vec<String>> {
+    let layout = crate::rows::Rows::new(t.clone())?;
+    let tx = db.begin(TxOptions { isolation: Isolation::RepeatableRead, ..TxOptions::default() }).map_err(from_store)?;
+    let looked: Vec<usize> = (1..t.indexes.len()).filter(|n| t.indexes[*n].kind != IndexKind::FullText).collect();
+    let all: Vec<usize> = (0..t.columns.len()).collect();
+    let (mut made, mut there, mut wrong) = (Vec::new(), Vec::new(), Vec::new());
+    made.resize_with(looked.len(), Seen::default);
+    there.resize_with(looked.len(), Seen::default);
+    let mut row = vec![Value::Null; t.columns.len()];
+    let (mut rows, mut unread) = (0u64, 0u64);
+    let mut scan = tx.scan(layout.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
+    loop {
+        let batch = killer.guard(std::pin::pin!(scan.next_batch())).await?.map_err(from_store)?;
+        if batch.is_empty() {
+            break;
+        }
+        for at in 0..batch.len() {
+            rows += 1;
+            if layout.decode(batch.value(at), &all, &mut row).is_err() {
+                unread += 1;
+                continue;
+            }
+            for (seen, n) in made.iter_mut().zip(&looked) {
+                let (k, v) = layout.entry(*n, &row, batch.key(at))?;
+                seen.add(&k, &v);
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    if unread > 0 {
+        wrong.push(format!("InnoDB: {unread} of {rows} rows can't be read."));
+    }
+    for ((seen, made), n) in there.iter_mut().zip(&made).zip(&looked) {
+        let mut scan = tx.scan(layout.indexes[*n].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
+        loop {
+            let batch = killer.guard(std::pin::pin!(scan.next_batch())).await?.map_err(from_store)?;
+            if batch.is_empty() {
+                break;
+            }
+            (0..batch.len()).for_each(|at| seen.add(batch.key(at), batch.value(at)));
+            tokio::task::yield_now().await;
+        }
+        let name = &t.indexes[*n].name;
+        if seen.entries != made.entries {
+            wrong.push(format!("InnoDB: Index '{name}' contains {} entries, should be {}.", seen.entries, made.entries));
+        } else if seen != made {
+            wrong.push(format!("InnoDB: Index '{name}' has entries that aren't those of the rows."));
+        }
+    }
+    tx.rollback().await.map_err(from_store)?;
+    Ok(wrong)
+}
+
 impl Session {
     pub(crate) async fn maintain(&mut self, m: &TableMaintenance, more: bool, sink: &mut dyn Sink) -> Result<()> {
         let op = match &m.task {
@@ -121,7 +193,14 @@ impl Session {
                     say("status", "OK");
                 }
                 T::Repair { .. } => say("note", "The storage engine for the table doesn't support repair"),
-                _ => say("status", "OK"),
+                _ => {
+                    let wrong = check(&self.engine.db, t, &self.killer).await?;
+                    wrong.iter().for_each(|w| say("Warning", w));
+                    match wrong.is_empty() {
+                        true => say("status", "OK"),
+                        false => say("error", "Corrupt"),
+                    }
+                }
             }
         }
         self.table(&answer(), rows, more, sink).await

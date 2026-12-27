@@ -59,7 +59,55 @@ impl PartialEq for Values {
 
 /// A function of mysql-types' registry, bound to its arguments' types: they and its name say all.
 #[derive(Clone, Debug)]
-pub struct Function(pub Arc<Call>);
+pub struct Function(pub Arc<Call>, pub Takes);
+
+impl Function {
+    pub fn new(call: Call) -> Function {
+        let takes = Takes::of(call.name());
+        Function(Arc::new(call), takes)
+    }
+}
+
+/// Which of a call's arguments are evaluated: a subquery that isn't may have too many rows, and a function that
+/// isn't called writes nothing. As 8.4.13 does it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Takes {
+    All,
+    /// Up to the first that isn't NULL.
+    ToValue,
+    /// Up to the first NULL, which is the answer.
+    ToNull,
+    /// None after the first when that is NULL.
+    Given,
+    /// The second or the third, as the first says.
+    If,
+    /// The one of that number.
+    Nth,
+    /// None after a first one that is NULL.
+    ToFirstNull,
+    /// Those whose bits the first one has.
+    Bits,
+    /// Up to the one that equals the first, or is greater than it. None after a first one that is NULL.
+    ToEqual,
+    ToGreater,
+}
+
+impl Takes {
+    fn of(name: &str) -> Takes {
+        match name {
+            "coalesce" | "ifnull" => Takes::ToValue,
+            "if" => Takes::If,
+            "elt" => Takes::Nth,
+            "concat_ws" => Takes::Given,
+            "nullif" => Takes::ToFirstNull,
+            "make_set" => Takes::Bits,
+            "field" => Takes::ToEqual,
+            "interval" => Takes::ToGreater,
+            "concat" | "greatest" | "least" | "replace" | "substring" | "substr" | "mid" | "like" | "date_add" | "date_sub" | "lpad" | "rpad" | "xor" => Takes::ToNull,
+            _ => Takes::All,
+        }
+    }
+}
 
 impl PartialEq for Function {
     fn eq(&self, o: &Function) -> bool {
@@ -350,6 +398,8 @@ pub struct KeyRange {
     pub null_safe: Vec<bool>,
     pub low: Bound<Expr>,
     pub high: Bound<Expr>,
+    /// Instead of bounds: the LIKE whose pattern says how the next part begins.
+    pub like: Option<Expr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

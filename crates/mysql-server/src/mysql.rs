@@ -1,7 +1,7 @@
 //! `mysql-engine` behind the traits of [`crate::engine`]: its values and columns in the protocol's
 //! terms.
 
-use crate::engine::{self, Database, Field, Interrupt, Settings, SqlError, Start};
+use crate::engine::{self, Database, Field, Interrupt, Sent, Settings, SqlError, Start};
 use crate::peers::Connections;
 use crate::results::{Gone, Results};
 use futures::future::BoxFuture;
@@ -39,6 +39,10 @@ impl engine::Engine for Mysql {
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Served> {
         Served::open(self.store.clone(), self.work.clone(), format!("mysql/{id}"), connections, (self.directory)(id)).await
+    }
+
+    async fn is_current(&self, _: &str, _: &Served) -> bool {
+        true
     }
 }
 
@@ -153,10 +157,6 @@ impl Database for Served {
     async fn lost(&self) {
         self.0.gone().await
     }
-
-    fn traffic(&self, received: u64, sent: u64) {
-        self.0.traffic(received, sent)
-    }
 }
 
 fn internal(what: &str) -> SqlError {
@@ -202,7 +202,8 @@ impl engine::Session for Session {
 
     fn interrupt(&self) -> Interrupt {
         let killer = self.0.killer();
-        Arc::new(move || killer.kill_query())
+        // (Ending the query alone would end one SLEEP() of several.)
+        Arc::new(move || killer.kill_connection())
     }
 
     fn killed(&self) -> BoxFuture<'static, ()> {
@@ -210,10 +211,18 @@ impl engine::Session for Session {
         Box::pin(async move { killer.until_connection_killed().await })
     }
 
-    async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
+    fn new_password(&mut self) -> Option<[u8; 32]> {
+        self.0.new_password()
+    }
+
+    fn traffic(&mut self, received: u64, sent: u64) {
+        self.0.traffic(received, sent)
+    }
+
+    async fn query(&mut self, sql: &[u8], sent: &Sent, multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
         self.0.set_multi_statements(multi);
         let mut sink = self.sink(out);
-        Ok(self.0.execute(sql, &mut sink).await?)
+        Ok(self.0.execute_shared(sent.part(sql), &mut sink).await?)
     }
 
     async fn prepare(&mut self, sql: &[u8]) -> Result<engine::Prepared, SqlError> {
@@ -222,9 +231,9 @@ impl engine::Session for Session {
         Ok(engine::Prepared { id: p.id, params: wire(&p.params), columns: wire(&p.columns), warnings: p.warnings })
     }
 
-    async fn execute(&mut self, statement: u32, params: &[Wire<'_>], out: &mut Results<'_>) -> Result<(), SqlError> {
+    async fn execute(&mut self, statement: u32, params: &[Wire<'_>], sent: &Sent, out: &mut Results<'_>) -> Result<(), SqlError> {
         let client = self.0.variable("character_set_client").and_then(|n| Charset::by_name(&n).ok()).map_or(Collation::DEFAULT, Collation::default_of);
-        let params = params.iter().map(|p| param(*p, client)).collect::<Result<_, _>>()?;
+        let params = params.iter().map(|p| param(*p, client, sent)).collect::<Result<_, _>>()?;
         let mut sink = self.sink(out);
         Ok(self.0.execute_prepared(statement, params, &mut sink).await?)
     }
@@ -265,7 +274,7 @@ impl engine::Session for Session {
 
 /// A parameter as the engine takes it. What no date or time can be is refused, where MySQL silently
 /// takes an empty value for it.
-fn param(p: Wire<'_>, client: Collation) -> Result<Param, SqlError> {
+fn param(p: Wire<'_>, client: Collation, sent: &Sent) -> Result<Param, SqlError> {
     let bad = || SqlError::new(1210, "HY000", "Incorrect arguments to mysqld_stmt_execute");
     let fraction = |micros| if micros > 0 { 6 } else { 0 };
     let (value, ty) = match p {
@@ -282,8 +291,8 @@ fn param(p: Wire<'_>, client: Collation) -> Result<Param, SqlError> {
             let ty = Type::decimal((d.int_digits() + d.scale() as u32).max(1), d.scale());
             (Value::Decimal(d), ty)
         }
-        Wire::Text(text) => (Value::bytes(text.to_vec()), Type::varchar(client.charset().chars(text) as u32, client)),
-        Wire::Blob(bytes) => (Value::bytes(bytes.to_vec()), Type::varchar(bytes.len() as u32, Collation::BINARY)),
+        Wire::Text(text) => (Value::Bytes(sent.part(text)), Type::varchar(client.charset().chars(text) as u32, client)),
+        Wire::Blob(bytes) => (Value::Bytes(sent.part(bytes)), Type::varchar(bytes.len() as u32, Collation::BINARY)),
         Wire::Date { year, month, day } => {
             if year > 9999 || month > 12 || day > 31 {
                 return Err(bad());
@@ -542,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_parameter_is_a_value_or_refused() {
-        let p = |v| param(v, Collation::DEFAULT).map(|p| p.value);
+        let p = |v| param(v, Collation::DEFAULT, &Sent::default()).map(|p| p.value);
         assert_eq!(p(Wire::Decimal(b"12.50")), Ok(Value::Decimal(Decimal::parse(b"12.50").unwrap().0)));
         assert_eq!(p(Wire::Time { negative: true, hours: 145, minutes: 2, seconds: 3, micros: 0 }), Ok(Value::Time(Time::new(true, 145, 2, 3, 0))));
         // 100 days are the end of TIME, as MySQL answers.

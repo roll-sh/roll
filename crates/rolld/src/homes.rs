@@ -3,6 +3,8 @@
 //! somebody deletes, since the workspace keeps the home of a thing that's gone (its id is never given
 //! out again). `GET /v1/workspace/projects/{id}/homes` answers the same list.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +17,14 @@ use crate::products::{Product, Products};
 
 /// How long every product together has to answer; past it nobody knows, and the delete waits.
 const ANSWERED_IN: Duration = Duration::from_secs(20);
+
+/// The kinds whose every branch leaves its home behind when it's deleted (a preview's, a run's), and
+/// where their product lists them: past [`ONE_BY_ONE`] of them in a project, they're looked for there.
+const BY_LIST: [(Kind, &str); 2] = [(Kind::Redis, "/v1/redis/databases"), (Kind::Nosql, "/v1/nosql/databases")];
+
+/// How many of one of [`BY_LIST`]'s kinds are asked about one by one: thousands aren't answered within
+/// [`ANSWERED_IN`], and the project could never be deleted.
+const ONE_BY_ONE: usize = 50;
 
 /// What it's called to a person.
 fn what(kind: Kind) -> &'static str {
@@ -56,17 +66,33 @@ fn asks(kind: Kind, id: &str) -> Option<(Product, String)> {
 }
 
 /// Its name, if the answer has it: one's own, or a list's (queues have no route for just one), where
-/// what it goes by is its `ref`, or its name if it says none.
+/// what it goes by is its `ref`, or its name if it says none, or its id ([`BY_LIST`]).
 fn named(kind: Kind, answer: &Value, id: &str) -> Option<String> {
     // Every deployment's own Tasks server: nobody made it or can delete it.
     if (kind, id) == (Kind::Tasks, "default") {
         return None;
     }
     let one = match answer {
-        Value::Array(all) => all.iter().find(|v| v["ref"].as_str().or(v["name"].as_str()) == Some(id))?,
+        Value::Array(all) => all.iter().find(|v| v["ref"].as_str().or(v["name"].as_str()) == Some(id) || v["id"].as_str() == Some(id))?,
         one => one,
     };
+    // Deleted, and there until it's purged only so that it can be undeleted: nobody has to wait for that.
+    if matches!(kind, Kind::Sqlite | Kind::Mysql) && !one["deleted_ms"].is_null() {
+        return None;
+    }
     Some(one["name"].as_str().unwrap_or(id).to_string())
+}
+
+/// Whether a thing is there, by what its product answered: `listed`, where all of a kind are listed (then
+/// [`named`] looks for it). `None`: nobody can tell.
+fn there(listed: bool, status: StatusCode, answer: &Value) -> Option<bool> {
+    match status {
+        // The product says so, in words: a route that isn't there answers a bare 404, which tells
+        // nothing about the thing. A list that says it is about another one, gone while it was read.
+        StatusCode::NOT_FOUND if !listed && answer["error"].is_string() => Some(false),
+        s if s.is_success() && (!listed || answer.is_array()) => Some(true),
+        _ => None,
+    }
 }
 
 /// A project's apps as roll apps lists them: an app's project is in its own row, and it gets a home
@@ -107,21 +133,33 @@ async fn still_home_to(ws: &Workspace, at: &Project, api: &crate::secrets::Api, 
             things.push((r.kind, r.r#ref.clone(), false));
         }
     }
+    let lists: Vec<(Kind, &str)> = BY_LIST.into_iter().filter(|(kind, _)| things.iter().filter(|t| t.0 == *kind).count() > ONE_BY_ONE).collect();
+    // A list is asked for once.
+    let mut asked: HashMap<String, (StatusCode, Value)> = HashMap::new();
     for (kind, id, homed) in things {
         let Some((product, path)) = asks(kind, &id) else { continue };
+        let list = lists.iter().find(|(k, _)| *k == kind).map(|(_, list)| list.to_string());
+        let listed = list.is_some() || kind == Kind::Queue;
+        let path = list.unwrap_or(path);
         let what = what(kind);
         if !on.on(product) {
             return Err(format!("this node doesn't run what has {what} {id}"));
         }
-        let (status, answer) = api.call_async(Method::GET, &path, None).await.map_err(|e| e.to_string())?;
-        match status {
-            // The product says so, in words: a route that isn't there answers a bare 404, which tells
-            // nothing about the thing.
-            StatusCode::NOT_FOUND if answer["error"].is_string() => {}
-            // A person's own search cluster stays theirs, whatever canvas it was on.
-            _ if !homed && kind == Kind::Search && answer["owner"].is_string() => {}
-            s if s.is_success() => here.extend(named(kind, &answer, &id).map(|name| StillHome { kind, r#ref: id, name })),
-            s => return Err(format!("{what} {id}: {s}")),
+        let (status, answer) = match asked.entry(path) {
+            Entry::Occupied(said) => said.into_mut(),
+            Entry::Vacant(first) => {
+                let said = api.call_async(Method::GET, first.key(), None).await.map_err(|e| e.to_string())?;
+                first.insert(said)
+            }
+        };
+        // A person's own search cluster stays theirs, whatever canvas it was on.
+        if !homed && kind == Kind::Search && answer["owner"].is_string() {
+            continue;
+        }
+        match there(listed, *status, answer) {
+            Some(true) => here.extend(named(kind, answer, &id).map(|name| StillHome { kind, r#ref: id, name })),
+            Some(false) => {}
+            None => return Err(format!("{what} {id}: {status}")),
         }
     }
     Ok(here)
@@ -168,4 +206,31 @@ pub fn guard(workspace: &Arc<Workspace>, access: &Arc<Access>, api: crate::secre
         let (all, them) = (here.iter().map(named).collect::<Vec<_>>().join(", "), them(here.len()));
         Err(Refusal { status: 409, code: "not_empty".into(), message: format!("project {} is still home to {}: delete {them}, or move {them} to another project, first{off}", d.project.name, all) })
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// One thing's own 404 in words says it's gone; a list's never does, nor does a list that isn't one.
+    #[test]
+    fn only_a_things_own_answer_says_it_is_gone() {
+        let gone = json!({ "error": "no Redis database rdb_1" });
+        assert_eq!(there(false, StatusCode::NOT_FOUND, &gone), Some(false));
+        assert_eq!(there(false, StatusCode::NOT_FOUND, &Value::Null), None, "a route that isn't there");
+        assert_eq!(there(true, StatusCode::NOT_FOUND, &gone), None, "a list that fails");
+        assert_eq!(there(true, StatusCode::OK, &gone), None, "a list that isn't one");
+        assert_eq!((there(true, StatusCode::OK, &json!([])), there(false, StatusCode::OK, &json!({ "id": "rdb_1" }))), (Some(true), Some(true)));
+        assert_eq!(there(false, StatusCode::SERVICE_UNAVAILABLE, &gone), None);
+    }
+
+    /// A roll sqlite or roll mysql database in the trash doesn't keep its project from being deleted.
+    #[test]
+    fn a_database_in_the_trash_is_nobodys_home() {
+        for kind in [Kind::Sqlite, Kind::Mysql] {
+            let one = |deleted: Value| named(kind, &json!({ "id": "x-1", "name": "shop", "deleted_ms": deleted }), "x-1");
+            assert_eq!((one(Value::Null), one(json!(1))), (Some("shop".into()), None));
+        }
+    }
 }

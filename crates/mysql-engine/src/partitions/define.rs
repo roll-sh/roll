@@ -4,7 +4,7 @@ use super::{By, MOST, Once, Part, Partition, Partitioning, Said, not_managed};
 use crate::api::Sink;
 use crate::bind::rules::Rules;
 use crate::catalog::store::Change;
-use crate::catalog::{Relation, Table, same_name};
+use crate::catalog::{IndexKind, Relation, Table, same_name};
 use crate::dml::Writer;
 use crate::error::from_store;
 use crate::exec::{Cx, Expressions};
@@ -40,20 +40,52 @@ fn check(t: &Table, e: &ast::Expr) -> Result<()> {
     if !crate::walk::any(e, &mut |e| matches!(e.kind, E::Column(_))) {
         return Err(Error::new(1486, "Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed"));
     }
-    allowed(t, e, false)
+    let blob = |ty: Type| ty.is_blob() || ty.kind == Kind::Json;
+    if crate::walk::any(e, &mut |e| matches!(&e.kind, E::Column(c) if t.column(&c.name.name).and_then(|c| c.ty.to_type().ok()).is_some_and(blob))) {
+        return Err(Error::new(1502, "A BLOB field is not allowed in partition function"));
+    }
+    // (A column alone is refused for its type, where it is.)
+    if matches!(e.kind, E::Column(_)) { Ok(()) } else { allowed(t, e, None) }
 }
 
-fn allowed(t: &Table, e: &ast::Expr, zoned: bool) -> Result<()> {
-    let ok = match &e.kind {
-        E::Literal(_) => true,
-        E::Column(c) => match t.column(&c.name.name) {
+/// The columns a function gives the same for whoever asks, and whenever, by their types. `None`: any.
+fn same_for_all(e: &ast::Expr) -> Option<&'static [&'static str]> {
+    use ast::IntervalUnit as U;
+    const DAYS: &[&str] = &["date", "datetime"];
+    const TIMES: &[&str] = &["time", "datetime"];
+    match &e.kind {
+        E::Func { name, .. } => match name.name.name.as_str() {
+            "datediff" | "day" | "dayofmonth" | "dayofweek" | "dayofyear" | "month" | "quarter" | "to_days" | "to_seconds" | "weekday" | "year" | "yearweek" => Some(DAYS),
+            "hour" | "microsecond" | "minute" | "second" | "time_to_sec" => Some(TIMES),
             // Which day a moment is on depends on who asks; its number of seconds doesn't.
-            Some(c) if c.ty.kind == "timestamp" && !zoned => {
-                return Err(Error::new(1486, "Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed"));
-            }
+            "unix_timestamp" => Some(&["timestamp"]),
+            _ => None,
+        },
+        E::Extract { unit, .. } => Some(match unit {
+            U::Year | U::Quarter | U::Month | U::Day | U::YearMonth => DAYS,
+            // Which week it is is a setting of the session's.
+            U::Week => &[],
+            U::DayHour | U::DayMinute | U::DaySecond | U::DayMicrosecond => &["datetime"],
+            _ => TIMES,
+        }),
+        _ => None,
+    }
+}
+
+fn allowed(t: &Table, e: &ast::Expr, asks: Option<&[&str]>) -> Result<()> {
+    let varies = || Err(Error::new(1486, "Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed"));
+    let ok = match &e.kind {
+        // (Of anything else a function of dates makes a date as the session does.)
+        k if asks.is_some() && !matches!(k, E::Column(_)) => return varies(),
+        E::Literal(_) => true,
+        E::Column(c) => match (t.column(&c.name.name), asks) {
+            (Some(c), Some(kinds)) if !kinds.contains(&&*c.ty.kind) => return varies(),
+            (Some(c), None) if c.ty.kind == "timestamp" => return varies(),
             _ => true,
         },
         E::Unary { op: UnaryOp::Neg, .. } | E::Extract { .. } => true,
+        // (It would be a number as its collation reads it.)
+        E::Binary { op: BinaryOp::IntDiv, left, right } if [left, right].into_iter().any(|e| is_text(t, e)) => false,
         E::Binary { op, .. } => matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::IntDiv | BinaryOp::Mod),
         E::Func { name, .. } => name.schema.is_none() && ALLOWED.contains(&name.name.name.as_str()),
         _ => false,
@@ -61,8 +93,16 @@ fn allowed(t: &Table, e: &ast::Expr, zoned: bool) -> Result<()> {
     if !ok {
         return Err(Error::new(1564, "This partition function is not allowed"));
     }
-    let zoned = matches!(&e.kind, E::Func { name, .. } if name.name.name == "unix_timestamp");
-    crate::walk::children(e).into_iter().try_for_each(|e| allowed(t, e, zoned))
+    // How YEARWEEK counts is said beside its date.
+    let mode = |n: usize| n > 0 && matches!(&e.kind, E::Func { name, .. } if name.name.name == "yearweek");
+    crate::walk::children(e).into_iter().enumerate().try_for_each(|(n, c)| allowed(t, c, same_for_all(e).filter(|_| !mode(n))))
+}
+
+/// A column of texts that have a collation.
+fn is_text(t: &Table, e: &ast::Expr) -> bool {
+    let E::Column(c) = &e.kind else { return false };
+    let ty = t.column(&c.name.name).and_then(|c| c.ty.to_type().ok());
+    ty.is_some_and(|ty| ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set))
 }
 
 fn by(t: &Table, p: &PartitionBy) -> Result<By> {
@@ -103,6 +143,21 @@ fn said(options: &[ast::PartitionOption]) -> Said {
 }
 
 impl Partitioning {
+    /// The functions of a table whose columns were given other types, which they may not take: what a text says of a
+    /// year depends on who asks.
+    pub(crate) fn check_again(&self, t: &Table) -> Result<()> {
+        for b in std::iter::once(&self.by).chain(&self.sub) {
+            if let By::Hash { expr, .. } | By::Range(expr) | By::List(expr) = b {
+                let parsed = mysql_parser::parse(format!("DO {expr}").as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
+                // (Of a column by itself the type is all there is to it, and its own check says so.)
+                if let ast::StatementKind::Do(list) = &parsed.statement.kind && !matches!(list[0].kind, E::Column(_)) {
+                    check(t, &list[0])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Names are used once, and there aren't too many.
     fn check(&self) -> Result<()> {
         let mut seen: Vec<String> = Vec::new();
@@ -157,6 +212,9 @@ impl Session {
     pub(crate) async fn partitioned(&mut self, mut t: Table, p: &ast::Partitioning) -> Result<Table> {
         let main = by(&t, &p.by)?;
         let sub = p.sub.as_ref().map(|(s, _)| by(&t, s)).transpose()?;
+        if sub.is_some() && main.hashes() {
+            return Err(Error::new(1500, "It is only possible to mix RANGE/LIST partitioning with HASH/KEY partitioning for subpartitioning"));
+        }
         if p.count == Some(0) {
             return Err(Error::new(1504, "Number of partitions = 0 is not an allowed value"));
         }
@@ -391,6 +449,7 @@ impl Session {
         let engine = self.engine.clone();
         let mut change = engine.catalog.change()?;
         if !moved.is_empty() {
+            self.engine.has_room(&old.name)?;
             self.place_again(&change, old, &new, &rules, &moved).await?;
         }
         for id in gone.into_iter().chain(moved) {
@@ -435,6 +494,7 @@ impl Session {
 
     /// `EXCHANGE PARTITION p WITH TABLE t`: the rows of each become the other's.
     async fn exchange(&mut self, old: &Table, p: &Partitioning, partition: &str, with: &ast::ObjectName, validate: bool) -> Result<()> {
+        self.engine.has_room(&old.name)?;
         let name = self.full_name(with)?;
         let other = match self.temporary.get(&name).is_some() {
             true => return Err(Error::new(1733, format!("Table to exchange with partition is temporary: '{}'", name.name))),
@@ -487,6 +547,7 @@ impl Session {
         let mut expressions = Expressions::new(Arc::from([]));
         let all: Vec<usize> = (0..other.columns.len()).collect();
         let out = Span::prefix(super::prefix(old.id, old.clustered().id, id));
+        let numbers = self.engine.db.counter(old.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
         for (range, a, b) in [(out, &from, &to), (back.indexes[0].span.clone(), &back, &into)] {
             let goes_in = std::ptr::eq(b, &into);
             let w = Writer::new(b, &cx);
@@ -506,7 +567,12 @@ impl Session {
                             return Err(Error::new(1737, "Found a row that does not match the partition"));
                         }
                     }
-                    let key = b.key_again(&row, key)?;
+                    // A row without a key is known by its number, in all of its table: the other partitions may have it.
+                    let key = if goes_in && old.clustered().kind == IndexKind::Hidden {
+                        b.key(&row, Some(numbers.take(1, 1, 1, u64::MAX).ok_or_else(|| Error::new(1114, format!("The table '{}' is full", old.name)))?))?
+                    } else {
+                        b.key_again(&row, key)?
+                    };
                     if let Err(d) = w.insert(&row, key, LockMode::Shared).await? {
                         return Err(w.duplicate(&d, &row, cx.env));
                     }
