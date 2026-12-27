@@ -739,8 +739,469 @@ id:int4
 > rollback
 -- ROLLBACK
 
+> drop table if exists t, e, i cascade
+NOTICE 00000: table "t" does not exist, skipping
+NOTICE 00000: table "e" does not exist, skipping
+NOTICE 00000: table "i" does not exist, skipping
+-- DROP TABLE
+
+> create table pt (a int, k int) partition by list (a)
+-- CREATE TABLE
+
+> create table pt1 partition of pt for values in (1)
+-- CREATE TABLE
+
+> create table pt2 partition of pt for values in (2) partition by list (k)
+-- CREATE TABLE
+
+> create table pt21 partition of pt2 default
+-- CREATE TABLE
+
+> insert into pt values (1, 1), (1, 2), (2, 3)
+-- INSERT 0 3
+
+> create table e (a int) partition by list (a)
+-- CREATE TABLE
+
+> create table t (a int primary key, b int)
+-- CREATE TABLE
+
+> insert into t select g, g from generate_series(1, 5) g
+-- INSERT 0 5
+
+> create view ua as select a, k from pt1 union all select a, k from pt21
+-- CREATE VIEW
+
+> create view v1 as select * from t where a > 1
+-- CREATE VIEW
+
+> create table i (a int)
+-- CREATE TABLE
+
+> create table i1 () inherits (i)
+-- CREATE TABLE
+
+> insert into i values (1)
+-- INSERT 0 1
+
+> insert into i1 values (2)
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from pt
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | k:int4
+1 | 1
+-- FETCH 1
+
+> update only pt set k = 9 where current of c
+-- UPDATE 0
+
+> select 'x'
+?column?:text
+x
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from pt
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | k:int4
+1 | 1
+-- FETCH 1
+
+> delete from only pt where current of c
+-- DELETE 0
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from e
+-- DECLARE CURSOR
+
+> fetch c
+a:int4
+-- FETCH 0
+
+> delete from e where current of c
+-- DELETE 0
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from e
+-- DECLARE CURSOR
+
+> fetch c
+a:int4
+-- FETCH 0
+
+> update e set a = 1 where current of c
+-- UPDATE 0
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from t
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> delete from e where current of c
+-- DELETE 0
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from (select * from t offset 0) s
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> update t set b = 9 where current of c
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from (select * from t for update) s
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> update t set b = 9 where current of c returning *
+a:int4 | b:int4
+1 | 9
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from (select * from t limit 3) s
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> fetch c
+a:int4 | b:int4
+2 | 2
+-- FETCH 1
+
+> delete from t where current of c returning *
+a:int4 | b:int4
+2 | 2
+-- DELETE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from ua
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | k:int4
+1 | 1
+-- FETCH 1
+
+> update pt1 set k = 7 where current of c returning *
+a:int4 | k:int4
+1 | 7
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from v1
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+2 | 2
+-- FETCH 1
+
+> update t set b = 7 where current of c returning *
+a:int4 | b:int4
+2 | 7
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from v1 for update
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+2 | 2
+-- FETCH 1
+
+> update t set b = 7 where current of c returning *
+a:int4 | b:int4
+2 | 7
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from v1
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+2 | 2
+-- FETCH 1
+
+> update v1 set b = 7 where current of c returning *
+ERROR 0A000: WHERE CURRENT OF on a view is not implemented
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from i
+-- DECLARE CURSOR
+
+> fetch c
+a:int4
+1
+-- FETCH 1
+
+> fetch c
+a:int4
+2
+-- FETCH 1
+
+> update only i set a = 7 where current of c returning *
+a:int4
+-- UPDATE 0
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from i
+-- DECLARE CURSOR
+
+> fetch c
+a:int4
+1
+-- FETCH 1
+
+> fetch c
+a:int4
+2
+-- FETCH 1
+
+> update i set a = 7 where current of c returning *
+a:int4
+7
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for with w as (select * from t) select * from w
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> update t set b = 7 where current of c returning *
+a:int4 | b:int4
+1 | 7
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for with w as materialized (select * from t) select * from w
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> update t set b = 7 where current of c returning *
+ERROR 24000: cursor "c" is not a simply updatable scan of table "t"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from t order by b
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> update t set b = 7 where current of c returning *
+ERROR 24000: cursor "c" is not a simply updatable scan of table "t"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from t order by b + 0
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> update t set b = 7 where current of c returning *
+ERROR 24000: cursor "c" is not a simply updatable scan of table "t"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from (select * from t order by a limit 2) s where a > 0
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> update t set b = 7 where current of c returning *
+a:int4 | b:int4
+1 | 7
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select t.* from t, (select 1) x
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> update t set b = 7 where current of c returning *
+a:int4 | b:int4
+1 | 7
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select *, row_number() over () from t
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4 | row_number:int8
+1 | 1 | 1
+-- FETCH 1
+
+> update t set b = 7 where current of c returning *
+ERROR 24000: cursor "c" is not a simply updatable scan of table "t"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from t where a = any (select a from t t2)
+-- DECLARE CURSOR
+
+> fetch c
+a:int4 | b:int4
+1 | 1
+-- FETCH 1
+
+> update t set b = 7 where current of c returning *
+a:int4 | b:int4
+1 | 7
+-- UPDATE 1
+
+> rollback
+-- ROLLBACK
+
 > drop schema co cascade
-NOTICE 00000: drop cascades to 8 other objects
+NOTICE 00000: drop cascades to 15 other objects
 DETAIL: drop cascades to table p
 DETAIL: drop cascades to table h
 DETAIL: drop cascades to table h1
@@ -749,5 +1210,12 @@ DETAIL: drop cascades to table o
 DETAIL: drop cascades to view pv
 DETAIL: drop cascades to function f()
 DETAIL: drop cascades to function g()
+DETAIL: drop cascades to table pt
+DETAIL: drop cascades to table e
+DETAIL: drop cascades to table t
+DETAIL: drop cascades to view ua
+DETAIL: drop cascades to view v1
+DETAIL: drop cascades to table i
+DETAIL: drop cascades to table i1
 -- DROP SCHEMA
 
