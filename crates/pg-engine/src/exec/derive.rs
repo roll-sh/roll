@@ -68,9 +68,9 @@ fn judged(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Arc<Judged>> {
 
 fn judge(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Judged> {
     // (What a user made is stored with its schema. A name without one is pg_catalog's, whatever the reader's path.)
-    let own = ctx.child_with_path(&[], Arc::from(["pg_catalog".to_string()]));
+    let own = ctx.child_with_path(&[], crate::catalog::names::SearchPath::engine(["pg_catalog".to_string()]));
     let t = Arc::new(t.clone());
-    let mut b = Binder::new(&own, Vec::new());
+    let mut b = Binder::of_bound(&own, Vec::new());
     b.deparse = true;
     let written = b.bound_index(&t, ix.oid).ok()??;
     let clean = |e: &Expr| {
@@ -84,7 +84,7 @@ fn judge(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Judged> {
         // (No function of a user's is in it: binding it looks at none.)
         let mut only = (**ix).clone();
         only.predicate = only.predicate.filter(|_| j.written.predicate.as_ref().is_some_and(clean));
-        let mut b = Binder::new(&own, Vec::new());
+        let mut b = Binder::of_bound(&own, Vec::new());
         let mut cat = (*b.cat).clone();
         cat.put_index(only);
         b.cat = Arc::new(cat);

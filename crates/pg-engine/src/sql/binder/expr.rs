@@ -69,6 +69,16 @@ pub(super) fn unsettled(out: &mut Vec<&'static str>) {
     }
 }
 
+/// op_error.
+fn no_such_op(l: Option<&DataType>, op: &str, r: &DataType, loc: i32) -> Error {
+    let left = l.map_or(String::new(), |t| format!("{} ", t.without_typmod().display()));
+    with_pos(
+        Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {left}{op} {}", r.without_typmod().display()))
+            .hint("No operator matches the given name and argument types. You might need to add explicit type casts."),
+        loc,
+    )
+}
+
 impl Binder<'_, '_> {
     pub fn bind_expr(&mut self, n: &Node) -> Result<Expr> {
         self.bind_expr_with_origin(n, &mut (0, 0))
@@ -130,6 +140,8 @@ impl Binder<'_, '_> {
         };
         match e {
             NodeEnum::ColumnRef(c) => self.bind_column_ref(c, origin),
+            // (`ast::bound_expr`.)
+            NodeEnum::RelabelType(r) if let Some(n) = r.arg.as_deref() => self.as_bound(|b| b.bind_expr_with_origin(n, origin)),
             NodeEnum::ParamRef(p) => self.bind_param(p.number, p.location),
             NodeEnum::AConst(c) => Ok(self.bind_const(c)?),
             NodeEnum::TypeCast(tc) => self.bind_type_cast(tc, origin),
@@ -336,7 +348,8 @@ impl Binder<'_, '_> {
                         c.location,
                     ));
                 }
-                let Some(def) = crate::types::collation::resolve(&self.cat, &self.ctx.search_path, &coll) else {
+                let found = crate::types::collation::resolve(&self.cat, self.names_path(), &coll).map_err(|e| with_pos(e, c.location))?;
+                let Some(def) = found else {
                     return Err(with_pos(
                         Error::new(
                             code::UNDEFINED_OBJECT,
@@ -1578,7 +1591,7 @@ impl Binder<'_, '_> {
     /// The type `tn` names (`resolve_type_name`), and the domain; noted as what a stored definition refers to
     /// (`note_type_ref`). Every type a statement or an expression names is looked up here.
     pub(crate) fn named_type(&mut self, tn: &pb::TypeName) -> Result<(DataType, Option<u32>)> {
-        let (ty, domain) = super::resolve_type_name(&self.cat, &self.ctx.search_path, tn)?;
+        let (ty, domain) = super::resolve_type_name(&self.cat, self.names_path(), tn)?;
         if self.refs.is_some() {
             let named = match (&ty, domain) {
                 // (`d[]` names the domain d: its array type has no name of its own here.)
@@ -1827,10 +1840,10 @@ impl Binder<'_, '_> {
         let mut checks = Vec::new();
         for (name, sql) in sqls {
             let node = ast::parse_expr(&sql)?;
-            checks.push((name, self.bind_domain_check(&node, &d.base)?));
+            checks.push((name, self.as_bound(|b| b.bind_domain_check(&node, &d.base))?));
         }
         let shown =
-            crate::sql::func::system::format_type_oid(d.oid, -1, &self.cat, &self.ctx.search_path)
+            crate::sql::func::system::format_type_oid(d.oid, -1, &self.cat, self.names_path())
                 .unwrap_or_else(|| d.name.clone());
         // Over an array of a domain: the value is first that array type (its elements
         // checked).
@@ -2021,6 +2034,7 @@ impl Binder<'_, '_> {
                     let r = a.rexpr.as_deref().unwrap();
                     // Negative numeric literals fold into constants.
                     if opname == "-"
+                        && a.name.len() == 1
                         && let Some(NodeEnum::AConst(c)) = inner(r)
                     {
                         match &c.val {
@@ -2034,8 +2048,7 @@ impl Binder<'_, '_> {
                         }
                     }
                     let r = self.bind_expr(r)?;
-                    let parts = names(&a.name);
-                    let schema = (parts.len() > 1).then(|| parts[parts.len() - 2].clone());
+                    let schema = self.op_schema(&a.name, loc)?;
                     // (The operand is copied only when a user operator may take it: a copy at every
                     // level of a deep expression was quadratic.)
                     if !self.cat.operators.is_empty()
@@ -2043,6 +2056,9 @@ impl Binder<'_, '_> {
                         self.user_operator(schema.as_deref(), &opname, None, r.clone(), loc)?
                     {
                         return Ok(e);
+                    }
+                    if let Some(sc) = schema.filter(|s| s != "pg_catalog") {
+                        return Err(no_such_op(None, &format!("{sc}.{opname}"), &r.ty(), loc));
                     }
                     return self.prefix_op(&opname, r, loc);
                 };
@@ -2052,18 +2068,19 @@ impl Binder<'_, '_> {
                     && let Some(NodeEnum::SubLink(sl)) = a.rexpr.as_deref().and_then(inner)
                     && sl.sub_link_type == pb::SubLinkType::ExprSublink as i32
                 {
+                    self.op_schema(&a.name, loc)?;
                     return self.bind_sublink_in(sl, Some((&opname, l, loc)));
                 }
                 let l = self.bind_expr(l)?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
-                let parts = names(&a.name);
-                let schema = (parts.len() > 1).then(|| parts[parts.len() - 2].clone());
+                let schema = self.op_schema(&a.name, loc)?;
                 self.binop_in(schema.as_deref(), &opname, l, r, loc)
             }
             pb::AExprKind::AexprOpAny | pb::AExprKind::AexprOpAll => {
                 let l = self.bind_expr(a.lexpr.as_deref().unwrap())?;
                 let r = self.bind_expr(a.rexpr.as_deref().unwrap())?;
-                self.array_op(&opname, l, r, kind == pb::AExprKind::AexprOpAll, loc)
+                let schema = self.op_schema(&a.name, loc)?;
+                self.array_op(schema.as_deref(), &opname, l, r, kind == pb::AExprKind::AexprOpAll, loc)
             }
             pb::AExprKind::AexprDistinct | pb::AExprKind::AexprNotDistinct => {
                 // (A ROW constructor as written, under casts too: `ROW(1, 2)::t` is a RowExpr
@@ -2310,12 +2327,12 @@ impl Binder<'_, '_> {
     /// than any built-in: a call of its function, shown as the operator.
     /// The user-defined operator `op` that operands of types `lt` and `rt` resolve to (ahead
     /// of the built-ins, as `oper` chooses): its call target and argument types.
-    fn user_op_def(&mut self, op: &str, lt: &DataType, rt: &DataType, loc: i32) -> Result<Option<(Arc<FuncDef>, Vec<DataType>)>> {
+    fn user_op_def(&mut self, schema: Option<&str>, op: &str, lt: &DataType, rt: &DataType, loc: i32) -> Result<Option<(Arc<FuncDef>, Vec<DataType>)>> {
         if self.cat.operators.is_empty() {
             return Ok(None);
         }
         let probe = |t: &DataType| Expr::Const(Value::Null, t.clone());
-        Ok(match self.user_operator(None, op, Some(probe(lt)), probe(rt), loc)? {
+        Ok(match self.user_operator(schema, op, Some(probe(lt)), probe(rt), loc)? {
             Some(Expr::Call(def, args, _)) if args.len() == 2 => {
                 let types = args.iter().map(Expr::ty).collect();
                 Some((def, types))
@@ -2335,14 +2352,7 @@ impl Binder<'_, '_> {
         if self.cat.operators.is_empty() {
             return Ok(None);
         }
-        let path: Vec<u32> = match schema {
-            Some(s) => self
-                .cat
-                .schema_by_name(s)
-                .map(|x| vec![x.oid])
-                .unwrap_or_default(),
-            None => self.cat.routine_path(&self.ctx.search_path),
-        };
+        let path = self.names_path().routine_schemas(&self.cat, schema)?;
         // The first of each signature along the path.
         let mut ops: Vec<Arc<crate::catalog::Operator>> = Vec::new();
         for sc in &path {
@@ -2506,7 +2516,7 @@ impl Binder<'_, '_> {
         // Shown as written: qualified when its schema isn't searched.
         let visible = self
             .cat
-            .effective_path(&self.ctx.search_path)
+            .effective_path(self.names_path())
             .contains(&o.schema);
         let display = if visible {
             func::intern(&o.name)
@@ -2985,7 +2995,7 @@ impl Binder<'_, '_> {
         if self.deparse || self.cat.operators.is_empty() || (!consts && l.is_const() && r.is_const()) || l.is_volatile() || r.is_volatile() {
             return Ok(None);
         }
-        if self.user_op_def("=", &l.ty(), &r.ty(), loc)?.is_some() {
+        if self.user_op_def(None, "=", &l.ty(), &r.ty(), loc)?.is_some() {
             return Ok(None);
         }
         let probe = |t: &DataType| Expr::Const(Value::Null, t.clone());
@@ -3089,7 +3099,7 @@ impl Binder<'_, '_> {
     /// make_op): an extension's or a user's operator as `oper` picks it, else the built-in;
     /// with the argument types it takes.
     fn equality_op(&mut self, l: &Expr, r: &Expr, loc: i32) -> Result<(Arc<FuncDef>, Vec<DataType>)> {
-        if let Some((def, types)) = self.user_op_def("=", &l.ty(), &r.ty(), loc)? {
+        if let Some((def, types)) = self.user_op_def(None, "=", &l.ty(), &r.ty(), loc)? {
             return Ok((def, types));
         }
         let res = resolve_binop("=", &l.ty(), &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, "=", Some(l), r), loc))?;
@@ -3136,7 +3146,7 @@ impl Binder<'_, '_> {
                     .collect();
                 let arr = Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(lty.clone(), vals)));
                 let right = Expr::Const(arr, DataType::array_of(lty.clone()));
-                if let Ok(e) = self.array_op(if not { "<>" } else { "=" }, l.clone(), right, not, loc) {
+                if let Ok(e) = self.array_op(None, if not { "<>" } else { "=" }, l.clone(), right, not, loc) {
                     return Ok(e);
                 }
             }
@@ -3217,7 +3227,7 @@ impl Binder<'_, '_> {
             let mut types = vec![l.ty()];
             types.extend(items.iter().map(|e| e.ty()));
             if let Ok(ty) = super::unify_types(&types, "IN")
-                && self.user_op_def("=", &ty, &ty, loc)?.is_some()
+                && self.user_op_def(None, "=", &ty, &ty, loc)?.is_some()
             {
                 let consts = items.len() > 1 && items.iter().all(|i| matches!(i, Expr::Const(..)));
                 if consts {
@@ -3230,7 +3240,7 @@ impl Binder<'_, '_> {
                     }
                     let arr = Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(ty.clone(), vals)));
                     let right = Expr::Const(arr, DataType::array_of(ty));
-                    return self.array_op(if not { "<>" } else { "=" }, l, right, not, loc);
+                    return self.array_op(None, if not { "<>" } else { "=" }, l, right, not, loc);
                 }
                 let op = if not { "<>" } else { "=" };
                 let parts = items
@@ -3466,6 +3476,7 @@ impl Binder<'_, '_> {
                     .map(|e| self.coerce_implicit(e, &common))
                     .collect::<Result<Vec<_>>>()?;
                 parts.push(self.array_op(
+                    None,
                     op,
                     l.clone(),
                     Expr::Array(elems, DataType::array_of(common)),
@@ -3492,7 +3503,17 @@ impl Binder<'_, '_> {
         }))
     }
 
-    fn array_op(&mut self, op: &str, l: Expr, r: Expr, all: bool, loc: i32) -> Result<Expr> {
+    /// The schema an OPERATOR(schema.op) names, looked up as the operator is: after its operands, for an
+    /// operator there is none of too.
+    fn op_schema(&self, name: &[Node], loc: i32) -> Result<Option<String>> {
+        let mut parts = names(name);
+        parts.pop();
+        let Some(schema) = parts.pop() else { return Ok(None) };
+        self.names_path().namespace(&self.cat, &schema).map_err(|e| with_pos(e, loc))?;
+        Ok(Some(schema))
+    }
+
+    fn array_op(&mut self, schema: Option<&str>, op: &str, l: Expr, r: Expr, all: bool, loc: i32) -> Result<Expr> {
         let rt = r.ty();
         let r = match rt {
             DataType::Array(_) => r,
@@ -3501,7 +3522,7 @@ impl Binder<'_, '_> {
             DataType::OidVector => self.coerce_implicit(r, &DataType::array_of(DataType::Oid))?,
             // An untyped literal takes the array type of the operator's right input.
             DataType::Unknown => {
-                let user = self.user_op_def(op, &l.ty(), &DataType::Unknown, loc)?;
+                let user = self.user_op_def(schema, op, &l.ty(), &DataType::Unknown, loc)?;
                 let res =
                     resolve_binop(op, &l.ty(), &DataType::Unknown).map_err(|e| with_pos(e, loc));
                 let elem = match (user, res) {
@@ -3531,7 +3552,7 @@ impl Binder<'_, '_> {
         };
         let elem = r.ty().elem().cloned().unwrap_or(DataType::Text);
         // A user-defined operator (an extension's type's `=`).
-        if let Some((def, types)) = self.user_op_def(op, &l.ty(), &elem, loc)? {
+        if let Some((def, types)) = self.user_op_def(schema, op, &l.ty(), &elem, loc)? {
             if !matches!(def.ret, func::Ret::Fixed(DataType::Bool)) {
                 return Err(with_pos(
                     Error::new(code::WRONG_OBJECT_TYPE, "op ANY/ALL (array) requires operator to yield boolean"),
@@ -3562,10 +3583,10 @@ impl Binder<'_, '_> {
             && !self.cat.operators.is_empty()
         {
             let probe = |t: &DataType| Expr::Const(Value::Null, t.clone());
-            if self.user_operator(None, op, Some(probe(&l.ty())), probe(&elem), loc)?.is_some() {
+            if self.user_operator(schema, op, Some(probe(&l.ty())), probe(&elem), loc)?.is_some() {
                 let mut parts = Vec::with_capacity(items.len());
                 for it in items {
-                    parts.push(self.binop(op, l.clone(), it, loc)?);
+                    parts.push(self.binop_in(schema, op, l.clone(), it, loc)?);
                 }
                 return Ok(match parts.len() {
                     0 => Expr::Const(Value::Bool(all), DataType::Bool),
@@ -3573,6 +3594,9 @@ impl Binder<'_, '_> {
                     _ => Expr::Or(parts),
                 });
             }
+        }
+        if let Some(sc) = schema.filter(|s| *s != "pg_catalog") {
+            return Err(no_such_op(Some(&l.ty()), &format!("{sc}.{op}"), &elem, loc));
         }
         let res = resolve_binop(op, &l.ty(), &elem).map_err(|e| with_pos(e, loc))?;
         if !matches!(res.ret, DataType::Bool) {
@@ -5082,6 +5106,7 @@ impl Binder<'_, '_> {
                     };
                     return Err(with_pos(Error::new(code::SYNTAX_ERROR, msg), loc));
                 }
+                let schema = self.op_schema(&s.oper_name, loc)?;
                 // A user-defined operator: each row's comparison runs inside the subquery
                 // (`x op c` over its column, `x` passed in), and the sublink tests those
                 // results against true.
@@ -5093,7 +5118,7 @@ impl Binder<'_, '_> {
                         b.level().params = seeded;
                         let depth = b.levels.len() - 2;
                         let lo = b.lift(depth, l);
-                        b.user_operator(None, &op, Some(lo), Expr::Col(0, cty), loc)
+                        b.user_operator(schema.as_deref(), &op, Some(lo), Expr::Col(0, cty), loc)
                     })?;
                     if let Some(test) = test {
                         let eq = resolve_binop("=", &DataType::Bool, &DataType::Bool)
@@ -5122,6 +5147,12 @@ impl Binder<'_, '_> {
                             tlist: self.binding_tlist(),
                         })));
                     }
+                }
+                if let Some(sc) = schema.filter(|s| s != "pg_catalog")
+                    && let [l] = left.as_slice()
+                    && !self.deparse
+                {
+                    return Err(no_such_op(Some(&l.ty()), &format!("{sc}.{op}"), &cols[0].ty, loc));
                 }
                 let planned = plan.clone();
                 let (lefts, ops, plan) =
@@ -5308,17 +5339,13 @@ impl Binder<'_, '_> {
             }
         };
         if let Some(s) = schema
-            && s != "pg_catalog"
-            && s != "information_schema"
-            && self.cat.schema_by_name(s).is_none()
+            && let Err(e) = self.names_path().namespace_oid(&self.cat, s)
         {
-            return Err(with_pos(
-                Error::new(
-                    code::UNDEFINED_SCHEMA,
-                    format!("schema \"{s}\" does not exist"),
-                ),
-                f.location,
-            ));
+            // (transformFuncCall: the arguments are transformed before the name is looked up.)
+            for a in &f.args {
+                self.bind_expr(a)?;
+            }
+            return Err(with_pos(e, f.location));
         }
         if f.over.is_some() {
             return self.bind_window_call(name, f);
@@ -5334,7 +5361,7 @@ impl Binder<'_, '_> {
         if !window_only
             && (agg_registry().by_name.contains_key(name)
                 && schema.is_none_or(|s| s == "pg_catalog")
-                || !self.user_aggs(schema, name).is_empty())
+                || !self.user_aggs(schema, name)?.is_empty())
         {
             return self.bind_agg_call(schema, name, f);
         }
@@ -5429,7 +5456,7 @@ impl Binder<'_, '_> {
         if let Some(e) = self.try_user_function(schema, name, f)? {
             return Ok(e);
         }
-        let (def, args, ret) = match self.range_constructors(schema, name) {
+        let (def, args, ret) = match self.range_constructors(schema, name)? {
             Some(cands) => {
                 let (def, mut args, ret) = self.resolve_call_among(
                     Some(&cands),
@@ -5623,13 +5650,7 @@ impl Binder<'_, '_> {
             ..Default::default()
         };
         // (FuncNameAsType looks the name up as functions are: not in the temporary schema.)
-        let path: Vec<String> = self
-            .ctx
-            .search_path
-            .iter()
-            .filter(|s| f.funcname.len() > 1 || !s.starts_with("pg_temp"))
-            .cloned()
-            .collect();
+        let path = if f.funcname.len() > 1 { self.names_path().clone() } else { self.names_path().without_temp() };
         let Ok((target, domain)) = super::resolve_type_name(&self.cat, &path, &tn) else {
             return Ok(None);
         };
@@ -5702,14 +5723,11 @@ impl Binder<'_, '_> {
     }
 
     /// The constructor functions named `name` of a user-defined range or multirange type.
-    fn range_constructors(&self, schema: Option<&str>, name: &str) -> Option<Vec<Arc<FuncDef>>> {
+    fn range_constructors(&self, schema: Option<&str>, name: &str) -> Result<Option<Vec<Arc<FuncDef>>>> {
         if self.cat.ranges.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let schemas = match schema {
-            Some(s) => vec![self.cat.schema_by_name(s)?.oid],
-            None => self.cat.routine_path(&self.ctx.search_path),
-        };
+        let schemas = self.names_path().routine_schemas(&self.cat, schema)?;
         let ctors = |r: &crate::catalog::RangeDef| {
             if r.ctors.0.is_empty() {
                 (r.name.clone(), r.multi_name.clone())
@@ -5717,20 +5735,15 @@ impl Binder<'_, '_> {
                 r.ctors.clone()
             }
         };
-        let (r, names) = schemas.iter().find_map(|s| {
+        let found = schemas.iter().find_map(|s| {
             self.cat
                 .ranges
                 .values()
                 .filter(|r| r.schema == *s)
                 .map(|r| (r, ctors(r)))
                 .find(|(_, (c, m))| c == name || m == name)
-        })?;
-        Some(func::range::user_constructors(
-            &r.range_type(),
-            (&names.0, &names.1),
-            &r.fn_oids,
-            name,
-        ))
+        });
+        Ok(found.map(|(r, names)| func::range::user_constructors(&r.range_type(), (&names.0, &names.1), &r.fn_oids, name)))
     }
 
     /// `resolve_call` among `cands` instead of the built-ins.
@@ -5926,20 +5939,14 @@ impl Binder<'_, '_> {
         &self,
         schema: Option<&str>,
         name: &str,
-    ) -> Vec<Arc<crate::catalog::Function>> {
-        let schemas: Vec<u32> = match schema {
-            Some(s) => self
-                .cat
-                .schema_by_name(s)
-                .map(|s| vec![s.oid])
-                .unwrap_or_default(),
-            None => self.cat.routine_path(&self.ctx.search_path),
-        };
-        self.cat
+    ) -> Result<Vec<Arc<crate::catalog::Function>>> {
+        let schemas = self.names_path().routine_schemas(&self.cat, schema)?;
+        Ok(self
+            .cat
             .functions_named(name)
             .filter(|f| f.agg.is_some() && schemas.contains(&f.schema))
             .cloned()
-            .collect()
+            .collect())
     }
 
     fn bind_agg_call(
@@ -6163,7 +6170,7 @@ impl Binder<'_, '_> {
             Vec::new()
         };
         // User-defined ones compete with the built-in ones.
-        let users = self.user_aggs(schema, name);
+        let users = self.user_aggs(schema, name)?;
         // An ordered-set aggregate made of a built-in one's support functions
         // (ordered_set_transition + percentile_disc_final, ...) is that built-in one.
         if f.agg_within_group
@@ -6177,7 +6184,7 @@ impl Binder<'_, '_> {
         {
             return self.agg_call(Some("pg_catalog"), builtin, f);
         }
-        let path = self.cat.routine_path(&self.ctx.search_path);
+        let path = self.cat.routine_path(self.names_path());
         let user_sigs: Vec<Arc<FuncDef>> = users
             .iter()
             .map(|u| {
@@ -6846,14 +6853,8 @@ impl Binder<'_, '_> {
         if self.cat.operators.is_empty() {
             return Ok(None);
         }
-        let path: Vec<u32> = match parts {
-            [s, _] => self
-                .cat
-                .schema_by_name(s)
-                .map(|x| vec![x.oid])
-                .unwrap_or_default(),
-            _ => self.cat.routine_path(&self.ctx.search_path),
-        };
+        let schema = if let [s, _] = parts { Some(s.as_str()) } else { None };
+        let path = self.names_path().routine_schemas(&self.cat, schema)?;
         let Some(o) = path.iter().find_map(|sc| {
             self.cat
                 .operators
@@ -6913,6 +6914,7 @@ impl Binder<'_, '_> {
             pb::SortByDir::SortbyDesc => (true, None),
             pb::SortByDir::SortbyUsing => {
                 let op = names(&sb.use_op).last().cloned().unwrap_or_default();
+                let schema = self.op_schema(&sb.use_op, sb.location)?;
                 if let Some(k) = self.user_ordering_op(&names(&sb.use_op), &ty, sb.location)? {
                     return Ok(SortKey {
                         expr,
@@ -6924,6 +6926,9 @@ impl Binder<'_, '_> {
                         },
                         using: k.1,
                     });
+                }
+                if let Some(sc) = schema.filter(|s| s != "pg_catalog") {
+                    return Err(no_such_op(Some(&ty), &format!("{sc}.{op}"), &ty, sb.location));
                 }
                 let res = resolve_binop(&op, &ty, &ty).map_err(|e| with_pos(e, sb.location))?;
                 // The non-default btree families' ordering operators (text_pattern_ops,
@@ -7237,7 +7242,7 @@ impl Binder<'_, '_> {
             }
             None => {
                 if !agg_registry().by_name.contains_key(name)
-                    && self.user_aggs(None, name).is_empty()
+                    && self.user_aggs(None, name)?.is_empty()
                 {
                     if func::function_exists(name) {
                         return Err(with_pos(
@@ -7765,14 +7770,7 @@ impl Binder<'_, '_> {
         loc: i32,
         call: bool,
     ) -> Result<Option<(Arc<crate::catalog::Function>, Vec<Expr>)>> {
-        let schemas: Vec<u32> = match schema {
-            Some(s) => self
-                .cat
-                .schema_by_name(s)
-                .map(|s| vec![s.oid])
-                .unwrap_or_default(),
-            None => self.cat.routine_path(&self.ctx.search_path),
-        };
+        let schemas = self.names_path().routine_schemas(&self.cat, schema).map_err(|e| with_pos(e, loc))?;
         let mut cands: Vec<Arc<crate::catalog::Function>> = self
             .cat
             .functions
@@ -8131,7 +8129,7 @@ impl Binder<'_, '_> {
                     // Omitted: the parameter's default.
                     let Some(d) = &p.2 else { break };
                     let n = super::ast::parse_expr(d)?;
-                    let e = self.apart(super::Scope::default(), |b| b.bind_expr(&n))?;
+                    let e = self.apart(super::Scope::default(), |b| b.as_bound(|b| b.bind_expr(&n)))?;
                     // CREATE FUNCTION stored it coerced to the parameter's type (assignment
                     // rules: `int DEFAULT 1.0`).
                     let to = p.1.clone();
@@ -8285,7 +8283,7 @@ impl Binder<'_, '_> {
         }
         let Some(body) = parsed?.into_iter().next().and_then(|s| s.stmt).map(|b| *b) else {
             // An empty body isn't inlined; starting it finds no final statement.
-            let mut e = check_sql_retval(&self.cat, &self.ctx.search_path, fdef, None)
+            let mut e = check_sql_retval(&self.cat, self.names_path(), fdef, None)
                 .err()
                 .unwrap_or_else(|| crate::error::internal("empty query"));
             e.context = Some(format!("SQL function \"{}\" during startup", fdef.name).into());
@@ -8340,16 +8338,19 @@ impl Binder<'_, '_> {
         } else {
             Some(std::mem::take(&mut self.inlining))
         };
-        let r = if by_statement && self.body_writes_ruled_table(fdef) {
-            self.bind_statement(&body)
-                .map(|bq| ((*bq.plan).clone(), bq.cols.to_vec()))
-        } else {
-            // (A statement planned on its own, a SQL function's: its command.)
-            if !inline {
-                self.note_command(&body);
+        // (Its text is looked up as whoever runs it; a parse tree was when it was made.)
+        let r = self.asking(fdef.sql_body.is_none() || self.creating, |b| {
+            if by_statement && b.body_writes_ruled_table(fdef) {
+                b.bind_statement(&body)
+                    .map(|bq| ((*bq.plan).clone(), bq.cols.to_vec()))
+            } else {
+                // (A statement planned on its own, a SQL function's: its command.)
+                if !inline {
+                    b.note_command(&body);
+                }
+                b.bind_select_node(&body)
             }
-            self.bind_select_node(&body)
-        };
+        });
         match outer_inlining {
             Some(outer) => self.inlining = outer,
             None => {
@@ -8386,7 +8387,7 @@ impl Binder<'_, '_> {
             return false;
         };
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-        let Ok(Some(rel)) = self.cat.lookup(schema, &rv.relname, &self.ctx.search_path) else {
+        let Ok(Some(rel)) = self.cat.lookup(schema, &rv.relname, self.names_path()) else {
             return false;
         };
         let oid = rel.oid();
@@ -9113,7 +9114,7 @@ impl Binder<'_, '_> {
         b.call_row = CallRow::Value;
         let (body, bcols) = b.bind_user_body(fdef, args)?;
         if fdef.language == "sql" {
-            check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&bcols))?;
+            check_sql_retval(&b.cat, b.names_path(), fdef, Some(&bcols))?;
         }
         let cols: Vec<OutCol> =
             if !fdef.out_cols.is_empty() && fdef.out_cols.len() == bcols.len() {
@@ -9178,7 +9179,7 @@ impl Binder<'_, '_> {
         b.call_row = CallRow::OrNone;
         let (plan, mut cols) = b.bind_user_body(fdef, coerced)?;
         if fdef.language == "sql" {
-            check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&cols))?;
+            check_sql_retval(&b.cat, b.names_path(), fdef, Some(&cols))?;
         }
         let plan = if matches!(ret, DataType::Void) {
             // A SQL function's void result is NULL; PL/pgSQL's is an empty value.

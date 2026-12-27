@@ -319,7 +319,7 @@ fn has_schema_privilege(a: &[Value], c: &FnCtx) -> Result<Value> {
         oid
     } else {
         let name = str_of(&a[0]);
-        cat.schema_by_name(&name).map(|s| s.oid).ok_or_else(|| {
+        cat.schema_unchecked(&name).map(|s| s.oid).ok_or_else(|| {
             Error::new(
                 code::UNDEFINED_SCHEMA,
                 format!("schema \"{name}\" does not exist"),

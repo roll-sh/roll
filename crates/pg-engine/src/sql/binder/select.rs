@@ -4524,7 +4524,7 @@ impl Binder<'_, '_> {
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
         let cte = schema.is_none() && self.ctes.iter().flatten().any(|c| c.name == rv.relname);
         let sampled = !cte
-            && match self.cat.find(schema, &rv.relname, &self.ctx.search_path) {
+            && match self.cat.find(schema, &rv.relname, self.names_path()).map_err(|e| with_pos(e, rv.location))? {
                 Some(Relation::Table(_)) => true,
                 Some(Relation::View(v)) => v.storage.is_some(),
                 _ => false,
@@ -4539,7 +4539,16 @@ impl Binder<'_, '_> {
                 rv.location,
             ));
         }
-        let method = names(&ts.method).last().cloned().unwrap_or_default();
+        let method = names(&ts.method);
+        self.names_path().may_name(&self.cat, &method)?;
+        // (The built-in ones are pg_catalog's.)
+        if let [.., s, m] = &method[..]
+            && s != "pg_catalog"
+            && matches!(m.as_str(), "bernoulli" | "system")
+        {
+            return Err(with_pos(Error::new(code::UNDEFINED_OBJECT, format!("tablesample method {} does not exist", method.join("."))), ts.location));
+        }
+        let method = method.last().cloned().unwrap_or_default();
         let ext = self.tsm_method(&method);
         let method: &'static str = match method.as_str() {
             "bernoulli" => "bernoulli",
@@ -4626,7 +4635,7 @@ impl Binder<'_, '_> {
         if matches!(name, "bernoulli" | "system") {
             return None;
         }
-        let path = self.cat.routine_path(&self.ctx.search_path);
+        let path = self.cat.routine_path(self.names_path());
         let f = path.iter().find_map(|sc| {
             self.cat.functions_named(name).find(|f| {
                 f.schema == *sc
@@ -4755,7 +4764,7 @@ impl Binder<'_, '_> {
             &mut self.view_rowtypes,
             (!v.rowtype_cols.is_empty()).then(|| Arc::new(v.rowtype_cols.clone())),
         );
-        let r = self.bind_select_node(&node);
+        let r = self.as_bound(|b| b.bind_select_node(&node));
         self.view_rowtypes = saved_rowtypes;
         if let Some((perms, deps, rowtype_deps)) = nested {
             (self.perms, self.deps, self.rowtype_deps) = (perms, deps, rowtype_deps);
@@ -4965,13 +4974,10 @@ impl Binder<'_, '_> {
                 ));
             }
         }
-        if let Some(s) = schema {
-            self.check_schema_usage(s, rv.location)?;
-        }
-        let rel = self.cat.find(schema, &rv.relname, &self.ctx.search_path);
+        let rel = self.cat.find(schema, &rv.relname, self.names_path()).map_err(|e| with_pos(e, rv.location))?;
         let rel = match rel {
             Some(r) => r,
-            None => match SysTable::lookup(schema, &rv.relname, &self.ctx.search_path) {
+            None => match SysTable::lookup(schema, &rv.relname, self.names_path()) {
                 // A system view planned from its definition, as a view of the user's is
                 // (not while collecting dependencies or deparsing: those see the view).
                 Some(st)
@@ -5504,7 +5510,7 @@ impl Binder<'_, '_> {
     ) -> Result<Option<(Plan, ScopeRel)>> {
         let Some(t) = self
             .cat
-            .find_toast(schema, name, &self.ctx.search_path)
+            .find_toast(schema, name, self.names_path())?
             .filter(|(_, index)| !index)
             .map(|(t, _)| t)
         else {
@@ -6140,7 +6146,7 @@ impl Binder<'_, '_> {
         let name = fname.last().cloned().unwrap_or_default();
         let schema = (fname.len() > 1).then(|| fname[fname.len() - 2].as_str());
         if super::super::super::exec::agg::is_aggregate(&name)
-            || !self.user_aggs(schema, &name).is_empty()
+            || !self.user_aggs(schema, &name).map_err(|e| with_pos(e, f.location))?.is_empty()
         {
             return Err(with_pos(
                 Error::new(
@@ -9075,7 +9081,7 @@ impl Binder<'_, '_> {
             Err(e) => return Err(e),
         };
         if fdef.language == "sql" {
-            super::check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&bcols))?;
+            super::check_sql_retval(&b.cat, b.names_path(), fdef, Some(&bcols))?;
         }
         // Result columns: TABLE/OUT columns, else one column named after the function.
         let mut cols: Vec<OutCol> =
@@ -9280,7 +9286,7 @@ impl Binder<'_, '_> {
             return Ok((call, cols));
         }
         if fdef.language == "sql" {
-            super::check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&bcols))?;
+            super::check_sql_retval(&b.cat, b.names_path(), fdef, Some(&bcols))?;
         }
         if !record {
             cols = if !fdef.out_cols.is_empty() && fdef.out_cols.len() == bcols.len() {

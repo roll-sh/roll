@@ -839,39 +839,28 @@ pub struct ExecCtx<'a> {
     pub bound_trees: RefCell<Vec<crate::sql::paths::BoundTree>>,
 }
 
-/// Drop from `path` the schemas the current role may not use: name lookups skip them
-/// (recomputeNamespacePath's ACL_USAGE check); temporary schemas stay.
-fn usable_path(catalog: &Catalog, sess: &SessionState, path: &mut crate::catalog::names::SearchPath) -> u32 {
+/// The path the current role looks names up through, and that role: `raw` less the schemas it may not use.
+pub(crate) fn usable_path(
+    catalog: &Catalog,
+    sess: &SessionState,
+    raw: &crate::catalog::names::RawPath,
+) -> (crate::catalog::names::SearchPath, u32) {
+    use crate::catalog::names::SearchPath;
     let me = sess.current_role(catalog);
     if catalog.is_superuser(me) {
-        return me;
+        return (SearchPath::of_role(raw, catalog, me, me), me);
     }
     let db_owner = sess.db_owner(catalog);
     // (Worked out once per catalog version, role and path: every statement filters it.)
     if let Some((v, r, o, from, to)) = &*sess.usable_path_memo.borrow()
         && (*v, *r, *o) == (catalog.version, me, db_owner)
-        && Arc::ptr_eq(from, path)
+        && Arc::ptr_eq(from, raw)
     {
-        *path = to.clone();
-        return me;
+        return (to.clone(), me);
     }
-    let from = path.clone();
-    let usable = |s: &String| match catalog.schema_by_name(s) {
-        Some(sc) => {
-            sc.name.starts_with("pg_temp")
-                || catalog
-                    .obj_mask(crate::catalog::acl::ObjKind::Schema, sc.oid, me, db_owner)
-                    .0
-                    & crate::catalog::acl::USAGE
-                    != 0
-        }
-        None => true,
-    };
-    if !path.iter().all(usable) {
-        *path = path.iter().filter(|s| usable(s)).cloned().collect();
-    }
-    *sess.usable_path_memo.borrow_mut() = Some((catalog.version, me, db_owner, from, path.clone()));
-    me
+    let path = SearchPath::of_role(raw, catalog, me, db_owner);
+    *sess.usable_path_memo.borrow_mut() = Some((catalog.version, me, db_owner, raw.clone(), path.clone()));
+    (path, me)
 }
 
 /// EvalPlanQual's test rows (`ExecCtx::epq`): per scan, its row's key and stored data.
@@ -1378,14 +1367,13 @@ impl<'a> ExecCtx<'a> {
         params: &'a [Value],
         txn_time: i64,
         stmt_time: i64,
-        search_path: impl Into<crate::catalog::names::SearchPath>,
+        search_path: impl Into<crate::catalog::names::RawPath>,
     ) -> ExecCtx<'a> {
         let settings = sess.settings.borrow();
         let mut fmt = settings.format_ctx();
         drop(settings);
         let catalog = txn.borrow().catalog();
-        let mut search_path = search_path.into();
-        let path_role = usable_path(&catalog, sess, &mut search_path);
+        let (search_path, path_role) = usable_path(&catalog, sess, &search_path.into());
         let settings = sess.settings.borrow();
         // statement_timeout's deadline: armed with the statement's other waits when it
         // started (`arm_statement_waits`, before its snapshot: a safe-snapshot wait is ended
@@ -1477,9 +1465,7 @@ impl<'a> ExecCtx<'a> {
 
     /// `session_path`, and the role whose privileges it was filtered by.
     fn session_path_role(&self) -> (crate::catalog::names::SearchPath, u32) {
-        let mut path = self.sess.shared_search_path();
-        let role = usable_path(&self.catalog(), self.sess, &mut path);
-        (path, role)
+        usable_path(&self.catalog(), self.sess, &self.sess.shared_search_path())
     }
 
     /// Whether the session's settings or current role may have changed what
@@ -1713,8 +1699,7 @@ impl<'a> ExecCtx<'a> {
     }
 
     /// A child context (as `child`) that resolves names through `search_path`.
-    pub fn child_with_path<'b>(&'b self, params: &'b [Value], search_path: impl Into<crate::catalog::names::SearchPath>) -> ExecCtx<'b> {
-        let search_path = search_path.into();
+    pub fn child_with_path<'b>(&'b self, params: &'b [Value], search_path: crate::catalog::names::SearchPath) -> ExecCtx<'b> {
         let mut c = self.child(params);
         c.fmt.names = Some(Arc::new(CatalogNames::new(
             self.catalog(),

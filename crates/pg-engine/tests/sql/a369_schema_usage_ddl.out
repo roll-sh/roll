@@ -1,0 +1,828 @@
+> create role a369w_rw
+-- CREATE ROLE
+
+> create schema hid
+-- CREATE SCHEMA
+
+> create schema pub
+-- CREATE SCHEMA
+
+> grant all on schema pub to a369w_rw
+-- GRANT
+
+> create function hid.f(int) returns int language sql immutable as 'select 1'
+-- CREATE FUNCTION
+
+> create function hid.b(int) returns bool language sql immutable as 'select true'
+-- CREATE FUNCTION
+
+> create type hid.en as enum ('a')
+-- CREATE TYPE
+
+> create function hid.trg() returns trigger language plpgsql as 'begin return new; end'
+-- CREATE FUNCTION
+
+> create table hid.t(x int primary key)
+-- CREATE TABLE
+
+> grant all on hid.t to public
+-- GRANT
+
+> create collation hid.cl from "C"
+-- CREATE COLLATION
+
+> create operator class hid.oc for type int using btree as operator 1 <, operator 2 <=, operator 3 =, operator 4 >=, operator 5 >, function 1 btint4cmp(int, int)
+-- CREATE OPERATOR CLASS
+
+> set role a369w_rw
+-- SET
+
+> create table pub.t(id int, e text, constraint c0 check (id > 0))
+-- CREATE TABLE
+
+> create table pub.pt(id int, e text) partition by list (id)
+-- CREATE TABLE
+
+> create domain pub.d as int
+-- CREATE DOMAIN
+
+> insert into pub.t values (1, 'a')
+-- INSERT 0 1
+
+> create view pub.v as select id from pub.t
+-- CREATE VIEW
+
+> reset role
+-- RESET
+
+> create type pub.ct as (a int)
+-- CREATE TYPE
+
+> alter type pub.ct owner to a369w_rw
+-- ALTER TYPE
+
+> set role a369w_rw
+-- SET
+
+> create table pub.tg(id int, g int generated always as (id) stored)
+-- CREATE TABLE
+
+> create table pub.pa(id int, e text)
+-- CREATE TABLE
+
+> create sequence pub.sq0
+-- CREATE SEQUENCE
+
+> create policy p0 on pub.t using (true)
+-- CREATE POLICY
+
+> create function pub.fn0(a int default 2) returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> prepare pq(int) as select $1
+-- PREPARE
+
+> alter table pub.t alter column id set default hid.f(1)
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t add check (hid.b(id))
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t add constraint c1 check (hid.b(id)) not valid
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t add column g int generated always as (hid.f(id)) stored
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t add column h int default hid.f(1)
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t alter column id type int using hid.f(id)
+ERROR 42501: permission denied for schema hid (at 50)
+
+> alter table pub.t alter column e type text collate hid.cl
+ERROR 42501: permission denied for schema hid (at 44)
+
+> alter table pub.t add exclude using btree ((hid.f(id)) with =)
+ERROR 42501: permission denied for schema hid (at 45)
+
+> alter table pub.t add primary key (id), alter column e set default 'a'::hid.en::text
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t add foreign key (id) references hid.t
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t inherit hid.t
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t of hid.en
+ERROR 42501: permission denied for schema hid
+
+> create unique index on pub.t (id) where hid.b(id)
+ERROR 42501: permission denied for schema hid (at 41)
+
+> create index on pub.t ((hid.f(id)))
+ERROR 42501: permission denied for schema hid (at 25)
+
+> create statistics pub.s1 on (hid.f(id)), id from pub.t
+ERROR 42501: permission denied for schema hid (at 30)
+
+> create policy p1 on pub.t using (hid.b(id))
+ERROR 42501: permission denied for schema hid
+
+> create policy p2 on pub.t with check (hid.b(id))
+ERROR 42501: permission denied for schema hid
+
+> create trigger t1 before insert on pub.t for each row when (hid.b(new.id)) execute function hid.trg()
+ERROR 42501: permission denied for schema hid (at 61)
+
+> create rule r1 as on update to pub.t where hid.b(old.id) do instead nothing
+ERROR 42501: permission denied for schema hid (at 44)
+
+> create rule r2 as on update to pub.t do also insert into pub.t values (hid.f(new.id))
+ERROR 42501: permission denied for schema hid (at 72)
+
+> create rule r3 as on update to pub.t do also delete from hid.t
+ERROR 42501: permission denied for schema hid (at 58)
+
+> alter domain pub.d add check (hid.b(value))
+ERROR 42501: permission denied for schema hid
+
+> alter domain pub.d set default hid.f(1)
+ERROR 42501: permission denied for schema hid
+
+> create domain pub.d3 as int default hid.f(1)
+ERROR 42501: permission denied for schema hid (at 37)
+
+> create table pub.x1 partition of pub.pt for values in (hid.f(1))
+ERROR 42501: permission denied for schema hid (at 56)
+
+> create table pub.x2 (id int) partition by range (hid.f(id))
+ERROR 42501: permission denied for schema hid
+
+> create table pub.x3 (id int) partition by range (id hid.oc)
+ERROR 42501: permission denied for schema hid
+
+> create table pub.x4 (e text collate hid.cl)
+ERROR 42501: permission denied for schema hid (at 29)
+
+> create table pub.x5 (like pub.t including all, z hid.en)
+ERROR 42501: permission denied for schema hid (at 50)
+
+> create table pub.x6 (id int, exclude using btree (id hid.oc with =))
+ERROR 42501: permission denied for schema hid
+
+> create table pub.x7 as select 1 as a where hid.b(1)
+ERROR 42501: permission denied for schema hid (at 44)
+
+> create materialized view pub.x8 as select hid.f(1)
+ERROR 42501: permission denied for schema hid (at 43)
+
+> create or replace view pub.v as select id from pub.t where hid.b(id)
+ERROR 42501: permission denied for schema hid (at 60)
+
+> create recursive view pub.x9(n) as select hid.f(1)
+ERROR 42501: permission denied for schema hid (at 43)
+
+> create view pub.x10 as select * from pub.t t(a, b, c) natural join hid.t
+ERROR 42P10: table "t" has 2 columns available but 3 columns specified
+
+> create function pub.y1(a int default hid.f(1)) returns int language sql as 'select 1'
+ERROR 42501: permission denied for schema hid (at 38)
+
+> create function pub.y2() returns int language sql return hid.f(1)
+ERROR 42501: permission denied for schema hid (at 58)
+
+> create function pub.y3() returns table(a hid.en) language sql as 'select null'
+ERROR 42501: permission denied for schema hid (at 42)
+
+> create function pub.y4() returns int language sql support hid.f as 'select 1'
+ERROR 42501: permission denied for schema hid
+
+> create function pub.y5(variadic a hid.en[]) returns int language sql as 'select 1'
+ERROR 42501: permission denied for schema hid (at 35)
+
+> create procedure pub.y6(inout a hid.en) language sql as 'select a'
+ERROR 42501: permission denied for schema hid (at 33)
+
+> copy (select hid.f(1)) to stdout
+ERROR 42501: permission denied for schema hid (at 14)
+
+> do $$ begin execute 'select hid.f(1)'; end $$
+ERROR 42501: permission denied for schema hid
+QUERY: select hid.f(1) (at 8)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+
+> do $$ declare c cursor for select hid.f(1); begin open c; exception when insufficient_privilege then raise notice '%', sqlerrm; end $$
+NOTICE 00000: permission denied for schema hid
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare x int := hid.f(1); begin end $$
+ERROR 42501: permission denied for schema hid
+QUERY: hid.f(1) (at 1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 during statement block local variable initialization
+
+> do $$ begin for i in select hid.f(1) loop end loop; end $$
+ERROR 42601: loop variable of loop over rows must be a record variable or list of scalar variables (at 17)
+
+> do $$ begin if hid.b(1) then null; end if; end $$
+ERROR 42501: permission denied for schema hid
+QUERY: hid.b(1) (at 1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at IF
+
+> do $$ begin assert hid.b(1); end $$
+ERROR 42501: permission denied for schema hid
+QUERY: hid.b(1) (at 1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at ASSERT
+
+> do $$ begin create temp table q as select hid.f(1); end $$
+ERROR 42501: permission denied for schema hid
+QUERY: create temp table q as select hid.f(1) (at 31)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> select * from generate_series(1, 2) g where hid.b(g)
+ERROR 42501: permission denied for schema hid (at 45)
+
+> select row_number() over (order by hid.f(id)) from pub.t
+ERROR 42501: permission denied for schema hid (at 36)
+
+> select count(*) filter (where hid.b(id)) from pub.t
+ERROR 42501: permission denied for schema hid (at 31)
+
+> select case when true then 1 else hid.f(1) end
+ERROR 42501: permission denied for schema hid (at 35)
+
+> select coalesce(1, hid.f(1))
+ERROR 42501: permission denied for schema hid (at 20)
+
+> values (hid.f(1))
+ERROR 42501: permission denied for schema hid (at 9)
+
+> select 1 union select hid.f(1)
+ERROR 42501: permission denied for schema hid (at 23)
+
+> with x as materialized (select hid.f(1)) select 1
+ERROR 42501: permission denied for schema hid (at 32)
+
+> select 1 limit hid.f(1)
+ERROR 42501: permission denied for schema hid (at 16)
+
+> select 1 = any (array[hid.f(1)])
+ERROR 42501: permission denied for schema hid (at 23)
+
+> select (select hid.f(1))
+ERROR 42501: permission denied for schema hid (at 16)
+
+> select xmlelement(name a, hid.f(1))
+ERROR 42501: permission denied for schema hid (at 27)
+
+> select json_object('a': hid.f(1))
+ERROR 42501: permission denied for schema hid (at 25)
+
+> select grouping(id) from pub.t group by id, hid.f(id)
+ERROR 42501: permission denied for schema hid (at 45)
+
+> set constraints hid.x deferred
+WARNING 25P01: SET CONSTRAINTS can only be used in transaction blocks
+ERROR 42501: permission denied for schema hid
+
+> refresh materialized view hid.t
+ERROR 42501: permission denied for schema hid
+
+> alter table hid.t rename to u
+ERROR 42501: permission denied for schema hid
+
+> alter index hid.t_pkey rename to u
+ERROR 42501: permission denied for schema hid
+
+> comment on column hid.t.x is 'x'
+ERROR 42501: permission denied for schema hid
+
+> comment on constraint t_pkey on hid.t is 'x'
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.tg alter column g set expression as (hid.f(id))
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t alter column e set data type hid.en using null
+ERROR 42501: permission denied for schema hid (at 48)
+
+> alter table pub.t add column z1 int check (hid.b(z1))
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t add column z2 pub.d default hid.f(1), add check (id < 100)
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t add constraint n1 check (hid.b(id)) not enforced
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t alter column id type bigint, add check (hid.b(1))
+ERROR 0A000: cannot alter type of a column used by a view or rule
+DETAIL: rule _RETURN on view pub.v depends on column "id"
+
+> alter table pub.pt attach partition pub.pa for values in (hid.f(1))
+ERROR 42501: permission denied for schema hid (at 59)
+
+> create table pub.w1 of pub.ct (a with options default hid.f(1))
+ERROR 42501: permission denied for schema hid (at 55)
+
+> create table pub.w2 of pub.ct (check (hid.b(a)))
+ERROR 42501: permission denied for schema hid (at 39)
+
+> create table pub.w3 partition of pub.pt (id default hid.f(1)) for values in (3)
+ERROR 42501: permission denied for schema hid (at 53)
+
+> create table pub.w4 partition of pub.pt (check (hid.b(id))) for values in (3)
+ERROR 42501: permission denied for schema hid (at 49)
+
+> create table pub.w5 (id int, check (hid.b(id))) inherits (pub.t)
+NOTICE 00000: merging column "id" with inherited definition
+ERROR 42501: permission denied for schema hid (at 37)
+
+> create table pub.w6 (id int generated by default as identity (start 5), n int default (hid.f(1)))
+ERROR 42501: permission denied for schema hid (at 88)
+
+> create domain pub.w7 as text collate hid.cl
+ERROR 42501: permission denied for schema hid
+
+> create domain pub.w8 as int constraint a not null constraint b check (hid.b(value))
+ERROR 42501: permission denied for schema hid
+
+> alter domain pub.d add constraint nv check (hid.b(value)) not valid
+ERROR 42501: permission denied for schema hid
+
+> create type pub.w9 as range (subtype = int, subtype_opclass = hid.oc)
+ERROR 42501: permission denied for schema hid
+
+> create type pub.w10 as range (subtype = text, collation = hid.cl)
+ERROR 42501: permission denied for schema hid
+
+> create type pub.w11 as range (subtype = int, subtype_diff = hid.f)
+ERROR 42501: permission denied for schema hid
+
+> create index on pub.t (e collate hid.cl)
+ERROR 42501: permission denied for schema hid
+
+> create index on pub.t (id) include (id) where hid.b(1)
+ERROR 42501: permission denied for schema hid (at 47)
+
+> create unique index on pub.t ((id + hid.f(1)))
+ERROR 42501: permission denied for schema hid (at 37)
+
+> alter policy p0 on pub.t using (hid.b(id))
+ERROR 42501: permission denied for schema hid
+
+> alter view pub.v alter column id set default hid.f(1)
+ERROR 42501: permission denied for schema hid
+
+> create or replace function pub.fn0(a int default hid.f(2)) returns int language sql as 'select 1'
+ERROR 42501: permission denied for schema hid (at 50)
+
+> create function pub.w12() returns hid.t language sql as 'select 1'
+ERROR 42501: permission denied for schema hid
+
+> create function pub.w13(hid.t) returns int language sql as 'select 1'
+ERROR 42501: permission denied for schema hid (at 25)
+
+> create function pub.w14() returns trigger language plpgsql as 'begin perform hid.f(1); return new; end'
+-- CREATE FUNCTION
+
+> alter table pub.t replica identity using index hid.t_pkey
+ERROR 42601: syntax error at or near "." (at 51)
+
+> alter sequence pub.sq0 owned by hid.t.x
+ERROR 42501: permission denied for schema hid
+
+> create operator class pub.w15 for type int using btree as operator 1 hid.=(int, int), function 1 btint4cmp(int, int)
+ERROR 42501: must be superuser to create an operator class
+
+> create aggregate pub.w16(int) (sfunc = int4pl, stype = hid.en)
+ERROR 42501: permission denied for schema hid
+
+> create aggregate pub.w17(int) (sfunc = int4pl, stype = int, finalfunc = hid.f)
+ERROR 42501: permission denied for schema hid
+
+> insert into pub.t(id) values (hid.f(1)) returning hid.f(id)
+ERROR 42501: permission denied for schema hid (at 31)
+
+> insert into pub.t(id) overriding system value select hid.f(1)
+ERROR 42501: permission denied for schema hid (at 54)
+
+> merge into pub.tg using pub.t on tg.id = t.id when not matched then insert (id) values (hid.f(1))
+ERROR 42501: permission denied for schema hid (at 89)
+
+> execute pq(hid.f(1))
+ERROR 42501: permission denied for schema hid (at 12)
+
+> declare cu cursor for select 1 where hid.b(1)
+ERROR 42501: permission denied for schema hid (at 38)
+
+> table hid.t union select 1
+ERROR 42501: permission denied for schema hid (at 7)
+
+> select * from pub.t join pub.tg on hid.b(1)
+ERROR 42501: permission denied for schema hid (at 36)
+
+> select * from pub.t, lateral (select hid.f(t.id)) l
+ERROR 42501: permission denied for schema hid (at 38)
+
+> select id from pub.t group by id having hid.b(id)
+ERROR 42501: permission denied for schema hid (at 41)
+
+> select id from pub.t window w as (order by hid.f(id))
+ERROR 42501: permission denied for schema hid (at 44)
+
+> select array(select hid.f(1))
+ERROR 42501: permission denied for schema hid (at 21)
+
+> select id::hid.en from pub.t
+ERROR 42501: permission denied for schema hid (at 12)
+
+> select (null::hid.t).x
+ERROR 42501: permission denied for schema hid (at 15)
+
+> select row(1)::hid.t
+ERROR 42501: permission denied for schema hid (at 16)
+
+> select sum(id) filter (where id operator(hid.=) 1) from pub.t
+ERROR 42501: permission denied for schema hid (at 33)
+
+> select cast(id as hid.en[]) from pub.t
+ERROR 42501: permission denied for schema hid (at 19)
+
+> select 1 where 1 in (hid.f(1), 2)
+ERROR 42501: permission denied for schema hid (at 22)
+
+> select 1 where 1 between hid.f(1) and 2
+ERROR 42501: permission denied for schema hid (at 26)
+
+> select 1 where 1 is distinct from hid.f(1)
+ERROR 42501: permission denied for schema hid (at 35)
+
+> select nullif(1, hid.f(1)), greatest(1, hid.f(2))
+ERROR 42501: permission denied for schema hid (at 18)
+
+> select * from json_table('[1]', '$[*]' columns (a int path '$' default hid.f(1) on empty))
+ERROR 42501: permission denied for schema hid (at 72)
+
+> select json_query('{}', '$' passing hid.f(1) as a)
+ERROR 42501: permission denied for schema hid (at 37)
+
+> select xmltable.* from xmltable('/a' passing '<a/>' columns a int default hid.f(1))
+ERROR 42501: permission denied for schema hid (at 75)
+
+> create table pub.a1(e text) partition by range (e collate hid.cl)
+ERROR 42501: permission denied for schema hid
+
+> create table pub.a2(e text) partition by range (e hid.text_ops)
+ERROR 42501: permission denied for schema hid
+
+> create table pub.a3(id int, exclude using btree (id with operator(hid.=)))
+ERROR 42501: permission denied for schema hid
+
+> create table pub.a4(id int, exclude using btree (id with operator(hid.<>)))
+ERROR 42501: permission denied for schema hid
+
+> alter table pub.t add exclude using btree (id with operator(hid.=))
+ERROR 42501: permission denied for schema hid
+
+> insert into pub.t(e) values ('a') on conflict (e collate hid.cl) do nothing
+ERROR 42501: permission denied for schema hid (at 47)
+
+> insert into pub.t(id) values (1) on conflict (id hid.oc) do nothing
+ERROR 42501: permission denied for schema hid
+
+> insert into pub.t(id) values (1) on conflict (id hid.int4_ops) do nothing
+ERROR 42501: permission denied for schema hid
+
+> select * from pub.t tablesample hid.system(1)
+ERROR 42501: permission denied for schema hid
+
+> select * from pub.t tablesample hid.bernoulli(1)
+ERROR 42501: permission denied for schema hid
+
+> select id from pub.t order by id using operator(hid.<)
+ERROR 42501: permission denied for schema hid (at 40)
+
+> select id from pub.t order by id using operator(hid.>)
+ERROR 42501: permission denied for schema hid (at 40)
+
+> select row_number() over (order by id using operator(hid.<)) from pub.t
+ERROR 42501: permission denied for schema hid (at 45)
+
+> select array_agg(id order by id using operator(hid.<)) from pub.t
+ERROR 42501: permission denied for schema hid (at 39)
+
+> select * from hid.generate_series(1, 2)
+ERROR 42501: permission denied for schema hid (at 15)
+
+> select hid.generate_series(1, 2)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select * from rows from (hid.unnest('{1}'::int[]))
+ERROR 42501: permission denied for schema hid (at 26)
+
+> select * from hid.pg_get_keywords() limit 1
+ERROR 42501: permission denied for schema hid (at 15)
+
+> select hid.abs(1)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select hid.now()
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select hid.count(*) from pub.t
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select hid.row_number() over () from pub.t
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select hid.current_user
+ERROR 42P01: missing FROM-clause entry for table "hid" (at 8)
+
+> select hid.coalesce(1, 2)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select hid.int4(1.5)
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select 1::hid.int4
+ERROR 42501: permission denied for schema hid (at 11)
+
+> select 1::hid.int
+ERROR 42501: permission denied for schema hid (at 11)
+
+> select 'a'::hid.text
+ERROR 42501: permission denied for schema hid (at 13)
+
+> select null::hid._int4
+ERROR 42501: permission denied for schema hid (at 14)
+
+> select null::hid._en
+ERROR 42501: permission denied for schema hid (at 14)
+
+> select null::hid.t[]
+ERROR 42501: permission denied for schema hid (at 14)
+
+> select 1 operator(hid.+) 2
+ERROR 42501: permission denied for schema hid (at 10)
+
+> select operator(hid.-) 1
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select 1 operator(hid.=) any (array[1])
+ERROR 42501: permission denied for schema hid (at 10)
+
+> select 1 operator(hid.=) all (select 1)
+ERROR 42501: permission denied for schema hid (at 10)
+
+> select (1, 2) operator(hid.=) (1, 2)
+ERROR 42501: permission denied for schema hid (at 15)
+
+> select 1 operator(hid.=) (select 1)
+ERROR 42501: permission denied for schema hid (at 10)
+
+> select 1 where (1, 2) operator(hid.=) any (select 1, 2)
+ERROR 42501: permission denied for schema hid (at 23)
+
+> select 'a' collate hid."C"
+ERROR 42501: permission denied for schema hid (at 12)
+
+> select 'a' collate hid."default"
+ERROR 42501: permission denied for schema hid (at 12)
+
+> select e collate hid."en_US" from pub.t
+ERROR 42501: permission denied for schema hid (at 10)
+
+> create index on pub.t (e collate hid."C")
+ERROR 42501: permission denied for schema hid
+
+> create index on pub.t (id hid.int4_ops)
+ERROR 42501: permission denied for schema hid
+
+> create index on pub.t using hash (id hid.int4_ops)
+ERROR 42501: permission denied for schema hid
+
+> create table pub.a5 (e text collate hid."C")
+ERROR 42501: permission denied for schema hid (at 29)
+
+> create type pub.a6 as range (subtype = text, collation = hid."C")
+ERROR 42501: permission denied for schema hid
+
+> create type pub.a7 as range (subtype = int, subtype_opclass = hid.int4_ops)
+ERROR 42501: permission denied for schema hid
+
+> create type pub.a8 as range (subtype = float8, subtype_diff = hid.float8mi)
+ERROR 42501: permission denied for schema hid
+
+> create aggregate pub.a9(int) (sfunc = hid.int4pl, stype = int)
+ERROR 42501: permission denied for schema hid
+
+> create aggregate pub.b1(int) (sfunc = int4pl, stype = int, sortop = operator(hid.<))
+ERROR 42501: permission denied for schema hid
+
+> create operator pub.== (leftarg = int, rightarg = int, function = hid.int4eq)
+ERROR 42501: permission denied for schema hid
+
+> create operator pub.== (leftarg = int, rightarg = int, function = int4eq, commutator = operator(hid.=))
+ERROR 42501: permission denied for schema hid
+
+> create operator pub.== (leftarg = int, rightarg = int, function = int4eq, restrict = hid.eqsel)
+ERROR 42501: permission denied for schema hid
+
+> create operator class pub.b2 for type int using btree as storage hid.int4
+ERROR 42501: must be superuser to create an operator class
+
+> create trigger t9 before update on pub.t for each row execute function hid.suppress_redundant_updates_trigger()
+ERROR 42501: permission denied for schema hid
+
+> create conversion pub.b3 for 'LATIN1' to 'UTF8' from hid.iso8859_1_to_utf8
+ERROR 42501: permission denied for schema hid
+
+> create text search configuration pub.b4 (parser = hid."default")
+ERROR 42501: permission denied for schema hid
+
+> create text search configuration pub.b5 (copy = hid.english)
+ERROR 42501: permission denied for schema hid
+
+> create text search dictionary pub.b6 (template = hid.simple)
+ERROR 42501: permission denied for schema hid
+
+> create function pub.b7(int) returns int language sql support hid.generate_series_int4_support as 'select 1'
+ERROR 42501: permission denied for schema hid
+
+> select to_tsvector('hid.english', 'x')
+ERROR 42501: permission denied for schema hid (at 20)
+
+> select 'hid.english'::regconfig
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select 'hid.simple'::regdictionary
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select 'hid.now'::regproc
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select 'hid.pg_class'::regclass
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select 'hid.int4'::regtype
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select 'hid.C'::regcollation
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select 'hid.+(int4,int4)'::regoperator
+ERROR 42501: permission denied for schema hid (at 8)
+
+> select * from hid.pg_class limit 1
+ERROR 42501: permission denied for schema hid (at 15)
+
+> select * from hid.tables limit 1
+ERROR 42501: permission denied for schema hid (at 15)
+
+> create table pub.b8 (like hid.pg_class)
+ERROR 42501: permission denied for schema hid (at 27)
+
+> call hid.nothere()
+ERROR 42501: permission denied for schema hid (at 6)
+
+> drop function hid.abs(int)
+ERROR 42501: permission denied for schema hid
+
+> drop operator hid.=(int, int)
+ERROR 42501: permission denied for schema hid
+
+> drop collation if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop aggregate if exists hid.nothere(int)
+ERROR 42501: permission denied for schema hid
+
+> drop operator if exists hid.%%(int, int)
+ERROR 42501: permission denied for schema hid
+
+> drop text search dictionary if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop text search configuration if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop conversion if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop statistics if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop operator class if exists hid.nothere using btree
+ERROR 42501: permission denied for schema hid
+
+> drop operator family if exists hid.nothere using btree
+ERROR 42501: permission denied for schema hid
+
+> drop view if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop sequence if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop index if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop materialized view if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop domain if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop procedure if exists hid.nothere(int)
+ERROR 42501: permission denied for schema hid
+
+> drop routine if exists hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop trigger if exists x on hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop rule if exists x on hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop policy if exists x on hid.nothere
+ERROR 42501: permission denied for schema hid
+
+> drop function if exists pub.x(hid.nothere)
+ERROR 42501: permission denied for schema hid
+
+> drop cast if exists (hid.nothere as int)
+ERROR 42501: permission denied for schema hid
+
+> drop transform if exists for hid.nothere language sql
+ERROR 42501: permission denied for schema hid
+
+> alter table if exists hid.nothere add column x int
+ERROR 42501: permission denied for schema hid
+
+> alter view if exists hid.nothere rename to x
+ERROR 42501: permission denied for schema hid
+
+> alter sequence if exists hid.nothere restart
+ERROR 42501: permission denied for schema hid
+
+> alter index if exists hid.nothere rename to x
+ERROR 42501: permission denied for schema hid
+
+> alter type hid.nothere rename to x
+ERROR 42501: permission denied for schema hid
+
+> alter domain hid.nothere drop not null
+ERROR 42501: permission denied for schema hid
+
+> alter table hid.nothere set schema pub
+ERROR 42501: permission denied for schema hid
+
+> alter function hid.nothere() set schema pub
+ERROR 42501: permission denied for schema hid
+
+> alter collation hid.nothere refresh version
+ERROR 42501: permission denied for schema hid
+
+> alter statistics if exists hid.nothere set statistics 1
+ERROR 42501: permission denied for schema hid
+
+> select (1, 2) operator(hid.=) (select 1, 2)
+ERROR 42501: permission denied for schema hid (at 15)
+
+> select (1, 2) operator(hid.<) (3, 4)
+ERROR 42501: permission denied for schema hid (at 15)
+
+> create operator pub.== (leftarg = int, rightarg = int, function = int4eq, join = hid.eqjoinsel)
+ERROR 42501: permission denied for schema hid
+
+> reset role
+-- RESET
+
+> drop schema pub, hid cascade
+NOTICE 00000: drop cascades to 17 other objects
+DETAIL: drop cascades to function hid.f(integer)
+DETAIL: drop cascades to function hid.b(integer)
+DETAIL: drop cascades to type hid.en
+DETAIL: drop cascades to function hid.trg()
+DETAIL: drop cascades to table hid.t
+DETAIL: drop cascades to collation hid.cl
+DETAIL: drop cascades to operator family hid.oc for access method btree
+DETAIL: drop cascades to table pub.t
+DETAIL: drop cascades to table pub.pt
+DETAIL: drop cascades to type pub.d
+DETAIL: drop cascades to view pub.v
+DETAIL: drop cascades to type pub.ct
+DETAIL: drop cascades to table pub.tg
+DETAIL: drop cascades to table pub.pa
+DETAIL: drop cascades to sequence pub.sq0
+DETAIL: drop cascades to function pub.fn0(integer)
+DETAIL: drop cascades to function pub.w14()
+-- DROP SCHEMA
+
+> drop role a369w_rw
+-- DROP ROLE
+

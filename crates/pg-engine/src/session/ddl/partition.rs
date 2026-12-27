@@ -123,7 +123,9 @@ impl Ddl<'_, '_> {
             let Some(NodeEnum::PartitionElem(pe)) = inner(p) else {
                 continue;
             };
-            let collation = names(&pe.collation).last().cloned();
+            let collation = names(&pe.collation);
+            self.search_path().may_name(&self.cat, &collation)?;
+            let collation = collation.last().cloned();
             let opclass = names(&pe.opclass).last().cloned();
             let key = if !pe.name.is_empty() {
                 let Some(i) = t.column_index(&pe.name) else {

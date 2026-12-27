@@ -482,7 +482,7 @@ pub struct SessionState {
     pub(crate) keys_allowed: RefCell<Vec<crate::exec::ri::Allowed>>,
     /// `shared_search_path`'s last answer, with what decided it: the database's catalog
     /// generation, the settings' generation and the innermost SECURITY DEFINER owner.
-    path_memo: RefCell<Option<(PathKey, crate::catalog::names::SearchPath)>>,
+    path_memo: RefCell<Option<(PathKey, crate::catalog::names::RawPath)>>,
     /// Security-restricted operations running (REFRESH MATERIALIZED VIEW's query, ...):
     /// InSecurityRestrictedOperation.
     pub sro: Cell<u32>,
@@ -820,6 +820,11 @@ impl SessionState {
         t.rls_force && !self.rls_unforced.get()
     }
 
+    /// The path the session's role looks names up through now, in `cat`.
+    pub fn lookup_path(&self, cat: &crate::catalog::Catalog) -> crate::catalog::names::SearchPath {
+        crate::exec::usable_path(cat, self, &self.shared_search_path()).0
+    }
+
     /// The current database's owner.
     pub fn db_owner(&self, cat: &crate::catalog::Catalog) -> u32 {
         if let Some(owner) = cat.databases.get(&self.db.oid).and_then(|d| d.owner) {
@@ -979,7 +984,7 @@ impl SessionState {
 
     /// `search_path`, shared: the session's copy while its settings, user and role stay
     /// the same (each statement takes one).
-    pub fn shared_search_path(&self) -> crate::catalog::names::SearchPath {
+    pub fn shared_search_path(&self) -> crate::catalog::names::RawPath {
         // (What it depends on: the catalog's roles, the settings' search_path, role and
         // session_authorization, and the SECURITY DEFINER owner, which with those decide the
         // current user. A statement asks a few times.)
@@ -1067,7 +1072,7 @@ impl Drop for Acting<'_> {
 type PathKey = (u64, u64, Option<u32>);
 
 /// `SessionState::usable_path_memo`: (catalog version, role, database owner, path, usable part).
-pub type UsablePath = (u64, u32, u32, crate::catalog::names::SearchPath, crate::catalog::names::SearchPath);
+pub type UsablePath = (u64, u32, u32, crate::catalog::names::RawPath, crate::catalog::names::SearchPath);
 
 /// A running COPY's progress as pg_stat_get_progress_info('COPY') reports it.
 #[derive(Clone, Debug, Default)]

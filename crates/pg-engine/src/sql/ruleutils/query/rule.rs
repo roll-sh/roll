@@ -63,7 +63,7 @@ pub(in crate::sql::ruleutils) fn rule_def(ctx: &ExecCtx, r: &Rule, pretty: bool)
                 .map(move |c| format!("{w}.{}", quote_ident(&c.name)))
         })
         .collect();
-    let mut b = Binder::new(ctx, vec![]);
+    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     b.level().barrier = true;
     if let Some(q) = &r.qual {
