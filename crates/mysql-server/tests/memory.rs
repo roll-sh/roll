@@ -808,7 +808,7 @@ mod large {
 
     /// `COM_STMT_EXECUTE` of statement `id` with one blob, which is in it or was sent ahead.
     fn execute(id: u8, blob: Option<&[u8]>) -> Vec<u8> {
-        let mut body = vec![0x17, id, 0, 0, 0, 8, 1, 0, 0, 0, 1, 0, 1, 0xfc, 0, 0];
+        let mut body = vec![0x17, id, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0xfc, 0];
         if let Some(b) = blob {
             body.push(0xfd);
             body.extend_from_slice(&(b.len() as u32).to_le_bytes()[..3]);
