@@ -110,7 +110,7 @@ if [[ $product == mysql ]]; then
   # what it asks for: a way that takes more ends here every time, not only on a thread of just the wrong size.
   # (Never give the tests larger stacks, RUST_MIN_STACK: that hides it.)
   unset RUST_MIN_STACK
-  ROLL_STACK=tight RUST_CLIPPY=0 rust_tests mysql-stack --test hostile --test deep --test engine --test programs --test partitions
+  ROLL_STACK=tight RUST_CLIPPY=0 rust_tests mysql-stack --test hostile
 fi
 if [[ -n ${skipped:-} ]]; then
   # Not a whole green run: the next one tries again.

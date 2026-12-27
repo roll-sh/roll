@@ -182,8 +182,8 @@ async fn definitions_of_definitions() {
     }
     let too_many = "1473 Too high level of nesting for select";
     assert_eq!([c.run("SELECT SUM(n) FROM x62").await, c.run("SELECT SUM(n) FROM x63").await], ["127", too_many]);
-    for (open, close) in [("(SELECT ", ")"), ("(SELECT * FROM (SELECT ", " AS a) x)"), ("EXISTS (SELECT ", ")")] {
-        let each = if open.contains("FROM") { 2 } else { 1 };
+    for (open, close) in [("(SELECT 1 FROM t WHERE id = 1 AND 1 = ", ")"), ("(SELECT * FROM (SELECT ", " AS a) x)"), ("EXISTS (SELECT ", ")")] {
+        let each = if open.contains("AS") || open.contains("FROM (") { 2 } else { 1 };
         let said = [62 / each, 64 / each + 1].map(|n| format!("SELECT {}", around(open, "1", close, n)));
         assert_eq!([c.run(&said[0]).await, c.run(&said[1]).await], ["1", too_many], "{open}");
     }
