@@ -244,7 +244,7 @@ impl Binder<'_> {
         self.lock_items(locking, &mut from.items)?;
 
         if let Some(f) = &s.filter {
-            let e = self.during("where clause", Phase::Input, |b| b.expr(f))?;
+            let e = self.during("where clause", Phase::Input, |b| b.truth(f))?;
             conjuncts(e, &mut from.filter);
         }
 
@@ -301,7 +301,7 @@ impl Binder<'_> {
 
         let mut having = Vec::new();
         if let Some(h) = &s.having {
-            conjuncts(self.during("having clause", phase, |b| b.expr(h))?, &mut having);
+            conjuncts(self.during("having clause", phase, |b| b.truth(h))?, &mut having);
         }
 
         // What ORDER BY sorts by is a column of the answer, or one more after them.
@@ -552,6 +552,7 @@ impl Binder<'_> {
                     Ok(typing::constant(Value::UInt(n), Type::int(Kind::BigInt, true)))
                 }
                 ast::ExprKind::Param(n) => {
+                    self.described.insert(*n, params::whole(true));
                     let v = match self.params.get(*n as usize) {
                         Some((v, _)) => v,
                         None if self.settings.executes == PREPARE => &Value::Null,
@@ -569,6 +570,9 @@ impl Binder<'_> {
     /// An expression where only an integer can be: see [`whole`].
     pub(super) fn integer(&mut self, e: &ast::Expr) -> Bound<Expr> {
         let mut out = self.expr(e)?;
+        if let ast::ExprKind::Param(n) = e.kind {
+            self.described.insert(n, params::whole(false));
+        }
         if let (ast::ExprKind::Param(_), ExprKind::Const(v)) = (&e.kind, &out.kind) && !v.is_null() {
             let v = whole(v, self.settings.executes)?;
             out = typing::constant(v.clone(), Type::int(Kind::BigInt, matches!(v, Value::UInt(_))));
@@ -672,7 +676,7 @@ impl Binder<'_> {
                     }
                     Some(JoinOn::On(e)) => {
                         let hidden = self.hide(0..start);
-                        let bound = self.during("on clause", Phase::Input, |b| b.expr(e));
+                        let bound = self.during("on clause", Phase::Input, |b| b.truth(e));
                         self.show(hidden);
                         conjuncts(bound?, &mut on);
                         vec![]

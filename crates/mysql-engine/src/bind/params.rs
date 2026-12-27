@@ -1,0 +1,307 @@
+//! What a parameter is. MySQL gives each one a type when the statement is prepared, from what stands beside it, and
+//! makes what a client sends one of that type: a text that is a number is calculated with exactly beside an integer or a
+//! DECIMAL, and as a double beside a double. (PHP sends every number as a text.) All of this is as 8.4.13 answers.
+//!
+//! A parameter is *open* until somebody says what it is, and so is what is made of open ones alone: `? + ?`, `-?`,
+//! `COALESCE(?, ?)`. Whoever binds operands together ([`Binder::operands`]) binds those first that have a type, and
+//! settles the others by it. What nobody settles has a default: a text by itself, a double in arithmetic.
+//!
+//! Only a number's type changes the value. Beside a text, a date, a year, bits or JSON it is what was sent, which those
+//! read as they read a literal; so is one that is assigned to a column as it is.
+//!
+//! **Not the same**: a statement that runs again with another type is prepared anew by MySQL, and stays so. After a double
+//! it calculates with doubles whatever is sent later. Here each run is by itself.
+
+use super::*;
+use mysql_parser::ast::{AggregateFunc, CastType, IntervalUnit};
+use mysql_types::{Decimal, Kind, cast};
+
+/// How the operands that have a type say what the others are.
+#[derive(Clone, Copy)]
+pub(super) enum By {
+    /// The first of them.
+    First,
+    /// The type they have together.
+    Together,
+}
+
+pub(super) fn whole(unsigned: bool) -> Type {
+    Type { length: 21, ..Type::int(Kind::BigInt, unsigned) }
+}
+
+pub(super) fn exact() -> Type {
+    Type::decimal(65, 30)
+}
+
+pub(super) fn double() -> Type {
+    Type::double()
+}
+
+/// The type of a parameter beside something of this type.
+fn beside(ty: &Type, text: Type) -> Type {
+    match ty.kind {
+        Kind::Year | Kind::Bit | Kind::Json | Kind::Date => ty.clone(),
+        Kind::Time => Type::temporal(Kind::Time, 6),
+        Kind::DateTime | Kind::Timestamp => Type::temporal(Kind::DateTime, 6),
+        Kind::Decimal => exact(),
+        Kind::Float | Kind::Double => double(),
+        _ if ty.is_integer() && !ty.literal_bits => whole(ty.unsigned),
+        _ => text,
+    }
+}
+
+/// The value that was sent as one of a number's type, and what it isn't if it says none.
+fn number(v: &Value, ty: &Type, want: &Type, env: &mut Env) -> Result<(Value, Type, Option<&'static str>), Error> {
+    let is_text = ty.is_string() && !ty.literal_bits;
+    let (text, name) = match want.kind {
+        Kind::Double => (is_text.then(|| cast::to_text(v, ty, env)), "DOUBLE"),
+        Kind::Decimal => (is_text.then(|| cast::to_text(v, ty, env)), "DECIMAL"),
+        _ => (is_text.then(|| cast::to_text(v, ty, env)), "INTEGER"),
+    };
+    let as_exact = |d: Decimal| -> Value {
+        let most = Decimal::max(65, 30);
+        let d = d.round(30).unwrap_or(if d.is_negative() { -most } else { most });
+        Value::Decimal(if d.abs() > most { if d.is_negative() { -most } else { most } } else { d })
+    };
+    let Some(text) = text else {
+        // A double stays one, and a date what it is.
+        return Ok(match (v, want.kind) {
+            (Value::Null, _) => (Value::Null, want.clone(), None),
+            (Value::Real(_), _) => (v.clone(), double(), None),
+            (Value::Int(_) | Value::UInt(_) | Value::Decimal(_), Kind::Double) => (Value::Real(cast::to_f64(v, ty, env)?), double(), None),
+            (Value::Int(_) | Value::UInt(_), Kind::Decimal) | (Value::Decimal(_), _) => (as_exact(cast::to_decimal(v, ty, env)?), exact(), None),
+            (Value::Int(n), _) if want.unsigned && *n >= 0 => (Value::UInt(*n as u64), want.clone(), None),
+            (Value::Int(_), _) => (v.clone(), whole(false), None),
+            (Value::UInt(_), _) => (v.clone(), whole(true), None),
+            _ => (v.clone(), ty.clone(), None),
+        });
+    };
+    let s = text.trim_ascii();
+    if want.kind == Kind::Double {
+        let (r, all) = cast::parse_real(s);
+        return Ok((Value::Real(r), double(), (!all && !s.is_empty()).then_some(name)));
+    }
+    let (d, read, clamped) = Decimal::parse_clamped(s).unwrap_or((Decimal::ZERO, 0, false));
+    let wrong = (read < s.len() || read == 0).then_some(name);
+    if want.kind == Kind::Decimal {
+        return Ok((as_exact(if clamped { Decimal::max(65, 0) } else { d }), exact(), wrong));
+    }
+    // One below 0 is a DECIMAL there, and so is what no integer holds.
+    let integer = |d: &Decimal| d.to_i128().filter(|n| if want.unsigned { u64::try_from(*n).is_ok() } else { i64::try_from(*n).is_ok() });
+    let of = |n: i128| if want.unsigned { Value::UInt(n as u64) } else { Value::Int(n as i64) };
+    if wrong.is_some() {
+        let whole = d.truncate(0).ok().and_then(|d| integer(&d)).unwrap_or(0);
+        return Ok((of(whole), want.clone(), wrong));
+    }
+    let digits = s.strip_prefix(b"+").or(s.strip_prefix(b"-")).unwrap_or(s).iter().all(u8::is_ascii_digit);
+    Ok(match integer(&d).filter(|n| digits && *n >= 0) {
+        Some(n) => (of(n), want.clone(), None),
+        None => (as_exact(if clamped { Decimal::max(65, 0) } else { d }), exact(), None),
+    })
+}
+
+impl Binder<'_> {
+    fn text_type(&self) -> Type {
+        Type::varchar(if self.settings.executes == PREPARE { 0 } else { 16_383 }, self.types.env.collation)
+    }
+
+    /// What MySQL says at prepare that each parameter is.
+    fn says(&mut self, n: u32, ty: &Type) {
+        self.described.insert(n, ty.clone());
+    }
+
+    /// Parameter `n`, now that its type is known.
+    pub(super) fn parameter(&mut self, at: ast::Span, n: u32, want: &Type) -> Bound<Expr> {
+        self.says(n, want);
+        let Some((v, ty)) = self.params.get(n as usize) else {
+            if self.settings.executes == PREPARE {
+                return Ok(typing::constant(Value::Null, want.clone()));
+            }
+            return Err(query::unbound(self.settings.executes).into());
+        };
+        if !matches!(want.kind, Kind::BigInt | Kind::Decimal | Kind::Double) {
+            return Ok(typing::constant(v.clone(), ty.clone()));
+        }
+        let mut env = self.types.env.clone();
+        env.warnings.clear();
+        let (made, made_ty, wrong) = number(v, ty, want, &mut env)?;
+        if let Some(what) = wrong {
+            let message = format!("Truncated incorrect {what} value: '{}'", String::from_utf8_lossy(&cast::to_text(v, ty, &env)));
+            if self.types.env.writing && self.types.env.mode.strict {
+                return Err(Error::new(1292, message).into());
+            }
+            self.note(at, 1292, message);
+        }
+        Ok(typing::constant(made, made_ty))
+    }
+
+    /// What is still open gets this type.
+    fn settle(&mut self, e: &ast::Expr, ty: Type) -> Bound<Expr> {
+        self.wanted = Some(ty);
+        let bound = self.half(e);
+        self.wanted = None;
+        bound
+    }
+
+    /// A value: one column. A row is only good for comparisons.
+    pub(super) fn expr(&mut self, e: &ast::Expr) -> Bound<Expr> {
+        match self.half(e) {
+            Err(Fail::Open(ty)) => self.settle(e, *ty),
+            bound => bound,
+        }
+    }
+
+    /// [`Binder::expr`] where something of type `want` belongs, if `e` has no type by itself.
+    pub(super) fn expr_as(&mut self, e: &ast::Expr, want: &Type) -> Bound<Expr> {
+        match self.half(e) {
+            Err(Fail::Open(_)) => { let ty = beside(want, self.text_type()); self.settle(e, ty) }
+            bound => bound,
+        }
+    }
+
+    /// A condition.
+    pub(super) fn truth(&mut self, e: &ast::Expr) -> Bound<Expr> {
+        self.expr_as(e, &whole(false))
+    }
+
+    /// Operands of one operation, in their order. Open itself when all of them are: `default` then.
+    pub(super) fn open_operands(&mut self, list: &[&ast::Expr], wanted: Option<Type>, default: Type, by: By) -> Bound<Vec<Expr>> {
+        if let Some(ty) = wanted {
+            return list.iter().map(|e| self.settle(e, ty.clone())).collect();
+        }
+        let mut out = Vec::with_capacity(list.len());
+        for e in list {
+            out.push(match self.half(e) {
+                Ok(x) => Some(x),
+                Err(Fail::Open(_)) => None,
+                Err(e) => return Err(e),
+            });
+        }
+        if out.iter().all(Option::is_some) {
+            return Ok(out.into_iter().flatten().collect());
+        }
+        let ty = {
+            let mut known = out.iter().flatten().map(|x| &x.ty);
+            let text = self.text_type();
+            match by {
+                _ if out.iter().all(Option::is_none) => return Err(Fail::Open(Box::new(default))),
+                By::First => beside(known.next().expect("one has a type"), text),
+                By::Together => beside(&mysql_types::compare::unify(known, self.types.env.collation).expect("one has a type"), text),
+            }
+        };
+        out.into_iter().zip(list).map(|(x, e)| match x {
+            Some(x) => Ok(x),
+            None => self.settle(e, ty.clone()),
+        }).collect()
+    }
+
+    /// The same where the operation has a type of its own: nothing outside can say what they are.
+    pub(super) fn operands(&mut self, list: &[&ast::Expr], default: Type, by: By) -> Bound<Vec<Expr>> {
+        match self.open_operands(list, None, default, by) {
+            Err(Fail::Open(ty)) => self.open_operands(list, Some(*ty), Type::new(Kind::Null), by),
+            bound => bound,
+        }
+    }
+
+    pub(super) fn pair(&mut self, a: &ast::Expr, b: &ast::Expr) -> Bound<(Expr, Expr)> {
+        let text = self.text_type();
+        let mut both = self.operands(&[a, b], text, By::First)?;
+        let b = both.pop().expect("two");
+        Ok((both.pop().expect("two"), b))
+    }
+
+    /// A function's arguments, each open one as that function takes it.
+    pub(super) fn arguments(&mut self, name: &str, list: &[ast::Expr], wanted: Option<Type>) -> Bound<Vec<Expr>> {
+        if !self.has_params {
+            return self.exprs(list);
+        }
+        let all: Vec<&ast::Expr> = list.iter().collect();
+        let text = self.text_type();
+        match (name, &all[..]) {
+            ("coalesce" | "ifnull" | "greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
+            ("if", [c, a, b]) => {
+                let mut two = self.open_operands(&[a, b], wanted, text, By::Together)?;
+                two.insert(0, self.truth(c)?);
+                Ok(two)
+            }
+            ("mod", _) => self.open_operands(&all, wanted, double(), By::First),
+            ("field", _) => self.operands(&all, text, By::First),
+            _ => {
+                if wanted.is_some() {
+                    unreachable!("{name} is never open");
+                }
+                list.iter().enumerate().map(|(n, e)| self.expr_as(e, &takes(name, n).unwrap_or_else(|| text.clone()))).collect()
+            }
+        }
+    }
+
+    pub(super) fn amount(&mut self, e: &ast::Expr, unit: IntervalUnit) -> Bound<Expr> {
+        use IntervalUnit::*;
+        let ty = match unit {
+            Second => exact(),
+            Microsecond | Minute | Hour | Day | Week | Month | Quarter | Year => whole(false),
+            _ => self.text_type(),
+        };
+        self.expr_as(e, &ty)
+    }
+
+    pub(super) fn cast_operand(&mut self, e: &ast::Expr, ty: &CastType) -> Bound<Expr> {
+        let ty = match ty {
+            CastType::Signed => whole(false),
+            CastType::Unsigned => whole(true),
+            CastType::Decimal { .. } => exact(),
+            CastType::Float | CastType::Double => double(),
+            CastType::Date => Type::new(Kind::Date),
+            CastType::DateTime(_) => Type::temporal(Kind::DateTime, 6),
+            CastType::Time(_) => Type::temporal(Kind::Time, 6),
+            CastType::Json => Type::new(Kind::Json),
+            CastType::Year => Type::new(Kind::Year),
+            _ => self.text_type(),
+        };
+        self.expr_as(e, &ty)
+    }
+
+    pub(super) fn aggregated(&mut self, f: AggregateFunc, list: &[ast::Expr]) -> Bound<Vec<Expr>> {
+        use AggregateFunc::*;
+        let ty = match f {
+            Sum | Avg => double(),
+            StddevPop | StddevSamp | VarPop | VarSamp => exact(),
+            _ => self.text_type(),
+        };
+        list.iter().map(|e| self.expr_as(e, &ty)).collect()
+    }
+
+    /// The value of a column: a parameter as it was sent, which that column takes as it takes any other.
+    pub(super) fn assigned(&mut self, e: &ast::Expr, to: &Type) -> Bound<Expr> {
+        if let ast::ExprKind::Param(n) = e.kind {
+            let ty = beside(to, self.text_type());
+            let text = self.text_type();
+            let e = self.parameter(e.span, n, &text)?;
+            self.says(n, &ty);
+            return Ok(e);
+        }
+        self.expr_as(e, to)
+    }
+}
+
+/// What a function's argument is, where that is no text.
+fn takes(name: &str, n: usize) -> Option<Type> {
+    let date = || Type::temporal(Kind::DateTime, 6);
+    Some(match (name, n) {
+        ("abs" | "ceil" | "ceiling" | "floor" | "sign" | "sqrt" | "pow" | "power" | "exp" | "ln" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "cot" | "asin" | "acos"
+            | "atan" | "atan2" | "degrees" | "radians" | "rand" | "sleep", _) => double(),
+        ("round" | "truncate" | "format" | "from_unixtime" | "sec_to_time", 0) | ("maketime", 2) => exact(),
+        ("round" | "truncate" | "format" | "left" | "right" | "repeat" | "lpad" | "rpad" | "sha2" | "week" | "yearweek" | "get_lock", 1)
+            | ("substring" | "substr" | "mid" | "insert", 1 | 2) | ("substring_index" | "locate", 2) | ("regexp_instr" | "regexp_substr", 2..) | ("regexp_replace", 3..)
+            | ("elt" | "make_set" | "export_set" | "benchmark", 0) | ("export_set", 4) | ("maketime", 0 | 1)
+            | ("conv" | "bin" | "oct" | "inet_ntoa" | "space" | "char" | "makedate" | "from_days" | "period_add" | "period_diff" | "interval" | "last_insert_id", _) => whole(false),
+        ("year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "microsecond" | "dayofweek" | "weekday" | "dayofyear" | "week" | "yearweek" | "quarter" | "dayname"
+            | "monthname" | "last_day" | "date_format" | "time_format" | "unix_timestamp" | "to_days" | "to_seconds" | "convert_tz" | "timestamp" | "time", 0) | ("datediff", _) => date(),
+        ("date", 0) => Type::new(Kind::Date),
+        ("addtime" | "subtime", _) | ("time_to_sec", 0) | ("timestamp", 1) => Type::temporal(Kind::Time, 6),
+        ("json_extract" | "json_contains" | "json_contains_path" | "json_keys" | "json_length" | "json_depth" | "json_type" | "json_valid" | "json_search" | "json_pretty"
+            | "json_storage_size", 0) | ("json_merge_patch" | "json_merge_preserve", _) => Type::new(Kind::Json),
+        ("json_set" | "json_insert" | "json_replace" | "json_array_append" | "json_array_insert", n) if n > 0 && n % 2 == 0 => Type::new(Kind::Json),
+        _ => return None,
+    })
+}
