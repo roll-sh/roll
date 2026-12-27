@@ -50457,3 +50457,4 @@ A transaction an older build prepared may have renamed a class and left the keys
 
 **A partition key's class says its operators** (a370-26, 2026-12-27; `partition::key_operators`, get_partition_operator): in pg_get_partition_constraintdef and in the CHECK that DETACH .. CONCURRENTLY leaves, which had the type's `<` and so refused the partition's own rows.
 A key in byte order (`partition::pattern_keys`) is pruned by `~<~` and its like and by `=`, not by `<`. Not by a made class's other operators: 18.6 prunes by them, here every partition is read. Tests: tests/locale/a370_pattern_order, a370_pattern_keys.
+**Rows an exclusion constraint let stand beside each other** (a370-29, 2026-12-27): `tools/damaged-tables.sql` lists them (`conflict`), for any constraint that a build before agent 371's a371-23 and a371-29 (the partition key in exclusion constraints and keys WITHOUT OVERLAPS) could have let through. One made then stays as it is.
