@@ -98,10 +98,13 @@ impl Node {
     }
 
     async fn session(&self, database: Option<&str>) -> Session {
-        let options = ClientOptions { multi_statements: true, ..ClientOptions::default() };
-        let login = Login { user: "app".into(), host: "localhost".into(), access: Access::Full, database: database.map(Into::into), collation: 255, options, ..Login::default() };
-        self.engine.connect(login).await.unwrap()
+        self.engine.connect(login(database)).await.unwrap()
     }
+}
+
+fn login(database: Option<&str>) -> Login {
+    let options = ClientOptions { multi_statements: true, ..ClientOptions::default() };
+    Login { user: "app".into(), host: "localhost".into(), access: Access::Full, database: database.map(Into::into), collation: 255, options, ..Login::default() }
 }
 
 async fn run(s: &mut Session, sql: &str) -> String {
@@ -145,6 +148,7 @@ async fn a_short_statement_costs_no_more_than_its_database_has() {
     words(&n).await;
     a_dump_of_flags(&n).await;
     a_file_in_a_row(&n).await;
+    many_at_once(&n).await;
     // Nothing of it is still counted.
     let held = n.room.0.held();
     assert!(held < 4 << 20, "{held}");
@@ -254,4 +258,32 @@ async fn words(n: &Node) {
     let (said, mb, _) = cost(&mut s, &format!("SELECT COUNT(*) FROM d WHERE MATCH (b) AGAINST ('{}' IN BOOLEAN MODE)", (0..500_000).map(|i| format!("w{i:07}")).collect::<Vec<_>>().join(" "))).await;
     assert!(said.starts_with("1041"), "{said}");
     assert!(mb < 200, "{mb} MB");
+}
+
+/// Each fits by itself and all of them together don't: every one is answered, and a change is made once. What
+/// doesn't fit alone is refused however long it waits, and so at once.
+async fn many_at_once(n: &Node) {
+    let mut s = n.session(Some("test")).await;
+    run(&mut s, "CREATE TABLE text_of (id INT PRIMARY KEY, b LONGTEXT); CREATE TABLE copies (id INT PRIMARY KEY AUTO_INCREMENT, n INT, b LONGTEXT)").await;
+    for id in 0..40 {
+        assert_eq!(run(&mut s, &format!("INSERT INTO text_of VALUES ({id}, REPEAT('{}', 500000))", id % 10)).await, "");
+    }
+    let read = "SET group_concat_max_len = 100000000; SELECT LENGTH(GROUP_CONCAT(b ORDER BY b, id)) FROM text_of";
+    let write = "SET group_concat_max_len = 100000000; INSERT INTO copies (n, b) SELECT COUNT(*), GROUP_CONCAT(b ORDER BY b, id) FROM text_of WHERE id < 12";
+    let (alone, mb, _) = cost(&mut s, read).await;
+    assert_eq!(alone, "20000039\n");
+    assert!(mb * 12 > (SHARE >> 20) as isize, "{mb} MB: all of them fit");
+    let began = Instant::now();
+    let running: Vec<_> = (0..16).map(|i| {
+        let q = if i % 4 == 0 { write } else { read };
+        let (engine, login) = (n.engine.clone(), login(Some("test")));
+        tokio::spawn(async move { run(&mut engine.connect(login).await.unwrap(), q).await })
+    }).collect();
+    for (i, r) in running.into_iter().enumerate() {
+        assert_eq!(r.await.unwrap(), if i % 4 == 0 { "" } else { alone.as_str() }, "{i}");
+    }
+    println!("16 at once: {:.2?}", began.elapsed());
+    assert_eq!(run(&mut s, "SELECT COUNT(*), COUNT(DISTINCT id), MIN(n), MAX(n), MAX(LENGTH(b)) FROM copies").await, "4\t4\t12\t12\t6000011\n");
+    let (said, _, took) = cost(&mut s, "SELECT LENGTH(a), LENGTH(b) FROM (SELECT REPEAT('a', 60000000) AS a, REPEAT('b', 60000000) AS b UNION ALL SELECT 1, 2) x").await;
+    assert!(said.starts_with("1041") && took < Duration::from_secs(25), "{} after {took:?}", said.chars().take(80).collect::<String>());
 }

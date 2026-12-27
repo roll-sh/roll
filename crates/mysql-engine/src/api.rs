@@ -236,6 +236,8 @@ struct KillState {
     wake: Notify,
     /// What the statement waits for, as the process list says it.
     waits_for: std::sync::Mutex<Option<&'static str>>,
+    /// Its place in its database's memory.
+    place: crate::exec::place::Place,
 }
 
 impl Killer {
@@ -267,6 +269,10 @@ impl Killer {
             }
             wake.await;
         }
+    }
+
+    pub(crate) fn place(&self) -> &crate::exec::place::Place {
+        &self.0.place
     }
 
     pub(crate) fn begin(&self) {
