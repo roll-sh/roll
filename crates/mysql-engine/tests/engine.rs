@@ -1751,6 +1751,54 @@ async fn numbers_of_another_type_lock_their_rows() {
     assert_eq!(c.run("SELECT id FROM i WHERE id = @n + 1 AND (@n := @n + 1) < 4 ORDER BY id").await, "1\n2\n3");
 }
 
+/// A user variable is what it is at each row, where a trigger or a function changes it meanwhile. (As 8.4.13.)
+#[tokio::test]
+async fn a_trigger_changes_the_variable_a_statement_reads() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, d INT); CREATE VIEW v AS SELECT * FROM t; CREATE TABLE plain (id INT PRIMARY KEY, d INT)").await;
+    c.run("CREATE FUNCTION bump() RETURNS INT NO SQL BEGIN SET @a = @a + 1; RETURN @a; END").await;
+    c.run("CREATE TRIGGER u BEFORE UPDATE ON t FOR EACH ROW SET @a = @a + 1").await;
+    c.run("CREATE TRIGGER i BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE x INT; SET x = bump(); END").await;
+    let rows = "INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0)";
+    for (q, left) in [
+        ("UPDATE t SET d = @a WHERE n >= @a ORDER BY id", "1|1\n2|2\n3|3"), ("UPDATE v SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("INSERT INTO t VALUES (4, 4, @a), (5, 5, @a)", "1|0\n2|0\n3|0\n4|1\n5|2"),
+        ("REPLACE INTO t VALUES (1, 1, @a), (2, 2, @a)", "1|1\n2|2\n3|0"),
+    ] {
+        c.run(&format!("DELETE FROM t; {rows}")).await;
+        c.run("SET @a = 1").await;
+        c.run(q).await;
+        assert_eq!(c.run("SELECT id, d FROM t ORDER BY id").await, left, "{q}");
+    }
+    c.run("SET @a = 0; INSERT INTO plain VALUES (1, 0), (2, 0)").await;
+    assert_eq!(c.run("SELECT id, @a, bump(), @a FROM plain ORDER BY id").await, "1|0|1|1\n2|1|2|2");
+}
+
+/// Every statement that takes parameters gets their values, also one that plans a query of its own. (As 8.4.13.)
+#[tokio::test]
+async fn no_statement_loses_its_parameters() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(5)); INSERT INTO t VALUES (1, 'x'), (2, 'y'); SET @v = 2, @w = 'abc', @n = 10").await;
+    c.run("CREATE PROCEDURE p(IN x INT) SELECT x + 1 AS px").await;
+    for (q, using, ask, left) in [
+        ("CREATE TABLE m1 SELECT id FROM t WHERE id = ?", "@v", "SELECT * FROM m1", "2"), ("CREATE TEMPORARY TABLE m2 (z INT) SELECT ? w, id FROM t", "@w", "SELECT * FROM m2", "NULL|abc|1\nNULL|abc|2"),
+        ("CREATE TABLE IF NOT EXISTS m3 AS SELECT id + ? s FROM t LIMIT ?", "@n, @v", "SELECT * FROM m3", "11\n12"), ("CREATE TABLE m4 SELECT ? n FROM t", "@n", "SELECT * FROM m4", "10\n10"),
+        ("CREATE TABLE m5 SELECT * FROM (SELECT id FROM t WHERE a = ? UNION SELECT ?) x", "@w, @n", "SELECT * FROM m5", "10"),
+        ("SET @z = ?", "@n", "SELECT @z", "10"), ("SELECT id INTO @y FROM t WHERE id = ?", "@v", "SELECT @y", "2"),
+        ("INSERT INTO m1 SELECT id + ? FROM t", "@n", "SELECT * FROM m1 ORDER BY id", "2\n11\n12"), ("REPLACE INTO t SELECT id + ?, ? FROM t", "@n, @w", "SELECT * FROM t ORDER BY id", "1|x\n2|y\n11|abc\n12|abc"),
+        ("UPDATE t a, t b SET a.a = ? WHERE a.id = b.id AND b.id = ?", "@n, @v", "SELECT * FROM t WHERE id < 3 ORDER BY id", "1|x\n2|10"), ("DELETE a FROM t a, t b WHERE a.id = b.id AND b.id = ?", "@v", "SELECT id FROM t ORDER BY id", "1\n11\n12"),
+    ] {
+        c.run(&format!("PREPARE s FROM '{q}'")).await;
+        let said = c.run(&format!("EXECUTE s USING {using}")).await;
+        assert_eq!(c.run(ask).await, left, "{q}: {said}");
+    }
+    c.run("PREPARE s FROM 'CALL p(?)'").await;
+    assert!(c.run("EXECUTE s USING @n").await.starts_with("11"));
+    c.run("PREPARE s FROM 'EXPLAIN SELECT * FROM t WHERE id = ?'").await;
+    assert!(c.run("SET @n = 11; EXECUTE s USING @n").await.contains("const"));
+}
+
 /// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)
 #[tokio::test]
 async fn exists_evaluates_no_select_list() {
