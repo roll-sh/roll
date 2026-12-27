@@ -183,7 +183,7 @@ async fn every_node_reaches_the_owner() {
         assert_eq!((status, answer["results"][0]["rows"][0][0].as_str()), (200, Some((i + 2).to_string().as_str())), "{answer}");
         assert_eq!(n.control.driver.engine().unwrap().ports(&ep.id).is_some(), i == owner, "it runs on its owner only");
         // SQL another product of the node runs in process.
-        let r = n.control.query(&ep.id, "SELECT count(*) FROM t", SqlAs::Internal).await.unwrap();
+        let r = n.control.query(&ep.id, "SELECT count(*) FROM public.t", SqlAs::Internal).await.unwrap();
         assert_eq!(r[0].rows[0][0].as_deref(), Some((i + 2).to_string().as_str()));
         let e = n.control.query(&ep.id, "SELECT nothing", SqlAs::Internal).await.err().unwrap();
         assert!(matches!(&e, ControlError::Invalid(m) if m.starts_with("42703:")), "{e}");
