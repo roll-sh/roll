@@ -224,6 +224,31 @@ async fn a_node_without_the_lease_answers_nothing() {
     assert!(told.as_ref().is_err() || told.as_ref().is_ok_and(|r| r == &[1]), "{told:?}");
 }
 
+/// A client is told of its commit when object storage has it, not before; and if the node dies until then,
+/// the row isn't there and nobody was told that it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_is_told_only_once_it_is_stored() {
+    let (_w, mut all, id, url) = pair("mysql_told_stored").await;
+    let at = owner(&all, &id).await;
+    let mut c = all[at].node.connect(&url).await.unwrap();
+    c.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
+    all[at].bucket.hold(Some("dblog/"));
+    let told = timeout(MS * 700, c.query_drop("INSERT INTO t VALUES (2)")).await;
+    assert!(told.is_err(), "it isn't stored, and the client was told {told:?}");
+    all.remove(at).die();
+    let mut c = timeout(MS * 15_000, async {
+        loop {
+            match all[0].node.connect(&url).await {
+                Ok(c) => return c,
+                Err(_) => sleep(MS * 50).await,
+            }
+        }
+    })
+    .await
+    .expect("the other node takes over");
+    assert_eq!(rows(&mut c).await, [1]);
+}
+
 /// What such a node still has of the database is another's to write. (Storage would refuse most of it. But
 /// who has the database now may have opened it without a write, and the old owner's would throw it out.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
