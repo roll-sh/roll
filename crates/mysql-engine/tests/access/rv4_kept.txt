@@ -28,8 +28,9 @@ root: insert into app.f values (1, 0), (2, 32400)
 root: select id from app.f where from_unixtime(n) = '1970-01-01 09:00:00'
   | 2
 root: set time_zone = '+09:00'
+# (MySQL finds 2 here, by the index and as the writer saw it. Ours is on purpose the answer without the index.)
 root: select id from app.f where from_unixtime(n) = '1970-01-01 09:00:00'
-  | 2
+  | 1
 root: select id from app.f ignore index (k) where from_unixtime(n) = '1970-01-01 09:00:00'
   | 1
 root: create table app.v (a int, s int, key k ((s + 1000000)))

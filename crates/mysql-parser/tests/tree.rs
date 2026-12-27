@@ -139,7 +139,7 @@ fn bytes_that_are_no_text() {
     let QueryBody::Select(select) = query.body else { panic!() };
     let SelectItem::Expr { expr, .. } = &select.items[0] else { panic!() };
     let ExprKind::Literal(Literal::String { value, .. }) = &expr.kind else { panic!() };
-    assert_eq!(value, b"\xff\0\0");
+    assert_eq!(value[..], *b"\xff\0\0");
     // A name is text.
     assert_eq!(parse(b"SELECT a\xff", &Mode::default()).expect_err("no name").code, 1300);
 }

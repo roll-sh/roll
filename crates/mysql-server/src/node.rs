@@ -44,6 +44,9 @@ pub struct Config {
     /// How long statements and transactions may go on when their database moves to another node or
     /// this one stops.
     pub grace: Duration,
+    /// And how long of that a client may say nothing inside its transaction: everybody else of the
+    /// database waits for it.
+    pub idle_grace: Duration,
     /// Idle connections of a stopping node close over this long, so that not all come back at once.
     pub spread: Duration,
     /// Bytes of the node's memory for whatever clients can make it hold: commands until their statement
@@ -77,6 +80,7 @@ impl Default for Config {
             max_handshakes: 1024,
             max_handshakes_each: 64,
             grace: Duration::from_secs(10),
+            idle_grace: Duration::from_secs(3),
             spread: Duration::from_secs(2),
             memory: Budget::new(Share { node: 2048 * MB, owner: 256 * MB, database: 192 * MB }),
             asleep: Share { node: 512 * MB, owner: 64 * MB, database: 32 * MB },
@@ -431,12 +435,15 @@ impl<E: Engine> Node<E> {
     }
 
     /// The database goes to another node: its sessions sleep (they wake there), what is open may
-    /// end within `grace`, and the rest is closed. Without waiting, if it is another node's already.
+    /// end within `grace` (`idle_grace` if its client is silent), and the rest is closed. Without waiting, if it is another node's already.
     async fn move_away(&self, slot: &Arc<Slot<E>>, leaving: CancellationToken, tenure: Option<Weak<dyn Tenure>>) {
         leaving.cancel();
         let ours = || tenure.as_ref().is_none_or(|t| t.upgrade().is_some_and(|t| t.holds()));
-        let until = Instant::now() + self.cfg.grace;
-        while slot.uses.load(Ordering::SeqCst) > 0 && ours() && Instant::now() < until {
+        let began = Instant::now();
+        while slot.uses.load(Ordering::SeqCst) > 0 && ours() && began.elapsed() < self.cfg.grace {
+            if began.elapsed() >= self.cfg.idle_grace && let Some(c) = self.peers.get(&slot.id) {
+                c.shut_idle(self.cfg.idle_grace, Why::Shutdown);
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         if slot.uses.load(Ordering::SeqCst) > 0 {

@@ -146,3 +146,33 @@ async fn a_user_made_in_sql_logs_in_until_its_password_changes() {
     // The API's own user isn't SQL's to change.
     assert_eq!(code(admin.query_drop("ALTER USER app IDENTIFIED BY 'An0ther-long-password'").await.unwrap_err()), 1396);
 }
+
+/// What the API says and does to users that are the database's own: its roles have their names, a new password
+/// opens one whose old one expired, and a login whose account a restore undid stands in nobody's way.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_api_changes_users_made_in_sql_where_they_are() {
+    let shared = Shared::new("mysql_made_api");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("shop").await;
+    let one = format!("/v1/mysql/databases/{id}");
+    let mut admin = n.connect(&url).await.unwrap();
+    admin.query_drop("CREATE ROLE reader").await.unwrap();
+    let (status, e) = n.call("POST", &format!("{one}/users"), json!({ "name": "reader" })).await;
+    assert_eq!((status.as_u16(), &e["code"]), (409, &json!("exists")), "{e}");
+
+    let as_clerk = |password: &str| format!("mysql://clerk.{id}:{password}@127.0.0.1:{}/app", n.port);
+    admin.query_drop("CREATE USER clerk IDENTIFIED BY 'Tr1cky-enough-words' PASSWORD EXPIRE").await.unwrap();
+    admin.query_drop("GRANT SELECT ON app.* TO clerk").await.unwrap();
+    let new = n.ok("POST", &format!("{one}/users/clerk@%25/password"), Value::Null).await;
+    let mut clerk = n.connect(&as_clerk(new["password"].as_str().unwrap())).await.unwrap();
+    assert_eq!(clerk.query_first::<i64, _>("SELECT 1").await.unwrap(), Some(1), "its password isn't expired");
+
+    let before = code_sql::now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    admin.query_drop("CREATE USER late@'127.%' IDENTIFIED BY 'Tr1cky-enough-words'").await.unwrap();
+    drop((admin, clerk));
+    n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": before })).await;
+    n.ok("DELETE", &format!("{one}/users/late@127.%25"), Value::Null).await;
+    assert_eq!(n.call("DELETE", &format!("{one}/users/late@127.%25"), Value::Null).await.0.as_u16(), 404);
+    n.connect(&url).await.unwrap().query_drop("SELECT 1").await.unwrap();
+}

@@ -195,7 +195,7 @@ impl Parser<'_> {
         self.in_parens(|p| {
             p.list(|p| match p.tok.kind {
                 Tok::Hex | Tok::Bit => match p.literal()? {
-                    Literal::Hex { value, .. } | Literal::Bit { value, .. } => Ok(value),
+                    Literal::Hex { value, .. } | Literal::Bit { value, .. } => Ok(value.into()),
                     _ => Err(p.error()),
                 },
                 _ => p.string(),

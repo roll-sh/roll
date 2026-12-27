@@ -310,3 +310,15 @@ async fn rv4_a_row_has_one_partition_for_everybody() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rv5_what_a_table_is_divided_by() {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access/rv5_divided.txt")).unwrap();
+    let mut wrong = vec![];
+    for (line, theirs, ours) in play("rv5_divided", &text).await {
+        if !same(line.split_once(": ").unwrap().1, theirs.clone(), ours.clone()) {
+            wrong.push(format!("{line}\n  theirs: {}\n  ours:   {}", theirs.join("\n          "), ours.join("\n          ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{} lines:\n{}", wrong.len(), wrong.join("\n"));
+}

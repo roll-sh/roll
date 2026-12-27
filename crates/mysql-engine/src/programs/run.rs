@@ -301,6 +301,7 @@ impl Session {
                 }
                 let (group, h) = handler(steps, step.group, &cause).expect("looked for above");
                 let stacked = self.warnings.clone();
+                self.counts_now.1 = 0;
                 let frame = &mut self.programs.call().frame;
                 let inside = frame.scopes.split_off(group.depth + 1);
                 let exit = h.exit.then_some((h.end, group.handling));
@@ -316,11 +317,13 @@ impl Session {
         // A statement of the program's own replaces what is known of warnings only when it has some.
         let before = match &step.what {
             What::Run(s) => {
-                self.run(s, s.span.of(&program.source), &[], true, sink).await?;
+                self.run(s, bytes::Bytes::copy_from_slice(s.span.of(&program.source)), &[], true, sink).await?;
                 let warned = !asks_about_the_last(&s.kind) && self.warnings.count > 0;
                 return Ok(Next::Step(next, warned));
             }
             _ => {
+                // (What the server says to IF and DECLARE is of some statement long ago.)
+                self.counts_before = self.counts_now;
                 let fresh = self.fresh_warnings();
                 std::mem::replace(&mut self.warnings, fresh)
             }

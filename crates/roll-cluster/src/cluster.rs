@@ -901,9 +901,8 @@ impl Cluster {
     /// Blocks on the backend.
     pub fn join(backend: Box<dyn Backend>, cfg: ClusterConfig) -> Result<Arc<Cluster>> {
         cfg.validate()?;
-        let cfg_held = cfg.held;
-        let reg = Registration { node_id: cfg.node_id.clone(), url: cfg.advertise_url.clone(), zone: cfg.zone.clone(), draining: cfg.held };
-        backend.join(&reg, Timing { node_ttl: cfg.node_ttl, lease_ttl: cfg.lease_ttl, renew_every: cfg.renew_every })?;
+        // Before the node registers: a process's first client can take longer to build than a node counts as
+        // live without a heartbeat, and none is sent until all of this is done.
         let http = reqwest::Client::builder()
             .no_proxy()
             .no_gzip()
@@ -915,6 +914,9 @@ impl Cluster {
             .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Error::Config(format!("http client: {e}")))?;
+        let cfg_held = cfg.held;
+        let reg = Registration { node_id: cfg.node_id.clone(), url: cfg.advertise_url.clone(), zone: cfg.zone.clone(), draining: cfg.held };
+        backend.join(&reg, Timing { node_ttl: cfg.node_ttl, lease_ttl: cfg.lease_ttl, renew_every: cfg.renew_every })?;
         let now = clock::now();
         let inner = Arc::new(Inner {
             validity: cfg.lease_validity(),
@@ -1031,6 +1033,12 @@ impl Cluster {
     pub fn nodes(&self) -> Vec<Node> {
         let st = self.inner.state.lock();
         st.nodes.iter().filter(|n| st.eligible.contains(&n.node.id)).map(|n| n.node.clone()).collect()
+    }
+
+    /// Whether the node at `url` was alive when the members were last read (every heartbeat); one that
+    /// drains is. It asks nobody: a node that stopped is missed for up to `node_ttl` and a heartbeat.
+    pub fn is_alive(&self, url: &str) -> bool {
+        self.inner.state.lock().nodes.iter().any(|n| n.node.url == url)
     }
 
     /// The node `key` belongs on: rendezvous hashing over the live, non-draining nodes.

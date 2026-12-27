@@ -50,13 +50,16 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
-  - A move waits up to 10 seconds for what runs and for open transactions, then ends them; new commands
-    of that database wait as long. So one client that is idle inside a transaction can hold up the others
-    for 10 seconds.
+  - A move waits up to 10 seconds for statements and transactions, then ends them; new commands of that
+    database wait as long. A client that is silent inside a transaction for 3 seconds of it loses its connection
+    (and the transaction), so that it doesn't hold up the others longer (`mysql_server::Config`, `idle_grace`).
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
+  - A node that stops lets connections that only pass through it end like its own: a statement has the same
+    10 seconds.
   - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
-    run out. A commit nobody answered may be stored or not, as with any lost connection.
+    run out. If it only stands still, or its network is cut, those who wait for its answer hear of it about then
+    (a `LOOK` every 2 seconds at the list of members, only while an answer is awaited). A commit nobody answered may be stored or not, as with any lost connection.
   - Storage decides which commits count; the lease decides who may answer. A node whose lease has run out
     says nothing more, not even what it has just read.
 - Behind the edge MySQL's port is 3306 (`ROLL_EDGE_MYSQL`), and only TLS is let in. rolld's own port
@@ -116,6 +119,7 @@ dump. What becomes of the statements in it that aren't about a table's rows:
 | In a dump | Here |
 | --- | --- |
 | `SET sql_log_bin`, `gtid_purged`, `gtid_next` | there is no binary log: they keep their own values |
+| `CREATE FUNCTION` without `DETERMINISTIC`, `NO SQL` or `READS SQL DATA` | taken. MySQL refuses it (error 1418) while it writes a binary log, unless `log_bin_trust_function_creators` is on; here is no log that it could spoil |
 | `SET terminology_use_previous`, `SET GLOBAL local_infile` | keep their own values |
 | `SET unique_checks = 0` | set, and a duplicate is an error all the same |
 | `SET NAMES`, `sql_mode`, `time_zone`, `foreign_key_checks`, `autocommit` and what else dumps save and set back | work as MySQL's |
@@ -143,7 +147,8 @@ a database a single literal can have about 19 MB; a larger one is error 1041, an
 the text.
 
 **A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
-more. Load it in one transaction: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
+more. Load it in one transaction for each table: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
+A dump of 3,100 rows took 2 s that way, and 143 s as it was (object storage in memory).
 
 **A file of rows** (CSV, `mysqldump --tab`, `mysqlimport --local`) goes in with `LOAD DATA LOCAL INFILE`, in one
 transaction: `mysql --local-infile=1`, or the driver's own switch for it. As in MySQL, LOCAL takes a value that
@@ -185,6 +190,12 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   names, is the way to have those served.
 - `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
   says nothing.
+- `UPDATE … ORDER BY` and `DELETE … ORDER BY` go through all their rows, also when a trigger deletes some of them
+  through a foreign key's cascade. MySQL stops at the first row that is gone, leaves the later ones as they were and
+  says nothing. An `UPDATE` whose own row goes that way is error 1452; MySQL writes it all the same, without its parent.
+- `DELETE c, p FROM c JOIN p …` deletes every row that the join finds. Where `c` refers to `p` with `ON DELETE SET NULL`,
+  MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
+  in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
 
 ## Transactions nobody uses
 
@@ -201,6 +212,26 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   and where rows, tables or names are locked (`FOR UPDATE`, `FOR SHARE`, `LOCK TABLES`, `GET_LOCK`): whoever asks
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
+
+## What a transaction sees
+
+What MySQL 8.4.13 does as it is by default, with its binary log on. The answers are recorded in
+`crates/mysql-engine/tests/compat/sql/txn/` (`snapshots`, `unchanged`, `changed_twice`); what ours doesn't do yet is
+in `tests/compat/pending.txt`.
+
+- At `REPEATABLE READ` the snapshot begins at the first plain `SELECT`, not at `BEGIN`; with
+  `START TRANSACTION WITH CONSISTENT SNAPSHOT` at once.
+- What a statement reads in order to change something isn't a plain read, also inside a function or trigger that it
+  calls: `SET @n = (SELECT …)`, `DO`, `INSERT … SELECT`, a subquery in `UPDATE` or `DELETE`. It reads the newest
+  committed rows, locks them, and begins no snapshot.
+- Locking reads and changes work on the newest committed row. What the transaction changed itself is seen in its
+  snapshot, whoever changed the row before. An `UPDATE` that finds the row as it is to be changes nothing: the
+  snapshot's row stays.
+- `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
+  savepoint.
+- **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
+  before. Here a read goes on in its snapshot where the rows and indexes stayed as they were (a column added or
+  dropped, `ENGINE=InnoDB`), and answers 1412 where the table was written anew or has a new index.
 
 ## Changing a table that is in use
 
@@ -407,7 +438,7 @@ wait for a turn; one more ends with 1041. A time limit is looked up by the call 
 | `JSON_CONTAINS`, `JSON_OVERLAPS` | (a + b) × log b for numbers and strings; a × b for objects and arrays in arrays, in steps | |
 | `JSON_SET` and its like | the paths, and what moves behind an element that comes or goes | |
 | `JSON_EXTRACT` | what it finds, once for each path | |
-| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. Beyond, the same automaton is followed in steps | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
+| `REGEXP` and its functions, a JSON schema's patterns | text × places in the pattern. Up to 8 million of these the `regex` crate searches, which can't be ended: under about 100 ms at its worst. A pattern whose whole automaton fits in 64 KB (`error`, `timeout after [0-9]+ ms`; not one with `\b`), asked where it matches and not what its groups are, it searches in up to 32 MB: 10 MB took 13 to 50 ms. Beyond, the same automaton is followed in steps, about 50 ms for each MB for short ones | a pattern has 64 KB at most and takes 8 MB compiled, counted as memory |
 | those that look around or refer back | 10 million tries and 32 for each byte of the text, then 3699 | |
 | `JSON_SCHEMA_VALID` | a million schemas applied to values, 200 in one another | |
 | `AES_ENCRYPT`, `AES_DECRYPT`, `COMPRESS`, `UNCOMPRESS` | the text, in steps; `cfb1` enciphers eight blocks for each byte | |

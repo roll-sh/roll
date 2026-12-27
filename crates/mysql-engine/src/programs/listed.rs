@@ -189,7 +189,7 @@ impl Session {
             (Some(ShowFilter::Where(e)), Some(f)) => *f = e.clone(),
             (Some(ShowFilter::Like(p)), Some(ast::Expr { kind: ExprKind::And(all), .. })) => {
                 if let Some(ExprKind::Like { pattern, .. }) = all.last_mut().map(|e| &mut e.kind) {
-                    pattern.kind = ExprKind::Literal(Literal::String { value: p.clone(), charset: None });
+                    pattern.kind = ExprKind::Literal(Literal::String { value: p.clone().into(), charset: None });
                 }
             }
             _ => {}
