@@ -50418,7 +50418,8 @@ what was refused).
 - **The constraint added to a partitioned table never reached the partitions it had** (`exclusion_constraint` made the parent's index only), PRIMARY KEY and UNIQUE .. WITHOUT OVERLAPS too: nothing was checked there, ever. And a
   partition attached with an exclusion constraint of other operators counted as having the parent's. Under ONLY the index is invalid until each partition has one, as in 18.6; a partition's index of a UNIQUE .. WITHOUT OVERLAPS
   is named `.._excl`.
-- 18.6 lets `a` and `A` in with SP-GiST under a nondeterministic collation (its search goes by bytes, so does `WHERE t = 'A'`): on purpose not followed.
+- With SP-GiST `a` and `A` both go in under a nondeterministic collation, as in 18.6: its class finds text's `=` (strategy 3) by bytes (`exclusion_collation`). Not followed: `WHERE t = 'A'` by such an index finds only `A` in 18.6, both by the table;
+  here both ways find both.
 - PERIOD foreign keys over a range type with a collation: the check that a period is covered, and whether an update shrank it, compared bounds by bytes.
 - An enum key beside a domain key in one constraint: every UPDATE failed with "operator does not exist: en = dt" (the pair's columns were taken for the table's columns of those numbers).
 - **A session's search_path switched constraints off**: the operator was looked up by name on the reader's path, so an `=` of one's own schema, or a path without citext's schema (text's `=` then), let duplicates in; ADD CONSTRAINT
