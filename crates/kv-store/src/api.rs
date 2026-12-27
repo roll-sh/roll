@@ -336,6 +336,12 @@ impl Tally {
     pub fn used(&self) -> Used {
         Used { rows_read: self.read.load(Relaxed), rows_written: self.written.load(Relaxed), commits: 0 }
     }
+
+    /// What was counted since `then` isn't: a statement begins again, for no fault of its own.
+    pub fn back_to(&self, then: Used) {
+        self.read.store(then.rows_read, Relaxed);
+        self.written.store(then.rows_written, Relaxed);
+    }
 }
 
 /// Rows of a scan. Keys share one buffer, values point into the blocks they were read from.
