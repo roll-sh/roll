@@ -13,14 +13,16 @@ every place, each column marked with a type of its own (`passed`, `nested`), CTE
 condition sees of the rows a policy hides (`leaks`), and columns made equal beside conditions with other operators between them
 (`equal`), conditions through sub-selects at any place of the tree (`placed`), joins as one FROM item whose sides read outside it (`items`),
 sub-selects in sub-selects that read every level around them (`deep`),
-and values of the row outside handed through items and outer joins (`outer`). A query runs on 18.6 once and on the
+values of the row outside handed through items and outer joins (`outer`), and self-joins on a key under every kind of join, and joins
+that only look like one (`selfjoins`). A query runs on 18.6 once and on the
 engine three ways or more: as written, under other planner settings, prepared, by the extended protocol, through a
-cursor. A seed is `<area>-<n>` and the same everywhere while random-queries/gen.py (passed.py) is unchanged.
+cursor; one in twenty also inside a PL/pgSQL or SQL function (random-queries/functions.py). A seed is `<area>-<n>` and the same everywhere while random-queries/gen.py (passed.py) is unchanged.
 
 One shard an area, side by side, for --seconds (55). What counts as different: other rows, another order where the
 query asks for one, a lost connection and an internal error (XX000: in a checked build the engine's own
 assertions). An error only one side gives and a query past 2.5 s are listed after, as `also`. Exit status 1 when
-something is different, and when a shard compared none or less than half of its queries. --keep: every difference as JSON, for random-queries/shrink.py.
+something is different, and when a shard compared none, less than half of what it asked of both, or less than a tenth of its
+queries (most of those without a row on 18.6 aren't asked of the engine: run.py's EMPTY). --keep: every difference as JSON, for random-queries/shrink.py.
 A server that crashes is named, with its last lines; 18.6 does, too, and the shards go on after it.
 --ports: on two servers that run already and take postgres without a password; no Docker. tools/farm runs the areas on
 machines of their own without end, and those of random-queries/kept.py and random-sessions/ with them.
@@ -52,9 +54,12 @@ def shards(opts, ports, d):
             c = collections.Counter(json.loads(out.splitlines()[-1])["counts"])
             counts.update(c)
             # (Two servers that give nothing, or the same error to everything, differ nowhere.)
-            if c["dead"] or not c["compared"] or 2 * c["compared"] < c["queries"] + c["pg-gone"]:
+            # (Those without a row on 18.6 mostly aren't asked of the engine, run.py's EMPTY: the bar is over the
+            # rest, and they mayn't be nearly all.)
+            asked = c["queries"] - c["empty"] + c["pg-gone"]
+            if c["dead"] or not c["compared"] or 2 * c["compared"] < asked or 10 * c["compared"] < c["queries"]:
                 why = "".join(l + "; " for l in out.splitlines() if l.startswith("dead: "))
-                broken.append(f"shard {a}-{seeds[k]} FAILS: {why}only {c['compared']} of its {c['queries'] + c['pg-gone']} queries were compared ({c['pg-gone']} times 18.6 was gone, {c['pg-slow']} past its time limit, {c['pg-errors']} errors)")
+                broken.append(f"shard {a}-{seeds[k]} FAILS: {why}only {c['compared']} of its {asked} queries were compared ({c['empty']} more have no row on 18.6, {c['pg-gone']} times 18.6 was gone, {c['pg-slow']} past its time limit, {c['pg-errors']} errors)")
         except (ValueError, IndexError):
             broken.append(f"shard {a}-{seeds[k]} ended early: {out[-600:]}")
         if os.path.exists(f"{d}/{k}.jsonl"):
@@ -74,7 +79,7 @@ def crashed(name, what):
 
 def main():
     args = sys.argv[1:]
-    opts = {"--seconds": "55", "--seed": str(int(time.time()) % 100000000), "--areas": "everyday,everyday,classes,constructs,dml,passed,nested,leaks,equal,placed,deep,outer,items", "--cpus": "0-5,18-23", "--keep": "", "--ports": ""}
+    opts = {"--seconds": "55", "--seed": str(int(time.time()) % 100000000), "--areas": "everyday,everyday,classes,constructs,dml,passed,nested,leaks,equal,placed,deep,outer,items,selfjoins", "--cpus": "0-5,18-23", "--keep": "", "--ports": ""}
     for o in opts:
         if o in args:
             i = args.index(o)

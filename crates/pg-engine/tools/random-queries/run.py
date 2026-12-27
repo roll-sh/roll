@@ -8,17 +8,18 @@ to <out.jsonl> with everything to repeat it, in a bucket:
   error    one side fails, or with another SQLSTATE                 crash    connection lost
   repr     the same up to equal values' spelling                    vague    18.6 itself varies by plan
   slow     the engine passes 2.5 s where 18.6 answers
+One query in twenty also runs inside a function (functions.py).
   pg-wrong 18.6 gives the engine's rows once its unique keys are gone (NO_KEYS): 18.6's fault
 18.6 crashes too, now and then, and drops every connection: the query is counted (`pg-gone`) and the shard goes on; the
 server's log names the statement. A server that doesn't come back within 30 s ends the shard (`dead`).
 """
 import collections, json, os, random, re, sys, time
-import counted, ctes, deep, equal, everyday, gen, items, leaks, outer, passed, placed, wider
+import counted, ctes, deep, equal, everyday, functions, gen, items, leaks, outer, passed, placed, selfjoins, wider
 from gen import settings, quote
 from pgc import Conn, Gone
 
 PG = int(os.environ["RANDOM_QUERIES_PG"])
-KINDS = {"counted": counted, "everyday": everyday, "passed": passed, "nested": passed, "ctes": ctes, "images": ctes.Images, "leaks": leaks, "equal": equal, "deep": deep, "outer": outer, "items": items, "placed": placed, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
+KINDS = {"counted": counted, "selfjoins": selfjoins, "everyday": everyday, "passed": passed, "nested": passed, "ctes": ctes, "images": ctes.Images, "leaks": leaks, "equal": equal, "deep": deep, "outer": outer, "items": items, "placed": placed, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
 NUM = re.compile(r"-?\d+\.\d*?0*$")
 PGSETS = ["SET enable_self_join_elimination = off", "SET enable_memoize = off", "SET enable_hashjoin = off; SET enable_hashagg = off", "SET enable_mergejoin = off; SET enable_sort = off", "SET enable_nestloop = off; SET enable_indexscan = off",
           "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off"]
@@ -28,6 +29,8 @@ PGSETS = ["SET enable_self_join_elimination = off", "SET enable_memoize = off", 
 # and passed that had one). This share of them isn't asked of the engine; the seeds, and what comes of them, stay as they were. (The rest
 # is: a condition lost, a wrong NOT IN or anti join shows as rows where there should be none. An error of 18.6 always is.)
 EMPTY = .82
+# The share of the queries that run in a function too (functions.py; RANDOM_QUERIES_FN asks for more).
+FN = float(os.environ.get("RANDOM_QUERIES_FN", .05))
 
 
 # Without its unique keys 18.6 can't take a LEFT JOIN for one that adds nothing and remove it. 18.6 loses a WHERE clause there
@@ -270,7 +273,26 @@ def turns(kind, port, area, seed, end, per, n, tags, out):
             n["compared"] += not want[0][0]
             tags.update(q.tags)
             seen = set()
-            for mode, st, msgs in modes(q, rm):
+            asked = [f"BEGIN; {q.render(k)}; {q.dml}; ROLLBACK" if q.dml else q.render(k) for k in range(len(want))]
+            ways, rf = modes(q, rm), random.Random(f"{area}-{seed}-{i}-function")
+            if rf.random() < FN:
+                try:
+                    f = functions.function(q, rf, lambda x: ask(pg.c, x), i)
+                    if f:
+                        name, ddl, msg = f
+                        s = "; ".join(settings(rf))
+                        o = ask(pg.c, ddl, "RESET ALL")
+                        o = o if o[0] else ask(pg.c, msg)
+                        if o[0]:
+                            pg.c.simple("ROLLBACK")
+                        if o[0] != "57014":
+                            ways.append((name, f"RESET ALL; {s}; {ddl}", [(msg, len(want))] * 2))
+                            want.append(o), asked.append(msg)
+                            n["functions"] += 1
+                except Gone:
+                    n["pg-gone"] += 1
+                    pg.open()
+            for mode, st, msgs in ways:
                 try:
                     pre = answer(en.c.simple(st))
                     if mode == "ext":
@@ -287,8 +309,7 @@ def turns(kind, port, area, seed, end, per, n, tags, out):
                         # Does 18.6 itself give other rows under other plans?
                         try:
                             for ps in PGSETS:
-                                w = f"BEGIN; {q.render(which)}; {q.dml}; ROLLBACK" if q.dml else q.render(which)
-                                o = ask(pg.c, w, "RESET ALL; " + ps)
+                                o = ask(pg.c, asked[which], "RESET ALL; " + ps)
                                 if o[0]:
                                     pg.c.simple("ROLLBACK")
                                 if o[0] != "57014" and judge(want[which], o, q.ordered) not in (None, "repr"):
@@ -309,7 +330,7 @@ def turns(kind, port, area, seed, end, per, n, tags, out):
                     if b and b not in seen:
                         seen.add(b)
                         n[b] += 1
-                        out.write(json.dumps(dict(bucket=b, area=area, seed=seed, i=i, mode=mode, settings=st.split("; DEALLOCATE ALL")[0], step=k, which=which, raw=q.text, params=q.params, sql=q.render(which), dml=q.dml, ordered=q.ordered, tags=sorted(q.tags),
+                        out.write(json.dumps(dict(bucket=b, area=area, seed=seed, i=i, mode=mode, settings=st.split("; DEALLOCATE ALL")[0], step=k, which=which, raw=q.text, params=q.params, sql=asked[which] if mode.startswith("function") else q.render(which), dml=q.dml, ordered=q.ordered, tags=sorted(q.tags),
                                                   want=[want[which][0], want[which][1][:40], want[which][2], len(want[which][1])], got=[got[0], got[1][:40], got[2], len(got[1])])) + "\n")
                         out.flush()
         pg.drop(), en.drop()

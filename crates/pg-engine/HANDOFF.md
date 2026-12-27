@@ -50123,3 +50123,10 @@ registers that one (ProcArrayInstallImportedXmin: `Xids::import`). A replication
 - A replication connection closed while its new slot waits, or that sent Terminate or anything else, ends and leaves no slot, as in 18.6 (what came is read before the slot is kept, waited or not, as ProcessRepliesIfAny does; a query sent right behind the creation is refused there too); the SQL function's does, as in 18.6.
 - Lock order: SSI's lock, then the exports', then the store's snapshots. Never call into SSI under the exports' lock.
 Tests app_concurrency::an_imported_snapshot_sees_its_rows (also `against_reference`), logical_apply::{a_slots_exported_snapshot_ends_with_the_next_query, a_slot_nobody_waits_for_any_more_goes}, xids::an_import_pins_before_the_export_goes.
+
+## Random queries inside functions, and self-joins (agent 368, cand/a368-23, tools only, 2026-12-27)
+
+- `random-queries/functions.py`: one query in twenty also runs in a PL/pgSQL function (RETURN QUERY, FOR .. LOOP, a constant as a variable) or a LANGUAGE sql one that isn't inlined; now and then a volatile function of the user's counts its calls, in the select list or as a DEFAULT.
+  On ab69b818f5, where such a call ran once a statement, 213 finds in 1,322 functions; with a365-43b none in 5,249 but errors of another code or order (area `types`). `RANDOM_QUERIES_FN=1` runs every query that way.
+- Area `selfjoins`: self-joins on a key in LATERAL sub-selects (rv-a368-4's latgen.py), a two-column key joined on one column only, and a merged copy that brings a sub-select. On 2ffc12b6ab, before a368-25 to -28, 253 finds in 45 seconds. In the full suite's list.
+- The suite's bar for a shard counts what was asked of both servers: since cand/a368-22 it took the queries without a row, which run.py leaves out, for not compared, and said "did not run".
