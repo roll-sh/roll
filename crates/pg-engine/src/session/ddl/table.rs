@@ -2759,7 +2759,8 @@ impl Ddl<'_, '_> {
         let builtin = system::OPCLASSES.iter().find(|c| c.0 == opclass);
         let Some(family) = builtin.map(|c| c.3).or_else(|| self.cat.opclass_info(opclass).map(|c| c.family)) else { return Ok(()) };
         let member = match (&users, builtin) {
-            (Some(o), _) => self.cat.opmembers_all(false).iter().any(|m| m.family == family && m.object == o.oid),
+            // (A search operator: `<->` orders.)
+            (Some(o), _) => self.cat.opmembers_all(false).iter().any(|m| m.family == family && m.object == o.oid && m.sortfamily == 0),
             (None, Some(&(_, _, opcname, ..))) => exclusion_op_in_family(method, opcname, &op),
             (None, None) => true,
         };
