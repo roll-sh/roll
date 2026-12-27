@@ -239,6 +239,14 @@ Not there yet, and refused with 1235: `utf8mb3_general_mysql500_ci` and
 `utf8mb3_tolower_ci`; the languages' collations of ucs2, utf16 and utf32; and the character sets big5, cp932, eucjpms, euckr,
 gb18030, gb2312, gbk, sjis, swe7, tis620 and ujis.
 
+## SQL_CALC_FOUND_ROWS
+
+`FOUND_ROWS()` after it is the number of rows without the LIMIT, prepared and in stored programs too. It's an option of a
+statement's first SELECT; error 1234 anywhere else, as in MySQL. Refused with 1235, where MySQL takes it: in
+`INSERT ... SELECT` and `CREATE TABLE ... SELECT`, and in parentheses that have clauses of their own
+(`(SELECT SQL_CALC_FOUND_ROWS ... LIMIT 4) LIMIT 1`). All rows are made, as there: a second query with `COUNT(*)` is
+often cheaper.
+
 ## Transactions nobody uses
 
 An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets
