@@ -154,7 +154,9 @@ impl Binder<'_> {
                     if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
                 } else {
                     let (mut a, mut bound) = (self.expr(expr)?, self.exprs(list)?);
-                    let at = if list.len() == 1 { Beside::One } else { Beside::Several };
+                    // Among numbers a text that is none is an error only when a row gets to it.
+                    let texts = bound.iter().all(|e| e.ty.is_string() && matches!(e.kind, ExprKind::Const(_)));
+                    let at = if list.len() == 1 { Beside::One } else if texts { Beside::Several } else { Beside::Between };
                     for (e, written) in bound.iter_mut().zip(list) {
                         self.literals((expr, &mut a), (written, e), at)?;
                     }

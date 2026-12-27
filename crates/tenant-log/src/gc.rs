@@ -33,7 +33,7 @@ struct Book {
     /// What the last pass was about to delete, segments and indexes aside. If it died on the way, the next
     /// one judges these again.
     doomed: BTreeSet<String>,
-    /// Of whom the last pass said who pays. The next one says it again.
+    /// Of whom the last pass said who pays, or couldn't. The next one says it again.
     #[serde(default)]
     told: BTreeSet<String>,
 }
@@ -181,6 +181,15 @@ impl Held {
     }
 }
 
+/// Who pays for what a tenant doesn't need itself.
+enum Bill {
+    Said(Kept),
+    /// Nothing was ever branched from it.
+    Nobody,
+    /// It can't be told as long as something is held back.
+    Unknown,
+}
+
 /// Manifests as they were when the pass first asked for them.
 struct Manifests<'a> {
     objects: &'a Objects,
@@ -294,20 +303,19 @@ impl Manifests<'_> {
         Ok(told.then_some(keys))
     }
 
-    /// Who pays for the objects of `id` that it doesn't need itself. None: it can't be told, or `id` is there
-    /// and nothing was ever branched from it.
-    async fn pay(&mut self, id: &str) -> Result<Option<Kept>> {
+    /// Who pays for the objects of `id` that it doesn't need itself.
+    async fn pay(&mut self, id: &str) -> Result<Bill> {
         self.load([id.to_string()]).await?;
         let mut kept = Kept { of: id.into(), by: Vec::new() };
-        let Some((m, _)) = self.get(id) else { return Ok((!self.held.tenants.contains_key(id)).then_some(kept)) };
+        let Some((m, _)) = self.get(id) else { return Ok(if self.held.tenants.contains_key(id) { Bill::Unknown } else { Bill::Said(kept) }) };
         if m.deleted_ms.is_none() && !m.branched {
-            return Ok(None);
+            return Ok(Bill::Nobody);
         }
-        let Some(own) = self.own(id).await? else { return Ok(None) };
+        let Some(own) = self.own(id).await? else { return Ok(Bill::Unknown) };
         let (mut heirs, mut next) = (Vec::new(), vec![id.to_string()]);
         while let Some(of) = next.pop() {
             for child in self.children(&of).await? {
-                let Some((m, _)) = self.get(&child) else { return Ok(None) };
+                let Some((m, _)) = self.get(&child) else { return Ok(Bill::Unknown) };
                 if m.deleted_ms.is_none() {
                     heirs.push((m.created_ms, child.clone()));
                 }
@@ -324,7 +332,7 @@ impl Manifests<'_> {
                 if left.is_empty() {
                     break;
                 }
-                let Some(needs) = self.own(&heir).await? else { return Ok(None) };
+                let Some(needs) = self.own(&heir).await? else { return Ok(Bill::Unknown) };
                 let (its, others): (Vec<_>, Vec<_>) = left.into_iter().partition(|(k, _)| needs.contains(k));
                 left = others;
                 if !its.is_empty() {
@@ -332,7 +340,7 @@ impl Manifests<'_> {
                 }
             }
         }
-        Ok(Some(kept))
+        Ok(Bill::Said(kept))
     }
 
     /// Whose objects may be needed by someone who can't tell, or isn't known to need them.
@@ -703,16 +711,22 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         book.look(&id, now, false);
     }
 
-    let mut paid = Vec::new();
-    for id in std::mem::replace(&mut book.told, judged.clone()).union(&judged) {
-        manifests.forget();
-        paid.extend(manifests.pay(id).await?);
-    }
 
     let wrong: Vec<(String, String)> = manifests.read.iter().filter_map(|(id, m)| Some((id, m.as_ref()?.0.keys().into_iter().find(|k| doomed.keys.contains(k))?))).map(|(id, k)| (id.clone(), k)).collect();
     for (id, k) in wrong {
         manifests.held.tenant(&id, format!("it needs {k}, which its owner doesn't know"));
     }
+    // After that: this may forget manifests.
+    let mut paid = Vec::new();
+    for id in std::mem::take(&mut book.told).union(&judged) {
+        manifests.forget();
+        match manifests.pay(id).await? {
+            Bill::Said(kept) => paid.push(kept),
+            Bill::Nobody => {}
+            Bill::Unknown => _ = book.told.insert(id.clone()),
+        }
+    }
+    book.told.extend(judged);
     // Whoever can't be told about is looked at in every pass, and nothing that it may need goes.
     let kept = manifests.kept().await?;
     let of = |key: &str| parse_key(key).is_some_and(|k| kept.contains(k.0));
@@ -721,7 +735,8 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     for k in stay {
         book.drop(k, now);
     }
-    paid.retain(|k| !kept.contains(&k.of));
+    let (unsure, paid): (Vec<Kept>, Vec<Kept>) = paid.into_iter().partition(|k| kept.contains(&k.of));
+    book.told.extend(unsure.into_iter().map(|k| k.of));
     removed.retain(|(_, manifest)| !of(manifest));
     shorter.retain(|(id, ..)| !kept.contains(id));
     for id in manifests.held.tenants.keys() {

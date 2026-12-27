@@ -334,6 +334,7 @@ impl Session {
         // What the query names is what there was before.
         let plan = match &c.query {
             Some(q) => {
+                self.engine.has_room(&table.name)?;
                 let mut env = self.env();
                 env.writing = true;
                 Some(self.bind_query(&env, q).await?)
@@ -664,6 +665,9 @@ impl Session {
 
         // What goes through the rows, and may take long.
         let work = x.copy || online::has_new_index(&old, &x) || checks && !x.new_keys.is_empty();
+        if work {
+            self.engine.has_room(&old.name)?;
+        }
         let renamed = name_of(&x.table) != name;
         if work && renamed && way.said {
             return Err(Error::unsupported("LOCK=NONE or SHARED of an ALTER TABLE that goes through a table's rows and renames it"));

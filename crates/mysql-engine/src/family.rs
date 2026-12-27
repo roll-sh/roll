@@ -182,13 +182,21 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
                     }
                 }
                 let action = if new.is_some() { f.on_update } else { f.on_delete };
+                let refuses = matches!(action, Action::NoAction | Action::Restrict);
+                // The row may be its own child, and it isn't there any more, or not as it was.
+                if *name == me && (refuses || new.is_some()) {
+                    let its = values_of(child, f.columns.iter().copied(), old);
+                    if !its.iter().any(|(v, _)| v.is_null()) && entries(child, &f.columns, &its, cx)?.is_some_and(|(_, k)| k == key) {
+                        return Err(fails(family, 1451, "delete or update a parent row", &child.rows.table, f));
+                    }
+                }
                 let (rows, _charge) = children(child, index, key, cx).await?;
                 if rows.is_empty() {
                     continue;
                 }
                 // An update that comes back to a table it began in or went through is refused, as InnoDB does.
                 let comes_back = new.is_some() && (*name == me || above.contains(name));
-                if comes_back || matches!(action, Action::NoAction | Action::Restrict) {
+                if comes_back || refuses {
                     return Err(fails(family, 1451, "delete or update a parent row", &child.rows.table, f));
                 }
                 if above.len() >= MAX_DEPTH {
