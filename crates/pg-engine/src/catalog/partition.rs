@@ -2,7 +2,7 @@
 //! (pg_class.relpartbound), their canonical order, matching and display.
 
 use crate::error::{Error, Result};
-use crate::types::collation::Collation;
+use crate::types::collation::{self, Collation};
 use crate::types::hash::{PARTITION_SEED, combine64, hash_bytes_extended, value_hash};
 use crate::types::{DataType, Value};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -60,7 +60,7 @@ fn col_reordered(cat: &super::Catalog, t: &super::Table, i: usize) -> bool {
     let derived = || {
         let (now, was) = (key_collation(t, k), written_collation(t, k));
         let deterministic = |name: &str| crate::types::collation::by_name(cat, name).is_none_or(|c| c.deterministic);
-        k.ty.collatable() && !citext(&k.ty) && now != was && !(by_bytes(&now) && by_bytes(&was)) && !(key.strategy == PartStrategy::List && deterministic(&now) && deterministic(&was))
+        k.ty.collatable() && !collation::citext(&k.ty) && now != was && !(by_bytes(&now) && by_bytes(&was)) && !(key.strategy == PartStrategy::List && deterministic(&now) && deterministic(&was))
     };
     let Some(f) = cat.btree_support_function(t, i).and_then(|f| cat.functions.get(&f)) else { return key.strategy != PartStrategy::Hash && derived() };
     if f.language == "internal" {
@@ -72,7 +72,7 @@ fn col_reordered(cat: &super::Catalog, t: &super::Table, i: usize) -> bool {
     }
     let default = || cat.opclasses.get(&k.class_in(cat, PartStrategy::Range)).is_some_and(|c| c.default);
     let by_bytes = || cat.db_locale.as_ref().is_none_or(|d| d.collation.bytewise());
-    f.language == "c" && !default() && !(f.body == "citext_pattern_cmp" && citext(&k.ty) && by_bytes())
+    f.language == "c" && !default() && !(f.body == "citext_pattern_cmp" && collation::citext(&k.ty) && by_bytes())
 }
 
 /// A key column in byte order whatever its collation: by text_pattern_ops, varchar_pattern_ops or bpchar_pattern_ops, or a
@@ -94,15 +94,11 @@ impl Bytewise {
     }
 }
 
-fn citext(ty: &DataType) -> bool {
-    matches!(ty, DataType::Base(b) if b.ext == crate::ext::types::CITEXT)
-}
-
 /// The collation key column `i` of `t`, a citext, compares its values' text under, by a made class whose function is bttextcmp or
 /// bttext_pattern_cmp under another name: not in citext's own order, which folds case. (Builds before `persist::PLACES_FORMAT`:
 /// under the database's default one.)
 fn citext_as_text(cat: &super::Catalog, t: &super::Table, i: usize) -> Option<String> {
-    let k = t.partkey.as_ref()?.cols.get(i).filter(|k| citext(&k.ty))?;
+    let k = t.partkey.as_ref()?.cols.get(i).filter(|k| collation::citext(&k.ty))?;
     let f = cat.functions.get(&cat.btree_support_function(t, i)?).filter(|f| f.language == "internal")?;
     match f.body.trim() {
         "bttextcmp" => Some(key_collation(t, k)),
@@ -245,8 +241,13 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
             return (!old_order).then(|| crate::types::collation::for_type(cat, &k.ty)).flatten();
         }
         // (No collation of its own: the database default's.)
-        // (An expression's hash stays by the default one: a new table has it written down.)
-        let name = if before || key.strategy == PartStrategy::Hash { written_collation(t, k) } else { key_collation(t, k) };
+        // (An expression's hash stays by the default one: a new table has it written down. A citext's order is under the default one
+        // whatever the key's: so its rows have always been placed. 18.6 takes the key's.)
+        let name = match () {
+            _ if collation::citext(&k.ty) => "default".into(),
+            _ if before || key.strategy == PartStrategy::Hash => written_collation(t, k),
+            _ => key_collation(t, k),
+        };
         let c = crate::types::collation::by_name(cat, &name)?;
         match &k.ty {
             // (bpchar without its trailing spaces; a hash key's hash drops them itself.)
@@ -410,7 +411,7 @@ fn call_comparator(f: u32, coll: Option<&str>, a: &Value, b: &Value) -> Option<O
         let func = cat.functions.get(&f)?.clone();
         // (An internal function under another name for a type of an extension's, as isn's classes have: Postgres's
         // own order of the values.)
-        if func.language == "internal" && func.args.iter().any(|a| matches!(a.1, DataType::Base(_)) && !citext(&a.1)) {
+        if func.language == "internal" && func.args.iter().any(|a| matches!(a.1, DataType::Base(_)) && !collation::citext(&a.1)) {
             return Some(a.cmp_total(b));
         }
         let called = match func.language == "c" {
