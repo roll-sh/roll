@@ -12,7 +12,7 @@ use crate::exec::work::Work;
 use crate::names::Names;
 use crate::session::Session;
 use kv_store::{Db, Store};
-use mysql_types::{Collation, Result};
+use mysql_types::{Collation, Error, Result};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -45,6 +45,8 @@ pub struct Engine {
     pub(crate) names: Arc<Names>,
     /// Tables of which an ALTER TABLE makes something while they change.
     pub(crate) watched: crate::online::Watched,
+    /// Nothing may make it larger: [`Engine::may_grow`].
+    full: std::sync::atomic::AtomicBool,
     /// [`Engine::sweep_soon`] was called.
     sweeps: std::sync::atomic::AtomicBool,
     /// GET_LOCK's names, which have nothing to do with tables'.
@@ -80,6 +82,7 @@ impl Engine {
             work: options.work, tenant: options.tenant, db, catalog, accounts,
             names: Arc::new(Names::new("Waiting for table metadata lock")),
             watched: Default::default(),
+            full: Default::default(),
             sweeps: Default::default(),
             user_locks: Arc::new(Names::new("User lock")),
             processes: Processes::new(options.sleepers),
@@ -92,6 +95,18 @@ impl Engine {
     /// Tell `f` what every transaction of the database did, as it ends. Set once.
     pub fn meter(&self, f: impl Fn(kv_store::Used) + Send + Sync + 'static) {
         self.db.meter(f)
+    }
+
+    /// Whether statements may make the database larger, from now on: they may until this says otherwise. While they
+    /// may not, INSERT, REPLACE, UPDATE, LOAD DATA, CREATE TABLE … SELECT and an ALTER that writes rows or entries
+    /// are error 1114. Reading goes on, and so does all that makes room. Nothing of it is stored.
+    pub fn may_grow(&self, yes: bool) {
+        self.full.store(!yes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 1114 for a statement that would write more of this table.
+    pub(crate) fn has_room(&self, table: &str) -> Result<()> {
+        if self.full.load(std::sync::atomic::Ordering::Relaxed) { Err(Error::new(1114, format!("The table '{table}' is full"))) } else { Ok(()) }
     }
 
     /// What an earlier life of the engine left behind goes, beside the first session's work.

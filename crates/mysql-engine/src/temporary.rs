@@ -179,7 +179,7 @@ impl crate::catalog::store::Catalog {
         let change = self.change()?;
         for id in left {
             change.tx.drop_range(&kv_store::Span::prefix(crate::catalog::keys::table(id))).map_err(from_store)?;
-            change.tx.load(crate::catalog::keys::stats(id).into(), None).await.map_err(from_store)?;
+            change.drop_counts(id).await?;
             change.mark_temporary(id, false).await?;
         }
         for (table, index) in indexes {

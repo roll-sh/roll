@@ -271,3 +271,73 @@ async fn rv3_a_programs_variable_is_no_partitions_column() {
     assert_eq!(said[..3], want[..], "{said:#?}");
     assert_eq!(said[6..], [["| 5"], ["| 6"], ["| 7"]], "{said:#?}");
 }
+
+// -- the fourth look: what is bound once and kept
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rv4_what_a_kept_expression_depends_on() {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access/rv4_kept.txt")).unwrap();
+    let mut wrong = vec![];
+    for (line, theirs, ours) in play("rv4_kept", &text).await {
+        if !same(line.split_once(": ").unwrap().1, theirs.clone(), ours.clone()) {
+            wrong.push(format!("{line}\n  theirs: {}\n  ours:   {}", theirs.join("\n          "), ours.join("\n          ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{} lines:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Binding a new view notes what its names are by where they stand in its text. An index's expression has a
+/// text of its own, whose places are others.
+#[tokio::test(flavor = "multi_thread")]
+async fn rv4_a_view_keeps_the_columns_it_names() {
+    let s = with_root(&Arc::default()).await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    assert_eq!(answer(&mut root, "CREATE DATABASE app").await, [""; 0]);
+    let mut wrong = vec![];
+    for n in 0..70 {
+        let pad = "x".repeat(n);
+        for sql in [
+            format!("CREATE TABLE app.t{n:02} (a VARCHAR(9), s VARCHAR(9), KEY k ((concat('{pad}', s))))"),
+            format!("INSERT INTO app.t{n:02} VALUES ('open', 'secret')"),
+            format!("CREATE VIEW app.v{n:02} AS SELECT `a` FROM app.t{n:02}"),
+        ] {
+            assert_eq!(answer(&mut root, &sql).await, [""; 0], "{sql}");
+        }
+        let said = answer(&mut root, &format!("SELECT * FROM app.v{n:02}")).await;
+        if said != ["| open"] {
+            wrong.push(format!("{n}: {said:?} {:?}", answer(&mut root, &format!("SHOW CREATE VIEW app.v{n:02}")).await));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A row is in one partition whoever looks for it, and whenever. (A table that can't promise it is refused.)
+#[tokio::test(flavor = "multi_thread")]
+async fn rv4_a_row_has_one_partition_for_everybody() {
+    let s = with_root(&Arc::default()).await;
+    let mut root = log_in(&s.engine, "root", None).await.unwrap();
+    assert_eq!(answer(&mut root, "CREATE DATABASE app").await, [""; 0]);
+    let mut wrong = vec![];
+    for (table, by, value, one, other) in [
+        ("a", "at DATETIME PRIMARY KEY) PARTITION BY HASH (unix_timestamp(at)) PARTITIONS 7", "'2026-01-01 00:00:00'", "SET time_zone = '+00:00'", "SET time_zone = '+09:00'"),
+        ("b", "at TIME PRIMARY KEY) PARTITION BY HASH (to_days(at)) PARTITIONS 5", "'10:00:00'", "SET timestamp = 1728000000", "SET timestamp = 1728086400"),
+        ("c", "at VARCHAR(20) PRIMARY KEY) PARTITION BY HASH (month(at)) PARTITIONS 5", "'2026-02-31'", "SET sql_mode = 'ALLOW_INVALID_DATES'", "SET sql_mode = ''"),
+        ("d", "at TIMESTAMP PRIMARY KEY) PARTITION BY HASH (unix_timestamp(at)) PARTITIONS 7", "from_unixtime(1767225600)", "SET time_zone = '+00:00'", "SET time_zone = '+09:00'"),
+    ] {
+        let made = answer(&mut root, &format!("CREATE TABLE app.{table} ({by}")).await;
+        if !made.is_empty() {
+            continue;
+        }
+        let mut said = vec![];
+        for sql in [one.into(), format!("INSERT INTO app.{table} VALUES ({value})"), other.into(), format!("SELECT count(*) FROM app.{table} WHERE at = {value}"), format!("INSERT INTO app.{table} VALUES ({value})"), format!("SELECT count(*) FROM app.{table}")] {
+            said.push(answer(&mut root, &sql).await);
+        }
+        if said[3] != ["| 1"] || said[5] != ["| 1"] {
+            wrong.push(format!("{by}: {said:?}"));
+        }
+        for sql in ["SET time_zone = DEFAULT", "SET timestamp = DEFAULT", "SET sql_mode = DEFAULT"] {
+            answer(&mut root, sql).await;
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
