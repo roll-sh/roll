@@ -417,7 +417,7 @@ impl Session {
                 }
                 let found = match what {
                     // (In a stored program a name may be a variable, not a column.)
-                    What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(self.information(&n.name, Some((q, params))).await?)),
+                    What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(apart(|| self.information(&n.name, Some((q, params)))).await?)),
                     // What a view is doesn't depend on rows; and the rows of COLUMNS depend on every view.
                     What::View(..) | What::Updatable(_) if crate::info::is_system(&n.name.schema) => Some(Arc::new(crate::info::shape(&n.name)?)),
                     _ => self.load(&n.name, mode, n.shared).await?,
