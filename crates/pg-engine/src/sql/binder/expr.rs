@@ -6840,6 +6840,25 @@ impl Binder<'_, '_> {
             .cloned()
     }
 
+    /// PL/pgSQL function `f` with the types this call's arguments have for its parameters of type
+    /// record (cfunc_resolve_polymorphic_argtypes): one given a composite type is a variable of that.
+    fn record_parameters(&mut self, f: Arc<crate::catalog::Function>, args: &[Expr], written: &[DataType]) -> Arc<crate::catalog::Function> {
+        let record = |(i, a): (usize, &(Option<String>, DataType))| {
+            (a.1 == DataType::Record && matches!(written.get(i), Some(DataType::Row(_)))).then_some(i)
+        };
+        let at: Vec<usize> = if f.language == "plpgsql" { f.args.iter().enumerate().filter_map(record).collect() } else { Vec::new() };
+        if at.is_empty() {
+            return f;
+        }
+        let mut g = (*f).clone();
+        g.arg_domains.resize(g.args.len().max(g.arg_domains.len()), None);
+        for i in at {
+            g.args[i].1 = written[i].clone();
+            g.arg_domains[i] = args.get(i).and_then(|a| self.declared_domain(a));
+        }
+        Arc::new(g)
+    }
+
     /// A call of an aggregate's support function (a user function or a built-in) on `args`;
     /// whether it is strict.
     fn agg_support_call(
@@ -6862,6 +6881,7 @@ impl Binder<'_, '_> {
             for (a, (_, t)) in args.into_iter().zip(&f.args) {
                 coerced.push(self.coerce_implicit(a, t)?);
             }
+            let f = self.record_parameters(f, &coerced, &written);
             return Ok((self.user_call(f, coerced, loc)?, strict));
         }
         let def = func::def_by_oid(oid)
@@ -8212,7 +8232,8 @@ impl Binder<'_, '_> {
             };
             out.push(e);
         }
-        Ok(Some((resolve_polymorphic(fdef, &ps, &out, &written)?, out)))
+        let f = resolve_polymorphic(fdef, &ps, &out, &written)?;
+        Ok(Some((self.record_parameters(f, &out, &written), out)))
     }
 
     /// The input collation (`fn_input_collation`) of a call with `args`: what its collatable

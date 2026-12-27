@@ -50451,3 +50451,12 @@ A constant too long for a varchar(n), char(n), bit(n) or varbit(n) variable was 
 - A condition's name catches every code it has (`string_data_right_truncation` is 22001 and 01004) and names errors alone, as plerrcodes.h does. For a release note: a stored function with `WHEN no_data` or `WHEN warning` fails when it is called (42704), as in 18.6; it was accepted.
 - cand/a365-47 and -54 change the same struct (`Compiled::Query`: `one_snapshot`, `cols` as an Arc) and the functions around it. Whoever lands second type-checks on the first.
 Golden `plpgsql_values_that_do_not_fit`.
+
+## An unset composite PL/pgSQL variable is NULL (agent 374, cand/a374-8, 2026-12-28)
+
+It was a row of NULLs, `(,)`, and was stored and returned as one. What makes it one, as in 18.6: a field set; SELECT INTO, EXECUTE INTO, FETCH or a loop without a row (no domain is asked then, its own or its fields'); RETURN NEXT of the variable itself, or of the one OUT parameter
+(`Interp::instantiate`). `RETURN NEXT (v)` leaves it.
+- A parameter of type `record` given a composite type is a variable of that type (`Binder::record_parameters`, cfunc_resolve_polymorphic_argtypes): `r.a` failed even for a row that wasn't NULL. For a release note: another shape assigned to such a parameter is converted to the type it was given.
+- Open, older: a value of a composite type with a field of a NOT NULL domain that is a row of NULLs can't be stored in a table's column or assigned on, nor selected FROM the function that returns it (23502); 18.6 checks where a row becomes the type, not each time it is stored (`composite_coerce`
+  for each column in dml.rs). CALL accepts a variable of a domain over the parameter's composite type (18.6: 42601).
+Golden `plpgsql_unset_variables`.

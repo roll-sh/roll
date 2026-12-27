@@ -1,0 +1,104 @@
+-- A composite variable is NULL as a whole until something is assigned to it.
+CREATE TABLE unset (a int, b text);
+INSERT INTO unset VALUES (1, 'x');
+CREATE TYPE unset_outer AS (i unset, z int);
+DO $$ DECLARE v unset; w unset%ROWTYPE; BEGIN RAISE NOTICE '% % %', v, concat_ws('|', 'w', w), num_nulls(v, w); END $$;
+DO $$ DECLARE v unset; w unset; BEGIN w := v; RAISE NOTICE '% % %', w, w IS NULL, w IS NOT DISTINCT FROM NULL; END $$;
+DO $$ DECLARE v unset; BEGIN RAISE NOTICE '% %', v.a, v.b IS NULL; v.b := 'set'; RAISE NOTICE '%', v; v := NULL; RAISE NOTICE '%', v; END $$;
+DO $$ DECLARE v unset; BEGIN v.a := NULL; RAISE NOTICE '% %', v, v IS NOT DISTINCT FROM NULL; END $$;
+DO $$ DECLARE v unset; BEGIN SELECT * INTO v FROM unset WHERE false; RAISE NOTICE '%', v; END $$;
+DO $$ DECLARE v unset_outer; BEGIN RAISE NOTICE '% %', v, (v).i IS NULL; v.z := 1; RAISE NOTICE '%', v; END $$;
+DO $$ DECLARE v unset[]; w unset; BEGIN v[2] := w; RAISE NOTICE '%', v; END $$;
+CREATE TABLE unset_kept (id int, v unset);
+DO $$ DECLARE v unset; BEGIN INSERT INTO unset_kept VALUES (1, v); v.a := NULL; INSERT INTO unset_kept VALUES (2, v); END $$;
+SELECT id, v, v IS NOT DISTINCT FROM NULL AS whole FROM unset_kept ORDER BY id;
+CREATE FUNCTION unset_ret() RETURNS unset LANGUAGE plpgsql AS $$ DECLARE v unset; BEGIN RETURN v; END $$;
+SELECT unset_ret(), unset_ret() IS NOT DISTINCT FROM NULL AS whole;
+SELECT * FROM unset_ret();
+CREATE FUNCTION unset_out(OUT v unset) LANGUAGE plpgsql AS $$ BEGIN END $$;
+SELECT concat_ws('|', 'v', unset_out());
+CREATE FUNCTION unset_outs(OUT v unset, OUT n int) LANGUAGE plpgsql AS $$ BEGIN n := 3; END $$;
+SELECT * FROM unset_outs();
+SELECT unset_outs();
+CREATE FUNCTION unset_next() RETURNS SETOF unset LANGUAGE plpgsql AS $$ DECLARE v unset; BEGIN RETURN NEXT v; v.a := 2; RETURN NEXT v; END $$;
+SELECT * FROM unset_next();
+-- A loop over a query without rows sets its variables to NULL.
+DO $$ DECLARE v int := 5; w text := 'old'; BEGIN FOR v, w IN SELECT a, b FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '% % %', v, w, FOUND; END $$;
+DO $$ DECLARE v int := 5; BEGIN FOR v IN EXECUTE 'SELECT a FROM unset WHERE false' LOOP NULL; END LOOP; RAISE NOTICE '% %', v, FOUND; END $$;
+DO $$ DECLARE r record; v unset; BEGIN FOR r IN SELECT * FROM unset WHERE false LOOP NULL; END LOOP; FOR v IN SELECT * FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '% % %', r, v, r.a IS NULL; END $$;
+DO $$ DECLARE v int := 5; BEGIN FOR v IN SELECT a FROM unset LOOP NULL; END LOOP; RAISE NOTICE '% %', v, FOUND; END $$;
+DO $$ DECLARE v int NOT NULL := 5; BEGIN FOR v IN SELECT a FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '%', v; END $$;
+CREATE DOMAIN unset_not AS int CHECK (value IS NOT NULL);
+DO $$ DECLARE v unset_not := 5; BEGIN FOR v IN SELECT a FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '%', v; END $$;
+DO $$ DECLARE v int := 5; BEGIN FOR v IN 1..0 LOOP NULL; END LOOP; FOREACH v IN ARRAY '{}'::int[] LOOP NULL; END LOOP; RAISE NOTICE '% %', v, FOUND; END $$;
+-- Without a row a composite variable is a row of NULLs, whatever its domain or its fields' say; a row that is there is asked.
+CREATE DOMAIN unset_qty AS int NOT NULL;
+CREATE DOMAIN unset_ck AS unset CHECK ((value).a IS NOT NULL);
+CREATE TABLE unset_lines (id int, n unset_qty);
+DO $$ DECLARE r unset_lines; BEGIN FOR r IN SELECT * FROM unset_lines LOOP NULL; END LOOP; RAISE NOTICE '% %', r, FOUND; END $$;
+DO $$ DECLARE r unset_lines%ROWTYPE; BEGIN FOR r IN EXECUTE 'SELECT * FROM unset_lines' LOOP NULL; END LOOP; RAISE NOTICE '% %', r, FOUND; END $$;
+DO $$ DECLARE r unset_ck := ROW(1, 'x'); BEGIN FOR r IN SELECT 1, 'x' WHERE false LOOP NULL; END LOOP; RAISE NOTICE '% %', r, FOUND; END $$;
+DO $$ DECLARE r unset_lines; BEGIN SELECT * INTO r FROM unset_lines; RAISE NOTICE '% %', r, FOUND; EXECUTE 'SELECT * FROM unset_lines' INTO r; RAISE NOTICE '%', r; END $$;
+DO $$ DECLARE r unset_lines; c CURSOR FOR SELECT * FROM unset_lines; BEGIN OPEN c; FETCH c INTO r; RAISE NOTICE '% %', r, FOUND; END $$;
+DO $$ DECLARE r unset_lines; BEGIN FOR r IN SELECT 1, NULL::int LOOP NULL; END LOOP; RAISE NOTICE '%', r; END $$;
+-- The one composite OUT parameter is the row RETURN NEXT returns, never NULL; one of several is.
+CREATE FUNCTION unset_next_out(OUT g unset) RETURNS SETOF unset LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT; g.a := 1; RETURN NEXT; g := NULL; RETURN NEXT; END $$;
+SELECT unset_next_out(), unset_next_out() IS NOT DISTINCT FROM NULL AS whole;
+INSERT INTO unset_kept SELECT 3, x FROM unset_next_out() x LIMIT 1;
+CREATE FUNCTION unset_next_table() RETURNS TABLE (g unset) LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT; END $$;
+SELECT unset_next_table(), unset_next_table() IS NOT DISTINCT FROM NULL AS whole;
+CREATE FUNCTION unset_next_two(OUT g unset, OUT n int) RETURNS SETOF record LANGUAGE plpgsql AS $$ BEGIN n := 1; RETURN NEXT; END $$;
+SELECT g, g IS NOT DISTINCT FROM NULL AS whole, n FROM unset_next_two();
+CREATE FUNCTION unset_next_record() RETURNS SETOF unset LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN RETURN NEXT r; END $$;
+SELECT unset_next_record();
+-- The variable returned is that row from then on, not an expression's.
+CREATE FUNCTION unset_after() RETURNS SETOF unset LANGUAGE plpgsql AS $$ <<l>> DECLARE v unset; w unset; x unset; BEGIN
+  RETURN NEXT v; RETURN NEXT l.w; RETURN NEXT (x); RAISE NOTICE '% % %', concat_ws('|', 'v', v), num_nulls(v, w, x), coalesce(w, ROW(9, 'd')::unset); w := v; RAISE NOTICE '%', w;
+  v := NULL; RAISE NOTICE '%', v; END $$;
+SELECT unset_after();
+CREATE FUNCTION unset_after_out(OUT g unset) RETURNS SETOF unset LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '%', g; RETURN NEXT; RAISE NOTICE '%', g; END $$;
+SELECT unset_after_out();
+CREATE FUNCTION unset_after_record() RETURNS SETOF unset LANGUAGE plpgsql AS $$ <<l>> DECLARE r record; BEGIN RETURN NEXT l.r; END $$;
+SELECT unset_after_record();
+-- table%ROWTYPE is the table's row type: a column that was dropped isn't in it.
+CREATE TABLE unset_dropped (a int, x text, b text);
+ALTER TABLE unset_dropped DROP COLUMN x;
+CREATE FUNCTION unset_rowtype() RETURNS SETOF unset_dropped LANGUAGE plpgsql AS $$ DECLARE v unset_dropped%ROWTYPE; BEGIN RETURN NEXT v; v.b := 'b'; RETURN NEXT v; RAISE NOTICE '% %', pg_typeof(v), v; INSERT INTO unset_dropped VALUES (v.*); RETURN NEXT v; END $$;
+SELECT unset_rowtype();
+SELECT * FROM unset_dropped;
+DROP FUNCTION unset_rowtype();
+DROP TABLE unset_dropped;
+-- A parameter of type record given a composite type is a variable of it, a NULL one too.
+CREATE FUNCTION unset_param(r record) RETURNS SETOF unset LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '%', pg_typeof(r); RETURN NEXT r; END $$;
+CREATE FUNCTION unset_none() RETURNS unset LANGUAGE sql AS 'SELECT NULL::unset';
+SELECT unset_param(NULL::unset);
+SELECT unset_param(unset_none());
+SELECT unset_param(t) FROM (VALUES (1), (77)) q (i) LEFT JOIN unset t ON t.a = q.i ORDER BY i;
+SELECT unset_param(NULL::record);
+CREATE FUNCTION unset_param_is(r record) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN format('%s %s', pg_typeof(r), r); END $$;
+SELECT unset_param_is(ROW(1, 'x')::unset), unset_param_is(ROW(1, 2)), unset_param_is(ROW(1, 'x')::unset_ck);
+CREATE FUNCTION unset_param_field(r record) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN coalesce(r.b, 'none'); END $$;
+SELECT unset_param_field(ROW(1, 'x')::unset), unset_param_field(NULL::unset);
+CREATE FUNCTION unset_param_set(r record) RETURNS text LANGUAGE plpgsql AS $$ BEGIN SELECT 1 AS n INTO r; RETURN r.n; END $$;
+SELECT unset_param_set(ROW(5, 'z'));
+SELECT unset_param_set(ROW(5, 'z')::unset);
+CREATE PROCEDURE unset_param_call(r record) LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% %', pg_typeof(r), r.a; END $$;
+CALL unset_param_call(ROW(1, 'x')::unset);
+CALL unset_param_call(NULL::unset);
+DROP PROCEDURE unset_param_call;
+DROP FUNCTION unset_after(), unset_after_out(), unset_after_record(), unset_param, unset_none(), unset_param_is, unset_param_field, unset_param_set;
+-- CALL gives its arguments' variables the procedure's values, a composite one as it is.
+CREATE PROCEDURE unset_inout(INOUT v unset) LANGUAGE plpgsql AS $$ BEGIN END $$;
+CREATE PROCEDURE unset_pair(OUT v unset, OUT n int) LANGUAGE plpgsql AS $$ BEGIN n := 3; END $$;
+CREATE PROCEDURE unset_set(INOUT v unset) LANGUAGE plpgsql AS $$ BEGIN v := ROW(7, 'set'); END $$;
+DO $$ DECLARE v unset; w unset; n int; BEGIN CALL unset_inout(v); CALL unset_pair(w, n); INSERT INTO unset_kept VALUES (4, v), (5, w); CALL unset_set(v); RAISE NOTICE '% % %', v, w, n; END $$;
+SELECT id, v, v IS NOT DISTINCT FROM NULL AS whole FROM unset_kept ORDER BY id;
+DROP PROCEDURE unset_inout(unset), unset_pair, unset_set(unset);
+DROP FUNCTION unset_next_out(), unset_next_table(), unset_next_two(), unset_next_record();
+DROP TABLE unset_lines;
+DROP DOMAIN unset_ck, unset_qty;
+DROP TABLE unset_kept;
+DROP FUNCTION unset_ret(), unset_out(), unset_outs(), unset_next();
+DROP DOMAIN unset_not;
+DROP TYPE unset_outer;
+DROP TABLE unset;
