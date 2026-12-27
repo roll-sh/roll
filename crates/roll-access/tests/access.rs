@@ -1063,6 +1063,18 @@ async fn an_approval_tells_what_its_headers_change() {
         let a = ask(Method::POST, "/v1/tasks/e/paid", vec![(id, "order-1")]).await;
         assert_eq!(a["carries"], json!([{ "says": format!("sent with {id}"), "value": "order-1" }]), "{a}");
     }
+    // A URL loses its password, and all of it goes when what's left holds a token.
+    let signed: &'static str = format!("https://ghp_{}:x-oauth-basic@a.test/done", "a1B2".repeat(9)).leak();
+    let done = "https://a.test/done";
+    for (sent, told) in [
+        (vec!["https://ci:hunter2@a.test/done"], "https://ci:redacted@a.test/done"),
+        (vec![signed], "[redacted]"),
+        (vec![done, "https://ci:hunter2@b.test/done"], "https://a.test/done, https://ci:redacted@b.test/done"),
+        (vec![done, "Bearer abc"], "[redacted]"),
+    ] {
+        let a = ask(Method::DELETE, "/v1/projects/pa", sent.into_iter().map(|v| ("roll-callback", v)).collect()).await;
+        assert_eq!(a["carries"], json!([{ "says": "sent with roll-callback", "value": told }]), "{a}");
+    }
     // One roll has no words for is told by its value, and a yes isn't for another.
     let a = ask(Method::DELETE, "/v1/projects/pa", SENT.into_iter().chain(ANEW.map(|n| (n, "1"))).collect()).await;
     assert_eq!(a["carries"], json!([{ "says": "sent with roll-callback", "value": "https://a.test/done" }, { "says": "sent with roll-forward-authorization", "value": "[redacted]" }]), "{a}");

@@ -74,14 +74,18 @@ fn usual(name: &HeaderName, values: &[&HeaderValue], empty: bool) -> bool {
 
 /// A header's value as an approval shows it: whole, unless it holds a secret.
 fn shown(name: &str, product: &str, values: &[&HeaderValue]) -> String {
-    let one = |v: &&HeaderValue| std::str::from_utf8(v.as_bytes()).map_or_else(|_| v.as_bytes().escape_ascii().to_string(), str::to_string);
-    let text = values.iter().map(one).collect::<Vec<_>>().join(", ");
-    // A URL loses only its password, as one in a body does.
-    if url::Url::parse(&text).is_ok_and(|u| u.password().is_some()) {
-        return redact::hide(&Value::String(text)).as_str().unwrap_or(redact::REDACTED).to_string();
-    }
-    let lower = text.trim_start().to_ascii_lowercase();
-    let login = ["basic ", "bearer ", "digest ", "token "].iter().any(|p| lower.starts_with(p));
+    let one = |v: &&HeaderValue| {
+        let text = std::str::from_utf8(v.as_bytes()).map_or_else(|_| v.as_bytes().escape_ascii().to_string(), str::to_string);
+        // A URL loses its password, as one in a body does; the rest of it is looked at as any value is.
+        if url::Url::parse(&text).is_ok_and(|u| u.password().is_some()) {
+            return redact::hide(&Value::String(text)).as_str().unwrap_or(redact::REDACTED).to_string();
+        }
+        text
+    };
+    // Each by itself: a header can be sent more than once.
+    let each: Vec<String> = values.iter().map(one).collect();
+    let login = each.iter().map(|t| t.trim_start().to_ascii_lowercase()).any(|t| ["basic ", "bearer ", "digest ", "token "].iter().any(|p| t.starts_with(p)));
+    let text = each.join(", ");
     // `roll-flow-key` names whose calls take turns (roll tasks), `idempotency-key` an event
     // ([`names_an_event`]): neither is a credential.
     let secret = !matches!(name, "roll-flow-key" | "idempotency-key") && roll_auth::credentials::secret_name(name, product);
