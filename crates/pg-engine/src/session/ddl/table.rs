@@ -9899,6 +9899,29 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// ComputeIndexAttrs and CheckPredicate, of index `ix` of `t` made anew once every column of the statement has its new type:
+    /// `ts + interval` depends on the session's time zone where `ts` is a timestamptz now.
+    fn index_stays_immutable(&self, t: &Table, ix: u32) -> Result<()> {
+        let Some(ix) = self.cat.index(ix) else { return Ok(()) };
+        let exprs = ix.columns.iter().filter_map(|c| match &c.key {
+            IndexKey::Expr(e) => Some((e, Clause::IndexExpr, "expression")),
+            _ => None,
+        });
+        let parts: Vec<_> = exprs.chain(ix.predicate.iter().map(|p| (p, Clause::IndexPredicate, "predicate"))).collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let ta = Arc::new(t.clone());
+        for (sql, clause, what) in parts {
+            let node = ast::parse_expr(sql)?;
+            let e = self.binder().as_bound(|b| b.bind_over_table(&ta, &node, clause))?;
+            if !e.is_immutable_after_planning() {
+                return Err(Error::new(code::INVALID_OBJECT_DEFINITION, format!("functions in index {what} must be marked IMMUTABLE")));
+            }
+        }
+        Ok(())
+    }
+
     /// Re-create what ALTER COLUMN TYPE remembered (ATPostAlterTypeCleanup's re-added
     /// definitions), each object taking new oids: the AT_PASS_OLD_INDEX pass (per table,
     /// index-backed constraints, the index's oid before the constraint's, then plain indexes),
@@ -9927,6 +9950,7 @@ impl Ddl<'_, '_> {
                 index_cons.map(|(c, i)| (Some(c), i)).collect();
             items.extend(r.indexes.iter().map(|i| (None, *i)));
             for (con, ix) in items {
+                self.index_stays_immutable(&tables[ti], ix)?;
                 // Without a rewrite, an index that still fits keeps its file.
                 let excl = con.and_then(|c| {
                     tables[ti].constraints.iter().find(|x| x.oid == c).and_then(|x| match &x.kind {
