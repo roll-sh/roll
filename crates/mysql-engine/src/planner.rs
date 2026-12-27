@@ -19,7 +19,11 @@ use std::sync::{Arc, Mutex};
 /// asked again once somebody has looked ([`Looks::wanted`]). Only for reads that lock and end at a LIMIT, where a
 /// guess could lock a whole table.
 #[derive(Default)]
-pub struct Looks(Mutex<Vec<(Vec<kv_store::KeyRange>, Option<Looked>)>>);
+pub struct Looks {
+    asked: Mutex<Vec<(Vec<kv_store::KeyRange>, Option<Looked>)>>,
+    /// The transaction lets go of rows that don't fit (READ COMMITTED): passing them keeps nobody else from them.
+    lets_go: bool,
+}
 
 /// How many there are: at least, as far as they were counted, and about.
 #[derive(Clone, Copy)]
@@ -29,9 +33,13 @@ pub struct Looked {
 }
 
 impl Looks {
+    pub fn new(lets_go: bool) -> Looks {
+        Looks { asked: Mutex::default(), lets_go }
+    }
+
     /// So many; `None` the first time.
     fn rows(&self, of: Vec<kv_store::KeyRange>) -> Option<Looked> {
-        let mut all = self.0.lock().unwrap();
+        let mut all = self.asked.lock().unwrap();
         match all.iter().find(|(r, _)| *r == of) {
             Some((_, n)) => *n,
             None => {
@@ -43,11 +51,11 @@ impl Looks {
 
     /// What nobody has looked at yet.
     pub fn wanted(&self) -> Vec<Vec<kv_store::KeyRange>> {
-        self.0.lock().unwrap().iter().filter(|(_, n)| n.is_none()).map(|(r, _)| r.clone()).collect()
+        self.asked.lock().unwrap().iter().filter(|(_, n)| n.is_none()).map(|(r, _)| r.clone()).collect()
     }
 
     pub fn found(&self, of: Vec<kv_store::KeyRange>, rows: Looked) {
-        self.0.lock().unwrap().iter_mut().filter(|(r, _)| *r == of).for_each(|(_, n)| *n = Some(rows));
+        self.asked.lock().unwrap().iter_mut().filter(|(r, _)| *r == of).for_each(|(_, n)| *n = Some(rows));
     }
 }
 
@@ -831,8 +839,18 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 about = counted.iter().map(hold).reduce(f64::min);
             }
             let narrow = choices.iter().any(|c| !full(c));
+            let lets_go = f.looks.as_ref().is_some_and(|(looks, _)| looks.lets_go);
+            let asked = choices.iter().filter(|c| !c.stops).map(|c| c.reads).reduce(f64::min).unwrap_or(f64::MAX);
             let locks = |c: &Choice| match (f.limit.filter(|_| c.stops), about) {
-                (Some(l), Some(about)) => (c.reads - about.min(c.reads) + l).min(c.reads),
+                (Some(l), Some(about)) => {
+                    let worst = (c.reads - about.min(c.reads) + l).min(c.reads);
+                    match lets_go && worst <= 3.0 * asked {
+                        // It takes time to pass rows, but no locks: as long as that isn't much more than the other way.
+                        true => l.min(worst),
+                        // Where it is about the same at worst, it is mostly less.
+                        false => worst * 0.9,
+                    }
+                }
                 (Some(l), None) if !narrow => l.min(c.reads),
                 _ => c.reads,
             };

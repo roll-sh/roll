@@ -120,7 +120,7 @@ impl Catalog {
                 }
             }
             if seen >= FEW {
-                about += self.db.estimate_within(r, 4 * FEW).await.map_err(from_store)?.rows as usize;
+                about += self.db.estimate_within(r, FEW).await.map_err(from_store)?.rows as usize;
             }
         }
         tx.rollback().await.map_err(from_store)?;

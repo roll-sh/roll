@@ -903,6 +903,17 @@ impl Session {
     }
 }
 
+impl Session {
+    /// The level of the transaction, or of the one that the next statement begins.
+    pub(crate) fn level_now(&self) -> Result<Isolation> {
+        let t = &self.transaction;
+        Ok(match t.tx.as_ref().map(|tx| tx.isolation()).or(t.next.0) {
+            Some(level) => level,
+            None => level(&self.vars.text("transaction_isolation")?.unwrap_or_default()),
+        })
+    }
+}
+
 /// An isolation level by the name `transaction_isolation` has for it.
 pub(crate) fn level(name: &str) -> Isolation {
     [Isolation::ReadUncommitted, Isolation::ReadCommitted, Isolation::Serializable].into_iter().find(|i| level_name(*i) == name).unwrap_or(Isolation::RepeatableRead)
