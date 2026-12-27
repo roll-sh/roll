@@ -356,10 +356,18 @@ impl Change<'_> {
         self.moved.push(n);
     }
 
+    /// What was counted of a table whose id nobody will use again: its rows, and the numbers it gave.
+    pub async fn drop_counts(&self, table: u32) -> Result<()> {
+        self.tx.load(keys::stats(table).into(), None).await.map_err(from_store)?;
+        for counter in [table as u64, table as u64 | crate::statement::HIDDEN] {
+            self.tx.drop_counter(counter).await.map_err(from_store)?;
+        }
+        Ok(())
+    }
+
     /// Every row and index entry of a table whose id nobody will use again.
-    /// What was counted of it goes too.
     pub async fn drop_rows(&self, t: &Table) -> Result<()> {
-        self.tx.load(keys::stats(t.id).into(), None).await.map_err(from_store)?;
+        self.drop_counts(t.id).await?;
         for i in &t.indexes {
             self.drop_index(t.id, i.id)?;
         }
