@@ -72,7 +72,14 @@ impl Fleet {
         let mut config = Config::local(self.root.join(id));
         config.engine = Some(bin.to_path_buf());
         config.storage = StorageConfig::Local(self.root.join("objects"));
-        config.database = Some((code_sql::Target::Sqlite(self.root.join("catalog.db")), Default::default()));
+        // On Postgres each node has a connection alone, as on the fleet.
+        config.database = Some(match std::env::var(code_sql::TEST_DATABASE_ENV) {
+            Ok(url) if !url.is_empty() => {
+                let schema = self.root.file_name().unwrap().to_str().unwrap().replace('-', "_");
+                (code_sql::Target::Postgres { url, schema }, code_sql::PgOptions { max_connections: 1, ..Default::default() })
+            }
+            _ => (code_sql::Target::Sqlite(self.root.join("catalog.db")), Default::default()),
+        });
         let control = Control::new(config).await.unwrap();
         let signer = roll_edge::splice::Signer::new(SECRET).unwrap();
         let s = signer.clone();
