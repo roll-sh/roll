@@ -1,0 +1,38 @@
+-- A composite variable is NULL as a whole until something is assigned to it.
+CREATE TABLE unset (a int, b text);
+INSERT INTO unset VALUES (1, 'x');
+CREATE TYPE unset_outer AS (i unset, z int);
+DO $$ DECLARE v unset; w unset%ROWTYPE; BEGIN RAISE NOTICE '% % %', v, concat_ws('|', 'w', w), num_nulls(v, w); END $$;
+DO $$ DECLARE v unset; w unset; BEGIN w := v; RAISE NOTICE '% % %', w, w IS NULL, w IS NOT DISTINCT FROM NULL; END $$;
+DO $$ DECLARE v unset; BEGIN RAISE NOTICE '% %', v.a, v.b IS NULL; v.b := 'set'; RAISE NOTICE '%', v; v := NULL; RAISE NOTICE '%', v; END $$;
+DO $$ DECLARE v unset; BEGIN v.a := NULL; RAISE NOTICE '% %', v, v IS NOT DISTINCT FROM NULL; END $$;
+DO $$ DECLARE v unset; BEGIN SELECT * INTO v FROM unset WHERE false; RAISE NOTICE '%', v; END $$;
+DO $$ DECLARE v unset_outer; BEGIN RAISE NOTICE '% %', v, (v).i IS NULL; v.z := 1; RAISE NOTICE '%', v; END $$;
+DO $$ DECLARE v unset[]; w unset; BEGIN v[2] := w; RAISE NOTICE '%', v; END $$;
+CREATE TABLE unset_kept (id int, v unset);
+DO $$ DECLARE v unset; BEGIN INSERT INTO unset_kept VALUES (1, v); v.a := NULL; INSERT INTO unset_kept VALUES (2, v); END $$;
+SELECT id, v, v IS NOT DISTINCT FROM NULL AS whole FROM unset_kept ORDER BY id;
+CREATE FUNCTION unset_ret() RETURNS unset LANGUAGE plpgsql AS $$ DECLARE v unset; BEGIN RETURN v; END $$;
+SELECT unset_ret(), unset_ret() IS NOT DISTINCT FROM NULL AS whole;
+SELECT * FROM unset_ret();
+CREATE FUNCTION unset_out(OUT v unset) LANGUAGE plpgsql AS $$ BEGIN END $$;
+SELECT concat_ws('|', 'v', unset_out());
+CREATE FUNCTION unset_outs(OUT v unset, OUT n int) LANGUAGE plpgsql AS $$ BEGIN n := 3; END $$;
+SELECT * FROM unset_outs();
+SELECT unset_outs();
+CREATE FUNCTION unset_next() RETURNS SETOF unset LANGUAGE plpgsql AS $$ DECLARE v unset; BEGIN RETURN NEXT v; v.a := 2; RETURN NEXT v; END $$;
+SELECT * FROM unset_next();
+-- A loop over a query without rows sets its variables to NULL.
+DO $$ DECLARE v int := 5; w text := 'old'; BEGIN FOR v, w IN SELECT a, b FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '% % %', v, w, FOUND; END $$;
+DO $$ DECLARE v int := 5; BEGIN FOR v IN EXECUTE 'SELECT a FROM unset WHERE false' LOOP NULL; END LOOP; RAISE NOTICE '% %', v, FOUND; END $$;
+DO $$ DECLARE r record; v unset; BEGIN FOR r IN SELECT * FROM unset WHERE false LOOP NULL; END LOOP; FOR v IN SELECT * FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '% % %', r, v, r.a IS NULL; END $$;
+DO $$ DECLARE v int := 5; BEGIN FOR v IN SELECT a FROM unset LOOP NULL; END LOOP; RAISE NOTICE '% %', v, FOUND; END $$;
+DO $$ DECLARE v int NOT NULL := 5; BEGIN FOR v IN SELECT a FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '%', v; END $$;
+CREATE DOMAIN unset_not AS int CHECK (value IS NOT NULL);
+DO $$ DECLARE v unset_not := 5; BEGIN FOR v IN SELECT a FROM unset WHERE false LOOP NULL; END LOOP; RAISE NOTICE '%', v; END $$;
+DO $$ DECLARE v int := 5; BEGIN FOR v IN 1..0 LOOP NULL; END LOOP; FOREACH v IN ARRAY '{}'::int[] LOOP NULL; END LOOP; RAISE NOTICE '% %', v, FOUND; END $$;
+DROP TABLE unset_kept;
+DROP FUNCTION unset_ret(), unset_out(), unset_outs(), unset_next();
+DROP DOMAIN unset_not;
+DROP TYPE unset_outer;
+DROP TABLE unset;
