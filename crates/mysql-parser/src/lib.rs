@@ -22,6 +22,8 @@ mod parser;
 pub mod print;
 pub mod view;
 
+use bytes::Bytes;
+
 pub use error::ParseError;
 
 /// What of the session changes how text reads: the parts of `sql_mode` that do, and a bound.
@@ -78,13 +80,29 @@ pub fn is_keyword(word: &str) -> bool {
 /// Parses the first statement of `sql`. A server that takes several in one text runs this one, then
 /// parses `sql[next..]`: a syntax error stops only the statements from it on.
 pub fn parse(sql: &[u8], mode: &Mode) -> Result<Parsed, ParseError> {
-    parser::parse(sql, mode, None)
+    parser::parse(sql, None, mode, None)
 }
 
-/// [`parse`], asking `room` every 32 KB that the statement's tree grows by, about, whether there is
-/// memory for so many bytes: one letter of the text may become hundreds. 1041 if there isn't.
-pub fn parse_within(sql: &[u8], mode: &Mode, room: &mut dyn FnMut(usize) -> bool) -> Result<Parsed, ParseError> {
-    parser::parse(sql, mode, Some(room))
+/// Asked every 32 KB that a statement's tree grows by, about, whether there is memory for so many bytes, and
+/// for so many of literals' own: those a plan has in common with the tree.
+pub type Room<'a> = &'a mut (dyn FnMut(usize, usize) -> bool + 'a);
+
+/// [`parse`] within `room`: one letter of the text may become hundreds of bytes. 1041 if there is none.
+pub fn parse_within(sql: &[u8], mode: &Mode, room: Room<'_>) -> Result<Parsed, ParseError> {
+    parser::parse(sql, None, mode, Some(room))
+}
+
+/// [`parse_within`] whose long strings are parts of `sql` where they can be: nothing is copied of them, and
+/// the text stays for as long as they do.
+pub fn parse_shared(sql: &Bytes, mode: &Mode, room: Room<'_>) -> Result<Parsed, ParseError> {
+    parser::parse(sql, Some(sql), mode, Some(room))
+}
+
+/// The first of the rows that are an [`ast::InsertSource::Listed`], whose text from some row on is `sql`:
+/// so many as begin in its first `most` bytes, and where the next one begins, or the length of `sql`.
+/// As [`parse_shared`].
+pub fn rows(sql: &Bytes, mode: &Mode, most: usize, room: Room<'_>) -> Result<(Vec<Vec<ast::Expr>>, usize), ParseError> {
+    parser::rows(sql, mode, most, room)
 }
 
 /// Calls `f`, which goes one level deeper into something, on more stack if little is left: levels are

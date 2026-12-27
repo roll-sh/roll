@@ -782,6 +782,8 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind |
 | `LeaseTakeovers` | Count | `service` | leases taken from a holder that never released them (it died or was cut off) |
 | `LeasesFenced` | Count | `service` | leases this node stopped using because it couldn't renew them in time |
+| `StoreWait` | Milliseconds | `service` | how long the oldest write of roll sqlite or roll mysql on this node has been waiting for object storage, once a minute (docs/databases/README.md, "What to watch") |
+| `GarbageStoppedHours` | Count | `service` | for how long some of their garbage hasn't been collected; 0 when all is well (docs/databases/garbage.md) |
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |
 | `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable`, `McpUpstreamLimited` | Count | `upstream` (its id, `mcpu_…`); `product` = `mcp` | the MCP gateway's calls of each upstream's tools on this node, and how they failed (docs/mcp.md, "Limits and health"); an upstream nothing called writes no line |
 | `PreviewScreenshots`, `PreviewScreenshotFailures` | Count | `service` | previews' screenshot runs kept, and those that failed (`roll_previews::Engine::stats`) |

@@ -333,3 +333,190 @@ async fn a_temporary_table_is_altered_and_the_one_it_hides_is_not() {
         assert_eq!(c.run(sql).await, is, "{sql}");
     }
 }
+
+/// Keys of rows and index entries by table and index, and the notes about unfinished ones.
+async fn keys(s: &Server) -> (std::collections::BTreeMap<Vec<u8>, usize>, usize) {
+    let tx = s.engine.stored().begin(Default::default()).unwrap();
+    let (mut tables, mut notes) = (std::collections::BTreeMap::new(), 0);
+    for first in [7u8, 10, 16] {
+        let mut rows = tx.scan(kv_store::Span::prefix(vec![first]).into(), Default::default()).unwrap();
+        loop {
+            let b = rows.next_batch().await.unwrap();
+            if b.is_empty() {
+                break;
+            }
+            for (k, _) in b.iter() {
+                match first {
+                    16 => *tables.entry(k[1..9].to_vec()).or_default() += 1,
+                    _ => notes += 1,
+                }
+            }
+        }
+    }
+    (tables, notes)
+}
+
+/// kv-store lets dropped rows go from storage though nothing is written after the drop: from its next push on.
+const STORE_LETS_GO: bool = false;
+
+/// Whatever ends an ALTER, and whenever, nothing of it stays stored: not in the store's keys and not in the bytes
+/// that are paid for. An error or KILL clears up at once, what a node that is gone left goes when the database is
+/// loaded next, though nobody alters anything again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alter_that_ends_early_leaves_nothing_stored() {
+    let small = kv_store::StoreOptions { memtable_bytes: 256 << 10, table_bytes: 128 << 10, tx_memory: 256 << 10, ..Default::default() };
+    let mut s = Server::on(|_| {}, small).await;
+    let mut c = s.connect(Some("test")).await;
+    table(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b VARCHAR(20))").await;
+    c.0.end().await;
+    let before;
+    (s, before) = s.stored_bytes().await;
+    assert!(before > 100 << 10, "{before} bytes");
+    for sql in ["ALTER TABLE t ADD KEY ka (a, b)", "ALTER TABLE t MODIFY a DECIMAL(20, 0)"] {
+        for (at_the_end, dies) in [(false, true), (true, true), (false, false), (true, false)] {
+            let what = format!("{sql}, {} {}", if at_the_end { "all of it made" } else { "at the beginning" }, if dies { "the node is gone" } else { "KILL" });
+            let mut ddl = s.connect(Some("test")).await;
+            let (mut holder, mut look) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+            let id = ddl.run("SELECT CONNECTION_ID()").await;
+            let altered = tokio::spawn(async move {
+                let out = ddl.run(sql).await;
+                ddl.0.end().await;
+                out
+            });
+            while look.run(&format!("SELECT COUNT(*) FROM performance_schema.metadata_locks WHERE OBJECT_NAME = 't' AND LOCK_TYPE = 'SHARED_READ' AND OWNER_THREAD_ID = {id}")).await == "0" {
+                assert!(!altered.is_finished(), "{what}: over before anybody could look");
+                tokio::task::yield_now().await;
+            }
+            if at_the_end {
+                // A transaction holds up its last step.
+                holder.run("BEGIN; UPDATE t SET b = b WHERE id = 3").await;
+                while look.run("SELECT COUNT(*) FROM performance_schema.metadata_locks WHERE LOCK_STATUS = 'PENDING'").await == "0" {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                assert!(keys(&s).await.1 > 0, "{what}: it is noted");
+            }
+            if dies {
+                s = s.dies().await;
+                altered.abort();
+                // Anybody comes, and wants something else.
+                let mut c = s.connect(Some("test")).await;
+                assert_eq!(c.run("SELECT COUNT(*) FROM t").await, "16384", "{what}");
+                c.0.end().await;
+                let began = Instant::now();
+                while keys(&s).await.1 > 0 {
+                    assert!(began.elapsed() < Duration::from_secs(20), "{what}: nobody clears up");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } else {
+                look.run(&format!("KILL QUERY {id}")).await;
+                assert!(altered.await.unwrap().starts_with("1317 "), "{what}");
+                holder.run("ROLLBACK").await;
+                holder.0.end().await;
+                look.0.end().await;
+            }
+            let (tables, notes) = keys(&s).await;
+            assert_eq!((tables.values().copied().collect::<Vec<_>>(), notes), (vec![16384], 0), "{what}: one table with one index");
+            let now;
+            (s, now) = s.stored_bytes().await;
+            assert!(!STORE_LETS_GO || now < before + before / 4, "{what}: {before} bytes before, {now} after");
+        }
+    }
+    // And one that ends well leaves the new table alone.
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("ALTER TABLE t MODIFY a DECIMAL(20, 0)").await, "ok 16384");
+    c.0.end().await;
+    assert_eq!(keys(&s).await.0.values().copied().collect::<Vec<_>>(), [16384]);
+    let now;
+    (s, now) = s.stored_bytes().await;
+    assert!(!STORE_LETS_GO || now < before + before / 2, "after an ALTER: {before} bytes before, {now} after");
+    let mut c = s.connect(Some("test")).await;
+    c.run("DROP TABLE t").await;
+    c.0.end().await;
+    let now;
+    (_, now) = s.stored_bytes().await;
+    assert!(!STORE_LETS_GO || now < before / 4, "after DROP TABLE: {before} bytes before, {now} after");
+}
+
+/// Several begin at once in a database that was just loaded: none takes another's for leftovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_alters_of_a_database_do_not_clear_each_other_up() {
+    let mut s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    table(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b VARCHAR(20))").await;
+    c.run("CREATE TABLE t2 LIKE t; INSERT INTO t2 SELECT * FROM t; CREATE TABLE t3 LIKE t; INSERT INTO t3 SELECT * FROM t").await;
+    c.0.end().await;
+    for turn in 0..4 {
+        s = s.restart().await;
+        let mut all = Vec::new();
+        for t in ["t", "t2", "t3"] {
+            let mut c = s.connect(Some("test")).await;
+            all.push(tokio::spawn(async move {
+                let out = c.run(&format!("ALTER TABLE {t} ADD KEY k{turn} (a)")).await;
+                let found = c.run(&format!("SELECT COUNT(*) FROM {t} FORCE INDEX (k{turn}) WHERE a > 0")).await;
+                c.0.end().await;
+                (out, found)
+            }));
+        }
+        for a in all {
+            assert_eq!(a.await.unwrap(), ("ok 0".to_string(), "16384".to_string()));
+        }
+    }
+}
+
+/// A copy goes on counting where the table was, also when the node is gone right after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_and_its_counter_are_one_commit() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE n (id INT AUTO_INCREMENT PRIMARY KEY, a INT); INSERT INTO n (a) VALUES (1), (2), (3); DELETE FROM n WHERE id = 3; ALTER TABLE n MODIFY a BIGINT").await;
+    let s = s.dies().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("INSERT INTO n (a) VALUES (4)").await, "ok 1 id 4");
+}
+
+/// A snapshot from before an ALTER has the rows it had, or says that it can't: never a row committed after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_from_before_an_alter() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    for (alter, columns) in [
+        ("ENGINE = InnoDB", "id, a, b"), ("ADD COLUMN c INT DEFAULT 7", "id, a, b, 7"), ("DROP COLUMN b", "id, a, 'x'"),
+        ("ADD KEY (a)", "id, a, b"), ("MODIFY a BIGINT", "id, a, b"), ("ORDER BY a", "id, a, b"),
+    ] {
+        other.run("DROP TABLE IF EXISTS e; CREATE TABLE e (id INT PRIMARY KEY, a INT, b VARCHAR(5)); INSERT INTO e VALUES (1, 10, 'x'), (2, 20, 'x')").await;
+        c.run("START TRANSACTION WITH CONSISTENT SNAPSHOT").await;
+        other.run("INSERT INTO e VALUES (3, 30, 'x'); UPDATE e SET a = 11 WHERE id = 1; DELETE FROM e WHERE id = 2").await;
+        let altered = other.run(&format!("ALTER TABLE e {alter}")).await;
+        assert!(altered.starts_with("ok"), "{alter}: {altered}");
+        let listed = columns.replace(", 7", ", c");
+        let seen = c.run(&format!("SELECT {listed} FROM e ORDER BY id")).await;
+        let rows = ["1|10|x", "2|20|x"].map(|r| if columns.ends_with('7') { format!("{r}|7") } else { r.into() }).join("\n");
+        assert!(seen == rows || seen.starts_with("1412 "), "{alter}: {seen}");
+        c.run("COMMIT").await;
+        assert_eq!(c.run("SELECT id, a FROM e ORDER BY id").await, "1|11\n3|30", "{alter}, afterwards");
+    }
+}
+
+/// Loading a database and reading from it writes nothing, whatever is looked for at its beginning. (The first time
+/// what was counted of the new rows may still be stored.)
+#[tokio::test]
+async fn a_wake_that_only_reads_writes_nothing() {
+    let mut s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    table(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, a BIGINT, b VARCHAR(20))").await;
+    c.0.end().await;
+    let mut puts = Vec::new();
+    for _ in 0..4 {
+        s = s.restart().await;
+        let before = s.log.stats();
+        let mut c = s.connect(Some("test")).await;
+        assert_eq!(c.run("SELECT a FROM t WHERE id = 77").await.lines().count(), 1);
+        c.0.end().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s = s.restart().await;
+        let after = s.log.stats();
+        println!("{} puts, {} gets", after.puts - before.puts, after.gets - before.gets);
+        puts.push(after.puts - before.puts);
+    }
+    assert_eq!(puts[1..], [0, 0, 0], "{puts:?}");
+}

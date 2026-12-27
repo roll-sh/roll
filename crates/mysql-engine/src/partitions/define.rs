@@ -514,22 +514,11 @@ impl Session {
             }
         }
         change.drop_partition(old, id)?;
-        change.drop_rows(&other)?;
-        let counters = [(old.id, old), (other.id, &other)].map(|(id, t)| (id, t.auto_increment().is_some()));
-        let their_id = theirs.id;
+        change.drop_rows(&other).await?;
+        self.count_on(&[old, &other], &[&new, &theirs]).await?;
         change.put_table(new, Some(old)).await?;
         change.put_table(theirs, Some(&other)).await?;
         change.commit().await?;
-        // Neither gives a number that one of its rows has now.
-        if counters.iter().any(|(_, auto)| *auto) {
-            let mut next = 1;
-            for (id, _) in counters {
-                next = next.max(self.engine.db.counter(id as u64).await.map_err(from_store)?.next());
-            }
-            for id in [old.id, their_id] {
-                self.engine.db.counter(id as u64).await.map_err(from_store)?.set(next);
-            }
-        }
         Ok(())
     }
 

@@ -20,7 +20,8 @@ use std::collections::VecDeque;
 use crate::ast::*;
 use crate::keywords::Kw;
 use crate::lexer::{Lexer, Tok, Token};
-use crate::{Mode, ParseError, Parsed};
+use crate::{Mode, ParseError, Parsed, Room};
+use bytes::Bytes;
 
 pub use expr::{binary, call};
 
@@ -29,12 +30,16 @@ type Res<T> = Result<T, ParseError>;
 /// Bytes that a statement's tree grows by, about, between two questions whether there is room for more.
 const STEP: usize = 32 << 10;
 
-/// The memory a token becomes a part of, about (tests/memory.rs).
+/// A string from so many bytes on is a part of the text, if it can be: what is kept of a shorter one keeps
+/// no long text.
+const PIECE: usize = 4 << 10;
+
+/// The memory a token becomes a part of, about (tests/memory.rs), but for the bytes of a literal.
 fn weight(t: Token) -> usize {
     match t.kind {
         Tok::LParen | Tok::RParen | Tok::Comma | Tok::Dot | Tok::Semicolon | Tok::End | Tok::Bad => 8,
         Tok::Int | Tok::Param | Tok::Kw(Kw::NULL) => 150,
-        Tok::Decimal | Tok::Float | Tok::String | Tok::NString | Tok::Hex | Tok::Bit => 150 + t.end - t.start,
+        Tok::Decimal | Tok::Float | Tok::String | Tok::NString | Tok::Hex | Tok::Bit => 150,
         Tok::Word | Tok::Quoted | Tok::Func | Tok::UserVar | Tok::SystemVar => 320 + t.end - t.start,
         Tok::Kw(Kw::SELECT) => 1800,
         Tok::Kw(_) | Tok::Hint => 200,
@@ -44,6 +49,8 @@ fn weight(t: Token) -> usize {
 
 pub struct Parser<'a> {
     sql: &'a [u8],
+    /// The same, where literals may be parts of it.
+    shared: Option<&'a Bytes>,
     mode: Mode,
     lexer: Lexer<'a>,
     /// The token to be parsed.
@@ -67,38 +74,19 @@ pub struct Parser<'a> {
     first_piece: usize,
     /// What the tokens since `room` was asked take, and whether it had none.
     weight: usize,
-    room: Room<'a>,
+    /// And the bytes of literals among them.
+    literals: usize,
+    room: Option<Room<'a>>,
     refused: bool,
 }
 
-/// Asked whether so many bytes more may be made of the text.
-pub type Room<'a> = Option<&'a mut (dyn FnMut(usize) -> bool + 'a)>;
-
-pub fn parse<'a>(sql: &'a [u8], mode: &Mode, room: Room<'a>) -> Res<Parsed> {
+pub fn parse<'a>(sql: &'a [u8], shared: Option<&'a Bytes>, mode: &Mode, room: Option<Room<'a>>) -> Res<Parsed> {
     // As the server does with every text it gets.
     let blanks = sql.iter().rev().take_while(|b| **b == b';' || b.is_ascii_whitespace()).count();
     let sql = &sql[..sql.len() - blanks];
-    let mut lexer = Lexer::new(sql, *mode);
-    let tok = lexer.next();
-    let mut p = Parser {
-        sql,
-        mode: *mode,
-        lexer,
-        tok,
-        ahead: VecDeque::new(),
-        last_end: 0,
-        params: 0,
-        depth: 0,
-        statement_depth: 0,
-        high: 0,
-        program: None,
-        into: None,
-        first_piece: 0,
-        weight: 0,
-        room,
-        refused: false,
-    };
+    let mut p = Parser::new(sql, shared, mode, room);
     if p.at(Tok::End) {
+        p.found_room()?;
         if sql.is_empty() {
             return Err(ParseError::new(1065, "42000", "Query was empty"));
         }
@@ -122,25 +110,91 @@ pub fn parse<'a>(sql: &'a [u8], mode: &Mode, room: Room<'a>) -> Res<Parsed> {
     Ok(Parsed { statement, params: p.params, height: p.high, next })
 }
 
+/// See [`crate::rows`].
+pub fn rows<'a>(sql: &'a Bytes, mode: &Mode, most: usize, room: Room<'a>) -> Res<(Vec<Vec<Expr>>, usize)> {
+    let mut p = Parser::new(sql, Some(sql), mode, Some(room));
+    let mut out = Vec::new();
+    loop {
+        let row = p.value_row();
+        p.found_room()?;
+        out.push(row?);
+        if !p.eat(Tok::Comma) {
+            p.found_room()?;
+            return if p.at(Tok::End) { Ok((out, sql.len())) } else { Err(p.error()) };
+        }
+        if p.tok.start >= most {
+            return Ok((out, p.tok.start));
+        }
+    }
+}
+
 impl<'a> Parser<'a> {
+    fn new(sql: &'a [u8], shared: Option<&'a Bytes>, mode: &Mode, room: Option<Room<'a>>) -> Parser<'a> {
+        let mut lexer = Lexer::new(sql, *mode);
+        let tok = lexer.next();
+        let mut p = Parser {
+            sql,
+            shared,
+            mode: *mode,
+            lexer,
+            tok,
+            ahead: VecDeque::new(),
+            last_end: 0,
+            params: 0,
+            depth: 0,
+            statement_depth: 0,
+            high: 0,
+            program: None,
+            into: None,
+            first_piece: 0,
+            weight: 0,
+            literals: 0,
+            room,
+            refused: false,
+        };
+        p.weigh();
+        p
+    }
+
     // Tokens.
 
     fn advance(&mut self) -> Token {
         let next = self.ahead.pop_front().unwrap_or_else(|| self.lexer.next());
         let was = std::mem::replace(&mut self.tok, next);
         self.last_end = was.end;
-        self.weight += weight(was);
-        if self.weight >= STEP {
+        self.weigh();
+        was
+    }
+
+    /// The token that is to be parsed is counted before anything is made of it: it may be all of the text.
+    fn weigh(&mut self) {
+        self.weight += weight(self.tok);
+        let literal = matches!(self.tok.kind, Tok::Decimal | Tok::Float | Tok::String | Tok::NString | Tok::Hex | Tok::Bit);
+        if literal && self.piece(self.tok).is_none() {
+            self.literals += self.tok.end - self.tok.start;
+        }
+        if self.weight + self.literals >= STEP {
             self.step();
         }
-        was
+    }
+
+    /// A string as a part of the text: a long one with nothing in it that means something else.
+    fn piece(&self, token: Token) -> Option<Bytes> {
+        if token.kind != Tok::String || token.end - token.start < PIECE + 2 {
+            return None;
+        }
+        let shared = self.shared?;
+        let text = self.text(token);
+        let (quote, inside) = (text[0], &text[1..text.len() - 1]);
+        let plain = !inside.iter().any(|b| *b == quote || *b == b'\\' && !self.mode.no_backslash_escapes);
+        plain.then(|| shared.slice_ref(inside))
     }
 
     /// Without room for more the text ends here, and with it whatever is being parsed.
     #[cold]
     fn step(&mut self) {
-        let more = std::mem::take(&mut self.weight);
-        if self.refused || self.room.as_mut().is_some_and(|room| !room(more)) {
+        let (more, literals) = (std::mem::take(&mut self.weight), std::mem::take(&mut self.literals));
+        if self.refused || self.room.as_mut().is_some_and(|room| !room(more, literals)) {
             self.refused = true;
             self.lexer = Lexer::new(&[], self.mode);
             self.ahead.clear();

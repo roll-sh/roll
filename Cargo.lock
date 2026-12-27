@@ -6263,6 +6263,7 @@ dependencies = [
  "tenant-log",
  "tokio",
  "tokio-rustls 0.26.6",
+ "tokio-util",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -6279,6 +6280,7 @@ dependencies = [
  "bytes",
  "futures",
  "kv-store",
+ "memchr",
  "mysql-parser",
  "mysql-proto",
  "mysql-server",
@@ -6299,6 +6301,7 @@ dependencies = [
 name = "mysql-parser"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "serde_json",
  "stacker",
  "thiserror 2.0.21",
@@ -11431,6 +11434,7 @@ dependencies = [
  "tenant-control",
  "tenant-log",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tower",
  "tracing",
 ]
@@ -11618,6 +11622,28 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "storage-check"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "clap",
+ "futures",
+ "http 1.5.0",
+ "kv-store",
+ "object_store",
+ "parking_lot",
+ "pg-storage",
+ "rand 0.8.8",
+ "sqlite-store",
+ "tempfile",
+ "tenant-log",
+ "tokio",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "stream-broker"

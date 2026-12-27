@@ -8,7 +8,8 @@ use crate::engine::Engine;
 use crate::exec;
 use crate::error::{from_parser, from_parser_in, from_store};
 use crate::bind::Grown;
-use crate::kept::{ENTRY, Kept, UserVars, parse};
+use crate::kept::{ENTRY, Kept, LONG, UserVars, parse_shared};
+use crate::listed::Among;
 use crate::names::{Held, Mode, Name};
 use crate::processes::{Busy, Process, Running};
 use crate::status::Counts;
@@ -16,6 +17,7 @@ use crate::table_locks::TableLocks;
 use crate::temporary::Temporary;
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
+use bytes::Bytes;
 use mysql_parser::ast;
 use kv_store::{InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
 use mysql_types::error::{Level, Warning};
@@ -43,6 +45,8 @@ pub struct Session {
     pub(crate) user_vars: UserVars,
     /// Of the file that is being loaded.
     pub(crate) rows_before: u64,
+    /// While the rows of one INSERT go in some at a time.
+    pub(crate) among: Option<Among>,
     pub(crate) transaction: Transaction,
     /// The store ended the last one, which nobody used for long: the next statement is told.
     lost: bool,
@@ -63,10 +67,13 @@ pub struct Session {
     pub(crate) explaining: bool,
     /// The last statement's, for SHOW WARNINGS.
     pub(crate) warnings: Warnings,
+    /// `@@warning_count` and `@@error_count`: of the statement before this one, and of this one when it is over.
+    pub(crate) counts_before: (u64, u64),
+    pub(crate) counts_now: (u64, u64),
     /// The running statement's names, as its rights were asked about.
     pub(crate) named: crate::access::named::Named,
     /// The running statement's text, and where it stood in the client's.
-    pub(crate) text: (Vec<u8>, u32),
+    pub(crate) text: (Bytes, u32),
     /// What the names in it have made of it.
     pub(crate) grown: Grown,
     tally: Arc<Tally>,
@@ -80,7 +87,8 @@ pub(crate) struct Transaction {
     /// BEGIN was said: it lasts until COMMIT whatever `autocommit` says.
     pub begun: bool,
     pub read_only: bool,
-    pub savepoints: Vec<(String, Savepoint)>,
+    /// By name; and whether nothing had been read, locked or written before it.
+    pub savepoints: Vec<(String, Savepoint, bool)>,
     /// Definitions it uses: they stay as they are until it ends.
     pub names: Vec<Held>,
     /// It changed rows, or locked them: not to be forgotten without a word.
@@ -141,8 +149,8 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), named: Default::default(), text: Default::default(), tally: Arc::default(),
+            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(),
         }
     }
 
@@ -165,6 +173,7 @@ impl Session {
             vars: self.vars.clone(),
             user_vars: UserVars::default(),
             rows_before: 0,
+            among: None,
             // Begun: none of its statements ends the transaction.
             transaction: Transaction { tx: t.tx.clone(), begun: true, read_only: t.read_only, ..Transaction::default() },
             // LOCK TABLES has what their statements use too, and no name is refused them.
@@ -185,12 +194,15 @@ impl Session {
             found_rows: self.found_rows,
             row_count: 0,
             warnings: Warnings::default(),
+            // For a trigger's first statement.
+            counts_before: (0, 0),
+            counts_now: self.counts_before,
         }
     }
 
     pub(crate) async fn wake(engine: Arc<Engine>, asleep: Asleep) -> Result<Session> {
         let mut s = Session::fresh(engine, asleep.login, Killer::default());
-        s.log_in().await?;
+        s.come_back().await?;
         s.take_roles(asleep.roles);
         s.me.database(asleep.database.as_deref());
         s.counts = asleep.counts;
@@ -216,12 +228,18 @@ impl Session {
     /// stays done). Dropping the future cancels the statement and rolls it back.
     pub async fn execute(&mut self, sql: &[u8], sink: &mut dyn Sink) -> Result<()> {
         let _busy = self.begin_command("Query", sql)?;
-        let sql = self.statement_text(sql);
+        // The one copy of it: what is long in the statements are parts of this.
+        let mut copy = Kept::new(self.engine.room.clone());
+        copy.set(if sql.len() > LONG { sql.len() } else { 0 }).inspect_err(|e| self.note(e))?;
+        let sql = Bytes::from(self.statement_text(sql).into_owned());
         let mut at = 0;
         let mut tree = Kept::new(self.engine.room.clone());
         loop {
-            let parsed = parse(&sql[at..], &self.parser(), &mut tree);
-            let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| self.note(e))?;
+            let parsed = parse_shared(&sql.slice(at..), &self.parser(), &mut tree);
+            let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| {
+                self.warnings = self.fresh_warnings();
+                self.note(e)
+            })?;
             let height = parsed.height;
             if parsed.params > 0 {
                 return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
@@ -231,9 +249,9 @@ impl Session {
                 let near: String = String::from_utf8_lossy(rest).chars().take(80).collect();
                 return Err(Error::new(1064, format!("You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{near}' at line 1")));
             }
-            let text = parsed.statement.span.of(&sql[at..]);
+            let text = sql.slice_ref(parsed.statement.span.of(&sql[at..]));
             if at > 0 || parsed.next.is_some() {
-                self.me.statement(text);
+                self.me.statement(&text);
             }
             let next = parsed.next;
             let run = async { let parsed = parsed; self.run(&parsed.statement, text, &[], next.is_some(), sink).await };
@@ -294,7 +312,7 @@ impl Session {
         // (Once more in the process list.)
         let n = size_of::<Session>() + 2 * login + self.vars.size() + text(&self.database)
             + self.warnings.kept.iter().map(|w| w.message.len() + ENTRY).sum::<usize>()
-            + t.savepoints.iter().map(|(n, _)| n.len() + ENTRY).sum::<usize>()
+            + t.savepoints.iter().map(|(n, ..)| n.len() + ENTRY).sum::<usize>()
             + (t.names.len() + self.locked.len()) * 2 * ENTRY + self.temporary.size();
         self.rest.is(n);
     }
@@ -320,9 +338,11 @@ impl Session {
             return Err(Error::new(1210, format!("Incorrect arguments to {by}")));
         }
         let text = s.text.clone();
-        let text = text.as_bytes();
+        let mut copy = Kept::new(self.engine.room.clone());
+        copy.set(if text.len() > LONG { text.len() } else { 0 })?;
+        let text = Bytes::copy_from_slice(text.as_bytes());
         let mut tree = Kept::new(self.engine.room.clone());
-        let parsed = parse(text, &self.parser(), &mut tree).map_err(from_parser)?;
+        let parsed = parse_shared(&text, &self.parser(), &mut tree).map_err(from_parser)?;
         let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
         owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await
@@ -548,6 +568,12 @@ impl Session {
     /// An error is a row of SHOW WARNINGS too.
     pub(crate) fn note(&mut self, e: &Error) {
         self.warnings.add(Warning { level: Level::Error, code: e.code, message: e.message.clone(), signal: e.signal.clone() });
+        self.counts_now = self.counts();
+    }
+
+    /// How many warnings there are, and how many of them are errors.
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (self.warnings.count, self.warnings.kept.iter().filter(|w| w.level == Level::Error).count() as u64)
     }
 
     // -- whose session it is
@@ -563,13 +589,26 @@ impl Session {
         Box::pin(self.admit()).await.inspect_err(|_| self.killer.kill_connection())
     }
 
+    /// The same for one that was asleep, which its client doesn't know. It isn't a login: a password that
+    /// expired meanwhile is asked for by the next one.
+    async fn come_back(&mut self) -> Result<()> {
+        let out = Box::pin(self.look_up()).await.and_then(|_| self.is_open());
+        out.inspect_err(|_| self.killer.kill_connection())
+    }
+
+    /// 3118 for an account that is locked.
+    fn is_open(&self) -> Result<()> {
+        if matches!(self.login.access, Access::Account { .. }) && self.rights.account().locked {
+            return Err(Error::new(3118, format!("Access denied for user '{}'@'{}'. Account is locked.", self.login.user, self.login.host)));
+        }
+        Ok(())
+    }
+
     async fn admit(&mut self) -> Result<()> {
         self.look_up().await?;
+        self.is_open()?;
         let a = self.rights.account();
         if matches!(self.login.access, Access::Account { .. }) {
-            if a.locked {
-                return Err(Error::new(3118, format!("Access denied for user '{}'@'{}'. Account is locked.", self.login.user, self.login.host)));
-            }
             let since = now_micros() / 1000 - a.password_ms;
             if a.expired || a.lifetime_days.is_some_and(|d| d > 0 && since > d as i64 * 86_400_000) {
                 return Err(Error::new(1862, "Your password has expired. To log in you must change it using a client that supports expired passwords."));
@@ -664,6 +703,24 @@ impl Session {
         Ok(())
     }
 
+    /// Nothing of the transaction was in the store yet when the savepoint was set, so going back there ends it:
+    /// its snapshot, its locks and its changes. The next read begins anew.
+    pub(crate) async fn begin_again(&mut self) -> Result<()> {
+        let Some(old) = self.transaction.tx.take() else { return Ok(()) };
+        self.transaction.next.0 = Some(old.isolation());
+        self.transaction.in_use = None;
+        self.transaction.holds = false;
+        let ended = match Arc::into_inner(old) {
+            Some(tx) => tx.rollback().await.map_err(from_store),
+            None => Ok(()),
+        };
+        self.engine.watched.ended(self.login.connection_id);
+        self.open_transaction()?;
+        let at = self.transaction.tx.as_ref().expect("just opened").savepoint();
+        self.transaction.savepoints.iter_mut().for_each(|s| s.1 = at);
+        ended
+    }
+
     /// COMMIT, or the end of a statement by itself.
     pub(crate) async fn commit(&mut self) -> Result<()> {
         if self.programs.nested.is_some() {
@@ -710,7 +767,7 @@ impl Session {
 }
 
 /// An isolation level by the name `transaction_isolation` has for it.
-fn level(name: &str) -> Isolation {
+pub(crate) fn level(name: &str) -> Isolation {
     [Isolation::ReadUncommitted, Isolation::ReadCommitted, Isolation::Serializable].into_iter().find(|i| level_name(*i) == name).unwrap_or(Isolation::RepeatableRead)
 }
 

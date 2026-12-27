@@ -1,7 +1,8 @@
 //! What a text becomes in memory, and what the parser says it does: a server counts it while it parses (a
 //! counting allocator, so one test alone in its file).
 
-use mysql_parser::{Mode, parse, parse_within};
+use mysql_parser::ast::{InsertSource, StatementKind};
+use mysql_parser::{Mode, parse, parse_shared, parse_within, rows};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -26,9 +27,9 @@ static COUNTING: Counting = Counting;
 #[test]
 fn a_tree_takes_about_what_is_counted() {
     for (start, part) in [
-        ("INSERT INTO t VALUES (0)", ",(1)"),
-        ("INSERT INTO t VALUES (0", ",1"),
-        ("INSERT INTO t VALUES (0)", ", (1, 'it''s', 2.5, NULL, -7)"),
+        ("INSERT INTO t VALUES (a)", ",(1)"),
+        ("INSERT INTO t VALUES (a", ",1"),
+        ("INSERT INTO t VALUES (a)", ", (1, 'it''s', 2.5, NULL, -7)"),
         ("SELECT 1", ",1"),
         ("SELECT 1", ",a"),
         ("SELECT 1", ",a.b"),
@@ -49,8 +50,8 @@ fn a_tree_takes_about_what_is_counted() {
         let mut counted = 0;
         let before = LIVE.load(Relaxed);
         PEAK.store(before, Relaxed);
-        let parsed = parse_within(sql.as_bytes(), &Mode::default(), &mut |n| {
-            counted += n;
+        let parsed = parse_within(sql.as_bytes(), &Mode::default(), &mut |n, l| {
+            counted += n + l;
             true
         });
         let (peak, kept) = (PEAK.load(Relaxed) - before, LIVE.load(Relaxed) - before);
@@ -60,15 +61,45 @@ fn a_tree_takes_about_what_is_counted() {
         assert!(kept < 2 * counted && peak < 3 * counted && counted < 5 * peak / 2, "{part}: counted {counted}, {peak} at most");
     }
 
+    // Rows of literals alone take nothing until they are read, and then what the few that are read do.
+    let long = format!("INSERT INTO t VALUES (0){}", ",(1,0,-1,NULL)".repeat(100_000));
+    let mut counted = 0;
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let parsed = parse_within(long.as_bytes(), &Mode::default(), &mut |n, l| { counted += n + l; true }).unwrap();
+    let StatementKind::Insert(i) = &parsed.statement.kind else { panic!() };
+    let InsertSource::Listed { span, rows: 100_001 } = i.source else { panic!("{:?}", parsed.statement.span) };
+    assert!(PEAK.load(Relaxed) - before < 4096 && counted == 0);
+    let (some, next) = rows(&span.of(long.as_bytes()).to_vec().into(), &Mode::default(), 32 << 10, &mut |n, l| { counted += n + l; true }).unwrap();
+    assert!((2000..3000).contains(&some.len()) && next < 33 << 10 && counted < 3 << 20, "{} rows to {next}, {counted}", some.len());
+    // Nor is a literal copied that there is no room for.
+    let blob = format!("SELECT '{}'", "x".repeat(8 << 20));
+    PEAK.store(LIVE.load(Relaxed), Relaxed);
+    let before = LIVE.load(Relaxed);
+    assert_eq!(parse_within(blob.as_bytes(), &Mode::default(), &mut |_, _| false).unwrap_err().code, 1041);
+    assert!(PEAK.load(Relaxed) - before < 4096);
+
+    // With room it is a part of the text, unless something in it means something else.
+    for (inside, copied) in [("x", false), ("''", true), ("\\n", true)] {
+        let sql = bytes::Bytes::from(format!("INSERT INTO t VALUES ('{}')", inside.repeat(1 << 20)));
+        let mut counted = 0;
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let parsed = parse_shared(&sql, &Mode::default(), &mut |n, l| { counted += n + l; true }).unwrap();
+        let most = PEAK.load(Relaxed) - before;
+        assert!(if copied { most >= 1 << 20 && counted >= 1 << 20 } else { most < 64 << 10 && counted < 64 << 10 }, "{inside}: {most}, counted {counted}");
+        drop(parsed);
+    }
+
     // Without room the text ends there, whatever stands in it.
     let long = format!("SELECT 1{}; SELECT 2", ",1".repeat(50_000));
     let mut left = 4;
-    let e = parse_within(long.as_bytes(), &Mode::default(), &mut |_| { left -= 1; left > 0 }).unwrap_err();
+    let e = parse_within(long.as_bytes(), &Mode::default(), &mut |_, _| { left -= 1; left > 0 }).unwrap_err();
     assert_eq!((e.code, left), (1041, 0));
     // Nor does what follows a statement get lost when room ends between them.
     for n in 150..250 {
         let two = format!("SELECT 1{}; SELECT 2", ",1".repeat(n));
-        match parse_within(two.as_bytes(), &Mode::default(), &mut |_| false) {
+        match parse_within(two.as_bytes(), &Mode::default(), &mut |_, _| false) {
             Ok(p) => assert!(p.next.is_some()),
             Err(e) => assert_eq!(e.code, 1041),
         }

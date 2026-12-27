@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Rows whose text is longer are an [`InsertSource::Listed`], if they can be.
+const LISTED: usize = 64 << 10;
+
 impl Parser<'_> {
     pub fn insert(&mut self) -> Res<StatementKind> {
         let replace = self.advance().kind == Tok::Kw(Kw::REPLACE);
@@ -38,7 +41,10 @@ impl Parser<'_> {
             }
             let row_constructor = self.at_kw(Kw::VALUES) && self.peek(1) == Tok::Kw(Kw::ROW);
             if !row_constructor && self.eat_any(&[Kw::VALUES, Kw::VALUE]).is_some() {
-                source = InsertSource::Values(self.list(Self::value_row)?);
+                source = match self.listed() {
+                    Some(listed) => listed,
+                    None => InsertSource::Values(self.list(Self::value_row)?),
+                };
             } else {
                 if !self.at_query() && !self.at(Tok::LParen) {
                     return Err(self.error());
@@ -48,7 +54,7 @@ impl Parser<'_> {
         }
 
         let mut row_alias = None;
-        if !replace && matches!(source, InsertSource::Values(_)) && self.eat_kw(Kw::AS) {
+        if !replace && !matches!(source, InsertSource::Query(_)) && self.eat_kw(Kw::AS) {
             let name = self.ident()?;
             let columns = if self.at(Tok::LParen) { self.idents()? } else { Vec::new() };
             row_alias = Some(RowAlias { name, columns });
@@ -70,6 +76,74 @@ impl Parser<'_> {
             row_alias,
             on_duplicate,
         })))
+    }
+
+    /// The rows after VALUES, if they are long and have only literals: passed, with nothing made of them.
+    fn listed(&mut self) -> Option<InsertSource> {
+        let start = self.tok.start;
+        if self.program.is_some() || self.sql.len() - start <= LISTED || !self.ahead.is_empty() || self.lexer.in_version() {
+            return None;
+        }
+        let mut lexer = Lexer::from(self.sql, self.mode, start);
+        let (mut tok, mut rows) = (lexer.next(), 0);
+        let end = loop {
+            if tok.kind != Tok::LParen {
+                return None;
+            }
+            loop {
+                tok = lexer.next();
+                self.literals(&mut lexer, &mut tok)?;
+                match tok.kind {
+                    Tok::Comma => {}
+                    Tok::RParen => break,
+                    _ => return None,
+                }
+            }
+            rows += 1;
+            let end = tok.end;
+            tok = lexer.next();
+            if tok.kind != Tok::Comma {
+                break end;
+            }
+            tok = lexer.next();
+        };
+        // One row is read whole however it is read.
+        if rows < 2 || end - start <= LISTED || lexer.in_version() {
+            return None;
+        }
+        self.last_end = end;
+        (self.lexer, self.tok) = (lexer, tok);
+        self.weigh();
+        Some(InsertSource::Listed { span: Span::new(start, end), rows })
+    }
+
+    /// Passes one value that is a literal: what `mysqldump` and its like write. `None` for all else, and for
+    /// what is an error or a warning that says where it stands.
+    fn literals(&self, lexer: &mut Lexer, tok: &mut Token) -> Option<()> {
+        let signed = matches!(tok.kind, Tok::Minus | Tok::Plus);
+        if signed {
+            *tok = lexer.next();
+        }
+        match tok.kind {
+            Tok::Int | Tok::Decimal | Tok::Hex | Tok::Bit => {}
+            Tok::Float => std::str::from_utf8(self.text(*tok)).ok()?.parse::<f64>().ok().filter(|n| n.is_finite()).map(drop)?,
+            _ if signed => return None,
+            Tok::Kw(Kw::NULL | Kw::TRUE | Kw::FALSE | Kw::DEFAULT) => {}
+            Tok::Introducer(name) if name != "utf8mb3" => {
+                *tok = lexer.next();
+                if !matches!(tok.kind, Tok::String | Tok::Hex | Tok::Bit) {
+                    return None;
+                }
+            }
+            Tok::String => {}
+            _ => return None,
+        }
+        let string = tok.kind == Tok::String;
+        *tok = lexer.next();
+        while string && tok.kind == Tok::String {
+            *tok = lexer.next();
+        }
+        Some(())
     }
 
     /// `column = value`, whose value may be DEFAULT.

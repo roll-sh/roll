@@ -19,7 +19,7 @@ use crate::online::{self, Maker};
 use crate::engine::Engine;
 use crate::rows::Rows;
 use crate::session::{Session, now_micros, unknown_database};
-use kv_store::{LockMode, ScanOptions};
+use kv_store::{Isolation, LockMode, ScanOptions};
 use mysql_parser::ast::{self, DatabaseOption, StatementKind as S};
 use crate::exec::Cx;
 use mysql_types::{Collation, Env, Error, Kind, Result, Value, cast};
@@ -383,7 +383,10 @@ impl Session {
         let auto = t.columns.iter().position(|c| c.auto_increment);
         let counter = self.engine.db.counter(t.id as u64).await.map_err(from_store)?;
         let hidden = self.engine.db.counter(t.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
+        let level = crate::session::level(&self.vars.text("transaction_isolation")?.unwrap_or_default());
         let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine);
+        // As INSERT … SELECT does.
+        cx.lock_reads = matches!(level, Isolation::RepeatableRead | Isolation::Serializable);
         let w = Writer::new(&to, &cx);
         let mut run = crate::exec::Run::new(plan);
         let mut count = 0;
@@ -499,7 +502,7 @@ impl Session {
             }
         }
         let mut c = self.engine.catalog.change()?;
-        c.drop_rows(&old)?;
+        c.drop_rows(&old).await?;
         let id = c.new_table_id().await?;
         c.put_table(Table { id, version: old.version + 1, stats: None, ..old.clone() }, Some(&old)).await?;
         c.commit().await?;
@@ -590,6 +593,9 @@ impl Session {
         }
         let mut names: Vec<Name> = std::iter::once(name.clone()).chain(to.clone()).collect();
         for action in &a.actions {
+            if let ast::AlterAction::AddColumn { column, .. } | ast::AlterAction::ChangeColumn { column, .. } = action {
+                crate::bind::rules::check_default(column)?;
+            }
             if let ast::AlterAction::ExchangePartition { table, .. } = action {
                 names.push(self.full_name(table)?);
             }
@@ -701,7 +707,7 @@ impl Session {
         // (Somebody may have made another child meanwhile.)
         let children = self.check_children(name, &x.table).await?;
         if x.copy {
-            change.drop_rows(old)?;
+            change.drop_rows(old).await?;
         } else {
             for i in old.indexes.iter().filter(|i| !x.table.indexes.iter().any(|n| n.id == i.id)) {
                 change.drop_index(old.id, i.id)?;
@@ -720,18 +726,41 @@ impl Session {
         if anew {
             change.made_anew(name.clone());
         }
+        self.go_on_counting(old, x).await?;
         change.put_table(x.table.clone(), Some(old)).await?;
-        change.commit().await?;
-        self.go_on_counting(old, x).await
+        // Nothing may fail behind this: what was made is the table then, and whoever clears up after an
+        // error would drop it.
+        change.commit().await
     }
 
-    /// The AUTO_INCREMENT counter goes on where it was, or where it was told to: never under what is used.
+    /// The AUTO_INCREMENT counter goes on where it was, or where it was told to: never under what is used. So does
+    /// the one that numbers the rows of a table without a key, which keep their numbers in a copy.
+    /// Before the commit, which stores them.
     pub(crate) async fn go_on_counting(&self, old: &Table, x: &Altered) -> Result<()> {
-        let before = if old.auto_increment().is_some() { Some(self.engine.db.counter(old.id as u64).await.map_err(from_store)?.next()) } else { None };
-        let next = x.auto_increment.into_iter().chain(before.filter(|_| x.copy)).max();
-        if let Some(n) = next.filter(|n| *n > 1) {
+        if x.copy {
+            self.count_on(&[old], &[&x.table]).await?;
+        }
+        if let Some(n) = x.auto_increment.filter(|n| *n > 1) {
             let counter = self.engine.db.counter(x.table.id as u64).await.map_err(from_store)?;
             counter.set(n.max(counter.next()));
+        }
+        Ok(())
+    }
+
+    /// Rows of the tables `from` are now in those of `to`: none of these gives a number, of AUTO_INCREMENT or of a
+    /// row without a key, that one of them may have. To be called before the commit that puts the rows there.
+    pub(crate) async fn count_on(&self, from: &[&Table], to: &[&Table]) -> Result<()> {
+        type Counts = fn(&Table) -> bool;
+        let both: [(u64, Counts); 2] = [(0, |t| t.auto_increment().is_some()), (crate::statement::HIDDEN, |t| t.clustered().kind == IndexKind::Hidden)];
+        for (which, counts) in both {
+            let mut next = 1;
+            for t in from.iter().filter(|t| counts(t)) {
+                next = next.max(self.engine.db.counter(t.id as u64 | which).await.map_err(from_store)?.next());
+            }
+            for t in to.iter().filter(|t| next > 1 && counts(t)) {
+                let counter = self.engine.db.counter(t.id as u64 | which).await.map_err(from_store)?;
+                counter.set(next.max(counter.next()));
+            }
         }
         Ok(())
     }
