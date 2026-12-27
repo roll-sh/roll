@@ -100,7 +100,7 @@ type Props = { repo: Repo; info: CodeInfo | null; /** Makes tokens for its owner
 export function Clone(props: Props) {
   return (
     <Popover>
-      <PopoverTrigger className="rp-button" data-main="">
+      <PopoverTrigger className="rp-button">
         Clone
       </PopoverTrigger>
       <PopoverPopup align="end" sideOffset={10} className="rr-clone">

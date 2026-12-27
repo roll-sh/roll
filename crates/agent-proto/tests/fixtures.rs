@@ -976,7 +976,7 @@ fn covered_reply(r: &Reply) {
 }
 
 fn usage() -> MachineUsage {
-    MachineUsage { cpu: 43, memory: Some(Gauge { used: 2 << 30, total: 8 << 30 }), disk: Some(Gauge { used: 12 << 30, total: 40 << 30 }), cleared: Some(DiskFreed { at: 1_760_000_000_000, bytes: 5 << 30 }), ports: vec![ListeningPort { port: 3000, name: "next-server".into() }, ListeningPort { port: 5173, name: String::new() }] }
+    MachineUsage { cpu: 43, memory: Some(Gauge { used: 2 << 30, total: 8 << 30 }), disk: Some(Gauge { used: 12 << 30, total: 40 << 30 }), cleared: Some(DiskFreed { at: 1_760_000_000_000, bytes: 5 << 30 }), ports: vec![ListeningPort { port: 3000, name: "next-server".into() }, ListeningPort { port: 5173, name: String::new() }], runs: 1 }
 }
 
 fn deltas() -> Vec<Delta> {

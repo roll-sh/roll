@@ -1,0 +1,195 @@
+>>> d71d4089 s1 CREATE TABLE t (id INT PRIMARY KEY, e ENUM('open','new','Done','archived'), s SET('open','new','Done
+  ok 0
+>>> 0b8427bc s1 INSERT INTO t VALUES (1, 'new', 'new'), (2, 'open', 'open'), (3, 'Done', 'Done'), (4, 'archived', 'o
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 2c0ece13 s1 SELECT id, e FROM t ORDER BY e, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# e string(32) charset 255 enum from test.t
+  = id | e
+  5 | \N
+  2 | open
+  7 | open
+  1 | new
+  6 | new
+  3 | Done
+  4 | archived
+  rows 7
+>>> 71e7a80a s1 SELECT id FROM t ORDER BY CASE WHEN id < 9 THEN e END, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  4
+  3
+  1
+  6
+  2
+  7
+  rows 7
+>>> ba25416f s1 SELECT id FROM t ORDER BY CASE WHEN id < 9 THEN e END DESC, id LIMIT 3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  7
+  1
+  rows 3
+>>> 83cad84d s1 SELECT id FROM t ORDER BY COALESCE(e, NULL), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  4
+  3
+  1
+  6
+  2
+  7
+  rows 7
+>>> 87a8bf46 s1 SELECT id FROM t ORDER BY COALESCE(e, 'none'), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  3
+  1
+  6
+  5
+  2
+  7
+  rows 7
+>>> 8bb3fcab s1 SELECT id FROM t ORDER BY IF(id < 9, e, NULL), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  4
+  3
+  1
+  6
+  2
+  7
+  rows 7
+>>> a4bde6bf s1 SELECT id FROM t ORDER BY NULLIF(e, 'x'), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  4
+  3
+  1
+  6
+  2
+  7
+  rows 7
+>>> ce80fc0e s1 SELECT id, LAG(e) OVER (ORDER BY id) r FROM t ORDER BY r, id
+# id long(11) charset 63 not_null no_default_value from test.t
+# r var_string(32) charset 255
+  = id | r
+  1 | \N
+  6 | \N
+  5 | archived
+  4 | Done
+  2 | new
+  7 | new
+  3 | open
+  rows 7
+>>> d6491599 s1 SELECT id, ROW_NUMBER() OVER (ORDER BY NULLIF(e, 'x'), id) n FROM t ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.t
+# n longlong(21) charset 63 not_null unsigned
+  = id | n
+  1 | 4
+  2 | 6
+  3 | 3
+  4 | 2
+  5 | 1
+  6 | 5
+  7 | 7
+  rows 7
+>>> ff0e77fc s1 SELECT GROUP_CONCAT(id ORDER BY NULLIF(e, 'x'), id) FROM t
+# GROUP_CONCAT(id ORDER BY NULLIF(e, 'x'), id) long_blob(65536,31) charset 255
+  = GROUP_CONCAT(id ORDER BY NULLIF(e, 'x'), id)
+  5,4,3,1,6,2,7
+  rows 1
+>>> 6b6419c5 s1 SELECT id FROM t ORDER BY NULLIF(s, 'x'), id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  5
+  6
+  3
+  1
+  7
+  2
+  4
+  rows 7
+>>> d01a8343 s1 SELECT id FROM (SELECT id, NULLIF(e, 'x') r FROM t) d ORDER BY r, id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.d (t.id)
+  = id
+  5
+  4
+  3
+  1
+  6
+  2
+  7
+  rows 7
+>>> 0e636765 s1 SELECT NULLIF(e, 'x') r, COUNT(*) FROM t GROUP BY r ORDER BY r
+# r var_string(32) charset 255 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = r | COUNT(*)
+  \N | 1
+  archived | 1
+  Done | 1
+  new | 2
+  open | 2
+  rows 5
+>>> 6f6dd7e6 s1 SELECT id % 3 g, MAX(e) x, MIN(e) y FROM t GROUP BY g ORDER BY g
+# g longlong(11) charset 63 num
+# x string(32) charset 255 enum
+# y string(32) charset 255 enum
+  = g | x | y
+  0 | new | Done
+  1 | open | archived
+  2 | open | open
+  rows 3
+>>> 9aab9f05 s1 SELECT id % 3 g, MAX(e) r FROM t GROUP BY g ORDER BY r, g
+# g longlong(11) charset 63 num
+# r string(32) charset 255 enum
+  = g | r
+  1 | open
+  2 | open
+  0 | new
+  rows 3
+>>> d356c9f4 s1 SELECT id FROM t WHERE COALESCE(e, UPPER(NULL)) = 'NEW' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  6
+  rows 2
+>>> f3a79f9b s1 SELECT id FROM t WHERE COALESCE(e, CONCAT(NULL, 'x')) LIKE 'N%' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  6
+  rows 2
+>>> e8660d1e s1 SELECT id FROM t WHERE COALESCE(s, RPAD(NULL, 2, '*')) IN ('NEW', 'OPEN') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  rows 2
+>>> 452b561d s1 SELECT COUNT(*) FROM (SELECT COALESCE(e, UPPER(NULL)) r FROM t UNION SELECT 'NEW') d
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  5
+  rows 1
+>>> b48ff1cb s1 SELECT COALESCE(e, UPPER(NULL)) r, COLLATION(COALESCE(e, UPPER(NULL))) c FROM t WHERE id = 1
+# r var_string(32,31) charset 255
+# c var_string(256,31) charset 255
+  = r | c
+  new | utf8mb4_0900_ai_ci
+  rows 1
+>>> 16dbfe14 s1 SELECT COLLATION(UPPER(NULL)), COLLATION(RPAD(NULL, 2, '*')), COLLATION(CONCAT(NULL)), COLLATION(NUL
+# COLLATION(UPPER(NULL)) var_string(256,31) charset 255
+# COLLATION(RPAD(NULL, 2, '*')) var_string(256,31) charset 255
+# COLLATION(CONCAT(NULL)) var_string(256,31) charset 255
+# COLLATION(NULL) var_string(256,31) charset 255
+  = COLLATION(UPPER(NULL)) | COLLATION(RPAD(NULL, 2, '*')) | COLLATION(CONCAT(NULL)) | COLLATION(NULL)
+  binary | binary | binary | binary
+  rows 1
+>>> ed40c009 s1 DROP TABLE t
+  ok 0

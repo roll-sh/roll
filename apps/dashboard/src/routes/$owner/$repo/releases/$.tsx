@@ -70,9 +70,9 @@ function List({ releases, now }: { releases: Release[]; now: number }) {
         </span>
       </div>
       {releases.length === 0 ? (
-        <div className="rounded-xl border border-line bg-panel px-6 py-12 text-center">
-          <p className="text-[15px] font-medium">{before ? "No older releases." : "No releases yet."}</p>
-          <p className="mt-1.5 text-[13px] text-muted">A release is a tag with notes and its source code to download.{writer ? "" : " Its writers publish them."}</p>
+        <div className="px-6 py-[10vh] text-center">
+          <p className="text-[15px] font-medium">{before ? "No older releases" : "No releases yet"}</p>
+          <p className="mt-1.5 text-[13px] text-muted">A release is a version people can download, with notes on what changed.{writer ? "" : " Its writers publish them."}</p>
         </div>
       ) : (
         releases.map((r) => (

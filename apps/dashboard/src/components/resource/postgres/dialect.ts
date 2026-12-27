@@ -1,6 +1,6 @@
 import type { PgSchemaTable } from "@/lib/roll-api";
 import { inside, type Dialect } from "../sql/dialect";
-import type { Table } from "../sql/tables";
+import { calledOf as calledIn, type Table } from "../sql/tables";
 import { onlyReads } from "./only-reads";
 
 /** Postgres' own SQL, and its types as people write them. */
@@ -64,3 +64,6 @@ export const postgres: Dialect = {
   lost: (message) => (/at end of input/i.test(message) ? "end" : (/"([^"]+)"/.exec(message)?.[1] ?? /column ([\w.]+) does not exist/i.exec(message)?.[1])),
   first: "create table products (\n  id bigint generated always as identity primary key,\n  name text not null,\n  created_at timestamptz not null default now()\n);",
 };
+/** What a table goes by on the page, and a name as somebody types it: for the places that are Postgres' own. */
+export const calledOf = (t: Pick<Table, "schema" | "name">) => calledIn(postgres, t);
+export const word = postgres.word;

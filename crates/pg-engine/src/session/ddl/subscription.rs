@@ -448,7 +448,7 @@ impl Ddl<'_, '_> {
     /// The local table a published `nsp.rel` replicates into (RangeVarGetRelid and
     /// CheckSubscriptionRelkind).
     fn subscription_target(&self, nsp: &str, rel: &str) -> Result<u32> {
-        match self.cat.lookup(Some(nsp), rel, &[])? {
+        match self.cat.lookup(Some(nsp), rel, self.search_path())? {
             Some(crate::catalog::Relation::Table(t)) => Ok(t.oid),
             Some(r) => {
                 let what = match r {

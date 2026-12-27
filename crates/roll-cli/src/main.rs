@@ -11,6 +11,7 @@ mod agent_machines;
 mod automation;
 mod code;
 mod connect;
+mod sandbox;
 mod gateway;
 mod stream;
 mod tasks;
@@ -109,6 +110,10 @@ enum Cmd {
     /// Run coding agents on this machine and drive them from roll (`login`, `up`, `status`, `logout`).
     #[command(subcommand)]
     Agent(agent::Agent),
+    /// Machines for builds, tests and agents: run one command on a new one with this folder
+    /// (`roll sandbox run -- npm test`), or make one that stays.
+    #[command(after_help = sandbox::HELP)]
+    Sandbox(sandbox::Sandbox),
     /// Source control in a checkout (`clone`, `status`, `commit`, `push`, `pull`, `land`, `log`,
     /// `show`, `diff`) and a repo's changes (`change`).
     #[command(flatten)]
@@ -989,6 +994,12 @@ async fn run() -> anyhow::Result<()> {
         Cmd::Agent(cmd) => return agent::run(&api.base, cli.json, cmd).await,
         Cmd::Gateway(cmd) => return gateway::run(cli.json, cmd).await,
         Cmd::Connect(cmd) => return connect::run(cli.json, cmd).await,
+        Cmd::Sandbox(cmd) => {
+            // As `roll code`.
+            let token = if token_flag { cli.token } else { std::env::var("ROLL_CODE_TOKEN").ok() };
+            let code_api = Api { base: api.base.clone(), http: api.http.clone(), key: token.filter(|t| !t.is_empty()).or(admin), headers: api.headers.clone(), login: None };
+            return sandbox::run(&code_api, cli.json, cmd).await;
+        }
         Cmd::Ci(cmd) => {
             // As `roll code ci`.
             let token = if token_flag { cli.token } else { std::env::var("ROLL_CODE_TOKEN").ok() };

@@ -17,6 +17,10 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 const SILENCE: Duration = Duration::from_secs(60);
 /// How often a daemon says what its machine is using, in seconds.
 const USAGE_EVERY: u32 = 3;
+/// How often a command that goes on starts a temporary machine's idle clock again.
+const USED_EVERY: Duration = Duration::from_secs(600);
+/// Percent of all its CPUs from which a machine counts as working: an idle one's daemon uses 1 or 2.
+const WORKING_CPU: u8 = 5;
 /// How often a link tells its daemon that records are over the quota.
 const NOTICE_EVERY: Duration = Duration::from_secs(60);
 
@@ -181,6 +185,8 @@ async fn run(
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     let mut heard = tokio::time::Instant::now();
     let mut noticed: Option<tokio::time::Instant> = None;
+    let mut ran: Option<tokio::time::Instant> = None;
+    code.agents.work_seen(&machine.id);
     loop {
         tokio::select! {
             frame = recv(socket) => {
@@ -205,6 +211,7 @@ async fn run(
                         if items.is_empty() {
                             continue;
                         }
+                        code.agents.work_seen(&machine.id);
                         let _order = hub.order.lock().await;
                         let quota = code.agents.quota();
                         match store::mirror(code.db.sql(), &machine.owner_id, &machine.id, &items, quota, crate::bots::lower::active(code)) {
@@ -243,14 +250,29 @@ async fn run(
                         }
                     }
                     DaemonFrame::Delta { delta } => {
+                        code.agents.work_seen(&machine.id);
                         // Terminal traffic keeps a sandbox awake (provider logins happen there).
                         if matches!(delta, agent_proto::Delta::Terminal { .. }) {
                             code.agents.touch(&machine.id);
                         }
                         let _ = hub.events.send(Arc::new(StreamEvent::Delta { machine: MachineId(machine.id.clone()), delta }));
                     }
-                    // Never activity: it comes from an idle sandbox too, which has to fall asleep.
+                    // Never activity by itself: it comes from an idle sandbox too, which has to
+                    // fall asleep. A command that goes on there is, unless it's roll's own look at it.
                     DaemonFrame::Usage { usage } => {
+                        if usage.cpu >= WORKING_CPU {
+                            code.agents.work_seen(&machine.id);
+                        }
+                        if usage.runs > u32::from(code.agents.unpushed.going(&machine.id)) {
+                            code.agents.work_seen(&machine.id);
+                            code.agents.touch(&machine.id);
+                            if ran.is_none_or(|t: tokio::time::Instant| t.elapsed() >= USED_EVERY) {
+                                ran = Some(tokio::time::Instant::now());
+                                if let Ok(Some(m)) = store::machine(code.db.sql(), &machine.id) {
+                                    super::api::used(code, &m).await;
+                                }
+                            }
+                        }
                         let _ = hub.events.send(Arc::new(StreamEvent::Usage { machine: MachineId(machine.id.clone()), usage: usage.bounded() }));
                     }
                     DaemonFrame::Reply { id, result } => code.agents.replied(&machine.id, &id, result),

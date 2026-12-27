@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { codeApi, type SearchResult } from "@/lib/code-api";
 import { validRegex } from "@/lib/ai-review";
 import { SearchResults } from "../repo/search-results";
-import { input } from "../ui";
+import { listFind } from "../repo/list-look";
 
 /** The search form: query, regex and case toggles, and a path glob. `/` focuses it. */
 export function SearchForm({
@@ -61,11 +61,11 @@ export function SearchForm({
       }}
       className="flex flex-wrap items-center gap-2"
     >
-      <div className={`flex min-w-48 flex-1 items-center gap-2 rounded-lg border bg-panel px-2.5 transition focus-within:border-line-2 ${bad ? "border-danger/60" : "border-line"}`}>
+      <div className={`flex min-w-48 flex-1 items-center gap-2 rounded-lg border px-2.5 transition-colors focus-within:border-line-3 ${bad ? "border-danger/60" : "border-line-2 hover:border-line-3"}`}>
         <Search className="size-3.5 shrink-0 text-subtle" />
         <input
           ref={ref}
-          data-repo-search
+          data-repo-search={slashKey || undefined}
           name="q"
           value={q}
           onChange={(e) => setQ(e.target.value)}
@@ -74,13 +74,13 @@ export function SearchForm({
           spellCheck={false}
           className="min-w-0 flex-1 bg-transparent py-1.5 font-mono text-[13px] outline-none placeholder:font-sans placeholder:text-subtle"
         />
-        <kbd className="hidden rounded border border-line px-1 font-mono text-[10px] text-subtle sm:inline">/</kbd>
+        {slashKey && <kbd className="hidden rounded bg-fg/[0.07] px-1.5 py-0.5 font-mono text-[10.5px] text-subtle sm:inline">/</kbd>}
         <button
           type="button"
           onClick={() => setCase((c) => !c)}
           aria-pressed={caseSensitive}
           title="Match case"
-          className={`min-h-6 min-w-6 rounded px-1 font-mono text-[11px] transition ${caseSensitive ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
+          className={`min-h-6 min-w-6 rounded px-1 font-mono text-[11px] transition ${caseSensitive ? "bg-fg/[0.07] text-fg" : "text-subtle hover:text-fg"}`}
         >
           Aa
         </button>
@@ -89,7 +89,7 @@ export function SearchForm({
           onClick={() => setRegex((r) => !r)}
           aria-pressed={regex}
           title="Regular expression"
-          className={`min-h-6 min-w-6 rounded p-0.5 transition ${regex ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
+          className={`min-h-6 min-w-6 rounded p-0.5 transition ${regex ? "bg-fg/[0.07] text-fg" : "text-subtle hover:text-fg"}`}
         >
           <Regex className="size-3.5" />
         </button>
@@ -98,9 +98,10 @@ export function SearchForm({
         name="path"
         value={path}
         onChange={(e) => setPath(e.target.value)}
-        placeholder="path glob"
+        placeholder="Only in, like src/**"
         spellCheck={false}
-        className={`${input} w-40 grow font-mono text-[12px]`}
+        aria-label="Only in these files"
+        className={`${listFind} w-56 max-sm:w-full`}
       />
       {/* GET submits carry the toggles as fields. */}
       {regex && <input type="hidden" name="regex" value="1" />}

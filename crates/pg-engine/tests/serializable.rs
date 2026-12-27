@@ -250,26 +250,74 @@ fn what_a_truncate_takes_away() {
 }
 
 /// Two transactions see that a box is empty and both put a row there, through a GiST index whose
-/// root covers no such place: the first insertion makes it cover the place, and the second finds
-/// it so and never looks at who has read the root. (PostgreSQL 18.6 misses some of them the same way:
-/// HANDOFF, "Predicate locks beside DDL, page splits and a restart".)
+/// root covers no such place: the first insertion makes it cover the place, so the second changes
+/// no page above its leaf, and has to meet who searched there all the same. (PostgreSQL 18.6 lets
+/// some of them commit: HANDOFF, "Predicate locks beside DDL, page splits and a restart".)
 #[test]
-#[ignore = "a write skew that isn't refused, as on 18.6"]
 fn a_place_the_first_insertion_opened() {
     let dir = tempfile::tempdir().unwrap();
     let e = engine(dir.path());
     let [a, b] = [1, 2].map(|pid| Actor::new(&e, pid));
     let insert = "INSERT INTO g VALUES (2, point(2, 0))";
-    a.ask("CREATE TABLE g (k int, p point); INSERT INTO g SELECT i, point(i, 0) FROM generate_series(1000, 1399) i; CREATE INDEX ON g USING gist (p)").unwrap();
-    a.ask(&format!("{insert}; {insert}; {insert}; DELETE FROM g WHERE k = 2")).unwrap();
-    a.ask("VACUUM g").unwrap();
-    a.ask("INSERT INTO g SELECT i, point(i, 0) FROM generate_series(1400, 1800) i").unwrap();
-    for s in [&a, &b] {
-        s.ask("SET enable_seqscan = off").unwrap();
-        assert_eq!(s.ask(&format!("{BEGIN}; SELECT count(*) FROM g WHERE p <@ box '((2,-1),(2,1))'")), Ok(vec![0]));
+    for off in ["enable_bitmapscan", "enable_indexscan"] {
+        a.ask("DROP TABLE IF EXISTS g; CREATE TABLE g (k int, p point); INSERT INTO g SELECT i, point(i, 0) FROM generate_series(1000, 1399) i; CREATE INDEX ON g USING gist (p)").unwrap();
+        a.ask(&format!("{insert}; {insert}; {insert}; DELETE FROM g WHERE k = 2")).unwrap();
+        a.ask("VACUUM g").unwrap();
+        a.ask("INSERT INTO g SELECT i, point(i, 0) FROM generate_series(1400, 1800) i").unwrap();
+        for s in [&a, &b] {
+            s.ask(&format!("RESET ALL; SET enable_seqscan = off; SET {off} = off")).unwrap();
+            assert_eq!(s.ask(&format!("{BEGIN}; SELECT count(*) FROM g WHERE p <@ box '((2,-1),(2,1))'")), Ok(vec![0]));
+        }
+        let ended: Vec<bool> = [&a, &b].map(|s| s.ask(insert)).iter().zip([&a, &b]).map(|(wrote, s)| wrote.is_ok() && s.ask("COMMIT").is_ok()).collect();
+        assert_eq!(ended.iter().filter(|c| **c).count(), 1, "{off} = off");
+        for s in [&a, &b] {
+            let _ = s.ask("ROLLBACK");
+        }
     }
-    let ended: Vec<bool> = [&a, &b].map(|s| s.ask(insert)).iter().zip([&a, &b]).map(|(wrote, s)| wrote.is_ok() && s.ask("COMMIT").is_ok()).collect();
-    assert!(ended.contains(&false), "both committed");
+}
+
+/// Two transactions each search one end of a GiST index and add a row at a place neither searched:
+/// both commit, whichever scan reads the index. Where each adds one in the other's box, one doesn't.
+#[test]
+fn searches_of_a_gist_index_lock_what_they_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    let [a, b] = [1, 2].map(|pid| Actor::new(&e, pid));
+    a.ask("CREATE TABLE g (p point); INSERT INTO g SELECT point(i, i % 7) FROM generate_series(1, 3000) i; CREATE INDEX ON g USING gist (p); ANALYZE g").unwrap();
+    for off in ["enable_bitmapscan", "enable_indexscan"] {
+        for (places, committed) in [([1500, 1510], 2), ([2905, 105], 1)] {
+            for (s, low) in [(&a, 100), (&b, 2900)] {
+                s.ask(&format!("RESET ALL; SET enable_seqscan = off; SET {off} = off")).unwrap();
+                s.ask(&format!("{BEGIN}; SELECT count(*) FROM g WHERE p <@ box '(({low},0),({},9))'", low + 10)).unwrap();
+            }
+            let wrote = [(&a, places[0]), (&b, places[1])].map(|(s, x)| s.ask(&format!("INSERT INTO g VALUES (point({x}, 3.5))")).is_ok());
+            let ended = [(&a, wrote[0]), (&b, wrote[1])].map(|(s, wrote)| wrote && s.ask("COMMIT").is_ok());
+            assert_eq!(ended.iter().filter(|c| **c).count(), committed, "{off} = off, rows at {places:?}");
+            for s in [&a, &b] {
+                let _ = s.ask("ROLLBACK");
+            }
+        }
+    }
+}
+
+/// The 32nd lock on a relation's rows or pages makes them one on all of it (MaxPredicateChildLocks).
+#[test]
+fn many_locks_on_a_relation_become_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    let s = Actor::new(&e, 1);
+    s.ask("CREATE TABLE m (k int, f text); INSERT INTO m SELECT i, repeat('x', 900) FROM generate_series(1, 20000) i; CREATE INDEX mi ON m (k); ANALYZE m").unwrap();
+    s.ask("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+    for (rows, locks) in [(31, 31), (32, 1)] {
+        s.ask(BEGIN).unwrap();
+        for i in 0..rows {
+            s.ask(&format!("SELECT length(f) FROM m WHERE k = {}", i * 400 + 1)).unwrap();
+        }
+        for rel in ["m", "mi"] {
+            assert_eq!(s.ask(&format!("SELECT count(*) FROM pg_locks WHERE mode = 'SIReadLock' AND relation = '{rel}'::regclass")), Ok(vec![locks]), "{rel} after {rows} rows");
+        }
+        s.ask("ROLLBACK").unwrap();
+    }
 }
 
 /// What the committed transactions of the stress did: who read which rows of which group, who added

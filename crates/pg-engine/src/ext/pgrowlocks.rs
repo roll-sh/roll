@@ -38,7 +38,7 @@ fn rowlocks(a: &[Value], c: &FnCtx) -> Result<SrfIter> {
         _ => return Err(Error::new(code::SYNTAX_ERROR, "improper relation name (too many dotted names)")),
     };
     let cat = c.exec.catalog();
-    let Some(r) = cat.lookup(schema, name, &c.exec.sess.search_path())? else {
+    let Some(r) = cat.lookup(schema, name, &c.exec.search_path)? else {
         return Err(crate::catalog::no_such_relation(schema, name));
     };
     let rel = relinfo::open(&cat, r.oid())?;

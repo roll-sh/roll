@@ -6,7 +6,9 @@ import { useOpenCard } from "../open";
 import { Outline } from "../outline";
 import type { Action, KindPage, PageProps } from "../page";
 import { Heard, Lost } from "../states";
+import { Advice } from "./advice-place";
 import { Backups } from "./backups-place";
+import { Branches } from "./branches-place";
 import { Connect } from "./connect";
 import { DatabaseHere, databaseAhead, notBack, useBranches, useDatabase } from "./data";
 import { servicesOf } from "./holders";
@@ -33,9 +35,10 @@ function Page({ card }: PageProps) {
   const actions: Action[] = useMemo(() => {
     if (!page) return [];
     const { branch: b } = page;
-    const overview = () => asked.place && go({ place: null });
+    // Where it's named: in either of the two that show them.
+    const named = () => asked.place && asked.place !== "branches" && go({ place: "branches" });
     return [
-      { id: "branch", name: "New branch", icon: GitBranch, letter: "b", needs: "change", run: () => (overview(), page.setDraft({ from: b })) },
+      { id: "branch", name: "New branch", icon: GitBranch, letter: "b", needs: "change", run: () => (named(), page.setDraft({ from: b })) },
       ...(b.endpoint
         ? b.endpoint.state === "suspended"
           ? [{ id: "wake", name: `Wake ${b.name}`, icon: Power, needs: "change", run: () => void page.wake(b) } as const]
@@ -64,7 +67,7 @@ function Page({ card }: PageProps) {
           page &&
           !asksFor(asked)(page.branch) && <Lost clear={() => go({ branch: null }, true)}>{`This database has no such branch. This is ${page.main.name}.`}</Lost>
         }
-        places={{ overview: over(<Overview />), queries: over(<Queries />), tables: over(<Tables />), sql: over(<Sql />), backups: over(<Backups />), settings: over(<Settings />) }}
+        places={{ overview: over(<Overview />), branches: over(<Branches />), queries: over(<Queries />), advice: over(<Advice />), tables: over(<Tables />), sql: over(<Sql />), backups: over(<Backups />), settings: over(<Settings />) }}
       />
     </DatabaseHere>
   );

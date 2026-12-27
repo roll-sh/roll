@@ -6,7 +6,7 @@
 use super::{ExecCtx, Row};
 use crate::catalog::Table;
 use crate::error::Result;
-use crate::sql::expr::{Expr, Subquery, SubqueryKind, eval, eval_bool};
+use crate::sql::expr::{Expr, Joined, Subquery, SubqueryKind, eval, eval_bool};
 use crate::sql::plan::{Asked, Plan};
 use crate::types::Value;
 use std::rc::Rc;
@@ -117,8 +117,13 @@ impl Recheck<'_> {
     pub fn newer(&self, src: &mut Row, target: (&Table, Option<&[Option<usize>]>, &[u8]), bytes: &bytes::Bytes, ctx: &ExecCtx) -> Result<Option<Row>> {
         let read = self.asked.quals.iter().any(finds).then(|| src.clone());
         let fresh = put_newer(src, 0, self.sys, target, bytes, ctx)?;
-        for q in self.asked.secure.iter().chain(&self.asked.quals) {
+        for q in &self.asked.secure {
             if !eval_bool(q, src, ctx)? {
+                return Ok(None);
+            }
+        }
+        for q in &self.asked.quals {
+            if !holds(q, src, ctx)? {
                 return Ok(None);
             }
         }
@@ -148,39 +153,57 @@ pub fn finds(q: &Expr) -> bool {
     }
 }
 
-/// The sub-select of a top-level EXISTS or IN / ANY that PostgreSQL makes a semi join, whose rows it joins; None for one
-/// that stays a sub-select, run again for the new version (convert_EXISTS_sublink_to_join, convert_ANY_sublink_to_join).
+/// Whether PostgreSQL makes a join of EXISTS or ANY sub-select `s`: `Subquery::joined`, and what only the bound expressions tell. Its test, or an EXISTS's
+/// conditions, read this query's rows, and no test nor condition is volatile (convert_EXISTS_sublink_to_join,
+/// convert_ANY_sublink_to_join).
+pub(crate) fn joins(s: &Subquery) -> bool {
+    let reads = |e: &[Expr]| e.iter().any(|e| !e.columns().is_empty());
+    s.joined != Joined::No
+        && s.func.is_none()
+        && match s.kind {
+            SubqueryKind::Any => reads(&s.left) && !s.left.iter().any(crate::sql::paths::expr_volatile_deep),
+            SubqueryKind::Exists => reads(&s.params) && !crate::sql::paths::plan_volatile_deep(&s.plan),
+            _ => false,
+        }
+}
+
+/// The sub-select of a top-level EXISTS or IN / ANY that `joins`, whose rows the statement has; None for one that is asked again whole for the new
+/// version: a sub-plan, or a UNION ALL.
 fn found_by(s: &Subquery) -> Option<&Arc<Plan>> {
-    if s.func.is_some() {
+    if !joins(s) || s.joined == Joined::Union {
         return None;
     }
-    let reads = |e: &[Expr]| e.iter().any(|e| !e.columns().is_empty());
+    let mut p = &s.plan;
     if s.kind == SubqueryKind::Any {
         // (A list of values is `= ANY (ARRAY[...])`, or `=`: no sub-select at all.)
-        let mut p = &s.plan;
         while let Plan::Project { input, .. } = &**p {
             p = input;
         }
-        if matches!(**p, Plan::Values { ncols: 1, .. }) && s.params.is_empty() {
-            return None;
-        }
-        return (reads(&s.left) && !s.left.iter().any(crate::sql::paths::expr_volatile_deep)).then_some(&s.plan);
-    }
-    if s.kind != SubqueryKind::Exists || !reads(&s.params) {
-        return None;
+        return (!matches!(**p, Plan::Values { ncols: 1, .. }) || !s.params.is_empty()).then_some(&s.plan);
     }
     // (simplify_EXISTS_query: the select list, DISTINCT, ORDER BY and a LIMIT don't matter.)
-    let mut p = &s.plan;
     while let Plan::Project { input, .. } | Plan::Distinct { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, offset: None, .. } = &**p {
         p = input;
     }
-    let simple = matches!(**p, Plan::Scan(_) | Plan::Filter { .. } | Plan::Join { .. } | Plan::Append { .. } | Plan::Barrier { .. } | Plan::Values { .. } | Plan::FunctionScan { .. });
-    (simple && !crate::sql::paths::plan_volatile_deep(p) && !crate::sql::paths::locks_rows(p)).then_some(p)
+    Some(p)
+}
+
+/// Whether the statement has a copy of a row of `q`'s sub-select: not run again, but the row found again (`found_again`).
+fn copied(q: &Expr) -> bool {
+    matches!(q, Expr::Subquery(s) if s.joined == Joined::Copy && found_by(s).is_some())
+}
+
+/// Whether `q`, a condition of the statement or of a MERGE's join, holds for `now`, but for its parts that `found_again` answers alone.
+pub fn holds(q: &Expr, now: &Row, ctx: &ExecCtx) -> Result<bool> {
+    match q {
+        Expr::And(all) => all.iter().try_fold(true, |held, q| Ok(held && holds(q, now, ctx)?)),
+        q => Ok(copied(q) || eval_bool(q, now, ctx)?),
+    }
 }
 
 /// An EXISTS or IN of `q` that PostgreSQL makes a join has found a row for the version `read`, and it is that row which
 /// the new version, `now`, is checked beside: that there is another for it doesn't count. (Whether there is one at all
-/// is asked before.)
+/// is asked before, `holds`, but where the row is a copy.)
 pub fn found_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Result<bool> {
     let s = match q {
         Expr::And(all) => {
@@ -199,19 +222,22 @@ pub fn found_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Result<boo
     if q.columns().iter().all(|&c| read[c] == now[c]) {
         return Ok(true);
     }
+    let values = |es: &[Expr], row: &Row| es.iter().map(|e| eval(e, row, ctx)).collect::<Result<Row>>();
+    let left = (values(&s.left, read)?, values(&s.left, now)?);
+    // (The copy was equal to these values, and is.)
+    if copied(q) && s.ops.iter().all(|o| o.name == "=") && left.0.iter().zip(&left.1).all(|(a, b)| a.same_image(b)) {
+        return Ok(true);
+    }
     // Which row it was is found again from the version read; not where that would lock rows, or may find another. (What
     // an `=` had found isn't what it finds now.)
     if crate::sql::paths::plan_volatile_deep(plan) || crate::sql::paths::locks_rows(plan) {
         return Ok(false);
     }
-    let values = |es: &[Expr], row: &Row| es.iter().map(|e| eval(e, row, ctx)).collect::<Result<Row>>();
     let framed = |row: &Row, f: &mut dyn FnMut() -> Result<Option<Row>>| match s.params.is_empty() {
         true => f(),
         false => ctx.with_outer(Rc::new(values(&s.params, row)?), f),
     };
-    let left = (values(&s.left, read)?, values(&s.left, now)?);
-    // (CTEs of its own: a subquery to the join, its row a copy.)
-    if crate::sql::paths::has_ctes(plan) {
+    if copied(q) {
         let mut found = framed(read, &mut || run(plan, Vec::new(), ctx, |r| Ok(ctx.any_row(s, &left.0, r)? == Some(true))))?;
         return found.take().map_or(Ok(false), |r| Ok(ctx.any_row(s, &left.1, &r)? == Some(true)));
     }

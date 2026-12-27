@@ -110,6 +110,8 @@ pub struct Host {
     pool: pool::Pooling,
     /// Ports forwarded over the relay link (`forwards.rs`, `crate::tunnel`).
     forwards: Arc<crate::tunnel::Forwards>,
+    /// Commands run on this sandbox from outside (`crate::runs`).
+    runs: Arc<crate::runs::Runs>,
     /// One `forward.*` at a time.
     forwarding: AsyncMutex<()>,
     /// Whether the gateways this machine's endpoints use answer (their fallback).
@@ -448,6 +450,7 @@ impl Host {
             gateway: gateway::Hosting::default(),
             pool: pool::Pooling::default(),
             forwards: crate::tunnel::Forwards::new(),
+            runs: Arc::default(),
             forwarding: AsyncMutex::new(()),
             gateway_health: crate::gateway::Health::default(),
             idle_timers: std::sync::Mutex::new(HashMap::new()),

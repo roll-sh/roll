@@ -296,11 +296,13 @@ impl MergeNode {
                         // BY SOURCE it isn't, and the sub-selects stay what they are, asked again by `holds`.)
                         let acts = |w: MergeWhen| p.actions.iter().any(|a| a.when == w && !matches!(a.cmd, MergeCmd::Nothing));
                         let (by_source, by_target) = (acts(MergeWhen::NotMatchedBySource), acts(MergeWhen::NotMatchedByTarget));
-                        let mut found = Vec::new();
-                        if let Some(c) = p.join_cond.as_ref().filter(|_| !by_source) {
-                            crate::sql::binder::optimize::conjuncts(c.clone(), &mut found);
-                            found.retain(|c| super::epq::finds(c) && (!by_target || c.columns().iter().all(|&i| i >= off)));
+                        let mut others = Vec::new();
+                        if let Some(c) = &p.join_cond {
+                            crate::sql::binder::optimize::conjuncts(c.clone(), &mut others);
                         }
+                        let (found, others): (Vec<_>, Vec<_>) = others
+                            .into_iter()
+                            .partition(|c| !by_source && super::epq::finds(c) && (!by_target || c.columns().iter().all(|&i| i >= off)));
                         let read = (!found.is_empty()).then(|| row.clone());
                         let map = member.map(|m| &p.members[m].map[..]);
                         let fresh = super::epq::put_newer(&mut row, off, p.sys, (&t, map, &dkey), &bytes, ctx)?;
@@ -312,7 +314,9 @@ impl MergeNode {
                             // (Its join returns target rows only, and this one is no longer there for it.)
                             return Ok(None);
                         }
-                        let mut joined = seen && holds(&p.join_cond)?;
+                        let mut joined = seen
+                            && others.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?
+                            && found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?))?;
                         if let (Some(read), true) = (&read, joined) {
                             joined = found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::found_again(c, read, &row, ctx)?))?;
                         }

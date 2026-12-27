@@ -1296,6 +1296,10 @@ pub struct BoundIndex {
     /// Per key column, the collation its entries are keyed under (`binder::key_colls`;
     /// empty: all by bytes).
     pub colls: Vec<Option<crate::storage::keys::KeyColl>>,
+    /// Of a unique index with a column by a made operator class (`Catalog::index_made_order`): the comparison of
+    /// each such column. Its entries are in their values' own order, so equal keys are looked for among all rows,
+    /// as an exclusion constraint's are (`dml::exclusion_conflict`).
+    pub by_class: Option<Arc<[Option<Arc<crate::types::collation::Collation>>]>>,
     /// The table's columns its keys, predicate and INCLUDE columns read (`cols`), found the
     /// first time they are asked for: what an UPDATE and the size model look at for every
     /// row, without walking the expressions again. (Empty when made: a copy with other keys

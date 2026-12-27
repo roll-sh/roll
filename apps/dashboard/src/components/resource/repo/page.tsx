@@ -1,40 +1,31 @@
 import { useEffect, useRef, useState } from "react";
-import { GitBranch, GitCommitHorizontal, ListOrdered, RotateCw, Search, Tag, type LucideIcon } from "lucide-react";
+import { FileSearch, RotateCw } from "lucide-react";
 import { useRouter } from "@tanstack/react-router";
-import { cameFrom } from "@/components/repo/project-back";
+import { RepoKeys } from "@/components/repo/finder";
 import { codeApi, type Repo } from "@/lib/code-api";
-import { canManageOwner, canManageRepo, canWrite } from "@/lib/code-perms";
 import { formatCount } from "@/lib/format-count";
 import { hostName, remoteHost } from "@/lib/hosts";
 import { UNCHECKED } from "@/lib/look";
-import { useViewer } from "@/lib/viewer";
 import { useWorkspace } from "@/lib/workspace-store";
 import { usePageAddress } from "../address";
 import { ResourcePage } from "../head";
 import type { Action, KindPage, PageProps } from "../page";
 import { Button, Failed, Heard, Say, Wait } from "../states";
-import { Clone, FirstPush } from "./clone";
+import { FirstPush } from "./clone";
 import { repoAhead, setRepo, useApps, useDeploys, useRepository } from "./data";
 import { branchIs, lookOf } from "./look";
-import { Overview, spanOf } from "./overview";
+import { Home } from "./home";
+import { headOf } from "./landings";
+import { Landings, spanOf } from "./overview";
 import { Settings } from "./settings";
+import { Tools, useMine } from "./tools";
 import { whyOf, type Span } from "./words";
 import "./repo.css";
-
-/** Its own pages that aren't places in the top row. */
-const pages: readonly (readonly [string, string, LucideIcon, string?])[] = [
-  ["Queue", "/queue", ListOrdered],
-  ["Commits", "/commits", GitCommitHorizontal, "history log"],
-  ["Branches", "/branches", GitBranch],
-  ["Releases", "/releases", Tag, "tags"],
-  ["Search the code", "/search", Search],
-];
 
 function Page({ card, project, can }: PageProps) {
   const ref = card.ref;
   const { asked } = usePageAddress();
   const router = useRouter();
-  const viewer = useViewer();
   const [long, setLong] = useState(false);
   const all = useRepository(ref, long);
   const { status, off } = useWorkspace();
@@ -50,27 +41,24 @@ function Page({ card, project, can }: PageProps) {
   if (far && !long) setLong(true);
 
   const repo = all.repo.value;
-  // Its code, pull requests and CI are pages of their own, which lead back here.
-  useEffect(() => (project.id ? cameFrom(ref, project) : undefined), [ref, project]);
+  // The frame its own pages stand in, for the first click that leads to one.
+  useEffect(() => void import("./frame").catch(() => {}), []);
   const known = repo && { repo, broken: all.broken.value, queue: all.queue.value, ci: all.ci.value };
   const is = known && branchIs(known);
   const look = known && lookOf(known);
   const importing = repo?.import && repo.import.state !== "done" ? repo.import.state : undefined;
 
-  // Its own people decide, whatever somebody is in this project.
-  const writes = !!repo && can.change && viewer.status === "signed_in" && canWrite(viewer.info, repo);
-  const manages = writes && canManageRepo(viewer.info, repo);
-  const actions = pages
-    .filter(([name]) => name !== "Queue" || repo?.land_policy === "queue")
-    .map(([name, path, icon, also]): Action => ({ id: "page:" + name, name, icon, also, run: () => void router.navigate({ href: `/${ref}${path}` }) }));
-  return (
+  const { writes: may, manages: runs } = useMine(repo);
+  const [writes, manages] = [can.change && may, can.change && runs];
+  const actions: Action[] = [{ id: "finder", name: "Search files and code", icon: FileSearch, letter: "t", also: "go to file find open", shown: false, run: () => void window.dispatchEvent(new Event("roll:finder")) }];
+  const page = (
     <ResourcePage
-      where={repo?.web_url.replace(/^https?:\/\//, "")}
+      sub=""
       state={look?.says ?? (known && all.broken.error && !known.broken ? UNCHECKED : undefined)}
       tone={look?.tone ?? "quiet"}
       onState={is ? () => void router.navigate({ href: `/${ref}/ci` }) : undefined}
       actions={actions}
-      main={repo && repo.head && !importing && <Clone repo={repo} manages={manages && canManageOwner(viewer.info, repo.owner)} info={viewer.status === "signed_in" ? viewer.info : null} />}
+      main={repo?.head && !importing && <Tools repo={repo} />}
       places={{
         overview: (
           <Heard of={all.repo} what="this repository">
@@ -79,8 +67,19 @@ function Page({ card, project, can }: PageProps) {
                 <Importing at={ref} repo={r} manages={manages} hear={all.repo.again} />
               ) : !r.head ? (
                 <FirstPush repo={r} />
+              ) : (
+                <Home repo={r} all={all} apps={apps.value} deploys={deploys} writes={writes} />
+              )
+            }
+          </Heard>
+        ),
+        activity: (
+          <Heard of={all.repo} what="this repository">
+            {(r) =>
+              !headOf(r) ? (
+                <Say title="Nothing landed yet" />
               ) : usual.current && all.log.value && all.landed.value ? (
-                <Overview repo={r} all={all} apps={apps.value} deploys={deploys} usual={usual.current} is={is} writes={writes} />
+                <Landings repo={r} all={all} apps={apps.value} deploys={deploys} usual={usual.current} is={is} writes={writes} />
               ) : all.log.error ?? all.landed.error ? (
                 <Failed what="what landed" error={(all.log.error ?? all.landed.error)!} again={() => Promise.all([all.log.again(), all.landed.again()]).then(() => {})} />
               ) : (
@@ -89,6 +88,8 @@ function Page({ card, project, can }: PageProps) {
             }
           </Heard>
         ),
+        // A page of its own, which only those that land through one have.
+        ...(repo?.land_policy === "queue" && { queue: null }),
         settings: (
           <Heard of={all.repo} what="its settings">
             {(r) => <Settings repo={r} all={all} builds={runsApps} apps={runsApps && project.id ? apps : undefined} manages={manages} />}
@@ -96,6 +97,12 @@ function Page({ card, project, can }: PageProps) {
         ),
       }}
     />
+  );
+  // Its keys: `t` finds a file, `/` searches the code.
+  return (
+    <RepoKeys repo={repo?.full_name ?? ref} defaultRev={repo?.default_branch ?? "main"} inside>
+      {page}
+    </RepoKeys>
   );
 }
 

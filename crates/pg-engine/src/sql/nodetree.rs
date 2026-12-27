@@ -31,7 +31,7 @@ use std::sync::{Arc, OnceLock};
 pub fn sql_body_tree(ctx: &ExecCtx, f: &Function) -> Option<String> {
     let kind = f.sql_body?;
     let stmts = crate::sql::parse::parse(&f.body).ok()?;
-    let mut b = Binder::new(ctx, vec![]);
+    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     b.level().barrier = true;
     let mut lvl = Level::new();
@@ -89,7 +89,7 @@ pub fn view_rule_tree(
     let NodeEnum::SelectStmt(s) = stmt.stmt.as_deref()?.node.as_ref()? else {
         return None;
     };
-    let mut b = Binder::new(ctx, vec![]);
+    let mut b = Binder::of_bound(ctx, vec![]);
     b.cat = cat.clone();
     b.deparse = true;
     b.level().barrier = true;
@@ -113,7 +113,7 @@ pub fn view_rule_tree(
 /// entry 1) as nodeToString prints it; None when it uses something this doesn't model.
 pub fn policy_expr_tree(ctx: &ExecCtx, t: &Arc<Table>, sql: &str) -> Option<String> {
     let n = ast::parse_expr(sql).ok()?;
-    let mut b = Binder::new(ctx, vec![]);
+    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     b.unplanned = true;
     b.level().barrier = true;
@@ -162,7 +162,7 @@ pub enum StoredTree<'a> {
 
 /// A binder over no relation, at a query level of its own, and the tree printer over it.
 fn tree_binder<'b, 'a>(ctx: &'b ExecCtx<'a>) -> Binder<'b, 'a> {
-    let mut b = Binder::new(ctx, vec![]);
+    let mut b = Binder::of_bound(ctx, vec![]);
     b.deparse = true;
     b.unplanned = true;
     b.level().barrier = true;
@@ -960,7 +960,7 @@ impl Tree<'_, '_, '_> {
                 return Some((rte, rel, ns));
             }
         }
-        let rel = self.b.cat.find(schema, &rv.relname, &self.b.ctx.search_path);
+        let rel = self.b.cat.find(schema, &rv.relname, self.b.names_path()).ok()?;
         let refname = ast::rv_refname(rv).to_string();
         let schema_of = |b: &Binder, s: u32| {
             alias
@@ -1010,7 +1010,7 @@ impl Tree<'_, '_, '_> {
             }
             Some(_) => None,
             None => {
-                let st = SysTable::lookup(schema, &rv.relname, &self.b.ctx.search_path)?;
+                let st = SysTable::lookup(schema, &rv.relname, self.b.names_path())?;
                 let relkind = sys_relkind(st.oid())?;
                 let cols: Vec<OutInfo> = st
                     .columns()
@@ -2808,7 +2808,7 @@ impl Tree<'_, '_, '_> {
     /// The target table of a data-modifying statement.
     fn target_table(&mut self, rv: &pb::RangeVar) -> Option<Arc<Table>> {
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
-        match self.b.cat.find(schema, &rv.relname, &self.b.ctx.search_path)? {
+        match self.b.cat.find(schema, &rv.relname, self.b.names_path()).ok()?? {
             Relation::Table(t) if t.partkey.is_none() => Some(t),
             _ => None,
         }

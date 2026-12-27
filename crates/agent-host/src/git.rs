@@ -861,6 +861,9 @@ pub async fn publish_as(dir: &Path, branch: &str, remote: &str, message: &str, t
         None => git(dir, &["push", "--progress", "-u", "origin", &refspec]),
     };
     push.patient(NETWORK_IDLE).run().await.map_err(|e| anyhow::Error::new(Network(e)))?;
+    if to.is_some() {
+        pushed(dir, remote).await;
+    }
     Ok(Published { branch: remote.to_string(), commit, change: None, url: None, landing: None })
 }
 
@@ -875,7 +878,16 @@ pub async fn push_to_github(dir: &Path, url: &str, branch: &str, token: &str) ->
         push = push.env(k, v);
     }
     push.patient(NETWORK_IDLE).run().await.map_err(|e| anyhow::Error::new(Network(e)))?;
+    pushed(dir, branch).await;
     Ok(())
+}
+
+/// Notes `HEAD` as pushed to `branch`: git notes a push to an address nowhere, and roll asks
+/// whether a sandbox has work that isn't pushed before deleting it (`sandbox/unpushed.rs`).
+async fn pushed(dir: &Path, branch: &str) {
+    if let Err(e) = git(dir, &["update-ref", &format!("refs/roll/pushed/{branch}"), "HEAD"]).run().await {
+        tracing::warn!(error = %e, "noting a pushed branch");
+    }
 }
 
 /// A clone or push that failed on the way (the network, the server, no progress for
