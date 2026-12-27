@@ -32,6 +32,7 @@ mod room;
 mod table;
 mod tree;
 mod tx;
+mod work;
 mod writes;
 
 pub use api::*;

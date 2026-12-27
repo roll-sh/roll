@@ -355,7 +355,7 @@ impl Parser<'_> {
             }
             ExprKind::Func { name, args } if name.schema.is_none() && name.name.name == "name_const" => {
                 match args.first().map(|a| &a.kind) {
-                    Some(ExprKind::Literal(Literal::String { value, .. })) => value.clone(),
+                    Some(ExprKind::Literal(Literal::String { value, .. })) => value.to_vec(),
                     _ => self.sql[start..end].to_vec(),
                 }
             }
@@ -512,7 +512,7 @@ impl Parser<'_> {
     fn file_text(&mut self) -> Res<Vec<u8>> {
         match self.tok.kind {
             Tok::Hex | Tok::Bit => match self.literal()? {
-                Literal::Hex { value, .. } | Literal::Bit { value, .. } => Ok(value),
+                Literal::Hex { value, .. } | Literal::Bit { value, .. } => Ok(value.into()),
                 _ => Err(self.error()),
             },
             _ => self.string(),
@@ -875,11 +875,11 @@ fn next_hint(text: &mut &[u8]) -> Option<Hint> {
             let value = if let Ok(n) = value.parse() {
                 Literal::Int(n)
             } else if value.starts_with(['\'', '"']) {
-                Literal::String { value: unquote(value.as_bytes(), true), charset: None }
+                Literal::String { value: unquote(value.as_bytes(), true).into(), charset: None }
             } else if value.parse::<f64>().is_ok() {
                 Literal::Decimal(value.to_owned())
             } else {
-                Literal::String { value: value.as_bytes().to_vec(), charset: None }
+                Literal::String { value: value.as_bytes().to_vec().into(), charset: None }
             };
             Hint::SetVar { name: ident(name), value }
         }
