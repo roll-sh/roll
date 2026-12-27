@@ -476,13 +476,13 @@ async fn an_account_has_what_its_plan_gives() {
     assert_eq!(sql(a, "INSERT INTO t VALUES (randomblob(3000000))").await.0, StatusCode::OK);
     n.sqlite.control.usage.flush().await;
     let (status, full) = sql(a, "INSERT INTO t VALUES (randomblob(3000000))").await;
-    assert!(status == StatusCode::BAD_REQUEST && full.to_string().contains("full"), "{status} {full}");
+    assert!(status == StatusCode::BAD_REQUEST && full.to_string().contains("may not grow"), "{status} {full}");
     refused(make().await);
     assert_eq!(sql(a, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"], json!([[1]]));
     // The other one's too, which is opened only now.
     let c = c["id"].as_str().unwrap();
     let (_, full) = sql(c, "CREATE TABLE t AS SELECT randomblob(1000000) AS a").await;
-    assert!(full.to_string().contains("full"), "{full}");
+    assert!(full.to_string().contains("may not grow"), "{full}");
     // A restore is no new database. What was too much is a deleted one's then.
     n.ok("POST", &format!("{all}/{a}/restore"), json!({ "at_ms": then })).await;
     n.sqlite.control.usage.flush().await;
