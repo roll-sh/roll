@@ -801,9 +801,12 @@ impl Ddl<'_, '_> {
                         !t.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::NotNull { column } if column == i))
                     })
                 };
+                // (Its name is looked at first: one in use is refused, or merged into, for what it is.)
+                let named = !c.conname.is_empty() && t.constraints.iter().any(|k| k.name == c.conname);
                 if !c.is_no_inherit
                     && has_children
                     && !recurse
+                    && !named
                     && (c.contype == pb::ConstrType::ConstrCheck as i32
                         || c.contype == pb::ConstrType::ConstrNotnull as i32 && new_not_null())
                 {
