@@ -885,13 +885,16 @@ pub struct ExistsHash {
     keys: std::collections::HashSet<Vec<Value>>,
 }
 
-/// An uncorrelated `x = ANY (subquery)` of a type whose `=` is equality of the values, as
-/// a hashed SubPlan runs it (ExecHashSubPlan): the subquery's values in a set, whether one
-/// of them is NULL, and whether there are none.
+/// An `x = ANY (subquery)` that takes nothing of its own level, of a type whose `=` is equality of
+/// the values, as a hashed SubPlan runs it (ExecHashSubPlan): the subquery's values in a set,
+/// whether one of them is NULL, and whether there are none.
 pub struct AnyHash {
     set: std::collections::HashSet<Value>,
     null: bool,
     empty: bool,
+    /// What it was made for, when it takes values of the queries around (its chgParam): their rows
+    /// (kept alive, told apart by address), and its parameters where nothing else decides its rows.
+    of: Option<(Vec<Rc<Row>>, Option<Vec<Value>>)>,
 }
 
 /// EXPLAIN ANALYZE's counters for one plan node.
@@ -1329,6 +1332,22 @@ pub(crate) fn reads_enclosing(p: &crate::sql::plan::Plan, depth: usize) -> bool 
 /// `reads_enclosing` for the planner, which plans a scan again from its clauses as written.
 pub(crate) fn written_reads_enclosing(p: &crate::sql::plan::Plan) -> bool {
     anywhere(p, 0, true, &|_| false, &|x, d| matches!(x, crate::sql::expr::Expr::Outer(l, ..) if *l > d))
+}
+
+/// Whether a sub-select's parameter `p` reads rows of the queries around its level only, no column of the level's own.
+fn outer_only(p: &Expr) -> bool {
+    let mut only = true;
+    p.walk(&mut |x| match x {
+        Expr::Col(..) | Expr::Subquery(_) => only = false,
+        Expr::Call(d, ..) if d.volatility == 'v' => only = false,
+        _ => {}
+    });
+    only
+}
+
+/// Whether equal values of a sub-select's parameter are the same value.
+fn exact_param(e: &Expr) -> bool {
+    matches!(e.ty(), DataType::Bool | DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Oid | DataType::Date)
 }
 
 /// Whether `p` reads a CTE of a WITH above it.
@@ -2100,15 +2119,6 @@ impl<'a> ExecCtx<'a> {
         // every row of the scan it is in.
         // So is one whose parameters read only the enclosing queries' rows (PostgreSQL's
         // InitPlan of a correlated sub-select).
-        let outer_only = |p: &Expr| {
-            let mut only = true;
-            p.walk(&mut |x| match x {
-                Expr::Col(..) | Expr::Subquery(_) => only = false,
-                Expr::Call(d, ..) if d.volatility == 'v' => only = false,
-                _ => {}
-            });
-            only
-        };
         // (An IMMUTABLE call over constants is folded as 18.6 plans; one still here has one value as well.)
         let fixed = s.func.is_some_and(|v| v != 'v')
             && (gates && s.params.iter().all(outer_only) || s.func == Some('i') && s.params.iter().all(|p| matches!(p, Expr::Const(..))));
@@ -2177,10 +2187,7 @@ impl<'a> ExecCtx<'a> {
             let memo = &mut sp.memo;
             let fresh = memo.get(&s.id).is_none_or(|m| !Arc::ptr_eq(&m.plan, &s.plan) || !Rc::ptr_eq(&m.snap, &snap));
             if fresh {
-                let exact = |e: &Expr| {
-                    matches!(e.ty(), DataType::Bool | DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Oid | DataType::Date)
-                };
-                let ok = s.params.iter().all(exact) && !s.plan.writes() && memo_safe(&s.plan);
+                let ok = s.params.iter().all(exact_param) && !s.plan.writes() && memo_safe(&s.plan);
                 memo.insert(s.id, SubplanMemo { plan: s.plan.clone(), snap, rows: ok.then(HashMap::default), asked: 0, found: 0 });
             }
             if memo.get(&s.id).is_some_and(|m| m.rows.is_none()) {
@@ -2362,18 +2369,31 @@ impl<'a> ExecCtx<'a> {
         Ok(out)
     }
 
-    /// An uncorrelated `x = ANY (subquery)` whose `=` compares equal values of one type
-    /// exactly (`hashable_type`): its values in a set, read once (the subquery's cached rows).
+    /// An `x = ANY (subquery)` that takes nothing of its own level's row, whose `=` compares equal
+    /// values of one type exactly (`hashable_type`): its values in a set, read once, or once for
+    /// each row of the queries around that it takes values of.
     fn any_hashed(&self, s: &Subquery, row: &[Value]) -> Result<Option<Rc<AnyHash>>> {
-        if let Some(h) = self.any_hash.borrow().get(&s.id) {
-            return Ok(h.clone());
+        let got = self.any_hash.borrow().get(&s.id).cloned();
+        let frames_same = |frames: &[Rc<Row>]| {
+            let outer = self.outer.borrow();
+            frames.len() == outer.len() && frames.iter().zip(outer.iter()).all(|(a, b)| Rc::ptr_eq(a, b))
+        };
+        let params_now = || s.params.iter().map(|p| eval(p, row, self)).collect::<Result<Vec<Value>>>();
+        match got {
+            Some(None) => return Ok(None),
+            Some(Some(h)) => match &h.of {
+                None => return Ok(Some(h)),
+                Some((frames, _)) if frames_same(frames) => return Ok(Some(h)),
+                Some((_, Some(params))) if *params == params_now()? => return Ok(Some(h)),
+                _ => {}
+            },
+            None => {}
         }
         let op = &s.ops[0];
         let t = s.left[0].ty().without_typmod();
         let ok = s.kind == SubqueryKind::Any
             && s.left.len() == 1
-            && s.params.is_empty()
-            && self.outer.borrow().is_empty()
+            && s.params.iter().all(outer_only)
             && op.name == "="
             && op.args.len() == 2
             && op.args.iter().all(|a| a.without_typmod() == t)
@@ -2381,6 +2401,11 @@ impl<'a> ExecCtx<'a> {
             && op.coll.as_ref().is_none_or(|c| c.deterministic)
             && !self.instrumented();
         let made = if ok {
+            let around = !self.outer.borrow().is_empty() && (!s.params.is_empty() || reads_enclosing(&s.plan, 0) || reads_cte(&s.plan));
+            // (The parameters alone: a plan that reads the same rows for the same values, no other row around.)
+            let by_value = around && !s.params.is_empty() && s.params.iter().all(exact_param) && !reads_enclosing(&s.plan, 1) && !s.plan.writes() && memo_safe(&s.plan);
+            let params = if by_value { Some(params_now()?) } else { None };
+            let of = around.then(|| (self.outer.borrow().clone(), params));
             let rows = self.subquery_rows(s, row, None)?;
             let mut set = std::collections::HashSet::with_capacity(rows.len());
             let mut null = false;
@@ -2392,7 +2417,7 @@ impl<'a> ExecCtx<'a> {
                     }
                 }
             }
-            Some(Rc::new(AnyHash { set, null, empty: rows.is_empty() }))
+            Some(Rc::new(AnyHash { set, null, empty: rows.is_empty(), of }))
         } else {
             None
         };
@@ -2585,10 +2610,28 @@ impl<'a> ExecCtx<'a> {
                 } else {
                     None
                 };
+                if one.is_none()
+                    && !all
+                    && let Some(h) = self.any_hashed(s, row)?
+                {
+                    // (array_op's answers over rows: a NULL, NULL; a match, true. Over none the left side isn't evaluated.)
+                    if h.empty {
+                        return Ok(Value::Bool(false));
+                    }
+                    let x = eval(&s.left[0], row, self)?;
+                    return Ok(if x.is_null() {
+                        Value::Null
+                    } else if h.set.contains(&x) {
+                        Value::Bool(true)
+                    } else if h.null {
+                        Value::Null
+                    } else {
+                        Value::Bool(false)
+                    });
+                }
                 // The subquery's rows first: over none the left side is never evaluated
                 // (ExecHashSubPlan's empty table, ExecScanSubPlan's no row to test), so what
                 // fails in it doesn't fail the comparison.
-                let listed = one.is_none();
                 let rows = match one {
                     Some(rows) => rows,
                     None => self.subquery_rows(s, row, None)?,
@@ -2599,24 +2642,6 @@ impl<'a> ExecCtx<'a> {
                 let mut left = Vec::with_capacity(s.left.len());
                 for l in &s.left {
                     left.push(eval(l, row, self)?);
-                }
-                if listed
-                    && !all
-                    && let Some(h) = self.any_hashed(s, row)?
-                {
-                    // (array_op's answers over rows: a NULL, NULL; a match, true.)
-                    let x = &left[0];
-                    return Ok(if h.empty {
-                        Value::Bool(false)
-                    } else if x.is_null() {
-                        Value::Null
-                    } else if h.set.contains(x) {
-                        Value::Bool(true)
-                    } else if h.null {
-                        Value::Null
-                    } else {
-                        Value::Bool(false)
-                    });
                 }
                 if s.left.len() == 1 {
                     let items: Vec<Value> = rows.iter().map(|r| r[0].clone()).collect();
