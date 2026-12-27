@@ -49977,6 +49977,20 @@ elimination only: this one stayed a join's, and nothing said that the scan has t
 - An index-only scan asked for a column its index hasn't is an error in every build now, when the level is planned (`paths::uncovered`; only for plans that have such a scan). It was an assertion of checked builds, and no query of the random areas had the shape with rows in it.
 - Golden `a368_self_join_clause`. Not affected (h/sjm.py, 9,636 statements): UNION ALL arms, partitions, FOR UPDATE, UPDATE / DELETE / MERGE.
 
+## Estimates on small tables, and of set-returning select lists (agent 373, cand/a373-4, 2026-12-27)
+
+`e100 WHERE k::numeric IN (1, 2, 3, 4)` was estimated at 2 rows, 18.6 says 4: an expression without statistics compared by `=` or `<>` counted 200 distinct values whatever the table's size. get_variable_numdistinct takes the relation's tuples when
+they are fewer than 200, 2 for a boolean (`Est::expr_distinct`); joins did already. It turns plans, and which of two equal values an INTERSECT returns (its smaller arm's). A sub-select's, a CTE's and a function's rows count the same way (`col_distinct`).
+- estimate_num_groups multiplies the groups of the columns a set-returning call reads by the most rows a call gives (srf_multiplier; a call inside an expression by 1, a volatile one over no column makes each row a group): `ColInfo::groups` carries it as
+  `Groups::Calls`, dropped where a sub-select ends. An INTERSECT, DISTINCT or GROUP BY over `SELECT generate_series(1, k), k` had 1, 200 or all rows. A hashed DISTINCT pays for computing such a key once more a group.
+- A UNION was hashed where that cost less at all; add_path keeps the path in order when both costs are within 1 % (`parallel::unsorted_kept`, as DISTINCT, GROUP BY and INTERSECT do). The 17 places that take the cheaper of two paths were read for it: only UNION's lacked it.
+- 272 EXPLAINs against 18.6 (~/.cache/a373/est.py): 77 had other row counts, none now. No golden recorded before changes its plan.
+- Left, costs and widths alone: a ProjectSet under a GROUP BY shows width 196 (18.6: 4); a grouping over a FROM sub-select with a set-returning select list leaves out its Subquery Scan's cost, a hashed GROUP BY the computing of such a key a group.
+- Left: under a UNION 18.6 keeps an arm's own Append (a view's UNION ALL) as a node, ours merges its members into the outer one, in EXPLAIN and in the executor's list of arms; it shows, and costs half a cpu_tuple_cost a row less.
+- Left (rv-a368-4): a condition isn't pushed into the scans of an inlined SQL function whose body is a UNION ALL when it stands as an arm. `SELECT DISTINCT k FROM vu UNION ..` with vu a UNION ALL view: the condition stays above the view's Append inside the
+  DISTINCT (18.6: in its scans). equal 1798321139/195: `r2.b = r2.c`, which follows from the other equalities, isn't derived; 18.6 filters r2 with it.
+Golden `a373_small_tables`.
+
 ## A condition over a set operation goes into its arms only where 18.6 lets it (agent 373, cand/a373-3c, 2026-12-27)
 
 `SELECT * FROM (SELECT n FROM l EXCEPT SELECT n FROM r) s WHERE n::text = '1.0'` gave the 1.0 that r's 1.00 takes away: `push_qual_setop` put the condition into both arms, and r's row went. Since the engine's first commit. Found by the wide

@@ -487,6 +487,37 @@ fn dummy_base(p: &Plan) -> bool {
     }
 }
 
+/// get_variable_numdistinct of a column of a relation of `rows` rows that is no table (a subquery's, a CTE's, VALUES'),
+/// where it is no default: what is known of it, else the relation's rows when they are few.
+fn col_distinct(cols: &[ColInfo], i: usize, rows: f64) -> Option<f64> {
+    let c = cols.get(i).filter(|c| c.var.as_ref().is_none_or(|v| v.sub))?;
+    c.distinct.or_else(|| (rows > 0.0 && rows < costs::DEFAULT_NUM_DISTINCT).then(|| costs::clamp_rows(rows)))
+}
+
+/// `n` groups of the columns' values where a key's set-returning call gives `given` rows (srf_multiplier), of `rows` rows.
+fn given_groups(n: f64, given: f64, rows: f64) -> f64 {
+    if given <= 1.0 { n } else { (n * given).ceil().min(costs::clamp_rows(rows)).max(1.0) }
+}
+
+/// What expression `e` over `cols` counts in a grouping when it reads a set-returning call's column.
+fn calls_read(e: &Expr, cols: &[ColInfo]) -> Option<Groups> {
+    let (mut given, mut read, mut any) = (0.0f64, Vec::new(), false);
+    for j in e.columns() {
+        match cols.get(j) {
+            Some(ColInfo { groups: Some(Groups::Calls(x)), .. }) => {
+                any = true;
+                given = given.max(x.0);
+                read.extend(x.1.iter().cloned());
+            }
+            Some(c) => read.push(c.clone()),
+            None => {}
+        }
+    }
+    // (expression_returns_set_rows looks at the expression's top alone; a volatile call over no column: each row a group.)
+    let given = if given.is_infinite() && read.is_empty() { given } else { 1.0 };
+    any.then(|| Groups::Calls(Arc::new((given, read))))
+}
+
 /// An output column of a node: its estimated width, and the base relation column it is.
 #[derive(Clone, Default)]
 struct ColInfo {
@@ -496,7 +527,17 @@ struct ColInfo {
     distinct: Option<f64>,
     /// An expression's groups (estimate_num_groups over the Vars it reads): what grouping by
     /// it estimates, where other estimates take it as unknown.
-    groups: Option<f64>,
+    groups: Option<Groups>,
+}
+
+/// What a column that is an expression counts in a grouping (`ColInfo::groups`).
+#[derive(Clone)]
+enum Groups {
+    Count(f64),
+    /// One with a set-returning call in it: the rows the call gives, and the columns it reads.
+    /// estimate_num_groups counts the columns' values, and at the end the most rows any of
+    /// the keys gives (srf_multiplier).
+    Calls(Arc<(f64, Vec<ColInfo>)>),
 }
 
 impl std::fmt::Debug for ColInfo {
@@ -2212,6 +2253,9 @@ fn subquery_var_stats(input: &Plan, cols: &mut [ColInfo], rows: f64, arm: bool) 
     for (c, u) in cols.iter_mut().zip(unique) {
         c.var = None;
         c.distinct = u.then(|| costs::clamp_rows(rows));
+        if matches!(c.groups, Some(Groups::Calls(_))) {
+            c.groups = None;
+        }
     }
 }
 
@@ -7743,6 +7787,7 @@ impl Builder<'_, '_> {
                             // without statistics by their distinct counts.)
                             groups: {
                                 use super::extstat::{GroupVar, add_unique};
+                                let calls = calls_read(e, &c.node.cols);
                                 let cat = self.ctx.catalog();
                                 let mut vars = Vec::new();
                                 let mut other = 1.0;
@@ -7753,8 +7798,10 @@ impl Builder<'_, '_> {
                                         None => other *= costs::DEFAULT_NUM_DISTINCT,
                                     }
                                 }
-                                (!vars.is_empty() && !e.is_volatile()).then(|| {
-                                    super::extstat::num_groups(self.ctx, vars, other, c.node.rows, Some(c.node.rows))
+                                calls.or_else(|| {
+                                    (!vars.is_empty() && !e.is_volatile()).then(|| {
+                                        Groups::Count(super::extstat::num_groups(self.ctx, vars, other, c.node.rows, Some(c.node.rows)))
+                                    })
                                 })
                             },
                         },
@@ -8144,6 +8191,39 @@ impl Builder<'_, '_> {
                     })
                     .collect();
                 n.width = exprs.iter().map(|e| type_width(&e.ty())).sum();
+                // (The input's columns, then the calls' values, as the expressions read them.)
+                if c.node.cols.len() == c.exported.len() {
+                    let mut of = c.node.cols.clone();
+                    let rows_of = |s: &crate::sql::plan::SrfCall| match user(s) {
+                        Some(f) => f.prorows() as f64,
+                        None => costs::call_rows(&s.func, &s.args),
+                    };
+                    for s in srfs {
+                        let mut read: Vec<ColInfo> = Vec::new();
+                        let mut seen: Vec<usize> = Vec::new();
+                        for j in s.args.iter().flat_map(|a| a.columns()) {
+                            if j < c.node.cols.len() && !seen.contains(&j) {
+                                seen.push(j);
+                                read.push(c.node.cols[j].clone());
+                            }
+                        }
+                        let volatile = s.func.volatility == 'v' || s.args.iter().any(crate::sql::paths::expr_volatile_deep);
+                        let rows = if read.is_empty() && volatile { f64::INFINITY } else { rows_of(s) };
+                        let given = ColInfo { width: type_width(&s.ty), groups: Some(Groups::Calls(Arc::new((rows, read)))), ..ColInfo::default() };
+                        of.extend(std::iter::repeat_n(given, s.ncols.max(1)));
+                    }
+                    n.cols = exprs
+                        .iter()
+                        .map(|e| match e {
+                            Expr::Col(j, _) => of.get(*j).cloned().unwrap_or_default(),
+                            Expr::Srf(i, t) => {
+                                let at = c.node.cols.len() + srfs.iter().take(*i).map(|s| s.ncols.max(1)).sum::<usize>();
+                                ColInfo { width: type_width(t), ..of.get(at).cloned().unwrap_or_default() }
+                            }
+                            e => ColInfo { width: type_width(&e.ty()), groups: calls_read(e, &of), ..ColInfo::default() },
+                        })
+                        .collect();
+                }
                 // Computing its level's target list over a grouping (split_pathtarget_at_srfs):
                 // the grouping returns what the expressions read of it, in the order they
                 // read it (its keys, aggregates and GROUPING() calls, not the grouping
@@ -9187,6 +9267,10 @@ impl Builder<'_, '_> {
                             Expr::Col(j, _) => windowed(pin, *j) || input_computes(pin, *j),
                             _ => true,
                         }),
+                        // (A column past the input's is a call's value.)
+                        Plan::ProjectSet { input: si, exprs, .. } => {
+                            exprs.get(i).is_some_and(|e| !matches!(e, Expr::Col(j, _) if *j < super::binder::plan_width(si)))
+                        }
                         p => windowed(p, i) || input_computes(p, i),
                     };
                     // (A key listed twice is one key: remove_redundant pathkeys.)
@@ -9335,6 +9419,28 @@ impl Builder<'_, '_> {
                             .iter()
                             .filter(|e| !matches!(e, Expr::Col(..)))
                             .map(costs::qual_cost)
+                            .sum();
+                        n.total_cost += per * n.rows;
+                    }
+                    if let Plan::ProjectSet { input: si, exprs, srfs } = &**input {
+                        let cat = self.ctx.catalog();
+                        // (The call a column past the input's is of.)
+                        let iw = super::binder::plan_width(si);
+                        let of: Vec<usize> = srfs.iter().enumerate().flat_map(|(i, s)| std::iter::repeat_n(i, s.ncols.max(1))).collect();
+                        let calls = |i: usize| srfs.get(i).map_or(0.0, |s| srf_call_cost(&cat, s));
+                        let per: f64 = exprs
+                            .iter()
+                            .map(|e| {
+                                let mut c = costs::qual_cost(e);
+                                e.walk(&mut |x| {
+                                    match x {
+                                        Expr::Srf(i, _) => c += calls(*i),
+                                        Expr::Col(j, _) if *j >= iw => c += of.get(*j - iw).map_or(0.0, |i| calls(*i)),
+                                        _ => {}
+                                    }
+                                });
+                                c
+                            })
                             .sum();
                         n.total_cost += per * n.rows;
                     }
@@ -9848,11 +9954,11 @@ impl Builder<'_, '_> {
                 }
                 n.children.push(app.node.child("Outer"));
                 match best {
-                    Some(u) if !can_hash || parallel::cheaper(&u, &n) => {
+                    // (add_path: fuzzily as cheap, the path in order makes the hashed one redundant.)
+                    Some(u) if !can_hash || !parallel::unsorted_kept(&n, &u) => n = u,
+                    Some(u) if parallel::cheaper(&u, &n) => {
                         let hashed = std::mem::replace(&mut n, u);
-                        if can_hash {
-                            n.alt = Some(Box::new(hashed));
-                        }
+                        n.alt = Some(Box::new(hashed));
                     }
                     Some(u) => n.alt = Some(Box::new(u)),
                     None => {}
@@ -12112,6 +12218,10 @@ impl Builder<'_, '_> {
         // LIMIT above to weigh: its bounded Sort over the hashed form may start sooner than
         // the sorted ones (Limit -> Sort -> HashAggregate).
         let mut others: Vec<ExNode> = Vec::new();
+        // (add_path: whether the hashed union stays beside `s`, one of its paths in order.)
+        let hash_kept = |s: &ExNode| can_hash && hs.children.first().is_none_or(|agg| parallel::unsorted_kept(agg, s));
+        let whole_kept = sorted_whole.as_ref().is_none_or(|(s, _)| hash_kept(s));
+        let either_kept = whole_kept && merged.as_ref().is_none_or(|(s, _)| hash_kept(s));
         let mut best = hs;
         // (add_path between the union's two sorted paths, in one order: the one fuzzily no
         // cheaper in total and no sooner to start than the other isn't kept, for a LIMIT
@@ -12129,10 +12239,10 @@ impl Builder<'_, '_> {
             // dominates what was kept, fuzzily, as add_path between paths in one order.)
             let mut best_is_whole = false;
             if let Some((_, top)) = sorted_whole {
-                if !can_hash || parallel::cheaper(&top, &best) {
+                if !whole_kept || parallel::cheaper(&top, &best) {
                     let hashed = std::mem::replace(&mut best, top);
                     best_is_whole = true;
-                    if can_hash {
+                    if either_kept {
                         others.push(hashed);
                     }
                 } else if keep_whole {
@@ -12159,9 +12269,9 @@ impl Builder<'_, '_> {
                 (None, None) => None,
             };
             if let Some(top) = kept {
-                if !can_hash || parallel::cheaper(&top, &best) {
+                if !either_kept || parallel::cheaper(&top, &best) {
                     let hashed = std::mem::replace(&mut best, top);
-                    if can_hash {
+                    if either_kept {
                         others.push(hashed);
                     }
                 } else {
@@ -12240,7 +12350,18 @@ impl Builder<'_, '_> {
         // (The relation's rows, as its scan estimated them: what its restrictions leave of
         // the values, not the rows of the input grouped.)
         let mut rel_rows = None;
+        let mut given = 1.0f64;
+        let mut read = Vec::new();
         for c in cols {
+            match &c.groups {
+                Some(Groups::Calls(x)) => {
+                    given = given.max(x.0);
+                    read.extend(&x.1);
+                }
+                _ => read.push(c),
+            }
+        }
+        for c in read {
             match &c.var {
                 // A plain scan can supply the arm's target list without
                 // a Project. Count booleans as in group_num_groups.
@@ -12251,13 +12372,19 @@ impl Builder<'_, '_> {
                     }
                     super::extstat::add_unique(&mut vars, super::extstat::GroupVar::of(&cat, v))
                 }
-                None => total *= c.groups.filter(|_| own).or(c.distinct).unwrap_or(costs::DEFAULT_NUM_DISTINCT),
+                None => {
+                    let count = match c.groups {
+                        Some(Groups::Count(n)) if own => Some(n),
+                        _ => c.distinct,
+                    };
+                    total *= count.unwrap_or(costs::DEFAULT_NUM_DISTINCT);
+                }
             }
         }
         // (estimate_num_groups scales a relation's distinct values to its own rows, rel->rows,
         // however many rows a join above makes of them.)
         let rel_rows = rel_rows.unwrap_or(in_rows);
-        super::extstat::num_groups(self.ctx, vars, total, in_rows, Some(rel_rows))
+        given_groups(super::extstat::num_groups(self.ctx, vars, total, in_rows, Some(rel_rows)), given, in_rows)
     }
 
     /// estimate_num_groups over GROUP BY expressions of the input's columns `cols`: a
@@ -12582,7 +12709,33 @@ impl Builder<'_, '_> {
         let mut total = 1.0;
         let mut vars = Vec::new();
         let mut defaults: Vec<usize> = Vec::new();
+        let mut given = 1.0f64;
         for g in groups {
+            // (A set-returning call's column among those it reads: what the call reads counts.)
+            let calls: Vec<&(f64, Vec<ColInfo>)> = g
+                .columns()
+                .into_iter()
+                .filter_map(|j| match cols.get(j).and_then(|c| c.groups.as_ref()) {
+                    Some(Groups::Calls(x)) => Some(&**x),
+                    _ => None,
+                })
+                .collect();
+            // (expression_returns_set_rows: the call alone, not one inside an expression; a volatile one over no column.)
+            let bare = matches!(g, Expr::Col(..)) || g.columns().len() == calls.len() && calls.iter().all(|c| c.1.is_empty() && c.0.is_infinite());
+            for (rows, read) in &calls {
+                if bare {
+                    given = given.max(*rows);
+                }
+                if g.ty() == DataType::Bool {
+                    continue;
+                }
+                for c in read {
+                    match &c.var {
+                        Some(v) => add_unique(&mut vars, GroupVar::of(&cat, v)),
+                        None => total *= c.distinct.unwrap_or(costs::DEFAULT_NUM_DISTINCT),
+                    }
+                }
+            }
             if g.ty() == DataType::Bool {
                 total *= 2.0;
                 continue;
@@ -12590,10 +12743,14 @@ impl Builder<'_, '_> {
             if let Expr::Col(j, _) = g {
                 match cols.get(*j).and_then(|c| c.var.as_ref()) {
                     Some(v) => add_unique(&mut vars, GroupVar::of(&cat, v)),
+                    None if !calls.is_empty() => {}
                     None => {
                         total *= cols
                             .get(*j)
-                            .and_then(|c| c.groups.or(c.distinct))
+                            .and_then(|c| match c.groups {
+                                Some(Groups::Count(n)) => Some(n),
+                                _ => c.distinct,
+                            })
                             .unwrap_or(costs::DEFAULT_NUM_DISTINCT)
                     }
                 }
@@ -12627,6 +12784,7 @@ impl Builder<'_, '_> {
             for j in used {
                 match cols.get(j).and_then(|c| c.var.as_ref()) {
                     Some(v) => add_unique(&mut vars, GroupVar::of(&cat, v)),
+                    None if matches!(cols.get(j), Some(ColInfo { groups: Some(Groups::Calls(_)), .. })) => {}
                     None if !defaults.contains(&j) => {
                         defaults.push(j);
                         total *= cols.get(j).and_then(|c| c.distinct).unwrap_or(costs::DEFAULT_NUM_DISTINCT);
@@ -12635,7 +12793,7 @@ impl Builder<'_, '_> {
                 }
             }
         }
-        super::extstat::num_groups(self.ctx, vars, total, in_rows, Some(in_rows))
+        given_groups(super::extstat::num_groups(self.ctx, vars, total, in_rows, Some(in_rows)), given, in_rows)
     }
 
     /// make_sort_input_target for a ProjectSet over a Sort: the sort's input target is the
@@ -14704,9 +14862,9 @@ impl Builder<'_, '_> {
                 // (NUM_EXEC_QUAL: twice the rows the node puts out.)
                 let out_rows = {
                     let cat = self.ctx.catalog();
-                    let cols = c.node.cols.clone();
+                    let (cols, rel_rows) = (c.node.cols.clone(), c.node.rows);
                     let vars = |i: usize| cols.get(i).and_then(|c| c.var.clone());
-                    let nd = |i: usize| cols.get(i).filter(|c| c.var.is_none()).and_then(|c| c.distinct);
+                    let nd = |i: usize| col_distinct(&cols, i, rel_rows);
                     let est = costs::Est {
                         cat: &cat,
                         fmt: self.ctx.fmt(),
@@ -14754,9 +14912,9 @@ impl Builder<'_, '_> {
                     .add_qual(label, removed, text, Some(Removed::Diff(input_key)));
                 c.node.key = Some(key);
                 let cat = self.ctx.catalog();
-                let cols = c.node.cols.clone();
+                let (cols, rel_rows) = (c.node.cols.clone(), c.node.rows);
                 let vars = |i: usize| cols.get(i).and_then(|c| c.var.clone());
-                let nd = |i: usize| cols.get(i).filter(|c| c.var.is_none()).and_then(|c| c.distinct);
+                let nd = |i: usize| col_distinct(&cols, i, rel_rows);
                 let est = costs::Est {
                     cat: &cat,
                     fmt: self.ctx.fmt(),
@@ -14836,15 +14994,16 @@ impl Builder<'_, '_> {
                 };
                 let (sel, qc) = {
                     let cat = self.ctx.catalog();
-                    let cols = c.node.cols.clone();
+                    let (cols, rel_rows) = (c.node.cols.clone(), c.node.rows);
                     let vars = |i: usize| cols.get(i).and_then(|c| c.var.clone());
+                    let nd = |i: usize| col_distinct(&cols, i, rel_rows);
                     let est = costs::Est {
                         cat: &cat,
                         fmt: self.ctx.fmt(),
                         vars: &vars,
                         exprs: &[],
                         endpoint: None,
-                        distinct: None,
+                        distinct: Some(&nd),
                         user: None,
                         same_rel: true,
                     };
