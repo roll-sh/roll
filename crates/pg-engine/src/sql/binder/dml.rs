@@ -2178,7 +2178,7 @@ impl Binder<'_, '_> {
                         _ => {
                             return Err(with_pos(
                                 Error::new(
-                                    code::SYNTAX_ERROR,
+                                    code::FEATURE_NOT_SUPPORTED,
                                     "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression",
                                 ),
                                 ast::location(src),

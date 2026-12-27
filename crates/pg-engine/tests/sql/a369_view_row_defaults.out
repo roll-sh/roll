@@ -1,0 +1,268 @@
+> create table lg(id int, a int, b int, w text)
+-- CREATE TABLE
+
+> create table t(id int primary key, a int, b int default 7, c text default 'tc')
+-- CREATE TABLE
+
+> insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3)
+-- INSERT 0 3
+
+> create rule al as on update to t do also insert into lg values (old.id, new.a, new.b, 'also')
+-- CREATE RULE
+
+> create view v as select id, a, b, c from t
+-- CREATE VIEW
+
+> create view vd as select id, a, b, c from t
+-- CREATE VIEW
+
+> alter view vd alter b set default 70
+-- ALTER VIEW
+
+> create view vv as select * from vd
+-- CREATE VIEW
+
+> create view vb with (security_barrier) as select id, a, b, c from t where id < 100 with check option
+-- CREATE VIEW
+
+> create table s(x int, y int)
+-- CREATE TABLE
+
+> insert into s values (11, 12)
+-- INSERT 0 1
+
+> update t set (a, b) = (3, default) where id = 1
+-- UPDATE 1
+
+> update t set (a, b) = (4, 5) where id = 1
+-- UPDATE 1
+
+> update t set (a, b) = row(6, default) where id = 1
+-- UPDATE 1
+
+> select * from lg
+id:int4 | a:int4 | b:int4 | w:text
+1 | 3 | 7 | also
+1 | 4 | 5 | also
+1 | 6 | 7 | also
+-- SELECT 3
+
+> delete from lg
+-- DELETE 3
+
+> update v set (a, b) = (3, default) where id = 1
+-- UPDATE 1
+
+> select * from lg
+id:int4 | a:int4 | b:int4 | w:text
+1 | 3 | NULL | also
+-- SELECT 1
+
+> delete from lg
+-- DELETE 1
+
+> update v set (a, b) = (4, 5) where id = 1
+-- UPDATE 1
+
+> select * from lg
+id:int4 | a:int4 | b:int4 | w:text
+1 | 4 | 5 | also
+-- SELECT 1
+
+> delete from lg
+-- DELETE 1
+
+> update v set (a, b) = row(6, default) where id = 1
+-- UPDATE 1
+
+> select * from lg
+id:int4 | a:int4 | b:int4 | w:text
+1 | 6 | NULL | also
+-- SELECT 1
+
+> delete from lg
+-- DELETE 1
+
+> update v set (a) = row(default) where id = 1
+-- UPDATE 1
+
+> select * from lg
+id:int4 | a:int4 | b:int4 | w:text
+1 | NULL | NULL | also
+-- SELECT 1
+
+> delete from lg
+-- DELETE 1
+
+> update vd set (a, b) = (3, default) where id = 2
+-- UPDATE 1
+
+> update vd set (b, a) = (default, default) where id = 2
+-- UPDATE 1
+
+> update vd set b = default, (a, c) = (8, default) where id = 2
+-- UPDATE 1
+
+> select * from lg
+id:int4 | a:int4 | b:int4 | w:text
+2 | 3 | 70 | also
+2 | 8 | 70 | also
+2 | NULL | 70 | also
+-- SELECT 3
+
+> delete from lg
+-- DELETE 3
+
+> update vv set (a, b) = (3, default) where id = 2
+-- UPDATE 1
+
+> update vb set (a, b) = (3, default) where id = 3
+-- UPDATE 1
+
+> update vb set (a, b) = (x, default) from s where id = 3
+-- UPDATE 1
+
+> select * from lg
+id:int4 | a:int4 | b:int4 | w:text
+2 | 3 | NULL | also
+3 | 11 | NULL | also
+3 | 3 | NULL | also
+-- SELECT 3
+
+> delete from lg
+-- DELETE 3
+
+> select * from t order by id
+id:int4 | a:int4 | b:int4 | c:text
+1 | NULL | NULL | tc
+2 | 3 | NULL | NULL
+3 | 11 | NULL | tc
+-- SELECT 3
+
+> create rule ins as on update to t where new.a > 50 do instead insert into lg values (old.id, new.a, new.b, 'instead')
+-- CREATE RULE
+
+> update v set (a, b) = (60, default) where id = 1
+-- UPDATE 0
+
+> update vd set (a, b) = (61, default) where id = 1
+-- UPDATE 0
+
+> update v set (a, b) = (2, default) where id = 1
+-- UPDATE 1
+
+> select * from lg
+id:int4 | a:int4 | b:int4 | w:text
+1 | 2 | NULL | also
+1 | 60 | NULL | also
+1 | 60 | NULL | instead
+1 | 61 | 70 | also
+1 | 61 | 70 | instead
+-- SELECT 5
+
+> delete from lg
+-- DELETE 5
+
+> prepare p(int) as update vd set (a, b) = ($1, default) where id = 2
+-- PREPARE
+
+> execute p(5)
+-- UPDATE 1
+
+> execute p(70)
+-- UPDATE 0
+
+> with w as (select 1 as k) update vd set (a, b) = (k, default) from w where id = 3
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> select * from lg order by 1, 2
+id:int4 | a:int4 | b:int4 | w:text
+2 | 5 | 70 | also
+2 | 70 | 70 | also
+2 | 70 | 70 | instead
+-- SELECT 3
+
+> select * from t order by id
+id:int4 | a:int4 | b:int4 | c:text
+1 | 2 | NULL | tc
+2 | 5 | 70 | NULL
+3 | 11 | NULL | tc
+-- SELECT 3
+
+> update v set (a, b) = (1, default, 2)
+ERROR 42601: number of columns does not match number of values (at 23)
+
+> update v set (a, b) = (default)
+ERROR 0A000: source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression (at 24)
+
+> update v set (a, nope) = (1, default)
+ERROR 42703: column "nope" of relation "v" does not exist (at 18)
+
+> create table bal(id int, b int, old_b int)
+-- CREATE TABLE
+
+> create table acc(id int primary key, a int, b int)
+-- CREATE TABLE
+
+> insert into acc values (1, 1, 1), (2, 2, 2)
+-- INSERT 0 2
+
+> create rule au as on update to acc where new.b > 5 do also insert into bal values (new.id, new.b, old.b)
+-- CREATE RULE
+
+> create view va as select id, a, b from acc
+-- CREATE VIEW
+
+> alter view va alter b set default 8
+-- ALTER VIEW
+
+> create view vva as select id, a, b from va
+-- CREATE VIEW
+
+> alter view vva alter b set default 3
+-- ALTER VIEW
+
+> update va set (a, b) = (3, default) where id = 1
+-- UPDATE 1
+
+> update vva set (a, b) = (3, default) where id = 2
+-- UPDATE 1
+
+> update vva set (b, a) = (9, default) where id = 2
+-- UPDATE 1
+
+> select * from bal
+id:int4 | b:int4 | old_b:int4
+1 | 8 | 1
+2 | 9 | 3
+-- SELECT 2
+
+> select * from acc order by id
+id:int4 | a:int4 | b:int4
+1 | 3 | 8
+2 | NULL | 9
+-- SELECT 2
+
+> insert into va values (1, 5, 5) on conflict (id) do update set (a, b) = (0, default)
+ERROR 0A000: INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+
+> merge into va using (values (2)) s(k) on id = k when matched then update set (a, b) = (k, default)
+ERROR 0A000: cannot execute MERGE on relation "acc"
+DETAIL: MERGE is not supported for relations with rules.
+
+> select * from bal
+id:int4 | b:int4 | old_b:int4
+1 | 8 | 1
+2 | 9 | 3
+-- SELECT 2
+
+> drop table bal, acc, s, lg, t cascade
+NOTICE 00000: drop cascades to 6 other objects
+DETAIL: drop cascades to view v
+DETAIL: drop cascades to view vd
+DETAIL: drop cascades to view vv
+DETAIL: drop cascades to view vb
+DETAIL: drop cascades to view va
+DETAIL: drop cascades to view vva
+-- DROP TABLE
+
