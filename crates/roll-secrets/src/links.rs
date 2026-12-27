@@ -56,6 +56,11 @@ impl Link {
         format!("link:{}:{}:{}", self.kind, self.r#ref, self.field)
     }
 
+    /// The branch whose own password a live link reads, when it isn't the main one.
+    pub(crate) fn branch(&self) -> Option<&str> {
+        self.options.get("branch").and_then(Json::as_str).filter(|b| *b != "main")
+    }
+
     pub fn option_u64(&self, name: &str) -> Option<u64> {
         self.options.get(name).and_then(Json::as_u64)
     }

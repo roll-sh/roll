@@ -12,7 +12,8 @@
 //!   `table` sink matches its category and role, and — for the table-scoped categories (DML,
 //!   DDL, QUERY) — its `keyspace.table` (fnmatch with `FNM_EXTMATCH` patterns, [`glob`]).
 //!   Rules only see events with a table context.
-//! - **CQL** ([`statement`]): one row per statement after it ran, `operation` the query text,
+//! - **CQL** ([`statement`]): one row per statement after it ran, `operation` the query text (only
+//!   kind and name of one that can hold a password, which the reference keeps: [`crate::passwords`]),
 //!   `error` whether it failed; requests refused as unauthorized are not logged (the reference
 //!   checks access before auditing), nor are statements that don't parse. A batch logs a row per
 //!   statement it holds. Logins ([`login`]) are `AUTH` rows with operation `LOGIN`.
@@ -603,7 +604,7 @@ pub async fn statement(
                 consistency: consistency.name(),
                 keyspace,
                 table,
-                operation: text,
+                operation: &crate::passwords::kept_of(ks, stmt, text),
                 error,
                 user: state.user.as_deref(),
                 source: state.client.address.map(|a| a.ip()),
@@ -614,10 +615,11 @@ pub async fn statement(
 }
 
 /// Audits a statement that failed before it was prepared (it is parsed again to learn its
-/// category; one that doesn't parse isn't logged).
+/// category; one that doesn't parse isn't logged). `keyspace` is the request's own, if it had one.
 pub async fn unprepared(
     db: &Arc<Database>,
     state: &SessionState,
+    keyspace: Option<&str>,
     text: &str,
     consistency: crate::error::Consistency,
     r: &Result<Response>,
@@ -629,7 +631,7 @@ pub async fn unprepared(
         return;
     }
     if let Ok(stmt) = crate::session::parse(text, db.dialect()) {
-        let ks = state.keyspace.as_deref();
+        let ks = keyspace.or(state.keyspace.as_deref());
         statement(db, state, &stmt, ks, text, consistency, r).await;
     }
 }
@@ -644,12 +646,14 @@ pub fn batch_statements(
     if !db.audit_may_log(Category::Dml) {
         return Vec::new();
     }
+    // The batch's own keyspace holds for the texts in it (`Session::prepare_text`).
+    let keyspace = b.params.keyspace.as_ref().or(state.keyspace.as_ref());
     b.statements
         .iter()
         .filter_map(|s| match s {
             crate::response::BatchStatement::Query { text, .. } => {
                 let stmt = crate::session::parse(text, db.dialect()).ok()?;
-                Some((Arc::new(stmt), state.keyspace.clone(), text.clone()))
+                Some((Arc::new(stmt), keyspace.cloned(), text.clone()))
             }
             crate::response::BatchStatement::Prepared { id, .. } => {
                 let p = db.get_prepared(id)?;

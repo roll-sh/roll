@@ -10,7 +10,7 @@ const TRIGGER = "h-6 shrink-0 rounded-md border border-line-2 px-2 text-[13px] w
 
 /** What roll adds to the person's words, said before they ask. */
 function carries(note: string | undefined, outside: boolean): string {
-  if (!note) return "Your comment on the change: your words, the error's last lines (masked) and links to the preview.";
+  if (!note) return "Your comment on the change: your words, that the preview failed and links to it. The error isn't in it, because everybody who can read the repository reads the comment.";
   if (outside) return "Your comment on the change: only your words. A note from outside the team is never quoted to a bot.";
   return "Your comment on the change: your words, the note, and links to its crop, replay and logs.";
 }

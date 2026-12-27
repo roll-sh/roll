@@ -1,10 +1,11 @@
 //! Signed URLs: download URLs anyone can use until they expire, and upload URLs for one key.
 //!
 //! A token is an HS256 JWT (Supabase's format) signed with a key derived from the deployment's
-//! API key: `{url: "<bucket>/<key>", scope: "download" | "upload", iat, exp}`, plus `versionId`
-//! for a version's download, and `owner` and `upsert` for uploads. It's checked in constant time
-//! and bound to its path and scope. Signing checks the caller may read (or write) the object;
-//! using the URL needs nothing else, as on Supabase.
+//! API key, uploads' with another than downloads' (`Store::api_upload_keys`):
+//! `{url: "<bucket>/<key>", scope: "download" | "upload", iat, exp}`, plus `versionId` for a
+//! version's download, and `owner` and `upsert` for uploads. It's checked in constant time and
+//! bound to its path and scope. Signing checks the caller may read (or write) the object; using
+//! the URL needs nothing else, as on Supabase.
 
 use crate::auth;
 use crate::error::{ApiError, ApiResult};
@@ -15,14 +16,12 @@ use axum::body::Body;
 use axum::response::Response;
 use s3_server::app::AppCaller;
 use s3_store::Class;
-use s3_store::api::jwt;
+use s3_store::api::{UPLOAD_LINK_S, jwt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 pub(crate) const DOWNLOAD: &str = "download";
 pub(crate) const UPLOAD: &str = "upload";
-/// How long a signed upload URL lasts (Supabase's default).
-const UPLOAD_EXPIRY_S: i64 = 2 * 3600;
 /// The longest a signed download URL may last.
 const MAX_EXPIRY_S: i64 = 10 * 365 * 86_400;
 
@@ -30,14 +29,22 @@ pub(crate) async fn sign_token(r: &Req, mut claims: Map<String, Value>, expires_
     let now = r.store().now().div_euclid(1000);
     claims.insert("iat".into(), json!(now));
     claims.insert("exp".into(), json!(now + expires_in));
-    let key = r.store().api_url_key().await?;
+    let key = match claims.get("scope").and_then(Value::as_str) {
+        Some(UPLOAD) => r.store().api_upload_keys().await?.signs,
+        _ => r.store().api_url_key().await?,
+    };
     Ok(jwt::sign_hs256(&key, &Value::Object(claims)))
 }
 
 /// A token's claims, if it's ours, for `url`, of `scope`, and not expired.
 pub(crate) async fn verify_token(r: &Req, token: &str, url: &str, scope: &str) -> ApiResult<Map<String, Value>> {
-    let key = r.store().api_url_key().await?;
-    let claims = jwt::verify_hs256(&key, token).map_err(|e| ApiError::invalid_jwt(e.to_string()))?;
+    let claims = if scope == UPLOAD {
+        let keys = r.store().api_upload_keys().await?;
+        jwt::verify_hs256(&keys.signs, token).or_else(|e| keys.also.map_or(Err(e), |k| jwt::verify_hs256(&k, token)))
+    } else {
+        jwt::verify_hs256(&r.store().api_url_key().await?, token)
+    }
+    .map_err(|e| ApiError::invalid_jwt(e.to_string()))?;
     let got = claims.get("scope").and_then(Value::as_str);
     // Tokens without a scope are downloads (Supabase's older tokens), never uploads.
     let scope_ok = match scope {
@@ -197,8 +204,19 @@ pub(crate) async fn sign_upload(r: &Req, rest: &str) -> ApiResult<Response> {
     claims.insert("url".into(), json!(url));
     claims.insert("upsert".into(), json!(upsert));
     claims.insert("scope".into(), json!(UPLOAD));
-    let token = sign_token(r, claims, UPLOAD_EXPIRY_S).await?;
+    let token = sign_token(r, claims, UPLOAD_LINK_S).await?;
     Ok(json_response(&json!({ "url": format!("/object/upload/sign/{url}?token={token}"), "token": token })))
+}
+
+/// Whether a request's headers and address show a caller whose body may be kept: a key or a token
+/// that holds, or a signed upload URL.
+pub(crate) async fn known(r: &Req) -> bool {
+    if auth::required(r).await.is_ok() {
+        return true;
+    }
+    let Some(Ok((bucket, key))) = r.path.strip_prefix("object/upload/sign/").map(object_path) else { return false };
+    let Some(token) = r.q("token") else { return false };
+    verify_token(r, token, &format!("{bucket}/{key}"), UPLOAD).await.is_ok()
 }
 
 /// `PUT /object/upload/sign/{bucket}/{key}?token=`: the upload, as the signer.

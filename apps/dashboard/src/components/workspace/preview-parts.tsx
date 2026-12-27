@@ -23,7 +23,9 @@ export const PREVIEW_KIND_ICON: Record<PreviewKind, LucideIcon> = {
 
 export function TextAgainst({ diff, branch, what = "words" }: { diff: TextDiff; branch: string; what?: "words" | "api" }) {
   if (diff.added_n + diff.removed_n === 0) return null;
-  const more = diff.added_n + diff.removed_n - diff.added.length - diff.removed.length;
+  // Without the lines, for who may not read them, the counts above say it all.
+  const listed = diff.added.length + diff.removed.length;
+  const more = listed && diff.added_n + diff.removed_n - listed;
   const label = what === "api" ? `Its API against ${branch}` : `Its words against ${branch}`;
   return (
     <div className="mt-1.5 text-[13px]" aria-label={label}>

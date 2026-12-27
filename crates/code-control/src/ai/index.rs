@@ -6,16 +6,21 @@
 
 use crate::model::RepoRow;
 use crate::{Code, Error, Result, cs_id};
+use anyhow::Context as _;
 use async_trait::async_trait;
-use code_index::{Posting, Query, RepoIndex, Update};
+use code_index::{CatchUp, Look, Posting, Query, RepoIndex, Update};
 use code_store::{ChangesetId, FileStatus, Oid, Store};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Files written per index transaction at most, and their bytes together.
+/// Files an index is given in one step at most, and their bytes together.
 const BATCH: usize = 25;
 const BATCH_BYTES: usize = 512 << 10;
+/// Files a first build reads from object storage together at most, and their bytes together.
+const READS: usize = 16;
+const READ_BYTES: u64 = 4 << 20;
 /// Trigrams (16 bytes each) a first build keeps before it writes them, and per transaction.
 const POSTINGS: usize = 2_000_000;
 const POST: usize = 20_000;
@@ -24,6 +29,8 @@ const POST: usize = 20_000;
 const REST: u32 = 2;
 /// Code searches at once on a node: each has a thread of its own.
 pub(crate) const SEARCHES: usize = 4;
+/// How long a search looks before it answers with what it has, and where to go on.
+const SEARCH_TIME: Duration = Duration::from_secs(2);
 /// How long a request waits for an index built before to catch up, whatever it waits for a first
 /// build: mostly a file or two.
 const CATCH_UP: Duration = Duration::from_secs(1);
@@ -34,18 +41,33 @@ const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
 /// Files a first build indexes at most (the rest of a huge repo isn't searchable).
 const MAX_BUILD_FILES: usize = 200_000;
 
+/// Reads the files a search finds no text of in the index: those that aren't as the index has them,
+/// and at the index's head those there was no room for.
 struct StoreSource {
     store: Arc<Store>,
     repo: String,
-    at: ChangesetId,
+    changed: HashMap<String, (Oid, u64)>,
+    head: Option<ChangesetId>,
+}
+
+impl StoreSource {
+    async fn one(&self, path: &str) -> anyhow::Result<Vec<u8>> {
+        if let Some((oid, size)) = self.changed.get(path) {
+            return Ok(self.store.read_blob(&self.repo, oid, *size).await?.to_vec());
+        }
+        let head = self.head.as_ref().ok_or_else(|| anyhow::anyhow!("no index to read a file of"))?;
+        Ok(self.store.read_file(&self.repo, head, path).await?.map_or_else(Vec::new, |f| f.data.to_vec()))
+    }
 }
 
 #[async_trait]
 impl code_index::Source for StoreSource {
-    async fn read(&self, path: &str) -> Option<Vec<u8>> {
-        // A file at hand is read without waiting: a search nobody waits for any more ends here.
-        tokio::task::yield_now().await;
-        self.store.read_file(&self.repo, &self.at, path).await.ok().flatten().map(|f| f.data.to_vec())
+    async fn read(&self, paths: &[&str]) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut reads = Vec::with_capacity(paths.len());
+        for path in paths {
+            reads.push(self.one(path));
+        }
+        futures::future::try_join_all(reads).await
     }
 }
 
@@ -58,11 +80,13 @@ struct Writer {
     bytes: usize,
     /// A first build's trigrams, written sorted, many files' together.
     postings: Option<Vec<Posting>>,
+    /// What an update has written so far, when it's more than one step: seen once it's all there.
+    so_far: Option<CatchUp>,
 }
 
 impl Writer {
     fn new(idx: Arc<RepoIndex>, first: bool) -> Writer {
-        Writer { idx, batch: Vec::new(), bytes: 0, postings: first.then(Vec::new) }
+        Writer { idx, batch: Vec::new(), bytes: 0, postings: first.then(Vec::new), so_far: None }
     }
 
     async fn add(&mut self, path: String, content: Option<Vec<u8>>) -> anyhow::Result<()> {
@@ -89,15 +113,22 @@ impl Writer {
                 }
             }
         }
-        tokio::task::spawn_blocking(move || self.idx.apply(Some(&head), &self.batch)).await?
+        tokio::task::spawn_blocking(move || match self.so_far {
+            Some(so_far) => so_far.finish(&head, &self.batch),
+            None => self.idx.apply(&head, &self.batch),
+        })
+        .await?
     }
 
     async fn write(&mut self) -> anyhow::Result<()> {
-        let (idx, batch, first) = (self.idx.clone(), std::mem::take(&mut self.batch), self.postings.take());
+        let (idx, batch, first, so_far) = (self.idx.clone(), std::mem::take(&mut self.batch), self.postings.take(), self.so_far.take());
         self.bytes = 0;
-        self.postings = rested(move || match first {
-            Some(mut postings) => idx.add(&batch, &mut postings).map(|()| Some(postings)),
-            None => idx.apply(None, &batch).map(|()| None),
+        (self.postings, self.so_far) = rested(move || match first {
+            Some(mut postings) => idx.add(&batch, &mut postings).map(|()| (Some(postings), None)),
+            None => {
+                let so_far = so_far.map_or_else(|| idx.catch_up(), Ok)?;
+                Ok((None, Some(so_far.write(&batch)?)))
+            }
         })
         .await?;
         Ok(())
@@ -148,6 +179,11 @@ async fn off_the_runtime<T: Send + 'static>(work: impl Future<Output = T> + Send
         })
     });
     Ok(rx.await?)
+}
+
+/// Runs `work` in a task of its own: if it panics, it has failed, and whoever waits goes on.
+async fn caught(work: impl Future<Output = anyhow::Result<()>> + Send + 'static) -> anyhow::Result<()> {
+    tokio::spawn(work).await?
 }
 
 /// Whether an index's work under way worked, once it's done.
@@ -242,33 +278,57 @@ impl Code {
                 }
                 out.finish(target).await?;
             }
-            None => {
-                let _first = self.ai.first_builds.acquire().await?;
-                let (store, repo, i) = (self.store.clone(), r.id.clone(), idx.clone());
-                let files = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, Oid, u64)>> {
-                    i.clear()?;
-                    let mut out = Vec::new();
-                    crate::reads::walk(&store, &repo, &head, MAX_BUILD_FILES * 2, |e| {
-                        if e.kind == code_store::EntryKind::File && out.len() < MAX_BUILD_FILES && e.size.unwrap_or(0) <= code_index::MAX_FILE_BYTES as u64 {
-                            out.push((e.path.clone(), e.oid, e.size.unwrap_or(0)));
-                        }
-                    })?;
-                    Ok(out)
-                })
-                .await??;
-                let mut out = Writer::new(idx, true);
-                for (path, oid, size) in files {
-                    // It moved to another node, which builds its own.
-                    if !self.owns_repo(&r.id) {
-                        return Ok(());
-                    }
-                    let content = self.store.read_blob(&r.id, &oid, size).await?.to_vec();
-                    out.add(path, Some(content)).await?;
-                }
-                out.finish(target).await?;
-            }
+            None => self.first_index(r, idx, head).await?,
         }
         Ok(())
+    }
+
+    /// A repo's first index, from every file at `head`. How it goes is in the log: it takes a while,
+    /// and searches wait for it. (One that fails is logged by who asked for it.)
+    async fn first_index(&self, r: &RepoRow, idx: Arc<RepoIndex>, head: ChangesetId) -> anyhow::Result<()> {
+        let _first = self.ai.first_builds.acquire().await?;
+        let started = std::time::Instant::now();
+        let (store, repo, i) = (self.store.clone(), r.id.clone(), idx.clone());
+        let files = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, Oid, u64)>> {
+            i.clear()?;
+            let mut out = Vec::new();
+            crate::reads::walk(&store, &repo, &head, MAX_BUILD_FILES * 2, |e| {
+                if e.kind == code_store::EntryKind::File && out.len() < MAX_BUILD_FILES && e.size.unwrap_or(0) <= code_index::MAX_FILE_BYTES as u64 {
+                    out.push((e.path.clone(), e.oid, e.size.unwrap_or(0)));
+                }
+            })?;
+            Ok(out)
+        })
+        .await??;
+        let (repo, all) = (r.full_name(), files.len());
+        tracing::info!(%repo, files = all, mb = files.iter().map(|f| f.2).sum::<u64>() >> 20, "building a codebase index");
+        let (mut out, mut done) = (Writer::new(idx, true), 0);
+        let mut files = files.into_iter().peekable();
+        while files.peek().is_some() {
+            // It moved to another node, which builds its own.
+            if !self.owns_repo(&r.id) {
+                tracing::info!(%repo, done, files = all, seconds = started.elapsed().as_secs(), "a codebase index's build stopped: the repository moved");
+                return Ok(());
+            }
+            // The next few are read together, to their end before any is written: a read that waits
+            // for the writing could run out of its own time.
+            let (mut reads, mut bytes) = (Vec::with_capacity(READS), 0);
+            while let Some((path, oid, size)) = files.next_if(|f| reads.is_empty() || (reads.len() < READS && bytes + f.2 <= READ_BYTES)) {
+                bytes += size;
+                reads.push(self.read_for_index(&r.id, path, oid, size));
+            }
+            for (path, content) in futures::future::try_join_all(reads).await.with_context(|| format!("after {done} of {all} files"))? {
+                out.add(path, Some(content)).await.with_context(|| format!("after {done} of {all} files"))?;
+                done += 1;
+            }
+        }
+        out.finish(cs_id(&head)).await.with_context(|| format!("after all {all} files"))?;
+        tracing::info!(%repo, files = all, seconds = started.elapsed().as_secs(), "built a codebase index");
+        Ok(())
+    }
+
+    async fn read_for_index(&self, repo: &str, path: String, oid: Oid, size: u64) -> anyhow::Result<(String, Vec<u8>)> {
+        Ok((path, self.store.read_blob(repo, &oid, size).await?.to_vec()))
     }
 
     /// Is the repo's index usable now, at its default head? If not, it's brought there in the
@@ -314,7 +374,9 @@ impl Code {
         building.insert(r.id.clone(), rx.clone());
         let r = r.clone();
         tokio::spawn(async move {
-            let done = me.index_repo(&r).await;
+            let started = std::time::Instant::now();
+            let (code, repo) = (me.clone(), r.clone());
+            let done = caught(async move { code.index_repo(&repo).await }).await;
             let worked = done.is_ok();
             match done {
                 Ok(()) => drop(me.ai.build_failed.lock().remove(&r.id)),
@@ -323,7 +385,7 @@ impl Code {
                     let times = failed.get(&r.id).map_or(0, |f| f.0);
                     let wait = (RETRY * (1 << times.min(6))).min(RETRY_MAX);
                     failed.insert(r.id.clone(), (times + 1, std::time::Instant::now() + wait));
-                    tracing::warn!(repo = %r.full_name(), error = %e, wait = ?wait, "building the codebase index");
+                    tracing::warn!(repo = %r.full_name(), error = format!("{e:#}"), seconds = started.elapsed().as_secs(), wait = ?wait, "building the codebase index");
                 }
             }
             me.ai.building.lock().remove(&r.id);
@@ -338,12 +400,24 @@ impl Code {
     /// answers for the rest.
     #[allow(clippy::too_many_arguments)]
     pub async fn search_code(&self, r: &RepoRow, q: &str, regex: bool, case_sensitive: bool, path: Option<&str>, limit: usize, rev: Option<&str>) -> Result<Value> {
-        self.search_code_with(r, q, regex, case_sensitive, path, limit, rev, 0).await
+        self.search_code_with(r, q, regex, case_sensitive, path, limit, rev, 0, None).await
     }
 
-    /// `search_code` keeping `context` lines (at most 3) around each match (`before`, `after`).
+    /// `search_code` keeping `context` lines (at most 3) around each match (`before`, `after`), and
+    /// going on after an earlier answer (its `next`).
     #[allow(clippy::too_many_arguments)]
-    pub async fn search_code_with(&self, r: &RepoRow, q: &str, regex: bool, case_sensitive: bool, path: Option<&str>, limit: usize, rev: Option<&str>, context: usize) -> Result<Value> {
+    pub async fn search_code_with(
+        &self,
+        r: &RepoRow,
+        q: &str,
+        regex: bool,
+        case_sensitive: bool,
+        path: Option<&str>,
+        limit: usize,
+        rev: Option<&str>,
+        context: usize,
+        after: Option<&str>,
+    ) -> Result<Value> {
         if self.ai.index.is_none() {
             return Err(Error::Unprocessable("code search is off on this server".into()));
         }
@@ -365,43 +439,64 @@ impl Code {
         }
         let turn = self.ai.searches.clone().acquire_owned().await.map_err(|e| Error::Internal(e.into()))?;
         let me = self.me.upgrade().ok_or_else(|| Error::Internal(anyhow::anyhow!("the server is stopping")))?;
-        let (r, q, path) = (r.clone(), q.to_string(), path.map(str::to_string));
+        let (r, q) = (r.clone(), query(q, regex, case_sensitive, limit, context));
+        let (path, after) = (path.map(str::to_string), after.map(str::to_string));
         off_the_runtime(async move {
             let _turn = turn;
-            me.search_files(&r, &q, regex, case_sensitive, path.as_deref(), limit, context, head, at).await
+            me.search_files(&r, &q, path.as_deref(), after.as_deref(), head.is_some(), at).await
         })
         .await
         .map_err(Error::Internal)?
     }
 
-    /// The search itself, on a blocking thread: at `head` (the default branch's, indexed) or `at`
-    /// another revision.
-    #[allow(clippy::too_many_arguments)]
-    async fn search_files(
-        &self,
-        r: &RepoRow,
-        q: &str,
-        regex: bool,
-        case_sensitive: bool,
-        path: Option<&str>,
-        limit: usize,
-        context: usize,
-        head: Option<ChangesetId>,
-        at: Option<ChangesetId>,
-    ) -> Result<Value> {
-        if let Some(at) = at.filter(|a| Some(*a) != head) {
-            return self.search_overlay(r, q, regex, case_sensitive, path, limit, context, head, at).await;
+    /// The search itself, on a blocking thread: the index's files, and in place of those that
+    /// differ at `at` (another revision) that revision's. It takes [`SEARCH_TIME`], give or take.
+    async fn search_files(&self, r: &RepoRow, q: &Query, path: Option<&str>, after: Option<&str>, indexed: bool, at: Option<ChangesetId>) -> Result<Value> {
+        let until = std::time::Instant::now() + SEARCH_TIME;
+        let path_ok = |p: &str| path.is_none_or(|g| code_review::glob::matches(g, p));
+        let index = match &self.ai.index {
+            Some(index) if indexed => Some(index.repo(&r.id).and_then(|i| i.snapshot()).map_err(Error::Internal)?),
+            _ => None,
+        };
+        // The head the index is at (a landing may have moved it since it was found ready): its
+        // files and their lines are that head's.
+        let base = match index.as_ref().map(|i| i.head()) {
+            Some(Some(head)) => Some(self.store.resolve(&r.id, head)?.ok_or(Error::Indexing)?),
+            Some(None) => return Err(Error::Indexing),
+            None => None,
+        };
+        let at = at.or(base).ok_or_else(|| Error::NotFound("nothing has landed yet".into()))?;
+        // The files that aren't as the index has them (every file, when nothing is indexed), those
+        // an index would hold by their size.
+        let mut files: Vec<(String, Option<(Oid, u64)>)> = Vec::new();
+        match base {
+            Some(base) if base != at => {
+                let diffs = self.store.compare(&r.id, &base, &at)?;
+                let ids: Vec<Oid> = diffs.iter().filter_map(|d| d.new_oid).collect();
+                let sizes = self.store.blob_sizes(&r.id, &ids)?;
+                files.extend(diffs.iter().map(|d| (d.path.to_string(), d.new_oid.and_then(|o| Some((o, *sizes.get(&o)?))))));
+            }
+            Some(_) => {}
+            None => {
+                crate::reads::walk(&self.store, &r.id, &at, MAX_BUILD_FILES, |e| {
+                    if e.kind == code_store::EntryKind::File {
+                        files.push((e.path.clone(), Some((e.oid, e.size.unwrap_or(0)))));
+                    }
+                })?;
+            }
         }
-        let head = head.ok_or_else(|| Error::NotFound("nothing has landed yet".into()))?;
-        let index = self.ai.index.as_ref().ok_or_else(|| Error::Unprocessable("code search is off on this server".into()))?;
-        let idx = index.repo(&r.id).map_err(Error::Internal)?;
-        let source = StoreSource { store: self.store.clone(), repo: r.id.clone(), at: head };
-        let glob = path.map(str::to_string);
-        let filter = move |p: &str| glob.as_deref().is_none_or(|g| code_review::glob::matches(g, p));
-        let res = idx.search(&query(q, regex, case_sensitive, limit, context), &source, &filter).await.map_err(search_error)?;
-        let mut v = serde_json::to_value(res).unwrap_or_default();
-        v["rev"] = json!(cs_id(&head));
-        v["overlay"] = Value::Null;
+        let (mut changed, mut blobs) = (BTreeMap::new(), HashMap::new());
+        for (path, blob) in files {
+            let blob = blob.filter(|(_, size)| *size <= code_index::MAX_FILE_BYTES as u64);
+            changed.insert(path.clone(), blob.is_some());
+            blobs.extend(blob.map(|b| (path, b)));
+        }
+        let differing = changed.iter().filter(|(p, there)| **there && path_ok(p)).count();
+        let source = StoreSource { store: self.store.clone(), repo: r.id.clone(), changed: blobs, head: base };
+        let look = Look { path_ok: &path_ok, changed: &changed, source: &source, after, until: Some(until) };
+        let mut v = serde_json::to_value(code_index::search(index, q, look).await.map_err(search_error)?).unwrap_or_default();
+        v["rev"] = json!(cs_id(&at));
+        v["overlay"] = if base == Some(at) { Value::Null } else { json!({ "base": base.map(|b| cs_id(&b)), "files": differing }) };
         Ok(v)
     }
 
@@ -435,71 +530,6 @@ impl Code {
             "references_truncated": rt,
         }))
     }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn search_overlay(
-        &self,
-        r: &RepoRow,
-        q: &str,
-        regex: bool,
-        case_sensitive: bool,
-        path: Option<&str>,
-        limit: usize,
-        context: usize,
-        base: Option<ChangesetId>,
-        at: ChangesetId,
-    ) -> Result<Value> {
-        let glob = path.map(str::to_string);
-        let glob_ok = move |p: &str| glob.as_deref().is_none_or(|g| code_review::glob::matches(g, p));
-        let query = query(q, regex, case_sensitive, limit, context);
-        let matcher = code_index::Matcher::new(&query).map_err(search_error)?;
-        // Files that differ from the indexed head (all of them when nothing is indexed).
-        let (differ, scan): (std::collections::HashSet<String>, Vec<String>) = match base {
-            Some(base) => {
-                let diffs = self.store.compare(&r.id, &base, &at)?;
-                let differ = diffs.iter().map(|d| d.path.to_string()).collect();
-                let scan = diffs.iter().filter(|d| d.status != FileStatus::Deleted).map(|d| d.path.to_string()).filter(|p| glob_ok(p)).collect();
-                (differ, scan)
-            }
-            None => {
-                let (store, repo) = (self.store.clone(), r.id.clone());
-                let paths = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
-                    let mut out = Vec::new();
-                    crate::reads::walk(&store, &repo, &at, MAX_BUILD_FILES, |e| {
-                        if e.kind == code_store::EntryKind::File && e.size.unwrap_or(0) <= code_index::MAX_FILE_BYTES as u64 {
-                            out.push(e.path.clone());
-                        }
-                    })?;
-                    Ok(out)
-                })
-                .await
-                .map_err(|e| Error::Internal(e.into()))??;
-                (Default::default(), paths.into_iter().filter(|p| glob_ok(p)).collect())
-            }
-        };
-        let source = StoreSource { store: self.store.clone(), repo: r.id.clone(), at };
-        let mut out = code_index::SearchResult::default();
-        let overlay_files = scan.len();
-        matcher.scan(&scan, &source, limit, &mut out).await;
-        if let (Some(base), false) = (base, out.truncated) {
-            let index = self.ai.index.as_ref().ok_or_else(|| Error::Unprocessable("code search is off on this server".into()))?;
-            let idx = index.repo(&r.id).map_err(Error::Internal)?;
-            let base_source = StoreSource { store: self.store.clone(), repo: r.id.clone(), at: base };
-            let rest = query_with_limit(&query, limit.saturating_sub(out.matches.len()).max(1));
-            let filter = move |p: &str| glob_ok(p) && !differ.contains(p);
-            let res = idx.search(&rest, &base_source, &filter).await.map_err(search_error)?;
-            let room = limit.clamp(1, 1000).saturating_sub(out.matches.len());
-            out.truncated |= res.truncated || res.matches.len() > room;
-            out.files_scanned += res.files_scanned;
-            out.matches.extend(res.matches.into_iter().take(room));
-        }
-        out.matches.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
-        out.head = base.map(|b| cs_id(&b));
-        let mut v = serde_json::to_value(out).unwrap_or_default();
-        v["rev"] = json!(cs_id(&at));
-        v["overlay"] = json!({ "base": base.map(|b| cs_id(&b)), "files": overlay_files });
-        Ok(v)
-    }
 }
 
 /// A symbol's definitions at most (`definitions_truncated` past it).
@@ -511,10 +541,15 @@ fn query(q: &str, regex: bool, case_sensitive: bool, limit: usize, context: usiz
     Query { text: q.to_string(), regex, case_sensitive, limit: limit.clamp(1, 500), context: context.min(3) }
 }
 
-fn query_with_limit(q: &Query, limit: usize) -> Query {
-    Query { limit, ..q.clone() }
+fn search_error(e: anyhow::Error) -> Error {
+    if ["bad regex", "bad after"].iter().any(|b| e.to_string().starts_with(b)) { Error::Invalid(e.to_string()) } else { Error::Internal(e) }
 }
 
-fn search_error(e: anyhow::Error) -> Error {
-    if e.to_string().starts_with("bad regex") { Error::Invalid(e.to_string()) } else { Error::Internal(e) }
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn work_that_panics_has_failed() {
+        assert!(super::caught(async { panic!("on purpose") }).await.is_err());
+        assert!(super::caught(async { Ok(()) }).await.is_ok());
+    }
 }

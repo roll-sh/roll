@@ -58,6 +58,7 @@ impl Runner for Via {
             environment: t.get("secrets").and_then(|s| s.as_str()),
             image: t["image"].as_str().unwrap(),
             command: t["run"].as_str().unwrap(),
+            watch: Some(code_control::ci_runners::Watch { setup: None, run: t["run"].as_str().unwrap().into() }),
             env: vec![("CI".into(), "true".into())],
             cpus: 1.0,
             memory_mb: 512,
@@ -96,6 +97,7 @@ impl Runner for Via {
                 };
                 let mut r: Ran = Check { status, summary: Some(format!("on runner {}", rr.runner.name)), ..check.clone() }.into();
                 r.end = Some(end);
+                r.used = rr.used;
                 r.runner = Some(rr.runner);
                 r
             }
@@ -252,7 +254,7 @@ fn check_change_in(w: &World, repo: &RepoRow, via: &Arc<Via>, files: Value, trus
         let c = code.create_change_as(&repo, &Caller::Admin, &json!({ "title": "c", "message": "c", "files": files }), None, trusted).await.unwrap();
         let cs = code.store.resolve_or_404(&repo.id, &c.head).unwrap();
         let settings = code.settings(&repo).await;
-        let job = Job { repo: &repo, settings: &settings, stage: Stage::Change, cs, trusted, change: Some(&c), base: None, only: None, probe: false, changes: std::slice::from_ref(&c.number), rerun: None };
+        let job = Job { repo: &repo, settings: &settings, stage: Stage::Change, cs, trusted, change: Some(&c), base: None, only: None, probe: false, changes: std::slice::from_ref(&c.number), rerun: None, look: false };
         code.ci_check(&job, &*via, &|| true, &|_| {}).await.unwrap()
     })
 }
@@ -539,6 +541,55 @@ async fn a_runners_passes_stand_only_for_its_own_runs_and_go_when_it_is_disabled
 }
 
 #[tokio::test]
+async fn what_a_runners_watcher_recorded_stands_only_for_runs_that_would_go_to_it() {
+    let w = world(TOML).await;
+    let token = register(&w, "box").await;
+    enable(&w, "box", json!([])).await;
+    let mut ws = link(&w, &token).await;
+    let via = Arc::new(Via::default());
+    let gz = |raw: &[u8]| {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut e, raw).unwrap();
+        e.finish().unwrap()
+    };
+    // The runner is given the commands for the watcher, and says what the pass used.
+    let checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" } }), true);
+    let o = offer(&mut ws, 10).await.unwrap();
+    let (job, attempt) = (o["job"].as_str().unwrap(), o["attempt"].as_u64().unwrap());
+    let (s, start) = call(&w, &token, &job_url(job, attempt, "claim"), claim_body()).await;
+    assert_eq!((s, start["watch"]["run"].as_str()), (StatusCode::OK, Some("make test")), "{start}");
+    let used = job_url(job, attempt, "used");
+    // Half a report, or one that isn't, is refused, and holds nothing up.
+    for bad in [gz(b"roll-watch 1\nrsrc/lib\0"), b"nonsense".to_vec()] {
+        assert_eq!(call(&w, &token, &used, bad).await.0, StatusCode::BAD_REQUEST);
+    }
+    let (s, v) = call(&w, &token, &used, gz(b"roll-watch 1\nrsrc/lib\0.")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    ended(&w, &token, job, attempt, 0).await;
+    let first = the(&checks.await.unwrap()).clone();
+    let files = w.app.ok("GET", &format!("/v1/code/repos/acme/web/ci/runs/{}/files", first.decision.unwrap().run.unwrap()), None).await;
+    assert!(files.to_string().contains("src/lib"), "{files}");
+
+    // Something it never read changed, under its own paths: its pass there still stands.
+    let next = json!({ "src/lib": { "content": "two" }, "src/more": { "content": "x" } });
+    let k = the(&check_change(&w, &via, next.clone(), true).await.unwrap()).clone();
+    let d = k.decision.unwrap();
+    assert_eq!(d.kind, DecisionKind::Reused, "{d:?}");
+    assert!(d.reason.starts_with("still valid") && d.from_runner.is_some(), "{d:?}");
+
+    // Disabled, its word stands for nothing: not on roll's own runner, nor once it's back.
+    let (s, _) = w.app.req("DELETE", "/v1/code/repos/acme/web/ci/runners/box", None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let k = the(&check_change(&w, &via, next, true).await.unwrap()).clone();
+    assert_eq!((k.decision.unwrap().kind, via.here.load(Ordering::SeqCst)), (DecisionKind::Run, 1));
+    enable(&w, "box", json!([])).await;
+    let checks = check_change(&w, &via, json!({ "src/lib": { "content": "two" }, "src/again": { "content": "x" } }), true);
+    let o = offer(&mut ws, 10).await.expect("it runs again");
+    run_offered(&w, &token, &o, "ok\n", 0).await;
+    assert_eq!(the(&checks.await.unwrap()).decision.as_ref().unwrap().kind, DecisionKind::Run);
+}
+
+#[tokio::test]
 async fn revoking_a_runner_closes_its_link_and_its_token_stops_working() {
     let w = world(TOML).await;
     let token = register(&w, "box").await;
@@ -609,7 +660,7 @@ async fn a_repo_moved_to_another_owner_keeps_nothing_of_the_old_owners_runner() 
         let c = code.create_change_as(&repo, &Caller::Admin, &json!({ "title": "c", "message": "c", "files": files }), None, true).await.unwrap();
         let cs = code.store.resolve_or_404(&repo.id, &c.head).unwrap();
         let settings = code.settings(&repo).await;
-        let job = Job { repo: &repo, settings: &settings, stage: Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: std::slice::from_ref(&c.number), rerun: None };
+        let job = Job { repo: &repo, settings: &settings, stage: Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: std::slice::from_ref(&c.number), rerun: None, look: false };
         code.ci_check(&job, &*via2, &|| true, &|_| {}).await.unwrap()
     })
     .await

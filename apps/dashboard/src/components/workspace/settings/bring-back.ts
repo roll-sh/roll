@@ -12,8 +12,8 @@ import { refusalOf } from "../../resource/service/words";
 import type { Gone } from "./gone";
 import { few } from "./words";
 
-/** Another one has its name now. */
-export const taken = (it: Gone, e: unknown) => it.kind === "search" && /is taken/.test(String(e));
+/** Another one has its name now. The first words are an older server's. */
+export const taken = (it: Gone, e: unknown) => it.kind === "search" && /is taken|isn't free/.test(String(e));
 
 /**
  * An app, back as it was, its card on `spot` or where the server put it. One that's back without a card gets the card of

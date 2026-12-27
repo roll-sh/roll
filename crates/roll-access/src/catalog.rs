@@ -225,6 +225,26 @@ pub struct Row {
     /// unprotected resources (a developer's default, docs/members.md) may make it
     /// (`Target::Create`'s `unprotected`).
     pub makes_unprotected: bool,
+    /// How it takes something out of a project, or changes the name an entry knows it by: held when
+    /// a guardrail names it there (docs/permissions.md, "Guardrails"; `crate::takes_out`).
+    pub takes_out: Option<TakesOut>,
+}
+
+/// A route that moves something out of a project ([`Row::takes_out`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakesOut {
+    /// A canvas's `…/resources/{kind}/{ref}`: put on it (off another), or taken off it.
+    Card,
+    /// `…/homes/{kind}/{ref}`: at home in another project.
+    Home,
+    /// The project itself, with everything in it.
+    Project,
+    /// A service to the project the body names, or an offered one (`{tid}`) accepted.
+    Service,
+    /// A repo to another owner (`owner`) or another name (`name`).
+    Repo,
+    /// An org's `name`, which its repos carry.
+    OrgName,
 }
 
 /// Where a request's text lands ([`Row::lands`]). Only targets and visibility are read, never the
@@ -311,6 +331,12 @@ pub enum Lend {
     Path(&'static str, &'static str),
     /// What the JSON body names, each with the action it needs there.
     Each(fn(&Value) -> Vec<Lent>),
+    /// As [`Lend::Each`], of the row's own product: a topic a message is published to. It's asked
+    /// about beside the product as a whole, so a guardrail on that topic holds there too.
+    Own(fn(&Value) -> Vec<Lent>),
+    /// As [`Lend::Own`], named by the path and [`roll_auth::tasks::QUEUE_HEADER`] instead of the
+    /// body, which can be anything ([`Row::read_headers`]).
+    OwnPath(fn(&[(String, String)]) -> Vec<Lent>),
 }
 
 /// Another resource a request hands to this one, as an apps link kind names it, and the action
@@ -331,7 +357,44 @@ pub struct Lent {
 /// Apps' `links: [{kind, ref}]`: each linked resource's credentials go to the service (reveal).
 /// An entry that isn't `{kind, ref}` names a kind roll doesn't know, so it's refused.
 fn apps_links(b: &Value) -> Vec<Lent> {
-    b.get("links").and_then(Value::as_array).into_iter().flatten().map(|l| Lent { kind: l["kind"].as_str().unwrap_or("").into(), r#ref: l["ref"].as_str().unwrap_or("").into(), action: Action::Reveal, folder: None, key: None }).collect()
+    items(b, &LINKS).map(|l| Lent { kind: l["kind"].as_str().unwrap_or("").into(), r#ref: l["ref"].as_str().unwrap_or("").into(), action: Action::Reveal, folder: None, key: None }).collect()
+}
+
+/// The queues, topics, schedules and functions roll tasks keeps, by the name a request gives one.
+fn tasks_named(kind: &str, name: Option<&str>) -> Option<Lent> {
+    name.map(|n| Lent { kind: kind.into(), r#ref: n.into(), action: Action::Write, folder: None, key: None })
+}
+
+/// The topic and the queue one message is published to. Names are taken as they're sent, as roll
+/// tasks looks them up: `Orders` is another topic than `orders`.
+fn tasks_message(m: &Value) -> Vec<Lent> {
+    let text = |k: &str| m.get(k).and_then(Value::as_str);
+    tasks_named("tasks-topic", text("topic")).into_iter().chain(tasks_named("tasks-queue", text("queue"))).collect()
+}
+
+/// Every topic and queue of a batch, each once: one it may not publish to refuses all of it. A
+/// batch over the limit is refused by roll tasks, whatever it names.
+fn tasks_batch(b: &Value) -> Vec<Lent> {
+    let messages = b.as_array().filter(|l| l.len() <= roll_auth::tasks::MAX_BATCH).map(Vec::as_slice).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    messages.iter().flat_map(tasks_message).filter(|l| seen.insert((l.kind.clone(), l.r#ref.clone()))).collect()
+}
+
+/// What a schedule publishes to on every fire, the function it starts, and its own id when the
+/// request picks one.
+fn tasks_schedule(b: &Value) -> Vec<Lent> {
+    let text = |k: &str| b.get(k).and_then(Value::as_str);
+    let mut out = tasks_message(inside(b, &SCHEDULED));
+    out.extend(tasks_named("tasks-function", text("function")));
+    out.extend(tasks_named("tasks-schedule", text("id")));
+    out
+}
+
+/// The topic a raw publish's path names (none for an address) and the queue its header does.
+fn tasks_destination(params: &[(String, String)]) -> Vec<Lent> {
+    let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let topic = get("destination").and_then(roll_auth::tasks::topic_in_path);
+    tasks_named("tasks-topic", topic).into_iter().chain(tasks_named("tasks-queue", get(roll_auth::tasks::QUEUE_HEADER))).collect()
 }
 
 /// A roll secret a search route writes once as the caller, named by the body's
@@ -342,7 +405,7 @@ fn apps_links(b: &Value) -> Vec<Lent> {
 /// endpoint's key, a `roll://` reference): that's re-checked as its maker at every use, so only a
 /// reveal allowed outright stands.
 fn search_secret_write(b: &Value) -> Vec<Lent> {
-    let s = &b["secret"];
+    let s = inside(b, &STORED_IN);
     let Some(env) = s["environment"].as_str() else { return Vec::new() };
     let path = secret_path(s["path"].as_str().unwrap_or(""));
     let folder = path.filter(|_| roll_secrets_ref::is_slug(env)).map(|p| (env.to_string(), p));
@@ -371,7 +434,7 @@ pub(crate) fn secret_path(p: &str) -> Option<String> {
 /// group's lag, that vhost's queue's depth, or a queue's length in that Redis, for it (read on the
 /// stream, queue or Redis).
 fn apps_scale(b: &Value) -> Vec<Lent> {
-    let lent = |kind: &str, field: &str| b.pointer(&format!("/run/scale/{field}")).and_then(Value::as_str).map(|s| Lent { kind: kind.into(), r#ref: s.into(), action: Action::Read, folder: None, key: None });
+    let lent = |kind: &str, field: &str| inside(b, &SCALE)[field].as_str().map(|s| Lent { kind: kind.into(), r#ref: s.into(), action: Action::Read, folder: None, key: None });
     lent("stream", "stream").into_iter().chain(lent("queue", "vhost")).chain(lent("redis", "redis")).collect()
 }
 
@@ -379,8 +442,7 @@ fn apps_scale(b: &Value) -> Vec<Lent> {
 /// appends a record its app keeps refusing to a dead-letter topic there (write, for a rule with
 /// one).
 fn apps_push(b: &Value) -> Vec<Lent> {
-    let rules = b.pointer("/run/push").and_then(Value::as_array).into_iter().flatten();
-    rules
+    items(b, &PUSH)
         .filter_map(|r| {
             let s = r.get("stream").and_then(Value::as_str)?;
             let action = if r.get("dead_letter").is_some_and(|d| !d.is_null()) { Action::Write } else { Action::Read };
@@ -421,8 +483,9 @@ fn apps_dns_token(b: &Value) -> Vec<Lent> {
 /// submodules come from): read on each, so a token can't learn a repo's stack, head or roll.toml,
 /// or build and run its code, without being allowed to read it.
 fn apps_repo(b: &Value) -> Vec<Lent> {
-    let from_source = (b.pointer("/source/kind").and_then(Value::as_str) == Some("repo")).then(|| b.pointer("/source/repo").and_then(Value::as_str)).flatten();
-    let subs = b.pointer("/build/submodule_repos").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let source = inside(b, &SOURCE);
+    let from_source = source["repo"].as_str().filter(|_| source["kind"] == "repo");
+    let subs = inside(b, &BUILD).get("submodule_repos").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     b.get("repo").and_then(Value::as_str).or(from_source).into_iter().chain(subs).map(|r| Lent { kind: "repo".into(), r#ref: r.into(), action: Action::Read, folder: None, key: None }).collect()
 }
 
@@ -494,6 +557,11 @@ pub fn link_target(kind: &str) -> Option<(&'static str, &'static str)> {
         "service" => ("apps", "service"),
         // Not a link: a repo apps reads (`apps_repo`).
         "repo" => ("code", "repo"),
+        // Nor these: what a publish or a schedule names (`tasks_message`).
+        "tasks-queue" => ("tasks", "tasks-queue"),
+        "tasks-topic" => ("tasks", "tasks-topic"),
+        "tasks-schedule" => ("tasks", "tasks-schedule"),
+        "tasks-function" => ("tasks", "tasks-function"),
         _ => return None,
     })
 }
@@ -527,16 +595,173 @@ pub enum CopyFrom {
 /// Environments (and paths inside them, `None`: the request's own) a request copies from.
 pub type Sources = Vec<(String, Option<String>)>;
 
+/// A field of a body whose own fields the gate reads, on the routes that do. It's read through
+/// [`inside`] or [`items`] alone, and [`Row::check_body`] holds its shape there, so one of another
+/// shape is refused and never read as left out.
+pub(crate) struct Inside {
+    at: &'static [&'static str],
+    list: bool,
+    routes: &'static [&'static str],
+}
+
+const fn object_at(at: &'static [&'static str], routes: &'static [&'static str]) -> Inside {
+    Inside { at, list: false, routes }
+}
+
+/// A list of objects.
+const fn objects_at(at: &'static [&'static str], routes: &'static [&'static str]) -> Inside {
+    Inside { at, list: true, routes }
+}
+
+const APPS_NEW: &[&str] = &["/v1/apps/services", "/v1/apps/projects/{project}/services"];
+const APPS_RUN: &[&str] = &["/v1/apps/services", "/v1/apps/projects/{project}/services", "/v1/apps/services/{id}"];
+const APPS_REPO: &[&str] = &["/v1/apps/services", "/v1/apps/projects/{project}/services", "/v1/apps/services/{id}", "/v1/apps/plan", "/v1/apps/import"];
+const BUCKET: &[&str] = &["/v1/storage/buckets/{name}"];
+
+static SOURCE: Inside = object_at(&["source"], APPS_REPO);
+static BUILD: Inside = object_at(&["build"], APPS_REPO);
+static RUN: Inside = object_at(&["run"], APPS_RUN);
+static SCALE: Inside = object_at(&["run", "scale"], APPS_RUN);
+static PUSH: Inside = objects_at(&["run", "push"], APPS_RUN);
+static LINKS: Inside = objects_at(&["links"], APPS_NEW);
+static WEBSITE: Inside = object_at(&["website"], BUCKET);
+static ACCESS_BLOCK: Inside = object_at(&["public_access_block"], BUCKET);
+static NOTIFICATIONS: Inside = objects_at(&["notifications", "configurations"], BUCKET);
+static REPLICATION: Inside = objects_at(&["replication", "rules"], BUCKET);
+static STREAM_SETTINGS: Inside = object_at(&["settings"], &["/v1/streams/{s}"]);
+static TOPIC_CONFIGS: Inside = object_at(&["configs"], &["/v1/streams/{s}/topics/{t}"]);
+/// What a schedule publishes on every fire.
+static SCHEDULED: Inside = object_at(&["publish"], &["/v1/tasks/schedules", "/v1/tasks/schedules/{id}"]);
+static MASKING: Inside = object_at(&["masking"], &["/v1/previews/projects/{project}/settings"]);
+static STORED_IN: Inside = object_at(&["secret"], &["/v1/search/clusters/{id}/password"]);
+/// Read by [`EnvFrom::Body`] and [`Row::path_body`], as `from.environment` and `from.path`.
+static SHARED_FROM: Inside = object_at(&["from"], &["/v1/secrets/projects/{project}/shares"]);
+static NEW_REPO: Inside = object_at(&["repo"], &["/v1/code/agents/{owner}/machines/{machine}/projects"]);
+pub(crate) static SUBJECT: Inside = object_at(&["subject"], &["/v1/code/agents/{owner}/bots/{handle}/sessions"]);
+/// Several statements of one query, as a transaction.
+static STATEMENTS: Inside = objects_at(&["statements"], &["/v1/sqlite/databases/{id}/query", "/v1/mysql/databases/{id}/query"]);
+/// A pinned tool's ([`Act::Pinned`]).
+static ARGUMENTS: Inside = object_at(&["arguments"], &["/v1/mcp/upstreams/{id}/tools/{tool}/call"]);
+
+/// Each of them: what [`Row::check_body`] holds (a test counts them).
+static INSIDE: [&Inside; 20] = [
+    &SOURCE,
+    &BUILD,
+    &RUN,
+    &SCALE,
+    &PUSH,
+    &LINKS,
+    &WEBSITE,
+    &ACCESS_BLOCK,
+    &NOTIFICATIONS,
+    &REPLICATION,
+    &STREAM_SETTINGS,
+    &TOPIC_CONFIGS,
+    &SCHEDULED,
+    &MASKING,
+    &STORED_IN,
+    &SHARED_FROM,
+    &NEW_REPO,
+    &SUBJECT,
+    &STATEMENTS,
+    &ARGUMENTS,
+];
+
+/// What a body has at `field`, null when it's left out.
+pub(crate) fn inside<'a>(b: &'a Value, field: &Inside) -> &'a Value {
+    field.at.iter().fold(b, |v, name| &v[*name])
+}
+
+/// The objects a body lists at `field`.
+fn items<'a>(b: &'a Value, field: &Inside) -> impl Iterator<Item = &'a Value> {
+    inside(b, field).as_array().into_iter().flatten()
+}
+
+impl Inside {
+    /// Whether what a body has there, and on the way there, is what's read (or null, or left out).
+    fn fits(&self, b: &Value) -> bool {
+        let mut v = b;
+        for name in self.at {
+            if !v.is_object() {
+                return v.is_null();
+            }
+            v = &v[*name];
+        }
+        v.is_null() || if self.list { objects(v) } else { v.is_object() }
+    }
+}
+
+/// Whether `list` holds objects only.
+fn objects(list: &Value) -> bool {
+    list.as_array().is_some_and(|l| l.iter().all(Value::is_object))
+}
+
+/// A word a product reads into an enum, in both forms its parser takes.
+fn word(v: &Value) -> Option<&str> {
+    v.as_str().or_else(|| v.as_object().filter(|o| o.len() == 1)?.iter().find(|(_, v)| v.is_null()).map(|(k, _)| k.as_str()))
+}
+
 impl Row {
-    pub fn needs_body(&self) -> bool {
-        self.publishes.is_some() || self.fetches.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..) | Lands::BucketOr(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+    /// Whether the gate reads the request's body before it decides: for what the row is about and
+    /// does ([`Row::needs_body`]), or for what it needs beside that ([`Row::needs_too`]).
+    pub fn reads_body(&self) -> bool {
+        self.needs_body() || self.needs_too.is_some()
     }
 
-    /// Whether a JSON body has the shape this row decides from: an object (an array where the row
-    /// says so). A product parsing into a typed struct takes an array too, field by field in order,
-    /// where the gate's reads by name find nothing: a `links` or `replace` the gate never saw.
-    pub fn body_shape_ok(&self, body: Option<&Value>) -> bool {
-        !self.needs_body() || matches!(self.act, Act::Raw(_) | Act::GitPush) || body.is_none_or(|b| b.is_object() || (self.array_body && b.is_array()))
+    pub fn needs_body(&self) -> bool {
+        matches!(self.takes_out, Some(TakesOut::Service | TakesOut::Repo | TakesOut::OrgName)) || self.publishes.is_some() || self.fetches.is_some() || matches!(self.lands, Some(Lands::Subject | Lands::BotProfile | Lands::OutIf(_) | Lands::OutWhen(..) | Lands::BucketOr(..))) || self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.env, EnvFrom::Body(_)) || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_) | Lend::Own(_)))
+    }
+
+    /// Whether what it names beside its target is its own product's ([`Lend::Own`]), so nothing of
+    /// another's decides it.
+    pub fn names_own(&self) -> bool {
+        matches!(self.lends, Some(Lend::Own(_) | Lend::OwnPath(_)))
+    }
+
+    /// Whether one request names many of its own product's (a batch): its audit row names them
+    /// together ([`crate::audit::names`]), never one row each.
+    pub fn names_many(&self) -> bool {
+        self.array_body && self.names_own()
+    }
+
+    /// `params` with what a header names, for a row that decides by it ([`Lend::OwnPath`]).
+    pub fn read_headers(&self, headers: &axum::http::HeaderMap, params: &mut Vec<(String, String)>) {
+        if let (Some(Lend::OwnPath(_)), Some(queue)) = (self.lends, roll_auth::tasks::queue_in_headers(headers)) {
+            params.push((roll_auth::tasks::QUEUE_HEADER.into(), queue.into()));
+        }
+    }
+
+    /// The JSON body a request to this row is decided by, `None` for an empty one: the one way the
+    /// gate reads a body, called once it knows it needs one. One it can't read is an error, never
+    /// an empty body.
+    pub fn body(&self, bytes: &[u8]) -> Result<Option<Value>, String> {
+        let body = match serde_json::from_slice(bytes) {
+            Ok(v) => Some(v),
+            Err(_) if !self.reads_json() || bytes.trim_ascii().is_empty() => None,
+            Err(_) => return Err("the body isn't JSON roll can read".into()),
+        };
+        self.check_body(body.as_ref()).map(|()| body)
+    }
+
+    /// Whether a JSON body has the shape this row decides from: an object (an array of them where
+    /// the row says so), and an [`Inside`] of this route's as it's read.
+    pub fn check_body(&self, body: Option<&Value>) -> Result<(), String> {
+        let Some(b) = body.filter(|_| self.reads_json()) else { return Ok(()) };
+        if self.array_body && b.is_array() {
+            return if objects(b) { Ok(()) } else { Err("the body is a JSON array of objects".into()) };
+        }
+        if !b.is_object() {
+            return Err(if self.array_body { "the body is a JSON array of objects" } else { "the body is a JSON object" }.into());
+        }
+        match INSIDE.iter().find(|f| f.routes.contains(&self.route) && !f.fits(b)) {
+            Some(f) => Err(format!("{} is {}", f.at.join("."), if f.list { "a list of objects" } else { "an object" })),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether its body is JSON to the gate, not commands or a push it reads as bytes.
+    fn reads_json(&self) -> bool {
+        !matches!(self.act, Act::Raw(_) | Act::GitPush)
     }
 
     /// The environment its JSON body names ([`EnvFrom::Body`]), as the product reads it: a string.
@@ -568,7 +793,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, raises: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, bucket_policy: false, flow_holds: None, lands: None, own_deploy: false, fetches: None, makes_unprotected: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, raises: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, bucket_policy: false, flow_holds: None, lands: None, own_deploy: false, fetches: None, makes_unprotected: false, takes_out: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -604,6 +829,10 @@ impl Row {
     }
     const fn reveals(mut self, f: &'static [&'static str]) -> Row {
         self.reveals = f;
+        self
+    }
+    const fn takes_out(mut self, way: TakesOut) -> Row {
+        self.takes_out = Some(way);
         self
     }
     const fn redacts_body(mut self, f: &'static [&'static str]) -> Row {
@@ -657,11 +886,13 @@ impl Row {
 
     /// The action with the request's headers: `admin` when [`Row::admin_if`]'s is `1`.
     pub fn action_with(&self, method: &str, params: &[(String, String)], body: Option<&Value>, headers: &axum::http::HeaderMap) -> Action {
-        match (self.admin_if, self.admin_if_field) {
+        let action = match (self.admin_if, self.admin_if_field) {
             (Some(h), _) if headers.get(h).is_some_and(|v| v == "1") => Action::Admin,
             (_, Some(fs)) if fs.iter().any(|f| body.and_then(|b| b.get(f)).is_some()) => Action::Admin,
             _ => self.action(method, params, body),
-        }
+        };
+        debug_assert!(crate::never_match::can_be(self.product, action), "a {} of {} (never_match::DEPLOYS)", action, self.product);
+        action
     }
     /// What the request does besides, when a header, a field or its body raised it to `admin` or
     /// `delete`: a deploy past a freeze is a deploy still, so it needs both, and what the policy
@@ -969,6 +1200,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
     ("/v1/previews/{id}/visit", "a browser session in a team-access preview is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/environments/{env}/visit", "a browser session in a sign-in-gated environment is a signed-in person's (rolld's gate sees their session), never a token's"),
+    ("/v1/search/held-names/{name}", "letting a deleted cluster's name go hands whoever takes it what's still sent there: the operator's"),
     ("/v1/previews/health", "the whole deployment's reseal under its deployment key (counts and a key's id, no value): whether the previous key can go is the operator's question"),
     ("/v1/apps/health", "the whole deployment's reseal under its deployment key (counts and a key's id, no value): whether the previous key can go is the operator's question"),
     ("/v1/apps/services/{id}/environments/{env}/views/{name}", "a view runs a preview's code on copies of its data, shut in: roll previews' plumbing for its flows runs (in process, as the operator), never a token's, and of people only an admin's (who acts as the operator)"),
@@ -1300,53 +1532,109 @@ pub fn view(r: &Row) -> RowView {
 
 // ── body-decided actions ──
 
-/// Statement text without comments (`--`, `//` and `/* */`), so a comment can't hide what runs.
-fn uncommented(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut quote: Option<char> = None;
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            out.push(c);
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        match (c, chars.peek()) {
-            ('\'', _) | ('"', _) => {
-                quote = Some(c);
-                out.push(c);
-            }
-            ('-', Some('-')) | ('/', Some('/')) => {
-                for n in chars.by_ref() {
-                    if n == '\n' {
-                        break;
-                    }
-                }
-                out.push(' ');
-            }
-            ('/', Some('*')) => {
-                chars.next();
-                let mut prev = ' ';
-                for n in chars.by_ref() {
-                    if prev == '*' && n == '/' {
-                        break;
-                    }
-                    prev = n;
-                }
-                out.push(' ');
-            }
-            _ => out.push(c),
-        }
+/// Whose comments and strings a statement has.
+#[derive(Clone, Copy, PartialEq)]
+enum Lang {
+    /// Postgres': tagged dollar quotes, `E'…'`, nested block comments.
+    Sql { backslashes: bool },
+    /// Cassandra's: `$$…$$`, and `//` is a comment too.
+    Cql,
+}
+
+/// A statement without its comments, as its database reads it, so nothing that only looks like a
+/// comment hides what runs after it. What's inside a dollar quote is a function's own text, so its
+/// comments go too. `None` when dollar quotes are nested deeper than anyone writes them: what runs
+/// then can't be told.
+fn uncommented(text: &str, lang: Lang) -> Option<String> {
+    without_comments(text, lang, 0)
+}
+
+/// Dollar quotes inside each other, at most (a function that runs text that makes a function is 3).
+const DOLLAR_DEPTH: usize = 8;
+
+fn without_comments(text: &str, lang: Lang, depth: usize) -> Option<String> {
+    if depth > DOLLAR_DEPTH {
+        return None;
     }
-    out
+    let (b, sql) = (text.as_bytes(), lang != Lang::Cql);
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || (sql && c == b'$') || c >= 0x80;
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    // The last word was `E`, right before this byte: a quote here has backslash escapes. So has the
+    // next piece of such a string, with only spaces and comments between them (`continued`).
+    let (mut escaped, mut continued) = (false, false);
+    while i < b.len() {
+        let rest = &b[i..];
+        let after_e = std::mem::take(&mut escaped);
+        let line = rest.starts_with(b"--") || (!sql && rest.starts_with(b"//"));
+        let len = if line {
+            rest.iter().position(|c| matches!(c, b'\n' | b'\r')).unwrap_or(rest.len())
+        } else if rest.starts_with(b"/*") {
+            let (mut open, mut n) = (1, 2);
+            while open > 0 && n < rest.len() {
+                match &rest[n..] {
+                    [b'*', b'/', ..] => (open, n) = (open - 1, n + 2),
+                    [b'/', b'*', ..] if sql => (open, n) = (open + 1, n + 2),
+                    _ => n += 1,
+                }
+            }
+            n
+        } else if let Some(tag) = dollar_tag(rest, sql) {
+            let body = &rest[tag..];
+            continued = false;
+            let len = body.windows(tag).position(|w| w == &rest[..tag]).unwrap_or(body.len());
+            out.push(b' ');
+            out.extend_from_slice(without_comments(&String::from_utf8_lossy(&body[..len]), lang, depth + 1)?.as_bytes());
+            (tag + len + tag).min(rest.len())
+        } else {
+            let len = match rest[0] {
+                q @ (b'\'' | b'"') => {
+                    continued = q == b'\'' && (after_e || continued);
+                    let escapes = continued || (q == b'\'' && lang == Lang::Sql { backslashes: true });
+                    let mut n = 1;
+                    while n < rest.len() && rest[n] != q {
+                        n += if escapes && rest[n] == b'\\' { 2 } else { 1 };
+                    }
+                    (n + 1).min(rest.len())
+                }
+                c if word(c) && !c.is_ascii_digit() && c != b'$' => {
+                    let n = rest.iter().position(|c| !word(*c)).unwrap_or(rest.len());
+                    (escaped, continued) = (sql && rest[..n].eq_ignore_ascii_case(b"e"), false);
+                    n
+                }
+                c => {
+                    continued &= c.is_ascii_whitespace() || c == 0x0b;
+                    1
+                }
+            };
+            out.extend_from_slice(&rest[..len]);
+            i += len;
+            continue;
+        };
+        out.push(b' ');
+        i += len;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The length of the dollar quote `b` starts with (`$$`, and in SQL `$tag$`).
+fn dollar_tag(b: &[u8], tags: bool) -> Option<usize> {
+    let name = b.strip_prefix(b"$")?;
+    let n = name.iter().position(|c| *c == b'$')?;
+    let named = |t: &[u8]| tags && !t[0].is_ascii_digit() && t.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c >= 0x80);
+    (n == 0 || named(&name[..n])).then_some(n + 2)
+}
+
+/// [`grants_access`] of Postgres SQL. Whether a plain string has backslash escapes is the
+/// database's own setting (`standard_conforming_strings`), which the gate doesn't know: both ways.
+fn sql_grants_access(sql: &str) -> bool {
+    [false, true].into_iter().any(|backslashes| uncommented(sql, Lang::Sql { backslashes }).is_none_or(|t| grants_access(&t)))
 }
 
 /// Statements that make or change database credentials and privileges: `admin`, whatever else
-/// the body does (a login made in SQL would outlive the token and skip `reveal`).
+/// the body does (a login made in SQL would outlive the token and skip `reveal`). `text` is
+/// without its comments, which its language reads.
 fn grants_access(text: &str) -> bool {
-    let t = uncommented(text).to_ascii_lowercase();
+    let t = text.to_ascii_lowercase();
     let words: Vec<&str> = t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
     words.windows(2).any(|w| matches!(w[0], "create" | "alter" | "drop") && matches!(w[1], "role" | "user"))
         || words.iter().any(|w| matches!(*w, "grant" | "revoke" | "superuser"))
@@ -1358,7 +1646,7 @@ fn sql_action(b: &Value) -> Action {
     let sql = b.get("sql").and_then(Value::as_str).unwrap_or("");
     if b.get("read_only").and_then(Value::as_bool) == Some(true) {
         Action::Read
-    } else if grants_access(sql) {
+    } else if sql_grants_access(sql) {
         Action::Admin
     } else {
         Action::Write
@@ -1373,9 +1661,13 @@ fn statements_action(b: &Value, deletes: &[&str]) -> Action {
     if b.get("read_only") == Some(&Value::Bool(true)) {
         return Action::Read;
     }
-    let several = b.get("statements").and_then(Value::as_array).into_iter().flatten().filter_map(|s| s.get("sql"));
     let says = |sql: &str| sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| deletes.iter().any(|d| w.eq_ignore_ascii_case(d)));
-    if b.get("sql").into_iter().chain(several).filter_map(Value::as_str).any(says) { Action::Delete } else { Action::Write }
+    if statements_in(b).any(says) { Action::Delete } else { Action::Write }
+}
+
+/// The SQL of a query's one statement, or of each of several.
+fn statements_in(b: &Value) -> impl Iterator<Item = &str> {
+    b.get("sql").into_iter().chain(items(b, &STATEMENTS).filter_map(|s| s.get("sql"))).filter_map(Value::as_str)
 }
 
 fn sqlite_action(b: &Value) -> Action {
@@ -1394,8 +1686,13 @@ fn mysql_action(b: &Value) -> Action {
 /// Whether a statement has a comment MySQL runs (`/*!`): its version number can touch the word
 /// after it.
 fn hides_mysql(b: &Value) -> bool {
-    let several = b.get("statements").and_then(Value::as_array).into_iter().flatten().filter_map(|s| s.get("sql"));
-    b.get("sql").into_iter().chain(several).filter_map(Value::as_str).any(|s| s.contains("/*!"))
+    statements_in(b).any(|s| s.contains("/*!"))
+}
+
+/// SQL that deletes may write as well ([`Row::raises`]): the word that says so can be in one of several
+/// statements, or only in a value (`INSERT INTO t VALUES ('drop')`).
+fn sql_writes_too(_: &[u8]) -> Option<Action> {
+    Some(Action::Write)
 }
 
 /// A token or user with full access writes, and may drop: making one needs `write` beside the
@@ -1467,24 +1764,23 @@ fn redis_also(b: &[u8]) -> Option<Action> {
 /// body with several statements is the strongest of them.
 fn cql_action(b: &Value) -> Action {
     let raw = cql_text(b);
-    if grants_access(raw) {
+    let Some(text) = uncommented(raw, Lang::Cql) else { return Action::Admin };
+    if cql_grants_access(&text) || reads_roles(&text, b.get("keyspace").and_then(Value::as_str)) {
         return Action::Admin;
     }
-    cql_statements(raw).into_iter().max().unwrap_or(Action::Write)
+    cql_statements(&text).into_iter().max().unwrap_or(Action::Write)
 }
 
 fn cql_text(b: &Value) -> &str {
     b.get("query").or_else(|| b.get("cql")).or_else(|| b.get("statement")).and_then(Value::as_str).unwrap_or("")
 }
 
-/// Each statement's own action.
-fn cql_statements(raw: &str) -> Vec<Action> {
-    let text = uncommented(raw);
-    let first = |s: &str| s.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+/// Each statement's own action, of CQL without its comments.
+fn cql_statements(text: &str) -> Vec<Action> {
     text.split(';')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| match first(s).as_str() {
+        .map(|s| match cql_word(s).0.as_str() {
             "SELECT" | "DESCRIBE" | "DESC" | "USE" => Action::Read,
             "LIST" => Action::Admin,
             "DROP" | "TRUNCATE" => Action::Delete,
@@ -1493,11 +1789,41 @@ fn cql_statements(raw: &str) -> Vec<Action> {
         .collect()
 }
 
+/// A statement's first word, and what's after it. A quoted name may follow it with no space between.
+fn cql_word(s: &str) -> (String, &str) {
+    let s = s.trim_start();
+    let (word, rest) = s.split_at(s.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(s.len()));
+    (word.to_ascii_uppercase(), rest)
+}
+
+/// [`grants_access`] of CQL without its comments: an identity (a client certificate's name) signs in
+/// as the role it's added to.
+fn cql_grants_access(text: &str) -> bool {
+    let identity = |s: &str| {
+        let (first, rest) = cql_word(s);
+        matches!(first.as_str(), "ADD" | "DROP") && cql_word(rest).0 == "IDENTITY"
+    };
+    grants_access(text) || text.split(';').any(identity)
+}
+
 /// `write` when one of its statements writes, a grant among them ([`Row::raises`]).
 fn cql_also(b: &[u8]) -> Option<Action> {
     let body: Value = serde_json::from_slice(b).ok()?;
-    let raw = cql_text(&body);
-    (cql_statements(raw).contains(&Action::Write) || grants_access(raw)).then_some(Action::Write)
+    let text = uncommented(cql_text(&body), Lang::Cql)?;
+    (cql_statements(&text).contains(&Action::Write) || cql_grants_access(&text)).then_some(Action::Write)
+}
+
+/// CQL (without its comments) that names a database's roles tables, or describes them.
+fn reads_roles(text: &str, keyspace: Option<&str>) -> bool {
+    let t = text.to_ascii_lowercase();
+    let words: Vec<&str> = t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').map(|w| w.trim_end_matches('_')).filter(|w| !w.is_empty()).collect();
+    let table = |w: &str| matches!(w, "roles" | "role_members" | "role_permissions" | "role_attributes" | "service_levels_v2");
+    let system = keyspace.is_some_and(|k| k.eq_ignore_ascii_case("system"));
+    keyspace.is_some_and(|k| k.eq_ignore_ascii_case("system_auth"))
+        || words.contains(&"system_auth")
+        || words.windows(2).any(|w| w[0] == "system" && table(w[1]))
+        || system && words.iter().any(|w| table(w))
+        || words.first().is_some_and(|w| matches!(*w, "describe" | "desc")) && words.contains(&"schema") && words.iter().any(|w| matches!(*w, "internals" | "passwords"))
 }
 
 /// A change that also deletes is a change still ([`Row::raises`]).
@@ -1642,6 +1968,43 @@ fn mints_credential(_: &Value) -> Vec<Action> {
     vec![Action::Reveal]
 }
 
+/// Storage credentials' action, by what they may do (`permission`: an access key's level, or what a
+/// role's session is narrowed to): `reveal` for ones that only read, `admin` for any other, a
+/// session at its role's own level too.
+fn storage_key_action(b: &Value) -> Action {
+    if b["permission"] == "read" { Action::Reveal } else { Action::Admin }
+}
+
+/// What they need beside it ([`Row::needs_too`]): `reveal`, since the answer is the one time
+/// they're shown, and all that ones that write do themselves.
+fn storage_key_also(b: &Value) -> Vec<Action> {
+    if b["permission"] == "read" { Vec::new() } else { vec![Action::Write, Action::Delete, Action::Reveal] }
+}
+
+/// A credential a call hands out that needs more than `reveal`, for its refusal ([`credential`]).
+pub(crate) struct Credential {
+    /// What the call does.
+    pub what: &'static str,
+    /// The same for one that only reads, and how it's asked for: the way on with a narrower grant.
+    pub reads: Option<(&'static str, &'static str)>,
+}
+
+/// The storage credential `row` hands out.
+pub(crate) fn credential(row: &Row) -> Option<Credential> {
+    Some(match (row.method, row.route) {
+        ("POST", "/v1/storage/keys") => Credential {
+            what: "making an access key that can change files",
+            reads: Some(("a key that only reads", "`roll storage keys create --permission read`, or `\"permission\": \"read\"` in the body")),
+        },
+        ("POST", "/v1/storage/roles/{name}/sessions") => Credential {
+            what: "a session that isn't limited to reading",
+            reads: Some(("a session that only reads", "`roll storage sessions create --permission read`, or `\"permission\": \"read\"` in the body, for a role that wasn't made through IAM")),
+        },
+        ("GET", "/v1/storage/api") => Credential { what: "seeing the developer API's keys, which can do everything in the account,", reads: None },
+        _ => return None,
+    })
+}
+
 fn apps_rotate_also(b: &Value) -> Vec<Action> {
     match b.get("environment").and_then(Value::as_str) {
         Some(e) if e != "production" => Vec::new(),
@@ -1703,6 +2066,17 @@ fn presigns_a_read(b: &Value) -> bool {
     !b["method"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("PUT"))
 }
 
+/// A presigned link does what its method does, for whoever holds it: a GET (the default) takes the
+/// `reveal` every link takes, anything else `write` beside it ([`Row::needs_too`]).
+fn presign_also(b: &Value) -> Vec<Action> {
+    let reads = b.is_object()
+        && match b.get("method") {
+            None | Some(Value::Null) => true,
+            Some(m) => m.as_str().is_some_and(|m| m.eq_ignore_ascii_case("GET")),
+        };
+    if reads { Vec::new() } else { vec![Action::Write] }
+}
+
 /// A bucket rule preset (`s3_server::app::preset_policy`) that lets people outside the grant read
 /// its objects: `public-read` (anyone), `authenticated-read` (anyone signed in to the app, which
 /// anyone may be) ([`Row::publishes`]). Only `preset` is read.
@@ -1737,9 +2111,9 @@ fn bucket_set_public(b: &Value) -> bool {
         _ => Vec::new(),
     };
     let allows_anyone = statements.iter().any(|s| s["Effect"] == "Allow" && anyone(&s["Principal"]));
-    let block = b.as_object().and_then(|o| o.get("public_access_block"));
-    let loosened = block.is_some_and(|p| p.is_null() || p.as_object().is_some_and(|o| o.values().any(|v| v == false)));
-    b["public"] == true || b["website"].is_object() || allows_anyone || loosened
+    let removed = b.get("public_access_block").is_some_and(Value::is_null);
+    let loosened = removed || inside(b, &ACCESS_BLOCK).as_object().is_some_and(|o| o.values().any(|v| v == false));
+    b["public"] == true || inside(b, &WEBSITE).is_object() || allows_anyone || loosened
 }
 
 /// A project's preview settings that send data out of roll ([`Row::publishes`]): `access:
@@ -1748,8 +2122,8 @@ fn bucket_set_public(b: &Value) -> bool {
 /// `keep` is the only way to unmask it). Only `access` and the masking rules are read, case aside;
 /// a body that sets neither, or lowers them, isn't held.
 fn previews_settings_send_out(b: &Value) -> bool {
-    let public = b["access"].as_str().is_some_and(|a| a.trim().eq_ignore_ascii_case("public"));
-    let keeps = b["masking"].as_object().is_some_and(|m| m.values().filter_map(Value::as_object).flat_map(|rules| rules.values()).any(|r| r.as_str().is_some_and(|r| r.trim().eq_ignore_ascii_case("keep"))));
+    let public = word(&b["access"]).is_some_and(|a| a.trim().eq_ignore_ascii_case("public"));
+    let keeps = inside(b, &MASKING).as_object().is_some_and(|m| m.values().filter_map(Value::as_object).flat_map(|rules| rules.values()).any(|r| r.as_str().is_some_and(|r| r.trim().eq_ignore_ascii_case("keep"))));
     public || keeps
 }
 
@@ -1758,9 +2132,7 @@ fn previews_settings_send_out(b: &Value) -> bool {
 /// bucket a rule names may be public, and a target outside roll is people outside it).
 fn bucket_sends_out(b: &Value) -> bool {
     let roll_own = |t: &Value| t["destination"].as_str().is_some_and(|d| d.starts_with("arn:roll:queues:") || d.starts_with("arn:roll:streams:"));
-    let notifies = b["notifications"]["configurations"].as_array().is_some_and(|c| c.iter().any(|t| !roll_own(t)));
-    let replicates = b["replication"]["rules"].as_array().is_some_and(|r| !r.is_empty());
-    notifies || replicates
+    items(b, &NOTIFICATIONS).any(|t| !roll_own(t)) || items(b, &REPLICATION).next().is_some()
 }
 
 /// An environment's own HTML on the open web ([`Row::lands`]).
@@ -1787,7 +2159,7 @@ fn mails_the_project(b: &Value) -> bool {
 
 /// A new apps service: `deploy` unless its source is an upload (which deploys only with `roll up`).
 fn apps_create_action(b: &Value) -> Action {
-    if b["source"]["kind"] == "upload" { Action::Write } else { Action::Deploy }
+    if inside(b, &SOURCE)["kind"] == "upload" { Action::Write } else { Action::Deploy }
 }
 
 /// A service's run settings that change only how much of it runs and how it's watched: its size,
@@ -1830,7 +2202,7 @@ const APPS_WRITE_RUN: [&str; 27] = [
 /// A service's settings: `deploy` when they change what runs or who reaches it (`source`, `build`,
 /// any run key not in [`APPS_WRITE_RUN`]); `write` for the rest of `run`.
 fn apps_patch_action(b: &Value) -> Action {
-    let runs = b.get("source").is_some() || b.get("build").is_some() || b["run"].as_object().is_some_and(|r| r.keys().any(|k| !APPS_WRITE_RUN.contains(&k.as_str())));
+    let runs = b.get("source").is_some() || b.get("build").is_some() || inside(b, &RUN).as_object().is_some_and(|r| r.keys().any(|k| !APPS_WRITE_RUN.contains(&k.as_str())));
     if runs { Action::Deploy } else { Action::Write }
 }
 
@@ -1848,7 +2220,7 @@ fn sets_public(b: &Value) -> bool {
 
 /// A machine's new project's repo (`repo: {name, visibility?}`), made public ([`Row::publishes`]).
 fn project_repo_public(b: &Value) -> bool {
-    roll_auth::mcp::makes_public(&b["repo"], true)
+    roll_auth::mcp::makes_public(inside(b, &NEW_REPO), true)
 }
 
 fn code_repo_action(b: &Value) -> Action {
@@ -1870,13 +2242,13 @@ fn bot_memory_action(b: &Value) -> Action {
 /// A stream's settings: `delete` when they change its retention (a shorter one drops records at
 /// once), else `write`.
 fn stream_settings_action(b: &Value) -> Action {
-    if b["settings"].get("retention_ms").is_some() { Action::Delete } else { Action::Write }
+    if inside(b, &STREAM_SETTINGS).get("retention_ms").is_some() { Action::Delete } else { Action::Write }
 }
 
 /// A topic's change: `delete` when its configs change what's kept (`retention.*`,
 /// `cleanup.policy`, `delete.retention.ms`: records go at once), else `write` (partitions only grow).
 fn topic_change_action(b: &Value) -> Action {
-    let drops = b["configs"].as_object().is_some_and(|c| c.keys().any(|k| k.starts_with("retention.") || k == "cleanup.policy" || k == "delete.retention.ms"));
+    let drops = inside(b, &TOPIC_CONFIGS).as_object().is_some_and(|c| c.keys().any(|k| k.starts_with("retention.") || k == "cleanup.policy" || k == "delete.retention.ms"));
     if drops { Action::Delete } else { Action::Write }
 }
 
@@ -2039,9 +2411,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/workspace/projects", "workspace", W, Tgt::Product),
     row("GET", "/v1/workspace/projects/{id}", "workspace", R, one(&["id"], "project")),
     row("PATCH", "/v1/workspace/projects/{id}", "workspace", W, one(&["id"], "project")),
-    row("DELETE", "/v1/workspace/projects/{id}", "workspace", D, one(&["id"], "project")),
-    row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")),
-    row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")),
+    row("DELETE", "/v1/workspace/projects/{id}", "workspace", D, one(&["id"], "project")).takes_out(TakesOut::Project),
+    row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
+    row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
     // Only where cards already here stand: a developer's too, by their rule for this one part.
     row("PATCH", "/v1/workspace/projects/{id}/canvas", "workspace", W, one(&["id"], "project")).part(roll_auth::scope::CANVAS),
     // What the caller may do on each card, for a page to know which buttons to show
@@ -2071,7 +2443,7 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/workspace/projects/{id}/invites/{invite}", "workspace", ADMIN, one(&["id"], "project")),
     // What stands in the way of deleting it: the workspace answers only who may delete the project.
     row("GET", "/v1/workspace/projects/{id}/homes", "workspace", R, one(&["id"], "project")),
-    row("PUT", "/v1/workspace/projects/{id}/homes/{kind}/{ref}", "workspace", ADMIN, one(&["id"], "project")),
+    row("PUT", "/v1/workspace/projects/{id}/homes/{kind}/{ref}", "workspace", ADMIN, one(&["id"], "project")).takes_out(TakesOut::Home),
     // Groups' roles (docs/members-v1-1.md): seeing which groups hold a role is a read; giving or
     // taking one away is the project's admin (covered by the caller's own rules, and only by one
     // who is in the group, D11). The groups themselves (`/v1/workspace/groups…`) are the
@@ -2091,7 +2463,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/orgs", "workspace", R, list("id")),
     row("POST", "/v1/orgs", "workspace", W, Tgt::Product),
     row("GET", "/v1/orgs/{org}", "workspace", R, one(&["org"], "org")),
-    row("PATCH", "/v1/orgs/{org}", "workspace", ADMIN, one(&["org"], "org")),
+    row("PATCH", "/v1/orgs/{org}", "workspace", ADMIN, one(&["org"], "org")).takes_out(TakesOut::OrgName),
     row("DELETE", "/v1/orgs/{org}", "workspace", D, one(&["org"], "org")),
     row("GET", "/v1/orgs/{org}/members", "workspace", R, one(&["org"], "org")),
     // A member's own, whatever their role (a member only reads the org): showing the membership on
@@ -2228,9 +2600,11 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/streams/{s}/groups/{g}/consumers/{c}", "streams", W, one(&["s"], "stream")),
     // ── tasks (rolld's catch-all: classified by the real path) ──
     row("GET", "/v1/tasks/health", "tasks", R, Tgt::AnyGrant),
-    row("POST", "/v1/tasks/publish", "tasks", W, Tgt::Product),
-    row("POST", "/v1/tasks/publish/{*destination}", "tasks", W, Tgt::Product),
-    row("POST", "/v1/tasks/batch", "tasks", W, Tgt::Product),
+    // Publishing is the server's as a whole (a message can go to any address), and asks about the
+    // topic and the queue it names too.
+    row("POST", "/v1/tasks/publish", "tasks", W, Tgt::Product).lends(Lend::Own(tasks_message)),
+    row("POST", "/v1/tasks/publish/{*destination}", "tasks", W, Tgt::Product).lends(Lend::OwnPath(tasks_destination)),
+    row("POST", "/v1/tasks/batch", "tasks", W, Tgt::Product).array_body().lends(Lend::Own(tasks_batch)),
     row("GET", "/v1/tasks/messages", "tasks", R, Tgt::Product).reveals(TASKS_SECRETS),
     row("POST", "/v1/tasks/messages/cancel", "tasks", D, Tgt::Product),
     row("GET", "/v1/tasks/messages/{id}", "tasks", R, Tgt::Product).reveals(TASKS_SECRETS),
@@ -2251,9 +2625,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/tasks/topics/{name}/endpoints", "tasks", W, one(&["name"], "tasks-topic")),
     row("DELETE", "/v1/tasks/topics/{name}/endpoints", "tasks", W, one(&["name"], "tasks-topic")),
     row("GET", "/v1/tasks/schedules", "tasks", R, list_of("tasks-schedule", "id")).reveals(TASKS_SECRETS),
-    row("POST", "/v1/tasks/schedules", "tasks", W, Tgt::Product),
+    row("POST", "/v1/tasks/schedules", "tasks", W, Tgt::Product).lends(Lend::Own(tasks_schedule)),
     row("GET", "/v1/tasks/schedules/{id}", "tasks", R, one(&["id"], "tasks-schedule")).reveals(TASKS_SECRETS),
-    row("PATCH", "/v1/tasks/schedules/{id}", "tasks", W, one(&["id"], "tasks-schedule")),
+    row("PATCH", "/v1/tasks/schedules/{id}", "tasks", W, one(&["id"], "tasks-schedule")).lends(Lend::Own(tasks_schedule)),
     row("DELETE", "/v1/tasks/schedules/{id}", "tasks", D, one(&["id"], "tasks-schedule")),
     row("POST", "/v1/tasks/schedules/{id}/", "tasks", W, one(&["id"], "tasks-schedule")),
     row("GET", "/v1/tasks/events", "tasks", R, Tgt::Product),
@@ -2336,21 +2710,21 @@ static ROWS: &[Row] = &[
     // A presigned GET lets whoever holds the link read the object, outside roll; a presigned PUT
     // is a write to the bucket (public or not, as an upload's). An object's URL is always a GET
     // (presigned on a private bucket), so it's held the same way, whenever a tool calls it.
-    row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)),
-    row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)),
+    row("POST", "/v1/storage/buckets/{name}/presign", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::BucketOr(PRESIGNED_GET, presigns_a_read)).needs_too(presign_also),
+    row("POST", "/v1/storage/buckets/{name}/url", "storage", REVEAL, one(&["name"], "bucket")).lands(Lands::Out(PRESIGNED_GET)),
     row("POST", "/v1/storage/buckets/{name}/trash/restore", "storage", W, one(&["name"], "bucket")).lands(Lands::Bucket),
     // A preset that lets others read (anyone, or any of the app's signed-in users) makes the
     // bucket public to the flow guard.
     row("POST", "/v1/storage/buckets/{name}/rules", "storage", ADMIN, one(&["name"], "bucket")).publishes("bucket", preset_lets_others_read),
     row("GET", "/v1/storage/keys", "storage", R, Tgt::Product),
-    row("POST", "/v1/storage/keys", "storage", REVEAL, Tgt::Product),
+    row("POST", "/v1/storage/keys", "storage", Act::Body(storage_key_action), Tgt::Product).needs_too(storage_key_also),
     row("DELETE", "/v1/storage/keys/{id}", "storage", ADMIN, Tgt::Product),
     row("GET", "/v1/storage/roles", "storage", R, Tgt::Product),
     row("*", "/v1/storage/roles", "storage", ADMIN, Tgt::Product),
     row("GET", "/v1/storage/roles/{name}", "storage", R, Tgt::Product),
     row("*", "/v1/storage/roles/{name}", "storage", ADMIN, Tgt::Product),
     row("POST", "/v1/storage/roles/{name}/revoke", "storage", ADMIN, Tgt::Product),
-    row("POST", "/v1/storage/roles/{name}/sessions", "storage", REVEAL, Tgt::Product),
+    row("POST", "/v1/storage/roles/{name}/sessions", "storage", Act::Body(storage_key_action), Tgt::Product).needs_too(storage_key_also),
     row("POST", "/v1/storage/session-keys/rotate", "storage", ADMIN, Tgt::Product),
     row("GET", "/v1/storage/replication-targets", "storage", R, Tgt::Product),
     row("*", "/v1/storage/replication-targets", "storage", ADMIN, Tgt::Product),
@@ -2362,7 +2736,9 @@ static ROWS: &[Row] = &[
     // not reveal (`capable`).
     row("GET", "/v1/storage/cdn/worker", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]).reveals(CDN_WORKER_SECRETS),
     row("POST", "/v1/storage/iam", "storage", Act::Body(crate::iam_actions::action), Tgt::Product).needs_too(crate::iam_actions::also),
-    row("GET", "/v1/storage/api", "storage", REVEAL, Tgt::Product),
+    // Its service key does everything in the account, past every bucket's rules: admin, with reveal
+    // for the answer.
+    row("GET", "/v1/storage/api", "storage", ADMIN, Tgt::Product).needs_too(mints_credential).capable(&[Action::Reveal]),
     // New keys stop the old ones at once, under every app holding them: admin, with reveal for the
     // answer (`capable`), as a new Redis password.
     row("POST", "/v1/storage/api/keys/rotate", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
@@ -2387,7 +2763,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/sqlite/databases/{id}/query", "sqlite", Act::Body(sqlite_action), one(PG, "sqlite-database"))
         .redacts_body(&["sql", "params", "statements"])
         .reads_with("read_only", "`roll sqlite query --read-only`, the sqlite_query tool, or `\"read_only\": true` in the body")
-        .raises(Action::Write),
+        .also_by(sql_writes_too),
     row("GET", "/v1/sqlite/databases/{id}/schema", "sqlite", R, one(PG, "sqlite-database")),
     row("GET", "/v1/sqlite/databases/{id}/dump", "sqlite", R, one(PG, "sqlite-database")),
     // SQL text can drop tables: sqlite asks for `delete` beside it (a file only goes into an empty database).
@@ -2413,7 +2789,7 @@ static ROWS: &[Row] = &[
         .redacts_body(&["sql", "params", "statements"])
         .capable(&[Action::Admin])
         .reads_with("read_only", "`roll mysql query --read-only`, the mysql_query tool, or `\"read_only\": true` in the body")
-        .raises(Action::Write),
+        .also_by(sql_writes_too),
     row("GET", "/v1/mysql/databases/{id}/schema", "mysql", R, one(PG, "mysql-database")),
     // ── NoSQL ──
     row("GET", "/v1/nosql", "nosql", R, Tgt::AnyGrant),
@@ -2642,6 +3018,9 @@ static ROWS: &[Row] = &[
     // (`Grant::allows`, one check per project inside the request).
     row("GET", "/v1/secrets/search", "secrets", R, Tgt::AnyGrant),
     row("GET", "/v1/secrets/findings", "secrets", R, Tgt::AnyGrant),
+    // What stops when a resource moves: secrets answers only an admin of the project it's at home
+    // in, and names only the keys the grant may read.
+    row("GET", "/v1/secrets/moves/{kind}/{ref}", "secrets", R, Tgt::AnyGrant),
     // Deleted projects in their recovery window: secrets keeps those the caller may recover (an
     // admin of their secrets, asked of the grant per project, or the person whose project it was).
     row("GET", "/v1/secrets/deleted", "secrets", R, Tgt::AnyGrant),
@@ -2948,6 +3327,7 @@ static ROWS: &[Row] = &[
     // Purging a secret's history can't be undone.
     // A rotation rewrites every key sharing the credential: roll-secrets asks write on each.
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/rotate", "secrets", W, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
+    row("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/end", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/purge", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path").secret_key(),
     // A change request's current and proposed values, for its approvers.
     row("GET", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/values", "secrets", REVEAL, one(&["project"], "project")).env(EnvFrom::Param("env")).path_query("path"),
@@ -3085,15 +3465,15 @@ static ROWS: &[Row] = &[
     // A restore puts a deleted service's deployments live again, production's too: a deploy.
     row("POST", "/v1/apps/services/{id}/restore", "apps", DEPLOY, one(PG, "service")).env(EnvFrom::Fixed("production")),
     // Moving a service to another project: admin on it (and, asked inside, on it there too).
-    row("POST", "/v1/apps/services/{id}/move", "apps", ADMIN, one(PG, "service")),
+    row("POST", "/v1/apps/services/{id}/move", "apps", ADMIN, one(PG, "service")).takes_out(TakesOut::Service),
     // Offering it to another owner's project is its admin's. Accepting is the target project's
     // admin's, never the service's (its old owner's rule on it would match): rolld resolves a
     // transfer to the project it's offered to (`apps-transfer`). Either side cancels: its id is
     // the service's, in both projects (`apps-transfer-sides`).
-    row("POST", "/v1/apps/services/{id}/transfer", "apps", ADMIN, one(PG, "service")),
+    row("POST", "/v1/apps/services/{id}/transfer", "apps", ADMIN, one(PG, "service")).takes_out(TakesOut::Service),
     row("GET", "/v1/apps/services/{id}/transfers", "apps", R, one(PG, "service")),
     row("GET", "/v1/apps/projects/{project}/transfers", "apps", R, one(&["project"], "project")),
-    row("POST", "/v1/apps/transfers/{tid}/accept", "apps", ADMIN, one(&["tid"], "apps-transfer")),
+    row("POST", "/v1/apps/transfers/{tid}/accept", "apps", ADMIN, one(&["tid"], "apps-transfer")).takes_out(TakesOut::Service),
     row("POST", "/v1/apps/transfers/{tid}/cancel", "apps", ADMIN, one(&["tid"], "apps-transfer-sides")),
     // `variables_from` copies another environment's values into this one: reveal there too.
     // A new heartbeat's ping URL (its token) is in the PUT's answer, once: a credential.
@@ -3469,11 +3849,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/clone-snapshot", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/clone-files/{owner}/{repo}/{generation}/{file}", "code", R, one(REPO, "repo")),
-    row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")).publishes("repo", sets_public),
+    row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")).publishes("repo", sets_public).takes_out(TakesOut::Repo),
     row("DELETE", "/v1/code/repos/{owner}/{repo}", "code", D, one(REPO, "repo")),
     // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
     // checks the caller manages the new owner too.
-    row("POST", "/v1/code/repos/{owner}/{repo}/transfer", "code", ADMIN, one(REPO, "repo")),
+    row("POST", "/v1/code/repos/{owner}/{repo}/transfer", "code", ADMIN, one(REPO, "repo")).takes_out(TakesOut::Repo),
     // A repo's collaborators (docs/code/collaborators.md): its admins invite and take them off;
     // the invited person answers themselves.
     row("PUT", "/v1/code/repos/{owner}/{repo}/collaborators/{name}", "code", ADMIN, one(REPO, "repo")).refuses_without_person(person_only::COLLABORATION),
@@ -3502,6 +3882,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log", "code", R, one(REPO, "repo")),
+    // Which of the repo's files a run used: their names, no contents.
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/files", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/runs/{number}/log/stream", "code", R, one(REPO, "repo")),
     // Stopping a change's run and running a check again: a writer's (a fork's change still needs
     // approve-run, the owner's).
@@ -3510,6 +3892,9 @@ static ROWS: &[Row] = &[
     // What the repo's runs cost: spend, read like the owner's usage (roll code asks for the repo's
     // managers too).
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/usage", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/green", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/starter", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/ci/estimate", "code", R, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
     // A webhook's signing secret (`rlw_…`), when roll made it, is answered once.
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")).reveals(&["secret"]),
@@ -3531,6 +3916,10 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/changes/{id}/approve-run", "code", ADMIN, one(PG, "change")),
     // A change's CI runs (as the repo's `…/ci/runs`): read.
     row("GET", "/v1/code/changes/{id}/runs", "code", R, one(PG, "change")),
+    row("GET", "/v1/code/changes/{id}/receipt", "code", R, one(PG, "change")),
+    // Running roll's own look at a change, and a person's word on what it found: a writer's.
+    row("POST", "/v1/code/changes/{id}/second-look", "code", W, one(PG, "change")),
+    row("POST", "/v1/code/changes/{id}/second-look/{look}/verdict", "code", W, one(PG, "change")),
     // "Store in roll": a change's credential into roll secrets. A writer's (roll secrets then asks
     // the same grant for `write` in the folder); the target lists the project's environments, so
     // it's a writer's too.
@@ -3600,6 +3989,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/owners/{owner}/ci/runners", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/owners/{owner}/ci/runners", "code", REVEAL, Tgt::Product),
     row("DELETE", "/v1/code/owners/{owner}/ci/runners/{runner}", "code", ADMIN, Tgt::Product),
+    // Whether its GitHub organisations' jobs run on roll's machines, which it pays for.
+    row("*", "/v1/code/owners/{owner}/ci/actions", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/review-apps/{id}/rotate", "code", ADMIN, Tgt::Product).reveals(&["token", "secret"]).needs_too(mints_credential),
@@ -3874,6 +4265,7 @@ fn is_oid(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roll_auth::scope::{Resource, Target};
 
     /// A secret key is read only from a path under `…/environments/{env}/secrets/{key}`; a row
     /// that reads one is that route's or its prefix's, and no other secrets route's parameter (an
@@ -3932,7 +4324,7 @@ mod tests {
         // URL is always a link anyone holding it opens, and a preset that lets others read makes
         // the bucket public (only `preset` read).
         let url = by_path("POST", "/v1/storage/buckets/assets/url").unwrap().row;
-        assert!(matches!(url.lands, Some(Lands::BucketOr(_, sends)) if sends(&serde_json::json!({ "key": "a.txt" }))));
+        assert!(matches!(url.lands, Some(Lands::Out(_))));
         let (_, preset) = by_path("POST", "/v1/storage/buckets/assets/rules").unwrap().row.publishes.unwrap();
         assert!(preset(&serde_json::json!({ "preset": "public-read" })) && preset(&serde_json::json!({ "preset": "authenticated-read" })));
         assert!(!preset(&serde_json::json!({ "preset": "owner-only" })) && !preset(&serde_json::json!({ "preset": "user-folders" })));
@@ -3944,6 +4336,23 @@ mod tests {
         for quiet in [serde_json::json!({ "access": "team", "ttl_hours": 24 }), serde_json::json!({ "masking": { "postgres:p1": { "public.users.email": "redact" } } }), serde_json::json!({ "masking": {} })] {
             assert!(!previews(&quiet), "{quiet}");
         }
+        // Both forms of the word.
+        assert!(previews(&serde_json::json!({ "access": { "public": null } })) && !previews(&serde_json::json!({ "access": { "team": null } })));
+        // The one reader of a body: empty is none, anything else has the shape the row reads.
+        let create = by_path("POST", "/v1/apps/services").unwrap().row;
+        assert_eq!((create.body(b""), create.body(b" \n")), (Ok(None), Ok(None)));
+        assert!(create.body(br#"{"source":{"kind":"repo","repo":"a/b"},"links":[{"kind":"redis","ref":"r"}],"run":{"push":[],"scale":null}}"#).is_ok_and(|b| b.is_some()));
+        assert_eq!(create.body(br#"{"run":{"scale":[]}}"#), Err("run.scale is an object".into()));
+        for bad in [&br#"{"x":1e999}"#[..], b"[]", b"null", br#"{"source":[]}"#, br#"{"source":"a/b"}"#, br#"{"links":{}}"#, br#"{"links":[[]]}"#, br#"{"run":1}"#, br#"{"run":{"push":[1]}}"#] {
+            assert!(create.body(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+        let imports = by_path("PUT", "/v1/secrets/projects/prj_1/environments/staging/imports").unwrap().row;
+        assert!(imports.body(br#"[{"environment":"staging"}]"#).is_ok() && imports.body(b"[[]]").is_err() && imports.body(b"1").is_err());
+        // A repo's `source` is a word or an object there: only the routes that read inside it say.
+        assert!(by_path("POST", "/v1/code/repos").unwrap().row.body(br#"{"name":"web","source":"native"}"#).is_ok());
+        // Commands read as bytes (a bulk's lines) are never JSON to it.
+        let bulk = ROWS.iter().find(|r| matches!(r.act, Act::Raw(_))).unwrap();
+        assert_eq!(bulk.body(b"{}\n{}\n"), Ok(None));
         assert!(find("GET", "/v1/tasks/{*rest}", "/v1/tasks/nothing/here/at/all").is_none());
         // Static segments beat parameters; production decides deploy.
         let env = find("PUT", "/v1/secrets/projects/{project}/environments/order", "x").unwrap();
@@ -4077,6 +4486,9 @@ mod tests {
             ("POST", "/v1/redis/databases/{id}/command", r#"{"command":["MIGRATE","h","6379","k","0","9"]}"#, Some(Action::Delete)),
             ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"insert into t (a) values (1); drop table u"}"#, Some(Action::Write)),
             ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"drop table u"}"#, None),
+            ("POST", "/v1/sqlite/databases/{id}/query", r#"{"sql":"insert into t values ('drop')"}"#, Some(Action::Write)),
+            ("POST", "/v1/mysql/databases/{id}/query", r#"{"sql":"insert into t values ('call')"}"#, Some(Action::Write)),
+            ("POST", "/v1/mysql/databases/{id}/query", r#"{"sql":"drop table t","read_only":true}"#, None),
             ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"list roles"}"#, None),
             ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"grant select on t to r"}"#, Some(Action::Write)),
             ("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", r#"{"text":"x"}"#, Some(Action::Write)),
@@ -4143,10 +4555,43 @@ mod tests {
         assert_eq!(cql_action(&serde_json::json!({ "query": "/* x */ DROP TABLE t" })), Action::Delete);
         assert_eq!(cql_action(&serde_json::json!({ "query": "-- hi\nTRUNCATE t" })), Action::Delete);
         assert_eq!(cql_action(&serde_json::json!({ "query": "SELECT '--' FROM t" })), Action::Read);
+        assert_eq!(cql_action(&serde_json::json!({ "query": "-- hi\rTRUNCATE t /*\nSELECT 1 */" })), Action::Delete, "a line ends as the database ends it");
+        assert_eq!(cql_action(&serde_json::json!({ "query": "TRUNCATE\"t\"" })), Action::Delete, "a quoted name needs no space");
+        assert_eq!(cql_action(&serde_json::json!({ "query": "SELECT*FROM t" })), Action::Read);
+        for q in ["ADD IDENTITY 'spiffe://a' TO ROLE 'b'", "drop identity'spiffe://a'"] {
+            assert_eq!(cql_action(&serde_json::json!({ "query": q })), Action::Admin, "{q}");
+        }
+        assert_eq!(cql_action(&serde_json::json!({ "query": "ALTER TABLE t ADD identity text" })), Action::Write);
+        // The roles, however they're named.
+        for q in ["SELECT * FROM system_auth.roles", "SELECT * FROM \"system\" . /* x */ \"roles\"", "SELECT DISTINCT$$--$$, role FROM system_auth.roles", "DESC SCHEMA WITH INTERNALS AND PASSWORDS"] {
+            assert_eq!(cql_action(&serde_json::json!({ "query": q })), Action::Admin, "{q}");
+        }
+        assert_eq!(cql_action(&serde_json::json!({ "query": "SELECT * FROM roles", "keyspace": "system" })), Action::Admin);
+        assert_eq!(cql_action(&serde_json::json!({ "query": "SELECT * FROM app.roles" })), Action::Read);
         assert_eq!(cql_action(&serde_json::json!({ "query": "CREATE ROLE x WITH SUPERUSER = true AND LOGIN = true" })), Action::Admin);
         assert_eq!(redis_action(&serde_json::json!({ "command": ["EVAL", "return redis.call('FLUSHALL')", "0"] })), Action::Delete);
         assert_eq!(sql_action(&serde_json::json!({ "sql": "CREATE ROLE x LOGIN SUPERUSER PASSWORD 'p'" })), Action::Admin);
         assert_eq!(sql_action(&serde_json::json!({ "sql": "insert into grants_log values (1)" })), Action::Write);
+        // What only looks like a comment hides nothing after it, and a real one says nothing.
+        for sql in [
+            "select $$--$$; create role x",
+            "select $a$ -- $$ $a$; create /* a */ role x",
+            "select 1$$--$$; create role x",
+            "select '\\'--'; create role x",
+            "select E'\\'--'; create role x",
+            "select '\\' || '/*' || E'a'\n'\\'--'; create role x",
+            "select 1 // 2; create role x",
+            "/* /* */ ' */ create /* ' */ role x",
+            "do $$ begin -- it's\n create -- a\n role x; end $$",
+            "select a$$--$$, 1;\n create role x",
+        ] {
+            assert_eq!(sql_action(&serde_json::json!({ "sql": sql })), Action::Admin, "{sql}");
+        }
+        for sql in ["-- create role x\nselect 1", "select $$ é $$ /* /* grant */ revoke */", "select $", "select $$", "select '", "/*", "select E'\\"] {
+            assert_eq!(sql_action(&serde_json::json!({ "sql": sql })), Action::Write, "{sql}");
+        }
+        let nested: String = (0..5000).map(|i| format!("$t{i}$")).collect();
+        assert_eq!(sql_action(&serde_json::json!({ "sql": nested })), Action::Admin, "nested past telling");
         // A push is read from its commands: the default branch ships, a deleted ref deletes.
         let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
         let (z, a) = ("0".repeat(40), "a".repeat(40));
@@ -4291,5 +4736,139 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "these contract lines name a credential; list each in CREDENTIAL_ANSWERS: {missing:#?}");
+    }
+
+    /// What a row decides from a body, in words: its action, what the request is besides
+    /// ([`Row::raises`]) and needs too, what it lends or copies from, the environment, project and
+    /// folder it names, and whether it makes something public or sends data out.
+    fn decided(row: &Row, method: &str, b: &Value) -> String {
+        let mut said = vec![row.action_with(method, &[], Some(b), &axum::http::HeaderMap::new()).as_str().to_string()];
+        said.extend(row.raised(method, &[], Some(b), Some(b.to_string().as_bytes()), &axum::http::HeaderMap::new()).map(|a| format!("with {}", a.as_str())));
+        said.extend(row.needs_too.map(|f| f(b)).unwrap_or_default().iter().map(|a| format!("and {}", a.as_str())));
+        if let Some(Lend::Each(f) | Lend::Own(f)) = row.lends {
+            said.extend(f(b).iter().map(|l| format!("{} {} {}", l.action.as_str(), l.kind, l.r#ref).trim().to_string()));
+        }
+        match row.copies_from {
+            Some(CopyFrom::Each(f)) => said.extend(f(b).iter().map(|(env, _)| format!("from {env}"))),
+            Some(CopyFrom::Body(field)) => said.extend(b.get(field).and_then(Value::as_str).map(|env| format!("from {env}"))),
+            _ => {}
+        }
+        let mut target = match row.target {
+            Tgt::Create { .. } => Target::Create { product: row.product.into(), project: None, environment: None, unprotected: false },
+            _ => Target::One(Resource::new(row.product, "id")),
+        };
+        crate::evaluate::project_from_body(row, &mut target, Some(b)).unwrap();
+        crate::evaluate::folder_from_body(row, &mut target, Some(b)).unwrap();
+        said.extend(row.env_in_body(Some(b)).map(|env| format!("in {env}")));
+        match target {
+            Target::Create { project: Some(p), .. } => said.push(format!("in {p}")),
+            Target::One(Resource { path: Some(p), .. }) if p != "/" => said.push(format!("folder {p}")),
+            _ => {}
+        }
+        if row.publishes.is_some_and(|(_, makes)| makes(b)) {
+            said.push("public".into());
+        }
+        if match row.lands {
+            Some(Lands::OutIf(f)) => f(b).is_some(),
+            Some(Lands::OutWhen(_, f) | Lands::BucketOr(_, f)) => f(b),
+            _ => false,
+        } {
+            said.push("out".into());
+        }
+        said.join(", ")
+    }
+
+    /// Every row its body decides is decided right for bodies its product documents
+    /// (`src/body-rows.txt`), one of them decided otherwise than an empty one, and one that's
+    /// something besides where the row says so.
+    #[test]
+    fn every_row_a_body_decides_reads_its_products_body() {
+        let lines: Vec<(&str, &str, Value, &str)> = include_str!("body-rows.txt")
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let parts: Vec<&str> = l.split(" | ").collect();
+                assert_eq!(parts.len(), 3, "body-rows.txt: `METHOD path | body | what's decided`: {l}");
+                let (method, path) = parts[0].split_once(' ').unwrap();
+                (method, path, serde_json::from_str(parts[1]).unwrap_or_else(|e| panic!("body-rows.txt: {l}: {e}")), parts[2])
+            })
+            .collect();
+        let (mut told, mut besides) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for (method, path, body, want) in &lines {
+            let row = by_path(method, path).unwrap_or_else(|| panic!("no row: {method} {path}")).row;
+            assert_eq!(row.check_body(Some(body)), Ok(()), "{method} {path} {body}");
+            let said = decided(row, method, body);
+            assert_eq!(said, *want, "{method} {path} {body}");
+            if said != decided(row, method, &serde_json::json!({})) {
+                told.insert((row.method, row.route));
+            }
+            if said.contains(", with ") {
+                besides.insert((row.method, row.route));
+            }
+        }
+        fn by_field(r: &Row) -> bool {
+            r.admin_if_field.is_some() || r.project_in_body.is_some() || r.path_body.is_some() || matches!(r.env, EnvFrom::Body(_)) || matches!(r.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_)))
+        }
+        let by_body = |r: &&Row| by_field(r) || matches!(r.act, Act::Body(_)) || matches!(r.lends, Some(Lend::Each(_) | Lend::Own(_))) || r.publishes.is_some() || matches!(r.lands, Some(Lands::OutIf(_) | Lands::OutWhen(..) | Lands::BucketOr(..)));
+        let unsaid = |r: &&Row| !told.contains(&(r.method, r.route)) || r.raises.is_some() && !besides.contains(&(r.method, r.route));
+        let missing: Vec<String> = ROWS.iter().filter(by_body).filter(unsaid).map(|r| format!("{} {}", r.method, r.route)).collect();
+        assert!(missing.is_empty(), "list a body from the product's documentation in body-rows.txt that decides each, its fields where the product has them:\n{}", missing.join("\n"));
+    }
+
+    /// A field's own fields are read through [`inside`] and [`items`] alone, and on a route that
+    /// says so, so [`Row::check_body`] holds the shape of each.
+    #[test]
+    fn a_field_read_inside_has_its_shape_checked() {
+        let text = include_str!("catalog.rs").split_once("\nmod tests").unwrap().0;
+        assert_eq!(text.lines().filter(|l| l.contains(": Inside = ")).count(), INSIDE.len(), "each `Inside` is in INSIDE");
+        for (i, line) in text.lines().enumerate() {
+            // What follows each field of the body it names, `b["field"]` or `b.get("field")`.
+            let after = |open: &str, close: &str, inner: &[&str]| line.split(open).skip(1).filter_map(|r| r.split_once(close)).any(|(_, r)| inner.iter().any(|p| r.starts_with(p)));
+            let nested = after("b[\"", "\"]", &["[", ".as_object", ".as_array", ".is_object", ".get"])
+                || after("b.get(\"", "\")", &[".and_then(Value::as_object", ".and_then(Value::as_array", ".and_then(|"])
+                || line.contains("b.pointer(")
+                || line.contains("b.as_object(");
+            assert!(!nested, "catalog.rs:{}: read it with `inside` or `items`: {line}", i + 1);
+        }
+        assert!(!include_str!("evaluate.rs").contains("body[\"subject\"]"), "a session's subject is read with `inside`");
+
+        // A row that decides otherwise by what's inside a field is one of its routes.
+        let samples = [
+            (&SOURCE, serde_json::json!({ "kind": "repo", "repo": "acme/web" })),
+            (&BUILD, serde_json::json!({ "submodule_repos": ["acme/lib"] })),
+            (&RUN, serde_json::json!({ "start": "x", "scale": { "stream": "s" }, "push": [{ "stream": "s" }] })),
+            (&SCALE, serde_json::json!({ "stream": "s", "vhost": "v", "redis": "r" })),
+            (&PUSH, serde_json::json!([{ "stream": "s" }])),
+            (&LINKS, serde_json::json!([{ "kind": "redis", "ref": "r" }])),
+            (&ACCESS_BLOCK, serde_json::json!({ "block_public_policy": false })),
+            (&NOTIFICATIONS, serde_json::json!([{ "destination": "https://example.com" }])),
+            (&REPLICATION, serde_json::json!([{ "destination": "copy" }])),
+            (&STREAM_SETTINGS, serde_json::json!({ "retention_ms": 1 })),
+            (&TOPIC_CONFIGS, serde_json::json!({ "retention.ms": "1" })),
+            (&SCHEDULED, serde_json::json!({ "topic": "orders" })),
+            (&MASKING, serde_json::json!({ "postgres:p1": { "public.users.email": "keep" } })),
+            (&STORED_IN, serde_json::json!({ "environment": "staging", "key": "PASSWORD" })),
+            (&SHARED_FROM, serde_json::json!({ "environment": "staging", "path": "/db" })),
+            (&NEW_REPO, serde_json::json!({ "visibility": "private" })),
+            (&STATEMENTS, serde_json::json!([{ "sql": "drop table t" }])),
+        ];
+        let at = |f: &Inside, v: Value| f.at.iter().rev().fold(v, |v, name| Value::Object([(name.to_string(), v)].into_iter().collect()));
+        for (field, sample) in samples {
+            let empty = if field.list { serde_json::json!([]) } else { serde_json::json!({}) };
+            let (some, none) = (at(field, sample), at(field, empty));
+            for row in ROWS.iter().filter(|r| r.reads_body() && r.reads_json() && !r.array_body) {
+                let reads = decided(row, "POST", &some) != decided(row, "POST", &none);
+                assert!(!reads || field.routes.contains(&row.route), "{} {} reads inside {}: add it to its routes", row.method, row.route, field.at.join("."));
+            }
+        }
+        for row in ROWS {
+            let listed = |f: &Inside| f.routes.contains(&row.route);
+            assert!(!matches!(row.lands, Some(Lands::Subject)) || listed(&SUBJECT), "{}", row.route);
+            assert!(!matches!(row.act, Act::Pinned(_)) || listed(&ARGUMENTS), "{}", row.route);
+            let env = if let EnvFrom::Body(f) = row.env { Some(f) } else { None };
+            for (parent, _) in [env, row.path_body].into_iter().flatten().filter_map(|f| f.rsplit_once('.')) {
+                assert!(INSIDE.iter().any(|f| f.at == [parent] && listed(f)), "{} reads inside {parent}", row.route);
+            }
+        }
     }
 }

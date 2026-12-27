@@ -33,6 +33,8 @@ struct View {
     /// The segments after `max(indexed, from)`.
     tail: BTreeMap<u64, Arc<Segment>>,
     from: Option<u64>,
+    /// [`LogReader::whole`] said so since the last change.
+    whole: bool,
 }
 
 struct Block {
@@ -65,7 +67,12 @@ impl LogReader {
     pub async fn read(&self, tenant: &str, run: &Run) -> Result<Vec<Piece>> {
         self.wanted.lock().insert(tenant.into());
         let mut v = self.view.lock().await;
-        self.refresh(&mut v, tenant, run.after).await?;
+        loop {
+            self.refresh(&mut v, tenant, run.after).await?;
+            if self.whole(&mut v).await? {
+                break;
+            }
+        }
         let (End::Fenced(end) | End::Open(end)) = self.end(&v, tenant, run);
         self.pieces(&v, tenant, run, end)
     }
@@ -83,7 +90,8 @@ impl LogReader {
             if fresh || v.from.is_some_and(|f| f <= v.indexed.max(run.after)) {
                 self.load_blocks(&mut v, tenant, run.after).await?;
                 match self.end(&v, tenant, run) {
-                    End::Fenced(end) => return self.pieces(&v, tenant, run, end),
+                    End::Fenced(end) if self.whole(&mut v).await? => return self.pieces(&v, tenant, run, end),
+                    End::Fenced(_) => {}
                     End::Open(hole) if fresh => {
                         let mut fences = std::mem::take(&mut *self.fences.lock());
                         if !fences.contains(&me) {
@@ -107,8 +115,23 @@ impl LogReader {
         }
     }
 
+    /// Whether the view has all there was when it was read, and a fence put since is where the log ended. This
+    /// node may have stood still in between, for longer than the quarantine and without any clock of its own
+    /// saying so. But of what a manifest leads to nothing is deleted before there is an index that covers it,
+    /// and that stays as long as the manifest does (`gc`). So if there is none by now that the view doesn't
+    /// have, no number it found free was ever used.
+    async fn whole(&self, v: &mut View) -> Result<bool> {
+        if !v.whole {
+            let known = segment::index_key(&self.log, v.indexed.max(v.from.unwrap_or(0) / tuning().block * tuning().block));
+            v.whole = self.objects.list_after(&segment::index_prefix(&self.log), &known).await?.is_empty();
+        }
+        Ok(v.whole)
+    }
+
     /// Read what was added to the log.
     async fn refresh(&self, v: &mut View, tenant: &str, after: u64) -> Result<()> {
+        // Nor is it with a fence that is put after this.
+        v.whole = false;
         let from = v.from.map_or(after, |f| f.min(after));
         let known = segment::index_key(&self.log, v.indexed.max(from / tuning().block * tuning().block));
         let blocks = self.objects.list_after(&segment::index_prefix(&self.log), &known).await?;

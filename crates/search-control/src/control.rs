@@ -497,6 +497,14 @@ enum Left {
 /// Most revokes a deleted cluster keeps for its restore ([`Control::delete_key`]).
 const MAX_KEPT_REVOKES: i64 = 1000;
 
+/// Why a name can't be had, whoever has it or had it: another tenant's cluster, live or deleted, is
+/// never told apart.
+const NOT_FREE: &str = "That name isn't free";
+
+fn not_free() -> ControlError {
+    ControlError::Conflict(NOT_FREE.into())
+}
+
 /// The name a deleted cluster's storage is kept under: never a cluster name (those have no `_`),
 /// and new for every delete, so a copy from an earlier delete of the same cluster is never
 /// mixed in.
@@ -1661,36 +1669,60 @@ impl Control {
         Ok(c)
     }
 
-    /// Fails when `c`'s name is taken, by a cluster or by data left in object storage.
-    async fn check_free(&self, c: &SearchCluster) -> Result<()> {
+    /// Fails when `c`'s name is taken: by a cluster, by data left in object storage, or held for a
+    /// deleted cluster's tenant, when that's none of `by` ([`Store::insert_by`]). Every refusal
+    /// reads the same ([`not_free`]), but for one that is only a moment and theirs.
+    async fn check_free(&self, c: &SearchCluster, by: &[String]) -> Result<()> {
         let name = &c.name;
         // One being made or deleted has it too: a branch copied there now would go with what is
         // cleared. Whose it is hears that it's only a moment; nobody else hears there is one.
         if let Some(h) = self.store.name_holder(name).await? {
             let theirs = c.counted_toward().is_none_or(|who| h.of.as_deref() == Some(who));
-            return Err(ControlError::Conflict(if h.going && theirs {
-                format!("a search cluster with the name {name} is being made, deleted or brought back right now: try again in a moment")
+            return Err(if h.going && theirs {
+                ControlError::Conflict(format!("a search cluster with the name {name} is being made, deleted or brought back right now: try again in a moment"))
             } else {
-                format!("a search cluster named {name} already exists")
-            }));
+                not_free()
+            });
         }
-        if self.wakes.is_deleting(name) {
-            return Err(ControlError::Conflict(format!("a search cluster named {name} already exists")));
+        if self.wakes.is_deleting(name) || self.store.name_held(name, by).await? {
+            return Err(not_free());
         }
         if self.data.cluster_exists(name).await? {
-            return Err(ControlError::Conflict(format!("object storage already holds data of a cluster named {name}")));
+            tracing::warn!(cluster = name, "a search cluster's name isn't free: object storage already holds data under it");
+            return Err(not_free());
         }
         Ok(())
     }
 
-    async fn insert(&self, c: &SearchCluster, caps: Caps) -> Result<()> {
-        Self::inserted(c, self.store.insert(c, caps).await?)
+    /// Whom a copy of `of` that `made_by` makes may take a held name for ([`Store::insert_by`]).
+    fn copy_for(&self, of: &SearchCluster, made_by: Option<&str>) -> Result<Vec<String>> {
+        let home = match &of.project_id {
+            Some(p) => Some(p.clone()),
+            None => self.home_of(&of.id)?,
+        };
+        // One nobody is recorded for is held for the operator, though its home may be known here.
+        let unsaid = (of.project_id.is_none() && of.owner.is_none() && made_by.is_none()).then(|| crate::store::OPERATORS.to_string());
+        Ok(home.into_iter().chain(of.owner.clone()).chain(made_by.map(str::to_string)).chain(unsaid).collect())
     }
 
-    fn inserted(c: &SearchCluster, r: Inserted) -> Result<()> {
+    /// Lets go of a deleted cluster's name before [`crate::store::NAME_HELD_S`] is over (the
+    /// operator's): anyone can take it, and whoever does gets what's still sent to it.
+    pub async fn free_name(&self, name: &str) -> Result<()> {
+        if !self.store.free_name(name).await? {
+            return Err(ControlError::NotFound(format!("the name {name} isn't held")));
+        }
+        tracing::info!(cluster = name, "a deleted search cluster's name was let go");
+        Ok(())
+    }
+
+    async fn insert(&self, c: &SearchCluster, by: &[String], caps: Caps) -> Result<()> {
+        Self::inserted(self.store.insert_by(c, by, caps).await?)
+    }
+
+    fn inserted(r: Inserted) -> Result<()> {
         match r {
             Inserted::Yes => Ok(()),
-            Inserted::Taken => Err(ControlError::Conflict(format!("a search cluster named {} already exists", c.name))),
+            Inserted::Taken => Err(not_free()),
             Inserted::Over(o) => Err(over(o)),
         }
     }
@@ -1750,13 +1782,20 @@ impl Control {
     ///
     /// It gets the daily snapshot policy [`DEFAULT_POLICY`] (`SearchConfig::default_backup_days`)
     /// unless `backups` is `false`, which loads it once to put the policy.
-    pub async fn create(&self, name: &str, mut o: ClusterOptions, owner: Option<&str>, caps: Caps) -> Result<SearchCluster> {
+    pub async fn create(&self, name: &str, o: ClusterOptions, owner: Option<&str>, caps: Caps) -> Result<SearchCluster> {
+        self.create_in(name, o, owner, None, caps).await
+    }
+
+    /// [`Self::create`] for workspace project `project`, which gets it as its home once it's made:
+    /// named here only so the project can take a name again that one of its clusters had.
+    pub async fn create_in(&self, name: &str, mut o: ClusterOptions, owner: Option<&str>, project: Option<&str>, caps: Caps) -> Result<SearchCluster> {
         let backups = o.backups.take().unwrap_or(true);
         self.check_history(&o)?;
         let c = Self::apply(SearchCluster { owner: owner.map(str::to_string), ..self.fresh(name) }, o)?;
         self.check(&c)?;
-        self.check_free(&c).await?;
-        self.insert(&c, caps).await?;
+        let by: Vec<String> = project.into_iter().chain([owner.unwrap_or(crate::store::OPERATORS)]).map(str::to_string).collect();
+        self.check_free(&c, &by).await?;
+        self.insert(&c, &by, caps).await?;
         self.store.set_stats(&c.id, c.created_at, 0, 0, 0).await?;
         self.open_always_on(&c).await;
         if backups && let Err(e) = self.put_default_backups(&c).await {
@@ -1893,6 +1932,10 @@ impl Control {
             self.check_window(&p, t, now)?;
         }
         let fresh = self.fresh(name);
+        // Who may reach it, unless given: the parent's when the branch is whole, so an address
+        // taken off the parent's list during the copy isn't let in here.
+        let given = [o.ip_allowlist.is_some(), o.cors.is_some(), o.browser_per_minute.is_some()];
+        let parents: Vec<&str> = crate::store::REACH.into_iter().zip(given).filter(|(_, given)| !given).map(|(c, _)| c).collect();
         // Settings, owner and last-known figures from the parent; identity and secret of its own.
         let c = Self::apply(
             SearchCluster {
@@ -1924,7 +1967,8 @@ impl Control {
         // project only once its home there is recorded (rolld's homes).
         let c = SearchCluster { protected: false, project_id: None, ..c };
         self.check(&c)?;
-        self.check_free(&c).await?;
+        let by = self.copy_for(&p, made_by)?;
+        self.check_free(&c, &by).await?;
         // A parent that was never written to has nothing to copy: the branch starts empty too.
         let has_data = self.data.cluster_exists(&p.name).await?;
         if has_data {
@@ -1933,7 +1977,7 @@ impl Control {
         }
         let claim = random_string(16);
         let since = self.cfg.claim_clock.now();
-        Self::inserted(&c, self.store.insert_making(&c, caps, &claim, since.unix()).await?)?;
+        Self::inserted(self.store.insert_making(&c, &by, caps, &claim, since.unix()).await?)?;
         let held = self.held(&c.id, &claim, since);
         let mut left = Left::Nothing;
         let mut made = Ok(());
@@ -1942,7 +1986,7 @@ impl Control {
         }
         if made.is_ok() {
             // The owner's caps once more: it didn't count until now.
-            made = match self.store.finish_making(&c.id, &claim, caps).await {
+            made = match self.store.finish_making(&c.id, &claim, caps, &parents).await {
                 Ok(Ok(true)) => Ok(()),
                 Ok(Ok(false)) => Err(gave_up(&format!("making branch {}", c.name), Lapsed.into())),
                 Ok(Err(o)) => Err(over(o)),
@@ -1953,6 +1997,8 @@ impl Control {
             self.unmake(&held, &c.name, &claim, left).await;
             return Err(e);
         }
+        // As it was stored: some of it is the parent's from just now.
+        let c = self.store.get(&c.id).await.ok().flatten().unwrap_or(c);
         self.store.set_stats(&c.id, now, c.indices, c.docs, c.stored_bytes).await?;
         // The parent's recorded figures may be a metering interval old: read the branch's own
         // from its commit points now, so it shows what it holds at once.
@@ -1992,7 +2038,7 @@ impl Control {
             let msg = e.to_string();
             if msg == format!("cluster [{}] already exists", c.name) {
                 *left = Left::Nothing;
-                return Err(ControlError::Conflict(msg));
+                return Err(not_free());
             }
             // No state at or before the point: the parent was still empty then, if its first
             // state is still kept; otherwise that history is gone (400).
@@ -2001,16 +2047,14 @@ impl Control {
             }
             self.check_kept(p, at_ms.unwrap_or(0)).await?;
         }
-        // Never left with security older than its parent's: a revoked key would work.
-        if at.is_some() {
-            held.run(self.adopt_current_security(p, c, &still)).await.map_err(|e| {
-                if e.is::<Lapsed>() {
-                    *left = Left::Unknown;
-                }
-                gave_up(&what, e)
-            })?;
-        }
-        Ok(())
+        // Never left with security older than its parent's: a key revoked since `at`, or while
+        // this was copied, would work.
+        held.run(self.adopt_current_security(p, c, &still)).await.map_err(|e| {
+            if e.is::<Lapsed>() {
+                *left = Left::Unknown;
+            }
+            gave_up(&what, e)
+        })
     }
 
     /// Removes a branch that wasn't finished: what it copied, then its row, while `claim` holds it.
@@ -2032,16 +2076,21 @@ impl Control {
         })
     }
 
-    /// A point-in-time branch `c` of `p` takes `p`'s security as it is now, not as it was at the
-    /// point: keys revoked, tokens invalidated, users deleted and passwords changed since stay
-    /// so (`search_es::xpack::security::adopt_current_security`). Written to the branch's
-    /// stored state while lookups don't see it yet, so nothing can load the older one meanwhile.
+    /// Branch `c` of `p`, just copied, takes `p`'s security as it is now, not as it was when the
+    /// copy began or at the point it was made for: keys revoked, tokens invalidated, users deleted
+    /// and passwords changed since stay so (`search_es::xpack::security::adopt_current_security`).
+    /// `p` saves such a change before it answers it, so its stored state has it. Written to the
+    /// branch's stored state while lookups don't see it yet, so nothing can load the older one
+    /// meanwhile; not written when nothing changed.
     async fn adopt_current_security(&self, p: &SearchCluster, c: &SearchCluster, still: &search_store::Still) -> anyhow::Result<()> {
         let Some(branch) = self.data.read_cluster(&c.name).await? else { return Ok(()) };
         let Some(current) = self.data.read_cluster(&p.name).await? else { return Ok(()) };
+        if branch.json == current.json {
+            return Ok(());
+        }
         let dialect = dialect(&c.flavor).unwrap_or(Dialect::Elasticsearch);
-        let json = search_es::xpack::security::adopt_current_security(&branch.json, &current.json, dialect, now_ms())?;
-        self.data.write_cluster_while(&c.name, &search_store::ClusterState::new(json), still).await?;
+        let Some(json) = search_es::xpack::security::adopt_current_security(&branch.json, &current.json, dialect, now_ms())? else { return Ok(()) };
+        self.data.write_cluster_while(&c.name, &search_store::ClusterState::of_history(json, branch.history), still).await?;
         Ok(())
     }
 
@@ -2329,16 +2378,19 @@ impl Control {
             ..b.clone()
         };
         self.check(&u)?;
-        self.check_free(&u).await?;
+        let by = self.copy_for(b, made_by)?;
+        self.check_free(&u, &by).await?;
         if let Some(owner) = u.counted_toward()
             && let Some(o) = self.store.check_caps(owner, u.idle_timeout_s, caps).await?
         {
             return Err(over(o));
         }
+        // Its security is `b`'s of now: `b` is locked out and unloaded, so nobody can revoke or
+        // change anything in it while it's copied.
         self.data.branch(&b.name, &u.name, None).await.map_err(refused_or_internal)?;
         // A failed insert leaves storage under a name the reset's mark names: the mark's clean-up
         // removes it.
-        self.insert(&u, caps).await?;
+        Self::inserted(self.store.insert_copy(&u, &by, caps).await?)?;
         self.store.set_stats(&u.id, now, b.indices, b.docs, b.stored_bytes).await?;
         Ok(u)
     }
@@ -2815,7 +2867,7 @@ impl Control {
     }
 
     /// Deletes a cluster: it leaves lists and lookups and stops answering at once, and its name
-    /// is free. With a retention window (`deleted_retention`) its storage is kept until the
+    /// is free for its own tenant, held from others for [`crate::store::NAME_HELD_S`]. With a retention window (`deleted_retention`) its storage is kept until the
     /// window ends, for [`Self::restore`]; without one, it goes now. Branches keep working:
     /// segments they share are deleted by garbage collection only once nothing references them.
     ///
@@ -3067,11 +3119,7 @@ impl Control {
         if !valid_name(&target) {
             return Err(ControlError::Invalid("name: 1-63 lowercase letters, digits or '-', starting with a letter and not ending with '-'".into()));
         }
-        let taken = || {
-            ControlError::Conflict(format!(
-                "the name {target} is taken by another search cluster: restore under another name with {{\"name\": \"…\"}}"
-            ))
-        };
+        let taken = || ControlError::Conflict(format!("{NOT_FREE}: restore it under another with {{\"name\": \"…\"}}"));
         if self.store.by_name(&target).await?.is_some() || self.wakes.is_deleting(&target) {
             return Err(taken());
         }
@@ -3128,7 +3176,8 @@ impl Control {
             self.clear_name(held, target, &d.stored_as).await.map_err(gave_up)?;
             *left = Left::Nothing;
         } else if self.data.cluster_exists(target).await? {
-            return Err(ControlError::Conflict(format!("object storage already holds data of a cluster named {target}")));
+            tracing::warn!(cluster = target, "a deleted search cluster can't have this name: object storage already holds data under it");
+            return Err(ControlError::Conflict(format!("{NOT_FREE}: restore it under another with {{\"name\": \"…\"}}")));
         }
         let had_data = self.data.cluster_exists(&d.stored_as).await?;
         if had_data {

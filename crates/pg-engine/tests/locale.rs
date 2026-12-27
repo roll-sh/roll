@@ -161,3 +161,61 @@ fn locale() {
     engine.shutdown();
     assert!(failures.is_empty(), "locale files differ:\n{}", failures.join("\n"));
 }
+
+/// Nobody can connect to a database whose default collation doesn't open (an ICU that no longer takes its
+/// rules), but which roles its objects refer to can be read, as in pg_shdepend: DROP ROLE goes by it.
+#[test]
+fn a_role_and_a_database_that_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        let opts = pg_engine::engine::EngineOptions { data_dir: dir.path().to_path_buf(), sync: false, password: Some("pw".into()), ..Default::default() };
+        let engine = pg_engine::engine::Engine::open(opts).unwrap();
+        let server = pg_engine::server::ServerOptions { auth: pg_engine::server::AuthMethod::ScramSha256 };
+        let addr = pg_engine::server::spawn(engine.clone(), "127.0.0.1:0", server).unwrap().to_string();
+        (engine, addr)
+    };
+    let ask = |addr: &str, db: &str, src: &str| {
+        let mut c = PgClient::connect(addr, "postgres", "pw", db).unwrap();
+        let mut out = String::new();
+        for s in statements(src) {
+            for e in c.simple_query(&s).unwrap() {
+                match e {
+                    Event::Result { rows, tag, .. } if rows.is_empty() => out += &format!("{tag}; "),
+                    Event::Result { rows, .. } => out += &format!("{rows:?}; "),
+                    Event::Error(e) => out += &format!("{} {}; ", e.code, e.detail.unwrap_or(e.message)),
+                    _ => {}
+                }
+            }
+        }
+        out
+    };
+    let (engine, addr) = start();
+    ask(
+        &addr,
+        "postgres",
+        "CREATE ROLE owner_r; CREATE ROLE acl_r; CREATE ROLE lo_r; CREATE ROLE free_r;
+         CREATE DATABASE locale_x LOCALE_PROVIDER icu ICU_LOCALE 'en' TEMPLATE template0;",
+    );
+    ask(
+        &addr,
+        "locale_x",
+        "CREATE TABLE t(a text PRIMARY KEY); ALTER TABLE t OWNER TO owner_r; CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+         GRANT EXECUTE ON FUNCTION f() TO acl_r; SELECT lo_create(77); ALTER LARGE OBJECT 77 OWNER TO lo_r;",
+    );
+    engine.shutdown();
+    let registry = dir.path().join("databases.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    let db = json["databases"].as_array_mut().unwrap().iter_mut().find(|d| d["name"] == "locale_x").unwrap();
+    db["locale"]["icu_rules"] = "garbage &&".into();
+    std::fs::write(&registry, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let (engine, addr) = start();
+    assert!(PgClient::connect_events(&addr, "postgres", "pw", "locale_x").unwrap().0.is_none(), "it opens");
+    let one = "2BP01 1 object in database locale_x; ";
+    assert_eq!(ask(&addr, "postgres", "DROP ROLE owner_r; DROP ROLE acl_r; DROP ROLE lo_r; DROP ROLE free_r;"), [one, one, one, "DROP ROLE; "].concat());
+    let seen = "SELECT refobjid::regrole, deptype FROM pg_shdepend WHERE dbid = (SELECT oid FROM pg_database WHERE datname = 'locale_x') ORDER BY refobjid::regrole::text;";
+    assert_eq!(ask(&addr, "postgres", seen), "[[Some(\"acl_r\"), Some(\"a\")], [Some(\"lo_r\"), Some(\"o\")], [Some(\"owner_r\"), Some(\"o\")]]; ");
+    let all = "DROP DATABASE locale_x; DROP ROLE owner_r; DROP ROLE acl_r; DROP ROLE lo_r;";
+    assert_eq!(ask(&addr, "postgres", all), "DROP DATABASE; DROP ROLE; DROP ROLE; DROP ROLE; ");
+    engine.shutdown();
+}

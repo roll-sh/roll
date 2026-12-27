@@ -500,6 +500,7 @@ const REASON: Record<string, (handle: string) => string> = {
   personal_bots_off: () => "Personal bots are off here.",
   home_refused: () => "Its home wouldn't take the work.",
   clone_failed: () => "It couldn't check out the repo.",
+  agent_no_checkout: (h) => `@${h}'s agent gets no checkout from roll. Claude Code and Codex do.`,
   no_report: () => "It ended without saying what it did.",
   reported_failure: () => "It reported that it couldn't finish.",
   needs_input: () => "It needs an answer to go on.",

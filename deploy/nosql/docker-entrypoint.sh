@@ -3,7 +3,7 @@
 # environment and cassandra.yaml, scylladb/scylla's command line and scylla.yaml) and starts
 # rolld in single mode with the equivalent settings. docs/nosql/local-dev.md has the table.
 #
-# - Anything that is not a flag runs as a command: `docker run roll/nosql cqlsh <host>`.
+# - Anything that is not a flag runs as a command: `docker run ghcr.io/roll-sh/roll-nosql cqlsh <host>`.
 # - `cassandra [-f] [-R]` (the Cassandra image's command) selects the cassandra dialect.
 # - ROLL_NOSQL_DIALECT=scylla|cassandra picks the dialect. Otherwise it is scylla when a
 #   ScyllaDB flag (or SCYLLA_* variable, or /etc/scylla/scylla.yaml) is given, cassandra when a
@@ -263,7 +263,8 @@ aware_port=${flag[native-shard-aware-transport-port]:-19042}
 export ROLL_NOSQL_CQL=${ROLL_NOSQL_CQL:-0.0.0.0:$cql_port}
 export ROLL_NOSQL_CQL_SHARD_AWARE=${ROLL_NOSQL_CQL_SHARD_AWARE:-0.0.0.0:$aware_port}
 export ROLL_NOSQL_ALTERNATOR=${ROLL_NOSQL_ALTERNATOR:-${flag[alternator-address]:-0.0.0.0}:${flag[alternator-port]:-8000}}
-export ROLL_NOSQL_REST=${ROLL_NOSQL_REST:-${flag[api-address]:-0.0.0.0}:${flag[api-port]:-10000}}
+# As ScyllaDB binds it: this port asks no password, so other containers reach it only with --api-address.
+export ROLL_NOSQL_REST=${ROLL_NOSQL_REST:-${flag[api-address]:-127.0.0.1}:${flag[api-port]:-10000}}
 export ROLL_NOSQL_METRICS=${ROLL_NOSQL_METRICS:-${flag[prometheus-address]:-0.0.0.0}:${flag[prometheus-port]:-9180}}
 if [[ -n ${flag[alternator-https-port]:-} ]]; then
   if [[ -n ${ROLL_NOSQL_TLS_CERT:-} ]]; then

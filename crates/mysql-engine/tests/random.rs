@@ -14,7 +14,8 @@
 //!                           (cargo test -p mysql-engine --test random -- --nocapture)
 //!                           Without OTHER the real server's two optimizers are compared: what the
 //!                           generator leaves undetermined, and MySQL's own bugs. Nothing fails.
-//! ROLL_RANDOM_SEED=1        the first schema       ROLL_RANDOM_SECS=30    how long
+//! ROLL_RANDOM_SEED=1        the first schema, or the first of each worker: 7,12,30
+//! ROLL_RANDOM_SECS=30       how long
 //! ROLL_RANDOM_USUAL=1       a shop's tables and customers' queries (random/usual.rs) instead of anything
 //!                           the grammar allows (random/generate.rs)
 //! ROLL_RANDOM_WORKERS=4     at once; ROLL_RANDOM_URL=a,b,c shares them among real servers
@@ -621,7 +622,9 @@ async fn random_queries_have_the_real_servers_answers() {
     let other = std::env::var("ROLL_RANDOM_OTHER").ok();
     let itself = other.is_none();
     let usual = std::env::var("ROLL_RANDOM_USUAL").is_ok();
-    let (seed, workers) = (number("ROLL_RANDOM_SEED", 1), number("ROLL_RANDOM_WORKERS", 4));
+    // (Several seeds: one of the workers for each.)
+    let seeds: Vec<u64> = std::env::var("ROLL_RANDOM_SEED").map_or(vec![1], |v| v.split(',').map(|s| s.parse().expect("a number")).collect());
+    let workers = if seeds.len() > 1 { seeds.len() as u64 } else { number("ROLL_RANDOM_WORKERS", 4) };
     let until = Instant::now() + Duration::from_secs(number("ROLL_RANDOM_SECS", 30));
     let seen: Arc<Mutex<Seen>> = Arc::default();
     BEGAN.get_or_init(Instant::now);
@@ -638,7 +641,7 @@ async fn random_queries_have_the_real_servers_answers() {
         let same = if itself { &mut sides.other } else { &mut sides.plain };
         let said = same.session.quiet(PLAIN, true).await;
         assert!(said.starts_with("  ok"), "{said}");
-        all.push(work(sides, seed + n, workers, until, itself, usual, seen.clone()));
+        all.push(work(sides, seeds.get(n as usize).copied().unwrap_or(seeds[0] + n), workers, until, itself, usual, seen.clone()));
     }
     // (What they wait for are the servers.)
     futures::future::join_all(all).await;

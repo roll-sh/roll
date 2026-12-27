@@ -110,7 +110,7 @@ export function TopRow({ name, sub, logo, where, state, tone, note, onState, pla
         </button>
       )}
       <span className="rp-slash">/</span>
-      <div className="rp-title">
+      <div className="rp-title" data-long={(called?.length ?? 0) > 14 || undefined}>
         <Face kind={card.kind} logo={logo ?? card.logo} />
         <div>
           <strong>

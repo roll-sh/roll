@@ -4,6 +4,7 @@ use redis_control::{Control, RedisConfig};
 use redis_engine::Reply;
 use redis_server::client::RespClient;
 use serde_json::{Value, json};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -268,4 +269,67 @@ async fn commands_reach_public_addresses_only() {
         let (_, v) = e.call(reqwest::Method::POST, &format!("/v1/redis/databases/{}/command", db["id"].as_str().unwrap()), Some(json!({ "command": args }))).await;
         assert_eq!(v["error"], answer, "{v}");
     }
+}
+
+/// A delete whose client hangs up, wherever it was: the database is gone, or serves with all it had
+/// and can be deleted again, and the server's other database keeps everything.
+#[tokio::test]
+async fn a_delete_cut_off_anywhere_loses_nothing() {
+    use redis_server::persist::{Until, restore_at};
+    let mut wrong = Vec::new();
+    for n in 0.. {
+        // Only the test and the delete itself store anything.
+        let e = env_with(|c| c.flush_interval = Duration::from_secs(3600)).await;
+        let a = e.post("/v1/redis/databases", json!({"name": "a"})).await;
+        let b = e.post("/v1/redis/databases", json!({"name": "b"})).await;
+        let (a_id, b_id) = (a["id"].as_str().unwrap(), b["id"].as_str().unwrap());
+        let (mut ca, mut cb) = (e.connect(&token(&a)).await, e.connect(&token(&b)).await);
+        for c in [&mut ca, &mut cb] {
+            assert_eq!(c.cmd(["SET", "before", "1"]).await.unwrap(), Reply::Ok);
+        }
+        let ended = {
+            let mut delete = std::pin::pin!(e.control.delete(a_id));
+            let mut left = n;
+            std::future::poll_fn(|cx| match delete.as_mut().poll(cx) {
+                std::task::Poll::Ready(r) => std::task::Poll::Ready(Some(r)),
+                std::task::Poll::Pending if left == 0 => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => {
+                    left -= 1;
+                    std::task::Poll::Pending
+                }
+            })
+            .await
+        };
+        // What was on its way to storage arrives.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(cb.cmd(["SET", "after", "1"]).await.unwrap(), Reply::Ok);
+        e.control.shipper.flush().await.unwrap();
+        // What the next server would load.
+        let back = redis_server::Database::new(b_id, Default::default(), 1);
+        match restore_at(e.control.objects(), b_id, &back, Until::LATEST, e.control.shipper.codec().as_deref()).await {
+            Err(why) => wrong.push(format!("cut at wait {n}: the other database can't be loaded: {why}")),
+            Ok(_) => {
+                let got = back.engine(0).call(&mut redis_engine::Client::new(1), &["EXISTS".into(), "before".into(), "after".into()]).unwrap_reply();
+                if got != Reply::Int(2) {
+                    wrong.push(format!("cut at wait {n}: the other database has {got:?} of its 2 keys"));
+                }
+            }
+        }
+        if let Some(r) = ended {
+            r.unwrap();
+            assert!(e.control.get(a_id).is_err());
+            break;
+        }
+        if e.control.get(a_id).is_ok() {
+            let read = async { e.connect(&token(&a)).await.cmd(["GET", "before"]).await.unwrap() };
+            match tokio::time::timeout(Duration::from_secs(3), read).await {
+                Ok(v) if v == Reply::bulk(b"1") => {}
+                got => wrong.push(format!("cut at wait {n}: a client of the database gets {got:?}")),
+            }
+            if tokio::time::timeout(Duration::from_secs(10), e.control.delete(a_id)).await.is_err() {
+                wrong.push(format!("cut at wait {n}: it can't be deleted any more"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

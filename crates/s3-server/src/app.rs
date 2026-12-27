@@ -211,6 +211,7 @@ impl AppCaller {
         let auth = self.auth.as_ref().map(|(k, id)| Auth {
             key: k.clone(),
             verified: s3_proto::sigv4::Verified { access_key: k.id.clone(), payload: s3_proto::sigv4::Payload::Unsigned, stream: None },
+            signature: crate::auth::Signature::HEADER,
             identity: id.clone(),
         });
         let ctx = Ctx {
@@ -220,6 +221,7 @@ impl AppCaller {
             raw_query: String::new(),
             query: Vec::new(),
             headers: headers.clone(),
+            form: None,
             bucket: None,
             key: None,
             vhost: false,
@@ -362,7 +364,7 @@ pub enum PolicyError {
 pub async fn put_bucket_policy(store: &Store, bucket: &str, doc: Option<&str>) -> Result<(), PolicyError> {
     let Some(doc) = doc else { return store.set_bucket_policy(bucket, None).await.map_err(PolicyError::Store) };
     let b = store.bucket(bucket).map_err(PolicyError::Store)?;
-    let public = crate::validate_bucket_policy(doc, bucket).map_err(PolicyError::Invalid)?;
+    let public = crate::check_new_bucket_policy(doc, bucket).map_err(PolicyError::Invalid)?;
     let (_, block) = store.public_access_block(&b.id).map_err(PolicyError::Store)?;
     if public && block.block_public_policy {
         return Err(PolicyError::Invalid("This policy grants public access, which the bucket's Block Public Access settings block (BlockPublicPolicy).".into()));
@@ -379,7 +381,7 @@ mod tests {
     fn presets_are_valid_policies() {
         for p in PRESETS {
             let doc = preset_policy(p.id, "photos").unwrap().to_string();
-            let public = crate::validate_bucket_policy(&doc, "photos").unwrap_or_else(|e| panic!("{}: {e}", p.id));
+            let public = crate::check_new_bucket_policy(&doc, "photos").unwrap_or_else(|e| panic!("{}: {e}", p.id));
             assert_eq!(public, p.id == "public-read", "{}", p.id);
         }
         assert!(preset_policy("nope", "photos").is_none());

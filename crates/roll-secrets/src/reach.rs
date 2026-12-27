@@ -6,7 +6,7 @@
 //! actually read it lately (the audit log), and who read it and no longer may. Names and metadata
 //! only; never a value.
 
-use crate::access::{Action, Caller, GrantGrants, Grants, Scope};
+use crate::access::{Action, Caller, GrantGrants, Grants, Protected, Scope};
 use crate::{Error, Result, Secrets, envs, from_json, names};
 use code_sql::params;
 use serde::Serialize;
@@ -272,16 +272,16 @@ type ReadBy = BTreeMap<String, (i64, usize, Vec<(String, String)>, Option<std::c
 
 const ACTIONS: [Action; 4] = [Action::Read, Action::Reveal, Action::Write, Action::Admin];
 
-/// What rules (an identity's) may do at `slug:path`.
-fn here(project: &str, rules: roll_auth::scope::Scope, slug: &str, path: &str) -> Vec<Action> {
+/// What rules (an identity's) may do at `slug:path`; `envs`: what the project's environments are.
+fn here(envs: &Protected, project: &str, rules: roll_auth::scope::Scope, slug: &str, path: &str) -> Vec<Action> {
     // As roll-access would judge the same rules (an identity's login gets exactly these).
     let g = roll_auth::Grant { id: "".into(), name: "".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(rules), user: None, ask_otherwise: false, consented: false };
-    granted(&g, project, slug, path)
+    granted(envs, &g, project, slug, path)
 }
 
 /// What grant `g` may do at `slug:path`, as roll secrets checks each request of it.
-fn granted(g: &roll_auth::Grant, project: &str, slug: &str, path: &str) -> Vec<Action> {
-    let g = GrantGrants(g.clone(), Default::default());
+fn granted(envs: &Protected, g: &roll_auth::Grant, project: &str, slug: &str, path: &str) -> Vec<Action> {
+    let g = GrantGrants(g.clone(), envs.clone());
     ACTIONS.into_iter().filter(|a| g.allows(*a, &Scope::at(project, slug, path))).collect()
 }
 
@@ -326,13 +326,14 @@ impl Secrets {
         let mut clients: Vec<Holder> = clients.into_iter().map(|(_, h)| h).collect();
         clients.sort_by(|a, b| (&a.created_by, &a.name).cmp(&(&b.created_by, &b.name)));
         let (people, admins) = self.people_reach(project, slug, &path)?;
+        let envs = self.protected();
         let identities = self
             .identities(project, caller)?
             .into_iter()
             // The project's own rows, and their logins carry one rule naming this project
             // (`access::rule`): always confined, so any of its admins cuts them off.
             .filter_map(|i| {
-                let actions = here(project, i.rules(project), slug, &path);
+                let actions = here(&envs, project, i.rules(project), slug, &path);
                 (!actions.is_empty()).then_some(Holder { id: i.id, name: format!("{} ({} {})", i.name, i.issuer, i.subject), actions, expires_at: None, last_used_at: i.last_used_at, created_by: i.created_by, disabled_at: i.disabled_at, skipped: None })
             })
             .collect();

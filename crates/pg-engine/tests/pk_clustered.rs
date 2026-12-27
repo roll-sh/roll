@@ -586,6 +586,29 @@ fn nondeterministic_duplicates() {
 
 /// A change of layout that rolls back leaves the table's pages as they were: rows written after it go
 /// where they go in a twin nobody altered.
+/// An index the same command made, its function named without a schema: the switch computes it as the table's owner, who
+/// looks names up elsewhere.
+#[test]
+fn a_switch_knows_the_functions_of_an_index_made_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    run(
+        &mut s,
+        "CREATE SCHEMA x;
+         CREATE FUNCTION x.twice(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 * 2; END';
+         SET search_path = x, public;
+         CREATE TABLE t (id int PRIMARY KEY, a int);
+         INSERT INTO t SELECT g, g FROM generate_series(1, 20) g;
+         ALTER TABLE t ADD EXCLUDE USING btree (twice(a) WITH =), SET (roll_pk_clustered = true);
+         INSERT INTO t VALUES (21, 21)",
+    );
+    assert!(err(&mut s, "INSERT INTO t VALUES (22, 7)").contains("exclusion constraint"));
+    assert_eq!(rows(&mut s, "SELECT id FROM t WHERE twice(a) = 42"), ["[Int4(21)]"]);
+    drop(s);
+    e.shutdown();
+}
+
 #[test]
 fn a_rolled_back_switch_keeps_the_pages() {
     let dir = tempfile::tempdir().unwrap();

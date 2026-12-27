@@ -143,13 +143,12 @@ fn defaults_ports_logs_and_startup() {
         // AllowAllAuthenticator: credentials are ignored, as by the reference.
         connect(&ip, Some(("nobody", "x"))).await.unwrap();
     });
-    for port in [9042, 19042, 8000, 10000, 9180, 7070] {
+    for port in [9042, 19042, 8000, 9180, 7070] {
         assert!(tcp_open(&ip, port), "port {port} closed");
     }
+    assert!(!tcp_open(&ip, 10000), "ScyllaDB's REST API asks no password: open outside the container only with --api-address");
     let metrics = reqwest::blocking_get(&format!("http://{ip}:9180/metrics"));
     assert!(metrics.contains("scylla_transport_cql_errors_total"), "{metrics}");
-    let rest = reqwest::blocking_get(&format!("http://{ip}:10000/storage_service/host_id"));
-    assert!(rest.contains('-'), "{rest}");
     let api = api_get(&c, "/v1/nosql");
     assert!(api.contains("\"single\""), "{api}");
     // Health check, user, data directory, in-container cqlsh (Testcontainers' readiness probes).
@@ -284,7 +283,8 @@ fn scylla_flags() {
     });
     assert!(tcp_open(&ip, 8001) && !tcp_open(&ip, 8000), "--alternator-port");
     assert!(tcp_open(&ip, 9181) && !tcp_open(&ip, 9180), "--prometheus-port");
-    assert!(tcp_open(&ip, 10000), "--api-address 0.0.0.0");
+    let rest = reqwest::blocking_get(&format!("http://{ip}:10000/storage_service/host_id"));
+    assert!(rest.contains('-'), "--api-address 0.0.0.0: {rest}");
     let logs = c.logs();
     assert!(logs.contains("--no-such-option"), "unknown options are reported:\n{logs}");
     drop(c);

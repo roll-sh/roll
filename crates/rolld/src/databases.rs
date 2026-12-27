@@ -294,10 +294,15 @@ impl Databases {
         }
     }
 
-    pub async fn shutdown(&self) -> anyhow::Result<()> {
-        // Connections end and databases are let go, which their counts are of.
-        if let Some(f) = &self.mysql_front {
-            f.shutdown().await;
+    /// Stores what is left to store, within `limit`. What databases acknowledged is stored already.
+    pub async fn shutdown(&self, limit: Duration) -> anyhow::Result<()> {
+        // Connections end and databases are let go, which their counts are of. A statement that still
+        // runs doesn't take the time those counts and the log need: letting go runs on beside them.
+        if let Some(f) = self.mysql_front.clone() {
+            let ends = tokio::spawn(async move { f.shutdown().await });
+            if tokio::time::timeout(limit.saturating_sub(LAST), ends).await.is_err() {
+                tracing::warn!("mysql: some connections still run at shutdown; they end with the process");
+            }
         }
         for (_, c) in self.controls() {
             c.shutdown().await;
@@ -315,6 +320,9 @@ fn percent_of(plan: Option<&str>) -> u8 {
         _ => 100,
     }
 }
+
+/// What [`Databases::shutdown`] keeps of its time for the counts and the log.
+const LAST: Duration = Duration::from_secs(4);
 
 /// How long a client may take to send a request's headers.
 const HEADERS: Duration = Duration::from_secs(30);
@@ -443,7 +451,7 @@ mod tests {
     fn what_a_node_gives_away_fits_it() {
         for mb in [3_800, 8_000, 16_000, 64_000] {
             let r = Room::of(mb);
-            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20) + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
+            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20) * 3 / 2 + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
             assert!(all as u64 <= mb * 40 / 100, "{all} MB of {mb}");
             assert!(r.mysql.database >= 96 << 20 && r.mysql.owner >= r.mysql.database && r.mysql.node >= 2 * r.mysql.owner);
             assert!(mb < LEAST_MB || r.mysql.owner > r.mysql.database, "a plan's part is one of the owner's");

@@ -13,7 +13,7 @@
 //! which holds the older key too: only destroying the deployment key that sealed the copy's data
 //! key, or the customer's KMS key that wrapped it, does (docs/secrets.md, "Purge and retention").
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::{Error, Result, Secrets, audit, envs, names, requests};
 use code_sql::{OptionalExtension, params};
 
@@ -22,7 +22,9 @@ impl Secrets {
     /// but the current one). Returns how many were purged.
     pub fn purge(&self, project: &str, slug: &str, path: &str, key: &str, before_version: Option<i64>, caller: &Caller) -> Result<i64> {
         let path = names::path(path)?;
-        caller.need(Action::Admin, &Scope::at(project, slug, &path).key(key))?;
+        let at = Scope::at(project, slug, &path).key(key);
+        caller.need(Action::Admin, &at)?;
+        caller.kept(Action::Delete, &at)?;
         caller.need_fresh(project, Some(slug), "purging a key's history")?;
         self.project(project)?;
         let now = self.db.now_ms()?;
@@ -58,7 +60,10 @@ impl Secrets {
 
     /// Set (or clear) how long old values are kept.
     pub fn set_history_days(&self, project: &str, days: Option<i64>, caller: &Caller) -> Result<Option<i64>> {
-        caller.need(Action::Admin, &Scope::project(project))?;
+        caller.need(Action::Admin, &Scope::project(project).takes(Takes::All))?;
+        if days.is_some() {
+            caller.kept(Action::Delete, &Scope::project(project))?;
+        }
         if days.is_some_and(|d| !(1..=3650).contains(&d)) {
             return Err(Error::BadRequest("history_days is 1–3650".into()));
         }

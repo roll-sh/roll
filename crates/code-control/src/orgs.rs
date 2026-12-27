@@ -281,10 +281,15 @@ impl Code {
     }
 
     /// `POST /repos/{owner}/{repo}/transfer {owner}`: move a repo to another owner (an org) by
-    /// someone who manages both. Its name must be free there; the old full name redirects.
+    /// someone who manages both: `admin` on the repo alone (an org whose base permission is
+    /// `admin`) never takes it from its owner. Its name must be free there; the old full name
+    /// redirects.
     pub fn transfer_repo(&self, caller: &Caller, owner: &str, name: &str, to: &str) -> Result<RepoRow> {
         let r = self.writable(caller, owner, name)?;
         self.check_manage(caller, &r)?;
+        if !Self::manages(caller, &r.owner_id) {
+            return Err(Error::Forbidden(format!("only {}'s owners and admins move {} out of it", r.owner, r.name)));
+        }
         if to.is_empty() {
             return Err(Error::Invalid("owner is required".into()));
         }

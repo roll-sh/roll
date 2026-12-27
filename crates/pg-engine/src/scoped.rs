@@ -94,6 +94,7 @@ pub(crate) fn checkpoint(point: &'static str) {
 pub(crate) fn reset_statement_scratch() {
     crate::sql::explain::reset_scratch();
     crate::sql::binder::optimize::reset_scratch();
+    crate::sql::costs::reset_scratch();
     crate::session::ddl::event_trigger::reset_scratch();
     crate::exec::trigger::reset_scratch();
 }

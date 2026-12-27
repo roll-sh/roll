@@ -27,6 +27,7 @@ use crate::sql::binder::refs::{RefLog, RelUse};
 use crate::sql::binder::{Binder, Clause};
 use crate::sql::expr::Expr;
 use crate::types::Value;
+use crate::types::text::NameResolver;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -349,9 +350,11 @@ fn type_names(cat: &Catalog, oid: u32) -> Option<(String, String)> {
         (r.schema, r.name.clone())
     } else if let Some(b) = cat.base_types.get(&oid) {
         (b.ty.schema, b.ty.name.to_string())
-    } else {
-        let r = cat.ranges.values().find(|r| r.multi_oid == oid)?;
+    } else if let Some(r) = cat.ranges.values().find(|r| r.multi_oid == oid) {
         (r.schema, r.multi_name.clone())
+    } else {
+        // (A table's or a view's row type.)
+        cat.user_type_name(oid).filter(|n| !n.2).map(|(schema, name, _)| (schema, name.to_string()))?
     };
     Some((cat.schema_name(schema).to_string(), name))
 }
@@ -605,6 +608,26 @@ impl Text<'_> {
                     out.extend(self.rename_chain(loc, &old.1, &new.0, &new.1, bare));
                 }
             }
+            self.typed_literals(out);
+        }
+    }
+
+    /// The regtype literals and the regprocedures with their arguments, as they print after the change: a type in them
+    /// was renamed or moved.
+    fn typed_literals(&self, out: &mut Vec<Edit>) {
+        use crate::catalog::depend;
+        for &(loc, class, oid) in &self.log.literals {
+            let show: fn(&dyn NameResolver, u32) -> Option<String> = match class {
+                depend::TYPE => |n, o| n.type_name(o),
+                depend::PROC if self.pos(loc).and_then(|p| literal_at(self.text, p)).is_some_and(|l| l.2.contains('(')) => |n, o| n.proc_signature(o),
+                _ => continue,
+            };
+            let (old, new) = (with_schemas(self.before, oid, show), with_schemas(self.after, oid, show));
+            if old != new
+                && let Some(new) = new
+            {
+                out.extend(self.literal_edit(loc, |_| new));
+            }
         }
     }
 
@@ -815,11 +838,7 @@ impl Text<'_> {
                 out.extend(self.rename_chain(loc, &old.1, &new.0, &new.1, bare));
             }
         }
-        for &(loc, class, o) in &self.log.literals {
-            if class == crate::catalog::depend::TYPE && o == oid {
-                out.extend(self.literal_edit(loc, |_| qualified(&new.0, &new.1)));
-            }
-        }
+        self.typed_literals(out);
     }
 
     fn schema(&self, oid: u32, out: &mut Vec<Edit>) {
@@ -909,7 +928,15 @@ impl Text<'_> {
                     }
                 }));
             }
+            if class == crate::catalog::depend::PROC
+                && let Some((schema, name)) = func_names(self.after, o)
+                && schema == new
+                && self.pos(loc).and_then(|p| literal_at(self.text, p)).is_some_and(|l| !l.2.contains('(') && l.2.contains('.'))
+            {
+                out.extend(self.literal_edit(loc, |_| qualified(&schema, &name)));
+            }
         }
+        self.typed_literals(out);
     }
 }
 
@@ -1025,9 +1052,15 @@ fn pair_targets(
     }
 }
 
+/// What a regtype or a regprocedure of `oid` prints (`show`) where only pg_catalog is on the path: the types in it with
+/// their schemas.
+fn with_schemas(cat: &Catalog, oid: u32, show: fn(&dyn NameResolver, u32) -> Option<String>) -> Option<String> {
+    show(&crate::catalog::names::CatalogNames::new(Arc::new(cat.clone()), Arc::from(["pg_catalog".to_string()])), oid)
+}
+
 /// `text` with the names `log` recorded that have no schema qualified (relations,
 /// functions, types, reg* literals). None: nothing to qualify.
-fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String]) -> Option<String> {
+fn qualify_text(text: &str, log: &RefLog, cat: &Arc<Catalog>, search_path: &[String]) -> Option<String> {
     let t = Text {
         text,
         base: 0,
@@ -1094,17 +1127,36 @@ fn qualify_text(text: &str, log: &RefLog, cat: &Catalog, search_path: &[String])
         }
     }
     for &(loc, class, oid) in &log.literals {
-        if class == crate::catalog::depend::REL
-            && let Some((schema, name, _)) = rel_names(cat, oid)
+        use crate::catalog::{depend, tsearch::TsKind};
+        let ts = |kind| cat.ts_ident(kind, oid).map(|(ns, name)| (cat.schema_name(ns).to_string(), name));
+        let shown = |f: fn(&dyn NameResolver, u32) -> Option<String>| with_schemas(cat, oid, f);
+        let named = match class {
+            depend::REL => rel_names(cat, oid).map(|(schema, name, _)| (schema, name)),
+            depend::PROC => func_names(cat, oid),
+            depend::TSCONFIG if oid >= crate::catalog::FIRST_USER_OID => ts(TsKind::Config),
+            depend::TSDICT if oid >= crate::catalog::FIRST_USER_OID => ts(TsKind::Dict),
+            _ => None,
+        };
+        if let Some((schema, name)) = named
             && let Some(p) = t.pos(loc)
             && let Some((start, end, value)) = literal_at(text, p)
-            && !value.contains('.')
         {
-            edits.push(Edit {
-                start,
-                end,
-                text: quote_literal(&qualified(&schema, &name)),
-            });
+            // (A regprocedure: its argument types too.)
+            let signature = value.contains('(').then(|| shown(|n, o| n.proc_signature(o))).flatten();
+            if let Some(s) = signature {
+                if s != value {
+                    edits.push(Edit { start, end, text: quote_literal(&s) });
+                }
+            } else if !value.contains('.') {
+                edits.push(Edit { start, end, text: quote_literal(&qualified(&schema, &name)) });
+            }
+        }
+        if class == depend::TYPE
+            && let Some(p) = t.pos(loc)
+            && let Some((start, end, value)) = literal_at(text, p)
+            && let Some(s) = shown(|n, o| n.type_name(o)).filter(|s| s.contains('.') && *s != value)
+        {
+            edits.push(Edit { start, end, text: quote_literal(&s) });
         }
     }
     if edits.is_empty() {
@@ -1342,15 +1394,23 @@ impl Ddl<'_, '_> {
             });
         }
         // A column added takes a name of its own where it would clash with a USING name.
+        let text = if changed { Some(ast::deparse_stmt(&node).ok()?) } else { None };
         if changes.iter().any(|c| matches!(c, Change::AddColumn(..)))
             && using_names(&mut node, &log, &after)
+            && let Ok(renamed) = ast::deparse_stmt(&node)
         {
-            changed = true;
+            // (Or its own names stay, which still bind: they only show otherwise.)
+            let ctx = self.over(&after);
+            let binds = |query: &str| {
+                let mut b = Binder::new(&ctx, Vec::new());
+                b.cat = after.clone();
+                b.bind_view_query(&crate::catalog::ViewDef { query: query.to_string(), ..tmp.clone() }).is_ok()
+            };
+            if binds(&renamed) || !binds(text.as_deref().unwrap_or(&tmp.query)) {
+                return Some(renamed);
+            }
         }
-        if !changed {
-            return None;
-        }
-        ast::deparse_stmt(&node).ok()
+        text
     }
 
     /// An expression stored over `table` (a default, a constraint, an index key …).
@@ -1411,6 +1471,23 @@ impl Ddl<'_, '_> {
             {
                 let mut nv = (*cur).clone();
                 nv.query = keep_names(&v.query, q);
+                self.cat.put_view(nv);
+            }
+        }
+        // Views' defaults.
+        for v in before.views.values().filter(|v| v.defaults.iter().flatten().any(|d| hit(d))) {
+            let Some(mut nv) = self.cat.views.get(&v.oid).map(|v| (**v).clone()) else { continue };
+            let (row, mut changed) = (v.as_table(), false);
+            for (i, d) in v.defaults.iter().enumerate() {
+                if let Some(d) = d.as_deref().filter(|d| hit(d))
+                    && let Some(new) = self.rewrite_table_expr(before, changes, &row, d, Clause::Default)
+                    && nv.defaults.get(i).is_some_and(|x| x.as_deref() == Some(d))
+                {
+                    nv.defaults[i] = Some(new);
+                    changed = true;
+                }
+            }
+            if changed {
                 self.cat.put_view(nv);
             }
         }
@@ -2026,8 +2103,12 @@ impl Ddl<'_, '_> {
         let mut node = ast::parse_stmt(&text)?;
         let mut b = recorder(&ctx, &cat);
         b.bind_statement(&node).map_err(Error::without_position)?;
-        if using_names(&mut node, &recorded(&mut b)?, &cat) {
-            text = self.normalize_pass(&cat, &ast::deparse_stmt(&node)?)?;
+        // (Only how it shows: a query that doesn't bind under those names, or reads other columns, keeps its own.)
+        if using_names(&mut node, &recorded(&mut b)?, &cat)
+            && let Ok(t) = ast::deparse_stmt(&node).and_then(|t| self.normalize_pass(&cat, &t))
+            && self.reads_alike(&ctx, &cat, &text, &t)
+        {
+            text = t;
             renamed = true;
         }
         let text = self.qualify_names(&cat, &text)?.unwrap_or(text);
@@ -2051,6 +2132,18 @@ impl Ddl<'_, '_> {
             return Ok(text);
         }
         Ok(self.qualify_names(&cat, &original)?.unwrap_or(original))
+    }
+
+    /// Whether two texts of a query give the same columns of the same relations.
+    fn reads_alike(&self, ctx: &crate::exec::ExecCtx, cat: &Arc<Catalog>, a: &str, b: &str) -> bool {
+        let read = |text: &str| -> Option<Vec<(String, u32, i16, String)>> {
+            let mut b = Binder::new(ctx, Vec::new());
+            b.cat = cat.clone();
+            b.unplanned = true;
+            let q = b.bind_statement(&ast::parse_stmt(text).ok()?).ok()?;
+            Some(q.cols.iter().map(|c| (c.name.clone(), c.table, c.attnum, c.ty.display())).collect())
+        };
+        read(a).is_some_and(|x| Some(x) == read(b))
     }
 
     /// One `Normalize` pass over a view query's text.
@@ -2117,6 +2210,18 @@ impl Ddl<'_, '_> {
         })
     }
 
+    /// A view's column default `sql`, its names qualified.
+    pub(super) fn qualified_view_default(&self, sql: String, ty: &crate::types::DataType, name: &str) -> Result<String> {
+        let cat = Arc::new(self.cat.clone());
+        let node = ast::parse_expr(&sql)?;
+        let new = self.qualified_as(&cat, &sql, true, |b| {
+            let e = b.bind_scalar(&node, Clause::Default)?;
+            b.coerce_default(e, ty, None, name)?;
+            Ok(())
+        })?;
+        Ok(new.unwrap_or(sql))
+    }
+
     /// Whether two CHECK expressions over `table` are the same (as Postgres compares their
     /// trees): equal texts, or equal once their names are qualified (one stored, so
     /// qualified, the other not yet).
@@ -2130,6 +2235,54 @@ impl Ddl<'_, '_> {
             self.qualified_table_expr(&cat, table, s, Clause::Check, None).ok().flatten().unwrap_or_else(|| s.to_string())
         };
         q(a) == q(b)
+    }
+
+    /// Index `ix` of `t` with the names in its expressions and predicate qualified (`qualify_names`), those `old`
+    /// had aside. None: nothing to qualify.
+    fn qualified_index(
+        &self,
+        cat: &Arc<Catalog>,
+        t: &Arc<crate::catalog::Table>,
+        old: Option<&crate::catalog::Index>,
+        ix: &crate::catalog::Index,
+    ) -> Result<Option<crate::catalog::Index>> {
+        let mut nix = ix.clone();
+        let mut changed = false;
+        for (i, c) in ix.columns.iter().enumerate() {
+            if let IndexKey::Expr(e) = &c.key
+                && old
+                    .and_then(|o| o.columns.get(i))
+                    .is_none_or(|x| !matches!(&x.key, IndexKey::Expr(p) if p == e))
+                && let Some(q) = self.qualified_table_expr(cat, t, e, Clause::IndexExpr, None)?
+                && let Some(IndexKey::Expr(cur)) = nix.columns.get_mut(i).map(|c| &mut c.key)
+            {
+                *cur = q;
+                changed = true;
+            }
+        }
+        if let Some(p) = ix.predicate.as_deref()
+            && old.is_none_or(|o| o.predicate.as_deref() != Some(p))
+            && let Some(q) = self.qualified_table_expr(cat, t, p, Clause::Check, None)?
+        {
+            nix.predicate = Some(q);
+            changed = true;
+        }
+        Ok(changed.then_some(nix))
+    }
+
+    /// The names in index `oid`'s expressions qualified now, not at the statement's end: it is about to be computed
+    /// as the table's owner, who looks names up elsewhere (`Ddl::as_owner`).
+    pub(super) fn qualify_index(&mut self, oid: u32) -> Result<()> {
+        let Some(ix) = self.cat.index(oid).cloned() else { return Ok(()) };
+        if ix.predicate.is_none() && !ix.columns.iter().any(|c| matches!(c.key, IndexKey::Expr(_))) {
+            return Ok(());
+        }
+        let Some(t) = self.cat.index_table(ix.table) else { return Ok(()) };
+        let cat = Arc::new(self.cat.clone());
+        if let Some(q) = self.qualified_index(&cat, &t, None, &ix)? {
+            self.cat.put_index(q);
+        }
+        Ok(())
     }
 
     /// The expressions this statement stored (those `before` doesn't have) with the
@@ -2211,28 +2364,7 @@ impl Ddl<'_, '_> {
             let Some(t) = cat.index_table(ix.table) else {
                 continue;
             };
-            let mut nix = (**ix).clone();
-            let mut changed = false;
-            for (i, c) in ix.columns.iter().enumerate() {
-                if let IndexKey::Expr(e) = &c.key
-                    && old
-                        .and_then(|o| o.columns.get(i))
-                        .is_none_or(|x| !matches!(&x.key, IndexKey::Expr(p) if p == e))
-                    && let Some(q) = self.qualified_table_expr(&cat, &t, e, Clause::IndexExpr, None)?
-                    && let Some(IndexKey::Expr(cur)) = nix.columns.get_mut(i).map(|c| &mut c.key)
-                {
-                    *cur = q;
-                    changed = true;
-                }
-            }
-            if let Some(p) = ix.predicate.as_deref()
-                && old.is_none_or(|o| o.predicate.as_deref() != Some(p))
-                && let Some(q) = self.qualified_table_expr(&cat, &t, p, Clause::Check, None)?
-            {
-                nix.predicate = Some(q);
-                changed = true;
-            }
-            if changed {
+            if let Some(nix) = self.qualified_index(&cat, &t, old.map(|o| &**o), ix)? {
                 indexes.push(nix);
             }
         }

@@ -2882,7 +2882,7 @@ impl Engine {
     /// preview running (`Ready`) on this node; otherwise nothing is said rather than everything.
     /// A preview's values are read to mask titles only when its set moved; a change reports it
     /// again.
-    pub async fn read_new_errors(&self) {
+    pub async fn read_new_errors(self: &Arc<Self>) {
         use futures::StreamExt;
         let Ok(rows) = self.store.rows(None) else { return };
         let mut bases: HashMap<(String, String), Option<crate::store::Row>> = HashMap::new();
@@ -2906,7 +2906,12 @@ impl Engine {
             work.push((r, main));
         }
         let kept: std::collections::HashSet<String> = work.iter().map(|(r, _)| r.id.clone()).collect();
+        // Those main's preview is here to compare with: worth asking the same of both, after.
+        let beside_main: Vec<crate::store::Row> = work.iter().filter(|(r, main)| main.is_some() && r.change_id.is_some()).map(|(r, _)| r.clone()).collect();
         futures::stream::iter(work).for_each_concurrent(4, |(r, main)| self.new_errors_of(r, main)).await;
+        for r in beside_main {
+            self.replay_unasked(&r).await;
+        }
         self.new_errors_seen.lock().retain(|id, _| kept.contains(id));
     }
 

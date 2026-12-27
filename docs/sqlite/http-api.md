@@ -253,6 +253,6 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | --- | --- |
 | `read` | the lists, one database, its branches, token list, usage and schema; `query` with `read_only: true`; `dump` |
 | `write` | create, branch, change, undelete, `import`; any other `query` |
-| `delete` | delete, restore; a `query` that says `DROP`; `import` of SQL text (with `write`) |
+| `delete` | delete, restore; a `query` that says `DROP` (with `write`); `import` of SQL text (with `write`) |
 | `reveal` | make a token (one with full access needs `write` too). Creating a database or a branch answers its first token only to a caller who may `reveal` too: for another, `auth.token` is `"[redacted]"` |
 | `admin` | revoke a token; `protected` |

@@ -18,8 +18,8 @@ export const Route = createFileRoute("/$owner/$repo/ci/")({
   component: function Ci() {
     const repo = Route.useRouteContext().repo.full_name;
     const filter = runFilter(Route.useLoaderDeps());
-    const { list, checks, now } = Route.useLoaderData();
-    return <RunsTab repo={repo} list={list} checks={checks} filter={filter} now={now} />;
+    const { list, checks, counters, green, now } = Route.useLoaderData();
+    return <RunsTab repo={repo} list={list} checks={checks} counters={counters} green={green} filter={filter} now={now} />;
   },
   pendingComponent: () => <TableSkeleton rows={10} />,
 });

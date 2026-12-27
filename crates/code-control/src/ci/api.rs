@@ -10,8 +10,9 @@
 //! - Usage is the owner's: those who manage it.
 
 use super::runs::{RunFilter, RunRow, UsageRow, money};
+use super::look::What;
 use super::{Job, Rerun, Stage};
-use crate::api::Q;
+use crate::api::{Body, Q};
 use crate::model::{Change, ChangeState, Check, CheckStatus, DecisionKind, RepoRow};
 use crate::{Caller, Code, Error, Result, cs_id};
 use axum::extract::{Path, State};
@@ -44,11 +45,18 @@ pub fn routes() -> Router<Arc<Code>> {
         .route(&repo("/ci/runs"), get(list))
         .route(&repo("/ci/runs/{number}"), get(one))
         .route(&repo("/ci/runs/{number}/log"), get(log))
+        .route(&repo("/ci/runs/{number}/files"), get(files))
         .route(&repo("/ci/runs/{number}/log/stream"), get(follow))
         .route(&repo("/ci/runs/{number}/cancel"), post(cancel))
         .route(&repo("/ci/runs/{number}/rerun"), post(rerun))
         .route(&repo("/ci/usage"), get(repo_usage))
+        .route(&repo("/green"), get(green))
+        .route(&repo("/ci/starter"), get(starter))
+        .route(&repo("/ci/estimate"), get(estimate))
         .route("/v1/code/changes/{id}/runs", get(change_runs))
+        .route("/v1/code/changes/{id}/receipt", get(receipt))
+        .route("/v1/code/changes/{id}/second-look", post(second_look))
+        .route("/v1/code/changes/{id}/second-look/{look}/verdict", post(look_verdict))
         .route("/v1/code/owners/{owner}/ci/usage", get(owner_usage))
 }
 
@@ -90,7 +98,7 @@ impl Code {
             return Err(Error::Conflict(format!(
                 "run {} was the {}'s: only a change's checks run again on request (the default branch's run again with its next landing, the merge queue's when the change is queued again)",
                 row.number,
-                if row.stage == "main" { "default branch" } else { "merge queue" }
+                match row.stage.as_str() { "main" => "default branch", "look" => "second look", _ => "merge queue" }
             )));
         };
         let c = self.change_or_404(change_id)?;
@@ -132,7 +140,8 @@ impl Code {
             status: CheckStatus::Queued,
             summary: None,
         };
-        let usage = super::runs::UsageAdd { owner_id: &r.owner_id, repo_name: &r.full_name() };
+        let name = r.full_name();
+        let usage = self.ci_usage_of(&r.owner_id, &name);
         let number = self.db.create_ci_runs(&r.id, &usage, std::slice::from_ref(&new))?.into_iter().next().ok_or_else(|| Error::Internal(anyhow::anyhow!("no record made")))?;
         self.db.audit(&r.id, &by, "ci_rerun", &json!({ "run": number, "of": row.number, "check": row.check, "change": c.id }))?;
         let code = self.clone();
@@ -159,23 +168,13 @@ impl Code {
             probe: false,
             changes: &numbers,
             rerun: Some(Rerun { check: &check, by: &by, number }),
+            look: false,
         };
-        let head = c.head.clone();
-        let current = || self.change_or_404(&c.id).ok().filter(|x| x.head == head && matches!(x.state, ChangeState::Open | ChangeState::Queued));
-        let live = || current().is_some();
         // As the checks service reports a change's checks: only for the head it ran on, only here.
-        let report = |k: &Check| {
-            if let Some(now) = current()
-                && self.owns_repo(&now.repo_id)
-            {
-                let k = Check { source: "runner".into(), ..k.clone() };
-                match self.put_check(&now, Some(&head), &k) {
-                    Ok(_) | Err(Error::Conflict(_)) => {}
-                    Err(e) => tracing::warn!(change = %now.id, check = %k.name, error = %e, "recording a rerun check"),
-                }
-            }
-        };
-        let said = match self.ci_check(&job, &*runner, &live, &report).await {
+        let reports = super::reports::Reports::new(&self, &c.id, &c.head);
+        let live = || reports.live();
+        let report = |k: &Check| reports.say(k);
+        let said = match reports.during(self.ci_check(&job, &*runner, &live, &report)).await {
             Ok(_) => None,
             Err(e) => Some(format!("roll couldn't plan the tree's checks: {e:#}")),
         };
@@ -190,7 +189,7 @@ impl Code {
                 charge: super::runs::Charge::free(super::runs::Free::NotRun, "it didn't run"),
                 ..Default::default()
             };
-            let _ = self.db.finish_ci_run(&r.id, number, &check, &fin, &super::runs::UsageAdd { owner_id: &r.owner_id, repo_name: &r.full_name() });
+            let _ = self.db.finish_ci_run(&r.id, number, &check, &fin, &self.ci_usage_of(&r.owner_id, &r.full_name()));
         }
     }
 
@@ -227,31 +226,31 @@ impl Code {
     }
 
     /// An owner's (or one repo's) CI usage in `month`: per repo, per check, and totals, each with
-    /// what the provider charged, roll's markup and the price.
+    /// its price.
     fn ci_usage_view(&self, owner: &str, owner_id: &str, month: &str, repo: Option<&RepoRow>) -> Result<Value> {
         let rows = self.db.ci_usage(owner_id, month, repo.map(|r| r.id.as_str()))?;
         let sum = |rows: &[&UsageRow]| {
             let n = |f: fn(&UsageRow) -> i64| rows.iter().map(|r| f(r)).sum::<i64>();
-            let mut v = money(n(|r| r.cost_nanos), n(|r| r.price_nanos));
+            let mut v = money(n(|r| r.price_nanos));
             v["runs"] = json!(n(|r| r.runs));
             v["not_run"] = json!(n(|r| r.not_run));
             v["free_runs"] = json!(n(|r| r.free_runs));
             // Free runs by why; usage from before roll counted why is `unrecorded`.
             let (no_rates, roll, probe, unrunnable, stopped) = (n(|r| r.free_no_rates), n(|r| r.free_roll), n(|r| r.free_probe), n(|r| r.free_unrunnable), n(|r| r.free_stopped));
-            let own_runner = n(|r| r.free_own_runner);
+            let (own_runner, audit) = (n(|r| r.free_own_runner), n(|r| r.free_audit));
             v["free"] = json!({
                 "no_rates": no_rates,
                 "roll": roll,
                 "probe": probe,
+                "audit": audit,
                 "unrunnable": unrunnable,
                 "stopped": stopped,
                 "own_runner": own_runner,
-                "unrecorded": (n(|r| r.free_runs) - no_rates - roll - probe - unrunnable - stopped - own_runner).max(0),
+                "unrecorded": (n(|r| r.free_runs) - no_rates - roll - probe - unrunnable - stopped - own_runner - audit).max(0),
             });
             v["preparing_ms"] = json!(n(|r| r.preparing_ms));
             v["running_ms"] = json!(n(|r| r.running_ms));
             v["billed_ms"] = json!(n(|r| r.billed_ms));
-            v["roll_cost_nanos"] = json!(n(|r| r.roll_cost_nanos));
             v
         };
         let mut repos: Vec<Value> = Vec::new();
@@ -276,10 +275,19 @@ impl Code {
             "owner": owner,
             "repo": repo.map(|r| r.full_name()),
             "month": month,
-            "markup_percent": self.config.ci_runs.markup.0,
             "repos": repos,
             "totals": sum(&all),
+            "plan": self.ci_plan(owner_id),
         }))
+    }
+}
+
+impl Code {
+    /// What the owner's plan gives its checks, and how much of it this month has used: `null` when
+    /// this server bills nobody.
+    fn ci_plan(&self, owner_id: &str) -> Value {
+        let month = || self.roll_billing()?.ci_month(&self.sandbox_account(owner_id, None).ok()?, self.ci_unreported(owner_id)).ok()?;
+        json!(month())
     }
 }
 
@@ -303,7 +311,7 @@ struct ListQuery {
 }
 
 const STATUSES: [&str; 6] = ["queued", "running", "success", "failure", "skipped", "cancelled"];
-const STAGES: [&str; 4] = ["change", "queue", "main", "probe"];
+const STAGES: [&str; 5] = ["change", "queue", "main", "probe", "look"];
 
 async fn list(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Q(q): Q<ListQuery>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
@@ -337,6 +345,38 @@ async fn one(State(code): S, caller: Caller, Path((owner, repo, number)): Path<(
     let r = code.readable(&caller, &owner, &repo)?;
     let row = code.run_or_404(&r, &number)?;
     Ok(Json(code.run_view(&r, &row)))
+}
+
+async fn files(State(code): S, caller: Caller, Path((owner, repo, number)): Path<(String, String, String)>) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let row = code.run_or_404(&r, &number)?;
+    Ok(Json(code.run_files(&r, &row)?))
+}
+
+/// `GET …/green`: the default branch's newest commit where everything passed.
+async fn green(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    Ok(Json(code.green_view(&r)?))
+}
+
+/// `GET …/ci/starter`: checks for a repo that declares none, as a `roll.toml` to open as a change.
+async fn starter(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    Ok(Json(code.ci_starter(&r).await?))
+}
+
+/// `GET …/ci/estimate`: how many of its last landings needed each check.
+async fn estimate(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    Ok(Json(code.ci_estimate(&r).await?))
+}
+
+/// `GET /v1/code/changes/{id}/receipt`: what was checked on the change's head, and what wasn't.
+async fn receipt(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Value>> {
+    let (r, c) = code.readable_change(&caller, &id)?;
+    // Reads trees and kept passes: off the async threads.
+    let v = tokio::task::spawn_blocking(move || code.change_receipt(&r, &c)).await.map_err(|e| Error::Internal(e.into()))??;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize, Default)]
@@ -476,6 +516,25 @@ async fn rerun(State(code): S, caller: Caller, Path((owner, repo, number)): Path
     let r = code.writable(&caller, &owner, &repo)?;
     let row = code.run_or_404(&r, &number)?;
     Ok((StatusCode::ACCEPTED, Json(code.ci_rerun(&r, &caller, &row).await?)))
+}
+
+/// `POST /v1/code/changes/{id}/second-look`: run its old tests on its new code, or tests roll writes.
+async fn second_look(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+    let (r, c) = code.readable_change(&caller, &id)?;
+    code.check_write(&caller, &r)?;
+    let what = b["what"].as_str().and_then(What::parse).ok_or_else(|| Error::Invalid("what is old_tests or new_tests".into()))?;
+    Ok((StatusCode::ACCEPTED, Json(code.second_look(&r, &caller, &c, what).await?)))
+}
+
+/// `POST …/second-look/{look}/verdict` {test: its place in the look's `tests`, from 0, right}: a
+/// person says whether a finding was right.
+async fn look_verdict(State(code): S, caller: Caller, Path((id, look)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
+    let (r, c) = code.readable_change(&caller, &id)?;
+    code.check_write(&caller, &r)?;
+    let (Some(test), Some(right)) = (b["test"].as_i64(), b["right"].as_bool()) else {
+        return Err(Error::Invalid("give test (a number) and right (true or false)".into()));
+    };
+    Ok(Json(code.look_verdict(&r, &caller, &c, &look, test, right)?))
 }
 
 #[derive(Deserialize, Default)]
