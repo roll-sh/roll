@@ -42,6 +42,23 @@ pub struct Counts {
     pub lost: CancellationToken,
     /// Statements that run, by connection, and what stops them.
     pub running: Mutex<BTreeMap<u32, (String, Stop)>>,
+    /// So long takes falling asleep, and waking.
+    pub slow: Mutex<Duration>,
+    /// Those that are at it now.
+    pub between: AtomicUsize,
+    /// Closing the next database panics.
+    pub breaks: AtomicBool,
+}
+
+impl Counts {
+    async fn dawdle(&self) {
+        let slow = *self.slow.lock();
+        if !slow.is_zero() {
+            self.between.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(slow).await;
+            self.between.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 type Stop = Arc<(AtomicBool, Notify)>;
@@ -74,6 +91,10 @@ impl Engine for Fake {
         anyhow::ensure!(id != "my-broken", "storage is on fire");
         self.0.opened.fetch_add(1, Ordering::SeqCst);
         Ok(FakeDb { counts: self.0.clone(), connections })
+    }
+
+    async fn is_current(&self, _: &str, _: &FakeDb) -> bool {
+        true
     }
 }
 
@@ -109,6 +130,7 @@ impl Database for FakeDb {
     }
 
     async fn wake(&self, start: Start<'_>, state: &[u8]) -> Result<FakeSession, SqlError> {
+        self.counts.dawdle().await;
         let mut s = self.session(start);
         let mut c = Cursor(state);
         let mut text = || String::from_utf8(c.lenenc_bytes().unwrap().to_vec()).unwrap();
@@ -123,6 +145,7 @@ impl Database for FakeDb {
 
     async fn close(&self) -> anyhow::Result<()> {
         self.counts.closed.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.counts.breaks.swap(false, Ordering::SeqCst), "as asked");
         Ok(())
     }
 
@@ -284,6 +307,12 @@ impl Session for FakeSession {
         Box::pin(self.killed.clone().cancelled_owned())
     }
 
+    fn new_password(&mut self) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn traffic(&mut self, _: u64, _: u64) {}
+
     async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
         self.stop.0.store(false, Ordering::SeqCst);
         let sql = String::from_utf8_lossy(sql).into_owned();
@@ -357,6 +386,7 @@ impl Session for FakeSession {
         if self.transaction && self.over.is_none_or(|t| std::time::Instant::now() < t) {
             return Err(self);
         }
+        self.counts.dawdle().await;
         let mut state = Vec::new();
         for s in [&self.schema, &self.variable] {
             mysql_proto::wire::put_lenenc_bytes(&mut state, s.as_bytes());
@@ -401,8 +431,12 @@ impl Catalog for Users {
             known.logins.iter_mut().for_each(|l| l.verifier = Verifier::Is(auth::verifier(p)));
         }
         known.max_connections = self.max_connections.lock().unwrap_or(20_000);
-        known.who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
         Box::pin(async move { Ok(known) })
+    }
+
+    fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
+        let who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
+        Box::pin(async move { who })
     }
 }
 
