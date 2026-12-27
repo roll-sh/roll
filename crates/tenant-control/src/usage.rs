@@ -142,7 +142,8 @@ pub struct Day {
     pub rows_written: i64,
     pub commits: i64,
     pub wakes: i64,
-    /// At its end, and until the next day it was used.
+    /// At its end, and until the next day it was used. What it pays for others' branches is in it
+    /// ([`Catalog::keep`](crate::Catalog::keep)).
     pub stored_bytes: i64,
 }
 

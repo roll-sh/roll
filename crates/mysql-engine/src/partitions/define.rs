@@ -514,7 +514,7 @@ impl Session {
             }
         }
         change.drop_partition(old, id)?;
-        change.drop_rows(&other)?;
+        change.drop_rows(&other).await?;
         let counters = [(old.id, old), (other.id, &other)].map(|(id, t)| (id, t.auto_increment().is_some()));
         let their_id = theirs.id;
         change.put_table(new, Some(old)).await?;
