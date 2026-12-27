@@ -30,8 +30,8 @@ fn costs(t: Tally, n: usize) -> String {
 /// Commits from as many clients as there are databases, each waiting for one before the next.
 pub async fn commits(run: &Run) -> Result<()> {
     let long = Duration::from_secs(8);
-    println!("  | store | databases, each with one writer | commits/s | p50 ms | p99 ms | requests a commit | a million |");
-    println!("  | --- | ---: | ---: | ---: | ---: | --- | ---: |");
+    println!("  | store | databases, each with one writer | commits/s | p50 ms | p99 ms | requests a commit | a million | then closing: s for all | requests each | a million |");
+    println!("  | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: |");
     for p in Product::ALL {
         for n in [1, 64] {
             let node = Node::start(run, &format!("commits-{p:?}-{n}"), "a", LogConfig::default(), false).await?;
@@ -63,8 +63,10 @@ pub async fn commits(run: &Run) -> Result<()> {
             .concat();
             let (took, used) = (began.elapsed().as_secs_f64(), run.meter.tally().since(before));
             let (p50, p99) = two(&mut times);
-            println!("  | {p:?} | {n} | {:.0} | {p50} | {p99} | {} |", times.len() as f64 / took, costs(used, times.len()));
+            let (before, began) = (run.meter.tally(), Instant::now());
             try_join_all(books.into_iter().map(Book::close)).await?;
+            let closing = costs(run.meter.tally().since(before), n);
+            println!("  | {p:?} | {n} | {:.0} | {p50} | {p99} | {} | {:.1} | {closing} |", times.len() as f64 / took, costs(used, times.len()), began.elapsed().as_secs_f64());
         }
     }
     // Many clients of one database, whose commits go together.
@@ -90,7 +92,7 @@ pub async fn commits(run: &Run) -> Result<()> {
     .concat();
     let (took, used) = (began.elapsed().as_secs_f64(), run.meter.tally().since(before));
     let (p50, p99) = two(&mut times);
-    println!("  | Kv | 1 with 64 writers | {:.0} | {p50} | {p99} | {} |", times.len() as f64 / took, costs(used, times.len()));
+    println!("  | Kv | 1 with 64 writers | {:.0} | {p50} | {p99} | {} | | | |", times.len() as f64 / took, costs(used, times.len()));
     db.close().await?;
     println!("  The model (25 ms a request): 1 database p50 24 ms alone and 50 ms at once after another, p99 63 ms, 1 Create a commit, $5.00;");
     println!("  100 at once p50 50 ms, p99 63 ms, $0.05. What is over it is storage's own time, or this machine's way to it.");

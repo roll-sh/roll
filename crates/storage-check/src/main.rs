@@ -85,7 +85,7 @@ const CHECKS: [(&str, &str, u64, Check); 11] = [
     ("killed", "kill -9 while it writes", 120, |r| Box::pin(crashes::killed(r))),
     ("parts", "kill -9 while a layer is stored in parts", 120, |r| Box::pin(crashes::unfinished(r))),
     ("garbage", "Garbage collection with a quarantine of 6 seconds", 120, |r| Box::pin(crashes::garbage(r))),
-    ("commits", "Commits", 120, |r| Box::pin(latency::commits(r))),
+    ("commits", "Commits", 240, |r| Box::pin(latency::commits(r))),
     ("wakes", "Wakes and first reads", 180, |r| Box::pin(latency::wakes(r))),
 ];
 
