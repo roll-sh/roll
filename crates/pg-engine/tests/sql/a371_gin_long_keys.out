@@ -1,0 +1,61 @@
+> CREATE TABLE g(id int, v text[])
+-- CREATE TABLE
+
+> INSERT INTO g SELECT i, ARRAY[i || repeat('lorem ipsum ', 1666), 'k' || i % 3] FROM generate_series(1, 400) i
+-- INSERT 0 400
+
+> CREATE INDEX gi ON g USING gin (v)
+-- CREATE INDEX
+
+> SELECT pg_relation_size('gi')
+pg_relation_size:int8
+229376
+-- SELECT 1
+
+> INSERT INTO g SELECT i, ARRAY[i || repeat('dolor sit amet ', 300)] FROM generate_series(401, 500) i
+-- INSERT 0 100
+
+> VACUUM g
+-- VACUUM
+
+> SELECT pg_relation_size('gi')
+pg_relation_size:int8
+262144
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(*) FROM g WHERE v @> ARRAY['k1']
+count:int8
+134
+-- SELECT 1
+
+> SELECT id FROM g WHERE v @> ARRAY[7 || repeat('lorem ipsum ', 1666)]
+id:int4
+7
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> INSERT INTO g SELECT 501, ARRAY[string_agg(md5(i::text), '')] FROM generate_series(1, 100) i
+ERROR 54000: index row size 3216 exceeds maximum 2712 for index "gi"
+
+> CREATE TABLE w(v tsvector)
+-- CREATE TABLE
+
+> INSERT INTO w SELECT ('''' || i || repeat('ab', 700) || '''')::tsvector FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> CREATE INDEX wi ON w USING gin (v)
+-- CREATE INDEX
+
+> SELECT pg_relation_size('wi')
+pg_relation_size:int8
+49152
+-- SELECT 1
+
+> DROP TABLE g, w
+-- DROP TABLE
+
