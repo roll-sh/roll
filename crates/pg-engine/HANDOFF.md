@@ -50622,7 +50622,6 @@ FROM pg_constraint n JOIN pg_class p ON p.oid = n.conrelid AND p.relkind = 'p' J
 WHERE n.conexclop IS NOT NULL AND NOT EXISTS (SELECT FROM pg_constraint c WHERE c.conparentid = n.oid AND c.conrelid = i.inhrelid AND c.conexclop = n.conexclop)
 ORDER BY 1, 2, 3;
 ```
-Goldens a371_excl_equal, a371_excl_partitions. Random constraints beside 18.6: `tools/random-sessions/excl.py <engine port> <18.6 port> <seconds> <seed>`; seconds of each write by the number of rows: `excl_grow.py <port> <rows..>`.
 
 ## A GIN search that left a condition out was taken for exact (agent 371, cand/a371-24, 2026-12-27)
 
@@ -50630,3 +50629,15 @@ Goldens a371_excl_equal, a371_excl_partitions. Random constraints beside 18.6: `
 `element_candidates` then found every condition it was given exact, and rows of `Found::Exact` aren't checked again. The conditions are a type now (`search::Conds`): what is left out (a nondeterministic collation, or no
 operator with an argument) makes it not whole, and only a whole one can be exact. Only GIN over arrays, jsonb and tsvector ever says exact: trigrams, Grid, Zones and points check each row.
 Golden a371_gin_part_decided. Random indexes and conditions, by index, by table and by 18.6: `tools/random-sessions/gin.py`.
+
+- An index column's written operator class must take the column's new type in ALTER COLUMN TYPE (42804, as in 18.6; a unique index by a made class went on over another type).
+  (`Catalog::equal_has_key`), as a unique index by such a class is (a370). The class's operator is what conexclop, pg_get_constraintdef
+  and pg_dump name (`WITH OPERATOR(mine.=)` where the path finds another `=` first), and an operator that is no member of the class is refused, `WITH =` too (42809).
+- `EXCLUDE USING gist` over citext is refused as in 18.6 (btree_gist's class for text has no citext operator; `WITH OPERATOR(pg_catalog.=)`, which 18.6 takes and compares as text, isn't supported, 0A000); it was accepted and compared by case or not as the search_path was. One that exists keeps citext's `=`.
+- numrange, multiranges, ranges of a type of one's own (ordered by its default class, without a collation) and inet have a place in the search structure too (`Kind::Range`, `Kind::Net`): each row written under such a constraint, and
+  each scan by such an index, read the whole table. A numeric bound is keyed by its nearest f64, an IPv6 address by its first 63 bits: a few candidates more, never one less.
+- A partition's index over an expression is named as 18.6 names it (`a::text` is `a`, before `expr`). OPEN: regoperator writes a built-in operator the path hides without its schema.
+- ADD PRIMARY KEY .. WITHOUT OVERLAPS over an empty range and an overlap names the empty one (23514), 18.6 the one it meets first.
+Goldens a371_excl_equal, a371_excl_partitions, a371_excl_types. Random constraints beside 18.6: `tools/random-sessions/excl.py <engine port> <18.6 port> <seconds> <seed>`; seconds of each write by the number of rows: `excl_grow.py <port> <rows..>`.
+A condition written the other way round (`'{X}'::text[] COLLATE ci = ta`, a join's `k.x = t`) lost its collation as the planner turned it (`IndexInfo::commutator` looked the operator up anew), and was searched by bytes: rows were
+missing (cand/a371-27).
