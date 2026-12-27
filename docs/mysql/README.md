@@ -399,8 +399,9 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
 - Anything else nests 256 levels, in a view, a program or a table's definition too: error 1436 beyond. Conditions with
   `AND` and `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
 - A view's columns take the place of their names in what reads it, so that conditions on them find an index. Where views
-  build on each other that can double with each. One whose columns would be over 128 levels high, or of over 4,000 parts
-  that other views brought, is read as a table of its own instead. Every copy is counted first: error 1041 without room.
+  build on each other that can double with each. One whose columns would be over 512 levels high, or of over 4,000 parts
+  that other views brought, is read as a table of its own instead, whole: a condition finds no index there, as MySQL's
+  would. Every copy is counted first: error 1041 without room.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
   arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
   sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
