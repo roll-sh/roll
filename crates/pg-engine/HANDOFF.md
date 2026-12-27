@@ -14106,6 +14106,8 @@ Whatever the upgrade evaluates of a role's (keys, CHECKs) runs as the table's ow
 owner's search_path, never with the rights of the engine's own session: there `SessionState::nobodys` refuses every function, and a
 literal's domain isn't asked again. Only an answer counts there (a duplicate, a broken CHECK, a misplaced row), for what is in doubt
 for a function's sake (`Doubt::Called`): what fails stays as it was.
+The first statement that touches a table whose index was built again makes that index's size model (`exec::sizing::ensure`, from its stored
+entries; no function of a user's runs): once, 0.5 s for 120,000 rows, 1.4 s for 300,000, nothing above `MAX_VERSIONS` (400,000), where none is made.
 CLOSED BY cand/a367-57, open in every build before: **built-in functions, operators, aggregates and casts of a stored definition were looked
 up by the search_path of whoever used it.** In a BEGIN ATOMIC or RETURN body, a policy, a view, a CHECK, a default and all the other kinds, a
 name of the caller's could stand in for the built-in one; in a SECURITY DEFINER body it then ran with the owner's rights. A check of USAGE on
@@ -14115,7 +14117,8 @@ error (`catalog/seal.rs`), so a new way to run a body (SETOF in FROM, several ro
 `~/.cache/a367/trio/shadow/run.sh` asks every kind, fresh and upgraded, beside 18.6; the text of a string body is the caller's, as there.
 The builds before found built-ins by the path of whoever wrote a row, so one with an `abs` or a `=` of their own put rows into the wrong
 partition and entries into indexes by theirs. Where a user's fits a built-in's name in a key or a CHECK (`shadowed`), it is built again or
-looked at (`trio/shadow/old.sh`). A value that such an `abs` gave a stored generated column or a DEFAULT before the upgrade stays in its row until that is rewritten.
+looked at (`trio/shadow/old.sh`). That is asked of what is there at the upgrade: one dropped, renamed, moved or changed before it leaves no
+trace, so nothing is built again for its sake. REINDEX cures such an index; a row in the wrong partition only a new table does. A value that such an `abs` gave a stored generated column or a DEFAULT before the upgrade stays in its row until that is rewritten.
 `tools/damaged-tables.sql` names the generated columns (`generated`), and any UPDATE of the rows, or INSERT .. SELECT into a new table,
 computes them again. A DEFAULT's looks like any other value: nothing finds it, and only an UPDATE that says the right one mends it.
 An owner's older object is taken before another role's that fits better, logged (55000 only if the owner's is younger than the

@@ -199,11 +199,16 @@ pub fn computes(cat: &Catalog) -> bool {
     cat.indexes.values().any(index) || cat.tables.values().any(|t| t.partkey.iter().any(|k| k.cols.iter().any(|k| k.expr.is_some())))
 }
 
-/// The functions whose SQL-standard body or argument defaults have their meaning from the upgrade, and all that call one.
+/// The functions whose SQL-standard body or argument defaults have their meaning from the upgrade, and all that call one,
+/// read a view or run a statement put together as they run (which may do either).
 fn settled(cat: &Catalog) -> HashSet<u32> {
     let mut of: HashSet<u32> = cat.functions.values().filter(|f| f.sql_body.is_some() || f.defaults.iter().any(Option::is_some)).map(|f| f.oid).collect();
+    let views: Vec<String> = cat.views.values().filter(|v| v.oid >= super::FIRST_USER_OID).map(|v| v.name.clone()).collect();
     loop {
-        let names: Vec<String> = of.iter().filter_map(|oid| cat.functions.get(oid)).map(|f| f.name.clone()).collect();
+        let mut names: Vec<String> = of.iter().filter_map(|oid| cat.functions.get(oid)).map(|f| f.name.clone()).chain(views.iter().cloned()).collect();
+        if !names.is_empty() {
+            names.push("execute".into());
+        }
         // (By an operator or a cast as well, which a string can name in many ways.)
         let by_operator = cat.operators.values().any(|o| of.contains(&o.func)) || cat.casts.values().any(|c| of.contains(&c.func));
         let calls = |f: &Function| match &f.agg {
@@ -544,9 +549,16 @@ impl Upgrade<'_, '_> {
     /// Whether a function or an operator of a user's could have been taken for the built-in that `ask` means, by someone
     /// with its schema before pg_catalog on their path.
     fn shadowed(&self, ask: &Ask) -> bool {
-        // (By the kind of type: `v || 'x'` of a varchar finds one for text.)
+        // (By the kind of type: `v || 'x'` of a varchar finds one for text. A composite is a record as well, and an implicit
+        // cast makes a value fit any type.)
+        let implicit = |from: u32, to: u32| self.cat.casts.values().any(|c| c.context == 'i' && (c.source, c.target) == (from, to));
         let fits = |p: &DataType, given: u32| {
-            p.is_polymorphic() || p.oid() == given || given == DataType::Unknown.oid() || !matches!(p, DataType::Base(_)) && DataType::from_oid(given).is_some_and(|t| t.category() == p.category())
+            p.is_polymorphic()
+                || p.oid() == given
+                || given == DataType::Unknown.oid()
+                || !matches!(p, DataType::Base(_)) && DataType::from_oid(given).is_some_and(|t| t.category() == p.category())
+                || matches!(p, DataType::Record) && given >= super::FIRST_USER_OID
+                || implicit(given, p.oid())
         };
         if ask.bare().is_none() {
             return false;

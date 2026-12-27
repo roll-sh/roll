@@ -3282,7 +3282,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         collate,
                     )
                 {
-                    self.vars[slot].coll = Some(c.name);
+                    self.vars[slot].coll = Some(crate::types::collation::identity(&c));
                 }
                 self.vars[slot].constant = *constant;
                 self.vars[slot].not_null = *not_null;

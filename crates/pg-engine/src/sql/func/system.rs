@@ -953,7 +953,7 @@ fn pg_collation_for(_: &[Value], c: &FnCtx) -> Result<Value> {
             shown.unwrap_or_else(|| c.arg_type(0).display())
         );
     }
-    Ok(coll.map_or(Value::Null, |c| text(quote_ident(c))))
+    Ok(coll.map_or(Value::Null, |id| text(crate::types::collation::shown(&c.exec.catalog(), &c.exec.search_path, id))))
 }
 
 pub fn format_type_oid(
