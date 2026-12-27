@@ -50296,3 +50296,5 @@ A made aggregate's functions run under the call's collation (aggcollid; `user_ag
 Not changed: RANGE partitions of a citext column or key with a COLLATE of its own go by the default collation, as their rows lie (18.6: by the key's). They aren't pruned by another. What was computed before stays: a CHECK, a stored generated column, an index's predicate or expression with such a comparison (REINDEX).
 A cursor's sub-select that is planned by itself is gone through (`keyed_plan`, a Barrier), and a target without a scan (ONLY a partitioned table, or one without partitions) has no row (a370-31).
 WHERE CURRENT OF takes a FOR UPDATE cursor over a UNION ALL view, which 18.6 refuses ("does not have a FOR UPDATE/SHARE reference").
+**A SQL function's parameters have the call's collation** (a370-32, 2026-12-27) also where it isn't inlined because it has several statements or a SET clause (`call_sql`, `plpgsql::constants`), and a LANGUAGE internal one's. A SQL-standard body (RETURN, BEGIN ATOMIC) was bound when the function
+was made: its parameters have their types' or domains' collations, whatever the call's (`own_collations`). Golden `a370_function_collations`.
