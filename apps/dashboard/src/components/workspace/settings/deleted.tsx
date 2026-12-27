@@ -62,7 +62,7 @@ export function Deleted({ project, may, gone, address }: Props) {
 function One({ project, may, it, again, address }: { project: WorkspaceProject; may: boolean; it: Gone; again: () => Promise<unknown>; address: Address }) {
   const who = useWho(project);
   const [busy, set] = useState<"back" | "gone">();
-  /** Its name went to another one meanwhile. */
+  /** Its name isn't free any more. */
   const [renames, rename] = useState(false);
   const name = it.kind === "secrets" ? envName(it.name) : it.name;
   const doing = async (what: "back" | "gone", run: () => Promise<void>) => {
@@ -118,14 +118,14 @@ function One({ project, may, it, again, address }: { project: WorkspaceProject; 
         <InPlace
           verb="Bring it back"
           close={() => rename(false)}
-          under={`Another search is called ${it.name} now. Under a new name its address is a new one too, and its password and API keys are the same.`}
+          under={`The name ${it.name} isn't free any more. Under a new name its address is a new one too, and its password and API keys are the same.`}
           save={async (said) => {
             const called = said("name").toLowerCase();
             if (!called) return "It needs a name";
             try {
               await toDo(`Bring back ${name}`, () => searchApi.restore(it.ref, called));
             } catch (e) {
-              if (taken(it, e)) return `Another search is called ${called} already`;
+              if (taken(it, e)) return `The name ${called} isn't free`;
               throw e;
             }
             await loadWorkspace();

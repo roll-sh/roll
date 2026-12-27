@@ -137,6 +137,10 @@ struct Match {
     /// A shared value's mark, which its leak alert keeps (leak_alerts.rs): its fingerprint, or a
     /// live link's credential. None for a personal value: only its owner sees it.
     mark: Option<String>,
+    /// A shared live link's field that opens its resource (a password, a URL with one in it; not a
+    /// host): whoever has the resource now is told ([`crate::leak_alerts::record_resource`]). Its
+    /// branch, empty for the main one's or a resource with none.
+    opens: Option<String>,
 }
 
 /// The most candidates one scan takes (`POST …/leaks`, `POST …/scan`).
@@ -969,6 +973,21 @@ impl Secrets {
                 alerts.entry((m.project.as_str(), m.env.as_str(), m.leak.path.as_str())).or_default().insert((m.leak.key.as_str(), mark.as_str(), m.credential.is_some()));
             }
         }
+        // A live link's leaked value opens its resource wherever that is now: kept for whoever has
+        // it, whatever this project does about it.
+        let opened: BTreeSet<(&str, &str)> = found.iter().filter_map(|m| m.mark.as_deref().zip(m.opens.as_deref())).collect();
+        // Whether anyone may read it there. What someone reports was published; a repository only
+        // when roll code knows it is; a push to a git server elsewhere nobody can tell.
+        let public = match whence {
+            Whence::Code { repo, .. } => self.code_refs.get().is_some_and(|code| code.public(repo).is_some()),
+            Whence::Report { .. } => true,
+            Whence::Breakglass { .. } => false,
+        };
+        if !opened.is_empty()
+            && let Err(e) = self.db.write(|c| opened.iter().try_for_each(|(mark, branch)| crate::leak_alerts::record_resource(c, mark, branch, public)))
+        {
+            tracing::warn!("keeping a resource's leaked password for whoever has it failed: {e}");
+        }
         // (project, environment, its id, folder, key, credential), each claimed.
         let mut rotate: Vec<(String, String, String, String, String, String)> = vec![];
         for ((holder, env, path), (keys, creds)) in at {
@@ -1408,12 +1427,13 @@ impl Secrets {
             }
             let credential = credential_of(&owner, link.as_deref(), state.as_deref(), &l.path, &l.key, |_| Ok(generation))?;
             let mark = owner.is_empty().then(|| if fp.is_empty() { credential.clone() } else { Some(fp.clone()) }).flatten();
+            let opens = live_link.as_ref().filter(|&l| owner.is_empty() && self.secret_field(Some(l)).is_some()).map(|l| l.branch().unwrap_or_default().to_string());
             let env = l.environment.clone();
             if p != project {
                 let name = self.workspace.get(roll_workspace::Scope::All, &p).map(|x| x.name).unwrap_or_else(|_| p.clone());
                 l.environment = format!("{name}/{}", l.environment);
             }
-            out.extend(hits.iter().map(|i| Match { index: *i, leak: l.clone(), project: p.clone(), env: env.clone(), credential: credential.clone(), mark: mark.clone() }));
+            out.extend(hits.iter().map(|i| Match { index: *i, leak: l.clone(), project: p.clone(), env: env.clone(), credential: credential.clone(), mark: mark.clone(), opens: opens.clone() }));
         }
         out.sort();
         out.dedup();

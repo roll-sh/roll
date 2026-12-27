@@ -100,6 +100,7 @@ impl World {
                 attachments: Vec::new(),
                 orchestrator: false,
                 bot_turn: None,
+                guide: None,
             })
             .await;
         let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };

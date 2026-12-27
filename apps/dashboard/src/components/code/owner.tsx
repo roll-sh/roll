@@ -9,6 +9,7 @@ import { OwnerRunners } from "./ci-runners";
 import { CiUsagePanel } from "./ci-tab";
 import { AccessTokens, ConnectAgent } from "./connect-agent";
 import { DeliveryLog } from "./deliveries";
+import { GithubActions } from "./github-actions";
 import { GithubConnection } from "./github-connection";
 import { HostConnections } from "./host-connections";
 import { Field, useAction, type Run } from "./shared";
@@ -32,6 +33,7 @@ export function OwnerPanels({
   info,
   onChanged,
   manages,
+  onActions,
 }: {
   owner: string;
   repos: Repo[];
@@ -39,6 +41,8 @@ export function OwnerPanels({
   onChanged: () => Promise<unknown>;
   /** The viewer manages it by another way than its own caller (an org's owner or admin). */
   manages?: boolean;
+  /** Whether there's a GitHub Actions panel (`#github-actions`), once it's known. */
+  onActions?: (shown: boolean) => void;
 }) {
   const [tokensTick, setTokensTick] = useState(0);
   const { busy, error, run } = useAction(onChanged);
@@ -50,6 +54,7 @@ export function OwnerPanels({
       {manage && <HostConnections owner={owner} repos={repos} onMade={() => void onChanged()} />}
       <ConnectAgent owner={owner} info={info} manage={manage} onTokensChanged={() => setTokensTick((n) => n + 1)} />
       {manage && <AccessTokens owner={owner} reload={tokensTick} />}
+      {manage && <GithubActions owner={owner} onAvailable={onActions} />}
       {manage && <OwnerRunners owner={owner} />}
       <div id="review-apps" className="scroll-mt-36">
         <ReviewApps owner={owner} repos={repos} manage={manage} busy={busy} run={run} />

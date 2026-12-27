@@ -79,7 +79,7 @@ impl Code {
                 return Err(Error::Coded(
                     409,
                     "squash_too_long",
-                    format!("change {} has more than {} commits over its base to squash: land it as it is", c.number, code_store::REBASE_MAX),
+                    format!("change {} has more than {} commits over its base, or changes too many files, to squash: land it as it is", c.number, code_store::REBASE_MAX),
                 ));
             }
             Err(other) => return Err(Error::Internal(anyhow::anyhow!("squashing change {}: {other:?}", c.number))),

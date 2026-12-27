@@ -67,6 +67,35 @@ async fn materialize_never_writes_through_a_duplicate_symlink() {
 }
 
 #[tokio::test]
+async fn folders_have_a_depth_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    store.create_repo(REPO).unwrap();
+    let file = b"x\n".to_vec();
+    // `folders` folders in one another, with a file in the last or nothing at all.
+    let commit = |folders: usize, holds_a_file: bool| {
+        let mut objects = vec![(Kind::Blob, Bytes::from(file.clone()))];
+        let mut tree = if holds_a_file { encode_tree(&[TreeEntry::file("f", Mode::Regular, Oid::hash_object("blob", &file))]) } else { Vec::new() };
+        for _ in 0..folders {
+            let id = Oid::hash_object("tree", &tree);
+            objects.push((Kind::Tree, Bytes::from(std::mem::replace(&mut tree, encode_tree(&[TreeEntry::tree("a", id)])))));
+        }
+        let who = "Ada <ada@x.dev> 1760000000 +0000";
+        let commit = format!("tree {}\nauthor {who}\ncommitter {who}\n\n{folders}\n", Oid::hash_object("tree", &tree).hex());
+        objects.extend([(Kind::Tree, Bytes::from(tree)), (Kind::Commit, Bytes::from(commit))]);
+        objects
+    };
+    for (folders, holds_a_file) in [(257, true), (257, false)] {
+        let e = store.import_git(REPO, commit(folders, holds_a_file)).await.unwrap_err();
+        assert!(e.downcast_ref::<code_store::Invalid>().is_some_and(|e| e.0.contains("256 folders")), "{e}");
+    }
+    // At the limit it comes in as it is, and is read back whole.
+    let report = store.import_git(REPO, commit(256, true)).await.unwrap();
+    assert_eq!((report.commits.len(), report.fallbacks), (1, 0));
+    assert_eq!(store.materialize(REPO, &report.commits[0].1, &dir.path().join("work")).await.unwrap(), 1);
+}
+
+#[tokio::test]
 async fn materialize_keeps_honest_symlinks() {
     let dir = tempfile::tempdir().unwrap();
     let store = store(dir.path());

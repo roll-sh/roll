@@ -111,6 +111,17 @@ pub async fn expired_versions(objects: &Objects, db: &str, horizon_ms: i64) -> R
     Ok((expired, floor))
 }
 
+/// Delete a database's manifests but the current one and its `version`: nobody goes back to them.
+pub async fn forget_before(objects: &Objects, db: &str, version: u64) -> Result<()> {
+    let kept = [manifest::manifest_key(db), manifest::version_key(db, version)];
+    for (key, _) in objects.list(&format!("nosql/db/{db}/")).await? {
+        if is_manifest(&key) && !kept.contains(&key) {
+            objects.delete(&key).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Delete a database's manifests (current, versions, snapshots). Its objects become
 /// collectable once no branch references them.
 pub async fn delete_database(objects: &Objects, db: &str) -> Result<usize> {

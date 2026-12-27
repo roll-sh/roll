@@ -132,7 +132,8 @@ impl Listed {
         let open: Vec<&Change> = changes.iter().filter(|c| !matches!(c.state, ChangeState::Landed | ChangeState::Closed)).collect();
         let revisions: BTreeSet<&str> = changes.iter().map(|c| c.head.as_str()).chain(open.iter().map(|c| c.base.as_str())).collect();
         let revisions = code.store.resolve_all(&r.id, &revisions.into_iter().collect::<Vec<_>>())?;
-        let marks: Vec<String> = changes.iter().filter(|c| c.origin.is_some()).flat_map(|c| crate::hosts::reviews::NOTED.map(|k| format!("{k}:{}", c.id))).collect();
+        let mut marks: Vec<String> = changes.iter().filter(|c| c.origin.is_some()).flat_map(|c| crate::hosts::reviews::NOTED.map(|k| format!("{k}:{}", c.id))).collect();
+        marks.extend(changes.iter().filter(|c| c.preview.is_none()).map(|c| crate::github::teardown_key(&c.id)));
         let assignees: BTreeSet<&str> = changes.iter().filter_map(|c| c.assignee_id.as_deref()).collect();
         Ok(Listed {
             main: code.head(r)?,

@@ -67,7 +67,6 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use tower::ServiceExt;
 
 /// What the session ids `initialize` answers start with: the client declared URL elicitation, or
 /// not. The rest is random (ids are unique, as the spec asks, for proxies that key on them). They
@@ -210,10 +209,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
     if let Some(c) = ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
         req.extensions_mut().insert(*c);
     }
-    let seen = match m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let seen = roll_auth::mcp::through_api(m.api.clone(), req).await;
     if !seen.status().is_success() {
         return seen;
     }
@@ -536,16 +532,18 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     // `mcp_require_grant`, as Stripe's MCP server refuses full-access keys): the admin token, an
     // admin's session and an open daemon get OAuth's challenge, so a client connects as a grant
     // every agent control applies to.
-    if matches!(principal, Principal::Operator) && m.config.access.as_ref().is_some_and(|a| a.policy_now().mcp_require_grant) {
+    let policy = match m.config.access.as_ref().map(|a| a.policy_now()).transpose() {
+        Ok(p) => p,
+        // Never read on this server: nobody can tell what it holds agents to.
+        Err(e) => return e.into_response(),
+    };
+    if matches!(principal, Principal::Operator) && policy.as_ref().is_some_and(|p| p.mcp_require_grant) {
         return unauthorized_because(&m.config, "roll's policy takes agents only with a token made for them or an OAuth connection, never the admin token: connect with OAuth");
     }
     // The operator's policy can hold every token's and OAuth connection's MCP to lockdown or to
     // reading, whatever the client's URL asks (roll-access's `mcp_lockdown`, `mcp_read_only`).
-    let (lockdown, readonly) = match (&principal, &m.config.access) {
-        (Principal::Grant(_), Some(a)) => {
-            let p = a.policy_now();
-            (lockdown || p.mcp_lockdown, if p.mcp_read_only { Some(ReadOnly::Policy) } else { readonly })
-        }
+    let (lockdown, readonly) = match (&principal, &policy) {
+        (Principal::Grant(_), Some(p)) => (lockdown || p.mcp_lockdown, if p.mcp_read_only { Some(ReadOnly::Policy) } else { readonly }),
         _ => (lockdown, readonly),
     };
     let msg: Value = match serde_json::from_slice(&body) {
@@ -1248,7 +1246,7 @@ impl Ctx {
     /// (roll code's) takes it wherever any of the connection's could. The flow guard counts too: a
     /// tool that can send data out, or that needs one of the policy's `flow_guard_acts`, keeps it.
     fn drop_approvals(&self, out: &mut [Value]) {
-        let policy = self.m.config.access.as_ref().map(|a| a.policy_now());
+        let policy = self.m.config.access.as_ref().and_then(|a| a.policy_now().ok());
         let any = std::cell::OnceCell::new();
         for t in out {
             if t["inputSchema"]["properties"].get("approval").is_none() {
@@ -2709,10 +2707,7 @@ async fn guard_route(ctx: &Arc<Ctx>, method: &str, route: &str, body: Option<Val
     // rolld keeps `X-Roll-Guard` on roll secrets' routes only for an in-process call carrying this
     // extension with tool "guard" (secrets' #169): keep both if this ever changes.
     on_connection(ctx, req.extensions_mut(), McpCall { tool: "guard".into(), args: Arc::new(json!({ "route": route })), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: true, unattended: false, egress: false, sent: None });
-    let resp = match ctx.m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     if !resp.status().is_success() {
         return Err(format!("{}", resp.status()));
     }
@@ -2781,10 +2776,7 @@ async fn read_route_as(ctx: &Arc<Ctx>, route: &str, what: &str, args: Value, una
     }
     let mut req = req.body(Body::empty()).map_err(|e| fail(e.to_string()))?;
     on_connection(ctx, req.extensions_mut(), McpCall { tool: what.into(), args: Arc::new(args), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: false, unattended, egress: false, sent: None });
-    let resp = match ctx.m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     let status = resp.status();
     let retry_after = resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.map_err(|e| fail(e.to_string()))?;
@@ -2926,10 +2918,7 @@ async fn run(ctx: &Arc<Ctx>, t: &tools::Tool, args: &Value, ext: Extensions, via
     };
     req.extensions_mut().extend(ext);
     ctx.sent();
-    let resp = match ctx.m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     outcome(&Called { tool: t.name, args: Some(args), via, lists: &|n| ctx.lists(n) }, t.narrowing().as_deref(), resp).await
 }
 
@@ -2953,10 +2942,7 @@ async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: E
     };
     req.extensions_mut().extend(ext);
     ctx.sent();
-    let resp = match ctx.m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     if !resp.status().is_success() {
         // A tool with an `approval` of its own finds roll's without one: its retry is the same call.
         let called = Called { tool: &o.name, args: o.roll_approval.then_some(args), via, lists: &|n| ctx.lists(n) };
@@ -3045,10 +3031,7 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
     if let Some(id) = &row {
         req.extensions_mut().insert(roll_auth::AuditRow(id.clone()));
     }
-    let resp = match ctx.m.api.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(e) => match e {},
-    };
+    let resp = roll_auth::mcp::through_api(ctx.m.api.clone(), req).await;
     let status = resp.status();
     operator_audit(ctx, row, label, route, status.as_u16(), redacted, started).await;
     if !status.is_success() {
@@ -3141,6 +3124,8 @@ async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response
     // A page of a list says where the next one starts in a header: the gate drops the rows a
     // token can't read after the page is cut, so the rows left don't say whether more follow.
     let next_after = resp.headers().get("x-roll-next-after").and_then(|v| v.to_str().ok()).filter(|v| v.len() <= 256).map(str::to_string);
+    // roll's policy took part of it out: said, so a short list isn't taken for all there is.
+    let left_out = resp.headers().get("roll-policy-left-out").and_then(|v| v.to_str().ok()).map(str::to_string);
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.unwrap_or_default();
     let json: Option<Value> = if ct.starts_with("application/json") || ct.is_empty() { serde_json::from_slice(&bytes).ok() } else { None };
     if !status.is_success() {
@@ -3200,6 +3185,10 @@ async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response
             (format!("{text}\n\nMore follow (even if this page is short or empty): call {tool} again with \"after\": \"{next}\"."), structured)
         }
         _ => (text, structured),
+    };
+    let text = match left_out {
+        Some(what) => format!("{text}\n\nSome of it is left out by roll's policy ({what})."),
+        None => text,
     };
     // An access request approved: say what changed, for a client that won't hear list_changed.
     let text = if structured["method"] == "GRANT" && structured["state"] == "approved" {

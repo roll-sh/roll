@@ -113,7 +113,10 @@ one while both marks are live: `/v1/mcp` asks, `/v1/code/mcp` refuses.
   mirror: the status shows the thread's title, its state (starting, running, waiting on you,
   done, failed, stopped), the newest run's steps (its tool calls), the activity line, links (the
   thread in the dashboard, the change it published), and why it failed. Approvals become buttons
-  for exactly the request's decisions (Approve, Approve for session, Decline, Stop). Questions
+  for exactly the request's decisions (Approve, Approve for session, Decline, Stop); one whose command
+  doesn't fit the card, that changes files (their names don't say what changes), or that sends
+  something the card doesn't show has no Approve there and is answered in roll, and "Approve for
+  session" is there only when the agent says what it lets through (OpenCode does). Questions
   become selects (multi-selects when `multi`) or free-text inputs, plus Submit. Discord sends one
   component per interaction, so its picks are remembered until Submit.
 
@@ -229,7 +232,8 @@ and watches them think (`chatops/agent.rs`, the wire in `code_chat::slack::agent
 - **Never left spinning.** A follower that gives up (six failed tries, or ten minutes past the
   turn's end) queues `slack.agent_idle`, which only sets `active`; past that, Slack's own hour ends
   `processing`. The follower sets `processing` again every 45 minutes of a long turn.
-- **Requests** (an approval, a question) are cards with a button per option and "Answer in words"
+- **Requests** (an approval, a question) are cards with a button per option (an approval the card
+  can't show whole or an older roll asked, and a plan, keep only their no, and say to open it in roll) and "Answer in words"
   (a modal), posted once each in the conversation; a press answers as the person who pressed,
   through the API (`POST …/bots/requests/{id}/answer`), and the card says who answered (by their
   Slack name, mentioning nobody). One answered in roll is marked answered too.
@@ -356,7 +360,7 @@ items) are the built-in `code` trigger's (docs/code/automations.md).
 | `github.comment` | Comment on an issue or pull request (the event's by default). Made once per run and step. |
 | `github.label` | Add or remove labels (one that isn't there is fine). |
 | `github.status` | Set a commit status (`pending`, `success`, `failure`, `error`; context `roll/automation` by default). |
-| `github.pr` | Open a pull request from a roll change, for example `steps.publish.change`. It pushes the change's head as its branch (or `roll/change-<n>`), opens the pull request into the default branch (or finds the open one), and links the change to it so its webhook finds the change. |
+| `github.pr` | Open a pull request from a roll change, for example `steps.publish.change`. It pushes the change's head as its branch (or `roll/change-<n>`), opens the pull request into the default branch (or finds the open one), and links the change to it so its webhook finds the change. A branch that's the default one on GitHub is never pushed over: the step fails and says so. |
 
 **Notifications** ("waiting on you", "failed", "done") are automations too: trigger
 `agent {events: [thread.waiting, thread.failed, thread.done]}`, then `slack.notify {to: "U…"}`.

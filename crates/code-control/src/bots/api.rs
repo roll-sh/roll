@@ -1358,7 +1358,7 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
         let (_, a) = super::manage::gate(&code, &caller, &owner, super::manage::Change::State(&target))?;
         let a = a.ok_or_else(|| Error::Forbidden("a bot asks".into()))?;
         let title = format!("@{} wants @{} to {}", a.bot.handle, target.handle, if p["can_lead"] == true { "lead goals" } else { "stop leading goals" });
-        return super::manage::approval(&code, &a, &target, "can_lead", title, json!({ "can_lead": p["can_lead"] }));
+        return super::manage::approval(&code, &a, &target, "can_lead", title, None, json!({ "can_lead": p["can_lead"] }));
     }
     let (o, acting) = super::manage::gate(&code, &caller, &owner, super::manage::Change::Edit(&target, &fields))?;
     let before = target.clone();
@@ -1555,7 +1555,7 @@ pub(crate) async fn remove(State(code): S, caller: Caller, Path((owner, handle))
         let (_, a) = super::manage::gate(&code, &caller, &owner, super::manage::Change::State(&target))?;
         let a = a.ok_or_else(|| Error::Forbidden("a bot asks".into()))?;
         let title = format!("@{} wants to delete @{}", a.bot.handle, target.handle);
-        return super::manage::approval(&code, &a, &target, "delete", title, json!({})).map(IntoResponse::into_response);
+        return super::manage::approval(&code, &a, &target, "delete", title, None, json!({})).map(IntoResponse::into_response);
     }
     let o = admin_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
@@ -1574,7 +1574,8 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
     for t in turns {
         super::platform::end(code, &t);
     }
-    let revoked = code.db.sql().write(|c| {
+    let (revoked, closed, kept, mut promised) = code.db.sql().write(|c| {
+        let (mut closed, mut kept, mut promised) = (Vec::new(), Vec::new(), crate::webhooks::Promises::default());
         let t = now();
         c.execute(
             &format!("UPDATE bot_turns SET state = 'stopped', reason = 'bot_deleted', reason_text = 'Its bot was deleted.', resume_at = NULL, ended_at = ? WHERE state IN ({ACTIVE_TURNS}) AND session_id IN (SELECT id FROM bot_sessions WHERE bot_id = ?)"),
@@ -1590,7 +1591,9 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
         c.execute("DELETE FROM bot_platform WHERE bot_id = ?", [b.id.as_str()])?;
         let schedules: Vec<String> = c.query("SELECT id FROM bot_schedules WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
         for s in schedules {
-            super::schedules::drop_on(c, &b.owner_id, &s)?;
+            let (cards, events) = super::schedules::drop_on(c, &mut promised, &b.owner_id, &s)?;
+            closed.extend(cards);
+            kept.extend(events);
         }
         c.execute("UPDATE bots SET reports_to = NULL WHERE reports_to = ?", [b.id.as_str()])?;
         c.execute("DELETE FROM bots WHERE id = ?", [b.id.as_str()])?;
@@ -1598,8 +1601,9 @@ pub(crate) fn delete_bot(code: &Arc<Code>, b: &BotRow, actor: &str) -> Result<()
         audit(c, &o_id, Some(&b.id), actor, "deleted", &json!({ "handle": b.handle }))?;
         // A person's yes to a bot's card made this: its follow-up, in this write (§5.14).
         super::parked::ride_along(c)?;
-        Ok::<_, Error>(revoked)
+        Ok::<_, Error>((revoked, closed, kept, promised))
     })?;
+    super::schedules::tell_closed(code, &mut promised, &closed, kept);
     // A turn that started while it was being deleted: its grant goes now.
     super::platform::sweep(code);
     if revoked {
@@ -1635,7 +1639,13 @@ pub(crate) async fn set_access(State(code): S, caller: Caller, Path((owner, hand
             return Err(bad("access is a list of {repo, level}"));
         }
         let title = format!("@{} wants to change what @{} may touch", a.bot.handle, target.handle);
-        return super::manage::approval(&code, &a, &target, "access", title, v);
+        let line = |x: &Value| match (x["repo"].as_str(), x["level"].as_str()) {
+            (Some(repo), Some(level)) => format!("- {repo}: {level}"),
+            _ => format!("- {x}"),
+        };
+        let list: Vec<String> = v.as_array().into_iter().flatten().map(|x| line(x).split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        let says = if list.is_empty() { "No repository any more.".to_string() } else { format!("Only these repositories from then on:\n\n{}", list.join("\n")) };
+        return super::manage::approval(&code, &a, &target, "access", title, Some(says), v);
     }
     let o = admin_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;

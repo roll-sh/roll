@@ -263,6 +263,8 @@ pub struct Broker {
     pub alarm_cleared: Notify,
     pub mem_alarm: AtomicBool,
     pub disk_alarm: AtomicBool,
+    /// Dead letters no queue took, in every vhost since the broker started.
+    pub dead_letters_dropped: AtomicU64,
     /// Draining for shutdown or a rolling upgrade: refuse new connections.
     pub draining: AtomicBool,
     /// Signalled when draining starts.
@@ -349,6 +351,7 @@ impl Broker {
             alarm_cleared: Notify::new(),
             mem_alarm: AtomicBool::new(false),
             disk_alarm: AtomicBool::new(false),
+            dead_letters_dropped: AtomicU64::new(0),
             draining: AtomicBool::new(false),
             drain_started: Notify::new(),
             placement: RwLock::new(placement),
@@ -474,8 +477,10 @@ impl Broker {
         Ok(())
     }
 
-    /// Recreate a vhost's exchanges, queues (replaying their logs) and bindings.
+    /// Recreate a vhost's exchanges, queues (replaying their logs) and bindings. Until all of
+    /// them are there no message moves from one to another by itself.
     async fn recover_vhost(&self, vh: &Arc<VHost>) -> anyhow::Result<()> {
+        vh.gate.shut();
         let m = &self.meta;
         let mut delayed = Vec::new();
         for (_, v) in m.list_vhost(kind::EXCHANGE, &vh.name).await? {
@@ -535,6 +540,7 @@ impl Broker {
                 args: FieldTable::from_json(&v["arguments"]),
             });
         }
+        vh.gate.open();
         info!(vhost = %vh.name, queues = n, "vhost recovered");
         Ok(())
     }
@@ -706,11 +712,16 @@ impl Broker {
                 self.topic_permissions.write().remove(&(vh.clone(), u.clone()));
                 self.meta.delete(kind::TOPIC_PERMISSION, &perm_key(&vh, &u)).await?;
             }
-            for c in self.connections().into_iter().filter(|c| c.user == name) {
-                c.request_close("user deleted");
-            }
+            self.close_deleted_user(name);
         }
         Ok(existed)
+    }
+
+    /// Closes what `name` still has open on this node, as RabbitMQ does when a user is deleted.
+    fn close_deleted_user(&self, name: &str) {
+        for c in self.connections().into_iter().filter(|c| c.user == name) {
+            c.request_close("user deleted");
+        }
     }
 
     /// Check credentials (PLAIN/AMQPLAIN). Errors are ACCESS_REFUSED, like RabbitMQ.
@@ -1049,8 +1060,18 @@ impl Broker {
         }
     }
 
+    /// Before anything stops: no vhost moves messages on by itself any more. All of them at
+    /// once, so one that's stuck doesn't make the others wait.
+    pub async fn settle(&self) {
+        let closing: Vec<_> = self.vhosts().into_iter().map(|vh| tokio::spawn(async move { vh.close_gate().await })).collect();
+        for c in closing {
+            let _ = c.await;
+        }
+    }
+
     /// Flush and stop every queue (shutdown).
     pub async fn stop(&self) {
+        self.settle().await;
         for vh in self.vhosts() {
             vh.stop().await;
         }
@@ -1469,6 +1490,7 @@ impl Broker {
                 }
                 None => {
                     self.users.write().remove(key);
+                    self.close_deleted_user(key);
                 }
             },
             kind::PERMISSION if parts.len() == 2 => {

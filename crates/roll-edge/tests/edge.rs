@@ -314,6 +314,9 @@ async fn healthz_follows_serving_and_draining() {
     };
     assert_eq!(status(&drain).await, (503, true), "starting");
     drain.set_serving(true);
+    drain.set_waiting(Some("reading roll's policy"));
+    assert_eq!(status(&drain).await, (503, true), "serving, without what it needs");
+    drain.set_waiting(None);
     assert_eq!(status(&drain).await, (200, false));
     let waiting = tokio::spawn({
         let d = drain.clone();

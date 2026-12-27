@@ -44,9 +44,14 @@ on_backends!(
     requests_through_any_node_reach_the_owner,
     the_owner_killed_a_standby_takes_over_with_every_acknowledged_write,
     a_drain_hands_the_metadata_off_without_failing_a_request,
+    a_small_body_is_kept_only_for_a_known_caller_and_while_there_is_room,
+    a_refusal_reaches_whoever_still_sends_through_another_node,
+    small_uploads_go_through_an_owner_from_before_the_question_and_its_handoff,
+    a_sign_in_waits_while_the_metadata_moves_whoever_else_waits,
     a_write_still_running_when_the_store_closes_is_written_once_by_the_next_owner,
     a_write_waiting_as_the_store_closes_slowly_is_written_once_by_the_next_owner,
     a_request_waiting_for_a_store_to_open_doesnt_keep_the_lease_there,
+    a_stopping_node_waits_for_the_requests_the_next_owner_has_to_answer,
     a_deposed_owner_cannot_commit,
     events_recorded_before_a_crash_reach_their_destination_from_the_next_owner,
 );
@@ -100,6 +105,7 @@ async fn requests_through_any_node_reach_the_owner(kind: Kind) {
     assert!(asks.store().is_none(), "asked away from the metadata");
     assert_eq!(asks.readers("route").await, Ok(Some(s3_server::Readers::Account)));
     assert_eq!(asks.readers("nobody-made-this").await, Ok(None));
+    assert_eq!(asks.default_account().await, Ok(f.store().default_account_id()), "the gate asks it on every node");
     let policy = serde_json::json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::route/*"}]});
     assert_eq!(asks.policy_lets_others_read("route", &policy.to_string()).await, Ok(Some(true)), "asked before it's put");
     c.put_bucket_policy().bucket("route").policy(policy.to_string()).send().await.unwrap();
@@ -193,6 +199,257 @@ async fn a_drain_hands_the_metadata_off_without_failing_a_request(kind: Kind) {
     assert_eq!(handoff_entries(&f).await, handoffs + 1);
 }
 
+/// Send a request's head and `body`, however much of it that is, and leave the connection open.
+async fn begin(t: &TestServer, head: &str, body: &[u8]) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", t.port)).await.unwrap();
+    s.write_all(format!("{head}\r\n").as_bytes()).await.unwrap();
+    s.write_all(body).await.unwrap();
+    s
+}
+
+/// The answer on a connection, up to its `end` (its last bytes), if it comes within `wait`.
+async fn answer(s: &mut tokio::net::TcpStream, end: &str, wait: Duration) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut got = Vec::new();
+    let read = async {
+        while !String::from_utf8_lossy(&got).contains(end) {
+            if s.read_buf(&mut got).await.unwrap() == 0 {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(wait, read).await.ok()?;
+    Some(String::from_utf8_lossy(&got).into_owned())
+}
+
+/// A signed PUT's head for `body`, whose length it tells.
+fn put_head(t: &TestServer, path: &str, body: &[u8], access: &str, secret: &str) -> String {
+    let mut raw = Raw::new("PUT", path);
+    raw.payload_hash = Some(sha256_hex(body));
+    let (auth, headers) = raw.sign(t, access, secret);
+    let mut head = format!("PUT {path} HTTP/1.1\r\nauthorization: {auth}\r\ncontent-length: {}\r\n", body.len());
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head
+}
+
+/// Who's asking is judged by the owner from the headers, through any node, before any of a small
+/// body is read. Known callers' bodies are kept while there's room; without any, a request goes on
+/// as one with a big body does.
+async fn a_small_body_is_kept_only_for_a_known_caller_and_while_there_is_room(kind: Kind) {
+    let Some(f) = Fleet::start(kind, "small", 2).await else { return };
+    let owner = f.wait_owner().await;
+    let away = f.non_owner(&[]);
+    let c = strict(&f.nodes[away]);
+    c.create_bucket().bucket("small").send().await.unwrap();
+    let soon = Duration::from_secs(5);
+    let mib = data(1 << 20, 7);
+    for i in [owner, away] {
+        let t = f.server(i);
+        // Their bodies never come, and nobody waits for them.
+        let unsigned = format!("PUT /small/a HTTP/1.1\r\nhost: 127.0.0.1:{}\r\ncontent-length: {}\r\n", t.port, mib.len());
+        for (head, code) in [(put_head(&t, "/small/a", &mib, "nobody", SECRET), "InvalidAccessKeyId"), (put_head(&t, "/small/a", &mib, ACCESS, "wrong"), "SignatureDoesNotMatch"), (unsigned, "AccessDenied")] {
+            let mut s = begin(&t, &head, b"").await;
+            let text = answer(&mut s, "</Error>", soon).await.unwrap_or_else(|| panic!("node {i}: {code} waits for the body"));
+            assert!(text.starts_with("HTTP/1.1 403") && error_code(&text) == code, "node {i}: {text}");
+        }
+        // Nor for one to the CDN's reports, which take a POST only.
+        let mut s = begin(&t, &format!("PUT /_roll/cdn/usage HTTP/1.1\r\nhost: 127.0.0.1:{}\r\ncontent-length: {}\r\n", t.port, mib.len()), b"").await;
+        let text = answer(&mut s, "\r\n\r\n", soon).await.unwrap_or_else(|| panic!("node {i}: a report's method waits for the body"));
+        assert!(text.starts_with("HTTP/1.1 405"), "node {i}: {text}");
+        // One that sends its body all the same reads the same answer.
+        let r = Raw { body: mib.clone(), ..Raw::new("PUT", "/small/a") }.send_as(&t, "nobody", SECRET).await;
+        assert_eq!(status_code(r).await, (403, "InvalidAccessKeyId".into()));
+        // So does one that sends it once told to (a forward asks for the body at once).
+        let four = data(4 << 20, 9);
+        let mut s = begin(&t, &format!("{}expect: 100-continue\r\n", put_head(&t, "/small/a", &four, "nobody", SECRET)), b"").await;
+        let mut text = answer(&mut s, "\r\n\r\n", soon).await.expect("an answer");
+        assert!(i == away || text.starts_with("HTTP/1.1 403"), "the owner doesn't tell it to send: {text}");
+        if text.starts_with("HTTP/1.1 100") {
+            tokio::io::AsyncWriteExt::write_all(&mut s, &four).await.expect("the connection stays open");
+        }
+        if !text.contains("</Error>") {
+            text += &answer(&mut s, "</Error>", soon).await.expect("an answer");
+        }
+        assert!(text.contains("HTTP/1.1 403") && error_code(&text) == "InvalidAccessKeyId", "node {i}: {text}");
+        // A URL signed beforehand, and one who asks whether to send (told to, being known).
+        let presigned = s3_proto::sigv4::presign_url(&s3_proto::sigv4::Presign { method: "PUT", endpoint: &t.endpoint, path: "/small/presigned", query: &[], access_key: ACCESS, secret: SECRET, region: REGION, now: now_s(), expires_s: 600 });
+        assert_eq!(reqwest::Client::new().put(presigned).body(mib.clone()).send().await.unwrap().status(), 200);
+        assert_eq!(get(&c, "small", "presigned").await, mib);
+        let mut s = begin(&t, &format!("{}expect: 100-continue\r\n", put_head(&t, "/small/told", &mib, ACCESS, SECRET)), b"").await;
+        let told = answer(&mut s, "\r\n\r\n", soon).await.expect("told to send");
+        assert!(told.starts_with("HTTP/1.1 100"), "{told}");
+        tokio::io::AsyncWriteExt::write_all(&mut s, &mib).await.unwrap();
+        let done = answer(&mut s, "\r\n\r\n", soon).await.expect("an answer");
+        assert!(done.starts_with("HTTP/1.1 200"), "{done}");
+        // A form, whose signature is in its body.
+        let day = &s3_proto::time::amz_date(now_s())[..8];
+        let (credential, date) = (format!("{ACCESS}/{day}/{REGION}/s3/aws4_request"), s3_proto::time::amz_date(now_s()));
+        let conditions = serde_json::json!([{"bucket": "small"}, {"key": "form"}, {"x-amz-algorithm": "AWS4-HMAC-SHA256"}, {"x-amz-credential": credential}, {"x-amz-date": date}]);
+        let policy = s3_proto::checksum::b64(serde_json::json!({"expiration": s3_proto::time::iso8601_ms((now_s() + 600) * 1000), "conditions": conditions}).to_string().as_bytes());
+        let signature = s3_proto::sigv4::sign(&s3_proto::sigv4::signing_key(SECRET, day, REGION, "s3"), &policy);
+        let mut form = String::new();
+        for (k, v) in [("key", "form"), ("x-amz-algorithm", "AWS4-HMAC-SHA256"), ("x-amz-credential", &credential), ("x-amz-date", &date), ("policy", &policy), ("x-amz-signature", &signature)] {
+            form.push_str(&format!("--b\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"));
+        }
+        form.push_str("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\nfrom a form\r\n--b--\r\n");
+        let r = reqwest::Client::new().post(format!("{}/small", t.endpoint)).header("content-type", "multipart/form-data; boundary=b").body(form).send().await.unwrap();
+        assert_eq!(r.status(), 204, "{}", r.text().await.unwrap());
+        assert_eq!(get(&c, "small", "form").await, b"from a form");
+        // Two slow uploads take all the room there is. Another write goes on, and so do they.
+        let mut slow = Vec::new();
+        for key in ["slow-1", "slow-2"] {
+            let path = format!("/small/{key}");
+            slow.push(begin(&t, &put_head(&t, &path, &four, ACCESS, SECRET), &four[..1000]).await);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        put(&strict(&f.nodes[i]), "small", "meanwhile", mib.clone()).await;
+        assert_eq!(get(&c, "small", "meanwhile").await, mib);
+        for (mut s, key) in slow.into_iter().zip(["slow-1", "slow-2"]) {
+            tokio::io::AsyncWriteExt::write_all(&mut s, &four[1000..]).await.unwrap();
+            let done = answer(&mut s, "\r\n\r\n", Duration::from_secs(20)).await.expect("an answer");
+            assert!(done.starts_with("HTTP/1.1 200"), "{key}: {done}");
+            assert_eq!(get(&c, "small", key).await, four);
+        }
+        for key in ["presigned", "told", "form", "meanwhile", "slow-1", "slow-2"] {
+            c.delete_object().bucket("small").key(key).send().await.unwrap();
+        }
+    }
+}
+
+/// The owner answers before a body has come, and the node in between is still sending it: every
+/// client gets that answer, never one about the connection.
+async fn a_refusal_reaches_whoever_still_sends_through_another_node(kind: Kind) {
+    let Some(f) = Fleet::start(kind, "refused", 2).await else { return };
+    f.wait_owner().await;
+    let away = f.non_owner(&[]);
+    strict(&f.nodes[away]).create_bucket().bucket("refused").send().await.unwrap();
+    let t = f.server(away);
+    let http = reqwest::Client::new();
+    let day = &s3_proto::time::amz_date(now_s())[..8];
+    let mut form = String::new();
+    for (k, v) in [("key", "form".to_string()), ("x-amz-algorithm", "AWS4-HMAC-SHA256".into()), ("x-amz-credential", format!("nobody/{day}/{REGION}/s3/aws4_request")), ("x-amz-date", s3_proto::time::amz_date(now_s())), ("policy", "e30=".into()), ("x-amz-signature", "0".repeat(64))] {
+        form.push_str(&format!("--b\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"));
+    }
+    form.push_str(&format!("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\n{}\r\n--b--\r\n", "x".repeat(200_000)));
+    let (t, http, form) = (&t, &http, bytes::Bytes::from(form));
+    let bodies = [data(200_000, 1), data(1 << 20, 2), data(4 << 20, 3)].map(|b| (sha256_hex(&b), bytes::Bytes::from(b)));
+    let sent = futures::StreamExt::buffer_unordered(
+        futures::stream::iter((0..600).map(|n| {
+            let (form, (hash, body)) = (form.clone(), &bodies[[0, 0, 0, 1, 0, 0, 0, 2][n % 8]]);
+            async move {
+                let r = if n % 5 == 4 {
+                    http.post(format!("{}/refused", t.endpoint)).header("content-type", "multipart/form-data; boundary=b").body(form).send().await.unwrap()
+                } else {
+                    Raw { payload_hash: Some(hash.clone()), ..Raw::new("PUT", "/refused/a") }.request(t, "nobody", SECRET).body(body.clone()).send().await.unwrap()
+                };
+                (n, status_code(r).await)
+            }
+        })),
+        16,
+    );
+    let wrong: Vec<_> = futures::StreamExt::collect::<Vec<_>>(sent).await.into_iter().filter(|(_, got)| *got != (403, "InvalidAccessKeyId".to_string())).collect();
+    assert!(wrong.is_empty(), "{} of 600 got another answer: {:?}", wrong.len(), &wrong[..wrong.len().min(5)]);
+}
+
+/// An owner from before the question refuses it at its gate: no upload of a node that asks fails for
+/// that, nor as the metadata goes on to a node that knows it.
+async fn small_uploads_go_through_an_owner_from_before_the_question_and_its_handoff(kind: Kind) {
+    let Some(f) = Fleet::start(kind, "before", 3).await else { return };
+    let owner = f.wait_owner().await;
+    let via = f.non_owner(&[]);
+    let before = f.nodes[owner].before.clone();
+    before.on.store(true, Ordering::SeqCst);
+    let c = strict(&f.nodes[via]);
+    c.create_bucket().bucket("before").send().await.unwrap();
+    // The refusal is the request's own.
+    let r = Raw { body: data(1000, 1), ..Raw::new("PUT", "/before/a") }.send_as(&f.server(via), "nobody", SECRET).await;
+    assert_eq!(status_code(r).await, (403, "InvalidAccessKeyId".into()));
+    let stop = AtomicBool::new(false);
+    let puts = async {
+        let mut n = 0;
+        while !stop.load(Ordering::SeqCst) {
+            put(&c, "before", &format!("k{n}"), data([1, 5000, 1 << 20][n % 3], n as u8)).await;
+            n += 1;
+        }
+        n
+    };
+    let (written, ()) = tokio::join!(puts, async {
+        eventually(20, "uploads through the old owner", || before.asked.load(Ordering::SeqCst) > 5).await;
+        assert_eq!(f.drain_owner().await.0, owner);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.store(true, Ordering::SeqCst);
+    });
+    for n in 0..written {
+        assert_eq!(get(&c, "before", &format!("k{n}")).await, data([1, 5000, 1 << 20][n % 3], n as u8), "k{n}");
+    }
+}
+
+/// A body of a length it tells that never comes.
+struct Never(u64);
+
+impl http_body::Body for Never {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<http_body::Frame<bytes::Bytes>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.0)
+    }
+}
+
+/// Signing in to the control plane, which nobody vouched for yet: kept in a room of its own while the
+/// metadata moves, and once that's full of ones that never come it goes on all the same.
+async fn a_sign_in_waits_while_the_metadata_moves_whoever_else_waits(kind: Kind) {
+    let Some(f) = Fleet::start(kind, "door", 3).await else { return };
+    f.wait_owner().await;
+    let router = f.nodes[f.non_owner(&[])].storage.router(s3_server::cluster::Surface::Control);
+    let send = |body: axum::body::Body| {
+        let req = axum::http::Request::post("/v1/storage/console/signin").header("host", "roll").body(body).unwrap();
+        tower::ServiceExt::oneshot(router.clone(), req)
+    };
+    let sign_in = async |n: usize| {
+        let sent = format!("{{\"n\":{n}}}");
+        let r = tokio::time::timeout(Duration::from_secs(30), send(sent.clone().into())).await.expect("an answer").unwrap();
+        let status = r.status();
+        let text = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        assert_eq!((status.as_u16(), &text[..]), (200, sent.as_bytes()), "sign-in {n}: {}", String::from_utf8_lossy(&text));
+    };
+    let stop = AtomicBool::new(false);
+    tokio::join!(
+        async {
+            let mut n = 0;
+            while !stop.load(Ordering::SeqCst) {
+                sign_in(n).await;
+                n += 1;
+                // Once the metadata is on this node, a sign-in ends without waiting for anything.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            f.drain_owner().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stop.store(true, Ordering::SeqCst);
+        }
+    );
+    // More than the room takes.
+    let waiting: Vec<_> = (0..300).map(|_| tokio::spawn(send(axum::body::Body::new(Never(64 << 10))))).collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sign_in(0).await;
+    assert!(waiting.iter().all(|w| !w.is_finished()));
+    // Nor do they take what known callers have.
+    let c = strict(&f.nodes[f.non_owner(&[])]);
+    c.create_bucket().bucket("door").send().await.unwrap();
+    put(&c, "door", "a", data(1 << 20, 3)).await;
+    waiting.iter().for_each(|w| w.abort());
+}
+
 /// A bucket that keeps every version, so a write made twice shows.
 async fn versioned(c: &aws_sdk_s3::Client, bucket: &str) {
     c.create_bucket().bucket(bucket).send().await.unwrap();
@@ -244,11 +501,19 @@ async fn a_write_still_running_when_the_store_closes_is_written_once_by_the_next
     assert_eq!(arrived.await.unwrap(), b"one");
     f.wait_owner_not(Some(old)).await;
     put(&c, "running", "taken", b"first".to_vec()).await;
+    // Told to stop, it stays for them: the node they came through can't tell whether they were written.
+    let stop = {
+        let node = f.nodes[old].storage.clone();
+        tokio::spawn(async move { node.finish(Duration::from_secs(60)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!stop.is_finished(), "gone while writes run");
     held.blobs_go.send_replace(true);
     there.await.unwrap().unwrap();
     fresh.await.unwrap().unwrap();
     let e = taken.await.unwrap().expect_err("somebody wrote it first");
     assert_eq!(e.raw_response().unwrap().status().as_u16(), 412, "{e:?}");
+    tokio::time::timeout(Duration::from_secs(5), stop).await.expect("the old owner to go").unwrap();
     drain.await.unwrap();
     assert_eq!(f.nodes[old].cluster.stats().handoff_failures, 0);
     assert_eq!(get(&c, "running", "there").await, b"two");
@@ -312,6 +577,44 @@ async fn a_request_waiting_for_a_store_to_open_doesnt_keep_the_lease_there(kind:
     assert_eq!(f.nodes[next].cluster.stats().handoff_failures, 0);
     assert_eq!(read.await.unwrap(), b"one");
     assert_eq!(f.wait_owner().await, last);
+}
+
+/// A node that handed the metadata over stays for the requests its clients still wait for, until the
+/// next owner's store is open, and no longer than it's given. That one opens meanwhile.
+async fn a_stopping_node_waits_for_the_requests_the_next_owner_has_to_answer(kind: Kind) {
+    let Some((held, f)) = Held::fleet_opening(kind, "stopping", Duration::from_secs(20), Duration::from_secs(60)).await else { return };
+    let old = f.wait_owner().await;
+    let c = strict(&f.nodes[old]);
+    c.create_bucket().bucket("stopping").send().await.unwrap();
+    held.takeover.store(true, Ordering::SeqCst);
+    f.nodes[old].cluster.drain(Duration::from_secs(30)).await;
+    eventually(20, "the next store to open", || held.takeover_waiting.load(Ordering::SeqCst)).await;
+    let node = f.nodes[old].storage.clone();
+    tokio::time::timeout(Duration::from_secs(5), node.finish(Duration::from_secs(60))).await.expect("nothing to wait for");
+    // One whose client goes away is nobody's to wait for.
+    let left = {
+        let (c, node) = (c.clone(), node.clone());
+        let read = tokio::spawn(async move { get(&c, "stopping", "late").await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stop = tokio::spawn(async move { node.finish(Duration::from_secs(60)).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!stop.is_finished(), "gone while a client waits");
+        read.abort();
+        stop
+    };
+    tokio::time::timeout(Duration::from_secs(5), left).await.expect("the node to go: its client did").unwrap();
+    let write = tokio::spawn(async move { put(&c, "stopping", "late", b"late".to_vec()).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = Instant::now();
+    node.finish(Duration::from_millis(500)).await;
+    assert!(t.elapsed() >= Duration::from_millis(500) && !write.is_finished(), "it waits as long as it's given");
+    let stop = tokio::spawn(async move { node.finish(Duration::from_secs(60)).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!stop.is_finished(), "gone while a request waits");
+    held.takeover_go.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), stop).await.expect("the node to go").unwrap();
+    tokio::time::timeout(Duration::from_secs(1), write).await.expect("answered before the node goes").unwrap();
+    assert_eq!(get(&strict(&f.nodes[f.wait_owner().await]), "stopping", "late").await, b"late");
 }
 
 /// Entries in the metadata log that end a tenure with a handoff.

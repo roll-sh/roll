@@ -325,6 +325,8 @@ fn fake_providers() -> Option<Vec<Arc<dyn Provider>>> {
         FakeProvider::with("fake", steers, Script::Demo),
         FakeProvider::with("echo", steers, Script::Echo),
         FakeProvider::with("orchestrate", caps, Script::Orchestrate),
+        // A bot works in a checkout only on an agent roll knows by name (`leaves_checkout_config`).
+        FakeProvider::with("claude", steers, Script::Echo),
     ])
 }
 
@@ -363,7 +365,7 @@ async fn up(api: &str) -> anyhow::Result<()> {
     let home = config.home.clone();
     let providers = match fake_providers() {
         Some(fake) => {
-            eprintln!("roll agent: ROLL_AGENT_FAKE is set: offering only the test providers (fake, echo, orchestrate)");
+            eprintln!("roll agent: ROLL_AGENT_FAKE is set: offering only the test providers (fake, echo, orchestrate, claude)");
             fake
         }
         None => providers(&config),

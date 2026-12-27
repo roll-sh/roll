@@ -1,0 +1,1028 @@
+>>> 1b2a3626 s1 CREATE TABLE list (n INT)
+  ok 0
+>>> 2713fa65 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (UNIX_TIMESTAMP(d)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 41b52df4 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 7c956920 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (UNIX_TIMESTAMP(dt)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 42b52f87 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> b7d616d2 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (UNIX_TIMESTAMP(d3)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 43b5311a s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 40fc4da6 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (UNIX_TIM
+  ok 0
+>>> 44b532ad s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 27cae516 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (UNIX_TIMESTAMP(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 3db527a8 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 2e090f88 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (UNIX_TIMESTAMP(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 3eb5293b s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 89b001f6 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (UNIX_TIMESTAMP(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 3fb52ace s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 1883bad7 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (UNIX_TIMESTAMP(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 40b52c61 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 34230d89 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (YEAR(d)) PARTITIONS 3
+  ok 0
+>>> 39b5215c s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 007526f0 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (YEAR(dt)) PARTITIONS 3
+  ok 0
+>>> 3ab522ef s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 1db7c416 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (YEAR(d3)) PARTITIONS 3
+  ok 0
+>>> ba3a1d15 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 05c9cb12 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (YEAR(ts)
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> b93a1b82 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> d636effa s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (YEAR(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> b83a19ef s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 482ea214 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (YEAR(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> b73a185c s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 3b1429ea s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (YEAR(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> b63a16c9 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 4480e807 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (YEAR(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> b53a1536 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 8aaa7d7d s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (TO_DAYS(d)) PARTITIONS 3
+  ok 0
+>>> b43a13a3 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 3751461e s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (TO_DAYS(dt)) PARTITIONS 3
+  ok 0
+>>> b33a1210 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 38126816 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (TO_DAYS(d3)) PARTITIONS 3
+  ok 0
+>>> c23a29ad s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 8ada3f42 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (TO_DAYS(
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c13a281a s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 29aaa856 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (TO_DAYS(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c03c651e s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> df102cf0 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (TO_DAYS(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c13c66b1 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> a05b80ea s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (TO_DAYS(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> be3c61f8 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 9ffedbb5 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (TO_DAYS(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> bf3c638b s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> aa7a171f s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (TO_SECONDS(d)) PARTITIONS 3
+  ok 0
+>>> c43c6b6a s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 8c20fa7e s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (TO_SECONDS(dt)) PARTITIONS 3
+  ok 0
+>>> c53c6cfd s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> db7ae9d4 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (TO_SECONDS(d3)) PARTITIONS 3
+  ok 0
+>>> c23c6844 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 810b2e30 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (TO_SECON
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c33c69d7 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> b876956c s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (TO_SECONDS(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> b83c5886 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 7ec6ac3a s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (TO_SECONDS(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> b93c5a19 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 14b70970 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (TO_SECONDS(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c63ead27 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 5943b195 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (TO_SECONDS(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c53eab94 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 897ecf28 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (MONTH(d)) PARTITIONS 3
+  ok 0
+>>> c83eb04d s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 6859c401 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (MONTH(dt)) PARTITIONS 3
+  ok 0
+>>> c73eaeba s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> fd31b38d s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (MONTH(d3)) PARTITIONS 3
+  ok 0
+>>> c23ea6db s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 2c97fad9 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (MONTH(ts
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c13ea548 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> b4cf2ac5 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (MONTH(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c43eaa01 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> a68ffa25 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (MONTH(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c33ea86e s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 259b157b s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (MONTH(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> be3ea08f s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> fad45278 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (MONTH(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> bd3e9efc s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 50530763 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (DAYOFMONTH(d)) PARTITIONS 3
+  ok 0
+>>> bc2d5448 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 21cd606e s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (DAYOFMONTH(dt)) PARTITIONS 3
+  ok 0
+>>> bd2d55db s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 097b56cc s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (DAYOFMONTH(d3)) PARTITIONS 3
+  ok 0
+>>> be2d576e s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 44ef72c8 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (DAYOFMON
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> bf2d5901 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 59a460a8 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (DAYOFMONTH(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c02d5a94 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> f489fe16 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (DAYOFMONTH(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c12d5c27 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 80ff57c8 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (DAYOFMONTH(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c22d5dba s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 5cc80f65 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (DAYOFMONTH(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c32d5f4d s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 34907deb s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (DAYOFWEEK(d)) PARTITIONS 3
+  ok 0
+>>> b42d47b0 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 965246d0 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (DAYOFWEEK(dt)) PARTITIONS 3
+  ok 0
+>>> b52d4943 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 31627b70 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (DAYOFWEEK(d3)) PARTITIONS 3
+  ok 0
+>>> c22f9c51 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 0e13595c s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (DAYOFWEE
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c12f9abe s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 83535fa0 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (DAYOFWEEK(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c02f992b s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> b07ce3ee s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (DAYOFWEEK(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> bf2f9798 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 41830d1c s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (DAYOFWEEK(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c62fa29d s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 3d080397 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (DAYOFWEEK(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> c52fa10a s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> d7318db4 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (DAYOFYEAR(d)) PARTITIONS 3
+  ok 0
+>>> c42f9f77 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 3cfb11b5 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (DAYOFYEAR(dt)) PARTITIONS 3
+  ok 0
+>>> c32f9de4 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 2cba19dd s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (DAYOFYEAR(d3)) PARTITIONS 3
+  ok 0
+>>> ba2f8fb9 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 783275d9 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (DAYOFYEA
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> b92f8e26 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> c7815749 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (DAYOFYEAR(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4832adda s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> e91b1969 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (DAYOFYEAR(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4932af6d s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 99990ecb s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (DAYOFYEAR(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4632aab4 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 66a0cce4 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (DAYOFYEAR(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4732ac47 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 64752206 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (QUARTER(d)) PARTITIONS 3
+  ok 0
+>>> 4432a78e s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> cf6a303f s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (QUARTER(dt)) PARTITIONS 3
+  ok 0
+>>> 4532a921 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 45fdfcfb s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (QUARTER(d3)) PARTITIONS 3
+  ok 0
+>>> 4232a468 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> beb437df s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (QUARTER(
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4332a5fb s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 2b2a5ccf s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (QUARTER(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4032a142 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 93ea8ab3 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (QUARTER(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4132a2d5 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 16c376a1 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (QUARTER(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 2e34c383 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> c60f34de s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (QUARTER(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 2d34c1f0 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> c1a47360 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (WEEKDAY(d)) PARTITIONS 3
+  ok 0
+>>> 3034c6a9 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 0000ba21 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (WEEKDAY(dt)) PARTITIONS 3
+  ok 0
+>>> 2f34c516 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> e53423f5 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (WEEKDAY(d3)) PARTITIONS 3
+  ok 0
+>>> 3234c9cf s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 1c9d7881 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (WEEKDAY(
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 3134c83c s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 3a6983fd s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (WEEKDAY(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 3434ccf5 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 9858814d s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (WEEKDAY(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 3334cb62 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> b91ad543 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (WEEKDAY(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 3634d01b s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 931a59b8 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (WEEKDAY(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 3534ce88 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 7a0f32e2 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (WEEK(d)) PARTITIONS 3
+  error 1564 HY000 This partition function is not allowed
+>>> 44239d04 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 6c5f0859 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (WEEK(dt)) PARTITIONS 3
+  error 1564 HY000 This partition function is not allowed
+>>> 45239e97 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 7685d71b s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (WEEK(d3)) PARTITIONS 3
+  error 1564 HY000 This partition function is not allowed
+>>> 4623a02a s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 30909da7 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (WEEK(ts)
+  error 1564 HY000 This partition function is not allowed
+>>> 4723a1bd s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 48dab58b s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (WEEK(ti)) PARTITIONS 3
+  error 1564 HY000 This partition function is not allowed
+>>> 402396b8 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> bea831d7 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (WEEK(y)) PARTITIONS 3
+  error 1564 HY000 This partition function is not allowed
+>>> 4123984b s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 59af2641 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (WEEK(i)) PARTITIONS 3
+  error 1564 HY000 This partition function is not allowed
+>>> 422399de s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> c8223c00 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (WEEK(c)) PARTITIONS 3
+  error 1564 HY000 This partition function is not allowed
+>>> 43239b71 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 84fbf081 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (YEARWEEK(d)) PARTITIONS 3
+  ok 0
+>>> 3c23906c s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 2f1d50cc s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (YEARWEEK(dt)) PARTITIONS 3
+  ok 0
+>>> 3d2391ff s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 7334393e s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (YEARWEEK(d3)) PARTITIONS 3
+  ok 0
+>>> 4a25e50d s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> b92b7af2 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (YEARWEEK
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4925e37a s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 4706578a s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (YEARWEEK(ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4825e1e7 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 3de6029c s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (YEARWEEK(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4725e054 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> cd54ba92 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (YEARWEEK(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4625dec1 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 63d3d04b s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (YEARWEEK(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4525dd2e s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> a6cc1d80 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (EXTRACT(YEAR FROM d)) PARTITIONS 3
+  ok 0
+>>> 4425db9b s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 0b9f5279 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (EXTRACT(YEAR FROM dt)) PARTITIONS 3
+  ok 0
+>>> 4325da08 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> f1a23c6d s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (EXTRACT(YEAR FROM d3)) PARTITIONS 3
+  ok 0
+>>> 4225d875 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> a4b6a281 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (EXTRACT(
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4125d6e2 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 76dcd175 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (EXTRACT(YEAR FROM ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4e7be13f s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> b789834d s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (EXTRACT(YEAR FROM y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4d7bdfac s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 014e83db s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (EXTRACT(YEAR FROM i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 507be465 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 7c3cda40 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (EXTRACT(YEAR FROM c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4f7be2d2 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 5bd93e87 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (EXTRACT(HOUR FROM d)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4a7bdaf3 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 4a00c27c s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (EXTRACT(HOUR FROM dt)) PARTITIONS 3
+  ok 0
+>>> 497bd960 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 33aecec0 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (EXTRACT(HOUR FROM d3)) PARTITIONS 3
+  ok 0
+>>> 4c7bde19 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> f8d3257c s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (EXTRACT(
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4b7bdc86 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> a4c0a944 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (EXTRACT(HOUR FROM ti)) PARTITIONS 3
+  ok 0
+>>> 567bedd7 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 3ba22b12 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (EXTRACT(HOUR FROM y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 557bec44 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 63175aac s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (EXTRACT(HOUR FROM i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 48799936 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 6e5e3e3b s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (EXTRACT(HOUR FROM c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 49799ac9 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 06583305 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (EXTRACT(WEEK FROM d)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 46799610 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 89c521de s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (EXTRACT(WEEK FROM dt)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 477997a3 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> cbc0fd56 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (EXTRACT(WEEK FROM d3)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4c799f82 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 2bf427ba s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (EXTRACT(
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4d79a115 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> a1dac0f6 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (EXTRACT(WEEK FROM ti)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4a799c5c s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 7cd324a8 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (EXTRACT(WEEK FROM y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4b799def s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> f5adeeaa s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (EXTRACT(WEEK FROM i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 5079a5ce s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> c4fafc85 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (EXTRACT(WEEK FROM c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 5179a761 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 01910ba5 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (DATEDIFF(d, '2024-01-01')) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> e276ba0d s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> e2f58e24 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (DATEDIFF(dt, '2024-01-01')) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> e176b87a s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> a001d38e s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (DATEDIFF(d3, '2024-01-01')) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> e076b6e7 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 99c73b72 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (DATEDIFF
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> df76b554 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 1e77bc22 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (DATEDIFF(ti, '2024-01-01')) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> de76b3c1 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 0e985a20 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (DATEDIFF(y, '2024-01-01')) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> dd76b22e s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 0b674dda s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (DATEDIFF(i, '2024-01-01')) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> dc76b09b s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 9305a72b s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (DATEDIFF(c, '2024-01-01')) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> db76af08 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> e4e50d84 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (HOUR(d)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> da76ad75 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 45c07417 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (HOUR(dt)) PARTITIONS 3
+  ok 0
+>>> d976abe2 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> f9937fed s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (HOUR(d3)) PARTITIONS 3
+  ok 0
+>>> dc747204 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> d6eb1e51 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (HOUR(ts)
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> dd747397 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> b6b1b2d1 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (HOUR(ti)) PARTITIONS 3
+  ok 0
+>>> de74752a s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 0ee7c7d9 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (HOUR(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> df7476bd s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 81e6035b s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (HOUR(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> d8746bb8 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 143df936 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (HOUR(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> d9746d4b s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> f7968e1a s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (MINUTE(d)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> da746ede s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 7d1a2725 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (MINUTE(dt)) PARTITIONS 3
+  ok 0
+>>> db747071 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> df13370f s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (MINUTE(d3)) PARTITIONS 3
+  ok 0
+>>> d474656c s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 7586977b s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (MINUTE(t
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> d57466ff s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 40a26c83 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (MINUTE(ti)) PARTITIONS 3
+  ok 0
+>>> d67229fb s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 83241fff s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (MINUTE(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> d5722868 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> edc19065 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (MINUTE(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> d8722d21 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 4e4dea44 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (MINUTE(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> d7722b8e s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 0a5be412 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (SECOND(d)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> da723047 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 59ed71d1 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (SECOND(dt)) PARTITIONS 3
+  ok 0
+>>> d9722eb4 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 82e55bb3 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (SECOND(d3)) PARTITIONS 3
+  ok 0
+>>> dc72336d s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 1dff8177 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (SECOND(t
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> db7231da s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> b6e955a3 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (SECOND(ti)) PARTITIONS 3
+  ok 0
+>>> ce721d63 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 42e7e4e7 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (SECOND(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> cd721bd0 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> d66adb59 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (SECOND(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 506f1872 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> c6605db8 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (SECOND(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 516f1a05 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 9367cdd1 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (TIME_TO_SEC(d)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4e6f154c s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 96ddf7fa s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (TIME_TO_SEC(dt)) PARTITIONS 3
+  ok 0
+>>> 4f6f16df s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 4d7ee9a2 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (TIME_TO_SEC(d3)) PARTITIONS 3
+  ok 0
+>>> 4c6f1226 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 0c62391e s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (TIME_TO_
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4d6f13b9 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 3df27f12 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (TIME_TO_SEC(ti)) PARTITIONS 3
+  ok 0
+>>> 4a6f0f00 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> b9a39f2c s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (TIME_TO_SEC(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4b6f1093 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> e5558546 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (TIME_TO_SEC(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 586f250a s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> b9410609 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (TIME_TO_SEC(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 596f269d s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 45365196 s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (MICROSECOND(d)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4a6cd069 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 7ad5fa03 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (MICROSECOND(dt)) PARTITIONS 3
+  ok 0
+>>> 496cced6 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> e203741f s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (MICROSECOND(d3)) PARTITIONS 3
+  ok 0
+>>> 486ccd43 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 6b436f7b s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (MICROSEC
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 476ccbb0 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 4eb028a7 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (MICROSECOND(ti)) PARTITIONS 3
+  ok 0
+>>> 4e6cd6b5 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 06e1cdc3 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (MICROSECOND(y)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4d6cd522 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 2dddbdf5 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (MICROSECOND(i)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4c6cd38f s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> bd520d0a s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (MICROSECOND(c)) PARTITIONS 3
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4b6cd1fc s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> cc88af5a s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (ABS(d)) PARTITIONS 3
+  error 1491 HY000 The PARTITION function returns the wrong type
+>>> 526cdd01 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> c014ceab s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (ABS(dt)) PARTITIONS 3
+  error 1491 HY000 The PARTITION function returns the wrong type
+>>> 516cdb6e s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 8384a287 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (ABS(d3)) PARTITIONS 3
+  error 1491 HY000 The PARTITION function returns the wrong type
+>>> 446a8860 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 00eda723 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (ABS(ts))
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 456a89f3 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 079c4893 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (ABS(ti)) PARTITIONS 3
+  error 1491 HY000 The PARTITION function returns the wrong type
+>>> 466a8b86 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 1e60f07f s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (ABS(y)) PARTITIONS 3
+  ok 0
+>>> 476a8d19 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 92d95e1d s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (ABS(i)) PARTITIONS 3
+  ok 0
+>>> 486a8eac s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 7d0c4e52 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (ABS(c)) PARTITIONS 3
+  error 1491 HY000 The PARTITION function returns the wrong type
+>>> 496a903f s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> c2aaa5de s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (MOD(d, 4)) PARTITIONS 3
+  ok 0
+>>> 4a6a91d2 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 446e9d55 s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (MOD(dt, 4)) PARTITIONS 3
+  ok 0
+>>> 4b6a9365 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 2fe14b95 s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (MOD(d3, 4)) PARTITIONS 3
+  error 1491 HY000 The PARTITION function returns the wrong type
+>>> 4c6a94f8 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 0fa91641 s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (MOD(ts, 
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 4d6a968b s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> d9f57735 s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (MOD(ti, 4)) PARTITIONS 3
+  ok 0
+>>> 5e8f8227 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 8b3898f1 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (MOD(y, 4)) PARTITIONS 3
+  ok 0
+>>> 5d8f8094 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 2a401ea7 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (MOD(i, 4)) PARTITIONS 3
+  ok 0
+>>> 608f854d s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 9af41036 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (MOD(c, 4)) PARTITIONS 3
+  error 1491 HY000 The PARTITION function returns the wrong type
+>>> 5f8f83ba s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 8b1a733d s1 CREATE TABLE p (id INT, d DATE) PARTITION BY HASH (d) PARTITIONS 3
+  error 1659 HY000 Field 'd' is of a not allowed type for this type of partitioning
+>>> 5a8f7bdb s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 86b0e08a s1 CREATE TABLE p (id INT, dt DATETIME) PARTITION BY HASH (dt) PARTITIONS 3
+  error 1659 HY000 Field 'dt' is of a not allowed type for this type of partitioning
+>>> 598f7a48 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 0449d41a s1 CREATE TABLE p (id INT, d3 DATETIME(3)) PARTITION BY HASH (d3) PARTITIONS 3
+  error 1659 HY000 Field 'd3' is of a not allowed type for this type of partitioning
+>>> 5c8f7f01 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 008e6f2e s1 CREATE TABLE p (id INT, ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP) PARTITION BY HASH (ts) PART
+  error 1659 HY000 Field 'ts' is of a not allowed type for this type of partitioning
+>>> 5b8f7d6e s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 0ec9f21e s1 CREATE TABLE p (id INT, ti TIME) PARTITION BY HASH (ti) PARTITIONS 3
+  error 1659 HY000 Field 'ti' is of a not allowed type for this type of partitioning
+>>> 568f758f s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> ea207db2 s1 CREATE TABLE p (id INT, y YEAR) PARTITION BY HASH (y) PARTITIONS 3
+  ok 0
+>>> 558f73fc s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 5b660a04 s1 CREATE TABLE p (id INT, i INT) PARTITION BY HASH (i) PARTITIONS 3
+  ok 0
+>>> 588d3a1e s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 71cfae11 s1 CREATE TABLE p (id INT, c VARCHAR(20)) PARTITION BY HASH (c) PARTITIONS 3
+  error 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+>>> 598d3bb1 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> e744b730 s1 CREATE TABLE p (d DATE) PARTITION BY RANGE (YEAR(d)) (PARTITION a VALUES LESS THAN (2024), PARTITION
+  ok 0
+>>> 7e8d42a7 s1 SHOW CREATE TABLE p
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  p | CREATE TABLE `p` (\n  `d` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (year(`d`))\n(PARTITION a VALUES LESS THAN (2024) ENGINE = InnoDB,\n PARTITION b VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */
+  rows 1
+>>> 568d36f8 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> c1070534 s1 CREATE TABLE p (d TIMESTAMP NOT NULL) PARTITION BY RANGE (UNIX_TIMESTAMP(d)) (PARTITION a VALUES LES
+  ok 0
+>>> 7d8d4114 s1 SHOW CREATE TABLE p
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  p | CREATE TABLE `p` (\n  `d` timestamp NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (unix_timestamp(`d`))\n(PARTITION a VALUES LESS THAN (1704067200) ENGINE = InnoDB,\n PARTITION b VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */
+  rows 1
+>>> 578d388b s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> ea3a562d s1 CREATE TABLE p (d TIMESTAMP NOT NULL) PARTITION BY RANGE (YEAR(d)) (PARTITION a VALUES LESS THAN (20
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 808d45cd s1 SHOW CREATE TABLE p
+  error 1146 42S02 Table 'test.p' doesn't exist
+>>> 5c8d406a s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> fdeb1360 s1 CREATE TABLE p (d TIMESTAMP NOT NULL) PARTITION BY RANGE COLUMNS (d) (PARTITION a VALUES LESS THAN (
+  error 1659 HY000 Field 'd' is of a not allowed type for this type of partitioning
+>>> 7f8d443a s1 SHOW CREATE TABLE p
+  error 1146 42S02 Table 'test.p' doesn't exist
+>>> 5d8d41fd s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 8595c7eb s1 CREATE TABLE p (d DATETIME) PARTITION BY RANGE COLUMNS (d) (PARTITION a VALUES LESS THAN ('2024-01-0
+  ok 0
+>>> 7a8d3c5b s1 SHOW CREATE TABLE p
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  p | CREATE TABLE `p` (\n  `d` datetime DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50500 PARTITION BY RANGE  COLUMNS(d)\n(PARTITION a VALUES LESS THAN ('2024-01-01') ENGINE = InnoDB) */
+  rows 1
+>>> 5a8d3d44 s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 03f30f5d s1 CREATE TABLE p (d DATE) PARTITION BY HASH (DATEDIFF(d, CURDATE())) PARTITIONS 2
+  error 1064 42000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed near 'DATEDIFF(d, CURDATE())) PARTITIONS 2' at line 1
+>>> 798d3ac8 s1 SHOW CREATE TABLE p
+  error 1146 42S02 Table 'test.p' doesn't exist
+>>> 5b8d3ed7 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 042d717b s1 CREATE TABLE p (d DATE) PARTITION BY HASH (DATEDIFF(d, NOW())) PARTITIONS 2
+  error 1064 42000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed near 'DATEDIFF(d, NOW())) PARTITIONS 2' at line 1
+>>> 7c8d3f81 s1 SHOW CREATE TABLE p
+  error 1146 42S02 Table 'test.p' doesn't exist
+>>> 508d2d86 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> e4cb01dd s1 CREATE TABLE p (i INT) PARTITION BY HASH (i + CONNECTION_ID()) PARTITIONS 2
+  error 1064 42000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed near 'i + CONNECTION_ID()) PARTITIONS 2' at line 1
+>>> 7b8d3dee s1 SHOW CREATE TABLE p
+  error 1146 42S02 Table 'test.p' doesn't exist
+>>> 518d2f19 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> f9a1dde6 s1 CREATE TABLE p (i INT) PARTITION BY HASH (i + RAND()) PARTITIONS 2
+  error 1064 42000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed near 'i + RAND()) PARTITIONS 2' at line 1
+>>> 768d360f s1 SHOW CREATE TABLE p
+  error 1146 42S02 Table 'test.p' doesn't exist
+>>> cd13476a s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 9d72358d s1 CREATE TABLE p (d TIMESTAMP NOT NULL) PARTITION BY KEY (d) PARTITIONS 2
+  ok 0
+>>> 758d347c s1 SHOW CREATE TABLE p
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  p | CREATE TABLE `p` (\n  `d` timestamp NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY KEY (d)\nPARTITIONS 2 */
+  rows 1
+>>> ce1348fd s1 DROP TABLE IF EXISTS p
+  ok 0
+>>> 5bcd250c s1 CREATE TABLE p (d DATE, dt DATETIME) PARTITION BY HASH (YEAR(d)) SUBPARTITION BY HASH (TO_DAYS(dt))
+  error 1500 HY000 It is only possible to mix RANGE/LIST partitioning with HASH/KEY partitioning for subpartitioning
+>>> c95d8bac s1 SHOW CREATE TABLE p
+  error 1146 42S02 Table 'test.p' doesn't exist
+>>> cb134444 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 3e332f97 s1 CREATE TABLE p (d DATE, ts TIMESTAMP NOT NULL) PARTITION BY RANGE (YEAR(d)) SUBPARTITION BY HASH (YE
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> ca5d8d3f s1 SHOW CREATE TABLE p
+  error 1146 42S02 Table 'test.p' doesn't exist
+>>> cc1345d7 s1 DROP TABLE IF EXISTS p
+  ok 0
+  note 1051 Unknown table 'test.p'
+>>> 00dba0f7 s1 CREATE TABLE p (d DATE, ts TIMESTAMP NOT NULL DEFAULT '2024-01-01 00:00:00')
+  ok 0
+>>> c1af74b9 s1 INSERT INTO p (d) VALUES ('2023-05-01'), ('2024-05-01')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 18db85ac s1 ALTER TABLE p PARTITION BY HASH (YEAR(ts)) PARTITIONS 2
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 985bcd14 s1 ALTER TABLE p PARTITION BY HASH (UNIX_TIMESTAMP(ts)) PARTITIONS 2
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 786cbbbb s1 ALTER TABLE p PARTITION BY HASH (YEAR(d)) PARTITIONS 2
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f94aa874 s1 ALTER TABLE p MODIFY d TIMESTAMP NOT NULL
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> 102aec2b s1 ALTER TABLE p MODIFY d DATETIME
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8283b19e s1 ALTER TABLE p MODIFY d VARCHAR(20)
+  error 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+>>> cb5d8ed2 s1 SHOW CREATE TABLE p
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  p | CREATE TABLE `p` (\n  `d` datetime DEFAULT NULL,\n  `ts` timestamp NOT NULL DEFAULT '2024-01-01 00:00:00'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY HASH (year(`d`))\nPARTITIONS 2 */
+  rows 1
+>>> 13d437e7 s1 SELECT * FROM p ORDER BY d
+# d datetime(19) charset 63 binary from test.p
+# ts timestamp(19) charset 63 not_null binary from test.p
+  = d | ts
+  2023-05-01 00:00:00 | 2024-01-01 00:00:00
+  2024-05-01 00:00:00 | 2024-01-01 00:00:00
+  rows 2
+>>> f60b737d s1 DROP TABLE p, list
+  ok 0

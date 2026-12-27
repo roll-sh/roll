@@ -1022,10 +1022,7 @@ pub fn register(r: &mut Registry) {
             pa.clone(),
             pnt.clone(),
             Bool,
-            |a, _| {
-                let p = path(&a[0]);
-                Ok(b(p.closed && g::point_inside(&pt(&a[1]), &p.p)? != 0))
-            },
+            |a, _| Ok(b(g::on_ppath(&pt(&a[1]), path(&a[0]))?)),
             "path_contain_pt",
         ),
         // polygon

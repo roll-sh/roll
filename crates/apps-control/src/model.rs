@@ -1651,16 +1651,26 @@ pub struct Rollout {
     /// back (`crate::browser`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub checks: bool,
+    /// With no `steps`: a push nothing tested (its repo declares no checks and its commit has no
+    /// statuses) goes to [`Rollout::UNTESTED`] percent of production's requests first, for
+    /// [`Rollout::UNTESTED_S`] seconds, and is undone if it errors. `false`: every push switches
+    /// at once.
+    #[serde(skip_serializing_if = "is_true")]
+    pub untested: bool,
 }
 
 impl Default for Rollout {
     fn default() -> Self {
-        Rollout { steps: Vec::new(), step_s: 120, error_pct: 5, manual: false, slo_burn: None, p95_pct: None, overlap: true, checks: false }
+        Rollout { steps: Vec::new(), step_s: 120, error_pct: 5, manual: false, slo_burn: None, p95_pct: None, overlap: true, checks: false, untested: true }
     }
 }
 
 impl Rollout {
     pub const SLO_BURN: f64 = 14.4;
+    /// The share of requests an untested push is tried on ([`Rollout::untested`]).
+    pub const UNTESTED: u8 = 10;
+    /// And for how long (less with a shorter `step_s`).
+    pub const UNTESTED_S: u32 = 30;
 }
 
 /// What a person says to a rollout that waits for them.

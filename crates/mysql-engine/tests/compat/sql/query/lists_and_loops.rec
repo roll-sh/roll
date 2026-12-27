@@ -1,0 +1,1033 @@
+>>> 82f16623 s1 CREATE TABLE n (id INT PRIMARY KEY, i INT, d DATE, t DATETIME, m DECIMAL(6,2), s VARCHAR(10), KEY (i
+  ok 0
+>>> 711deef8 s1 CREATE TABLE e LIKE n
+  ok 0
+>>> cb914c7f s1 INSERT INTO n VALUES (1, 1, '2024-01-01', '2024-01-01', 1.5, 'a'), (2, 2, '2024-02-29', '2024-02-29 
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> fe80ec06 s1 SELECT id FROM n WHERE i IN (1, 'x', 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 4c266376 s1 UPDATE n SET s = 'z' WHERE i IN (1, 'x', 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 2d60d412 s1 DELETE FROM n WHERE i IN (1, 'x', 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e9d18439 s1 UPDATE e SET s = 'z' WHERE i IN (1, 'x', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f9ed49d3 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE i IN (1, 'x', 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 81496b0e s1 SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 1c62132e s1 UPDATE n SET s = 'z' WHERE i IN (1, 2, 'x')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> e8969a3a s1 DELETE FROM n WHERE i IN (1, 2, 'x')
+  ok 2
+>>> d2eb6d35 s1 UPDATE e SET s = 'z' WHERE i IN (1, 2, 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7c3fda77 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE i IN (1, 2, 'x')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 7ac9eb70 s1 SELECT id FROM n WHERE i IN ('x', 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> b57a1a48 s1 UPDATE n SET s = 'z' WHERE i IN ('x', 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 23d95cf4 s1 DELETE FROM n WHERE i IN ('x', 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 86cc800d s1 UPDATE e SET s = 'z' WHERE i IN ('x', 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3b1afde7 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE i IN ('x', 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 05a9926a s1 SELECT id FROM n WHERE i IN ('x', 'y') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'y'
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 7fb0323a s1 UPDATE n SET s = 'z' WHERE i IN ('x', 'y')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 78f87a26 s1 DELETE FROM n WHERE i IN ('x', 'y')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> d3231483 s1 UPDATE e SET s = 'z' WHERE i IN ('x', 'y')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 49847ffd s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE i IN ('x', 'y')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 58950b40 s1 SELECT id FROM n WHERE i IN ('1', 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> f4fc76a8 s1 UPDATE n SET s = 'z' WHERE i IN ('1', 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 22e35084 s1 DELETE FROM n WHERE i IN ('1', 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> d0a26c65 s1 UPDATE e SET s = 'z' WHERE i IN ('1', 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 62f4d3bf s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE i IN ('1', 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 444b44d6 s1 SELECT id FROM n WHERE i IN ('1', '2') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  2
+  rows 2
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> f555e4ea s1 UPDATE n SET s = 'z' WHERE i IN ('1', '2')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 1e20e666 s1 DELETE FROM n WHERE i IN ('1', '2')
+  ok 2
+>>> 61107533 s1 UPDATE e SET s = 'z' WHERE i IN ('1', '2')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d7210fe1 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE i IN ('1', '2')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 00a1d3bf s1 SELECT id FROM n WHERE i IN (1, NULL, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> c9ee8413 s1 UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0fe55377 s1 DELETE FROM n WHERE i IN (1, NULL, 'x')
+  ok 1
+>>> c3a2ec36 s1 UPDATE e SET s = 'z' WHERE i IN (1, NULL, 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d10133b4 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE i IN (1, NULL, 'x')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> 1adbd3fb s1 SELECT id FROM n WHERE i NOT IN (1, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> 6ad09883 s1 UPDATE n SET s = 'z' WHERE i NOT IN (1, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 892f1ca7 s1 DELETE FROM n WHERE i NOT IN (1, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 07e8433e s1 UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> f68c1ef0 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE i NOT IN (1, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> cf6818c0 s1 SELECT id FROM n WHERE m IN (1.5, '', 5) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> f12d0984 s1 UPDATE n SET s = 'z' WHERE m IN (1.5, '', 5)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> cd34e128 s1 DELETE FROM n WHERE m IN (1.5, '', 5)
+  ok 1
+>>> 1f1dd531 s1 UPDATE e SET s = 'z' WHERE m IN (1.5, '', 5)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 655ab9b7 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE m IN (1.5, '', 5)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> a528b821 s1 SELECT id FROM n WHERE m IN ('1.5', '') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> ab6bdec1 s1 UPDATE n SET s = 'z' WHERE m IN ('1.5', '')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6b8041cd s1 DELETE FROM n WHERE m IN ('1.5', '')
+  ok 1
+>>> 6513670a s1 UPDATE e SET s = 'z' WHERE m IN ('1.5', '')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 55225b14 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE m IN ('1.5', '')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> 86dba6de s1 SELECT id FROM n WHERE id = 1 AND i IN (1, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> aa550556 s1 UPDATE n SET s = 'z' WHERE id = 1 AND i IN (1, 'x')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b62f7dba s1 DELETE FROM n WHERE id = 1 AND i IN (1, 'x')
+  ok 1
+>>> 6e31cd65 s1 UPDATE e SET s = 'z' WHERE id = 1 AND i IN (1, 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0b2c9f17 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE id = 1 AND i IN (1, 'x')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> c5bb8757 s1 SELECT id FROM n WHERE id = 2 AND i IN (1, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> b82e29ab s1 UPDATE n SET s = 'z' WHERE id = 2 AND i IN (1, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 01a0567f s1 DELETE FROM n WHERE id = 2 AND i IN (1, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> a7ff951c s1 UPDATE e SET s = 'z' WHERE id = 2 AND i IN (1, 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8846fbd2 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE id = 2 AND i IN (1, 'x')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> 81161da8 s1 SELECT id FROM n WHERE id = 9 AND i IN (7, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  rows 0
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> c135c924 s1 UPDATE n SET s = 'z' WHERE id = 9 AND i IN (7, 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c181abf0 s1 DELETE FROM n WHERE id = 9 AND i IN (7, 'x')
+  ok 0
+>>> 7ab7c3c3 s1 UPDATE e SET s = 'z' WHERE id = 9 AND i IN (7, 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e7df1961 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE id = 9 AND i IN (7, 'x')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> 91715942 s1 SELECT id FROM n WHERE d IN ('2024-01-01', 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> be396d0e s1 UPDATE n SET s = 'z' WHERE d IN ('2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 0e67f7f2 s1 DELETE FROM n WHERE d IN ('2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> e6f3d08d s1 UPDATE e SET s = 'z' WHERE d IN ('2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 781e8653 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE d IN ('2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> 91a2efd5 s1 SELECT id FROM n WHERE d IN ('x', 'y') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  rows 0
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'y' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> 79cd528d s1 UPDATE n SET s = 'z' WHERE d IN ('x', 'y')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 05907e11 s1 DELETE FROM n WHERE d IN ('x', 'y')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> f28cf1f0 s1 UPDATE e SET s = 'z' WHERE d IN ('x', 'y')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 7837552a s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE d IN ('x', 'y')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> 4e0e45b4 s1 SELECT id FROM n WHERE d IN (20240101, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+>>> fa71dd71 s1 BEGIN
+  ok 0
+>>> 66edd6b8 s1 UPDATE n SET s = 'z' WHERE d IN (20240101, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 2
+>>> ccaef42c s1 DELETE FROM n WHERE d IN (20240101, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 4b5e368f s1 UPDATE e SET s = 'z' WHERE d IN (20240101, 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> 7d5f7a15 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE d IN (20240101, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 2
+>>> 3200e402 s1 ROLLBACK
+  ok 0
+>>> de09c716 s1 SELECT id FROM n WHERE d IN (DATE'2024-01-01', 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> f771d8b8 s1 BEGIN
+  ok 0
+>>> b95ec3e2 s1 UPDATE n SET s = 'z' WHERE d IN (DATE'2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 484f2fee s1 DELETE FROM n WHERE d IN (DATE'2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 912147c9 s1 UPDATE e SET s = 'z' WHERE d IN (DATE'2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> aa63f3a7 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE d IN (DATE'2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 3100e26f s1 ROLLBACK
+  ok 0
+>>> 31e7ad4a s1 SELECT id FROM n WHERE id = 1 AND d IN (DATE'2024-01-01', 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 1
+>>> f871da4b s1 BEGIN
+  ok 0
+>>> 0bee2566 s1 UPDATE n SET s = 'z' WHERE id = 1 AND d IN (DATE'2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 09d2df5a s1 DELETE FROM n WHERE id = 1 AND d IN (DATE'2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> f26151ef s1 UPDATE e SET s = 'z' WHERE id = 1 AND d IN (DATE'2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 11e93565 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE id = 1 AND d IN (DATE'2024-01-01', 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 3000e0dc s1 ROLLBACK
+  ok 0
+>>> 71c23949 s1 SELECT id FROM n WHERE t IN ('2024-01-01', '2024-02-30') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+>>> f571d592 s1 BEGIN
+  ok 0
+>>> 73251991 s1 UPDATE n SET s = 'z' WHERE t IN ('2024-01-01', '2024-02-30')
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+>>> 71ebe155 s1 DELETE FROM n WHERE t IN ('2024-01-01', '2024-02-30')
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+>>> 4f76fef4 s1 UPDATE e SET s = 'z' WHERE t IN ('2024-01-01', '2024-02-30')
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+>>> dd040e56 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE t IN ('2024-01-01', '2024-02-30')
+  error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 1
+>>> 3700ebe1 s1 ROLLBACK
+  ok 0
+>>> d4fd0fe4 s1 SELECT id FROM n WHERE t IN (20240101, 'x') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 't' at row 1
+>>> f671d725 s1 BEGIN
+  ok 0
+>>> 816197e8 s1 UPDATE n SET s = 'z' WHERE t IN (20240101, 'x')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 25bbd1fc s1 DELETE FROM n WHERE t IN (20240101, 'x')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 74a080bf s1 UPDATE e SET s = 'z' WHERE t IN (20240101, 'x')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c493fe25 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE t IN (20240101, 'x')
+  error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
+>>> 3600ea4e s1 ROLLBACK
+  ok 0
+>>> 40b861c2 s1 SELECT id FROM n WHERE s IN (1, 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  2
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'a'
+>>> f76f9a21 s1 BEGIN
+  ok 0
+>>> b9925e6a s1 UPDATE n SET s = 'z' WHERE s IN (1, 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 709c6216 s1 DELETE FROM n WHERE s IN (1, 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 0cf1adef s1 UPDATE e SET s = 'z' WHERE s IN (1, 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8673ab39 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE s IN (1, 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 35032752 s1 ROLLBACK
+  ok 0
+>>> 6447266c s1 SELECT id FROM n WHERE s IN ('a', 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  2
+  rows 2
+>>> f66f988e s1 BEGIN
+  ok 0
+>>> ae12b47c s1 UPDATE n SET s = 'z' WHERE s IN ('a', 2)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 906dcce8 s1 DELETE FROM n WHERE s IN ('a', 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'z'
+>>> 521430e5 s1 UPDATE e SET s = 'z' WHERE s IN ('a', 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a11c31ef s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE s IN ('a', 2)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'z'
+>>> 360328e5 s1 ROLLBACK
+  ok 0
+>>> c1278186 s1 SELECT id FROM n WHERE i = 'x' OR id = 1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> f56f96fb s1 BEGIN
+  ok 0
+>>> f062f802 s1 UPDATE n SET s = 'z' WHERE i = 'x' OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> bd1d46ce s1 DELETE FROM n WHERE i = 'x' OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> ee7ba2f3 s1 UPDATE e SET s = 'z' WHERE i = 'x' OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> d96b6779 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE i = 'x' OR id = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 3303242c s1 ROLLBACK
+  ok 0
+>>> 6149d89a s1 SELECT id FROM n WHERE id = 1 OR i = 'x' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> f46f9568 s1 BEGIN
+  ok 0
+>>> 05924f66 s1 UPDATE n SET s = 'z' WHERE id = 1 OR i = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 354b0922 s1 DELETE FROM n WHERE id = 1 OR i = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> ee936ad7 s1 UPDATE e SET s = 'z' WHERE id = 1 OR i = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> addae175 s1 INSERT INTO e SELECT id + 10, i, d, t, m, s FROM n WHERE id = 1 OR i = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 340325bf s1 ROLLBACK
+  ok 0
+>>> c5e28257 s1 CREATE TABLE s (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES s (id))
+  ok 0
+>>> 03e6e612 s1 INSERT INTO s VALUES (1, 1), (2, NULL), (3, 3), (4, 3)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> f8984b44 s1 DELETE FROM s WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`))
+>>> d5c6e53a s1 DELETE FROM s WHERE id = 3
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`))
+>>> 4c9eb29b s1 UPDATE s SET id = 9 WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`))
+>>> 2f266ec9 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  1 | 1
+  2 | \N
+  3 | 3
+  4 | 3
+  rows 4
+>>> 4c6a2734 s1 REPLACE INTO s VALUES (1, 1)
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`))
+>>> 269ee2e9 s1 UPDATE s SET up = NULL WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f9984cd7 s1 DELETE FROM s WHERE id = 1
+  ok 1
+>>> 2e266d36 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  2 | \N
+  3 | 3
+  4 | 3
+  rows 3
+>>> 6cc5a8d4 s1 DROP TABLE s
+  ok 0
+>>> c84b8d97 s1 CREATE TABLE s (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES s (id) ON DELETE RESTRICT)
+  ok 0
+>>> 04e6e7a5 s1 INSERT INTO s VALUES (1, 1), (2, NULL), (3, 3), (4, 3)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> fa984e6a s1 DELETE FROM s WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`) ON DELETE RESTRICT)
+>>> d6c6e6cd s1 DELETE FROM s WHERE id = 3
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`) ON DELETE RESTRICT)
+>>> 4b9eb108 s1 UPDATE s SET id = 9 WHERE id = 1
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`) ON DELETE RESTRICT)
+>>> 2d266ba3 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  1 | 1
+  2 | \N
+  3 | 3
+  4 | 3
+  rows 4
+>>> 4d6a28c7 s1 REPLACE INTO s VALUES (1, 1)
+  error 1451 23000 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`s`, CONSTRAINT `s_ibfk_1` FOREIGN KEY (`up`) REFERENCES `s` (`id`) ON DELETE RESTRICT)
+>>> 259ee156 s1 UPDATE s SET up = NULL WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fb984ffd s1 DELETE FROM s WHERE id = 1
+  ok 1
+>>> 2c266a10 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  2 | \N
+  3 | 3
+  4 | 3
+  rows 3
+>>> 6dc5aa67 s1 DROP TABLE s
+  ok 0
+>>> 45564bf5 s1 CREATE TABLE s (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES s (id) ON DELETE CASCADE)
+  ok 0
+>>> 01e6e2ec s1 INSERT INTO s VALUES (1, 1), (2, NULL), (3, 3), (4, 3)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> f49844f8 s1 DELETE FROM s WHERE id = 1
+  ok 1
+>>> d3c6e214 s1 DELETE FROM s WHERE id = 3
+  ok 1
+>>> 4e9eb5c1 s1 UPDATE s SET id = 9 WHERE id = 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 33267515 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  2 | \N
+  rows 1
+>>> 4e6a2a5a s1 REPLACE INTO s VALUES (1, 1)
+  ok 1
+>>> 249edfc3 s1 UPDATE s SET up = NULL WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f598468b s1 DELETE FROM s WHERE id = 1
+  ok 1
+>>> 32267382 s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  2 | \N
+  rows 1
+>>> 6ec5abfa s1 DROP TABLE s
+  ok 0
+>>> e466f7e0 s1 CREATE TABLE s (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES s (id) ON DELETE SET NULL)
+  ok 0
+>>> 02e6e47f s1 INSERT INTO s VALUES (1, 1), (2, NULL), (3, 3), (4, 3)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> f698481e s1 DELETE FROM s WHERE id = 1
+  ok 1
+>>> d4c6e3a7 s1 DELETE FROM s WHERE id = 3
+  ok 1
+>>> 4d9eb42e s1 UPDATE s SET id = 9 WHERE id = 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 312671ef s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  2 | \N
+  4 | \N
+  rows 2
+>>> 4f6a2bed s1 REPLACE INTO s VALUES (1, 1)
+  ok 1
+>>> 239ede30 s1 UPDATE s SET up = NULL WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f79849b1 s1 DELETE FROM s WHERE id = 1
+  ok 1
+>>> 3026705c s1 SELECT * FROM s ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.s
+# up long(11) charset 63 multiple_key part_key from test.s
+  = id | up
+  2 | \N
+  4 | \N
+  rows 2
+>>> 6fc5ad8d s1 DROP TABLE s
+  ok 0
+>>> 6bca6251 s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> cbcd8cd5 s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE SET NULL)
+  ok 0
+>>> 65b0fb1e s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cdd1a00a s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> db3a200d s1 DELETE c, p FROM c JOIN p ON p.id = c.p
+  ok 4
+>>> 487895b9 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  2 | \N
+  3 | \N
+  5 | \N
+  rows 3
+>>> 33b86ba4 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  rows 0
+>>> 8343f648 s1 DROP TABLE c, p
+  ok 0
+>>> 6aca60be s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> cacd8b42 s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE SET NULL)
+  ok 0
+>>> 66b0fcb1 s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ced1a19d s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 40231fd0 s1 DELETE c, p FROM c JOIN p ON p.id = c.p WHERE p.n = 'bob'
+  ok 2
+>>> 47789426 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  2 | \N
+  3 | \N
+  4 | 2
+  5 | \N
+  rows 4
+>>> 34b86d37 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  2 | ann
+  rows 1
+>>> 8443f7db s1 DROP TABLE c, p
+  ok 0
+>>> 69ca5f2b s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> c9cd89af s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE SET NULL)
+  ok 0
+>>> 63b0f7f8 s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cbd19ce4 s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 74eb1c36 s1 DELETE p, c FROM p STRAIGHT_JOIN c ON p.id = c.p
+  ok 4
+>>> 46789293 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  2 | \N
+  3 | \N
+  5 | \N
+  rows 3
+>>> 35b86eca s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  rows 0
+>>> 8543f96e s1 DROP TABLE c, p
+  ok 0
+>>> 68ca5d98 s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> c8cd881c s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE SET NULL)
+  ok 0
+>>> 64b0f98b s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ccd19e77 s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 36ad6b74 s1 DELETE c, p FROM c STRAIGHT_JOIN p ON p.id = c.p
+  ok 6
+>>> 45789100 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  5 | \N
+  rows 1
+>>> 36b8705d s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  rows 0
+>>> 8643fb01 s1 DROP TABLE c, p
+  ok 0
+>>> 6fca689d s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> c7cd8689 s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE SET NULL)
+  ok 0
+>>> 69b1016a s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c9d199be s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 160192c0 s1 DELETE p FROM c JOIN p ON p.id = c.p
+  ok 2
+>>> 4c789c05 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  1 | \N
+  2 | \N
+  3 | \N
+  4 | \N
+  5 | \N
+  rows 5
+>>> 2fb86558 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  rows 0
+>>> 8743fc94 s1 DROP TABLE c, p
+  ok 0
+>>> 6eca670a s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> c6cd84f6 s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE SET NULL)
+  ok 0
+>>> 6ab102fd s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cad19b51 s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 1fdd7585 s1 DELETE c FROM c JOIN p ON p.id = c.p
+  ok 4
+>>> 4b789a72 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  5 | \N
+  rows 1
+>>> 30b866eb s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  1 | bob
+  2 | ann
+  rows 2
+>>> 8843fe27 s1 DROP TABLE c, p
+  ok 0
+>>> 6dca6577 s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> 13913fae s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE)
+  ok 0
+>>> 67b0fe44 s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c7d19698 s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> da3a1e7a s1 DELETE c, p FROM c JOIN p ON p.id = c.p
+  ok 2
+>>> 4a7898df s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  5 | \N
+  rows 1
+>>> 31b8687e s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  rows 0
+>>> 8943ffba s1 DROP TABLE c, p
+  ok 0
+>>> 6cca63e4 s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> 14914141 s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE)
+  ok 0
+>>> 68b0ffd7 s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c8d1982b s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 41232163 s1 DELETE c, p FROM c JOIN p ON p.id = c.p WHERE p.n = 'bob'
+  ok 1
+>>> 4978974c s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  4 | 2
+  5 | \N
+  rows 2
+>>> 32b86a11 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  2 | ann
+  rows 1
+>>> 8a44014d s1 DROP TABLE c, p
+  ok 0
+>>> 63ca55b9 s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> 11913c88 s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE)
+  ok 0
+>>> 5db0ee86 s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c5d19372 s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 75eb1dc9 s1 DELETE p, c FROM p STRAIGHT_JOIN c ON p.id = c.p
+  ok 2
+>>> 5078a251 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  5 | \N
+  rows 1
+>>> 2bb85f0c s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  rows 0
+>>> 7b43e9b0 s1 DROP TABLE c, p
+  ok 0
+>>> 62ca5426 s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> 12913e1b s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE)
+  ok 0
+>>> 5eb0f019 s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c6d19505 s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 37ad6d07 s1 DELETE c, p FROM c STRAIGHT_JOIN p ON p.id = c.p
+  ok 6
+>>> 4f78a0be s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  5 | \N
+  rows 1
+>>> 2cb8609f s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  rows 0
+>>> 7c43eb43 s1 DROP TABLE c, p
+  ok 0
+>>> aa95ff8a s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> 179145fa s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE)
+  ok 0
+>>> 299d7f13 s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 41018357 s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 17019453 s1 DELETE p FROM c JOIN p ON p.id = c.p
+  ok 2
+>>> 98d11ea2 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  5 | \N
+  rows 1
+>>> 0553a205 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  rows 0
+>>> 21ff46f1 s1 DROP TABLE c, p
+  ok 0
+>>> ab96011d s1 CREATE TABLE p (id INT PRIMARY KEY, n VARCHAR(5))
+  ok 0
+>>> 1891478d s1 CREATE TABLE c (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES p (id) ON DELETE CASCADE)
+  ok 0
+>>> 289d7d80 s1 INSERT INTO p VALUES (1, 'bob'), (2, 'ann')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 400181c4 s1 INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, NULL)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 1edd73f2 s1 DELETE c FROM c JOIN p ON p.id = c.p
+  ok 4
+>>> 99d12035 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# p long(11) charset 63 multiple_key part_key from test.c
+  = id | p
+  5 | \N
+  rows 1
+>>> 0453a072 s1 SELECT * FROM p ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.p
+# n var_string(20) charset 255 from test.p
+  = id | n
+  1 | bob
+  2 | ann
+  rows 2
+>>> 20ff455e s1 DROP TABLE c, p
+  ok 0
+>>> f5885850 s1 CREATE TABLE b (id INT PRIMARY KEY, b VARCHAR(9) COLLATE utf8mb4_bin, g VARCHAR(9) COLLATE utf8mb4_g
+  ok 0
+>>> 1e4c6d5b s1 INSERT INTO b VALUES (1, 'x', 'x', '2023-12-31', '2023-12-31 23:59:59'), (2, 'b', 'b', '2024-02-29',
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 806619ce s1 SELECT id FROM b USE INDEX () WHERE 'b' IN ('zz', 'B', b) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  rows 1
+>>> 10fb69a1 s1 UPDATE b SET id = id WHERE 'b' IN ('zz', 'B', b)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ae34abc4 s1 SELECT id FROM b USE INDEX () WHERE 'b' IN (b, 'B') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  rows 1
+>>> 78091a03 s1 UPDATE b SET id = id WHERE 'b' IN (b, 'B')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 38e14903 s1 SELECT id FROM b USE INDEX () WHERE 'b' NOT IN ('zz', 'B', b) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  3
+  rows 2
+>>> d7a552c8 s1 UPDATE b SET id = id WHERE 'b' NOT IN ('zz', 'B', b)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> bffb6bbb s1 SELECT id FROM b USE INDEX () WHERE 'b' IN (g, 'B') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 045f791c s1 UPDATE b SET id = id WHERE 'b' IN (g, 'B')
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> ee6f020b s1 SELECT id FROM b USE INDEX () WHERE CASE 'b' WHEN 'B' THEN 1 WHEN b THEN 1 END ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  rows 1
+>>> 7506a8ba s1 UPDATE b SET id = id WHERE CASE 'b' WHEN 'B' THEN 1 WHEN b THEN 1 END
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 18adc022 s1 SELECT id FROM b USE INDEX () WHERE b IN ('B', 'zz') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  3
+  rows 1
+>>> ada321c7 s1 UPDATE b SET id = id WHERE b IN ('B', 'zz')
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0d157003 s1 SELECT id FROM b USE INDEX () WHERE 'b' = 'B' OR 'b' = b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> 61f945ee s1 UPDATE b SET id = id WHERE 'b' = 'B' OR 'b' = b
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> fa32f6f1 s1 SELECT id FROM b USE INDEX () WHERE t IN ('2023-12-31 23:59:59', 20240101) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  rows 1
+>>> 1fae2614 s1 UPDATE b SET id = id WHERE t IN ('2023-12-31 23:59:59', 20240101)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5c5659f6 s1 SELECT id FROM b USE INDEX () WHERE t NOT IN ('2023-12-31 23:59:59', 20240101) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  3
+  rows 2
+>>> 7af20193 s1 UPDATE b SET id = id WHERE t NOT IN ('2023-12-31 23:59:59', 20240101)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a589db1a s1 SELECT id FROM b USE INDEX () WHERE t IN (20240101, 20240229120000) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  3
+  rows 2
+>>> eff73a39 s1 UPDATE b SET id = id WHERE t IN (20240101, 20240229120000)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 575bc093 s1 SELECT id FROM b USE INDEX () WHERE t IN (TIMESTAMP'2023-12-31 23:59:59', 20240101) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  rows 1
+>>> 5c3673ec s1 UPDATE b SET id = id WHERE t IN (TIMESTAMP'2023-12-31 23:59:59', 20240101)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 90b547ea s1 SELECT id FROM b USE INDEX () WHERE d IN ('2023-12-31', 20240229120000) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  rows 1
+>>> aa2f5dc5 s1 UPDATE b SET id = id WHERE d IN ('2023-12-31', 20240229120000)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d5c0dafb s1 SELECT id FROM b USE INDEX () WHERE d IN ('2023-12-31', 20240229) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  rows 2
+>>> 836d8698 s1 UPDATE b SET id = id WHERE d IN ('2023-12-31', 20240229)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1443c01e s1 SELECT id FROM b USE INDEX () WHERE d IN (DATE'2023-12-31', 20240229120000) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  rows 1
+>>> bfad7df1 s1 UPDATE b SET id = id WHERE d IN (DATE'2023-12-31', 20240229120000)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e29d7aa5 s1 SELECT id FROM b USE INDEX () WHERE t < 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  3
+  rows 3
+>>> 666fcae0 s1 UPDATE b SET id = id WHERE t < 20240230
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 53cb7fd2 s1 SELECT id FROM b USE INDEX () WHERE t >= 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> fb8e5d69 s1 UPDATE b SET id = id WHERE t >= 20240230
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 85136f8e s1 SELECT id FROM b USE INDEX () WHERE t BETWEEN 20240101 AND 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  3
+  rows 2
+>>> ffbd3a79 s1 UPDATE b SET id = id WHERE t BETWEEN 20240101 AND 20240230
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b2b81b13 s1 SELECT id FROM b USE INDEX () WHERE d > 20240230000000 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> 1b33b112 s1 UPDATE b SET id = id WHERE d > 20240230000000
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b1a90190 s1 SELECT id FROM b USE INDEX () WHERE d <= 20240230000000 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  3
+  rows 3
+>>> af7f6dab s1 UPDATE b SET id = id WHERE d <= 20240230000000
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> d49ca895 s1 SELECT id FROM b USE INDEX () WHERE d < 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  3
+  rows 3
+>>> 9bab8470 s1 UPDATE b SET id = id WHERE d < 20240230
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0

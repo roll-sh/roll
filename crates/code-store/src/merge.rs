@@ -194,15 +194,23 @@ impl Store {
 
     /// The paths a branch's first-parent chain from `head` touched until it reaches `base`'s own
     /// first-parent line, and its commits' authors (name, email), newest first, once each. More
-    /// than [`REBASE_MAX`] changesets, or no way down, is [`RebaseStop::TooLong`].
+    /// than [`REBASE_MAX`] changesets, more paths than a comparison may have, or no way down, is
+    /// [`RebaseStop::TooLong`].
     fn branch_paths(&self, repo: &str, head: &ChangesetId, base: &ChangesetId) -> anyhow::Result<Result<BranchPaths, RebaseStop>> {
         let mut paths = std::collections::BTreeSet::new();
         let mut authors: Vec<(String, String)> = Vec::new();
         let mut cur = *head;
-        let mut walked = 0;
+        let (mut walked, mut held) = (0, 0);
         while cur != *base && !self.is_fp_ancestor(repo, &cur, base)? {
             let m = self.meta_or_404(repo, &cur)?;
-            paths.extend(m.cs.files.keys().cloned());
+            for path in m.cs.files.keys() {
+                if paths.insert(path.clone()) {
+                    held += crate::change_bytes(path);
+                }
+            }
+            if held > crate::MAX_CHANGES_BYTES {
+                return Ok(Err(RebaseStop::TooLong));
+            }
             let who = (m.cs.author.name(), m.cs.author.email());
             if !authors.iter().any(|o| o.1 == who.1) {
                 authors.push(who);

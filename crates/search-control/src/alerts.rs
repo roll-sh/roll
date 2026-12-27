@@ -71,6 +71,8 @@ const RULE_GONE: &str = "the rule was deleted";
 /// Why a rule stopped: its maker lost the cluster (a person removed, a token revoked, expired or
 /// idle). It's shown on the rule, and it starts again if they get it back.
 const MAKER_LOST: &str = "the rule's maker may no longer read the cluster";
+/// A send that couldn't look that up: tried again, and none of its [`ATTEMPTS`].
+const MAKER_UNREAD: &str = "roll couldn't look up whether the rule's maker may still read the cluster: it tries again";
 /// The least time between test sends of a rule.
 pub const TEST_EVERY_MS: i64 = 30_000;
 /// Pending deliveries past which a rule's test send is refused.
@@ -90,8 +92,9 @@ pub enum Maker<'a> {
     Token(&'a str),
 }
 
-/// Whether a rule's maker may still read a cluster (rolld's: roll-access, now).
-pub type AlertMakers = Arc<dyn Fn(Maker<'_>, &str) -> bool + Send + Sync>;
+/// Whether a rule's maker may still read a cluster (rolld's: roll-access, now). `Err`: it couldn't
+/// be looked up, which is no answer.
+pub type AlertMakers = Arc<dyn Fn(Maker<'_>, &str) -> std::result::Result<bool, String> + Send + Sync>;
 /// The longest wait between tries.
 const MAX_WAIT_MS: i64 = 6 * 3600 * 1000;
 
@@ -365,8 +368,8 @@ pub struct Alerts {
     /// Wakes a running worker waiting on its sends: rows were queued, so free slots claim them now.
     wake: tokio::sync::Notify,
     /// Makers (and their cluster) the last pass found may not read it: a second pass in a row
-    /// that does stops their rules ([`MAKER_LOST`]). One lookup that failed (it reads as "may
-    /// not") only skips a pass, so it neither stops a rule nor makes it say it fires again.
+    /// that does stops their rules ([`MAKER_LOST`]). A lookup that failed only skips a pass, however
+    /// often it does, so it neither stops a rule nor makes it say it fires again.
     doubted: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
@@ -433,24 +436,24 @@ impl Control {
 
     /// Whether `r`'s maker may still read its cluster: the operator always; a person, or an
     /// operator's scoped token (live, not revoked), as roll-access decides now.
-    async fn maker_may(&self, r: &Rule) -> bool {
+    async fn maker_may(&self, r: &Rule) -> std::result::Result<bool, String> {
         self.maker_reads(&r.made_by, &r.cluster_id).await
     }
 
     /// Whether `made_by` (a rule's or an export's maker) may still read cluster `cluster_id`:
     /// the operator always; a person, or an operator's scoped token (live, not revoked), as
-    /// roll-access decides now.
-    pub(crate) async fn maker_reads(&self, made_by: &str, cluster_id: &str) -> bool {
+    /// roll-access decides now. `Err`: it couldn't be looked up.
+    pub(crate) async fn maker_reads(&self, made_by: &str, cluster_id: &str) -> std::result::Result<bool, String> {
         if made_by == crate::remotes::OPERATOR {
-            return true;
+            return Ok(true);
         }
         match self.alerts.makers.get() {
             Some(f) => {
                 let (f, maker, id) = (f.clone(), made_by.to_string(), cluster_id.to_string());
-                tokio::task::spawn_blocking(move || f(maker.strip_prefix(OPERATOR_TOKEN).map_or(Maker::Person(&maker), Maker::Token), &id)).await.unwrap_or(false)
+                tokio::task::spawn_blocking(move || f(maker.strip_prefix(OPERATOR_TOKEN).map_or(Maker::Person(&maker), Maker::Token), &id)).await.map_err(|e| e.to_string())?
             }
             // No way to ask: a token's doesn't send; a person's, while they own the cluster.
-            None => !made_by.starts_with(OPERATOR_TOKEN) && matches!(self.store.get(cluster_id).await, Ok(Some(c)) if c.owner.as_deref() == Some(made_by)),
+            None => Ok(!made_by.starts_with(OPERATOR_TOKEN) && self.store.get(cluster_id).await.map_err(|e| e.to_string())?.is_some_and(|c| c.owner.as_deref() == Some(made_by))),
         }
     }
 
@@ -695,14 +698,17 @@ impl Control {
                         let may = self.maker_may(r).await;
                         let mut doubted = self.alerts.doubted.lock().unwrap_or_else(|e| e.into_inner());
                         let key = (r.made_by.clone(), r.cluster_id.clone());
-                        let v = if may {
-                            doubted.remove(&key);
-                            Some(true)
-                        } else if doubted.contains(&key) {
-                            Some(false)
-                        } else {
-                            doubted.insert(key);
-                            None
+                        let v = match may {
+                            Ok(true) => {
+                                doubted.remove(&key);
+                                Some(true)
+                            }
+                            Ok(false) if doubted.contains(&key) => Some(false),
+                            Ok(false) => {
+                                doubted.insert(key);
+                                None
+                            }
+                            Err(_) => None,
                         };
                         makers.insert(r.made_by.clone(), v);
                         v
@@ -850,12 +856,14 @@ impl Control {
                 () = self.alerts.wake.notified() => None,
             };
             let Some((d, outcome)) = next else { continue };
-            let tries = d.attempts + 1;
+            // What couldn't be looked up isn't a try: however long that lasts, the message stays owed.
+            let unread = matches!(&outcome, Err((_, e)) if e == MAKER_UNREAD);
+            let tries = d.attempts + i64::from(!unread);
             let gone = matches!(&outcome, Err((_, e)) if e == RULE_GONE);
             let outcome = match outcome {
                 Ok(code) => Outcome { status: "delivered", wait_ms: 0, code, error: None },
-                Err((code, e)) if tries >= ATTEMPTS => Outcome { status: "failed", wait_ms: 0, code, error: Some(e) },
-                Err((code, e)) => Outcome { status: "pending", wait_ms: wait_ms(self.cfg.alert_retry, tries), code, error: Some(e) },
+                Err((code, e)) if tries >= ATTEMPTS && !unread => Outcome { status: "failed", wait_ms: 0, code, error: Some(e) },
+                Err((code, e)) => Outcome { status: "pending", wait_ms: wait_ms(self.cfg.alert_retry, if unread { 1 } else { tries }), code, error: Some(e) },
             };
             match finish_delivery(self.store.db(), &d.id, &claim, tries, &outcome) {
                 Ok(true) => {}
@@ -877,8 +885,10 @@ impl Control {
         };
         // The maker's rights now, not when they made it, whatever the target (a pass records it
         // on the rule).
-        if !self.maker_may(&r).await {
-            return Err((None, MAKER_LOST.into()));
+        match self.maker_may(&r).await {
+            Ok(true) => {}
+            Ok(false) => return Err((None, MAKER_LOST.into())),
+            Err(_) => return Err((None, MAKER_UNREAD.into())),
         }
         let event: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
         match r.targets.get(target as usize) {

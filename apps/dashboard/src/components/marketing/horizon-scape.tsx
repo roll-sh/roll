@@ -1,4 +1,4 @@
-import { horizonBands, useReducedMotion, type MarkState } from "@roll/brand";
+import { horizonBands, useDrawing, useReducedMotion, type MarkState } from "@roll/brand";
 import { useEffect, useRef } from "react";
 import { inksOf, onSchemeChange, rgba } from "./in-view";
 
@@ -54,7 +54,7 @@ export function HorizonScape({
     if (state === "success") ripplesRef.current.push({ x: 0, z: Number.NaN, t0: performance.now() / 1000 });
   }, [state]);
 
-  useEffect(() => {
+  useDrawing((guard) => {
     const canvas = ref.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
@@ -97,7 +97,7 @@ export function HorizonScape({
       if (!running) draw(performance.now());
     };
 
-    const draw = (ms: number) => {
+    const draw = guard((ms: number) => {
       const t = ms / 1000;
       const dt = Math.min(0.05, t - last);
       last = t;
@@ -185,7 +185,7 @@ export function HorizonScape({
         }
       }
       if (running) raf = requestAnimationFrame(draw);
-    };
+    });
 
     const start = () => {
       if (running || reduced) return;

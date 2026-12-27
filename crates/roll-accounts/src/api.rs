@@ -37,6 +37,8 @@ pub fn router(accounts: Arc<Accounts>) -> Router {
         .route("/v1/accounts/email/start", post(email_start))
         .route("/v1/accounts/email/verify", post(email_verify))
         .route("/v1/accounts/email/link", post(email_link))
+        .route("/v1/accounts/agent/start", post(agent_start))
+        .route("/v1/accounts/agent/verify", post(agent_verify))
         .route("/v1/accounts/oauth/{provider}/start", post(oauth_start))
         .route("/v1/accounts/oauth/{provider}/callback", get(oauth_callback))
         .route("/v1/accounts/oauth/{provider}/visit", get(oauth_visit))
@@ -371,6 +373,65 @@ fn email_signed_in(a: &Accounts, user: &str, made: Option<&'static str>, ua: &st
     let ttl = if issued.second_factor { SECOND_FACTOR_TTL_MS } else { SESSION_TTL_MS };
     // The mail's browser binding has done its work.
     Ok(with_cookies(Json(body).into_response(), [cookie(a, a.config.session_cookie(), &issued.token, ttl), cookie(a, a.config.email_cookie(), "", 0)]))
+}
+
+#[derive(Deserialize)]
+struct AgentStart {
+    email: String,
+    /// The code of the agent's own device request, which its person's code will allow.
+    user_code: String,
+}
+
+/// An AI agent signs its person up (docs/accounts.md, "Signing up from an agent"): the mail that
+/// has the code. The answer is the same whoever's address it is, as [`email_start`]'s.
+async fn agent_start(State(a): S, ip: Ip, b: Bytes) -> Result<Response> {
+    if !a.mail_on() || a.devices().is_none() {
+        return Err(Error::Unavailable("signing up by email isn't configured on this server".into(), "email_off"));
+    }
+    let AgentStart { email, user_code } = body(&b)?;
+    let email = crate::normalize_email(&email)?;
+    let device = crate::agents::user_code(&user_code)?;
+    let e2 = email.clone();
+    let sso = blocking(&a, move |a| {
+        a.domain_ok(&e2)?;
+        a.sso_required_for(&e2)
+    })
+    .await?;
+    if let Some(name) = sso {
+        return Err(Error::Forbidden(format!("sign in with {name} in the browser: your organization requires it"), "sso_required"));
+    }
+    let challenge = crate::new_id("chl");
+    let (a2, id) = (a.clone(), challenge.clone());
+    let ip = ip.map(|Extension(roll_auth::ClientIp(ip))| ip);
+    tokio::spawn(async move {
+        match blocking(&a2, move |a| a.agent_start(&id, &email, &device, ip)).await {
+            Ok(Some(mail)) => a2.send_later(mail, "an agent's sign-up"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "accounts: starting an agent's sign-up failed"),
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({ "challenge": challenge }))).into_response())
+}
+
+/// The code its person read to the agent: their account is made and the agent's device request
+/// allowed, so its next poll has its tokens. No session comes of it.
+async fn agent_verify(State(a): S, ip: Ip, headers: HeaderMap, b: Bytes) -> Result<Response> {
+    let Some(devices) = a.devices() else {
+        return Err(Error::Unavailable("signing up by email isn't configured on this server".into(), "email_off"));
+    };
+    let Verify { challenge, code } = body(&b)?;
+    let who = Who::of(ip, &headers);
+    let from = who.ip;
+    let (person, device) = blocking(&a, move |a| {
+        let (user, made, device) = a.agent_verify(&challenge, &code).inspect_err(|e| a.record_code_refused(None, "agent", e, &who))?;
+        a.record_new(&user, made, "agent", &who);
+        Ok((a.agent_person(&user)?, device))
+    })
+    .await?;
+    let handle = person.handle.clone();
+    // The account stands either way: what's left is a yes in the browser.
+    devices.allow(&device, person, from).await.map_err(|why| crate::agents::in_the_browser(&format!("your account is made, but the agent isn't connected yet ({why})")))?;
+    Ok(Json(json!({ "status": "connected", "handle": handle })).into_response())
 }
 
 #[derive(Deserialize)]

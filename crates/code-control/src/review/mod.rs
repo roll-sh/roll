@@ -31,11 +31,12 @@ use crate::{Caller, Code, Error, Result, cs_id, new_id};
 use axum::http::HeaderMap;
 use code_store::{ChangesetId, FileStatus, Mode, RepoPath};
 use codeowners::Codeowners;
-use rules::{Facts, ReviewFile, Rules, RulesPatch, Status};
+use rules::{ByPaths, FEW_STEPS, Facts, MOST_STEPS, ReviewFile, Rules, RulesPatch, Status};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use apps::Deliveries;
 
@@ -44,6 +45,8 @@ pub const REVIEW_BLOCKERS: [&str; 8] =
     ["needs_approval", "needs_codeowner", "paths_unknown", "changes_requested", "unresolved_threads", "review_pending", "review_required", "review"];
 
 const MAX_BODY: usize = 64 << 10;
+/// How long a request waits for its turn to work out a large change's code owners.
+const TURN_WAIT: Duration = Duration::from_secs(10);
 /// Most suggestions one revision applies.
 pub(crate) const MAX_SUGGESTIONS: usize = 50;
 const MAX_REVIEW_COMMENTS: usize = 200;
@@ -597,18 +600,25 @@ impl Code {
     /// The paths `head` changes relative to its merge base: on a branch with no common history,
     /// everything its first-parent line adds back to its root (each commit's files relative to its
     /// first parent, merges' included). `None` when that isn't known: [`MergeBase::TooFar`], or
-    /// an unrelated line longer than the walk (a partial list would hide what the rest changed).
+    /// an unrelated line longer than the walk or of more files than a comparison may have (a
+    /// partial list would hide what the rest changed).
     pub(crate) fn changed_paths(&self, r: &RepoRow, mb: MergeBase, head: &ChangesetId) -> Result<Option<Vec<code_store::FileDiff>>> {
         Ok(match mb {
             MergeBase::At(mb) => Some(self.store.compare(&r.id, &mb, head)?),
             MergeBase::TooFar => None,
             MergeBase::Unrelated => {
-                let mut seen = BTreeMap::new();
+                let (mut seen, mut held) = (BTreeMap::new(), 0);
                 let mut cur = Some(*head);
                 for _ in 0..self.config.merge_base_walk {
                     let Some(id) = cur else { break };
                     for d in self.store.diff(&r.id, &id)? {
-                        seen.entry(d.path.as_str().to_string()).or_insert(d);
+                        if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(d.path.as_str().to_string()) {
+                            held += code_store::change_bytes(&d.path);
+                            e.insert(d);
+                        }
+                    }
+                    if held > code_store::MAX_CHANGES_BYTES {
+                        return Ok(None);
                     }
                     cur = self.store.meta(&r.id, &id)?.and_then(|m| m.cs.parents.first().copied());
                 }
@@ -662,7 +672,7 @@ impl Code {
             };
             comment_only = comments::comment_only(d.path.as_str(), &old, &new);
         }
-        let facts = Arc::new(Facts { paths: diffs.iter().map(|d| d.path.as_str().to_string()).collect(), comment_only: Some(comment_only), unknown: false });
+        let facts = Arc::new(Facts { paths: diffs.iter().map(|d| d.path.as_str().to_string()).collect(), comment_only: Some(comment_only), ..Default::default() });
         self.review_facts.put(key, facts.clone());
         Ok(facts)
     }
@@ -675,7 +685,7 @@ impl Code {
             return Ok(f);
         }
         Ok(Arc::new(match self.changed_paths(r, mb, head)? {
-            Some(diffs) => Facts { paths: diffs.iter().map(|d| d.path.as_str().to_string()).collect(), comment_only: None, unknown: false },
+            Some(diffs) => Facts { paths: diffs.iter().map(|d| d.path.as_str().to_string()).collect(), comment_only: None, ..Default::default() },
             None => Facts::unknown(),
         }))
     }
@@ -688,6 +698,47 @@ impl Code {
     }
 
     // ── status ──
+
+    /// Work out what a change's paths decide and keep it with them, for
+    /// [`evaluate`](Self::evaluate): away from the request's thread when it's much, one at a time.
+    /// `false` when its turn didn't come within `wait` (`None`: however long that takes).
+    async fn sort_paths(&self, cfg: &Arc<ReviewConfig>, rules: &Rules, facts: &Arc<Facts>, wait: Option<Duration>) -> bool {
+        static TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        if cfg.failed || facts.kept(cfg, rules).is_some() {
+            return true;
+        }
+        let by = ByPaths::new(rules, &cfg.codeowners, &facts.paths, FEW_STEPS);
+        if by.done {
+            facts.keep(cfg, rules, by);
+            return true;
+        }
+        // Without a turn the change waits, saying so, and the next look tries again.
+        let turn = match wait {
+            Some(wait) => tokio::time::timeout(wait, TURN.acquire()).await.ok(),
+            None => Some(TURN.acquire().await),
+        };
+        let Some(Ok(turn)) = turn else { return false };
+        if facts.kept(cfg, rules).is_some() {
+            return true;
+        }
+        let (cfg, rules, facts) = (cfg.clone(), rules.clone(), facts.clone());
+        let work = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let by = ByPaths::new(&rules, &cfg.codeowners, &facts.paths, MOST_STEPS);
+            facts.keep(&cfg, &rules, by);
+        });
+        if let Err(e) = work.await {
+            tracing::warn!(error = %e, "working out a change's code owners");
+        }
+        true
+    }
+
+    /// [`rules::evaluate_with`] with what [`sort_paths`](Self::sort_paths) kept, or as much as a
+    /// few steps tell.
+    fn evaluate(cfg: &ReviewConfig, i: &rules::Input) -> Status {
+        let by = i.facts.kept(cfg, i.rules).unwrap_or_else(|| Arc::new(ByPaths::new(i.rules, i.codeowners, &i.facts.paths, FEW_STEPS)));
+        rules::evaluate_with(i, &by)
+    }
 
     fn status_with(&self, r: &RepoRow, c: &Change, cfg: &ReviewConfig, facts: &Facts, reads: &Reads) -> Result<Status> {
         let rules = self.rules_seen(&r.id, cfg, reads)?;
@@ -707,7 +758,7 @@ impl Code {
             .collect();
         let unresolved = reads.unresolved(self, c)?;
         let pending = reads.pending(self, c)?;
-        let mut s = rules::evaluate(&rules::Input {
+        let input = rules::Input {
             rules: &rules,
             codeowners: &cfg.codeowners,
             facts,
@@ -716,7 +767,8 @@ impl Code {
             reviews: &reviews,
             unresolved_threads: unresolved,
             pending: &pending,
-        });
+        };
+        let mut s = Self::evaluate(cfg, &input);
         if cfg.failed {
             s.blockers.push(rules_unread());
         }
@@ -747,6 +799,7 @@ impl Code {
             Some(h) => self.review_facts(r, &h).await?,
             None => Arc::new(Facts::default()),
         };
+        self.sort_paths(&cfg, &self.effective_rules(&r.id, &cfg)?, &facts, Some(TURN_WAIT)).await;
         self.status_with(r, c, &cfg, &facts, &Reads::Each)
     }
 
@@ -755,16 +808,32 @@ impl Code {
         self.prepare_reviews(r, std::slice::from_ref(c), &Reads::Each).await;
     }
 
+    /// [`prepare_review`](Self::prepare_review) for work nobody waits for (the queue, auto-land): it
+    /// waits for its turn however long that takes, since what it finds then is final.
+    pub(crate) async fn prepare_review_fully(&self, r: &RepoRow, c: &Change) {
+        self.prepare_within(r, std::slice::from_ref(c), &Reads::Each, None).await;
+    }
+
     pub(crate) async fn prepare_reviews(&self, r: &RepoRow, changes: &[Change], reads: &Reads) {
+        self.prepare_within(r, changes, reads, Some(TURN_WAIT)).await;
+    }
+
+    async fn prepare_within(&self, r: &RepoRow, changes: &[Change], reads: &Reads, mut wait: Option<Duration>) {
         let cfg = self.review_config(r).await;
-        if !self.rules_seen(&r.id, &cfg, reads).is_ok_and(|rules| Self::rules_need_facts(&rules, &cfg)) {
+        let Ok(rules) = self.rules_seen(&r.id, &cfg, reads) else { return };
+        if !Self::rules_need_facts(&rules, &cfg) {
             return;
         }
         for c in changes {
-            if let Ok(Some(h)) = reads.head(self, r, c)
-                && let Err(e) = self.review_facts_seen(r, &h, reads).await
-            {
-                tracing::debug!(change = %c.id, error = %e, "reading a change's review facts");
+            let Ok(Some(h)) = reads.head(self, r, c) else { continue };
+            match self.review_facts_seen(r, &h, reads).await {
+                // Where one's turn didn't come, a list doesn't wait for each of the others'.
+                Ok(facts) => {
+                    if !self.sort_paths(&cfg, &rules, &facts, wait).await {
+                        wait = Some(Duration::ZERO);
+                    }
+                }
+                Err(e) => tracing::debug!(change = %c.id, error = %e, "reading a change's review facts"),
             }
         }
     }
@@ -813,7 +882,7 @@ impl Code {
         let cfg = self.review_config(r).await;
         let rules = self.effective_rules(&r.id, &cfg)?;
         let owners_needed = rules.require_codeowners && !cfg.codeowners.rules.is_empty();
-        Ok(cfg.failed || rules.required_approvals > 0 || owners_needed || self.apps_for_repo(r)?.iter().any(|a| a.required && a.active))
+        Ok(cfg.failed || !self.settings(r).await.ci.strict.is_empty() || rules.required_approvals > 0 || owners_needed || self.apps_for_repo(r)?.iter().any(|a| a.required && a.active))
     }
 
     /// Landing straight on `r`'s default branch (not through a change): the review blockers it
@@ -823,16 +892,18 @@ impl Code {
         if cfg.failed {
             return Ok(vec![rules_unread()]);
         }
+        let strict = self.strict_direct_blocker(r, cs, &*self.settings(r).await);
         let rules = self.effective_rules(&r.id, &cfg)?;
         let required_apps: Vec<Reviewer> =
             self.apps_for_repo(r)?.into_iter().filter(|a| a.required && a.active).map(|a| apps::app_reviewer(&a)).collect();
         let owners_needed = rules.require_codeowners && !cfg.codeowners.rules.is_empty();
         if rules.required_approvals == 0 && !owners_needed && required_apps.is_empty() {
-            return Ok(Vec::new());
+            return Ok(strict.into_iter().collect());
         }
         let facts = self.review_facts(r, cs).await?;
         let author = self.store.info(&r.id, cs)?.map(|i| i.author.name()).unwrap_or_default();
-        let s = rules::evaluate(&rules::Input {
+        self.sort_paths(&cfg, &rules, &facts, Some(TURN_WAIT)).await;
+        let input = rules::Input {
             rules: &rules,
             codeowners: &cfg.codeowners,
             facts: &facts,
@@ -841,8 +912,9 @@ impl Code {
             reviews: &[],
             unresolved_threads: 0,
             pending: &required_apps,
-        });
-        Ok(s.blockers)
+        };
+        let s = Self::evaluate(&cfg, &input);
+        Ok(s.blockers.into_iter().chain(strict).collect())
     }
 
     /// A direct land that needs review instead becomes a change: open (or find) it and say so.
@@ -860,13 +932,12 @@ impl Code {
                 self.create_change(r, caller, &input, None).await?
             }
         };
-        blockers.insert(
-            0,
-            Blocker::new(
-                "review_required",
-                format!("{} needs review: opened as change #{}; it can land once approved", r.default_branch, c.number),
-            ),
-        );
+        let first = if blockers.iter().all(|b| b.kind == crate::ci::strict::STRICT) {
+            Blocker::new(crate::ci::strict::STRICT, format!("opened as change #{}: it can land once its checks pass", c.number))
+        } else {
+            Blocker::new("review_required", format!("{} needs review: opened as change #{}; it can land once approved", r.default_branch, c.number))
+        };
+        blockers.insert(0, first);
         Ok((c, blockers))
     }
 

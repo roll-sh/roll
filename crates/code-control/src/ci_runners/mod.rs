@@ -19,17 +19,23 @@
 //!   log. Output is data.
 //! - **What its passes decide.** Its own runs' only: a pass carries its runner, reuse and the
 //!   tested-tree rule read it only for a run that would go to that same runner, and disabling or
-//!   revoking the runner voids them.
+//!   revoking the runner voids them. What a watched pass used is its runner's word too, bound the
+//!   same way.
 //!
 //! The link is `link.rs`, the routes `api.rs`, the tables `store.rs`.
 
+pub mod actions;
 pub mod api;
+pub mod hosted;
 pub mod link;
+mod packs;
+pub mod share;
 pub mod store;
 
 use crate::ci::RunLog;
 use crate::model::RepoRow;
 use crate::{About, Cause, Code, Error, RanOn, SecretEnv};
+pub use agent_proto::ci::Watch;
 use agent_proto::ci::{Ended, Start};
 use code_store::ChangesetId;
 use parking_lot::Mutex;
@@ -56,8 +62,9 @@ pub struct RunnerConfig {
     /// Trees packed for runners at once on a node (packing only: the permit lives as long as the
     /// pack, whatever the caller does). Past it a fetch is answered 503 and tried again.
     pub tree_builds: usize,
-    /// Tree answers (a packed file, then its stream) held at once on a node, and by one owner's
-    /// runners: each holds a file of up to 2 GiB until it's read or its deadline passes.
+    /// Bytes of packed trees kept on a node for others who ask for the same ones.
+    pub tree_kept: u64,
+    /// Tree answers streaming at once from a node, and to one owner's runners.
     pub tree_answers: usize,
     pub tree_answers_per_owner: usize,
     /// Trees one owner's runners may have packing at once on a node, under `tree_builds`: one
@@ -83,8 +90,9 @@ impl Default for RunnerConfig {
             claim_wait: Duration::from_secs(60),
             wait: Duration::from_secs(3600),
             tree_builds: 2,
-            tree_answers: 4,
-            tree_answers_per_owner: 2,
+            tree_kept: 8 << 30,
+            tree_answers: 128,
+            tree_answers_per_owner: 64,
             tree_builds_per_owner: 1,
             tree_answer_deadline: Duration::from_secs(600),
             calls_per_sec: 20,
@@ -168,6 +176,8 @@ pub(crate) enum Event {
     Claimed { runner: store::RunnerRow, attempt: i64, seal_key: String, reply: oneshot::Sender<Result<Start, Error>> },
     Output { attempt: i64, seq: u64, data: bytes::Bytes, reply: oneshot::Sender<Result<(), Error>> },
     Renewed { attempt: i64 },
+    /// What the attempt's job used, before its end.
+    Used { attempt: i64, used: Box<ci_watch::Report> },
     Ended { attempt: i64, ended: Ended },
 }
 
@@ -191,6 +201,7 @@ pub struct Runners {
     trees: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     /// Tree answers held here ([`RunnerConfig::tree_answers`], per owner too).
     answers: Arc<Mutex<Answers>>,
+    packs: packs::Packs,
 }
 
 impl Runners {
@@ -307,6 +318,8 @@ pub struct RunnerJob<'a> {
     pub environment: Option<&'a str>,
     pub image: &'a str,
     pub command: &'a str,
+    /// The same commands for roll's watcher: what a pass used is recorded by a runner that can.
+    pub watch: Option<Watch>,
     /// Its `roll.toml` env and roll's own variables (no secret values).
     pub env: Vec<(String, String)>,
     pub cpus: f64,
@@ -335,6 +348,8 @@ pub struct RunnerRun {
     pub run: Duration,
     /// The values the run's log was armed with (for the summary's tail).
     pub masks: Vec<String>,
+    /// What a pass used, as its runner's watcher recorded it: as trusted as the runner is.
+    pub used: Option<ci_watch::Report>,
 }
 
 /// What [`Code::ci_on_runner`] did.
@@ -344,7 +359,40 @@ pub enum Dispatched {
     /// It can't run (no runner may receive its environment, its values refused, too many to
     /// mask), or roll gave it up (its lease lost, no runner took it): never started.
     Couldnt { cause: Cause, about: Option<About>, why: String, runner: Option<RanOn> },
-    Ran(RunnerRun),
+    Ran(Box<RunnerRun>),
+}
+
+/// How a job ended, from what its machine says: its words are untrusted text, bounded, masked like
+/// output, and short.
+fn end_of(end: agent_proto::ci::End, log: &RunLog, on: &str) -> RunnerEnd {
+    match end {
+        agent_proto::ci::End::Exited { code } => RunnerEnd::Exited(code),
+        agent_proto::ci::End::TimedOut => RunnerEnd::TimedOut,
+        agent_proto::ci::End::OutOfMemory => RunnerEnd::OutOfMemory,
+        agent_proto::ci::End::Couldnt { whose, about, why } => {
+            let about = about.map(|a| match a {
+                agent_proto::ci::About::Image => About::Image,
+                agent_proto::ci::About::Size => About::Size,
+            });
+            let cause = match whose {
+                agent_proto::ci::Whose::Spec if about.is_some() => Cause::Spec,
+                _ => Cause::Roll,
+            };
+            RunnerEnd::Couldnt { cause, about: if cause == Cause::Spec { about } else { None }, why: format!("{on}{}", said(&why, log, 500)) }
+        }
+    }
+}
+
+/// The machine says the job's log lacks something.
+fn short_of(short: Option<String>, log: &RunLog, on: &str) {
+    if let Some(short) = short {
+        log.short(&format!("{on}{}", said(&short, log, 300)));
+    }
+}
+
+fn said(text: &str, log: &RunLog, max: usize) -> String {
+    let text: String = text.chars().take(4096).collect();
+    log.mask_text(&text).chars().take(max).collect()
 }
 
 fn environment_of(spec: &str) -> Option<String> {
@@ -533,6 +581,7 @@ impl Code {
         let mut lease_until = Instant::now() + cfg.lease;
         let mut hard = Instant::now() + job.timeout + PREPARE + cfg.lease;
         let mut seq = 0u64;
+        let mut used = None;
         let mut looked = Instant::now();
         // A person stopping the run (`RunLog::stop`): the runner stops the job and sends what it
         // printed up to then; how long that may take.
@@ -577,40 +626,21 @@ impl Code {
                     let _ = reply.send(r);
                 }
                 Some(Event::Renewed { attempt: a }) if a == attempt => lease_until = Instant::now() + cfg.lease,
+                Some(Event::Used { attempt: a, used: u }) if a == attempt => used = Some(*u),
                 Some(Event::Ended { attempt: a, ended }) if a == attempt => {
-                    let end = match ended.end {
-                        agent_proto::ci::End::Exited { code } => RunnerEnd::Exited(code),
-                        agent_proto::ci::End::TimedOut => RunnerEnd::TimedOut,
-                        agent_proto::ci::End::OutOfMemory => RunnerEnd::OutOfMemory,
-                        agent_proto::ci::End::Couldnt { whose, about, why } => {
-                            let about = about.map(|a| match a {
-                                agent_proto::ci::About::Image => About::Image,
-                                agent_proto::ci::About::Size => About::Size,
-                            });
-                            let cause = match whose {
-                                agent_proto::ci::Whose::Spec if about.is_some() => Cause::Spec,
-                                _ => Cause::Roll,
-                            };
-                            // The runner's words are untrusted text: bounded, masked like output, short.
-                            let why: String = why.chars().take(4096).collect();
-                            let why: String = log.mask_text(&why).chars().take(500).collect();
-                            RunnerEnd::Couldnt { cause, about: if cause == Cause::Spec { about } else { None }, why: format!("on runner {}: {why}", runner.name) }
-                        }
-                    };
-                    if let Some(short) = ended.short {
-                        let short: String = short.chars().take(4096).collect();
-                        let short: String = log.mask_text(&short).chars().take(300).collect();
-                        log.short(&format!("on runner {}: {short}", runner.name));
-                    }
+                    let end = end_of(ended.end, log, &format!("on runner {}: ", runner.name));
+                    short_of(ended.short, log, &format!("on runner {}: ", runner.name));
                     let end = if drain_until.is_some() { RunnerEnd::Stopped } else { end };
-                    return Dispatched::Ran(RunnerRun {
+                    let used = used.filter(|_| end == RunnerEnd::Exited(0));
+                    return Dispatched::Ran(Box::new(RunnerRun {
                         runner: on,
                         end,
+                        used,
                         queued,
                         prepare: Duration::from_millis(ended.prepare_ms.min(u64::MAX >> 1)),
                         run: Duration::from_millis(ended.run_ms.min(u64::MAX >> 1)),
                         masks,
-                    });
+                    }));
                 }
                 Some(Event::Claimed { reply, .. }) => {
                     let _ = reply.send(Err(Error::Conflict("it isn't waiting for that attempt".into())));
@@ -743,6 +773,7 @@ impl Code {
             attempt: attempt as u32,
             repo: job.repo.full_name(),
             check: job.check.to_string(),
+            changeset: row.changeset.clone(),
             lease_ms: lease.as_millis() as u64,
             grant,
             image: job.image.to_string(),
@@ -752,6 +783,7 @@ impl Code {
             cpus: job.cpus,
             memory_mb: job.memory_mb,
             timeout_ms: job.timeout.as_millis() as u64,
+            watch: job.watch.clone(),
         };
         Ok((start, masks))
     }

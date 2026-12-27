@@ -341,6 +341,7 @@ impl Code {
         self.schedule_pack(repo_id);
         self.schedule_checkout(repo_id);
         self.resume_auto_land(repo_id);
+        self.tend_ci(repo_id);
         match self.db.active_entries(repo_id) {
             Ok(e) if !e.is_empty() => self.kick(repo_id),
             Ok(_) => {}
@@ -581,6 +582,7 @@ impl Code {
             Target::Agents(owner) => self.db.owner(owner).ok().flatten().map(|o| format!("{AGENTS_KEY}{}", o.id)),
             Target::RepoId(id) => self.db.repo_by_id(id).ok().flatten().map(|r| r.id),
             Target::CiJob(id) => one("SELECT repo_id FROM ci_runner_jobs WHERE id = ?", id),
+            Target::CiMachine(id) => one("SELECT repo_id FROM ci_machines WHERE id = ?", id),
         }
     }
 
@@ -636,6 +638,9 @@ pub(crate) enum Target {
     RepoId(String),
     /// A CI runner's job (`/v1/code/ci/jobs/{job}/…`): its run waits on the repo's owner.
     CiJob(String),
+    /// One of roll's machines for checks (`/v1/code/ci/machines/{machine}/…`): its jobs' runs are on
+    /// the repo's owner.
+    CiMachine(String),
 }
 
 fn decode(s: &str) -> String {
@@ -651,6 +656,7 @@ pub(crate) fn classify(path: &str) -> Option<Target> {
         ["v1", "code", "threads", id, ..] => Target::Thread(decode(id)),
         ["v1", "code", "work", id, ..] => Target::Work(decode(id)),
         ["v1", "code", "ci", "jobs", id, ..] => Target::CiJob(decode(id)),
+        ["v1", "code", "ci", "machines", id, ..] => Target::CiMachine(decode(id)),
         // A document is a change or a work item, by its (decoded) id's prefix, as the handler reads it.
         ["v1", "code", "documents", id] => match decode(id) {
             id if id.starts_with("chg_") => Target::Change(id),
@@ -668,7 +674,7 @@ pub(crate) fn classify(path: &str) -> Option<Target> {
     };
     match &t {
         Target::Repo(o, r) if o.is_empty() || r.is_empty() => None,
-        Target::Change(id) | Target::Thread(id) | Target::Work(id) | Target::Agents(id) | Target::RepoId(id) | Target::CiJob(id) if id.is_empty() => None,
+        Target::Change(id) | Target::Thread(id) | Target::Work(id) | Target::Agents(id) | Target::RepoId(id) | Target::CiJob(id) | Target::CiMachine(id) if id.is_empty() => None,
         _ => Some(t),
     }
 }

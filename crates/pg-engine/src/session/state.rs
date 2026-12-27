@@ -73,6 +73,11 @@ pub trait Cluster: Send + Sync {
     fn database_options(&self, _oid: u32) -> DbOptions {
         DbOptions::default()
     }
+    /// Lock shared object `key` (LockSharedObject) in `mode` until `txn` ends, against every
+    /// database's transactions.
+    fn lock_shared(&self, txn: &mut crate::txn::TxnState, key: &[u8], mode: crate::txn::locks::LockMode) -> Result<()> {
+        txn.lock(key, mode, crate::txn::locks::WaitPolicy::Block, &|| "a shared object".into()).map(drop)
+    }
     /// Commit `txn`; the engine also takes changes to the cluster-wide catalogs (roles,
     /// memberships, …) to every other database.
     fn commit(&self, mut txn: crate::txn::Txn) -> Result<u64> {
@@ -83,10 +88,9 @@ pub trait Cluster: Send + Sync {
     fn commit_in(&self, txn: &mut crate::txn::Txn) -> Result<u64> {
         txn.commit_in()
     }
-    /// The other databases, opened, for what refers to roles there: (oid, name, database).
-    fn other_databases(&self, _current: u32) -> Vec<(u32, String, Arc<Database>)> {
-        Vec::new()
-    }
+    /// Show `look` each other database, for what in its catalog refers to roles: its oid and name, and the
+    /// database, there only during the call (None: its catalog can't be read).
+    fn other_databases(&self, _current: u32, _look: &mut dyn FnMut(u32, &str, Option<&Arc<Database>>)) {}
     /// The databases open now (sessions' locks and statistics are in them; a closed one
     /// has no sessions).
     fn opened_databases(&self) -> Vec<Arc<Database>> {
@@ -155,6 +159,11 @@ pub trait Cluster: Send + Sync {
     /// connections, as libpq's is the operating system user the server runs as).
     fn bootstrap_superuser(&self) -> String {
         "postgres".into()
+    }
+    /// What that role is called by now: the server's own workers log in as it. (Another role may
+    /// have the name from before.)
+    fn superuser_name(&self) -> String {
+        self.bootstrap_superuser()
     }
     /// The logical replication apply workers (None: subscriptions never run).
     fn logical_workers(&self) -> Option<Arc<crate::repl::apply::Workers>> {
@@ -484,6 +493,8 @@ pub struct SessionState {
     pub local_addr: Cell<Option<std::net::SocketAddr>>,
     /// What the server log reads of the connection (addresses, line counters).
     pub log_conn: RefCell<crate::log::Conn>,
+    /// The indexes on expressions, judged whether a reader may compute them (`exec::derive`), by oid.
+    pub judged: RefCell<HashMap<u32, crate::exec::derive::Kept>>,
 }
 
 /// While alive, notices are collected instead of streamed (`SessionState::hold_notices`).
@@ -638,6 +649,7 @@ impl SessionState {
             peer: Cell::new(None),
             local_addr: Cell::new(None),
             log_conn: RefCell::default(),
+            judged: RefCell::default(),
         }
     }
 
@@ -699,7 +711,8 @@ impl SessionState {
             }
         }
         let _pop = Pop(&self.frames, n);
-        f(n).map_err(|e| e.in_frames(&self.frames.borrow()))
+        // (A function's call, a trigger's: each on its way into the next, so with the stack that takes.)
+        crate::stack::grow(|| f(n)).map_err(|e| e.in_frames(&self.frames.borrow()))
     }
 
     /// After a panic ended the running statement: what its calls had pushed goes (the

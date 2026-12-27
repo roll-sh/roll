@@ -131,6 +131,9 @@ impl Secrets {
             let mark = if f.issue == Issue::Leaked {
                 let env = envs::by_slug(c, project, &f.environment)?;
                 crate::leak_alerts::open(c, project)?.into_iter().find(|a| a.env_id == env.id && a.path == f.path && a.key == f.key).map(|a| a.mark).ok_or_else(|| Error::NotFound(format!("{}'s leak is resolved", f.key)))?
+            } else if f.issue == Issue::ResourceLeaked {
+                // So is a resource's password.
+                crate::leak_alerts::open_resources(c)?.into_iter().find(|l| l.key == f.key).map(|l| l.mark).ok_or_else(|| Error::NotFound(format!("{}'s leak is resolved", f.key)))?
             } else {
                 String::new()
             };
