@@ -1099,3 +1099,35 @@ async fn reads_of_programs_lock_as_the_statement_around_them() {
         }
     }
 }
+
+/// What 8.4.13 does. Back at a savepoint from before anything was read, locked or written, the transaction begins
+/// anew; from any other it goes on with its snapshot.
+#[tokio::test]
+async fn a_savepoint_from_before_the_first_read() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE u (id INT PRIMARY KEY, v INT); INSERT INTO u VALUES (1, 1); CREATE TABLE w (id INT PRIMARY KEY)").await;
+    let read = "SELECT COUNT(*) FROM u";
+    for (n, (before, back, sees)) in [
+        (format!("BEGIN; SAVEPOINT s; {read}"), "ROLLBACK TO s", "1"),
+        (format!("BEGIN; SAVEPOINT s; INSERT INTO w VALUES (1); {read}"), "ROLLBACK TO s", "1"),
+        (format!("BEGIN; SAVEPOINT s; SAVEPOINT t; {read}"), "ROLLBACK TO t; ROLLBACK TO s", "1"),
+        (format!("BEGIN; {read}; SAVEPOINT s; INSERT INTO w VALUES (1)"), "ROLLBACK TO s", "0"),
+        (format!("BEGIN; INSERT INTO w VALUES (1); SAVEPOINT s; {read}"), "ROLLBACK TO s", "0"),
+        (format!("BEGIN; SELECT * FROM w FOR UPDATE; SAVEPOINT s; {read}"), "ROLLBACK TO s", "0"),
+        (format!("BEGIN; SAVEPOINT s; {read}; SAVEPOINT t"), "ROLLBACK TO t", "0"),
+        (format!("BEGIN; SAVEPOINT s; {read}"), "RELEASE SAVEPOINT s", "0"),
+        ("START TRANSACTION WITH CONSISTENT SNAPSHOT; SAVEPOINT s; INSERT INTO w VALUES (1)".into(), "ROLLBACK TO s", "0"),
+    ].into_iter().enumerate() {
+        c.run(&before).await;
+        let id = 100 + n;
+        assert_eq!(other.run(&format!("INSERT INTO u VALUES ({id}, 1)")).await, "ok 1");
+        c.run(back).await;
+        assert_eq!(c.run(&format!("SELECT COUNT(*) FROM u WHERE id = {id}")).await, sees, "{before}; {back}");
+        c.run("ROLLBACK").await;
+        assert_eq!(c.run("SELECT COUNT(*) FROM w").await, "0", "{before}; {back}");
+    }
+    // The locks go too.
+    c.run("BEGIN; SAVEPOINT s; UPDATE u SET v = 2 WHERE id = 1; ROLLBACK TO s").await;
+    assert_eq!(other.run("SELECT v FROM u WHERE id = 1 FOR UPDATE NOWAIT").await, "1");
+}

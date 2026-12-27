@@ -125,21 +125,26 @@ impl Session {
                 self.open_transaction()?;
                 // One of the same name goes; counted as if it stayed until the statement is over.
                 self.rest.set(self.rest.bytes() + name.name.len() + ENTRY)?;
-                let at = self.transaction.tx.as_ref().expect("just opened").savepoint();
+                let tx = self.transaction.tx.as_ref().expect("just opened");
+                let (at, first) = (tx.savepoint(), !self.transaction.holds && !tx.has_writes() && tx.snapshot_at().is_none());
                 let all = &mut self.transaction.savepoints;
-                all.retain(|(n, _)| !crate::catalog::same_name(n, &name.name));
-                all.push((name.name.clone(), at));
+                all.retain(|(n, ..)| !crate::catalog::same_name(n, &name.name));
+                all.push((name.name.clone(), at, first));
                 self.statement_ended(&Ok(())).await?;
                 self.ok(more, sink).await
             }
             S::RollbackTo(name) | S::ReleaseSavepoint(name) => {
                 let all = &mut self.transaction.savepoints;
-                let Some(n) = all.iter().position(|(n, _)| crate::catalog::same_name(n, &name.name)) else {
+                let Some(n) = all.iter().position(|(n, ..)| crate::catalog::same_name(n, &name.name)) else {
                     return Err(Error::new(1305, format!("SAVEPOINT {} does not exist", name.name)));
                 };
-                let at = all[n].1;
+                let (_, at, first) = all[n];
                 if matches!(s.kind, S::RollbackTo(_)) {
                     all.truncate(n + 1);
+                    if first {
+                        self.begin_again().await?;
+                        return self.ok(more, sink).await;
+                    }
                     self.transaction.tx.as_ref().expect("a savepoint is in a transaction").rollback_to(at).map_err(from_store)?;
                 } else {
                     all.truncate(n);
