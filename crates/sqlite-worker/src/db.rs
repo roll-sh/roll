@@ -79,7 +79,8 @@ const NO_ROOM: Error = Error::Lost("too much was in progress at once, and there 
 /// A database in use here. Its worker starts with the first connection and ends with this.
 pub struct Db {
     pool: Arc<Pool>,
-    who: Who,
+    /// For whom what it takes is counted ([`Db::counts_for`]).
+    who: Mutex<Who>,
     store: store::Db,
     slots: Arc<Semaphore>,
     state: Mutex<In>,
@@ -143,12 +144,18 @@ impl Db {
         let newest = store.snapshot()?;
         let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, awake: 0, last_used: Instant::now(), closed: false };
         let slots = Arc::new(Semaphore::new(pool.cfg.limits.connections as usize));
-        Ok(Arc::new(Db { pool: pool.clone(), who, store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
+        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
     }
 
     /// For whom what this database takes is held.
-    pub fn who(&self) -> &Who {
-        &self.who
+    pub fn who(&self) -> Who {
+        self.who.lock().clone()
+    }
+
+    /// What it takes from now on is counted for `who`: its account, or that one's plan, is another. (What is held stays where it was
+    /// counted.)
+    pub fn counts_for(&self, who: Who) {
+        *self.who.lock() = who;
     }
 
     /// What counts the bytes that rolld holds of what its clients sent ([`Pool::memory`]).
@@ -214,7 +221,7 @@ impl Db {
             let worker = match worker {
                 Some(w) => w,
                 None => {
-                    let w = Arc::new(self.pool.take(&self.who).await?);
+                    let w = Arc::new(self.pool.take(&self.who()).await?);
                     let mut s = self.state.lock();
                     // (It may have been closed meanwhile. From here on `close` ends this one too.)
                     if s.closed {
@@ -416,7 +423,7 @@ impl Rewrite {
     /// Ask SQLite something about the database as it will be, with `count` pages, before any of it counts.
     pub async fn ask(&mut self, count: u32, sql: &str, bounds: Bounds) -> Result<Answer, Error> {
         let db = self.user.0.clone();
-        let worker = Arc::new(db.pool.take(&db.who).await?);
+        let worker = Arc::new(db.pool.take(&db.who()).await?);
         worker.order(Order::Start { version: self.version() + 1, pages: count }, None).map_err(Error::Start)?;
         let socket = worker.connect(1).map_err(Error::Start)?;
         let link = Link { id: 1, requests: 0, socket: BufReader::with_capacity(16 << 10, socket), worker };
@@ -661,9 +668,9 @@ impl Conn {
         let db = &self.user.0;
         let next = if has.is_some() { self.step + 1 } else { 0 };
         let (step, lane) = db.pool.answers.iter().enumerate().skip(next).find(|(_, lane)| lane.size >= n).ok_or(Error::Full(Full::Database))?;
-        let _waits = has.map(|_| lane.waiting.take(&db.who, 1)).transpose()?;
+        let _waits = has.map(|_| lane.waiting.take(&db.who(), 1)).transpose()?;
         let size = self.room.saturating_add(FRAME).min(lane.size).max(n);
-        self.purse = Some(lane.room.wait(&db.who, size, until).await?);
+        self.purse = Some(lane.room.wait(&db.who(), size, until).await?);
         self.step = step;
         Ok(())
     }
@@ -685,7 +692,7 @@ impl Conn {
             _ => 0,
         };
         let db = &self.user.0;
-        let _held = db.pool.moving.wait(&db.who, size, Instant::now() + db.pool.cfg.wait).await?;
+        let _held = db.pool.moving.wait(&db.who(), size, Instant::now() + db.pool.cfg.wait).await?;
         let frame = wire::header(&message, 0).map_err(|_| SqlError { code: 18, message: "the statement and its values are too large".into() })?;
         self.busy = true;
         self.began = Instant::now();
@@ -803,7 +810,7 @@ impl Conn {
     /// Room for `n` bytes on their way from or to the worker.
     async fn moving(&self, n: usize) -> Result<Hold, Error> {
         let db = &self.user.0;
-        Ok(db.pool.moving.wait(&db.who, n, self.patience()).await?)
+        Ok(db.pool.moving.wait(&db.who(), n, self.patience()).await?)
     }
 
     /// So many bytes from the worker. (The buffer grows with what arrives, not with what was announced.)

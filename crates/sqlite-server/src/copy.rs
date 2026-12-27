@@ -85,7 +85,7 @@ async fn dump_while(db: &Arc<Db>, format: DumpFormat, cfg: &Config, kept: impl S
         DumpFormat::Sqlite => {
             let snapshot = db.store().snapshot().map_err(Error::from)?;
             let count = snapshot.pages();
-            let held = (kept, db.memory().take(db.who(), DUMPING.min(5 * count as usize * PAGE))?);
+            let held = (kept, db.memory().take(&db.who(), DUMPING.min(5 * count as usize * PAGE))?);
             let db = db.clone();
             tokio::spawn(async move {
                 let _held = held;
@@ -247,7 +247,7 @@ async fn write_rows(db: &Db, c: &mut Conn, table: &str, columns: &[String], w: &
                 for row in rows {
                     // (As SQL a value is up to twice as long.)
                     let length = row.iter().map(|v| 32 + 2 * v.bytes()).sum::<usize>() + table.len() + columns.len();
-                    w.held = both(w.held.take(), Some(db.memory().take(db.who(), length).map_err(|e| Some(e.into()))?));
+                    w.held = both(w.held.take(), Some(db.memory().take(&db.who(), length).map_err(|e| Some(e.into()))?));
                     w.text.push_str(&format!("INSERT INTO {table}({columns}) VALUES("));
                     for (i, v) in row.iter().enumerate() {
                         if i > 0 {
@@ -438,7 +438,7 @@ fn own_header(page: &[u8], came: u32) -> (Bytes, u32) {
 async fn load_sql(db: &Arc<Db>, c: &mut Conn, body: Body, cfg: &Config) -> Result<(), Refused> {
     let until = Instant::now() + cfg.load_time;
     let bounds = || Bounds { read_only: false, time_ms: cfg.statement_time.min(until.saturating_duration_since(Instant::now())).as_millis() as u64, answer_bytes: 0, truncate: false };
-    let _held = db.memory().take(db.who(), LOADING)?;
+    let _held = db.memory().take(&db.who(), LOADING)?;
     // (As SQLite's own shell loads a dump: its tables come in any order.)
     c.sequence("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;".into(), bounds()).await?;
     let mut body = body.into_data_stream();
