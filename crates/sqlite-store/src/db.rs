@@ -65,6 +65,8 @@ pub(crate) struct Core {
     pub inner: Mutex<Inner>,
     turn: Arc<Semaphore>,
     publishing: tokio::sync::Mutex<()>,
+    #[cfg(debug_assertions)]
+    names: Mutex<Names>,
     /// Held by whoever replaces layers: not by a flush that only adds one.
     pub layers: tokio::sync::Mutex<()>,
     lost: watch::Sender<Option<Error>>,
@@ -111,6 +113,16 @@ impl Inner {
     pub fn unstored(&self) -> bool {
         self.stack.covered() > self.published || self.named && self.pending.is_empty()
     }
+}
+
+/// What the states of an open database name, for [`Core::agrees`].
+#[cfg(debug_assertions)]
+struct Names {
+    covered: Version,
+    /// By the last one, whether or not its answer was heard.
+    named: HashSet<String>,
+    /// By one before that, and not any more.
+    gone: HashSet<String>,
 }
 
 /// Why pages are read.
@@ -169,6 +181,8 @@ impl Db {
             }),
             turn: Arc::new(Semaphore::new(1)),
             publishing: Default::default(),
+            #[cfg(debug_assertions)]
+            names: Mutex::new(Names { covered: opened.state.covered, named: opened.state.refs.iter().cloned().collect(), gone: HashSet::new() }),
             layers: Default::default(),
             lost: watch::Sender::new(None),
             closing: watch::Sender::new(false),
@@ -317,7 +331,10 @@ impl Db {
         // One that nobody wrote stays as it is, with what is known of its wake-ups.
         let used = !rests && (named || !core.first.lock().is_empty() || stack.covered() > core.found);
         let tenant = core.tenant.write().await.take().ok_or(Error::Closed)?;
-        *core.stored.lock() = Some(tenant.close_with(used.then(|| core.state(&stack, Vec::new()))).await?);
+        let state = used.then(|| core.state(&stack, Vec::new()));
+        #[cfg(debug_assertions)]
+        core.agrees(state.as_ref().map(|s| (s, &*stack)), true);
+        *core.stored.lock() = Some(tenant.close_with(state).await?);
         Ok(())
     }
 }
@@ -529,6 +546,8 @@ impl Core {
             // The log names layers that this state doesn't have yet: it must stay for them.
             let ahead = !pending.is_empty() || next.layers().count() > next.stored().len() + next.parts.len();
             let state = self.state(&next, pending);
+            #[cfg(debug_assertions)]
+            self.agrees(Some((&state, &next)), false);
             let tenant = self.tenant.read().await;
             let tenant = tenant.as_ref().ok_or(Error::Closed)?;
             let advanced = if ahead { tenant.advance_kept(state).await } else { tenant.advance(state).await };
@@ -544,7 +563,9 @@ impl Core {
         Ok(())
     }
 
-    /// What the manifest says of `stack`. `refs`: layers that it isn't made of yet.
+    /// What the manifest says of `stack`. `refs`: layers that it isn't made of yet. **It names every layer it's made of and every one
+    /// that a commit after it names; and never one that a state before it let go of**, stored or not, as that may be deleted. Every
+    /// state of an open database comes from here.
     fn state(&self, stack: &Stack, mut refs: Vec<String>) -> tenant_log::State {
         refs.extend(stack.layers().filter(|l| l.meta.data.is_none()).map(|l| l.meta.key.clone()));
         let stored = Stack { runs: stack.stored().to_vec(), parts: stack.parts.clone(), ..Default::default() };
@@ -569,6 +590,49 @@ impl Core {
             warm,
         };
         tenant_log::State { state: serde_json::to_value(state).expect("plain data"), covered: stack.covered(), refs }
+    }
+
+    /// Whether what is stored from now on, `state` of a stack or else the one before, is as [`Core::state`] says. If not the process ends:
+    /// most states are stored by tasks whose panic nobody would hear of. (rv-kv's, from kv-store.)
+    #[cfg(debug_assertions)]
+    fn agrees(&self, state: Option<(&tenant_log::State, &Stack)>, last: bool) {
+        let missing = |of: &mut dyn Iterator<Item = &Arc<Layer>>, named: &HashSet<String>| -> Vec<String> {
+            of.filter(|l| l.meta.data.is_none() && !named.contains(&l.meta.key)).map(|l| l.meta.key.clone()).collect()
+        };
+        let mut n = self.names.lock();
+        if let Some((s, stack)) = state {
+            let new: HashSet<String> = s.refs.iter().cloned().collect();
+            let back: Vec<_> = new.intersection(&n.gone).collect();
+            if !back.is_empty() {
+                self.disagrees(&format!("a state up to {} names again what one before it let go of: {back:?}", s.covered));
+            }
+            let own = missing(&mut stack.stored().iter().filter_map(Run::layer).chain(&stack.parts), &new);
+            if !own.is_empty() {
+                self.disagrees(&format!("a state up to {} doesn't name what it's made of: {own:?}", s.covered));
+            }
+            let old = std::mem::replace(&mut n.named, new);
+            let gone: Vec<String> = old.difference(&n.named).cloned().collect();
+            n.gone.extend(gone);
+            n.covered = s.covered;
+        }
+        // By what was committed, not by what is said to be pending.
+        let now = self.inner.lock().stack.clone();
+        let mut later = now.runs.iter().filter_map(Run::layer).filter(|l| l.meta.to > n.covered).peekable();
+        // (The history has to keep a state with names for a commit after it, which a close can't say: `advance_kept`.)
+        if last && state.is_some() && later.peek().is_some() {
+            self.disagrees(&format!("a close stores a state up to {}, with a large commit after it", n.covered));
+        }
+        let missing = missing(&mut later, &n.named);
+        if !missing.is_empty() {
+            self.disagrees(&format!("the state up to {} doesn't name what a commit after it does: {missing:?}", n.covered));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn disagrees(&self, how: &str) -> ! {
+        // (Not `eprintln`: a test would keep that to itself.)
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{}: {how}\n", self.id).as_bytes());
+        std::process::abort()
     }
 
     fn cached(&self, page: u32, at: Version) -> Option<Bytes> {
@@ -1029,6 +1093,13 @@ impl Writer {
         let tenant = tenant.as_ref().ok_or(Error::Closed)?;
         tenant.ready().await.map_err(|e| core.fail(e.into()))?;
         core.usable_for_writer()?;
+        #[cfg(debug_assertions)]
+        {
+            let named = core.names.lock();
+            if let Some(l) = self.spilled.layers().find(|l| !named.named.contains(&l.meta.key)) {
+                core.disagrees(&format!("a commit names {}, and the state up to {} doesn't", l.meta.key, named.covered));
+            }
+        }
 
         let mut i = core.inner.lock();
         let version = tenant.append(&[&frame]).map_err(|e| core.fail(e.into()))?;
