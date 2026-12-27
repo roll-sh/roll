@@ -2025,6 +2025,104 @@ async fn an_enum_in_an_expression_is_a_text() {
     assert_eq!(c.run("SELECT id FROM t WHERE COALESCE(s, RPAD(NULL, 2, '*')) IN ('NEW', 'OPEN') ORDER BY id").await, "1\n2");
 }
 
+/// A parameter is what stands beside it, whatever the client sends it as: exact beside an integer or a DECIMAL.
+/// (Each is 8.4.13's: the type of the column a table gets from it, and its value.)
+#[tokio::test]
+async fn a_parameter_has_the_type_of_what_stands_beside_it() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, b BIGINT, bu BIGINT UNSIGNED, m DECIMAL(24,4), d DOUBLE, s VARCHAR(20)); INSERT INTO a VALUES (1, 9007199254740993, 9007199254740993, 12345678901234567.88, 2.5, '3')").await;
+    let mut wrong = String::new();
+    for (x, v, ty, value) in [
+        ("id + ?", "3", "bigint", "4"),
+        ("id + ?", "2.5", "decimal(65,30)", "3.500000000000000000000000000000"),
+        ("id + ?", "2.5e0", "double", "3.5"),
+        ("id + ?", "'3'", "bigint", "4"),
+        ("id + ?", "'2.5'", "decimal(65,30)", "3.500000000000000000000000000000"),
+        ("id + ?", "NULL", "bigint", "NULL"),
+        ("id + ?", "CAST(9007199254740993 AS SIGNED)", "bigint", "9007199254740994"),
+        ("id + ?", "'9007199254740993'", "bigint", "9007199254740994"),
+        ("m + ?", "3", "decimal(65,30)", "12345678901234570.880000000000000000000000000000"),
+        ("m + ?", "2.5", "decimal(65,30)", "12345678901234570.380000000000000000000000000000"),
+        ("m + ?", "2.5e0", "double", "1.234567890123457e16"),
+        ("m + ?", "'3'", "decimal(65,30)", "12345678901234570.880000000000000000000000000000"),
+        ("m + ?", "'2.5'", "decimal(65,30)", "12345678901234570.380000000000000000000000000000"),
+        ("m + ?", "NULL", "decimal(65,30)", "NULL"),
+        ("m + ?", "CAST(9007199254740993 AS SIGNED)", "decimal(65,30)", "21352878155975560.880000000000000000000000000000"),
+        ("m + ?", "'9007199254740993'", "decimal(65,30)", "21352878155975560.880000000000000000000000000000"),
+        ("d + ?", "3", "double", "5.5"),
+        ("d + ?", "2.5", "double", "5"),
+        ("d + ?", "2.5e0", "double", "5"),
+        ("d + ?", "'3'", "double", "5.5"),
+        ("d + ?", "'2.5'", "double", "5"),
+        ("d + ?", "NULL", "double", "NULL"),
+        ("d + ?", "CAST(9007199254740993 AS SIGNED)", "double", "9.007199254740994e15"),
+        ("d + ?", "'9007199254740993'", "double", "9.007199254740994e15"),
+        ("? * 3", "3", "bigint", "9"),
+        ("? * 3", "2.5", "decimal(65,30)", "7.500000000000000000000000000000"),
+        ("? * 3", "2.5e0", "double", "7.5"),
+        ("? * 3", "'3'", "bigint", "9"),
+        ("? * 3", "'2.5'", "decimal(65,30)", "7.500000000000000000000000000000"),
+        ("? * 3", "NULL", "bigint", "NULL"),
+        ("? * 3", "CAST(9007199254740993 AS SIGNED)", "bigint", "27021597764222979"),
+        ("? * 3", "'9007199254740993'", "bigint", "27021597764222979"),
+        ("ROUND(?)", "3", "decimal(36,0)", "3"),
+        ("ROUND(?)", "2.5", "decimal(36,0)", "3"),
+        ("ROUND(?)", "2.5e0", "double", "2"),
+        ("ROUND(?)", "'3'", "decimal(36,0)", "3"),
+        ("ROUND(?)", "'2.5'", "decimal(36,0)", "3"),
+        ("ROUND(?)", "NULL", "decimal(36,0)", "NULL"),
+        ("ROUND(?)", "CAST(9007199254740993 AS SIGNED)", "decimal(36,0)", "9007199254740993"),
+        ("ROUND(?)", "'9007199254740993'", "decimal(36,0)", "9007199254740993"),
+        ("? + ?", "3", "double", "6"),
+        ("? + ?", "2.5", "double", "5"),
+        ("? + ?", "2.5e0", "double", "5"),
+        ("? + ?", "'3'", "double", "6"),
+        ("? + ?", "'2.5'", "double", "5"),
+        ("? + ?", "NULL", "double", "NULL"),
+        ("? + ?", "CAST(9007199254740993 AS SIGNED)", "double", "1.8014398509481984e16"),
+        ("? + ?", "'9007199254740993'", "double", "1.8014398509481984e16"),
+        ("COALESCE(m, ?)", "3", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "2.5", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "2.5e0", "double", "1.2345678901234568e16"),
+        ("COALESCE(m, ?)", "'3'", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "'2.5'", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "'abc'", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "NULL", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "CAST(9007199254740993 AS SIGNED)", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "'9007199254740993'", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("IF(1, ?, m)", "3", "decimal(65,30)", "3.000000000000000000000000000000"),
+        ("IF(1, ?, m)", "2.5", "decimal(65,30)", "2.500000000000000000000000000000"),
+        ("IF(1, ?, m)", "2.5e0", "double", "2.5"),
+        ("IF(1, ?, m)", "'3'", "decimal(65,30)", "3.000000000000000000000000000000"),
+        ("IF(1, ?, m)", "'2.5'", "decimal(65,30)", "2.500000000000000000000000000000"),
+        ("IF(1, ?, m)", "NULL", "decimal(65,30)", "NULL"),
+        ("IF(1, ?, m)", "CAST(9007199254740993 AS SIGNED)", "decimal(65,30)", "9007199254740993.000000000000000000000000000000"),
+        ("IF(1, ?, m)", "'9007199254740993'", "decimal(65,30)", "9007199254740993.000000000000000000000000000000"),
+    ] {
+        c.run(&format!("DROP TABLE IF EXISTS tt; SET @v = {v}; PREPARE s FROM 'CREATE TABLE tt AS SELECT {x} r FROM a'")).await;
+        let said = c.run(&format!("EXECUTE s USING {}", vec!["@v"; x.matches('?').count()].join(", "))).await;
+        let is = c.run("SELECT (SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'tt'), (SELECT CAST(r AS CHAR) FROM tt)").await;
+        if is != format!("{ty}|{value}") {
+            wrong += &format!("{x} with {v}: {is}, not {ty}|{value} ({said})\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    // What is stored, and what isn't a number.
+    for (q, v, left) in [
+        ("b = b + ?", "'1'", "9007199254740994|9007199254740993|12345678901234567.8800"), ("b = b + ?", "'2.5'", "9007199254740996|9007199254740993|12345678901234567.8800"), ("bu = bu + ?", "'-1'", "9007199254740993|9007199254740992|12345678901234567.8800"),
+        ("m = m + ?", "'0.1'", "9007199254740993|9007199254740993|12345678901234567.9800"), ("m = m * ?", "'2.7'", "9007199254740993|9007199254740993|33333333033333333.2760"), ("m = CASE WHEN id = 2 THEN m + ? ELSE m END", "'0.1'", "9007199254740993|9007199254740993|12345678901234567.8800"),
+        ("m = ? + ?", "'0.1'", "9007199254740993|9007199254740993|0.2000"), ("m = -?", "'12345678901234567.88'", "9007199254740993|9007199254740993|-12345678901234567.8800"),
+        ("b = b + ?", "'7x'", "1292 Truncated incorrect INTEGER value: '7x'"), ("m = m + ?", "'abc'", "1292 Truncated incorrect DECIMAL value: 'abc'"), ("b = ?", "'abc'", "1366 Incorrect integer value: 'abc' for column 'b' at row 1"),
+    ] {
+        c.run(&format!("SET @v = {v}; PREPARE s FROM 'UPDATE a SET {q}'; BEGIN")).await;
+        let said = c.run(&format!("EXECUTE s USING {}", vec!["@v"; q.matches('?').count()].join(", "))).await;
+        let is = if said.starts_with("ok") { c.run("SELECT b, bu, m FROM a").await } else { said };
+        c.run("ROLLBACK").await;
+        assert_eq!(is, left, "{q} with {v}");
+    }
+}
+
 /// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)
 #[tokio::test]
 async fn exists_evaluates_no_select_list() {
