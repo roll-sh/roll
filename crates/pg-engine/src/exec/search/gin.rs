@@ -296,7 +296,7 @@ fn row_tokens(col: usize, v: &Value, path_ops: bool, out: &mut Vec<Vec<u8>>) -> 
 }
 
 /// A posting list's entry in the B-tree, besides its key's bytes and its own: a share of a node.
-const ENTRY: usize = std::mem::size_of::<(Box<[u8]>, Posting)>() * 3 / 2;
+pub(super) const ENTRY: usize = std::mem::size_of::<(Box<[u8]>, Posting)>() * 3 / 2;
 
 impl Placing for Elements {
     const ROW_CAP: bool = true;
