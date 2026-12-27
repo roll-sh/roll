@@ -7,11 +7,12 @@
 import { withSession } from "./code-token";
 import { onlyMine } from "./only-mine";
 import { shellWord } from "./shell-word";
+import type { Carried } from "./sent";
 import { approvalPath as approval, approvalsApi, approvalWhere, askedBecause, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
 import { agentsAskSaid, approvalSaid, describeHours, DO, neverSaid, NO_NAMES, wholeRule } from "./access-words";
 import { apiHeaders, call, apiUrl, ROLL_API } from "./roll-api";
 
-export { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "./access-approvals";
+export { approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "./access-approvals";
 
 export const ACTIONS = ["read", "write", "delete", "reveal", "deploy", "admin", "scan"] as const;
 export type Action = (typeof ACTIONS)[number];
@@ -696,6 +697,8 @@ export interface Approval {
   path: string;
   /** The request's query string (without `?`), which the approval is bound to as its path is. */
   query?: string;
+  /** The headers that change what it does, which it's bound to as well (`lib/sent.ts`). */
+  carries?: Carried[];
   summary: string;
   /** The request's body, secrets redacted. */
   args: unknown;

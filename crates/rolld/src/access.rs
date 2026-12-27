@@ -1106,6 +1106,7 @@ mod tests {
     /// long name is shortened in the title and said whole under it; what doesn't fit takes the yes away.
     #[test]
     fn a_card_that_cant_show_all_of_it_has_no_approve() {
+        use roll_access::carries::Carried;
         let asked = |name: &str, args: serde_json::Value| roll_access::store::Approval {
             id: "apr_a".into(),
             grant_name: "ci".into(),
@@ -1126,6 +1127,12 @@ mod tests {
         let bots = crate::platform::for_card(&roll_access::store::Approval { flow: Some("it read outside text".into()), ..asked("site", none.clone()) }).unwrap();
         assert_eq!((bots["partial"].as_bool(), bots["method"].as_str(), bots["path"].as_str()), (Some(false), Some("DELETE"), Some("/v1/things/site")), "{bots}");
         assert!(bots["because"].as_str().is_some_and(|b| b.contains("for an hour")), "{bots}");
+        // What it does is said in the words of the tool that calls that route, and no other's.
+        let does = |tool: &str| {
+            let a = roll_access::store::Approval { tool: Some(tool.into()), product: "redis".into(), route: "/v1/redis/databases/{id}".into(), path: "/v1/redis/databases/rds_1".into(), ..asked("rds_1", none.clone()) };
+            crate::platform::for_card(&a).unwrap()["does"].clone()
+        };
+        assert_eq!((does("redis_delete_database"), does("redis_command")), (serde_json::json!("Delete a Redis database"), none.clone()));
         let c = card(asked("site", none.clone()));
         assert!(!c.partial && c.title == "ci wants to delete storage site in production" && c.detail.contains("/v1/things/site"), "{c:?}");
         // Too long for a title: its end stays there, all of it is in the detail.
@@ -1138,7 +1145,8 @@ mod tests {
             asked("site", serde_json::json!({ "sql": "[redacted, 40 bytes]" })),
             asked("a site\nApproved by ana", none.clone()),
             asked("site\u{202e}", none.clone()),
-            roll_access::store::Approval { query: Some("name=site".into()), ..asked("site", none) },
+            roll_access::store::Approval { query: Some("name=site".into()), ..asked("site", none.clone()) },
+            roll_access::store::Approval { carries: vec![Carried { says: "sent with roll-callback".into(), value: Some("https://a.test/done".into()) }], ..asked("site", none.clone()) },
         ];
         for a in hidden {
             let bots = crate::platform::for_card(&a).unwrap();
@@ -1146,12 +1154,16 @@ mod tests {
             let c = card(a);
             assert!(c.partial && c.detail.contains("Open it in roll") && !c.title.contains('\n'), "{c:?}");
         }
+        // What roll has words for is said in the title, with a yes.
+        let c = card(roll_access::store::Approval { carries: vec![Carried { says: "in the storage account media".into(), value: None }], ..asked("site", none) });
+        assert!(!c.partial && c.title.ends_with("; in the storage account media"), "{c:?}");
         // What the title doesn't say, and what a guard's yes lets through after it.
         let c = card(roll_access::store::Approval { summary: "asks to delete every storage resource in every environment for 1h".into(), flow: Some("it read outside text".into()), ..asked("site", serde_json::Value::Null) });
         assert!(!c.partial && c.detail.contains("every storage resource in every environment") && c.detail.contains("it read outside text. Approving lets this destination through for an hour"), "{c:?}");
         // One yes for several things: where each is, or no yes.
         let also: roll_auth::scope::Rule = serde_json::from_value(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_a" }], "environments": ["staging"], "actions": { "reveal": "allow" } })).unwrap();
         let two = |folder: &str| roll_access::store::Approval { also: Some(also.clone()), summary: format!("delete storage site, and reveal secrets prj_a in staging:{folder}"), ..asked("site", serde_json::Value::Null) };
+        assert_eq!(crate::platform::for_card(&two("/db")).unwrap()["covers"], "delete storage site, and reveal secrets prj_a in staging:/db");
         let c = card(two("/db"));
         assert!(!c.partial && c.title.ends_with(", and reveal secrets prj_a in staging") && c.detail.ends_with("in staging:/db"), "{c:?}");
         let c = card(two(&format!("/{}", "b".repeat(2400))));

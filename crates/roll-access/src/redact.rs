@@ -44,9 +44,26 @@ const MAX_KEY: usize = 64;
 /// `arguments`) is kept as its keys, each with its value's length.
 fn length_of(x: &Value) -> Value {
     if let Value::Object(o) = x {
-        return Value::Object(o.iter().take(MAX_ITEMS).map(|(k, v)| (cut_key(k), length_of_value(v))).collect());
+        let mut out: Map<String, Value> = o.iter().take(MAX_ITEMS).map(|(k, v)| (cut_key(k), length_of_value(v))).collect();
+        if o.len() > MAX_ITEMS {
+            out.insert(END.into(), more(o.len()));
+        }
+        return Value::Object(out);
     }
     length_of_value(x)
+}
+
+/// The key that stands for an object's fields past [`MAX_ITEMS`].
+const END: &str = "…";
+
+/// What stands for a list's or an object's end past [`MAX_ITEMS`], so nobody takes what's kept for all.
+fn more(all: usize) -> Value {
+    Value::String(format!("… ({} more)", all - MAX_ITEMS))
+}
+
+/// Whether `v` is that end, kept as it is when a kept value is walked again ([`outward`]).
+fn is_more(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| s.starts_with("… (") && s.ends_with(" more)"))
 }
 
 fn cut_key(k: &str) -> String {
@@ -93,10 +110,15 @@ fn walk(v: &Value, depth: usize, product: &str, named: &[&str], mode: Named) -> 
             }
             Value::String(format!("{}… ({} bytes)", &s[..end], s.len()))
         }
-        Value::Array(a) => Value::Array(a.iter().take(MAX_ITEMS).map(|x| walk(x, depth + 1, product, named, mode)).collect()),
+        Value::Array(a) => {
+            let all = a.len() <= MAX_ITEMS || a.len() == MAX_ITEMS + 1 && a.last().is_some_and(is_more);
+            let kept = a.iter().take(if all { a.len() } else { MAX_ITEMS }).map(|x| walk(x, depth + 1, product, named, mode));
+            Value::Array(kept.chain((!all).then(|| more(a.len()))).collect())
+        }
         Value::Object(o) => {
             let mut out = Map::new();
-            for (k, x) in o.iter().take(MAX_ITEMS) {
+            let all = o.len() <= MAX_ITEMS || o.len() == MAX_ITEMS + 1 && o.get(END).is_some_and(is_more);
+            for (k, x) in o.iter().take(if all { o.len() } else { MAX_ITEMS }) {
                 // A browser step that types (`{"type": [selector, text]}`: previews' states and runs)
                 // can type a password; a `type` that's a word stays.
                 let typing = k == "type" && x.is_array();
@@ -111,6 +133,9 @@ fn walk(v: &Value, depth: usize, product: &str, named: &[&str], mode: Named) -> 
                     walk(x, depth + 1, product, named, mode)
                 };
                 out.insert(k.clone(), kept);
+            }
+            if !all {
+                out.insert(END.into(), more(o.len()));
             }
             Value::Object(out)
         }
@@ -187,7 +212,7 @@ pub fn summary(row: &Row, action: Action, method: &str, resource: Option<&str>, 
 }
 
 /// A credential hidden: a URL keeps everything but its password (`postgres://roll:[redacted]@host`).
-fn hide(x: &Value) -> Value {
+pub(crate) fn hide(x: &Value) -> Value {
     match x {
         Value::String(s) => match url::Url::parse(s) {
             Ok(mut u) if u.password().is_some() => match u.set_password(Some("redacted")) {
@@ -278,6 +303,17 @@ mod tests {
             a,
             serde_json::json!({ "id": "c1", "password": REDACTED, "branches": [{ "password": REDACTED, "connection_uri": "postgres://roll:redacted@h:5432/main" }] })
         );
+    }
+
+    /// What a long list or a large object lost is said in its place, and stays so when it's walked again.
+    #[test]
+    fn what_a_long_list_lost_is_said() {
+        let sent = serde_json::json!({ "ids": (0..137).collect::<Vec<_>>(), "all": (0..100).collect::<Vec<_>>(), "map": (0..101).map(|i| (format!("k{i:03}"), i.into())).collect::<Map<_, _>>() });
+        let kept = value(&sent, "search");
+        assert_eq!((kept["ids"].as_array().unwrap().len(), &kept["ids"][100], &kept["map"][END]), (101, &"… (37 more)".into(), &"… (1 more)".into()));
+        assert_eq!(kept["all"], sent["all"]);
+        assert_eq!(value(&kept, "search"), kept);
+        assert!(is_partial(&kept));
     }
 
     /// A row's body field that can hold a value (apps' saved `query`, Redis' `command`): the audit and an approval

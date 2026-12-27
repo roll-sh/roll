@@ -1990,8 +1990,17 @@ BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" 
                          text: the flow guard asked, or it read an outsider's words */,
                          creates: boolean /* the call makes something */, name: string | null /* what it makes: the body's
                          name, at most 64 characters; never a field that holds a value */, project: string | null /* the
-                         project it goes in, by name */, environment: string | null} | null /* a call on roll's platform that asked its
-                         person (bots.md §5.14): approve or decline decides the approval in roll-access as them */,
+                         project it goes in, by name */, environment: string | null,
+                         partial: boolean /* the card shows less than the call does: `options` holds no yes, and it's answered on
+                         the approvals page */, call: {does: string | null /* what it does, in its tool's words */, method, route,
+                         path /* the route when the path holds more than names */, args /* what it sends, secrets hidden; null
+                         when that's nothing or too long for a card */, size /* of args, in characters */, covers: string |
+                         null /* all one yes covers, when that's more than the thing named */, because: string | null /* why a
+                         guard asks */, carries: {says: string, value?: "…"}[] | null /* the headers that change what
+                         it does (docs/permissions.md, "Approvals") */} | null, into: string | null /* the space it goes into, when that isn't the turn's
+                         own */} | null /* a call on roll's platform that asked its
+                         person (bots.md §5.14): approve or decline decides the approval in roll-access as them; an approve is
+                         409 `see_it_in_roll` once the approval shows less than the request does */,
                manage: {action: "delete" | "access" | "can_lead", bot: string | null /* the bot it would change: its handle (the one it
                         was asked with, once that bot is gone) */, by: string | null /* the bot that asks */,
                         lead: boolean | null /* can_lead: true to lead goals, false to stop; null otherwise */} | null

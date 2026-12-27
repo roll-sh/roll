@@ -2081,8 +2081,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             }
             let bytes = buffered.clone().unwrap_or_default();
             // Bound to everything that decides what the request does: the method, path and body,
-            // what it's about, and the headers that change it (account, project, reviewer, and the
-            // row's own, `X-Roll-Override`: an approval of a deploy is never one past a freeze).
+            // what it's about, and the headers that change it (account, project, reviewer, the
+            // row's own, `X-Roll-Override`: an approval of a deploy is never one past a freeze, and
+            // every other one the approval tells).
+            let carries = crate::carries::of(row, &parts.headers, original.query(), bytes.is_empty(), resource.as_deref());
             let bound: Vec<String> = ["x-roll-account", "x-roll-project", "x-roll-user", "x-roll-agent"]
                 .into_iter()
                 .chain(row.admin_if)
@@ -2104,12 +2106,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 None => String::new(),
             };
             let request_hash = hash(&format!(
-                "{}\n{}\n{}\n{:?}\n{}{call}{crossed}",
+                "{}\n{}\n{}\n{:?}\n{}{}{call}{crossed}",
                 ctx.method,
                 original.path_and_query().map_or("", |p| p.as_str()),
                 hex::encode(sha2_of(&bytes)),
                 target,
-                bound.join("\n")
+                bound.join("\n"),
+                carries.bound
             ));
             let (environment, scope_path, scope_index) = match &target {
                 // When a copy's source decided, the approval is about that folder: remembering it
@@ -2162,8 +2165,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let at = if let Some(e) = &asked_env { asked_path.as_ref().map_or_else(|| within(Some(e)), |p| format!(" in {e}:{p}")) } else if with.is_empty() { String::new() } else { own_env.clone() };
                 line.replacen(action.as_str(), &actions_in_words(&own), 1).replacen(&format!(" ({} ", ctx.method), &format!("{at}{with} ({} ", ctx.method), 1)
             });
+            // What it carries, before the call the line ends with.
+            let mut summary = summary;
+            let end = summary.rfind(&format!(" ({} ", ctx.method)).unwrap_or(summary.len());
+            summary.insert_str(end, &crate::carries::in_words(&carries.told));
             let asked_rule = crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet);
-            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also, rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), crossing: crossing.clone(), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule), asked_under, agents_ask: &policy.agents_ask };
+            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also, rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), crossing: crossing.clone(), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule), asked_under, agents_ask: &policy.agents_ask, carries: carries.told };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -2967,6 +2974,8 @@ struct Asked<'a> {
     agent: bool,
     body: &'a [u8],
     request_hash: String,
+    /// The headers that change what it does, as the approval tells them.
+    carries: Vec<crate::carries::Carried>,
     /// What it does, when its body isn't JSON (a push's ref updates).
     args: Option<Value>,
     /// The environment, path and indices the request is about.
@@ -3056,7 +3065,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, query, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary, also, rule: req_rule, flow, unusual, quota, crossing, because, asked_under, agents_ask } = req;
+    let Asked { headers, path, query, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary, also, rule: req_rule, flow, unusual, quota, crossing, because, asked_under, agents_ask, carries } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -3163,6 +3172,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
                     flow_pass: pass.as_deref(),
                     asked_because: because,
                     unusual: unusual_why.as_deref(),
+                    carries: &carries,
                 })
             })
             .await
