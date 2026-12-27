@@ -501,6 +501,9 @@ fn given_groups(n: f64, given: f64, rows: f64) -> f64 {
 
 /// What expression `e` over `cols` counts in a grouping when it reads a set-returning call's column.
 fn calls_read(e: &Expr, cols: &[ColInfo]) -> Option<Groups> {
+    if !cols.iter().any(|c| matches!(c.groups, Some(Groups::Calls(_)))) {
+        return None;
+    }
     let (mut given, mut read, mut any) = (0.0f64, Vec::new(), false);
     for j in e.columns() {
         match cols.get(j) {
@@ -516,6 +519,22 @@ fn calls_read(e: &Expr, cols: &[ColInfo]) -> Option<Groups> {
     // (expression_returns_set_rows looks at the expression's top alone; a volatile call over no column: each row a group.)
     let given = if given.is_infinite() && read.is_empty() { given } else { 1.0 };
     any.then(|| Groups::Calls(Arc::new((given, read))))
+}
+
+/// What an expression over `cols` with no set-returning call in it counts in a grouping beside others: the values of the
+/// columns it reads (estimate_num_groups' pull_var_clause); reading none it is one value, or a volatile one each row's own.
+/// `parts`: the expression, or a window function's arguments.
+fn columns_read(parts: &[&Expr], cols: &[ColInfo]) -> Groups {
+    let mut read: Vec<ColInfo> = Vec::new();
+    for j in parts.iter().flat_map(|e| e.columns()) {
+        match cols.get(j) {
+            Some(ColInfo { groups: Some(Groups::Calls(x)), .. }) => read.extend(x.1.iter().cloned()),
+            Some(c) => read.push(c.clone()),
+            None => {}
+        }
+    }
+    let each = read.is_empty() && parts.iter().any(|e| crate::sql::paths::expr_volatile_deep(e));
+    Groups::Calls(Arc::new((if each { f64::INFINITY } else { 1.0 }, read)))
 }
 
 /// An output column of a node: its estimated width, and the base relation column it is.
@@ -535,6 +554,7 @@ struct ColInfo {
 enum Groups {
     Count(f64),
     /// One with a set-returning call in it: the rows the call gives, and the columns it reads.
+    /// (A window function's too, and an expression's beside a call: one row given.)
     /// estimate_num_groups counts the columns' values, and at the end the most rows any of
     /// the keys gives (srf_multiplier).
     Calls(Arc<(f64, Vec<ColInfo>)>),
@@ -2243,6 +2263,10 @@ fn subquery_var_stats(input: &Plan, cols: &mut [ColInfo], rows: f64, arm: bool) 
         for c in cols.iter_mut() {
             if let Some(v) = c.var.as_mut() {
                 v.sub = true;
+                // (get_variable_numdistinct multiplies a fraction by the tuples of the Var's relation, the subquery.)
+                if !arm {
+                    (v.tuples, v.rows) = (costs::clamp_rows(rows), costs::clamp_rows(rows));
+                }
             }
             if !arm {
                 c.groups = None;
@@ -2257,6 +2281,12 @@ fn subquery_var_stats(input: &Plan, cols: &mut [ColInfo], rows: f64, arm: bool) 
             c.groups = None;
         }
     }
+}
+
+/// The columns read through a subquery scan `n` just filtered: of a relation of `n`'s rows now (RelOptInfo.rows).
+fn sub_rows(n: &mut ExNode) {
+    let rows = n.rows;
+    n.cols.iter_mut().filter_map(|c| c.var.as_mut()).filter(|v| v.sub).for_each(|v| v.rows = rows);
 }
 
 /// examine_simple_variable over a subquery's output columns: None when they keep their
@@ -6642,7 +6672,11 @@ impl Builder<'_, '_> {
                     self.subquery_order(&tmp, &map, &names, *sorted, needed.as_ref())
                 });
                 let alt = c.node.alt.take();
-                let child_cols = c.node.cols.clone();
+                // (Its columns: the subquery's outputs, not the row marks its plan returns
+                // after them.)
+                let child_cols = &c.node.cols;
+                let outputs: Option<Vec<ColInfo>> = (child_cols.len() >= map.len())
+                    .then(|| map.iter().take(names.len()).map(|&j| child_cols.get(j).cloned().unwrap_or_default()).collect());
                 let info = Arc::new((alias.clone(), cols.clone()));
                 let saved = self.sub_alias.replace(info);
                 let mut b = self.subquery_scan(c, key);
@@ -6660,14 +6694,8 @@ impl Builder<'_, '_> {
                     n.children = vec![a.child("Subquery")];
                     b.node.alt = Some(Box::new(n));
                 }
-                // (Its columns: the subquery's outputs, not the row marks its plan returns
-                // after them.)
-                if child_cols.len() >= map.len() {
-                    b.node.cols = map
-                        .iter()
-                        .take(names.len())
-                        .map(|&j| child_cols.get(j).cloned().unwrap_or_default())
-                        .collect();
+                if let Some(outputs) = outputs {
+                    b.node.cols = outputs;
                     subquery_var_stats(input, &mut b.node.cols, b.node.rows, alias.starts_with("*SELECT* "));
                     if let Some(a) = &mut b.node.alt {
                         a.cols = b.node.cols.clone();
@@ -8121,13 +8149,17 @@ impl Builder<'_, '_> {
                 // CREATE FUNCTION function's call: its ROWS and COST.)
                 let cat = self.ctx.catalog();
                 let user = |s: &crate::sql::plan::SrfCall| cat.functions.get(&s.func.oid).filter(|f| f.returns_set);
-                let per_row = srfs
-                    .iter()
-                    .map(|s| match user(s) {
-                        Some(f) => f.prorows() as f64,
-                        None => costs::call_rows(&s.func, &s.args),
-                    })
-                    .fold(1.0f64, f64::max);
+                let read_cols = &c.node.cols;
+                let rows_of = |s: &crate::sql::plan::SrfCall| match (user(s), &s.args[..]) {
+                    (Some(f), _) => f.prorows() as f64,
+                    // (array_unnest_support: a column's average count of distinct elements, estimate_array_length.)
+                    (None, [Expr::Col(j, _)]) if s.func.name == "unnest" => read_cols
+                        .get(*j)
+                        .and_then(|c| c.var.as_ref()?.array_length(&cat))
+                        .unwrap_or_else(|| costs::call_rows(&s.func, &s.args)),
+                    _ => costs::call_rows(&s.func, &s.args),
+                };
+                let per_row = srfs.iter().map(&rows_of).fold(1.0f64, f64::max);
                 // (Each call's own cost, its arguments' and a CREATE FUNCTION function's
                 // procost: the target list reads the calls' values.)
                 let user_cost: f64 = srfs.iter().map(|s| srf_call_cost(&cat, s)).sum();
@@ -8194,35 +8226,47 @@ impl Builder<'_, '_> {
                 // (The input's columns, then the calls' values, as the expressions read them.)
                 if c.node.cols.len() == c.exported.len() {
                     let mut of = c.node.cols.clone();
-                    let rows_of = |s: &crate::sql::plan::SrfCall| match user(s) {
-                        Some(f) => f.prorows() as f64,
-                        None => costs::call_rows(&s.func, &s.args),
-                    };
                     for s in srfs {
                         let mut read: Vec<ColInfo> = Vec::new();
                         let mut seen: Vec<usize> = Vec::new();
+                        let mut volatile = s.func.volatility == 'v' || s.args.iter().any(crate::sql::paths::expr_volatile_deep);
                         for j in s.args.iter().flat_map(|a| a.columns()) {
                             if j < c.node.cols.len() && !seen.contains(&j) {
                                 seen.push(j);
-                                read.push(c.node.cols[j].clone());
+                                // (A call among the arguments, computed below: the columns it reads.)
+                                match &c.node.cols[j] {
+                                    ColInfo { groups: Some(Groups::Calls(x)), .. } => {
+                                        volatile |= x.0.is_infinite();
+                                        read.extend(x.1.iter().cloned());
+                                    }
+                                    col => read.push(col.clone()),
+                                }
                             }
                         }
-                        let volatile = s.func.volatility == 'v' || s.args.iter().any(crate::sql::paths::expr_volatile_deep);
                         let rows = if read.is_empty() && volatile { f64::INFINITY } else { rows_of(s) };
                         let given = ColInfo { width: type_width(&s.ty), groups: Some(Groups::Calls(Arc::new((rows, read)))), ..ColInfo::default() };
-                        of.extend(std::iter::repeat_n(given, s.ncols.max(1)));
+                        of.push(given);
                     }
                     n.cols = exprs
                         .iter()
                         .map(|e| match e {
                             Expr::Col(j, _) => of.get(*j).cloned().unwrap_or_default(),
                             Expr::Srf(i, t) => {
-                                let at = c.node.cols.len() + srfs.iter().take(*i).map(|s| s.ncols.max(1)).sum::<usize>();
-                                ColInfo { width: type_width(t), ..of.get(at).cloned().unwrap_or_default() }
+                                ColInfo { width: type_width(t), ..of.get(c.node.cols.len() + i).cloned().unwrap_or_default() }
                             }
-                            e => ColInfo { width: type_width(&e.ty()), groups: calls_read(e, &of), ..ColInfo::default() },
+                            e if e.ty() == DataType::Bool => ColInfo { width: 1, distinct: Some(2.0), ..ColInfo::default() },
+                            e => ColInfo { width: type_width(&e.ty()), groups: calls_read(e, &of).or_else(|| Some(columns_read(&[e], &of))), ..ColInfo::default() },
                         })
                         .collect();
+                    // (A column's own average width.)
+                    n.width = n.cols.iter().map(|c| c.width).sum();
+                }
+                // (Under a grouping it returns the group input target, make_group_input_target: what the grouping reads.)
+                if self.agg_input == Some(addr(p))
+                    && let Some(mask) = self.needed.get(&addr(p)).filter(|m| m.len() == exprs.len())
+                {
+                    let width = |i: usize| n.cols.get(i).map(|c| c.width).filter(|w| *w > 0).unwrap_or_else(|| type_width(&exprs[i].ty()));
+                    n.width = (0..exprs.len()).filter(|i| mask[*i]).map(width).sum();
                 }
                 // Computing its level's target list over a grouping (split_pathtarget_at_srfs):
                 // the grouping returns what the expressions read of it, in the order they
@@ -9424,9 +9468,8 @@ impl Builder<'_, '_> {
                     }
                     if let Plan::ProjectSet { input: si, exprs, srfs } = &**input {
                         let cat = self.ctx.catalog();
-                        // (The call a column past the input's is of.)
+                        // (A column past the input's is a call's.)
                         let iw = super::binder::plan_width(si);
-                        let of: Vec<usize> = srfs.iter().enumerate().flat_map(|(i, s)| std::iter::repeat_n(i, s.ncols.max(1))).collect();
                         let calls = |i: usize| srfs.get(i).map_or(0.0, |s| srf_call_cost(&cat, s));
                         let per: f64 = exprs
                             .iter()
@@ -9435,7 +9478,7 @@ impl Builder<'_, '_> {
                                 e.walk(&mut |x| {
                                     match x {
                                         Expr::Srf(i, _) => c += calls(*i),
-                                        Expr::Col(j, _) if *j >= iw => c += of.get(*j - iw).map_or(0.0, |i| calls(*i)),
+                                        Expr::Col(j, _) if *j >= iw => c += calls(*j - iw),
                                         _ => {}
                                     }
                                 });
@@ -10512,6 +10555,7 @@ impl Builder<'_, '_> {
                             // statistics, none of them unique.)
                             for v in n.cols.iter_mut().filter_map(|c| c.var.as_mut()) {
                                 v.sub = true;
+                                (v.tuples, v.rows) = (costs::clamp_rows(*rows), costs::clamp_rows(*rows));
                             }
                             // (The width of the columns read above: the relation's target.)
                             let needed = self.needed.get(&key).cloned();
@@ -12034,6 +12078,7 @@ impl Builder<'_, '_> {
             .collect();
         let mut hs = ExNode::new("Sort");
         self.sort_costs(&mut hs, &agg);
+        hs.disabled = !g.sort;
         let types = crate::sql::paths::analyzejoins::row_types(arms[0]);
         let can_hash = all_hashable(self.ctx, &types);
         agg.disabled = !g.hashagg;
@@ -12082,6 +12127,7 @@ impl Builder<'_, '_> {
                 ts.details.push(Detail::List("Sort Key", list.clone()));
                 ts.details.push(Detail::SortInfo);
                 self.sort_costs(&mut ts, &u);
+                ts.disabled = !g.sort;
                 ts.order = list.clone();
                 ts.children.push(u.clone().child("Outer"));
                 ts
@@ -12126,6 +12172,7 @@ impl Builder<'_, '_> {
                 sn.details.push(Detail::List("Sort Key", alist.clone()));
                 sn.details.push(Detail::SortInfo);
                 self.sort_costs(&mut sn, &c.node);
+                sn.disabled = !g.sort;
                 sn.key = c.node.key;
                 if self.o.verbose {
                     sn.output = self.above_arm(c);
@@ -12206,6 +12253,7 @@ impl Builder<'_, '_> {
                         ts.details.push(Detail::List("Sort Key", list.clone()));
                         ts.details.push(Detail::SortInfo);
                         self.sort_costs(&mut ts, &u);
+                        ts.disabled = !g.sort;
                         ts.order = list.clone();
                         ts.children.push(u.child("Outer"));
                         ts
@@ -12220,8 +12268,7 @@ impl Builder<'_, '_> {
         let mut others: Vec<ExNode> = Vec::new();
         // (add_path: whether the hashed union stays beside `s`, one of its paths in order.)
         let hash_kept = |s: &ExNode| can_hash && hs.children.first().is_none_or(|agg| parallel::unsorted_kept(agg, s));
-        let whole_kept = sorted_whole.as_ref().is_none_or(|(s, _)| hash_kept(s));
-        let either_kept = whole_kept && merged.as_ref().is_none_or(|(s, _)| hash_kept(s));
+        let either_kept = sorted_whole.as_ref().is_none_or(|(s, _)| hash_kept(s)) && merged.as_ref().is_none_or(|(s, _)| hash_kept(s));
         let mut best = hs;
         // (add_path between the union's two sorted paths, in one order: the one fuzzily no
         // cheaper in total and no sooner to start than the other isn't kept, for a LIMIT
@@ -12239,7 +12286,7 @@ impl Builder<'_, '_> {
             // dominates what was kept, fuzzily, as add_path between paths in one order.)
             let mut best_is_whole = false;
             if let Some((_, top)) = sorted_whole {
-                if !whole_kept || parallel::cheaper(&top, &best) {
+                if !either_kept || parallel::cheaper(&top, &best) {
                     let hashed = std::mem::replace(&mut best, top);
                     best_is_whole = true;
                     if either_kept {
@@ -12250,9 +12297,10 @@ impl Builder<'_, '_> {
                 }
             }
             if let Some((_, top)) = merged {
-                if parallel::dominates(&top, &best) {
+                // (A hashed union they make redundant is no path at all.)
+                if !best_is_whole && !either_kept || parallel::dominates(&top, &best) {
                     let old = std::mem::replace(&mut best, top);
-                    if !best_is_whole || keep_whole {
+                    if if best_is_whole { keep_whole } else { either_kept } {
                         others.insert(0, old);
                     }
                 } else if keep_merged {
@@ -12730,9 +12778,10 @@ impl Builder<'_, '_> {
                     continue;
                 }
                 for c in read {
-                    match &c.var {
-                        Some(v) => add_unique(&mut vars, GroupVar::of(&cat, v)),
-                        None => total *= c.distinct.unwrap_or(costs::DEFAULT_NUM_DISTINCT),
+                    match (&c.var, &c.groups) {
+                        (Some(v), _) => add_unique(&mut vars, GroupVar::of(&cat, v)),
+                        (None, Some(Groups::Count(n))) => total *= n,
+                        _ => total *= c.distinct.unwrap_or(costs::DEFAULT_NUM_DISTINCT),
                     }
                 }
             }
@@ -14862,9 +14911,9 @@ impl Builder<'_, '_> {
                 // (NUM_EXEC_QUAL: twice the rows the node puts out.)
                 let out_rows = {
                     let cat = self.ctx.catalog();
-                    let (cols, rel_rows) = (c.node.cols.clone(), c.node.rows);
+                    let (cols, rel_rows) = (&c.node.cols, c.node.rows);
                     let vars = |i: usize| cols.get(i).and_then(|c| c.var.clone());
-                    let nd = |i: usize| col_distinct(&cols, i, rel_rows);
+                    let nd = |i: usize| col_distinct(cols, i, rel_rows);
                     let est = costs::Est {
                         cat: &cat,
                         fmt: self.ctx.fmt(),
@@ -14912,9 +14961,9 @@ impl Builder<'_, '_> {
                     .add_qual(label, removed, text, Some(Removed::Diff(input_key)));
                 c.node.key = Some(key);
                 let cat = self.ctx.catalog();
-                let (cols, rel_rows) = (c.node.cols.clone(), c.node.rows);
+                let (cols, rel_rows) = (&c.node.cols, c.node.rows);
                 let vars = |i: usize| cols.get(i).and_then(|c| c.var.clone());
-                let nd = |i: usize| col_distinct(&cols, i, rel_rows);
+                let nd = |i: usize| col_distinct(cols, i, rel_rows);
                 let est = costs::Est {
                     cat: &cat,
                     fmt: self.ctx.fmt(),
@@ -14952,6 +15001,7 @@ impl Builder<'_, '_> {
                             *d = d.min(rows);
                         }
                     }
+                    sub_rows(&mut c.node);
                 }
                 c.node.subplans.append(&mut self.pending);
             } else {
@@ -14994,9 +15044,9 @@ impl Builder<'_, '_> {
                 };
                 let (sel, qc) = {
                     let cat = self.ctx.catalog();
-                    let (cols, rel_rows) = (c.node.cols.clone(), c.node.rows);
+                    let (cols, rel_rows) = (&c.node.cols, c.node.rows);
                     let vars = |i: usize| cols.get(i).and_then(|c| c.var.clone());
-                    let nd = |i: usize| col_distinct(&cols, i, rel_rows);
+                    let nd = |i: usize| col_distinct(cols, i, rel_rows);
                     let est = costs::Est {
                         cat: &cat,
                         fmt: self.ctx.fmt(),
@@ -15029,6 +15079,7 @@ impl Builder<'_, '_> {
                     };
                     let n = &mut c.node;
                     on(n);
+                    sub_rows(n);
                     let mut alt = n.alt.as_deref_mut();
                     while let Some(a) = alt {
                         if a.node_type == "Subquery Scan" && !a.details.iter().any(|d| matches!(d, Detail::Text("Filter", _))) {
@@ -17372,11 +17423,13 @@ impl Builder<'_, '_> {
                     (n.total_cost - n.startup_cost) / rows * (startup_rows - 1.0);
             }
             n.cols = cur.cols.clone();
-            n.cols.extend(w.calls.iter().map(|x| ColInfo {
-                width: type_width(&x.ty),
-                var: None,
-                distinct: None,
-                groups: None,
+            // (Grouped by, a window function counts what its arguments read, `count(*) OVER ()` one value.)
+            n.cols.extend(w.calls.iter().map(|x| {
+                let mut parts: Vec<&Expr> = x.args.iter().collect();
+                if let crate::sql::plan::WinFunc::Agg(a) = &x.func {
+                    parts.extend(a.args.iter().chain(&a.filter));
+                }
+                ColInfo { width: type_width(&x.ty), var: None, distinct: None, groups: Some(columns_read(&parts, &cur.cols)) }
             }));
             n.key = cur.key;
             if self.o.verbose && Some(wi) != last_win {
@@ -22972,13 +23025,46 @@ pub fn total_and_gathers(plan: &Arc<Plan>, ctx: &ExecCtx) -> (f64, Vec<GatherAt>
     tree_total_gathers(plan, ctx, None)
 }
 
+/// Whether the plan of a set operation whose arms read an index in its order (`ordered`) takes the place of the one
+/// with its arms' cheapest scans (`as_is`), as add_path has it: against a hashed one, unless that is clearly cheaper
+/// (`parallel::unsorted_kept`); against a sorted one, where it dominates. Never for a set operation that is hashed
+/// over them all the same: a hash reads each arm's cheapest scan.
+pub fn ordered_arms_win(as_is: &Arc<Plan>, ordered: &Arc<Plan>, ctx: &ExecCtx) -> bool {
+    fn setop(mut n: &ExNode) -> Option<&ExNode> {
+        while !matches!(n.node_type, "Unique" | "Aggregate" | "SetOp") {
+            let [one] = &n.children[..] else { return None };
+            n = one;
+        }
+        Some(n)
+    }
+    let (a, o) = (level_gathers(as_is, ctx, None).0, level_gathers(ordered, ctx, None).0);
+    let (Some(sa), Some(so)) = (setop(&a), setop(&o)) else {
+        return parallel::cheaper(&o, &a);
+    };
+    match (&sa.unique_keys, &so.unique_keys) {
+        (_, None) => false,
+        (Some(_), Some(_)) => parallel::dominates(so, sa),
+        (None, Some(_)) => !parallel::unsorted_kept(sa, so) || parallel::dominates(&o, &a),
+    }
+}
+
 /// `total_and_gathers`; `shown`: the plan nodes its tree shows are put there too
 /// (`parallel::run_plan`).
 fn tree_total_gathers(
     plan: &Arc<Plan>,
     ctx: &ExecCtx,
-    mut shown: Option<&mut std::collections::HashSet<usize>>,
+    shown: Option<&mut std::collections::HashSet<usize>>,
 ) -> (f64, Vec<GatherAt>) {
+    let (n, gathers) = level_gathers(plan, ctx, shown);
+    (n.total_cost, gathers)
+}
+
+/// `tree_total_gathers` with the tree itself.
+fn level_gathers(
+    plan: &Arc<Plan>,
+    ctx: &ExecCtx,
+    mut shown: Option<&mut std::collections::HashSet<usize>>,
+) -> (ExNode, Vec<GatherAt>) {
     let o = estimate_options();
     let mut b = estimate_builder(plan, ctx, &o);
     // (standard_planner: no parallel plan for a statement that writes, locks rows or calls a
@@ -22991,7 +23077,7 @@ fn tree_total_gathers(
             parallel::shown_keys(&n, s);
         }
         // (Not kept: an estimate considers partial paths.)
-        return (n.total_cost, Vec::new());
+        return (n, Vec::new());
     }
     // A Gather or Gather Merge costs at least parallel_setup_cost: a plan whose every node
     // costs less serially (with add_path's 1% fuzz) has none, and its serial tree, which
@@ -23024,7 +23110,7 @@ fn tree_total_gathers(
                 parallel::shown_keys(&n, s);
             }
             keep_level(plan, &n, #[cfg(debug_assertions)] (false, cat0, reads), ctx);
-            return (n.total_cost, Vec::new());
+            return (n, Vec::new());
         }
         b = estimate_builder(plan, ctx, &o);
     }
@@ -23038,7 +23124,7 @@ fn tree_total_gathers(
     }
     let mut out = Vec::new();
     gather_nodes(&n, crate::sql::paths::parallel::ParCfg::read(ctx).leader, &mut out);
-    (n.total_cost, out)
+    (n, out)
 }
 
 /// `n`, the tree of `plan`, kept for its run (`KeptLevel`).

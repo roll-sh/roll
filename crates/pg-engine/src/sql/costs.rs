@@ -430,6 +430,15 @@ impl VarRef {
     }
 }
 
+impl VarRef {
+    /// estimate_array_length of an array column: its average count of distinct elements (STATISTIC_KIND_DECHIST's last number).
+    pub fn array_length(&self, cat: &Catalog) -> Option<f64> {
+        const DECHIST: i16 = 5;
+        let slot = self.stats(cat)?.slots.iter().find(|x| x.kind == DECHIST)?;
+        slot.numbers.as_ref()?.iter().last().map(|n| clamp_rows(*n as f64))
+    }
+}
+
 /// A statistics slot's values (parsed) and numbers.
 fn slot(
     s: &ColStats,
@@ -1682,8 +1691,10 @@ impl Est<'_> {
                         Expr::Col(i, _) => self.distinct.and_then(|d| d(*i)),
                         x => self.expr_distinct(x),
                     };
-                    let nd = match (small(l), self.constant(r), self.constant(l), small(r)) {
-                        (Some(d), Some(_), _, _) | (_, _, Some(_), Some(d)) => Some(d.max(1.0)),
+                    let nd = match op {
+                        "=" | "<>" => (self.constant(r).and_then(|_| small(l)))
+                            .or_else(|| self.constant(l).and_then(|_| small(r)))
+                            .map(|d| d.max(1.0)),
                         _ => None,
                     };
                     if let Some(d) = nd {
