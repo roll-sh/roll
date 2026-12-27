@@ -5745,7 +5745,7 @@ async fn an_ask_parks_and_resumes_on_yes() {
     let Minted { grant, attended, .. } = p.minted.lock().unwrap()[0].clone();
     assert!(!attended, "an unattended turn's grant");
     // Its deploy asked: a card for Ana, as long as the parked approval waits.
-    w.a.code.platform_asked(&json!({ "id": "apr_test", "grant_id": grant, "summary": "deploy web to staging", "tool": "apps_deploy", "product": "apps", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
+    w.a.code.platform_asked(&json!({ "id": "apr_test", "grant_id": grant, "partial": false, "summary": "deploy web to staging", "tool": "apps_deploy", "product": "apps", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
     let v = w.chat_until("ana", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
     let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap().to_string();
     assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Waiting for Ana's yes to deploy staging." })).await, StatusCode::NO_CONTENT);
@@ -5806,7 +5806,7 @@ async fn a_step_that_needs_a_yes_parks_and_the_yes_finishes_it() {
     let Minted { grant, attended, .. } = p.minted.lock().unwrap()[0].clone();
     assert!(attended, "Ana waits on it");
     // Two steps ask: the deploy (a platform card) and deleting ivy (a manage card).
-    w.a.code.platform_asked(&json!({ "id": "apr_ship", "grant_id": grant, "summary": "deploy web to staging", "product": "apps", "action": "deploy", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
+    w.a.code.platform_asked(&json!({ "id": "apr_ship", "grant_id": grant, "partial": false, "summary": "deploy web to staging", "product": "apps", "action": "deploy", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
     let (s, r) = w.a.req("DELETE", "/v1/code/agents/acme/bots/ivy", None, Some(token.as_str())).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{r}");
     let manage = r["approval"]["id"].as_str().unwrap().to_string();
@@ -5874,7 +5874,7 @@ async fn a_stopped_turns_card_decided_elsewhere_starts_nothing() {
     w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "Make a cache.", "key": "s1" }))).await;
     home.start_of("rev", 1).await;
     let grant = p.minted.lock().unwrap()[0].grant.clone();
-    w.a.code.platform_asked(&json!({ "id": "apr_stop", "grant_id": grant, "summary": "create redis cache", "product": "redis", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
+    w.a.code.platform_asked(&json!({ "id": "apr_stop", "grant_id": grant, "partial": false, "summary": "create redis cache", "product": "redis", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 }));
     w.chat_until("ana", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
     assert_eq!(w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat/stop", None).await.0, StatusCode::OK);
     home.nth("run.interrupt", 1).await;
@@ -5930,6 +5930,8 @@ struct Platform {
     /// Approvals whose second person says yes once roll code has read them pending (a yes
     /// landing between a turn's end's read and its write).
     yes_after_a_read: Mutex<Vec<String>>,
+    /// Approvals whose card shows less than the call does.
+    partial: Mutex<Vec<String>>,
     /// Approvals the bot sent its call again with, so they ran (roll-access says `used`).
     used: Mutex<Vec<String>>,
     reads: Mutex<BTreeMap<String, usize>>,
@@ -6037,7 +6039,7 @@ impl code_control::Platform for Platform {
         } else {
             "pending"
         };
-        Some(json!({ "id": id, "state": state }))
+        Some(json!({ "id": id, "state": state, "partial": self.partial.lock().unwrap().iter().any(|p| p == id) }))
     }
     fn pending(&self, grant: &str) -> Vec<Value> {
         self.pending.lock().unwrap().get(grant).cloned().unwrap_or_default()
@@ -6134,15 +6136,17 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     }
 
     // An ask is a card in the chat showing what it sends; Ana's yes decides it as her, once.
-    let ask = json!({ "id": "apr_1", "grant_id": grant, "summary": "delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)", "product": "redis", "action": "delete",
-        "method": "DELETE", "path": "/v1/redis/databases/rds_1", "args": { "database": "rds_1", "password": "[redacted]" }, "expires_at": (code_control::db::now() + 600) * 1000 });
+    let ask = json!({ "id": "apr_1", "grant_id": grant, "summary": "delete redis rds_1 (DELETE /v1/redis/databases/{id}, tool redis_delete_database)", "product": "redis", "action": "delete", "partial": false,
+        "does": "Delete a Redis database", "method": "DELETE", "route": "/v1/redis/databases/{id}", "path": "/v1/redis/databases/rds_1", "args": { "database": "rds_1" }, "expires_at": (code_control::db::now() + 600) * 1000 });
     w.a.code.platform_asked(&ask);
     let v = w.chat_until("ana", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
     let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap().clone();
     assert!(card["title"].as_str().unwrap().starts_with("@rev asks to: delete redis rds_1"), "{card}");
     assert!(card["body"].as_str().unwrap().contains("What it sends") && card["body"].as_str().unwrap().contains("\"database\": \"rds_1\""), "{card}");
     assert!(card["body"].as_str().is_some_and(|b| b.contains("`DELETE /v1/redis/databases/rds_1`") && b.contains("it runs once, as you")), "which one it is, and that it's once: {card}");
-    assert_eq!((&card["platform"]["approval"], &card["platform"]["outside"]), (&json!("apr_1"), &json!(false)), "{card}");
+    assert_eq!((&card["platform"]["approval"], &card["platform"]["outside"], &card["platform"]["partial"]), (&json!("apr_1"), &json!(false), &json!(false)), "{card}");
+    let call = &card["platform"]["call"];
+    assert_eq!((&call["does"], &call["path"], &call["args"]), (&json!("Delete a Redis database"), &json!("/v1/redis/databases/rds_1"), &json!({ "database": "rds_1" })), "{card}");
     let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", card["id"].as_str().unwrap());
     assert_eq!(w.a.req("POST", &answer, Some(json!({ "option": "approve" })), Some(&token)).await.0, StatusCode::FORBIDDEN, "a bot answers nothing");
     let (s, a) = w.as_person("ana", "POST", &answer, Some(json!({ "option": "approve" }))).await;
@@ -6162,8 +6166,9 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     let v = w.chat_until("ana", "the create cards", |v| v["requests"].as_array().is_some_and(|l| l.iter().filter(|r| r["state"] == "open").count() == 2)).await;
     let of = |id: &str| v["requests"].as_array().unwrap().iter().find(|r| r["platform"]["approval"] == id).unwrap()["platform"].clone();
     let made = of("apr_5");
+    // What it sends stands on the card with its password hidden: not all of it, so there's no yes.
+    assert_eq!((&made["partial"], &made["call"]["args"]), (&json!(true), &json!({ "name": "cache", "password": "[redacted]" })), "{made}");
     assert_eq!((&made["creates"], &made["name"], &made["project"], &made["environment"]), (&json!(true), &json!("cache"), &json!("Shop"), &json!("production")), "{made}");
-    assert!(!made.to_string().contains("password") && !made.to_string().contains("[redacted"), "no value on the card's data: {made}");
     let cut = of("apr_6");
     assert_eq!((cut["name"].as_str().map(|n| n.chars().count()), &cut["project"]), (Some(64), &Value::Null), "{cut}");
     for id in ["apr_5", "apr_6"] {
@@ -6171,14 +6176,43 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     }
     w.chat_until("ana", "the create cards answered", |v| v["requests"].as_array().is_some_and(|l| l.iter().all(|r| r["state"] != "open"))).await;
 
+    // A yes needs the whole call in sight: a card that shows less offers a no alone, says what it cut
+    // and where it's answered, and a yes to one that turned out to show less is refused.
+    let long = "x".repeat(5_000);
+    let asks = |id: &str, partial: bool, args: Value| json!({ "id": id, "grant_id": grant, "summary": "write redis rds_1", "product": "redis", "action": "write", "partial": partial, "args": args, "expires_at": (code_control::db::now() + 600) * 1000 });
+    w.a.code.platform_asked(&asks("apr_7", true, json!({ "command": "[redacted, 12 bytes]" })));
+    w.a.code.platform_asked(&asks("apr_8", false, json!({ "note": long })));
+    w.a.code.platform_asked(&asks("apr_9", false, json!({ "note": "short" })));
+    let v = w.chat_until("ana", "the cards that show less", |v| v["requests"].as_array().is_some_and(|l| l.iter().filter(|r| r["state"] == "open").count() == 3)).await;
+    let of = |id: &str| v["requests"].as_array().unwrap().iter().find(|r| r["platform"]["approval"] == id).unwrap().clone();
+    let answers = |r: &Value| r["options"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (hidden, cut, whole) = (of("apr_7"), of("apr_8"), of("apr_9"));
+    assert_eq!((answers(&hidden), answers(&cut), answers(&whole)), (vec!["decline".to_string()], vec!["decline".to_string()], vec!["approve".to_string(), "decline".to_string()]));
+    assert!(hidden["body"].as_str().unwrap().contains("/dashboard/access/approvals?id=apr_7"), "{hidden}");
+    assert!(cut["body"].as_str().unwrap().contains("Cut here: the first 4096 of") && cut["platform"]["partial"] == true && cut["platform"]["call"]["args"].is_null(), "{cut}");
+    p.partial.lock().unwrap().push("apr_9".into());
+    let decided = p.decided.lock().unwrap().len();
+    for (card, code) in [(&hidden, "bad_option"), (&whole, "see_it_in_roll")] {
+        let (_, refused) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{}/answer", card["id"].as_str().unwrap()), Some(json!({ "option": "approve" }))).await;
+        assert_eq!(refused["code"], code, "{refused}");
+    }
+    assert_eq!(p.decided.lock().unwrap().len(), decided, "nothing decided");
+    let (s, no) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{}/answer", whole["id"].as_str().unwrap()), Some(json!({ "option": "decline" }))).await;
+    assert_eq!((s, p.decided.lock().unwrap().last().cloned()), (StatusCode::OK, Some(("apr_9".to_string(), false, format!("usr_{ana}")))), "a no always goes: {no}");
+    for id in ["apr_7", "apr_8"] {
+        w.a.code.platform_decided(id, "denied", Some(&format!("usr_{ana}")));
+    }
+    w.chat_until("ana", "those cards answered", |v| v["requests"].as_array().is_some_and(|l| l.iter().all(|r| r["state"] != "open"))).await;
+
     // A change in another space is the placement card; Ana's own space is acme's bots' only while
     // acme lets them do members' own work.
-    let cross = json!({ "id": "apr_2", "grant_id": grant, "summary": format!("other space (usr_{ana}): write redis (POST /v1/redis/databases, tool redis_create_database)"),
+    let cross = json!({ "id": "apr_2", "grant_id": grant, "partial": false, "summary": format!("other space (usr_{ana}): write redis (POST /v1/redis/databases, tool redis_create_database)"),
         "product": "redis", "action": "write", "because": "Flow guard: it read outside text. Approving lets this destination through for an hour.", "expires_at": (code_control::db::now() + 600) * 1000 });
     w.a.code.platform_asked(&cross);
     let v = w.chat_until("ana", "the crossing card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
     let card = v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap().clone();
     assert!(card["title"].as_str().unwrap().starts_with("@rev wants to write redis") && card["title"].as_str().unwrap().ends_with("in your own space"), "{card}");
+    assert_eq!(card["platform"]["into"], "your own space", "said without a yes that names it, too: {card}");
     assert_eq!(card["options"][0]["id"], "space:ana", "{card}");
     assert!(card["body"].as_str().is_some_and(|b| b.contains("through for an hour") && !b.contains("runs once")), "a guard's yes is for more than once: {card}");
     let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", card["id"].as_str().unwrap());
@@ -6538,7 +6572,7 @@ async fn parked_asks_follow_roll_access() {
     let (_, start) = home.nth("bot.start", 1).await;
     let (_, _, _, _, token) = started(&(String::new(), start));
     let grant = p.minted.lock().unwrap()[0].grant.clone();
-    let ask = |id: &str, grant: &str, what: &str| json!({ "id": id, "grant_id": grant, "summary": what, "product": "apps", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 });
+    let ask = |id: &str, grant: &str, what: &str| json!({ "id": id, "grant_id": grant, "partial": false, "summary": what, "product": "apps", "action": "write", "expires_at": (code_control::db::now() + 86_400) * 1000 });
     // An ask roll-access holds that no card was made for yet: the run's end makes it, and parks.
     p.pending.lock().unwrap().insert(grant.clone(), vec![ask("apr_a", &grant, "deploy web to staging")]);
     p.two_people.lock().unwrap().push("apr_a".into());
@@ -6677,7 +6711,7 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     let Minted { grant, user, .. } = minted(&start_cmd(&home, "mate", 1).await);
     assert_eq!(user, Some(format!("usr_{bo}")), "Bo's, not its maker Ana's");
     // His answer to its card is decided as his own account; an admin with no account decides nothing.
-    w.a.code.platform_asked(&json!({ "id": "apr_1", "grant_id": grant, "summary": "delete redis rds_1", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
+    w.a.code.platform_asked(&json!({ "id": "apr_1", "grant_id": grant, "partial": false, "summary": "delete redis rds_1", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
     let v = w.admin_chat_until("bo", "mate", "the card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
     let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap());
     assert_eq!(w.as_admin("zed", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::NOT_FOUND, "not his card");
@@ -6694,7 +6728,7 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     let hers = minted(&start_cmd(&home, "mate", 2).await);
     assert_eq!(hers.user, Some(format!("usr_{ana}")));
     // Her turn's platform card is hers alone to answer: not Bo's, admin or not.
-    w.a.code.platform_asked(&json!({ "id": "apr_2", "grant_id": hers.grant, "summary": "delete redis rds_2", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
+    w.a.code.platform_asked(&json!({ "id": "apr_2", "grant_id": hers.grant, "partial": false, "summary": "delete redis rds_2", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
     let v = w.chat_with_until("ana", "mate", "her card", |v| v["requests"].as_array().is_some_and(|l| l.iter().any(|r| r["state"] == "open"))).await;
     let answer = format!("/v1/code/agents/acme/bots/requests/{}/answer", v["requests"].as_array().unwrap().iter().find(|r| r["state"] == "open").unwrap()["id"].as_str().unwrap());
     assert_eq!(w.as_admin("bo", "POST", &answer, Some(json!({ "option": "approve" }))).await.0, StatusCode::NOT_FOUND, "an admin doesn't decide another person's platform card");
@@ -6761,7 +6795,7 @@ async fn an_admins_ask_works_for_them_on_rolls_platform() {
     let m = minted(&start_cmd(&home, "ci", 1).await);
     assert_eq!((m.user, m.attended), (None, true), "the operator's");
     // Its card is any admin's to answer, but one with no roll account of their own decides nothing.
-    w.a.code.platform_asked(&json!({ "id": "apr_op", "grant_id": m.grant, "summary": "delete redis rds_9", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
+    w.a.code.platform_asked(&json!({ "id": "apr_op", "grant_id": m.grant, "partial": false, "summary": "delete redis rds_9", "product": "redis", "action": "delete", "expires_at": (code_control::db::now() + 600) * 1000 }));
     let deadline = tokio::time::Instant::now() + PATIENCE;
     let op_card = loop {
         let v = w.a.req("GET", &chat("ci"), None, A).await.1;

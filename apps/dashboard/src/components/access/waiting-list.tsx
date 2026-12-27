@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
-import { aboutAsk, type About } from "@/lib/access-about";
+import { aboutAsk, untold, type About } from "@/lib/access-about";
 import type { Approval } from "@/lib/access-api";
-import { approvableTogether, approvalsApi, askedBecause } from "@/lib/access-approvals";
+import { approvableTogether, approvalsApi, askedBecause, says } from "@/lib/access-approvals";
 import { asking, type Names, type Part } from "@/lib/access-words";
 import { previewAskAt, type PreviewAsk } from "@/lib/home-waiting";
 import { useKnown } from "@/lib/known";
@@ -77,9 +77,11 @@ const ofPreview = (project: WorkspaceProject, a: PreviewAsk): Elsewhere => {
 export function WaitingRows({ requests, secrets, previews, most, open = true, close }: Pick<Waits, "requests" | "secrets" | "previews"> & { most?: number; open?: boolean; close?: () => void }) {
   const there = useElsewhere({ secrets, previews }, open);
   const shown = requests.slice(0, most);
+  const known = useWorkspace();
+  const names = useNames([]);
   return (
     <>
-      {approvableTogether(shown).map((g) => (
+      {approvableTogether(shown.filter((a) => !untold(a, aboutAsk(a, known), names).length)).map((g) => (
         <Together key={g.grant_id} group={g} />
       ))}
       <ul className="divide-y divide-line">
@@ -162,10 +164,10 @@ function Waiting({ a, close }: { a: Approval; close?: () => void }) {
       setBusy(false);
     }
   };
-  // A request that carries a body (a bulk, a push's refs, a copy) is reviewed on its page first, as
-  // is one that takes a fresh passkey or code.
-  const review = (a.args !== null && a.args !== undefined) || a.fresh_factor_required;
   const about = aboutAsk(a, known);
+  // A request that says more than this line (a body, a query, the branch it deletes) or that nobody
+  // could tell apart by it is reviewed on its page first, as is one that takes a fresh passkey or code.
+  const review = says(a) || a.fresh_factor_required || untold(a, about, names).length > 0;
   return (
     <Row who={a.grant_name} says={<Asks a={a} about={about} names={names} onOpen={close} />} about={about} onOpen={close}>
       {/* That its own rules ask is what every one of these is: only another reason is worth a line. */}

@@ -15,8 +15,8 @@ use crate::{Access, Error, Result, USER_REACH};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::Extensions;
-use roll_auth::roles::{MEMBER_PRODUCTS, Membership};
-use roll_auth::scope::{Action, Outcome, PRODUCTS, Rule, Scope, Target, sub_resources};
+use roll_auth::roles::{MEMBER_PRODUCTS, Membership, Role};
+use roll_auth::scope::{Action, Outcome, PRODUCTS, Resources, Rule, Scope, Selector, Target, sub_resources};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -79,6 +79,9 @@ pub struct Line {
     /// Its rules don't reach it, but it asks a person for anything else.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ask_otherwise: bool,
+    /// What it's called and its rules are its person's, and left out here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +130,13 @@ fn grant_kind(g: &crate::store::Grant) -> &'static str {
     }
 }
 
+/// Who asks, when it isn't the operator or an admin.
+pub struct Asker {
+    pub user: String,
+    /// Their token's rules, or `None` for their session.
+    pub token: Option<Scope>,
+}
+
 /// A person as their tokens and their session are decided: built once each.
 struct Person {
     handle: String,
@@ -166,9 +176,11 @@ impl Access {
     }
 
     /// Every principal whose rules reach `ask`'s action on its resource, a page of them by id.
-    /// `mine`: only that person's own lines (their session, their tokens), for a person who isn't
-    /// an admin. `admins`: roll's admin accounts that can sign in. Blocking.
-    pub fn reach(&self, ask: &Ask, mine: Option<&str>, admins: &[String]) -> Result<Value> {
+    /// `asker`: a person who isn't an admin, who sees their own lines, and in a project they're an
+    /// admin of those of its people and of the grants that are its own ([`Asker`]). `admins`:
+    /// roll's admin accounts that can sign in. Blocking.
+    pub fn reach(&self, ask: &Ask, asker: Option<&Asker>, admins: &[String]) -> Result<Value> {
+        let mine = asker.map(|a| a.user.as_str());
         if !PRODUCTS.contains(&ask.product.as_str()) {
             return Err(Error::BadRequest(format!("product {:?}: one of {}", ask.product, PRODUCTS.join(", "))));
         }
@@ -192,12 +204,23 @@ impl Access {
         let policy = self.policy_now()?;
         let mut people: HashMap<String, Option<Person>> = HashMap::new();
         let mut lines: BTreeMap<String, Line> = BTreeMap::new();
+        // The projects it's in whose admin asks: what others there reach through them is theirs to
+        // see. A token of theirs only where it may manage the resource itself.
+        let runs: Vec<String> = match (asker, &as_person, self.workspace.get()) {
+            (Some(a), Target::One(r), Some(ws)) if member_product && a.token.as_ref().is_none_or(|t| t.at(now).outcome(&as_person, Action::Admin) == Outcome::Allow) => {
+                let theirs = ws.memberships_of(&a.user).map_err(|e| Error::Internal(format!("reading memberships: {e}")))?;
+                theirs.into_iter().filter(|m| m.role >= Role::Admin && r.project.iter().chain(&r.also_in).any(|p| *p == m.project)).map(|m| m.project).collect()
+            }
+            _ => Vec::new(),
+        };
+        // Somebody reaches it some other way: said, never who or how many.
+        let mut outside = false;
 
         if mine.is_none() {
-            lines.insert("operator".into(), Line { kind: "operator", id: "operator".into(), name: "the operator's token: everything".into(), user: None, handle: None, outcome: Outcome::Allow, rule: None, role: None, ask_otherwise: false, expires_at: None, last_used_at: None });
+            lines.insert("operator".into(), Line { kind: "operator", id: "operator".into(), name: "the operator's token: everything".into(), user: None, handle: None, outcome: Outcome::Allow, rule: None, role: None, ask_otherwise: false, private: false, expires_at: None, last_used_at: None });
             for u in admins {
                 let handle = self.person_now(u, &mut people).map(|p| p.handle.clone());
-                lines.insert(u.clone(), Line { kind: "admin", id: u.clone(), name: "a roll admin account: acts as the operator".into(), user: Some(u.clone()), handle, outcome: Outcome::Allow, rule: None, role: None, ask_otherwise: false, expires_at: None, last_used_at: None });
+                lines.insert(u.clone(), Line { kind: "admin", id: u.clone(), name: "a roll admin account: acts as the operator".into(), user: Some(u.clone()), handle, outcome: Outcome::Allow, rule: None, role: None, ask_otherwise: false, private: false, expires_at: None, last_used_at: None });
             }
             // The MCP gateway's upstreams that take a person's own sign-in: every signed-in person.
             if ask.product == "mcp"
@@ -207,7 +230,7 @@ impl Access {
                 let o = scope.outcome(&as_person, action);
                 if o != Outcome::Deny {
                     let rule = deciding(&scope, &as_person, action, o).cloned();
-                    lines.insert("everyone".into(), Line { kind: "everyone", id: "everyone".into(), name: "every signed-in person: an upstream that takes their own sign-in".into(), user: None, handle: None, outcome: o, rule, role: Some(json!({ "own": true })), ask_otherwise: false, expires_at: None, last_used_at: None });
+                    lines.insert("everyone".into(), Line { kind: "everyone", id: "everyone".into(), name: "every signed-in person: an upstream that takes their own sign-in".into(), user: None, handle: None, outcome: o, rule, role: Some(json!({ "own": true })), ask_otherwise: false, private: false, expires_at: None, last_used_at: None });
                 }
             }
         }
@@ -226,22 +249,33 @@ impl Access {
             }
             who.sort();
             who.dedup();
-            for u in who.iter().filter(|u| mine.is_none_or(|m| m == u.as_str())) {
+            for u in who.iter().filter(|u| !runs.is_empty() || mine.is_none_or(|m| m == u.as_str())) {
                 if lines.contains_key(u.as_str()) {
                     continue;
                 }
-                let Some((o, rule, role)) = self.session_reach(u, &ask.product, &as_person, action, &mut people)? else { continue };
+                let Some(all) = self.session_reach(u, &ask.product, &as_person, action, &mut people)? else { continue };
+                let (o, rule, role) = match mine.is_none_or(|m| m == u.as_str()) {
+                    true => all,
+                    false => match Self::through(&runs, u, &as_person, action, &people) {
+                        Some(here) => here,
+                        None => {
+                            outside = true;
+                            continue;
+                        }
+                    },
+                };
                 let Some(p) = people.get(u.as_str()).and_then(Option::as_ref) else { continue };
                 if p.admin {
                     continue;
                 }
-                lines.insert(u.clone(), Line { kind: "person", id: u.clone(), name: format!("{}'s session", p.handle), user: Some(u.clone()), handle: Some(p.handle.clone()), outcome: o, rule, role: Some(role), ask_otherwise: false, expires_at: None, last_used_at: None });
+                lines.insert(u.clone(), Line { kind: "person", id: u.clone(), name: format!("{}'s session", p.handle), user: Some(u.clone()), handle: Some(p.handle.clone()), outcome: o, rule, role: Some(role), ask_otherwise: false, private: false, expires_at: None, last_used_at: None });
             }
         }
 
         // Grants: one pass over every unexpired one.
         for g in self.store.unexpired(now)? {
-            if mine.is_some_and(|m| g.user.as_deref() != Some(m)) || crate::standing_with(&g, now, || Ok(&policy))? != crate::Standing::Honoured {
+            let theirs = mine.is_none_or(|m| g.user.as_deref() == Some(m));
+            if (!theirs && runs.is_empty()) || crate::standing_with(&g, now, || Ok(&policy))? != crate::Standing::Honoured {
                 continue;
             }
             let scope = g.effective_rules(now, |r| policy.asks_again(r)).at(at);
@@ -281,8 +315,36 @@ impl Access {
                 Outcome::Deny => continue,
                 o => (o, false),
             };
+            // Another's: there when it's the project's own (all its rules name it, or this) or its
+            // person reaches this through the project. What it's called and its rules can be about
+            // other projects, so they're told only of the project's own; of the others, the role
+            // here that bounds them.
+            let (mut name, mut rule, mut role, mut private) = (g.name.clone(), rule, None, false);
+            if !theirs {
+                let names_it = |r: &Rule| r.product == ask.product && matches!(&r.resources, Resources::Some(v) if v.iter().all(|s| matches!(s, Selector::Id { id, .. } if Some(id) == ask.resource.as_ref())));
+                let confined = |r: &Rule| names_it(r) || roll_auth::roles::confined_within(&Scope(vec![r.clone()]), false, |p| runs.iter().any(|r| r == p));
+                let own = !g.ask_otherwise && g.rules.0.iter().chain(g.temporary.iter().map(|t| &t.rule)).all(confined);
+                let here = g.user.as_deref().filter(|u| people.get(*u).and_then(Option::as_ref).is_some_and(|p| !p.admin)).and_then(|u| Self::through(&runs, u, &as_person, action, &people));
+                if !own && here.is_none() {
+                    outside = true;
+                    continue;
+                }
+                if !own || (g.kind == "workload" && g.user.is_some()) {
+                    name = match grant_kind(&g) {
+                        "oauth" => "a connection",
+                        "workload" => "an agent at work",
+                        _ => "a token",
+                    }
+                    .into();
+                    if !own {
+                        rule = None;
+                        role = here.map(|(_, _, role)| role);
+                    }
+                    private = true;
+                }
+            }
             let handle = g.user.as_deref().and_then(|u| people.get(u)).and_then(Option::as_ref).map(|p| p.handle.clone());
-            lines.insert(g.id.clone(), Line { kind: grant_kind(&g), id: g.id.clone(), name: g.name.clone(), user: g.user.clone(), handle, outcome, rule, role: None, ask_otherwise, expires_at: g.expires_at, last_used_at: g.last_used_at });
+            lines.insert(g.id.clone(), Line { kind: grant_kind(&g), id: g.id.clone(), name, user: g.user.clone(), handle, outcome, rule, role, ask_otherwise, private, expires_at: g.expires_at, last_used_at: g.last_used_at });
         }
 
         // The guardrails (the policy's `never`): whoever one refuses can't, whatever their rules or
@@ -317,7 +379,15 @@ impl Access {
             "lines": page,
             "total": total,
             "next": next,
+            "seen": match (mine, runs.is_empty()) {
+                (None, _) => "everyone",
+                (_, false) => "project",
+                _ => "own",
+            },
         });
+        if outside {
+            out["outside"] = json!(true);
+        }
         if let Some(g) = named(held.or(held_person)) {
             out["never"] = g;
         }
@@ -337,6 +407,17 @@ impl Access {
             people.insert(user.to_string(), p);
         }
         people.get(user).and_then(Option::as_ref)
+    }
+
+    /// What `user`'s roles in `runs` alone decide for `action` on `target`, their session built
+    /// already ([`Self::session_reach`]). `None`: a no there.
+    fn through(runs: &[String], user: &str, target: &Target, action: Action, people: &HashMap<String, Option<Person>>) -> Option<(Outcome, Option<Rule>, Value)> {
+        let (_, memberships) = people.get(user)?.as_ref()?.session.as_ref()?;
+        memberships.iter().filter(|m| runs.contains(&m.project)).find_map(|m| {
+            let scope = Scope(roll_auth::roles::rules(m));
+            let o = scope.outcome(target, action);
+            (o != Outcome::Deny).then(|| (o, deciding(&scope, target, action, o).cloned(), json!({ "project": m.project, "role": m.role })))
+        })
     }
 
     /// What `user`'s session decides for `action` on `target` (`None`: they can't sign in, or it's
@@ -370,16 +451,22 @@ impl Access {
 }
 
 /// `GET /v1/access/reach`: the operator (and admins) see everyone; a person who isn't an admin,
-/// or their token, sees only their own lines.
+/// or their token, sees their own lines, and what reaches it through a project they're an admin of.
 pub(crate) async fn route(State(a): State<Arc<Access>>, ext: Extensions, Query(ask): Query<Ask>) -> Result<Json<Value>> {
     let who = crate::api::who(&a, &ext)?;
-    let mine = who.mine().map(str::to_string);
-    let admins = match (&mine, a.people.get()) {
+    let asker = who.mine().map(|u| Asker {
+        user: u.to_string(),
+        token: match &who {
+            crate::api::Who::Grant(g) if g.kind != roll_auth::GrantKind::Session => Some(g.scope.as_ref().clone()),
+            _ => None,
+        },
+    });
+    let admins = match (&asker, a.people.get()) {
         (None, Some(people)) => people.admins().await.map_err(|e| Error::Internal(format!("reading admins: {e}")))?,
         _ => Vec::new(),
     };
     a.learn_default_account(&ask.product).await.map_err(|why| Error::Code(503, "unavailable", why))?;
-    let out = tokio::task::spawn_blocking(move || a.reach(&ask, mine.as_deref(), &admins)).await.map_err(|e| Error::Internal(e.to_string()))??;
+    let out = tokio::task::spawn_blocking(move || a.reach(&ask, asker.as_ref(), &admins)).await.map_err(|e| Error::Internal(e.to_string()))??;
     Ok(Json(out))
 }
 

@@ -10,6 +10,7 @@ import { approvalWhere } from "./access-approvals";
 import { asking, isId, KIND, phraseOf, type Names } from "./access-words";
 import type { Logo } from "./logos";
 import { formatBytes } from "./roll-api";
+import { seen, type SentLine } from "./sent";
 import type { ResourceKind, WorkspaceProject } from "./workspace-api";
 import { KIND_PRODUCT, type ResourceView } from "./workspace-resources";
 import type { WorkspaceState } from "./workspace-store";
@@ -104,6 +105,22 @@ export function aboutAsk(a: Approval, { status, projects, inventory, coming }: K
     ...(whole && { loses: losesOf(v) }),
     href: inside.length ? cardAt(inside[0].id, kind, v.ref) : v.href,
   };
+}
+
+/** Which thing a request is about and where, as far as neither its sentence nor the line under it (`about`) says: "wants to delete a project" doesn't say which one. */
+export function untold(a: Approval, about: About | null, names: Names): SentLine[] {
+  if (a.method === "CLIENT") return [];
+  // Its name counts only where the sentence names it: the line under it names the project, which can be called the same.
+  const says = asking(a, names).flatMap((p) => (typeof p === "string" ? [] : [p.name])).join(" ");
+  const named = (x: string | undefined) => !!x && says.includes(x);
+  const r = a.resource && !a.resource.startsWith("new in ") ? a.resource : null;
+  const cut = r?.indexOf("/") ?? -1;
+  // A project's role or its secrets are about the project itself.
+  const project = r && (a.method === "ELEVATE" || (a.product === "secrets" && about?.href)) ? names.project(r) : undefined;
+  // `sc_catalog/products`: both of them.
+  const which = !r || named(r) || (isId(r) && about?.is.includes(r)) || !!project || named(names.thing(a.product, r)) || (cut > 0 && named(names.thing(a.product, r.slice(0, cut))) && named(r.slice(cut + 1)));
+  const where = about || a.method === "ELEVATE" ? "" : approvalWhere(a);
+  return [...(which ? [] : [{ name: "which one", value: seen(r!), said: false }]), ...(where ? [{ name: "where", value: seen(where), said: false }] : [])];
 }
 
 /** "uses it": what comes after its apps' names. */

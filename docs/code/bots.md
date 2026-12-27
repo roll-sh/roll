@@ -1822,11 +1822,17 @@ mark), so the card can say a stranger's words may be behind the ask. It names wh
 changes, from what the gate resolved (`roll_access::turns::named`): `creates` (the route's catalogue
 row makes something), `name` (the body's `name`, never a field the row hides or that names a
 secret, nor a name holding one of roll's secrets; at most 64 characters), `project` (by name) and
-`environment`, so the dashboard reads "Create Redis cache in project Shop · production". roll-access tells roll code of every new approval
+`environment`, so the dashboard reads "Create a Redis database cache in project Shop · production". `call` is the call
+itself: what it does in its tool's words (`does`, only when the tool calls the very route the approval
+is for), its path, what it sends, everything one yes covers and why a guard asks. The dashboard's card
+shows all of it, a row a field, saying where roll hid a value or cut one. A card that shows less than
+the call does (`partial`, `roll_access::partial`'s answer, as a chat card's; or over 4,096 characters
+sent) offers `decline` alone and leads to the approvals page, and a yes to one is refused there and
+then (409 `see_it_in_roll`, read off the approval as it's answered). roll-access tells roll code of every new approval
 (`GrantEvents::asked`, beside the mail and the chat post); the one whose grant is a turn's opens a
 request in the turn's session (`bot_requests`, kind `approval`, `data.for = "platform"`,
 `data.approval = "apr_…"`, for the turn's person, its deadline the approval's own, `decline` on
-it). The card's options are `approve` and `decline`. The person's answer, in their signed-in session
+it). The card's options are `approve` (a whole one's) and `decline`. The person's answer, in their signed-in session
 only (§4.2), decides the approval in roll-access as them (`Access::decide`: two-person rules and a
 fresh second factor hold as on the approvals page, whose refusals the answer returns). A signed-in
 admin answering decides as themselves (their `usr_…`), never as the operator, so the audit log and
@@ -4425,13 +4431,13 @@ while words arrive, and both go the moment the turn ends. No bot screen drives t
   `bot-motion.ts` and `bot-head.ts`.
 - Bots that do the work without their person (§4.5, §4.6, §5.12, §5.14, §7.9), each a card or a
   receipt in the chat, one line with its answers, arriving with `pop-in`:
-  `components/bots/platform-card.tsx` (a call on roll's platform that asks: Yes and No, shown only to
-  the card's own person), `space-cards.tsx` (where a thing goes; a profile secret typed straight into
+  `components/bots/platform-card.tsx` (a call on roll's platform that asks: what it sends, Yes and No, shown
+  only to the card's own person), `space-cards.tsx` (where a thing goes; a profile secret typed straight into
   the person's own roll secrets, `lib/profile-secret.ts`; Keep or Discard what a bot asked to
   remember), `github-cards.tsx` (Import, with its live progress, `import-progress.tsx`),
   `platform-settings.tsx` (the profile's "What it can use": the GitHub connection, products,
   projects), `my-profile.tsx` (`/dashboard/settings/profile`, the person's own). `lib/bot-platform.ts`
-  and `lib/bot-reach.ts` word them (pure): never a route, tool or rule name on the surface.
+  and `lib/bot-reach.ts` word them (pure): never a route, tool or rule name on the surface while there are words for it.
 - Routes:
   - `routes/$owner/@{$handle}.tsx` (TanStack's prefixed parameter; a static prefix outranks the
     bare `$repo`, which is to be confirmed when the route tree is generated),

@@ -887,7 +887,7 @@ static TOOLS: &[Tool] = &[
     t(
         "access_who_can",
         "Who can do X on a resource",
-        "Every principal that can do one action on one resource, as roll's evaluator decides it: tokens, OAuth connections, machine clients, enterprise apps, workloads, people (through their project roles), admins and the operator, each with allow or ask, the rule or role that gives it, its expiry and last use. Paged by id (next). Names only; an admin's (a person sees only their own).",
+        "Every principal that can do one action on one resource, as roll's evaluator decides it: tokens, OAuth connections, machine clients, enterprise apps, workloads, people (through their project roles), admins and the operator, each with allow or ask, the rule or role that gives it, its expiry and last use. Paged by id (next). Names only. A project's admin sees those that reach it through their project (seen: project; outside: true when others can too), anyone else only their own (seen: own).",
         "access",
         "GET",
         "/v1/access/reach",

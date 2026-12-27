@@ -7,11 +7,13 @@ import { credentialJSON, passkeyProblem, passkeysSupported, requestOptions } fro
 import { createIntegrationsApi, type ChatInstall } from "@/lib/integrations-api";
 import { ApiError, call } from "@/lib/roll-api";
 import { answerHref, asksToBe } from "@/lib/access-approvals";
-import { aboutAsk } from "@/lib/access-about";
+import { aboutAsk, untold } from "@/lib/access-about";
 import { askSaid, type Names, type Said } from "@/lib/access-words";
 import { toDo } from "@/lib/reauth";
+import { carriedLines, carriedSaid, pathLines, seen, shown } from "@/lib/sent";
 import { useWorkspace } from "@/lib/workspace-store";
 import { Link } from "@/components/link";
+import { SentLines } from "@/components/sent-lines";
 import { SlackMark } from "../agents/brand-icons";
 import { useShownOwner } from "../agents/use-connection";
 import { btn, Connecting, EmptyPanel, ErrorNote, input, Panel, primary } from "../ui";
@@ -233,6 +235,12 @@ function Pending({ a, focused, refresh, viewer, names }: { a: Approval; focused:
               <AboutIt about={about} />
             </div>
           )}
+          <SentLines label="Which one" lines={untold(a, about, names)} className="mt-1" />
+          {carriedSaid(a.carries).map((said) => (
+            <p key={said} className="mt-1 text-[13px] text-fg wrap-anywhere">
+              {said}.
+            </p>
+          ))}
           {accessRequest(a) && !a.environment && <p className="mt-1 text-[12px] text-subtle">In every environment.</p>}
           {alsoNeeds(a).map((r, i, all) => {
             const on = Array.isArray(r.resources) ? r.resources[0] : undefined;
@@ -318,7 +326,9 @@ function Pending({ a, focused, refresh, viewer, names }: { a: Approval; focused:
       </div>
       {rememberable(a) && rememberCovers(a, remember) && <p className="mt-2 text-[12px] text-fg [overflow-wrap:anywhere]">{rememberCovers(a, remember)}</p>}
       {changed && <ClientDiff change={changed} />}
-      {a.args !== null && a.args !== undefined && !accessRequest(a) && !elevationRequest(a) && !changed && <Args args={a.args} names={names} />}
+      {!accessRequest(a) && !elevationRequest(a) && !changed && (
+        <Args args={a.args} names={names} first={[...pathLines(a, a.resource, a.environment), ...(a.query ? [{ name: "in its address", value: seen(a.query), said: false }] : []), ...carriedLines(a.carries)]} />
+      )}
       {!accessRequest(a) && !elevationRequest(a) && !changed && <Details a={a} names={names} />}
       {askCode && (
         <form
@@ -383,13 +393,13 @@ function Details({ a, names }: { a: Approval; names: Names }) {
       <summary className="w-fit cursor-pointer list-none rounded-md transition-colors hover:text-fg [&::-webkit-details-marker]:hidden">Details</summary>
       <div className="mt-1 space-y-1 [overflow-wrap:anywhere]">
         <p className="font-mono">
-          {a.method} {a.path}
-          {a.query ? `?${a.query}` : ""}
+          {a.method} {shown(a.path)}
+          {a.query ? `?${shown(a.query)}` : ""}
           {a.tool && ` · ${a.tool}`}
         </p>
         {rule && <p>{rule}</p>}
         {a.args !== null && a.args !== undefined && (
-          <pre className="max-h-56 overflow-auto rounded-lg border border-line-2 bg-raised p-3 leading-relaxed whitespace-pre-wrap text-muted">{JSON.stringify(a.args, null, 2)}</pre>
+          <pre className="max-h-56 overflow-auto rounded-lg border border-line-2 bg-raised p-3 leading-relaxed whitespace-pre-wrap text-muted">{shown(JSON.stringify(a.args, null, 2))}</pre>
         )}
       </div>
     </details>
