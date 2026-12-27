@@ -1709,13 +1709,15 @@ async fn an_empty_queue_locks_nobodys_rows() {
                 wrong += &format!("{level}: {left} left: {q}: {} locked, not {most}\n", all - free);
             }
         }
-        // Nor is a new job kept out.
+        // A new job is kept out by the gap it would go into, and at READ COMMITTED not even by that.
         c.run("BEGIN; SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE").await;
-        let said = other.run("SET innodb_lock_wait_timeout = 1; INSERT INTO q VALUES (1000, 'later'); DELETE FROM q WHERE id = 1000").await;
-        c.run("ROLLBACK").await;
-        if said != "ok 0\nok 1\nok 1" {
-            wrong += &format!("{level}: {said}\n");
+        for (state, kept) in [("new", true), ("later", true), ("aaa", false)] {
+            let said = other.run(&format!("SET innodb_lock_wait_timeout = 1; INSERT INTO q VALUES (1000, '{state}'); DELETE FROM q WHERE id = 1000")).await;
+            if said.contains("\n1205 ") != (kept && level == "REPEATABLE READ") {
+                wrong += &format!("{level}: a job that is '{state}': {said}\n");
+            }
         }
+        c.run("ROLLBACK").await;
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
