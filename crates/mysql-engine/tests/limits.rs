@@ -144,6 +144,7 @@ async fn a_short_statement_costs_no_more_than_its_database_has() {
     columns_of_many_tables(&n).await;
     words(&n).await;
     a_dump_of_flags(&n).await;
+    a_file_in_a_row(&n).await;
     // Nothing of it is still counted.
     let held = n.room.0.held();
     assert!(held < 4 << 20, "{held}");
@@ -208,6 +209,19 @@ async fn a_dump_of_flags(n: &Node) {
     assert_eq!(said, "");
     assert!(mb < 48, "{mb} MB");
     assert_eq!(run(&mut s, "SELECT COUNT(*), CAST(SUM(f39) AS SIGNED) FROM flags; UNLOCK TABLES").await, format!("{rows}\t{rows}\n"));
+}
+
+/// A file of 16 MB, the most a MEDIUMBLOB takes, as clients write it and as `mysqldump --hex-blob` does.
+async fn a_file_in_a_row(n: &Node) {
+    let mut s = n.session(Some("test")).await;
+    run(&mut s, "CREATE TABLE files (id INT PRIMARY KEY, b LONGBLOB)").await;
+    let size = (16 << 20) - 1;
+    for (id, value) in [(1, format!("'{}'", "x".repeat(size))), (2, format!("'\\0{}'", "x".repeat(size - 1))), (3, format!("0x{}", "78".repeat(size)))] {
+        let (said, mb, _) = cost(&mut s, &format!("INSERT INTO files VALUES ({id},{value})")).await;
+        println!("        {mb} MB for one of 16 MB");
+        assert_eq!(said, "", "{id}");
+        assert_eq!(run(&mut s, &format!("SELECT LENGTH(b), SUBSTR(b, 2, 3) FROM files WHERE id = {id}")).await, format!("{size}\txxx\n"));
+    }
 }
 
 async fn words(n: &Node) {

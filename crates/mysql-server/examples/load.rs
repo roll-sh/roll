@@ -130,10 +130,10 @@ async fn main() {
     let [each, then] = most.lock().unwrap().map(|m| m.map(|b| b >> 20));
     println!("{} MB of memory at most; then {} MB counted for the database, {} MB written and not in tables yet, {} MB the node's cache; the most of each {} MB, {} MB, {} MB", then[0], then[1], then[2], then[3], each[1], each[2], each[3]);
     // A flush makes a small table of a memtable, a merge large ones of several.
-    let kinds = ["the log", "tables under 4 MB (flushes)", "larger tables (merges)", "what else is there"];
-    let mut there = [(0u64, 0u64); 4];
+    let kinds = ["the log", "tables under 4 MB (flushes)", "larger tables (merges)", "a tenant's frames and history", "what else is there"];
+    let mut there = [(0u64, 0u64); 5];
     bucket.list_each("", |key, size| {
-        let at = if key.starts_with("dblog/seg/") { 0 } else if !key.contains("/o/table-") { 3 } else if size < 4 << 20 { 1 } else { 2 };
+        let at = if key.starts_with("dblog/seg/") { 0 } else if key.contains("/h/") { 3 } else if !key.contains("/o/table-") { 4 } else if size < 4 << 20 { 1 } else { 2 };
         there[at] = (there[at].0 + 1, there[at].1 + size);
     }).await.unwrap();
     for (kind, (n, bytes)) in kinds.iter().zip(there) {

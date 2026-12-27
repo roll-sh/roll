@@ -6235,6 +6235,7 @@ dependencies = [
 name = "mysql-parser"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "serde_json",
  "stacker",
  "thiserror 2.0.21",

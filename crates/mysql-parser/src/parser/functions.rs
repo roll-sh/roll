@@ -436,7 +436,7 @@ impl Parser<'_> {
             let doc = p.expr()?;
             p.expect(Tok::Comma)?;
             let start = p.tok.start;
-            let path = Literal::String { value: p.string()?, charset: None };
+            let path = Literal::String { value: p.string()?.into(), charset: None };
             let path = Expr { kind: ExprKind::Literal(path), span: p.since(start) };
             let returning = if p.eat_kw(Kw::RETURNING) { Some(p.cast_type()?) } else { None };
             let (on_empty, on_error) = p.on_json(false)?;
@@ -522,7 +522,7 @@ impl Parser<'_> {
             if self.eat_kw(Kw::SEPARATOR) {
                 separator = Some(match self.tok.kind {
                     Tok::Hex | Tok::Bit => match self.literal()? {
-                        Literal::Hex { value, .. } | Literal::Bit { value, .. } => value,
+                        Literal::Hex { value, .. } | Literal::Bit { value, .. } => value.into(),
                         _ => Vec::new(),
                     },
                     _ => self.string()?,
