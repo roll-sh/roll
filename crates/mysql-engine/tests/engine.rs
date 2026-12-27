@@ -1643,3 +1643,33 @@ async fn children_refuse_before_another_row_does() {
     assert!(said.starts_with("ok 0\nWarning|1451|"), "{said}");
     assert_eq!(c.run("SELECT id, u, r FROM o; SELECT * FROM c").await, "1|10|NULL\n2|20|1\n3|30|NULL\n8|80|8\n1|1");
 }
+
+/// While nothing may be written, whatever would is refused, and so is a transaction that has only read. One that had
+/// written comes to its end, reading goes on, and so does all of it when it may be again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_takes_no_writes() {
+    let s = Server::start().await;
+    let (mut c, mut had, mut read) = (s.connect(Some("test")).await, s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3); CREATE TABLE p (id INT) PARTITION BY HASH (id) PARTITIONS 2; CREATE VIEW w AS SELECT * FROM t; CREATE FUNCTION f() RETURNS INT DETERMINISTIC BEGIN INSERT INTO t VALUES (50, 0); RETURN 1; END").await;
+    assert_eq!(had.run("BEGIN; INSERT INTO t VALUES (4, 4)").await, "ok 0\nok 1");
+    assert_eq!(read.run("BEGIN; SELECT COUNT(*) FROM t").await, "ok 0\n3");
+    c.run("CREATE TEMPORARY TABLE own (id INT)").await;
+    s.engine.may_grow(false);
+    s.engine.may_write(false);
+    for sql in [
+        "INSERT INTO t VALUES (5, 5)", "REPLACE INTO t VALUES (1, 5)", "UPDATE t SET v = 0", "DELETE FROM t WHERE id = 1", "INSERT INTO w VALUES (6, 6)", "SELECT f()", "CREATE TABLE x (id INT)", "CREATE TABLE x SELECT * FROM t", "ALTER TABLE t ADD n INT", "TRUNCATE t",
+        "DROP TABLE t", "RENAME TABLE t TO u", "CREATE INDEX v ON t (v)", "ALTER TABLE p TRUNCATE PARTITION p0", "DROP VIEW w", "CREATE DATABASE d", "DROP DATABASE test", "CREATE USER x", "GRANT SELECT ON test.* TO app", "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.v = 1", "DROP FUNCTION f",
+    ] {
+        let said = c.run(sql).await;
+        assert!(said.starts_with("1290 This account's databases store too much with their history, so nothing can be written for now: "), "{sql}: {said}");
+    }
+    assert!(read.run("INSERT INTO t VALUES (7, 7)").await.starts_with("1290 "));
+    assert_eq!(c.run("SELECT COUNT(*) FROM w; SET @a = 1; BEGIN; SELECT id FROM t WHERE id = 1 FOR UPDATE; COMMIT; USE test").await, "3\nok 0\nok 0\n1\nok 0\nok 0");
+    assert!(!c.run("SHOW TABLES").await.starts_with("1290"));
+    s.engine.may_grow(true);
+    assert_eq!(had.run("UPDATE t SET v = 40 WHERE id = 4; COMMIT; SELECT v FROM t WHERE id = 4").await, "ok 1\nok 0\n40");
+    assert!(had.run("DELETE FROM t WHERE id = 4").await.starts_with("1290 "));
+    assert_eq!(c.run("INSERT INTO own VALUES (1), (2); SELECT COUNT(*) FROM own").await, "ok 2\n2");
+    s.engine.may_write(true);
+    assert_eq!(c.run("INSERT INTO t VALUES (5, 5); ALTER TABLE t ADD n INT; DROP TABLE t; CREATE USER x").await, "ok 1\nok 0\nok 0\nok 0");
+}

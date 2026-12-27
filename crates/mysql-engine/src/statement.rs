@@ -262,6 +262,7 @@ impl Session {
 
             S::AlterTable(a) if crate::partitions::answers_rows(a) => {
                 self.may_write()?;
+                self.engine.is_open()?;
                 self.commit().await?;
                 apart(|| self.maintain_partitions(a, more, sink)).await
             }
@@ -281,6 +282,7 @@ impl Session {
                 let mut _defines = None;
                 if !own {
                     self.may_define(&s.kind)?;
+                    self.engine.is_open()?;
                     self.commit().await?;
                     _defines = Some(self.lock_name(definitions(), Mode::Write).await?);
                     _writes = Some(self.lock_name(everything(), Mode::Write).await?);
@@ -295,6 +297,7 @@ impl Session {
             | S::SetRole(_) | S::SetDefaultRole { .. } | S::SetPassword(_) | S::Grant(_) | S::Revoke(_) => {
                 if !matches!(s.kind, S::SetRole(_)) {
                     self.may_write()?;
+                    self.engine.is_open()?;
                     self.commit().await?;
                 }
                 // On the heap, as all of the accounts' work: a statement's future is to stay small.
@@ -881,6 +884,13 @@ impl Session {
             _ => unreachable!("bound as what it is"),
         };
         self.programs.may_change(&tables)?;
+        // A transaction that has written goes on, and what is in temporary tables goes with them.
+        if let Err(e) = self.engine.is_open()
+            && !self.transaction.tx.as_ref().is_some_and(|t| t.has_writes())
+            && !tables.iter().all(|t| self.temporary.table(&name_of(t)).is_some())
+        {
+            return Err(e);
+        }
         if !matches!(s.kind, S::Delete(_)) {
             self.engine.has_room(tables.first().map_or("", |t| &t.name))?;
         }
