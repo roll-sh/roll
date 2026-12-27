@@ -156,7 +156,7 @@ impl Session {
             let value = match p.mode {
                 ParamMode::Out => Value::Null,
                 _ => {
-                    let (v, from) = self.to_store(a, params).await?;
+                    let (v, from) = self.value_kept(a, params).await?;
                     self.converted(&v, &from, &ty, &p.name)?
                 }
             };
@@ -344,7 +344,7 @@ impl Session {
                 let (ty, _) = ddl::data_type(&d.ty, name, self.vars.collation("collation_database"), &mut self.env())?;
                 let value = match &d.default {
                     None => Ok(Value::Null),
-                    Some(e) => self.to_store(e, &[]).await.and_then(|(v, from)| self.converted(&v, &from, &ty, name)),
+                    Some(e) => self.value_kept(e, &[]).await.and_then(|(v, from)| self.converted(&v, &from, &ty, name)),
                 };
                 // Without a default it's declared all the same, for whoever handles that.
                 for n in &d.names {
@@ -368,7 +368,7 @@ impl Session {
             }
             What::Jump(other) => to = *other,
             What::Return(e) => {
-                let (v, from) = self.to_store(e, &[]).await?;
+                let (v, from) = self.value_kept(e, &[]).await?;
                 let (ty, text) = self.programs.call().returns.clone().ok_or_else(broken)?;
                 // What it warns of is the caller's to know.
                 return self.converted(&v, &from, &ty, &text).map(Next::Returned);

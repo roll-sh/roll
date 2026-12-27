@@ -255,8 +255,6 @@ async fn two_statements_hold_the_node() {
     assert!(seen.iter().all(|l| *l < Duration::from_millis(500)), "{seen:?}");
 }
 
-/// How long a statement goes on after KILL QUERY.
-
 /// Conditions compared with one another while the join is planned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn planning() {

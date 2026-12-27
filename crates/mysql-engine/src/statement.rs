@@ -477,10 +477,8 @@ impl Session {
 
     /// Values of expressions beside no table: SET, DO, KILL.
     pub(crate) async fn values(&mut self, list: &[ast::Expr], params: &Params) -> Result<Vec<(Value, Type)>> {
-        if let [e] = list {
-            if let Some(v) = self.alone(e, params).await? {
-                return Ok(vec![v]);
-            }
+        if let [e] = list && let Some(v) = self.alone(e, params).await? {
+            return Ok(vec![v]);
         }
         let items = list.iter().map(|e| ast::SelectItem::Expr { expr: e.clone(), alias: None, name: String::new() }).collect();
         let select = ast::Select {
@@ -494,7 +492,7 @@ impl Session {
     }
 
     /// The value of an expression for a program's variable, a parameter, or what a function returns.
-    pub(crate) async fn to_store(&mut self, e: &ast::Expr, params: &Params) -> Result<(Value, Type)> {
+    pub(crate) async fn value_kept(&mut self, e: &ast::Expr, params: &Params) -> Result<(Value, Type)> {
         self.storing = true;
         let v = self.values(std::slice::from_ref(e), params).await;
         self.storing = false;
@@ -744,20 +742,18 @@ impl Session {
         // SQL_CALC_FOUND_ROWS: all rows are made, and those of the LIMIT are sent.
         let mut whole = None;
         let mut window = Window { skip: 0, limit: u64::MAX, count_all: false };
-        if let ast::QueryBody::Select(s) = &q.body {
-            if s.options.calc_found_rows {
-                let mut all = q.clone();
-                if let ast::QueryBody::Select(s) = &mut all.body {
-                    s.options.calc_found_rows = false;
-                }
-                if let Some(l) = all.limit.take() {
-                    window.skip = l.offset.as_ref().map_or(Ok(0), |e| constant(e, params))?;
-                    window.limit = constant(&l.count, params)?;
-                }
-                window.count_all = true;
-                self.warnings.warn(1287, "SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.");
-                whole = Some(all);
+        if let ast::QueryBody::Select(s) = &q.body && s.options.calc_found_rows {
+            let mut all = q.clone();
+            if let ast::QueryBody::Select(s) = &mut all.body {
+                s.options.calc_found_rows = false;
             }
+            if let Some(l) = all.limit.take() {
+                window.skip = l.offset.as_ref().map_or(Ok(0), |e| constant(e, params))?;
+                window.limit = constant(&l.count, params)?;
+            }
+            window.count_all = true;
+            self.warnings.warn(1287, "SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.");
+            whole = Some(all);
         }
         let plan = self.bind(env, params, Mode::Use, What::Query(whole.as_ref().unwrap_or(q))).await?.query();
         self.open_transaction()?;
@@ -1170,7 +1166,7 @@ impl Session {
                 self.vars.set(None, "collation_connection", Some((&Value::str(name), &ty)), &mut env).map(|_| ())
             }
             SetItem::Variable { scope: None, base, name, value: Some(e) } if self.programs.has(base.as_ref(), name) => {
-                let (v, ty) = self.to_store(e, params).await?;
+                let (v, ty) = self.value_kept(e, params).await?;
                 self.assign(base.as_ref(), name, &v, &ty)
             }
             SetItem::Variable { base: Some(b), name, .. } => Err(Error::new(1193, format!("Unknown system variable '{}.{}'", b.name, name.name))),
@@ -1335,10 +1331,8 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
 /// A statement that failed did nothing: back to where it began. A deadlock took the whole transaction
 /// with it already, and of a store that is gone there's nothing to undo.
 pub(crate) fn undone<T>(tx: &kv_store::Tx, start: kv_store::Savepoint, out: Result<T>) -> Result<T> {
-    if let Err(e) = &out {
-        if !matches!(e.code, 1213 | 1053 | 4031) {
-            tx.rollback_to(start).map_err(from_store)?;
-        }
+    if let Err(e) = &out && !matches!(e.code, 1213 | 1053 | 4031) {
+        tx.rollback_to(start).map_err(from_store)?;
     }
     out
 }

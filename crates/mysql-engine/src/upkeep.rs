@@ -99,6 +99,7 @@ async fn check(db: &Db, t: &Arc<Table>, killer: &Killer) -> Result<Vec<String>> 
     let tx = db.begin(TxOptions { isolation: Isolation::RepeatableRead, ..TxOptions::default() }).map_err(from_store)?;
     let looked: Vec<usize> = (1..t.indexes.len()).filter(|n| t.indexes[*n].kind != IndexKind::FullText).collect();
     let all: Vec<usize> = (0..t.columns.len()).collect();
+    let indexed: Vec<usize> = all.iter().copied().filter(|c| layout.types[*c].kind != Kind::Json).collect();
     let (mut made, mut there, mut wrong) = (Vec::new(), Vec::new(), Vec::new());
     made.resize_with(looked.len(), Seen::default);
     there.resize_with(looked.len(), Seen::default);
@@ -114,7 +115,10 @@ async fn check(db: &Db, t: &Arc<Table>, killer: &Killer) -> Result<Vec<String>> 
             rows += 1;
             if layout.decode(batch.value(at), &all, &mut row).is_err() {
                 unread += 1;
-                continue;
+                // Its entries can be right all the same: no document is in one.
+                if layout.decode(batch.value(at), &indexed, &mut row).is_err() {
+                    continue;
+                }
             }
             for (seen, n) in made.iter_mut().zip(&looked) {
                 let (k, v) = layout.entry(*n, &row, batch.key(at))?;

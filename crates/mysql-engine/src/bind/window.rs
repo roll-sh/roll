@@ -196,10 +196,8 @@ fn has_window(e: &Expr) -> bool {
 pub(super) fn settle(exprs: &mut [Expr], windows: &mut [Window], width: usize) {
     for e in exprs {
         e.change(&mut |e| {
-            if let ExprKind::Slot(n) = &mut e.kind {
-                if *n >= WINDOW_SLOTS {
-                    *n = *n - WINDOW_SLOTS + width;
-                }
+            if let ExprKind::Slot(n) = &mut e.kind && *n >= WINDOW_SLOTS {
+                *n = *n - WINDOW_SLOTS + width;
             }
         });
     }

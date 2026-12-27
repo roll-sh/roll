@@ -207,10 +207,8 @@ pub fn tell_children<'s>(family: &'s Family, m: &'s Member, old: &'s [Value], ne
                 }
                 let Some((index, key)) = entries(child, &f.columns, &was, cx)? else { continue };
                 // 'a' for 'A' is the same key to a collation, and the children keep what they have.
-                if let Some(is) = &is {
-                    if !is.iter().any(|(v, _)| v.is_null()) && entries(child, &f.columns, is, cx)?.is_some_and(|(_, k)| k == key) {
-                        continue;
-                    }
+                if let Some(is) = &is && !is.iter().any(|(v, _)| v.is_null()) && entries(child, &f.columns, is, cx)?.is_some_and(|(_, k)| k == key) {
+                    continue;
                 }
                 let action = if new.is_some() { f.on_update } else { f.on_delete };
                 let refuses = matches!(action, Action::NoAction | Action::Restrict);

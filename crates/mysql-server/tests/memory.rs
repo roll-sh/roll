@@ -961,7 +961,7 @@ mod large {
                     }
                 }
                 println!("12 parameters of 6 MB, sent ahead: {early}: {there} MB there, {counted} MB counted, {ran} ran");
-                assert!(ran >= 3 && ran < 12, "{ran} of 12 ran");
+                assert!((3..12).contains(&ran), "{ran} of 12 ran");
                 assert!(there <= counted as isize + 4, "{there} MB, counted as {counted}");
             });
         }

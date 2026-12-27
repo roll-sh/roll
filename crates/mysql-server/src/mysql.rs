@@ -533,7 +533,7 @@ mod tests {
             string(Kind::LongText, utf8, "x"),
             (Type::members(Kind::Enum, vec![b"a".to_vec(), b"bcd".to_vec()], utf8), Value::UInt(1)),
             (Type::members(Kind::Set, vec![b"x".to_vec(), b"y".to_vec()], utf8), Value::UInt(3)),
-            (Type::new(Kind::Json), Value::Json(Arc::new(Json::parse(r#"{"a":1}"#).unwrap().into()))),
+            (Type::new(Kind::Json), Value::Json(Arc::new(Json::parse(r#"{"a":1}"#).unwrap().try_into().unwrap()))),
             (Type::new(Kind::Geometry), Value::bytes(point)),
         ];
         let zone = Zone::utc();
