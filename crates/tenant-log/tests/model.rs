@@ -88,6 +88,8 @@ struct World {
     /// is collected.
     held: RefCell<BTreeSet<String>>,
     counts: RefCell<BTreeMap<&'static str, usize>>,
+    /// All is well again: storage answers, and nobody stands still or takes a tenant from another.
+    calm: Cell<bool>,
     /// Who pays for what a tenant leaves, by what the passes said last.
     paid: RefCell<BTreeMap<String, u64>>,
 }
@@ -196,18 +198,38 @@ impl World {
     }
 
     async fn open(&self, node: Rc<Node>, id: String) -> Option<Rc<Db>> {
-        let before = self.truth.borrow()[&id].stored.clone();
-        drop(node.open.borrow_mut().remove(&id));
         // It takes over from a node that may still have it, in half of the cases.
         let claim = self.chance(0.5);
-        let had = if claim { self.whoever_has(&id) } else { Vec::new() };
-        let mut o = match node.log.open_claiming(&id, claim, |_| {}).await {
-            Ok(o) => o,
-            Err(e) => {
-                expected("open", &e);
-                assert!(!matches!(e, Error::NotFound(_)) || self.truth.borrow()[&id].deleted, "{LOST}: {id} is gone");
-                return None;
+        let mut missing = 0;
+        let (before, had, mut o) = loop {
+            let before = self.truth.borrow()[&id].stored.clone();
+            drop(node.open.borrow_mut().remove(&id));
+            let had = if claim { self.whoever_has(&id) } else { Vec::new() };
+            let began = Instant::now();
+            let e = match node.log.open_claiming(&id, claim, |_| {}).await {
+                Ok(o) => break (before, had, o),
+                Err(e) => e,
+            };
+            assert!(!matches!(e, Error::NotFound(_)) || self.truth.borrow()[&id].deleted, "{LOST}: {id} is gone");
+            // An open that stood still while another node took the tenant and its log went says that something is
+            // missing (tests/between.rs). Opened again at once it has to have all that was acknowledged until then.
+            // Nothing goes sooner than a quarantine, but for what clocks differ: said by one that didn't stand
+            // still, it has another cause.
+            if format!("{e:?}").contains("is missing") {
+                record(format!("open: {e:?}"));
+                self.count("missing, and opened again");
+                missing += 1;
+                assert!(!self.calm.get(), "{MAYBE}: {id}, which nobody else has: {e:?}");
+                assert!(began.elapsed() > QUARANTINE * 9 / 10, "{MAYBE}: {id}, try {missing}, after {:?}: {e:?}", began.elapsed());
+                assert!(missing < 5, "{MAYBE}: {id} opened again and again: {e:?}");
+                continue;
             }
+            expected("open", &e);
+            if missing > 0 && !matches!(e, Error::NotFound(_)) {
+                // Storage fails now and then, and others open it too.
+                continue;
+            }
+            return None;
         };
         let mut content: Vec<String> = Vec::new();
         for key in &o.state.refs {
@@ -366,6 +388,12 @@ impl World {
         let had = self.whoever_has(&id);
         match node.log.fence(&id).await {
             Ok(()) => self.count("fence"),
+            // As in `open`, which looks whether all is there.
+            Err(e) if format!("{e:?}").contains("is missing") => {
+                self.count("missing, by a fence");
+                self.open(node, id).await;
+                return;
+            }
             Err(e) => return expected("fence", &e),
         }
         self.are_refused(&id, had, "a fence").await;
@@ -415,6 +443,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         held: Default::default(),
         counts: Default::default(),
         paid: Default::default(),
+        calm: Cell::new(false),
     });
     for i in 0..3 {
         let n = w.start(i).await;
@@ -543,6 +572,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     }
     SKEW.set(0);
     // All is well again: every tenant is whole, on a node that never saw it.
+    w.calm.set(true);
     *w.bucket.faults.lock() = Faults::default();
     let last = w.start(9).await;
     // A node may have died with a deletion under way: whoever wanted it asks again.
@@ -686,7 +716,20 @@ fn play(seed: u64) -> (BTreeMap<&'static str, usize>, String, Vec<String>) {
     done
 }
 
+/// Which code this was built from: FNV-1a of each source. (Only as true as the build: into an empty target
+/// directory, or cargo may link an older library to a newer test.)
+fn code() -> String {
+    let hash = |raw: &[u8]| raw.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+    macro_rules! all {
+        ($($f:literal)*) => { [$(format!("{} {:016x}", $f, hash(include_bytes!(concat!("../src/", $f))))),*].join(", ") };
+    }
+    all!("gc.rs" "lib.rs" "reader.rs" "writer.rs" "tenant.rs" "manifest.rs" "segment.rs" "count.rs" "ranges.rs" "tuning.rs")
+}
+
 fn seeds(part: u64) {
+    if part == 0 {
+        println!("CODE {}", code());
+    }
     let (first, end) = match std::env::var("TENANT_LOG_SEEDS").ok().as_deref().and_then(|s| s.split_once("..")) {
         Some((a, b)) => (a.parse().unwrap(), b.parse().unwrap()),
         None => (0, 24),
@@ -701,12 +744,13 @@ fn seeds(part: u64) {
             *all.entry(k).or_default() += n;
         }
         // The worst first.
-        let Some(worst) = wrong.iter().min_by_key(|w| (!w.starts_with(LOST), !w.starts_with(MAYBE))) else {
+        // (An assertion says something of its own before its message.)
+        let kind = |w: &String| if w.contains(MAYBE) { MAYBE } else if w.contains(LOST) { LOST } else { "no data lost that was looked at" };
+        let Some(worst) = wrong.iter().min_by_key(|w| (kind(w) != LOST, kind(w) != MAYBE)) else {
             passed += 1;
             continue;
         };
-        let kind = if worst.starts_with(LOST) || worst.starts_with(MAYBE) { "" } else { "no data lost that was looked at: " };
-        let head = format!("{kind}{worst}\nseed {seed}, commit {commit}");
+        let head = format!("{}: {worst}\nseed {seed}, commit {commit}\n{}", kind(worst), code());
         println!("FAILED seed {seed}: {}", head.lines().next().unwrap().chars().take(300).collect::<String>());
         std::fs::write(format!("{records}/model-{seed}.txt"), format!("{head}\n\n{}\n\n{record}", wrong.join("\n"))).unwrap();
         failed.push(seed);
