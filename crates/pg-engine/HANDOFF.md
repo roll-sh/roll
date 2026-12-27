@@ -50828,3 +50828,10 @@ WHERE n.conexclop IS NOT NULL AND NOT EXISTS (SELECT FROM pg_constraint c WHERE 
 ORDER BY 1, 2, 3;
 ```
 Goldens a371_excl_equal, a371_excl_partitions. Random constraints beside 18.6: `tools/random-sessions/excl.py <engine port> <18.6 port> <seconds> <seed>`; seconds of each write by the number of rows: `excl_grow.py <port> <rows..>`.
+
+## A GIN search that left a condition out was taken for exact (agent 371, cand/a371-24, 2026-12-27)
+
+`gin (a, t)` with btree_gin, `a @> '{1}' AND t = 'X'` under a nondeterministic collation: 80 rows for 40. A search structure can't take a condition under such a collation, and `search_conds` left it out without a word;
+`element_candidates` then found every condition it was given exact, and rows of `Found::Exact` aren't checked again. The conditions are a type now (`search::Conds`): what is left out (a nondeterministic collation, or no
+operator with an argument) makes it not whole, and only a whole one can be exact. Only GIN over arrays, jsonb and tsvector ever says exact: trigrams, Grid, Zones and points check each row.
+Golden a371_gin_part_decided. Random indexes and conditions, by index, by table and by 18.6: `tools/random-sessions/gin.py`.
