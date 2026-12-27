@@ -124,6 +124,9 @@ same as on roll's own server. A lone commit took 2 PUT instead of 1, most likely
 after 100 ms (`Tuning::patience`) is sent a second time, and from Europe hardly any is. In the region it should be 1;
 look at it on the first node that runs there.
 
+*Next:* `patience` follows how long this node's writes took lately, instead of a fixed 100 ms: far from S3 every lone
+commit is sent twice today ($10 a million instead of $5), and may take longer for it.
+
 To run it again takes the user's yes, and a bucket and a key of its own. Never the fleet's bucket or keys.
 
 A new, empty bucket without versions that blocks all public access (all four settings), in the region the fleet is in,
