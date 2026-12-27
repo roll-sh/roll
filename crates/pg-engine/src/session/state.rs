@@ -96,6 +96,11 @@ pub trait Cluster: Send + Sync {
     fn opened_databases(&self) -> Vec<Arc<Database>> {
         Vec::new()
     }
+    /// The databases whose lock managers may have a wait: the open ones, and one that was closing for want of sessions when
+    /// a lock on a role went to it. (That wait keeps it; without it, who waited there wasn't in pg_locks at all.)
+    fn locking_databases(&self) -> Vec<Arc<Database>> {
+        self.opened_databases()
+    }
     /// Backend `pid` waits for `event` (wait_event_type, wait_event) now, or no longer.
     fn set_wait(&self, _pid: i32, _event: Option<(&'static str, &'static str)>) {}
     /// Backend `pid`'s statement registered a snapshot with xmin `xmin` in the middle of

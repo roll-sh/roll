@@ -1863,6 +1863,7 @@ impl Engine {
                 .collect()
         };
         for (db, _closing) in closing {
+            hold_at(|| format!("closing {}", db.name));
             if !db.store.fenced() {
                 crate::exec::sizing::persist_estimates(&db);
                 if let Err(e) = db.persist_sequences() {
@@ -3740,6 +3741,10 @@ impl Cluster for Engine {
 
     fn opened_databases(&self) -> Vec<Arc<Database>> {
         self.open.lock().dbs.values().cloned().collect()
+    }
+
+    fn locking_databases(&self) -> Vec<Arc<Database>> {
+        self.shared_objects.databases()
     }
 
     fn set_wait(&self, pid: i32, event: Option<(&'static str, &'static str)>) {

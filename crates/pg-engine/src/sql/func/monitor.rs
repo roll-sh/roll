@@ -498,7 +498,7 @@ fn lock_waits(c: &FnCtx) -> std::collections::HashMap<i32, &'static str> {
     use crate::txn::locks::Tag;
     let sess = &c.exec.sess;
     let dbs = std::iter::once(sess.db.clone())
-        .chain(sess.cluster.opened_databases().into_iter().filter(|d| !Arc::ptr_eq(d, &sess.db)));
+        .chain(sess.cluster.locking_databases().into_iter().filter(|d| !Arc::ptr_eq(d, &sess.db)));
     let mut out = std::collections::HashMap::new();
     for db in dbs {
         for l in db.locks.snapshot().into_iter().filter(|l| !l.granted) {
