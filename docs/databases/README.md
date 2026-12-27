@@ -564,8 +564,8 @@ Its plan's, for each product by itself: a full roll mysql is in nobody's way in 
 | scale | 100,000 | 5 TB | 10,000 | 5 TB |
 | enterprise | by contract | by contract | by contract | by contract |
 
-**roll sqlite's are decided** (by the user, 2026-12-27). **roll mysql's are proposed**: fewer databases, as nobody makes
-one there for each of their agents or users, and the same storage, as it costs the same.
+**Decided** by the user on 2026-12-27, for both. roll mysql has fewer databases, as nobody makes one there for each of
+their agents or users, and the same storage, as it costs the same.
 
 roll's own accounts have no limit, and neither has a rolld without billing.
 
@@ -577,8 +577,8 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past that
   **new databases and branches are refused** until some of it is over, and nothing else: no write, no restore. What is in
   the trash stays for all of its days, and history for as long as it was set to.
-- **At twice that, nothing is written** (`HARD`; proposed: 6 times the storage on the free plan, 20 times on the paid
-  ones). That a database doesn't grow is no bound for its history: what is updated in place makes it too. SQLite answers
+- **At twice that, nothing is written** (`HARD`; decided 2026-12-27: 6 times the storage on the free plan, 20 times on the
+  paid ones). That a database doesn't grow is no bound for its history: what is updated in place makes it too. SQLite answers
   `SQLITE_READONLY`, MySQL 1290, both with what helps. Reads, dumps, restores, deleting databases and all settings go on,
   and a transaction that has written already goes on to its end. An open database learns it within a minute, as with the
   storage limit, and one that never closes is weighed by the manifest it has in memory.
@@ -589,16 +589,18 @@ roll's own accounts have no limit, and neither has a rolld without billing.
   - **What a shorter history made free stays free**: a database counts with what it is to keep, open or closed, and not
     with what its manifest still has. A database that was deleted for good can still be needed by its branches: what
     they need of it is on their bill from a later collection on.
-  - **After a change to a smaller plan the larger one's bound holds for seven days more** (proposed; `GRACE_MS`), so no
+  - **After a change to a smaller plan the larger one's bound holds for seven days more** (decided 2026-12-27; `GRACE_MS`), so no
     app stops from one minute to the next. `usage` and the page say from the first day when writing stops
     (`stops_from_ms`). The days begin when it's first seen: within a minute if a database is in use, and otherwise when
     one is next used or looked at. A bound of a larger plan ends on its own day, whatever plans come after it. The
-    limits of the smaller plan (how many databases, how much they store) hold at once, and they refuse no delete.
+    limits of the smaller plan (how many databases, how much they store) hold at once, and they refuse no delete. A database that
+    moves to an account on a smaller plan gets no seven days: that account's own bound holds.
   - From the first bound on, a database's page and its `usage` say how near it is.
 - **Not switched on: a shorter history past that bound** (`Cuts::NOW` in `crates/tenant-control/src/history.rs`). What is
   cut is gone for good, and it is somebody's way back, so it is switched on only when a review has read it again **and** a
   mail goes out on the first of the seven days, to the person or to the org's owners and admins. That mail isn't written
-  yet. Neither is a condition for switching the products on. The rules are proposed:
+  yet. Neither is a condition for switching the products on. The first two rules are decided (2026-12-27), the others
+  proposed:
   - **The last day always stays**, for every plan, whatever is stored.
   - **Seven days pass first**, from when the account was found past its bound: because its plan got smaller, or because it
     stores more by itself. From the first day a database says when its history gets shorter and how far it goes back
@@ -622,7 +624,8 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 
 **Nothing is charged, and no spend cap holds for these databases, while there are no prices.** They are one table,
 `PRICES` in `crates/tenant-control/src/billing.rs`, and it is empty: no answer, page or bill says what anything costs.
-What an account may have (above) is what bounds it until then.
+What an account may have (above) is what bounds it until then: both products may start free within that, before they are
+charged for (decided 2026-12-27).
 
 **What everybody uses is recorded from the first day**, so that it can be said later what a price would have brought in.
 The record is `usage_days` in each product's catalog: a database has a row for a day on which it did something, or on
@@ -650,8 +653,8 @@ the summary and the statements beside every other product's ([docs/billing.md](.
 - No new database and no branch: 402 `spend_cap_reached`, as everywhere in roll.
 - No growth: writes that need room are refused as they are past the storage limit, with the same error.
 - Everything else goes on: reads, exports, deletes and going back to an earlier moment. **That reads go on is
-  proposed**, so that nobody is locked out of their own data. It costs roll something, which is bounded by an account's
-  share of a node. The other way is to stop them as machines sleep at the cap.
+  decided** (2026-12-27), so that nobody is locked out of their own data. It costs roll something, which is bounded by an
+  account's share of a node.
 - Nothing is deleted, and what is used beyond the cap isn't charged that month: overage stops at the cap. Raising it, or
   a new month, opens everything within a minute.
 

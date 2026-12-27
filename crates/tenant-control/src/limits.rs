@@ -36,7 +36,7 @@ const SQLITE: Plans = [
     ("scale", Limits { databases: 100_000, stored_bytes: 5 * TB, with_history: 10 }),
 ];
 
-/// **Proposed**, for the user to decide. Fewer databases, as nobody makes one for each of their agents or users here; the
+/// **Decided** by the user on 2026-12-27. Fewer databases, as nobody makes one for each of their agents or users here; the
 /// same storage, as it costs the same.
 const MYSQL: Plans = [
     ("free", Limits { databases: 10, stored_bytes: 500 * MB, with_history: 3 }),
@@ -49,11 +49,11 @@ const MYSQL: Plans = [
 /// they and the others together. Who makes and deletes without end fills nothing.
 const WITH_TRASH: i64 = 3;
 
-/// **Proposed** (2026-12-27): so many times [`Limits::all_bytes`]. Free: 6 times what may be stored; paid: 20 times.
+/// **Decided** by the user on 2026-12-27: so many times [`Limits::all_bytes`]. Free: 6 times what may be stored; paid: 20 times.
 const HARD: i64 = 2;
 
 /// So long the bound of the plan before holds on when an account goes to a smaller one: an app doesn't stop from one minute to the
-/// next, and there is time to make room. (**Proposed**, 2026-12-27.)
+/// next, and there is time to make room. (**Decided** by the user on 2026-12-27.)
 const GRACE_MS: i64 = 7 * crate::DAY_MS;
 
 /// The bounds of an account ([`Limits::hard_bytes`]): its plan's, and until when those of larger plans it had hold.
