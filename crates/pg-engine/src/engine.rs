@@ -201,6 +201,17 @@ struct Registry {
     time: i64,
 }
 
+impl Registry {
+    /// Who owns `d` for a catalog that doesn't say (`shared::DatabaseAttrs::owner`): as CREATE DATABASE left it. (Not the
+    /// entry's owner, which is the next one's as soon as ALTER DATABASE .. OWNER TO has committed: another database's
+    /// catalog gets owner and ACL together a moment later. A session there read the new owner beside the old ACL.)
+    fn unsaid_owner(&self, d: &DbEntry) -> u32 {
+        let first = |s: &Arc<SharedCatalog>| s.databases.get(&d.oid).and_then(|a| a.first_owner);
+        let named = |s: &Arc<SharedCatalog>| s.roles.values().find(|x| x.name == d.owner).map(|x| x.oid);
+        self.shared.as_ref().and_then(|s| first(s).or_else(|| named(s))).unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
+    }
+}
+
 /// `Registry::changing`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Changing {
@@ -3353,13 +3364,9 @@ impl Cluster for Engine {
         self.statements.as_ref()
     }
 
-    fn database_owner(&self, name: &str) -> Option<String> {
-        self.registry
-            .lock()
-            .databases
-            .iter()
-            .find(|d| d.name == name)
-            .map(|d| d.owner.clone())
+    fn database_owner(&self, name: &str) -> Option<u32> {
+        let r = self.registry.lock();
+        r.databases.iter().find(|d| d.name == name).map(|d| r.unsaid_owner(d))
     }
 
     fn database_options(&self, oid: u32) -> DbOptions {
@@ -3395,16 +3402,7 @@ impl Cluster for Engine {
 
     fn databases(&self) -> Vec<(u32, String, u32)> {
         let r = self.registry.lock();
-        let owner = |name: &str| {
-            r.shared
-                .as_ref()
-                .and_then(|s| s.roles.values().find(|x| x.name == name).map(|x| x.oid))
-                .unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
-        };
-        r.databases
-            .iter()
-            .map(|d| (d.oid, d.name.clone(), owner(&d.owner)))
-            .collect()
+        r.databases.iter().map(|d| (d.oid, d.name.clone(), r.unsaid_owner(d))).collect()
     }
 
     fn activity(&self) -> Vec<Activity> {

@@ -50,8 +50,8 @@ pub trait Cluster: Send + Sync {
     /// Microseconds since 2000-01-01 when the server started.
     fn start_time(&self) -> i64;
     fn database_size(&self, name: &str) -> Option<i64>;
-    /// The owner (role name) of database `name`.
-    fn database_owner(&self, _name: &str) -> Option<String> {
+    /// Who owns database `name` for a catalog that doesn't say, as in `databases`: whoever CREATE DATABASE gave it to.
+    fn database_owner(&self, _name: &str) -> Option<u32> {
         None
     }
     /// pg_database.datminmxid of database `oid` in its own MultiXactIds, with the bound it puts
@@ -816,10 +816,7 @@ impl SessionState {
         if let Some(owner) = cat.databases.get(&self.db.oid).and_then(|d| d.owner) {
             return owner;
         }
-        self.cluster
-            .database_owner(&self.database)
-            .and_then(|n| cat.role_by_name(&n).map(|r| r.oid))
-            .unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
+        self.cluster.database_owner(&self.database).unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
     }
 
     /// The cluster's databases as `cat` has them: (oid, name, owner).

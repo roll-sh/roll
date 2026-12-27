@@ -645,6 +645,48 @@ fn an_owners_revokes_leave_no_ring_of_grants() {
     engine.shutdown();
 }
 
+/// Another database's sessions see a database's new owner and its rights in one step, and its owner under a role's new name.
+/// (The owner came from the cluster's registry before the rights from the catalog; by a new name, it was the superuser.)
+#[test]
+fn a_databases_owner_and_rights_change_in_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut ctl = srv.connect("postgres");
+    for sql in ["CREATE ROLE ann", "CREATE ROLE bob", "CREATE ROLE vow", "CREATE DATABASE owned OWNER ann", "CREATE DATABASE seen OWNER ann", "GRANT CREATE ON DATABASE owned TO vow"] {
+        run(&mut ctl, sql);
+    }
+    let mut beside = srv.connect("seen");
+    const SEEN: &str = "SELECT datname, datdba::regrole, datacl FROM pg_database WHERE datname IN ('owned', 'seen') ORDER BY 1";
+    const MAY: &str = "SET ROLE ann; SELECT pg_has_role('pg_database_owner', 'USAGE')";
+    let steps = [
+        ("ALTER DATABASE owned OWNER TO bob", "owned|bob|{=Tc/bob,bob=CTc/bob,vow=C/bob}\n    seen|ann|NULL"),
+        ("ALTER ROLE ann RENAME TO anna", "owned|bob|{=Tc/bob,bob=CTc/bob,vow=C/bob}\n    seen|anna|NULL"),
+        ("ALTER DATABASE owned OWNER TO vow", "owned|vow|{=Tc/vow,vow=CTc/vow}\n    seen|anna|NULL"),
+    ];
+    let mut was = ask(&mut beside, SEEN);
+    assert_eq!(was, "owned|ann|{=Tc/ann,ann=CTc/ann,vow=C/ann}\n    seen|ann|NULL");
+    for (k, (sql, after)) in steps.iter().enumerate() {
+        pg_engine::engine::hold_for_test(Some("shared catalogs of seen"));
+        std::thread::scope(|s| {
+            let h = s.spawn(|| run(&mut ctl, sql));
+            let end = Instant::now() + Duration::from_secs(30);
+            while pg_engine::engine::held_for_test() == 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (at, may) = (ask(&mut beside, SEEN), (k < 2).then(|| ask(&mut beside, MAY)));
+            pg_engine::engine::hold_for_test(None);
+            h.join().unwrap();
+            assert_eq!(at, was, "while {sql} commits");
+            assert!(may.is_none_or(|m| m == "t"), "seen is ann's while {sql} commits");
+        });
+        run(&mut beside, "RESET ROLE");
+        was = ask(&mut beside, SEEN);
+        assert_eq!(was, *after);
+    }
+    drop((ctl, beside));
+    engine.shutdown();
+}
+
 /// tools/damaged-tables.sql lists what doesn't come from the owner, a ring once, and its statements end it, none of them with
 /// an error: self grants and rings (left here by a membership that is gone), a column's right by the table's option, and a
 /// foreign data wrapper's, which can't be given to who isn't a superuser.
