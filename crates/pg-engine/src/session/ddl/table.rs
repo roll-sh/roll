@@ -743,6 +743,7 @@ impl Ddl<'_, '_> {
                 added += 1;
             }
         }
+        self.free_sequence_names(&t, &seqs)?;
         let deferred =
             std::mem::replace(&mut self.defer_generated, outer_deferred).unwrap_or_default();
         let defaults =
@@ -1540,6 +1541,42 @@ impl Ddl<'_, '_> {
         base.choose(|n| used(n) || self.name_elsewhere(t.schema, n))
     }
 
+    /// `schema` as an identity column's SEQUENCE NAME gives it: the table's, or PostgreSQL's error. (It makes the sequence
+    /// there, and then can't have a column of the relation of the table's name there own it.)
+    fn owned_sequence_schema(&self, t: &Table, col: &str, schema: &str) -> Result<()> {
+        // (RangeVarGetCreationNamespace: USAGE isn't asked, CREATE is.)
+        let oid = self.cat.schema_unchecked(schema).ok_or_else(|| crate::catalog::no_such_schema(schema))?.oid;
+        if oid == t.schema {
+            return Ok(());
+        }
+        self.require_schema_create(oid)?;
+        if t.temporary {
+            return Err(Error::new(code::INVALID_TABLE_DEFINITION, "cannot create temporary relation in non-temporary schema"));
+        }
+        let Some(r) = self.cat.relation_in(oid, &t.name) else {
+            return Err(crate::catalog::no_such_relation(Some(schema), &t.name));
+        };
+        match r {
+            Relation::Table(r) if r.column_index(col).is_some() => Err(crate::error::internal("no owned sequence found")),
+            _ => Err(Error::new(
+                code::UNDEFINED_COLUMN,
+                format!("column \"{col}\" of relation \"{}\" does not exist", t.name),
+            )),
+        }
+    }
+
+    /// The names of `seqs`, the sequences of `t`'s serial and identity columns that a statement makes, are free: asked once the
+    /// whole statement is analyzed, whose errors come first. (DefineSequence: they are made one after another, then the table.)
+    fn free_sequence_names(&self, t: &Table, seqs: &[Sequence]) -> Result<()> {
+        let new_table = !self.cat.tables.contains_key(&t.oid);
+        for (i, q) in seqs.iter().enumerate() {
+            if self.cat.name_taken(q.schema, &q.name) || new_table && t.name == q.name || seqs[..i].iter().any(|b| b.name == q.name) {
+                return Err(Error::new(code::DUPLICATE_TABLE, format!("relation \"{}\" already exists", q.name)));
+            }
+        }
+        Ok(())
+    }
+
     /// The sequence behind a serial or identity column.
     fn owned_sequence(
         &mut self,
@@ -1570,12 +1607,17 @@ impl Ddl<'_, '_> {
             owned_by: Some((t.oid, idx)),
             unlogged: None,
         };
+        let new_table = !self.cat.tables.contains_key(&t.oid);
         let mut logged: Option<&pb::DefElem> = None;
         for d in def_elems(opts) {
             if d.defname == "sequence_name"
                 && let Some(NodeEnum::List(l)) = d.arg.as_deref().and_then(inner)
             {
-                name = names(&l.items).last().cloned().unwrap_or(name);
+                let given = names(&l.items);
+                if let [.., schema, _] = given.as_slice() {
+                    self.owned_sequence_schema(t, col, schema)?;
+                }
+                name = given.last().cloned().unwrap_or(name);
             }
             // generateSerialExtraStmts: LOGGED / UNLOGGED (pg_dump's, for a sequence whose
             // persistence isn't its table's) is the sequence's own persistence.
@@ -1603,11 +1645,7 @@ impl Ddl<'_, '_> {
         self.apply_seq_options(&mut sq, &opts, true)?;
         // generateSerialExtraStmts's DEBUG1 (CREATE TABLE's, while the table isn't in the
         // catalog yet; else ALTER TABLE's).
-        let stmt = if self.cat.tables.contains_key(&t.oid) {
-            "ALTER TABLE"
-        } else {
-            "CREATE TABLE"
-        };
+        let stmt = if new_table { "CREATE TABLE" } else { "ALTER TABLE" };
         let mut e = crate::session::notice(format!(
             "{stmt} will create implicit sequence \"{name}\" for serial column \"{}.{col}\"",
             t.name
@@ -5905,6 +5943,7 @@ impl Ddl<'_, '_> {
                 let mut seqs = Vec::new();
                 let old = t.clone();
                 self.column_def(&mut t, cd, &mut pending, &mut seqs)?;
+                self.free_sequence_names(&t, &seqs)?;
                 let idx = t.columns.len() - 1;
                 // Composite values of the row type stored elsewhere can't get a non-null
                 // value for the new column (find_composite_type_dependencies).
@@ -6357,6 +6396,7 @@ impl Ddl<'_, '_> {
                     ));
                 }
                 let seq = self.owned_sequence(&t, &cmd.name, idx, &ty, &c.options)?;
+                self.free_sequence_names(&t, std::slice::from_ref(&seq))?;
                 if let Some(k) = t.constraints.iter().find(|k| {
                     !k.validated && matches!(k.kind, ConstraintKind::NotNull { column } if column == idx)
                 }) {
