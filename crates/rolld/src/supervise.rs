@@ -516,7 +516,7 @@ fn sha256_sync(path: &Path) -> std::io::Result<String> {
     Ok(hex(&h.finalize()))
 }
 
-async fn sha256_file(path: &Path) -> anyhow::Result<String> {
+pub(crate) async fn sha256_file(path: &Path) -> anyhow::Result<String> {
     let path = path.to_path_buf();
     Ok(tokio::task::spawn_blocking(move || sha256_sync(&path)).await??)
 }

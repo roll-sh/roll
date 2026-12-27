@@ -116,6 +116,7 @@ x509-parser = "0.18"
 pg-control = { path = "crates/pg-control" }
 pg-storage = { path = "crates/pg-storage" }
 pg-proxy = { path = "crates/pg-proxy" }
+pg-remote = { path = "crates/pg-remote" }
 # roll cloud's edge: TLS, SNI and Host routing, PROXY protocol, ACME.
 roll-edge = { path = "crates/roll-edge" }
 roll-dns-update = { path = "crates/roll-dns-update" }

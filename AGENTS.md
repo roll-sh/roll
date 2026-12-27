@@ -124,7 +124,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     build refuses the uses that protect something).
   - `crates/pg-proxy` is the Postgres wire proxy. The pooled URL (`<id>-pooler`) is PgBouncer in each compute (roll's image, `deploy/postgres`), which pg-proxy only routes to (`Path::Pooled`); it's roll apps' thread's (docs/postgres/pooled-url.md, "Decided", "Phase 2b"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
   - `crates/pg-engine` (with `pg-icu`, `pg-snowball` and `vendor/crossbeam-skiplist`) is a PostgreSQL-compatible
-    engine that no product uses and nothing may depend on yet. It is developed on the branch
+    engine. No crate may depend on it: roll postgres runs it as a process per compute where
+    `ROLL_PG_ENGINE` says so (docs/cloud/README.md, "Postgres on the fleet"), from the build
+    `crates/rolld/src/pg-engine.json` names, and keeps its data in object storage through
+    `crates/pg-remote` (told of every durable write by `storage/remote.rs`; never write a file of the
+    data directory that it isn't told of). After changing `pg-remote`, the hook or pg-control's
+    `engine.rs`/`cluster.rs`, run their tests with `ROLL_ENGINE_BIN=<a built roll-engine>`:
+    `cargo test -p pg-remote` and `ROLL_E2E=1 cargo test -p pg-control --test e2e --test cluster`. It is developed on the branch
     `docs/postgres-architecture-strategy`. After a change to it here, run `cargo check -p pg-engine --all-targets` (it
     builds ICU once, about a minute); its tests run on that branch. `crates/pg-engine/tools/sync-main.py` carries
     changes both ways, so a fix made on main isn't lost. PostgreSQL's source is its model, but some of its files come from

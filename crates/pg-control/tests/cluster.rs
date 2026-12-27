@@ -1,0 +1,266 @@
+//! roll postgres on several nodes in one process (`pg_control::cluster`): one object store, one
+//! catalog and one lease store. Each node has its internal API (forwarded requests, the splice
+//! hop) and a proxy. Runs with `ROLL_ENGINE_BIN`, a built `roll-engine`; skipped without.
+//!
+//! - requests, connections and cancel requests that reach any node run on the project's owner;
+//! - a drained node hands its projects over with every acknowledged commit;
+//! - so does one that died or lost its lease, and it can't write any more.
+
+use pg_control::control::ControlError;
+use pg_control::{Config, Control, SqlAs, api, reconciler};
+use pg_control::store::{Endpoint, EndpointState, Project};
+use pg_proxy::{Proxy, ProxyConfig};
+use pg_storage::StorageConfig;
+use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, NoTls};
+
+const SECRET: &str = "postgres cluster test secret, 32 bytes";
+
+struct Node {
+    control: Arc<Control>,
+    cluster: Arc<Cluster>,
+    api: String,
+    proxy: SocketAddr,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+struct Fleet {
+    nodes: Vec<Node>,
+    root: PathBuf,
+}
+
+impl Drop for Fleet {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Fleet {
+    /// `None` without an engine to run.
+    async fn new(name: &str, n: usize) -> Option<Fleet> {
+        let Some(bin) = std::env::var_os("ROLL_ENGINE_BIN").map(PathBuf::from) else {
+            eprintln!("skipped: set ROLL_ENGINE_BIN to a built roll-engine to run");
+            return None;
+        };
+        let root = std::env::temp_dir().join(format!("roll-pg-cluster-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let leases = MemoryStore::new();
+        let mut f = Fleet { nodes: Vec::new(), root };
+        for i in 0..n {
+            let node = f.node(&format!("n{i}"), &bin, &leases).await;
+            f.nodes.push(node);
+        }
+        wait_for("the nodes to see each other", || async { f.nodes.iter().all(|x| x.cluster.nodes().len() == n) }).await;
+        Some(f)
+    }
+
+    async fn node(&self, id: &str, bin: &std::path::Path, leases: &MemoryStore) -> Node {
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", api_listener.local_addr().unwrap());
+        let mut cc = ClusterConfig::for_tests(id, api.clone(), SECRET.as_bytes());
+        // Its computes stop in a handoff.
+        cc.handoff_timeout = cc.handoff_timeout.max(Duration::from_secs(20));
+        let backend = Box::new(Memory::new(leases.clone()));
+        let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cc)).await.unwrap().unwrap();
+
+        let mut config = Config::local(self.root.join(id));
+        config.engine = Some(bin.to_path_buf());
+        config.storage = StorageConfig::Local(self.root.join("objects"));
+        config.database = Some((code_sql::Target::Sqlite(self.root.join("catalog.db")), Default::default()));
+        let control = Control::new(config).await.unwrap();
+        let signer = roll_edge::splice::Signer::new(SECRET).unwrap();
+        let s = signer.clone();
+        control
+            .join(
+                cluster.clone(),
+                Arc::new(move |to: pg_control::cluster::HopTo| {
+                    let s = s.clone();
+                    Box::pin(async move {
+                        let hop = roll_edge::splice::Hop { product: pg_control::cluster::PRODUCT.into(), tenant: to.host, client: to.client, sni: None, login: None, hops: 0 };
+                        let io = roll_edge::splice::connect(&to.node, &s, &hop).await?;
+                        Ok(Box::new(io) as Box<dyn pg_proxy::Io>)
+                    })
+                }),
+            )
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy = Arc::new(Proxy::new(api::proxy_router(control.clone()), ProxyConfig { listen: addr, default_endpoint: None }));
+        let handlers = roll_edge::splice::Handlers::default();
+        let p = proxy.clone();
+        handlers.register(
+            pg_control::cluster::PRODUCT,
+            Arc::new(move |io, hop| {
+                let p = p.clone();
+                Box::pin(async move {
+                    let _ = p.serve_spliced(io, hop.tenant, hop.client).await;
+                })
+            }),
+        );
+        let router = api::router(control.clone())
+            .merge(pg_control::cluster::internal_router(control.clone()))
+            .merge(roll_edge::splice::router(signer, handlers))
+            .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded));
+        let tasks = vec![
+            tokio::spawn(async move {
+                let _ = axum::serve(api_listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+            }),
+            tokio::spawn(async move {
+                let _ = proxy.serve_listener(listener).await;
+            }),
+        ];
+        Node { control, cluster, api, proxy: addr, tasks }
+    }
+
+    async fn project(&self, at: usize) -> (Project, Endpoint) {
+        let c = &self.nodes[at].control;
+        let project = c.create_project("app", None).await.unwrap();
+        let branch = c.branch_in(&project.id, "main").unwrap();
+        let ep = c.store.endpoint_for_branch(&branch.id).unwrap().unwrap();
+        (project, ep)
+    }
+
+    fn owner(&self, project: &str) -> Option<usize> {
+        let key = pg_control::cluster::key(project);
+        self.nodes.iter().position(|n| n.cluster.owns(&key))
+    }
+
+    async fn query(&self, at: usize, endpoint: &str, sql: &str) -> (u16, Value) {
+        let url = format!("{}/v1/endpoints/{endpoint}/query", self.nodes[at].api);
+        let r = reqwest::Client::new().post(url).json(&json!({ "sql": sql })).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+impl Node {
+    async fn try_connect(&self, project: &Project, ep: &Endpoint) -> Result<Client, tokio_postgres::Error> {
+        let mut cfg = tokio_postgres::Config::new();
+        cfg.host("127.0.0.1").port(self.proxy.port()).user("roll").password(&project.password).dbname("main").options(format!("endpoint={}", ep.id));
+        let (client, conn) = cfg.connect(NoTls).await?;
+        tokio::spawn(conn);
+        Ok(client)
+    }
+
+    async fn connect(&self, project: &Project, ep: &Endpoint) -> Client {
+        self.try_connect(project, ep).await.unwrap_or_else(|e| panic!("connecting through {}: {e:?}", self.cluster.node_id()))
+    }
+}
+
+async fn wait_for<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let start = Instant::now();
+    while !check().await {
+        assert!(start.elapsed() < Duration::from_secs(60), "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn count(c: &Client) -> i64 {
+    c.query_one("SELECT count(*) FROM t", &[]).await.unwrap().get(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_node_reaches_the_owner() {
+    let Some(f) = Fleet::new("route", 3).await else { return };
+    let (project, ep) = f.project(0).await;
+    let c = f.nodes[0].connect(&project, &ep).await;
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (1)").await.unwrap();
+    let owner = f.owner(&project.id).expect("an owner");
+    assert_eq!(owner, 0, "a new project starts where it was made");
+    for (i, n) in f.nodes.iter().enumerate() {
+        let c = n.connect(&project, &ep).await;
+        c.execute("INSERT INTO t VALUES ($1)", &[&(i as i32 + 10)]).await.unwrap();
+        let (status, answer) = f.query(i, &ep.id, "SELECT count(*) FROM t").await;
+        assert_eq!((status, answer["results"][0]["rows"][0][0].as_str()), (200, Some((i + 2).to_string().as_str())), "{answer}");
+        assert_eq!(n.control.driver.engine().unwrap().ports(&ep.id).is_some(), i == owner, "it runs on its owner only");
+        // SQL another product of the node runs in process.
+        let r = n.control.query(&ep.id, "SELECT count(*) FROM public.t", SqlAs::Internal).await.unwrap();
+        assert_eq!(r[0].rows[0][0].as_deref(), Some((i + 2).to_string().as_str()));
+        let e = n.control.query(&ep.id, "SELECT nothing", SqlAs::Internal).await.err().unwrap();
+        assert!(matches!(&e, ControlError::Invalid(m) if m.starts_with("42703:")), "{e}");
+        // Every node's loop leaves it alone but its owner's.
+        reconciler::scale(&n.control, &mut Default::default()).await.unwrap();
+    }
+    assert_eq!(f.nodes[1].control.endpoint_or_404(&ep.id).unwrap().state, EndpointState::Running);
+
+    // A cancel request comes in on a connection of its own, at any node: here, one that has
+    // nothing to do with the query's.
+    let token = c.cancel_token();
+    let sleeper = tokio::spawn(async move { c.batch_execute("SELECT pg_sleep(30)").await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let elsewhere = tokio::net::TcpStream::connect(f.nodes[2].proxy).await.unwrap();
+    token.cancel_query_raw(elsewhere, NoTls).await.unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(10), sleeper).await.expect("the cancel took effect").unwrap().unwrap_err();
+    assert_eq!(e.code(), Some(&SqlState::QUERY_CANCELED));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drained_node_hands_its_projects_over() {
+    let Some(f) = Fleet::new("drain", 2).await else { return };
+    let (project, ep) = f.project(0).await;
+    let c = f.nodes[0].connect(&project, &ep).await;
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t SELECT generate_series(1, 500)").await.unwrap();
+    f.nodes[0].cluster.drain(Duration::from_secs(30)).await;
+    assert!(f.nodes[0].control.driver.engine().unwrap().ports(&ep.id).is_none(), "its compute stopped first");
+    let e = c.query("SELECT 1", &[]).await.unwrap_err();
+    assert!(e.is_closed() || e.code() == Some(&SqlState::ADMIN_SHUTDOWN), "{e:?}");
+    // Through the drained node too: it still serves what comes in.
+    for n in &f.nodes {
+        assert_eq!(count(&n.connect(&project, &ep).await).await, 500);
+    }
+    assert_eq!(f.owner(&project.id), Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_nodes_projects_are_taken_over() {
+    let Some(f) = Fleet::new("dead", 2).await else { return };
+    let (project, ep) = f.project(0).await;
+    let (idle, idle_ep) = f.project(0).await;
+    drop(f.nodes[0].connect(&idle, &idle_ep).await);
+    let c = f.nodes[0].connect(&project, &ep).await;
+    c.batch_execute("CREATE TABLE t (id int PRIMARY KEY)").await.unwrap();
+    // It goes on committing until its node is cut off: what was acknowledged is there afterwards.
+    let writer = tokio::spawn(async move {
+        let mut acknowledged = 0;
+        for i in 0.. {
+            match tokio::time::timeout(Duration::from_secs(10), c.execute("INSERT INTO t VALUES ($1)", &[&i])).await {
+                Ok(Ok(_)) => acknowledged = i as i64 + 1,
+                _ => break,
+            }
+        }
+        acknowledged
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    f.nodes[0].cluster.fault_kill();
+    for t in &f.nodes[0].tasks {
+        t.abort();
+    }
+    let begun = Instant::now();
+    let through = loop {
+        match f.nodes[1].try_connect(&project, &ep).await {
+            Ok(c) => break c,
+            Err(e) => assert!(begun.elapsed() < Duration::from_secs(60), "the other node never served it: {e:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // (What the old one still commits from here on is refused, so counting after it ended is exact.)
+    let acknowledged = writer.await.unwrap();
+    let kept = count(&through).await;
+    assert!(acknowledged > 0 && (acknowledged..=acknowledged + 1).contains(&kept), "{kept} rows, {acknowledged} acknowledged");
+    wait_for("the dead node's compute to end", || async { f.nodes[0].control.driver.engine().unwrap().ports(&ep.id).is_none() }).await;
+    // Nobody connects to the other one: it's seen to have ended all the same.
+    wait_for("the idle project to be settled", || async {
+        f.nodes[1].control.adopt_strays().await.unwrap();
+        f.nodes[1].control.endpoint_or_404(&idle_ep.id).unwrap().state == EndpointState::Suspended
+    })
+    .await;
+}

@@ -6354,7 +6354,6 @@ dependencies = [
  "flate2",
  "futures",
  "getrandom 0.4.3",
- "http-body 1.1.0",
  "nosql-alternator",
  "nosql-engine",
  "nosql-proto",
@@ -7374,18 +7373,21 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "code-sql",
  "futures",
  "hex",
  "humantime",
+ "libc",
  "pg-proxy",
+ "pg-remote",
  "pg-storage",
  "postgres-protocol",
  "reqwest",
  "roll-auth",
+ "roll-cluster",
  "roll-crypto",
  "roll-edge",
  "roll-net",
- "rusqlite",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -7479,6 +7481,28 @@ dependencies = [
  "serde",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "pg-remote"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "futures",
+ "libc",
+ "object_store",
+ "pg-storage",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "uuid",
+ "zstd 0.14.3",
 ]
 
 [[package]]
