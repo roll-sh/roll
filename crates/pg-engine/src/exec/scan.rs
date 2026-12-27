@@ -7380,7 +7380,7 @@ fn initplans_put_in(f: &Expr, ctx: &ExecCtx) -> Result<Expr> {
             Expr::Subquery(s) if s.params.is_empty() && s.kind == SubqueryKind::Scalar => {
                 Ok(Expr::Const(ctx.eval_subquery(&s, &[])?, s.ty.clone()))
             }
-            Expr::Subquery(s) if s.params.is_empty() && s.kind == SubqueryKind::Any && s.left.len() == 1 && s.ops.len() == 1 => {
+            Expr::Subquery(s) if s.params.is_empty() && s.kind == SubqueryKind::Any && s.left.len() == 1 && s.ops.len() == 1 && crate::sql::explain::subplan_hashed(&s, ctx) => {
                 let rows = ctx.subquery_rows(&s, &[], None)?;
                 let op = s.ops[0].clone();
                 let ty = op.args.get(1).cloned().unwrap_or_else(|| s.left[0].ty());

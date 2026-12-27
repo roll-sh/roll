@@ -5841,6 +5841,7 @@ impl Builder<'_, '_> {
         let init = !correlated && !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All);
         let hashed = !correlated
             && s.kind == SubqueryKind::Any
+            && subplan_fits(node.rows, node.width, self.ctx)
             && match &test {
                 // (Hashable when each comparison is an `=` of the outer values with the
                 // subquery's column, in that order: Postgres can't hash one the other way
@@ -5872,6 +5873,7 @@ impl Builder<'_, '_> {
         if !correlated
             && !init
             && !hashed
+            && super::joins::JoinGucs::read(self.ctx).material
             && !matches!(
                 node.node_type,
                 "Materialize" | "Function Scan" | "CTE Scan" | "WorkTable Scan" | "Sort"
@@ -5884,6 +5886,8 @@ impl Builder<'_, '_> {
                 width: node.width,
                 startup_cost: node.startup_cost,
                 total_cost: node.total_cost + node.rows * 0.0125,
+                // (Read again for each row it is tested for, as far as the one that decides.)
+                counted_at: Some(Arc::as_ptr(&s.plan) as usize + crate::exec::kept::LIST_READS),
                 ..ExNode::new("Materialize")
             };
             m.initplans = std::mem::take(&mut node.initplans);
@@ -21703,6 +21707,7 @@ fn sort_dir(sfx: &str) -> (bool, bool) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SubqueryEstimate {
     pub rows: f64,
+    pub width: u32,
     pub startup: f64,
     pub total: f64,
 }
@@ -21766,6 +21771,24 @@ fn takes_own(s: &Subquery, own: &dyn Fn(usize) -> bool) -> bool {
     found
 }
 
+/// subplan_is_hashable's size: whether a hash table of so many rows this wide fits in hash_mem.
+fn subplan_fits(rows: f64, width: u32, ctx: &ExecCtx) -> bool {
+    rows * (((width + 7) & !7) as f64 + 24.0) <= crate::exec::pghash::hash_mem(ctx)
+}
+
+/// Whether ANY sub-select `s` runs as a hashed SubPlan (build_subplan): it reads no value of the row it is tested for, its
+/// comparisons hash (hash_ok_operator) and its table fits. (That is estimated only where it can be seen, `plan_observable`:
+/// a set is as good for any other.)
+pub(crate) fn subplan_hashed(s: &crate::sql::expr::Subquery, ctx: &ExecCtx) -> bool {
+    s.kind == crate::sql::expr::SubqueryKind::Any && s.func.is_none() && s.ops.iter().all(|o| o.name == "=") && s.params.iter().all(crate::exec::outer_only) && {
+        let cat = ctx.catalog();
+        s.left.iter().all(|l| cat.type_hashable(&l.ty()))
+    } && (!plan_observable(&s.plan) || {
+        let est = estimate_subquery(&s.plan, ctx);
+        subplan_fits(est.rows, est.width, ctx)
+    })
+}
+
 /// cost_subplan for the sub-selects in `exprs`: (startup, per evaluation). A hashed one
 /// builds its table once; a correlated one runs each time (an EXISTS to its first row), and an
 /// uncorrelated ANY or ALL that can't hash reads its rows each time.
@@ -21786,7 +21809,10 @@ pub(crate) fn subplan_costs(exprs: &[Expr], own: &dyn Fn(usize) -> bool, ctx: &E
                 return;
             }
             let correlated = takes_own(s, own);
-            let hashed = !correlated && s.kind == K::Any && s.ops.iter().all(|o| o.name == "=");
+            let hashed = !correlated && s.kind == K::Any && s.ops.iter().all(|o| o.name == "=") && {
+                let est = estimate_subquery(&s.plan, ctx);
+                subplan_fits(est.rows, est.width, ctx)
+            };
             let ops = s.ops.len() as f64 * costs::CPU_OPERATOR_COST;
             if hashed {
                 let est = estimate_subquery(&s.plan, ctx);
@@ -23295,7 +23321,7 @@ fn gather_nodes(n: &ExNode, leader: bool, out: &mut Vec<GatherAt>) {
 pub fn estimate_subquery(plan: &Arc<Plan>, ctx: &ExecCtx) -> SubqueryEstimate {
     let make = || {
         let e = estimate_in(plan, ctx, true, true);
-        SubqueryEstimate { rows: e.rows, startup: e.startup, total: e.total }
+        SubqueryEstimate { rows: e.rows, width: e.width, startup: e.startup, total: e.total }
     };
     if !ctx.estimates_settled() {
         return make();

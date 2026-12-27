@@ -266,6 +266,76 @@ id:int4 | id:int4
 2 | 3
 -- SELECT 4
 
+> CREATE TABLE w (x int)
+-- CREATE TABLE
+
+> INSERT INTO w VALUES (10), (10)
+-- INSERT 0 2
+
+> CREATE FUNCTION chg() RETURNS int LANGUAGE plpgsql AS $$BEGIN UPDATE w SET x = 0; RETURN 1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f1(i int) RETURNS bool LANGUAGE plpgsql STABLE AS $$BEGIN RETURN i < ALL (SELECT x FROM w); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f2(i int) RETURNS text LANGUAGE plpgsql STABLE AS $$BEGIN IF i < ALL (SELECT x FROM w) THEN RETURN 'yes'; END IF; RETURN 'no'; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f3(i int) RETURNS bool LANGUAGE plpgsql STABLE AS $$DECLARE r bool; BEGIN r := (i, i) < ANY (SELECT x, x FROM w); RETURN r; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f4(i int) RETURNS bool LANGUAGE plpgsql STABLE AS $$DECLARE r bool; BEGIN SELECT i < ALL (SELECT x FROM w) INTO r; RETURN r; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f5(i int) RETURNS bool LANGUAGE plpgsql STABLE AS $$DECLARE r bool; BEGIN EXECUTE 'SELECT $1 < ALL (SELECT x FROM w)' INTO r USING i; RETURN r; END$$
+-- CREATE FUNCTION
+
+> SELECT chg(), f1(1), f2(1), f3(1), f4(1), f5(1)
+chg:int4 | f1:bool | f2:text | f3:bool | f4:bool | f5:bool
+1 | t | yes | t | t | t
+-- SELECT 1
+
+> SELECT f1(1), f2(1), f3(1), f4(1), f5(1)
+f1:bool | f2:text | f3:bool | f4:bool | f5:bool
+f | no | f | f | f
+-- SELECT 1
+
+> CREATE FUNCTION v(OUT o text) LANGUAGE plpgsql AS $$DECLARE n int := 0; BEGIN
+>   UPDATE w SET x = 3; o := '';
+>   WHILE n < ALL (SELECT x FROM w) LOOP n := n + 1; o := o || n; IF n = 2 THEN UPDATE w SET x = 5; END IF; END LOOP;
+> END$$
+-- CREATE FUNCTION
+
+> SELECT v()
+v:text
+12345
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> UPDATE w SET x = 10
+-- UPDATE 2
+
+> DECLARE c CURSOR FOR SELECT id, f1(1), id < ALL (SELECT x FROM w) FROM t ORDER BY id
+-- DECLARE CURSOR
+
+> FETCH 1 FROM c
+id:int4 | f1:bool | ?column?:bool
+1 | t | t
+-- FETCH 1
+
+> UPDATE w SET x = 0
+-- UPDATE 2
+
+> FETCH 1 FROM c
+id:int4 | f1:bool | ?column?:bool
+2 | t | t
+-- FETCH 1
+
+> COMMIT
+-- COMMIT
+
 > CREATE FUNCTION loops(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$DECLARE l text; BEGIN
 >   FOR l IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
 >     IF l !~ 'Memory|Storage' THEN RETURN NEXT l; END IF;

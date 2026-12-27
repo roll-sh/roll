@@ -81,10 +81,16 @@ pub(super) struct List {
     /// None: they depend on the row it is tested for.
     reads: Option<Reads>,
     made: Option<(Read, Rc<Vec<Row>>)>,
+    /// A hashed SubPlan's: read whole before it is tested. Else read as far as a test needs (`ExecCtx::scan_list`).
+    hashed: bool,
+    /// The left side is computed again for each row it is compared with.
+    volatile: bool,
+    /// One that isn't hashed, under the Materialize build_subplan puts over it: what its tests have read so far.
+    store: Option<(Read, Rc<RefCell<Store>>)>,
 }
 
 impl List {
-    fn of(s: &Subquery) -> List {
+    fn of(s: &Subquery, ctx: &ExecCtx) -> List {
         let mut reads = if s.params.iter().all(super::outer_only) { Reads::of(&s.plan) } else { None };
         if let Some(r) = &mut reads
             && !s.params.is_empty()
@@ -100,7 +106,26 @@ impl List {
                 });
             }
         }
-        List { plan: s.plan.clone(), reads, made: None }
+        let hashed = crate::sql::explain::subplan_hashed(s, ctx);
+        // (ExecMaterializesOutput: build_subplan puts no Materialize over a Sort nor over a scan of rows that are kept anyway,
+        // whose select list and WHERE are computed again each time.)
+        let mut scan = &s.plan;
+        let mut volatile = false;
+        while let Plan::Project { input, .. } | Plan::Filter { input, .. } = &**scan {
+            let mut exprs = Vec::new();
+            crate::sql::explain::node_exprs(scan, &mut exprs);
+            volatile |= exprs.iter().any(|e| crate::sql::paths::expr_volatile_deep(e));
+            scan = input;
+        }
+        let kept = match &**scan {
+            Plan::FunctionScan { .. } | Plan::PlCall { .. } | Plan::CteScan { .. } => !volatile,
+            _ => matches!(*s.plan, Plan::Sort { .. }) || crate::sql::joins::JoinGucs::read(ctx).material,
+        };
+        if !hashed && !kept {
+            reads = None;
+        }
+        let volatile = s.left.iter().any(crate::sql::paths::expr_volatile_deep);
+        List { plan: s.plan.clone(), reads, made: None, hashed, volatile, store: None }
     }
 }
 
@@ -113,6 +138,9 @@ pub(super) fn passed(params: &[Expr]) -> Option<Rc<Passed>> {
     let from: Vec<Option<(usize, usize)>> = params.iter().map(|p| if let Expr::Outer(l, i, ..) = p { Some((*l, *i)) } else { None }).collect();
     from.iter().any(Option::is_some).then(|| from.into())
 }
+
+/// Beside its plan's own counters (by the plan's address), those of a sub-select's Materialize (`ExecCtx::scan_list`).
+pub(crate) const LIST_READS: usize = 3;
 
 /// A plan's rows as far as they were asked for, and where the rest come from.
 struct Store {
@@ -199,16 +227,93 @@ impl ExecCtx<'_> {
         })
     }
 
+    /// The entry of ANY or ALL sub-select `s`, made if it has none: whether it is a hashed SubPlan's, and whether its left
+    /// side is volatile.
+    pub(super) fn list(&self, s: &Subquery) -> (bool, bool) {
+        if let Some(l) = self.subplans().lists.get(&s.id)
+            && Arc::ptr_eq(&l.plan, &s.plan)
+        {
+            return (l.hashed, l.volatile);
+        }
+        let l = List::of(s, self);
+        let r = (l.hashed, l.volatile);
+        self.subplans().lists.insert(s.id, l);
+        r
+    }
+
+    /// Drop what `scan_list` keeps of `s`.
+    pub(super) fn forget_list(&self, s: &Subquery) {
+        if let Some(l) = self.subplans().lists.get_mut(&s.id) {
+            l.store = None;
+        }
+    }
+
+    /// The rows of ANY or ALL sub-select `s`, which isn't hashed, one after another until `test` has enough (ExecScanSubPlan):
+    /// those kept from the tests before first, where they don't depend on `row`, and the rest from where those stopped.
+    pub(super) fn scan_list(&self, s: &Subquery, row: &[Value], test: &mut dyn FnMut(&Row) -> Result<bool>) -> Result<()> {
+        let (now, had) = {
+            let subplans = self.subplans();
+            let l = subplans.lists.get(&s.id);
+            let now = l.and_then(|l| l.reads.as_ref()).and_then(|r| self.read_now(r));
+            let had = now.as_ref().and_then(|now| l?.store.as_ref().filter(|(read, _)| read.same(now)).map(|m| m.1.clone()));
+            (now, had)
+        };
+        let Some(now) = now else {
+            // (The test is the row's own: what it reads from further out is without the parameters' row.)
+            let own = !s.params.is_empty();
+            let mut outside = |r: Row| {
+                let params = if own { self.outer.borrow_mut().pop() } else { None };
+                let enough = test(&r);
+                self.outer.borrow_mut().extend(params);
+                enough
+            };
+            return self.again(|| self.with_params(s, row, || self.subplan_each(s, None, &mut outside)));
+        };
+        let store = match had {
+            Some(store) => store,
+            None => {
+                let node = self.with_params(s, row, || nodes::open_bounded(&s.plan, None, self))?;
+                let store = Rc::new(RefCell::new(Store { node: Some(node), rows: Vec::new() }));
+                if let Some(l) = self.subplans().lists.get_mut(&s.id) {
+                    l.store = Some((now, store.clone()));
+                }
+                store
+            }
+        };
+        let mut at = 0;
+        let done = loop {
+            if let Some(r) = store.borrow().rows.get(at) {
+                at += 1;
+                self.check()?;
+                if test(r)? {
+                    break Ok(());
+                }
+                continue;
+            }
+            let Some(mut node) = store.borrow_mut().node.take() else { break Ok(()) };
+            if let Some(r) = self.with_params(s, row, || node.next(self))? {
+                let mut store = store.borrow_mut();
+                store.rows.push(r);
+                store.node = Some(node);
+            }
+        };
+        if let Some(instr) = self.instr.borrow().as_ref() {
+            instr.update(Arc::as_ptr(&s.plan) as usize + LIST_READS, |s| {
+                s.loops += 1;
+                s.rows += at as u64;
+            });
+        }
+        done
+    }
+
     /// The rows of ANY or ALL sub-select `s`, inside another, where they don't depend on `row`, which it is tested for: run once
     /// for the values it reads from further out, as a SubPlan without build_subplan's parParam keeps its hash table, or the
     /// Materialize over it, until one of those is set again. None: they do.
     pub(super) fn list_rows(&self, s: &Subquery, row: &[Value]) -> Result<Option<Rc<Vec<Row>>>> {
         let now = {
+            self.list(s);
             let mut subplans = self.subplans();
-            let l = subplans.lists.entry(s.id).or_insert_with(|| List::of(s));
-            if !Arc::ptr_eq(&l.plan, &s.plan) {
-                *l = List::of(s);
-            }
+            let Some(l) = subplans.lists.get_mut(&s.id) else { return Ok(None) };
             let now = l.reads.as_ref().and_then(|r| self.read_now(r));
             if let (Some(now), Some((read, rows))) = (&now, &l.made)
                 && read.same(now)

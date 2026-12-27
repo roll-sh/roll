@@ -18,7 +18,7 @@ pub mod nearest;
 pub mod need;
 pub mod parallel_part;
 mod heaporder;
-mod kept;
+pub(crate) mod kept;
 pub mod parscan;
 pub mod partial;
 pub mod planref;
@@ -2312,12 +2312,29 @@ impl<'a> ExecCtx<'a> {
         if s.params.is_empty() {
             return collect(&s.plan, self, limit);
         }
+        self.with_params(s, row, || self.subplan_rows(s, limit))
+    }
+
+    /// `f`, which runs `s`'s plan, under its parameters' values over `row`.
+    fn with_params<T>(&self, s: &Subquery, row: &[Value], f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if s.params.is_empty() {
+            return f();
+        }
         widths::passed_as_named(&s.plan, &s.params, self);
         let mut params = Vec::with_capacity(s.params.len());
         for p in &s.params {
             params.push(eval(p, row, self)?);
         }
-        self.with_outer_again(Rc::new(params), self.passed_to(s).as_ref(), || self.subplan_rows(s, limit))
+        self.with_outer_again(Rc::new(params), self.passed_to(s).as_ref(), f)
+    }
+
+    fn subplan_rows(&self, s: &Subquery, limit: Option<usize>) -> Result<Vec<Row>> {
+        let mut out = Vec::new();
+        self.subplan_each(s, limit, &mut |r| {
+            out.push(r);
+            Ok(limit.is_some_and(|l| out.len() >= l))
+        })?;
+        Ok(out)
     }
 
     /// `collect` of a correlated SubPlan's plan under the outer row pushed now, through the
@@ -2325,14 +2342,31 @@ impl<'a> ExecCtx<'a> {
     /// rescans its plan for each outer row) when it can be; else opened, and kept for the
     /// next run when it can rescan. Not under EXPLAIN ANALYZE (each open counts its loops),
     /// outside a running statement, or for a plan that writes or frames a function's context.
-    fn subplan_rows(&self, s: &Subquery, limit: Option<usize>) -> Result<Vec<Row>> {
+    /// Each row goes to `take`, until that has enough.
+    fn subplan_each(&self, s: &Subquery, limit: Option<usize>, take: &mut dyn FnMut(Row) -> Result<bool>) -> Result<()> {
         let Some(snap) = self.snapshot().filter(|_| {
             !self.instrumented()
                 && self.temp_cleanup.active()
                 && !s.plan.writes()
                 && !matches!(s.plan.as_ref(), crate::sql::plan::Plan::Context { .. })
         }) else {
-            return collect(&s.plan, self, limit);
+            // (As far as it is asked for, but for one that writes, which runs to its end.)
+            if limit.is_some() || s.plan.writes() {
+                for r in collect(&s.plan, self, limit)? {
+                    if take(r)? {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
+            return for_rows(&s.plan, self, |node| {
+                while let Some(r) = node.next(self)? {
+                    if take(r)? {
+                        break;
+                    }
+                }
+                Ok(())
+            });
         };
         let kept = self.subplans().trees.remove(&s.id);
         let rescanned = match kept {
@@ -2343,17 +2377,50 @@ impl<'a> ExecCtx<'a> {
             Some(n) => n,
             None => nodes::open_bounded(&s.plan, limit, self)?,
         };
-        let mut out = Vec::new();
         while let Some(r) = node.next(self)? {
-            out.push(r);
-            if limit.is_some_and(|l| out.len() >= l) {
+            if take(r)? {
                 break;
             }
         }
         if node.can_rescan() {
             self.subplans().trees.insert(s.id, KeptSubplan { plan: s.plan.clone(), snap, node });
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// ANY or ALL over a sub-select that isn't hashed (ExecScanSubPlan): its rows are read as far as the one that decides.
+    /// Outside a statement, in an expression of PL/pgSQL's, it is one of its own as `collect`'s runs are: with a snapshot, which
+    /// what is kept of the list isn't read beyond.
+    fn scan_any(&self, s: &Subquery, row: &[Value], volatile: bool) -> Result<Value> {
+        let own = self.snap.borrow().is_none();
+        let r = self.statement(|| self.scan_any_here(s, row, volatile));
+        if own {
+            self.forget_list(s);
+        }
+        r
+    }
+
+    fn scan_any_here(&self, s: &Subquery, row: &[Value], volatile: bool) -> Result<Value> {
+        let all = s.kind == SubqueryKind::All;
+        let mut left: Option<Row> = None;
+        let (mut decided, mut null) = (false, false);
+        self.scan_list(s, row, &mut |r| {
+            if left.is_none() || volatile {
+                left = Some(s.left.iter().map(|l| eval(l, row, self)).collect::<Result<Row>>()?);
+            }
+            match self.any_row(s, left.as_deref().unwrap_or_default(), r)? {
+                None => null = true,
+                Some(met) => decided = met != all,
+            }
+            Ok(decided)
+        })?;
+        Ok(if decided {
+            Value::Bool(!all)
+        } else if null {
+            Value::Null
+        } else {
+            Value::Bool(all)
+        })
     }
 
     /// `x = ANY (subquery)` whose `=` compares equal values of one type exactly (`hashable_type`), over `rows` that are
@@ -2581,6 +2648,12 @@ impl<'a> ExecCtx<'a> {
                 } else {
                     None
                 };
+                if one.is_none() && !self.any_hash.borrow().contains_key(&s.id) {
+                    let (hashed, volatile) = self.list(s);
+                    if !hashed && !s.plan.writes() && !matches!(*s.plan, crate::sql::plan::Plan::Context { .. }) && self.temp_cleanup.active() {
+                        return self.scan_any(s, row, volatile);
+                    }
+                }
                 // The subquery's rows first: over none the left side is never evaluated
                 // (ExecHashSubPlan's empty table, ExecScanSubPlan's no row to test), so what
                 // fails in it doesn't fail the comparison.
