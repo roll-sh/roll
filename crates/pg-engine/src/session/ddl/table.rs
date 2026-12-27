@@ -2755,16 +2755,12 @@ impl Ddl<'_, '_> {
             return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("operator {shown} is not commutative"))
                 .detail("Only commutative operators can be used in exclusion constraints."));
         }
-        let opclass = if opclass != 0 { opclass } else { system::default_opclass(system::access_method_oid(method), ty) };
+        // (An extension's class may be the type's default: btree_gist's.)
+        let opclass = if opclass != 0 { opclass } else { self.cat.default_opclass(system::access_method_oid(method), ty) };
         let builtin = system::OPCLASSES.iter().find(|c| c.0 == opclass);
         let Some(family) = builtin.map(|c| c.3).or_else(|| self.cat.opclass_info(opclass).map(|c| c.family)) else { return Ok(()) };
-        let member = match (&users, builtin) {
-            // (A search operator: `<->` orders.)
-            (Some(o), _) => self.cat.opmembers_all(false).iter().any(|m| m.family == family && m.object == o.oid && m.sortfamily == 0),
-            (None, Some(&(_, _, opcname, ..))) => exclusion_op_in_family(method, opcname, &op),
-            (None, None) => true,
-        };
-        if member {
+        // (citext falls to btree_gist's class for text, which has text's operators. `<->` orders, it isn't searched by.)
+        if self.cat.opfamily_searches(family, oid) {
             return Ok(());
         }
         let fname = (system::OPFAMILIES.iter().find(|f| f.0 == family).map(|f| f.2.to_string()))
@@ -7562,13 +7558,13 @@ impl Ddl<'_, '_> {
         // (ATPostAlterTypeCleanup in ATRewriteCatalogs, ahead of ATRewriteTables): one whose
         // access method has no default operator class for it fails first.
         for ixo in t.indexes.iter().chain(t.pkey_index.iter()) {
-            if let Some(ix) = self.cat.index(*ixo).cloned()
-                && let Some(classes) = self.classes_of_new_type(&ix, idx, &from, &ty)?
-            {
+            let Some(ix) = self.cat.index(*ixo).cloned() else { continue };
+            if let Some(classes) = self.classes_of_new_type(&ix, idx, &from, &ty)? {
                 let mut nix = (*ix).clone();
                 nix.columns.iter_mut().zip(classes).for_each(|(c, o)| c.opclass = o);
                 self.cat.put_index(nix);
             }
+            self.exclusion_of_new_type(&t, &ix, idx, &from)?;
         }
         // Converted with the statement's others, in one rewrite at its end.
         if let Some((_, convs)) = &mut self.combined_types {
@@ -9791,6 +9787,32 @@ impl Ddl<'_, '_> {
         Ok((!out.iter().eq(ix.columns.iter().map(|c| &c.opclass))).then_some(out))
     }
 
+    /// The exclusion constraint of index `was`, if it is one's, now that column `idx` of `t`, of type `from` before, has
+    /// another type: made anew from how it is written, its operator is the one of that name for the new type. `was`: the
+    /// index before its classes followed the type.
+    fn exclusion_of_new_type(&self, t: &Table, was: &crate::catalog::Index, idx: usize, from: &DataType) -> Result<()> {
+        let of = |c: &&crate::catalog::Constraint| c.period.is_none() && c.kind.index() == Some(was.oid);
+        let (Some(ConstraintKind::Exclusion { ops, .. }), Some(ix)) = (t.constraints.iter().find(of).map(|c| &c.kind), self.cat.index(was.oid)) else {
+            return Ok(());
+        };
+        let path = &self.ctx.search_path;
+        for ((c, old), op) in ix.columns.iter().zip(&was.columns).zip(ops) {
+            if !matches!(c.key, IndexKey::Column(k) if k == idx) {
+                continue;
+            }
+            let own = self.cat.exclusion_operator(&ix.method, old.opclass, from, op);
+            let schema = (self.cat.exclusion_op_shown(own.as_deref(), op, from, path) != *op)
+                .then(|| self.cat.schema_name(own.map_or(crate::catalog::PG_CATALOG_OID, |o| o.schema)));
+            // (CheckIndexCompatible asks first where the table isn't written anew, under the caller's search_path. 18.6
+            // doesn't write it for text to citext, a cast without a function; this engine does.)
+            let (a, b) = (system::type_oid(&self.cat, from), system::type_oid(&self.cat, &t.columns[idx].ty));
+            let alike = self.cat.casts_all().iter().any(|k| (k.source, k.target, k.method) == (a, b, 'b'));
+            let named: &[String] = if self.rewrites.contains(&t.oid) && !alike { &[] } else { path };
+            self.exclusion_operator_fits(&ix.method, c.opclass, &t.columns[idx].ty, op, schema, named)?;
+        }
+        Ok(())
+    }
+
     /// Re-create what ALTER COLUMN TYPE remembered (ATPostAlterTypeCleanup's re-added
     /// definitions), each object taking new oids: the AT_PASS_OLD_INDEX pass (per table,
     /// index-backed constraints, the index's oid before the constraint's, then plain indexes),
@@ -11432,48 +11454,6 @@ pub(super) fn pk_columns(cat: &Catalog, t: &Table) -> Option<Vec<usize>> {
             })
             .collect(),
     )
-}
-
-fn exclusion_op_in_family(method: &str, opclass: &str, op: &str) -> bool {
-    match (method, opclass) {
-        ("btree" | "hash", _) => op == "=",
-        (_, "range_ops" | "multirange_ops") => matches!(
-            op,
-            "&&" | "=" | "@>" | "<@" | "<<" | ">>" | "&<" | "&>" | "-|-"
-        ),
-        (_, "box_ops" | "poly_ops" | "circle_ops") => {
-            matches!(
-                op,
-                "<<" | "&<"
-                    | "&&"
-                    | "&>"
-                    | ">>"
-                    | "~="
-                    | "@>"
-                    | "<@"
-                    | "&<|"
-                    | "<<|"
-                    | "|>>"
-                    | "|&>"
-                    | "~"
-                    | "@"
-            )
-        }
-        (_, "point_ops" | "quad_point_ops" | "kd_point_ops") => {
-            matches!(op, "<<" | ">>" | "~=" | "<<|" | "|>>" | "<^" | ">^" | "<@")
-        }
-        (_, "inet_ops") => matches!(
-            op,
-            "&&" | ">>" | ">>=" | "<<" | "<<=" | "=" | "<>" | "<" | "<=" | ">" | ">="
-        ),
-        (_, "tsvector_ops") => op == "@@",
-        (_, "tsquery_ops") => matches!(op, "@>" | "<@"),
-        (_, "text_ops") => matches!(
-            op,
-            "=" | "<" | "<=" | ">" | ">=" | "~<~" | "~<=~" | "~>=~" | "~>~" | "^@"
-        ),
-        _ => false,
-    }
 }
 
 /// A partition's columns take their partitioned table's identity (and its sequence).
