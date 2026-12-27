@@ -708,3 +708,42 @@ async fn s7_many_short_values() {
     let (sorted, _, b) = peak(&n, &format!("{} SELECT {} FROM q ORDER BY n DESC", numbers(256), short.join(", "))).await;
     assert!(list < MOST && sorted < MOST, "{list} MB for the list ({a}), {sorted} MB for the sorted one ({b})");
 }
+
+// -- third look
+
+/// A hundred connections, as a pool of an application has them, each with a query that is some hundred
+/// milliseconds of functions: none of them is refused, and somebody else is served meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s8_many_at_once() {
+    let n = Arc::new(Node::start().await);
+    let mut s = n.session(Some("test")).await;
+    for q in ["SET cte_max_recursion_depth = 10000", "CREATE TABLE j (id INT PRIMARY KEY, j JSON)", "INSERT INTO j WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 200) SELECT n, CONCAT('[', REPEAT('{\"a\": 1, \"b\": \"text\"},', 300), n, ']') FROM q"] {
+        let said = run(&mut s, q).await;
+        assert_eq!(said, "0 rows");
+    }
+    let q = "SELECT SUM(JSON_LENGTH(JSON_EXTRACT(j, '$[*].a'))), SUM(LENGTH(JSON_PRETTY(j))) FROM j";
+    let began = Instant::now();
+    println!("alone: {} in {:?}", run(&mut s, q).await, began.elapsed());
+    for connections in [20, 60, 150] {
+        let began = Instant::now();
+        let mut jobs = Vec::new();
+        for _ in 0..connections {
+            let n = n.clone();
+            jobs.push(tokio::spawn(async move { let mut s = n.session(Some("test")).await; run(&mut s, q).await }));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let mut longest = Duration::ZERO;
+        while !jobs.iter().all(|j| j.is_finished()) && began.elapsed() < Duration::from_secs(90) {
+            let asked = Instant::now();
+            longest = longest.max(tokio::spawn(async move { asked.elapsed() }).await.unwrap());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let mut said = std::collections::BTreeMap::new();
+        for j in jobs {
+            *said.entry(j.await.unwrap()).or_insert(0) += 1;
+        }
+        println!("{connections} at once: {:?}, another waits up to {longest:?}: {said:?}", began.elapsed());
+        assert!(said.len() == 1 && said.contains_key("1 rows"), "{connections} connections at once: {said:?}");
+        assert!(longest < Duration::from_millis(500), "nobody else is served for {longest:?}");
+    }
+}
