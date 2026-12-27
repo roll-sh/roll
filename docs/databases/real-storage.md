@@ -11,7 +11,7 @@ production uses. Everything else that tests them runs on a model in memory or a 
 | `races` | 16 writers of one key: one wins. A large and a small create at once. A segment sent twice at once. Deletes in between |
 | `lists` | 1,105 keys listed right after they were written, from a key on, after deletes; ranges; reads after overwrites |
 | `large` | 48 MB in one request and in parts |
-| `trouble` | 15 databases commit while writes are answered 503, stored without an answer, or sent twice |
+| `trouble` | 15 databases commit while writes are answered 503 or 409, stored without an answer, or sent twice |
 | `contest` | two processes take one database from each other for 15 seconds; every answer is checked |
 | `killed` | a process that commits to 12 databases gets `kill -9`, five times |
 | `parts` | `kill -9` while a layer is stored in parts, and what that leaves |
@@ -20,8 +20,9 @@ production uses. Everything else that tests them runs on a model in memory or a 
 | `wakes` | the same for waking, the first read and the first commit, at 1 and 64 MB |
 
 At the end it prints every status and error code the endpoint answered with, by kind of request, and how long requests
-took. Refused, lost and doubled requests in `trouble` are made by the program: nobody can make S3 answer 503 at will. A
-503 that S3 says by itself is in the table.
+took. Refused, lost and doubled requests in `trouble` are made by the program, with the codes and bodies S3 documents: nobody
+can make S3 answer 503 or 409 at will. Over plain HTTP they come from a listener of its own, so the client reads them off
+the wire; they aren't in the table. What S3 says by itself is.
 
 **Its bounds.** Every request of all its processes is counted where it goes out, retries included, and refused beyond
 `--requests` (40,000) or `--mb` (4,000, sent and read together). Another process says what it's going to send before it
@@ -42,6 +43,45 @@ ROLL_E2E_S3_BUCKET=b ROLL_E2E_S3_ENDPOINT=http://127.0.0.1:59100 \
 AWS_ACCESS_KEY_ID=rollmain AWS_SECRET_ACCESS_KEY=rollmainsecret0123456789 \
   cargo run --release -p storage-check
 ```
+
+## What came of it
+
+2026-12-27, a shared 4 vCPU cloud machine with the server beside the program. **AWS itself hasn't been asked yet.**
+
+Every check of `rules` to `garbage` was right on roll's own server, versitygw 1.12.0 and SeaweedFS (its release of 2026-12-21).
+(In the first two runs `lists` failed through a mistake of its own.) Conditional writes behave as S3 documents them on all
+three. They never answered 409 or 503 by themselves, so what S3 really sends then is known only from its documentation.
+
+| | roll's server | versitygw | SeaweedFS |
+| --- | ---: | ---: | ---: |
+| Commits told before `kill -9`, all there | 147; 5,055 | 4,724 | 4,610 |
+| Two processes on one database: commits told, all there | 113; 1,012 | 557 | 901 |
+| `trouble`: refused with 503, with 409, unanswered, doubled | 35, –, 23, 61; 35, 25, 17, 34 | 15, –, 18, 42 | 22, 41, 22, 35 |
+| A whole run | 9,914 requests, $0.03 | 26,538, $0.05 | 22,237, $0.06 |
+
+Roll's server had its data on a disk whose writes take up to 5 seconds, and in memory the second time. Also in memory:
+
+| | commits/s | p50 | p99 | requests a commit | $ a million |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 1 database, 1 writer: log, sqlite, mysql | 27, 34, 40 | 27, 22, 22 ms | 227, 285, 65 ms | 1 PUT | 5.0 to 5.2 |
+| 64 databases, 1 writer each | 2,110, 1,840, 2,033 | 24, 26, 23 ms | 87, 199, 209 ms | 0.02 PUT | 0.08 |
+| 1 mysql database, 64 writers | 1,937 | 25 ms | 125 ms | 0.02 PUT | 0.10 |
+
+| Wake of a sleeping database | open p50 | and first read p50 | requests | $ a million | then the first commit p50 |
+| --- | ---: | ---: | --- | ---: | ---: |
+| sqlite, 2 MB and 134 MB | 10, 10 ms | 22, 36 ms | 3 GET | 1.20 | 15, 15 ms |
+| mysql, 2 MB and 131 MB | 14, 19 ms | 48, 35 ms | 7.4, 3.4 GET | 2.95, 1.36 | 21, 16 ms |
+
+Requests and dollars are what S3 would count; the times are this machine's, not S3's. The cost table of
+[the design](README.md#what-a-write-costs) holds: $5 for a million commits that share their upload with nobody, cents for
+those that do. Its $0.40 for a wake is the log's part alone; with the first row it's $1.20 to $2.95. (The small mysql
+database costs more because each wake here also commits 4 KB, which the next ones replay.)
+
+**What closing costs.** The log keeps 16 MB of what was committed, for all databases of a node, so that closing one needn't read
+its history back out of the shared segments. Beyond that each commit costs a GET at the close. 64 sqlite databases that
+had written 100 MB of pages that don't pack took 254 GETs each to close, $0.40 for a million commits: five times what
+the commits themselves cost, which shared their uploads. Rows that fit (64 mysql databases, some 250 small commits each) took
+0.7.
 
 ## Against AWS
 

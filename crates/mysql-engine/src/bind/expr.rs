@@ -6,6 +6,7 @@ use crate::plan::{self, Compare, Order, StoredCall};
 use crate::userlocks::LockCall;
 use crate::typing::Beside;
 use crate::{typing, walk};
+use bytes::Bytes;
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
@@ -136,7 +137,9 @@ impl Binder<'_> {
                     if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
                 } else {
                     let (mut a, mut bound) = (self.expr(expr)?, self.exprs(list)?);
-                    let at = if list.len() == 1 { Beside::One } else { Beside::Several };
+                    // Among numbers a text that is none is an error only when a row gets to it.
+                    let texts = bound.iter().all(|e| e.ty.is_string() && matches!(e.kind, ExprKind::Const(_)));
+                    let at = if list.len() == 1 { Beside::One } else if texts { Beside::Several } else { Beside::Between };
                     for (e, written) in bound.iter_mut().zip(list) {
                         self.literals((expr, &mut a), (written, e), at)?;
                     }
@@ -395,8 +398,8 @@ impl Binder<'_> {
     }
 
     pub(super) fn literal(&self, l: &Literal) -> Bound<Expr> {
-        let text = |v: &[u8], c: Collation| {
-            typing::constant(Value::bytes(v.to_vec()), Type::varchar(c.charset().chars(v) as u32, c))
+        let text = |v: &Bytes, c: Collation| {
+            typing::constant(Value::Bytes(v.clone()), Type::varchar(c.charset().chars(v) as u32, c))
         };
         let of = |c: &Option<Ident>, none: Collation| -> Bound<Collation> {
             Ok(match c {
@@ -427,7 +430,11 @@ impl Binder<'_> {
                 let c = self.types.env.collation;
                 match (c.charset(), std::str::from_utf8(value)) {
                     (Charset::Utf8mb4 | Charset::Binary, _) | (_, Err(_)) => text(value, c),
-                    (cs, Ok(s)) => text(&cs.encode(s), c),
+                    (cs, Ok(s)) => {
+                        // (A long one's bytes were counted once, and now there are others.)
+                        self.settings.grown.add(if s.len() > 4 << 10 { s.len() } else { 0 })?;
+                        text(&Bytes::from(cs.encode(s)), c)
+                    }
                 }
             }
             Literal::String { value, charset } => {
@@ -439,7 +446,7 @@ impl Binder<'_> {
                 text(value, c)
             }
             Literal::Hex { value, charset: None } | Literal::Bit { value, charset: None, .. } => {
-                typing::constant(Value::bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. })))
+                typing::constant(Value::Bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. })))
             }
             Literal::Hex { value, charset } | Literal::Bit { value, charset, .. } => text(value, of(charset, Collation::BINARY)?),
             Literal::Temporal { kind, value } => self.types.temporal(*kind, value)?,

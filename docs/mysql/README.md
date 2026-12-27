@@ -119,6 +119,7 @@ dump. What becomes of the statements in it that aren't about a table's rows:
 | In a dump | Here |
 | --- | --- |
 | `SET sql_log_bin`, `gtid_purged`, `gtid_next` | there is no binary log: they keep their own values |
+| `CREATE FUNCTION` without `DETERMINISTIC`, `NO SQL` or `READS SQL DATA` | taken. MySQL refuses it (error 1418) while it writes a binary log, unless `log_bin_trust_function_creators` is on; here is no log that it could spoil |
 | `SET terminology_use_previous`, `SET GLOBAL local_infile` | keep their own values |
 | `SET unique_checks = 0` | set, and a duplicate is an error all the same |
 | `SET NAMES`, `sql_mode`, `time_zone`, `foreign_key_checks`, `autocommit` and what else dumps save and set back | work as MySQL's |
@@ -146,7 +147,8 @@ a database a single literal can have about 19 MB; a larger one is error 1041, an
 the text.
 
 **A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
-more. Load it in one transaction: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
+more. Load it in one transaction for each table: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
+A dump of 3,100 rows took 2 s that way, and 143 s as it was (object storage in memory).
 
 **A file of rows** (CSV, `mysqldump --tab`, `mysqlimport --local`) goes in with `LOAD DATA LOCAL INFILE`, in one
 transaction: `mysql --local-infile=1`, or the driver's own switch for it. As in MySQL, LOCAL takes a value that
@@ -188,6 +190,9 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   names, is the way to have those served.
 - `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
   says nothing.
+- `UPDATE … ORDER BY` and `DELETE … ORDER BY` go through all their rows, also when a trigger deletes some of them
+  through a foreign key's cascade. MySQL stops at the first row that is gone, leaves the later ones as they were and
+  says nothing. An `UPDATE` whose own row goes that way is error 1452; MySQL writes it all the same, without its parent.
 
 ## Transactions nobody uses
 
@@ -204,6 +209,26 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   and where rows, tables or names are locked (`FOR UPDATE`, `FOR SHARE`, `LOCK TABLES`, `GET_LOCK`): whoever asks
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
+
+## What a transaction sees
+
+What MySQL 8.4.13 does as it is by default, with its binary log on. The answers are recorded in
+`crates/mysql-engine/tests/compat/sql/txn/` (`snapshots`, `unchanged`, `changed_twice`); what ours doesn't do yet is
+in `tests/compat/pending.txt`.
+
+- At `REPEATABLE READ` the snapshot begins at the first plain `SELECT`, not at `BEGIN`; with
+  `START TRANSACTION WITH CONSISTENT SNAPSHOT` at once.
+- What a statement reads in order to change something isn't a plain read, also inside a function or trigger that it
+  calls: `SET @n = (SELECT …)`, `DO`, `INSERT … SELECT`, a subquery in `UPDATE` or `DELETE`. It reads the newest
+  committed rows, locks them, and begins no snapshot.
+- Locking reads and changes work on the newest committed row. What the transaction changed itself is seen in its
+  snapshot, whoever changed the row before. An `UPDATE` that finds the row as it is to be changes nothing: the
+  snapshot's row stays.
+- `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
+  savepoint.
+- **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
+  before. Here a read goes on in its snapshot where the rows and indexes stayed as they were (a column added or
+  dropped, `ENGINE=InnoDB`), and answers 1412 where the table was written anew or has a new index.
 
 ## Changing a table that is in use
 

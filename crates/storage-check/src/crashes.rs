@@ -12,14 +12,14 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 use tenant_log::{At, Error, LogConfig, State};
 
-/// Every write may be refused with 503, stored without an answer, or sent twice at once.
+/// Every write may be refused with 503 or 409, stored without an answer, or sent twice at once.
 pub async fn trouble(run: &Run) -> Result<()> {
     let node = Node::start(run, "trouble", "a", LogConfig::default(), true).await?;
     let ids: Vec<String> = Product::ALL.iter().flat_map(|p| (0..5).map(|i| p.id(i))).collect();
     for id in &ids {
         node.create(id).await?;
     }
-    *run.meter.trouble.lock() = Trouble { busy: 0.05, lost: 0.05, twice: 0.08, unfinished: false };
+    *run.meter.trouble.lock() = Trouble { busy: 0.05, conflict: 0.08, lost: 0.05, twice: 0.08, unfinished: false };
     let kept = try_join_all(ids.iter().map(|id| keep(&node, id, |n| n >= 150, |_| {}))).await;
     *run.meter.trouble.lock() = Trouble::default();
     let errors: u64 = kept?.iter().map(|k| k.1).sum();
@@ -30,7 +30,7 @@ pub async fn trouble(run: &Run) -> Result<()> {
         book.close().await?;
     }
     let made: Vec<u64> = run.meter.made.iter().map(|n| n.load(SeqCst)).collect();
-    run.ok(format!("15 databases, 2,250 commits, with {} writes answered 503 (by this program: S3 doesn't do it at will), {} answers lost, {} writes sent twice at once: another node finds every commit. {errors} commits were told as errors", made[0], made[1], made[2]));
+    run.ok(format!("15 databases, 2,250 commits, with {} writes answered 503 (by this program: S3 doesn't do it at will), {} conditional writes answered 409 (of every other one storage has the write), {} answers lost, {} writes sent twice at once: another node finds every commit. {errors} commits were told as errors", made[0], made[3], made[1], made[2]));
     Ok(())
 }
 
