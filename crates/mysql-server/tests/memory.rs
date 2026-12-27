@@ -1025,7 +1025,7 @@ mod turns {
         alone(async {
             let memory = Budget::new(bytes(96 << 20));
             let s = server(Config { memory: memory.clone(), turn: Duration::from_secs(20), ..quick() }, None).await;
-            let all: Vec<_> = (0..150).map(|_| tokio::spawn(send(s.addr, 200, 1 << 20))).collect();
+            let all: Vec<_> = (0..150).map(|_| tokio::spawn(send(s.addr, 1500, 1 << 20))).collect();
             let (mut most, mut held) = (0, 0);
             while !all.iter().all(|t| t.is_finished()) {
                 (most, held) = (most.max(s.counts.running.lock().len()), held.max(memory.held()));
@@ -1037,7 +1037,7 @@ mod turns {
             }
             println!("150 commands of 1 MB in 96 MB: {answered} answered, {most} at once, {} MB counted at most", held >> 20);
             assert_eq!(answered, 150);
-            assert!((12..=24).contains(&most), "{most} at once, where their packets may have 24 MB");
+            assert!((12..=24).contains(&most) && held < 32 << 20, "{most} at once with {held} bytes, where their packets may have 24 MB");
             // One that is larger than that goes alone.
             let (large, small) = tokio::join!(send(s.addr, 10, 40 << 20), send(s.addr, 10, 1 << 20));
             assert_eq!((large[0], small[0]), (0, 0));
