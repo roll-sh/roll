@@ -76,6 +76,8 @@ pub struct Cx<'a> {
     /// Plain reads lock what they read (SERIALIZABLE in a transaction).
     pub lock_reads: bool,
     pub budget: Arc<Budget>,
+    /// The database's, of long calls.
+    turns: Arc<turns::Turns>,
     /// Since when it has its thread.
     since: Instant,
     /// `cte_max_recursion_depth`
@@ -93,7 +95,7 @@ pub struct Cx<'a> {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, engine: &Engine) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::of(engine, killer), since: Instant::now(), max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::of(engine, killer), turns: engine.turns.clone(), since: Instant::now(), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
     }
@@ -104,6 +106,10 @@ impl<'a> Cx<'a> {
         self.killer.check()?;
         if self.since.elapsed() >= SLICE {
             tokio::task::yield_now().await;
+            let place = self.killer.place();
+            if place.is_long() {
+                place.take_turn(&self.turns, self.budget.work.turns(), self.killer).await?;
+            }
             self.since = Instant::now();
             self.env.work.rested();
         }

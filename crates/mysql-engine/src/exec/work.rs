@@ -51,7 +51,12 @@ impl Work {
     /// would fail when it does.
     pub fn new(options: WorkOptions) -> io::Result<Arc<Work>> {
         tempfile::tempfile_in(&options.dir).map_err(|e| io::Error::new(e.kind(), format!("roll mysql's statements need a directory for their temporary files: {}: {e}", options.dir.display())))?;
-        Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0), turns: Turns::default() }))
+        Ok(Arc::new(Work { disk: budget::Budget::new(options.disk), options, memory: AtomicUsize::new(0), turns: Turns::of_node() }))
+    }
+
+    /// The node's, of long calls.
+    pub fn turns(&self) -> &Turns {
+        &self.turns
     }
 
     /// What statements hold now: bytes in memory, and on disk.
@@ -261,6 +266,7 @@ impl Evaluation {
     /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
     fn give_way(&self) -> Result<()> {
         if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+            self.killer.place().long();
             tokio::task::block_in_place(|| {
                 // For the other thread to begin: without it this one would take the work back.
                 std::thread::sleep(Duration::from_micros(50));

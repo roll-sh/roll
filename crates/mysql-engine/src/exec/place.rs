@@ -6,7 +6,10 @@
 //! memory while they hold some, and whoever fits by themselves is served however many come at once. One that can't
 //! begin again waits a while where it is, off the worker threads.
 
+use super::turns::{self, Placed, Turns};
+use crate::api::Killer;
 use budget::{Full, Hold};
+use mysql_types::Result;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
@@ -29,6 +32,11 @@ pub struct Place {
     /// It can begin again.
     again: AtomicBool,
     brief: AtomicBool,
+    /// It has function calls that take long; it found no thread to wait on in one; and its place among those who do
+    /// ([`turns::place`]).
+    long: AtomicBool,
+    crowded: AtomicBool,
+    turn: Mutex<Option<Placed>>,
 }
 
 /// What a database's statements hold of the memory, and what is kept for them. The rest that is held stays however
@@ -53,6 +61,7 @@ impl Place {
         self.wanted.store(0, Relaxed);
         self.again.store(true, Relaxed);
         self.brief.store(brief, Relaxed);
+        self.crowded.store(false, Relaxed);
     }
 
     /// From here on what it did shows.
@@ -60,9 +69,55 @@ impl Place {
         self.again.store(false, Relaxed);
     }
 
+    /// Everything that it has goes back.
     pub fn end(&self) {
         self.no_way_back();
         *self.kept.lock().unwrap() = None;
+        self.rest();
+    }
+
+    /// The statement is over.
+    pub fn over(&self) {
+        self.end();
+        self.long.store(false, Relaxed);
+    }
+
+    pub fn long(&self) {
+        self.long.store(true, Relaxed);
+    }
+
+    pub fn crowded(&self) {
+        self.crowded.store(true, Relaxed);
+    }
+
+    /// Whether that was why it failed.
+    pub fn was_crowded(&self) -> bool {
+        self.crowded.load(Relaxed)
+    }
+
+    pub fn is_placed(&self) -> bool {
+        self.turn.lock().unwrap().is_some()
+    }
+
+    pub fn is_long(&self) -> bool {
+        self.long.load(Relaxed)
+    }
+
+    /// It isn't about to call anything: it waits for its client, or a lock.
+    pub fn rest(&self) {
+        if self.is_long() {
+            *self.turn.lock().unwrap() = None;
+        }
+    }
+
+    /// Before a batch of one that has long calls: a place among them. Without one it goes on as others do.
+    #[cold]
+    pub async fn take_turn(&self, database: &Turns, node: &Turns, killer: &Killer) -> Result<bool> {
+        if !self.is_placed() {
+            let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, self.patience()))).await?;
+            *self.turn.lock().unwrap() = placed;
+        }
+        Ok(self.is_placed())
     }
 
     pub fn keep(&self, hold: Hold, all: &All) {
@@ -85,7 +140,7 @@ impl Place {
     }
 
     /// `n` more in `hold`: of what is kept, and then of what everybody has.
-    pub fn grow(&self, hold: &mut Hold, n: usize, all: Option<&All>) -> Result<(), Full> {
+    pub fn grow(&self, hold: &mut Hold, n: usize, all: Option<&All>) -> std::result::Result<(), Full> {
         let mut kept = self.kept.lock().unwrap();
         let has = self.has.load(Relaxed);
         // Nobody passes those who wait, or they would wait for ever.

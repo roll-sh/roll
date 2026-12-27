@@ -608,15 +608,16 @@ impl Session {
 
     fn leaves_place(&mut self) {
         if self.programs.nested.is_none() {
-            self.killer.place().end();
+            self.killer.place().over();
         }
     }
 
     /// It failed for want of memory that others have, and nothing of it shows yet: how much it wanted.
+    /// (0: only a turn for its long calls.)
     fn may_begin_again<T>(&self, out: &Result<T>, tries: u32) -> Option<usize> {
         let place = self.killer.place();
         let short = matches!(out, Err(e) if e.code == 1041);
-        if short && tries < 3 && self.programs.nested.is_none() && place.can_begin_again() { place.wanted() } else { None }
+        if short && tries < 3 && self.programs.nested.is_none() && place.can_begin_again() { place.wanted().or(place.was_crowded().then_some(0)) } else { None }
     }
 
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
@@ -624,8 +625,20 @@ impl Session {
     async fn start_over<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
         self.statement_ended(out).await?;
         self.warnings = self.fresh_warnings();
+        self.killer.place().end();
+        // The memory first: whoever has a turn runs, and waits for nobody.
+        if wanted > 0 {
+            self.larger_place(wanted, tries).await?;
+        }
         let place = self.killer.place();
-        place.end();
+        if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? {
+            return Err(Error::new(1041, "Out of resources: too many statements are in long function calls at once"));
+        }
+        Ok(())
+    }
+
+    async fn larger_place(&mut self, wanted: usize, tries: u32) -> Result<()> {
+        let place = self.killer.place();
         let Some(room) = &self.engine.room else { return Ok(()) };
         let hold = room.hold();
         // What there is beside what sessions and transactions hold. (The two aren't counted at one moment, and a
@@ -1230,6 +1243,7 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
                 shown(v, &o.ty, results, cx.env);
             }
         }
+        cx.killer.place().rest();
         cx.killer.guard(std::pin::pin!(sink.rows(&rows))).await??;
     }
     if !begun {
