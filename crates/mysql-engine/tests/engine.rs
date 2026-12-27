@@ -1262,3 +1262,48 @@ async fn lock_tables_comes_through_beside_writers() {
         w.await.unwrap();
     }
 }
+
+/// Rows of a table without a key are kept under numbers. Wherever rows go to a table of another id, its next number
+/// comes after theirs, and so does AUTO_INCREMENT's: or a new row would be one that is there.
+#[tokio::test]
+async fn numbers_of_rows_go_on_after_a_copy() {
+    let mut s = Server::start().await;
+    let part = "PARTITION BY RANGE (v) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (200))";
+    for (make, move_rows) in [
+        ("CREATE TABLE t (v INT, w INT)", "ALTER TABLE t MODIFY w BIGINT"),
+        ("CREATE TABLE t (v INT, w INT)", "ALTER TABLE t MODIFY w BIGINT, LOCK=EXCLUSIVE; ALTER TABLE t ENGINE=InnoDB, ALGORITHM=COPY"),
+        ("CREATE TABLE t (v INT, w INT, id INT AUTO_INCREMENT, KEY (id))", "ALTER TABLE t MODIFY w BIGINT"),
+        ("CREATE TABLE t (v INT, w INT, id INT PRIMARY KEY AUTO_INCREMENT)", "ALTER TABLE t DROP PRIMARY KEY, ADD KEY (id); ALTER TABLE t MODIFY w BIGINT"),
+        ("CREATE TABLE t (v INT, w INT)", &*format!("ALTER TABLE t {part}; ALTER TABLE t MODIFY w BIGINT; ALTER TABLE t REMOVE PARTITIONING")),
+        ("CREATE TABLE t (v INT, w INT)", "CREATE TABLE u SELECT * FROM t; DROP TABLE t; RENAME TABLE u TO t"),
+    ] {
+        let mut c = s.connect(Some("test")).await;
+        for sql in ["DROP TABLE IF EXISTS t", make, "INSERT INTO t (v, w) VALUES (1, 1), (2, 2), (3, 3)", "DELETE FROM t WHERE v = 3"] {
+            assert!(!c.run(sql).await.contains("doesn't"), "{sql}");
+        }
+        let moved = c.run(move_rows).await;
+        assert!(moved.lines().all(|l| l.starts_with("ok")), "{move_rows}: {moved}");
+        c.0.end().await;
+        s = s.restart().await;
+        let mut c = s.connect(Some("test")).await;
+        for sql in ["INSERT INTO t (v, w) VALUES (4, 4)", "INSERT IGNORE INTO t (v, w) VALUES (5, 5)", "REPLACE INTO t (v, w) VALUES (6, 6)"] {
+            let said = c.run(sql).await;
+            assert!(said.starts_with("ok 1"), "{move_rows} | {sql}: {said}");
+        }
+        assert_eq!(c.run("SELECT v FROM t ORDER BY v").await, "1\n2\n4\n5\n6", "{move_rows}");
+        if make.contains("AUTO") {
+            assert_eq!(c.run("SELECT MIN(id) FROM t WHERE v > 3").await, "4", "{move_rows}: a deleted row's number is given again");
+        }
+        c.0.end().await;
+    }
+    // Two tables that change places, and a temporary one.
+    let mut c = s.connect(Some("test")).await;
+    c.run(&format!("DROP TABLE t; CREATE TABLE t (v INT, w INT) {part}; CREATE TABLE o (v INT, w INT); INSERT INTO t VALUES (1, 1), (2, 2), (150, 3); INSERT INTO o VALUES (10, 1), (11, 2), (12, 3), (13, 4), (14, 5)")).await;
+    assert_eq!(c.run("ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE o").await, "ok 0");
+    for sql in ["INSERT INTO t VALUES (20, 0), (21, 0), (22, 0)", "INSERT INTO o VALUES (30, 0), (31, 0), (32, 0)"] {
+        assert_eq!(c.run(sql).await, "ok 3", "{sql}");
+    }
+    assert_eq!(c.run("SELECT COUNT(*) FROM t; SELECT COUNT(*) FROM o").await, "9\n5");
+    c.run("CREATE TEMPORARY TABLE x (v INT, w INT); INSERT INTO x VALUES (1, 1), (2, 2); ALTER TABLE x MODIFY w BIGINT").await;
+    assert_eq!(c.run("REPLACE INTO x VALUES (3, 3); SELECT v FROM x ORDER BY v").await, "ok 1\n1\n2\n3");
+}
