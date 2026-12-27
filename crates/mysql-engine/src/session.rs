@@ -183,8 +183,7 @@ impl Session {
             tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
-            user_vars: UserVars::default(), executes: "EXECUTE", described: BTreeMap::new(),
-            user_vars: UserVars::default(), executes: "EXECUTE", said: false,
+            user_vars: UserVars::default(), executes: "EXECUTE", described: BTreeMap::new(), said: false,
             rows_before: 0,
             among: None,
             // Begun: none of its statements ends the transaction.
