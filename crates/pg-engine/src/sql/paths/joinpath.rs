@@ -11018,7 +11018,8 @@ impl Planner<'_, '_> {
             fn function_scan(p: &Plan) -> bool {
                 match p {
                     Plan::Join { meta, .. } => meta.from_call.is_some(),
-                    Plan::PlCall { .. } | Plan::FunctionScan { .. } => true,
+                    // (A sequence is scanned as a table is, whose rows aren't kept.)
+                    Plan::PlCall { .. } | Plan::FunctionScan { .. } => !crate::sql::func::admin::scans_sequence(p),
                     Plan::Filter { input, .. } | Plan::Project { input, .. } => function_scan(input),
                     _ => false,
                 }

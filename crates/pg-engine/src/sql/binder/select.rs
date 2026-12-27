@@ -2020,6 +2020,7 @@ impl Binder<'_, '_> {
             let pred = self.simplify_where(pred);
             let below = self.level().on_reads > 0;
             self.note_joins_read(&pred, below);
+            self.level().written.volatile_where = crate::sql::explain::expr_volatile_deep(&pred);
             optimize::mark_gates(&pred);
             let (src, parts) = if self.deparse {
                 (Vec::new(), Vec::new())

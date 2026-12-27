@@ -1705,6 +1705,20 @@ fn lift(
             let w = crate::sql::binder::plan_width(&plan);
             (plan, exprs.clone(), vec![(nulled, rel); w])
         }
+        // (A LATERAL one with a WHERE that returns some of the function's columns: the function's row the relation, the WHERE
+        // the join's, `lateral_quals`, as of one returning them all. Not a volatile one, which an outer join asks for each
+        // pair of rows, not the scan once for each of its own.)
+        Plan::Project { input, exprs }
+            if lateral.is_some()
+                && matches!(&**input, Plan::Filter { input, pred } if matches!(&**input, Plan::FunctionScan { .. } | Plan::PlCall { .. })
+                    && !super::super::expr_volatile_deep(pred))
+                && exprs.iter().all(|e| matches!(e, Expr::Col(..))) =>
+        {
+            cx.lifted = true;
+            cx.nrel += 1;
+            let w = crate::sql::binder::plan_width(input);
+            ((**input).clone(), exprs.clone(), vec![(nulled, rel); w])
+        }
         _ => {
             if lateral.is_none()
                 && let Some(r) = flatten_join_subquery(p, nulled, anulled, cx)
