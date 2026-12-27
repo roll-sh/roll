@@ -379,7 +379,7 @@ fn hash_join_limit_temp_accounting_matches_postgres() {
     let cancel = s.cancel.clone();
     let err = s.query_each("SELECT a.id FROM hj a JOIN hj b ON a.id = b.id", move |_, row| {
         if row.is_some() {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            cancel.ask();
         }
         Ok(())
     }).unwrap_err();

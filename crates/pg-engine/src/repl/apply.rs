@@ -81,7 +81,7 @@ pub struct Workers {
     /// removed as its worker ends (`stop_sync`).
     sync_stops: Mutex<HashMap<(u32, u32), Arc<AtomicBool>>>,
     /// Every worker's session's cancel flag, by pid, with its subscription (`end`).
-    cancels: Mutex<HashMap<i32, (u32, Arc<AtomicBool>)>>,
+    cancels: Mutex<HashMap<i32, (u32, Arc<crate::cancel::Cancel>)>>,
 }
 
 /// How long the launcher waits between looks at the subscriptions.
@@ -172,7 +172,7 @@ impl Workers {
             while !r.thread.is_finished() {
                 if asked.elapsed() > Duration::from_millis(250) {
                     for (_, c) in self.cancels.lock().values().filter(|(s, _)| *s == r.sub.oid) {
-                        c.store(true, Ordering::Relaxed);
+                        c.ask();
                         crate::txn::locks::interrupt(c);
                     }
                 }

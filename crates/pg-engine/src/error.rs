@@ -27,6 +27,8 @@ pub struct ErrorData {
     pub stacked: bool,
     /// Appended commit whose outcome only WAL or MANIFEST recovery can decide.
     pub(crate) uncertain_ts: u64,
+    /// The cancel requests and the timeout it was raised for (`cancel`): None for one that a function raised by itself.
+    pub(crate) raised: Option<crate::cancel::Raised>,
 }
 
 /// What was running, for CONTEXT lines (an entry of `error_context_stack`).
@@ -299,7 +301,12 @@ impl Error {
             objects: None,
             stacked: false,
             uncertain_ts: 0,
+            raised: None,
         }))
+    }
+    pub(crate) fn raised_for(mut self, r: crate::cancel::Raised) -> Self {
+        self.raised = Some(r);
+        self
     }
     fn objects_mut(&mut self) -> &mut Objects {
         self.objects.get_or_insert_with(Default::default)

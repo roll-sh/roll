@@ -352,7 +352,15 @@ impl Analyzed {
             }
             // (Planned level by level while it was analyzed: a join search that was ended leaves
             // a plan nobody may keep or show.)
-            Step::Planned => ctx.check_now()?,
+            Step::Planned => {
+                ctx.check_now()?;
+                // (One that a function the planner called has caught since: the search was ended by it all the same.)
+                if ctx.planning_ended()
+                    && let Some(e) = ctx.take_estimate_error()
+                {
+                    return Err(e);
+                }
+            }
             Step::Select(t) => planned(&mut plan, t.lim, Some((t.pushed, t.own)))?,
             Step::Dml => {
                 planned(&mut plan, None, None)?;

@@ -50349,3 +50349,28 @@ it elsewhere, so z2.x was taken for z1.x and handed up by a scan that hasn't it.
 - Golden a162_stats_dead counts rows of the transactions not flushed yet: a pause of a second flushed them. It flushes them itself now.
 - The farm runs `selfjoins`, and one shard asks its queries mostly inside functions (`FARM_FN`).
 Golden a371_copy_commit; logical_apply's test of CopyDone.
+The farm has an area `serializable` (`tools/serializable-stress.py`). Its shape `orders` is rv-a374-2's check: three transactions interleaved through 12 kinds of reads, and every serial order tried on a model; a short form with a fixed seed is
+`random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.
+
+## Statements that couldn't be cancelled (agent 372, cand/a372-5, 2026-12-26)
+
+- A hash join builds its table first; when the build fails it asks whether the outer side is empty (18.6 would then not have built it) and dropped the error if so (`outer_empty_or`). It dropped a cancel and a timeout too: a
+  sub-plan without an outer row began anew for each row of the query around it, to its end. No wrong rows: an empty outer side gives none.
+- `ExecCtx::check` looks at every 256th call. Nodes that turn without giving a row call it now (43 loops); `check_start`, where a sub-plan or a statement within one starts, counts as 16. Each function call has a context and a count of its own:
+  once 16 contexts have started without a look, they begin right before one (`first_tick`; a short function that calls itself was never ended, not by pg_terminate_backend either).
+- A sort in memory looked at nothing once its rows were read (2 million rows: 3 s and more). `pgsort` asks in each round of 1,000 items and more (`Cmp::stops`), `fastsort::sort_parts` splits a long list by a sampled pivot until its
+  parts have 256 K items (64 K where a comparison reads elsewhere, as texts), looks before each and in between, and sorts them with Rust's sort (runs that are merged cost a tenth more);
+  the index build asks before and after its sort and in its merge (`ExecCtx::watch`: for who holds the transaction borrowed); `replace` and `string_to_array` ask as 18.6's do.
+- The genetic join search (`geqo`, on by default from twelve relations) looked at nothing: `make_join_rel` does now. And who plans around a search that was ended stops too (`planning_ended`): every other level of the query was planned with
+  searches that failed at once, and their fallbacks took ten times what the whole planning takes (0.7 s for 36 ms).
+- `random-queries/obey.py`: every area's queries and long join searches, told to end after 50 ms by a timeout, a CancelRequest, pg_cancel_backend or pg_terminate_backend; what goes on for a second is written down.
+  `random-queries/steps.py`: single long steps over 2 million rows, ended in each phase of their run (the sorts were found there, not by obey.py).
+- Cancel requests are counted (`cancel.rs`), and an error knows the requests and the timeout it was raised for (`ErrorData::raised`). Every look raises a request until its error arrives: the handler that catches it settles exactly those (`ExecCtx::settle`), before its block is undone, so the handler runs on, a cancel that came since still ends it, and `RAISE query_canceled` by hand settles nothing. (18.6 takes the flag down where it raises; here several threads look, and an error can be replaced on its way.) pg_terminate_backend isn't caught.
+  Of a cancel and a timeout met at one look, the one that came first is raised (`Cancel::at`), the other stays due. A block with handlers looks before it begins, so that what came before it isn't caught by it.
+- Every message starts without a cancel, also one that was sent with the one before it: the flag stayed up when the next message was already buffered, and the next statement of a pipeline was cancelled too. 18.6 runs it, also when the cancel comes during the commit of the one before (corrects round 4's note on `reads_clear_cancel`).
+- COPY FROM STDIN looks after each message: a cancel or a timeout that came while the client sent nothing was forgotten.
+- OPEN: statement_timeout starts anew with each Parse, Bind and Execute; 18.6's timer runs from the Parse to the end of the Execute, and fires in a pause between them too.
+- OPEN (agent 369): CREATE INDEX with a user's operator class swallows the error that its comparison function raises.
+- The looks are 251 calls apart, a prime: at 256 a loop of 4 calls a round was looked at in the same place each time, and where that was in a block that catches a cancel, no cancel ever ended the loop.
+- Whether a statement hangs depends on where the first look after its timeout falls: one that obeys once proves nothing. Repeat it with a dozen timeouts.
+- OPEN: one call of md5 or of the jsonb input over hundreds of megabytes isn't ended before it is done (3 s for 900 MB); 18.6's isn't either.

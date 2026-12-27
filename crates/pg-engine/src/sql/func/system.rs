@@ -215,19 +215,11 @@ fn pg_sleep(a: &[Value], c: &FnCtx) -> Result<Value> {
         if now >= end {
             break;
         }
-        c.exec.txn.borrow().check_cancel()?;
-        if let Some(d) = c.exec.deadline
-            && now > d
-        {
-            return Err(Error::new(
-                code::QUERY_CANCELED,
-                "canceling statement due to statement timeout",
-            ));
-        }
+        c.exec.check_now()?;
         // Until the end, the statement's or the transaction's timeout, or a cancel /
         // terminate request (the latch).
         let mut wake = end;
-        for d in [c.exec.deadline, txn_deadline].into_iter().flatten() {
+        for d in [c.exec.deadline(), txn_deadline].into_iter().flatten() {
             wake = wake.min(d + std::time::Duration::from_millis(1));
         }
         crate::txn::locks::latch_sleep(&cancel, wake.saturating_duration_since(now));

@@ -3624,6 +3624,8 @@ impl<'c, 'a> Interp<'c, 'a> {
         if b.handlers.is_empty() {
             return self.stmts(&b.body);
         }
+        // (What came before the block isn't for its handlers: 18.6 looks at each statement.)
+        self.cx().check_now()?;
         self.savepoints += 1;
         let sp = format!(
             "\u{1}plpgsql_{}_{}",
@@ -3644,6 +3646,10 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             Err(e) => e,
         };
+        let h = b.handlers.iter().find(|h| h.conditions.iter().any(|c| matches_condition(c, e.code)));
+        // (Before the block is undone: what is undone looks for cancels too, and only one that came since is to be
+        // seen there. An error that nobody catches here goes on, and so does what it was raised for.)
+        let ends = h.is_some() && !self.cx().settle(&e);
         self.cx().sess.settings.borrow_mut().subxact_leave(level, false);
         {
             let depth = self.cx().txn.borrow().subtxn_depth();
@@ -3654,14 +3660,10 @@ impl<'c, 'a> Interp<'c, 'a> {
             crate::session::cursor::end_subtransactions(self.cx().sess, depth, false);
             let _ = crate::ext::postgres_fdw::connection::subxacts_end(self.cx().sess, depth + 1, depth + 1, false);
         }
-        if e.severity == crate::error::Severity::Fatal {
+        if ends || e.severity == crate::error::Severity::Fatal {
             return Err(e);
         }
-        let Some(h) = b
-            .handlers
-            .iter()
-            .find(|h| h.conditions.iter().any(|c| matches_condition(c, e.code)))
-        else {
+        let Some(h) = h else {
             return Err(e);
         };
         // Caught: its CONTEXT is where it was raised (as RAISE; rethrows it).

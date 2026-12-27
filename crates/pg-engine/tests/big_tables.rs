@@ -1682,12 +1682,11 @@ fn integer_key_builds_read_stored_rows() {
 #[test]
 fn sink_savepoint_rollback() {
     use pg_engine::txn::Isolation;
-    use std::sync::atomic::AtomicBool;
     let dir = tempfile::tempdir().unwrap();
     let eng = with_txn_spill_bytes(64 << 10, || open(dir.path()));
     let s = eng.connect(1, "postgres", "postgres", "t").unwrap();
     let db = &s.state.db;
-    let mut txn = db.begin(Isolation::ReadCommitted, false, std::sync::Arc::new(AtomicBool::new(false)));
+    let mut txn = db.begin(Isolation::ReadCommitted, false, std::sync::Arc::default());
     txn.begin_statement(true).unwrap();
     assert!(txn.open_sink());
     txn.sink_runs_ok();

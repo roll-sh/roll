@@ -95,6 +95,10 @@ pub trait Cluster: Send + Sync {
     /// Show `look` each other database, for what in its catalog refers to roles: its oid and name, and the
     /// database, there only during the call (None: its catalog can't be read).
     fn other_databases(&self, _current: u32, _look: &mut dyn FnMut(u32, &str, Option<&Arc<Database>>)) {}
+    /// Whether pg_terminate_backend was called on backend `pid`.
+    fn terminated(&self, _pid: i32) -> bool {
+        false
+    }
     /// The databases open now (sessions' locks and statistics are in them; a closed one
     /// has no sessions).
     fn opened_databases(&self) -> Vec<Arc<Database>> {
@@ -393,6 +397,10 @@ pub struct SessionState {
     /// The session is an autovacuum worker's (`autovacuum.rs`): its VACUUM / ANALYZE
     /// report as autovacuum's, and pg_stat_statements doesn't see its commands.
     pub autovacuum: std::cell::Cell<bool>,
+    /// The statement_timeout that has fired and was caught (WHEN query_canceled): it fires once (`ExecCtx::deadline`).
+    pub caught_timeout: std::cell::Cell<Option<std::time::Instant>>,
+    /// How many contexts have started since one looked for a cancel (`ExecCtx::first_tick`).
+    pub(crate) unlooked: std::cell::Cell<u32>,
     /// The running VACUUM's / ANALYZE's / CREATE INDEX's progress (shared with
     /// pg_stat_activity's entry).
     pub progress: Arc<Progress>,
@@ -618,6 +626,8 @@ impl SessionState {
             on_commit_truncating: std::cell::Cell::new(false),
             in_vacuum: std::cell::Cell::new(false),
             autovacuum: std::cell::Cell::new(false),
+            caught_timeout: std::cell::Cell::new(None),
+            unlooked: std::cell::Cell::new(0),
             progress: Arc::default(),
             log_only: RefCell::new(Vec::new()),
             index_progress: Cell::new(1),
