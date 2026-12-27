@@ -266,6 +266,58 @@ An imported SQLite file is looked at by SQLite in such a worker before it's comm
 
 This is read from the template, the image and the code. It hasn't been tried on an instance of the fleet.
 
+### What to watch
+
+rolld writes two metrics a minute (namespace `RollCloud`, dimension `service` = `rolld`; docs/cloud/README.md):
+
+- **`StoreWait`**: how long the oldest write has been waiting for object storage, in ms. Some milliseconds are
+  ordinary. From about 10,000 on, this node can't store commits: clients wait, and are then told that nobody
+  knows what became of theirs.
+- **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
+  failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
+
+**Proposed alarms.** They aren't in `deploy/cloud/aws/roll-alerts.yaml`, which deploys, until the products are on
+the fleet:
+
+```yaml
+  DatabaseStoreAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-databases-store
+      AlarmDescription: A node hasn't been able to store commits of roll sqlite or roll mysql for two minutes. All nodes at once is S3; one alone is that node.
+      Namespace: RollCloud
+      MetricName: StoreWait
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 10000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+  DatabaseGarbageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-databases-garbage
+      AlarmDescription: Garbage of roll sqlite or roll mysql hasn't been collected for a day (docs/databases/garbage.md). Storage grows; no hurry of hours.
+      Namespace: RollCloud
+      MetricName: GarbageStoppedHours
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 24
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+```
+
+**The balancer's `/healthz` says nothing of it, on purpose.** It speaks for every product of the node. When S3 is
+down all nodes would fail it together, and the fleet would replace nodes that are well. And it wouldn't help
+one node that is cut off alone: a database is served by whoever has its lease, whichever node the client's
+connection came in on, so what would have to go is the lease. Nothing gives it up for this yet.
+
 ### kv-store
 
 One ordered map with versions for each mysql database: a memtable fed by the log, and immutable tables in
@@ -358,6 +410,26 @@ what, and what each crate does for it.
 - Unsupported SQL is an error that says so, never a wrong answer.
 - Every length or count from a peer is bounded by the bytes present.
 - Tests: one for each behaviour people rely on; answers compared with the real SQLite or MySQL.
+
+## Who pays for what is stored
+
+Every stored byte is on one database's bill, or on none for a while; never on two.
+
+- **What a database made itself and still needs**, its history included, is on its own bill, also while it lies
+  in the trash. A close says how much that is, without a request.
+- **What a branch shares with its parent** is the parent's. A branch pays only for what it wrote.
+- **After a restore** the database is a branch of what it was, and that lies in the trash as a deleted database of
+  the same owner: its bytes move there with it, on the day of the restore.
+- **What was made by one that doesn't need it any more** (it was purged, or let go of it) and is kept only for its
+  branches is on *their* bill: each object on the oldest of those that need it, at any depth. Nothing is split: a
+  part of an object would change on somebody's bill whenever somebody else's branch comes or goes.
+
+The last is worked out by the collection of garbage, which reads who needs what anyway (`Collected::kept`,
+`Catalog::keep`), once the time of what was let go of is over: a day later, about. Until then those bytes are on no
+bill, as everything that was just deleted. When the payer goes too, the next collection finds the next oldest. A
+database that sleeps costs nothing for it: no request and no timer; its bill has a new line on the day its share
+changes. It's the same in roll sqlite and roll mysql, whose stores both keep their objects by `tenant-log`'s
+manifests.
 
 ## What it costs, and proposed prices
 

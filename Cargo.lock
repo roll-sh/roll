@@ -11366,6 +11366,7 @@ dependencies = [
  "tenant-control",
  "tenant-log",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tower",
  "tracing",
 ]

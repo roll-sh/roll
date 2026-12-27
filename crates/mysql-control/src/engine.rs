@@ -12,7 +12,6 @@ use mysql_proto::response::Change;
 use mysql_server::engine::Interrupt;
 use mysql_server::{Config, Connections, Field, Known, Node, OpenError, Prepared, Results, Served, Settings, SqlError, Start};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tenant_control::{Catalog, Database, Error, Fut, Payer, Result, Usage, Used, count};
@@ -36,7 +35,7 @@ type Pays = Arc<OnceLock<Box<dyn Fn(&str) -> Payer + Send + Sync>>>;
 impl Engine {
     /// `work` is what all statements of the node sort and keep rows in; `cfg` says where clients connect and what they are told; `usage` counts what databases did.
     pub fn start(log: Arc<Log>, store: Arc<Store>, work: Arc<Work>, cfg: Config, catalog: Catalog, usage: Arc<Usage>, users: Users) -> Arc<Self> {
-        let stored = Stored { log: log.clone(), store: store.clone(), work: work.clone(), catalog, usage, users: users.clone() };
+        let stored = Stored { store: store.clone(), work: work.clone(), catalog, usage, users: users.clone() };
         let pays = Pays::default();
         Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays })
     }
@@ -68,7 +67,6 @@ impl mysql_server::Catalog for Logins {
 
 /// Opens databases where the catalog says their data is.
 pub struct Stored {
-    log: Arc<Log>,
     store: Arc<Store>,
     work: Arc<Work>,
     catalog: Catalog,
@@ -82,16 +80,13 @@ impl mysql_server::Engine for Stored {
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Open> {
         let tenant = self.catalog.live(id)?.tenant;
         let directory = Arc::new(users::Logins { users: self.users.clone(), db: id.to_string() });
-        let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections, directory).await?;
+        let served = Served::open(self.store.clone(), self.work.clone(), tenant, connections, directory).await?;
         let (usage, of) = (self.usage.clone(), id.to_string());
-        let changed: Arc<AtomicBool> = Arc::default();
-        let told = changed.clone();
         served.0.meter(move |u| {
-            told.fetch_or(u.commits > 0, Relaxed);
             usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
         });
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
-        Ok(Open { served, id: id.to_string(), tenant, log: self.log.clone(), usage: self.usage.clone(), changed })
+        Ok(Open { served, id: id.to_string(), usage: self.usage.clone() })
     }
 }
 
@@ -99,11 +94,7 @@ impl mysql_server::Engine for Stored {
 pub struct Open {
     served: Served,
     id: String,
-    tenant: String,
-    log: Arc<Log>,
     usage: Arc<Usage>,
-    /// Something was committed since it was opened: what it stores is worth asking about.
-    changed: Arc<AtomicBool>,
 }
 
 impl mysql_server::Database for Open {
@@ -119,10 +110,8 @@ impl mysql_server::Database for Open {
 
     async fn close(&self) -> anyhow::Result<()> {
         self.served.close().await?;
-        // What it needs, its history too, and what of that no branch shares. (It costs requests, which a
-        // wake that only read isn't worth.)
-        if self.changed.load(Relaxed)
-            && let Ok((own, all)) = self.log.stored_bytes(&self.tenant).await {
+        // What it needs, its history too, and what of that no branch shares.
+        if let Some((own, all)) = self.served.0.stored_bytes() {
             self.usage.add(&self.id, Used { size_bytes: Some(all as i64), stored_bytes: Some(own as i64), ..Default::default() });
         }
         Ok(())
@@ -216,7 +205,7 @@ impl mysql_server::Session for Counted {
 }
 
 fn unopened(e: OpenError) -> Error {
-    const MOVING: &str = "the database is moving to another node; try again";
+    use console::MOVING;
     match e {
         OpenError::Elsewhere(_) | OpenError::Moving => Error::Busy(MOVING.into()),
         // The catalog's answers (it was deleted just now) are the caller's; the rest is ours.
@@ -277,10 +266,7 @@ impl crate::Engine for Engine {
                 db.leaving().await;
                 tokio::time::sleep(self.node.cfg.grace).await;
             };
-            tokio::select! {
-                r = console::run(&db.served.0, q) => r,
-                () = leaving => Err(unopened(OpenError::Moving)),
-            }
+            console::run(&db.served.0, q, leaving).await
         })
     }
 

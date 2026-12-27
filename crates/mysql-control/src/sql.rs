@@ -41,14 +41,6 @@ pub struct Answer {
 }
 
 /// MySQL refused statement `n`.
-/// The error's number, if it is the database's.
-pub fn errno(e: &Error) -> Option<u64> {
-    match e {
-        Error::Sql { extra, .. } => extra["errno"].as_u64(),
-        _ => None,
-    }
-}
-
 pub fn refused(message: impl Into<String>, errno: u16, sqlstate: &str, n: usize) -> Error {
     Error::Sql { message: message.into(), extra: json!({ "errno": errno, "sqlstate": sqlstate, "statement": n }) }
 }

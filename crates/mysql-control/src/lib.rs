@@ -31,29 +31,8 @@ pub trait Engine: tenant_control::Engine {
     fn end_user<'a>(&'a self, login: &'a Login) -> Fut<'a, ()>;
     /// The users made through the API are others now: the database learns it if it is open.
     fn users_changed<'a>(&'a self, id: &'a str) -> Fut<'a, ()>;
-    /// Drop a user that was made in SQL (`name@host`), as DROP USER does, with its account and its login.
-    fn drop_user<'a>(&'a self, d: &'a Database, user: &'a str) -> Fut<'a, Result<()>> {
-        let drop = format!("DROP USER {}", quoted(user));
-        Box::pin(async move { self.run(d, about_accounts(drop)).await.map(|_| ()) })
-    }
-    /// Give a user that was made in SQL a password (one of roll's: nothing in it needs escaping).
-    fn change_password<'a>(&'a self, d: &'a Database, user: &'a str, password: &'a str) -> Fut<'a, Result<()>> {
-        let change = format!("ALTER USER {} IDENTIFIED BY '{password}'", quoted(user));
-        Box::pin(async move { self.run(d, about_accounts(change)).await.map(|_| ()) })
-    }
     /// What [`api`]'s info says of it: `mysql_version` and `limits`.
     fn info(&self) -> Value;
-}
-
-/// `name@host`, for SQL. (Backticks quote whatever the session's sql_mode says.)
-fn quoted(user: &str) -> String {
-    let (name, host) = user.rsplit_once('@').unwrap_or((user, "%"));
-    let quoted = |s: &str| format!("`{}`", s.replace('`', "``"));
-    format!("{}@{}", quoted(name), quoted(host))
-}
-
-fn about_accounts(sql: String) -> Query {
-    Query { statements: vec![sql::Statement::new(sql)], read_only: false, accounts: true, schema: None }
 }
 
 /// Where clients connect.
@@ -114,11 +93,15 @@ impl Mysql {
         let mut of: Vec<_> = opened.iter().map(|l| l.db.clone()).collect();
         of.dedup();
         let me = self.clone();
-        tokio::spawn(async move {
+        let end = async move {
             for l in opened {
                 me.end_everywhere(&l).await;
             }
-        });
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn(end)),
+            Err(_) => tracing::error!(db = of.join(", "), "a leaked password was replaced, and the connections it opened may go on: revoked outside the server"),
+        }
         Ok(Some(of.join(", ")))
     }
 

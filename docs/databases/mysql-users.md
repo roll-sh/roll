@@ -185,7 +185,10 @@ Users of the API are safe from that.
 - `Directory::managed` is the list of the API's users with `created_ms`. A branch's has its parent's too,
   as they were made there, though nobody logs in as them (no password, not in the API's list): a view
   that one of them made is read as that user.
-- `name: "roll"` is refused, and a name that a user made in SQL has at `%` is `exists`.
+- `name: "roll"` is refused, and a name that a user or a role made in SQL has at `%` is `exists`. The database is
+  asked: a branch has its parent's accounts, and roles have no login.
+- A user made in SQL is changed and deleted in the database, as `ALTER USER` and `DROP USER` do it. A login whose
+  account isn't there (a restore went back to before it) goes with the first of the two.
 - `/query` connects as `ROLL` with `Access::Full`, `Access::Data` (it writes, and changes no accounts) or
   `Access::ReadOnly`. What a `Data` request makes runs as `roll` and can't be given another definer (1227), and
   a stored program that runs as `roll` changes no accounts, whoever calls it: nobody leaves one behind for

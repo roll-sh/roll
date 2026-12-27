@@ -133,6 +133,11 @@ impl Engine {
         self.db.close().await.map_err(from_store)
     }
 
+    /// What it stores, once it was closed ([`kv_store::Db::stored_bytes`]).
+    pub fn stored_bytes(&self) -> Option<(u64, u64)> {
+        self.db.stored_bytes()
+    }
+
     /// Resolves once another node took the database over: let this engine go.
     pub async fn gone(&self) {
         self.db.gone().await
