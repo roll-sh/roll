@@ -36,6 +36,24 @@ use std::sync::Arc;
 /// the first commit of that upgrade: a database it isn't begun in still opens in the build before.)
 pub const CATALOG_FORMAT: u32 = 7;
 
+/// The format of a catalog that names tables a build before would look for rows of in the wrong
+/// partitions (`Catalog::partition_new_places`). Such a build refuses it: the format is the one field it looks at. It says
+/// nothing of what the catalog stores, so the format that does stands beside it (`stored_format`), and that is what a catalog has in
+/// memory and what every upgrade goes by (`format_of`). Without the last such table the header says that one alone again.
+/// (No format of its own: 8 and 9 are the next ones of `CATALOG_FORMAT`, after 9 comes 11.)
+pub const PLACES_FORMAT: u32 = 10;
+
+/// The format of a catalog whose header says `says` and, beside it, `stored`; for a build that writes format `newest`. None: it
+/// can't read it.
+fn format_of(says: u32, stored: Option<u32>, newest: u32) -> Option<u32> {
+    let real = match stored {
+        Some(real) if says == PLACES_FORMAT => real,
+        Some(_) => return None,
+        None => says,
+    };
+    (real <= newest && real != PLACES_FORMAT).then_some(real)
+}
+
 /// The first format whose records are laid out as this build's.
 pub const RECORDS_FORMAT: u32 = 5;
 
@@ -112,7 +130,15 @@ fn diff_map<V: Serialize>(
     }
 }
 
+/// Whether two catalogs share one set (`SharedSet`): nothing to compare.
+fn one_set(a: &BTreeSet<u32>, b: &BTreeSet<u32>) -> bool {
+    std::ptr::eq(a, b)
+}
+
 fn diff_set(tag: u8, a: &BTreeSet<u32>, b: &BTreeSet<u32>, out: &mut Writes) {
+    if one_set(a, b) {
+        return;
+    }
     for x in a.difference(b) {
         out.push((record_key(tag, *x), None));
     }
@@ -353,7 +379,9 @@ macro_rules! stored_fields {
                 out.extend(keys.iter().map(|k| ($mtag, *k)));
             )*
             $(
-                out.extend(a.$s.symmetric_difference(&b.$s).map(|k| ($stag, *k)));
+                if !one_set(&a.$s, &b.$s) {
+                    out.extend(a.$s.symmetric_difference(&b.$s).map(|k| ($stag, *k)));
+                }
             )*
         }
 
@@ -409,15 +437,6 @@ macro_rules! stored_fields {
             }
         }
 
-        /// A stored record's value as `one_json` gives an entry (a set's member has an empty one).
-        fn stored_one_json(tag: u8, v: &[u8]) -> Result<serde_json::Value> {
-            match tag {
-                $($mtag => serde_json::from_slice(v).map_err(|e| internal(format!("corrupt catalog: {} record: {e}", stringify!($m)))),)*
-                $($stag => Ok(serde_json::Value::Null),)*
-                _ => Err(internal(format!("corrupt catalog: unknown record tag {tag}"))),
-            }
-        }
-
         /// The names of the maps and sets, by tag.
         #[cfg(test)]
         pub fn tag_names() -> Vec<(u8, &'static str, bool)> {
@@ -457,7 +476,11 @@ macro_rules! stored_fields {
         /// The header's fields as JSON (with `catalog_format`).
         fn header_map(c: &Catalog) -> Result<serde_json::Map<String, serde_json::Value>> {
             let mut m = serde_json::Map::new();
-            m.insert("catalog_format".into(), c.catalog_format.max(RECORDS_FORMAT).into());
+            let real = c.catalog_format.max(RECORDS_FORMAT);
+            m.insert("catalog_format".into(), if c.partition_new_places.is_empty() { real } else { PLACES_FORMAT }.into());
+            if !c.partition_new_places.is_empty() {
+                m.insert("stored_format".into(), real.into());
+            }
             $(m.insert(
                 stringify!($h).into(),
                 serde_json::to_value(&c.$h).map_err(|e| internal(e.to_string()))?,
@@ -583,9 +606,11 @@ stored_fields! {
         class_has_rules = 105,
         bpchar_legacy_keys = 106,
         partition_old_order = 107,
+        partition_new_places = 108,
     ],
     header: [
         index_key_format,
+        places_checked,
         storage_format,
         names_format,
         index_keys_begun,
@@ -712,11 +737,6 @@ pub fn record_json(c: &Catalog, tag: u8, oid: u32) -> Result<Option<serde_json::
     one_json(c, tag, oid)
 }
 
-/// A stored record (None: no entry) as `record_json` gives it. (Not every record is JSON: a set's member is a key alone.)
-pub fn stored_json(tag: u8, v: Option<&[u8]>) -> Result<Option<serde_json::Value>> {
-    v.map(|v| stored_one_json(tag, v)).transpose()
-}
-
 /// The header record's fields as JSON.
 pub fn header_fields(c: &Catalog) -> Result<serde_json::Map<String, serde_json::Value>> {
     header_map(c)
@@ -741,6 +761,9 @@ pub fn set_header(c: &mut Catalog, m: &serde_json::Map<String, serde_json::Value
 pub const CLASS_ORDER_TAG: u8 = 46;
 /// `sequences`' and `filenodes`' (below).
 pub const SEQUENCE_TAG: u8 = 5;
+
+/// A table's records' tag.
+pub const TABLE_TAG: u8 = 2;
 pub const ROLES_TAG: u8 = 14;
 pub const FILENODE_TAG: u8 = 45;
 
@@ -778,14 +801,19 @@ pub fn load(head: &[u8], read: super::pmap::Reader) -> Result<Catalog> {
         #[serde(default)]
         ix: serde_json::Value,
     }
+    #[derive(serde::Deserialize)]
+    struct Real {
+        #[serde(default)]
+        stored_format: Option<u32>,
+    }
     let mut c: Catalog =
         serde_json::from_slice(head).map_err(|e| internal(format!("corrupt catalog: {e}")))?;
-    if c.catalog_format > CATALOG_FORMAT {
-        return Err(internal(format!(
-            "the catalog is stored in format {}, which this build (format {CATALOG_FORMAT}) can't read",
-            c.catalog_format
-        )));
-    }
+    const { assert!(PLACES_FORMAT != CATALOG_FORMAT) };
+    let Real { stored_format } = serde_json::from_slice(head).map_err(|e| internal(format!("corrupt catalog: {e}")))?;
+    c.catalog_format = format_of(c.catalog_format, stored_format, CATALOG_FORMAT).ok_or_else(|| {
+        let real = stored_format.map_or(String::new(), |f| format!(" ({f})"));
+        internal(format!("the catalog is stored in format {}{real}, which this build (format {CATALOG_FORMAT}) can't read", c.catalog_format))
+    })?;
     let lazy = c.catalog_format >= 4;
     if c.catalog_format != 0 {
         let tags: Vec<u8> = (all_tags().into_iter())
@@ -853,6 +881,7 @@ pub fn load(head: &[u8], read: super::pmap::Reader) -> Result<Catalog> {
 pub fn downgrade_writes(c: &Catalog) -> Result<Writes> {
     let mut m = header_map(c)?;
     m.insert("catalog_format".into(), 1.into());
+    m.remove("stored_format");
     m.remove("comment_tick");
     let list: Vec<(u32, i32, &str)> = c.comments_in_order();
     m.insert("comments".into(), serde_json::to_value(&list).map_err(|e| internal(e.to_string()))?);
@@ -877,4 +906,71 @@ pub fn legacy_writes(c: &Catalog, records: Vec<Vec<u8>>) -> Result<Writes> {
     let mut out = vec![(crate::txn::CATALOG_KEY.to_vec(), Some(super::compact::full(|| json(&c))?))];
     out.extend(records.into_iter().map(|k| (k, None)));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a header says the catalog's format is, to this build and to ones that come: the refusal of the older builds never
+    /// stands for the format itself, so no later build takes an upgrade for done.
+    #[test]
+    fn the_format_beside_the_refusal() {
+        let now = CATALOG_FORMAT;
+        assert_eq!(format_of(now, None, now), Some(now));
+        assert_eq!(format_of(6, None, now), Some(6));
+        assert_eq!(format_of(PLACES_FORMAT, Some(now), now), Some(now));
+        // (An upgrade that hasn't run.)
+        assert_eq!(format_of(PLACES_FORMAT, Some(6), now), Some(6));
+        // A build that writes the next formats sees what it has to upgrade.
+        for next in [8, 9, 11] {
+            assert_eq!(format_of(PLACES_FORMAT, Some(now), next), Some(now));
+            assert_eq!(format_of(next, None, next), Some(next));
+            // And this one refuses theirs, also with such a table.
+            assert_eq!(format_of(next, None, now), None);
+            assert_eq!(format_of(PLACES_FORMAT, Some(next), now), None);
+        }
+        // Not what any build writes.
+        for newest in [now, 11] {
+            assert_eq!(format_of(PLACES_FORMAT, None, newest), None);
+            assert_eq!(format_of(now, Some(now), newest), None);
+            assert_eq!(format_of(12, Some(now), newest), None);
+        }
+    }
+
+    /// The header of a catalog with such a table, written and read back.
+    #[test]
+    fn a_header_keeps_the_format() {
+        for real in [6, CATALOG_FORMAT] {
+            let mut c = Catalog::bootstrap("postgres");
+            c.catalog_format = real;
+            assert!(!header_map(&c).unwrap().contains_key("stored_format"));
+            c.partition_new_places.insert(16384);
+            let m = header_map(&c).unwrap();
+            assert_eq!((m["catalog_format"].as_u64(), m["stored_format"].as_u64()), (Some(PLACES_FORMAT as u64), Some(real as u64)));
+            let back = load(&header(&c).unwrap(), Arc::new(|_: &[u8], _: &[u8]| Ok(Vec::new()))).unwrap();
+            assert_eq!(back.catalog_format, real);
+        }
+    }
+
+    /// A table named before its rows were looked at: one that turns out to stay in the order before is where older builds look, and they
+    /// aren't refused for it.
+    #[test]
+    fn a_look_at_the_places_takes_a_refusal_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = crate::engine::Engine::open(crate::engine::EngineOptions { data_dir: dir.path().into(), ..Default::default() }).unwrap();
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE TABLE o (k text COLLATE \"en-x-icu\") PARTITION BY RANGE (k text_pattern_ops)").unwrap();
+        for stays in [false, true] {
+            let mut c = (*s.state.db.catalog()).clone();
+            let refused = |c: &Catalog| header_map(c).unwrap().contains_key("stored_format");
+            assert!(refused(&c));
+            if stays {
+                let oid = c.tables.values().find(|t| t.name == "o").unwrap().oid;
+                c.partition_old_order.insert(oid);
+            }
+            c.look_at_places();
+            assert_eq!(refused(&c), !stays);
+        }
+    }
 }

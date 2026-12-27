@@ -1,0 +1,263 @@
+> CREATE DATABASE locale_pat LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_pat
+
+> SELECT 'B'::text ~<~ 'b', 'a'::text ~>~ 'B', text_pattern_le('B', 'b'), bttext_pattern_cmp('a', 'B') > 0, 'B'::bpchar ~<~ 'b', bpchar_pattern_ge('a', 'B'), btbpchar_pattern_cmp('a', 'B') > 0
+?column?:bool | ?column?:bool | text_pattern_le:bool | ?column?:bool | ?column?:bool | bpchar_pattern_ge:bool | ?column?:bool
+t | t | t | t | t | t | t
+-- SELECT 1
+
+> SELECT bttextcmp('a', 'B'), bttextcmp('a' COLLATE "C", 'B') > 0, bttextcmp('a', 'B' COLLATE "en-US-x-icu"), bpcharcmp('a', 'B'), bpcharcmp('a' COLLATE "C", 'B') > 0, btnametextcmp('a'::name, 'B'::text) > 0, bttextnamecmp('a'::text, 'B'::name) > 0, btnametextcmp('a'::name, 'B' COLLATE "en-US-x-icu"), btnamecmp('a', 'B') > 0
+bttextcmp:int4 | ?column?:bool | bttextcmp:int4 | bpcharcmp:int4 | ?column?:bool | ?column?:bool | ?column?:bool | btnametextcmp:int4 | ?column?:bool
+-1 | t | -1 | -1 | t | t | t | -1 | t
+-- SELECT 1
+
+> SELECT text_larger('a', 'B'), text_larger('a' COLLATE "C", 'B'), bpchar_larger('a', 'B'), bpchar_smaller('a', 'B'), bpchar_larger('a' COLLATE "C", 'B'), byteacmp('a', 'B') > 0, gin_cmp_tslexeme('a', 'B') > 0
+text_larger:text | text_larger:text | bpchar_larger:bpchar | bpchar_smaller:bpchar | bpchar_larger:bpchar | ?column?:bool | ?column?:bool
+B | a | B | a | a | t | t
+-- SELECT 1
+
+> SELECT bttextcmp('a' COLLATE "C", 'B' COLLATE "en-US-x-icu")
+ERROR 42P21: collation mismatch between explicit collations "C" and "en-US-x-icu" (at 39)
+
+> CREATE TABLE z (k text, c char(4))
+-- CREATE TABLE
+
+> INSERT INTO z SELECT x, x FROM unnest('{a,b,A,B,z,Z,_x,C,c,Ba,b-,é}'::text[]) x
+-- INSERT 0 12
+
+> SELECT string_agg(k, ' ' ORDER BY k USING ~<~), string_agg(c, ' ' ORDER BY c USING ~>~), max(c), min(c) FROM z
+string_agg:text | string_agg:text | max:bpchar | min:bpchar
+A B Ba C Z _x a b b- c z é | é z c b- b a _x Z C Ba B A | Z    | _x  
+-- SELECT 1
+
+> SELECT string_agg(k, ' ' ORDER BY k COLLATE "C") FROM z WHERE k ~<~ 'b'
+string_agg:text
+A B Ba C Z _x a
+-- SELECT 1
+
+> SELECT string_agg(k, ' ' ORDER BY k COLLATE "C") FROM z WHERE c ~>=~ 'b'
+string_agg:text
+b b- c z é
+-- SELECT 1
+
+> CREATE FUNCTION pat_cmp(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttext_pattern_cmp'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION txt_cmp(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttextcmp'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION txt_lt(text, text) RETURNS bool LANGUAGE internal IMMUTABLE STRICT AS 'text_lt'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION up(text) RETURNS text LANGUAGE internal IMMUTABLE STRICT AS 'upper'
+-- CREATE FUNCTION
+
+> SELECT pat_cmp('a', 'B') > 0, txt_cmp('a', 'B'), txt_cmp('a' COLLATE "C", 'B') > 0, txt_lt('B', 'b'), txt_lt('B' COLLATE "C", 'b'), up('é'), up('é' COLLATE "C")
+?column?:bool | txt_cmp:int4 | ?column?:bool | txt_lt:bool | txt_lt:bool | up:text | up:text
+t | -1 | t | f | t | É | é
+-- SELECT 1
+
+> SELECT txt_lt('a' COLLATE "C", 'b' COLLATE "en-US-x-icu")
+ERROR 42P21: collation mismatch between explicit collations "C" and "en-US-x-icu" (at 36)
+
+> CREATE OPERATOR CLASS pat_ops FOR TYPE text USING btree AS OPERATOR 1 ~<~, OPERATOR 2 ~<=~, OPERATOR 3 =, OPERATOR 4 ~>=~, OPERATOR 5 ~>~, FUNCTION 1 pat_cmp(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS own_ops FOR TYPE text USING btree AS OPERATOR 1 ~<~, OPERATOR 2 ~<=~, OPERATOR 3 =, OPERATOR 4 ~>=~, OPERATOR 5 ~>~, FUNCTION 1 bttext_pattern_cmp(text, text)
+-- CREATE OPERATOR CLASS
+
+> create table vv(a text, b text, c bpchar, d bpchar, n name, m name)
+-- CREATE TABLE
+
+> insert into vv values ('B','b','B','b','B','b'),('a','B','a','B','a','B')
+-- INSERT 0 2
+
+> select a, b, text_lt(a,b), text_le(a,b), text_gt(a,b), text_ge(a,b), texteq(a,b), textne(a,b), bpcharlt(c,d), bpcharle(c,d), bpchargt(c,d), bpcharge(c,d), namelt(n,m), namelttext(n,b), textltname(a,m), nameletext(n,b), namegttext(n,b), textgtname(a,m) from vv order by a
+a:text | b:text | text_lt:bool | text_le:bool | text_gt:bool | text_ge:bool | texteq:bool | textne:bool | bpcharlt:bool | bpcharle:bool | bpchargt:bool | bpcharge:bool | namelt:bool | namelttext:bool | textltname:bool | nameletext:bool | namegttext:bool | textgtname:bool
+a | B | t | t | f | f | f | t | t | t | f | f | f | f | f | f | t | t
+B | b | f | f | t | t | f | t | f | f | t | t | t | t | t | t | f | f
+-- SELECT 2
+
+> select a, text_lt(a collate "C",b), bpcharlt(c collate "C",d), namelttext(n,b collate "en-US-x-icu"), namelt(n collate "en-US-x-icu", m) from vv order by a
+a:text | text_lt:bool | bpcharlt:bool | namelttext:bool | namelt:bool
+a | f | f | t | t
+B | t | t | f | f
+-- SELECT 2
+
+> create collation cf(provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> select texteq('a' collate cf,'A'), textne('a' collate cf,'A'), bpchareq('a' collate cf,'A'), nameeqtext('a','A' collate cf), texteqname('A' collate cf,'a'), hashtext('a' collate cf) = hashtext('A' collate cf), hashbpchar('a' collate cf) = hashbpchar('A' collate cf)
+texteq:bool | textne:bool | bpchareq:bool | nameeqtext:bool | texteqname:bool | ?column?:bool | ?column?:bool
+t | f | t | t | t | t | t
+-- SELECT 1
+
+> select textlike('a' collate cf,'A'), texticlike('a','A'), textregexeq('É','é'), texticregexeq('É','é')
+textlike:bool | texticlike:bool | textregexeq:bool | texticregexeq:bool
+t | t | f | t
+-- SELECT 1
+
+> select text_lt('a' collate "C",'b' collate "en-US-x-icu")
+ERROR 42P21: collation mismatch between explicit collations "C" and "en-US-x-icu" (at 36)
+
+> create index on vv((text_lt(a,b)))
+-- CREATE INDEX
+
+> create function mylt(text,text) returns bool language internal immutable strict as 'text_lt'
+-- CREATE FUNCTION
+
+> create function myeq(text,text) returns bool language internal immutable strict as 'texteq'
+-- CREATE FUNCTION
+
+> select mylt('a','B'), mylt('a' collate "C",'B'), myeq('a' collate cf,'A')
+mylt:bool | mylt:bool | myeq:bool
+t | f | t
+-- SELECT 1
+
+> CREATE TABLE p (k text) PARTITION BY RANGE (k text_pattern_ops)
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (MINVALUE) TO ('B')
+-- CREATE TABLE
+
+> CREATE TABLE p2 PARTITION OF p FOR VALUES FROM ('B') TO ('c')
+-- CREATE TABLE
+
+> CREATE TABLE p3 PARTITION OF p FOR VALUES FROM ('c') TO (MAXVALUE)
+-- CREATE TABLE
+
+> CREATE TABLE q (k char(4)) PARTITION BY RANGE (k bpchar_pattern_ops)
+-- CREATE TABLE
+
+> CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (MINVALUE) TO ('B')
+-- CREATE TABLE
+
+> CREATE TABLE q2 PARTITION OF q FOR VALUES FROM ('B') TO ('c')
+-- CREATE TABLE
+
+> CREATE TABLE q3 PARTITION OF q FOR VALUES FROM ('c') TO (MAXVALUE)
+-- CREATE TABLE
+
+> CREATE TABLE r (k text) PARTITION BY RANGE (k pat_ops)
+-- CREATE TABLE
+
+> CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (MINVALUE) TO ('B')
+-- CREATE TABLE
+
+> CREATE TABLE r2 PARTITION OF r FOR VALUES FROM ('B') TO ('c')
+-- CREATE TABLE
+
+> CREATE TABLE r3 PARTITION OF r FOR VALUES FROM ('c') TO (MAXVALUE)
+-- CREATE TABLE
+
+> CREATE TABLE s (k varchar(9) COLLATE "C") PARTITION BY RANGE (k COLLATE "en-US-x-icu" own_ops)
+-- CREATE TABLE
+
+> CREATE TABLE s1 PARTITION OF s FOR VALUES FROM ('B') TO ('a')
+-- CREATE TABLE
+
+> CREATE TABLE s2 PARTITION OF s FOR VALUES FROM ('a') TO ('B')
+ERROR 42P17: empty range bound specified for partition "s2" (at 49)
+DETAIL: Specified lower bound ('a') is greater than or equal to upper bound ('B').
+
+> CREATE TABLE s3 PARTITION OF s DEFAULT
+-- CREATE TABLE
+
+> CREATE COLLATION ci (PROVIDER = icu, LOCALE = 'und-u-ks-level2', DETERMINISTIC = false)
+-- CREATE COLLATION
+
+> CREATE TABLE l (k text COLLATE ci) PARTITION BY LIST (k text_pattern_ops)
+-- CREATE TABLE
+
+> CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('a', 'B')
+-- CREATE TABLE
+
+> CREATE TABLE l2 PARTITION OF l FOR VALUES IN ('A', 'b')
+-- CREATE TABLE
+
+> CREATE TABLE l3 PARTITION OF l DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p SELECT k FROM z
+-- INSERT 0 12
+
+> INSERT INTO q SELECT k FROM z
+-- INSERT 0 12
+
+> INSERT INTO r SELECT k FROM z
+-- INSERT 0 12
+
+> INSERT INTO s SELECT k FROM z
+-- INSERT 0 12
+
+> INSERT INTO l SELECT k FROM z
+-- INSERT 0 12
+
+> SELECT 'p', tableoid::regclass, string_agg(k, ' ' ORDER BY k COLLATE "C") FROM p GROUP BY 2 UNION ALL SELECT 'q', tableoid::regclass, string_agg(k, ' ' ORDER BY k COLLATE "C") FROM q GROUP BY 2 UNION ALL SELECT 'r', tableoid::regclass, string_agg(k, ' ' ORDER BY k COLLATE "C") FROM r GROUP BY 2 UNION ALL SELECT 's', tableoid::regclass, string_agg(k, ' ' ORDER BY k COLLATE "C") FROM s GROUP BY 2 UNION ALL SELECT 'l', tableoid::regclass, string_agg(k, ' ' ORDER BY k COLLATE "C") FROM l GROUP BY 2 ORDER BY 1, 2
+?column?:text | tableoid:regclass | string_agg:text
+l | l1 | B a
+l | l2 | A b
+l | l3 | Ba C Z _x b- c z é
+p | p1 | A
+p | p2 | B Ba C Z _x a b b-
+p | p3 | c z é
+q | q1 | A
+q | q2 | B Ba C Z _x a b b-
+q | q3 | c z é
+r | r1 | A
+r | r2 | B Ba C Z _x a b b-
+r | r3 | c z é
+s | s1 | B Ba C Z _x
+s | s3 | A a b b- c z é
+-- SELECT 14
+
+> SELECT count(*) FROM p WHERE k = 'C'
+count:int8
+1
+-- SELECT 1
+
+> SELECT string_agg(k, ' ' ORDER BY k COLLATE "C") FROM p WHERE k < 'b'
+string_agg:text
+A _x a
+-- SELECT 1
+
+> SELECT string_agg(k, ' ' ORDER BY k COLLATE "C") FROM p WHERE k ~<~ 'C'
+string_agg:text
+A B Ba
+-- SELECT 1
+
+> SELECT string_agg(k, ' ' ORDER BY k COLLATE "C") FROM r WHERE k ~>~ 'Z'
+string_agg:text
+_x a b b- c z é
+-- SELECT 1
+
+> SELECT count(*) FROM p a JOIN p b USING (k)
+count:int8
+12
+-- SELECT 1
+
+> UPDATE p SET k = 'Ca' WHERE k = 'a'
+-- UPDATE 1
+
+> SELECT tableoid::regclass FROM p WHERE k = 'Ca'
+tableoid:regclass
+p2
+-- SELECT 1
+
+> ALTER TABLE p DETACH PARTITION p2
+-- ALTER TABLE
+
+> ALTER TABLE p ATTACH PARTITION p2 FOR VALUES FROM ('B') TO ('Z')
+ERROR 23514: partition constraint of relation "p2" is violated by some row
+OBJECTS: schema=public table=p2
+
+> ALTER TABLE p ATTACH PARTITION p2 FOR VALUES FROM ('B') TO ('c')
+-- ALTER TABLE
+
+> \c postgres
+
+> DROP DATABASE locale_pat
+-- DROP DATABASE
+

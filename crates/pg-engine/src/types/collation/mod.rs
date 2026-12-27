@@ -967,6 +967,8 @@ pub fn sensitive(def: &crate::sql::func::FuncDef) -> bool {
         def.name,
         "hashtext"
             | "hashtextextended"
+            | "hashbpchar"
+            | "hashbpcharextended"
             | "hash_array"
             | "hash_array_extended"
             | "string_to_array"

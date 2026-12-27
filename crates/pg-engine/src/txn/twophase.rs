@@ -382,6 +382,33 @@ impl TwoPhase {
         Ok(out)
     }
 
+    /// Database `db`'s prepared transactions by xid, each with its catalog when it changed that.
+    pub fn catalogs(&self, db: u32) -> Vec<(u64, Option<Arc<crate::catalog::Catalog>>)> {
+        self.list.lock().iter().filter(|g| g.info.db == db).filter_map(|g| Some((g.info.xid, g.txn.as_ref()?.catalog.clone()))).collect()
+    }
+
+    /// The partitioned tables such a transaction made that nobody looked at yet (`Txn::unplaced`).
+    pub fn unplaced(&self, db: u32) -> Vec<(u64, Vec<u32>)> {
+        let of = |g: &Gxact| Some((g.info.xid, g.txn.as_ref()?.unplaced.clone())).filter(|x| !x.1.is_empty());
+        self.list.lock().iter().filter(|g| g.info.db == db).filter_map(of).collect()
+    }
+
+    /// They were looked at: `follow` have everything where their class has it.
+    pub fn placed(&self, xid: u64, follow: &[u32]) {
+        let mut l = self.list.lock();
+        let Some(t) = l.iter_mut().find(|g| g.info.xid == xid).and_then(|g| g.txn.as_mut()) else { return };
+        t.unplaced.clear();
+        if let Some(cat) = t.catalog.as_mut().filter(|_| !follow.is_empty()) {
+            let mut c = (**cat).clone();
+            follow.iter().for_each(|t| {
+                c.partition_old_order.remove(t);
+            });
+            c.look_at_places();
+            c.freeze();
+            *cat = Arc::new(c);
+        }
+    }
+
     /// The server stops: the prepared transactions go from memory (their state records stay).
     pub fn clear(&self) {
         let gone = std::mem::take(&mut *self.list.lock());
@@ -1051,6 +1078,7 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
     if let Some((hb, hm, changes)) = ddl {
         let was = if d.done() { None } else { Some(catalog_records(&mut d)?) };
         let (mut base, mut mine) = super::catmerge::recovered(&db.catalog(), &hb, &hm, changes, was)?;
+        t.unplaced = mine.partition_old_order.difference(&base.partition_old_order).copied().collect();
         base.freeze();
         mine.bump();
         mine.freeze();
@@ -1330,6 +1358,7 @@ mod tests {
         ("CREATE TABLE b{n} (i int); CREATE TABLE b1{n} () INHERITS (b{n})", "DROP TABLE b{n} CASCADE"),
         ("DROP TABLE y{n}; ANALYZE x{n}; CREATE TABLE hd{n} (i int); CREATE TRIGGER t BEFORE INSERT ON hd{n} FOR EACH ROW EXECUTE FUNCTION tf(); DROP TRIGGER t ON hd{n}", "DROP TABLE hd{n}; CREATE TABLE y{n} () INHERITS (x{n})"),
         ("CREATE TABLE c{n} (i int, k text) PARTITION BY RANGE (i); CREATE TABLE c1{n} PARTITION OF c{n} FOR VALUES FROM (0) TO (9); CREATE INDEX ON c{n} (i)", "DROP TABLE c{n}"),
+        ("CREATE TABLE hp{n} (k int4range) PARTITION BY HASH (k); CREATE TABLE hp1{n} PARTITION OF hp{n} FOR VALUES WITH (MODULUS 1, REMAINDER 0)", "DROP TABLE hp{n}"),
         ("CREATE STATISTICS st{n} ON a, b FROM x{n}; ANALYZE x{n}", "DROP STATISTICS st{n}"),
         ("CREATE VIEW v{n} AS SELECT * FROM x{n}; CREATE MATERIALIZED VIEW m{n} AS SELECT 1 AS a", "DROP VIEW v{n}; DROP MATERIALIZED VIEW m{n}"),
         ("CREATE SEQUENCE sq{n}", "DROP SEQUENCE sq{n}"),
