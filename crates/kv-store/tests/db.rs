@@ -553,7 +553,7 @@ async fn an_open_database_knows_its_size() {
     assert!(near(db.size_now()), "in memory: {}", db.size_now());
     // Another table that is dropped before it was ever written out.
     let tx = begin(&db);
-    for n in 0..1000 {
+    for n in 0..1000u32 {
         tx.load([&[2u8][..], &n.to_be_bytes()].concat().into(), Some(noise(n, 1000))).await.unwrap();
     }
     tx.commit().await.unwrap();
