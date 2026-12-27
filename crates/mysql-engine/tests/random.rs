@@ -405,6 +405,8 @@ async fn minimise(sides: &mut Sides, setup: &[String], q: Query, itself: bool) -
     (setup, with(sql))
 }
 
+static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 #[derive(Default)]
 struct Seen {
     asked: usize,
@@ -413,6 +415,8 @@ struct Seen {
     /// Of those: where ours is like neither of MySQL's two answers.
     neither: usize,
     writes: usize,
+    /// After how long the first difference was found.
+    first: Option<Duration>,
     /// How many answered rows, and how many rows that were.
     full: usize,
     rows: usize,
@@ -425,6 +429,13 @@ struct Seen {
     known: std::collections::HashMap<String, usize>,
     /// What the real server refuses, by code: how many, and one.
     refused: BTreeMap<u16, (usize, String)>,
+}
+
+impl Seen {
+    fn found(&mut self) {
+        self.found += 1;
+        self.first.get_or_insert(BEGAN.get_or_init(Instant::now).elapsed());
+    }
 }
 
 /// Ours with indexes and without answer differently: the first few are made small and printed.
@@ -454,7 +465,7 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
         let mut done = shop.as_ref().map(|w| &w.setup).or(schema.as_ref().map(|s| &s.setup)).unwrap().clone();
         let differs = sides.set_up(&done, true).await;
         if let Some(how) = differs {
-            seen.lock().unwrap().found += 1;
+            seen.lock().unwrap().found();
             println!("-- seed {seed}: the schema\n{how}\n");
             seed += step;
             continue;
@@ -516,7 +527,7 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
                     println!("-- seed {seed}: AGAIN\n{};\n-- real: {a:?}\n-- other: {b:?}\n", q.sql);
                 }
                 if !known {
-                    seen.lock().unwrap().found += 1;
+                    seen.lock().unwrap().found();
                     let again = !q.write && sides.other.ask(&q).await == b;
                     let plan = Query { sql: format!("EXPLAIN {}", q.sql), fold: false, ordered: true, write: false };
                     let plan = if !q.write && matches!((&a, &b), (_, Answer::Rows(_)) | (_, Answer::Error(1712, _))) { sides.other.ask(&plan).await } else { b.clone() };
@@ -552,7 +563,7 @@ async fn work(mut sides: Sides, mut seed: u64, step: u64, until: Instant, itself
                     Apart::Unsure => seen.lock().unwrap().unsure += 1,
                     Apart::Bare(q) => own(&mut sides, &done, q, seed, &seen).await,
                     Apart::Table(q) => {
-                        seen.lock().unwrap().found += 1;
+                        seen.lock().unwrap().found();
                         let (setup, q) = minimise(&mut sides, &done, q, itself).await;
                         let (a, b) = sides.ask(&q).await;
                         println!("-- seed {seed}: ANOTHER TABLE AFTER A WRITE\n{};\n{};\n-- real: {a:?}\n-- other: {b:?}\n", setup.join(";\n"), q.sql);
@@ -594,7 +605,7 @@ fn customers_queries_have_what_they_are_for() {
         all.extend(world.setup.iter().filter(|s| s.starts_with("CREATE")).cloned());
         all.extend((0..150).map(|_| world.query(&mut r).sql));
     }
-    for what in ["REFERENCES cust (id) ON DELETE SET NULL", "CREATE TRIGGER", "'garbage'", "'2024-02-30'", "9.994", "23:59:59.6", " a JOIN ", "p.id = p.id + 1000", "REPLACE", "ON DUPLICATE", "SAVEPOINT", "SET @n = (SELECT", SECOND] {
+    for what in ["REFERENCES cust (id) ON DELETE SET NULL", "CREATE TRIGGER", "'garbage'", "'2024-02-30'", "9.994", "23:59:59.6", " a JOIN ", "p.id = p.id + 1000", "REPLACE", "ON DUPLICATE", "SAVEPOINT", "SET @n = (SELECT", SECOND, "ALTER TABLE note"] {
         let n = all.iter().filter(|s| s.contains(what)).count();
         println!("{n} of {} have {what}", all.len());
         assert!(n >= 5, "{what}: {n}");
@@ -611,6 +622,7 @@ async fn random_queries_have_the_real_servers_answers() {
     let (seed, workers) = (number("ROLL_RANDOM_SEED", 1), number("ROLL_RANDOM_WORKERS", 4));
     let until = Instant::now() + Duration::from_secs(number("ROLL_RANDOM_SECS", 30));
     let seen: Arc<Mutex<Seen>> = Arc::default();
+    BEGAN.get_or_init(Instant::now);
     let mut all = Vec::new();
     for n in 0..workers {
         let url = urls.split(',').cycle().nth(n as usize).unwrap();
@@ -631,6 +643,7 @@ async fn random_queries_have_the_real_servers_answers() {
     let seen = seen.lock().unwrap();
     println!("{} statements, {} differences, {} where MySQL differs with itself, {} where ours does without its indexes", seen.asked, seen.found, seen.unsure, seen.own);
     println!("{} of them writes, after which {} times an index disagreed with its table; {} times ours is like neither of MySQL's answers", seen.writes, seen.damaged, seen.neither);
+    println!("the first difference after {:.1?}", seen.first.unwrap_or_default());
     println!("{} queries answered rows, {} in all", seen.full, seen.rows);
     let mut known: Vec<_> = seen.known.iter().collect();
     known.sort_by_key(|(_, n)| std::cmp::Reverse(**n));

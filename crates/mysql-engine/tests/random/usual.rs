@@ -141,6 +141,12 @@ impl World {
                 setup.push(format!("INSERT INTO {} VALUES ({})", t.name, row(r, n, id, &rows, linked)));
             }
         }
+        // A table without a primary key: its rows have numbers of their own, which go on after a copy.
+        let unique = r.word("|, UNIQUE KEY (n)");
+        setup.push(format!("CREATE TABLE note (n INT, txt VARCHAR(20), amount DECIMAL(10,2), KEY (txt){unique}){collation}"));
+        for n in 1..=r.below(8) {
+            setup.push(format!("INSERT INTO note VALUES ({n}, 'row {n}', {n}.50)"));
+        }
         setup.push("SET foreign_key_checks = 1".into());
         for (n, t) in TRIGGERS.iter().enumerate() {
             if r.pct(if linked { 22 } else { 8 }) {
@@ -629,8 +635,9 @@ impl Gen<'_> {
     fn write(&mut self) -> Query {
         let table = self.r.below(TABLES.len());
         let t = TABLES[table].name;
-        let sql = match self.r.below(25) {
-            20.. => self.both_change(table),
+        let sql = match self.r.below(28) {
+            20..=24 => self.both_change(table),
+            25.. => self.notes(),
             0 => {
                 let (c, kind) = self.column_of(table, &[Dec, Time, Date, Str]).unwrap();
                 let key = self.r.pick(TABLES[table].keys).trim_start_matches("UNIQUE ");
@@ -653,6 +660,25 @@ impl Gen<'_> {
             _ => self.one_write(),
         };
         Query { sql, fold: false, ordered: true, write: true }
+    }
+
+    /// The table without a key: made anew in between, or not.
+    fn notes(&mut self) -> String {
+        let mut all = Vec::new();
+        for _ in 0..3 + self.r.below(3) {
+            let n = self.r.word("1|2|3|5|9|20|NULL");
+            let row = format!("({n}, {}, {})", self.r.word("'Bob'|'new'|NULL|'row 2'"), self.r.word("1.5|2|NULL|9.99"));
+            all.push(match self.r.below(9) {
+                0 | 1 => format!("ALTER TABLE note MODIFY amount {}", self.r.word("DECIMAL(12,3)|DECIMAL(10,2)|DECIMAL(14,4)")),
+                2 => self.r.word("ALTER TABLE note ENGINE = InnoDB|ALTER TABLE note FORCE|ALTER TABLE note MODIFY n BIGINT|ALTER TABLE note MODIFY n INT"),
+                3 | 4 => format!("INSERT note (n, txt, amount) VALUES {row}"),
+                5 => format!("REPLACE INTO note (n, txt, amount) VALUES {row}"),
+                6 => format!("INSERT note (n, txt, amount) VALUES {row} ON DUPLICATE KEY UPDATE amount = 7"),
+                7 => format!("DELETE FROM note WHERE n = {n}"),
+                _ => format!("UPDATE note SET amount = amount + 1 WHERE n <=> {n}"),
+            });
+        }
+        all.join(";\n")
     }
 
     /// After the transaction's snapshot another connection changes rows of a table, mostly in columns that
