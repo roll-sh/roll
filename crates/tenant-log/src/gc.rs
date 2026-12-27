@@ -213,11 +213,13 @@ impl Manifests<'_> {
         self.read.get(id)?.as_ref()
     }
 
-    /// What was branched from the tenant and is still there, if only for what was branched from that.
+    /// What was branched from the tenant and is still there, if only for what was branched from that. The note of
+    /// one that never came to be may have a manifest too, by [`crate::Log::delete`]: that names no parent, and
+    /// nobody has to wait for it.
     async fn children(&mut self, id: &str) -> Result<Vec<String>> {
         let children: Vec<String> = self.objects.list(&child_key(id, "")).await?.iter().filter_map(|(k, _)| Some(parse_key(k)?.2.to_string())).collect();
         self.load(children.iter().cloned()).await?;
-        Ok(children.into_iter().filter(|c| self.get(c).is_some() || self.held.tenants.contains_key(c)).collect())
+        Ok(children.into_iter().filter(|c| self.get(c).is_some_and(|(m, _)| m.parent.as_deref() == Some(id)) || self.held.tenants.contains_key(c)).collect())
     }
 
     /// Whoever a tenant shares objects with knows of it.

@@ -449,8 +449,9 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
             // Someone wants to be sure that nobody else writes to it any more.
             9 => spawn_local(async move { w2.fence(node, id).await }),
             10 => spawn_local(async move { w2.retain(node, id).await }),
-            // A node stands still, longer than a fence of its log may be there, and goes on.
-            11 if w.below(30) == 0 => {
+            // A node stands still, longer than a fence of its log may be there, and goes on. Where writes arrive
+            // late that is most of what makes them late.
+            11 if w.late && w.below(2) == 0 || w.below(30) == 0 => {
                 node.bucket.hold(Some("dblog/"));
                 w.count("paused");
                 let w3 = w.clone();
@@ -522,7 +523,9 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     let asked = w.asked.take();
     let half_made: Vec<String> = asked.into_iter().filter(|id| !w.truth.borrow().contains_key(id)).collect();
     for id in half_made {
-        let _ = last.log.delete(&id).await;
+        if let Err(e) = last.log.delete(&id).await {
+            wrong(format!("GARBAGE: {id}, which was perhaps never made, can't be deleted: {e:?}"));
+        }
     }
     let ids: Vec<String> = w.truth.borrow().iter().filter(|(_, t)| !t.deleted).map(|(id, _)| id.clone()).collect();
     for id in &ids {
@@ -595,6 +598,9 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         for (lsn, what) in &t.never {
             assert_ne!(t.stored.get(lsn), Some(what), "{LOST}: {id}: frame {lsn} is stored, and was told not to be");
         }
+    }
+    for what in std::mem::take(&mut *w.bucket.late.lock()) {
+        w.count(what);
     }
     w.counts.borrow().clone()
 }

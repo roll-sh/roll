@@ -514,18 +514,38 @@ impl Log {
         Ok((w.0, w.1))
     }
 
-    /// Its objects go with a later [`Log::collect_garbage`], those a branch needs stay.
+    /// Its objects go with a later [`Log::collect_garbage`], those a branch needs stay. Ok also if there is
+    /// no such tenant, or it is deleted already: then nothing that was asked for before and arrives late
+    /// can make it either, for a quarantine.
     pub async fn delete(self: &Arc<Self>, id: &str) -> Result<()> {
-        let (m, _) = manifest::read(self.objects(), id).await?;
-        let noted = self.note(Note { tenant: id.into(), ms: now_ms(), keys: m.keys(), search: false });
-        noted.await.map_err(|_| anyhow::anyhow!("the log of {} is lost", self.name()))?;
-        // The owner finds a later epoch, as if it had been taken over.
-        self.edit(id, |m| {
-            m.next_owner();
-            let (left, past) = (Manifest::new(Known::default(), 0, 0), std::mem::take(&mut m.past));
-            *m = Manifest { epoch: m.epoch, past, deleted_ms: Some(now_ms()), parent: m.parent.take(), branched: m.branched, ..left };
-        })
-        .await?;
+        loop {
+            let found = manifest::read_any(self.objects(), id).await?.map(|m| m.0);
+            if found.as_ref().is_some_and(|m| m.deleted_ms.is_some()) {
+                break;
+            }
+            let keys = found.as_ref().map_or(Vec::new(), Manifest::keys);
+            let noted = self.note(Note { tenant: id.into(), ms: now_ms(), keys, search: false });
+            noted.await.map_err(|_| anyhow::anyhow!("the log of {} is lost", self.name()))?;
+            let gone = || Manifest { deleted_ms: Some(now_ms()), ..Manifest::new(Known::default(), 0, 0) };
+            if found.is_none() {
+                if self.objects().put_new(&manifest::manifest_key(id), gone().json()?).await?.is_some() {
+                    break;
+                }
+                // It arrived just now.
+                continue;
+            }
+            // The owner finds a later epoch, as if it had been taken over.
+            let edited = self.edit(id, |m| {
+                m.next_owner();
+                let past = std::mem::take(&mut m.past);
+                *m = Manifest { epoch: m.epoch, past, parent: m.parent.take(), branched: m.branched, ..gone() };
+            });
+            match edited.await {
+                // Someone else deleted it.
+                Err(Error::NotFound(_)) => {}
+                r => break r?,
+            }
+        }
         self.evict(id, None);
         Ok(())
     }
