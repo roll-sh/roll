@@ -50243,7 +50243,6 @@ Open (next, a370-16): ORDER BY, GROUP BY and DISTINCT by a type's made default c
 
 **WHERE CURRENT OF over a tree** (a370-23, 2026-12-27; `Cursor::current_key`, execCurrentOf). A FOR UPDATE cursor over a partitioned table was refused for each partition but the first ("does not have a FOR UPDATE/SHARE reference to table"); in PL/pgSQL one without FOR UPDATE too.
 `Cursor::marks` are the tables the plan locks, once per reference (`marked_tables`), `simple` those it scans: a member that isn't there (left out by pruning) is an error, one that didn't give the row no match. Golden `a370_current_of`.
-Open: a cursor over a sub-select that has the FOR UPDATE itself gives no key (`marked_keyed_plan` doesn't go below a Barrier): refused, 18.6 takes it.
 **Small differences** (a370-18, 2026-12-27). Found by comparing 66 pairs of key types, 34 key types and the functions pg_proc lists:
 - Foreign keys: `system::fk_key_ops` finds pfeqop, ppeqop and ffeqop and what can't be a key, as ATAddForeignKeyConstraint does ("char" to text, name to char(n), text to regclass and varchar[] to text[] were taken, inet to cidr refused). Golden `a370_fk_type_pairs`.
 - The functions pg_type.typmodin and pg_language.lanvalidator name can be called. pg_nextoid isn't there. Golden `a370_typmod_functions`.
@@ -50266,7 +50265,6 @@ An index over a type that holds one inside (a composite, an array) refuses dupli
 `gin_cmp_tslexeme`, `bttextcmp` under "C", and the ties of a deterministic collation. They use `json::memcmp` now. A function with a collation gets it in its `FuncDef`: `bpcharcmp`, `btnametextcmp` and `bttextnamecmp`
 never did (`needs_collation` didn't name them), so they were wrong under `COLLATE "en-x-icu"` in every database. Nothing on disk is ordered by `varstr_cmp` but the RANGE partitions of pattern classes (agent 370's).
 Known: `tsvector_cmp` returns 1 where 18.6 returns 31 (the sign is right). Test: locale's bytes.sql.
-WHERE CURRENT OF: UPDATE or DELETE ONLY of a partitioned table is an error (18.6: no row); a DELETE from one without partitions and a cursor over a sub-select with OFFSET 0 are refused; a FOR UPDATE cursor over a UNION ALL view isn't.
 **What an older build would misread** (a370-12, 2026-12-26). The new hash of partitions (a370-9) and the order of some classes (`partition::col_reordered`) put rows where a build before doesn't look, and nothing told it: a class whose function is in C
 (citext_pattern_ops, in a database whose default collation isn't by bytes), which those didn't call, and one whose function is Postgres's bttextcmp or bpcharcmp under another name, which they called under the database's default collation, not the key's.
 text_pattern_ops, varchar_pattern_ops and bpchar_pattern_ops too, where the key's collation isn't by bytes: such keys went by it. They go by bytes now, as the operators do since a371-22.
@@ -50296,3 +50294,5 @@ Known, older (rv-a370-1b, 2026-12-27): a range type over a domain with a collati
 though ORDER BY and an index had it before 'b'. The binder gives them the call's collation (`citext_collated`; a call without one runs under the default), and `cmp_values` sorts citext under a COLLATE of its own as its index always did.
 A made aggregate's functions run under the call's collation (aggcollid; `user_agg`): they took the collations of the table's columns 1, 2 .. by number, so `my_max(b)` over a table whose first column was COLLATE "en-US-x-icu" went by that.
 Not changed: RANGE partitions of a citext column or key with a COLLATE of its own go by the default collation, as their rows lie (18.6: by the key's). They aren't pruned by another. What was computed before stays: a CHECK, a stored generated column, an index's predicate or expression with such a comparison (REINDEX).
+A cursor's sub-select that is planned by itself is gone through (`keyed_plan`, a Barrier), and a target without a scan (ONLY a partitioned table, or one without partitions) has no row (a370-31).
+WHERE CURRENT OF takes a FOR UPDATE cursor over a UNION ALL view, which 18.6 refuses ("does not have a FOR UPDATE/SHARE reference").
