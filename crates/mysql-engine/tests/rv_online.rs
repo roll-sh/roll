@@ -198,24 +198,27 @@ impl Writers {
 /// While nobody writes: `t` has the rows that `s` has, by its key and by each index's entries alone.
 async fn compare(c: &mut Client, indexes: &[(&str, &str)]) -> String {
     // (A writer that has one of them and wants the other makes it a circle, as it may.)
+    let (began, mut refused) = (Instant::now(), 0);
     loop {
         let said = c.run("LOCK TABLES t READ, s READ").await;
         if !failed(&said) {
+            eprintln!("   LOCK TABLES took {:?}, refused {refused} times", began.elapsed());
             break;
         }
+        refused += 1;
         assert!(said.starts_with("1213 "), "{said}");
     }
     let mut wrong = String::new();
     let lines = |t: &str| t.lines().map(String::from).collect::<BTreeSet<_>>();
     let shown = "id, a, b, u, d + 0.000, p, x";
-    let (ours, theirs) = (c.run(&format!("SELECT {shown} FROM t FORCE INDEX (PRIMARY)")).await, c.run(&format!("SELECT {shown} FROM s FORCE INDEX (PRIMARY)")).await);
+    let (ours, theirs) = (c.run(&format!("SELECT {shown} FROM t USE INDEX ()")).await, c.run(&format!("SELECT {shown} FROM s USE INDEX ()")).await);
     if ours.lines().count() != theirs.lines().count() || lines(&ours) != lines(&theirs) {
         let (a, b) = (lines(&ours), lines(&theirs));
         wrong += &format!("rows: only in t {:?}, only in s {:?}\n", a.difference(&b).take(5).collect::<Vec<_>>(), b.difference(&a).take(5).collect::<Vec<_>>());
     }
     for (index, columns) in indexes {
         let by = c.run(&format!("SELECT id, {columns} FROM t FORCE INDEX ({index})")).await;
-        let table = c.run(&format!("SELECT id, {columns} FROM t FORCE INDEX (PRIMARY)")).await;
+        let table = c.run(&format!("SELECT id, {columns} FROM t USE INDEX ()")).await;
         if by.lines().count() != table.lines().count() || lines(&by) != lines(&table) {
             let (a, b) = (lines(&by), lines(&table));
             wrong += &format!("{index}: {} entries of {} rows; only in the index {:?}, only in the table {:?}\n", by.lines().count(), table.lines().count(), a.difference(&b).take(5).collect::<Vec<_>>(), b.difference(&a).take(5).collect::<Vec<_>>());
