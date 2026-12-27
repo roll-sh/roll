@@ -473,3 +473,103 @@ fn plain_cursor_restarts_after_own_current_writes() {
         s.query("ROLLBACK").unwrap();
     }
 }
+
+/// What an index's page model takes (`ginsim::MODEL_BYTES`) has a limit whatever the values are: elements longer than a page, compressible and not, more keys than
+/// fit, and rows much longer decompressed than stored. The index is built all the same, or refused as in PostgreSQL.
+#[test]
+fn index_models_keep_to_their_limit() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = common::engine_session(common::open_store(dir.path()), "models");
+    s.query("SET max_parallel_maintenance_workers = 0; CREATE FUNCTION rnd(int, int) RETURNS text LANGUAGE sql AS 'SELECT string_agg(md5(($1 * 1000 + g)::text), '''') FROM generate_series(1, $2 / 32) g'").unwrap();
+    // (Values of the rows, the index, what the build and a plan may take in MB, what refuses the build, a search and what it counts.)
+    let cases = [
+        ("ARRAY[g || repeat('lorem ipsum ', 1666), 'k' || g % 4] v FROM generate_series(1, 400) g", "gin (v)", 100.0, None, "v @> ARRAY['k1']", "100"),
+        ("ARRAY[rnd(g, 20000)] v FROM generate_series(1, 300) g", "gin (v)", 100.0, Some("54000"), "", ""),
+        ("(SELECT array_agg(g * 100000 + x) FROM generate_series(1, 25000) x) v FROM generate_series(1, 160) g", "gin (v)", 640.0, None, "v @> ARRAY[700007]", "1"),
+        ("g || repeat('lorem ipsum ', 1666) v FROM generate_series(1, 5000) g", "brin (v)", 60.0, None, "v = 7 || repeat('lorem ipsum ', 1666)", "1"),
+    ];
+    let mut wrong = Vec::new();
+    for (rows, index, bound, refused, find, found) in cases {
+        s.query(&format!("CREATE TABLE m AS SELECT {rows}")).unwrap();
+        let before = CUR.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let built = s.query(&format!("CREATE INDEX i ON m USING {index}"));
+        assert_eq!(built.as_ref().err().map(|e| &*e.code), refused, "{index}: {:?}", built.err());
+        if refused.is_none() {
+            // (Its size is told all the same: 4 million keys take more than 40 MB.)
+            let pages = format!("{:?}", s.query("SELECT (pg_relation_size('i') / 8192 > 5000)::text").unwrap().pop().unwrap().rows);
+            assert_eq!(pages.contains("true"), rows.contains("25000"), "{index} over {rows}: {pages}");
+            s.query(&format!("EXPLAIN SELECT 1 FROM m WHERE {find}")).unwrap();
+        }
+        let peak = PEAK.load(Relaxed).saturating_sub(before) as f64 / MB;
+        eprintln!("{index} over {rows}: {peak:.0} MB");
+        if peak > bound {
+            wrong.push(format!("{index} over {rows}: {peak:.0} MB of {bound:.0}"));
+        }
+        if refused.is_none() {
+            let n = s.query(&format!("SELECT count(*)::text FROM m WHERE {find}")).unwrap().pop().unwrap().rows;
+            assert_eq!(format!("{n:?}").matches(&format!("\"{found}\"")).count(), 1, "{index}: {n:?}");
+        }
+        s.query("DROP TABLE m").unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A build, and the model of what it built, end at a timeout and a cancel wherever they are.
+#[test]
+fn an_index_builds_model_ends_at_a_cancel() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(options(dir.path())).unwrap();
+    let addr = pg_engine::server::spawn(engine.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
+    let mut c = PgClient::connect(&addr, "postgres", "", "postgres").unwrap();
+    c.simple_query("CREATE TABLE m (id int, v int[]); INSERT INTO m SELECT g, (SELECT array_agg(g * 100000 + x) FROM generate_series(1, 25000) x) FROM generate_series(1, 100) g").unwrap();
+    // (How long a build takes: the fastest so far, the first reads the table from the disk.)
+    let build = |c: &mut PgClient| {
+        let start = std::time::Instant::now();
+        let failed = c.simple_query("CREATE INDEX i ON m USING gin (v)").unwrap().into_iter().find_map(|e| if let common::Event::Error(f) = e { Some(f) } else { None });
+        let took = start.elapsed();
+        match &failed {
+            Some(f) => assert_eq!(f.code, "57014", "{}", f.message),
+            None => _ = c.simple_query("DROP INDEX i").unwrap(),
+        }
+        (took, failed.is_some())
+    };
+    let mut whole = (0..3).map(|_| build(&mut c).0).min().unwrap();
+    let (mut late, mut ended) = (Vec::new(), 0);
+    // (`at`: when the build was told to end, known when it has.)
+    let mut one = |c: &mut PgClient, whole: &mut Duration, at: &mut dyn FnMut() -> Duration, what: &str| {
+        let (took, failed) = build(c);
+        let at = at();
+        ended += failed as usize;
+        // (Freeing millions of keys takes its time too. Without the looks every one takes the whole build.)
+        if took > at + *whole / 3 + Duration::from_millis(200) {
+            late.push(format!("{what} at {at:?}: {took:?}, {} (all of it {whole:?})", if failed { "ended" } else { "built" }));
+        }
+        if !failed {
+            *whole = took.min(*whole);
+        }
+    };
+    for i in 1..=12u32 {
+        let at = whole * i / 13;
+        c.simple_query(&format!("SET statement_timeout = {}", at.as_millis().max(1))).unwrap();
+        one(&mut c, &mut whole, &mut || at, "a timeout");
+    }
+    c.simple_query("SET statement_timeout = 0; SET application_name = 'builder'").unwrap();
+    for i in [3u32, 6, 8, 10] {
+        let at = whole * i / 13;
+        let addr = addr.clone();
+        let start = std::time::Instant::now();
+        let other = std::thread::spawn(move || {
+            let mut c = PgClient::connect(&addr, "postgres", "", "postgres").unwrap();
+            std::thread::sleep(at);
+            let now = start.elapsed();
+            c.simple_query("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'builder' AND state = 'active'").unwrap();
+            now
+        });
+        let mut other = Some(other);
+        one(&mut c, &mut whole, &mut || other.take().unwrap().join().unwrap(), "a cancel");
+    }
+    assert!(late.is_empty() && ended >= 8, "{ended} ended of 16, all of it {whole:?}; {late:#?}");
+}

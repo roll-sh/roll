@@ -1692,7 +1692,7 @@ impl Ddl<'_, '_> {
             Some((live, _)) => live,
             None => blocks as i32,
         };
-        let pages = merged_pages(plan, bix, &types, parts, &starts, &|i| places.tid(i), live as u32);
+        let pages = merged_pages(plan, bix, &types, parts, &starts, &|i| places.tid(i), live as u32, &|| self.ctx.check_now())?;
         progress.loaded(rows);
         let measure = super::vacuum::RowMeasure::with_estimate(rows as usize, live, kept.is_none(), vec![(ix.oid, pages, rows as f64)]);
         Ok(Some(ParBuilt::Measured(measure)))

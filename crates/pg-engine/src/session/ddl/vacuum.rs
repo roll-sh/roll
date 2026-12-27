@@ -2257,7 +2257,8 @@ impl Ddl<'_, '_> {
                     && bix.index.method == "btree"
                     && crate::exec::sizing::within_model(t.oid, db))
                     .then(Vec::new);
-                let own = (modelled.is_none() && !heap_modelled)
+                // (A GIN index over its model's limit too: `ginsim::MODEL_BYTES`.)
+                let own = (modelled.is_none() && (!heap_modelled || bix.index.method == "gin"))
                     .then(|| super::am_measure::AmMeasure::of(&bix, &types, mwm_kb))
                     .flatten();
                 let big = (modelled.is_none() && own.is_none() && crate::exec::sizing::is_estimated(t.oid, db))
@@ -2372,7 +2373,9 @@ impl Ddl<'_, '_> {
                     }
                     ix.tuples += 1;
                     if let Some(own) = &mut ix.own {
-                        own.row(&vals, $tid);
+                        // (A modelled heap's rows aren't packed here: a place for each as they come.)
+                        let tid = if heap_modelled { ((ix.tuples / 64) as u32, (ix.tuples % 64) as u16 + 1) } else { $tid };
+                        own.row(&vals, tid, &|| self.ctx.check_now())?;
                     } else if let Some(keys) = &mut ix.btree_keys {
                         keys.push((crate::exec::sizing::btree_key(t, &ix.bix, vals, &$row, self.ctx), $dkey.to_vec()));
                     } else if let Some(big) = &mut ix.big {
@@ -2380,7 +2383,12 @@ impl Ddl<'_, '_> {
                     } else if ix.modelled.is_none() {
                         let sort = super::table::key_bytes(&vals);
                         vals.extend(ix.bix.index.include.iter().map(|&i| $row[i].clone()));
-                        ix.keys.push(measure_key(&sort, relsize::index_tuple(&ix.types, &vals, &text)));
+                        let size = relsize::index_tuple(&ix.types, &vals, &text);
+                        // (A long value was compressed for it.)
+                        if sort.len() > 1 << 14 {
+                            self.ctx.check_now()?;
+                        }
+                        ix.keys.push(measure_key(&sort, size));
                     }
                 }
             };
@@ -2670,7 +2678,7 @@ impl Ddl<'_, '_> {
                 .and_then(|keys| crate::exec::sizing::btree_build_blocks(t, &ix.bix, keys, db));
             let pages = match (ix.modelled.or(built), ix.own.take()) {
                 (Some(n), _) => n as i32,
-                (None, Some(own)) => own.pages(live as u32),
+                (None, Some(own)) => own.pages(live as u32, &|| self.ctx.check_now())?,
                 (None, None) => match ix.big.take().map(|b| b.pages(t, &ix.bix, self.ctx)) {
                     Some(n) => n.min(i32::MAX as u64) as i32,
                     None => {
