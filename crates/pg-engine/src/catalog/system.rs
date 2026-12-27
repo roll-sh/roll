@@ -1,7 +1,7 @@
 //! Virtual `pg_catalog` and `information_schema` relations, generated from the catalog.
 //! Their rows are built when a query scans them; nothing is stored.
 
-use super::acl::{self, AclItem, ObjKind};
+use super::acl::{self, ObjKind};
 use super::{
     Catalog, ConstraintKind, FkAction, INFORMATION_SCHEMA_OID, IndexKey, PG_CATALOG_OID, Table,
     quote_ident,
@@ -3397,20 +3397,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
         PgNamespace => {
             for s in cat.schemas.values() {
                 let acl = match s.oid {
-                    PGC | INFORMATION_SCHEMA_OID => Some(vec![
-                        AclItem {
-                            grantee: OWNER,
-                            grantor: OWNER,
-                            privs: acl::USAGE | acl::CREATE,
-                            goptions: 0,
-                        },
-                        AclItem {
-                            grantee: 0,
-                            grantor: OWNER,
-                            privs: acl::USAGE,
-                            goptions: 0,
-                        },
-                    ]),
+                    PGC | INFORMATION_SCHEMA_OID => Some(cat.effective_acl(ObjKind::Schema, s.oid, s.owner)),
                     _ => cat.acl(ObjKind::Schema, s.oid, 0).cloned(),
                 };
                 out.push(vec![

@@ -46,6 +46,11 @@ ERROR 23505: duplicate key value violates unique constraint "a162_v_pkey"
 DETAIL: Key (id)=(4) already exists.
 OBJECTS: schema=public table=a162_v constraint=a162_v_pkey
 
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
 > BEGIN
 -- BEGIN
 
@@ -65,7 +70,7 @@ OBJECTS: schema=public table=a162_v constraint=a162_v_pkey
 
 > SELECT n_tup_ins FROM pg_stat_xact_user_tables WHERE relname = 'a162_v'
 n_tup_ins:int8
-5
+2
 -- SELECT 1
 
 > COMMIT

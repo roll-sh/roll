@@ -15,6 +15,8 @@ SELECT n_live_tup, n_dead_tup, vacuum_count FROM pg_stat_user_tables WHERE relna
 
 INSERT INTO a162_v VALUES (3, 0);
 INSERT INTO a162_v VALUES (100, 0), (4, 0);
+-- (What the session counted before is flushed first: a second's pause would do it, and change the answer.)
+SELECT pg_stat_force_next_flush();
 BEGIN;
 INSERT INTO a162_v VALUES (200, 0);
 SAVEPOINT s;

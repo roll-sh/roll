@@ -488,7 +488,12 @@ impl Ddl<'_, '_> {
                     "transaction control statements are not allowed within an extension script",
                 ));
             }
-            let before = member_candidates(&self.ctx.catalog());
+            let state = || {
+                let txn = self.ctx.txn.borrow();
+                (txn.catalog(), txn.catalog_base())
+            };
+            let (before, taken_in) = state();
+            let before = member_candidates(&before);
             let sess = self.ctx.sess;
             sess.framed(Frame::Text(format!("extension script file \"{file}\", near line {line}")), |_| {
                 sess.framed(
@@ -500,12 +505,21 @@ impl Ddl<'_, '_> {
                     |_| self.run_script_statement(node, sql),
                 )
             })?;
-            // What the statement created is the extension's.
-            let from = self.ctx.catalog();
+            // What the statement created is the extension's: what wasn't there before it and isn't
+            // committed. (The transaction's catalog takes in what other sessions commit at every
+            // statement and lock, `Txn::follow`: their new objects are in `after` too. They became
+            // members, and DROP EXTENSION dropped other sessions' tables. What was taken in is in
+            // the base, what this transaction made is not.)
+            let (from, base) = state();
             let mut cat = (*from).clone();
             let after = member_candidates(&cat);
+            let version = |c: &Option<Arc<Catalog>>| c.as_ref().map(|c| c.version);
+            let theirs = match &base {
+                Some(b) if version(&base) != version(&taken_in) => member_candidates(b),
+                _ => BTreeSet::new(),
+            };
             let info = cat.extension_info.entry(ext_oid).or_default();
-            for m in after.difference(&before) {
+            for m in after.difference(&before).filter(|m| !theirs.contains(m)) {
                 if !info.members.contains(m) {
                     info.members.push(*m);
                 }
@@ -627,6 +641,11 @@ impl Ddl<'_, '_> {
         let cat = Arc::new(self.cat.clone());
         let desc = describe(&cat, self.search_path(), (class, oid, 0)).unwrap_or_default();
         let current = owning_extension(&self.cat, (class, oid));
+        // (A base type's array type goes with it, `ExecAlterExtensionContentsRecurse`.)
+        let mut objects = vec![(class, oid)];
+        if class == TYPE && let Some(b) = self.cat.base_types.get(&oid).filter(|b| b.ty.array_oid != 0) {
+            objects.push((TYPE, b.ty.array_oid));
+        }
         if s.action > 0 {
             if let Some(cur) = current {
                 let cur_name = self.cat.extensions.iter().find(|e| e.0 == cur).map(|e| e.1.clone()).unwrap_or_default();
@@ -641,7 +660,9 @@ impl Ddl<'_, '_> {
                     format!("cannot add schema \"{}\" to extension \"{ext_name}\" because the schema contains the extension", self.cat.schema_name(oid)),
                 ));
             }
-            self.cat.extension_info.entry(ext_oid).or_default().members.push((class, oid));
+            let members = &mut self.cat.extension_info.entry(ext_oid).or_default().members;
+            objects.retain(|o| !members.contains(o));
+            members.extend(objects);
         } else {
             if current != Some(ext_oid) {
                 return Err(Error::new(
@@ -650,7 +671,7 @@ impl Ddl<'_, '_> {
                 ));
             }
             if let Some(info) = self.cat.extension_info.get_mut(&ext_oid) {
-                info.members.retain(|m| *m != (class, oid));
+                info.members.retain(|m| !objects.contains(m));
             }
         }
         self.save()?;
@@ -728,6 +749,22 @@ impl Ddl<'_, '_> {
                 let k = super::tsearch::ts_kind(kind).ok_or_else(unsupported)?;
                 let oid = self.ts_object(k, &list(), false)?.ok_or_else(unsupported)?;
                 (ts_class(k), oid)
+            }
+            O::ObjectCollation => {
+                let parts = list();
+                let c = self.collation_object(&parts, false)?.ok_or_else(unsupported)?;
+                self.require_owner(c.owner, "collation", &parts.join("."))?;
+                (COLLATION, c.oid)
+            }
+            O::ObjectFdw | O::ObjectForeignServer => {
+                let n = list().pop().unwrap_or_default();
+                let d = self.fdw_to_drop(kind == O::ObjectForeignServer, &n, false)?.ok_or_else(unsupported)?;
+                (d.address().0, d.address().1)
+            }
+            O::ObjectEventTrigger => {
+                let n = list().pop().unwrap_or_default();
+                let d = self.event_trigger_to_drop(&n, false)?.ok_or_else(unsupported)?;
+                (d.address().0, d.address().1)
             }
             O::ObjectExtension => {
                 let n = list().pop().unwrap_or_default();

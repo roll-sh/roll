@@ -901,3 +901,72 @@ fn a_prepared_reference_to_a_role_keeps_it_over_a_restart() {
         engine.shutdown();
     }
 }
+
+/// What another session commits while CREATE EXTENSION, or ALTER EXTENSION ... UPDATE, runs isn't the extension's, and what
+/// the script makes is. (The transaction's catalog takes in others' commits, and all that came was a member: DROP EXTENSION
+/// dropped other sessions' tables with their rows.) An event trigger holds a statement of the script on an advisory lock;
+/// what it makes there is the extension's, as in PostgreSQL. Then tools/extension-members.sql: it finds what an earlier build
+/// recorded, and its statements let it go.
+#[test]
+fn an_extension_has_only_what_its_script_made() {
+    const MEMBERS: &str = "SELECT count(*) FROM pg_depend WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e' AND refobjid = (SELECT oid FROM pg_extension WHERE extname = 'hstore')";
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    run(&mut c, "CREATE EXTENSION hstore VERSION '1.4'");
+    let old = ask(&mut c, MEMBERS);
+    run(&mut c, "ALTER EXTENSION hstore UPDATE");
+    let new = ask(&mut c, MEMBERS);
+    assert_ne!(old, new, "an update's own objects are members");
+    run(&mut c, "DROP EXTENSION hstore; CREATE SCHEMA s; CREATE FUNCTION s.hold() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+         IF current_setting('x.hold', true) = tg_tag THEN PERFORM set_config('x.hold', '', false); PERFORM pg_advisory_lock(375); EXECUTE format('CREATE TABLE s.%I()', current_setting('x.inside')); END IF; END $$;
+         CREATE EVENT TRIGGER hold ON ddl_command_start EXECUTE FUNCTION s.hold()");
+    let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/extension-members.sql")).unwrap();
+    let script = script.lines().filter(|l| !l.trim_start().starts_with('\\')).collect::<Vec<_>>().join("\n");
+    let listed = |c: &mut PgClient, all: &str| ask(c, &script.replace(":all", all));
+    let runs = [
+        ("CREATE EXTENSION hstore", "CREATE CAST", "one", new.trim()),
+        ("DROP EXTENSION hstore; CREATE EXTENSION hstore VERSION '1.4'", "", "", old.trim()),
+        ("ALTER EXTENSION hstore UPDATE", "CREATE FUNCTION", "two", new.trim()),
+    ];
+    for (sql, tag, inside, members) in runs {
+        run(&mut c, "SELECT pg_advisory_lock(375)");
+        let mut b = srv.connect("postgres");
+        run(&mut b, &format!("SET x.hold = '{tag}'; SET x.inside = '{inside}'"));
+        let other = std::thread::spawn(move || ask(&mut b, sql));
+        if !tag.is_empty() {
+            let t0 = Instant::now();
+            while ask(&mut c, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted") != "1" {
+                assert!(t0.elapsed() < Duration::from_secs(60) && !other.is_finished(), "{sql} didn't wait");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for made in ["TABLE s.t$(a serial PRIMARY KEY)", "FUNCTION s.f$() RETURNS int LANGUAGE sql AS 'SELECT 1'", "TYPE s.e$ AS ENUM ('a')", "VIEW public.v$ AS SELECT 1 a", "SCHEMA sch$", "TABLE public.t$(a int)"] {
+                run(&mut c, &format!("CREATE {}", made.replace('$', inside)));
+            }
+            run(&mut c, &format!("INSERT INTO s.t{inside} DEFAULT VALUES; INSERT INTO public.t{inside} VALUES (1)"));
+        }
+        run(&mut c, "SELECT pg_advisory_unlock(375)");
+        assert_eq!(other.join().unwrap(), "", "{sql}");
+        let all = members.parse::<u32>().unwrap() + u32::from(!tag.is_empty());
+        assert_eq!(ask(&mut c, MEMBERS), all.to_string(), "{sql}: the script's own, and what the trigger made in it");
+        if !tag.is_empty() {
+            assert_eq!(listed(&mut c, "0"), format!("hstore|TABLE s.{inside}|ALTER EXTENSION hstore DROP TABLE s.{inside};"));
+        }
+    }
+    // As an earlier build left it.
+    for o in ["TABLE s.tone", "SEQUENCE s.tone_a_seq", "FUNCTION s.fone()", "TYPE s.eone", "VIEW v_one", "TABLE public.tone", "SCHEMA schone"] {
+        run(&mut c, &format!("ALTER EXTENSION hstore ADD {}", o.replace("v_one", "public.vone")));
+    }
+    let found = listed(&mut c, "0");
+    let ends: Vec<&str> = found.lines().map(|l| l.rsplit('|').next().unwrap()).collect();
+    assert_eq!(ends.len(), 7, "all but the view, which is where the extension's could be: {found}");
+    assert!(listed(&mut c, "1").contains("VIEW public.vone"));
+    for sql in ends {
+        run(&mut c, sql);
+    }
+    assert_eq!(listed(&mut c, "0"), "");
+    run(&mut c, "ALTER EXTENSION hstore DROP VIEW public.vone; DROP EXTENSION hstore");
+    assert_eq!(ask(&mut c, "SELECT (SELECT count(*) FROM s.tone), (SELECT count(*) FROM s.ttwo), (SELECT count(*) FROM tone), (SELECT a FROM vone), s.fone(), 'a'::s.eone, (SELECT count(*) FROM s.two)"), "1|1|1|1|1|a|0");
+    drop(c);
+    engine.shutdown();
+}
