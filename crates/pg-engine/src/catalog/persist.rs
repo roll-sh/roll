@@ -35,6 +35,12 @@ use std::sync::Arc;
 /// a database it isn't begun in still opens in the build before.)
 pub const CATALOG_FORMAT: u32 = 6;
 
+/// The format of a catalog that names tables a build before would look for rows of in the wrong
+/// partitions (`Catalog::partition_new_places`); else it stores what `CATALOG_FORMAT` does. Such a build
+/// refuses it. The header alone says it (`header_map`): in memory a catalog has `CATALOG_FORMAT`, and
+/// without the last such table it is stored in that again.
+pub const PLACES_FORMAT: u32 = 7;
+
 /// The first format whose records are laid out as this build's.
 pub const RECORDS_FORMAT: u32 = 5;
 
@@ -111,7 +117,15 @@ fn diff_map<V: Serialize>(
     }
 }
 
+/// Whether two catalogs share one set (`SharedSet`): nothing to compare.
+fn one_set(a: &BTreeSet<u32>, b: &BTreeSet<u32>) -> bool {
+    std::ptr::eq(a, b)
+}
+
 fn diff_set(tag: u8, a: &BTreeSet<u32>, b: &BTreeSet<u32>, out: &mut Writes) {
+    if one_set(a, b) {
+        return;
+    }
     for x in a.difference(b) {
         out.push((record_key(tag, *x), None));
     }
@@ -352,7 +366,9 @@ macro_rules! stored_fields {
                 out.extend(keys.iter().map(|k| ($mtag, *k)));
             )*
             $(
-                out.extend(a.$s.symmetric_difference(&b.$s).map(|k| ($stag, *k)));
+                if !one_set(&a.$s, &b.$s) {
+                    out.extend(a.$s.symmetric_difference(&b.$s).map(|k| ($stag, *k)));
+                }
             )*
         }
 
@@ -408,15 +424,6 @@ macro_rules! stored_fields {
             }
         }
 
-        /// A stored record's value as `one_json` gives an entry (a set's member has an empty one).
-        fn stored_one_json(tag: u8, v: &[u8]) -> Result<serde_json::Value> {
-            match tag {
-                $($mtag => serde_json::from_slice(v).map_err(|e| internal(format!("corrupt catalog: {} record: {e}", stringify!($m)))),)*
-                $($stag => Ok(serde_json::Value::Null),)*
-                _ => Err(internal(format!("corrupt catalog: unknown record tag {tag}"))),
-            }
-        }
-
         /// The names of the maps and sets, by tag.
         #[cfg(test)]
         pub fn tag_names() -> Vec<(u8, &'static str, bool)> {
@@ -456,7 +463,8 @@ macro_rules! stored_fields {
         /// The header's fields as JSON (with `catalog_format`).
         fn header_map(c: &Catalog) -> Result<serde_json::Map<String, serde_json::Value>> {
             let mut m = serde_json::Map::new();
-            m.insert("catalog_format".into(), c.catalog_format.max(RECORDS_FORMAT).into());
+            let places = if c.partition_new_places.is_empty() { 0 } else { PLACES_FORMAT };
+            m.insert("catalog_format".into(), c.catalog_format.max(RECORDS_FORMAT).max(places).into());
             $(m.insert(
                 stringify!($h).into(),
                 serde_json::to_value(&c.$h).map_err(|e| internal(e.to_string()))?,
@@ -582,9 +590,11 @@ stored_fields! {
         class_has_rules = 105,
         bpchar_legacy_keys = 106,
         partition_old_order = 107,
+        partition_new_places = 108,
     ],
     header: [
         index_key_format,
+        places_checked,
         storage_format,
         version,
         next_oid,
@@ -708,11 +718,6 @@ pub fn record_json(c: &Catalog, tag: u8, oid: u32) -> Result<Option<serde_json::
     one_json(c, tag, oid)
 }
 
-/// A stored record (None: no entry) as `record_json` gives it. (Not every record is JSON: a set's member is a key alone.)
-pub fn stored_json(tag: u8, v: Option<&[u8]>) -> Result<Option<serde_json::Value>> {
-    v.map(|v| stored_one_json(tag, v)).transpose()
-}
-
 /// The header record's fields as JSON.
 pub fn header_fields(c: &Catalog) -> Result<serde_json::Map<String, serde_json::Value>> {
     header_map(c)
@@ -737,6 +742,9 @@ pub fn set_header(c: &mut Catalog, m: &serde_json::Map<String, serde_json::Value
 pub const CLASS_ORDER_TAG: u8 = 46;
 /// `sequences`' and `filenodes`' (below).
 pub const SEQUENCE_TAG: u8 = 5;
+
+/// A table's records' tag.
+pub const TABLE_TAG: u8 = 2;
 pub const ROLES_TAG: u8 = 14;
 pub const FILENODE_TAG: u8 = 45;
 
@@ -776,11 +784,15 @@ pub fn load(head: &[u8], read: super::pmap::Reader) -> Result<Catalog> {
     }
     let mut c: Catalog =
         serde_json::from_slice(head).map_err(|e| internal(format!("corrupt catalog: {e}")))?;
-    if c.catalog_format > CATALOG_FORMAT {
+    const { assert!(PLACES_FORMAT > CATALOG_FORMAT) };
+    if c.catalog_format > PLACES_FORMAT {
         return Err(internal(format!(
-            "the catalog is stored in format {}, which this build (format {CATALOG_FORMAT}) can't read",
+            "the catalog is stored in format {}, which this build (format {PLACES_FORMAT}) can't read",
             c.catalog_format
         )));
+    }
+    if c.catalog_format == PLACES_FORMAT {
+        c.catalog_format = CATALOG_FORMAT;
     }
     let lazy = c.catalog_format >= 4;
     if c.catalog_format != 0 {
