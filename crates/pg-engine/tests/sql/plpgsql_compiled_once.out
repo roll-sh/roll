@@ -1,0 +1,254 @@
+> CREATE SCHEMA once_a
+-- CREATE SCHEMA
+
+> CREATE SCHEMA once_b
+-- CREATE SCHEMA
+
+> CREATE TYPE once_a.ty AS ENUM ('x', 'a')
+-- CREATE TYPE
+
+> CREATE TYPE once_b.ty AS ENUM ('x', 'b')
+-- CREATE TYPE
+
+> CREATE FUNCTION once_of(oid) RETURNS text LANGUAGE sql AS $$ SELECT n.nspname::text FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.oid = $1 $$
+-- CREATE FUNCTION
+
+> SET search_path = public, once_a
+-- SET
+
+> CREATE FUNCTION once_f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v ty := 'x'; BEGIN RETURN once_of(pg_typeof(v)); END $$
+-- CREATE FUNCTION
+
+> SET search_path = public, once_b
+-- SET
+
+> SELECT once_f()
+once_f:text
+once_a
+-- SELECT 1
+
+> CREATE FUNCTION once_g() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v ty := 'x'; BEGIN RETURN once_of(pg_typeof(v)); END $$
+-- CREATE FUNCTION
+
+> SELECT once_g(), once_f()
+once_g:text | once_f:text
+once_b | once_a
+-- SELECT 1
+
+> ALTER FUNCTION once_f() COST 7
+-- ALTER FUNCTION
+
+> SELECT once_f()
+once_f:text
+once_b
+-- SELECT 1
+
+> SET search_path = public, once_a
+-- SET
+
+> CREATE FUNCTION once_c(inner_block boolean) RETURNS text LANGUAGE plpgsql AS $$
+> DECLARE c CURSOR (p ty) FOR SELECT once_of(pg_typeof(p)); r text;
+> BEGIN
+>   IF inner_block THEN DECLARE v ty[]; BEGIN v := '{x}'; RETURN once_of(pg_typeof(v[1])); END; END IF;
+>   OPEN c('x'); FETCH c INTO r; CLOSE c; RETURN r;
+> END $$
+-- CREATE FUNCTION
+
+> SET search_path = public, once_b
+-- SET
+
+> SELECT once_c(false), once_c(true)
+once_c:text | once_c:text
+once_a | once_a
+-- SELECT 1
+
+> DO $$ BEGIN SET LOCAL search_path = public, once_a; DECLARE v ty; BEGIN RAISE NOTICE '%', once_of(pg_typeof(v)); END; END $$
+NOTICE 00000: once_b
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> CREATE FUNCTION once_v(t text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v once_a.ty := t; BEGIN RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT once_v('x')
+once_v:text
+x
+-- SELECT 1
+
+> ALTER TYPE once_a.ty RENAME TO renamed
+-- ALTER TYPE
+
+> ALTER TYPE once_a.renamed ADD VALUE 'new'
+-- ALTER TYPE
+
+> SELECT once_v('new')
+once_v:text
+new
+-- SELECT 1
+
+> CREATE TABLE once_t (a int)
+-- CREATE TABLE
+
+> CREATE FUNCTION once_r() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r once_t%ROWTYPE; s once_t; c once_t.a%TYPE; BEGIN r.a := 1; s.a := 2; RETURN concat_ws(' ', r, s, pg_typeof(c)); END $$
+-- CREATE FUNCTION
+
+> SELECT once_r()
+once_r:text
+(1) (2) integer
+-- SELECT 1
+
+> ALTER TABLE once_t ADD b text
+-- ALTER TABLE
+
+> ALTER TABLE once_t ALTER a TYPE bigint
+-- ALTER TABLE
+
+> SELECT once_r()
+once_r:text
+(1,) (2,) integer
+-- SELECT 1
+
+> CREATE DOMAIN once_d AS int
+-- CREATE DOMAIN
+
+> CREATE FUNCTION once_dom() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v once_d; BEGIN v := 5; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT once_dom()
+once_dom:int4
+5
+-- SELECT 1
+
+> ALTER DOMAIN once_d ADD CONSTRAINT small CHECK (value < 3)
+-- ALTER DOMAIN
+
+> SELECT once_dom()
+ERROR 23514: value for domain once_d violates check constraint "small"
+CONTEXT: PL/pgSQL function once_dom() line 1 at assignment
+OBJECTS: schema=public datatype=once_d constraint=small
+
+> CREATE FUNCTION once_p(a anyelement) RETURNS text LANGUAGE plpgsql AS $$ DECLARE v a%TYPE := a; BEGIN RETURN pg_typeof(v); END $$
+-- CREATE FUNCTION
+
+> SELECT once_p(1), once_p('x'::text), once_p('{1}'::int[]), once_p(2)
+once_p:text | once_p:text | once_p:text | once_p:text
+integer | text | integer[] | integer
+-- SELECT 1
+
+> SET search_path = public
+-- SET
+
+> INSERT INTO once_t VALUES (9, 'x')
+-- INSERT 0 1
+
+> SET plpgsql.variable_conflict = use_column
+-- SET
+
+> CREATE FUNCTION once_x() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE a bigint := 1; BEGIN RETURN (SELECT a FROM once_t); END $$
+-- CREATE FUNCTION
+
+> SET plpgsql.variable_conflict = use_variable
+-- SET
+
+> SELECT once_x()
+once_x:int8
+9
+-- SELECT 1
+
+> CREATE OR REPLACE FUNCTION once_x() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE a bigint := 1; BEGIN RETURN (SELECT a FROM once_t); END $$
+-- CREATE FUNCTION
+
+> SELECT once_x()
+once_x:int8
+1
+-- SELECT 1
+
+> RESET plpgsql.variable_conflict
+-- RESET
+
+> CREATE FUNCTION once_a.sig(t once_t) RETURNS text LANGUAGE plpgsql AS $$ DECLARE c text; BEGIN GET DIAGNOSTICS c = PG_CONTEXT; RETURN c; END $$
+-- CREATE FUNCTION
+
+> SELECT once_a.sig(NULL)
+sig:text
+PL/pgSQL function once_a.sig(once_t) line 1 at GET DIAGNOSTICS
+-- SELECT 1
+
+> SET search_path = once_a, pg_catalog
+-- SET
+
+> SELECT once_a.sig(NULL)
+sig:text
+PL/pgSQL function once_a.sig(once_t) line 1 at GET DIAGNOSTICS
+-- SELECT 1
+
+> ALTER FUNCTION once_a.sig COST 5
+-- ALTER FUNCTION
+
+> SELECT once_a.sig(NULL)
+sig:text
+PL/pgSQL function sig(public.once_t) line 1 at GET DIAGNOSTICS
+-- SELECT 1
+
+> RESET search_path
+-- RESET
+
+> CREATE FUNCTION once_many() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN SET LOCAL plpgsql.extra_errors = 'too_many_rows'; SELECT g INTO v FROM generate_series(1, 2) g; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT once_many()
+ERROR P0003: query returned more than one row
+HINT: Make sure the query returns a single row, or use LIMIT 1.
+CONTEXT: PL/pgSQL function once_many() line 1 at SQL statement
+
+> SET plpgsql.extra_errors = 'strict_multi_assignment'
+-- SET
+
+> CREATE FUNCTION once_multi() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN SET LOCAL plpgsql.extra_errors = 'none'; SELECT 1, 2 INTO v; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT once_multi()
+once_multi:int4
+1
+-- SELECT 1
+
+> RESET plpgsql.extra_errors
+-- RESET
+
+> BEGIN
+-- BEGIN
+
+> CREATE FUNCTION once_back() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'first'; END $$
+-- CREATE FUNCTION
+
+> SELECT once_back()
+once_back:text
+first
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE FUNCTION once_back() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'second'; END $$
+-- CREATE FUNCTION
+
+> SELECT once_back()
+once_back:text
+second
+-- SELECT 1
+
+> DROP FUNCTION once_f(), once_g(), once_c(boolean), once_v(text), once_r(), once_dom(), once_p(anyelement), once_x(), once_a.sig(once_t), once_many(), once_multi(), once_back(), once_of(oid)
+-- DROP FUNCTION
+
+> DROP TABLE once_t
+-- DROP TABLE
+
+> DROP DOMAIN once_d
+-- DROP DOMAIN
+
+> DROP SCHEMA once_a, once_b CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to type once_b.ty
+DETAIL: drop cascades to type once_a.renamed
+-- DROP SCHEMA
+

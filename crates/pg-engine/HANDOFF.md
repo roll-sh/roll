@@ -50303,6 +50303,16 @@ Open (next, a370-16): ORDER BY, GROUP BY and DISTINCT by a type's made default c
 The farm has an area `serializable` (`tools/serializable-stress.py`). Its shape `orders` is rv-a374-2's check: three transactions interleaved through 12 kinds of reads, and every serial order tried on a model; a short form with a fixed seed is
 `random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.
 
+## A PL/pgSQL function is compiled once in a session (agent 374, cand/a374-6, 2026-12-27)
+
+`plpgsql::func::PlFn` is PLpgSQL_function: the body, its signature, `variable_conflict`, `print_strict_params` and the types it declares, made as the function is validated or first called and kept in `SessionState::pl_fns` while its pg_proc row is the same
+`Arc` (any ALTER FUNCTION or CREATE OR REPLACE makes another, so it is compiled anew). Each call looked all of that up again; so a declared type followed the search path of the call, and extra_errors was read as a call began (18.6: at the statement).
+- A type is kept by its oid: renamed it is followed, dropped it is XX000 "cache lookup failed for type N". A composite type or `%ROWTYPE` that changed is looked up by its name again (`Declared::follow`, revalidate_rectypeid). `variable%TYPE` is resolved as it runs.
+- Another role's call asks for USAGE on the schemas the declarations name (`PlFn::may_name`), stricter than 18.6 as a369-1u has it for statements; 18.6 doesn't ask.
+- Not as 18.6: a table dropped and made again under a function that has it as `%ROWTYPE` is found by its name; 18.6 keeps failing until the function is compiled anew. A changed argument type (ALTER TYPE RENAME) gives the function a new row here and compiles it anew.
+- Statements' plans were kept by function already (`FN_PLANS`); a role, setting or catalog change plans them anew, as before.
+Golden `plpgsql_compiled_once`.
+
 ## An outer join's condition over outer values only is ordered by its cost (agent 368, cand/a368-31, 2026-12-27)
 
 `h LEFT JOIN (SELECT 1 i FROM t WHERE 10 / (g.id - 2) > 0) l ON l.i > h.id`, g from the query around, divided by zero where 18.6 answers: a clause without columns was taken as costing nothing and asked first. That holds where it gates a node; one attached to an outer join is
