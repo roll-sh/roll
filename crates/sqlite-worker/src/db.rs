@@ -661,7 +661,13 @@ impl Conn {
     }
 
     async fn request(&mut self, message: ToWorker, bounds: Bounds) -> Result<(), Error> {
-        let Some(link) = &mut self.link else { return Err(Error::Lost("the connection was lost, and its transaction rolled back")) };
+        const LOST: Error = Error::Lost("the connection was lost, and its transaction rolled back");
+        // (A worker that is to be ended still answers for a moment: with what a database was before it was restored, say.)
+        if self.link.as_ref().is_some_and(|link| link.worker.dead()) {
+            self.lose();
+            return Err(LOST);
+        }
+        let Some(link) = &mut self.link else { return Err(LOST) };
         if self.busy {
             return Err(self.lose());
         }

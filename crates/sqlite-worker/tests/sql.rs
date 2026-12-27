@@ -328,6 +328,19 @@ async fn a_connection_leaves_nothing_to_the_next() {
     }
 }
 
+/// Once a database is closed nothing is answered from it, also on a connection that was open: it may be another one's data now.
+#[tokio::test]
+async fn a_closed_database_answers_nobody() {
+    for _ in 0..10 {
+        let db = open(|_| {}).await;
+        let mut c = db.connect().await.unwrap();
+        run(&mut c, "BEGIN").await.unwrap();
+        db.close();
+        assert!(matches!(c.execute(Statement::new("SELECT 1", vec![]), BOUNDS).await, Err(Error::Lost(_))));
+        assert!(matches!(db.connect().await, Err(Error::Closed)));
+    }
+}
+
 #[tokio::test]
 async fn what_is_read_and_written_is_counted() {
     let db = open(|_| {}).await;
