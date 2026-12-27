@@ -4780,10 +4780,12 @@ impl Ddl<'_, '_> {
     /// `perms::locked` for a query that a command runs, whose catalog has the command's own changes:
     /// `bind` binds it over that, brought up to date first.
     pub(super) fn locked_query(&mut self, mut bq: crate::sql::binder::BoundQuery, mut bind: impl FnMut(&mut Self) -> Result<crate::sql::binder::BoundQuery>) -> Result<crate::sql::binder::BoundQuery> {
+        let mut rounds = crate::sql::binder::perms::Rounds::default();
         while !crate::sql::binder::perms::lock(&bq.perms, self.ctx)? {
+            rounds.again(self.ctx)?;
             self.refresh_catalog()?;
             bq = bind(self)?;
-            bq.perms.bound_over(self.ctx.catalog_version());
+            bq.perms.bound_over(self.ctx.bound(self.ctx.catalog_version()));
         }
         Ok(bq)
     }
@@ -4840,14 +4842,16 @@ impl Ddl<'_, '_> {
         let mut kept = self.ctx.txn.borrow().keep_snapshot();
         if !into.skip_data {
             // (`locked_query`, keeping the binder.)
+            let mut rounds = crate::sql::binder::perms::Rounds::default();
             while !crate::sql::binder::perms::lock(&bq.perms, self.ctx)? {
+                rounds.again(self.ctx)?;
                 drop(b);
                 self.refresh_catalog()?;
                 b = self.binder();
                 b.unplanned = matview;
                 (b.persistent, b.transitions) = (matview, Transitions::Seen);
                 bq = b.bind_statement(q)?;
-                bq.perms.bound_over(self.ctx.catalog_version());
+                bq.perms.bound_over(self.ctx.bound(self.ctx.catalog_version()));
             }
             bq.check_perms(self.ctx)?;
         }

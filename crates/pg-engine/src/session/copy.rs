@@ -737,7 +737,7 @@ impl Session {
                 }],
                 locks: vec![(t.oid, crate::txn::locks::LockMode::RowExclusive)],
                 named_locks: 1,
-                ..crate::sql::binder::perms::Perms::new(cat.version)
+                ..crate::sql::binder::perms::Perms::new(self.txn.as_ref().unwrap().borrow().bound(cat.version))
             };
             let filter = self.with_ctx(params, |ctx| {
                 crate::sql::binder::perms::check(&perms, ctx)?;
@@ -954,7 +954,7 @@ impl Session {
                     }],
                     locks: vec![(t.oid, crate::txn::locks::LockMode::AccessShare)],
                     named_locks: 1,
-                    ..crate::sql::binder::perms::Perms::new(cat.version)
+                    ..crate::sql::binder::perms::Perms::new(self.txn.as_ref().unwrap().borrow().bound(cat.version))
                 };
                 rel_perms = Some(perms);
                 let rel = if rv.schemaname.is_empty() {
