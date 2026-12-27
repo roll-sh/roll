@@ -14,6 +14,7 @@ use search_index::termvectors::{FieldTermVector, TermVector, TvTerm, TvToken};
 
 /// `GET /{index}/_validate/query`.
 pub fn validate_query(ctx: &Ctx) -> EsResult<Reply> {
+    let _patterns = search_index::query::patterns::Scope::enter();
     let explain = ctx.bool_param("explain", false)?;
     let rewrite = ctx.bool_param("rewrite", false)?;
     let body = ctx.body()?;

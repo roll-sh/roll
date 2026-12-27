@@ -7,7 +7,7 @@
 //! in memory. `SHOW TABLES`, `SHOW COLUMNS`/`DESCRIBE` and `SHOW FUNCTIONS` are supported.
 
 use super::esql::exec::{self, Table};
-use super::esql::parser::{BinOp, Cmd, Expr, ExprKind, Named, Query, SortKey};
+use super::esql::parser::{BinOp, Cmd, Copied, Expr, ExprKind, Named, Query, SortKey};
 use super::esql::value::{DataType, V, Warnings};
 use crate::error::{EsError, EsResult};
 use crate::json::{Map, Value};
@@ -127,15 +127,24 @@ struct P<'a> {
     /// `params` for the `?` placeholders, in order.
     params: &'a [V],
     next_param: usize,
+    /// Nesting of the expression being parsed ([`P::nest`]).
+    depth: usize,
+    copied: Copied,
 }
 
-/// `SqlParser.MAX_EXPRESSION_DEPTH`, as its pre-scan counts it ([`prescan`]).
-const MAX_EXPRESSION_DEPTH: usize = 250;
+/// `SqlParser.MAX_EXPRESSION_DEPTH`, as its pre-scan counts it ([`prescan`]), and whatever else
+/// nests, as it parses ([`P::nest`]). Elasticsearch's is 250: a stack overflow aborts the whole
+/// node, so roll's is lower.
+const MAX_EXPRESSION_DEPTH: usize = 150;
 
 /// The tallest tree a statement may build. Elasticsearch doesn't bound operator chains (only
 /// its JVM stack does), but the tree is walked and dropped recursively, and a stack overflow
 /// aborts the whole node: roll's own bound.
 const MAX_TREE_HEIGHT: usize = 1000;
+
+fn too_deep_at(src: &str, at: usize) -> EsError {
+    parsing(src, at, &format!("SQL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})"))
+}
 
 /// `SqlParser`'s pre-scan of the tokens, before anything parses: parentheses nest, and a run
 /// of `NOT`s or signs adds to the nesting it is in.
@@ -150,7 +159,7 @@ fn prescan(src: &str, t: &[(T, usize, usize)]) -> EsResult<()> {
             other => (run, operand) = (0, matches!(other, T::Word(_) | T::Quoted(_) | T::Str(_) | T::Int(_) | T::Dec(_) | T::Op("?"))),
         }
         if parens + run > MAX_EXPRESSION_DEPTH {
-            return Err(parsing(src, *at, &format!("SQL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})")));
+            return Err(too_deep_at(src, *at));
         }
     }
     Ok(())
@@ -162,6 +171,13 @@ const SELECT_ITEM_START: &str = "'ALL', 'ANALYZE', 'ANALYZED', 'CASE', 'CAST', '
 const RESERVED: &[&str] = &["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "AS", "AND", "OR", "NOT", "BY", "ASC", "DESC", "IS", "NULL", "LIKE", "RLIKE", "IN", "BETWEEN", "WHEN", "THEN", "ELSE", "END", "NULLS", "FETCH", "OFFSET"];
 
 impl P<'_> {
+    /// Counts a copy of `bytes` for what stands at `at`.
+    fn copy(&mut self, bytes: usize, at: usize) -> EsResult<()> {
+        if !self.copied.take(bytes) {
+            return Err(parsing(self.src, at, &format!("SQL statement repeats more than [{}] bytes of its expressions and names", Copied::MAX)));
+        }
+        Ok(())
+    }
     fn peek(&self) -> &T {
         &self.t[self.i].0
     }
@@ -259,11 +275,16 @@ impl P<'_> {
         }
         Ok(e)
     }
-    /// Parses one nesting level deeper (on a fresh stack segment when this one runs low; the
-    /// pre-scan bounds how deep).
+    /// Parses one nesting level deeper (on a fresh stack segment when this one runs low), and no
+    /// deeper than an operand inside as many parentheses as the pre-scan lets through.
     fn nest(&mut self, f: impl FnOnce(&mut Self) -> EsResult<Expr>) -> EsResult<Expr> {
-        let e = crate::stack::maybe_grow(|| f(self))?;
-        self.tall(e)
+        if self.depth > MAX_EXPRESSION_DEPTH {
+            return Err(too_deep_at(self.src, self.pos()));
+        }
+        self.depth += 1;
+        let e = crate::stack::maybe_grow(|| f(self));
+        self.depth -= 1;
+        self.tall(e?)
     }
     fn expr(&mut self) -> EsResult<Expr> {
         let e = self.or()?;
@@ -348,6 +369,7 @@ impl P<'_> {
             let lo = self.add()?;
             self.expect_kw("AND")?;
             let hi = self.add()?;
+            self.copy(l.bytes, start)?;
             let e = bin(BinOp::And, bin(BinOp::Gte, l.clone(), lo), bin(BinOp::Lte, l, hi));
             return Ok(if neg { let (start, end) = (e.start, e.end); Expr::new(ExprKind::Not(Box::new(e)), start, end) } else { e });
         }
@@ -681,7 +703,7 @@ fn sql_like(pattern: &str, text: &str) -> bool {
 fn parse_with(src: &str, params: &[V]) -> EsResult<Stmt> {
     let t = lex(src)?;
     prescan(src, &t)?;
-    let mut p = P { src, t, i: 0, params, next_param: 0 };
+    let mut p = P { src, t, i: 0, params, next_param: 0, depth: 0, copied: Copied::default() };
     if p.eat_kw("SHOW") {
         if p.eat_kw("TABLES") {
             let like = if p.eat_kw("LIKE") {
@@ -815,12 +837,14 @@ fn parse_with(src: &str, params: &[V]) -> EsResult<Stmt> {
             if let ExprKind::Col(c) = &g.kind
                 && let Some((a, e)) = items.iter().find(|(a, _)| a.as_deref() == Some(c.as_str()))
             {
+                p.copy(e.bytes, g.start)?;
                 by.push(Named { name: a.clone().unwrap_or_default(), expr: e.clone() });
                 continue;
             }
             // A group named by a select alias takes that name.
-            let alias = items.iter().find(|(_, e)| src[e.start..e.end] == src[g.start..g.end]).and_then(|(a, _)| a.clone());
-            by.push(Named { name: alias.unwrap_or_else(|| name_of(&None, g)), expr: g.clone() });
+            let alias = items.iter().find(|(_, e)| src[e.start..e.end] == src[g.start..g.end]).and_then(|(a, _)| a.as_ref());
+            p.copy(alias.map_or(0, String::len), g.start)?;
+            by.push(Named { name: alias.cloned().unwrap_or_else(|| name_of(&None, g)), expr: g.clone() });
         }
         for (a, e) in &items {
             let n = name_of(a, e);

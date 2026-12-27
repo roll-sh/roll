@@ -59,6 +59,13 @@ later. A log that some manifest names is part of that database.
 
 4. The next pass says whether all is well.
 
+## A single "is missing"
+
+If opening a database says once that an object `is missing`, and the collection of garbage has raised no alarm, **open it
+again first**. A node that stood still for more than a day while another one took the database over says that
+when it goes on; what it looked for was rightly gone, and the database has everything (`tenant-log/tests/between.rs`).
+Bring back, restore or purge only what the alarm names.
+
 ## Bringing an object back
 
 This needs a bucket that keeps old versions ([production-bucket.md](production-bucket.md)), and a key that may

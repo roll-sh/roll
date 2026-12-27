@@ -541,7 +541,13 @@ async fn put_id_config(ctx: &mut Ctx, bucket: &Bucket, spec: IdConfigSpec, body:
     }
     (spec.validate)(&n)?;
     let v = node_xml(&n);
-    ctx.store().set_bucket_config(&bucket.name, spec.kind, &id, Some(&v), Some(MAX_ID_CONFIGS)).await.map_err(|e| match e {
+    let saved = if spec.kind == kind::INVENTORY {
+        let r = crate::sends::put_inventory(ctx, bucket, &id, &n, &v)?;
+        ctx.store().set_inventory(&bucket.name, &id, &v, &r.to, MAX_ID_CONFIGS, &r.by, r.anew).await
+    } else {
+        ctx.store().set_bucket_config(&bucket.name, spec.kind, &id, Some(&v), Some(MAX_ID_CONFIGS)).await
+    };
+    saved.map_err(|e| match e {
         StoreError::InvalidArgument(_) => S3Error::new(Code::TooManyConfigurations),
         e => crate::error::store_error(e),
     })?;
@@ -621,6 +627,9 @@ fn validate_destination(d: &Node, formats: &[&str]) -> Result<(), S3Error> {
     let bucket = s3.text_of("Bucket").ok_or_else(malformed)?;
     if !bucket.starts_with("arn:") {
         return Err(S3Error::msg(Code::InvalidArgument, "The destination bucket must be an ARN (arn:aws:s3:::bucket)"));
+    }
+    if s3.text_of("Prefix").is_some_and(|p| p.len() > s3_store::validate::MAX_KEY_BYTES) {
+        return Err(S3Error::msg(Code::InvalidArgument, "The destination's prefix is at most 1024 bytes, as a key is"));
     }
     if !s3.text_of("Format").is_some_and(|f| formats.contains(&f.trim())) {
         return Err(malformed());

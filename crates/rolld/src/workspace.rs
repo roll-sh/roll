@@ -102,6 +102,11 @@ impl code_control::OrgReach for OrgReach {
         Ok(code_control::Orgs(Arc::new(map)))
     }
 
+    fn login_live(&self, user: &str, session: &str, admin: bool) -> Result<bool, String> {
+        let live = self.accounts.session_live(user, session).map_err(|e| e.to_string())?;
+        Ok(live && (!admin || self.accounts.user(user).map_err(|e| e.to_string())?.admin))
+    }
+
     /// The orgs of the person behind a roll code owner (a bot's asker or person, docs/code/bots.md
     /// §4.1): as [`Self::orgs`] for their account; nothing for an owner that's no one's.
     fn orgs_of_owner(&self, code_owner: &str) -> Result<code_control::Orgs, String> {

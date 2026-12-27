@@ -32,6 +32,9 @@ enum To<'a> {
     Places(&'a dyn Fn(usize) -> usize),
     /// The nearest row is one of just the values read: listed as they are met, each read by its place in the list.
     Listed(&'a std::cell::RefCell<Vec<(usize, DataType)>>),
+    /// The second nearest row goes: its values read are listed as they are met and the nearest row's from the place
+    /// given on; those further out are one row nearer.
+    Folded(&'a std::cell::RefCell<Vec<(usize, DataType)>>, usize),
 }
 
 /// `e`, a clause as its query level has it, read one row further in.
@@ -101,6 +104,14 @@ pub(crate) fn listed(p: &mut Plan) -> Vec<(usize, DataType)> {
     out.into_inner()
 }
 
+/// Plan `p`, which a join passes a row of `n` values, and the row outside that one, which is dissolved: what `p` reads of
+/// it, each value once, with its type. They are the values from `n` on of the row `p` is passed now.
+pub(super) fn folded(p: &mut Plan, n: usize) -> Vec<(usize, DataType)> {
+    let out = std::cell::RefCell::new(Vec::new());
+    walk(p, 1, To::Folded(&out, n));
+    out.into_inner()
+}
+
 /// `e`, written in an item passed `params`, read outside it, by the join that passes them (`without` for one expression).
 pub(crate) fn leaving(mut e: Expr, params: &[Expr]) -> Expr {
     shift(&mut e, 1, To::Without(params));
@@ -137,6 +148,15 @@ fn shift(e: &mut Expr, depth: usize, to: To) {
             }
             Expr::Outer(l, i, t)
         }
+        (Expr::Outer(l, k, t), To::Folded(out, n)) if l == depth + 1 => {
+            let mut out = out.borrow_mut();
+            let i = out.iter().position(|(x, _)| *x == k).unwrap_or(out.len());
+            if i == out.len() {
+                out.push((k, t.clone()));
+            }
+            Expr::Outer(depth, n + i, t)
+        }
+        (Expr::Outer(l, k, t), To::Folded(..)) if l > depth + 1 => Expr::Outer(l - 1, k, t),
         (Expr::Subquery(mut s), _) => {
             let below = depth + usize::from(!s.params.is_empty());
             if crate::exec::reads_enclosing(&s.plan, below - 1) {
@@ -151,7 +171,7 @@ fn shift(e: &mut Expr, depth: usize, to: To) {
 fn walk(p: &mut Plan, depth: usize, to: To) {
     // (The order a scan's clauses were written in may have ones that are its no more, an EXISTS's made a semi join's: of rows that
     // are gone, their numbers and types those of other values here.)
-    if let (Plan::Scan(s), To::Listed(_)) = (&mut *p, to)
+    if let (Plan::Scan(s), To::Listed(_) | To::Folded(..)) = (&mut *p, to)
         && s.written.iter().any(Expr::has_outer_refs)
     {
         let mut own = Vec::new();

@@ -802,6 +802,15 @@ async fn access_logs_are_delivered() {
     let listed = t.client.list_objects_v2().bucket("logs").prefix("p/").send().await.unwrap();
     let key = listed.contents()[0].key().unwrap();
     assert!(key.starts_with(&format!("p/{}/us-east-1/src/", t.store.account_id())), "{key}");
+    // Not to the next bucket of its name, until logging is set anew.
+    t.store.delete_bucket("logs", true).await.unwrap();
+    bucket(&t, "logs").await;
+    t.client.head_object().bucket("src").key("a.txt").send().await.unwrap();
+    assert_eq!(server.flush_access_logs().await, 0);
+    t.client.put_bucket_logging().bucket("src").bucket_logging_status(BucketLoggingStatus::builder().build()).send().await.unwrap();
+    t.client.put_bucket_logging().bucket("src").bucket_logging_status(enabled("again/", false)).send().await.unwrap();
+    t.client.head_object().bucket("src").key("a.txt").send().await.unwrap();
+    assert_eq!(server.flush_access_logs().await, 1);
     // Logging off.
     t.client.put_bucket_logging().bucket("src").bucket_logging_status(BucketLoggingStatus::builder().build()).send().await.unwrap();
     assert!(t.client.get_bucket_logging().bucket("src").send().await.unwrap().logging_enabled().is_none());

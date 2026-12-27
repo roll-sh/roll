@@ -886,6 +886,31 @@ async fn sasl_flows_and_tenant_isolation() {
     assert_eq!(r.error_code, code(ResponseError::SaslAuthenticationFailed));
 }
 
+/// With the catalog away, a good key isn't refused: a Kafka login's connection ends without an
+/// answer (a client gives up on a refusal), HTTP says to try again, and both work once it's back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_that_cant_be_looked_up_isnt_refused() {
+    let tb = TestBroker::start("proto-away").await;
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(tb.dir.join("streams/stream.db")), "streams").unwrap();
+    let login = async || {
+        let mut c = Conn::connect(&tb.addr).await;
+        c.call(1, &SaslHandshakeRequest::default().with_mechanism(s("PLAIN"))).await;
+        c.send(1, &SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from(format!("\0{}\0{}", tb.username, tb.secret)))).await;
+        c.recv_frame().await.is_some()
+    };
+    let http = async || {
+        let url = format!("{}/v1/streams/test/topics/none/records", tb.http);
+        reqwest::Client::new().get(url).basic_auth(&tb.username, Some(&tb.secret)).send().await.unwrap().status().as_u16()
+    };
+
+    db.execute("ALTER TABLE credentials RENAME TO credentials_away", ()).unwrap();
+    assert!(!login().await, "no answer, so the client connects again");
+    assert_eq!(http().await, 503);
+    db.execute("ALTER TABLE credentials_away RENAME TO credentials", ()).unwrap();
+    assert!(login().await);
+    assert_eq!(http().await, 404, "signed in: only the topic isn't there");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admin_apis_on_the_wire() {
     let tb = TestBroker::start("proto-admin").await;

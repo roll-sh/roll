@@ -846,6 +846,11 @@ async fn bad_tokens_are_401_on_every_route() {
         ("PUT", "/v1/code/work/wi_x/comments/cmt_x/reactions/heart".into()),
         ("DELETE", "/v1/code/work/wi_x/reactions/heart".into()),
         ("GET", "/v1/code/inbox/count".into()),
+        ("GET", "/v1/code/trending".into()),
+        ("GET", "/v1/code/trending/people".into()),
+        ("GET", "/v1/code/feed".into()),
+        ("GET", "/v1/code/feed/suggestions".into()),
+        ("POST", "/v1/code/feed/hide".into()),
         ("POST", "/v1/code/inbox/read".into()),
         ("POST", "/v1/code/inbox/done".into()),
         ("POST", "/v1/code/inbox/unread".into()),
@@ -920,6 +925,12 @@ async fn statuses_of_every_route() {
         ("DELETE", format!("{x}/star"), None, FORBIDDEN),
         ("GET", "/v1/code/owners/nobody/starred".into(), None, NOT_FOUND),
         ("GET", "/v1/code/repos/acme/nope/stargazers".into(), None, NOT_FOUND),
+        // Trending is anyone's, for the windows there are; the admin is nobody to have a feed.
+        ("GET", "/v1/code/trending?window=year".into(), None, StatusCode::BAD_REQUEST),
+        ("GET", "/v1/code/trending/people?window=year".into(), None, StatusCode::BAD_REQUEST),
+        ("GET", "/v1/code/feed".into(), None, FORBIDDEN),
+        ("GET", "/v1/code/feed/suggestions".into(), None, FORBIDDEN),
+        ("POST", "/v1/code/feed/hide".into(), Some(json!({ "owner": "acme" })), FORBIDDEN),
         // Topics that aren't topics, or too many of them.
         ("PATCH", x.into(), Some(json!({ "topics": "rust" })), StatusCode::BAD_REQUEST),
         ("PATCH", x.into(), Some(json!({ "topics": ["-rust"] })), StatusCode::BAD_REQUEST),
@@ -1343,9 +1354,10 @@ async fn sandbox_routes_follow_the_auth_matrix() {
         ("POST", format!("{base}/sbx_nope/stop"), NOT_FOUND),
         ("POST", format!("{base}/sbx_nope/update"), NOT_FOUND),
         ("POST", format!("{base}/sbx_nope/disk"), NOT_FOUND),
+        ("PUT", format!("{base}/sbx_nope/ports/3000"), NOT_FOUND),
         ("DELETE", format!("{base}/sbx_nope"), NOT_FOUND),
     ];
-    let body = json!({ "name": "s" });
+    let body = json!({ "name": "s", "public": false });
     for (who, token) in [("admin", Some(ADMIN)), ("owner", Some(w.acme.as_str()))] {
         for (m, p, want) in &routes {
             assert_eq!(call(a, m, p, Some(&body), token).await, *want, "{who}: {m} {p}");

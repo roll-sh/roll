@@ -472,7 +472,7 @@ pub fn splice_routes(cluster: &roll_cluster::Cluster, p: &Products<'_>) -> anyho
             Arc::new(move |io, hop| {
                 let pg = pg.clone();
                 Box::pin(async move {
-                    if let Err(e) = pg.serve_connection(io, Some(hop.tenant), Some(hop.client)).await {
+                    if let Err(e) = pg.serve_spliced(io, hop.tenant, hop.client).await {
                         tracing::debug!(error = %e, "edge: spliced postgres connection ended with an error");
                     }
                 })
@@ -518,7 +518,10 @@ pub async fn stopping(products: impl std::future::Future<Output = ()>, handover:
     };
     let delay = if handover { Duration::ZERO } else { *delay };
     match handover {
-        true => info!("edge: handing over; the next process accepts on these listeners"),
+        true => {
+            drain.set_relieved();
+            info!("edge: handing over; the next process accepts on these listeners")
+        }
         false => info!(delay_s = delay.as_secs(), "edge: draining; health checks fail, listeners keep accepting until the NLB lets go"),
     }
     drain

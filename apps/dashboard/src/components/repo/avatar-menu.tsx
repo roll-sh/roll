@@ -1,4 +1,4 @@
-import { Building2, LayoutGrid, LogOut, Plus, Rss, Settings, UserRound } from "lucide-react";
+import { Building2, Compass, LayoutGrid, LogOut, Plus, Settings, UserRound } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { appHref } from "@/lib/app-path";
@@ -58,8 +58,8 @@ export function AvatarMenu({ viewer }: { viewer: Extract<Viewer, { status: "sign
             <UserRound className="size-3.5" /> Your profile
           </Link>
         )}
-        <Link href="/feed" onClick={close} className={item}>
-          <Rss className="size-3.5" /> Feed
+        <Link href={appHref("/explore")} onClick={close} className={item}>
+          <Compass className="size-3.5" /> Explore
         </Link>
         <p className="flex items-center gap-2 px-2.5 pt-2 pb-1 text-[11.5px] text-subtle">
           <Building2 className="size-3.5" /> Your organisations

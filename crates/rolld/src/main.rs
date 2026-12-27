@@ -34,6 +34,7 @@ mod nosql;
 mod intercept;
 mod previews;
 mod packages;
+mod pg_engine;
 mod platform;
 mod products;
 mod queues;
@@ -102,6 +103,15 @@ struct Args {
     /// branch's own role and the proxy refuses the superuser's logins.
     #[arg(long, env = "ROLL_POSTGRES_TENANT_SUPERUSER", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
     postgres_tenant_superuser: Option<bool>,
+    /// Run Postgres on roll's own engine (`crates/pg-engine`): a built `roll-engine`'s path, or
+    /// `s3://<bucket>` to fetch the build this rolld names (`pg_engine.rs`). Each compute is a
+    /// process of this node, with its data in object storage; without it, computes are PostgreSQL
+    /// in Docker. A cluster needs it.
+    #[arg(long, env = "ROLL_PG_ENGINE")]
+    pg_engine: Option<String>,
+    /// Postgres is being tried out: to anyone but roll's admins it's a product that's off.
+    #[arg(long, env = "ROLL_PG_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
+    pg_trial: bool,
     /// The IPv4 range Postgres projects' networks take a /26 each from (1,024 projects in a /16).
     /// It must be one the host doesn't route (docs/cloud/README.md, "Postgres computes' networks").
     #[arg(long, env = "ROLL_PG_COMPUTE_NETWORKS", default_value = "10.251.0.0/16")]
@@ -663,6 +673,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     };
     if let Some(r) = &redis {
         r.join(&cluster);
+    }
+    if let Some(p) = &postgres {
+        p.join(&cluster)?;
     }
     // roll sqlite and roll mysql: one log between them, on the node's cluster.
     let mut databases = databases::Databases::start(&args, &home, &storage, &cluster, on).await?;
@@ -1461,6 +1474,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         a.apps.set_gated(gated.clone());
         // A rollback with its data asks roll-access whether its caller may rewind each database.
         let _ = a.access.set(access.clone());
+        // What it loaded before it had roll-access and roll previews is read again now.
+        a.apps.read_unread_now();
     }
     // MCP Events' webhooks: each due subscription's feed read through the gate as its grant.
     roll_mcp::events::spawn_deliveries(gated.clone(), access.clone(), mcp_config.products.clone());
@@ -1558,6 +1573,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(s) = splice {
         router = router.merge(s);
     }
+    if let Some(p) = &postgres {
+        router = router.merge(pg_control::cluster::internal_router(p.control.clone()));
+    }
     if let Some(r) = &redis {
         router = r.internal(router);
     }
@@ -1634,9 +1652,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Under the supervisor the API's socket is shared with the process this one takes over from,
     // which keeps answering on it until this one is ready (`ready`, below).
     let (ready_tx, ready) = tokio::sync::watch::channel(!listen::supervised());
-    let make = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let shared = {
-        let (make, mut ready, mut closing, mut handing) = (make.clone(), ready.clone(), closing.clone(), handing);
+        let (router, mut ready, mut closing, mut handing) = (router.clone(), ready.clone(), closing.clone(), handing);
         async move {
             tokio::select! {
                 _ = ready.wait_for(|r| *r) => {}
@@ -1645,11 +1662,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             }
             let stop = async move {
                 tokio::select! {
-                    _ = closing.wait_for(|c| *c) => {}
-                    _ = handing.wait_for(|h| *h) => {}
+                    _ = closing.wait_for(|c| *c) => false,
+                    _ = handing.wait_for(|h| *h) => true,
                 }
             };
-            serve_api(bound, make, stop).await
+            serve_api(bound, router, stop).await
         }
     };
     let own = {
@@ -1657,8 +1674,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         async move {
             match private {
                 Some(l) => {
-                    serve_api(l, make, async move {
+                    serve_api(l, router, async move {
                         let _ = closing.wait_for(|c| *c).await;
+                        false
                     })
                     .await
                 }
@@ -1743,7 +1761,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                     }
                 };
                 let (finished, (), (), ()) = tokio::join!(finish_requests(api, &close, grace), close_clients, finish_storage, close_sockets);
-                if postgres.is_some() {
+                if postgres.as_ref().is_some_and(|p| p.control.driver.engine().is_none()) {
                     info!("computes keep running and are adopted on next start");
                 }
                 (Some(asked), finished.map_err(anyhow::Error::from))
@@ -1772,6 +1790,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let control = n.control.clone();
         again.push(("nosql", async move { control.storage.shipper.flush().await }.boxed()));
         flushes.push(("nosql", async move { n.shutdown().await }.boxed()));
+    }
+    if let Some(p) = postgres {
+        // (Computes in Docker outlive this process; an engine's don't.)
+        flushes.push(("postgres", async move { p.control.stop_engines().await }.map(Ok).boxed()));
     }
     if let Some(d) = databases {
         flushes.push(("databases", async move { d.shutdown(limit).await }.boxed()));
@@ -1824,6 +1846,28 @@ struct Postgres {
     proxy: std::sync::Arc<Proxy<pg_control::control::ProxyRouter>>,
 }
 
+impl Postgres {
+    /// Run projects while this node holds their leases (a cluster node; nothing on the memory
+    /// backend, which owns everything).
+    fn join(&self, cluster: &std::sync::Arc<roll_cluster::Cluster>) -> anyhow::Result<()> {
+        if cluster.backend_name() == "memory" {
+            return Ok(());
+        }
+        let signer = roll_edge::splice::Signer::new(&String::from_utf8_lossy(&cluster.config().secret))?;
+        self.control.join(
+            cluster.clone(),
+            std::sync::Arc::new(move |to: pg_control::cluster::HopTo| {
+                let signer = signer.clone();
+                Box::pin(async move {
+                    let hop = roll_edge::splice::Hop { product: pg_control::cluster::PRODUCT.into(), tenant: to.host, client: to.client, sni: None, login: None, hops: 0 };
+                    let io = roll_edge::splice::connect(&to.node, &signer, &hop).await?;
+                    Ok(Box::new(io) as Box<dyn pg_proxy::Io>)
+                })
+            }),
+        )
+    }
+}
+
 async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageConfig) -> anyhow::Result<Postgres> {
     let mut config = Config::local(home.to_path_buf());
     config.public_host = args.public_host.clone();
@@ -1836,6 +1880,20 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
         false => String::new(),
     });
     config.storage = storage.clone();
+    config.engine = match args.pg_engine.as_deref().filter(|p| !p.is_empty()) {
+        Some(spec) => Some(pg_engine::locate(spec, home).await?),
+        None => None,
+    };
+    config.trial = args.pg_trial;
+    let clustered = redis::Redis::clustered(args);
+    if clustered {
+        anyhow::ensure!(config.engine.is_some(), "Postgres in a cluster needs roll's engine (ROLL_PG_ENGINE): Docker's PostgreSQL keeps its data on one node");
+        anyhow::ensure!(matches!(storage, StorageConfig::S3 { .. }), "Postgres in a cluster needs S3 (--s3-bucket): the other nodes can't read a local directory");
+        let url = args.code.cluster.system_database.clone().or_else(|| args.code.code_database.clone()).filter(|u| !u.is_empty());
+        let url = url.ok_or_else(|| anyhow::anyhow!("Postgres in a cluster needs the system database (ROLL_SYSTEM_DATABASE): every node must see the same catalog"))?;
+        let options = code_sql::PgOptions { max_connections: args.db_budget()?.postgres, ca: args.code.code_db_ca.clone(), ..Default::default() };
+        config.database = Some((code_sql::Target::Postgres { url, schema: pg_control::store::PG_SCHEMA.into() }, options));
+    }
     config.tenant_superuser = args.postgres_tenant_superuser.unwrap_or_else(|| !auth::edge());
     config.compute_networks = args.pg_compute_networks;
     config.learn_answers_at_start = args.pg_learn_at_start;
@@ -1852,7 +1910,9 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     }
     let control = Control::new(config).await?;
     info!(storage = %control.objects.description, "durable storage");
-    reconciler::recover(&control).await?;
+    if !clustered {
+        reconciler::recover(&control).await?;
+    }
     let proxy = std::sync::Arc::new(Proxy::new(api::proxy_router(control.clone()), ProxyConfig { listen: args.proxy, default_endpoint: args.default_endpoint.clone() }));
     Ok(Postgres { control, proxy })
 }
@@ -1867,11 +1927,13 @@ struct CodeNode {
 
 impl CodeNode {
     /// Requests for preview hosts go to the preview's container, the rest to `router`.
-    /// Requests for an owner's model gateway's public address go to its machine.
+    /// Requests for an owner's model gateway's public address go to its machine, and those for a
+    /// sandbox's preview to the sandbox.
     fn router(&self, router: axum::Router) -> axum::Router {
         router
             .layer(axum::middleware::from_fn_with_state(self.previews.clone(), code_preview::route))
             .layer(axum::middleware::from_fn_with_state(self.code.clone(), code_control::agents::public::route))
+            .layer(axum::middleware::from_fn_with_state(self.code.clone(), code_control::agents::sandbox::ports::route))
     }
 }
 
@@ -2009,6 +2071,11 @@ async fn start_code(
             Some(u) => Some(u.trim().trim_end_matches('/').to_string()),
             // Behind the edge `edge::configure` set it; anywhere else it's off until it's set.
             None => None,
+        },
+        // Sandboxes' previews, beside roll code's own (`code_preview`): https behind the edge.
+        sandbox_preview_url: {
+            let domain = args.code_preview_domain.trim_matches('.').to_ascii_lowercase();
+            Some(domain).filter(|d| !d.is_empty()).map(|d| if args.edge.enabled { format!("https://{d}") } else { format!("http://{d}:{}", args.api.port()) })
         },
         ..code_control::Config::local(home.to_path_buf())
     };
@@ -2166,14 +2233,25 @@ impl StopSignals {
     }
 }
 
-/// The control API on `listener` until `stop` resolves, then its requests in flight.
-async fn serve_api(
-    listener: tokio::net::TcpListener,
-    make: axum::extract::connect_info::IntoMakeServiceWithConnectInfo<axum::Router, std::net::SocketAddr>,
-    stop: impl std::future::Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    let listener = axum::serve::ListenerExt::tap_io(listen::Api(listener), |_| {});
+/// The control API on `listener` until `stop` resolves, then its requests in flight. `stop` says
+/// whether another process takes over: a connection taken by then may have its request on the way,
+/// so it's served first, for a few seconds at most (`roll_edge::drain::HANDOVER_LINGER`).
+async fn serve_api(listener: tokio::net::TcpListener, router: axum::Router, stop: impl std::future::Future<Output = bool> + Send + 'static) -> std::io::Result<()> {
+    let drain = roll_edge::Drain::new();
+    let listener = axum::serve::ListenerExt::tap_io(listen::Api::new(listener, drain.clone()), |_| {});
+    let stopping = drain.clone();
+    let router = router.layer(axum::middleware::map_response(move |mut resp: axum::response::Response| {
+        roll_edge::http::close_with_answer(&stopping, &mut resp);
+        std::future::ready(resp)
+    }));
     // Client addresses reach handlers (roll code counts anonymous event streams per address).
+    let make = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let stop = async move {
+        if stop.await {
+            drain.set_relieved();
+            drain.stop(std::time::Duration::ZERO, async {}).await;
+        }
+    };
     axum::serve(listener, make).with_graceful_shutdown(stop).await
 }
 

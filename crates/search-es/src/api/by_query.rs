@@ -206,6 +206,7 @@ pub fn scan(
     // The scan is the slice's search: the node's cap on one request bounds it, from here, and
     // never the slice's writes.
     let _bound = crate::search::bound_request(cluster);
+    let _patterns = search_index::query::patterns::Scope::enter();
     let mut shards = Vec::new();
     let mut matched = 0u64;
     let mut failures: Vec<(usize, EsError)> = Vec::new();

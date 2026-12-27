@@ -5782,7 +5782,7 @@ pub fn gin_ssi_pages(
     vals: &[Value],
     insert: bool,
     ctx: &ExecCtx,
-) -> Result<Option<Vec<u32>>> {
+) -> Result<Option<(Vec<u32>, u64)>> {
     let opclass = bix.index.columns.first().map_or(0, |c| c.opclass);
     // (jsonb_path_ops' keys have PostgreSQL's count and sizes, so its pages, but not its
     // order among themselves, which SSI's page locks would show.)
@@ -5793,7 +5793,7 @@ pub fn gin_ssi_pages(
     let Some(ty) = ty else { return Ok(None) };
     // (The metapage alone: no need of the model but that there is one.)
     if insert && amkeep::fastupdate(bix) {
-        return Ok(gin_sizes(t, bix, indexes, ctx)?.map(|_| vec![0]));
+        return Ok(gin_sizes(t, bix, indexes, ctx)?.map(|_| (vec![0], 0)));
     }
     let Some(g) = gin_model(t, bix, indexes, ctx)? else {
         return Ok(None);
@@ -5815,7 +5815,8 @@ pub fn gin_ssi_pages(
     }
     out.sort_unstable();
     out.dedup();
-    Ok(Some(out))
+    // (With a pending list every scan and every insertion meet at the metapage.)
+    Ok(Some((out, if amkeep::fastupdate(bix) { 0 } else { g.nblocks() })))
 }
 
 /// gin_clean_pending_list: the pending list pages of GIN index `index` on `t` the cleanup
@@ -5846,7 +5847,7 @@ fn gist_index_pages(
 /// A GiST index's model and its entries' rows' data keys (`gist_model`; empty for an
 /// entry of a dead tuple).
 pub type GistModel = Arc<Option<(crate::catalog::gistsim::Gist, amkeep::EntryRows)>>;
-pub use amkeep::GistView;
+pub use amkeep::{GIST_KEYS, GistView};
 
 /// `gist_model`, kept for every session (`amkeep`); for this transaction alone when it can't be
 /// shared, or when the table is big enough for the model to hold more memory than rebuilding it
@@ -5944,15 +5945,15 @@ pub fn gist_model_of(t: &Arc<Table>, index: u32, ctx: &ExecCtx) -> Result<Option
     Ok(view.model.is_some().then_some(view))
 }
 
-/// The leaf page of GiST index `bix` a row with these index values goes to (None: not
-/// modelled).
-pub fn gist_insert_page(
+/// The pages of GiST index `bix` a row with these index values changes as it goes in
+/// (`Gist::pages_for`), and how many the index has (None: not modelled).
+pub fn gist_insert_pages(
     t: &Arc<Table>,
     bix: &BoundIndex,
     indexes: &[BoundIndex],
     vals: &[Value],
     ctx: &ExecCtx,
-) -> Result<Option<u32>> {
+) -> Result<Option<(Vec<u32>, u64)>> {
     let Some(key) = gist_entry_key(bix, vals.first())? else {
         return Ok(None);
     };
@@ -5960,7 +5961,7 @@ pub fn gist_insert_page(
     let Some((g, _)) = model.as_ref() else {
         return Ok(None);
     };
-    Ok(Some(g.leaf_for(key)))
+    Ok(Some((g.pages_for(key), g.nblocks())))
 }
 
 /// A GiST point_ops / range_ops entry's key for an indexed value (outer None: an index the
@@ -6038,6 +6039,8 @@ struct Follows {
     history: u64,
     ops: usize,
     tids: Vec<Tid>,
+    /// Each entry's key's `amkeep::sum`.
+    sums: Vec<u64>,
     /// The heap has every row's version still: the tuples named are theirs.
     exact: bool,
 }
@@ -6153,7 +6156,7 @@ fn gist_model_from(
         && let Some(log) = log
         && let Some(m) = log.replay(&roots)
     {
-        return Ok((Some(m), Follows { history: log.number(), ops: log.since(0).len(), tids: log.entries().collect(), exact }));
+        return Ok((Some(m), Follows { history: log.number(), ops: log.since(0).len(), tids: log.entries(), sums: log.keys().map(|k| amkeep::sum(&k)).collect(), exact }));
     }
     // The rows the build read (all of them when it wasn't seen), then the rest.
     let built = ctx.sess.db.relfiles.of(t.oid).read().gin_built.get(&bix.index.oid).and_then(|h| h.first().cloned());
@@ -6162,7 +6165,7 @@ fn gist_model_from(
     // (Its history starts again from here: with the entries, of the one there was, that name a
     // version of a row newer than these, a transaction's still open or committed since. Forgotten,
     // each would have the model made and the history started again at its commit, while others open.)
-    let mut follows = Follows { history: 0, ops: 0, tids: first.iter().chain(&later).map(|r| r.3).collect(), exact };
+    let mut follows = Follows { history: 0, ops: 0, tids: first.iter().chain(&later).map(|r| r.3).collect(), sums: first.iter().chain(&later).map(|r| amkeep::sum(&r.2)).collect(), exact };
     let mut open = Vec::new();
     if exact && roots.len() <= gistlog::MAX_ENTRIES {
         let v = Vis::new(ctx.sess.db.xids()).with_multis(&ctx.sess.db.multis);
@@ -6174,6 +6177,7 @@ fn gist_model_from(
             open = old.last_entries(|tid| !known.contains(&tid) && newest(tid));
         }
         follows.tids.extend(open.iter().map(|o| o.0));
+        follows.sums.extend(open.iter().map(|o| amkeep::sum(&o.1)));
         let build: Vec<(Tid, Option<Key>)> = first.iter().map(|r| (r.3, r.2)).collect();
         let log = gistlog::GistLog::new(build, later.iter().map(|r| (r.3, r.2)).chain(open.iter().copied()).collect());
         (follows.history, follows.ops) = (log.number(), later.len() + open.len());
@@ -7717,14 +7721,15 @@ pub fn with_btree<R>(table: u32, index: u32, db: &Database, f: impl FnOnce(&crat
 }
 
 /// The index pages a row's new entries go to: (index, leaf page; None when the index
-/// isn't modelled as pages, a non-btree one).
+/// isn't modelled as pages, a non-btree one; and how many pages a GiST or GIN index has, which
+/// is known by its pages alone: `Ssi::write`).
 pub fn entry_pages(
     t: &Table,
     indexes: &[BoundIndex],
     row: &[Value],
     ctx: &ExecCtx,
-) -> Result<Vec<(u32, Option<u32>)>> {
-    let mut out: Vec<(u32, Option<u32>)> = Vec::new();
+) -> Result<Vec<crate::txn::ssi::IndexPage>> {
+    let mut out: Vec<crate::txn::ssi::IndexPage> = Vec::new();
     let modelled = ensure(t, indexes, ctx)?;
     let es = entries(t, indexes, row, ctx)?;
     let table = Arc::new(t.clone());
@@ -7740,15 +7745,21 @@ pub fn entry_pages(
                     None => None,
                 };
                 match pages {
-                    Some(ps) if !ps.is_empty() => {
-                        out.extend(ps.into_iter().map(|p| (bix.index.oid, Some(p))));
+                    Some((ps, size)) if !ps.is_empty() => {
+                        out.extend(ps.into_iter().map(|p| (bix.index.oid, Some(p), size)));
                         continue;
                     }
                     _ => None,
                 }
             }
             "gist" if modelled => match index_values(bix, row, ctx)? {
-                Some(v) => gist_insert_page(&table, bix, indexes, &v, ctx)?,
+                Some(v) => {
+                    if let Some((ps, size)) = gist_insert_pages(&table, bix, indexes, &v, ctx)? {
+                        out.extend(ps.into_iter().map(|p| (bix.index.oid, Some(p), size)));
+                        continue;
+                    }
+                    None
+                }
                 None => None,
             },
             "hash" if modelled => match index_values(bix, row, ctx)? {
@@ -7765,7 +7776,7 @@ pub fn entry_pages(
                     .and_then(|(ix, k)| rf.btrees.get(ix).and_then(|bt| bt.leaf_for(k).or(Some(0))))
             }
         };
-        out.push((bix.index.oid, page));
+        out.push((bix.index.oid, page, 0));
     }
     Ok(out)
 }

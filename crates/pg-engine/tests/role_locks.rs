@@ -184,7 +184,7 @@ fn role_locks_of_prepared_transactions_and_savepoints() {
     b.q("BEGIN; SAVEPOINT s; DROP ROLE free; ROLLBACK TO s; DROP ROLE dropped; PREPARE TRANSACTION 'drops'");
     // (They are no session's any more.)
     let (waits, sees) = (Client::new(&e, 5, "two"), Client::new(&e, 6, "two"));
-    waits.send("SET lock_timeout = '500ms'; CREATE SCHEMA its AUTHORIZATION dropped");
+    waits.send("SET lock_timeout = '3s'; CREATE SCHEMA its AUTHORIZATION dropped");
     waits.waits("a schema for a role being dropped");
     assert_eq!(sees.q("SELECT pg_blocking_pids(5)::text"), "{0}");
     assert_eq!(sees.q("SELECT count(*) || ' ' || bool_and(granted) FROM pg_locks WHERE classid = 1260 AND mode = 'AccessExclusiveLock'"), "1 true");
@@ -433,5 +433,49 @@ fn a_role_is_dropped_beside_databases_that_come_and_go() {
     }
     others.iter().for_each(|b| assert_eq!(b.get(), ""));
     drop((a, others));
+    e.shutdown();
+}
+
+/// A lock on a role goes to every open database's manager, and one of those may be closing for want of sessions when another
+/// session comes to wait for it there: pg_locks and pg_blocking_pids show it. (They read the open ones only: a session slept and
+/// nothing said on what.)
+#[test]
+fn a_wait_in_a_closing_database_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let (a, b, sees) = (Client::new(&e, 1, "postgres"), Client::new(&e, 2, "postgres"), Client::new(&e, 3, "postgres"));
+    a.q("CREATE ROLE gone");
+    sees.q("SELECT 1");
+    // (Before `postgres` in the order the lock is taken in.)
+    let other = Client::new(&e, 4, "template1");
+    other.q("SELECT 1");
+    drop(other);
+    a.q("BEGIN; DROP ROLE gone");
+    pg_engine::engine::hold_for_test(Some("closing template1"));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while pg_engine::engine::held_for_test() == 0 && e.open_databases() > 1 {
+                e.close_idle(Duration::ZERO);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while pg_engine::engine::held_for_test() == 0 && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(e.open_databases(), 1, "template1 is closing");
+        assert_eq!(b.q("SET lock_timeout = '200ms'; DROP ROLE gone"), "55P03");
+        b.q("RESET lock_timeout");
+        b.send("DROP ROLE gone");
+        b.waits("a role being dropped");
+        for at in ["while it closes", "closed"] {
+            assert_eq!(sees.q("SELECT count(*) || ' ' || bool_or(granted) || pg_blocking_pids(2)::text FROM pg_locks WHERE pid = 2 AND locktype = 'object'"), "1 false{1}", "{at}");
+            pg_engine::engine::hold_for_test(None);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        a.q("COMMIT");
+        assert_eq!(b.get(), "42704");
+    });
+    drop((a, b, sees));
     e.shutdown();
 }

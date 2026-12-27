@@ -90,7 +90,7 @@ struct EdgeSplicer {
 impl Splicer for EdgeSplicer {
     fn splice(&self, to: &Node, io: Box<dyn Io>, hop: Hop) -> BoxFuture<'static, std::io::Result<()>> {
         let (signer, url) = (self.signer.clone(), to.url.clone());
-        let edge_hop = roll_edge::splice::Hop { product: "kafka".into(), tenant: hop.stream, client: hop.peer, sni: hop.advertised.map(|(h, p)| format!("{h}:{p}")), hops: 0 };
+        let edge_hop = roll_edge::splice::Hop { product: "kafka".into(), tenant: hop.stream, client: hop.peer, sni: hop.advertised.map(|(h, p)| format!("{h}:{p}")), login: hop.key, hops: 0 };
         Box::pin(async move { roll_edge::splice::splice(io, &url, &signer, &edge_hop, &hop.first).await.map(drop) })
     }
 }
@@ -100,6 +100,6 @@ pub fn splice_handler(broker: Arc<stream_broker::Broker>) -> roll_edge::splice::
     Arc::new(move |io, hop| {
         let b = broker.clone();
         let advertised = hop.sni.as_deref().and_then(|s| s.rsplit_once(':')).and_then(|(h, p)| Some((h.to_string(), p.parse().ok()?)));
-        Box::pin(async move { stream_broker::server::serve_spliced(b, io, Bytes::new(), hop.client, &hop.tenant, advertised).await })
+        Box::pin(async move { stream_broker::server::serve_spliced(b, io, Hop { stream: hop.tenant, key: hop.login, peer: hop.client, advertised, first: Bytes::new() }).await })
     })
 }

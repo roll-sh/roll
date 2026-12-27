@@ -15,6 +15,7 @@ use crate::auth;
 use crate::broker::{Broker, Stream};
 use crate::fleet::{Hop, Io, Lease, Routed};
 use crate::handlers::{self, Handled, Reply};
+use crate::open::{Cut, Opened};
 use crate::sign_in::{self, SigningIn};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
@@ -49,6 +50,8 @@ pub struct Session {
     /// The stream can't change any more (the connection was routed or spliced for it): a SASL
     /// re-authentication as another stream's key fails.
     pub pinned: bool,
+    /// The key it's recorded under in [`Broker::open`], so deleting that key ends it.
+    pub opened: Option<(Option<String>, Opened)>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -70,8 +73,8 @@ enum Body {
 enum Entry {
     /// Nobody signs in on this listener: its default stream.
     Open(Arc<Stream>),
-    /// Signed in on the node that spliced it here.
-    Spliced(Arc<Stream>),
+    /// Signed in on the node that spliced it here, with this key (an older node doesn't say which).
+    Spliced(Arc<Stream>, Option<String>),
     /// Has to sign in.
     New(SigningIn),
 }
@@ -139,13 +142,14 @@ fn default_stream(b: &Broker) -> Option<Arc<Stream>> {
 }
 
 /// Serve a connection another node accepted and spliced here (the fleet): it authenticated as
-/// `stream` there, `first` is what that node read of it, and the client was told `advertised`.
-pub async fn serve_spliced<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, stream: &str, advertised: Option<(String, u16)>) {
-    let Some(stream) = b.stream(stream) else {
-        debug!(%peer, stream, "a spliced connection for a stream that doesn't exist");
+/// `hop.stream` with `hop.key` there, `hop.first` is what that node read of it, and the client
+/// was told `hop.advertised`.
+pub async fn serve_spliced<S: Io>(b: Arc<Broker>, io: S, hop: Hop) {
+    let Some(stream) = b.stream(&hop.stream) else {
+        debug!(peer = %hop.peer, stream = hop.stream, "a spliced connection for a stream that doesn't exist");
         return;
     };
-    run(b, io, first, peer, true, advertised, Entry::Spliced(stream)).await
+    run(b, io, hop.first, hop.peer, true, hop.advertised, Entry::Spliced(stream, hop.key)).await
 }
 
 /// `f`'s answer, or `None` once a connection that's signing in is out of time or lost its place.
@@ -180,16 +184,17 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
     let mut reader = BufReader::with_capacity(64 * 1024, std::io::Cursor::new(first).chain(r));
     let (tx, rx) = mpsc::channel::<Out>(b.config.max_in_flight.max(1));
     let mut writer = tokio::spawn(write_loop(BufWriter::with_capacity(64 * 1024, w), rx));
-    let was_spliced = matches!(entry, Entry::Spliced(_));
-    let (stream, mut signing_in) = match entry {
-        Entry::Open(s) | Entry::Spliced(s) => (Some(s), None),
-        Entry::New(s) => (None, Some(s)),
+    let was_spliced = matches!(entry, Entry::Spliced(..));
+    let (stream, principal, mut signing_in) = match entry {
+        Entry::Open(s) => (Some(s), None, None),
+        Entry::Spliced(s, key) => (Some(s), key, None),
+        Entry::New(s) => (None, None, Some(s)),
     };
     let mut session = Session {
         peer,
         client_id: String::new(),
         stream,
-        principal: None,
+        principal,
         mechanism: None,
         sasl: None,
         raw_sasl: false,
@@ -197,7 +202,10 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
         advertised,
         lease: None,
         pinned: was_spliced,
+        opened: None,
     };
+    // Its key was deleted: nothing more is read or written, whatever is on its way.
+    let cut = Cut::default();
     // Resolves when the stream moves off this node: the connection then closes.
     let mut leaving: BoxFuture<'static, ()> = Box::pin(std::future::pending());
     loop {
@@ -211,9 +219,10 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
         let len = tokio::select! {
             biased;
             _ = &mut leaving => break,
-            r = in_time(&signing_in, reader.read_u32()) => match r {
-                Some(Ok(len)) => len as usize,
-                _ => break,
+            r = cut.or(in_time(&signing_in, reader.read_u32())) => match r {
+                Some(Some(Ok(len))) => len as usize,
+                Some(_) => break,
+                None => return writer.abort(),
             },
         };
         // Raw SASL tokens can be short; Kafka request headers are at least 8 bytes.
@@ -221,17 +230,20 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
             debug!(%peer, len, "rejecting frame size");
             break;
         }
-        let Some(Ok(raw)) = in_time(&signing_in, read_frame(&mut reader, len)).await else { break };
+        let raw = match cut.or(in_time(&signing_in, read_frame(&mut reader, len))).await {
+            Some(Some(Ok(raw))) => raw,
+            Some(_) => break,
+            None => return writer.abort(),
+        };
         let mut frame = raw.clone();
 
         if session.raw_sasl {
             match handlers::sasl::raw_token(&b, &mut session, &frame) {
-                Some(resp) => {
-                    if !matches!(in_time(&signing_in, tx.send(Out::Raw(resp))).await, Some(Ok(()))) {
-                        break;
-                    }
-                    continue;
-                }
+                Some(resp) => match cut.or(in_time(&signing_in, tx.send(Out::Raw(resp)))).await {
+                    Some(Some(Ok(()))) => continue,
+                    Some(_) => break,
+                    None => return writer.abort(),
+                },
                 None => break,
             }
         }
@@ -260,10 +272,11 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
                 // Answer at v0 with what we support so the client can pick a version.
                 let resp = handlers::api_versions_unsupported();
                 let out = Out::Response { correlation_id, api, version: 0, body: Body::Now(resp) };
-                if !matches!(in_time(&signing_in, tx.send(out)).await, Some(Ok(()))) {
-                    break;
+                match cut.or(in_time(&signing_in, tx.send(out))).await {
+                    Some(Some(Ok(()))) => continue,
+                    Some(_) => break,
+                    None => return writer.abort(),
                 }
-                continue;
             }
             debug!(%peer, ?api, version, "unsupported version; closing");
             break;
@@ -293,7 +306,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
                     first.put_slice(reader.buffer());
                     let (_, r) = reader.into_inner().into_inner();
                     let io = r.unsplit(w.into_inner());
-                    let hop = Hop { stream: stream.id.clone(), peer, advertised: Some((*session.advertised).clone()), first: first.freeze() };
+                    let hop = Hop { stream: stream.id.clone(), key: session.principal.clone(), peer, advertised: Some((*session.advertised).clone()), first: first.freeze() };
                     debug!(%peer, stream = %stream.id, to = %node.id, "splicing the connection to the stream's owner");
                     if let Err(e) = b.fleet().splicer.splice(&node, Box::new(io), hop).await {
                         debug!(%peer, stream = %stream.id, to = %node.id, error = %e, "a spliced connection ended with an error");
@@ -307,6 +320,21 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
             }
         }
 
+        if let Some(stream) = &session.stream
+            && needs_stream
+            && (session.principal.is_some() || was_spliced)
+            && session.opened.as_ref().is_none_or(|(key, _)| *key != session.principal)
+        {
+            let key = session.principal.clone();
+            let opened = b.open.add(&stream.id, key.as_deref(), &cut);
+            // Deleted since it signed in, before it was recorded. Who can't be looked up is cut too, and
+            // reconnects.
+            if key.as_deref().is_some_and(|k| !matches!(b.credential(k), Ok(Some(_)))) {
+                return writer.abort();
+            }
+            session.opened = Some((key, opened));
+        }
+
         let Handled { reply, throttle_ms } = handlers::handle(&b, &mut session, &header, api, version, frame).await;
         if let Some(s) = &session.stream {
             s.usage.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -318,18 +346,20 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
             Reply::Close => Out::Close,
         };
         let close = matches!(out, Out::Close);
-        if !matches!(in_time(&signing_in, tx.send(out)).await, Some(Ok(()))) || close {
-            break;
+        match cut.or(in_time(&signing_in, tx.send(out))).await {
+            Some(Some(Ok(()))) if !close => {}
+            Some(_) => break,
+            None => return writer.abort(),
         }
         if throttle_ms > 0 {
             // KIP-219: the response carries the throttle time; stop reading for that long.
-            tokio::time::sleep(Duration::from_millis(throttle_ms as u64)).await;
+            let _ = cut.or(tokio::time::sleep(Duration::from_millis(throttle_ms as u64))).await;
         }
     }
     drop(tx);
     // What was answered still goes out, but nobody who never signed in is waited for past their
-    // time.
-    if in_time(&signing_in, &mut writer).await.is_none() {
+    // time, and nobody whose key was deleted at all.
+    if !matches!(cut.or(in_time(&signing_in, &mut writer)).await, Some(Some(_))) {
         writer.abort();
     }
     // Requests in flight are answered before the lease's guard goes (a handoff waits for it).

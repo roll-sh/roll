@@ -166,6 +166,8 @@ pub(crate) struct Located<'a> {
     pub method: String,
     pub params: Vec<(String, String)>,
     pub query: Option<String>,
+    /// The storage account it names ([`crate::evaluate::storage_account`]).
+    pub account: Option<String>,
     pub body: Option<&'a Value>,
     pub target: Target,
     pub action: Action,
@@ -378,9 +380,13 @@ impl Access {
             return Ok(Err(Decision::deny(why)));
         }
         // A folder or a storage account the gate refuses before deciding is refused here too.
-        if let Some(why) = crate::evaluate::bad_folder(row, uri.query()).or_else(|| crate::evaluate::storage_account(self, row, uri.query(), req.headers).err()) {
+        if let Some(why) = crate::evaluate::bad_folder(row, uri.query()) {
             return Ok(Err(Decision::deny(why)));
         }
+        let account = match crate::evaluate::storage_account(self, row, uri.query(), req.headers) {
+            Ok(account) => account,
+            Err(why) => return Ok(Err(Decision::deny(why))),
+        };
         // Decided as the gate decides: the request's headers (a create's `X-Roll-Project`), the
         // project a create's body names, the copy a body asks for.
         let (q, h, path) = (uri.query().map(str::to_string), req.headers.clone(), uri.path().to_string());
@@ -416,7 +422,7 @@ impl Access {
                 r.args = roll_auth::scope::Args::Checked(Arc::new(pin.met(arguments)));
             }
         }
-        Ok(Ok(Located { row, method, params, query: uri.query().map(str::to_string), body: req.body, target, action, raised, whole: true }))
+        Ok(Ok(Located { row, method, params, query: uri.query().map(str::to_string), account, body: req.body, target, action, raised, whole: true }))
     }
 
     /// The decision itself, the request located: the rules, the guardrails, a person's session,
@@ -454,7 +460,7 @@ impl Access {
         let agent = agent && !session;
         let guard = crate::guardrails::Guard::new(policy, agent, policy.exempt_admins && held.admin);
         guard.check(target, action);
-        for m in &more {
+        for m in more.iter().filter(|m| catalog::held_before(row, **m)) {
             guard.check(target, *m);
         }
         // A person's session on a product people aren't members of: the gate lets it through, and
@@ -497,6 +503,8 @@ impl Access {
         if loc.whole {
             if outcome != Outcome::Deny {
                 crate::takes_out::check(self, &guard, row, &loc.method, &loc.params, loc.body).await;
+                // An answer that only goes without its credential is allowed all the same.
+                let _ = crate::opens::check(self, &guard, row, loc.account.as_deref(), loc.body, held.person).await;
             }
             if let Some(c) = crate::evaluate::copy_outcome(self, row, &loc.params, target, (loc.body, loc.query.as_deref()), &scope, Some(&guard)).await
                 && crate::evaluate::rank(c.outcome) < crate::evaluate::rank(outcome)

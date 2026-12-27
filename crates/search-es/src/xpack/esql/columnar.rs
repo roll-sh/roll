@@ -495,6 +495,7 @@ fn prepare(cluster: &Cluster, targets: Vec<(Target, Arc<Vec<ColSpec>>)>, query: 
         None => None,
     };
     let st = cluster.state();
+    let _patterns = search_index::query::patterns::Scope::enter();
     let mut prepared = Vec::with_capacity(targets.len());
     for (t, specs) in targets {
         if cluster.shards_failed(&st, &t.idx) {

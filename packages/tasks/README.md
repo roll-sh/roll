@@ -219,6 +219,8 @@ The function config also takes:
 - `timeouts: { start, finish }`
 - `singleton: { mode: "skip" | "cancel", key }`
 
+The expressions in `if`, `key`, `idempotency` and `priority` can nest parentheses, `!` and `-` 32 levels deep, and can have 250 operators.
+
 ### Managing functions and runs
 
 ```ts

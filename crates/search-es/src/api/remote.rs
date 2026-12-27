@@ -425,7 +425,7 @@ pub struct Charged {
 }
 
 /// An upper bound of what `b`'s tree costs: every value a node and a slot, every member a key.
-fn tree_cost(b: &[u8]) -> u64 {
+pub(crate) fn tree_cost(b: &[u8]) -> u64 {
     let tokens = b.iter().filter(|c| matches!(c, b'{' | b'[' | b',' | b':')).count() as u64 + 1;
     tokens * TREE_BYTES_PER_TOKEN + b.len() as u64
 }

@@ -446,13 +446,19 @@ struct Parser<'a> {
     folds: usize,
 }
 
-/// `EqlParser.MAX_EXPRESSION_DEPTH`, as its pre-scan counts it ([`prescan`]).
-const MAX_EXPRESSION_DEPTH: usize = 250;
+/// `EqlParser.MAX_EXPRESSION_DEPTH`, as its pre-scan counts it ([`prescan`]), and whatever else
+/// nests, as it parses ([`Parser::nest`]). Elasticsearch's is 250: a stack overflow aborts the
+/// whole node, so roll's is lower.
+const MAX_EXPRESSION_DEPTH: usize = 50;
 
 /// Operators one top-level expression may chain. Elasticsearch doesn't bound chains (only its
 /// JVM stack does), but the tree is walked and dropped recursively, and a stack overflow aborts
 /// the whole node: roll's own bound.
 const MAX_CHAINED: usize = 1000;
+
+fn too_deep_at(src: &str, at: usize) -> EsError {
+    error_at(src, at, format!("EQL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})"))
+}
 
 /// `EqlParser`'s pre-scan of the tokens, before anything parses: parentheses nest, and a run
 /// of `not`s or signs adds to the nesting it is in.
@@ -467,7 +473,7 @@ fn prescan(src: &str, toks: &[Token]) -> Result<(), EsError> {
             other => (run, operand) = (0, matches!(other, Tok::Ident(_) | Tok::QuotedIdent(_) | Tok::TildeIdent(_) | Tok::Str(_) | Tok::Int(_) | Tok::Decimal(_) | Tok::Kw("null" | "true" | "false") | Tok::Op("]"))),
         }
         if parens + run > MAX_EXPRESSION_DEPTH {
-            return Err(error_at(src, t.start, format!("EQL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})")));
+            return Err(too_deep_at(src, t.start));
         }
     }
     Ok(())
@@ -945,10 +951,12 @@ impl<'a> Parser<'a> {
         error_at(self.src, self.start(), format!("EQL statement chains more than {MAX_CHAINED} operators in one expression"))
     }
 
-    /// Runs `f` one nesting level deeper (on a fresh stack segment when this one runs low).
-    /// Parses one nesting level deeper (on a fresh stack segment when this one runs low; the
-    /// pre-scan bounds how deep).
+    /// Parses one nesting level deeper (on a fresh stack segment when this one runs low), and no
+    /// deeper than an operand inside as many parentheses as the pre-scan lets through.
     fn nest<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, EsError>) -> Result<R, EsError> {
+        if self.depth > MAX_EXPRESSION_DEPTH {
+            return Err(too_deep_at(self.src, self.start()));
+        }
         self.depth += 1;
         let r = crate::stack::maybe_grow(|| f(self));
         self.depth -= 1;
@@ -1002,7 +1010,7 @@ impl<'a> Parser<'a> {
             let start = self.start();
             self.bump();
             self.bump();
-            self.subquery()?;
+            self.nest(Self::subquery)?;
             return Err(error_at(self.src, start, "Process relationships are not supported"));
         }
         self.value_expr()

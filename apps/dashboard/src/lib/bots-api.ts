@@ -14,6 +14,7 @@
 import { ApiError, codeCall } from "./code-call";
 import { getToken } from "./code-token";
 import type { SealedSecret } from "./agents-api";
+import type { Carried } from "./sent";
 import { ROLL_API } from "./roll-api";
 
 // ── §10.6 ──
@@ -527,6 +528,29 @@ export interface PlatformAsk {
   /** The project it goes in, by name. */
   project?: string | null;
   environment?: string | null;
+  /** The card shows less than the call does, so it has no yes: it's answered on the approvals page. */
+  partial?: boolean;
+  /** The call itself; missing from an older roll, whose card has no yes either. */
+  call?: PlatformCall | null;
+  /** The space it goes into, when that isn't its turn's ("acme", "your own space"). */
+  into?: string | null;
+}
+export interface PlatformCall {
+  /** What it does, in its tool's words ("Run a Redis command"); null for a call roll's tools don't word. */
+  does: string | null;
+  method: string;
+  route: string;
+  /** Its path, or its route when the path holds more than names. */
+  path: string;
+  /** What it sends, its secrets hidden; null when that's nothing, or too long for a card (`size`, in characters). */
+  args: unknown;
+  size: number;
+  /** All that one yes covers, when that's more than the one thing the card names. */
+  covers: string | null;
+  /** Why a guard asks, and what its yes lets through after this call. */
+  because: string | null;
+  /** The headers that change what it does; none from an older server. */
+  carries?: Carried[] | null;
 }
 export type RequestKind = "question" | "approval" | "plan" | "approve_run" | "access" | "credential" | "review_ready" | "blocked";
 /**

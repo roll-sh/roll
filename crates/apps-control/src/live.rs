@@ -8,7 +8,7 @@
 //! The state lives only in the owner's memory: a new owner starts from the store (the active
 //! deployment) and makes instances again.
 
-use crate::logs::{LogSink, Stream};
+use crate::logs::{LogSink, Stream, Unkept};
 use crate::metrics::Meter;
 use crate::model::{InstanceState, Restart, Run, RunType};
 use crate::runtime::Adopted;
@@ -63,6 +63,79 @@ pub struct Template {
     /// Held for its maker ([`crate::Apps::template_kept`]): its running instances are kept, made
     /// of none of the environment's variables, and no other starts.
     pub held: bool,
+    /// Loaded again (a restart, a takeover) while not all it starts with could be read.
+    pub unread: Option<Unread>,
+    /// It's variables that couldn't be read, not only its image's login: which values to take out
+    /// of what its instances say isn't known.
+    pub values_unread: bool,
+}
+
+impl Template {
+    /// Why nothing may start from it however often it's read, if so: it's held, or it lacks more
+    /// than a link's variables.
+    pub fn no_start(&self) -> Option<String> {
+        match &self.unread {
+            _ if self.held => Some(format!("this environment {}", crate::deploy::PROTECTED_HOLD_WHY)),
+            Some(u) if !u.starts => Some(u.why.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// What an environment says while it keeps instances whose values aren't known. A held one's are
+/// never read: a deploy brings instances whose values are.
+pub fn unkept_said(held: bool) -> String {
+    let until = if held { "an admin deploys" } else { "all of their variables can be read" };
+    format!("what its instances from before print, trace and measure isn't kept until {until}: which values to take out of it isn't known")
+}
+
+/// What a live deployment starts with that couldn't be read when it was loaded again
+/// ([`crate::Apps::template_kept`]): its running instances are kept as they are, and it's asked
+/// again until all of it can be ([`crate::Apps::read_again`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unread {
+    pub why: String,
+    /// Only a link's variables are missing (its resource may be gone for good, and the app went
+    /// live before that): an instance starts without them, as its log says. Else none starts.
+    pub starts: bool,
+    /// Read only once, as it was loaded: nothing new starts before it's read again, since a
+    /// product that came up a moment after roll did has it then.
+    pub once: bool,
+}
+
+impl Unread {
+    /// Whether `other` is missing for the same reason.
+    pub fn same(&self, other: &Unread) -> bool {
+        self.why == other.why && self.starts == other.starts
+    }
+
+    /// What the environment says, in its log and its notices.
+    pub fn said(&self) -> String {
+        match self.starts {
+            true => format!("{}: what runs keeps what it has, what starts now goes without them, and the next deploy stops on them", self.why),
+            false => format!("{}: what runs is kept, and nothing else starts until this can be read", self.why),
+        }
+    }
+}
+
+/// Why nothing of `tpl` starts now, if so ([`Template::held`], [`Unread`]).
+fn startable(tpl: &Template) -> anyhow::Result<()> {
+    anyhow::ensure!(!tpl.held, "nothing starts here: this environment {}", crate::deploy::PROTECTED_HOLD_WHY);
+    match &tpl.unread {
+        Some(u) if !u.starts => anyhow::bail!("nothing starts until this can be read: {}", u.why),
+        Some(u) if u.once => anyhow::bail!("nothing starts until this was read again: {}", u.why),
+        _ => Ok(()),
+    }
+}
+
+/// How often what an environment starts with was read again ([`Unread`]).
+#[derive(Default)]
+struct Reads {
+    /// The last time, its load counted.
+    at: Option<Instant>,
+    /// How many times nobody waited for it, and how many times someone did.
+    passes: u32,
+    visits: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +194,14 @@ pub struct Inst {
     scraping: AtomicBool,
     /// Kept awake until then (`ROLL_AWAKE_URL`: work after its answer), whatever its idle time.
     held_until: Mutex<Option<Instant>>,
+    /// Made here while some of its variables couldn't be read ([`Unread`]).
+    short: AtomicBool,
+    /// Adopted by a template that lacks some of what it was made with ([`Template::held`],
+    /// [`Unread`]).
+    bare: AtomicBool,
+    /// What it prints isn't kept now. Its own of each start on a runtime that makes a new one then
+    /// ([`EnvLive::start`]).
+    unkept: Mutex<Arc<Unkept>>,
 }
 
 /// An instance's last hour by minute ([`EnvLive::by_instance`]).
@@ -187,7 +268,28 @@ impl Inst {
             ports: Mutex::new(HashMap::new()),
             scraping: AtomicBool::new(false),
             held_until: Mutex::new(None),
+            short: AtomicBool::new(false),
+            bare: AtomicBool::new(false),
+            unkept: Mutex::default(),
         })
+    }
+
+    /// `tpl` adopts it, or is what it was adopted by read again. How many lines it printed weren't
+    /// kept, now that they are.
+    fn adopted_by(&self, tpl: &Template) -> u64 {
+        self.bare.store(tpl.held || tpl.unread.is_some(), Ordering::SeqCst);
+        let unkept = self.unkept.lock();
+        // Held once that could be told, its values were never read: what wasn't kept still isn't.
+        if tpl.values_unread || (tpl.held && unkept.is_on()) {
+            unkept.on();
+            return 0;
+        }
+        unkept.off()
+    }
+
+    /// Whether what it says isn't kept now ([`Template::values_unread`]).
+    pub(crate) fn unkept(&self) -> bool {
+        self.unkept.lock().is_on()
     }
 
     /// It's kept awake now (a hold that hasn't ended).
@@ -708,6 +810,12 @@ pub struct LiveConfig {
     pub health_failures: u32,
     /// How long CPU is averaged over before `run.cpu_target` scales.
     pub cpu_window: Duration,
+    /// How long after what an environment starts with couldn't be read ([`Unread`]) it's read
+    /// again, twice as long each time up to sixty times this. For someone who waits it begins at
+    /// a sixtieth of this and grows up to it.
+    pub read_again: Duration,
+    /// How long one such reading may take: a product that hangs is asked anew the next time.
+    pub read_within: Duration,
 }
 
 impl Default for LiveConfig {
@@ -724,6 +832,8 @@ impl Default for LiveConfig {
             health_every: Duration::from_secs(10),
             health_failures: 3,
             cpu_window: Duration::from_secs(60),
+            read_again: Duration::from_secs(60),
+            read_within: Duration::from_secs(30),
         }
     }
 }
@@ -749,6 +859,13 @@ pub struct EnvLive {
     paused: AtomicBool,
     /// Its volume is being restored: nothing starts until it's done.
     held: AtomicBool,
+    /// When what it starts with is read again ([`Unread`]).
+    reads: Mutex<Reads>,
+    /// One such reading at a time, which everyone who waits for it shares.
+    pub(crate) reading: Arc<tokio::sync::Mutex<()>>,
+    /// Those of the instances it adopted while their values weren't known, there for as long as
+    /// something writes to their logs (one that drains, too).
+    unkept: Mutex<Vec<std::sync::Weak<Unkept>>>,
     /// A scaling worker's instances for its backlog ([`crate::model::Scale`]); 0: its floor.
     wanted: AtomicU32,
     /// The backlog it last read (`u64::MAX`: not read yet).
@@ -848,6 +965,9 @@ impl EnvLive {
             capped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             held: AtomicBool::new(false),
+            reads: Mutex::default(),
+            reading: Arc::default(),
+            unkept: Mutex::default(),
             wanted: AtomicU32::new(0),
             backlog: AtomicU64::new(u64::MAX),
             read_fails: AtomicU32::new(0),
@@ -1043,7 +1163,7 @@ impl EnvLive {
     /// takeover never keeps it as one).
     async fn make_run(&self, tpl: &Template, name: Option<String>) -> anyhow::Result<Arc<Inst>> {
         anyhow::ensure!(!self.closed.load(Ordering::SeqCst), "this environment was torn down");
-        anyhow::ensure!(!tpl.held, "nothing starts here: this environment {}", crate::deploy::PROTECTED_HOLD_WHY);
+        startable(tpl)?;
         let mut spec = tpl.spec.clone();
         spec.name = match name {
             Some(n) => n,
@@ -1059,6 +1179,7 @@ impl EnvLive {
 
     async fn make(&self, tpl: &Template) -> anyhow::Result<Arc<Inst>> {
         anyhow::ensure!(!self.closed.load(Ordering::SeqCst), "this environment was torn down");
+        startable(tpl)?;
         let mut spec = tpl.spec.clone();
         spec.name = self.name_for(tpl);
         // Which instance a line or an error came from (Railway's `RAILWAY_REPLICA_ID`): its name,
@@ -1066,7 +1187,9 @@ impl EnvLive {
         spec.vars.push(("ROLL_INSTANCE".into(), spec.name.clone()));
         self.mine.lock().insert(spec.name.clone());
         self.runtime.create(&spec).await?;
-        Ok(Inst::of(spec.name, tpl))
+        let i = Inst::of(spec.name, tpl);
+        i.short.store(tpl.unread.is_some(), Ordering::SeqCst);
+        Ok(i)
     }
 
     /// Whether something answers HTTP at `addr` (`path`: a 2xx or 3xx there; none: any answer,
@@ -1120,14 +1243,62 @@ impl EnvLive {
         status == "0" && grpc_serving(&bytes)
     }
 
+    /// Why `inst` couldn't come back once it stopped, if so: it was adopted without all it was made
+    /// with, on a runtime that starts it with what it was adopted by, and nothing starts from that.
+    fn stuck(&self, inst: &Inst) -> Option<String> {
+        if !inst.bare.load(Ordering::SeqCst) || self.runtime.starts_as_made() {
+            return None;
+        }
+        match self.template().filter(|t| t.deployment == inst.deployment) {
+            Some(t) => startable(&t).err().map(|e| e.to_string()),
+            None => Some("its variables couldn't be read".into()),
+        }
+    }
+
+    /// Whether a person may put it to sleep: not where what runs couldn't come back.
+    pub fn may_sleep(&self) -> Result<(), String> {
+        let why = self.instances().iter().filter(|i| i.awake()).find_map(|i| self.stuck(i));
+        why.map_or(Ok(()), |w| Err(format!("asleep, it couldn't start again: {w}")))
+    }
+
+    /// Whether some of what its instances say isn't kept now ([`Template::values_unread`]).
+    pub fn unkept(&self) -> bool {
+        let mut all = self.unkept.lock();
+        all.retain(|u| u.upgrade().is_some_and(|u| u.is_on()));
+        !all.is_empty()
+    }
+
+    fn kept_again(&self, lines: u64) {
+        if lines > 0 {
+            self.log.stream(Stream::System).line(format!("what its instances print is kept again: {lines} line{} until now {}", if lines == 1 { "" } else { "s" }, if lines == 1 { "wasn't" } else { "weren't" }));
+        }
+    }
+
+    /// Where `inst`'s output goes.
+    fn log_of(&self, inst: &Inst) -> LogSink {
+        self.log.instance(&inst.name, &inst.deployment).unless(inst.unkept.lock().clone())
+    }
+
     /// Start `inst` and wait until it answers (web) or has kept running (worker).
     async fn start(&self, inst: &Arc<Inst>, run: &Run, health: Option<&str>, deadline: Instant) -> Result<Option<SocketAddr>, WakeError> {
+        if let Some(why) = self.stuck(inst) {
+            return Err(WakeError::Failed(why));
+        }
+        // It starts with what its template has: without a link's variables, as one made now would,
+        // and with none roll doesn't know.
+        if !self.runtime.starts_as_made() && inst.bare.swap(false, Ordering::SeqCst) {
+            inst.short.store(true, Ordering::SeqCst);
+            // The one before it may still be followed (its last lines come late, a crash's among
+            // them) and had what isn't known: its mark stays on, this one has its own.
+            let before = std::mem::take(&mut *inst.unkept.lock());
+            self.kept_again(before.count());
+        }
         let crash_stop = inst.stopping.lock().take();
         if let Some(stop) = crash_stop {
             let _ = stop.await;
         }
         *inst.phase.lock() = Phase::Starting;
-        let log = self.log.instance(&inst.name, &inst.deployment);
+        let log = self.log_of(inst);
         let t0 = Instant::now();
         let addr = match self.runtime.start(&inst.name, log).await {
             Ok(a) => a,
@@ -1815,7 +1986,8 @@ impl EnvLive {
     async fn ready_instance(&self, tpl: &Template) -> anyhow::Result<Arc<Inst>> {
         let found = self.insts.lock().iter().find(|i| i.deployment == tpl.deployment && matches!(i.phase(), Phase::Created | Phase::Crashed)).cloned();
         if let Some(i) = found {
-            if i.phase() == Phase::Crashed {
+            // (Where no other can be made, the same one starts again, with what it has.)
+            if i.phase() == Phase::Crashed && startable(tpl).is_ok() {
                 // Whatever happened to it, start from a clean container.
                 self.runtime.remove(&i.name).await;
                 self.insts.lock().retain(|x| !Arc::ptr_eq(x, &i));
@@ -2071,14 +2243,19 @@ impl EnvLive {
     }
 
     /// Set the active deployment without starting anything (a new owner taking the service).
-    pub async fn adopt(self: &Arc<Self>, tpl: Arc<Template>) {
+    /// False: it has one already, which stays (another call was first, a deploy went live
+    /// meanwhile), but for the same one that couldn't all be read when `tpl` could.
+    pub async fn adopt(self: &Arc<Self>, tpl: Arc<Template>) -> bool {
         let _g = self.wake.lock().await;
         if self.closed.load(Ordering::SeqCst) {
-            return;
+            return true;
         }
-        *self.template.lock() = Some(tpl.clone());
+        if self.template().is_some() {
+            return tpl.unread.is_none() && self.read_anew(tpl).await;
+        }
+        self.set_template(tpl.clone());
         if tpl.site.is_some() {
-            return;
+            return true;
         }
         // The live deployment's instances the previous owner ran, still running on the shared
         // runtime (a node died, its containers or tasks didn't): kept, so its death costs
@@ -2091,6 +2268,7 @@ impl EnvLive {
         {
             self.insts.lock().push(i);
         }
+        true
     }
 
     /// [`Self::adopt`]'s instances still running: how many it kept. Only a web service's or a
@@ -2116,7 +2294,11 @@ impl EnvLive {
             }
             let mut spec = tpl.spec.clone();
             spec.name = name.clone();
-            let found = self.runtime.adopt(&spec, self.log.instance(&name, &tpl.deployment)).await;
+            spec.vars.push(("ROLL_INSTANCE".into(), name.clone()));
+            // Before its output is followed.
+            let i = Inst::of(name.clone(), tpl);
+            i.adopted_by(tpl);
+            let found = self.runtime.adopt(&spec, self.log_of(&i)).await;
             let started_at = found.and_then(|a| a.started_at);
             let phase = match (tpl.run.kind, found) {
                 (_, None) => None,
@@ -2134,7 +2316,9 @@ impl EnvLive {
                 self.runtime.remove(&name).await;
                 continue;
             };
-            let i = Inst::of(name.clone(), tpl);
+            if i.unkept() {
+                self.unkept.lock().push(Arc::downgrade(&i.unkept.lock()));
+            }
             let mut found = HashMap::new();
             for p in i.wanted.iter().copied() {
                 if let Some(a) = self.runtime.port_address(&name, p).await {
@@ -2318,13 +2502,16 @@ impl EnvLive {
     pub fn due_restart(&self, now: i64) -> Option<String> {
         let tpl = self.template()?;
         let every = i64::from(tpl.run.restart_every_h?) * 3_600_000;
+        // One that may have what couldn't be read since is never replaced by one without it, nor
+        // any where none can be made.
+        let as_good = |i: &Inst| startable(&tpl).is_ok() && (tpl.unread.is_none() || i.short.load(Ordering::SeqCst));
         // One at a time: the last one replaced drains first.
         if self.closed.load(Ordering::SeqCst) || self.canary.lock().is_some() || !self.draining.lock().is_empty() {
             return None;
         }
         self.instances()
             .into_iter()
-            .filter(|i| i.deployment == tpl.deployment && matches!(i.phase(), Phase::Running(_)))
+            .filter(|i| i.deployment == tpl.deployment && matches!(i.phase(), Phase::Running(_)) && as_good(i))
             .filter_map(|i| Some((i.started_at()? + every + restart_jitter(&i.name, every), i.name.clone())))
             .filter(|(due, _)| *due <= now)
             .min()
@@ -2375,7 +2562,135 @@ impl EnvLive {
     /// Its template made again while nothing runs (a closed environment's new CA and placeholders
     /// while it slept): its next start uses it.
     pub fn set_template(&self, tpl: Arc<Template>) {
+        // Its variables were read for it just now.
+        *self.reads.lock() = Reads { at: Some(Instant::now()), ..Default::default() };
         *self.template.lock() = Some(tpl);
+    }
+
+    /// `tpl` for all that starts from now on, in an environment nothing runs in (paused). What's
+    /// stopped goes: it was made with the variables from before, and would start with them again.
+    /// None: what it starts with is loaded anew first.
+    pub(crate) async fn start_over(&self, tpl: Option<Arc<Template>>) {
+        let _g = self.wake.lock().await;
+        match tpl {
+            Some(t) => self.set_template(t),
+            None => *self.template.lock() = None,
+        }
+        let stopped: Vec<Arc<Inst>> = {
+            let mut insts = self.insts.lock();
+            let (stopped, rest) = std::mem::take(&mut *insts).into_iter().partition(|i| !i.awake() && i.phase() != Phase::Stopping);
+            *insts = rest;
+            stopped
+        };
+        self.discard(&stopped).await;
+    }
+
+    /// Whether an instance may start: why not, while what it starts with can't be read.
+    pub fn may_start(&self) -> Result<(), String> {
+        self.template().map_or(Ok(()), |t| startable(&t).map_err(|e| e.to_string()))
+    }
+
+    /// How long until what it starts with is read again ([`Unread`]): less and less often, since
+    /// every read of its secrets is audited, and a stranger's visits may never end. Sooner with
+    /// someone `waiting` for it.
+    fn read_in(&self, waiting: bool) -> Duration {
+        let r = self.reads.lock();
+        let (first, most, times) = match waiting {
+            true => (self.cfg.read_again / 60, self.cfg.read_again, r.visits),
+            false => (self.cfg.read_again, self.cfg.read_again * 60, r.passes),
+        };
+        r.at.map_or(Duration::ZERO, |at| (first * (1u32 << times.min(6))).min(most).saturating_sub(at.elapsed()))
+    }
+
+    /// Whether what it starts with is due to be read again with nobody waiting; it counts as read
+    /// from here.
+    pub(crate) fn read_due(&self) -> bool {
+        let due = self.read_in(false).is_zero();
+        if due {
+            let mut r = self.reads.lock();
+            *r = Reads { at: Some(Instant::now()), passes: r.passes + 1, ..*r };
+        }
+        due
+    }
+
+    /// The same for someone who waits, once it's due: false when it was read so often lately
+    /// that they would wait too long for the next.
+    pub(crate) async fn read_soon(&self) -> bool {
+        let wait = self.read_in(true);
+        if wait > self.cfg.read_again / 60 {
+            return false;
+        }
+        tokio::time::sleep(wait).await;
+        let mut r = self.reads.lock();
+        *r = Reads { at: Some(Instant::now()), visits: r.visits + 1, ..*r };
+        true
+    }
+
+    /// What couldn't be read when it was loaded was read again and still can't be: what may start
+    /// without it does from now on ([`Unread::once`]).
+    pub(crate) fn read_twice(&self) {
+        let mut cur = self.template.lock();
+        let Some(mut t) = cur.as_deref().filter(|t| t.unread.as_ref().is_some_and(|u| u.once)).cloned() else { return };
+        t.unread = t.unread.map(|u| Unread { once: false, ..u });
+        *cur = Some(Arc::new(t));
+        drop(cur);
+        // The next request tries at once: what a start failed on is settled.
+        *self.failed.lock() = None;
+    }
+
+    /// `tpl`, read again, in place of the one of the same deployment that couldn't be read
+    /// ([`Unread`]): whether it was. What runs stays; what was only made goes (it has what could
+    /// be read then), one made anew in its place as [`Self::adopt`] does.
+    pub async fn renew(self: &Arc<Self>, tpl: Arc<Template>) -> bool {
+        let _g = self.wake.lock().await;
+        self.read_anew(tpl).await
+    }
+
+    /// [`Self::renew`], under the wake lock. Where a kept instance starts with what it was adopted
+    /// by, its next start is with `tpl`'s.
+    async fn read_anew(&self, tpl: Arc<Template>) -> bool {
+        {
+            let mut cur = self.template.lock();
+            // Another deployment went live meanwhile, or another call was first.
+            if self.closed.load(Ordering::SeqCst) || !cur.as_ref().is_some_and(|t| t.deployment == tpl.deployment && t.unread.is_some()) {
+                return false;
+            }
+            *cur = Some(tpl.clone());
+        }
+        // The next request tries at once: what it failed on is there now.
+        *self.failed.lock() = None;
+        let made: Vec<Arc<Inst>> = {
+            let mut insts = self.insts.lock();
+            // (Nor does a crashed worker made without some of it start again.)
+            let old = |i: &Inst| i.phase() == Phase::Created || (i.phase() == Phase::Crashed && i.short.load(Ordering::SeqCst));
+            let (made, rest) = std::mem::take(&mut *insts).into_iter().partition(|i| i.deployment == tpl.deployment && old(i) && !i.done.load(Ordering::SeqCst));
+            *insts = rest;
+            made
+        };
+        self.discard(&made).await;
+        let bare: Vec<Arc<Inst>> = self.insts.lock().iter().filter(|i| i.deployment == tpl.deployment && i.bare.load(Ordering::SeqCst)).cloned().collect();
+        let mut lines = 0;
+        for i in bare {
+            let mut spec = tpl.spec.clone();
+            spec.name = i.name.clone();
+            spec.vars.push(("ROLL_INSTANCE".into(), i.name.clone()));
+            self.runtime.start_from(&spec).await;
+            lines += i.adopted_by(&tpl);
+        }
+        self.kept_again(lines);
+        if tpl.run.kind == RunType::Web
+            && tpl.site.is_none()
+            && self.insts.lock().is_empty()
+            && let Ok(i) = self.make(&tpl).await
+        {
+            self.insts.lock().push(i);
+        }
+        true
+    }
+
+    /// Its running instances that started while some of its variables couldn't be read.
+    pub fn short_of_variables(&self) -> Vec<String> {
+        self.insts.lock().iter().filter(|i| i.short.load(Ordering::SeqCst) && i.awake()).map(|i| i.name.clone()).collect()
     }
 
     pub fn set_file(&self, path: &str, contents: &str) {
@@ -2778,7 +3093,7 @@ impl EnvLive {
             }
         };
         if scale_down
-            && let Some(i) = insts.iter().filter(|i| matches!(i.phase(), Phase::Running(_)) && i.in_flight() == 0 && !i.held()).min_by_key(|i| *i.last_used.lock())
+            && let Some(i) = insts.iter().filter(|i| matches!(i.phase(), Phase::Running(_)) && i.in_flight() == 0 && !i.held() && self.stuck(i).is_none()).min_by_key(|i| *i.last_used.lock())
             && self.claim_idle(i).is_some()
         {
             // SIGTERM, then the service's own drain to flush what it holds (`drain_s`).
@@ -2798,7 +3113,7 @@ impl EnvLive {
                 self.log.stream(Stream::System).line(format!("{} stopped: {why}", i.name));
                 continue;
             }
-            if i.in_flight() > 0 || i.held() {
+            if i.in_flight() > 0 || i.held() || self.stuck(i).is_some() {
                 continue;
             }
             let idle = i.last_used.lock().elapsed();
@@ -2914,7 +3229,7 @@ impl EnvLive {
             // Back off: `restart_backoff` (1 s) doubling to 60 times it since it last ran.
             let crashes = i.crashes.load(Ordering::SeqCst).min(6);
             let wait = (self.cfg.restart_backoff * (1u32 << crashes)).min(self.cfg.restart_backoff * 60);
-            if i.last_used.lock().elapsed() < wait {
+            if i.last_used.lock().elapsed() < wait || self.stuck(i).is_some() {
                 waiting += 1;
                 continue;
             }
@@ -2942,9 +3257,11 @@ impl EnvLive {
             self.log.stream(Stream::System).line(format!("scaled out: {up} instances for the backlog"));
             self.note_scaled(&tpl.deployment, up - 1, up, "its backlog");
         }
+        // None goes while none can be made in its place once the backlog is back.
+        let stay = startable(tpl).is_err();
         // Crashed ones past what's wanted (its backlog fell while they waited): they go, their
         // crash kept in the crash list; none is started again to be scaled in.
-        if up + finished >= target {
+        if up + finished >= target && !stay {
             let extra: Vec<Arc<Inst>> = self.instances().into_iter().filter(|i| i.phase() == Phase::Crashed && !i.done.load(Ordering::SeqCst)).collect();
             for i in extra {
                 self.insts.lock().retain(|x| !Arc::ptr_eq(x, &i));
@@ -2961,7 +3278,7 @@ impl EnvLive {
         }
         // Fewer wanted for `scale_down_after`: one goes (the newest), its work given the drain
         // to finish; the rest follow on later ticks.
-        let fewer = up > target;
+        let fewer = up > target && !stay;
         let scale_in = {
             let mut s = self.fewer_since.lock();
             match (fewer, *s) {
@@ -3065,6 +3382,8 @@ impl EnvLive {
         s.files.clear();
         s.sidecars.clear();
         (s.cpu, s.memory_mb, tpl.run.cpu, tpl.run.memory_mb) = (cpu, memory_mb, cpu, memory_mb);
+        // It gets nothing of the app's, so what of that couldn't be read doesn't hold it back.
+        tpl.unread = None;
         Ok(tpl)
     }
 
@@ -3236,6 +3555,8 @@ mod tests {
             intercept_hosts: Vec::new(),
             built: (0, 0),
             held: false,
+            unread: None,
+            values_unread: false,
         })
     }
 
@@ -3271,6 +3592,130 @@ mod tests {
     fn live(fake: &Arc<Fake>) -> Arc<EnvLive> {
         let cfg = LiveConfig { probe_every: Duration::from_millis(1), ..Default::default() };
         EnvLive::new("svc_x", "production", fake.clone(), cfg, LogHub::new(None).sink("env:x", Stream::System))
+    }
+
+    /// What roll loads again while the variables of `whole` can't be read.
+    fn unread_of(whole: &Template) -> Arc<Template> {
+        let mut t = whole.clone();
+        t.spec.vars.clear();
+        t.unread = Some(Unread { why: "API_KEY can't be read".into(), starts: false, once: false });
+        t.values_unread = true;
+        Arc::new(t)
+    }
+
+    /// Kept while its variables can't be read, on a runtime that starts it with what it was
+    /// adopted by (Fargate): it answers, isn't put to sleep (where it couldn't start again) by
+    /// itself or by a person, and one that crashes isn't started without them. Once they're read,
+    /// by whichever load read them, what starts has them, the kept one too. What went live
+    /// meanwhile is never put back.
+    #[tokio::test]
+    async fn a_kept_instance_never_starts_without_its_variables() {
+        let fake = Fake::new();
+        fake.shared.store(true, Ordering::SeqCst);
+        let whole = template_of("dep_aaaaaaaaaaaa", Run { sleep_after_s: 60, ..Run::default() }, &[("API_KEY", "not-a-real-key")]);
+        let has_key = |name: &str| fake.spec(name).unwrap().vars.iter().any(|(k, _)| k == "API_KEY");
+        for crashes in [true, false] {
+            let before = live(&fake);
+            assert!(before.adopt(whole.clone()).await);
+            let name = before.acquire().await.unwrap().inst.name.clone();
+            before.let_go().await;
+            let l = live(&fake);
+            assert!(l.adopt(unread_of(&whole)).await);
+            assert_eq!(l.acquire().await.unwrap().inst.name, name, "it answers");
+            l.backdate(Duration::from_secs(3600));
+            l.tick().await;
+            assert_eq!(l.awake(), 1, "asleep, it couldn't start again");
+            assert!(l.may_sleep().unwrap_err().contains("API_KEY can't be read"));
+            let starts = Fake::count(&fake.counts.starts);
+            if crashes {
+                l.connect_failed(&l.instances()[0]);
+                let why = l.acquire().await.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(why.contains("API_KEY can't be read"), "{why}");
+                assert_eq!(Fake::count(&fake.counts.starts), starts, "never started without them");
+            }
+            assert!(!l.adopt(template_of("dep_bbbbbbbbbbbb", Run::default(), &[])).await, "another deployment's isn't taken");
+            assert!(l.adopt(whole.clone()).await, "another load read them");
+            assert!(!l.adopt(unread_of(&whole)).await, "one that couldn't comes too late");
+            l.may_sleep().unwrap();
+            l.sleep().await;
+            let again = l.acquire().await.unwrap().inst.name.clone();
+            assert!(has_key(&again) && Fake::count(&fake.counts.starts) > starts, "{again} started with them");
+            assert!(crashes || again == name, "the kept one");
+            l.shutdown().await;
+        }
+    }
+
+    /// While its values aren't known, nothing a kept instance prints is kept, after it started
+    /// again too (a container has its own); once they are, its log says how many lines weren't.
+    #[tokio::test]
+    async fn what_a_kept_instance_prints_is_kept_only_once_its_values_are_known() {
+        let (fake, hub) = (Fake::new(), LogHub::new(None));
+        let whole = template_of("dep_aaaaaaaaaaaa", Run::default(), &[("API_KEY", "not-a-real-key")]);
+        let before = live(&fake);
+        before.adopt(whole.clone()).await;
+        let name = before.acquire().await.unwrap().inst.name.clone();
+        let cfg = LiveConfig { probe_every: Duration::from_millis(1), ..Default::default() };
+        let l = EnvLive::new("svc_x", "production", fake.clone(), cfg, hub.sink("env:x", Stream::Stdout));
+        l.adopt(unread_of(&whole)).await;
+        let said = |what: &str| hub.follow("env:x", 100).0.iter().any(|l| l.text.contains(what));
+        l.connect_failed(&l.instances()[0]);
+        assert_eq!(l.acquire().await.unwrap().inst.name, name, "the same one, with what it has");
+        assert!(l.unkept() && !said("listening on"));
+        assert!(l.renew(whole).await);
+        assert!(!l.unkept() && said("1 line until now wasn't"));
+        l.connect_failed(&l.instances()[0]);
+        l.acquire().await.unwrap();
+        assert!(said("listening on"));
+    }
+
+    /// On Fargate a start is a new task, with none of what isn't known: what it prints is kept,
+    /// while the last lines of the one before it, which had it, still aren't.
+    #[tokio::test]
+    async fn the_task_before_a_new_start_stays_unkept() {
+        let (fake, hub) = (Fake::new(), LogHub::new(None));
+        fake.shared.store(true, Ordering::SeqCst);
+        let whole = template_of("dep_aaaaaaaaaaaa", Run::default(), &[("API_KEY", "not-a-real-key")]);
+        let before = live(&fake);
+        before.adopt(whole.clone()).await;
+        before.acquire().await.unwrap();
+        before.let_go().await;
+        let cfg = LiveConfig { probe_every: Duration::from_millis(1), ..Default::default() };
+        let l = EnvLive::new("svc_x", "production", fake.clone(), cfg, hub.sink("env:x", Stream::Stdout));
+        // Only a link's variables are missing: it may start without them.
+        let mut some = (*unread_of(&whole)).clone();
+        some.unread.as_mut().unwrap().starts = true;
+        l.adopt(Arc::new(some)).await;
+        let said = |what: &str| hub.follow("env:x", 100).0.iter().any(|l| l.text.contains(what));
+        let last = l.log_of(&l.instances()[0]);
+        l.connect_failed(&l.instances()[0]);
+        l.acquire().await.unwrap();
+        assert!(said("listening on"), "the new task's");
+        last.line("postgres://old:pw@db");
+        assert!(!said("postgres://old"), "the old one's last line");
+    }
+
+    /// Workers aren't scaled in while none could be made again.
+    #[tokio::test]
+    async fn workers_stay_while_none_could_be_made() {
+        let fake = Fake::new();
+        let cfg = LiveConfig { worker_grace: Duration::from_millis(1), ..Default::default() };
+        let l = EnvLive::new("svc_x", "production", fake.clone(), cfg.clone(), LogHub::new(None).sink("env:x", Stream::System));
+        let of = |n: u32| template_of("dep_aaaaaaaaaaaa", Run { kind: RunType::Worker, min_instances: n, ..Run::default() }, &[]);
+        l.adopt(of(2)).await;
+        l.tick().await;
+        assert_eq!(l.awake(), 2);
+        let l = EnvLive::new("svc_x", "production", fake.clone(), cfg, LogHub::new(None).sink("env:x", Stream::System));
+        l.adopt(unread_of(&of(1))).await;
+        let (t0, hour) = (Instant::now(), Duration::from_secs(3600));
+        for n in 0..3 {
+            l.tick_at(t0 + hour * n).await;
+        }
+        assert_eq!(l.awake(), 2);
+        assert!(l.renew(of(1)).await);
+        for n in 3..6 {
+            l.tick_at(t0 + hour * n).await;
+        }
+        assert_eq!(l.awake(), 1);
     }
 
     #[tokio::test]

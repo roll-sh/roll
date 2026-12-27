@@ -33,7 +33,7 @@ pub use events::{EventPage, EventsQuery, FeedEvent, Provisioning, ProvisioningSt
 pub use feed::{Credential, FeedQuery, LiveEvent, LivePage, LiveStream, Out, Probe, ProbeFn, Sessions, Viewer};
 pub use leaving::{Leaving, Way};
 pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
-pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, People, Person, TrustBasis};
+pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, MyInvite, People, Person, TrustBasis};
 pub use shortcuts::{Shortcut, ShortcutOrg};
 pub use orgs::{Namespace, Org, OrgChange, OrgGroup, OrgInvite, OrgMember, OrgOwners, OrgReach, OrgRole, OrgVia};
 

@@ -8,12 +8,13 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
     DeleteMarkerReplication, DeleteMarkerReplicationStatus, Destination, Event, FilterRule, FilterRuleName, InventoryConfiguration, InventoryDestination, InventoryFormat, InventoryFrequency,
     InventoryIncludedObjectVersions, InventoryOptionalField, InventoryS3BucketDestination, InventorySchedule, NotificationConfiguration, NotificationConfigurationFilter, QueueConfiguration,
-    ReplicationConfiguration, ReplicationRule, ReplicationRuleFilter, ReplicationRuleStatus, S3KeyFilter, TopicConfiguration, VersioningConfiguration,
+    ReplicationConfiguration, ReplicationRule, ReplicationRuleFilter, ReplicationRuleStatus, S3KeyFilter, Tag, Tagging, TopicConfiguration, VersioningConfiguration,
 };
 use common::*;
 use futures::future::BoxFuture;
 use s3_server::{Delivery, EventSink, RollDestination, Server};
-use serde_json::Value;
+use s3_store::sends::Unsent;
+use serde_json::{Value, json};
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -489,6 +490,11 @@ async fn inventory_reports() {
     assert!(lines[0].contains(",\"true\",\"false\",\"2\","), "{}", lines[0]);
     assert!(lines[1].contains(",\"false\",\"false\",\"1\","), "{}", lines[1]);
     assert!(lines[2].ends_with(",\"false\",\"CRC32\""), "{}", lines[2]);
+    // The next bucket of the destination's name gets none.
+    t.store.delete_bucket("reports", true).await.unwrap();
+    bucket(&t, "reports").await;
+    assert_eq!(server.run_inventory(true).await, 0);
+    assert!(c.list_objects_v2().bucket("reports").send().await.unwrap().contents().is_empty());
 }
 
 /// A rule with Replication Time Control (and the metrics it needs).
@@ -584,7 +590,7 @@ async fn replication_time_control_thresholds() {
     put(&t, "rtc-src", "unchecked", b"u").await;
     clock.fetch_add(36 * 60_000, Ordering::SeqCst);
     let row = t.store.pending_events(Some(&src.id), 10).unwrap().into_iter().find(|e| e.kind == "replicate").unwrap();
-    t.store.replicate(&row).await.unwrap();
+    t.store.replicate(&row, Some(&t.store.bucket("rtc-dst").unwrap().id)).await.unwrap();
     server.dispatch_events().await.unwrap();
     let names: Vec<String> = sink.take().iter().map(|(_, v)| v["Records"][0]["eventName"].as_str().unwrap().to_string()).collect();
     assert_eq!(names, ["Replication:OperationMissedThreshold", "Replication:OperationReplicatedAfterThreshold"]);
@@ -595,7 +601,7 @@ async fn replication_time_control_thresholds() {
 /// replication), without bouncing.
 #[tokio::test(flavor = "multi_thread")]
 async fn replica_modifications_two_way() {
-    use aws_sdk_s3::types::{ReplicaModifications, ReplicaModificationsStatus, SourceSelectionCriteria, Tag, Tagging};
+    use aws_sdk_s3::types::{ReplicaModifications, ReplicaModificationsStatus, SourceSelectionCriteria};
     let (t, server, _sink) = setup(|_| {}).await;
     let c = &t.client;
     versioned(&t, "east").await;
@@ -680,4 +686,202 @@ async fn replication_with_object_lock() {
     server.dispatch_events().await.unwrap();
     let h = c.get_object_legal_hold().bucket("lock-dst").key("held").version_id(vid).send().await.unwrap();
     assert_eq!(h.legal_hold().unwrap().status(), Some(&ObjectLockLegalHoldStatus::Off));
+}
+
+/// Another account's root user, with a versioned bucket of its own.
+async fn neighbour(t: &TestServer, name: &str) -> aws_sdk_s3::Client {
+    let a = t.store.create_account("neighbour", None).await.unwrap();
+    let k = t.store.create_key_in(&a.id, "root", s3_store::Permission::Admin, None).await.unwrap();
+    let c = client(&t.endpoint, &k.id, &k.secret);
+    c.create_bucket().bucket(name).send().await.unwrap();
+    let v = VersioningConfiguration::builder().status(aws_sdk_s3::types::BucketVersioningStatus::Enabled).build();
+    c.put_bucket_versioning().bucket(name).versioning_configuration(v).send().await.unwrap();
+    c
+}
+
+fn replicating(rules: Vec<ReplicationRule>) -> ReplicationConfiguration {
+    ReplicationConfiguration::builder().role("r").set_rules(Some(rules)).build().unwrap()
+}
+
+/// The answer to a rule that isn't taken: its code, and its message with `dest` left out.
+async fn not_taken(c: &aws_sdk_s3::Client, from: &str, dest: &str, rules: Vec<ReplicationRule>) -> (String, String) {
+    let e = c.put_bucket_replication().bucket(from).replication_configuration(replicating(rules)).send().await.unwrap_err();
+    (code(&e), aws_sdk_s3::error::ProvideErrorMetadata::message(&e).unwrap_or_default().replace(dest, "<bucket>"))
+}
+
+/// A destination's policy decides what roll replicates into it: in another account it must allow
+/// it, and it's asked for every version. A rule from before goes on until a policy denies it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_decides_what_is_replicated_into_it() {
+    let (t, server, _sink) = setup(|_| {}).await;
+    let c = &t.client;
+    versioned(&t, "mine").await;
+    let them = neighbour(&t, "theirs").await;
+    let me = t.store.default_account_id();
+    let status = |k: &'static str| async move { c.head_object().bucket("mine").key(k).send().await.unwrap().replication_status().map(|s| s.as_str().to_string()) };
+
+    assert_eq!(not_taken(c, "mine", "theirs", vec![replication_rule("theirs", "", false)]).await.0, "InvalidRequest", "no policy lets it in");
+    let policy = |bucket: &str, rest: Value| {
+        let mut all = vec![json!({"Effect": "Allow", "Principal": {"AWS": me}, "Action": ["s3:ReplicateObject", "s3:ReplicateTags"], "Resource": format!("arn:aws:s3:::{bucket}/*")})];
+        all.extend(rest.as_array().unwrap().clone());
+        json!({"Version": "2012-10-17", "Statement": all}).to_string()
+    };
+    them.put_bucket_policy().bucket("theirs").policy(policy("theirs", json!([]))).send().await.unwrap();
+    assert_eq!(not_taken(c, "mine", "theirs", vec![replication_rule("theirs", "", true)]).await.0, "InvalidRequest", "delete markers aren't allowed");
+    c.put_bucket_replication().bucket("mine").replication_configuration(replicating(vec![replication_rule("theirs", "", false)])).send().await.unwrap();
+    put(&t, "mine", "first", b"1").await;
+    server.dispatch_events().await.unwrap();
+    assert_eq!(status("first").await.as_deref(), Some("COMPLETED"));
+    them.get_object().bucket("theirs").key("first").send().await.unwrap();
+
+    // A later change of its metadata is one of the object too, not of its tags alone.
+    let listed = || s3_server::sends::listed(&t.store, None).unwrap().0.iter().map(|l| (l.from.clone(), l.to.clone(), l.why)).collect::<Vec<_>>();
+    assert_eq!(listed(), []);
+    let keep = json!([{"Sid": "Keep", "Effect": "Deny", "Principal": "*", "Action": "s3:ReplicateObject", "Resource": "arn:aws:s3:::theirs/first"}]);
+    them.put_bucket_policy().bucket("theirs").policy(policy("theirs", keep)).send().await.unwrap();
+    let tags = Tagging::builder().tag_set(Tag::builder().key("k").value("v").build().unwrap()).build().unwrap();
+    c.put_object_tagging().bucket("mine").key("first").tagging(tags).send().await.unwrap();
+    server.dispatch_events().await.unwrap();
+    assert!(them.get_object_tagging().bucket("theirs").key("first").send().await.unwrap().tag_set().is_empty());
+    assert_eq!(listed(), [("mine".into(), "theirs".into(), s3_server::sends::Why::PartlyAllowed)]);
+
+    // The policy goes, and so does the rule's way in, however old the rule is.
+    them.delete_bucket_policy().bucket("theirs").send().await.unwrap();
+    put(&t, "mine", "second", b"2").await;
+    server.dispatch_events().await.unwrap();
+    assert_eq!(status("second").await.as_deref(), Some("FAILED"));
+    assert!(them.head_object().bucket("theirs").key("second").send().await.is_err());
+    assert_eq!(listed(), [("mine".into(), "theirs".into(), s3_server::sends::Why::Unsent(Unsent::NotAllowed))]);
+
+    // A rule from before, within one account: it goes on, and stops where the policy says no.
+    versioned(&t, "own").await;
+    let deny = json!({"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Principal": "*", "Action": "s3:ReplicateObject", "Resource": "arn:aws:s3:::own/*"}]});
+    let mut cfg = t.store.replication("mine").unwrap().unwrap();
+    cfg.rules[0].destination = "own".into();
+    t.store.set_replication("mine", Some(&cfg)).await.unwrap();
+    put(&t, "mine", "third", b"3").await;
+    server.dispatch_events().await.unwrap();
+    assert_eq!(status("third").await.as_deref(), Some("COMPLETED"));
+    let why = || s3_server::sends::listed(&t.store, None).unwrap().0[0].why;
+    assert_eq!(why(), s3_server::sends::Why::Before);
+    c.put_bucket_policy().bucket("own").policy(deny.to_string()).send().await.unwrap();
+    put(&t, "mine", "fourth", b"4").await;
+    server.dispatch_events().await.unwrap();
+    assert_eq!(status("fourth").await.as_deref(), Some("FAILED"));
+    assert_eq!(why(), s3_server::sends::Why::Unsent(Unsent::NotAllowed));
+    assert_eq!(not_taken(c, "mine", "own", vec![replication_rule("own", "logs/", false)]).await.0, "InvalidRequest");
+
+    // A denial of some keys under the rule's prefix is enough, and says which it is.
+    let some = json!({"Version": "2012-10-17", "Statement": [{"Sid": "NoCopies", "Effect": "Deny", "Principal": "*", "Action": "s3:Replicate*", "Resource": "arn:aws:s3:::own/logs/2025/*"}]});
+    c.put_bucket_policy().bucket("own").policy(some.to_string()).send().await.unwrap();
+    let (code, why) = not_taken(c, "mine", "own", vec![replication_rule("own", "logs/", false)]).await;
+    assert!(code == "InvalidRequest" && why.contains("statement \"NoCopies\""), "{why}");
+    c.put_bucket_replication().bucket("mine").replication_configuration(replicating(vec![replication_rule("own", "img/", false)])).send().await.unwrap();
+}
+
+/// Whoever sets a rule must be allowed to write to its destination too. The rules that are there
+/// already aren't asked about again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_needs_its_setters_right_to_the_destination() {
+    let (t, _server, _sink) = setup(|_| {}).await;
+    for b in ["src", "near", "far"] {
+        versioned(&t, b).await;
+    }
+    let me = t.store.default_account_id();
+    let k = t.store.create_key_in(&me, "ci", s3_store::Permission::Admin, Some(vec!["src".into(), "near".into()])).await.unwrap();
+    let ci = client(&t.endpoint, &k.id, &k.secret);
+    let far = not_taken(&ci, "src", "far", vec![replication_rule("far", "", false)]).await;
+    assert_eq!(far.0, "InvalidRequest");
+    assert_eq!(far, not_taken(&ci, "src", "nowhere", vec![replication_rule("nowhere", "", false)]).await, "nothing says that the bucket is there");
+
+    // One the account's root user set stays while the key changes its own.
+    t.client.put_bucket_replication().bucket("src").replication_configuration(replicating(vec![replication_rule("far", "", false)])).send().await.unwrap();
+    let mut near = replication_rule("near", "img/", true);
+    (near.id, near.priority) = (Some("r2".into()), Some(2));
+    ci.put_bucket_replication().bucket("src").replication_configuration(replicating(vec![replication_rule("far", "", false), near.clone()])).send().await.unwrap();
+    assert_eq!(not_taken(&ci, "src", "far", vec![replication_rule("far", "", true), near.clone()]).await.0, "InvalidRequest", "delete markers are more than it sent");
+    // A denial of theirs for some of the keys is enough; the bucket's its admin's, who hears which.
+    let deny = json!({"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Principal": {"AWS": k.id}, "Action": "s3:ReplicateObject", "Resource": "arn:aws:s3:::near/doc/private/*"}]});
+    t.client.put_bucket_policy().bucket("near").policy(deny.to_string()).send().await.unwrap();
+    let mut doc = replication_rule("near", "doc/", false);
+    (doc.id, doc.priority) = (Some("r3".into()), Some(3));
+    let (_, why) = not_taken(&ci, "src", "near", vec![replication_rule("far", "", false), near.clone(), doc]).await;
+    assert!(why.contains("statement 1 of its policy denies it to you"), "{why}");
+    let src = t.store.bucket("src").unwrap().id;
+    let by = |id: &str, to: &str| t.store.set_by(&src, "replication", id, to, None).unwrap().unwrap();
+    assert!(by("r1", "far").ends_with(ACCESS), "{}", by("r1", "far"));
+    assert!(by("r2", "near").ends_with(&k.id), "{}", by("r2", "near"));
+
+    // 64 KiB of prefixes, not more. A configuration from before that has more can stay, and shrink.
+    let many = |n: usize| {
+        let rule = |i: usize| {
+            let mut r = replication_rule("near", &format!("{i:0>1024}"), false);
+            (r.id, r.priority) = (Some(format!("p{i}")), Some(i as i32));
+            r
+        };
+        replicating((0..n).map(rule).collect())
+    };
+    let put = |n: usize| t.client.put_bucket_replication().bucket("src").replication_configuration(many(n)).send();
+    let e = put(65).await.unwrap_err();
+    assert_eq!((code(&e).as_str(), aws_sdk_s3::error::ProvideErrorMetadata::message(&e).unwrap()), ("InvalidRequest", "The prefixes of a bucket's replication rules can be 64 KiB together at most"));
+    put(64).await.unwrap();
+    let mut cfg = t.store.replication("src").unwrap().unwrap();
+    for i in 64..70 {
+        let mut r = cfg.rules[0].clone();
+        (r.id, r.priority, r.filter.as_mut().unwrap().prefix) = (format!("p{i}"), Some(i), Some(format!("{i:0>1024}")));
+        cfg.rules.push(r);
+    }
+    t.store.set_replication("src", Some(&cfg)).await.unwrap();
+    put(70).await.unwrap();
+    put(66).await.unwrap();
+    assert_eq!(code(&put(67).await.unwrap_err()), "InvalidRequest");
+}
+
+/// Inventory reports are written as the service S3 writes them as: into another account's bucket
+/// only while its policy allows that for the source.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_decides_which_reports_it_takes() {
+    let (t, server, _sink) = setup(|_| {}).await;
+    let c = &t.client;
+    versioned(&t, "stock").await;
+    bucket(&t, "own").await;
+    let them = neighbour(&t, "theirs").await;
+    let me = t.store.default_account_id();
+    let under = |to: &str, prefix: &str| {
+        let to = InventoryS3BucketDestination::builder().bucket(format!("arn:aws:s3:::{to}")).format(InventoryFormat::Csv).prefix(prefix).build().unwrap();
+        InventoryConfiguration::builder()
+            .id("all")
+            .is_enabled(true)
+            .destination(InventoryDestination::builder().s3_bucket_destination(to).build())
+            .included_object_versions(InventoryIncludedObjectVersions::All)
+            .schedule(InventorySchedule::builder().frequency(InventoryFrequency::Daily).build().unwrap())
+            .build()
+            .unwrap()
+    };
+    let inv = |to: &str| under(to, "inv");
+    let long = c.put_bucket_inventory_configuration().bucket("stock").id("all").inventory_configuration(under("own", &"x".repeat(1025))).send().await.unwrap_err();
+    assert_eq!(code(&long), "InvalidArgument");
+    let put = |c: aws_sdk_s3::Client, to: &'static str| async move { c.put_bucket_inventory_configuration().bucket("stock").id("all").inventory_configuration(inv(to)).send().await.map(|_| ()).map_err(|e| code(&e)) };
+    let refused = Err("InvalidRequest".to_string());
+    assert_eq!(put(c.clone(), "theirs").await, refused);
+    assert_eq!(put(c.clone(), "nowhere").await, refused);
+    let k = t.store.create_key_in(&me, "ci", s3_store::Permission::Admin, Some(vec!["stock".into()])).await.unwrap();
+    assert_eq!(put(client(&t.endpoint, &k.id, &k.secret), "own").await, refused, "not the key's to write to");
+
+    // As AWS's documentation has the destination allow it.
+    let allow = |from: &str| {
+        let when = json!({"ArnLike": {"aws:SourceArn": format!("arn:aws:s3:::{from}")}, "StringEquals": {"aws:SourceAccount": me, "s3:x-amz-acl": "bucket-owner-full-control"}});
+        json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "s3.amazonaws.com"}, "Action": "s3:PutObject", "Resource": "arn:aws:s3:::theirs/*", "Condition": when}]}).to_string()
+    };
+    them.put_bucket_policy().bucket("theirs").policy(allow("another")).send().await.unwrap();
+    assert_eq!(put(c.clone(), "theirs").await, refused);
+    them.put_bucket_policy().bucket("theirs").policy(allow("stock")).send().await.unwrap();
+    put(c.clone(), "theirs").await.unwrap();
+    assert_eq!(server.run_inventory(true).await, 1);
+    let files = || async { them.list_objects_v2().bucket("theirs").send().await.unwrap().key_count().unwrap_or_default() };
+    let there = files().await;
+    assert!(there > 0);
+    them.delete_bucket_policy().bucket("theirs").send().await.unwrap();
+    assert_eq!(server.run_inventory(true).await, 0);
+    assert_eq!(files().await, there);
 }

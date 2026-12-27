@@ -155,7 +155,7 @@ fn masks(mut m: Map<String, Value>) -> Map<String, Value> {
 /// Adds a parent's masks to a branch's own, and answers the columns whose mask is new. A column both
 /// name gets the mask that hides what both hide ([`MaskCall::hiding_both`]), so none is ever shown
 /// more of than before.
-fn hide_too(own: &mut Map<String, Value>, parents: Map<String, Value>) -> Vec<String> {
+pub fn hide_too(own: &mut Map<String, Value>, parents: Map<String, Value>) -> Vec<String> {
     let call = |f: &Value| f.as_str().and_then(|f| MaskCall::parse(f).ok());
     let mut added = Vec::new();
     for (column, theirs) in parents {
