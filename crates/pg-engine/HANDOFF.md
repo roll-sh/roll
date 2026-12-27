@@ -50699,4 +50699,6 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   and what reads them) end in the conditions of PostgreSQL's definitions (`Catalog::sees`): a new one of these has to ask it too. `system::row_count` counts
   what a superuser sees. (`a369_information_schema_rows`; a view's column shows its domain.) A foreign table that isn't `updatable` takes no changes
   (`Catalog::takes_changes`, `a369_foreign_updatable`).
+- A partition key keeps its operator class by name: of two made classes with that name the oldest is meant, whatever schema was written, and a renamed one
+  is lost (`PartKeyCol::opclass`; its oid belongs there, with the next catalog format). It is shown with its schema now (`a369_small_catalog`).
 Tests: goldens `a369_execute_stored`, `_columns`, `_owner`, `_operators`, `_writers`, `_elsewhere`, `_body_unread`, `_planned_away`.

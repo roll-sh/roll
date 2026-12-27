@@ -1202,7 +1202,7 @@ impl Ddl<'_, '_> {
                     if saw_null {
                         return Err(with_pos(conflicting_null(&colname, &t.name), c.location));
                     }
-                    if !matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8) {
+                    if col.domain.is_some() || !matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8) {
                         return Err(Error::new(
                             code::INVALID_PARAMETER_VALUE,
                             "identity column type must be smallint, integer, or bigint",
@@ -6350,7 +6350,7 @@ impl Ddl<'_, '_> {
                 };
                 let ty = t.columns[idx].ty.clone();
                 // (The sequence's CREATE checks the type: DefineSequence.)
-                if !matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8) {
+                if t.columns[idx].domain.is_some() || !matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8) {
                     return Err(Error::new(
                         code::INVALID_PARAMETER_VALUE,
                         "identity column type must be smallint, integer, or bigint",
@@ -7252,7 +7252,7 @@ impl Ddl<'_, '_> {
         let colname = t.columns[idx].name.clone();
         // An identity column's sequence follows its type (ALTER SEQUENCE ... AS).
         if t.columns[idx].identity.is_some() {
-            if !matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8) {
+            if domain.is_some() || !matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8) {
                 return Err(Error::new(
                     code::INVALID_PARAMETER_VALUE,
                     "identity column type must be smallint, integer, or bigint",

@@ -942,7 +942,12 @@ impl Session {
                     }
                     None => return Err(crate::catalog::no_such_relation(schema, &rv.relname)),
                 };
-                let target = target_columns(&t, &cols)?;
+                let mut target = target_columns(&t, &cols)?;
+                // (`SELECT *` when it is a query, generated columns too. What is wrong with row security is the query's to
+                // say, once the privileges are checked.)
+                if cols.is_empty() && self.copy_as_query(&t).unwrap_or(false) {
+                    target = t.live_columns().map(|(i, _)| i).collect();
+                }
                 format.check_forced(&t, &target)?;
                 // DoCopy checks the privileges before row-level security.
                 let perms = crate::sql::binder::perms::Perms {

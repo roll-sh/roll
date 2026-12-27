@@ -2320,8 +2320,8 @@ impl Ddl<'_, '_> {
                     let Some(NodeEnum::TypeName(tn)) = d.arg.as_deref().and_then(inner) else {
                         continue;
                     };
-                    let (ty, _) = resolve_type_name(&self.cat, self.search_path(), tn)?;
-                    if !matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8) {
+                    let (ty, domain) = resolve_type_name(&self.cat, self.search_path(), tn)?;
+                    if domain.is_some() || !matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8) {
                         return Err(Error::new(
                             code::INVALID_PARAMETER_VALUE,
                             "sequence type must be smallint, integer, or bigint",
