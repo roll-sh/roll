@@ -69,9 +69,9 @@ fn an_older_database_names_its_objects_with_their_schemas() {
         let args = "select string_agg(proname || '(' || pg_get_function_arguments(oid) || ')', ' ' order by proname) from pg_proc where proname in ('f1', 'f2', 'f3', 'f4', 'f5', 'f6')";
         assert_eq!(
             ask(&mut s, args),
-            "f1(x integer DEFAULT app.one(1), m app.mood DEFAULT 'ok'::app.mood) f2(x integer DEFAULT two(1) \
+            "f1(x integer DEFAULT app.one(1), m app.mood DEFAULT 'ok'::app.mood) f2(x integer DEFAULT 'two(1)' \
              /* can't be told what it means: function app.f2: \"two\" is stored without its schema, and more than one object has the name (schemas app, oth) */ <>) f3(x integer DEFAULT abs(1)) \
-             f4(x integer DEFAULT (abs('-4'::integer) + length('ab'::text))) f5(x integer DEFAULT three(1) \
+             f4(x integer DEFAULT (abs('-4'::integer) + length('ab'::text))) f5(x integer DEFAULT 'three(1)' \
              /* can't be told what it means: function app.f5: \"three\" is stored without its schema, and only another role's object has the name */ <>) f6(x integer DEFAULT four(1))"
         );
         assert_eq!(
@@ -81,7 +81,7 @@ fn an_older_database_names_its_objects_with_their_schemas() {
         // (pg_dump shows no warnings: what can't be told is in the dump with its object's name, and doesn't restore: an operator without an operand can only fail.)
         assert_eq!(
             ask(&mut s, "select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r2'"),
-            "CREATE RULE r2 AS\n    ON INSERT TO app.log2\n   WHERE new.n ==== 11 \
+            "CREATE RULE r2 AS\n    ON INSERT TO app.log2\n   WHERE 'new.n ==== 11' \
              /* can't be told what it means: rule r2 on table app.log2: \"====\" is stored without its schema, and only another role's object has the name */ <> DO INSTEAD NOTHING;"
         );
         // What can't be told isn't guessed.
@@ -282,6 +282,23 @@ fn what_cannot_be_told_takes_nothing_else_with_it() {
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
     let wrong = differing(&mut s, "old_neighbours_use.out");
     assert!(wrong.is_empty(), "{wrong}");
+    // A CHECK computed with a function, or a virtual column, whose literal the sessions took otherwise: valid if its rows agree.
+    assert_eq!(ask(&mut s, "select conname::text, convalidated from pg_constraint where conname in ('lc_not', 'lf_fits', 'lv_not', 'wt_who') order by 1"), "lc_not|false,lf_fits|true,lv_not|false,wt_who|true");
+    // psql ends a body where it has counted as many ends as begins and cases, names or not, and sends what follows by itself:
+    // one nobody can tell the meaning of has nothing in it to count, or to send.
+    // A word stays one, the time beside it is that of each use.
+    assert_eq!(ask(&mut s, "insert into nwd default values returning a, b = now(), c"), "now|true|now|t");
+    // What its owner made since isn't taken in silence for another role's that was there first.
+    let e = s.query("select * from ya.vy").unwrap_err();
+    assert!(e.code == "55000" && e.detail.as_deref().is_some_and(|d| d.contains("nb_x") && d.contains("since")), "{e:?}");
+    // (In this directory as in any other: the views over its built-in domains.)
+    let views = ask(&mut s, "select string_agg(viewname, ' ') from pg_views where schemaname = 'information_schema'");
+    let refused: Vec<&str> = views.split(' ').filter(|v| s.query(&format!("table information_schema.{v}")).is_err()).collect();
+    assert!(views.split(' ').count() > 50 && refused.is_empty(), "{refused:?}");
+    let shown = ask(&mut s, "select pg_get_function_sqlbody('hz'::regproc)");
+    let text = shown.strip_prefix("BEGIN ATOMIC\nSELECT ").and_then(|t| t.strip_suffix(" */ <>;\nEND")).and_then(|t| t.rsplit_once("' /* ")).map(|t| t.0);
+    let text = text.map(|t| t.trim_start_matches('E').strip_prefix('\'').unwrap_or("'"));
+    assert!(text.is_some_and(|t| t.contains("a()") && !t.replace("\'\'", "").contains('\'')), "{shown}");
 }
 
 #[test]

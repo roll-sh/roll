@@ -458,9 +458,13 @@ impl Binder<'_, '_> {
                 Ok((t, None))
             }
             // The rows of a statement on a view with rules (and CREATE RULE's check of its
-            // actions): the view is written as itself.
+            // actions): the view is written as itself. (As one is that nobody can tell the meaning of: `Binder::following`.)
             Some(Relation::View(v))
-                if !v.materialized && (self.rule_target == Some(v.oid) || self.rule_validate || self.defines() && super::rules::in_ring(self, v.oid)) =>
+                if !v.materialized
+                    && (self.rule_target == Some(v.oid)
+                        || self.rule_validate
+                        || self.following && v.query.uses.is_broken()
+                        || self.defines() && super::rules::in_ring(self, v.oid)) =>
             {
                 self.require_target(v.oid, privs);
                 Ok((v.as_table(), None))
@@ -1314,6 +1318,7 @@ impl Binder<'_, '_> {
                             rt.location,
                         ));
                     };
+                    self.note_written(rt.location, v.view.oid, k);
                     let Some(i) = v.cols[k].base else {
                         if given > 0 && given < cols.len() {
                             return Err(fewer());
@@ -1373,11 +1378,7 @@ impl Binder<'_, '_> {
                         rt.location,
                     ));
                 }
-                if rt.location >= 0
-                    && let Some(log) = self.ref_log()
-                {
-                    log.targets.push((rt.location, t.oid, i as i16 + 1));
-                }
+                self.note_written(rt.location, t.oid, i);
                 // `INSERT INTO t (c.f, a[1])` assigns into a NULL constant of the column's
                 // type (transformAssignedExpr), which the statement then depends on.
                 if !rt.indirection.is_empty() && self.deps.is_some() {
@@ -1459,25 +1460,14 @@ impl Binder<'_, '_> {
     ) -> Result<OnConflict> {
         let action = pb::OnConflictAction::try_from(oc.action)
             .unwrap_or(pb::OnConflictAction::OnconflictNothing);
-        // Through an updatable view, the inference clause names the view's columns.
-        let mut infer = oc.infer.clone();
-        if let (Some(v), Some(inf)) = (view, infer.as_deref_mut()) {
+        let infer = oc.infer.clone();
+        if let (Some(v), Some(inf)) = (view, infer.as_deref()) {
             // (The view is the relation asked for the constraint, and has none.)
             if !inf.conname.is_empty() {
                 return Err(Error::new(
                     code::UNDEFINED_OBJECT,
                     format!("constraint \"{}\" for table \"{}\" does not exist", inf.conname, v.view.name),
                 ));
-            }
-            for e in &mut inf.index_elems {
-                if let Some(NodeEnum::IndexElem(ie)) = e.node.as_mut()
-                    && let Some(k) = v.cols.iter().position(|c| c.name == ie.name)
-                    && let Some(b) = v.cols[k].base
-                {
-                    // (It is the view's column that is read: transformOnConflictArbiter.)
-                    self.note_col_of(true, v.view.oid, k as i16 + 1);
-                    ie.name = t.columns[b].name.clone();
-                }
             }
         }
         let n = t.columns.len();
@@ -1512,7 +1502,7 @@ impl Binder<'_, '_> {
                 if update {
                     self.unreachable.push(excluded.clone());
                 }
-                let r = self.infer_elements(inf, t, rel, update);
+                let r = self.infer_elements(inf, t, view, rel, update);
                 self.unreachable.truncate(k);
                 Some(r?)
             }
@@ -1601,12 +1591,22 @@ impl Binder<'_, '_> {
         Ok(OnConflict { arbiters, action })
     }
 
+    /// The column list or SET at `loc` of the text being recorded names column `i` of relation `rel`, a table or a view.
+    fn note_written(&mut self, loc: i32, rel: u32, i: usize) {
+        if loc >= 0
+            && let Some(log) = self.ref_log()
+        {
+            log.targets.push((loc, rel, i as i16 + 1));
+        }
+    }
+
     /// transformOnConflictArbiter: the named constraint's index, or the inference elements
     /// and WHERE clause.
     fn infer_elements(
         &mut self,
         inf: &pb::InferClause,
         t: &Arc<Table>,
+        view: Option<&super::views::ViewBase>,
         rel: &ScopeRel,
         update: bool,
     ) -> Result<Inferred> {
@@ -1656,15 +1656,28 @@ impl Binder<'_, '_> {
                     continue;
                 };
                 let ex = if !ie.name.is_empty() {
-                    // (A column reference at the inference clause's location.)
-                    let Some(i) = t.column_index(&ie.name) else {
+                    // (A column reference at the inference clause's location: of an updatable view, its column.)
+                    let found = match view {
+                        Some(v) => v.cols.iter().position(|c| c.name == ie.name).map(|k| (v.view.oid, k)),
+                        None => t.column_index(&ie.name).map(|i| (t.oid, i)),
+                    };
+                    let Some((of, k)) = found else {
                         return Err(self.missing_column(None, &ie.name, inf.location));
                     };
-                    self.note_col_of(true, t.oid, i as i16 + 1);
+                    self.note_col_of(true, of, k as i16 + 1);
                     if let Some(log) = self.ref_log() {
-                        log.infers.push((inf.location, at, t.oid, i as i16 + 1));
+                        log.infers.push((inf.location, at, of, k as i16 + 1));
                     }
-                    Expr::Col(i, t.columns[i].ty.clone())
+                    match view.map(|v| &v.cols[k]) {
+                        Some(c) if c.base.is_none() => c.expr.clone(),
+                        c => {
+                            let i = c.and_then(|c| c.base).unwrap_or(k);
+                            if view.is_some() {
+                                self.note_col_of(true, t.oid, i as i16 + 1);
+                            }
+                            Expr::Col(i, t.columns[i].ty.clone())
+                        }
+                    }
                 } else {
                     self.in_clause(Clause::IndexExpr, |b| {
                         b.bind_expr(ie.expr.as_deref().unwrap())
@@ -1882,6 +1895,11 @@ impl Binder<'_, '_> {
             let Some(NodeEnum::ResTarget(rt)) = inner(item) else {
                 continue;
             };
+            if let Some(v) = view
+                && let Some(k) = v.cols.iter().position(|c| c.name == rt.name)
+            {
+                self.note_written(rt.location, v.view.oid, k);
+            }
             let col = match view {
                 // An updatable view's column: the base column under it.
                 Some(v) => match v.cols.iter().position(|c| c.name == rt.name) {
@@ -1927,11 +1945,7 @@ impl Binder<'_, '_> {
                 None => {
                     match t.column_index(&rt.name) {
                         Some(i) => {
-                            if rt.location >= 0
-                                && let Some(log) = self.ref_log()
-                            {
-                                log.targets.push((rt.location, t.oid, i as i16 + 1));
-                            }
+                            self.note_written(rt.location, t.oid, i);
                             i
                         }
                         None => {

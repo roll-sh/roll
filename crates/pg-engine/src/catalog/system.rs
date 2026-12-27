@@ -4935,7 +4935,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 if f.sql_body.is_some() {
                     row[25] = nm("");
                     row[27] = nm(crate::sql::nodetree::sql_body_tree(ctx, f)
-                        .unwrap_or_else(|| f.body.clone()));
+                        .unwrap_or_else(|| crate::sql::ruleutils::failing_body(&f.body, "this is how it is stored")));
                 }
                 row[29] = acl_value(cat, cat.acl(ObjKind::Function, f.oid, 0));
                 // proargdefaults: the defaults' expression list, kept as their SQL (as

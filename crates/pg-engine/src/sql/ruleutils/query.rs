@@ -78,7 +78,7 @@ pub(super) struct ViewLevel {
     /// Range-table names of the scope's relations ("" for a USING join's merged columns).
     refs: Vec<String>,
     /// Window function calls (`Expr::Window(i)`): the call, its name and OVER.
-    windows: Vec<(WindowCall, String, Over)>,
+    windows: Vec<(WindowCall, String, u32, Over)>,
     /// The select list: (output name, expression).
     targets: Vec<(String, Expr)>,
     /// FULL JOIN USING's merged columns: (value, name), shown by name.
@@ -1360,13 +1360,13 @@ impl Views<'_, '_, '_> {
     }
 
     /// The level's window function calls with their OVER clauses bound.
-    fn window_calls(&mut self) -> Option<Vec<(WindowCall, String, Over)>> {
+    fn window_calls(&mut self) -> Option<Vec<(WindowCall, String, u32, Over)>> {
         let st = &self.b.levels.last()?.st;
         let calls = st.windows.clone();
         let defs = st.window_defs.clone();
         let mut out = Vec::new();
         for (i, call) in calls.into_iter().enumerate() {
-            let (name, over) = defs.get(i)?;
+            let (name, over, of) = defs.get(i)?;
             let over = if !over.name.is_empty()
                 && over.refname.is_empty()
                 && over.partition_clause.is_empty()
@@ -1377,7 +1377,7 @@ impl Views<'_, '_, '_> {
             } else {
                 Over::Spec(Box::new(bind_spec(self.b, over)?))
             };
-            out.push((call, name.clone(), over));
+            out.push((call, name.clone(), *of, over));
         }
         Some(out)
     }
@@ -1812,11 +1812,12 @@ impl Deparser<'_, '_> {
     /// A window function call (`get_windowfunc_expr`).
     pub(super) fn window_func(&mut self, i: usize) -> Option<()> {
         let level = self.view?;
-        let (call, name, over) = level.windows.get(i)?;
+        let (call, name, of, over) = level.windows.get(i)?;
         match &call.func {
             WinFunc::Agg(a) => self.aggregate(a)?,
             WinFunc::Builtin(_) => {
-                self.buf.push_str(&quote_ident(name));
+                let shown = self.user_function(*of, &call.args).unwrap_or_else(|| quote_ident(name));
+                self.buf.push_str(&shown);
                 self.buf.push('(');
                 self.list(&call.args)?;
                 self.buf.push(')');

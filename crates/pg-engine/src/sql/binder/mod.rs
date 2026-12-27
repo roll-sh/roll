@@ -675,7 +675,9 @@ pub(crate) struct SelectState {
     /// Those of them a call or a used one is over, by index.
     pub used_windows: Vec<usize>,
     /// Deparse mode: each window function call as written (its name and OVER), by index.
-    pub window_defs: Vec<(String, pb::WindowDef)>,
+    pub window_defs: Vec<(String, pb::WindowDef, u32)>,
+    /// The user's window function that the call being bound means (0: none).
+    pub window_of: u32,
     pub in_agg: bool,
     /// Grouping-set queries, while the select list and HAVING are bound: the text of each
     /// GROUP BY item without columns (written as an expression). An occurrence of one inside

@@ -1201,6 +1201,36 @@ pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> R
     Ok(n)
 }
 
+/// Whether a stored row of `t` breaks its CHECK `d`: for `Engine::validate_again`, as the table's owner.
+pub(crate) fn breaks_check(t: &Arc<Table>, d: &crate::catalog::Def, ctx: &ExecCtx) -> Result<bool> {
+    if hold_no_row(std::iter::once(t), ctx)? || t.foreign.is_some() {
+        return Ok(false);
+    }
+    use crate::sql::binder::place::Place;
+    let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+    let check = b.bind_def_at(Place::Check(t), d)?;
+    // (A virtual column's value is in the row too, as who wrote it computed it. It is what it says now.)
+    let mut computed = Vec::new();
+    for (i, c) in t.columns.iter().enumerate().filter(|(_, c)| c.virtual_gen && !c.dropped) {
+        if let Some(d) = &c.generated {
+            computed.push((i, b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)?));
+        }
+    }
+    let start = index_prefix(t.oid, 0);
+    let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+    for r in rows {
+        ctx.check()?;
+        let mut row = decode_table_row(t, &r?.1)?;
+        for (i, e) in &computed {
+            row[*i] = crate::sql::expr::eval(e, &row, ctx)?;
+        }
+        if crate::sql::expr::eval(&check, &row, ctx)? == Value::Bool(false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether none of `tables` has a row, as far as can be told: not of a foreign one.
 pub(crate) fn hold_no_row<'t>(mut tables: impl Iterator<Item = &'t Arc<Table>>, ctx: &ExecCtx) -> Result<bool> {
     let any = |t: &Arc<Table>| -> Result<bool> {

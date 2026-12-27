@@ -35,7 +35,7 @@
 1|8
 2|6
 11|2
-> select pg_get_expr(polqual, polrelid) from pg_policy
+> select pg_get_expr(polqual, polrelid) from pg_policy where polrelid = 's'::regclass
 (EXISTS ( SELECT
    FROM badv
   WHERE (badv.id = s.id)))
@@ -64,3 +64,95 @@ BEGIN ATOMIC
    VALUES (2, lower('I'::text));
 END
 
+> alter table s2 rename to s9
+
+> drop function fx(int)
+ERROR: cannot drop function fx(integer) because other objects depend on it
+> drop table s9
+ERROR: cannot drop table s9 because other objects depend on it
+> alter table e drop column w
+ERROR: cannot drop column w of table e because other objects depend on it
+> alter table e drop column gg
+
+> create or replace view badw as select id, w, (k).z as yy from e
+
+> call b2()
+
+> call b3()
+
+> call b4()
+
+> call b5()
+
+> call b6()
+
+> call b7()
+
+> call b8()
+
+> call b9()
+
+> insert into s9 values (2, 4)
+
+> select id, w from e order by id
+1|33
+2|40
+7|7
+50|4
+> select pg_get_functiondef('b2'::regproc)
+CREATE OR REPLACE PROCEDURE public.b2()
+ LANGUAGE sql
+BEGIN ATOMIC
+ MERGE INTO e
+    USING s9
+    ON (s9.id = e.id)
+    WHEN MATCHED
+     THEN UPDATE SET w = (fx(s9.w) + e.w);
+END
+
+> set enable_seqscan = off
+
+> select count(*) - (select count(*) from (select late(ts) l from lt offset 0) x where l) from lt where late(ts) and id > -1
+0
+> select count(*) - (select count(*) from (select later(ts) l from lt offset 0) x where l) from lt where later(ts)
+0
+> select count(*) - (select count(*) from (select told(ts) l from lt offset 0) x where l) from lt where told(ts)
+0
+> select count(*) - (select count(*) from (select late(ts) l from lp offset 0) x where l) from lp where late(ts) = true
+0
+> reset enable_seqscan
+
+> alter function low(text) rename to low2
+
+> alter table ru rename column w to w2
+
+> alter table ru rename to ru2
+
+> alter table ru2 add column n int
+
+> alter table rs rename to rs2
+
+> drop rule und on rs2
+
+> insert into rs2 values (1)
+
+> set role nb_u; select id from nw1
+2
+> select id from nw2
+2
+> select id from nw3
+2
+> select id from nw4
+2
+> reset role; select * from nwv
+2|now|now|now|now|t
+> insert into nwd default values returning a, c
+now|now|t
+> select nwf()
+now
+> insert into nwc values ('now')
+ERROR: new row for relation "nwc" violates check constraint "nwc_check"
+> insert into nwc values ('x')
+
+> select * from ya.vc
+5

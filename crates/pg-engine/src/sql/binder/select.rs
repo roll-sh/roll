@@ -4676,6 +4676,11 @@ impl Binder<'_, '_> {
         v: &crate::catalog::ViewDef,
     ) -> Result<(Plan, Vec<OutCol>)> {
         self.check_view_restricted(v)?;
+        // (`Binder::following`: its columns are what matters of one nobody can tell the meaning of.)
+        if self.following && v.query.uses.is_broken() {
+            let cols: Vec<OutCol> = v.columns.iter().map(|(name, ty)| OutCol::new(name, ty.clone())).collect();
+            return Ok((Plan::Empty { ncols: cols.len(), cols: None, info: None }, cols));
+        }
         let look = v.query.look()?;
         // A view reading ctid / xmin / …: its tables' scans carry them.
         self.want_sys |= look.mentions_sys_column();
@@ -5235,8 +5240,6 @@ impl Binder<'_, '_> {
                             probed: Default::default(),
                         }))
                     }
-                    // (`Binder::following`: its columns are what matters of one nobody can tell the meaning of.)
-                    None if self.following && v.query.uses.is_broken() => Plan::Empty { ncols: cols.len(), cols: None, info: None },
                     None if self.deparse || self.view_stack.contains(&v.oid) => {
                         // Parse analysis, and a printer, see a view's columns and never expand it. The
                         // rewriter fails on one that (through others) reads itself.

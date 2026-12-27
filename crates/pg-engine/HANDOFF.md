@@ -14079,11 +14079,14 @@ so, and never answer a miss by searching. Showing a name (is it visible now?) an
 A database of an older build (names format 0 or 1) is upgraded once, before its first session, in one commit
 (`catalog/old_defs.rs`): each text is bound as it was read. Of the objects of a name that FIT (bind, coercions included) its
 owner's or a superuser's come first, older ones before later ones; if none fits, another role's that the old build called;
-if two other roles' fit, nobody's (`contested`). Each choice is a warning in the log. A SECURITY DEFINER body is bound as one
+if two other roles' fit, nobody's (`contested`); nor if its owner's was made after the definition and another role's was there
+before (by the oids: CREATE OR REPLACE keeps the definition's). Each choice is a warning in the log. A SECURITY DEFINER body is bound as one
 that runs, or nobody looks into it. What can't be told is kept and fails as 55000, with its object's name, wherever it is needed (a policy, CHECK or WHEN is never taken
 for "nothing to check"); it can be dropped and made again. Printed, it is its text with a comment that names it (pg_dump shows no
 warnings) and an operator with no operand: **what can't be told or printed must only be able to FAIL where a dump is restored**
-(a body without its BEGIN ATOMIC .. END had its statements run by psql, as the restoring superuser). `tools/damaged-tables.sql`
+(psql sends what comes before a `;`, and a body ends for it where it has counted enough `end`s, names or not: raw, the rest of
+one ran as the restoring superuser. So the text is shown as a string, always: `ruleutils::failing`;
+`~/.cache/a367/trio/e57/restore.py` restores the attacks). But a RESTRICTIVE policy prints `false`: left out, it would open its table. `tools/damaged-tables.sql`
 lists them. A database with a prepared transaction that made or changed objects isn't upgraded: the login is refused, naming
 it (`Engine::prepared_in_the_way`), and the older build has to finish it. Catalog format 9 (7 and 8 are cand/a370-12's and cand/a369-3b's:
 `persist::CATALOG_FORMAT`): an older build refuses the
@@ -14094,8 +14097,15 @@ Older builds also kept a CREATE COLLATION collation by its bare name, in columns
 name each time. `catalog/old_collations.rs` keeps that one by oid (`types::collation::identity`), warns when there were several or none, and marks
 every index and partitioned table that may be in another collation's order (`Catalog::recollated`): built again, or their rows looked at, once.
 Literals older builds read again at each use: 'now', 'today', 'tomorrow 08:00' go on as now(), CURRENT_DATE, a cast of the text
-(`lived`), but where it must be immutable; those, and dates a session's TimeZone or DateStyle decides, are fixed by the owner's
-settings, and what was computed with them is looked at again once: indexes built, partitions' and CHECKs' rows compared.
+(`lived`: which literal is one the binder says, by a probe put in its place, not its spelling: `concat('now')` is a word; what
+can't be placed is undecided), but where it must be immutable; those, and dates a session's TimeZone or DateStyle decides, are fixed by the owner's
+settings, and what was computed with them is looked at again once: indexes built, partitions' and CHECKs' rows compared. The same
+for whatever is computed with a function that isn't built in, by an operator, a cast or an operator class too (`computed`): what the
+functions under it read otherwise isn't asked.
+Whatever the upgrade evaluates of a role's (keys, CHECKs) runs as the table's owner in the restricted operation (`as_owner`), never by a
+statement of the engine's own session, which is a superuser's.
+What stands beside something nobody can tell the meaning of is asked, followed and depended on by its own names (`Binder::following`:
+the upgrade, `stored::follower`, `depend::dep_binder`): or a rename left it behind and a DROP didn't see it.
 ANYTHING ELSE this build keeps in another form than an older one needs its step there: `~/.cache/a367/trio/kind/kind.py` (every sort of object that
 names another, in an older build's directory; before, after, restarted, killed) finds what lacks one, `renall.py` and `rengen.py` what a rename breaks.
 

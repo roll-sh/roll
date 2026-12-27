@@ -1226,6 +1226,22 @@ fn recorder<'b, 'a>(ctx: &'b crate::exec::ExecCtx<'a>, cat: &Arc<Catalog>, of: O
     b
 }
 
+/// The recorder that follows a definition through a rename: its own names only. What stands beside it may be one that
+/// nobody can tell the meaning of (`old_defs`), or not have been followed yet.
+fn follower<'b, 'a>(ctx: &'b crate::exec::ExecCtx<'a>, before: &Arc<Catalog>) -> Binder<'b, 'a> {
+    let mut b = recorder(ctx, before, Of::Def);
+    (b.closed_bodies, b.following) = (true, true);
+    b
+}
+
+/// A definition that can't be bound isn't followed through a rename. One that nobody can tell the meaning of is expected
+/// to be (its text stays as it is): of any other somebody should hear.
+fn left_behind(e: &crate::error::Error) {
+    if !crate::sql::binder::decisions::is_unusable(e) {
+        tracing::warn!(error = %e.message, "a stored definition can't be bound, and wasn't followed through a rename");
+    }
+}
+
 /// The prefix `ast::parse_expr` puts before an expression.
 const EXPR_BASE: i32 = "SELECT ".len() as i32;
 
@@ -1262,12 +1278,13 @@ impl Ddl<'_, '_> {
         f: impl FnOnce(&mut Binder) -> Result<()>,
     ) -> Result<Option<String>> {
         let over = self.over(self.ctx, before);
-        let mut b = recorder(&over, before, Of::Def);
-        // (Its own names only: a called function's body may not bind.)
-        b.closed_bodies = true;
+        let mut b = follower(&over, before);
         match f(&mut b) {
             Err(e) if e.code == crate::error::code::INTERNAL_ERROR => return Err(e),
-            Err(_) => return Ok(None),
+            Err(e) => {
+                left_behind(&e);
+                return Ok(None);
+            }
             Ok(()) => {}
         }
         let Some(log) = b.refs.take() else { return Ok(None) };
@@ -1308,7 +1325,7 @@ impl Ddl<'_, '_> {
             ..v.clone()
         };
         let over = self.over(self.ctx, before);
-        let mut b = recorder(&over, before, Of::Def);
+        let mut b = follower(&over, before);
         b.bind_view_query(&tmp).ok()?;
         let log = b.refs.take()?;
         let mut changed = false;
@@ -1693,6 +1710,10 @@ impl Ddl<'_, '_> {
             };
             // (Each bound without the others, whose positions are in their own texts.)
             let follow_part = |d: &crate::catalog::Def, qual: bool| -> Result<Option<crate::catalog::Def>> {
+                // (Nobody can tell what it means: it stays as it is, and in nobody's way.)
+                if d.uses.is_broken() {
+                    return Ok(None);
+                }
                 let parse = |s: &str| if qual { ast::parse_written_expr(s) } else { ast::parse_written_stmt(s) };
                 let (old, _) = if qual { d.look_expr()? } else { d.look()? }.apart();
                 fn parts(n: &pg_query::protobuf::Node, qual: bool) -> (Option<&pg_query::protobuf::Node>, Option<&pg_query::protobuf::Node>) {
@@ -1757,10 +1778,13 @@ impl Ddl<'_, '_> {
                     ..(**f).clone()
                 };
                 let over = self.over(self.ctx, before);
-                let mut b = recorder(&over, before, Of::Def);
+                let mut b = follower(&over, before);
                 match b.bind_own_body(&one, &args) {
                     Err(e) if e.code == crate::error::code::INTERNAL_ERROR => return Err(e),
-                    Err(_) => continue,
+                    Err(e) => {
+                        left_behind(&e);
+                        continue;
+                    }
                     Ok(_) => {}
                 }
                 let Some(log) = b.refs.take() else {
@@ -2387,7 +2411,7 @@ impl Ddl<'_, '_> {
 
     fn followed_at(&self, before: &Arc<Catalog>, changes: &[Change], was: Place, now: Place, d: &crate::catalog::Def) -> Result<Option<crate::catalog::Def>> {
         use crate::sql::ruleutils::bind_expr_every_way;
-        let Some(sql) = self.rewrite_text(before, changes, &d.sql, EXPR_BASE, |b| b.bind_def_at(was, d).map(|_| ()))? else {
+        let Some(sql) = self.rewrite_text(before, changes, &d.sql, EXPR_BASE, |b| b.bind_own_def_at(was, d).map(|_| ()))? else {
             return Ok(None);
         };
         let sql = keep_names(&d.sql, sql, true);

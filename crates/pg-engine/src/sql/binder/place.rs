@@ -85,9 +85,14 @@ pub fn exclusion_text(names: &[String]) -> String {
 impl Binder<'_, '_> {
     /// Bind the stored definition `d`: its names mean what they meant when it was made.
     pub(crate) fn bind_def_at(&mut self, place: Place, d: &Def) -> Result<Expr> {
-        if let Some(e) = self.stand_in(place) {
-            return Ok(e);
+        match self.stand_in(place) {
+            Some(e) => Ok(e),
+            None => self.bind_own_def_at(place, d),
         }
+    }
+
+    /// `bind_def_at` of the definition that is asked about itself: under `following` only the others are stood in for.
+    pub(crate) fn bind_own_def_at(&mut self, place: Place, d: &Def) -> Result<Expr> {
         let (node, mode) = d.look_expr()?.apart();
         super::decisions::beside_the_search(self, d, |b| b.bind_at(place, &node).map(|_| ()));
         self.with_mode(mode, |b| b.bind_at(place, &node)).0

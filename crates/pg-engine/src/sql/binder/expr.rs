@@ -7652,6 +7652,7 @@ impl Binder<'_, '_> {
             st.window_defs.push((
                 name.to_string(),
                 f.over.as_deref().cloned().unwrap_or_default(),
+                std::mem::take(&mut st.window_of),
             ));
         }
         st.windows.push(call);
@@ -7776,6 +7777,7 @@ impl Binder<'_, '_> {
                     let types: Vec<DataType> = f.args.iter().map(|_| DataType::Unknown).collect();
                     return Err(with_pos(func::no_function(name, &types), loc));
                 };
+                self.level().st.window_of = fdef.oid;
                 let k = match fdef.body.as_str() {
                     "window_row_number" => WinKind::RowNumber,
                     "window_rank" => WinKind::Rank,

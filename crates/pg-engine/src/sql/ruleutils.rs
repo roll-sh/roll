@@ -1944,6 +1944,17 @@ impl Deparser<'_, '_> {
         Some(())
     }
 
+    /// The name a call of the user's function `oid` with these arguments shows (generate_function_name). None: there is none.
+    pub(super) fn user_function(&self, oid: u32, args: &[Expr]) -> Option<String> {
+        let f = self.cat.functions.get(&oid)?;
+        let name = self.cat.function_name(f, &self.ctx.search_path);
+        if name != quote_ident(&f.name) {
+            return Some(name);
+        }
+        let inputs: Vec<DataType> = args.iter().map(Expr::ty).collect();
+        Some(shown_function(self.cat, &self.ctx.search_path, f.oid, f.schema, &f.name, &inputs, &[]))
+    }
+
     fn aggregate(&mut self, a: &AggCall) -> Option<()> {
         // An ordered-set aggregate: its direct arguments (casts shown), then WITHIN GROUP.
         if !a.direct.is_empty() {
@@ -1977,8 +1988,8 @@ impl Deparser<'_, '_> {
             return self.json_aggregate(a);
         }
         if a.user.is_some() {
-            // Quoted (and qualified) when bound.
-            self.buf.push_str(a.def.sig.name);
+            let shown = self.user_function(a.def.sig.oid, &a.args).unwrap_or_else(|| a.def.sig.name.to_string());
+            self.buf.push_str(&shown);
         } else {
             let inputs: Vec<DataType> = a.args.iter().map(Expr::ty).collect();
             let sig = &a.def.sig;
@@ -2243,7 +2254,14 @@ impl Deparser<'_, '_> {
 /// answer to a question of the printer's.
 pub fn def_text(ctx: &ExecCtx, place: Place, d: &crate::catalog::Def, pretty: bool) -> crate::Result<String> {
     use super::binder::decisions::take_missed;
-    // (One that can't be told what it means: as it is.)
+    // (One that can't be told what it means: as it is. But a table restored without a restrictive policy shows what that hid.)
+    let is = |x: &crate::catalog::Def| std::sync::Arc::ptr_eq(&x.uses, &d.uses);
+    if let Place::Policy(t) = place
+        && ctx.catalog().policies.values().any(|p| !p.permissive && p.table == t.oid && p.qual.iter().chain(&p.with_check).any(is))
+        && let Some(why) = untold(ctx, &d.uses)
+    {
+        return Ok(format!("false {}", remark(&format!("{why}. It was: {}", d.sql))));
+    }
     if let Some(shown) = as_stored(ctx, &d.uses, &d.sql) {
         return Ok(shown);
     }
@@ -2428,10 +2446,22 @@ pub fn column_names(t: &crate::catalog::Table) -> Vec<String> {
 }
 
 /// `text`, which must fail wherever it is read: a comment says why, and an operator without an operand sees to it.
+/// It is shown as a string, for psql takes a script apart by itself, and otherwise than the server: it sends what comes
+/// before a `;`, a function's body ends for it where it has counted as many `end`s as `begin`s and `case`s, names or not, and
+/// `:name` is a variable of its own. In a string it finds nothing.
 fn failing(text: &str, why: &str) -> String {
-    // (On a line of its own after a text that may end in a `--` comment.)
-    let gap = if text.contains("--") { '\n' } else { ' ' };
-    format!("{text}{gap}/* {} */ <>", why.replace("*/", "* /").replace("/*", "/ *"))
+    let quoted = text.replace('\\', "\\\\").replace('\'', "\'\'");
+    format!("{}'{quoted}' {} <>", if quoted.contains('\\') { "E" } else { "" }, remark(why))
+}
+
+/// A comment that ends where it ends.
+fn remark(text: &str) -> String {
+    format!("/* {} */", text.replace("*/", "* /").replace("/*", "/ *"))
+}
+
+/// A body that must fail wherever it is read, with its text (`failing`).
+pub(crate) fn failing_body(text: &str, why: &str) -> String {
+    format!("BEGIN ATOMIC\nSELECT {};\nEND", failing(text.trim(), why))
 }
 
 const STD: i32 = 8;
@@ -2448,10 +2478,15 @@ pub fn view_def(ctx: &ExecCtx, v: &crate::catalog::ViewDef, pretty: bool) -> Opt
 /// empty search path fails to restore there. The operator at its end, which has nothing to apply to, sees to that whatever
 /// the text says: nobody can tell that it means there what it meant here, and a statement of a body must not run by itself.
 fn as_stored(ctx: &ExecCtx, uses: &crate::sql::binder::decisions::Decisions, text: &str) -> Option<String> {
+    Some(failing(text, &untold(ctx, uses)?))
+}
+
+/// Why nobody can tell what a definition means (None: somebody can), said in a warning as well.
+fn untold(ctx: &ExecCtx, uses: &crate::sql::binder::decisions::Decisions) -> Option<String> {
     let why = uses.trouble()?;
     let said = format!("can't be told what it means: {}", why.detail.as_deref().unwrap_or_default());
     ctx.notice(why.at_severity(crate::error::Severity::Warning));
-    Some(failing(text, &said))
+    Some(said)
 }
 
 /// The error of a definition with a shape the printer doesn't cover: never the text it is stored as.
@@ -2593,9 +2628,8 @@ fn known(print: impl FnOnce() -> Option<String>) -> crate::Result<Option<String>
 
 /// `pg_get_function_sqlbody`: a SQL-standard function body (`RETURN …` / `BEGIN ATOMIC … END`).
 pub fn function_body(ctx: &ExecCtx, f: &crate::catalog::Function) -> crate::Result<String> {
-    if let Some(shown) = as_stored(ctx, &f.uses, f.body.trim_end().trim_end_matches(';')) {
-        // (Within its frame, or a dump's restore would run its statements one by one.)
-        return Ok(format!("BEGIN ATOMIC\n{shown};\nEND"));
+    if let Some(why) = untold(ctx, &f.uses) {
+        return Ok(failing_body(&f.body, &why));
     }
     if let Ok(Some(shown)) = known(|| query::function_body(ctx, f)) {
         return Ok(shown);
@@ -2603,8 +2637,7 @@ pub fn function_body(ctx: &ExecCtx, f: &crate::catalog::Function) -> crate::Resu
     // (Of a shape the printer doesn't cover, a column that is gone. Not an error: that would stop a dump of the whole database.)
     let what = format!("the body of function {} can't be printed", f.name);
     ctx.notice(crate::session::warning(crate::error::code::FEATURE_NOT_SUPPORTED, what.clone()));
-    let text = f.body.trim_end().trim_end_matches(';');
-    Ok(format!("BEGIN ATOMIC\n{};\nEND", failing(text, &format!("{what}: this is how it is stored"))))
+    Ok(failing_body(&f.body, &format!("{what}: this is how it is stored")))
 }
 
 /// `get_json_table`: a JSON_TABLE call's text. `show` renders its expressions; `pretty`, the

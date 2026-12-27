@@ -208,12 +208,14 @@ fn expr_refs(cat: &Catalog, e: &Expr, table: Option<u32>, out: &mut Vec<Addr>) {
     });
 }
 
-/// A binder collecting dependencies, as parse analysis sees the expression.
+/// A binder collecting dependencies, as parse analysis sees the expression: a definition's own, also beside one that
+/// nobody can tell the meaning of (`old_defs`).
 fn dep_binder<'a, 'b>(ctx: &'b ExecCtx<'a>, cat: &Arc<Catalog>) -> Binder<'a, 'b> {
     let mut b = Binder::new(ctx, Vec::new());
     b.cat = cat.clone();
     b.deparse = true;
     b.deps = Some(Vec::new());
+    b.following = true;
     b
 }
 
@@ -289,7 +291,7 @@ fn dedupe(refs: &mut Vec<Addr>) {
 fn def_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, place: Place, d: &super::Def) -> Vec<Addr> {
     let mut out = Vec::new();
     let mut b = dep_binder(ctx, cat);
-    let Ok(mut e) = b.bind_def_at(place, d) else {
+    let Ok(mut e) = b.bind_own_def_at(place, d) else {
         return out;
     };
     let Some(t) = place.table() else {
@@ -1257,7 +1259,7 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         // NEW aren't resolved to the table.)
         if let (Some(w), Some(t), 0) = (&tg.when, cat.tables.get(&tg.table), tg.parent) {
             let mut b = dep_binder(ctx, cat);
-            if let Ok(e) = b.bind_def_at(Place::When(t), w) {
+            if let Ok(e) = b.bind_own_def_at(Place::When(t), w) {
                 let n = t.columns.len();
                 // (A whole-row `OLD.*` depends on no column: its columns are counted out.)
                 let mut uses: std::collections::BTreeMap<usize, i64> = Default::default();

@@ -513,6 +513,15 @@ impl Decisions {
         })
     }
 
+    /// Whether every name `was` has an answer for means the same here (its literals' values aside).
+    pub fn means_what(&self, was: &Decisions) -> bool {
+        let names = |d: &Decisions| -> Vec<(String, Answer)> {
+            d.answers.iter().filter(|(a, _)| !matches!(a, Ask::Value { .. })).map(|(a, x)| (a.name(), x.clone())).collect()
+        };
+        let here = names(self);
+        names(was).iter().all(|x| here.contains(x))
+    }
+
     /// Whether column `attnum` of relation `oid` was there when the definition was made (one it doesn't name: yes).
     pub fn knows_column(&self, oid: u32, attnum: i16) -> bool {
         let known = self.answers.iter().find_map(|(_, a)| if let Answer::Relation(o, cols) = a { (*o == oid).then_some(cols) } else { None });
@@ -535,6 +544,11 @@ impl Decisions {
 
 thread_local! {
     static MISSED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the error is that of a definition nobody can tell the meaning of.
+pub(crate) fn is_unusable(e: &crate::error::Error) -> bool {
+    e.message == UNUSABLE
 }
 
 impl Decisions {

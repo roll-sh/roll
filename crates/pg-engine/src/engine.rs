@@ -2217,21 +2217,47 @@ impl Engine {
 
     /// The CHECKs the upgrade of the definitions left NOT VALID, because a literal in them could have been another value in
     /// the sessions that wrote the rows (`Catalog::recollated`): valid again if the rows agree with what it is taken to say.
+    /// (Read as the table's owner, whose functions they may call: an ALTER TABLE .. VALIDATE of this session's would run them as
+    /// a superuser.)
     fn validate_again(&self, db: &Arc<Database>) -> Result<()> {
+        use crate::catalog::ConstraintKind;
         let cat = db.catalog();
-        let doubted = |c: &crate::catalog::Constraint| !c.validated && matches!(c.kind, crate::catalog::ConstraintKind::Check { .. }) && cat.recollated.contains_key(&c.oid);
-        for t in cat.tables.values().filter(|t| t.constraints.iter().any(doubted)) {
-            let table = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
+        let doubted = |c: &crate::catalog::Constraint| !c.validated && cat.recollated.contains_key(&c.oid);
+        let mut hold = std::collections::BTreeSet::new();
+        let mut s = None;
+        for t in cat.tables.values() {
             for c in t.constraints.iter().filter(|c| doubted(c)) {
-                let mut s = self.upgrade_session(db)?;
-                match s.query(&format!("ALTER TABLE {table} VALIDATE CONSTRAINT {}", crate::catalog::quote_ident(&c.name))) {
-                    Ok(_) => {}
+                let ConstraintKind::Check { expr, .. } = &c.kind else { continue };
+                let s = match &mut s {
+                    Some(s) => s,
+                    none => none.insert(self.upgrade_session(db)?),
+                };
+                s.apply_begin();
+                let breaks = s.apply_step(|ctx| crate::session::maintain::as_owner(ctx, t.owner, |ctx| crate::exec::dml::breaks_check(t, expr, ctx)));
+                s.apply_commit()?;
+                let why = match breaks {
+                    Ok(false) => {
+                        hold.insert(c.oid);
+                        continue;
+                    }
+                    Ok(true) => "a row breaks it".to_string(),
                     Err(e) if self.passing(&e) => return Err(e),
-                    Err(e) => warn!(database = %db.name, table = %table, constraint = %c.name, error = %e.message, "constraint left NOT VALID: rows from before don't agree with what a literal in it is taken to say now. New rows are checked. Mend them, then ALTER TABLE .. VALIDATE CONSTRAINT, or make the constraint again"),
-                }
+                    Err(e) => e.message.to_string(),
+                };
+                let table = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
+                warn!(database = %db.name, table = %table, constraint = %c.name, error = %why, "constraint left NOT VALID: rows from before don't agree with it, as a literal in it, or in a function it calls, is taken now. New rows are checked. Mend them, then ALTER TABLE .. VALIDATE CONSTRAINT, or make the constraint again");
             }
         }
-        Ok(())
+        if hold.is_empty() {
+            return Ok(());
+        }
+        Self::change_catalog(db, "the constraints that hold", |cat| {
+            for t in cat.tables.values().filter(|t| t.constraints.iter().any(|c| hold.contains(&c.oid))).cloned().collect::<Vec<_>>() {
+                let mut t = (*t).clone();
+                t.constraints.iter_mut().filter(|c| hold.contains(&c.oid)).for_each(|c| c.validated = true);
+                cat.put_table(t);
+            }
+        })
     }
 
     /// Index key format 5 also changed the order partition keys compare in where that isn't the
@@ -2292,7 +2318,7 @@ impl Engine {
             if !agree || misplaced > 0 {
                 let hashed = t.partkey.as_ref().is_some_and(|k| k.strategy == partition::PartStrategy::Hash);
                 let how = match agree {
-                    _ if recollated(&t.oid) => "a new table made from its dump follows its key's collation, which isn't the one they were put there by",
+                    _ if recollated(&t.oid) => "a new table made from its dump follows its key as the collation, the literals and the functions in it are taken now, which isn't how they were put there",
                     _ if hashed => "a new table made from its dump has each where its value belongs (labels of its enum were renamed)",
                     true => "a new table made from its dump follows the type's order",
                     false => "its bounds cross in the type's order, so a new table needs other ones",

@@ -2242,14 +2242,14 @@ impl Tree<'_, '_, '_> {
         if st.windows.is_empty() && st.named_windows.is_empty() {
             return Some(Vec::new());
         }
-        let calls: Vec<(String, pb::WindowDef)> = st.window_defs.clone();
+        let calls = st.window_defs.clone();
         if calls.len() != st.windows.len() {
             return None;
         }
         let mut defs: Vec<pb::WindowDef> =
             st.named_windows.iter().map(|(_, w)| w.clone()).collect();
         let mut winrefs = Vec::new();
-        for (_, wd) in &calls {
+        for (_, wd, _) in &calls {
             if !wd.name.is_empty() {
                 let i = defs.iter().position(|d| d.name == wd.name)?;
                 winrefs.push(i + 1);

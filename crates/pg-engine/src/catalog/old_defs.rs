@@ -186,6 +186,8 @@ struct Upgrade<'c, 'a> {
     living: bool,
     /// Whether a literal of the last definitions read could have been another value in some session (`doubtful`).
     doubted: bool,
+    /// Tables with one in a virtual generated column: so are their CHECKs.
+    virtually: HashSet<u32>,
     said: Vec<(String, String)>,
 }
 
@@ -199,7 +201,7 @@ pub fn computes(cat: &Catalog) -> bool {
 pub fn upgrade(ctx: &ExecCtx, cat: &Catalog) -> Result<(Catalog, Vec<(String, String)>)> {
     READING.set(true);
     let _reads = Reads;
-    let mut u = Upgrade { ctx, cat: cat.clone(), others: HashMap::new(), settings: HashMap::new(), aggregates: HashMap::new(), living: false, doubted: false, said: Vec::new() };
+    let mut u = Upgrade { ctx, cat: cat.clone(), others: HashMap::new(), settings: HashMap::new(), aggregates: HashMap::new(), living: false, doubted: false, virtually: HashSet::new(), said: Vec::new() };
     u.cat.recollated = super::old_collations::in_doubt(cat);
     u.cat = super::old_collations::upgrade(u.cat, &mut u.said);
     u.domains()?;
@@ -209,6 +211,7 @@ pub fn upgrade(ctx: &ExecCtx, cat: &Catalog) -> Result<(Catalog, Vec<(String, St
     u.views()?;
     u.policies()?;
     u.rest()?;
+    u.computed();
     u.cat.names_format = NAMES_FORMAT;
     u.cat.index_keys_begun |= u.cat.catalog_format == 6;
     u.cat.catalog_format = super::persist::CATALOG_FORMAT;
@@ -329,9 +332,14 @@ impl Upgrade<'_, '_> {
         out
     }
 
-    /// `sql` with its `clocked` literals as expressions of the clock, each where that can be bound. None: nowhere.
-    fn lived(&self, by: (u32, &FormatCtx), shape: Shape, sql: &str, clocked: &[(DataType, String, String)]) -> Option<String> {
+    /// `sql`, which `was` says the meaning of, with its `clocked` literals as expressions of the clock. Which those are the binder
+    /// says, not their spelling: `concat('now')` has a word there. None: that can't be told of all of them.
+    /// (`path`, `hidden`: how `was` was read.)
+    #[allow(clippy::type_complexity)]
+    fn lived(&self, by: (u32, &FormatCtx), shape: Shape, sql: &str, (path, hidden): (&[String], (&HashSet<u32>, &HashSet<u32>)), was: &Decisions, clocked: &[(DataType, String, String)]) -> Option<String> {
         use pg_query::protobuf::a_const::Val;
+        // A time that no definition has: a literal that is read as one when it says this is read as one.
+        const PROBE: &str = "2001-02-03 04:05:06.000789";
         let whole = matches!(shape, Shape::View(_) | Shape::Rule(.., false));
         let mut trees: Vec<Node> = match shape {
             Shape::Body(_) => crate::sql::parse::parse(sql).ok()?.into_iter().filter_map(|s| s.stmt).map(|n| *n).collect(),
@@ -341,30 +349,14 @@ impl Upgrade<'_, '_> {
             let one = |n: &Node| if whole || matches!(shape, Shape::Body(_)) { ast::deparse_stmt(n) } else { ast::deparse_expr(n) };
             Some(trees.iter().map(one).collect::<Result<Vec<_>>>().ok()?.join("; "))
         };
-        // The literal at place `at`, as `with` or just read: its text. (One that a cast makes something else of, 'now'::text,
-        // is a word and no time: empty.)
-        let clock = |names: &[String]| names.last().is_some_and(|n| matches!(n.as_str(), "timestamptz" | "timestamp" | "date" | "time" | "timetz"));
+        // The string at place `at`, as `with` or just read: its text.
         let visit = |trees: &mut [Node], at: usize, with: Option<&Node>| -> Option<String> {
             let (mut k, mut found) = (0, None);
             for tree in trees {
-                let mut word = false;
                 crate::sql::nodewalk::node(tree, &mut |n| {
-                    if let Some(NodeEnum::TypeCast(c)) = &n.node
-                        && let Some(NodeEnum::AConst(lit)) = c.arg.as_deref().and_then(|a| a.node.as_ref())
-                        && matches!(lit.val, Some(Val::Sval(_)))
-                    {
-                        word = !c.type_name.as_ref().is_some_and(|t| t.array_bounds.is_empty() && clock(&ast::names(&t.names)));
-                    }
                     if let Some(NodeEnum::AConst(c)) = &n.node
                         && let Some(Val::Sval(s)) = &c.val
                     {
-                        if std::mem::take(&mut word) {
-                            if k == at && found.is_none() {
-                                found = Some(String::new());
-                            }
-                            k += 1;
-                            return;
-                        }
                         if k == at && found.is_none() {
                             found = Some(s.sval.clone());
                             if let Some(w) = with {
@@ -377,37 +369,41 @@ impl Upgrade<'_, '_> {
             }
             found
         };
-        let (all, none) = (self.others.get(&by.0).cloned().unwrap_or_default(), HashSet::new());
-        let everywhere: Vec<String> = self.cat.schemas.values().filter(|s| s.oid >= super::FIRST_USER_OID || s.name == "public").map(|s| s.name.clone()).collect();
-        let binds = |sql: &str| self.read(by, shape, sql, &[], (&none, &none)).is_ok() || self.read(by, shape, sql, &everywhere, (&all.0, &all.1)).is_ok();
-        let (mut at, mut changed) = (0, false);
+        let read = |trees: &[Node]| self.read(by, shape, &text(trees)?, path, hidden).ok();
+        let quoted = |word: &str| crate::sql::func::string::quote_literal_str(word);
+        let probe = ast::parse_expr(&quoted(PROBE)).ok()?;
+        let mut at = 0;
         while let Some(word) = visit(&mut trees, at, None) {
             at += 1;
-            for (ty, _, _) in clocked.iter().filter(|c| c.1 == word) {
-                let to = ty.display();
-                let live = match word.trim().to_ascii_lowercase().as_str() {
-                    "now" => Some("now()"),
-                    "today" => Some("CURRENT_DATE"),
-                    "tomorrow" => Some("(CURRENT_DATE + 1)"),
-                    "yesterday" => Some("(CURRENT_DATE - 1)"),
-                    _ => None,
-                };
-                let quoted = crate::sql::func::string::quote_literal_str(&word);
-                let ways = live.map(|l| format!("({l})::{to}")).into_iter().chain([format!("({quoted}::text)::{to}")]);
-                let found = ways.filter_map(|w| ast::parse_expr(&w).ok()).find_map(|w| {
-                    let mut tried = trees.clone();
-                    visit(&mut tried, at - 1, Some(&w));
-                    text(&tried).filter(|sql| binds(sql)).map(|_| tried)
-                });
-                if let Some(tried) = found {
-                    // (The word may still be there, within the cast of its text: on to the next.)
-                    at -= usize::from(visit(&mut tried.clone(), at - 1, None).as_deref() != Some(&word));
-                    (trees, changed) = (tried, true);
-                    break;
-                }
+            if !clocked.iter().any(|c| c.1 == word) {
+                continue;
             }
+            let mut probed = trees.clone();
+            visit(&mut probed, at - 1, Some(&probe));
+            let Some(uses) = read(&probed) else { continue };
+            let mut as_times = uses.values().filter(|v| v.2 == PROBE).map(|v| v.0).collect::<Vec<_>>();
+            as_times.dedup();
+            let ty = match as_times[..] {
+                [] => continue,
+                [one] => DataType::from_oid(one)?,
+                _ => return None,
+            };
+            let to = ty.display();
+            let live = match word.trim().to_ascii_lowercase().as_str() {
+                "now" => Some("now()"),
+                "today" => Some("CURRENT_DATE"),
+                "tomorrow" => Some("(CURRENT_DATE + 1)"),
+                "yesterday" => Some("(CURRENT_DATE - 1)"),
+                _ => None,
+            };
+            let with = ast::parse_expr(&live.map_or_else(|| format!("({}::text)::{to}", quoted(&word)), |l| format!("({l})::{to}"))).ok()?;
+            visit(&mut trees, at - 1, Some(&with));
+            // (One that is an expression is no string any more.)
+            at -= usize::from(live.is_some());
         }
-        changed.then(|| text(&trees)).flatten()
+        // Every one of them is gone, and every name means what it meant.
+        let now = read(&trees)?;
+        (now.means_what(was) && self.clocked(&now, by.1).is_empty()).then(|| text(&trees)).flatten()
     }
 
     /// The literals of `uses` that say something else under other settings or at another time, and what they
@@ -548,7 +544,8 @@ impl Upgrade<'_, '_> {
     /// given objects, all of that role's with the names it uses, and that works too.
     fn contested(&self, owner: u32, uses: &Decisions, read: impl Fn(&HashSet<u32>) -> Result<Decisions>) -> Result<()> {
         let theirs = self.untrusted(owner, uses);
-        for (_, oid, what) in &theirs {
+        // (A cast is the only one between its types.)
+        for (_, oid, what) in theirs.iter().filter(|x| !matches!(x.0, Ask::Cast { .. })) {
             let of = |oid: &u32| {
                 let f = self.cat.functions.get(oid).map(|f| (f.owner, &f.name));
                 f.or_else(|| self.cat.operators.get(oid).map(|o| (o.owner, &o.name)))
@@ -641,10 +638,16 @@ impl Upgrade<'_, '_> {
                             let instead = before.map_or_else(|_| Vec::new(), |uses| self.untrusted(owner, &uses));
                             if !instead.is_empty() {
                                 let of: Vec<String> = instead.iter().map(|(_, _, what)| what.clone()).collect();
+                                // (Theirs was there first: theirs may be meant. By the oids: a definition has a higher one than
+                                // what it was made with, but one that was replaced since, which can't be told either.)
+                                if way == 1 {
+                                    why = Some(undecided(format!("it can mean {}, and what its owner or a superuser made of the name since. Make it again (CREATE OR REPLACE, or DROP and CREATE)", of.join(", "))));
+                                    break;
+                                }
                                 self.said.push((what(&self.cat), format!("is taken to mean what its owner or a superuser made, not {}: make it again if that isn't meant", of.join(", "))));
                             }
                         }
-                        found = Some(r);
+                        found = Some((r, (path, sets)));
                         break 'found;
                     }
                     // (Why the last way failed says most, but for objects of others'.)
@@ -666,7 +669,7 @@ impl Upgrade<'_, '_> {
                 why = seen_whole;
             }
         }
-        let Some((of_others, uses)) = found else {
+        let Some(((of_others, uses), read_so)) = found else {
             let why = why.map_or_else(String::new, |e| e.message.to_string());
             if matches!(shape, Shape::View(_)) && why.contains("specified in USING clause")
                 && let Some(sql) = mended(&d.sql)
@@ -674,10 +677,7 @@ impl Upgrade<'_, '_> {
                 d.sql = sql;
                 return self.one(owner, made, what, shape, d);
             }
-            // (Said with the object when it is used or printed.)
-            let object = what(&self.cat);
-            self.said.push((object.clone(), format!("can't be bound, and fails when it is used until it is made again: {why}")));
-            d.uses = Arc::new(Decisions::broken(format!("{object}: {why}")));
+            self.untold(what(&self.cat), &why, d);
             return Ok(());
         };
         if !of_others.is_empty() {
@@ -692,21 +692,23 @@ impl Upgrade<'_, '_> {
                 self.said.push((what(&self.cat), format!("is taken to mean the built-in {}, where a user's has the name too: make it again if that isn't meant", users.join(", "))));
             }
         }
-        // ('now' and the like: older builds read them again at each use. That goes on wherever it can.)
+        // ('now' and the like: older builds read them again at each use. That goes on, but where it has to be immutable.)
         let clocked = self.clocked(&uses, &under);
         if !clocked.is_empty() {
             let words = clocked.iter().map(|c| format!("'{}'", c.1)).collect::<Vec<_>>().join(", ");
-            if !std::mem::replace(&mut self.living, true) && !shape.is_frozen() {
-                let live = self.lived((owner, &under), shape, &d.sql, &clocked);
-                if let Some(sql) = live {
-                    self.said.push((what(&self.cat), format!("read {words} again at each use, and goes on doing so: it says now() or CURRENT_DATE instead")));
-                    d.sql = sql;
-                    let r = self.one(owner, made, what, shape, d);
+            if !shape.is_frozen() {
+                let live = (!std::mem::replace(&mut self.living, true)).then(|| self.lived((owner, &under), shape, &d.sql, read_so, &uses, &clocked)).flatten();
+                let Some(sql) = live else {
                     self.living = false;
-                    return r;
-                }
+                    self.untold(what(&self.cat), &format!("it read {words} again at each use, and where that can't be told. Make it again with now() or CURRENT_DATE"), d);
+                    return Ok(());
+                };
+                self.said.push((what(&self.cat), format!("read {words} again at each use, and goes on doing so: it says now() or CURRENT_DATE instead")));
+                d.sql = sql;
+                let r = self.one(owner, made, what, shape, d);
+                self.living = false;
+                return r;
             }
-            self.living = false;
             let values = clocked.iter().map(|c| format!("'{}' is {}", c.1, c.2)).collect::<Vec<_>>().join(", ");
             self.doubted = true;
             self.said.push((what(&self.cat), format!("read {words} again at each use, and can't go on doing so. For good from now on, {values}: make it again if that isn't meant")));
@@ -721,12 +723,19 @@ impl Upgrade<'_, '_> {
         Ok(())
     }
 
+    /// `object`'s definition `d` is one that nobody can tell the meaning of. (Said with the object when it is used or printed.)
+    fn untold(&mut self, object: String, why: &str, d: &mut Def) {
+        d.uses = Arc::new(Decisions::broken(format!("{object}: {why}")));
+        self.said.push((object, format!("can't be bound, and fails when it is used until it is made again: {why}")));
+    }
+
     fn named(cat: &Catalog, kind: &str, schema: u32, name: &str) -> String {
         format!("{kind} {}.{}", super::quote_ident(cat.schema_name(schema)), super::quote_ident(name))
     }
 
     fn domains(&mut self) -> Result<()> {
-        for d in self.cat.domains.values().filter(|d| d.oid >= super::FIRST_USER_OID).cloned().collect::<Vec<_>>() {
+        // (information_schema's too: its views are of them.)
+        for d in self.cat.domains.values().cloned().collect::<Vec<_>>() {
             let mut n = (*d).clone();
             let what = |cat: &Catalog| Self::named(cat, "domain", d.schema, &d.name);
             if let Some(def) = &mut n.default {
@@ -761,8 +770,12 @@ impl Upgrade<'_, '_> {
         for (i, c) in t.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
             let to = &mut n.columns[i];
             let what = |cat: &Catalog| format!("column {} of table {}.{}", super::quote_ident(&c.name), super::quote_ident(cat.schema_name(t.schema)), super::quote_ident(&t.name));
+            self.doubted = false;
             for def in to.default.iter_mut().chain(&mut to.generated) {
                 self.one(t.owner, c.def_oid, &what, Shape::At(Place::column(t, i)), def)?;
+            }
+            if self.doubted && c.virtual_gen {
+                self.virtually.insert(t.oid);
             }
         }
         for con in &mut n.constraints {
@@ -966,5 +979,42 @@ impl Upgrade<'_, '_> {
             self.cat.functions.insert(n.oid, Arc::new(n));
         }
         Ok(())
+    }
+
+    /// What a function that isn't built in gave the sessions that wrote the rows isn't known: a literal in it, or in
+    /// one it calls, may have been another value there. So every index computed with one is built again, and the rows of such
+    /// partitions and CHECKs are looked at, as where the literal is their own.
+    fn computed(&mut self) {
+        let cat = &self.cat;
+        let theirs = |d: &Def| {
+            // (An operator's or a cast's function as well.)
+            d.uses.users().any(|(_, oid)| cat.functions.contains_key(&oid) || cat.operators.contains_key(&oid))
+                || d.uses.casts.iter().any(|(source, target, _)| cat.casts.values().any(|c| c.func != 0 && (c.source, c.target) == (*source, *target)))
+        };
+        // (And what an operator class that isn't built in compares by.)
+        let index = |ix: &super::Index| ix.columns.iter().any(|c| cat.opclasses.contains_key(&c.opclass)) || ix.predicate.iter().chain(ix.columns.iter().filter_map(|c| if let IndexKey::Expr(d) = &c.key { Some(d) } else { None })).any(theirs);
+        let mut look: Vec<u32> = cat.indexes.values().filter(|ix| index(ix)).map(|ix| ix.oid).collect();
+        let mut tables = Vec::new();
+        for t in cat.tables.values() {
+            let class = |k: &super::partition::PartKeyCol| k.opclass.as_ref().is_some_and(|n| cat.opclasses.values().any(|o| n.ends_with(&o.name)));
+            if t.partkey.iter().flat_map(|k| &k.cols).any(|k| class(k) || k.expr.as_ref().is_some_and(theirs)) {
+                look.push(t.oid);
+            }
+            let columns = self.virtually.contains(&t.oid) || t.columns.iter().filter(|c| c.virtual_gen && !c.dropped).filter_map(|c| c.generated.as_ref()).any(theirs);
+            let mut n = None;
+            for (i, con) in t.constraints.iter().enumerate().filter(|(_, c)| c.validated) {
+                if let ConstraintKind::Check { expr, .. } = &con.kind
+                    && (columns || theirs(expr))
+                {
+                    n.get_or_insert_with(|| (**t).clone()).constraints[i].validated = false;
+                    look.push(con.oid);
+                }
+            }
+            tables.extend(n);
+        }
+        for t in tables {
+            self.cat.put_storage(t);
+        }
+        self.cat.recollated.extend(look.into_iter().map(|oid| (oid, true)));
     }
 }

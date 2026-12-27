@@ -2118,7 +2118,7 @@ fn tree_source(ctx: &ExecCtx, cat: &Catalog, rel: Option<&Arc<crate::catalog::Ta
             && is(Place::When(rel), w)
         {
             // (18.6 refuses one: it has Vars of two relations.)
-            return Some(w.sql.clone());
+            return Some(def_shown(ctx, Place::When(rel), w, false));
         }
     }
     None
