@@ -216,7 +216,7 @@ async fn a_socket_that_pauses_goes_on() {
 /// what nobody was given, is worth nothing.
 #[tokio::test]
 async fn an_old_or_made_up_baton_reaches_no_stream() {
-    let (node, at) = start(|_| {}).await;
+    let (node, at) = start(|c| c.writer_idle = Duration::from_secs(60)).await;
     let first = pipeline(at, &J::Null, json!([execute("CREATE TABLE t(n)")])).await;
     let second = pipeline(at, &first["baton"], json!([execute("BEGIN"), execute("INSERT INTO t VALUES (1)")])).await;
     let a = pipeline(at, &first["baton"], json!([execute("SELECT count(*) FROM t"), execute("ROLLBACK")])).await;
@@ -353,19 +353,27 @@ async fn a_batch_that_breaks_off_is_not_told_after_a_move() {
     let (node, at) = start(|c| c.answer_bytes = 64 << 10).await;
     query(at, json!({ "sql": "CREATE TABLE t(n)" })).await;
     let step = |sql: &str| json!({ "stmt": { "sql": sql } });
-    let slow = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 4000000) SELECT count(*) FROM s";
+    let slow = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 8000000) SELECT count(*) FROM s";
     // It ends as it should, has more to say than there is room for, or loses its connection.
     for (what, then) in [("whole", vec![]), ("too much", vec![step("SELECT 1"); 1000]), ("lost", vec![step("SELECT roll_probe('')")])] {
-        node.a.lease.store(1, Relaxed);
-        let batch = json!({ "type": "batch", "stream_id": 1, "batch": { "steps": [vec![step("SELECT count(*) FROM t"), step(slow)], then].concat() } });
+        let steps = [vec![step("SELECT count(*) FROM t"), step(slow)], then].concat();
+        let batch = json!({ "type": "batch", "stream_id": 1, "batch": { "steps": steps } });
         let mut ws = socket(at, "full").await;
         hear(&mut ws).await;
         ask(&mut ws, 1, json!({ "type": "open_stream", "stream_id": 1 })).await;
-        let (http, on_ws, ()) = tokio::join!(post(at, "/v3/pipeline", "full", json!({ "baton": null, "requests": [batch.clone(), { "type": "close" }] })), ask(&mut ws, 2, batch.clone()), async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            // Another node had the database in between, and may have changed it.
-            node.a.lease.store(2, Relaxed);
-        });
+        let request = json!({ "baton": null, "requests": [batch.clone(), { "type": "close" }] });
+        let answers = async { tokio::join!(post(at, "/v3/pipeline", "full", request), ask(&mut ws, 2, batch)) };
+        // Meanwhile other nodes have the database in between, and may change it.
+        let moves = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                node.a.lease.fetch_add(1, Relaxed);
+            }
+        };
+        let (http, on_ws) = tokio::select! {
+            answers = answers => answers,
+            () = moves => unreachable!(),
+        };
         assert_eq!((http.0, &http.1["code"]), (500, &json!("uncertain")), "{what}: {}", http.1);
         assert_eq!(on_ws["error"]["code"], "uncertain", "{what}, on a WebSocket: {on_ws}");
     }

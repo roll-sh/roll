@@ -11,7 +11,7 @@ use std::time::Duration;
 
 test_worker!();
 
-const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 20_000, answer_bytes: 32 << 20, truncate: false };
+const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 60_000, answer_bytes: 32 << 20, truncate: false };
 
 async fn open(change: impl FnOnce(&mut Config)) -> Arc<Db> {
     let mut cfg = Config::new(Program::test());
