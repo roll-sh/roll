@@ -93,7 +93,8 @@ for name in api proxy redis redis-http kafka s3 storage-api queues-amqp queues-s
   previews-smtp apps-listen search-http; do
   flags+=(--$name $L:0)
 done
-"$bin" "${flags[@]}" > "$home/rolld.log" 2>&1 &
+# As rolld/tests/auth.rs starts it (SMALL_STACK).
+RUST_MIN_STACK=${RUST_MIN_STACK:-$((1536 * 1024))} "$bin" "${flags[@]}" > "$home/rolld.log" 2>&1 &
 pid=$!
 # The API's address once every listener is bound (rolld writes the file then).
 for _ in $(seq 120); do
