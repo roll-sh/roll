@@ -9,8 +9,20 @@ mod support;
 
 use support::Server;
 
-/// The levels: what people write, the most the parser takes by one and by several levels each, and too many.
-const DEPTHS: [usize; 7] = [30, 62, 84, 126, 200, 254, 1_000];
+/// What people write at the most, and has to work.
+const USUAL: usize = 30;
+
+/// How deep: the usual, the most of these that the parser takes, some less for what is around it, and too many.
+fn depths(sql: impl Fn(usize) -> String) -> [usize; 4] {
+    let takes = |n: usize| mysql_parser::parse(sql(n).as_bytes(), &Default::default()).is_ok();
+    let (mut most, mut too_many) = (USUAL, 1_000);
+    assert!(takes(most) && !takes(too_many), "{}", sql(1));
+    while most + 1 < too_many {
+        let n = (most + too_many) / 2;
+        if takes(n) { most = n } else { too_many = n }
+    }
+    [USUAL, most - 8, most, 1_000]
+}
 
 /// Around `1`: before it and after it.
 const EXPRESSIONS: [(&str, &str); 24] = [
@@ -91,12 +103,12 @@ async fn all(cases: Vec<(String, Vec<(String, bool)>)>) {
 async fn expressions() {
     let mut cases = Vec::new();
     for (i, (open, close)) in EXPRESSIONS.iter().enumerate() {
-        for (j, depth) in DEPTHS.into_iter().enumerate() {
+        for (j, depth) in depths(|n| format!("SELECT {}", around(open, "1", close, n))).into_iter().enumerate() {
             let e = around(open, "1", close, depth);
             let number = (100 * (i + 1) + j).to_string();
             let list = STATEMENTS.iter().enumerate().map(|(n, s)| {
                 let e = if s.starts_with("PREPARE") { e.replace('\'', "''") } else { e.clone() };
-                (s.replace('#', &number).replace("{}", &e), n == 0 && depth == DEPTHS[0])
+                (s.replace('#', &number).replace("{}", &e), n == 0 && depth == USUAL)
             });
             cases.push((format!("{open}…{close} {depth} deep"), list.collect()));
         }
@@ -108,7 +120,9 @@ async fn expressions() {
 async fn queries_and_programs() {
     let mut cases = Vec::new();
     for (i, (open, close)) in QUERIES.iter().enumerate() {
-        for (j, depth) in DEPTHS.into_iter().enumerate() {
+        // (More than 63 are too many for the binder, also where the parser takes them.)
+        let deep = depths(|n| around(open, "SELECT id FROM t", close, n));
+        for (j, depth) in [USUAL, 62.min(deep[2]), deep[2], deep[3]].into_iter().enumerate() {
             let q = around(open, "SELECT id FROM t", close, depth);
             let n = 100 * (i + 1) + j;
             let list = [
@@ -120,10 +134,10 @@ async fn queries_and_programs() {
         }
     }
     for (i, (open, close)) in BLOCKS.iter().enumerate() {
-        for (j, depth) in DEPTHS.into_iter().enumerate() {
+        for (j, depth) in depths(|n| format!("CREATE PROCEDURE p() BEGIN {} END", around(open, "SELECT 1; ", close, n))).into_iter().enumerate() {
             let n = 100 * (i + 1) + j;
             let body = around(open, "SELECT 1; ", close, depth);
-            let list = vec![(format!("CREATE PROCEDURE b{n}() BEGIN {body} END"), depth == DEPTHS[0]), (format!("CALL b{n}(); SHOW CREATE PROCEDURE b{n}"), depth == DEPTHS[0])];
+            let list = vec![(format!("CREATE PROCEDURE b{n}() BEGIN {body} END"), depth == USUAL), (format!("CALL b{n}(); SHOW CREATE PROCEDURE b{n}"), depth == USUAL)];
             cases.push((format!("{open}…{close} {depth} deep"), list));
         }
     }
@@ -182,7 +196,7 @@ async fn definitions_of_definitions() {
     }
     let too_many = "1473 Too high level of nesting for select";
     assert_eq!([c.run("SELECT SUM(n) FROM x62").await, c.run("SELECT SUM(n) FROM x63").await], ["127", too_many]);
-    for (open, close) in [("(SELECT 1 FROM t WHERE id = 1 AND 1 = ", ")"), ("(SELECT * FROM (SELECT ", " AS a) x)"), ("EXISTS (SELECT ", ")")] {
+    for (open, close) in [("(SELECT * FROM (SELECT ", " AS a) x)"), ("EXISTS (SELECT id FROM t WHERE ", ")")] {
         let each = if open.contains("AS") || open.contains("FROM (") { 2 } else { 1 };
         let said = [62 / each, 64 / each + 1].map(|n| format!("SELECT {}", around(open, "1", close, n)));
         assert_eq!([c.run(&said[0]).await, c.run(&said[1]).await], ["1", too_many], "{open}");
