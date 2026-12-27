@@ -274,11 +274,6 @@ B begin
   | A PRIMARY X GRANTED 10
   | A PRIMARY X GRANTED 20
   | A PRIMARY X,GAP GRANTED 30
-B read pk 10 x nowait
-  B error 3572
-  | A PRIMARY X GRANTED 10
-  | A PRIMARY X GRANTED 20
-  | A PRIMARY X,GAP GRANTED 30
 B read pk 30 x nowait
   B ok 30:0
   | A PRIMARY X GRANTED 10
@@ -1674,10 +1669,6 @@ B begin
   B ok
   | A PRIMARY X,REC_NOT_GAP GRANTED 10
   | A PRIMARY X,REC_NOT_GAP GRANTED 20
-B read pk 10 x nowait
-  B error 3572
-  | A PRIMARY X,REC_NOT_GAP GRANTED 10
-  | A PRIMARY X,REC_NOT_GAP GRANTED 20
 B insert 15
   B ok
   | A PRIMARY X,REC_NOT_GAP GRANTED 10
@@ -2423,5 +2414,437 @@ B commit
   B ok
   C ok
   | A PRIMARY X,REC_NOT_GAP GRANTED 20
+A commit
+  A ok
+
+# read committed through an index: rows that don't match are let go, and their entries
+A begin rc
+  A ok
+A read k .. x if v=5
+  A ok
+B begin
+  B ok
+B read pk .. x nowait
+  B ok 10:0 20:0 30:0
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+B read k .. x nowait
+  B ok 10:0 20:0 30:0
+  | B k X GRANTED 10, 10
+  | B k X GRANTED 20, 20
+  | B k X GRANTED 30, 30
+  | B k X GRANTED supremum pseudo-record
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+B commit
+  B ok
+A update k .. if v=5
+  A ok
+A delete k .. if v=5
+  A ok
+A read u 10..20 s if v=5
+  A ok
+B update k 20
+  B ok
+A commit
+  A ok
+
+# repeatable read through an index: rows that don't match stay locked
+A begin
+  A ok
+A read k .. x if v=5
+  A ok
+  | A k X GRANTED 10, 10
+  | A k X GRANTED 20, 20
+  | A k X GRANTED 30, 30
+  | A k X GRANTED supremum pseudo-record
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 30
+B read pk 20 x nowait
+  B error 3572
+  | A k X GRANTED 10, 10
+  | A k X GRANTED 20, 20
+  | A k X GRANTED 30, 30
+  | A k X GRANTED supremum pseudo-record
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 30
+B insert 15
+  B waits
+  | A k X GRANTED 10, 10
+  | A k X GRANTED 20, 20
+  | A k X GRANTED 30, 30
+  | A k X GRANTED supremum pseudo-record
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 30
+  | B k X,GAP,INSERT_INTENTION WAITING 20, 20
+A commit
+  A ok
+  B ok
+
+# read committed through an index: what was locked before stays, also if it doesn't match now
+A begin rc
+  A ok
+A read pk 20 x
+  A ok 20:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+A read k .. x if v=5
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read pk 10 x nowait
+  B ok 10:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read pk 30 x nowait
+  B ok 30:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B update pk 20
+  B waits
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X,REC_NOT_GAP WAITING 20
+A commit
+  A ok
+  B ok
+
+# read committed through an index: what was changed stays locked
+A begin rc
+  A ok
+A update pk 20
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+A read k .. x if v=5
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+A update k .. if v=5
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read pk 10 x nowait
+  B ok 10:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read k 30 x nowait
+  B ok 30:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read pk 20 s nowait
+  B error 3572
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B update k 20
+  B waits
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B k X GRANTED 20, 20
+  | B PRIMARY X,REC_NOT_GAP WAITING 20
+A commit
+  A ok
+  B ok
+
+# read committed through an index: a shared lock outlives an update that doesn't match
+A begin rc
+  A ok
+A read pk 20 s
+  A ok 20:0
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+A update k 20 if v=5
+  A ok
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+B read k 10 x nowait
+  B ok 10:0
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+B update pk 20
+  B waits
+  | A PRIMARY S,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X,REC_NOT_GAP WAITING 20
+A commit
+  A ok
+  B ok
+
+# read committed through an index: a change that was undone, then a read it doesn't match
+A begin rc
+  A ok
+A update pk 30
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 30
+A save
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 30
+A update k 20
+  A ok
+  | A k X,REC_NOT_GAP GRANTED 20, 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 30
+A back
+  A ok
+  | A k X,REC_NOT_GAP GRANTED 20, 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 30
+A read k .. x if v=5
+  A ok
+  | A k X,REC_NOT_GAP GRANTED 20, 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 30
+B read pk 10 x nowait
+  B ok 10:0
+  | A k X,REC_NOT_GAP GRANTED 20, 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 30
+B update pk 20
+  B waits
+  | A k X,REC_NOT_GAP GRANTED 20, 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 30
+  | B PRIMARY X,REC_NOT_GAP WAITING 20
+A commit
+  A ok
+  B ok
+
+# read committed through an index: a row that was waited for and doesn't match
+A begin
+  A ok
+A update pk 20
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin rc
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read k .. x if v=5
+  B waits
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B PRIMARY X,REC_NOT_GAP WAITING 20
+A commit
+  A ok
+  B ok
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+C read pk .. x nowait
+  C error 3572
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+C read k .. x nowait
+  C error 3572
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+B commit
+  B ok
+
+# read committed through an index: a row that was waited for and matches
+A begin
+  A ok
+A update pk 20
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin rc
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read k .. x if v=1
+  B waits
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B PRIMARY X,REC_NOT_GAP WAITING 20
+A commit
+  A ok
+  B ok 20:1
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+C read pk 10 x nowait
+  C ok 10:0
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+C read pk 30 x nowait
+  C ok 30:0
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+C read pk 20 x nowait
+  C error 3572
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+B commit
+  B ok
+
+# read committed through an index: a row that was waited for and is gone
+A begin
+  A ok
+A delete pk 20
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin rc
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read k 20 x
+  B waits
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B k X,REC_NOT_GAP WAITING 20, 20
+A commit
+  A ok
+  B ok
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+C insert 20
+  C ok
+C read pk .. x nowait
+  C ok 10:0 20:0 30:0
+B commit
+  B ok
+
+# read committed through an index: the entry of a skipped row
+A begin
+  A ok
+A read pk 20 x
+  A ok 20:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin rc
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read k .. x skip
+  B ok 10:0 30:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B k X,REC_NOT_GAP GRANTED 10, 10
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B k X,REC_NOT_GAP GRANTED 30, 30
+  | B PRIMARY X,REC_NOT_GAP GRANTED 10
+  | B PRIMARY X,REC_NOT_GAP GRANTED 30
+A commit
+  A ok
+  | B k X,REC_NOT_GAP GRANTED 10, 10
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B k X,REC_NOT_GAP GRANTED 30, 30
+  | B PRIMARY X,REC_NOT_GAP GRANTED 10
+  | B PRIMARY X,REC_NOT_GAP GRANTED 30
+C read k 20 x nowait
+  C error 3572
+  | B k X,REC_NOT_GAP GRANTED 10, 10
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B k X,REC_NOT_GAP GRANTED 30, 30
+  | B PRIMARY X,REC_NOT_GAP GRANTED 10
+  | B PRIMARY X,REC_NOT_GAP GRANTED 30
+B commit
+  B ok
+
+# read committed through an index: the entry of a skipped row is in the way of its deletion
+A begin
+  A ok
+A read pk 20 x
+  A ok 20:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin rc
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read k 20 x skip
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+A delete pk 20
+  A waits
+  | A k X,REC_NOT_GAP WAITING 20, 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+B commit
+  B ok
+  A ok
+  | A k X,REC_NOT_GAP GRANTED 20, 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+A commit
+  A ok
+
+# read committed through an index: the entry of a row that nowait didn't wait for
+A begin
+  A ok
+A read pk 20 x
+  A ok 20:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin rc
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read k 20 x nowait
+  B error 3572
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+A commit
+  A ok
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+C read k 20 x nowait
+  C error 3572
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+B commit
+  B ok
+
+# read committed through an index: the deadlock's victim gives everything back
+A begin rc
+  A ok
+A read k .. x if v=5
+  A ok
+A update k 10
+  A ok
+  | A k X,REC_NOT_GAP GRANTED 10, 10
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B begin rc
+  B ok
+  | A k X,REC_NOT_GAP GRANTED 10, 10
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B update k 20
+  B ok
+  | A k X,REC_NOT_GAP GRANTED 10, 10
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+B update k 30
+  B ok
+  | A k X,REC_NOT_GAP GRANTED 10, 10
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B k X,REC_NOT_GAP GRANTED 30, 30
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X,REC_NOT_GAP GRANTED 30
+A update k 20
+  A waits
+  | A k X,REC_NOT_GAP GRANTED 10, 10
+  | A k X,REC_NOT_GAP WAITING 20, 20
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B k X,REC_NOT_GAP GRANTED 30, 30
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X,REC_NOT_GAP GRANTED 30
+B update k 10
+  B ok
+  A error 1213
+  | B k X,REC_NOT_GAP GRANTED 10, 10
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B k X,REC_NOT_GAP GRANTED 30, 30
+  | B PRIMARY X,REC_NOT_GAP GRANTED 10
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X,REC_NOT_GAP GRANTED 30
+C read pk 10 x nowait
+  C error 3572
+  | B k X,REC_NOT_GAP GRANTED 10, 10
+  | B k X,REC_NOT_GAP GRANTED 20, 20
+  | B k X,REC_NOT_GAP GRANTED 30, 30
+  | B PRIMARY X,REC_NOT_GAP GRANTED 10
+  | B PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X,REC_NOT_GAP GRANTED 30
+B commit
+  B ok
+C read pk .. x nowait
+  C ok 10:1 20:1 30:1
+A commit
+  A ok
+
+# backwards: the row below the range
+A begin rc
+  A ok
+A read pk 15..18 x desc
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B begin rc
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B read pk 15..18 x desc nowait
+  B error 3572
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B read pk 10 x nowait
+  B error 3572
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
+B insert 12
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 10
 A commit
   A ok

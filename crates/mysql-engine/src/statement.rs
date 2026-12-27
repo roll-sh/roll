@@ -374,7 +374,8 @@ impl Session {
         // Nor does LOCK TABLES say anything of what one is made of: `SHOW FIELDS FROM v` with `v` locked.
         let unlocked = TableLocks::default();
         let grown = self.grown.mark();
-        let (looks, mut looked) = (Arc::<crate::planner::Looks>::default(), false);
+        let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
+        let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_)), lets_go)), false);
         let mut assigns = false;
         loop {
             for ranges in looks.wanted() {
@@ -430,10 +431,13 @@ impl Session {
                         vec![]
                     }
                     Ok(out) => {
+                        if self.executes == PREPARE {
+                            self.described = std::mem::take(&mut b.described);
+                        }
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;
                         drop(b);
-                        self.transaction.holds |= locks;
+                        self.transaction.holds |= locks && self.executes != PREPARE;
                         if !own && !functions.is_empty() {
                             self.may_call(functions.keys()).await?;
                         }
@@ -446,6 +450,7 @@ impl Session {
                         return Ok(out);
                     }
                     Err(Fail::Error(e)) => return Err(e),
+                    Err(Fail::Open(_)) => return Err(crate::bind::unbound(self.executes)),
                     Err(Fail::Missing(names)) => names,
                 }
             };
@@ -805,6 +810,7 @@ impl Session {
 
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
+        self.described.clear();
         let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(text.len(), &mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
         // PREPARE has a text of its own around this.
@@ -833,6 +839,26 @@ impl Session {
         self.renew_rights().await?;
         self.rights.allow(&parsed.statement.kind, self.database.as_deref())?;
         let mut columns = vec![];
+        // What a change's parameters are. What is wrong with it is said when it runs.
+        let change = match &parsed.statement.kind {
+            S::Insert(i) => Some(What::Insert(i)),
+            S::Update(u) => Some(What::Update(u)),
+            S::Delete(d) => Some(What::Delete(d)),
+            _ => None,
+        };
+        if let Some(what) = change.filter(|_| parsed.params > 0) {
+            let env = self.env();
+            let (grown, warned) = (self.grown.mark(), self.warnings.clone());
+            let around = std::mem::replace(&mut self.executes, PREPARE);
+            let bound = self.bind(&env, &[], Mode::Use, what).await.map(drop);
+            self.executes = around;
+            self.grown.back(grown);
+            self.warnings = warned;
+            self.statement_ended(&Ok(())).await?;
+            if bound.is_err() {
+                self.described.clear();
+            }
+        }
         if let S::Query(q) = &parsed.statement.kind {
             let env = self.env();
             let grown = self.grown.mark();

@@ -1,5 +1,5 @@
 import type { Tables } from "../sql/host";
-import { calledOf } from "./dialect";
+import { calledOf } from "./tables";
 
 /**
  * Tables and columns (as "orders.note") that only one of two branches has. Null when a list is cut off:

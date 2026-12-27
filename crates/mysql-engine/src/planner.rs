@@ -19,12 +19,30 @@ use std::sync::{Arc, Mutex};
 /// asked again once somebody has looked ([`Looks::wanted`]). Only for reads that lock and end at a LIMIT, where a
 /// guess could lock a whole table.
 #[derive(Default)]
-pub struct Looks(Mutex<Vec<(Vec<kv_store::KeyRange>, Option<f64>)>>);
+pub struct Looks {
+    asked: Mutex<Vec<(Vec<kv_store::KeyRange>, Option<Looked>)>>,
+    /// Of a query. A change passes rows in order only where that locks fewer: the server asks an index for the ones that
+    /// fit, so it never waits for a row of another queue that somebody has locked. A query of its does.
+    query: bool,
+    /// The transaction lets go of rows that don't fit (READ COMMITTED): passing them keeps nobody else from them.
+    lets_go: bool,
+}
+
+/// How many there are: at least, as far as they were counted, and about.
+#[derive(Clone, Copy)]
+pub struct Looked {
+    pub least: f64,
+    pub about: f64,
+}
 
 impl Looks {
+    pub fn new(query: bool, lets_go: bool) -> Looks {
+        Looks { asked: Mutex::default(), query, lets_go }
+    }
+
     /// So many; `None` the first time.
-    fn rows(&self, of: Vec<kv_store::KeyRange>) -> Option<f64> {
-        let mut all = self.0.lock().unwrap();
+    fn rows(&self, of: Vec<kv_store::KeyRange>) -> Option<Looked> {
+        let mut all = self.asked.lock().unwrap();
         match all.iter().find(|(r, _)| *r == of) {
             Some((_, n)) => *n,
             None => {
@@ -36,11 +54,11 @@ impl Looks {
 
     /// What nobody has looked at yet.
     pub fn wanted(&self) -> Vec<Vec<kv_store::KeyRange>> {
-        self.0.lock().unwrap().iter().filter(|(_, n)| n.is_none()).map(|(r, _)| r.clone()).collect()
+        self.asked.lock().unwrap().iter().filter(|(_, n)| n.is_none()).map(|(r, _)| r.clone()).collect()
     }
 
-    pub fn found(&self, of: Vec<kv_store::KeyRange>, rows: f64) {
-        self.0.lock().unwrap().iter_mut().filter(|(r, _)| *r == of).for_each(|(_, n)| *n = Some(rows));
+    pub fn found(&self, of: Vec<kv_store::KeyRange>, rows: Looked) {
+        self.asked.lock().unwrap().iter_mut().filter(|(r, _)| *r == of).for_each(|(_, n)| *n = Some(rows));
     }
 }
 
@@ -768,6 +786,10 @@ fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
     if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) {
         return None;
     }
+    // Nothing equals it, whatever is compared, or what is NULL.
+    if matches!(other.kind, ExprKind::Const(Value::Null)) {
+        return Some(true);
+    }
     let whole = ty.is_integer() && !matches!(ty.kind, Kind::Year | Kind::Bit);
     let number = match &other.kind {
         ExprKind::Const(Value::Bytes(b)) if other.ty.is_string() && !other.ty.literal_bits && !other.ty.dated => std::str::from_utf8(b).ok().and_then(|s| s.parse::<f64>().ok()),
@@ -776,7 +798,12 @@ fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
         ExprKind::Const(Value::Real(r)) => Some(*r),
         _ => None,
     }.filter(|n| n.is_finite());
-    let small = number.is_some_and(|n| n.abs() < (1u64 << 53) as f64);
+    // A text that isn't a number all through is one too as a double: '2 ', '2abc' and ''. The key is made of the same.
+    let real = number.or_else(|| match &other.kind {
+        ExprKind::Const(v @ Value::Bytes(_)) if other.ty.is_string() && !other.ty.literal_bits && !other.ty.dated => mysql_types::cast::to_f64(v, &other.ty, &mut mysql_types::Env::default()).ok(),
+        _ => None,
+    });
+    let small = real.is_some_and(|n| n.abs() < (1u64 << 53) as f64);
     let same = match by {
         As::Int => ty.is_integer(),
         As::Decimal => ty.kind == Kind::Decimal || ty.is_integer() && other.ty.is_integer() || whole && (other.ty.kind == Kind::Decimal || other.ty.is_string() && number.is_some()),
@@ -786,7 +813,7 @@ fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
         As::Time => ty.kind == Kind::Time && other.ty.kind == Kind::Time,
         As::Real => match ty.kind {
             Kind::Double => true,
-            Kind::Float => other.ty.is_numeric() || number.is_some(),
+            Kind::Float => other.ty.is_numeric() || real.is_some(),
             // A decimal of 15 digits is another double than the next one.
             Kind::Decimal if other.ty.is_real() => return Some(ty.length <= 15),
             _ if whole && other.ty.is_real() => return Some(ty.kind != Kind::BigInt || small),
@@ -860,8 +887,9 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 let mut counted = Vec::new();
                 for c in &mut choices {
                     if let Some(n) = crate::exec::scan::constant_ranges(table, c.index, &c.access, &mut env).and_then(|r| looks.rows(r)) {
-                        c.reads = n;
-                        counted.push((n, c.answered.clone()));
+                        c.reads = n.about.min(ask.table_rows()).max(n.least);
+                        // What is only guessed may be far more than there is, and then reading in order looks cheap.
+                        counted.push((n.least, c.answered.clone()));
                     }
                 }
                 // What an index was asked for a condition by itself is its share of the table.
@@ -871,8 +899,19 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 about = counted.iter().map(hold).reduce(f64::min);
             }
             let narrow = choices.iter().any(|c| !full(c));
+            let (query, lets_go) = f.looks.as_ref().map_or((false, false), |(looks, _)| (looks.query, looks.lets_go));
+            let asked = choices.iter().filter(|c| !c.stops).map(|c| c.reads).reduce(f64::min).unwrap_or(f64::MAX);
             let locks = |c: &Choice| match (f.limit.filter(|_| c.stops), about) {
-                (Some(l), Some(about)) => (c.reads - about.min(c.reads) + l).min(c.reads),
+                (Some(l), Some(about)) => {
+                    let worst = (c.reads - about.min(c.reads) + l).min(c.reads);
+                    match query {
+                        // It takes time to pass rows, but no locks: as long as that isn't much more than the other way.
+                        true if lets_go && worst <= 3.0 * asked => l.min(worst),
+                        // Where it is about the same at worst, it is mostly less.
+                        true => worst * 0.9,
+                        false => worst,
+                    }
+                }
                 (Some(l), None) if !narrow => l.min(c.reads),
                 _ => c.reads,
             };
@@ -1241,6 +1280,8 @@ impl Ask<'_> {
             let same = matches!(by.0.by, As::Int | As::Decimal | As::Real | As::Str(_)) && same_order(by.0.by, &a.ty, e) == Some(true);
             match &e.kind {
                 ExprKind::Const(Value::Null) => continue,
+                // What isn't quite a number is an error only when a row is compared with it.
+                ExprKind::Const(Value::Bytes(b)) if a.ty.is_numeric() && !mysql_types::cast::parse_real(b).1 => return None,
                 ExprKind::Const(_) if same => {}
                 _ => return None,
             }

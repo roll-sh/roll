@@ -448,6 +448,50 @@ async fn a_dump_reads_one_moment_while_others_go_on_writing() {
     assert_eq!(a.run("SELECT * FROM t; COMMIT; SELECT * FROM t").await, "1\nok 0\n1\n2");
 }
 
+/// At READ COMMITTED rows that don't fit are let go of, also those found through an index, or a job queue's workers
+/// lock each other's jobs. Not those that a subquery of the condition has locked, nor what was locked before.
+/// (Which rows are free then was asked of 8.4.13.)
+#[tokio::test(flavor = "multi_thread")]
+async fn read_committed_locks_only_the_rows_that_fit() {
+    let s = Server::start().await;
+    let (mut a, mut b, mut c) = (s.connect(Some("test")).await, s.connect(Some("test")).await, s.connect(Some("test")).await);
+    a.run("CREATE TABLE j (id INT PRIMARY KEY, state VARCHAR(10), run_at INT, KEY s (state));
+        INSERT INTO j WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 200) SELECT n, 'new', n * 7 % 200 FROM q;
+        CREATE TABLE t (id INT PRIMARY KEY, k INT, v INT, KEY k (k)); INSERT INTO t VALUES (10, 10, 0), (20, 20, 0), (30, 30, 0);
+        SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED").await;
+    // Of 200 rows how many are locked.
+    let taken = async |c: &mut support::Client| 200 - c.run("SELECT id FROM j FORCE INDEX (PRIMARY) WHERE id > 0 FOR UPDATE SKIP LOCKED").await.lines().count();
+    let fits = "FORCE INDEX (s) WHERE state = 'new' AND run_at BETWEEN 40 AND 44";
+    for (q, locks) in [(format!("SELECT id FROM j {fits} FOR UPDATE"), 5), (format!("SELECT id FROM j {fits} FOR SHARE SKIP LOCKED"), 5), ("UPDATE j FORCE INDEX (s) SET run_at = 41 WHERE state = 'new' AND run_at BETWEEN 40 AND 44".into(), 5), (format!("SELECT id FROM j {fits} AND id < 0 FOR UPDATE"), 0)] {
+        a.run("BEGIN").await;
+        let said = a.run(&q).await;
+        assert!(!said.contains(' ') || said.starts_with("ok "), "{q}: {said}");
+        assert_eq!(taken(&mut b).await, locks, "{q}");
+        a.run("ROLLBACK").await;
+    }
+    let free = "SELECT id FROM t FORCE INDEX (PRIMARY) WHERE id > 0 FOR UPDATE SKIP LOCKED";
+    for index in ["PRIMARY", "k"] {
+        for (cond, left) in [("v = (SELECT i.v + 5 FROM t i WHERE i.id = 10 FOR UPDATE)", "20\n30"), ("v = (SELECT MAX(i.v) + 5 FROM t i WHERE i.id = o.id AND i.id = 20 FOR UPDATE)", "10\n30"), ("v = 5", "10\n20\n30")] {
+            assert_eq!(a.run(&format!("BEGIN; SELECT id FROM t o FORCE INDEX ({index}) WHERE {cond} FOR UPDATE")).await, "ok 0", "{index}: {cond}");
+            assert_eq!(b.run(free).await, left, "{index}: {cond}");
+            a.run("ROLLBACK").await;
+        }
+    }
+    // KILL while it waits for a row: that one is somebody else's, and what it was given before stays its own.
+    b.run("BEGIN; SELECT id FROM t WHERE id = 20 FOR UPDATE").await;
+    a.run("BEGIN").await;
+    let killer = a.0.killer();
+    let waits = tokio::spawn(async move { (a.run("SELECT id FROM t FORCE INDEX (k) WHERE k > 0 AND v = 0 FOR UPDATE").await, a) });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(Ends(killer));
+    let (said, mut a) = waits.await.unwrap();
+    assert!(said.starts_with("1317 "), "{said}");
+    assert_eq!(c.run(free).await, "30");
+    b.run("DELETE FROM t WHERE id = 30; COMMIT").await;
+    a.run("ROLLBACK").await;
+    assert_eq!(c.run(free).await, "10\n20");
+}
+
 /// The same question by every index, by none, joined by loops and by hashing: one answer.
 #[tokio::test]
 async fn every_plan_gives_the_same_rows() {
@@ -1712,7 +1756,7 @@ async fn an_index_finds_numbers_of_every_type() {
         for v in constants {
             c.run(&format!("SET @v = {v}")).await;
             let ops = ["=", "<=>", "<", "<=", ">", ">="].map(|op| format!("a {op} #"));
-            for cond in ops.into_iter().chain(["a IN (#, 1)", "a IN (3e0, #, 3)", "a BETWEEN # AND 126.5e0", "a BETWEEN 0.5 AND #", "a > # AND a < 9007199254740993"].map(String::from)) {
+            for cond in ops.into_iter().chain(["NOT a > #", "NOT a = #", "a IN (#, 1)", "a IN (3e0, #, 3)", "a BETWEEN # AND 126.5e0", "a BETWEEN 0.5 AND #", "a > # AND a < 9007199254740993"].map(String::from)) {
                 for v in [v, "@v"].into_iter().take(if cond == "a = #" || cond == "a > #" { 2 } else { 1 }) {
                     let cond = cond.replace('#', v);
                     let mut found = Vec::new();
@@ -1739,7 +1783,7 @@ async fn numbers_of_another_type_lock_their_rows() {
     for (cond, most) in [
         ("id = 3e0", 1), ("id <=> 3e0", 1), ("id IN (3e0, 7)", 2), ("id > 995.5e0", 5), ("id < 3e0", 3), ("id BETWEEN 2.5e0 AND 5.5e0", 4), ("id = 3.5e0", 0), ("id = 1e30", 0), ("o = 3e0", 10), ("o = 3.0", 10), ("o = 3.5", 0), ("o IN (3.0, 4)", 20), ("o > 97.5", 20), ("u = 3e0", 10), ("u = -1e0", 0),
         ("b = 3e0", 10), ("b IN (3e0, 7)", 20), ("b = 9007199254740993e0", 0), ("b > 97.5e0", 20), ("m = 3.5e0", 10), ("m IN (3.5e0, 4.5)", 20), ("w = 3.5e0", 10), ("w > 98.4e0", 20), ("f = 3.5e0", 10), ("f = 3.5", 10), ("a = 3e0 AND c = 13e0", 10), ("a = 3 AND c > 80.5e0", 21), ("a = 3e0 AND c IN (13e0, 23)", 20),
-        ("o = @i", 10), ("o = @t", 10), ("o = @d", 10), ("o = @m", 10), ("id = @i", 1), ("b = @t", 10), ("o = '3.0'", 10), ("o = SQRT(9)", 10),
+        ("o = @i", 10), ("o = @t", 10), ("o = @d", 10), ("o = @m", 10), ("id = @i", 1), ("b = @t", 10), ("o = '3.0'", 10), ("o = SQRT(9)", 10), ("NOT o > 1e0", 21), ("NOT (o <> 3)", 10), ("NOT id >= 3", 3),
     ] {
         for q in [format!("SELECT id FROM i WHERE {cond} FOR UPDATE"), format!("UPDATE i SET c = c + 1 WHERE {cond}"), format!("DELETE FROM i WHERE {cond}")] {
             let said = c.run(&format!("BEGIN; {q}")).await;
@@ -1822,6 +1866,315 @@ async fn named_windows_and_any_value() {
     assert!(c.run("SELECT n, ANY_VALUE(v), v FROM t GROUP BY n").await.starts_with("1055 "));
 }
 
+/// The select list of INSERT … SELECT is evaluated for each row just before that is written: what a trigger makes of a user
+/// variable, and what a function finds in the table. (All of it is what 8.4.13 left in `u`, and `@a`.)
+#[tokio::test]
+async fn an_insert_evaluates_its_select_list_row_by_row() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT, g INT); INSERT INTO t VALUES (1, 5, 1), (2, 4, 1), (3, 3, 2), (4, 2, 2), (5, 1, 3); CREATE VIEW w AS SELECT id, n, g FROM t; CREATE TABLE u (k INT AUTO_INCREMENT PRIMARY KEY, a INT, b INT, seen INT); CREATE TABLE plain LIKE u").await;
+    c.run("CREATE TRIGGER ui BEFORE INSERT ON u FOR EACH ROW BEGIN SET NEW.seen = @a; SET @a = @a + 10; END").await;
+    c.run("CREATE FUNCTION f(x INT) RETURNS INT NO SQL BEGIN SET @a = @a + x; RETURN @a; END").await;
+    c.run("CREATE FUNCTION r() RETURNS INT NO SQL RETURN @a").await;
+    c.run("CREATE FUNCTION c() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM u)").await;
+    let mut wrong = String::new();
+    for (into, q, left) in [
+        ("u", "SELECT id, @a FROM t", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, @a FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, @a FROM t ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
+        ("u", "SELECT id, @a FROM t ORDER BY n LIMIT 3", "5/1/1 4/11/11 3/21/21|31"),
+        ("u", "SELECT id, @a FROM t ORDER BY @a, id DESC", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
+        ("u", "SELECT n, @a + 1 FROM t WHERE id > @a / 10", "5/2/1 4/12/11 3/22/21 2/32/31 1/42/41|51"),
+        ("u", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
+        ("u", "SELECT g, @a FROM t GROUP BY g", "1/1/1 2/11/11 3/21/21|31"),
+        ("u", "SELECT g, SUM(n) + @a FROM t GROUP BY g", "1/10/1 2/16/11 3/22/21|31"),
+        ("u", "SELECT g, SUM(n + @a) FROM t GROUP BY g", "1/11/1 2/7/11 3/2/21|31"),
+        ("u", "SELECT g, MAX(n) FROM t GROUP BY g HAVING @a < 15", "1/5/1 2/3/11 3/1/21|31"),
+        ("u", "SELECT DISTINCT g, @a FROM t", "1/1/1 2/11/11 3/21/21|31"),
+        ("u", "SELECT id, @a FROM t WHERE id < 3 UNION ALL SELECT id, @a FROM t WHERE id > 3", "1/1/1 2/1/11 4/1/21 5/1/31|41"),
+        ("u", "SELECT id, @a FROM t WHERE id < 3 UNION SELECT id, @a FROM t WHERE id > 3", "1/1/1 2/1/11 4/1/21 5/1/31|41"),
+        ("u", "SELECT id, x FROM (SELECT id, @a AS x FROM t LIMIT 10) d", "1/1/1 2/1/11 3/1/21 4/1/31 5/1/41|51"),
+        ("u", "SELECT id, @a FROM (SELECT id FROM t LIMIT 10) d", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, ROW_NUMBER() OVER (ORDER BY id) + @a FROM t", "1/2/1 2/13/11 3/24/21 4/35/31 5/46/41|51"),
+        ("u", "SELECT id, (SELECT @a) FROM t", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, (SELECT @a + x.n FROM t x WHERE x.id = t.id) FROM t", "1/6/1 2/15/11 3/24/21 4/33/31 5/42/41|51"),
+        ("u", "SELECT id, @a FROM w ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, f(1) FROM t ORDER BY id", "1/2/2 2/13/13 3/24/24 4/35/35 5/46/46|56"),
+        ("u", "SELECT id, r() FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT id, r() FROM t ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
+        ("u", "SELECT id, c() FROM t ORDER BY id", "1/0/1 2/1/11 3/2/21 4/3/31 5/4/41|51"),
+        ("u", "SELECT id, c() FROM t ORDER BY n", "5/0/1 4/1/11 3/2/21 2/3/31 1/4/41|51"),
+        ("u", "SELECT id, @a := id FROM t ORDER BY id", "1/1/1 2/2/2 3/3/3 4/4/4 5/5/5|15"),
+        ("u", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2/2 4/13/13 3/24/24 2/35/35 1/46/46|56"),
+        ("u", "SELECT t.id, @a FROM t JOIN t y ON y.id = t.id ORDER BY t.id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT t.id, @a FROM t JOIN t y ON y.n = t.n ORDER BY t.id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT k + 5, @a FROM u ORDER BY k", "7/0 8/10 6/1/1 7/11/11|21"),
+        ("u", "SELECT k, @a FROM u ORDER BY a", "7/0 8/10 1/1/1 2/11/11|21"),
+        ("u", "SELECT id, IF(@a > 20, 1, 0) FROM t ORDER BY id", "1/0/1 2/0/11 3/1/21 4/1/31 5/1/41|51"),
+        ("u", "SELECT id, CONCAT(@a, '') FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("u", "SELECT SQL_BUFFER_RESULT id, @a FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
+        ("plain", "SELECT id, @a FROM t", "1/1 2/1 3/1 4/1 5/1|1"),
+        ("plain", "SELECT id, @a FROM t ORDER BY id", "1/1 2/1 3/1 4/1 5/1|1"),
+        ("plain", "SELECT id, @a FROM t ORDER BY n", "5/1 4/1 3/1 2/1 1/1|1"),
+        ("plain", "SELECT id, f(1) FROM t ORDER BY id", "1/2 2/3 3/4 4/5 5/6|6"),
+        ("plain", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2 4/3 3/4 2/5 1/6|6"),
+    ] {
+        c.run("TRUNCATE u; TRUNCATE plain; SET @a = 0").await;
+        if q.contains("FROM u") {
+            c.run("INSERT INTO u (a) VALUES (7), (8)").await;
+        }
+        c.run("SET @a = 1").await;
+        let said = c.run(&format!("INSERT INTO {into} (a, b) {q}")).await;
+        let is = c.run(&format!("SELECT GROUP_CONCAT(CONCAT_WS('/', a, b, seen) ORDER BY k SEPARATOR ' '), @a FROM {into}")).await;
+        if is != left {
+            wrong += &format!("{q}: {said}\n  {is}\n  {left}\n");
+        }
+    }
+    let all = "SELECT GROUP_CONCAT(CONCAT_WS('/', k, IFNULL(a, '-'), IFNULL(b, '-'), IFNULL(seen, '-')) ORDER BY k SEPARATOR ' '), @a FROM u";
+    for (q, left) in [
+        ("INSERT INTO u (k, a) SELECT id, @a FROM t ORDER BY id ON DUPLICATE KEY UPDATE b = @a, seen = VALUES(a)", "1/1/11/1 2/2/21/11 3/3/31/21 4/31/-/31 5/41/-/41|51"),
+        ("REPLACE INTO u (k, a) SELECT id, @a FROM t ORDER BY id", "1/1/-/1 2/11/-/11 3/21/-/21 4/31/-/31 5/41/-/41|51"),
+    ] {
+        c.run("TRUNCATE u; INSERT INTO u (k, a) VALUES (1, 1), (2, 2), (3, 3); SET @a = 1").await;
+        let said = c.run(q).await;
+        let is = c.run(all).await;
+        if is != left {
+            wrong += &format!("{q}: {said}\n  {is}\n  {left}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// An expression makes a text of an ENUM and a SET: it sorts, compares and is stored as one. (MIN and MAX in groups
+/// answer the ENUM again. Types and orders are 8.4.13's.)
+#[tokio::test]
+async fn an_enum_in_an_expression_is_a_text() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, e ENUM('open','new','Done','archived'), s SET('open','new','Done')); INSERT INTO t VALUES (1,'new','new'),(2,'open','open'),(3,'Done','Done'),(4,'archived','open,new'),(5,NULL,NULL),(6,'new',''),(7,'open','new,Done')").await;
+    let mut wrong = String::new();
+    for (x, ty, order) in [
+        ("e", "enum('open','new','Done','archived')", "5271634"),
+        ("COALESCE(e, NULL)", "varchar(8)", "5431627"),
+        ("COALESCE(e)", "varchar(8)", "5431627"),
+        ("IFNULL(e, NULL)", "varchar(8)", "5431627"),
+        ("IFNULL(NULL, e)", "varchar(8)", "5431627"),
+        ("IFNULL(e, e)", "varchar(8)", "5431627"),
+        ("IF(id < 9, e, NULL)", "varchar(8)", "5431627"),
+        ("IF(id < 9, e, e)", "varchar(8)", "5431627"),
+        ("CASE WHEN id < 9 THEN e END", "varchar(8)", "5431627"),
+        ("CASE WHEN id < 9 THEN e ELSE e END", "varchar(8)", "5431627"),
+        ("NULLIF(e, 'x')", "varchar(8)", "5431627"),
+        ("NULLIF(e, NULL)", "varchar(8)", "5431627"),
+        ("GREATEST(e, e)", "varchar(8)", "5431627"),
+        ("ELT(1, e)", "varchar(8)", "5431627"),
+        ("(SELECT e)", "enum('open','new','Done','archived')", "5271634"),
+        ("(SELECT x.e FROM t x WHERE x.id = t.id)", "varchar(8)", "5431627"),
+        ("ANY_VALUE(e)", "varchar(8)", "5431627"),
+        ("LAG(e, 0) OVER (ORDER BY id)", "varchar(8)", "5431627"),
+        ("FIRST_VALUE(e) OVER (PARTITION BY id)", "varchar(8)", "5431627"),
+        ("MAX(e) OVER (PARTITION BY id)", "varchar(8)", "5431627"),
+        ("NTH_VALUE(e, 1) OVER (PARTITION BY id)", "varchar(8)", "5431627"),
+        ("s", "set('open','new','Done')", "5621437"),
+        ("COALESCE(s, NULL)", "varchar(13)", "5631724"),
+        ("COALESCE(s)", "varchar(13)", "5631724"),
+        ("IFNULL(s, NULL)", "varchar(13)", "5631724"),
+        ("IFNULL(NULL, s)", "varchar(13)", "5631724"),
+        ("IFNULL(s, s)", "varchar(13)", "5631724"),
+        ("IF(id < 9, s, NULL)", "varchar(13)", "5631724"),
+        ("IF(id < 9, s, s)", "varchar(13)", "5631724"),
+        ("CASE WHEN id < 9 THEN s END", "varchar(13)", "5631724"),
+        ("CASE WHEN id < 9 THEN s ELSE s END", "varchar(13)", "5631724"),
+        ("NULLIF(s, 'x')", "varchar(13)", "5631724"),
+        ("NULLIF(s, NULL)", "varchar(13)", "5631724"),
+        ("GREATEST(s, s)", "varchar(13)", "5631724"),
+        ("ELT(1, s)", "varchar(13)", "5631724"),
+        ("(SELECT s)", "set('open','new','Done')", "5621437"),
+        ("(SELECT x.s FROM t x WHERE x.id = t.id)", "varchar(13)", "5631724"),
+        ("ANY_VALUE(s)", "varchar(13)", "5631724"),
+        ("LAG(s, 0) OVER (ORDER BY id)", "varchar(13)", "5631724"),
+        ("FIRST_VALUE(s) OVER (PARTITION BY id)", "varchar(13)", "5631724"),
+        ("MAX(s) OVER (PARTITION BY id)", "varchar(13)", "5631724"),
+        ("NTH_VALUE(s, 1) OVER (PARTITION BY id)", "varchar(13)", "5631724"),
+    ] {
+        c.run(&format!("DROP TABLE IF EXISTS m; CREATE TABLE m AS SELECT id, {x} r FROM t")).await;
+        let is = c.run("SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'm' AND COLUMN_NAME = 'r'").await;
+        let sorted = c.run(&format!("SELECT id, {x} r FROM t ORDER BY r, id")).await.lines().map(|l| l.split('|').next().unwrap().to_string()).collect::<String>();
+        if (&is[..], &sorted[..]) != (ty, order) {
+            wrong += &format!("{x}: {is} {sorted}, not {ty} {order}\n");
+        }
+    }
+    for (x, ty, order) in [
+        ("MAX(e)", "enum('open','new','Done','archived')", "120"),
+        ("MIN(e)", "enum('open','new','Done','archived')", "201"),
+        ("ANY_VALUE(e)", "varchar(8)", "012"),
+        ("MAX(s)", "set('open','new','Done')", "210"),
+        ("MIN(s)", "set('open','new','Done')", "021"),
+        ("ANY_VALUE(s)", "varchar(13)", "012"),
+    ] {
+        c.run(&format!("DROP TABLE IF EXISTS m; CREATE TABLE m AS SELECT id % 3 g, {x} r FROM t GROUP BY g")).await;
+        let is = c.run("SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'm' AND COLUMN_NAME = 'r'").await;
+        let sorted = c.run(&format!("SELECT id % 3 g, {x} r FROM t GROUP BY g ORDER BY r, g")).await.lines().map(|l| l.split('|').next().unwrap().to_string()).collect::<String>();
+        if (&is[..], &sorted[..]) != (ty, order) {
+            wrong += &format!("{x} in groups: {is} {sorted}, not {ty} {order}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    // Beside a function of NULL too, which is binary by itself.
+    assert_eq!(c.run("SELECT id FROM t WHERE COALESCE(e, UPPER(NULL)) = 'NEW' ORDER BY id").await, "1\n6");
+    assert_eq!(c.run("SELECT id FROM t WHERE COALESCE(s, RPAD(NULL, 2, '*')) IN ('NEW', 'OPEN') ORDER BY id").await, "1\n2");
+}
+
+/// A parameter is what stands beside it, whatever the client sends it as: exact beside an integer or a DECIMAL.
+/// (Each is 8.4.13's: the type of the column a table gets from it, and its value.)
+#[tokio::test]
+async fn a_parameter_has_the_type_of_what_stands_beside_it() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, b BIGINT, bu BIGINT UNSIGNED, m DECIMAL(24,4), d DOUBLE, s VARCHAR(20)); INSERT INTO a VALUES (1, 9007199254740993, 9007199254740993, 12345678901234567.88, 2.5, '3')").await;
+    let mut wrong = String::new();
+    for (x, v, ty, value) in [
+        ("id + ?", "3", "bigint", "4"),
+        ("id + ?", "2.5", "decimal(65,30)", "3.500000000000000000000000000000"),
+        ("id + ?", "2.5e0", "double", "3.5"),
+        ("id + ?", "'3'", "bigint", "4"),
+        ("id + ?", "'2.5'", "decimal(65,30)", "3.500000000000000000000000000000"),
+        ("id + ?", "NULL", "bigint", "NULL"),
+        ("id + ?", "CAST(9007199254740993 AS SIGNED)", "bigint", "9007199254740994"),
+        ("id + ?", "'9007199254740993'", "bigint", "9007199254740994"),
+        ("m + ?", "3", "decimal(65,30)", "12345678901234570.880000000000000000000000000000"),
+        ("m + ?", "2.5", "decimal(65,30)", "12345678901234570.380000000000000000000000000000"),
+        ("m + ?", "2.5e0", "double", "1.234567890123457e16"),
+        ("m + ?", "'3'", "decimal(65,30)", "12345678901234570.880000000000000000000000000000"),
+        ("m + ?", "'2.5'", "decimal(65,30)", "12345678901234570.380000000000000000000000000000"),
+        ("m + ?", "NULL", "decimal(65,30)", "NULL"),
+        ("m + ?", "CAST(9007199254740993 AS SIGNED)", "decimal(65,30)", "21352878155975560.880000000000000000000000000000"),
+        ("m + ?", "'9007199254740993'", "decimal(65,30)", "21352878155975560.880000000000000000000000000000"),
+        ("d + ?", "3", "double", "5.5"),
+        ("d + ?", "2.5", "double", "5"),
+        ("d + ?", "2.5e0", "double", "5"),
+        ("d + ?", "'3'", "double", "5.5"),
+        ("d + ?", "'2.5'", "double", "5"),
+        ("d + ?", "NULL", "double", "NULL"),
+        ("d + ?", "CAST(9007199254740993 AS SIGNED)", "double", "9.007199254740994e15"),
+        ("d + ?", "'9007199254740993'", "double", "9.007199254740994e15"),
+        ("? * 3", "3", "bigint", "9"),
+        ("? * 3", "2.5", "decimal(65,30)", "7.500000000000000000000000000000"),
+        ("? * 3", "2.5e0", "double", "7.5"),
+        ("? * 3", "'3'", "bigint", "9"),
+        ("? * 3", "'2.5'", "decimal(65,30)", "7.500000000000000000000000000000"),
+        ("? * 3", "NULL", "bigint", "NULL"),
+        ("? * 3", "CAST(9007199254740993 AS SIGNED)", "bigint", "27021597764222979"),
+        ("? * 3", "'9007199254740993'", "bigint", "27021597764222979"),
+        ("ROUND(?)", "3", "decimal(36,0)", "3"),
+        ("ROUND(?)", "2.5", "decimal(36,0)", "3"),
+        ("ROUND(?)", "2.5e0", "double", "2"),
+        ("ROUND(?)", "'3'", "decimal(36,0)", "3"),
+        ("ROUND(?)", "'2.5'", "decimal(36,0)", "3"),
+        ("ROUND(?)", "NULL", "decimal(36,0)", "NULL"),
+        ("ROUND(?)", "CAST(9007199254740993 AS SIGNED)", "decimal(36,0)", "9007199254740993"),
+        ("ROUND(?)", "'9007199254740993'", "decimal(36,0)", "9007199254740993"),
+        ("? + ?", "3", "double", "6"),
+        ("? + ?", "2.5", "double", "5"),
+        ("? + ?", "2.5e0", "double", "5"),
+        ("? + ?", "'3'", "double", "6"),
+        ("? + ?", "'2.5'", "double", "5"),
+        ("? + ?", "NULL", "double", "NULL"),
+        ("? + ?", "CAST(9007199254740993 AS SIGNED)", "double", "1.8014398509481984e16"),
+        ("? + ?", "'9007199254740993'", "double", "1.8014398509481984e16"),
+        ("COALESCE(m, ?)", "3", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "2.5", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "2.5e0", "double", "1.2345678901234568e16"),
+        ("COALESCE(m, ?)", "'3'", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "'2.5'", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "'abc'", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "NULL", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "CAST(9007199254740993 AS SIGNED)", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("COALESCE(m, ?)", "'9007199254740993'", "decimal(65,30)", "12345678901234567.880000000000000000000000000000"),
+        ("IF(1, ?, m)", "3", "decimal(65,30)", "3.000000000000000000000000000000"),
+        ("IF(1, ?, m)", "2.5", "decimal(65,30)", "2.500000000000000000000000000000"),
+        ("IF(1, ?, m)", "2.5e0", "double", "2.5"),
+        ("IF(1, ?, m)", "'3'", "decimal(65,30)", "3.000000000000000000000000000000"),
+        ("IF(1, ?, m)", "'2.5'", "decimal(65,30)", "2.500000000000000000000000000000"),
+        ("IF(1, ?, m)", "NULL", "decimal(65,30)", "NULL"),
+        ("IF(1, ?, m)", "CAST(9007199254740993 AS SIGNED)", "decimal(65,30)", "9007199254740993.000000000000000000000000000000"),
+        ("IF(1, ?, m)", "'9007199254740993'", "decimal(65,30)", "9007199254740993.000000000000000000000000000000"),
+    ] {
+        c.run(&format!("DROP TABLE IF EXISTS tt; SET @v = {v}; PREPARE s FROM 'CREATE TABLE tt AS SELECT {x} r FROM a'")).await;
+        let said = c.run(&format!("EXECUTE s USING {}", vec!["@v"; x.matches('?').count()].join(", "))).await;
+        let is = c.run("SELECT (SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'tt'), (SELECT CAST(r AS CHAR) FROM tt)").await;
+        if is != format!("{ty}|{value}") {
+            wrong += &format!("{x} with {v}: {is}, not {ty}|{value} ({said})\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    // What is stored, and what isn't a number.
+    for (q, v, left) in [
+        ("b = b + ?", "'1'", "9007199254740994|9007199254740993|12345678901234567.8800"), ("b = b + ?", "'2.5'", "9007199254740996|9007199254740993|12345678901234567.8800"), ("bu = bu + ?", "'-1'", "9007199254740993|9007199254740992|12345678901234567.8800"),
+        ("m = m + ?", "'0.1'", "9007199254740993|9007199254740993|12345678901234567.9800"), ("m = m * ?", "'2.7'", "9007199254740993|9007199254740993|33333333033333333.2760"), ("m = CASE WHEN id = 2 THEN m + ? ELSE m END", "'0.1'", "9007199254740993|9007199254740993|12345678901234567.8800"),
+        ("m = ? + ?", "'0.1'", "9007199254740993|9007199254740993|0.2000"), ("m = -?", "'12345678901234567.88'", "9007199254740993|9007199254740993|-12345678901234567.8800"),
+        ("b = b + ?", "'7x'", "1292 Truncated incorrect INTEGER value: '7x'"), ("m = m + ?", "'abc'", "1292 Truncated incorrect DECIMAL value: 'abc'"), ("b = ?", "'abc'", "1366 Incorrect integer value: 'abc' for column 'b' at row 1"),
+    ] {
+        c.run(&format!("SET @v = {v}; PREPARE s FROM 'UPDATE a SET {q}'; BEGIN")).await;
+        let said = c.run(&format!("EXECUTE s USING {}", vec!["@v"; q.matches('?').count()].join(", "))).await;
+        let is = if said.starts_with("ok") { c.run("SELECT b, bu, m FROM a").await } else { said };
+        c.run("ROLLBACK").await;
+        assert_eq!(is, left, "{q} with {v}");
+    }
+    // Beside functions and variables it is of their type; and a trigger sees what is stored.
+    c.run("CREATE FUNCTION fb(x BIGINT) RETURNS BIGINT NO SQL RETURN x + 1").await;
+    c.run("CREATE FUNCTION fd(x DECIMAL(24,4)) RETURNS DECIMAL(24,4) NO SQL RETURN x").await;
+    c.run("CREATE FUNCTION fv(x INT) RETURNS INT NO SQL BEGIN SET @w = IFNULL(@w, 0) + x; RETURN @w; END").await;
+    c.run("SET @i = 9007199254740993, @d = 12345678901234567.88, @s = '7', @w = 0").await;
+    for (x, v, is) in [
+        ("fb(?)", "'9007199254740993'", "9007199254740994"), ("fb(?)", "'2.5'", "4"), ("fd(?)", "'12345678901234567.88'", "12345678901234567.8800"), ("fb(b) + ?", "'9007199254740993'", "18014398509481987"), ("fd(m) * ? = 30864197253086419.7", "'2.5'", "1"),
+        ("? + fb(1)", "'9007199254740993'", "9007199254740995"), ("fb(? + 1)", "'9007199254740993'", "9007199254740995"), ("@i + ?", "'9007199254740993'", "18014398509481986"), ("@d + ? = 12345678901234570.38", "'2.5'", "1"), ("@s + ?", "'2.5'", "9.5"),
+        ("IF(?, fv(1), fv(2))", "'2.5'", "1"), ("IF(?, fv(1), fv(2))", "NULL", "3"), ("@i := @i + ?", "'9007199254740993'", "18014398509481986"), ("@i + ?", "'1'", "18014398509481987"),
+    ] {
+        c.run(&format!("SET @v = {v}; PREPARE s FROM 'SELECT {x} FROM a'")).await;
+        assert_eq!(c.run("EXECUTE s USING @v").await, is, "{x} with {v}");
+    }
+    c.run("CREATE TRIGGER au BEFORE UPDATE ON a FOR EACH ROW BEGIN SET @seen = CONCAT_WS('/', NEW.b, NEW.m, NEW.s); SET @p = @p + 1; END").await;
+    for (q, v, seen) in [
+        ("b = ?", "'2.5'", "3/12345678901234567.8800/3"), ("b = b + ?", "'9007199254740993'", "18014398509481986/12345678901234567.8800/3"), ("b = fb(?)", "'9007199254740993'", "9007199254740994/12345678901234567.8800/3"),
+        ("m = m + ? WHERE @p >= 1", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("m = m + ? * @p", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("s = ?", "'9007199254740993'", "9007199254740993/12345678901234567.8800/9007199254740993"),
+    ] {
+        c.run(&format!("SET @v = {v}, @p = 1; PREPARE s FROM 'UPDATE a SET {q}'; BEGIN")).await;
+        let said = c.run("EXECUTE s USING @v").await;
+        c.run("ROLLBACK").await;
+        assert_eq!(c.run("SELECT @seen").await, seen, "{q} with {v}: {said}");
+    }
+    c.run("DROP TRIGGER au").await;
+    // One that is wrong is an error at once, but where nobody looks at it.
+    c.run("ALTER TABLE a ADD da DATE, ADD dt DATETIME; UPDATE a SET da = '2024-01-31', dt = '2024-01-31 10:00:00'").await;
+    let bad = "1292 Truncated incorrect INTEGER value: 'x'";
+    for (q, v, said) in [
+        ("b = 1 WHERE id = 1 OR b = ?", "'x'", bad), ("b = 1 WHERE id = 7 AND b = ?", "'x'", bad), ("b = 1 WHERE b IN (1, ?)", "'x'", bad), ("b = 1 WHERE NULLIF(b, ?) IS NOT NULL", "'x'", bad), ("b = GREATEST(b, ?)", "'x'", bad),
+        ("b = 1 WHERE COALESCE(b, ?) > 1", "'x'", "ok 1"), ("b = IF(id = 1, 9, b + ?)", "'x'", "ok 1"), ("b = CASE id WHEN 1 THEN 9 WHEN ? THEN 8 END", "'x'", "ok 1"),
+        ("b = 1 WHERE da < ?", "'20240230'", "ok 1"), ("b = 1 WHERE da < ?", "'2024-02-30'", "ok 1"), ("b = 1 WHERE da < ?", "'x'", "1292 Incorrect datetime value: 'x'"), ("b = 1 WHERE da IN (?, '2000-01-01')", "'20240230'", "1292 Incorrect datetime value: '20240230'"),
+        ("b = 1 WHERE dt BETWEEN ? AND '2030-01-01'", "'2024-02-30'", "1292 Incorrect datetime value: '2024-02-30'"), ("b = 1 WHERE dt BETWEEN ? AND '2030-01-01'", "'2024-01-31'", "ok 1"),
+    ] {
+        c.run(&format!("SET @v = {v}; PREPARE s FROM 'UPDATE a SET {}'; BEGIN", q.replace('\'', "''"))).await;
+        let is = c.run("EXECUTE s USING @v").await;
+        c.run("ROLLBACK").await;
+        assert_eq!(is, said, "{q} with {v}");
+    }
+    for (q, v, rows) in [("dt > ?", "'x'", ""), ("dt <= ?", "'2024-02-30'", "1"), ("da = ?", "'2024-02-30'", ""), ("dt > ?", "'0000-00-00'", "1"), ("dt IN ('2020-01-01 10:00:00', ?)", "20240131100000", "1"), ("da NOT IN ('2020-01-01', ?)", "20240131", ""), ("da IN (?, '2020-01-01')", "20240131", "1"), ("COALESCE(da, ?) IS NOT NULL", "'x'", "1"), ("CONV(?, 16, 10) = 255", "'ff'", "1")] {
+        c.run(&format!("SET @v = {v}; PREPARE s FROM 'SELECT id FROM a WHERE {}'", q.replace('\'', "''"))).await;
+        assert_eq!(c.run("EXECUTE s USING @v").await, rows, "{q} with {v}");
+    }
+}
+
+/// Connector/J asks for the words, as Hibernate starts. (The numbers are 8.4.13's.)
+#[tokio::test]
+async fn the_servers_words() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("SELECT COUNT(*), SUM(RESERVED), MIN(WORD), MAX(WORD) FROM information_schema.KEYWORDS").await, "734|262|ACCESSIBLE|ZONE");
+    assert_eq!(c.run("SELECT WORD, RESERVED FROM information_schema.KEYWORDS WHERE WORD IN ('SELECT', 'NAME', 'RANK') ORDER BY WORD").await, "NAME|0\nRANK|1\nSELECT|1");
+}
+
 /// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)
 #[tokio::test]
 async fn exists_evaluates_no_select_list() {
@@ -1870,6 +2223,14 @@ async fn an_empty_queue_locks_nobodys_rows() {
                 wrong += &format!("{level}: {left} left: {q}: {} locked, not {most}\n", all - free);
             }
         }
+        // A backlog behind many that are done, each of which waited once.
+        c.run("CREATE TABLE back (id INT PRIMARY KEY, state VARCHAR(9), KEY (state)); SET cte_max_recursion_depth = 9000; INSERT INTO back SELECT n, 'new' FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n + 1 FROM s WHERE n < 8000) SELECT n FROM s) d; ANALYZE TABLE back; UPDATE back SET state = 'done' WHERE id <= 6500").await;
+        c.run("BEGIN; UPDATE back SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1").await;
+        let free = other.run("SELECT id FROM back USE INDEX () WHERE id > 0 FOR UPDATE SKIP LOCKED").await.lines().count();
+        c.run("ROLLBACK; DROP TABLE back").await;
+        if 8000 - free > 1500 {
+            wrong += &format!("{level}: 1500 wait behind 6500: {} locked\n", 8000 - free);
+        }
         // A new job is kept out by the gap it would go into, and at READ COMMITTED not even by that.
         c.run("BEGIN; SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE").await;
         for (state, kept) in [("new", true), ("later", true), ("aaa", false)] {
@@ -1879,6 +2240,151 @@ async fn an_empty_queue_locks_nobodys_rows() {
             }
         }
         c.run("ROLLBACK").await;
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A text beside a number asks the index for the number it begins with, so that only the row found is locked, as in 8.4.13.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_is_not_quite_a_number_locks_one_row() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, i INT, b BIGINT, KEY (i), KEY (b)); INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, -1, -1), (5, 0, 0), (6, 6, 9007199254740992), (7, 7, 9007199254740993), (8, NULL, NULL); ANALYZE TABLE t").await;
+    let mut wrong = String::new();
+    for column in ["id", "i", "b"] {
+        for (text, op) in ["", "2 ", " 2", "2abc", "é", "2.5x", "-1 "].into_iter().flat_map(|t| [(t, "="), (t, "<=>")]) {
+            let at = format!("{column} {op} '{text}'");
+            let there = c.run(&format!("SELECT id FROM t IGNORE INDEX (i, b) WHERE {at}")).await.lines().filter(|l| l.parse::<i64>().is_ok()).count();
+            let found = c.run(&format!("BEGIN; SELECT id FROM t WHERE {at} ORDER BY id FOR UPDATE")).await.lines().filter(|l| l.parse::<i64>().is_ok()).count();
+            let free = other.run("SELECT id FROM t FORCE INDEX (PRIMARY) FOR UPDATE SKIP LOCKED").await.lines().count();
+            c.run("ROLLBACK").await;
+            if found != there || 8 - free != found {
+                wrong += &format!("{at}: {found} found, not {there}, and {} locked\n", 8 - free);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Past 2^53 two integers are the same double. One that is written or sent (as Node sends each number) beside a column is
+/// compared exactly all the same (in a list too, where 8.4.13 finds 5 as well when it's written); and a parameter that is no date or time is the same as nothing, not even as NULL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, b BIGINT, KEY (b), u BIGINT UNSIGNED, d DECIMAL(20,3), KEY (d), n BIGINT, dt DATETIME, KEY (dt), da DATE, ti TIME, KEY (ti)); INSERT INTO t VALUES (1, 1, 1, 1, 1, '2024-01-01', '2024-01-01', '00:00:01'), (5, 9007199254740993, 9007199254740993, 9007199254740993, 9007199254740993, '2024-01-05', '2024-01-05', '00:00:00'), (6, 9007199254740992, 9007199254740992, 9007199254740992, 9007199254740992, NULL, NULL, NULL), (7, 3, 3, 2.5, 3, '2024-01-07', '2024-01-07', '23:00:00'), (8, NULL, NULL, 0.1, NULL, NULL, NULL, '00:00:02')").await;
+    c.run("SET @r = 9007199254740992e0, @x = 'x', @half = 2.5e0").await;
+    let mut wrong = String::new();
+    for (at, with, theirs) in [
+        ("b = 9007199254740992e0", "", "6"), ("n = 9007199254740992e0", "", "6"), ("u = 9007199254740992e0", "", "6"), ("d = 9007199254740992e0", "", "6"), ("b > 9007199254740992e0", "", "5"), ("n > 9007199254740992e0", "", "5"), ("n < 9007199254740993e0", "", "1 7"), ("d > 9007199254740992e0", "", "5"),
+        ("n IN (9007199254740992e0, 1)", "", "1 6"), ("d IN (9007199254740992e0, 1)", "", "1 6"), ("n BETWEEN 9007199254740992e0 AND 9007199254740992e0", "", "6"), ("d BETWEEN 9007199254740992e0 AND 9007199254740992e0", "", "6"), ("n + 0 = 9007199254740992e0", "", "5 6"), ("n <=> 9007199254740992e0", "", "6"), ("d = 0.1e0", "", "8"),
+        ("n = @r", "", "5 6"), ("b = ?", "@r", "6"), ("b > ?", "@r", "5"), ("d = ?", "@r", "6"), ("b IN (?, 1)", "@r", "1 6"), ("d = ?", "@half", "7"), ("b > ?", "@half", "5 6 7"), ("b = ?", "@half", ""),
+        ("dt <=> ?", "@x", ""), ("NOT dt <=> ?", "@x", "1 5 6 7 8"), ("NOT dt = ?", "@x", ""), ("dt <> ?", "@x", ""), ("dt IN (?, '2024-01-01')", "@x", "1"), ("da <=> ?", "@x", ""), ("ti <=> ?", "@x", ""), ("NOT ti <=> ?", "@x", "1 5 6 7 8"), ("ti = ?", "@x", ""), ("ti > ?", "@x", ""), ("dt <=> ?", "@nothing", "6 8"),
+        ("dt = NULL", "", ""), ("dt <=> NULL", "", "6 8"), ("b <=> NULL", "", "8"),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {at} ORDER BY id");
+        let said = match with {
+            "" => c.run(&sql).await,
+            with => c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING {with}")).await,
+        };
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
+    }
+    for (sql, theirs) in [
+        ("DELETE FROM t WHERE ti = 'abc'", "1292 Incorrect time value: 'abc' for column 'ti' at row 1"), ("PREPARE p FROM 'DELETE FROM t WHERE ti = ?'; EXECUTE p USING @x", "1292 Truncated incorrect time value: 'x'"), ("PREPARE p FROM 'DELETE FROM t WHERE ti > ?'; EXECUTE p USING @x", "1292 Truncated incorrect time value: 'x'"),
+        ("PREPARE p FROM 'DELETE FROM t WHERE ti IN (?, 1)'; EXECUTE p USING @x", "1292 Truncated incorrect time value: 'x'"), ("PREPARE p FROM 'DELETE FROM t WHERE b = ?'; EXECUTE p USING @r", "ok 1"),
+    ] {
+        let said = c.run(&format!("BEGIN; {sql}")).await;
+        c.run("ROLLBACK").await;
+        if !said.ends_with(theirs) {
+            wrong += &format!("{sql}: {said}, not {theirs}\n");
+        }
+    }
+    // A day that its month hasn't got lies after the last one, beside a TIMESTAMP and as the one value of a list too.
+    c.run("CREATE TABLE k (id INT PRIMARY KEY, d DATE, s TIMESTAMP NULL, KEY (s)); INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01'), (3, '2024-03-01', '2024-03-01'), (4, NULL, NULL); SET @f = '2024-02-30', @n = 20240230, @e = ''").await;
+    for (at, with, theirs) in [("s < ?", "@f", "1 2"), ("s < ?", "@n", "1 2"), ("s > ?", "@f", "3"), ("s <> ?", "@f", "1 2 3"), ("d NOT IN (?)", "@f", "1 2 3"), ("d IN (?)", "@f", ""), ("d <=> ?", "@e", ""), ("d < ?", "@f", "1 2")] {
+        let said = c.run(&format!("PREPARE p FROM 'SELECT id FROM k WHERE {at} ORDER BY id'; EXECUTE p USING {with}")).await;
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
+    }
+    // A sum that is stored in a text has the digits of what was sent, where a SELECT has thirty.
+    c.run("CREATE TABLE s (v VARCHAR(20), d DECIMAL(20,3)); INSERT INTO s VALUES (NULL, 1.5); SET @a = '2.5', @b = '2', @c = '1e1', @z = '2.0', @i = 2, @n = 2.5, @two = '2abc'").await;
+    for (sum, with, theirs) in [("? + 1", "@a", "3.5"), ("? + 1", "@b", "3"), ("? + 1", "@c", "11"), ("? + 1", "@z", "3.0"), ("? + 1", "@i", "3"), ("? + 1", "@n", "3.5"), ("? * 2", "@a", "5.0"), ("d + ?", "@a", "4.000"), ("d + ?", "@i", "3.500")] {
+        let said = c.run(&format!("PREPARE p FROM 'UPDATE s SET v = {sum}'; EXECUTE p USING {with}; SELECT v FROM s")).await;
+        if said.lines().last() != Some(theirs) {
+            wrong += &format!("v = {sum} {with}: {said}, not {theirs}\n");
+        }
+    }
+    // Of a text that begins with a time a query takes that.
+    let time = c.run("PREPARE p FROM 'SELECT id FROM t WHERE ti = ?'; EXECUTE p USING @two").await;
+    if !time.lines().any(|l| l == "8") {
+        wrong += &format!("ti = '2abc': {time}\n");
+    }
+    // A date among other things beside a text is the text it is.
+    c.run("CREATE TABLE v (id INT PRIMARY KEY, v VARCHAR(30)); INSERT INTO v VALUES (1, '1'), (2, '2024-01-02'), (3, '2024-01-02 00:00:00'), (4, '20240102'), (6, 'x'), (7, NULL), (8, '2024-1-2'); SET @d = TIMESTAMP'2024-01-02 00:00:00', @a = DATE'2024-01-02'").await;
+    for (at, with, theirs) in [
+        ("v IN (TIMESTAMP'2024-01-02 00:00:00', 1)", "", "1 3"), ("v IN (DATE'2024-01-02', 1)", "", "1 2"), ("v NOT IN (DATE'2024-01-02', 1)", "", "3 4 6 8"), ("v IN (DATE'2024-01-02', DATE'2024-01-03')", "", "2 3 4 8"), ("v IN (DATE'2024-01-02', NULL)", "", "2 3 4 8"), ("v IN (?, 1)", "@d", "1 3"), ("v IN (?, 1)", "@a", "1 2"), ("v IN (?, '1')", "@d", "1 3"),
+    ] {
+        let sql = format!("SELECT id FROM v WHERE {at} ORDER BY id");
+        let said = if with.is_empty() { c.run(&sql).await } else { c.run(&format!("PREPARE p FROM \"{sql}\"; EXECUTE p USING {with}")).await };
+        let ours = said.lines().filter(|l| l.parse::<i64>().is_ok()).collect::<Vec<_>>().join(" ");
+        if ours != theirs {
+            wrong += &format!("{at} {with}: {said}, not {theirs}\n");
+        }
+    }
+    // Nothing equals NULL: no row is locked on the way to that.
+    let mut other = s.connect(Some("test")).await;
+    c.run("BEGIN; SELECT id FROM t WHERE dt = NULL FOR UPDATE").await;
+    let free = other.run("SELECT id FROM t FORCE INDEX (PRIMARY) FOR UPDATE SKIP LOCKED").await;
+    assert!(wrong.is_empty() && free.lines().count() == 5, "{wrong}{free}");
+}
+
+/// CASE, IF and NULLIF make a text of an ENUM, and its position where a number is asked for; others only the text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chosen_enum_is_its_position_beside_a_number() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE e (id INT PRIMARY KEY, e ENUM('z','b','a'), s SET('q','p')); INSERT INTO e VALUES (1, 'z', 'p'), (2, 'b', 'q,p'), (3, 'a', 'q'), (4, NULL, NULL)").await;
+    let mut wrong = String::new();
+    for (e, theirs) in [
+        ("(CASE WHEN id < 9 THEN e END) + 0", "1,2,3,-"), ("(CASE WHEN id < 3 THEN e ELSE 'b' END) + 0", "1,2,0,0"), ("(CASE id WHEN 4 THEN 'x' ELSE e END) + 0", "1,2,3,0"), ("IF(id < 9, e, NULL) + 0", "1,2,3,-"), ("IF(id < 9, s, NULL) + 0", "2,3,1,-"), ("NULLIF(e, 'x') + 0", "1,2,3,-"), ("NULLIF(e, 'b') + 0", "1,-,3,-"),
+        ("COALESCE(e, NULL) + 0", "0,0,0,-"), ("COALESCE(e, 'q') + 0", "0,0,0,0"), ("ABS(IF(id < 9, e, NULL))", "1,2,3,-"), ("CAST(IF(id < 9, e, NULL) AS UNSIGNED)", "0,0,0,-"), ("GREATEST(e, 'a') + 0", "0,0,0,-"), ("(SELECT x.e FROM e x WHERE x.id = e.id) + 0", "0,0,0,-"), ("IF(id < 9, CASE WHEN id < 9 THEN e END, NULL) + 0", "1,2,3,-"),
+        ("IF(id < 9, e, NULL)", "z,b,a,-"), ("(CASE WHEN id < 9 THEN e END) = 2", "0,1,0,-"), ("COALESCE(e, 'q') = 2", "0,0,0,0"), ("IF(IF(id < 9, e, NULL), 'yes', 'no')", "yes,yes,yes,no"),
+        ("CASE WHEN IF(id < 9, e, NULL) THEN 'yes' ELSE 'no' END", "yes,yes,yes,no"), ("IF(id < 9, e, NULL) AND 1", "1,1,1,-"), ("NOT IF(id < 9, e, NULL)", "0,0,0,-"), ("IF(id < 9, e, NULL) IS TRUE", "1,1,1,0"), ("IF(id < 9, e, NULL) XOR 0", "1,1,1,-"),
+    ] {
+        let said = c.run(&format!("SELECT GROUP_CONCAT(IFNULL({e}, '-') ORDER BY id) FROM e")).await;
+        if said.lines().next() != Some(theirs) {
+            wrong += &format!("{e}: {said}, not {theirs}\n");
+        }
+    }
+    let sums = c.run("SELECT SUM(IF(id < 9, e, NULL)), SUM(CASE WHEN id < 9 THEN e END), SUM(COALESCE(e, 'q')), SUM(NULLIF(e, 'x')) FROM e").await;
+    assert!(wrong.is_empty() && sums.starts_with("6|6|0|6"), "{wrong}{sums}");
+}
+
+/// A worker's change doesn't wait for a job of another queue that somebody has locked, though it is the first in the order
+/// asked for: 8.4.13 goes by the index of the queue. (Its SELECT ... FOR UPDATE goes in order there, and waits.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_doesnt_wait_for_a_job_of_another_queue() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    let mut wrong = String::new();
+    for of in [2, 20] {
+        c.run(&format!("CREATE TABLE j (id INT PRIMARY KEY, q VARCHAR(9), at INT, tries INT DEFAULT 0, KEY (q), KEY (at)); INSERT INTO j (id, q, at) SELECT n, IF(n % {of} = 1, 'mail', 'sms'), n FROM (WITH RECURSIVE s AS (SELECT 0 n UNION ALL SELECT n + 1 FROM s WHERE n < 399) SELECT n FROM s) d; ANALYZE TABLE j")).await;
+        c.run("BEGIN; SELECT id FROM j WHERE id = 0 FOR UPDATE").await;
+        for level in ["REPEATABLE READ", "READ COMMITTED"] {
+            for sql in ["UPDATE j SET tries = 1 WHERE q = 'mail' ORDER BY at LIMIT 1", "DELETE FROM j WHERE q = 'mail' ORDER BY at LIMIT 1"] {
+                let said = other.run(&format!("SET innodb_lock_wait_timeout = 1; SET SESSION TRANSACTION ISOLATION LEVEL {level}; BEGIN; {sql}")).await;
+                other.run("ROLLBACK").await;
+                if !said.ends_with("ok 1") {
+                    wrong += &format!("one of {of}, {level}: {sql}: {said}\n");
+                }
+            }
+        }
+        c.run("ROLLBACK; DROP TABLE j").await;
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
