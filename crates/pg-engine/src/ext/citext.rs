@@ -53,6 +53,11 @@ fn default_cmp(l: &[u8], r: &[u8]) -> Ordering {
     }
 }
 
+/// Two citext values as citext_cmp orders them under collation `c`.
+pub fn cmp_under(c: &crate::types::collation::Collation, a: &[u8], b: &[u8]) -> Ordering {
+    c.cmp(&String::from_utf8_lossy(&lower(a)), &String::from_utf8_lossy(&lower(b)))
+}
+
 fn bytes(v: &Value) -> &[u8] {
     match v {
         Value::Ext(_, b) => b,
@@ -61,12 +66,12 @@ fn bytes(v: &Value) -> &[u8] {
     }
 }
 
-/// `citextcmp`: the lowercased strings under the input collation.
+/// `citextcmp`: the lowercased strings under the input collation (none given: the database default).
 fn citextcmp(a: &Value, b: &Value, c: &FnCtx) -> Ordering {
     let (l, r) = (lower(bytes(a)), lower(bytes(b)));
     match c.coll {
         Some(coll) => coll.cmp(&String::from_utf8_lossy(&l), &String::from_utf8_lossy(&r)),
-        None => l.cmp(&r),
+        None => default_cmp(&l, &r),
     }
 }
 
