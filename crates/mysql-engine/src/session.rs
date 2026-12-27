@@ -1,6 +1,6 @@
 //! One connection: its database, variables, prepared statements and transaction.
 
-use crate::access::account::{Account, Known, Who, full, read_only};
+use crate::access::account::{Account, Known, ROLL, Who, full, read_only};
 use crate::access::rights::Rights;
 use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
@@ -67,6 +67,9 @@ pub struct Session {
     pub(crate) explaining: bool,
     /// The last statement's, for SHOW WARNINGS.
     pub(crate) warnings: Warnings,
+    /// `@@warning_count` and `@@error_count`: of the statement before this one, and of this one when it is over.
+    pub(crate) counts_before: (u64, u64),
+    pub(crate) counts_now: (u64, u64),
     /// The running statement's names, as its rights were asked about.
     pub(crate) named: crate::access::named::Named,
     /// The running statement's text, and where it stood in the client's.
@@ -74,6 +77,8 @@ pub struct Session {
     /// What the names in it have made of it.
     pub(crate) grown: Grown,
     tally: Arc<Tally>,
+    /// Its login's own password, when it gave itself another: [`Session::new_password`].
+    pub(crate) new_password: Option<[u8; 32]>,
 }
 
 /// The session's transaction: open from its first statement on.
@@ -147,7 +152,7 @@ impl Session {
         let kept = || Kept::new(engine.room.clone());
         Session {
             texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), named: Default::default(), text: Default::default(), tally: Arc::default(),
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), new_password: None,
         }
     }
 
@@ -164,6 +169,7 @@ impl Session {
             database: self.database.clone(),
             killer: self.killer.clone(),
             me: self.me.clone(),
+            new_password: None,
             // What a trigger does, the statement that fired it did.
             tally: self.tally.clone(),
             counts: self.counts.clone(),
@@ -191,12 +197,15 @@ impl Session {
             found_rows: self.found_rows,
             row_count: 0,
             warnings: Warnings::default(),
+            // For a trigger's first statement.
+            counts_before: (0, 0),
+            counts_now: self.counts_before,
         }
     }
 
     pub(crate) async fn wake(engine: Arc<Engine>, asleep: Asleep) -> Result<Session> {
         let mut s = Session::fresh(engine, asleep.login, Killer::default());
-        s.log_in().await?;
+        s.come_back().await?;
         s.take_roles(asleep.roles);
         s.me.database(asleep.database.as_deref());
         s.counts = asleep.counts;
@@ -230,7 +239,10 @@ impl Session {
         let mut tree = Kept::new(self.engine.room.clone());
         loop {
             let parsed = parse_shared(&sql.slice(at..), &self.parser(), &mut tree);
-            let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| self.note(e))?;
+            let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| {
+                self.warnings = self.fresh_warnings();
+                self.note(e)
+            })?;
             let height = parsed.height;
             if parsed.params > 0 {
                 return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
@@ -559,9 +571,21 @@ impl Session {
     /// An error is a row of SHOW WARNINGS too.
     pub(crate) fn note(&mut self, e: &Error) {
         self.warnings.add(Warning { level: Level::Error, code: e.code, message: e.message.clone(), signal: e.signal.clone() });
+        self.counts_now = self.counts();
+    }
+
+    /// How many warnings there are, and how many of them are errors.
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (self.warnings.count, self.warnings.kept.iter().filter(|w| w.level == Level::Error).count() as u64)
     }
 
     // -- whose session it is
+
+    /// What checks the login's password from now on, if a statement of this session has changed it since
+    /// this was asked last: the connection stays, others with the old one don't.
+    pub fn new_password(&mut self) -> Option<[u8; 32]> {
+        self.new_password.take()
+    }
 
     /// The connections it may know of.
     pub(crate) fn processes(&self) -> Vec<Process> {
@@ -574,13 +598,26 @@ impl Session {
         Box::pin(self.admit()).await.inspect_err(|_| self.killer.kill_connection())
     }
 
+    /// The same for one that was asleep, which its client doesn't know. It isn't a login: a password that
+    /// expired meanwhile is asked for by the next one.
+    async fn come_back(&mut self) -> Result<()> {
+        let out = Box::pin(self.look_up()).await.and_then(|_| self.is_open());
+        out.inspect_err(|_| self.killer.kill_connection())
+    }
+
+    /// 3118 for an account that is locked.
+    fn is_open(&self) -> Result<()> {
+        if matches!(self.login.access, Access::Account { .. }) && self.rights.account().locked {
+            return Err(Error::new(3118, format!("Access denied for user '{}'@'{}'. Account is locked.", self.login.user, self.login.host)));
+        }
+        Ok(())
+    }
+
     async fn admit(&mut self) -> Result<()> {
         self.look_up().await?;
+        self.is_open()?;
         let a = self.rights.account();
         if matches!(self.login.access, Access::Account { .. }) {
-            if a.locked {
-                return Err(Error::new(3118, format!("Access denied for user '{}'@'{}'. Account is locked.", self.login.user, self.login.host)));
-            }
             let since = now_micros() / 1000 - a.password_ms;
             if a.expired || a.lifetime_days.is_some_and(|d| d > 0 && since > d as i64 * 86_400_000) {
                 return Err(Error::new(1862, "Your password has expired. To log in you must change it using a client that supports expired passwords."));
@@ -604,7 +641,13 @@ impl Session {
         let known = self.engine.accounts.known().await?;
         let who = self.login.who();
         let account = match &self.login.access {
-            Access::Full | Access::Data => Account { who, grants: full(), ..Account::default() }.into(),
+            Access::Full => Account { who, grants: full(), ..Account::default() }.into(),
+            Access::Data => {
+                // What it makes to run as somebody else would do there what it may not.
+                let mut grants = full();
+                grants.dynamic.remove("SET_ANY_DEFINER");
+                Account { who, grants, ..Account::default() }.into()
+            }
             Access::ReadOnly => Account { who, grants: read_only(), ..Account::default() }.into(),
             Access::Account { id, .. } => {
                 let found = known.get(&who).filter(|a| a.managed.map_or(a.id, |at| at as u64) == *id);
@@ -635,6 +678,10 @@ impl Session {
     pub(crate) fn may_change_accounts(&self) -> Result<()> {
         if matches!(self.login.access, Access::Data | Access::ReadOnly) {
             return Err(Error::new(1227, "Access denied; users and privileges are changed by who may administer the database"));
+        }
+        // Somebody who may not may have left it there, for one who may to run.
+        if self.programs.at_work() && self.rights.who.user == ROLL {
+            return Err(Error::new(1227, format!("Access denied; a stored program that runs as {ROLL} changes no users and privileges")));
         }
         Ok(())
     }

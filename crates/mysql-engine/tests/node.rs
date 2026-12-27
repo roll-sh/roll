@@ -177,7 +177,9 @@ async fn silence(node: &Node, sql: &str) -> (Duration, Duration, String) {
     longest.store(0, Relaxed);
     let mut s = node.session(Some("test")).await;
     let began = Instant::now();
-    let said = run(&mut s, sql).await;
+    // On the one worker there is, which what takes long may hand on; the test itself has a thread of its own.
+    let asked = sql.to_string();
+    let said = tokio::spawn(async move { run(&mut s, &asked).await }).await.unwrap();
     let took = began.elapsed();
     tokio::time::sleep(Duration::from_millis(5)).await;
     beat.abort();
@@ -187,7 +189,7 @@ async fn silence(node: &Node, sql: &str) -> (Duration, Duration, String) {
 }
 
 /// On one thread, as each statement has one of the node's two.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_statement_gives_way_to_others() {
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;

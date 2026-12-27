@@ -244,7 +244,11 @@ impl Connections {
 
     /// Close the connections of everybody or one user, all or just those whose session is awake.
     pub(crate) fn shut(&self, user: Option<&str>, awake: bool, why: Why) {
-        let some: Vec<_> = self.by_id.lock().values().filter(|h| user.is_none_or(|u| h.user.lock().0 == u) && (!awake || h.awake.load(Ordering::SeqCst))).cloned().collect();
+        self.shut_if(why, |h| user.is_none_or(|u| h.user.lock().0 == u) && (!awake || h.awake.load(Ordering::SeqCst)));
+    }
+
+    pub(crate) fn shut_if(&self, why: Why, which: impl Fn(&Handle) -> bool) {
+        let some: Vec<_> = self.by_id.lock().values().filter(|h| which(h)).cloned().collect();
         some.iter().for_each(|h| h.shut(why));
     }
 

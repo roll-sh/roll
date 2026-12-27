@@ -71,7 +71,7 @@ async fn a_schema_that_isnt_there_and_a_broken_database_end_the_login() {
     assert_eq!(c.query("get").await.unwrap()[1], "shop");
     let e = Client::with(connect().await, CAPS, "app.my-broken", None).await.err().unwrap();
     assert_eq!(error(&e), (1105, "#HY000The database couldn't be opened just now: try again".into()));
-    until("only my-1 is loaded", || s.node.loaded() == 1).await;
+    until("nothing is left of the broken one", || !s.node.is_loaded("my-broken")).await;
 }
 
 #[tokio::test]

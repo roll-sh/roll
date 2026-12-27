@@ -41,6 +41,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Sort in one piece, and let others have the thread meanwhile. (Rows of ORDER BY go to a thread of their own.)
+fn sort_by<T>(all: &mut [T], work: &mut mysql_types::Work, mut compare: impl FnMut(&T, &T) -> std::cmp::Ordering) -> Result<()> {
+    let mut ended = Ok(());
+    all.sort_by(|a, b| {
+        if ended.is_ok() {
+            ended = work.step(16);
+        }
+        compare(a, b)
+    });
+    ended
+}
+
 /// Rows a cursor gives at once, about.
 pub const BATCH: usize = 256;
 /// So long a statement works before others have a turn: a thread is every database's.
@@ -209,10 +221,10 @@ impl Block {
             // What is evaluated again warns again.
             let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
             let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0 };
-            let out = match what {
+            let out = crate::walk::ahead(|| match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
-            };
+            });
             let stop = match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
@@ -236,13 +248,13 @@ impl Block {
                     done.push(cx.call(&call, args).await?);
                 }
                 Stop::Search(s) => drop(self.search(cx, &s, row).await?),
-                Stop::Needs(n, want) => {
+                Stop::Needs(wanted) => for (n, want) in wanted {
                     let query = self.subqueries[n].query.clone();
                     cx.outer.push(row.to_vec());
                     let answer = answer(cx, &query, want).await;
                     cx.outer.pop();
                     self.answers[n] = Some(answer?);
-                }
+                },
             }
         }
     }
