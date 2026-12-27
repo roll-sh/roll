@@ -9244,7 +9244,7 @@ impl Binder<'_, '_> {
             }
             let mut def = (*func::display_def(&fdef)).clone();
             def.arg_names = arg_names;
-            return Ok(Some(Expr::Call(Arc::new(def), args, fdef.ret.clone())));
+            return Ok(Some(Expr::Call(Arc::new(def), args, stored_type(&fdef))));
         }
         self.user_call(fdef, coerced, f.location).map(Some)
     }
@@ -9479,11 +9479,7 @@ impl Binder<'_, '_> {
             });
         }
         if self.deparse {
-            return Ok(Expr::Call(
-                func::display_def(&fdef),
-                coerced,
-                fdef.ret.clone(),
-            ));
+            return Ok(Expr::Call(func::display_def(&fdef), coerced, stored_type(&fdef)));
         }
         if fdef.returns_set {
             return self.user_srf_call(&fdef, coerced, loc);
@@ -9522,7 +9518,7 @@ impl Binder<'_, '_> {
             // ... WITH NO DATA): a body that doesn't bind here (it names a table not on this
             // search_path, as in a pg_dump restore) leaves the call as it is.
             Err(_) if self.unplanned && fdef.language == "sql" => {
-                return Ok(Expr::Call(func::display_def(&fdef), coerced, ret));
+                return Ok(Expr::Call(func::display_def(&fdef), coerced, stored_type(&fdef)));
             }
             Err(e) => return Err(e),
         };
@@ -10644,6 +10640,15 @@ fn resolve_polymorphic(
         c.1 = subst(&c.1);
     }
     Ok(Arc::new(g))
+}
+
+/// The type of a call in a query that is only stored: OUT parameters are the record's columns
+/// (get_expr_result_type), which `(f(1)).*` and `(f(1)).p` need.
+fn stored_type(f: &crate::catalog::Function) -> DataType {
+    match &f.ret {
+        DataType::Record if f.out_cols.len() > 1 => DataType::row(out_fields(f)),
+        ret => ret.clone(),
+    }
 }
 
 /// A function's OUT parameters as its record result's fields (an unnamed one is `columnN`).
