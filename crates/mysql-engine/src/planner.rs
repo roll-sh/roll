@@ -704,6 +704,9 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Optio
 /// and then whether one value of the column at most equals it. (Beside a double an integer is one too, and past 2^53
 /// several are the same one.)
 fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
+    if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) {
+        return None;
+    }
     let whole = ty.is_integer() && !matches!(ty.kind, Kind::Year | Kind::Bit);
     let number = match &other.kind {
         ExprKind::Const(Value::Bytes(b)) if other.ty.is_string() && !other.ty.literal_bits && !other.ty.dated => std::str::from_utf8(b).ok().and_then(|s| s.parse::<f64>().ok()),

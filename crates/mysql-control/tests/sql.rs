@@ -304,3 +304,42 @@ async fn a_prepared_double_locks_the_rows_it_names() {
         }
     }
 }
+
+/// What mysql2 for Node sends: numbers as doubles, in LIMIT too, and texts in the connection's collation, which isn't the
+/// default of its character set. (As 8.4.13; its own EXECUTE takes neither in a LIMIT.)
+#[tokio::test(flavor = "multi_thread")]
+async fn parameters_as_drivers_send_them() {
+    use mysql_async::Value::{Bytes, Double, NULL};
+    let shared = Shared::new("mysql_parameters");
+    let n = shared.node("test", None).await;
+    let (_, url) = n.create("shop").await;
+    let mut c = n.connect(&url).await.unwrap();
+    c.query_drop("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20)); INSERT INTO t VALUES (1, 'abc'), (2, 'ABD'), (3, 'x'), (4, 'y'), (5, NULL)").await.unwrap();
+    let text = |s: &str| Bytes(s.into());
+    let q = "SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?";
+    for (limit, offset, found) in [(Double(2.0), Double(1.0), vec![2, 3]), (text("2"), text("1"), vec![2, 3]), (text("2.5"), text("x"), vec![1, 2]), (NULL, Double(0.0), vec![])] {
+        assert_eq!(c.exec::<i64, _, _>(q, (&limit, &offset)).await.unwrap(), found, "{limit:?} {offset:?}");
+    }
+    for bad in [Double(2.5), Double(-1.0), Double(1e20), Double(f64::NAN)] {
+        let e = c.exec_drop(q, (&bad, 0)).await.unwrap_err();
+        assert!(e.to_string().contains("Incorrect arguments to mysqld_stmt_execute"), "{bad:?}: {e}");
+    }
+    c.exec_drop("UPDATE t SET s = 'z' ORDER BY id DESC LIMIT ?", (Double(1.0),)).await.unwrap();
+    assert_eq!(c.affected_rows(), 1);
+    assert_eq!(c.exec_first::<i64, _, _>("SELECT MAX(n) FROM (SELECT NTILE(?) OVER (ORDER BY id) n FROM t) x", (Double(2.0),)).await.unwrap(), Some(2));
+    assert_eq!(c.exec_first::<i64, _, _>("SELECT MAX(n) FROM (SELECT COUNT(*) OVER (ORDER BY id ROWS ? PRECEDING) n FROM t) x", (Double(1.0),)).await.unwrap(), Some(2));
+    c.query_drop("PREPARE p FROM 'SELECT id FROM t LIMIT ?'; SET @a = '2'").await.unwrap();
+    assert_eq!(code(c.query_drop("EXECUTE p USING @a").await.unwrap_err()), 1210);
+
+    for names in ["utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_0900_ai_ci"] {
+        c.query_drop(format!("SET NAMES utf8mb4 COLLATE {names}")).await.unwrap();
+        assert_eq!(c.exec::<i64, _, _>("SELECT id FROM t WHERE s LIKE CONCAT('%', ?, '%') ORDER BY id", ("ab",)).await.unwrap(), [1, 2], "{names}");
+        assert_eq!(c.exec_first::<(String, i64, i64), _, _>("SELECT COLLATION(?), COERCIBILITY(?), ? = 'É'", ("a", "a", "é")).await.unwrap(), Some((names.into(), 4, 1)));
+    }
+    c.query_drop("SET NAMES utf8mb4 COLLATE utf8mb4_bin").await.unwrap();
+    assert_eq!(c.exec_first::<i64, _, _>("SELECT ? = ?", ("É", "é")).await.unwrap(), Some(0));
+    c.query_drop("SET collation_connection = latin1_swedish_ci").await.unwrap();
+    assert_eq!(c.exec_first::<(String, i64), _, _>("SELECT HEX(?), CHAR_LENGTH(?)", ("é", "é")).await.unwrap(), Some(("E9".into(), 1)));
+    // Not a number equals no row, by an index or without one.
+    assert_eq!(c.exec::<i64, _, _>("SELECT id FROM t WHERE id = ? OR id IN (?, 3) OR id + 0 = ?", (f64::NAN, f64::NAN, f64::NAN)).await.unwrap(), [3]);
+}

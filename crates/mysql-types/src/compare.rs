@@ -192,7 +192,8 @@ impl Comparator {
             As::Decimal => cast::to_decimal(a, &self.a, env)?.cmp(&cast::to_decimal(b, &self.b, env)?),
             As::Real => {
                 let (x, y) = (cast::to_f64(a, &self.a, env)?, cast::to_f64(b, &self.b, env)?);
-                x.partial_cmp(&y).unwrap_or(Ordering::Equal)
+                // (No column has a NaN, but a parameter can be one. It equals nothing.)
+                x.partial_cmp(&y).unwrap_or(Ordering::Greater)
             }
             As::Str(c) => {
                 let x = cast::to_collation(a, &self.a, c, env)?;

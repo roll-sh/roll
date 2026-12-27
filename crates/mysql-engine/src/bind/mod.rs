@@ -19,6 +19,7 @@ mod view;
 mod window;
 pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
+pub(crate) use query::limit_of;
 pub use grown::Grown;
 
 use crate::access::account::Known;
@@ -66,7 +67,9 @@ pub struct Settings<'a> {
     /// one tree. Empty when it was warned of before (a prepared statement, a view).
     pub text: (&'a [u8], u32),
     pub user_vars: &'a UserVars,
-    /// Nothing in the statement gives one of them a value.
+    /// What runs a prepared statement, by its name in messages.
+    pub executes: &'static str,
+    /// Nothing in the statement gives a user variable a value.
     pub given: bool,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a SystemVariables<'a>,
