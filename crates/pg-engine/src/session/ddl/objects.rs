@@ -262,6 +262,8 @@ fn deletion_locks(cat: &Catalog, (class, oid, sub): crate::catalog::depend::Addr
             {
                 v.extend(cat.default_partition(*p).filter(|d| *d != oid).map(|d| (d, ACCESS_EXCLUSIVE)));
             }
+            // (index_drop: an index's table, whose indexes others list once they have it.)
+            v.extend(cat.indexes.get(&oid).filter(|_| sub == 0).map(|ix| (ix.table, ACCESS_EXCLUSIVE)));
             v
         }
         CONSTRAINT => {
@@ -6483,10 +6485,22 @@ impl Ddl<'_, '_> {
         }
         for t in &targets {
             let root = t.obj.0 == depend::REL && t.obj.2 == 0 && roots.contains(&t.obj);
+            // (An index the command names has its table locked already, as it is dropped: CONCURRENTLY or not.)
+            if root && cat.indexes.contains_key(&t.obj.1) {
+                continue;
+            }
             for (rel, mode) in deletion_locks(&cat, t.obj) {
                 if !(root && rel == t.obj.1) {
                     self.note_lock_ok(rel, mode)?;
                 }
+            }
+        }
+        // (So is every other object it takes along: whoever makes something by one waits, or is waited for and then found.)
+        let mut others: Vec<&depend::Target> = targets.iter().filter(|t| t.obj.0 != depend::REL && t.obj.2 == 0 && !roots.contains(&t.obj)).collect();
+        others.sort_by_key(|t| t.met);
+        for t in others {
+            if let Some((class, oid)) = super::locked_as(&cat, t.obj.0, t.obj.1) {
+                self.lock_object(class, oid, crate::txn::locks::LockMode::AccessExclusive)?;
             }
         }
         if self.moved_on() {
