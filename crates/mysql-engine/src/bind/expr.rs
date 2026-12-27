@@ -255,9 +255,10 @@ impl Binder<'_> {
                 if name.schema.is_none() && name.name.name.eq_ignore_ascii_case("grouping") {
                     return self.grouping(args);
                 }
+                // `a || b` begins where `a` does. It can only be NULL when they can, which CONCAT() doesn't say.
+                let bars = name.name.name == "concat" && args.len() == 2 && e.span.end > 0 && args[0].span.start == e.span.start;
                 let mut e = self.function(name, args)?;
-                // `a || b` stands where `a` does. It can only be NULL when they can, which CONCAT() doesn't say.
-                if name.name.name == "concat" && args.len() == 2 && name.name.span.end > 0 && args[0].span == name.name.span {
+                if bars {
                     match &e.kind {
                         ExprKind::Const(v) => e.nullable = v.is_null(),
                         ExprKind::Call { args, .. } => e.nullable = args.iter().any(|a| a.nullable),

@@ -431,7 +431,14 @@ impl<'a> Maker<'a> {
                 None => Value::Null,
                 Some(s) => {
                     let v = &before[*s];
-                    if from.types[*s] == *ty { v.clone() } else { cast::store(v, &from.types[*s], ty, &column.name, cx.env)? }
+                    if from.types[*s] == *ty {
+                        v.clone()
+                    } else {
+                        cast::store(v, &from.types[*s], ty, &column.name, cx.env).map_err(|e| match e.code {
+                            1406 => Error::new(1265, format!("Data truncated for column '{}' at row {}", column.name, cx.env.row)),
+                            _ => e,
+                        })?
+                    }
                 }
             });
             if row.last().is_some_and(Value::is_null) && !column.nullable && column.generated.is_none() && !column.auto_increment {

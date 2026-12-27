@@ -97,8 +97,7 @@ impl Definition {
         let is_query = |e: &A| matches!(e, A::Subquery(_) | A::Exists(_) | A::InQuery { .. } | A::Quantified { .. });
         match &e.kind {
             k if matches!(k, A::UserVar(_) | A::AssignUserVar { .. } | A::SystemVar { .. }) || is_query(k) && names_a_variable(e) => Err(match self {
-                Definition::Part(_) => self.nothing_else(),
-                Definition::Default(c) | Definition::Generated(c) => Error::new(3772, format!("Default value expression of column '{c}' cannot refer user or system variables.")),
+                Definition::Default(c) | Definition::Generated(c) | Definition::Part(c) => Error::new(3772, format!("Default value expression of column '{c}' cannot refer user or system variables.")),
                 Definition::Check(_) => Error::new(3816, format!("{} cannot refer to a user or system variable.", self.starts())),
             }),
             A::Param(_) => Err(self.nothing_else()),
