@@ -3261,9 +3261,13 @@ impl<'c> TypeRows<'c> {
             && let Some(def) = &d.default
         {
             let place = Place::Default(&d.base, &d.name);
-            let shown = def_shown(ctx, place, def, false);
-            row[29] = nm(def_node_tree(ctx, place, def).unwrap_or_else(|| shown.clone()));
-            row[30] = nm(d.default_text.clone().unwrap_or(shown));
+            let tree = def_node_tree(ctx, place, def);
+            // (DefineDomain: a NULL constant is no default. Over a domain it isn't one: that domain's checks are around it.)
+            if d.parent.is_some() || !tree.as_ref().is_some_and(|t| t.starts_with("{CONST ") && t.contains(":constisnull true")) {
+                let shown = def_shown(ctx, place, def, false);
+                row[29] = nm(tree.unwrap_or_else(|| shown.clone()));
+                row[30] = nm(d.default_text.clone().unwrap_or(shown));
+            }
         }
         // A made base type's own attributes (its array's alignment follows it).
         if let Some(d) = cat.base_types.get(&oid) {
@@ -4011,7 +4015,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     base,
                     // (A domain over a domain has none: DefineDomain takes the typmod
                     // written after the base type's name, and a domain's name takes none.)
-                    if d.parent.is_some() { -1 } else { d.base.catalog_typmod() },
+                    if d.parent.is_some() || d.base_domain.is_some() { -1 } else { d.base.catalog_typmod() },
                     d.not_null,
                     0,
                 );
@@ -4153,10 +4157,11 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     ),
                 ] {
                     let typtype = if oid == r.oid { 'r' } else { 'm' };
+                    let schema = if oid == r.oid { r.schema } else { cat.multirange_schema(r) };
                     push(
                         oid,
                         name.clone(),
-                        r.schema,
+                        schema,
                         &t,
                         typtype,
                         0,
@@ -4170,7 +4175,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     push(
                         array_oid,
                         cat.array_typname(array_oid, name),
-                        r.schema,
+                        schema,
                         &a,
                         'b',
                         oid,
@@ -4792,7 +4797,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                         // (A NOT NULL constraint has no expression; a CHECK's is its node
                         // tree over VALUE.)
                         opt(expr.map(|e| {
-                            let place = Place::Domain(&d.base);
+                            let place = Place::Domain(&d.base, d.over());
                             def_node_tree(ctx, place, e).unwrap_or_else(|| def_shown(ctx, place, e, false))
                         })),
                     ]);
@@ -6779,7 +6784,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     ]);
                 }
                 for (name, sql) in &d.checks {
-                    let expr = def_shown(ctx, Place::Domain(&d.base), sql, false);
+                    let expr = def_shown(ctx, Place::Domain(&d.base, d.over()), sql, false);
                     out.push(vec![
                         nm(&dbname),
                         nm(cat.schema_name(d.schema)),

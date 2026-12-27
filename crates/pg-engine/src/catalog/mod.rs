@@ -1699,6 +1699,13 @@ impl CompositeType {
     }
 }
 
+impl Domain {
+    /// The domain, or the array of one, it is declared over (typbasetype), which `base` doesn't say.
+    pub fn over(&self) -> Option<u32> {
+        self.parent.or(self.base_domain)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Domain {
     pub oid: u32,
@@ -4106,14 +4113,15 @@ impl Catalog {
     }
 
     /// A domain's constraints in the order they are checked: NOT NULL (its own or an
-    /// ancestor's), then the CHECKs of each level by name, ancestors first.
-    pub fn domain_constraints(&self, d: &Domain) -> (bool, Vec<(String, Def)>) {
+    /// ancestor's), then the CHECKs of each level by name, ancestors first; each with what its own domain is over, as it is
+    /// bound (`Place::Domain`).
+    pub fn domain_constraints(&self, d: &Domain) -> (bool, Vec<(String, Def, Option<u32>)>) {
         let mut not_null = false;
         let mut levels = Vec::new();
         let mut cur = Some(d);
         while let Some(x) = cur {
             not_null |= x.not_null;
-            let mut checks = x.checks.clone();
+            let mut checks: Vec<_> = x.checks.iter().map(|(name, c)| (name.clone(), c.clone(), x.over())).collect();
             checks.sort_by(|a, b| a.0.cmp(&b.0));
             levels.push(checks);
             cur = x.parent.and_then(|p| self.domains.get(&p)).map(|p| &**p);
