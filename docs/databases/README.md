@@ -5,6 +5,10 @@ Two serverless databases for people and their agents, on the same fleet as roll'
 - **roll sqlite**: real SQLite (the public-domain library), many small databases, over HTTP.
 - **roll mysql**: an engine of roll's own in Rust that speaks MySQL 8.4's protocol and SQL.
 
+**Neither is released.** A rolld runs one only when `ROLL_PRODUCTS` names it, unlike every other product
+(`Product::UNRELEASED` in `crates/rolld/src/products.rs`), and a node without them binds, makes, asks and
+times nothing for them. What to settle before that changes: [switching-on.md](switching-on.md).
+
 Neither is on roll.sh yet (`ROLL_PRODUCTS` in `deploy/cloud/aws/roll-cloud.yaml` names neither): each
 waits for a security review of its own.
 
@@ -62,6 +66,44 @@ processes' own, not the databases'. (The processor time is the rest of rolld's: 
 sqlite takes 10 ms in 60 s, and after 3,000 databases none from the tenth second on.) The first answer of
 one that slept took 205 ms (the median of 20, worst 1.7 s), a process for its SQLite included; what
 object storage adds is in [sqlite-pages.md](sqlite-pages.md).
+
+**Measured for roll mysql** (2026-12-27, the same machine), whose clients hold connections open for days.
+`mysql-control/tests/idle.rs` with 10,000 databases, 1,000 connections and 60 s, the clients in a process of
+their own:
+
+| | Bytes held | Requests to object storage in 60 s | Processor time in 60 s |
+| --- | ---: | ---: | ---: |
+| 10,000 databases made, used once and asleep | 8,917 | none | 40 ms |
+| and 1,000 connections open and idle, each to a database of its own | 6,848 a connection | none | 20 ms |
+| 1,000 connections closed again (1,200 databases) | 3,751 | | |
+
+Nothing is loaded for an open connection. On a node of a cluster no lease is held either, 30 to 40 s after the
+last use; 3,000 databases left 2,643 bytes there. A client with `autocommit = 0` that reads once and forgets
+its transaction keeps its database loaded until the limit (`StoreOptions::tx_idle`, 10 minutes), then it sleeps,
+and the client's next statement runs without an error.
+
+A whole rolld with 10,000 roll mysql databases, beside one that never had any:
+
+| | never had one | had 10,000 | with 1,000 connections open |
+| --- | ---: | ---: | ---: |
+| Resident memory | 606 MB | 611 MB | 624 MB (the other 606) |
+| Processor time in 60 s | 2.9 s | 3.3 s | 1.8 s (the other 2.2) |
+| Databases loaded | | 0 | 0, from 15 s after their last statement |
+
+100 clients that forgot a transaction there: 100 databases loaded a minute later, none 639 s after they read.
+
+**The first answer after sleep**, from that rolld, object storage in a local directory (median of 20, worst):
+
+| | median | worst |
+| --- | ---: | ---: |
+| roll mysql, an open connection | 11 ms | 68 ms |
+| roll mysql, a new connection (four rounds) | 8 to 22 ms | 2.6 s |
+| roll mysql, the console | 15 ms | 170 ms |
+| roll sqlite, the console | 170 ms | 373 ms |
+
+roll sqlite's includes starting a process for the database's SQLite. How much of it that is, and how much of
+that is gVisor's, wasn't measured. One more round of 20 new connections to roll mysql, the first after
+10,000 databases, had a median of 202 ms; it didn't come back.
 
 ## The layers
 

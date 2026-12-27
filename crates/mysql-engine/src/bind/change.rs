@@ -123,7 +123,7 @@ impl Binder<'_> {
                 }
                 Some(q)
             }
-            ast::InsertSource::Values(_) => None,
+            ast::InsertSource::Values(_) | ast::InsertSource::Listed { .. } => None,
         };
         self.rereads = true;
         self.blocks.push(Block { clause: "field list", ..Block::default() });
@@ -143,12 +143,14 @@ impl Binder<'_> {
                     for (n, row) in rows.iter().enumerate() {
                         // `VALUES ()` is a row of defaults.
                         if row.len() != columns.len() && !(row.is_empty() && i.columns.as_ref().is_none_or(Vec::is_empty)) {
-                            return Err(wrong_count(n + 1).into());
+                            return Err(wrong_count(self.rows_before + n + 1).into());
                         }
                         out.push(row.iter().map(|e| self.given(e)).collect::<Bound<Vec<_>>>()?);
                     }
                     Source::Values(out)
                 }
+                // Whoever runs it binds them, some at a time ([`crate::listed`]); EXPLAIN says nothing of them.
+                ast::InsertSource::Listed { .. } => Source::Values(vec![]),
             };
             let mut on_duplicate = Vec::new();
             self.block().tables[0].optional = false;
@@ -159,25 +161,29 @@ impl Binder<'_> {
                 let new = self.block().tables.last_mut().unwrap();
                 new.named_as(&names);
                 match &i.row_alias {
-                    None => new.columns.iter_mut().for_each(|c| c.joined = true),
+                    None => new.joined = (0..new.columns.len()).collect(),
                     Some(a) if a.columns.is_empty() => {}
                     Some(a) => {
                         if a.columns.len() != columns.len() {
                             return Err(wrong_count(1).into());
                         }
                         let names: Vec<_> = columns.iter().zip(&a.columns).map(|(at, n)| (*at, n.name.clone())).collect();
-                        for (at, c) in new.columns.iter_mut().enumerate() {
+                        let mut list = new.columns.list.clone();
+                        for (at, c) in list.iter_mut().enumerate() {
                             c.name = names.iter().find(|(n, _)| *n == at).map_or(String::new(), |(_, n)| n.clone());
                         }
+                        new.columns = Columns::new(list, Default::default());
                     }
                 }
                 for of in beside.chunk_by(|a, b| from(a.0) == from(b.0)) {
                     let n = of[0].0;
                     let columns = of.iter().map(|(n, o)| Column {
-                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true, joined: n.table.is_some(),
+                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true,
                     }).collect();
                     let alias = n.table.as_ref().map_or(BESIDE, |t| &t.name).to_string();
                     self.add(n.schema.as_ref().map(|s| s.name.clone()), alias, columns)?;
+                    let table = self.block().tables.last_mut().unwrap();
+                    table.joined = of.iter().enumerate().filter(|(_, (n, _))| n.table.is_some()).map(|(at, _)| at).collect();
                 }
                 for a in &i.on_duplicate {
                     let at = place(&names, &a.column)?;
@@ -232,6 +238,19 @@ impl Binder<'_> {
                     changed.len() - 1
                 });
                 set.push((n, c, given));
+            }
+            // A row that moves by one name of its table can't be found by the other.
+            let block = b.blocks.last().unwrap();
+            for (n, x) in changed.iter().enumerate() {
+                for (m, y) in changed.iter().enumerate().skip(n + 1) {
+                    let (Some(t), Some(u)) = (block.stored(x.table), block.stored(y.table)) else { continue };
+                    let moves = |(side, at, _): &(usize, usize, Given)| (*side == n || *side == m) && keeps_place(t, *at);
+                    if t.id == u.id && set.iter().any(moves) {
+                        let (first, second) = if x.table < y.table { (x, y) } else { (y, x) };
+                        let name = |c: &Changed| block.tables[c.table].alias.clone();
+                        return Err(Error::new(1706, format!("Primary key/partition key update is not allowed since the table is updated both as '{}' and '{}'.", name(first), name(second))).into());
+                    }
+                }
             }
             Ok(changed)
         })?;
@@ -316,7 +335,9 @@ impl Binder<'_> {
             self.place_keys(&mut f.items)?;
             let parts = self.part_values(&f.items)?;
             put_parts(&mut f, &parts, self.types);
-            by.iter_mut().for_each(|o| put_part(&mut o.expr, &parts, self.types));
+            for o in &mut by {
+                put_part(&mut o.expr, &parts);
+            }
             let b = self.block();
             let width = b.width;
             let mut tables = Vec::with_capacity(changed.len());
@@ -338,6 +359,12 @@ impl Binder<'_> {
                 let key = *key_slot.get_or_insert(width + n);
                 *lock = Some(Lock { exclusive: true, wait: Wait::Yes });
                 tables.push(Changing { table: table.clone(), first_slot: place, key_slot: key, check });
+            }
+            // The others of the join stay as they are read, at every level.
+            for i in &mut f.items {
+                if let Item::Table { lock, .. } = i {
+                    lock.get_or_insert(Lock { exclusive: false, wait: Wait::Yes });
+                }
             }
             for (name, alias) in &written {
                 self.may_use(name, alias, true)?;
@@ -526,12 +553,24 @@ struct Changed {
     view: Option<usize>,
 }
 
+/// Where a row is kept depends on the column: it is in the key that keeps the rows, or tells the partition.
+fn keeps_place(t: &catalog::Table, column: usize) -> bool {
+    let c = &t.columns[column];
+    let in_key = t.clustered().kind != catalog::IndexKind::Hidden && t.clustered().parts.iter().any(|p| p.column == c.id);
+    in_key || t.partitioning.as_ref().is_some_and(|p| p.columns(&t.as_written()).iter().any(|n| same_name(n, &c.name)))
+}
+
 impl Table {
     /// Its columns as the statement calls them: through a view that has others for some, or none.
     fn named_as(&mut self, names: &[Option<String>]) {
-        for (c, n) in self.columns.iter_mut().zip(names) {
+        if self.columns.iter().zip(names).all(|(c, n)| n.as_ref() == Some(&c.name)) {
+            return;
+        }
+        let mut list = self.columns.list.clone();
+        for (c, n) in list.iter_mut().zip(names) {
             c.name = n.clone().unwrap_or_else(|| "\0".into());
         }
+        self.columns = Columns::new(list, Default::default());
     }
 }
 

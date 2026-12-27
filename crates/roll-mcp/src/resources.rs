@@ -129,8 +129,19 @@ pub fn project(uri: &str, answer: &Value) -> Value {
     ] })
 }
 
-pub fn guide() -> Value {
-    json!({ "contents": [{ "uri": GUIDE, "mimeType": "text/markdown", "text": include_str!("guide.md") }] })
+pub fn guide(sqlite: bool, mysql: bool) -> Value {
+    json!({ "contents": [{ "uri": GUIDE, "mimeType": "text/markdown", "text": guide_text(sqlite, mysql) }] })
+}
+
+/// The guide, and what it says of roll sqlite and roll mysql where the server runs them.
+pub fn guide_text(sqlite: bool, mysql: bool) -> String {
+    let mut text = include_str!("guide.md").to_string();
+    for (on, name, prefix, id) in [(sqlite, "SQLite", "sqlite", "sq-…"), (mysql, "MySQL", "mysql", "my-…")] {
+        if on {
+            text.push_str(&format!("\n## {name}\n\nThis server runs {name} databases too, with ids `{id}`. `{prefix}_query` is read-only; `{prefix}_execute`\nchanges data.\n"));
+        }
+    }
+    text
 }
 
 /// `roll://access/me` from `GET /v1/access`'s answer: words first, the grant as JSON after.

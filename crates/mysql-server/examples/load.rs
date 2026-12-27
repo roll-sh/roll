@@ -1,5 +1,6 @@
 //! A dump's million rows as `mysql` sends them, and what they cost: rows a second, memory, and what goes
-//! to object storage (in memory here, and not counted): `cargo run --release -p mysql-server --example load -- [rows] [bytes a statement] [bare] [once]`.
+//! to object storage (in memory here, and not counted): `cargo run --release -p mysql-server --example load -- [rows] [bytes a statement] [bare] [once] [disk]`.
+//! `disk`: the objects are files, so that the memory is the process's own.
 //! `bare`: without the two indexes beside the primary key, to see what they cost. `once`: all in one
 //! transaction, as `mysqldump --no-autocommit` has it. `at=127.0.0.1:3307`: into the MySQL there, to compare; its user
 //! `app.my-1` has the password of `tests/common`, and has logged in since it started.
@@ -46,8 +47,13 @@ async fn main() {
     let (rows, statement) = (args.next().unwrap_or(1_000_000), args.next().unwrap_or(1 << 20));
     let keys = if bare { "" } else { ", UNIQUE KEY email (email), KEY customer (customer, made)" };
     let table = format!("CREATE TABLE orders (id BIGINT NOT NULL AUTO_INCREMENT, customer INT UNSIGNED NOT NULL, total DECIMAL(10,2) NOT NULL, status ENUM('new','paid','sent') NOT NULL DEFAULT 'new', email VARCHAR(190) DEFAULT NULL, made DATETIME NOT NULL, note TEXT, PRIMARY KEY (id){keys})");
-    let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
-    let log = Log::start("load", bucket, LogConfig::default()).await.unwrap();
+    let there_on_disk = tempfile::tempdir().unwrap();
+    let on_disk = std::env::args().any(|a| a == "disk");
+    let bucket = match on_disk {
+        true => pg_storage::Objects::new(&pg_storage::StorageConfig::Local(there_on_disk.path().into())).unwrap(),
+        false => pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory"),
+    };
+    let log = Log::start("load", bucket.clone(), LogConfig::default()).await.unwrap();
     let spill = tempfile::tempdir().unwrap();
     let store = kv_store::Store::new(log.clone(), kv_store::StoreOptions { spill_dir: Some(spill.path().into()), ..Default::default() }).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
@@ -72,16 +78,22 @@ async fn main() {
     let before = log.stats();
     let (began, mut sent, mut statements, mut slowest) = (Instant::now(), 0usize, 0, Duration::ZERO);
     let mut id = 1;
-    // Looked at all the time: the most there was of each. The objects are left out: none of them is deleted
-    // this soon.
-    let most = Arc::new(Mutex::new([0i64; 4]));
+    // Looked at all the time: the most there was of each, and what there was when it was most in all. (Objects
+    // in memory are left out as far as they are long: what their buffers have to spare is still in it.)
+    let most = Arc::new(Mutex::new([[0i64; 4]; 2]));
     let watch = {
         let (most, log, store) = (most.clone(), log.clone(), store.clone());
         tokio::spawn(async move {
             loop {
                 let s = store.stats();
-                let now = [LIVE.load(Relaxed) - log.stats().bytes_put as i64, counted.held() as i64, s.unflushed_bytes as i64, s.cache.memory_bytes as i64];
-                most.lock().unwrap().iter_mut().zip(now).filter(|(m, n)| n > m).for_each(|(m, n)| *m = n);
+                let now = [LIVE.load(Relaxed) - if on_disk { 0 } else { log.stats().bytes_put as i64 }, counted.held() as i64, s.unflushed_bytes as i64, s.cache.memory_bytes as i64];
+                {
+                    let [each, then] = &mut *most.lock().unwrap();
+                    if now[0] > then[0] {
+                        *then = now;
+                    }
+                    each.iter_mut().zip(now).filter(|(m, n)| n > m).for_each(|(m, n)| *m = n);
+                }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
@@ -115,8 +127,20 @@ async fn main() {
     let after = log.stats();
     println!("{rows} rows in {took:.1} s: {:.0} rows/s, {:.1} MB/s of SQL; {statements} statements, the slowest {slowest:?}", rows as f64 / took, sent as f64 / 1e6 / took);
     watch.abort();
-    let most = most.lock().unwrap().map(|b| b >> 20);
-    println!("{} MB of memory at most; of it {} MB counted for the database, {} MB written and not in tables yet, {} MB the node's cache", most[0], most[1], most[2], most[3]);
+    let [each, then] = most.lock().unwrap().map(|m| m.map(|b| b >> 20));
+    println!("{} MB of memory at most; then {} MB counted for the database, {} MB written and not in tables yet, {} MB the node's cache; the most of each {} MB, {} MB, {} MB", then[0], then[1], then[2], then[3], each[1], each[2], each[3]);
+    // A flush makes a small table of a memtable, a merge large ones of several.
+    let kinds = ["the log", "tables under 4 MB (flushes)", "larger tables (merges)", "what else is there"];
+    let mut there = [(0u64, 0u64); 4];
+    bucket.list_each("", |key, size| {
+        let at = if key.starts_with("dblog/seg/") { 0 } else if !key.contains("/o/table-") { 3 } else if size < 4 << 20 { 1 } else { 2 };
+        there[at] = (there[at].0 + 1, there[at].1 + size);
+    }).await.unwrap();
+    for (kind, (n, bytes)) in kinds.iter().zip(there) {
+        println!("  {kind}: {n} objects, {:.1} MB", bytes as f64 / 1e6);
+    }
+    let (n, bytes) = there.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    println!("  written over again (manifests): {} PUTs, {:.1} MB", after.puts.saturating_sub(n), after.bytes_put.saturating_sub(bytes) as f64 / 1e6);
     println!("{} PUTs of {:.0} MB, for {:.0} MB of SQL", after.puts - before.puts, (after.bytes_put - before.bytes_put) as f64 / 1e6, sent as f64 / 1e6);
     let at = Instant::now();
     let r = c.query("SELECT COUNT(*), COUNT(DISTINCT email), SUM(customer) FROM orders").await.unwrap();

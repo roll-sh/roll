@@ -419,6 +419,7 @@ impl Rights {
                 };
                 for x in &t.actions {
                     match x {
+                        AlterAction::AddIndex(i) => read_by(i).iter().try_for_each(|n| self.on_shared(&Name { schema: a.schema(n.schema.as_ref())?, name: n.name.name.clone() }, P::SELECT))?,
                         AlterAction::AddForeignKey(f) => a.parent(&f.references.table, &n)?,
                         // Rows go, or change places with another table's.
                         AlterAction::DropPartitions(_) | AlterAction::Partitions { what: PartitionTask::Truncate, .. } => self.on_shared(&n, P::DROP)?,
@@ -441,7 +442,10 @@ impl Rights {
             S::DropTable { names, .. } => names.iter().try_for_each(|n| a.table(n, P::DROP).map(|_| ())),
             S::DropView { names, .. } => names.iter().try_for_each(|n| a.shared(n, P::DROP).map(|_| ())),
             S::TruncateTable(n) => a.table(n, P::DROP).map(|_| ()),
-            S::CreateIndex(c) => a.shared(&c.table, P::INDEX).map(|_| ()),
+            S::CreateIndex(c) => {
+                a.shared(&c.table, P::INDEX)?;
+                read_by(&c.index).iter().try_for_each(|n| self.on_shared(&Name { schema: a.schema(n.schema.as_ref())?, name: n.name.name.clone() }, P::SELECT))
+            }
             S::DropIndex { table, .. } => a.shared(table, P::INDEX).map(|_| ()),
             S::CreateView(v) => {
                 let n = a.shared(&v.name, P::CREATE_VIEW)?;
@@ -735,4 +739,24 @@ fn is_open(n: &Name) -> bool {
 /// The name ALTER TABLE gives a table: of several RENAMEs the last one counts.
 pub fn new_name(a: &ast::AlterTable) -> Option<&ast::ObjectName> {
     a.actions.iter().rev().find_map(|x| if let AlterAction::Rename(new) = x { Some(new) } else { None })
+}
+
+/// The tables that an index's expressions name, as copies: not for [`Asking`], which knows a name by its place. None may be there; whether one is isn't told to who can't read it.
+fn read_by(i: &ast::IndexDef) -> Vec<ast::ObjectName> {
+    struct Tables(Vec<ast::ObjectName>);
+    impl crate::walk::Names for Tables {
+        fn column(&mut self, _: &mut ast::ColumnName) {}
+        fn table(&mut self, t: &mut ast::NamedTable) {
+            self.0.push(t.name.clone());
+        }
+        fn items(&mut self, _: &mut Vec<ast::SelectItem>) {}
+        fn join(&mut self, _: &mut ast::Join) {}
+    }
+    let mut found = Tables(Vec::new());
+    for p in &i.parts {
+        if let ast::IndexKey::Expr(e) = &p.key {
+            crate::walk::expr(&mut e.clone(), &mut found);
+        }
+    }
+    found.0
 }

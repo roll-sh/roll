@@ -250,7 +250,7 @@ impl Partitioning {
     }
 
     /// The columns it reads, by name; `t` as it is written.
-    fn columns(&self, t: &Table) -> Vec<String> {
+    pub fn columns(&self, t: &Table) -> Vec<String> {
         let mut out = Vec::new();
         for by in std::iter::once(&self.by).chain(&self.sub) {
             match by {
