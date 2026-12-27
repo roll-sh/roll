@@ -401,7 +401,14 @@ pub fn check_view_options(rules: &TableRules, row: &[Value], at: (u32, &[u8]), c
     let read = with_sys(rules.view_checks.iter().map(|(_, e)| e), row, || {
         let xid = ctx.txn.borrow_mut().cur_xid();
         let mut sys = super::scan::sys_values(at.1, xid, 0, at.0);
-        sys[0] = tid_at(at.1, ctx)?.unwrap_or(Value::Null);
+        sys[0] = match tid_at(at.1, ctx)? {
+            Some(tid) => tid,
+            // (A foreign table's, as RETURNING has it.)
+            None if ctx.catalog().table(at.0).is_some_and(|t| t.is_foreign()) => {
+                crate::ext::postgres_fdw::modify::last_ctid().unwrap_or(Value::Tid(u32::MAX, 0))
+            }
+            None => Value::Null,
+        };
         Ok(sys)
     })?;
     for (view, expr) in &rules.view_checks {
