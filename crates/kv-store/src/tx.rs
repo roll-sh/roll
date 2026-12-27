@@ -4,7 +4,7 @@ use crate::codec::Value;
 use crate::db::DbInner;
 use crate::locks::{Answer, Ask, Cut, Free, TxId, Verdict};
 use crate::merge::{Head, Merge, NEWEST, Step};
-use crate::room::Counted;
+use crate::room::{Counted, Grow};
 use crate::tree::{Commit, read_large};
 use crate::writes::{self, Writes};
 use crate::*;
@@ -73,6 +73,7 @@ pub(crate) struct TxInner {
     calls: AtomicUsize,
     used_ms: AtomicU64,
     tally: Arc<Tally>,
+    grow: Option<Grow>,
     /// What it said when this began.
     began: Used,
     /// Tables whose counters go with it, unless that was undone.
@@ -144,6 +145,7 @@ impl TxInner {
             used_ms: AtomicU64::new(db.store.now_ms()),
             began: o.tally.used(),
             tally: o.tally,
+            grow: o.grow,
             db,
             counters: Mutex::default(),
         })
@@ -220,7 +222,7 @@ impl TxInner {
                         return Ok(Got::Changed);
                     }
                 }
-                match locks.ask(self.id, ask.clone(), on_locked == OnLocked::Wait, spills) {
+                match locks.ask(self.id, ask.clone(), on_locked == OnLocked::Wait, spills, self.grow.as_ref()) {
                     Answer::Again => {}
                     a => break a,
                 }
@@ -241,6 +243,7 @@ impl TxInner {
             Answer::Locked if on_locked == OnLocked::SkipLocked => return Ok(Got::Skipped),
             Answer::Locked => return Err(Error::NoWait),
             Answer::TooMany => return Err(Error::TooManyLocks),
+            Answer::NoMemory(full) => return Err(Error::NoMemory(full)),
             Answer::Wait(told) => told,
             Answer::Again => unreachable!("asked again above"),
         };
@@ -365,7 +368,7 @@ impl TxInner {
             let bytes = st.writes.bytes();
             // Many transactions, each smaller than it may be, are too much together.
             let may = |part| options.spill_dir.is_some() && bytes >= options.tx_memory / part;
-            let spills = match st.counted.grow(self.db.room.get(), bytes) {
+            let spills = match st.counted.grow(self.db.room.get(), self.grow.as_ref(), bytes) {
                 Ok(short) => short && may(EARLY),
                 Err(_) if may(AT_ONCE) => true,
                 Err(full) => return Err(Error::NoMemory(full)),
