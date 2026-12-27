@@ -53,8 +53,11 @@ wait for the next connection.
 
 - `DROP USER` and `ACCOUNT LOCK` end the account's sessions that are awake, at once. One asleep is
   refused when it wakes. (MySQL leaves both open.)
-- Deleting a user of the API: the control plane calls `Node::disconnect(db, Some(user))`, and
-  `Engine::users_changed()` if the database is loaded.
+- Deleting a user, or giving one another password, through the API: the control plane calls
+  `Node::disconnect_account(db, user, id)`, which leaves those of the same name at another host alone, and for a
+  user of the API `Engine::users_changed()` if the database is loaded.
+- **A password that leaked** (`Mysql::revoke_leaked`): it is replaced, and the node that serves the database is told
+  to end its connections, whichever node heard of the leak. No lease is taken for a database nobody uses.
 - **A new password ends the connections of the old one**, whichever way it was changed: the API, as
   [http-api.md](../mysql/http-api.md) says, or `ALTER USER`. (MySQL leaves them open.) A leaked password is
   the usual reason to change one. The node that serves the database closes them; a session asleep, there or
@@ -169,7 +172,9 @@ Users of the API are safe from that.
   the client's address (from the PROXY header, where there is one). Asked again whenever a session wakes:
   it has to be the same account with the same password.
 - A record whose verifier is none, or that is locked, is a wrong password. `require_tls` on a plain
-  connection too. `max_connections` is for that account on one node (1226), 0 for no limit of its own.
+  connection too. `max_connections` is for that account on one node (1226), 0 for no limit of its own. A
+  connection whose database moves takes its place along: it isn't refused in the middle of its work.
+- `Catalog::payer` is asked once the password was right: a wrong one costs one look at the logins.
 - Carry `host` and `id` (`Start`, `Resume`) to `Access::Account`, for users of the API with
   `host: "%"` and `id: created_ms`. `Access::Full` and `ReadOnly` are only for roll's own requests.
 - `Options::directory` is the control plane's, made for that database.
