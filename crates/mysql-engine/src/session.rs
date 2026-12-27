@@ -1,6 +1,6 @@
 //! One connection: its database, variables, prepared statements and transaction.
 
-use crate::access::account::{Account, Known, Who, full, read_only};
+use crate::access::account::{Account, Known, ROLL, Who, full, read_only};
 use crate::access::rights::Rights;
 use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
@@ -77,6 +77,8 @@ pub struct Session {
     /// What the names in it have made of it.
     pub(crate) grown: Grown,
     pub(crate) tally: Arc<Tally>,
+    /// Its login's own password, when it gave itself another: [`Session::new_password`].
+    pub(crate) new_password: Option<[u8; 32]>,
 }
 
 /// The session's transaction: open from its first statement on.
@@ -150,7 +152,7 @@ impl Session {
         let kept = || Kept::new(engine.room.clone());
         Session {
             texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(),
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), new_password: None,
         }
     }
 
@@ -167,9 +169,9 @@ impl Session {
             database: self.database.clone(),
             killer: self.killer.clone(),
             me: self.me.clone(),
+            new_password: None,
             // What a trigger does, the statement that fired it did.
             tally: self.tally.clone(),
-           
             counts: self.counts.clone(),
             vars: self.vars.clone(),
             user_vars: UserVars::default(),
@@ -579,6 +581,12 @@ impl Session {
 
     // -- whose session it is
 
+    /// What checks the login's password from now on, if a statement of this session has changed it since
+    /// this was asked last: the connection stays, others with the old one don't.
+    pub fn new_password(&mut self) -> Option<[u8; 32]> {
+        self.new_password.take()
+    }
+
     /// The connections it may know of.
     pub(crate) fn processes(&self) -> Vec<Process> {
         self.engine.processes.seen_by(&self.login, self.rights.has_one_of("PROCESS"))
@@ -633,7 +641,13 @@ impl Session {
         let known = self.engine.accounts.known().await?;
         let who = self.login.who();
         let account = match &self.login.access {
-            Access::Full | Access::Data => Account { who, grants: full(), ..Account::default() }.into(),
+            Access::Full => Account { who, grants: full(), ..Account::default() }.into(),
+            Access::Data => {
+                // What it makes to run as somebody else would do there what it may not.
+                let mut grants = full();
+                grants.dynamic.remove("SET_ANY_DEFINER");
+                Account { who, grants, ..Account::default() }.into()
+            }
             Access::ReadOnly => Account { who, grants: read_only(), ..Account::default() }.into(),
             Access::Account { id, .. } => {
                 let found = known.get(&who).filter(|a| a.managed.map_or(a.id, |at| at as u64) == *id);
@@ -664,6 +678,10 @@ impl Session {
     pub(crate) fn may_change_accounts(&self) -> Result<()> {
         if matches!(self.login.access, Access::Data | Access::ReadOnly) {
             return Err(Error::new(1227, "Access denied; users and privileges are changed by who may administer the database"));
+        }
+        // Somebody who may not may have left it there, for one who may to run.
+        if self.programs.at_work() && self.rights.who.user == ROLL {
+            return Err(Error::new(1227, format!("Access denied; a stored program that runs as {ROLL} changes no users and privileges")));
         }
         Ok(())
     }

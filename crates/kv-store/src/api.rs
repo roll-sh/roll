@@ -78,7 +78,8 @@ pub struct StoreOptions {
     pub memtables_bytes: usize,
     /// Memory for whatever writes tables, of all databases together: a quarter for flushes, a quarter for
     /// large transactions' files, half for merges. Who finds none waits (`work.rs`). A merge takes up to
-    /// two `table_bytes` and 32 MB, so with less than four times that one of them alone goes over it.
+    /// two `table_bytes` and 32 MB, so with less than four times that one of them alone goes over it. Work
+    /// whose uploads hang may hold half as much again.
     pub work_bytes: usize,
     /// Databases whose tables are merged at the same time. (One that takes longer than half a minute
     /// doesn't count any more, up to four times as many.)

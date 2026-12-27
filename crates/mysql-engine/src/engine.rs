@@ -102,12 +102,6 @@ impl Engine {
         self.db.meter(f)
     }
 
-    /// So many bytes more came from the database's clients, and went to them.
-    pub fn traffic(&self, received: u64, sent: u64) {
-        self.status.received.fetch_add(received, std::sync::atomic::Ordering::Relaxed);
-        self.status.sent.fetch_add(sent, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Whether statements may make the database larger, from now on: they may until this says otherwise. While they
     /// may not, INSERT, REPLACE, UPDATE, LOAD DATA, CREATE TABLE … SELECT and an ALTER that writes rows or entries
     /// are error 1114. Reading goes on, and so does all that makes room. Nothing of it is stored.

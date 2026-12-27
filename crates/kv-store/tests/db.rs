@@ -497,6 +497,41 @@ async fn what_was_dropped_goes_though_nothing_follows() {
     }
 }
 
+/// A neighbour's hung upload has all the memory to write tables with, just when a database has to go to another
+/// node. It goes without writing them: nothing is lost, the next wake writes them once, and after that waking
+/// to read writes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_close_doesnt_wait_for_a_neighbours_upload() {
+    let bucket = Bucket::new(1, Faults::default());
+    // (Any flush takes all of its part.)
+    let (log, store) = node(&bucket, StoreOptions { work_bytes: 64 << 10, ..Default::default() }).await;
+    let mut dbs = Vec::new();
+    for id in ["mysql/stuck", "mysql/well"] {
+        store.create(id, DAY).await.unwrap();
+        let db = store.open(id).await.unwrap();
+        fill(&db, 3000).await;
+        dbs.push(db);
+    }
+    let (well, stuck) = (dbs.pop().unwrap(), dbs.pop().unwrap());
+    bucket.hold(Some("mysql/stuck"));
+    tokio::spawn(async move { stuck.flush().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let began = Instant::now();
+    well.close().await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+    bucket.hold(None);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let mut puts = Vec::new();
+    for _ in 0..3 {
+        let before = log.stats().puts;
+        let db = store.open("mysql/well").await.unwrap();
+        assert_eq!(all(&begin(&db)).await.len(), 3000);
+        db.close().await.unwrap();
+        puts.push(log.stats().puts - before);
+    }
+    assert!(puts[0] > 0 && puts[1..] == [0, 0], "writes of three wakes that only read: {puts:?}");
+}
+
 /// A dropped table's counter goes with it, whoever still counts on; and it stays if that was undone.
 #[tokio::test]
 async fn a_dropped_tables_counter_goes() {

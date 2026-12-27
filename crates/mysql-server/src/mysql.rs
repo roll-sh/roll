@@ -40,6 +40,10 @@ impl engine::Engine for Mysql {
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Served> {
         Served::open(self.store.clone(), self.work.clone(), format!("mysql/{id}"), connections, (self.directory)(id)).await
     }
+
+    async fn is_current(&self, _: &str, _: &Served) -> bool {
+        true
+    }
 }
 
 impl Served {
@@ -153,10 +157,6 @@ impl Database for Served {
     async fn lost(&self) {
         self.0.gone().await
     }
-
-    fn traffic(&self, received: u64, sent: u64) {
-        self.0.traffic(received, sent)
-    }
 }
 
 fn internal(what: &str) -> SqlError {
@@ -202,12 +202,21 @@ impl engine::Session for Session {
 
     fn interrupt(&self) -> Interrupt {
         let killer = self.0.killer();
-        Arc::new(move || killer.kill_query())
+        // (Ending the query alone would end one SLEEP() of several.)
+        Arc::new(move || killer.kill_connection())
     }
 
     fn killed(&self) -> BoxFuture<'static, ()> {
         let killer = self.0.killer();
         Box::pin(async move { killer.until_connection_killed().await })
+    }
+
+    fn new_password(&mut self) -> Option<[u8; 32]> {
+        self.0.new_password()
+    }
+
+    fn traffic(&mut self, received: u64, sent: u64) {
+        self.0.traffic(received, sent)
     }
 
     async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
