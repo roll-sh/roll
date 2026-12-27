@@ -117,6 +117,8 @@ if [[ $product == mysql ]]; then
   test_args() {
     [[ " ${CRATES[*]} " == *" $1 "* ]] || return 1
     [[ $2 == engine || $2 == programs ]] && ARGS=("${slow[@]/#/--skip=}")
+    # Its others are about length, noise and time.
+    [[ $2 == hostile ]] && ARGS=(depth_is_an_error height_counts damaged_statements)
     return 0
   }
   ROLL_STACK=tight RUST_CLIPPY=0 rust_tests mysql-stack --test hostile --test engine --test programs

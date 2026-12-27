@@ -314,3 +314,40 @@
   1
   rows 1
   warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 025eb31b s1 PREPARE s FROM 'SELECT FOUND_ROWS()'
+  ok 0 Statement prepared
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> c7393f7e s1 EXECUTE s
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  1
+  rows 1
+>>> 332c3caa s1 PREPARE s FROM 'SELECT BINARY g FROM t WHERE id = 1'
+  ok 0 Statement prepared
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> c8394111 s1 EXECUTE s
+# BINARY g var_string(11,31) charset 63 binary
+  = BINARY g
+  1
+  rows 1
+>>> a276c780 s1 PREPARE s FROM 'SELECT @z := 1'
+  ok 0 Statement prepared
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> c5393c58 s1 EXECUTE s
+# @z := 1 longlong(2) charset 63 not_null binary
+  = @z := 1
+  1
+  rows 1
+>>> 5c5d72a7 s1 PREPARE s FROM 'SELECT CAST(''1x'' AS SIGNED)'
+  ok 0 Statement prepared
+>>> c6393deb s1 EXECUTE s
+# CAST('1x' AS SIGNED) longlong(21) charset 63 not_null binary
+  = CAST('1x' AS SIGNED)
+  1
+  rows 1
+  warning 1292 Truncated incorrect INTEGER value: '1x'
+>>> df49f8d5 s1 PREPARE s FROM 'INSERT INTO t VALUES (1, 1, 1) ON DUPLICATE KEY UPDATE n = VALUES(n)'
+  ok 0 Statement prepared
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> cb3945ca s1 EXECUTE s
+  ok 2

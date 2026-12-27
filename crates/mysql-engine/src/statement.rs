@@ -400,8 +400,7 @@ impl Session {
                     env,
                     reader: &reader,
                     database: self.database.as_deref(),
-                    // What is old in a prepared text was said when it was prepared.
-                    text: if self.executes.is_empty() { (&self.text.0, self.text.1) } else { (&[], 0) },
+                    text: if self.said { (&[], 0) } else { (&self.text.0, self.text.1) },
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     executes: self.executes,
@@ -801,7 +800,20 @@ impl Session {
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
         let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(text.len(), &mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
-        owning(parsed.height, self.described(parsed)).await
+        // PREPARE has a text of its own around this.
+        let around = std::mem::take(&mut self.text);
+        let mut copy = Kept::of(&self.engine, &self.killer);
+        if matches!(parsed.statement.kind, S::Query(_)) {
+            let own = parsed.statement.span.of(text);
+            if let Err(e) = self.count_text(&mut copy, own.len()).await {
+                self.text = around;
+                return Err(e);
+            }
+            self.text = (Bytes::copy_from_slice(own), parsed.statement.span.start);
+        }
+        let out = owning(parsed.height, self.described(parsed)).await;
+        self.text = around;
+        out
     }
 
     async fn described(&mut self, parsed: mysql_parser::Parsed) -> Result<(u32, Vec<Column>)> {

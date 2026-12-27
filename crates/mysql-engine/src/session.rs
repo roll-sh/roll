@@ -43,8 +43,10 @@ pub struct Session {
     pub(crate) counts: Counts,
     pub(crate) vars: Vars,
     pub(crate) user_vars: UserVars,
-    /// What runs the prepared statement: `EXECUTE`, or the protocol's `mysqld_stmt_execute`. Empty while none does.
+    /// What runs the prepared statement: `EXECUTE`, or the protocol's `mysqld_stmt_execute`.
     pub(crate) executes: &'static str,
+    /// What is old in the running text was warned of when it was prepared.
+    pub(crate) said: bool,
     /// Of the file that is being loaded.
     pub(crate) rows_before: u64,
     /// While the rows of one INSERT go in some at a time.
@@ -155,7 +157,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "", rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "EXECUTE", said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, new_password: None,
         }
     }
@@ -179,7 +181,7 @@ impl Session {
             tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
-            user_vars: UserVars::default(), executes: "",
+            user_vars: UserVars::default(), executes: "EXECUTE", said: false,
             rows_before: 0,
             among: None,
             // Begun: none of its statements ends the transaction.
@@ -335,14 +337,21 @@ impl Session {
         let _busy = self.begin_command("Prepare", sql)?;
         self.count("stmt_prepare");
         let text = self.statement_text(sql).into_owned();
-        let (params, columns) = self.describe(&text).await?;
-        let id = self.keep(None, text, params)?;
+        // It has warnings of its own, those of the statement before are gone.
+        self.warnings = self.fresh_warnings();
+        self.counts_before = std::mem::take(&mut self.counts_now);
+        let made = match self.describe(&text).await {
+            Ok((params, columns)) => self.keep(None, text, params).map(|id| (id, params, columns)),
+            Err(e) => Err(e),
+        };
+        let (id, params, columns) = made.inspect_err(|e| self.note(e))?;
+        self.counts_now = self.counts();
         let param = || {
             // The server says VAR_STRING of a parameter it can't type better; clients send what they have.
             let ty = Type::varchar(0, self.vars.collation("collation_connection"));
             Column { schema: String::new(), table: String::new(), org_table: String::new(), name: "?".into(), org_name: String::new(), ty, length: 0, collation: 63, decimals: 31, flags: Default::default() }
         };
-        Ok(Prepared { id, params: (0..params).map(|_| param()).collect(), columns, warnings: 0 })
+        Ok(Prepared { id, params: (0..params).map(|_| param()).collect(), columns, warnings: self.counts_now.0.min(u16::MAX as u64) as u16 })
     }
 
     pub(crate) fn keep(&mut self, name: Option<String>, text: Vec<u8>, params: u32) -> Result<u32> {
@@ -414,9 +423,13 @@ impl Session {
             self.as_written(&mut params, &mut converted).await?;
         }
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
-        let around = std::mem::replace(&mut self.executes, by);
+        let around = (self.executes, self.said);
+        // (Of a query. The names in others are looked at when they run.)
+        (self.executes, self.said) = (by, matches!(parsed.statement.kind, mysql_parser::ast::StatementKind::Query(_)));
+        // Its own part, as of any other text: positions are counted from where it begins.
+        let text = text.slice_ref(parsed.statement.span.of(&text));
         let ran = owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await;
-        self.executes = around;
+        (self.executes, self.said) = around;
         ran
     }
 

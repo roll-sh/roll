@@ -1841,11 +1841,13 @@ async fn found_rows_are_counted_in_prepared_statements_and_programs() {
     let mut c = s.connect(Some("test")).await;
     c.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3), (4), (5), (6)").await;
     let p = c.0.prepare(b"SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE id > ? ORDER BY id LIMIT ?, ?").await.unwrap();
-    assert_eq!((p.params.len(), p.columns.len()), (3, 1));
+    assert_eq!((p.params.len(), p.columns.len(), p.warnings), (3, 1, 1));
+    assert!(c.run("SHOW WARNINGS").await.contains("1287|SQL_CALC_FOUND_ROWS is deprecated"));
     for (after, skip, limit, rows, found) in [(1, 1, 2, "3\n4", 5), (4, 0, 9, "5\n6", 2), (0, 9, 1, "", 6), (0, 0, 0, "", 6), (9, 0, 1, "", 0)] {
         let int = |n: i64| Param { value: Value::Int(n), ty: Type::int(Kind::BigInt, false) };
         let mut out = support::Text::default();
         c.0.execute_prepared(p.id, vec![int(after), int(skip), int(limit)], &mut out).await.unwrap();
+        assert_eq!(c.run("SHOW WARNINGS").await, "");
         assert_eq!((out.lines.join("\n").as_str(), c.run("SELECT FOUND_ROWS()").await), (rows, found.to_string()), "{after} {skip} {limit}");
     }
     c.run("CREATE PROCEDURE p(o INT, l INT) BEGIN SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT o, l; SELECT FOUND_ROWS(); END").await;
@@ -1861,6 +1863,20 @@ async fn found_rows_are_counted_in_prepared_statements_and_programs() {
     for sql in ["INSERT INTO t SELECT SQL_CALC_FOUND_ROWS id + 10 FROM t LIMIT 1", "CREATE TABLE u AS SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 1", "(SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 4) LIMIT 1"] {
         assert!(c.run(sql).await.starts_with("1235 "), "{sql}");
     }
+}
+
+/// A long INSERT of literals is read some rows at a time out of its own text, also where that is prepared and doesn't
+/// begin at its first byte.
+#[tokio::test]
+async fn a_long_prepared_insert_begins_after_a_comment() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(100))").await;
+    let rows = (1..=1_500).map(|i| format!("({i}, '{}')", "x".repeat(60))).collect::<Vec<_>>().join(", ");
+    let p = c.0.prepare(format!("\n  /* by an application that says so */ INSERT INTO t VALUES {rows} -- and more").as_bytes()).await.unwrap();
+    let mut out = support::Text::default();
+    c.0.execute_prepared(p.id, vec![], &mut out).await.unwrap();
+    assert_eq!(c.run("SELECT COUNT(*), SUM(id), SUM(LENGTH(s)) FROM t").await, "1500|1125750|90000");
 }
 
 /// A condition on a view finds its index however long the sums in it are, as in MySQL.
