@@ -115,6 +115,12 @@ pub struct Held {
     label: &'static str,
 }
 
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Held").field("bytes", &self.bytes).field("label", &self.label).finish_non_exhaustive()
+    }
+}
+
 impl Held {
     /// Brings the charge to `total` bytes: more is charged (and may break), less is released.
     pub fn set(&mut self, total: usize) -> EsResult<()> {
