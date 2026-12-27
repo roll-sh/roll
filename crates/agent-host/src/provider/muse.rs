@@ -356,7 +356,12 @@ impl Provider for Muse {
         let root = cwd.to_string_lossy().into_owned();
         let serve: &[&str] =
             if cfg.runtime_mode == RuntimeMode::FullAccess { &["serve", "--trust-workspace", "--disable-sandbox"] } else { &["serve", "--trust-workspace"] };
-        let (rpc, inbound, process) = self.spawn(serve, &cfg.env, Some(&cwd))?;
+        let mut env = cfg.env.clone();
+        if cfg.no_memory {
+            // No documented setting does it: tried with Muse 1.5.5, over `serve` too.
+            env.push(("MUSE_EXPERIMENTAL_MEMORY".into(), "0".into()));
+        }
+        let (rpc, inbound, process) = self.spawn(serve, &env, Some(&cwd))?;
         let opened = match tokio::time::timeout(START_TIMEOUT, open(&rpc, &cfg, &root)).await {
             Ok(Ok(opened)) => opened,
             Ok(Err(e)) => {

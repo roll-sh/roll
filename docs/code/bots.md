@@ -817,7 +817,7 @@ outside a turn manages nothing (403 `not_a_turn`).
   `bot.paused`, `bot.resumed`, `routine.created`, `routine.updated`, `routine.removed`, `repo.created`
   (§4.5), `profile.saved`, `profile.forgotten` (§7.9), `turn.lowered` ("Its own sandbox": the
   turn read outside text and its threads in `full_access` dropped to `auto_edit`; not undoable),
-  `steer.held`, `home.moved` and `fresh.needed` (the same section; not undoable)) and an audit row naming the person and the bot
+  `steer.held`, `home.moved` (or its sandbox was updated, §5.14) and `fresh.needed` (the same section; not undoable)) and an audit row naming the person and the bot
   (none for the profile's: it's the person's, never the owner's record). `POST …/bots/{handle}/actions/{id}/undo` is the person's or
   the owner's admins' (never a bot's): a bot it made that never worked is deleted (409 `in_use`
   once it has), a field goes back to what it was, a pause or resume flips back, a routine goes or
@@ -1933,11 +1933,20 @@ didn't name it:
 - **Its own sandbox** (`bots::own_sandbox`) moves to the server's current sandbox image
   (`sandbox::api::update_image`, the same move as **Update**, in `bot_audit` as `sandbox.updated`
   by `roll`) when nothing runs on it, or once its threads are done and it hosts no pool turn:
-  never under work. An asleep sandbox is woken as a command wakes it (`sandbox/wake.rs`): it boots
+  never under work. A terminal open on it, or in a sleeping one's saved memory, isn't cut off: the
+  update waits until it's closed, and turns run without the feature and say so until then.
+  An asleep sandbox is woken as a command wakes it (`sandbox/wake.rs`): it boots
   the new image only then and never says hello on its own (found 2026-12-20: @rollie's asleep
   sandbox waited the whole 10 minutes, then said hello 3 s after its turn's command woke it). The
   turn is held meanwhile (`home_updating`): "Updating @rollie's sandbox to roll's current version.
   The turn starts once it's back.", and starts once the new daemon's hello names the feature.
+- **While it sleeps**, its own sandbox also moves once its daemon doesn't name `bot.no_memory`, without
+  a turn and without being woken (docs/code/agents.md, "A gateway's sandbox updates itself"): no
+  turn waits for that name.
+- **What a move loses.** Its home stays. The new image boots from nothing, so programs left running
+  and files outside the home (`/tmp`) go, which an ordinary wake keeps. The next turn of each
+  conversation is told so ("Your sandbox was updated"), and its chat says it in one line. So it is
+  after a person's **Update** of a bot's own sandbox (`sandbox.updated` by that person).
 - **A person's machine** (or another sandbox) is theirs: the turn runs without the feature, and its
   prompt says the one line to pass on ("…runs an older roll without roll's platform tools: once a
   newer roll is out, run its install line there again, then restart the agent: …"), with no
@@ -2936,9 +2945,10 @@ Owner admins read it at Bot → Audit and Settings → Bots → Audit.
 
 The provider's own memory is off in every session of a bot (its turns, the threads they start, and
 those threads' agents and forks), reading and writing: Claude Code's auto memory
-(`CLAUDE_CODE_DISABLE_AUTO_MEMORY` in `--settings`), Codex's memories (`features.memories`) and
-Grok's (`GROK_MEMORY`). What a bot remembers goes through `remember`, under the rules below. A
-person's own agents keep theirs as they set it.
+(`CLAUDE_CODE_DISABLE_AUTO_MEMORY` in `--settings`), Codex's memories (`features.memories`),
+Grok's (`GROK_MEMORY`) and Muse's (`MUSE_EXPERIMENTAL_MEMORY`). Claude Agent (ACP) gets Claude
+Code's switch as session settings (`_meta.claudeCode.options.settings`). What a bot remembers goes
+through `remember`, under the rules below. A person's own agents keep theirs as they set it.
 
 Every memory entry shows its provenance:
 - the turn that wrote it (with a link to its session),

@@ -211,7 +211,8 @@ fn lowered(code: &Code, turn: &str) -> crate::Result<Vec<String>> {
     })?)
 }
 
-/// The kind of the chat's word that a bot moved to a sandbox of its own.
+/// The kind of the chat's word that a bot moved to a sandbox of its own, or that its sandbox was
+/// updated (`home_update::renewed`).
 pub(crate) const MOVED: &str = "home.moved";
 
 /// What the chat says once a bot moved from a home sandbox roll has no record of it making.
