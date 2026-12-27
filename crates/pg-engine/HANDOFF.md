@@ -50145,3 +50145,19 @@ Ranges and multiranges had the same fault, made in a query too (a370-20): `range
 from, the wrong one: silent wrong rows (243 of 7,002 in h/folded.py's forms), no self-join needed. `walk` (outerjoins.rs) puts what an item reads of the dissolved row into the item's own (`deepen::folded`), and what is further out comes one row nearer.
 - The proof of a self-join prefers, for a key column, a condition both scans have (speed only: one scan where there were two).
 - Golden `a368_folded_rows`.
+
+## Random queries: sub-selects pulled up through several levels, and columns of types of their own (agent 368, cand/a368-32, tools only, 2026-12-27)
+
+- Area `pulled`: one to three pulled-up levels, joins that pass rows on, outer joins between, aggregates and set operations as or beside the lowest level. On 33e1357d9e 28 finds of 1,687 compared (18 XX000, 10 wrong rows); with cand/a368-29 one of 2,269, and that one is
+  18.6's own fault: a Memoize whose key leaves out a value the cached scan's filter reads. It answers as we do with `enable_memoize = off`.
+- Each column of a table has an integer type of its own there, and in `outer`, `items`, `selfjoins` (six schemas in ten) and `deep` (half): the classes are the same, and a checked build tells a value read from the wrong row outside by its type (`deepen::assert_numbered`). Two values of one type changed for
+  each other it can't tell.
+- The full suite runs `pulled` and `selfjoins` alone for a minute on each head's checked build ("pulled-up queries").
+- A find of the function mode is asked of 18.6 under other plans after `DISCARD PLANS`: a function kept its plans, and "vague" missed them. A query without a column goes into a SQL function only.
+
+Found by the function mode, open (agent 365), 18.6 against ours:
+
+- `CREATE FUNCTION f1() RETURNS SETOF record LANGUAGE plpgsql AS $$DECLARE r record; BEGIN FOR r IN SELECT 1, ROW(2, 3) LOOP RETURN NEXT r; END LOOP; END$$; SELECT * FROM f1() AS t(a int, b record)`: `1 | (2,3)`; ours 42804 "wrong record type supplied in RETURN NEXT".
+- `SELECT '0/0'::pg_lsn + 'NaN'::numeric`: 0A000; ours 22003 with the same words (`-` too: not checked).
+- `CREATE FUNCTION f5() RETURNS SETOF numrange LANGUAGE sql AS $$SELECT numrange(0, 1, 'x') FROM a WHERE ('[1]'::jsonb)::bool$$; SELECT * FROM f5()`: 42601 "invalid range bound flags"; ours 22023, of the other expression. Outside a function both give the same.
+- `CREATE FUNCTION f7() RETURNS void LANGUAGE plpgsql AS $$BEGIN SELECT FROM a; END$$; SELECT f7()`: 42601 "query has no destination for result data"; ours runs it.

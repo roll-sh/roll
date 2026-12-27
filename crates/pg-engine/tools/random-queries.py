@@ -14,7 +14,7 @@ condition sees of the rows a policy hides (`leaks`), and columns made equal besi
 (`equal`), conditions through sub-selects at any place of the tree (`placed`), joins as one FROM item whose sides read outside it (`items`),
 sub-selects in sub-selects that read every level around them (`deep`),
 values of the row outside handed through items and outer joins (`outer`), and self-joins on a key under every kind of join, and joins
-that only look like one (`selfjoins`). A query runs on 18.6 once and on the
+that only look like one (`selfjoins`), and sub-selects pulled up through up to three levels (`pulled`). A query runs on 18.6 once and on the
 engine three ways or more: as written, under other planner settings, prepared, by the extended protocol, through a
 cursor; one in twenty also inside a PL/pgSQL or SQL function (random-queries/functions.py). A seed is `<area>-<n>` and the same everywhere while random-queries/gen.py (passed.py) is unchanged.
 
@@ -79,7 +79,7 @@ def crashed(name, what):
 
 def main():
     args = sys.argv[1:]
-    opts = {"--seconds": "55", "--seed": str(int(time.time()) % 100000000), "--areas": "everyday,everyday,classes,constructs,dml,passed,nested,leaks,equal,placed,deep,outer,items,selfjoins", "--cpus": "0-5,18-23", "--keep": "", "--ports": ""}
+    opts = {"--seconds": "55", "--seed": str(int(time.time()) % 100000000), "--areas": "everyday,everyday,classes,constructs,dml,passed,nested,leaks,equal,placed,deep,outer,items,selfjoins,pulled", "--cpus": "0-5,18-23", "--keep": "", "--ports": ""}
     for o in opts:
         if o in args:
             i = args.index(o)

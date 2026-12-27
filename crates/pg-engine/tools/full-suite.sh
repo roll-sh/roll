@@ -38,10 +38,10 @@
 # Random queries: after the first pass of a head whose build is good, two generators run queries
 # no head has run (their seeds are the time) on PostgreSQL 18.6 and on the checked build, whose own
 # assertions count too: tools/random-joins.py FS_RANDOM_QUERIES (5000; 0: nothing here runs) joins
-# and half as many of its wide shapes, tools/random-queries.py 2 minutes of its own. Six minutes in
-# all. Queries that differ are bugs old or new, a different set each time: no candidate is at fault
+# and half as many of its wide shapes, tools/random-queries.py 2 minutes of its own and one of the
+# areas `pulled` and `selfjoins` alone. Seven minutes in all. Queries that differ are bugs old or new, a different set each time: no candidate is at fault
 # for them, nothing is reverted and the head stays as green as its stages. The first line says
-# "...; random joins: <n> differ (seeds <a>-<b>)" (or wide joins, random queries), the report what
+# "...; random joins: <n> differ (seeds <a>-<b>)" (or wide joins, random queries, pulled-up queries), the report what
 # each gave and how to run them again, and every run is a line of $BT_HOME/random-joins.tsv (when,
 # head, seeds, what it said, which).
 #
@@ -381,6 +381,8 @@ random_joins() {
   random_run "random joins" "$a-$b" "tools/random-joins.py <it> $a-$b --n $each" "$J" "$bin" "$a-$b" --n "$each"
   [ -e "$J" ] && random_run "wide joins" "$a" "tools/random-joins.py <it> $a --n $each --shapes wide" "$J" "$bin" "$a" --n "$each" --shapes wide
   [ -e "$Q" ] && random_run "random queries" "$a" "tools/random-queries.py <it> --seed $a --seconds 120" "$Q" "$bin" --seed "$a" --seconds 120
+  # (These two are for the checked build alone: a value read from the wrong row outside is told by its type, deepen::assert_numbered.)
+  [ -e "$Q" ] && random_run "pulled-up queries" "$a" "tools/random-queries.py <it> --seed $a --seconds 60 --areas pulled,selfjoins" "$Q" "$bin" --seed "$a" --seconds 60 --areas pulled,selfjoins
 }
 # Judge origin's head $HEAD_O: $VERDICT.
 judge() {
