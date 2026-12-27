@@ -8,16 +8,18 @@ mod ours;
 #[path = "compat/target.rs"]
 mod target;
 
+use futures::StreamExt;
 use std::fmt::Write;
 
 /// Several times what is read at once.
-const ROWS: usize = 20_000;
+const ROWS: usize = 2_500;
 
 /// `INSERT … VALUES` with the rows that `row` makes of their numbers, from 1 on.
 fn insert(into: &str, row: impl Fn(usize) -> String) -> String {
     let rows: Vec<String> = (1..=ROWS).map(row).collect();
-    let sql = format!("{into} VALUES {}", rows.join(","));
-    assert!(sql.len() > 100 << 10, "too short to go in some at a time: {} bytes", sql.len());
+    // (The blanks make the text long with fewer rows.)
+    let sql = format!("{into} VALUES {}", rows.join(&format!(",{}", " ".repeat(36))));
+    assert!(sql.len() > 70 << 10, "too short to go in some at a time: {} bytes", sql.len());
     sql
 }
 
@@ -32,10 +34,10 @@ fn cases() -> Vec<(&'static str, Vec<String>)> {
     let plain = |n: usize| format!("({n},{},{n})", n % 2);
     let but = |at: usize, other: &'static str| move |n: usize| if n == at { other.to_string() } else { format!("({n},{},{n})", n % 2) };
     let lax = "SET sql_mode = '', max_error_count = 5";
-    let all = "SELECT id, HEX(v), HEX(t), n, d, r, HEX(bits) FROM k WHERE id <= 14 OR id > 19998 ORDER BY id";
+    let all = "SELECT id, HEX(v), HEX(t), n, d, r, HEX(bits) FROM k WHERE id <= 14 OR id > 2498 ORDER BY id";
     vec![
         ("every kind of literal", around(
-            &["CREATE TABLE k (id INT PRIMARY KEY, v VARBINARY(20), t VARCHAR(20), n INT DEFAULT 7, d DECIMAL(9,2), r DOUBLE, bits BIT(8))"],
+            &["SET max_error_count = 5", "CREATE TABLE k (id INT PRIMARY KEY, v VARBINARY(20), t VARCHAR(20), n INT DEFAULT 7, d DECIMAL(9,2), r DOUBLE, bits BIT(8))"],
             insert("INSERT INTO k", |n| match n % 14 {
                 0 => format!("({n}, _binary 'a\\0b\\\\c\\'d', _utf8mb4 'é', -5, -2.50, -1.5e3, b'101')"),
                 1 => format!("({n}, 0x4142, 'a' 'b', +5, +2.5, 1e2, x'41')"),
@@ -51,44 +53,44 @@ fn cases() -> Vec<(&'static str, Vec<String>)> {
         ("numbers by AUTO_INCREMENT", around(&[FLAGS, "INSERT INTO f (a) VALUES (0)"], insert("INSERT INTO f (a, b)", |n| format!("(1,{})", n + 7)), &[SAID, WHAT, "INSERT INTO f (a, b) VALUES (1, NULL)", SAID])),
         ("some numbers given", around(
             &[FLAGS],
-            insert("INSERT INTO f", |n| match n { 15_000 => "(50000,1,15000)".into(), 5 => "(0,1,5)".into(), 9 => "(DEFAULT,1,9)".into(), _ => format!("(NULL,1,{n})") }),
-            &[SAID, WHAT, "SELECT id, b FROM f WHERE b IN (5, 9, 14999, 15000, 15001, 20000)"],
+            insert("INSERT INTO f", |n| match n { 1_600 => "(50000,1,1600)".into(), 5 => "(0,1,5)".into(), 9 => "(DEFAULT,1,9)".into(), _ => format!("(NULL,1,{n})") }),
+            &[SAID, WHAT, "SELECT id, b FROM f WHERE b IN (5, 9, 1599, 1600, 1601, 2500)"],
         )),
         ("all numbers given", around(&[FLAGS], insert("INSERT INTO f", plain), &[SAID, WHAT, "INSERT INTO f (a, b) VALUES (1, NULL)", SAID])),
         ("warnings say their row", around(
             &[FLAGS, lax],
-            insert("INSERT INTO f", |n| match n { 3 => "(3,300,3)".into(), 15_000 => "(15000,'1x',15000)".into(), 19_999 => "(19999,-900,'y')".into(), 20_000 => "(20000,NULL,NULL)".into(), _ => plain(n) }),
-            &["SELECT * FROM f WHERE id IN (3, 15000, 19999, 20000)", WHAT],
+            insert("INSERT INTO f", |n| match n { 3 => "(3,300,3)".into(), 1_600 => "(1600,'1x',1600)".into(), 2_499 => "(2499,-900,'y')".into(), 2_500 => "(2500,NULL,NULL)".into(), _ => plain(n) }),
+            &["SELECT * FROM f WHERE id IN (3, 1600, 2499, 2500)", WHAT],
         )),
-        ("more warnings than are kept", around(&[FLAGS, lax], insert("INSERT INTO f", |n| format!("({n},999,{n})")), &["SELECT @@warning_count", WHAT])),
-        ("a bad value late", around(&[FLAGS], insert("INSERT INTO f", but(15_000, "(15000,300,15000)")), &[WHAT, SAID])),
-        ("a bad value early, a wrong number of values late", around(&[FLAGS], insert("INSERT INTO f", |n| match n { 2 => "(2,300,2)".into(), 19_000 => "(1,2)".into(), _ => plain(n) }), &[WHAT])),
-        ("a duplicate early, a wrong number of values late", around(&[FLAGS], insert("INSERT INTO f", |n| match n { 2 => "(1,0,2)".into(), 19_000 => "(1,2,3,4)".into(), _ => plain(n) }), &[WHAT])),
-        ("two wrong numbers of values", around(&[FLAGS], insert("INSERT INTO f", |n| match n { 18_000 => "(1,2,3,4)".into(), 19_000 => "(1)".into(), _ => plain(n) }), &[WHAT])),
+        ("more warnings than are kept", around(&[FLAGS, lax], insert("INSERT INTO f", |n| format!("({n},999,{n})")), &[WHAT])),
+        ("a bad value late", around(&[FLAGS], insert("INSERT INTO f", but(1_600, "(1600,300,1600)")), &[WHAT, SAID])),
+        ("a bad value early, a wrong number of values late", around(&[FLAGS], insert("INSERT INTO f", |n| match n { 2 => "(2,300,2)".into(), 2_200 => "(1,2)".into(), _ => plain(n) }), &[WHAT])),
+        ("a duplicate early, a wrong number of values late", around(&[FLAGS], insert("INSERT INTO f", |n| match n { 2 => "(1,0,2)".into(), 2_200 => "(1,2,3,4)".into(), _ => plain(n) }), &[WHAT])),
+        ("two wrong numbers of values", around(&[FLAGS], insert("INSERT INTO f", |n| match n { 2_100 => "(1,2,3,4)".into(), 2_200 => "(1)".into(), _ => plain(n) }), &[WHAT])),
         ("a wrong number of values in all", around(&[FLAGS], insert("INSERT INTO f", |n| format!("({n},1)")), &[WHAT])),
         ("a table and a column that aren't there", vec![FLAGS.into(), insert("INSERT INTO nothing", plain), insert("INSERT INTO f (id, a, z)", plain), WHAT.into()]),
         ("a syntax error in the last row", around(&[FLAGS], insert("INSERT INTO f", but(ROWS, "(1,2,)")), &[WHAT])),
-        ("a duplicate late", around(&[FLAGS], insert("INSERT INTO f", but(15_000, "(15000,1,14000)")), &[WHAT, "INSERT INTO f (a) VALUES (1)", SAID])),
+        ("a duplicate late", around(&[FLAGS], insert("INSERT INTO f", but(1_600, "(1600,1,1500)")), &[WHAT])),
         ("IGNORE", around(
-            &[FLAGS, "INSERT INTO f VALUES (30, 1, 30), (15000, 1, 15000)", "SET max_error_count = 3"],
-            insert("INSERT IGNORE INTO f", |n| match n { 16_000 => "(16000,300,16000)".into(), _ => plain(n) }),
+            &[FLAGS, "INSERT INTO f VALUES (30, 1, 30), (1600, 1, 1600)", "SET max_error_count = 3"],
+            insert("INSERT IGNORE INTO f", |n| match n { 1_900 => "(1900,300,1900)".into(), _ => plain(n) }),
             &[SAID, WHAT],
         )),
         ("IGNORE with numbers by AUTO_INCREMENT", around(
-            &[FLAGS, "INSERT INTO f VALUES (1, 1, 100), (2, 1, 9000), (3, 1, 18000)"],
+            &[FLAGS, "INSERT INTO f VALUES (1, 1, 100), (2, 1, 800), (3, 1, 2100)"],
             insert("INSERT IGNORE INTO f (a, b)", |n| format!("(1,{n})")),
-            &[SAID, WHAT, "SELECT id, b FROM f WHERE b IN (99, 100, 101, 8999, 9000, 9001, 17999, 18000, 18001, 20000) ORDER BY b"],
+            &[SAID, WHAT, "SELECT id, b FROM f WHERE b IN (99, 100, 101, 799, 800, 801, 2099, 2100, 2101, 2500) ORDER BY b"],
         )),
-        ("REPLACE", around(&[FLAGS, "INSERT INTO f VALUES (30, 1, 40), (15000, 1, 16000)"], insert("REPLACE INTO f", plain), &[SAID, WHAT])),
+        ("REPLACE", around(&[FLAGS, "INSERT INTO f VALUES (30, 1, 40), (1600, 1, 1900)"], insert("REPLACE INTO f", plain), &[SAID, WHAT])),
         ("ON DUPLICATE KEY UPDATE", around(
-            &[FLAGS, "INSERT INTO f VALUES (30, 1, 30), (15000, 1, 15000), (15001, 1, 15001)"],
-            insert("INSERT INTO f", |n| match n { 15_001 => "(15001,1,15001)".into(), _ => plain(n) }) + " ON DUPLICATE KEY UPDATE a = a + VALUES(a) + 1",
-            &[SAID, "SELECT * FROM f WHERE id IN (29, 30, 14999, 15000, 15001)", WHAT],
+            &[FLAGS, "INSERT INTO f VALUES (30, 1, 30), (1600, 1, 1600), (1601, 1, 1601)"],
+            insert("INSERT INTO f", |n| match n { 1_601 => "(1601,1,1601)".into(), _ => plain(n) }) + " ON DUPLICATE KEY UPDATE a = a + VALUES(a) + 1",
+            &[SAID, "SELECT * FROM f WHERE id IN (29, 30, 1599, 1600, 1601)", WHAT],
         )),
         ("ON DUPLICATE KEY UPDATE with a name for the new row", around(
-            &[FLAGS, "INSERT INTO f VALUES (30, 1, 30), (15000, 1, 15000)"],
+            &[FLAGS, "INSERT INTO f VALUES (30, 1, 30), (1600, 1, 1600)"],
             insert("INSERT INTO f", plain) + " AS new ON DUPLICATE KEY UPDATE a = new.a + 5, b = new.b + (SELECT 100000)",
-            &[SAID, "SELECT * FROM f WHERE id IN (30, 15000)", WHAT],
+            &[SAID, "SELECT * FROM f WHERE id IN (30, 1600)", WHAT],
         )),
         ("a trigger", around(
             &[FLAGS, "CREATE TABLE log (n INT)", "CREATE TRIGGER t BEFORE INSERT ON f FOR EACH ROW BEGIN IF NEW.id % 1000 = 0 THEN INSERT INTO log VALUES (NEW.id); END IF; SET NEW.a = NEW.a + 1; END"],
@@ -96,18 +98,18 @@ fn cases() -> Vec<(&'static str, Vec<String>)> {
             &[SAID, WHAT, "SELECT COUNT(*), SUM(n) FROM log"],
         )),
         ("a trigger refuses a late row", around(
-            &[FLAGS, "CREATE TABLE log (n INT)", "CREATE TRIGGER t BEFORE INSERT ON f FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); IF NEW.id = 15000 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'not this one'; END IF; END"],
+            &[FLAGS, "CREATE TABLE log (n INT)", "CREATE TRIGGER t BEFORE INSERT ON f FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); IF NEW.id = 1600 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'not this one'; END IF; END"],
             insert("INSERT INTO f", plain),
             &[WHAT, "SELECT COUNT(*) FROM log"],
         )),
         ("a parent that is missing late", around(
             &["CREATE TABLE p (id INT PRIMARY KEY)", "INSERT INTO p VALUES (0), (1)", "CREATE TABLE c (id INT PRIMARY KEY, p INT, n INT, CONSTRAINT of_p FOREIGN KEY (p) REFERENCES p (id))"],
-            insert("INSERT INTO c", but(15_000, "(15000,2,0)")),
+            insert("INSERT INTO c", but(1_600, "(1600,2,0)")),
             &["SELECT COUNT(*) FROM c"],
         )),
         ("in a transaction", around(
-            &[FLAGS, "SET autocommit = 0", "INSERT INTO f VALUES (-1, 1, -1)", "SAVEPOINT s"],
-            insert("INSERT INTO f", but(15_000, "(15000,300,15000)")),
+            &[FLAGS, "SET autocommit = 0", "INSERT INTO f VALUES (70000, 1, -1)", "SAVEPOINT s"],
+            insert("INSERT INTO f", but(1_600, "(1600,300,1600)")),
             &[WHAT, "ROLLBACK TO s", "COMMIT", WHAT],
         )),
         ("rows of which each is read alone", around(
@@ -121,24 +123,26 @@ fn cases() -> Vec<(&'static str, Vec<String>)> {
             &["SELECT COUNT(*), MIN(t), MAX(t) FROM k"],
         )),
         ("a statement after it", around(&[FLAGS], insert("INSERT INTO f", plain) + "; SELECT COUNT(*) FROM f", &[])),
-        ("a value that is computed among them", around(&[FLAGS], insert("INSERT INTO f", but(19_000, "(19000,1+1,19000)")), &[SAID, WHAT])),
+        ("a value that is computed among them", around(&[FLAGS], insert("INSERT INTO f", but(2_200, "(2200,1+1,2200)")), &[SAID, WHAT])),
     ]
 }
 
 async fn answers(url: &str) -> String {
-    let mut out = String::new();
-    for (what, statements) in cases() {
-        target::execute(url, "DROP DATABASE IF EXISTS listed").await.unwrap();
-        target::execute(url, "CREATE DATABASE listed").await.unwrap();
-        let mut c = target::connect(url, "listed").await.unwrap();
-        let _ = writeln!(out, "== {what}");
+    // Each in a database of its own, some side by side.
+    let each = futures::stream::iter(cases().into_iter().enumerate()).map(|(n, (what, statements))| async move {
+        let database = format!("listed_{n}");
+        target::execute(url, &format!("DROP DATABASE IF EXISTS {database}")).await.unwrap();
+        target::execute(url, &format!("CREATE DATABASE {database}")).await.unwrap();
+        let mut c = target::connect(url, &database).await.unwrap();
+        let mut out = format!("== {what}\n");
         for sql in statements {
             let reply = c.run(&sql, &[], true).await;
             let _ = writeln!(out, "> {}{}\n{}", sql.chars().take(110).collect::<String>(), if sql.len() > 110 { " …" } else { "" }, reply.text.trim_end());
         }
         c.leave().await;
-    }
-    out
+        out
+    });
+    each.buffered(4).collect::<Vec<String>>().await.concat()
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -325,7 +325,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
     // Numbers of rows that IGNORE left out: the next rows get them, and the last ones are lost.
     let many = among.is_some();
     let mut own = Among::default();
-    let spare = &mut among.unwrap_or(&mut own).spare;
+    let Among { spare, nulls } = among.unwrap_or(&mut own);
     let auto = table.columns.iter().position(|c| c.auto_increment);
     let single = !many && mode != OnDuplicate::Ignore && matches!(&i.source, Source::Values(rows) if rows.len() == 1);
     let fires = me.fires(true, RowEvent::Insert);
@@ -396,7 +396,10 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             if !given[at] {
                 row[at] = if fires { defaults.or_null(at) } else { defaults.of(at, &types[at], cx.env)? };
             } else if explicit_null[at] && !fires {
-                row[at] = not_null(Value::Null, c, &types[at], single, cx.env)?;
+                row[at] = if nulls.contains(&at) { zero(&types[at]) } else { not_null(Value::Null, c, &types[at], single, cx.env)? };
+                if row[at] != Value::Null && matches!(i.source, Source::Values(_)) && !nulls.contains(&at) {
+                    nulls.push(at);
+                }
             }
         }
         for (at, e) in &me.rules.defaults {

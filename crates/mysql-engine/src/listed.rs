@@ -22,6 +22,8 @@ const SOME: usize = 32 << 10;
 pub struct Among {
     /// AUTO_INCREMENT's numbers of rows that IGNORE left out.
     pub spare: VecDeque<u64>,
+    /// Columns that were given a NULL they don't take: a statement warns of each once.
+    pub nulls: Vec<usize>,
 }
 
 /// Where in the text the rows are that come next.

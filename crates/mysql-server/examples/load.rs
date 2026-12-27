@@ -87,11 +87,13 @@ async fn main() {
             loop {
                 let s = store.stats();
                 let now = [LIVE.load(Relaxed) - if on_disk { 0 } else { log.stats().bytes_put as i64 }, counted.held() as i64, s.unflushed_bytes as i64, s.cache.memory_bytes as i64];
-                let [each, then] = &mut *most.lock().unwrap();
-                if now[0] > then[0] {
-                    *then = now;
+                {
+                    let [each, then] = &mut *most.lock().unwrap();
+                    if now[0] > then[0] {
+                        *then = now;
+                    }
+                    each.iter_mut().zip(now).filter(|(m, n)| n > m).for_each(|(m, n)| *m = n);
                 }
-                each.iter_mut().zip(now).filter(|(m, n)| n > m).for_each(|(m, n)| *m = n);
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })

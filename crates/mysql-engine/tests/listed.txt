@@ -1,0 +1,452 @@
+== every kind of literal
+> SET max_error_count = 5
+  ok 0
+> CREATE TABLE k (id INT PRIMARY KEY, v VARBINARY(20), t VARCHAR(20), n INT DEFAULT 7, d DECIMAL(9,2), r DOUBLE, …
+  ok 0
+> INSERT INTO k VALUES (1, 0x4142, 'a' 'b', +5, +2.5, 1e2, x'41'),(2, x'4142', _latin1 'e', DEFAULT, 1, .5, 0b11 …
+  ok 9000 Records: 9000  Duplicates: 0  Warnings: 643
+  note 1265 Data truncated for column 'd' at row 6
+  note 1265 Data truncated for column 'd' at row 20
+  note 1265 Data truncated for column 'd' at row 34
+  note 1265 Data truncated for column 'd' at row 48
+  note 1265 Data truncated for column 'd' at row 62
+> SELECT ROW_COUNT()
+  = ROW_COUNT()
+  -1
+  rows 1
+> SELECT id, HEX(v), HEX(t), n, d, r, HEX(bits) FROM k WHERE id <= 14 OR id > 8998 ORDER BY id
+  = id | HEX(v) | HEX(t) | n | d | r | HEX(bits)
+  1 | 4142 | 6162 | 5 | 2.50 | 100 | 41
+  2 | 4142 | 65 | 7 | 1.00 | 0.5 | 3
+  3 | \N | \N | \N | \N | \N | \N
+  4 |  |  | 1 | 0.00 | 1 | 0
+  5 | 69742773 | 78292C2879 | 0 | 3.14 | 10 | 41
+  6 | 00FF | 41 | 0 | 0.01 | 0 | 1
+  7 | 7637 | 7437 | 7 | 7.25 | 7.5 | 1
+  8 | 7638 | 7438 | 8 | 8.25 | 8.5 | 1
+  9 | 7639 | 7439 | 9 | 9.25 | 9.5 | 1
+  10 | 763130 | 743130 | 10 | 10.25 | 10.5 | 1
+  11 | 763131 | 743131 | 11 | 11.25 | 11.5 | 1
+  12 | 763132 | 743132 | 12 | 12.25 | 12.5 | 1
+  13 | 763133 | 743133 | 13 | 13.25 | 13.5 | 1
+  14 | 6100625C632764 | C3A9 | -5 | -2.50 | -1500 | 5
+  8999 | 7638393939 | 7438393939 | 8999 | 8999.25 | 8999.5 | 1
+  9000 | 7639303030 | 7439303030 | 9000 | 9000.25 | 9000.5 | 1
+  rows 16
+> SELECT COUNT(*), SUM(n), SUM(d), SUM(r), SUM(bits + 0), SUM(CRC32(v)), SUM(CRC32(t)) FROM k
+  = COUNT(*) | SUM(n) | SUM(d) | SUM(r) | SUM(bits + 0) | SUM(CRC32(v)) | SUM(CRC32(t))
+  9000 | 20268652 | 20267298.95 | 19374447.5 | 93872 | 12283220688441 | 17836224013572
+  rows 1
+== numbers by AUTO_INCREMENT
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f (a) VALUES (0)
+  ok 1 id 1
+> INSERT INTO f (a, b) VALUES (1,8),(1,9),(1,10),(1,11),(1,12),(1,13),(1,14),(1,15),(1,16),(1,17),(1,18),(1,19), …
+  ok 9000 id 2 Records: 9000  Duplicates: 0  Warnings: 0
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  9000 | 2
+  rows 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9001 | 1 | 9001 | 9000 | 40567507 | 9001
+  rows 1
+> INSERT INTO f (a, b) VALUES (1, NULL)
+  ok 1 id 9002
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  1 | 9002
+  rows 1
+== some numbers given
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (NULL,1,1),(NULL,1,2),(NULL,1,3),(NULL,1,4),(0,1,5),(NULL,1,6),(NULL,1,7),(NULL,1,8),(DEF …
+  ok 9000 id 1 Records: 9000  Duplicates: 0  Warnings: 0
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  9000 | 1
+  rows 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 53000 | 9000 | 40504500 | 9000
+  rows 1
+> SELECT id, b FROM f WHERE b IN (5, 9, 5999, 6000, 6001, 9000)
+  = id | b
+  5 | 5
+  9 | 9
+  5999 | 5999
+  50000 | 6000
+  50001 | 6001
+  53000 | 9000
+  rows 6
+== all numbers given
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  ok 9000 id 9000 Records: 9000  Duplicates: 0  Warnings: 0
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  9000 | 0
+  rows 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 9000 | 4500 | 40504500 | 9000
+  rows 1
+> INSERT INTO f (a, b) VALUES (1, NULL)
+  ok 1 id 9001
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  1 | 9001
+  rows 1
+== warnings say their row
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> SET sql_mode = '', max_error_count = 5
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,300,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1 …
+  ok 9000 id 9000 Records: 9000  Duplicates: 0  Warnings: 5
+  warning 1264 Out of range value for column 'a' at row 3
+  warning 1265 Data truncated for column 'a' at row 6000
+  warning 1264 Out of range value for column 'a' at row 8999
+  warning 1366 Incorrect integer value: 'y' for column 'b' at row 8999
+  warning 1048 Column 'a' cannot be null
+> SELECT * FROM f WHERE id IN (3, 6000, 8999, 9000)
+  = id | a | b
+  3 | 127 | 3
+  6000 | 1 | 6000
+  8999 | -128 | 0
+  9000 | 0 | \N
+  rows 4
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 9000 | 4498 | 40486501 | 8999
+  rows 1
+== more warnings than are kept
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> SET sql_mode = '', max_error_count = 5
+  ok 0
+> INSERT INTO f VALUES (1,999,1),(2,999,2),(3,999,3),(4,999,4),(5,999,5),(6,999,6),(7,999,7),(8,999,8),(9,999,9) …
+  ok 9000 id 9000 Records: 9000  Duplicates: 0  Warnings: 9000
+  warning 1264 Out of range value for column 'a' at row 1
+  warning 1264 Out of range value for column 'a' at row 2
+  warning 1264 Out of range value for column 'a' at row 3
+  warning 1264 Out of range value for column 'a' at row 4
+  warning 1264 Out of range value for column 'a' at row 5
+> SHOW COUNT(*) WARNINGS
+  = @@session.warning_count
+  9000
+  rows 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 9000 | 1143000 | 40504500 | 9000
+  rows 1
+== a bad value late
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  error 1264 22003 Out of range value for column 'a' at row 6000
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  0 | \N | \N | \N | \N | 0
+  rows 1
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  -1 | 0
+  rows 1
+== a bad value early, a wrong number of values late
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,300,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1 …
+  error 1136 21S01 Column count doesn't match value count at row 8000
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  0 | \N | \N | \N | \N | 0
+  rows 1
+== a duplicate early, a wrong number of values late
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(1,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  error 1136 21S01 Column count doesn't match value count at row 8000
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  0 | \N | \N | \N | \N | 0
+  rows 1
+== two wrong numbers of values
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  error 1136 21S01 Column count doesn't match value count at row 7500
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  0 | \N | \N | \N | \N | 0
+  rows 1
+== a wrong number of values in all
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1,1),(2,1),(3,1),(4,1),(5,1),(6,1),(7,1),(8,1),(9,1),(10,1),(11,1),(12,1),(13,1),(14,1), …
+  error 1136 21S01 Column count doesn't match value count at row 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  0 | \N | \N | \N | \N | 0
+  rows 1
+== a table and a column that aren't there
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO nothing VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),( …
+  error 1146 42S02 Table 'listed_11.nothing' doesn't exist
+> INSERT INTO f (id, a, z) VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0, …
+  error 1054 42S22 Unknown column 'z' in 'field list'
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  0 | \N | \N | \N | \N | 0
+  rows 1
+== a syntax error in the last row
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  0 | \N | \N | \N | \N | 0
+  rows 1
+== a duplicate late
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  error 1062 23000 Duplicate entry '5000' for key 'f.b'
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  0 | \N | \N | \N | \N | 0
+  rows 1
+== IGNORE
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (30, 1, 30), (6000, 1, 6000)
+  ok 2 id 6000 Records: 2  Duplicates: 0  Warnings: 0
+> SET max_error_count = 3
+  ok 0
+> INSERT IGNORE INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10), …
+  ok 8998 id 9000 Records: 9000  Duplicates: 2  Warnings: 3
+  warning 1062 Duplicate entry '30' for key 'f.PRIMARY'
+  warning 1062 Duplicate entry '6000' for key 'f.PRIMARY'
+  warning 1264 Out of range value for column 'a' at row 7000
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  -1 | 0
+  rows 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 9000 | 4629 | 40504500 | 9000
+  rows 1
+== IGNORE with numbers by AUTO_INCREMENT
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1, 1, 100), (2, 1, 3000), (3, 1, 7500)
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+> INSERT IGNORE INTO f (a, b) VALUES (1,1),(1,2),(1,3),(1,4),(1,5),(1,6),(1,7),(1,8),(1,9),(1,10),(1,11),(1,12), …
+  ok 8997 id 4 Records: 9000  Duplicates: 3  Warnings: 3
+  warning 1062 Duplicate entry '100' for key 'f.b'
+  warning 1062 Duplicate entry '3000' for key 'f.b'
+  warning 1062 Duplicate entry '7500' for key 'f.b'
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  -1 | 4
+  rows 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 9000 | 9000 | 40504500 | 9000
+  rows 1
+> SELECT id, b FROM f WHERE b IN (99, 100, 101, 2999, 3000, 3001, 7499, 7500, 7501, 9000) ORDER BY b
+  = id | b
+  102 | 99
+  1 | 100
+  103 | 101
+  3001 | 2999
+  2 | 3000
+  3002 | 3001
+  7500 | 7499
+  3 | 7500
+  7501 | 7501
+  9000 | 9000
+  rows 10
+== REPLACE
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (30, 1, 40), (6000, 1, 7000)
+  ok 2 id 6000 Records: 2  Duplicates: 0  Warnings: 0
+> REPLACE INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1, …
+  ok 9002 id 9000 Records: 9000  Duplicates: 2  Warnings: 0
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  9002 | 0
+  rows 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 9000 | 4500 | 40504500 | 9000
+  rows 1
+== ON DUPLICATE KEY UPDATE
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (30, 1, 30), (6000, 1, 6000), (6001, 1, 6001)
+  ok 3 id 6001 Records: 3  Duplicates: 0  Warnings: 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  ok 9003 id 9000 Records: 9000  Duplicates: 3  Warnings: 1
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  -1 | 0
+  rows 1
+> SELECT * FROM f WHERE id IN (29, 30, 5999, 6000, 6001)
+  = id | a | b
+  29 | 1 | 29
+  30 | 2 | 30
+  5999 | 1 | 5999
+  6000 | 2 | 6000
+  6001 | 3 | 6001
+  rows 5
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 9000 | 4506 | 40504500 | 9000
+  rows 1
+== ON DUPLICATE KEY UPDATE with a name for the new row
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (30, 1, 30), (6000, 1, 6000)
+  ok 2 id 6000 Records: 2  Duplicates: 0  Warnings: 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  ok 9002 id 9000 Records: 9000  Duplicates: 2  Warnings: 0
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  9002 | 0
+  rows 1
+> SELECT * FROM f WHERE id IN (30, 6000)
+  = id | a | b
+  30 | 5 | 100030
+  6000 | 5 | 106000
+  rows 2
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 9000 | 4510 | 40704500 | 9000
+  rows 1
+== a trigger
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> CREATE TABLE log (n INT)
+  ok 0
+> CREATE TRIGGER t BEFORE INSERT ON f FOR EACH ROW BEGIN IF NEW.id % 1000 = 0 THEN INSERT INTO log VALUES (NEW.i …
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  ok 9000 id 9000 Records: 9000  Duplicates: 0  Warnings: 0
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  9000 | 0
+  rows 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 9000 | 13500 | 40504500 | 9000
+  rows 1
+> SELECT COUNT(*), SUM(n) FROM log
+  = COUNT(*) | SUM(n)
+  9 | 45000
+  rows 1
+== a trigger refuses a late row
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> CREATE TABLE log (n INT)
+  ok 0
+> CREATE TRIGGER t BEFORE INSERT ON f FOR EACH ROW BEGIN INSERT INTO log VALUES (NEW.id); IF NEW.id = 6000 THEN  …
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  error 1644 45000 not this one
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  0 | \N | \N | \N | \N | 0
+  rows 1
+> SELECT COUNT(*) FROM log
+  = COUNT(*)
+  0
+  rows 1
+== a parent that is missing late
+> CREATE TABLE p (id INT PRIMARY KEY)
+  ok 0
+> INSERT INTO p VALUES (0), (1)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+> CREATE TABLE c (id INT PRIMARY KEY, p INT, n INT, CONSTRAINT of_p FOREIGN KEY (p) REFERENCES p (id))
+  ok 0
+> INSERT INTO c VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  error 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`listed_21`.`c`, CONSTRAINT `of_p` FOREIGN KEY (`p`) REFERENCES `p` (`id`))
+> SELECT COUNT(*) FROM c
+  = COUNT(*)
+  0
+  rows 1
+== in a transaction
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> SET autocommit = 0
+  ok 0
+> INSERT INTO f VALUES (70000, 1, -1)
+  ok 1 id 70000
+> SAVEPOINT s
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  error 1264 22003 Out of range value for column 'a' at row 6000
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  1 | 70000 | 70000 | 1 | -1 | 1
+  rows 1
+> ROLLBACK TO s
+  ok 0
+> COMMIT
+  ok 0
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  1 | 70000 | 70000 | 1 | -1 | 1
+  rows 1
+== rows of which each is read alone
+> CREATE TABLE long_ones (id INT PRIMARY KEY, n INT NOT NULL, t MEDIUMTEXT)
+  ok 0
+> SET sql_mode = '', max_error_count = 5
+  ok 0
+> INSERT INTO long_ones VALUES (1,NULL,'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx …
+  ok 3 Records: 3  Duplicates: 0  Warnings: 1
+  warning 1048 Column 'n' cannot be null
+> SELECT id, n, LENGTH(t) FROM long_ones
+  = id | n | LENGTH(t)
+  1 | 0 | 40000
+  2 | 2 | 40000
+  3 | 0 | 40000
+  rows 3
+== a backslash that is one
+> CREATE TABLE k (id INT PRIMARY KEY, t VARCHAR(20))
+  ok 0
+> SET sql_mode = 'NO_BACKSLASH_ESCAPES,ANSI_QUOTES'
+  ok 0
+> INSERT INTO k VALUES (1,'a\'),(2,'a\'),(3,'a\'),(4,'a\'),(5,'a\'),(6,'a\'),(7,'a\'),(8,'a\'),(9,'a\'),(10,'a\' …
+  ok 9000 Records: 9000  Duplicates: 0  Warnings: 0
+> SELECT COUNT(*), MIN(t), MAX(t) FROM k
+  = COUNT(*) | MIN(t) | MAX(t)
+  9000 | a\\ | a\\
+  rows 1
+== a statement after it
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  ok 9000 id 9000 Records: 9000  Duplicates: 0  Warnings: 0
+  = COUNT(*)
+  9000
+  rows 1
+== a value that is computed among them
+> CREATE TABLE f (id INT AUTO_INCREMENT PRIMARY KEY, a TINYINT NOT NULL, b INT DEFAULT 7, UNIQUE KEY b (b))
+  ok 0
+> INSERT INTO f VALUES (1,1,1),(2,0,2),(3,1,3),(4,0,4),(5,1,5),(6,0,6),(7,1,7),(8,0,8),(9,1,9),(10,0,10),(11,1,1 …
+  ok 9000 id 9000 Records: 9000  Duplicates: 0  Warnings: 0
+> SELECT ROW_COUNT(), LAST_INSERT_ID()
+  = ROW_COUNT() | LAST_INSERT_ID()
+  9000 | 0
+  rows 1
+> SELECT COUNT(*), MIN(id), MAX(id), SUM(a), SUM(b), COUNT(b) FROM f
+  = COUNT(*) | MIN(id) | MAX(id) | SUM(a) | SUM(b) | COUNT(b)
+  9000 | 1 | 9000 | 4502 | 40504500 | 9000
+  rows 1

@@ -133,6 +133,17 @@ dump. What becomes of the statements in it that aren't about a table's rows:
   columns are compared with what is computed. Its first line, about a sandbox mode, is for its own client: other
   `mysql` clients may stop at it, so leave it out (`tail -n +2`).
 
+**A long `INSERT … VALUES`** of literals, as dumps have them, is checked whole and then goes in about 32 KB of text at a
+time, as one statement: a megabyte of `(1,0,0,1,…)` takes a few megabytes of memory. With anything else among its
+values, `1 + 1` or `NOW()`, all of its rows are in memory at once, some hundred bytes for each value.
+
+**One large value** is in memory several times on its way in: in the command, in the statement and in the row. With 96 MB for
+a database a single literal can have about 19 MB; a larger one is error 1041, and `--hex-blob` doubles what a value takes in
+the text.
+
+**A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
+more. Load it in one transaction: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
+
 **A file of rows** (CSV, `mysqldump --tab`, `mysqlimport --local`) goes in with `LOAD DATA LOCAL INFILE`, in one
 transaction: `mysql --local-infile=1`, or the driver's own switch for it. As in MySQL, LOCAL takes a value that
 doesn't fit or a duplicate with a warning, as `INSERT IGNORE` does; read `SHOW WARNINGS`. There are no files on the
