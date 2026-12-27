@@ -53,7 +53,7 @@ pub struct Stream {
     counts: Counts,
     /// What all the connections it had read or wrote, until it's stored. They write it there themselves.
     told: Told,
-    /// Under which lease its connections were made ([`crate::Database::lease`]), and whether that is over.
+    /// Under which lease its connections were made since it last had none and nothing left to tell ([`crate::Database::lease`]), and whether that is over.
     lease: Option<i64>,
     moved: bool,
     /// Since when it holds the write lock.
@@ -175,6 +175,13 @@ impl Stream {
         }
     }
 
+    /// Give the connection back while its client asks for nothing: all it told is stored and sent, so the next connection may be of
+    /// another lease.
+    pub fn pause(&mut self) {
+        self.expire();
+        self.lease = None;
+    }
+
     /// Give the connection back. A transaction that was open is rolled back, and the client is told, as it is when something else goes
     /// with the connection that the next one wouldn't have.
     pub fn expire(&mut self) {
@@ -182,9 +189,6 @@ impl Stream {
             self.dead = Some(Failure::new("TRANSACTION_CLOSED", "the transaction was rolled back: its client was away for too long, or it held the write lock for too long"));
         } else if self.session() {
             self.dead = Some(Failure::new("STREAM_EXPIRED", "the stream's client was away for too long, and its temporary tables and settings (PRAGMA) are gone: this wasn't run. Connect again, and make them again"));
-        } else {
-            // (All it told is stored: the next connection may be of another lease.)
-            self.lease = None;
         }
         self.counts = self.counts();
         self.conn = None;
@@ -277,7 +281,11 @@ impl Stream {
             return Err(e);
         }
         // (Last: what was read while the lease was good is true until then.)
-        self.here()
+        self.here()?;
+        if self.conn.is_none() {
+            self.lease = None;
+        }
+        Ok(())
     }
 }
 
@@ -365,6 +373,13 @@ pub fn both(a: Option<Hold>, b: Option<Hold>) -> Option<Hold> {
     }
 }
 
+/// Whether SQL is a SELECT for certain. (After WITH it may also write.)
+fn selects(sql: &str) -> bool {
+    let begins = |word: &str| sql.trim_start().get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    let writes = || ["insert", "update", "delete", "replace"].iter().any(|w| sql.as_bytes().windows(w.len()).any(|s| s.eq_ignore_ascii_case(w.as_bytes())));
+    begins("select") || begins("with") && !writes()
+}
+
 /// What the result of a step takes besides its rows.
 const STEP: usize = 256;
 
@@ -382,8 +397,7 @@ pub struct Run {
 
 impl Run {
     pub fn new(batch: Batch) -> Self {
-        let selects = |s: &Step| s.asked.sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select"));
-        Run { only_reads: batch.steps.iter().all(selects), steps: batch.steps.into(), ended: vec![], running: None, ready: VecDeque::new(), failed: false }
+        Run { only_reads: batch.steps.iter().all(|s| selects(&s.asked.sql)), steps: batch.steps.into(), ended: vec![], running: None, ready: VecDeque::new(), failed: false }
     }
 
     /// Its steps, before it runs.

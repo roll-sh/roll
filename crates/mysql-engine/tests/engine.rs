@@ -1007,3 +1007,191 @@ async fn a_query_ends_when_its_time_is_over() {
     assert!(began.elapsed() < std::time::Duration::from_secs(5));
     assert_eq!(c.run("SET max_execution_time = 50; DO SLEEP(0.2); SELECT 1").await, "ok 0\nok 0\n1");
 }
+
+/// What 8.4.13 answers. Reads of a statement that sets or changes something lock the rows and take no snapshot.
+#[tokio::test]
+async fn reads_for_a_change_lock_and_take_no_snapshot() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, v INT); CREATE TABLE b (id INT PRIMARY KEY, v INT); CREATE TABLE z (n INT); INSERT INTO a VALUES (1, 1), (2, 2); INSERT INTO b VALUES (1, 1)").await;
+    other.run("SET innodb_lock_wait_timeout = 1").await;
+    let waits = "1205 Lock wait timeout exceeded; try restarting transaction";
+    for (level, first, locks) in [
+        ("REPEATABLE READ", "SET @n = (SELECT v FROM a WHERE id = 1)", true),
+        ("REPEATABLE READ", "DO (SELECT v FROM a WHERE id = 1)", true),
+        ("REPEATABLE READ", "INSERT INTO z SELECT v FROM a WHERE id = 1", true),
+        ("REPEATABLE READ", "UPDATE b SET v = 5 WHERE id = (SELECT v FROM a WHERE id = 1)", true),
+        ("REPEATABLE READ", "SELECT v FROM a WHERE id = 1 INTO @n", false),
+        ("READ COMMITTED", "SET @n = (SELECT v FROM a WHERE id = 1)", true),
+        ("READ COMMITTED", "INSERT INTO z SELECT v FROM a WHERE id = 1", false),
+        ("READ COMMITTED", "DELETE FROM b WHERE id = (SELECT v FROM a WHERE id = 1)", true),
+    ] {
+        let what = format!("{first} at {level}");
+        c.run(&format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}; BEGIN")).await;
+        assert!(c.run(first).await.starts_with("ok"), "{what}");
+        assert_eq!(other.run("UPDATE a SET v = v WHERE id = 1").await, if locks { waits } else { "ok 0" }, "{what}");
+        other.run("INSERT INTO a VALUES (3, 3)").await;
+        // Seen by the first plain read, unless that was there already.
+        let seen = if first.starts_with("SELECT") { "2" } else { "3" };
+        assert_eq!(c.run("SELECT COUNT(*) FROM a").await, seen, "{what}");
+        c.run("ROLLBACK").await;
+        other.run("DELETE FROM a WHERE id = 3").await;
+    }
+    for (sql, is) in [
+        ("CREATE TABLE p (id INT PRIMARY KEY, up INT, d DATE, KEY d (d)); INSERT INTO p (id, d) VALUES (1, '2024-01-01')", "ok 0\nok 1"),
+        ("UPDATE p x JOIN p y ON y.up = x.id SET x.id = x.id + 1, y.up = 3", "1706 Primary key/partition key update is not allowed since the table is updated both as 'x' and 'y'."),
+        ("UPDATE p x JOIN p y ON y.up = x.id SET x.id = x.id + 1", "ok 0"),
+        ("SELECT id FROM p WHERE d IN ('x', '2024-01-01')", "1"),
+    ] {
+        assert_eq!(c.run(sql).await, is, "{sql}");
+    }
+}
+
+/// What 8.4.13 says of constants beside dates and numbers.
+#[tokio::test]
+async fn constants_beside_columns() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, d DATE, dt DATETIME, i INT, c VARCHAR(20)); CREATE TABLE e LIKE t; CREATE TABLE z (n INT)").await;
+    c.run("INSERT INTO t VALUES (1, '2024-02-01', '2024-02-01', 1, 'a'), (2, '2024-02-29', '2024-02-29 12:00:00', 2, 'b'), (3, '2024-03-01', '2024-03-01', 3, 'c'), (4, NULL, NULL, NULL, NULL)").await;
+    let (day, garbage) = ("1525 Incorrect DATE value: '2024-02-30'", "1525 Incorrect DATE value: 'garbage'");
+    for key in ["", "ALTER TABLE t ADD KEY (d), ADD KEY (dt), ADD KEY (i)"] {
+        if !key.is_empty() {
+            c.run(key).await;
+        }
+        for (filter, is) in [
+            // A number loses what the column doesn't keep.
+            ("d = 20240229120000", "2"), ("d <=> 20240229120000", "2"), ("d < 20240229120000", "1"), ("d >= 20240229120000", "2,3"),
+            ("d = 20240229235959.9", "3"), ("(d, id) = (20240229120000, 2)", "2"), ("DATE(d) = 20240229120000", "NULL"), ("d = '20240229120000'", "NULL"),
+            ("d IN (20240229120000)", "2"), ("d IN (20240229120000, 1)", "NULL"), ("d IN (20240201, 20240229120000)", "1,2"),
+            ("d BETWEEN 20240229120000 AND 20240301", "2,3"), ("d BETWEEN 20240229120000 AND 99999999", "NULL"), ("d BETWEEN 20240229120000 AND '2024-03-01'", "2,3"),
+            ("dt = 20240229120000.4", "2"), ("dt = 20240229120000.5", "NULL"), ("dt = '2024-02-29 12:00:00.4'", "NULL"),
+            // A text that is no date.
+            ("d < '2024-02-30'", day), ("0 AND d = 'garbage'", garbage), ("DATE(d) = 'garbage'", garbage), ("d IN ('garbage')", garbage), ("(d, id) = ('garbage', 1)", garbage),
+            ("NULLIF(d, 'garbage') IS NULL", garbage), ("d IN ('2024-02-30', '2024-02-29')", "2"), ("d NOT IN ('garbage', '2024-02-29')", "1,3"),
+            ("(d, id) IN (('garbage', 1), ('2024-02-29', 2))", "2"), ("CASE d WHEN 'garbage' THEN 1 ELSE 0 END", "NULL"),
+            ("d BETWEEN '2024-02-01' AND '2024-02-30'", "NULL"), ("d NOT BETWEEN '2024-02-30' AND '2024-03-01'", "NULL"), ("d BETWEEN 'garbage' AND '2024-03-01'", "1,2,3"),
+        ] {
+            assert_eq!(c.run(&format!("SELECT GROUP_CONCAT(id ORDER BY id) FROM t WHERE {filter}")).await, is, "{filter} {key}");
+        }
+    }
+    assert_eq!(c.run("SELECT COUNT(*) FROM e WHERE d = 'garbage'").await, garbage);
+    assert_eq!(c.run("PREPARE p FROM 'SELECT 1 FROM e WHERE d = ''garbage'''").await, garbage);
+    assert_eq!(c.run("PREPARE p FROM 'SELECT COUNT(*) FROM t WHERE d = ?'; SET @g = 'garbage', @n = 20240229120000; EXECUTE p USING @g; EXECUTE p USING @n").await, "ok 0\nok 0\n0\n0");
+    // Where something changes it is another error, also when there is no row to look at.
+    let date = "1292 Incorrect date value: 'garbage' for column 'd' at row 1";
+    let number = "1292 Truncated incorrect DOUBLE value: 'x'";
+    for (filter, is) in [
+        ("d = 'garbage'", date), ("d IN ('garbage', '2024-02-29')", date), ("dt = '2024-02-30'", "1292 Incorrect datetime value: '2024-02-30' for column 'dt' at row 1"),
+        ("d = '2024-02-29x'", "1292 Incorrect date value: '2024-02-29x' for column 'd' at row 1"), ("DATE(d) = 'garbage'", "1292 Truncated incorrect date value: 'garbage'"),
+        ("d = 20240229120000", "ok 0"), ("i = 'x'", number), ("i > 'x'", number), ("id = 77 AND i = 'x'", number), ("i NOT IN ('x', '1')", number),
+        ("i = ''", "ok 0"), ("i = ' 1 '", "ok 0"), ("i = '1.5'", "ok 0"), ("i BETWEEN 'x' AND '2'", "ok 0"), ("i + 0 = 'x'", "ok 0"),
+    ] {
+        for sql in ["UPDATE e SET c = c WHERE", "DELETE FROM e WHERE", "INSERT INTO z SELECT id FROM e WHERE"] {
+            assert_eq!(c.run(&format!("{sql} {filter}")).await, is, "{sql} {filter}");
+        }
+    }
+    assert_eq!(c.run("UPDATE t SET c = c WHERE d BETWEEN '2024-02-01' AND 'garbage'").await, date);
+    assert_eq!(c.run("UPDATE IGNORE t SET c = c WHERE d = 'garbage'").await, garbage);
+    assert_eq!(c.run("UPDATE IGNORE e SET c = c WHERE i = 'x'").await, "ok 0");
+    // An aggregate of constants gives way to a column's collation as they do.
+    c.run("CREATE TABLE u (c VARCHAR(10) COLLATE utf8mb4_unicode_ci); INSERT INTO u VALUES ('a')").await;
+    for made in ["MAX('b')", "GROUP_CONCAT('b')", "FIRST_VALUE('b') OVER ()", "MAX('b') OVER ()"] {
+        assert_eq!(c.run(&format!("SELECT c FROM u UNION SELECT {made}")).await, "a\nb", "{made}");
+    }
+}
+
+/// An index of an expression changes no answer: not of a row that isn't there, nor of a moment in another time
+/// zone, nor of what is computed further.
+#[tokio::test]
+async fn an_index_of_an_expression_changes_no_answer() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("SET time_zone = '+00:00'; CREATE TABLE p (id INT PRIMARY KEY, nick VARCHAR(20), t TIMESTAMP NULL, d DECIMAL(10, 2), n INT); CREATE TABLE q (id INT PRIMARY KEY); INSERT INTO q VALUES (1), (2), (3)").await;
+    c.run("INSERT INTO p VALUES (1, 'ann', '2024-03-01 23:30:00', 10, 3), (2, NULL, '2024-03-02 10:00:00', 20, 3), (4, 'x', '2024-03-03 01:00:00', 100, 3)").await;
+    for keys in ["", "ALTER TABLE p ADD KEY ((IFNULL(nick, 'nobody'))), ADD KEY ((d / n)), ADD g VARCHAR(20) AS (IFNULL(nick, 'nobody')), ADD KEY (g)", "CREATE INDEX kd ON p ((DATE(t))); CREATE INDEX kh ON p ((HOUR(t)))"] {
+        c.run("SET time_zone = '+00:00'").await;
+        c.run(keys).await;
+        c.run("SET time_zone = '+09:00'").await;
+        for (q, is) in [
+            ("SELECT q.id, IFNULL(p.nick, 'nobody') FROM q LEFT JOIN p ON p.id = q.id ORDER BY q.id", "1|ann\n2|nobody\n3|nobody"),
+            ("SELECT q.id FROM q LEFT JOIN p ON p.id = q.id WHERE IFNULL(p.nick, 'nobody') = 'nobody' ORDER BY q.id", "2\n3"),
+            ("SELECT q.id, IFNULL(p.nick, 'nobody') FROM q LEFT JOIN p ON p.id = q.id ORDER BY IFNULL(p.nick, 'nobody'), q.id", "1|ann\n2|nobody\n3|nobody"),
+            ("SELECT id FROM p WHERE IFNULL(nick, 'nobody') = 'nobody'", "2"),
+            ("SELECT IFNULL(nick, 'nobody') FROM p ORDER BY IFNULL(nick, 'nobody')", "ann\nnobody\nx"),
+            ("SELECT SUM(d / n * n) FROM p", "130.000000"),
+            ("SELECT id, DATE(t), HOUR(t) FROM p ORDER BY id", "1|2024-03-02|8\n2|2024-03-02|19\n4|2024-03-03|10"),
+            ("SELECT id FROM p WHERE DATE(t) = '2024-03-02' ORDER BY id", "1\n2"),
+            ("SELECT id FROM p WHERE HOUR(t) = 8", "1"),
+        ] {
+            assert_eq!(c.run(q).await, is, "{q} after {keys:?}");
+        }
+    }
+}
+
+/// What 8.4.13 answers. A program's SELECT never locks; what else it computes reads as the statement around it does.
+#[tokio::test]
+async fn reads_of_programs_lock_as_the_statement_around_them() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, v INT); INSERT INTO a VALUES (1, 1), (2, 2); CREATE TABLE g (id INT, w INT); CREATE TABLE h (id INT PRIMARY KEY, w INT); INSERT INTO h VALUES (1, 1); CREATE TABLE tt (id INT, w INT)").await;
+    for made in [
+        "CREATE FUNCTION f() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM a)",
+        "CREATE FUNCTION fi() RETURNS INT READS SQL DATA BEGIN DECLARE n INT; SELECT COUNT(*) INTO n FROM a; RETURN n; END",
+        "CREATE FUNCTION fif() RETURNS INT READS SQL DATA BEGIN IF (SELECT COUNT(*) FROM a) > 1 THEN RETURN 1; END IF; RETURN 0; END",
+        "CREATE PROCEDURE pi() BEGIN DECLARE n INT; SELECT COUNT(*) INTO n FROM a; END",
+        "CREATE PROCEDURE ps() BEGIN DECLARE n INT; SET n = (SELECT COUNT(*) FROM a); END",
+        "CREATE PROCEDURE pd() BEGIN DECLARE n INT DEFAULT (SELECT COUNT(*) FROM a); END",
+        "CREATE PROCEDURE pself() BEGIN SELECT f(); END",
+        "CREATE TRIGGER t1 BEFORE INSERT ON tt FOR EACH ROW SET NEW.w = (SELECT COUNT(*) FROM a)",
+    ] {
+        assert_eq!(c.run(made).await, "ok 0", "{made}");
+    }
+    // At REPEATABLE READ, and below it.
+    for (sql, whole, below) in [
+        ("SET @n = f()", true, true), ("SET @n = fi()", false, false), ("DO fif()", true, true), ("SELECT f()", false, false), ("SELECT fif()", false, false),
+        ("INSERT INTO g VALUES (f(), 1)", true, true), ("INSERT INTO g VALUES (fi(), 1)", false, false), ("INSERT INTO g VALUES ((SELECT COUNT(*) FROM a), 1)", true, true),
+        ("INSERT INTO g SELECT f(), 1", true, false), ("INSERT INTO g SELECT id, v FROM a", true, false), ("INSERT INTO tt VALUES (1, 1)", true, true),
+        ("UPDATE h SET w = f()", true, false), ("UPDATE h SET w = (SELECT COUNT(*) FROM a)", true, false), ("UPDATE h, a SET h.w = a.v WHERE h.id = a.id", true, true),
+        ("DELETE FROM h WHERE w = f()", true, true), ("CALL pi()", false, false), ("CALL ps()", true, true), ("CALL pd()", true, true), ("CALL pself()", false, false),
+    ] {
+        for level in ["REPEATABLE READ", "READ COMMITTED", "READ UNCOMMITTED"] {
+            c.run(&format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}; BEGIN; {sql}")).await;
+            let free = other.run("SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT").await == "1";
+            assert_eq!(!free, if level.starts_with("REP") { whole } else { below }, "{sql} at {level}");
+            c.run("ROLLBACK").await;
+        }
+    }
+}
+
+/// What 8.4.13 does. Back at a savepoint from before anything was read, locked or written, the transaction begins
+/// anew; from any other it goes on with its snapshot.
+#[tokio::test]
+async fn a_savepoint_from_before_the_first_read() {
+    let s = Server::start().await;
+    let (mut c, mut other) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    c.run("CREATE TABLE u (id INT PRIMARY KEY, v INT); INSERT INTO u VALUES (1, 1); CREATE TABLE w (id INT PRIMARY KEY)").await;
+    let read = "SELECT COUNT(*) FROM u";
+    for (n, (before, back, sees)) in [
+        (format!("BEGIN; SAVEPOINT s; {read}"), "ROLLBACK TO s", "1"),
+        (format!("BEGIN; SAVEPOINT s; INSERT INTO w VALUES (1); {read}"), "ROLLBACK TO s", "1"),
+        (format!("BEGIN; SAVEPOINT s; SAVEPOINT t; {read}"), "ROLLBACK TO t; ROLLBACK TO s", "1"),
+        (format!("BEGIN; {read}; SAVEPOINT s; INSERT INTO w VALUES (1)"), "ROLLBACK TO s", "0"),
+        (format!("BEGIN; INSERT INTO w VALUES (1); SAVEPOINT s; {read}"), "ROLLBACK TO s", "0"),
+        (format!("BEGIN; SELECT * FROM w FOR UPDATE; SAVEPOINT s; {read}"), "ROLLBACK TO s", "0"),
+        (format!("BEGIN; SAVEPOINT s; {read}; SAVEPOINT t"), "ROLLBACK TO t", "0"),
+        (format!("BEGIN; SAVEPOINT s; {read}"), "RELEASE SAVEPOINT s", "0"),
+        ("START TRANSACTION WITH CONSISTENT SNAPSHOT; SAVEPOINT s; INSERT INTO w VALUES (1)".into(), "ROLLBACK TO s", "0"),
+    ].into_iter().enumerate() {
+        c.run(&before).await;
+        let id = 100 + n;
+        assert_eq!(other.run(&format!("INSERT INTO u VALUES ({id}, 1)")).await, "ok 1");
+        c.run(back).await;
+        assert_eq!(c.run(&format!("SELECT COUNT(*) FROM u WHERE id = {id}")).await, sees, "{before}; {back}");
+        c.run("ROLLBACK").await;
+        assert_eq!(c.run("SELECT COUNT(*) FROM w").await, "0", "{before}; {back}");
+    }
+    // The locks go too.
+    c.run("BEGIN; SAVEPOINT s; UPDATE u SET v = 2 WHERE id = 1; ROLLBACK TO s").await;
+    assert_eq!(other.run("SELECT v FROM u WHERE id = 1 FOR UPDATE NOWAIT").await, "1");
+}

@@ -6215,6 +6215,7 @@ dependencies = [
  "bytes",
  "futures",
  "kv-store",
+ "memchr",
  "mysql-parser",
  "mysql-proto",
  "mysql-server",

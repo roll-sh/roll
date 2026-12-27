@@ -15,10 +15,18 @@ pub struct Server {
     pub store: Arc<Store>,
     directory: Option<Arc<dyn Directory>>,
     pub work: Arc<Work>,
+    pub log: Arc<Log>,
+    options: StoreOptions,
     _dir: Arc<tempfile::TempDir>,
 }
 
 const TENANT: &str = "mysql/my-test";
+
+/// A node's log on the storage there is. Nothing is gained here by letting commits wait for each other.
+async fn node(name: &str, dir: &std::path::Path) -> Arc<Log> {
+    let objects = Objects::new(&StorageConfig::Local(dir.into())).unwrap();
+    Log::start(name, objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap()
+}
 
 impl Server {
     pub async fn start() -> Server {
@@ -49,13 +57,34 @@ impl Server {
         store.spill_dir.get_or_insert_with(|| dir.path().join("changes"));
         options(&mut o);
         let work = Work::new(o).unwrap();
-        let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();
-        // Nothing is gained here by letting commits wait for each other.
-        let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
-        let store = Store::new(log, store).unwrap();
+        let log = node("test", dir.path()).await;
+        let options = store.clone();
+        let store = Store::new(log.clone(), store).unwrap();
         store.create(TENANT, Duration::from_secs(3600)).await.unwrap();
         let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work: work.clone(), directory: directory.clone(), sleepers: None, room: None }).await.unwrap();
-        Server { engine, store, directory, work, _dir: dir }
+        Server { engine, store, directory, work, log, options, _dir: dir }
+    }
+
+    /// The node is gone, wherever it was in its work: another has the database now.
+    pub async fn dies(&self) -> Server {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let log = node(&format!("after-{n}"), self._dir.path()).await;
+        // From here on nothing of the old node's is stored. Without it, whichever of the two writes first goes on.
+        log.fence(TENANT).await.unwrap();
+        let options = StoreOptions { spill_dir: Some(self._dir.path().join(format!("changes-{n}"))), ..self.options.clone() };
+        let store = Store::new(log.clone(), options.clone()).unwrap();
+        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work: self.work.clone(), directory: self.directory.clone(), sleepers: None, room: None }).await.unwrap();
+        Server { engine, store, directory: self.directory.clone(), work: self.work.clone(), log, options, _dir: self._dir.clone() }
+    }
+
+    /// What the database takes in object storage once it is unloaded, with nothing kept of its history.
+    pub async fn stored_bytes(self) -> (Server, u64) {
+        self.log.set_retention(TENANT, Duration::ZERO).await.unwrap();
+        self.engine.close().await.unwrap();
+        let bytes = self.log.stored_bytes(TENANT).await.unwrap().0;
+        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), work: self.work.clone(), directory: self.directory.clone(), sleepers: None, room: None }).await.unwrap();
+        (Server { engine, ..self }, bytes)
     }
 
     /// The database unloaded and loaded again.
@@ -63,7 +92,7 @@ impl Server {
         self.engine.close().await.unwrap();
         let work = self.work;
         let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), work: work.clone(), directory: self.directory.clone(), sleepers: None, room: None }).await.unwrap();
-        Server { engine, store: self.store, directory: self.directory, work, _dir: self._dir }
+        Server { engine, store: self.store, directory: self.directory, work, log: self.log, options: self.options, _dir: self._dir }
     }
 
     pub async fn connect(&self, database: Option<&str>) -> Client {

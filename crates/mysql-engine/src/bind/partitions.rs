@@ -4,6 +4,7 @@ use super::*;
 use crate::catalog;
 use crate::partitions::{By as Method, Chosen, Function, How, Placed, end};
 use mysql_types::{Kind, cast};
+use std::sync::LazyLock;
 
 fn error(code: u16, message: impl Into<String>) -> Fail {
     Error::new(code, message).into()
@@ -21,6 +22,10 @@ impl Binder<'_> {
         if let Some(b) = p.bound.0.get() {
             return Ok(Some(b.clone()));
         }
+        // What it becomes is everybody's, so it is made with nobody's settings.
+        static NOBODYS: LazyLock<Env> = LazyLock::new(Env::default);
+        let env = (self.settings.env, self.types.env);
+        (self.settings.env, self.types.env) = (&NOBODYS, &NOBODYS);
         self.blocks.push(Block::default());
         let bound = self.add_table(table, table.name.clone(), None).and_then(|_| {
             let sub = p.sub.as_ref().map(|s| self.dividing(table, s, &[], p.partitions[0].parts.len())).transpose()?;
@@ -28,6 +33,7 @@ impl Binder<'_> {
             Ok(Placed { main, sub, ids: p.partitions.iter().map(|p| p.parts.iter().map(|p| p.id).collect()).collect() })
         });
         self.blocks.pop();
+        (self.settings.env, self.types.env) = env;
         let bound = Arc::new(bound?);
         Ok(Some(p.bound.0.get_or_init(|| bound).clone()))
     }
