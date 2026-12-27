@@ -179,7 +179,7 @@ impl Uca {
     fn with(l: &'static Language) -> Uca {
         let base = Uca::get(l.base);
         let mut u = Uca { version: l.base, single: Pages { index: vec![], blocks: vec![] }, ces: Vec::new(), ascii: base.ascii, of: None };
-        let mut put = |u: &mut Uca, ces: &[Ce]| {
+        let put = |u: &mut Uca, ces: &[Ce]| {
             u.ces.extend(ces);
             ((u.ces.len() - ces.len()) as u32) << 8 | ces.len() as u32
         };
