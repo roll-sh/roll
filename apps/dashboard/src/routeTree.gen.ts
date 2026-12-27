@@ -56,6 +56,7 @@ import { Route as DashboardAccessSiteRouteImport } from './routes/dashboard/acce
 import { Route as DashboardAgentsSplatRouteImport } from './routes/dashboard/agents/$'
 import { Route as DashboardAgentsConnectRouteImport } from './routes/dashboard/agents/connect'
 import { Route as DashboardAgentsSharesRouteImport } from './routes/dashboard/agents/shares'
+import { Route as DashboardAgentsVisitRouteImport } from './routes/dashboard/agents/visit'
 import { Route as DashboardAppsIndexRouteImport } from './routes/dashboard/apps/index'
 import { Route as DashboardAppsIdRouteImport } from './routes/dashboard/apps/$id'
 import { Route as DashboardAppsAlertsRouteImport } from './routes/dashboard/apps/alerts'
@@ -355,6 +356,11 @@ const DashboardAgentsConnectRoute = DashboardAgentsConnectRouteImport.update({
 const DashboardAgentsSharesRoute = DashboardAgentsSharesRouteImport.update({
   id: '/dashboard/agents/shares',
   path: '/dashboard/agents/shares',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardAgentsVisitRoute = DashboardAgentsVisitRouteImport.update({
+  id: '/dashboard/agents/visit',
+  path: '/dashboard/agents/visit',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardAppsIndexRoute = DashboardAppsIndexRouteImport.update({
@@ -736,6 +742,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
   '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
+  '/dashboard/agents/visit': typeof DashboardAgentsVisitRoute
   '/dashboard/apps/$id': typeof DashboardAppsIdRoute
   '/dashboard/apps/alerts': typeof DashboardAppsAlertsRoute
   '/dashboard/apps/visit': typeof DashboardAppsVisitRoute
@@ -847,6 +854,7 @@ export interface FileRoutesByTo {
   '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
   '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
+  '/dashboard/agents/visit': typeof DashboardAgentsVisitRoute
   '/dashboard/apps/$id': typeof DashboardAppsIdRoute
   '/dashboard/apps/alerts': typeof DashboardAppsAlertsRoute
   '/dashboard/apps/visit': typeof DashboardAppsVisitRoute
@@ -960,6 +968,7 @@ export interface FileRoutesById {
   '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
   '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
+  '/dashboard/agents/visit': typeof DashboardAgentsVisitRoute
   '/dashboard/apps/$id': typeof DashboardAppsIdRoute
   '/dashboard/apps/alerts': typeof DashboardAppsAlertsRoute
   '/dashboard/apps/visit': typeof DashboardAppsVisitRoute
@@ -1074,6 +1083,7 @@ export interface FileRouteTypes {
     | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
     | '/dashboard/agents/shares'
+    | '/dashboard/agents/visit'
     | '/dashboard/apps/$id'
     | '/dashboard/apps/alerts'
     | '/dashboard/apps/visit'
@@ -1185,6 +1195,7 @@ export interface FileRouteTypes {
     | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
     | '/dashboard/agents/shares'
+    | '/dashboard/agents/visit'
     | '/dashboard/apps/$id'
     | '/dashboard/apps/alerts'
     | '/dashboard/apps/visit'
@@ -1297,6 +1308,7 @@ export interface FileRouteTypes {
     | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
     | '/dashboard/agents/shares'
+    | '/dashboard/agents/visit'
     | '/dashboard/apps/$id'
     | '/dashboard/apps/alerts'
     | '/dashboard/apps/visit'
@@ -1402,6 +1414,7 @@ export interface RootRouteChildren {
   DashboardAgentsSplatRoute: typeof DashboardAgentsSplatRoute
   DashboardAgentsConnectRoute: typeof DashboardAgentsConnectRoute
   DashboardAgentsSharesRoute: typeof DashboardAgentsSharesRoute
+  DashboardAgentsVisitRoute: typeof DashboardAgentsVisitRoute
   DashboardAppsIdRoute: typeof DashboardAppsIdRoute
   DashboardAppsAlertsRoute: typeof DashboardAppsAlertsRoute
   DashboardAppsVisitRoute: typeof DashboardAppsVisitRoute
@@ -1776,6 +1789,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/agents/shares'
       fullPath: '/dashboard/agents/shares'
       preLoaderRoute: typeof DashboardAgentsSharesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/agents/visit': {
+      id: '/dashboard/agents/visit'
+      path: '/dashboard/agents/visit'
+      fullPath: '/dashboard/agents/visit'
+      preLoaderRoute: typeof DashboardAgentsVisitRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/apps/': {
@@ -2363,6 +2383,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardAgentsSplatRoute: DashboardAgentsSplatRoute,
   DashboardAgentsConnectRoute: DashboardAgentsConnectRoute,
   DashboardAgentsSharesRoute: DashboardAgentsSharesRoute,
+  DashboardAgentsVisitRoute: DashboardAgentsVisitRoute,
   DashboardAppsIdRoute: DashboardAppsIdRoute,
   DashboardAppsAlertsRoute: DashboardAppsAlertsRoute,
   DashboardAppsVisitRoute: DashboardAppsVisitRoute,

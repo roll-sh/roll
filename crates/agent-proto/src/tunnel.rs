@@ -1,7 +1,8 @@
 //! Relay-forwarded streams (docs/code/bots.md §6.3, "the relay-forwarded port"; docs/code/gateway.md,
 //! "Reachability"): a byte stream from a local listener on one machine to the org's pool, or to
 //! the owner's model gateway, on another, carried over both daemons' links as binary WebSocket
-//! frames beside the JSON ones.
+//! frames beside the JSON ones. The relay opens streams of its own too: to the gateway for its
+//! public address, and to a port of a sandbox for its preview (docs/code/agents.md, "Previews").
 //!
 //! A frame is a kind byte, a stream id (4 bytes, big-endian) and a payload. Streams have credit:
 //! each side starts with [`tunnel_limits::WINDOW`] bytes per stream, sends `data` only within it,
@@ -32,13 +33,15 @@ pub mod tunnel_limits {
 }
 
 /// Where a stream goes: the opener's org's pool, or its owner's model gateway (on the gateway's
-/// host, the gateway's loopback listener). An `open` names no host and no port, so nothing else
-/// can be reached through it.
+/// host, the gateway's loopback listener). A machine's `open` names no host and no port, so
+/// nothing else can be reached through it: a port is the relay's own to open, on a sandbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TunnelTarget {
     Pool,
     Gateway,
+    /// What listens on this port of the sandbox (`{"port": 3000}`). Only the relay opens it.
+    Port(u16),
 }
 
 impl TunnelTarget {
@@ -47,6 +50,7 @@ impl TunnelTarget {
         match self {
             TunnelTarget::Pool => "the org's pool",
             TunnelTarget::Gateway => "the gateway",
+            TunnelTarget::Port(_) => "the app",
         }
     }
 }
@@ -162,7 +166,7 @@ impl TunnelFrame {
         Ok(match b[0] {
             OPEN if p.len() <= tunnel_limits::OPEN => match serde_json::from_slice(p) {
                 Ok(open) => TunnelFrame::Open { stream, open },
-                Err(_) => return bad("this stream's target isn't one a daemon can open: only the org's pool and the owner's gateway"),
+                Err(_) => return bad("this stream's target isn't one this side knows"),
             },
             OPEN => return bad("an open is at most 1 KiB"),
             OPENED if p.is_empty() => TunnelFrame::Opened { stream },
@@ -185,6 +189,7 @@ mod tests {
         let all = [
             TunnelFrame::Open { stream: 7, open: TunnelOpen { target: TunnelTarget::Pool, from: Some(MachineId("mch_a".into())) } },
             TunnelFrame::Open { stream: 8, open: TunnelOpen { target: TunnelTarget::Gateway, from: None } },
+            TunnelFrame::Open { stream: 9, open: TunnelOpen { target: TunnelTarget::Port(3000), from: None } },
             TunnelFrame::Opened { stream: 7 },
             TunnelFrame::Data { stream: u32::MAX, bytes: b"GET / HTTP/1.1\r\n".to_vec() },
             TunnelFrame::Window { stream: 1, bytes: 4096 },
@@ -195,8 +200,14 @@ mod tests {
             assert_eq!(TunnelFrame::decode(&f.encode()).unwrap(), f);
         }
         assert_eq!(TunnelFrame::decode(&[3, 0, 0]).unwrap_err().stream, None);
-        // A target that isn't the pool or the gateway, and a host and port, don't make an open.
-        for payload in [&br#"{"target":"tcp","host":"10.0.0.1","port":22}"#[..], br#"{"target":"pool","port":22}"#, br#"{"target":"gateway","port":8790}"#] {
+        // A target that isn't one of these, a host, and a port that isn't one don't make an open.
+        for payload in [
+            &br#"{"target":"tcp","host":"10.0.0.1","port":22}"#[..],
+            br#"{"target":"pool","port":22}"#,
+            br#"{"target":"gateway","port":8790}"#,
+            br#"{"target":{"port":65536}}"#,
+            br#"{"target":{"port":3000,"host":"10.0.0.1"}}"#,
+        ] {
             let mut open = vec![OPEN, 0, 0, 0, 9];
             open.extend_from_slice(payload);
             assert_eq!(TunnelFrame::decode(&open).unwrap_err().stream, Some(9));

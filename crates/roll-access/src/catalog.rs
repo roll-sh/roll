@@ -1193,6 +1193,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/secrets/policy/report", "every project's distance from roll secrets' guardrails, and every grant past them: the operator's (or an admin account's)"),
     ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
     ("/v1/previews/{id}/visit", "a browser session in a team-access preview is a signed-in person's (rolld's gate sees their session), never a token's"),
+    ("/v1/code/sandboxes/visit", "a browser session in a sandbox's preview is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/environments/{env}/visit", "a browser session in a sign-in-gated environment is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/search/held-names/{name}", "letting a deleted cluster's name go hands whoever takes it what's still sent there: the operator's"),
     ("/v1/previews/health", "the whole deployment's reseal under its deployment key (counts and a key's id, no value): whether the previous key can go is the operator's question"),
@@ -3978,6 +3979,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/machines/{machine}/projects", "agents", W, one(&["owner"], "owner")).publishes("repo", project_repo_public),
     row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/update", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/disk", "agents", ADMIN, one(&["owner"], "owner")),
+    // Whether anyone with its address may open what runs there: how a sandbox's content leaves the
+    // owner, as a thread's share is.
+    row("PUT", "/v1/code/agents/{owner}/sandboxes/{id}/ports/{port}", "agents", REVEAL, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/login/approve", "agents", ADMIN, one(&["owner"], "owner")),
     // Adding a machine mints its long-lived machine token, as approving a login does. The token
     // (`rlm_…`) is a credential: redacted unless the grant may reveal (`CREDENTIAL_ANSWERS`).

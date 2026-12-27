@@ -816,9 +816,9 @@ and `s3-store/src/cdn.rs`.
   path-style URL on the domain itself (`https://<domain>/<bucket>/<key>`), so one copy serves
   both and roll's purges reach it when the CDN's `base_url` is `https://<domain>`. Only names
   that are one DNS label qualify (names with dots use path style, as on S3); presigned URLs are
-  path style (the edge refuses them by host). Bucket names starting `chg-` are reserved
+  path style (the edge refuses them by host). Bucket names starting `chg-` or `sbx-` are reserved
   (`validate::new_bucket_name`, the Worker's `isBucketLabel` and the dashboard's form): those
-  hosts are code previews (`chg-<id>.roll.site`, `ROLL_PASS_HOSTS`), which share the zone.
+  hosts are previews (`chg-<id>.roll.site`, `sbx-<machine>-<port>.roll.site`, `ROLL_PASS_HOSTS`), which share the zone.
 - **The developer API behind the CDN.** The default routes include its reads (`api: true`, origin
   `ROLL_API_ORIGIN`): `/storage/v1/object/public/`, `/object/sign/`, `/render/image/public/`,
   `/render/image/sign/` and `/v/` (immutable), and `/storage/v1/` itself as `none`, so

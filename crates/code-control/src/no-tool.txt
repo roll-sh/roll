@@ -63,6 +63,7 @@ DELETE /v1/code/agents/{owner}/machines/{machine}                               
 PATCH /v1/code/agents/{owner}/machines/{machine}                                a person's: naming a machine, its role, colour, tags and lifetime (a lifetime deletes a sandbox)
 GET /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
 PUT /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
+PUT /v1/code/agents/{owner}/sandboxes/{id}/ports/{port}                         a person's: whether anyone with its address may open what runs on a sandbox
 GET /v1/code/agents/{owner}/shares                                              a credential: a share link reads the thread without signing in
 DELETE /v1/code/agents/{owner}/shares/{id}                                      a person's: share links are made by people
 POST /v1/code/agents/{owner}/threads/{thread}/shares                            a credential: a share link reads the thread without signing in
@@ -188,6 +189,7 @@ PATCH /v1/code/review-apps/{id}                                                 
 GET /v1/code/review-apps/{id}/deliveries                                        an admin's: review apps hold an rla_ token
 POST /v1/code/review-apps/{id}/deliveries/{did}/redeliver                       an admin's: review apps hold an rla_ token
 POST /v1/code/review-apps/{id}/rotate                                           a credential: the new token is answered once
+POST /v1/code/sandboxes/visit                                                   a person's signed-in session: the ticket their browser opens a sandbox's preview with
 GET /v1/code/threads/{id}                                                       get_change answers a change's threads in full
 PATCH /v1/code/threads/{id}/comments/{cid}                                      a person's own words, edited from the page (an agent replies instead)
 DELETE /v1/code/threads/{id}/comments/{cid}                                     a person's own words, or an admin's call, from the page

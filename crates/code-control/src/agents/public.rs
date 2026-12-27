@@ -348,7 +348,7 @@ async fn forward(code: &Arc<Code>, owner_id: &str, key: &str, p: &GatewayPlan, i
         Ok(Some(h)) if h.owner_id == owner_id && !h.revoked => h,
         _ => return unavailable("the gateway's machine is gone".into()),
     };
-    let stream = match super::tunnel::open_local(code, owner_id, key, &host).await {
+    let stream = match super::tunnel::open_local(code, &super::tunnel::Local { target: agent_proto::TunnelTarget::Gateway, owner_id, key, per_owner: super::tunnel::PUBLIC_PER_OWNER, per_key: super::tunnel::PUBLIC_PER_KEY }, &host).await {
         Ok(s) => s,
         Err(super::tunnel::OpenError::Busy(why)) => {
             let mut r = error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", &format!("{why}: try again shortly"));
