@@ -212,8 +212,12 @@ impl Typing<'_> {
 
     /// One of several that a value is compared with, all in one collation. Beside a date a number is a number there,
     /// not the date it may say, unless `dates`: all of them say one.
-    fn by_one_of(self, a: &Expr, b: &Expr, c: Collation, dates: bool) -> By {
+    fn by_one_of(self, a: &Expr, b: &Expr, c: Collation, dates: bool, several: bool) -> By {
         let mut by = self.by_in(a, b, c);
+        // Among several a text beside a DECIMAL is a DOUBLE, and an empty one is 0 without a word.
+        if several && a.ty.kind == Kind::Decimal && b.ty.is_string() {
+            by.0.by = As::Real;
+        }
         if a.ty.has_date() && b.ty.is_numeric() && !dates {
             by.0.by = if b.ty.is_real() { As::Real } else { As::Decimal };
         }
@@ -300,7 +304,7 @@ impl Typing<'_> {
             env.writing = false;
             cast::to_time(v, &e.ty, &mut env)?;
             None
-        } else if column.is_some() && at != Beside::Between && kind != Kind::Year && (beside.ty.is_integer() || beside.ty.is_real()) {
+        } else if column.is_some() && at != Beside::Between && kind != Kind::Year && (beside.ty.is_integer() || beside.ty.is_real() || kind == Kind::Decimal && at == Beside::Several) {
             return cast::to_f64(v, &e.ty, &mut env).map(drop);
         } else if column.is_some() && at != Beside::Between && kind == Kind::Decimal {
             return cast::to_decimal(v, &e.ty, &mut env).map(drop);
@@ -437,10 +441,11 @@ impl Typing<'_> {
         let dates = list.len() == 1 || numbers && self.all_as_stored(list.iter_mut().collect(), &a);
         let nullable = a.nullable || list.iter().any(|e| e.nullable);
         let c = self.common(&std::iter::once(&a).chain(&list).collect::<Vec<_>>(), " IN ")?;
+        let several = list.len() > 1;
         let list: Vec<_> = list.into_iter().map(|b| {
             // (A list of years is compared by rules of its own.)
             let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
-            let by = self.by_one_of(&a, &b, c, dates);
+            let by = self.by_one_of(&a, &b, c, dates, several);
             (b, by)
         }).collect();
         let values = self.values(&a, &list)?;
@@ -490,7 +495,7 @@ impl Typing<'_> {
             Some(o) => {
                 let c = self.common(&std::iter::once(&o).chain(whens.iter().map(|(w, _)| w)).collect::<Vec<_>>(), "case")?;
                 let whens = whens.into_iter().map(|(w, r)| {
-                    let by = self.by_one_of(&o, &w, c, false);
+                    let by = self.by_one_of(&o, &w, c, false, false);
                     (w, by, r)
                 }).collect();
                 ExprKind::Switch { operand: Box::new(o), whens, otherwise }

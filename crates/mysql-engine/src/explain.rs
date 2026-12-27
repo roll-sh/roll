@@ -186,7 +186,7 @@ impl Lines {
             Access::Points(p) => ("range", Some(p[0].len())),
             Access::Ranges(r) => {
                 let unbounded = |b: &std::ops::Bound<_>| matches!(b, std::ops::Bound::Unbounded);
-                let equal = r.len() == 1 && unbounded(&r[0].low) && unbounded(&r[0].high);
+                let equal = r.len() == 1 && unbounded(&r[0].low) && unbounded(&r[0].high) && r[0].like.is_none();
                 (if equal { "ref" } else { "range" }, r.first().map(|r| r.prefix.len() + !equal as usize))
             }
         };

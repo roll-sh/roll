@@ -22,6 +22,10 @@ async fn disagreements(c: &mut Client, table: &str, pk: &str, indexes: &[(&str, 
             let _ = writeln!(out, "{table}.{index}: the index has {by_index:?}, the table {by_table:?}");
         }
     }
+    let checked = c.run(&format!("CHECK TABLE {table}")).await;
+    if !checked.ends_with("|check|status|OK") {
+        let _ = writeln!(out, "{checked}");
+    }
     out
 }
 

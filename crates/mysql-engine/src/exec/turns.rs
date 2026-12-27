@@ -4,13 +4,16 @@
 //! can't: `JSON_OVERLAPS` of two large documents goes on for minutes and has nowhere to wait. So after
 //! [`HOLD`] it hands the worker thread's other work to another thread, and goes on in turns: only so many
 //! such calls run at once, for a database and for the node, and the others wait. They keep a thread of
-//! the runtime's pool while they do, so that there is a bound on those as well.
+//! the runtime's pool while they do, so that there is a bound on those as well. A statement that finds it reached
+//! begins again when it can ([`super::place`]), and waits for a place of its own without a thread. One that
+//! had a long call once asks for such a place before each batch ([`place`]).
 
 use crate::api::Killer;
 use mysql_types::{Error, Result};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// So long a call has its worker for itself.
 pub const HOLD: Duration = Duration::from_millis(20);
@@ -20,15 +23,42 @@ const TURN: Duration = Duration::from_millis(60);
 /// which files and sorts need too.
 const WAITING: usize = 32;
 const WAITING_NODE: usize = 128;
+/// Statements that have a place, beside those.
+const PLACES: usize = 16;
+const PLACES_NODE: usize = 64;
 
 /// Who has a turn, of a database's or of a node's, and how many wait for one.
-#[derive(Default)]
 pub struct Turns {
     running: Mutex<Vec<(usize, Instant)>>,
     waiting: AtomicUsize,
+    places: Arc<Semaphore>,
+}
+
+/// A database's.
+impl Default for Turns {
+    fn default() -> Turns {
+        Turns::of(PLACES)
+    }
+}
+
+/// A statement's place in both. Its calls find a thread to wait on.
+pub struct Placed(#[expect(dead_code, reason = "given back when it is dropped")] [OwnedSemaphorePermit; 2]);
+
+/// The next place for a statement, first come, first served; `None` when it takes too long.
+pub async fn place(database: &Turns, node: &Turns, most: Duration) -> Option<Placed> {
+    let both = async { Some(Placed([database.places.clone().acquire_owned().await.ok()?, node.places.clone().acquire_owned().await.ok()?])) };
+    tokio::time::timeout(most, both).await.ok()?
 }
 
 impl Turns {
+    fn of(places: usize) -> Turns {
+        Turns { running: Mutex::default(), waiting: AtomicUsize::new(0), places: Arc::new(Semaphore::new(places)) }
+    }
+
+    pub fn of_node() -> Turns {
+        Turns::of(PLACES_NODE)
+    }
+
     /// A turn for `who`, or when it is worth asking again. Only `most` have one at a time.
     fn take(&self, who: usize, most: usize) -> Result<(), Instant> {
         let now = Instant::now();
@@ -82,7 +112,10 @@ pub fn next(who: usize, database: &Turns, node: &Turns, killer: &Killer) -> Resu
     } else if one().is_ok() {
         return Ok(());
     }
-    let _waits = (Waits::new(database, WAITING)?, Waits::new(node, WAITING_NODE)?);
+    let _waits = match killer.place().is_placed() {
+        true => None,
+        false => Some(Waits::new(database, WAITING).and_then(|d| Ok((d, Waits::new(node, WAITING_NODE)?))).inspect_err(|_| killer.place().crowded())?),
+    };
     let mut pause = Duration::from_millis(2);
     loop {
         std::thread::sleep(pause);
@@ -94,10 +127,29 @@ pub fn next(who: usize, database: &Turns, node: &Turns, killer: &Killer) -> Resu
     }
 }
 
+/// Ask `got` now and then, off the worker threads, for at most `most`. Whether it was so: `false` at once where there
+/// is no other thread to hand the work to, or when too many wait already.
+pub fn until(database: &Turns, node: &Turns, killer: &Killer, most: Duration, mut got: impl FnMut() -> bool) -> Result<bool> {
+    if !tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+        return Ok(false);
+    }
+    tokio::task::block_in_place(|| {
+        let (Ok(_a), Ok(_b)) = (Waits::new(database, WAITING), Waits::new(node, WAITING_NODE)) else { return Ok(false) };
+        let began = Instant::now();
+        while began.elapsed() < most {
+            std::thread::sleep(Duration::from_millis(5));
+            killer.check()?;
+            if got() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[test]
     fn a_database_has_half_the_processors_and_its_calls_take_turns() {

@@ -929,6 +929,7 @@ impl Ask<'_> {
         let mut answered = Vec::new();
         let (mut low, mut high) = (Bound::Unbounded, Bound::Unbounded);
         let mut several: Option<Vec<Expr>> = None;
+        let mut like = None;
         let position = |id: u32| self.table.columns.iter().position(|c| c.id == id);
         let parts = self.table.parts(i);
         let within = self.table.within(i);
@@ -976,9 +977,13 @@ impl Ask<'_> {
                     }
                 }
             }
+            // Bounds say as much as a pattern's beginning, or are few.
+            if matches!((&low, &high), (Bound::Unbounded, Bound::Unbounded)) {
+                like = self.conditions.iter().find(|c| self.begins(c, column)).cloned();
+            }
             break;
         }
-        let ranged = !matches!((&low, &high), (Bound::Unbounded, Bound::Unbounded));
+        let ranged = like.is_some() || !matches!((&low, &high), (Bound::Unbounded, Bound::Unbounded));
         let fixed = prefix.len();
         let (ordered, reverse) = if several.is_some() { (false, false) } else { self.order_of(index, fixed).unwrap_or((false, false)) };
         let rows = self.read_rows();
@@ -1021,16 +1026,16 @@ impl Ask<'_> {
                     let each = self.table.distinct(i.id, fixed + 1 + within).map(|d| d / self.read.1).map_or(found * 0.1, |d| rows / d);
                     found = (each.max(1.0) * ranges).min(found);
                     let safe = |n: usize| null_safe.iter().copied().chain(std::iter::repeat(false)).take(n).collect();
-                    Access::Ranges(keys.into_iter().map(|k| KeyRange { null_safe: safe(k.len()), prefix: k, low: Bound::Unbounded, high: Bound::Unbounded }).collect())
+                    Access::Ranges(keys.into_iter().map(|k| KeyRange { null_safe: safe(k.len()), prefix: k, low: Bound::Unbounded, high: Bound::Unbounded, like: None }).collect())
                 }
             }
             None if whole_key(fixed) => Access::Points(vec![prefix]),
             None => {
                 if ranged {
-                    let both = !matches!(low, Bound::Unbounded) && !matches!(high, Bound::Unbounded);
+                    let both = like.is_some() || !matches!(low, Bound::Unbounded) && !matches!(high, Bound::Unbounded);
                     found = (found * if both { 0.1 } else { 0.3 }).max(1.0);
                 }
-                Access::Ranges(vec![KeyRange { prefix, null_safe, low, high }])
+                Access::Ranges(vec![KeyRange { prefix, null_safe, low, high, like }])
             }
         };
         let per_row = if covering { 0.7 } else { 1.0 + SEEK };
@@ -1044,6 +1049,20 @@ impl Ask<'_> {
             cost += found * found.log2().max(1.0) * 0.1;
         }
         Some(Choice { index, access, covering, reverse, rows: (found * self.passes(&answered)).max(0.01), answered, cost })
+    }
+
+    /// `column LIKE pattern`, when the pattern says what the column begins with, in the order of its keys. The
+    /// condition stays.
+    fn begins(&self, c: &Expr, column: usize) -> bool {
+        let ExprKind::Call { function, args } = &c.kind else { return false };
+        let ty = &args.first().map_or(&c.ty, |a| &a.ty);
+        if function.0.name() != "like" || args[0].kind != ExprKind::Slot(self.first + column) || !matches!(ty.kind, Kind::Char | Kind::VarChar | Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText) || ty.collation != function.0.collation {
+            return false;
+        }
+        let known = |e: &Expr| movable(e) && e.slots().iter().all(|s| self.known.contains(s) && !self.own.contains(s));
+        // A pattern that begins with a wildcard finds its rows anywhere.
+        let anywhere = |e: &Expr| matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if matches!(b.first(), None | Some(b'%' | b'_')));
+        args[1..].iter().all(known) && !anywhere(&args[1])
     }
 
     /// The constants of `column IN (…)`, without NULL and each once by its text.
