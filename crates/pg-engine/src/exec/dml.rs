@@ -1536,20 +1536,10 @@ pub fn exclusion_conflict(
         } else {
             // The rows the index's search structure places near ours (`search`), else
             // every row.
-            let conds: Vec<(usize, &str, Value)> = ops
-                .iter()
-                .enumerate()
-                .filter_map(|(i, op)| match op {
-                    // (Values that differ in bytes are equal under a nondeterministic collation:
-                    // a structure can't narrow by them.)
-                    crate::sql::expr::Expr::Call(def, args, _)
-                        if args.len() == 2 && def.coll.as_ref().is_none_or(|c| c.deterministic) =>
-                    {
-                        Some((i, def.name, vals[i].clone()))
-                    }
-                    _ => None,
-                })
-                .collect();
+            let mut conds = super::search::Conds::new();
+            for (i, op) in ops.iter().enumerate() {
+                conds.add(i, op, |_| Ok(vals[i].clone()))?;
+            }
             match super::search::candidates(t, bix, &conds, None, ctx)? {
                 Some(super::search::Found::Keys(dkeys) | super::search::Found::Exact(dkeys)) => {
                     let mut rows = Vec::with_capacity(dkeys.len());
