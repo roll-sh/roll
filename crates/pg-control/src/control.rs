@@ -549,7 +549,10 @@ impl Control {
             Err(e) => {
                 warn!(endpoint = endpoint_id, error = %e, "compute failed to start");
                 let _ = self.driver.stop(endpoint_id).await;
-                self.store.set_endpoint_state(endpoint_id, EndpointState::Suspended, None)?;
+                // (Another node's by now, it may run there.)
+                if self.runs(&ep.project_id) {
+                    self.store.set_endpoint_state(endpoint_id, EndpointState::Suspended, None)?;
+                }
                 Err(e)
             }
         }
@@ -567,6 +570,10 @@ impl Control {
         if ep.is_primary() {
             // A clean shutdown streams its final WAL to the safekeeper before the socket closes.
             self.stop_receiver(&ep.branch_id).await;
+        }
+        // (Another node's by now, it may run there.)
+        if !self.runs(&ep.project_id) {
+            return Ok(());
         }
         self.store.set_endpoint_state(endpoint_id, EndpointState::Suspended, None)?;
         self.store.close_segment(endpoint_id)?;
