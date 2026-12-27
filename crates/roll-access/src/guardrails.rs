@@ -179,7 +179,8 @@ impl Guard {
         &self.fixed
     }
 
-    /// The request takes something out of the entry `index`: refused as `why` says.
+    /// The request takes something out of the entry `index`, or opens what it keeps among more than
+    /// it names: refused as `why` says.
     pub(crate) fn moved(&self, index: usize, why: String) {
         if self.hit.set((index, None)).is_ok() {
             let _ = self.moved.set(why);
@@ -191,7 +192,7 @@ impl Guard {
         self.unsure.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The refusal of what was [`Guard::hit`], in words when it's a move's.
+    /// The refusal of what was [`Guard::hit`], in words when it has its own ([`Guard::moved`]).
     pub(crate) fn why_moved(&self) -> Option<&str> {
         self.moved.get().map(String::as_str)
     }
@@ -221,6 +222,25 @@ impl Guard {
     /// The first entry about `action` on `target`, by its index.
     fn first(&self, target: &Target, action: Action) -> Option<usize> {
         self.entries.iter().find(|(_, n, r)| r.actions.contains_key(&action) && untold::held(r, target.product()).matches(target) && n.args_match(target)).map(|(i, _, _)| *i)
+    }
+
+    /// The entry that would refuse `action` on some of `product`'s resources, there or made later, for
+    /// a request that takes in every one of them: one that names a project, or a resource `theirs`
+    /// says is among them. One about the whole product refuses it as [`Target::Product`].
+    pub(crate) fn refuses_any(&self, product: &str, action: Action, theirs: impl Fn(&str) -> bool) -> Option<(usize, &Never)> {
+        let one = |r: Resource| self.refuses(&Target::One(Resource { product: product.into(), ..r }), action);
+        let mut named = self.entries.iter().filter_map(|(_, _, rule)| if let Resources::Some(named) = &rule.resources { Some(named) } else { None }).flatten();
+        let index = named.find_map(|s| match s {
+            roll_auth::scope::Selector::Project { project } => one(Resource { project: Some(project.clone()), ..Default::default() }),
+            roll_auth::scope::Selector::Id { id, .. } if theirs(id) => one(Resource { id: Some(id.clone()), ..Default::default() }),
+            roll_auth::scope::Selector::Id { .. } => None,
+        })?;
+        self.entry(index)
+    }
+
+    /// The entry `index`, with it.
+    pub(crate) fn entry(&self, index: usize) -> Option<(usize, &Never)> {
+        self.all.get(index).map(|n| (index, n))
     }
 
     /// [`Guard::refuses`], remembered: the request it's for is refused naming the first entry
@@ -297,8 +317,7 @@ impl Guard {
 
     /// The first entry that refused something asked of it.
     pub fn hit(&self) -> Option<(usize, &Never)> {
-        let (i, _) = self.hit.get()?;
-        self.all.get(*i).map(|n| (*i, n))
+        self.entry(self.hit.get()?.0)
     }
 
     /// What [`Guard::hit`]'s entry refused, for a row that names resources of its own product
@@ -455,14 +474,26 @@ pub fn decided(index: usize, n: &Never, allowed_by: Option<crate::decided::Decid
 /// the operator, so no rule decides it, but the guardrails hold it as they hold everyone (unless
 /// `exempt_admins`). Then it goes on as before: a state-changing one is watched
 /// ([`crate::audit::witness`]), a read just runs.
-pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Response {
+///
+/// Every node a request comes to holds it: one another node forwarded (a signed hop) is decided by
+/// the request it carries, as a token's is.
+pub(crate) async fn admin(access: Arc<Access>, mut req: Request, next: Next) -> Response {
     let policy = access.policy_now();
     if policy.as_ref().is_ok_and(|p| p.never.is_empty()) {
+        req.extensions_mut().insert(roll_auth::Unheld);
         return pass(access, req, next).await;
     }
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
     let method = req.method().as_str().to_string();
-    let original = req.extensions().get::<OriginalUri>().map_or_else(|| req.uri().clone(), |o| o.0.clone());
+    let mut original = req.extensions().get::<OriginalUri>().map_or_else(|| req.uri().clone(), |o| o.0.clone());
+    let hop = catalog::FORWARDS.iter().find(|(r, _, _)| *r == route);
+    if let Some((_, h, _)) = hop {
+        match req.headers().get(*h).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<axum::http::Uri>().ok()) {
+            Some(u) => original = u,
+            None => return (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "a forwarded request without its path", "code": "bad_request" }))).into_response(),
+        }
+    }
+    // No row: nothing is decided here, and nothing says so either.
     let Some(found) = catalog::find(&method, &route, original.path()) else { return pass(access, req, next).await };
     // This server never read the policy: a guardrail could be about anything the catalogue names.
     let policy = match policy {
@@ -470,13 +501,20 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
         Err(e) => return e.into_response(),
     };
     let row = found.row;
+    if let Some((_, _, p)) = hop.filter(|(_, _, p)| *p != row.product) {
+        return (StatusCode::FORBIDDEN, axum::Json(json!({ "error": format!("a {p} hop carries only {p} routes"), "code": "forbidden" }))).into_response();
+    }
     // An exempt admin passes every entry, and still loosens none: taking something out of one is
     // the operator's own token's, as the policy itself is.
     let exempt = policy.exempt_admins;
-    if exempt && row.takes_out.is_none() {
-        return pass(access, req, next).await;
+    if exempt {
+        req.extensions_mut().insert(roll_auth::Unheld);
+        if row.takes_out.is_none() {
+            return pass(access, req, next).await;
+        }
     }
-    let agent = req.extensions().get::<crate::evaluate::McpCall>().is_some_and(|m| !m.quiet || m.unattended);
+    // An agent's call on the person's session keeps being one on the node it was forwarded to.
+    let agent = req.extensions().get::<crate::evaluate::McpCall>().is_some_and(|m| !m.quiet || m.unattended) || (hop.is_some() && roll_auth::mcp::through_mcp_server(req.extensions()));
     let guard = Guard::new(&policy, agent, exempt);
     let (mut parts, body) = req.into_parts();
     let mut params: Vec<(String, String)> = match found.params {
@@ -501,6 +539,7 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
     // handing over another resource's credentials) is read, at most 4 MiB.
     let moves = row.takes_out.is_some() && !guard.fixed().is_empty();
     if !guard.touches(row.product) && row.copies_from.is_none() && (row.lends.is_none() || row.names_own()) && !moves {
+        parts.extensions.insert(roll_auth::Unheld);
         return pass(access, Request::from_parts(parts, body), next).await;
     }
     if let Err(why) = access.learn_default_account(row.product).await {
@@ -561,7 +600,7 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
     let needs: Vec<Action> = std::iter::once(action).chain(raised).chain(shows).chain(row.needs_too.map(|f| f(json_body.as_ref().unwrap_or(&Value::Null))).unwrap_or_default()).collect();
     let _ = crate::evaluate::project_from_body(row, &mut target, json_body.as_ref());
     let _ = crate::evaluate::folder_from_body(row, &mut target, json_body.as_ref());
-    for need in &needs {
+    for need in needs.iter().filter(|n| catalog::held_before(row, **n)) {
         guard.check(&target, *need);
     }
     // A second index the request reads (search's evaluate, a judgment list's) is held as the
@@ -572,6 +611,9 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
         let (r, g) = (r.clone(), guard.clone());
         parts.extensions.insert(roll_auth::OtherIndex(Arc::new(move |index: &str, act: Action| g.keeps(&Target::One(roll_auth::scope::Resource { index: Some(index.to_string()), ..r.clone() }), act))));
     }
+    // A storage credential in its answer opens buckets the request only names, or every one.
+    let account = crate::evaluate::storage_account(&access, row, original.query(), &parts.headers).ok().flatten();
+    let left = crate::opens::check(&access, &guard, row, account.as_deref(), json_body.as_ref(), false).await;
     // What it hands over from elsewhere (a copy's source, a link's credentials) is held too.
     let empty = Scope::default();
     let _ = crate::evaluate::copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &empty, Some(&guard)).await;
@@ -580,6 +622,12 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
         crate::takes_out::check(&access, &guard, row, &method, &params, json_body.as_ref()).await;
         parts.extensions.insert(guard.fixed().clone());
     }
+    // Storage asks about a second bucket (evaluate.rs): an admin reaches all but what's kept from
+    // everyone.
+    if row.product == "storage" {
+        let (a, g) = (access.clone(), guard.clone());
+        parts.extensions.insert(roll_auth::Reach(Arc::new(move |id: &str, act: Action| g.keeps(&Target::One(a.resource_as(false, "storage", "bucket", id)), act))));
+    }
     let req = Request::from_parts(parts, body);
     let Some((index, n)) = guard.hit() else {
         if guard.unsure() {
@@ -587,10 +635,9 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
         }
         // An answer holding credentials (a database's connection string) that a guardrail on
         // `reveal` covers has them taken out, as a token's is.
-        if row.reveals.is_empty() || guard.keeps(&target, Action::Reveal) {
-            return pass(access, req, next).await;
-        }
-        return redacted(pass(access, req, next).await, row.reveals).await;
+        let resp = pass(access, req, next).await;
+        let resp = if row.reveals.is_empty() || guard.keeps(&target, Action::Reveal) { resp } else { redacted(resp, row.reveals, None).await };
+        return without(resp, left).await;
     };
     let outside = outside(n, &target).filter(|_| guard.why_moved().is_none());
     let refused = refusal(index, n, outside.as_ref(), guard.why_moved());
@@ -616,9 +663,18 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
     refused
 }
 
-/// `resp` with `fields` taken out: an answer that isn't JSON (or is too large to read) isn't passed
-/// on.
-async fn redacted(resp: Response, fields: &[&str]) -> Response {
+/// `resp` without the credential a guardrail keeps out of it ([`crate::opens::check`]), and why in
+/// `left_out`, by its field. An answer that never had it stays as it is.
+pub(crate) async fn without(resp: Response, left: Option<crate::opens::LeftOut>) -> Response {
+    match left {
+        Some(l) => redacted(resp, l.fields, Some(&l.why)).await,
+        None => resp,
+    }
+}
+
+/// `resp` with `fields` taken out, saying `why` when there's more to say than that: an answer that
+/// isn't JSON (or is too large to read) isn't passed on.
+async fn redacted(resp: Response, fields: &[&str], why: Option<&str>) -> Response {
     if !resp.status().is_success() {
         return resp;
     }
@@ -630,7 +686,11 @@ async fn redacted(resp: Response, fields: &[&str]) -> Response {
     let Some(mut v) = value else {
         return (StatusCode::FORBIDDEN, axum::Json(json!({ "error": "this answer holds credentials roll's policy keeps from everyone, and it can't be checked", "code": "unfilterable" }))).into_response();
     };
+    let had: Vec<&str> = fields.iter().copied().filter(|f| crate::redact::holds(&v, f)).collect();
     crate::redact::fields(&mut v, fields);
+    if let (Some(why), Some(o), false) = (why, v.as_object_mut(), had.is_empty()) {
+        o.insert("left_out".into(), had.iter().map(|f| (f.to_string(), json!(why))).collect::<serde_json::Map<_, _>>().into());
+    }
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     Response::from_parts(parts, axum::body::Body::from(serde_json::to_vec(&v).unwrap_or_default()))
 }

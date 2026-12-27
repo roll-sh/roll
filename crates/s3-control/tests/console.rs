@@ -28,7 +28,7 @@ async fn start() -> T {
     tokio::spawn(async move { s3_server::serve(s3_listener, server).await.unwrap() });
     let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://127.0.0.1:{}", api_listener.local_addr().unwrap().port());
-    tokio::spawn(async move { axum::serve(api_listener, s3_control::api::router(control)).await.unwrap() });
+    tokio::spawn(async move { axum::serve(api_listener, s3_control::api::router(control).layer(axum::Extension(roll_auth::Unheld))).await.unwrap() });
     T { api, store, http: Client::new(), _dir: dir }
 }
 

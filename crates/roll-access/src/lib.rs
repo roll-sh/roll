@@ -54,6 +54,7 @@ pub(crate) fn parse_at(at: Option<&str>, now: i64) -> Result<i64> {
 mod clients_api;
 pub mod redact;
 pub mod store;
+mod opens;
 mod takes_out;
 pub mod sponsors;
 pub mod spool;

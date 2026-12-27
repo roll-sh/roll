@@ -1310,7 +1310,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // The constraint sets a call's arguments didn't meet that kept a stronger rule from
     // deciding: its refusal, approval and audit row name them (never the values).
     let unmet = crate::decided::unmet(&scope, &target, action, outcome);
-    for need in &needs {
+    for need in needs.iter().filter(|n| catalog::held_before(row, **n)) {
         guard.check(&target, *need);
     }
     // Something about it couldn't be read: only what's allowed whatever it is goes on. A refusal
@@ -1376,6 +1376,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
         parts.extensions.insert(guard.fixed().clone());
     }
+    // A storage credential in the answer opens buckets the request only names, or every one: no
+    // guardrail about one of them is passed by it. Only the policy is asked: the grant's own rules
+    // reach every bucket already, or the request is refused.
+    let left = match outcome {
+        Outcome::Deny => None,
+        _ => crate::opens::check(&access, &guard, row, ctx.list_prefix.as_deref(), json_body.as_ref(), as_user).await,
+    };
     // Copying another environment's values (apps' `variables_from`) is reading them: it needs
     // reveal on the same resource there too, and the request gets the weaker of the two. When the
     // copy decides, the approval is about the environment copied from.
@@ -2319,8 +2326,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         })));
     }
     // A person's request: the product may ask this same decision about its other resources (a
-    // list narrowed before it's built, a second cluster), resolved as a person's are.
-    if as_user {
+    // list narrowed before it's built, a second cluster), resolved as a person's are. So may storage
+    // for a token: a setting can send one bucket's contents into another, which takes admin there
+    // too. Where the policy makes agents ask about that, an agent's reaches no second bucket.
+    if as_user || (row.product == "storage" && !(agent && policy.agent_asks(row.product, Action::Admin, None, Some(now)))) {
         // A resource of the product's own kind (a search cluster by name too), as its links name it.
         let own_kind = catalog::link_target(row.product).filter(|(p, _)| *p == row.product).map_or(row.product, |(_, k)| k);
         let kind = match row.target {
@@ -2343,7 +2352,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             let r = match decided.as_ref().filter(|(r, _)| r.id.as_deref() == Some(id)) {
                 Some((_, needs)) if act == Action::Read || needs.contains(&act) => return true,
                 Some((r, _)) => r.clone(),
-                None => a.resource_with(true, product, kind, id, &mut memo.lock().unwrap_or_else(|e| e.into_inner())),
+                None => a.resource_with(as_user, product, kind, id, &mut memo.lock().unwrap_or_else(|e| e.into_inner())),
             };
             let t = Target::One(r);
             g.keeps(&t, act) && s.outcome(&t, act) == Outcome::Allow && w.iter().all(|w| w.outcome(&t, act) == Outcome::Allow)
@@ -2405,6 +2414,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     } else {
         resp
     };
+    let resp = crate::guardrails::without(resp, left).await;
     let mut resp = crate::guardrails::say_left_out(resp, guarded.as_ref());
     // A route that refused with a limit of its own (the MCP gateway's, on an upstream) says which
     // limit that was: the grant's allowance isn't written over it.

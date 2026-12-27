@@ -241,6 +241,15 @@ pub fn fields(v: &mut Value, names: &[&str]) {
     }
 }
 
+/// Whether [`fields`] would find the field `name` somewhere in `v`.
+pub(crate) fn holds(v: &Value, name: &str) -> bool {
+    match v {
+        Value::Object(o) => o.iter().any(|(k, x)| (k == name && !x.is_null()) || holds(x, name)),
+        Value::Array(a) => a.iter().any(|x| holds(x, name)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -851,8 +851,9 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `POST /v1/storage/keys` does: an access key, a console password, an MFA device's seed, a SAML
   provider's metadata, a signing certificate or an SSH key. So does an action roll doesn't list
   (`roll-access/src/iam_actions.rs`).
-- A presigned storage link (`POST /v1/storage/buckets/{name}/presign`) is `reveal`, and one to
-  upload (`method: "PUT"`) needs `write` on the bucket too.
+- A link to a file in storage (`POST /v1/storage/buckets/{name}/presign`, `…/url`) is `reveal`, and
+  `read` on the bucket too, since it hands out what's in the file. One to upload (`method: "PUT"`)
+  needs `write` instead of `read`.
 - git pushes (`POST /git/{owner}/{repo}/git-receive-pack`): from the ref updates at the start
   of the body (read without buffering the pack). Each update is one action: moving the repo's
   default branch, directly or through `refs/land/<default>` (which lands onto it), is `deploy`;
@@ -1133,6 +1134,12 @@ bucket in another account:
 - A named account's bucket list is filtered to the `<account>/<bucket>` ids a token has there.
 - Anything else in a named account (keys, roles, IAM) is about storage as a whole: only a rule for
   every storage resource covers it. Its audit row names the account.
+- A setting that sends a bucket's contents into another one (replication) takes `admin` on both.
+  Storage asks the gate about the second bucket (`roll_auth::Reach`, by the same ids): the token's
+  rules, the guardrails (for an admin's session too), and an agent's token reaches none where
+  `agents_ask` covers it. A rule that asks first doesn't reach it either: nobody can be asked in
+  the middle of a request, so it has to `allow` it. Whoever runs roll passes because the gate says
+  so (`roll_auth::Unheld`), never because it said nothing.
 - The gate and storage read the account with one function (`roll_auth::account_named`), so a
   request is never decided in one account and run in another. It refuses with `400` (before any
   rule is asked): an empty `X-Roll-Account` (or one that isn't text), more than one, an empty or
@@ -1682,7 +1689,8 @@ was to audit every grant.
   narrower rule would; the product's own second checks through the grant
   (`roll_auth::OtherIndex`, `Reach`, `Capable`) are held too, so a route that also answers a new
   password doesn't (and is refused to an admin signed in, whom the product asks nothing). An admin's session is held on the request's
-  own resource, a copy's source and a link's credentials, and a `reveal` entry takes credentials
+  own resource, a copy's source, a link's credentials and the second bucket a storage setting
+  sends into, on every node a request passes, and a `reveal` entry takes credentials
   out of its answers; a list an admin reads isn't filtered (only an entry about every resource
   refuses it). A route that answers across environments or
   folders itself (secrets' health, scans and events) is refused whole by an entry limited to some
@@ -1726,6 +1734,20 @@ was to audit every grant.
   only once every server knows it (two releases), and a build that doesn't know one stops its
   release at the first node. `GET /v1/access/policy` says `policy_unreadable` then, and only the operator's own
   token writes over it.
+- **A storage credential is held by what's said of the buckets it opens.** An access key
+  (`POST /v1/storage/keys`) and a role's session ask about each bucket in `buckets`, as a request
+  to it would: `read` and `reveal` for one that only reads, `write`, `delete` and `admin` too for
+  any other. One that names no buckets opens every bucket of its account, those made later too: an
+  entry about any one of them, or about any project, refuses it, and the refusal says to name the
+  buckets. A session is asked by what it names. The developer API's service key opens every bucket
+  too. Its settings (`GET /v1/storage/api`, `PUT …/api/auth`) are answered without it then,
+  `"[redacted]"`, and `left_out.service_key` says which entry keeps it out and that only the
+  operator's own token changes that; a rotation (`POST …/api/keys/rotate`) is refused. The CDN
+  Worker's keys (`GET …/cdn/worker?secrets=true`) sign links to every account's files: an entry
+  about any bucket or project keeps them out the same way. A key made before the entry goes on
+  working until it's deleted, and so does a Worker that has its keys. An entry about a bucket isn't
+  asked about storage's IAM yet (users' keys, policies, who may take a role): one that has to hold
+  there too is about all of storage and names `admin`.
 - **It binds everyone:** tokens, OAuth connections, machine clients, enterprise apps' connections,
   workloads' tokens, exchanged children, people's sessions, and admins: their sessions (which act
   as the operator, so no rule decides them; the gate hands them to the evaluator's guard on every

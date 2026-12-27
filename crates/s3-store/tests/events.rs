@@ -264,7 +264,8 @@ async fn replicate_all(s: &Store) -> Vec<Replicated> {
             if e.kind == "backfill" {
                 s.backfill(&e).await.unwrap();
             } else {
-                out.push(s.replicate(&e).await.unwrap());
+                let to = e.dest.strip_prefix("replicate:").and_then(|b| s.bucket(b).ok()).map(|b| b.id);
+                out.push(s.replicate(&e, to.as_deref()).await.unwrap());
             }
         }
     }
@@ -346,8 +347,13 @@ async fn replication_is_applied_once_and_fails_visibly() {
     s.set_replication("src", Some(&rule("dst", false))).await.unwrap();
     let v = put(&s, "src", "k", b"x").await;
     let due: Vec<PendingEvent> = s.due_events(10).await.unwrap();
-    assert_eq!(s.replicate(&due[0]).await.unwrap(), Replicated::Completed);
-    assert_eq!(s.replicate(&due[0]).await.unwrap(), Replicated::Skipped, "a second run does nothing");
+    // Only into the bucket that was asked: another of its name is asked first.
+    let dst = s.bucket("dst").unwrap().id;
+    for asked in [Some("another"), None] {
+        assert!(matches!(s.replicate(&due[0], asked).await, Err(StoreError::Conflict(_))));
+    }
+    assert_eq!(s.replicate(&due[0], Some(&dst)).await.unwrap(), Replicated::Completed);
+    assert_eq!(s.replicate(&due[0], Some(&dst)).await.unwrap(), Replicated::Skipped, "a second run does nothing");
     assert_eq!(s.list_versions("dst", &VersionsQuery { max_keys: 10, ..Default::default() }).unwrap().versions.len(), 1);
     let dest_events = s.pending_events(Some(&s.bucket("dst").unwrap().id), 10).unwrap();
     assert_eq!(dest_events.len(), 1);
@@ -474,4 +480,60 @@ async fn metadata_changes_replicate() {
     let synced = Origin { replica_sync: true, ..Default::default() };
     events::with_origin(synced, s.put_version_tags("src", "k", Some(&v.version_id), BTreeMap::new())).await.unwrap();
     assert_eq!(s.events_backlog().unwrap(), 0, "replication's own changes aren't synced on");
+}
+
+/// Who set a rule is kept with it, for the destination it was set for, until the rule goes.
+#[tokio::test]
+async fn who_set_a_rule_is_kept_with_it() {
+    let (_b, _c, s) = env("rep-by").await;
+    for b in ["src", "one", "two"] {
+        versioned(&s, b).await;
+    }
+    let src = s.bucket("src").unwrap().id;
+    let kind = config::kind::REPLICATION;
+    let stored = |s: &Store| s.bucket_config("src", kind, "").unwrap();
+    let by = |s: &Store, id: &str, to: &str| s.set_by(&src, kind, id, to, None).unwrap();
+    let mut cfg = rule("one", false);
+    let ann = Setter { by: "usr_ann".into(), seen: None };
+    s.set_replication_by("src", &cfg, &ann).await.unwrap();
+    assert_eq!(by(&s, "r", "one").as_deref(), Some("usr_ann"));
+    assert_eq!(by(&s, "r", "two"), None, "only for where it went");
+    // What was decided on isn't there any more.
+    assert!(matches!(s.set_replication_by("src", &cfg, &ann).await, Err(StoreError::Conflict(_))));
+
+    // Another adds a rule and turns the first off; the first stays whose it was, and turning it
+    // on again is the one's who does.
+    cfg.rules[0].enabled = false;
+    cfg.rules.push(ReplicationRule { id: "s".into(), priority: Some(2), destination: "two".into(), ..rule("two", false).rules.remove(0) });
+    s.set_replication_by("src", &cfg, &Setter { by: "tok_ci".into(), seen: stored(&s) }).await.unwrap();
+    assert_eq!((by(&s, "r", "one").as_deref(), by(&s, "s", "two").as_deref()), (Some("usr_ann"), Some("tok_ci")));
+    cfg.rules[0].enabled = true;
+    s.set_replication_by("src", &cfg, &Setter { by: "tok_ci".into(), seen: stored(&s) }).await.unwrap();
+    assert_eq!(by(&s, "r", "one").as_deref(), Some("tok_ci"));
+
+    // Put again without its ID, a rule is still the one it was; changed, it's a new one.
+    let mut again = cfg.clone();
+    again.rules[1].id.clear();
+    again.keep_ids(&cfg);
+    assert_eq!(again, cfg);
+    again.rules[1].id.clear();
+    again.rules[1].delete_markers = true;
+    again.keep_ids(&cfg);
+    assert_eq!(again.rules[1].id, "");
+
+    cfg.rules.remove(0);
+    s.set_replication_by("src", &cfg, &Setter { by: "usr_ann".into(), seen: stored(&s) }).await.unwrap();
+    assert_eq!((by(&s, "r", "one"), by(&s, "s", "two").as_deref()), (None, Some("tok_ci")));
+    s.set_replication("src", None).await.unwrap();
+    assert_eq!(by(&s, "s", "two"), None);
+
+    // An inventory's goes to a branch with it, and goes with the bucket.
+    let inv = config::kind::INVENTORY;
+    s.set_inventory("src", "all", "<InventoryConfiguration/>", "one", 10, &Setter { by: "usr_ann".into(), seen: None }, true).await.unwrap();
+    s.branch_bucket("src", "branch").await.unwrap();
+    let branch = s.bucket("branch").unwrap().id;
+    assert_eq!(s.set_by(&branch, inv, "all", "one", None).unwrap().as_deref(), Some("usr_ann"));
+    assert_eq!(s.sending(None, 10).unwrap().len(), 2);
+    s.delete_bucket("branch", true).await.unwrap();
+    assert_eq!(s.set_by(&branch, inv, "all", "one", None).unwrap(), None);
 }
