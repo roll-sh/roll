@@ -1,7 +1,7 @@
 //! `mysql-engine` behind the traits of [`crate::engine`]: its values and columns in the protocol's
 //! terms.
 
-use crate::engine::{self, Database, Field, Interrupt, Settings, SqlError, Start};
+use crate::engine::{self, Database, Field, Interrupt, Sent, Settings, SqlError, Start};
 use crate::peers::Connections;
 use crate::results::{Gone, Results};
 use futures::future::BoxFuture;

@@ -10,7 +10,7 @@ use kv_store::Store;
 use mysql_engine::{Options, Work};
 use mysql_proto::response::Change;
 use mysql_server::engine::Interrupt;
-use mysql_server::{Config, Connections, Field, Known, Node, OpenError, Prepared, Results, Served, Settings, SqlError, Start};
+use mysql_server::{Config, Connections, Field, Known, Node, OpenError, Prepared, Results, Sent, Served, Settings, SqlError, Start};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
