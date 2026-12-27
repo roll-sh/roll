@@ -243,7 +243,8 @@ What limits a connection:
   something meanwhile (a transaction, `LOCK TABLES`, `GET_LOCK`) closes after a day at most, however
   much more that is set to.
 - A client that falls silent in the middle of a packet is let go after `net_read_timeout`: 30 seconds unless set.
-  One that goes on sending, however slowly, has two minutes, and a second more for every 16 KB.
+  One that goes on sending, however slowly, has two minutes (`net_read_timeout` if that is
+  more), and a second more for every 16 KB.
 - A client that vanished without closing its connection is noticed within about two and a half minutes, and its locks and its
   transaction go with it: also when an answer was on its way to it. One that vanished in the middle of a long answer
   may take a few minutes, or `net_write_timeout` if that is less. A client that is there and reads slowly has all of

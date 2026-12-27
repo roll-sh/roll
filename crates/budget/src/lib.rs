@@ -52,6 +52,8 @@ pub struct Budget {
     least: usize,
     /// So many wait at a time, and so many of one owner's. More are refused at once.
     waiting: (usize, usize),
+    /// All of it is one database's: whoever waits stands behind the first.
+    one: bool,
     held: Mutex<Held>,
 }
 
@@ -108,7 +110,8 @@ impl Budget {
 
     /// The same for one database alone, for which `waiting` may wait at a time.
     pub fn of_one(size: usize, waiting: usize) -> Arc<Self> {
-        Self::make(Share { node: size, owner: size, database: size }, 1, size, (waiting, waiting))
+        let share = Share { node: size, owner: size, database: size };
+        Arc::new(Budget { share, small: 1, least: size, waiting: (waiting, waiting), one: true, held: Mutex::default() })
     }
 
     /// One in which an owner's percentage counts for each of their databases too, but no database has less
@@ -118,7 +121,7 @@ impl Budget {
     }
 
     fn make(share: Share, small: usize, least: usize, waiting: (usize, usize)) -> Arc<Self> {
-        Arc::new(Budget { share, small: small.max(1), least, waiting, held: Mutex::default() })
+        Arc::new(Budget { share, small: small.max(1), least, waiting, one: false, held: Mutex::default() })
     }
 
     /// `n` of it, now or not at all.
@@ -137,6 +140,9 @@ impl Budget {
             }
             let (to, got) = oneshot::channel();
             let (all, each) = self.waiting;
+            if self.one && h.waiting.len() >= all {
+                h.waiting.retain(|w| !w.to.is_closed());
+            }
             let theirs = || h.waiting.iter().filter(|w| w.who.owner == who.owner && !w.to.is_closed()).count();
             // (Who doesn't get in line mustn't cost a walk along it.)
             if h.waiting.len() >= all || until <= Instant::now() || theirs() >= each {
@@ -230,8 +236,20 @@ impl Budget {
             if h.waiting.is_empty() {
                 return;
             }
+            // (Many of one database may wait, and all may give up at once: only the first is looked at.)
+            while self.one && let Some(w) = h.waiting.pop_front() {
+                if w.to.is_closed() {
+                    continue;
+                }
+                if self.add(&mut h, &w.who, w.n).is_err() {
+                    h.waiting.push_front(w);
+                    break;
+                }
+                granted.push((w.to, self.hold(&w.who, w.n)));
+            }
             let (mut owners, mut databases, mut node) = (HashSet::new(), HashSet::new(), None);
-            for w in std::mem::take(&mut h.waiting) {
+            let all = if self.one { VecDeque::new() } else { std::mem::take(&mut h.waiting) };
+            for w in all {
                 if w.to.is_closed() {
                     continue;
                 }
@@ -280,7 +298,7 @@ impl Budget {
     }
 }
 
-/// A place in the queue. Who gives up leaves it at once: others may have come to stand behind it, or found it full.
+/// A place in the queue. Who gives up leaves it at once: others stand behind it, or find it full.
 struct InLine<'a> {
     of: &'a Arc<Budget>,
     got: oneshot::Receiver<Hold>,
