@@ -6,6 +6,7 @@
 #[path = "compat/ours.rs"]
 mod ours;
 #[path = "compat/target.rs"]
+#[allow(dead_code)]
 mod target;
 
 use futures::StreamExt;
