@@ -30,13 +30,35 @@ pub struct Faults {
     pub speed: usize,
 }
 
+/// Requests with this in their key wait. They go on in the order they came (tokio's `watch` would wake them in
+/// any).
+#[derive(Debug, Default)]
+struct Hold {
+    what: Mutex<Option<String>>,
+    changed: tokio::sync::Notify,
+}
+
+impl Hold {
+    async fn pass(&self, key: &str) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.what.lock().as_ref().is_none_or(|h| !key.contains(h.as_str())) {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Bucket {
     inner: Arc<InMemory>,
     pub faults: Arc<Mutex<Faults>>,
     rng: Mutex<StdRng>,
     dead: tokio::sync::watch::Sender<bool>,
-    hold: tokio::sync::watch::Sender<Option<String>>,
+    hold: Arc<Hold>,
     /// Creates on their way, by key. S3 answers 409 to one that meets another (ConditionalRequestConflict).
     pub conflicts: std::sync::atomic::AtomicBool,
     /// So many writes get no answer, ever, and don't happen.
@@ -65,11 +87,12 @@ impl Bucket {
 
     /// Writes, lists and deletions of this connection whose key has `what` in it wait until it's `None`.
     pub fn hold(&self, what: Option<&str>) {
-        self.hold.send_replace(what.map(String::from));
+        *self.hold.what.lock() = what.map(String::from);
+        self.hold.changed.notify_waiters();
     }
 
     async fn held(&self, key: &Path) {
-        let _ = self.hold.subscribe().wait_for(|h| h.as_ref().is_none_or(|h| !key.as_ref().contains(h.as_str()))).await;
+        self.hold.pass(key.as_ref()).await;
     }
 
     /// Whoever uses this connection is no more: no answer comes, and of the requests on their way
@@ -105,10 +128,10 @@ impl Bucket {
 
     /// What is there half a round trip from now.
     fn slowly(&self, inner: Arc<InMemory>, prefix: Option<Path>, offset: Option<Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        let (half, dead, mut hold) = (self.faults.lock().latency / 2, *self.dead.borrow(), self.hold.subscribe());
+        let (half, dead, hold) = (self.faults.lock().latency / 2, *self.dead.borrow(), self.hold.clone());
         futures::stream::once(async move {
             let key = prefix.as_ref().map_or(String::new(), |p| p.to_string());
-            let _ = hold.wait_for(|h| h.as_ref().is_none_or(|h| !key.contains(h.as_str()))).await.map(drop);
+            hold.pass(&key).await;
             if dead {
                 std::future::pending::<()>().await;
             }
@@ -268,12 +291,12 @@ impl ObjectStore for Bucket {
     }
 
     fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
-        let hold = self.hold.subscribe();
+        let hold = self.hold.clone();
         let held = move |l: Result<Path>| {
-            let mut hold = hold.clone();
+            let hold = hold.clone();
             async move {
                 if let Ok(key) = &l {
-                    let _ = hold.wait_for(|h| h.as_ref().is_none_or(|h| !key.as_ref().contains(h.as_str()))).await;
+                    hold.pass(key.as_ref()).await;
                 }
                 l
             }

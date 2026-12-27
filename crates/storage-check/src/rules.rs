@@ -120,6 +120,21 @@ pub async fn races(run: &Run) -> Result<()> {
     }
     run.expect(told.iter().all(|(l, s, small)| l != s && s == small), format!("16 MB and 5 bytes create one key at the same time (large won, small won, small is there): {told:?}"));
 
+    // The same with a replace: what a node that takes a database over does to the last write of the one before.
+    let mut told = Vec::new();
+    for i in 0..4 {
+        let (key, large) = (format!("slow-swap-{i}"), noise(16 << 20));
+        let v = o.put_new(&key, "old".into()).await?;
+        let small = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            o.put_if(&key, "small".into(), v.as_ref()).await
+        };
+        let (large_won, small_won) = tokio::join!(o.put_if(&key, large, v.as_ref()), small);
+        let is_small = o.get(&key).await?.is_some_and(|b| b.len() == 5);
+        told.push((large_won.is_ok_and(|v| v.is_some()), small_won.is_ok_and(|v| v.is_some()), is_small));
+    }
+    run.expect(told.iter().all(|(l, s, small)| l != s && s == small), format!("16 MB and 5 bytes replace one version at the same time (large won, small won, small is there): {told:?}"));
+
     // The same bytes twice at once: what the log does with a segment that takes long.
     let mut both = 0;
     for i in 0..20 {
@@ -157,6 +172,35 @@ pub async fn lists_and_ranges(run: &Run) -> Result<()> {
     o.delete_all(["never/was".to_string()].into_iter()).await?;
     o.delete("never/was").await?;
     run.ok("deleting what isn't there is no error");
+
+    // One writes an index and then deletes the segment that it covers. Whoever no longer finds the segment has to
+    // find the index when it lists after that, over a connection of its own: a takeover believes the end of a
+    // log by it.
+    let (other, mut seen, mut wrong) = (run.objects("lists")?, 0, Vec::new());
+    for i in 0..40 {
+        let (segment, index) = (format!("order/{i}/seg/1"), format!("order/{i}/idx/1"));
+        o.put(&segment, "segment".into()).await?;
+        let write = async {
+            o.put(&index, "index".into()).await?;
+            o.delete(&segment).await
+        };
+        let read = async {
+            for _ in 0..200 {
+                if other.list(&format!("order/{i}/seg/")).await?.is_empty() {
+                    return anyhow::Ok(Some(other.list(&format!("order/{i}/idx/")).await?.len() == 1));
+                }
+            }
+            Ok(None)
+        };
+        let (written, found) = tokio::join!(write, read);
+        written?;
+        match found? {
+            Some(true) => seen += 1,
+            Some(false) => wrong.push(i),
+            None => {}
+        }
+    }
+    run.expect(wrong.is_empty() && seen > 0, format!("an index is listed once the segment deleted after it isn't, {seen} of 40 times (wrong in {wrong:?})"));
 
     let body = noise(100_000);
     o.put("range", body.clone()).await?;

@@ -360,7 +360,8 @@ impl Log {
 
     /// Open a tenant. The owner is whoever writes first ([`Tenant`]); if the last one didn't close it
     /// in good order, this takes it over at once: every write of another node's fails from here on.
-    /// If it's open in this process, that handle is fenced.
+    /// If it's open in this process, that handle is fenced. [`Error::Fenced`] if another node takes it over at
+    /// the same time, a moment later: that one has it.
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Opened> {
         self.open_with(id, |_| {}).await
     }
@@ -428,6 +429,12 @@ impl Log {
             // That may have taken any time. If someone else had the tenant meanwhile and stored a state, what
             // it had in the log may be gone, and what was read there be too little.
             if self.objects().version(&manifest::manifest_key(id)).await?.as_ref() != Some(&version) {
+                // Whoever took it after this open did goes on, or the two would take it from each other for ever.
+                // (The owner before is refused by now, in its log too.)
+                if claimed && manifest::read_any(self.objects(), id).await?.is_some_and(|(now, _)| now.wrote != mark) {
+                    new?;
+                    return Err(Error::Fenced(id.into()));
+                }
                 tries += 1;
                 if tries >= 100 {
                     return Err(Error::Storage(anyhow::anyhow!("{id} is being opened over and over")));
@@ -455,7 +462,12 @@ impl Log {
     /// Take a tenant from whoever has it open, without opening it: from here on no write of theirs
     /// succeeds. Opening alone does that only to an owner that writes to a log.
     pub async fn fence(self: &Arc<Self>, id: &str) -> Result<()> {
-        let tenant = self.take(id, true, |_| {}).await?.tenant;
+        let tenant = match self.take(id, true, |_| {}).await {
+            Ok(o) => o.tenant,
+            // Someone else did it too, a moment later.
+            Err(Error::Fenced(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         // That is done, whatever becomes of this: whoever has it now opened it later. But it should name
         // no log that nobody writes to.
         if let Err(e) = tenant.close().await {
