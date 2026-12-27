@@ -142,7 +142,7 @@ impl Code {
         if must.iter().any(|name| !c.check(name).is_some_and(|k| k.satisfied())) {
             return Ok(());
         }
-        self.prepare_review(&r, &c).await;
+        self.prepare_review_fully(&r, &c).await;
         self.prepare_leaks(&r, &c).await;
         // Every blocker holds it, an outsider's change's too.
         if !self.blockers(&r, &c, &settings).is_empty() {

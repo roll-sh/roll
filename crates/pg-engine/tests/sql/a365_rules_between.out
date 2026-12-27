@@ -1,0 +1,1269 @@
+> CREATE ROLE a365rr_ko1
+-- CREATE ROLE
+
+> CREATE ROLE a365rr_ko2
+-- CREATE ROLE
+
+> CREATE ROLE a365rr_ko3
+-- CREATE ROLE
+
+> CREATE ROLE a365rr_kus
+-- CREATE ROLE
+
+> CREATE SCHEMA a365rr_d
+-- CREATE SCHEMA
+
+> GRANT ALL ON SCHEMA a365rr_d TO PUBLIC
+-- GRANT
+
+> SET search_path = a365rr_d
+-- SET
+
+> CREATE TABLE pay (id int PRIMARY KEY, amount int, pin text)
+-- CREATE TABLE
+
+> INSERT INTO pay VALUES (1, 10, 'aaa'), (2, 20, 'bbb'), (3, 30, 'ccc')
+-- INSERT 0 3
+
+> ALTER TABLE pay OWNER TO a365rr_ko1
+-- ALTER TABLE
+
+> CREATE TABLE lg (n int, who text)
+-- CREATE TABLE
+
+> ALTER TABLE lg OWNER TO a365rr_ko1
+-- ALTER TABLE
+
+> CREATE RULE d AS ON DELETE TO pay DO ALSO INSERT INTO lg VALUES (OLD.id, current_user)
+-- CREATE RULE
+
+> CREATE RULE u AS ON UPDATE TO pay DO ALSO INSERT INTO lg VALUES (OLD.id, current_user)
+-- CREATE RULE
+
+> CREATE VIEW pub AS SELECT id, amount FROM pay
+-- CREATE VIEW
+
+> ALTER VIEW pub OWNER TO a365rr_ko1
+-- ALTER VIEW
+
+> GRANT ALL ON pub TO a365rr_kus
+-- GRANT
+
+> SET ROLE a365rr_kus
+-- SET
+
+> SELECT pin FROM pay
+ERROR 42501: permission denied for table pay
+
+> CREATE VIEW mine WITH (security_invoker) AS SELECT * FROM pub WHERE id IN (SELECT z.id FROM pay z WHERE z.pin LIKE 'b%')
+-- CREATE VIEW
+
+> SELECT * FROM mine
+ERROR 42501: permission denied for table pay
+
+> BEGIN
+-- BEGIN
+
+> UPDATE mine SET amount = amount RETURNING id
+ERROR 42501: permission denied for table pay
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE mine SET amount = 0
+ERROR 42501: permission denied for table pay
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM mine RETURNING id, amount
+ERROR 42501: permission denied for table pay
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE VIEW mine2 WITH (security_invoker) AS SELECT * FROM pub WHERE (SELECT z.pin FROM pay z WHERE z.id = pub.id) >= 'c' WITH CHECK OPTION
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> UPDATE mine2 SET amount = 1 RETURNING id
+ERROR 42501: permission denied for table pay
+
+> ROLLBACK
+-- ROLLBACK
+
+> INSERT INTO mine2 VALUES (1, 1)
+ERROR 42501: permission denied for table pay
+
+> CREATE VIEW mine3 AS SELECT * FROM pub WHERE id IN (SELECT z.id FROM pay z WHERE z.pin LIKE 'b%')
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> UPDATE mine3 SET amount = amount RETURNING id
+ERROR 42501: permission denied for table pay
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE pub SET amount = 0 WHERE id IN (SELECT z.id FROM pay z WHERE z.pin LIKE 'b%') RETURNING id
+ERROR 42501: permission denied for table pay
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE mine3 SET amount = 0 WHERE id IN (SELECT z.id FROM pay z WHERE z.pin LIKE 'b%') RETURNING id
+ERROR 42501: permission denied for table pay
+
+> ROLLBACK
+-- ROLLBACK
+
+> RESET ROLE
+-- RESET
+
+> CREATE VIEW v0 AS SELECT * FROM pay
+-- CREATE VIEW
+
+> ALTER VIEW v0 OWNER TO a365rr_ko1
+-- ALTER VIEW
+
+> CREATE RULE d AS ON DELETE TO v0 DO INSTEAD INSERT INTO lg VALUES (OLD.id, current_user)
+-- CREATE RULE
+
+> GRANT SELECT (id), DELETE ON v0 TO a365rr_ko2
+-- GRANT
+
+> GRANT DELETE, SELECT ON v0 TO a365rr_ko3
+-- GRANT
+
+> CREATE VIEW b1 AS SELECT id FROM v0
+-- CREATE VIEW
+
+> ALTER VIEW b1 OWNER TO a365rr_ko2
+-- ALTER VIEW
+
+> CREATE VIEW b2 AS SELECT id FROM b1 WHERE id IN (SELECT z.id FROM v0 z WHERE z.pin > 'b')
+-- CREATE VIEW
+
+> ALTER VIEW b2 OWNER TO a365rr_ko2
+-- ALTER VIEW
+
+> CREATE VIEW b3 AS SELECT id FROM b2
+-- CREATE VIEW
+
+> ALTER VIEW b3 OWNER TO a365rr_ko3
+-- ALTER VIEW
+
+> GRANT ALL ON b1, b2, b3 TO a365rr_kus, a365rr_ko3
+-- GRANT
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SET ROLE a365rr_kus
+-- SET
+
+> DELETE FROM b2
+ERROR 42501: permission denied for view v0
+
+> DELETE FROM b3
+ERROR 42501: permission denied for view v0
+
+> DELETE FROM b1
+-- DELETE 0
+
+> SELECT * FROM b2
+ERROR 42501: permission denied for view v0
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM lg ORDER BY 1, 2
+n:int4 | who:text
+1 | a365rr_kus
+2 | a365rr_kus
+3 | a365rr_kus
+-- SELECT 3
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> CREATE VIEW b4 AS SELECT id FROM v0 WHERE id IN (SELECT z.id FROM v0 z WHERE z.pin > 'b')
+-- CREATE VIEW
+
+> ALTER VIEW b4 OWNER TO a365rr_ko2
+-- ALTER VIEW
+
+> GRANT ALL ON b4 TO a365rr_kus
+-- GRANT
+
+> SET ROLE a365rr_kus
+-- SET
+
+> DELETE FROM b4
+ERROR 42501: permission denied for view v0
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM lg ORDER BY 1, 2
+n:int4 | who:text
+-- SELECT 0
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> CREATE TABLE r (id int, own text, x int)
+-- CREATE TABLE
+
+> INSERT INTO r VALUES (1, 'a365rr_kus', 1), (2, 'a365rr_ko2', 2), (3, 'x', 3)
+-- INSERT 0 3
+
+> ALTER TABLE r OWNER TO a365rr_ko1
+-- ALTER TABLE
+
+> ALTER TABLE r ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON r USING (own = current_user OR current_user = 'a365rr_ko2')
+-- CREATE POLICY
+
+> CREATE POLICY pk ON r TO a365rr_ko2 USING (true)
+-- CREATE POLICY
+
+> CREATE RULE d AS ON DELETE TO r DO ALSO INSERT INTO lg VALUES (OLD.id, current_user)
+-- CREATE RULE
+
+> GRANT ALL ON r, lg TO a365rr_ko2, a365rr_kus
+-- GRANT
+
+> CREATE VIEW r1 AS SELECT id, x FROM r
+-- CREATE VIEW
+
+> ALTER VIEW r1 OWNER TO a365rr_ko2
+-- ALTER VIEW
+
+> GRANT ALL ON r1 TO a365rr_kus
+-- GRANT
+
+> SET ROLE a365rr_kus
+-- SET
+
+> CREATE VIEW r2 WITH (security_invoker) AS SELECT * FROM r1 WHERE id IN (SELECT z.id FROM r z)
+-- CREATE VIEW
+
+> DELETE FROM r2 RETURNING id
+id:int4
+1
+-- DELETE 1
+
+> CREATE VIEW r3 AS SELECT * FROM r1 WHERE id IN (SELECT z.id FROM r z)
+-- CREATE VIEW
+
+> DELETE FROM r3 RETURNING id
+id:int4
+-- DELETE 0
+
+> DELETE FROM r1 WHERE id = 3 AND EXISTS (SELECT FROM r z WHERE z.id = 3) RETURNING id
+id:int4
+-- DELETE 0
+
+> DELETE FROM r1 WHERE id = 3 RETURNING id
+id:int4
+3
+-- DELETE 1
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM r ORDER BY 1, 2
+id:int4 | own:text | x:int4
+2 | a365rr_ko2 | 2
+-- SELECT 1
+
+> CREATE SCHEMA a365rr_e
+-- CREATE SCHEMA
+
+> GRANT ALL ON SCHEMA a365rr_e TO PUBLIC
+-- GRANT
+
+> SET search_path = a365rr_e
+-- SET
+
+> CREATE TABLE t (id int PRIMARY KEY, a int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT g, g FROM generate_series(1, 4) g
+-- INSERT 0 4
+
+> CREATE TABLE lg (x text)
+-- CREATE TABLE
+
+> CREATE VIEW v0 AS SELECT * FROM t
+-- CREATE VIEW
+
+> CREATE RULE d AS ON DELETE TO v0 DO INSTEAD INSERT INTO lg VALUES ('v0 del ' || OLD.id)
+-- CREATE RULE
+
+> CREATE RULE i AS ON INSERT TO v0 DO INSTEAD INSERT INTO lg VALUES ('v0 ins ' || NEW.id)
+-- CREATE RULE
+
+> CREATE RULE u AS ON UPDATE TO v0 DO INSTEAD INSERT INTO lg VALUES ('v0 upd ' || NEW.id)
+-- CREATE RULE
+
+> CREATE VIEW v1 AS SELECT * FROM v0
+-- CREATE VIEW
+
+> CREATE RULE d AS ON DELETE TO v1 DO ALSO INSERT INTO lg VALUES ('v1 also ' || OLD.id)
+-- CREATE RULE
+
+> CREATE RULE i AS ON INSERT TO v1 DO ALSO INSERT INTO lg VALUES ('v1 also ' || NEW.id)
+-- CREATE RULE
+
+> CREATE RULE u AS ON UPDATE TO v1 DO ALSO INSERT INTO lg VALUES ('v1 also ' || NEW.id)
+-- CREATE RULE
+
+> CREATE VIEW v2 AS SELECT * FROM v1
+-- CREATE VIEW
+
+> CREATE VIEW v3 AS SELECT * FROM v2
+-- CREATE VIEW
+
+> DELETE FROM v1 WHERE id = 1
+-- DELETE 0
+
+> SELECT * FROM t ORDER BY 1, 2
+id:int4 | a:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- SELECT 4
+
+> SELECT * FROM lg ORDER BY 1
+x:text
+v0 del 1
+v1 also 1
+-- SELECT 2
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> DELETE FROM v2 WHERE id = 2
+-- DELETE 0
+
+> SELECT * FROM t ORDER BY 1, 2
+id:int4 | a:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- SELECT 4
+
+> SELECT * FROM lg ORDER BY 1
+x:text
+v0 del 2
+v1 also 2
+-- SELECT 2
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> DELETE FROM v3 WHERE id = 3
+-- DELETE 0
+
+> SELECT * FROM t ORDER BY 1, 2
+id:int4 | a:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- SELECT 4
+
+> SELECT * FROM lg ORDER BY 1
+x:text
+v0 del 3
+v1 also 3
+-- SELECT 2
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> INSERT INTO v1 VALUES (11, 1)
+-- INSERT 0 1
+
+> INSERT INTO v2 VALUES (12, 1)
+-- INSERT 0 1
+
+> INSERT INTO v3 VALUES (13, 1)
+-- INSERT 0 1
+
+> UPDATE v1 SET a = 0 WHERE id = 4
+-- UPDATE 0
+
+> UPDATE v2 SET a = 0 WHERE id = 4
+-- UPDATE 0
+
+> UPDATE v3 SET a = 0 WHERE id = 4
+-- UPDATE 0
+
+> SELECT * FROM t ORDER BY 1, 2
+id:int4 | a:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- SELECT 4
+
+> SELECT * FROM lg ORDER BY 1
+x:text
+v0 ins 11
+v0 ins 12
+v0 ins 13
+v0 upd 4
+v0 upd 4
+v0 upd 4
+v1 also 11
+v1 also 12
+v1 also 13
+v1 also 4
+v1 also 4
+v1 also 4
+-- SELECT 12
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> DROP RULE d ON v1
+-- DROP RULE
+
+> CREATE RULE d AS ON DELETE TO v1 WHERE OLD.id = 4 DO INSTEAD INSERT INTO lg VALUES ('v1 cond ' || OLD.id)
+-- CREATE RULE
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> INSERT INTO t SELECT g, g FROM generate_series(1, 4) g
+-- INSERT 0 4
+
+> DELETE FROM v1
+ERROR 55000: cannot delete from view "v1"
+DETAIL: Views with conditional DO INSTEAD rules are not automatically updatable.
+HINT: To enable deleting from the view, provide an INSTEAD OF DELETE trigger or an unconditional ON DELETE DO INSTEAD rule.
+
+> SELECT * FROM t ORDER BY 1, 2
+id:int4 | a:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- SELECT 4
+
+> DELETE FROM v2
+ERROR 55000: cannot delete from view "v1"
+DETAIL: Views with conditional DO INSTEAD rules are not automatically updatable.
+HINT: To enable deleting from the view, provide an INSTEAD OF DELETE trigger or an unconditional ON DELETE DO INSTEAD rule.
+
+> SELECT * FROM t ORDER BY 1, 2
+id:int4 | a:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- SELECT 4
+
+> SELECT * FROM lg ORDER BY 1
+x:text
+-- SELECT 0
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> ALTER VIEW v0 OWNER TO a365rr_ko1
+-- ALTER VIEW
+
+> ALTER TABLE t OWNER TO a365rr_ko1
+-- ALTER TABLE
+
+> ALTER TABLE lg OWNER TO a365rr_ko1
+-- ALTER TABLE
+
+> ALTER VIEW v1 OWNER TO a365rr_ko2
+-- ALTER VIEW
+
+> ALTER VIEW v2 OWNER TO a365rr_ko3
+-- ALTER VIEW
+
+> GRANT ALL ON lg TO a365rr_ko2
+-- GRANT
+
+> GRANT ALL ON v2 TO a365rr_kus
+-- GRANT
+
+> SET ROLE a365rr_kus
+-- SET
+
+> DELETE FROM v2
+ERROR 55000: cannot delete from view "v1"
+DETAIL: Views with conditional DO INSTEAD rules are not automatically updatable.
+HINT: To enable deleting from the view, provide an INSTEAD OF DELETE trigger or an unconditional ON DELETE DO INSTEAD rule.
+
+> RESET ROLE
+-- RESET
+
+> GRANT ALL ON v1 TO a365rr_ko3
+-- GRANT
+
+> SET ROLE a365rr_kus
+-- SET
+
+> DELETE FROM v2
+ERROR 55000: cannot delete from view "v1"
+DETAIL: Views with conditional DO INSTEAD rules are not automatically updatable.
+HINT: To enable deleting from the view, provide an INSTEAD OF DELETE trigger or an unconditional ON DELETE DO INSTEAD rule.
+
+> RESET ROLE
+-- RESET
+
+> GRANT ALL ON v0 TO a365rr_ko2
+-- GRANT
+
+> SET ROLE a365rr_kus
+-- SET
+
+> DELETE FROM v2
+ERROR 55000: cannot delete from view "v1"
+DETAIL: Views with conditional DO INSTEAD rules are not automatically updatable.
+HINT: To enable deleting from the view, provide an INSTEAD OF DELETE trigger or an unconditional ON DELETE DO INSTEAD rule.
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM t ORDER BY 1, 2
+id:int4 | a:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+-- SELECT 4
+
+> SELECT * FROM lg ORDER BY 1
+x:text
+-- SELECT 0
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION cl(int) RETURNS bool LANGUAGE plpgsql AS 'BEGIN RETURN true; END'
+-- CREATE FUNCTION
+
+> REVOKE ALL ON FUNCTION cl FROM PUBLIC
+-- REVOKE
+
+> CREATE TABLE hid (id int)
+-- CREATE TABLE
+
+> CREATE VIEW p1 AS SELECT * FROM v0 WHERE cl(id) AND id NOT IN (SELECT id FROM hid)
+-- CREATE VIEW
+
+> ALTER VIEW p1 OWNER TO a365rr_ko1
+-- ALTER VIEW
+
+> GRANT ALL ON p1 TO a365rr_kus
+-- GRANT
+
+> SET ROLE a365rr_kus
+-- SET
+
+> INSERT INTO p1 VALUES (5, 5)
+-- INSERT 0 1
+
+> DELETE FROM p1
+ERROR 42501: permission denied for table hid
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM lg ORDER BY 1
+x:text
+v0 ins 5
+-- SELECT 1
+
+> CREATE SCHEMA a365rr_f
+-- CREATE SCHEMA
+
+> GRANT ALL ON SCHEMA a365rr_f TO PUBLIC
+-- GRANT
+
+> SET search_path = a365rr_f
+-- SET
+
+> CREATE TABLE b (id int, a int)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT g, g * 10 FROM generate_series(1, 6) g
+-- INSERT 0 6
+
+> CREATE TABLE ok (k int)
+-- CREATE TABLE
+
+> INSERT INTO ok VALUES (1), (2), (3), (4)
+-- INSERT 0 4
+
+> CREATE TABLE lg (x int, y text)
+-- CREATE TABLE
+
+> GRANT ALL ON lg TO PUBLIC
+-- GRANT
+
+> CREATE FUNCTION see(int) RETURNS bool LANGUAGE plpgsql COST 0.0001 AS $$ BEGIN RAISE NOTICE 'saw %', $1; RETURN true; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION told(int) RETURNS bool LANGUAGE plpgsql COST 0.0001 AS $$ BEGIN RAISE NOTICE 'told %', $1; RETURN true; END $$
+-- CREATE FUNCTION
+
+> CREATE RULE d AS ON DELETE TO b DO ALSO INSERT INTO lg VALUES (OLD.id, 'gone')
+-- CREATE RULE
+
+> CREATE RULE u AS ON UPDATE TO b DO ALSO INSERT INTO lg VALUES (NEW.id, NEW.a::text)
+-- CREATE RULE
+
+> CREATE VIEW h1 AS SELECT id AS i, a FROM b WHERE id IN (SELECT k FROM ok WHERE k < 4)
+-- CREATE VIEW
+
+> CREATE VIEW h2 AS SELECT a AS k, i FROM h1 WHERE i > 1 WITH CHECK OPTION
+-- CREATE VIEW
+
+> CREATE FUNCTION w(k int, i int) RETURNS void LANGUAGE plpgsql AS $$ DECLARE id int := 1; a int := 2; BEGIN UPDATE h2 SET k = 5 WHERE h2.i = w.i; DELETE FROM h2 WHERE h2.i = w.k; END $$
+-- CREATE FUNCTION
+
+> SELECT w(3, 2)
+w:void
+
+-- SELECT 1
+
+> SELECT * FROM b ORDER BY 1
+id:int4 | a:int4
+1 | 10
+2 | 5
+4 | 40
+5 | 50
+6 | 60
+-- SELECT 5
+
+> SELECT * FROM lg ORDER BY 1, 2
+x:int4 | y:text
+2 | 5
+3 | gone
+-- SELECT 2
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> CREATE VIEW s1 WITH (security_barrier) AS SELECT * FROM b WHERE id <> 1
+-- CREATE VIEW
+
+> CREATE VIEW s2 WITH (security_barrier) AS SELECT * FROM s1 WHERE see(id) AND id <> 4
+-- CREATE VIEW
+
+> CREATE VIEW s3 AS SELECT * FROM s2
+-- CREATE VIEW
+
+> UPDATE s3 SET a = 1 WHERE told(id)
+NOTICE 00000: saw 5
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 5
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: saw 6
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 6
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: saw 2
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: saw 5
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 5
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: saw 6
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 6
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: saw 2
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+-- UPDATE 3
+
+> UPDATE s2 SET a = 2 WHERE told(id)
+NOTICE 00000: saw 5
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 5
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: saw 6
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 6
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: saw 2
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: saw 5
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 5
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: saw 6
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 6
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: saw 2
+CONTEXT: PL/pgSQL function see(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+-- UPDATE 3
+
+> UPDATE s1 SET a = 3 WHERE told(id)
+NOTICE 00000: told 4
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 5
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 6
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 4
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 5
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 6
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+NOTICE 00000: told 2
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+-- UPDATE 4
+
+> SELECT * FROM b ORDER BY 1
+id:int4 | a:int4
+1 | 10
+2 | 3
+4 | 3
+5 | 3
+6 | 3
+-- SELECT 5
+
+> SELECT * FROM lg ORDER BY 1, 2
+x:int4 | y:text
+2 | 1
+2 | 2
+2 | 3
+4 | 3
+5 | 1
+5 | 2
+5 | 3
+6 | 1
+6 | 2
+6 | 3
+-- SELECT 10
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> ALTER TABLE b OWNER TO a365rr_ko1
+-- ALTER TABLE
+
+> ALTER TABLE b ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY pd ON b FOR DELETE USING (id <> 6)
+-- CREATE POLICY
+
+> CREATE POLICY pu ON b FOR UPDATE USING (true)
+-- CREATE POLICY
+
+> CREATE POLICY ps ON b FOR SELECT USING (id = 5)
+-- CREATE POLICY
+
+> CREATE VIEW q1 AS SELECT id AS i, a FROM b WHERE id > 1
+-- CREATE VIEW
+
+> CREATE VIEW q2 AS SELECT * FROM q1 WHERE a > 0
+-- CREATE VIEW
+
+> ALTER VIEW q1 OWNER TO a365rr_ko2
+-- ALTER VIEW
+
+> ALTER VIEW q2 OWNER TO a365rr_ko3
+-- ALTER VIEW
+
+> GRANT DELETE, UPDATE ON b TO a365rr_ko2
+-- GRANT
+
+> GRANT DELETE, UPDATE ON q1 TO a365rr_ko3
+-- GRANT
+
+> GRANT DELETE, UPDATE ON q2 TO a365rr_kus
+-- GRANT
+
+> SET ROLE a365rr_kus
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> UPDATE q2 SET a = 7
+-- UPDATE 4
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM q2
+-- DELETE 3
+
+> SELECT * FROM lg ORDER BY 1
+x:int4 | y:text
+5 | gone
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DELETE FROM q2 WHERE i = 5
+ERROR 42501: permission denied for view q2
+
+> RESET ROLE
+-- RESET
+
+> GRANT SELECT ON b TO a365rr_ko2
+-- GRANT
+
+> GRANT SELECT ON q1 TO a365rr_ko3
+-- GRANT
+
+> GRANT SELECT ON q2 TO a365rr_kus
+-- GRANT
+
+> SET ROLE a365rr_kus
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM q2
+-- DELETE 3
+
+> SELECT * FROM lg ORDER BY 1
+x:int4 | y:text
+5 | gone
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM q2 WHERE i > 0
+-- DELETE 1
+
+> SELECT * FROM lg ORDER BY 1
+x:int4 | y:text
+5 | gone
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE q2 SET a = 8 WHERE a > 1
+-- UPDATE 1
+
+> SELECT * FROM lg ORDER BY 1
+x:int4 | y:text
+5 | 8
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> RESET ROLE
+-- RESET
+
+> CREATE VIEW n0 AS SELECT * FROM ok
+-- CREATE VIEW
+
+> CREATE RULE d AS ON DELETE TO n0 DO INSTEAD NOTHING
+-- CREATE RULE
+
+> CREATE RULE i AS ON INSERT TO n0 DO INSTEAD NOTHING
+-- CREATE RULE
+
+> CREATE VIEW n1 AS SELECT * FROM n0
+-- CREATE VIEW
+
+> CREATE VIEW n2 AS SELECT * FROM n1 WHERE k IN (SELECT k FROM ok)
+-- CREATE VIEW
+
+> ALTER VIEW n0 OWNER TO a365rr_ko1
+-- ALTER VIEW
+
+> ALTER VIEW n1 OWNER TO a365rr_ko2
+-- ALTER VIEW
+
+> ALTER VIEW n2 OWNER TO a365rr_ko3
+-- ALTER VIEW
+
+> SET ROLE a365rr_kus
+-- SET
+
+> DELETE FROM n0
+-- DELETE 0
+
+> DELETE FROM n1 WHERE k = 1
+-- DELETE 0
+
+> DELETE FROM n2
+-- DELETE 0
+
+> INSERT INTO n0 VALUES (1)
+-- INSERT 0 0
+
+> INSERT INTO n1 VALUES (1)
+-- INSERT 0 0
+
+> INSERT INTO n2 VALUES (1)
+-- INSERT 0 0
+
+> UPDATE n2 SET k = 1
+ERROR 42501: permission denied for view n2
+
+> UPDATE n0 SET k = 1
+ERROR 42501: permission denied for view n0
+
+> RESET ROLE
+-- RESET
+
+> CREATE TABLE m (id int, a int, hid int)
+-- CREATE TABLE
+
+> INSERT INTO m VALUES (1, 1, 1), (2, 2, 2)
+-- INSERT 0 2
+
+> CREATE RULE u AS ON UPDATE TO m DO ALSO INSERT INTO lg VALUES (NEW.id, 'm')
+-- CREATE RULE
+
+> ALTER TABLE m OWNER TO a365rr_ko1
+-- ALTER TABLE
+
+> CREATE VIEW m1 AS SELECT id, a FROM m WHERE hid > 1 WITH CHECK OPTION
+-- CREATE VIEW
+
+> ALTER VIEW m1 OWNER TO a365rr_ko1
+-- ALTER VIEW
+
+> GRANT ALL ON m1 TO a365rr_kus
+-- GRANT
+
+> GRANT SELECT (id) ON m TO a365rr_kus
+-- GRANT
+
+> CREATE VIEW m2 AS SELECT * FROM m1 WHERE a > 0 WITH CHECK OPTION
+-- CREATE VIEW
+
+> ALTER VIEW m2 OWNER TO a365rr_kus
+-- ALTER VIEW
+
+> SET ROLE a365rr_kus
+-- SET
+
+> UPDATE m1 SET a = 5 FROM m z WHERE z.id = m1.id
+-- UPDATE 1
+
+> UPDATE m2 SET a = 6 FROM m z WHERE z.id = m2.id
+-- UPDATE 1
+
+> UPDATE m1 SET a = 5 FROM m z WHERE z.hid = m1.id
+ERROR 42501: permission denied for table m
+
+> UPDATE m2 SET a = (SELECT max(z.id) FROM m z)
+-- UPDATE 1
+
+> UPDATE m2 SET a = (SELECT max(z.a) FROM m z)
+ERROR 42501: permission denied for table m
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM m ORDER BY 1
+id:int4 | a:int4 | hid:int4
+1 | 1 | 1
+2 | 2 | 2
+-- SELECT 2
+
+> CREATE TABLE cf (id int PRIMARY KEY, a int)
+-- CREATE TABLE
+
+> CREATE RULE d AS ON DELETE TO cf DO ALSO INSERT INTO lg VALUES (OLD.id, 'cf')
+-- CREATE RULE
+
+> CREATE VIEW cf1 AS SELECT * FROM cf
+-- CREATE VIEW
+
+> CREATE VIEW cf2 AS SELECT * FROM cf1
+-- CREATE VIEW
+
+> CREATE VIEW cf3 AS SELECT * FROM cf2
+-- CREATE VIEW
+
+> INSERT INTO cf3 VALUES (1, 1) ON CONFLICT DO NOTHING
+-- INSERT 0 1
+
+> INSERT INTO cf3 VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET a = 9
+-- INSERT 0 1
+
+> CREATE RULE u AS ON UPDATE TO cf DO ALSO INSERT INTO lg VALUES (OLD.id, 'cf')
+-- CREATE RULE
+
+> INSERT INTO cf VALUES (1, 1) ON CONFLICT DO NOTHING
+ERROR 0A000: INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+
+> INSERT INTO cf1 VALUES (1, 1) ON CONFLICT DO NOTHING
+ERROR 0A000: INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+
+> INSERT INTO cf2 VALUES (1, 1) ON CONFLICT DO NOTHING
+ERROR 0A000: INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+
+> INSERT INTO cf3 VALUES (1, 1) ON CONFLICT (id) DO NOTHING
+ERROR 0A000: INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules
+
+> INSERT INTO cf3 VALUES (2, 1)
+-- INSERT 0 1
+
+> SELECT * FROM cf ORDER BY 1
+id:int4 | a:int4
+1 | 9
+2 | 1
+-- SELECT 2
+
+> CREATE TABLE hid (k int)
+-- CREATE TABLE
+
+> CREATE VIEW g0 AS SELECT * FROM ok
+-- CREATE VIEW
+
+> ALTER VIEW g0 OWNER TO a365rr_ko1
+-- ALTER VIEW
+
+> CREATE RULE i AS ON INSERT TO g0 DO INSTEAD INSERT INTO lg VALUES (NEW.k, 'g0')
+-- CREATE RULE
+
+> CREATE VIEW g1 AS SELECT * FROM g0 WHERE k NOT IN (SELECT k FROM hid) WITH CHECK OPTION
+-- CREATE VIEW
+
+> ALTER VIEW g1 OWNER TO a365rr_ko2
+-- ALTER VIEW
+
+> GRANT INSERT ON g0 TO a365rr_ko2
+-- GRANT
+
+> CREATE VIEW g2 AS SELECT * FROM g1 WHERE k > 5 WITH CHECK OPTION
+-- CREATE VIEW
+
+> ALTER VIEW g2 OWNER TO a365rr_ko3
+-- ALTER VIEW
+
+> GRANT INSERT ON g1 TO a365rr_ko3
+-- GRANT
+
+> GRANT INSERT ON g2, g1 TO a365rr_kus
+-- GRANT
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> SET ROLE a365rr_kus
+-- SET
+
+> INSERT INTO g1 VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO g2 VALUES (2)
+-- INSERT 0 1
+
+> INSERT INTO g2 SELECT 3
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM lg ORDER BY 1
+x:int4 | y:text
+1 | g0
+2 | g0
+3 | g0
+-- SELECT 3
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> CREATE TABLE dt (p int, q int, r int)
+-- CREATE TABLE
+
+> GRANT ALL ON dt TO a365rr_ko2
+-- GRANT
+
+> CREATE VIEW d1 AS SELECT p AS a, q AS b, r AS c FROM dt
+-- CREATE VIEW
+
+> ALTER VIEW d1 OWNER TO a365rr_ko2
+-- ALTER VIEW
+
+> CREATE VIEW d2 AS SELECT c, a, b FROM d1
+-- CREATE VIEW
+
+> ALTER VIEW d2 OWNER TO a365rr_ko3
+-- ALTER VIEW
+
+> ALTER VIEW d2 ALTER c SET DEFAULT 7
+-- ALTER VIEW
+
+> GRANT INSERT (a, b) ON d1 TO a365rr_ko3
+-- GRANT
+
+> GRANT INSERT (a) ON d2 TO a365rr_kus
+-- GRANT
+
+> SET ROLE a365rr_kus
+-- SET
+
+> INSERT INTO d2 (a) VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO d2 (a) VALUES (2), (DEFAULT)
+-- INSERT 0 2
+
+> INSERT INTO d2 (a, c) VALUES (3, 3)
+ERROR 42501: permission denied for view d2
+
+> INSERT INTO d2 (a, b) VALUES (4, 4)
+ERROR 42501: permission denied for view d2
+
+> INSERT INTO d2 VALUES (5)
+ERROR 42501: permission denied for view d2
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM dt ORDER BY 1
+p:int4 | q:int4 | r:int4
+1 | NULL | 7
+2 | NULL | 7
+NULL | NULL | 7
+-- SELECT 3
+
+> CREATE RULE i AS ON INSERT TO dt DO ALSO INSERT INTO lg VALUES (NEW.p, NEW.r::text)
+-- CREATE RULE
+
+> SET ROLE a365rr_kus
+-- SET
+
+> INSERT INTO d2 (a) VALUES (6)
+-- INSERT 0 1
+
+> INSERT INTO d2 (a, c) VALUES (3, 3)
+ERROR 42501: permission denied for view d2
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM dt ORDER BY 1
+p:int4 | q:int4 | r:int4
+1 | NULL | 7
+2 | NULL | 7
+6 | NULL | 7
+NULL | NULL | 7
+-- SELECT 4
+
+> DROP SCHEMA a365rr_d, a365rr_e, a365rr_f CASCADE
+NOTICE 00000: drop cascades to 54 other objects
+DETAIL: drop cascades to table b
+DETAIL: drop cascades to table ok
+DETAIL: drop cascades to table lg
+DETAIL: drop cascades to function see(integer)
+DETAIL: drop cascades to function told(integer)
+DETAIL: drop cascades to view h1
+DETAIL: drop cascades to view h2
+DETAIL: drop cascades to function w(integer,integer)
+DETAIL: drop cascades to view s1
+DETAIL: drop cascades to view s2
+DETAIL: drop cascades to view s3
+DETAIL: drop cascades to view q1
+DETAIL: drop cascades to view q2
+DETAIL: drop cascades to view n0
+DETAIL: drop cascades to view n1
+DETAIL: drop cascades to view n2
+DETAIL: drop cascades to table m
+DETAIL: drop cascades to view m1
+DETAIL: drop cascades to view m2
+DETAIL: drop cascades to table cf
+DETAIL: drop cascades to view cf1
+DETAIL: drop cascades to view cf2
+DETAIL: drop cascades to view cf3
+DETAIL: drop cascades to table hid
+DETAIL: drop cascades to view g0
+DETAIL: drop cascades to view g1
+DETAIL: drop cascades to view g2
+DETAIL: drop cascades to table dt
+DETAIL: drop cascades to view d1
+DETAIL: drop cascades to view d2
+DETAIL: drop cascades to table a365rr_e.t
+DETAIL: drop cascades to table a365rr_e.lg
+DETAIL: drop cascades to view a365rr_e.v0
+DETAIL: drop cascades to view a365rr_e.v1
+DETAIL: drop cascades to view a365rr_e.v2
+DETAIL: drop cascades to view a365rr_e.v3
+DETAIL: drop cascades to function a365rr_e.cl(integer)
+DETAIL: drop cascades to table a365rr_e.hid
+DETAIL: drop cascades to view a365rr_e.p1
+DETAIL: drop cascades to table a365rr_d.pay
+DETAIL: drop cascades to table a365rr_d.lg
+DETAIL: drop cascades to view a365rr_d.pub
+DETAIL: drop cascades to view a365rr_d.mine
+DETAIL: drop cascades to view a365rr_d.mine2
+DETAIL: drop cascades to view a365rr_d.mine3
+DETAIL: drop cascades to view a365rr_d.v0
+DETAIL: drop cascades to view a365rr_d.b1
+DETAIL: drop cascades to view a365rr_d.b2
+DETAIL: drop cascades to view a365rr_d.b3
+DETAIL: drop cascades to view a365rr_d.b4
+DETAIL: drop cascades to table a365rr_d.r
+DETAIL: drop cascades to view a365rr_d.r1
+DETAIL: drop cascades to view a365rr_d.r2
+DETAIL: drop cascades to view a365rr_d.r3
+-- DROP SCHEMA
+
+> DROP OWNED BY a365rr_ko1, a365rr_ko2, a365rr_ko3, a365rr_kus CASCADE
+-- DROP OWNED
+
+> DROP ROLE a365rr_ko1, a365rr_ko2, a365rr_ko3, a365rr_kus
+-- DROP ROLE
+

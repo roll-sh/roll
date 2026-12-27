@@ -182,6 +182,19 @@ pub async fn serve_connection<S: Stream>(
     tls: bool,
     config: Arc<Config>,
 ) -> anyhow::Result<()> {
+    run(broker, stream, peer, local, tls, config, || {}).await
+}
+
+/// [`serve_connection`], calling `signed_in` once the connection's user is known.
+pub(crate) async fn run<S: Stream>(
+    broker: Arc<Broker>,
+    stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    tls: bool,
+    config: Arc<Config>,
+    signed_in: impl FnOnce(),
+) -> anyhow::Result<()> {
     let (mut rd, mut wr) = tokio::io::split(stream);
     if broker.draining.load(Ordering::Relaxed) {
         wr.shutdown().await.ok();
@@ -220,6 +233,7 @@ pub async fn serve_connection<S: Stream>(
             return Ok(());
         }
     };
+    signed_in();
     let session = dest::guid("session");
     if explicit {
         let hb = format!("{},{}", auth.send_ms, auth.recv_ms);
@@ -589,6 +603,10 @@ fn check_queue_name(name: &str) -> Res<String> {
     Ok(n)
 }
 
+fn not_stored(what: &str) -> StompError {
+    err("Message not confirmed", format!("{what}; it may have been stored all the same\n"))
+}
+
 fn invalid_header(h: &str) -> StompError {
     AmqpError::precondition(format!("invalid value for header '{h}'")).into()
 }
@@ -769,10 +787,11 @@ impl Session {
         self.tx_settled = None;
         result?;
         // The COMMIT receipt means every message in the transaction is durable.
+        let mut all = true;
         for w in waits {
-            let _ = w.await;
+            all &= w.await.unwrap_or(false);
         }
-        Ok(())
+        if all { Ok(()) } else { Err(not_stored("some messages of the transaction weren't confirmed")) }
     }
 
     async fn on_ctl(&mut self, c: Ctl) -> Res<()> {

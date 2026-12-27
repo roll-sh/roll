@@ -130,6 +130,9 @@ pub(crate) enum Ctl {
     Hangup,
 }
 
+/// How long a peer has for each of its methods in the handshake.
+const HANDSHAKE_STEP: Duration = Duration::from_secs(30);
+
 /// AMQP's minimum frame_max, and the limit before tune-ok (RabbitMQ's ?FRAME_MIN_SIZE).
 const FRAME_MIN_SIZE: u32 = 4096;
 
@@ -236,9 +239,11 @@ async fn write_method<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, channel: u16,
     Ok(())
 }
 
-async fn expect_method<R: tokio::io::AsyncRead + Unpin>(r: &mut FrameReader<R>, frame_max: u32) -> anyhow::Result<Method> {
+/// The next method of the handshake, within `time`.
+async fn expect_method<R: tokio::io::AsyncRead + Unpin>(r: &mut FrameReader<R>, frame_max: u32, time: Duration) -> anyhow::Result<Method> {
+    let until = tokio::time::Instant::now() + time;
     loop {
-        let f = match tokio::time::timeout(Duration::from_secs(30), r.next(frame_max)).await {
+        let f = match tokio::time::timeout_at(until, r.next(frame_max)).await {
             Ok(Ok(f)) => f,
             Ok(Err(FrameError::Io(e))) => return Err(e),
             Ok(Err(FrameError::Protocol(e))) => bail!("{e}"),
@@ -318,7 +323,7 @@ pub async fn serve_connection<S: Stream>(
     )
     .await?;
 
-    let Method::ConnectionStartOk { client_properties, mechanism, response, .. } = expect_method(&mut reader, FRAME_MIN_SIZE).await? else {
+    let Method::ConnectionStartOk { client_properties, mechanism, response, .. } = expect_method(&mut reader, FRAME_MIN_SIZE, HANDSHAKE_STEP).await? else {
         bail!("expected connection.start-ok");
     };
     let capabilities = client_properties.get("capabilities").and_then(|v| v.as_table()).cloned().unwrap_or_default();
@@ -342,7 +347,7 @@ pub async fn serve_connection<S: Stream>(
 
     let cfg = &broker.config;
     write_method(&mut wr, 0, Method::ConnectionTune { channel_max: cfg.channel_max, frame_max: cfg.frame_max, heartbeat: cfg.heartbeat }).await?;
-    let Method::ConnectionTuneOk { channel_max, frame_max, heartbeat } = expect_method(&mut reader, FRAME_MIN_SIZE).await? else {
+    let Method::ConnectionTuneOk { channel_max, frame_max, heartbeat } = expect_method(&mut reader, FRAME_MIN_SIZE, HANDSHAKE_STEP).await? else {
         bail!("expected connection.tune-ok");
     };
     // Like RabbitMQ: a frame_max under the 4096 minimum or over ours is a hard error.
@@ -359,7 +364,7 @@ pub async fn serve_connection<S: Stream>(
     let frame_max = if frame_max == 0 { cfg.frame_max } else { frame_max };
     let channel_max = if channel_max == 0 { cfg.channel_max } else { channel_max.min(cfg.channel_max) };
 
-    let Method::ConnectionOpen { virtual_host, .. } = expect_method(&mut reader, frame_max).await? else {
+    let Method::ConnectionOpen { virtual_host, .. } = expect_method(&mut reader, frame_max, HANDSHAKE_STEP).await? else {
         bail!("expected connection.open");
     };
     let refuse = async |wr: &mut WriteHalf<S>, e: AmqpError| -> anyhow::Result<()> {

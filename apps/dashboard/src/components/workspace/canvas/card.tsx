@@ -297,7 +297,7 @@ export const Node = memo(function Node({
               <strong>
                 <Name of={s.name} /> {s.what && <i>{s.what}</i>}
               </strong>
-              {s.sub && <small title={s.sub}>{s.sub}</small>}
+              {s.sub && <small title={s.at || s.sub}>{s.sub}</small>}
             </span>
           </span>
           {value && (

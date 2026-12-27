@@ -1390,9 +1390,20 @@ impl Workspace {
         Ok(id)
     }
 
-    /// Move project `project` into org `r`'s namespace: by someone who is an admin of both. Its
-    /// name must be free there, and none of its canvas may be on another of the org's projects
-    /// already. Members and homes stay.
+    /// Whether `actor` may take project `project`, or something that's in it, away from the owner it
+    /// has now, by the rule its transfer goes by: `Ok`, a 403 that says who may, or a 404 for a
+    /// project they don't see. For a product whose own things change owner with their project (roll
+    /// apps' services); what they need on the project itself is asked beside it.
+    pub fn may_leave(&self, actor: &Actor, project: &str) -> Result<()> {
+        let actor = self.with_session(actor.clone())?;
+        self.db.read(|c| may_leave(c, &actor, &owner_of(c, actor.scope(), project)?))
+    }
+
+    /// Move project `project` into org `r`'s namespace: by someone who is an admin of both, and who
+    /// may take it from the owner it leaves ([`may_leave`]). Its name must be free there, and none
+    /// of its canvas may be on another of the org's projects already. Members and homes stay; from
+    /// another org, that org's members keep only what they hold on the project itself
+    /// ([`left_org`]).
     pub fn transfer_project(&self, actor: &Actor, project: &str, r: &str) -> Result<crate::Project> {
         let actor = self.with_session(actor.clone())?;
         let org = self.db.read(|c| org_for(c, actor.scope(), r))?;
@@ -1402,11 +1413,17 @@ impl Workspace {
         if !actor.allowed(&org, Action::Admin) {
             return Err(Error::Forbidden("a project moves only into an org you're an owner or admin of".into()));
         }
+        let before = self.db.read(|c| owner_of(c, actor.scope(), project))?;
         let now = self.db.now_ms()?;
         let user = actor.user.clone();
         let p = self.db.write(|c| {
+            // Asked again in the write: it may have moved since.
             let from = owner_of(c, actor.scope(), project)?;
+            if from != before {
+                return Err(Error::Conflict("the project moved meanwhile: look again".into()));
+            }
             if from != org {
+                may_leave(c, &actor, &from)?;
                 let name: String = c.query_row("SELECT name FROM projects WHERE id = ?", [project], |r| r.get(0))?;
                 name_free(c, &org, &name, None)?;
                 let clash: Option<(String, String)> = c
@@ -1424,6 +1441,9 @@ impl Workspace {
                 record(c, now, "project.transfer", project, &actor, None, json!({ "from": from, "to": org }))?;
                 // The org's people reach it now: the live feed tells them.
                 crate::events::emit(c, project, now, crate::events::Kind::ProjectUpdated, project, &actor.id, json!({ "owner": org }))?;
+                if from.starts_with(roles::ORG_PREFIX) {
+                    left_org(c, now, &actor, &from, project, &org)?;
+                }
             }
             let mut p = load(c, project)?;
             if let Some(u) = &user {
@@ -1462,6 +1482,7 @@ impl Workspace {
             if from != org {
                 return Err(Error::Conflict("the project moved meanwhile: look again".into()));
             }
+            may_leave(c, &actor, &from)?;
             let name: String = c.query_row("SELECT name FROM projects WHERE id = ?", [project], |r| r.get(0))?;
             name_free(c, &user, &name, None)?;
             let clash: Option<(String, String)> = c
@@ -1474,8 +1495,6 @@ impl Workspace {
             if let Some((kind, r#ref)) = clash {
                 return Err(Error::Conflict(format!("{kind} {ref} is on another of your projects: take it off there first")));
             }
-            // Who reached it through the org, before it leaves: each may have lost it.
-            let members: Vec<String> = c.query("SELECT user_id FROM org_members WHERE org_id = ? AND user_id <> ? ORDER BY user_id", [org.as_str(), user.as_str()], |r| r.get(0))?;
             c.execute("UPDATE resources SET owner = ? WHERE project_id = ?", [user.as_str(), project])?;
             c.execute("UPDATE projects SET owner = ? WHERE id = ?", [user.as_str(), project])?;
             // Theirs now, as a project's maker is (`members::first_owner`).
@@ -1485,17 +1504,7 @@ impl Workspace {
             )?;
             record(c, now, "project.transfer", project, &actor, None, json!({ "from": org, "to": user }))?;
             crate::events::emit(c, project, now, crate::events::Kind::ProjectUpdated, project, &actor.id, json!({ "owner": user }))?;
-            for m in &members {
-                record(c, now, "org.lost", &org, &actor, Some(m), json!({ "projects": [project] }))?;
-                crate::shortcuts::forget_project(c, m, project)?;
-                // Out of their reach unless they hold a role on it themselves: the live feed tells
-                // them (docs/workspace.md, "The live feed").
-                let keeps = c.query_row(&format!("SELECT 1 WHERE {}", crate::groups::REACHES), [project, m.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some();
-                if !keeps {
-                    let data = json!({ "user": m, "handle": m, "role": null, "environments": null, "reason": "org_transfer" });
-                    crate::events::emit(c, project, now, crate::events::Kind::MemberRemoved, m, &actor.id, data)?;
-                }
-            }
+            left_org(c, now, &actor, &org, project, &user)?;
             let mut p = load(c, project)?;
             p.role = crate::groups::effective_role(c, project, &user)?;
             Ok::<_, Error>(p)
@@ -1503,6 +1512,57 @@ impl Workspace {
         self.run_events();
         Ok(p)
     }
+}
+
+/// Whether `actor` may take a project, or what's in one, out of namespace `from` (a transfer asks
+/// inside its write): an org's owners and admins (their role in it now, and what the request itself
+/// may do there), a person their own, the operator everything. The project's admin alone never: its
+/// owner would lose it.
+fn may_leave(c: &Conn<'_>, actor: &Actor, from: &str) -> Result<()> {
+    if actor.is_operator() {
+        return Ok(());
+    }
+    if from.starts_with(roles::ORG_PREFIX) {
+        let runs = match &actor.user {
+            Some(u) => matches!(role_in(c, from, u)?, Some(OrgRole::Owner | OrgRole::Admin)),
+            None => true,
+        };
+        if runs && actor.allowed(from, Action::Admin) {
+            return Ok(());
+        }
+        return Err(Error::Forbidden("only an org's owners and admins move a project, or what's in one, out of the org".into()));
+    }
+    if from.is_empty() {
+        return Err(Error::Forbidden("the project is the operator's: only the operator moves it or what's in it, not a token".into()));
+    }
+    if actor.user.as_deref() == Some(from) {
+        return Ok(());
+    }
+    Err(Error::Forbidden("the project is another person's own: only they move it or what's in it".into()))
+}
+
+/// Project `project` left `org` for namespace `to`, in the write that moved it: the org's own row
+/// says where it went, and each of the org's other people may have lost it (`org.lost`: their
+/// confined tokens and leases there end unless they still hold what those need).
+fn left_org(c: &Conn<'_>, now: i64, actor: &Actor, org: &str, project: &str, to: &str) -> Result<()> {
+    record(c, now, "org.project_left", org, actor, None, json!({ "project": project, "to": to }))?;
+    let members: Vec<String> = c.query("SELECT user_id FROM org_members WHERE org_id = ? AND user_id <> ? ORDER BY user_id", [org, to], |r| r.get(0))?;
+    for m in &members {
+        record(c, now, "org.lost", org, actor, Some(m), json!({ "projects": [project] }))?;
+        let keeps = c.query_row(&format!("SELECT 1 WHERE {}", crate::groups::REACHES), [project, m.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some();
+        // A shortcut is to what lives in an org they reach: it stays only for who reaches it in the
+        // org it went to.
+        if !(keeps && to.starts_with(roles::ORG_PREFIX)) {
+            crate::shortcuts::forget_project(c, m, project)?;
+        }
+        // Out of their reach unless they hold a role on it still: the live feed tells them
+        // (docs/workspace.md, "The live feed").
+        if !keeps {
+            let data = json!({ "user": m, "handle": m, "role": null, "environments": null, "reason": "org_transfer" });
+            crate::events::emit(c, project, now, crate::events::Kind::MemberRemoved, m, &actor.id, data)?;
+        }
+    }
+    Ok(())
 }
 
 /// An `org_members` row as answers read it.

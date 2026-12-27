@@ -2788,8 +2788,8 @@ async fn a_previews_seed_runs_once_after_its_first_deploy() {
     assert_eq!(deploy(pv4.clone()).await["status"], "active");
     let e = get_until(&w.api, &pv4, |e| e["preview_seed"]["status"] == "failed").await;
     assert!(e["preview_seed"]["error"].as_str().unwrap().contains("exit 3"), "{e}");
-    let log = call(&w.api, "GET", &format!("{pv4}/logs"), None).await.1.to_string();
-    assert!(log.contains("preview seed failed"), "{log}");
+    // The line comes right after the status.
+    get_until(&w.api, &format!("{pv4}/logs"), |log| log.to_string().contains("preview seed failed")).await;
     // A service whose data is its own volume skips it, saying why: a job doesn't mount it.
     let (vol, _) = image_service(&w, "files", json!({"port": 80, "preview_seed": "exit 0", "volume": {"mount": "/data", "size_gb": 1}})).await;
     let vid = vol["id"].as_str().unwrap().to_string();
@@ -4651,9 +4651,10 @@ async fn deploys_report_on_their_commit_and_can_wait_for_ci() {
     }
     let posted: Vec<(String, String)> = w.code.statuses.lock().iter().map(|(_, c, s)| (c.clone(), s.clone())).collect();
     assert_eq!(posted, [("roll/apps/site/production".to_string(), "pending".to_string()), ("roll/apps/site/production".to_string(), "success".to_string())]);
-    // Waiting for CI: a push whose checks are still running waits, then deploys once they pass.
+    // Production waits for CI unless told not to: a push whose checks are still running waits,
+    // then deploys once they pass.
     let base = format!("/v1/apps/services/{id}/environments/production");
-    let (_, env) = call(&w.api, "PUT", &base, Some(json!({"wait_for_ci": true}))).await;
+    let (_, env) = call(&w.api, "GET", &base, None).await;
     assert_eq!(env["wait_for_ci"], true, "{env}");
     *w.code.ci.lock() = Some(Ci::Pending);
     w.code.push("c1c1c1c1c1c1", "tested", &[("server.js", "v2")]);
@@ -4682,6 +4683,58 @@ async fn deploys_report_on_their_commit_and_can_wait_for_ci() {
     assert_eq!(env["active"]["revision"], "e3e3e3e3e3e3");
     let (_, log) = call(&w.api, "GET", &format!("{staging}/logs"), None).await;
     assert!(log.to_string().contains("roll CI checks only main's landings"), "{log}");
+}
+
+/// A push to a repo with no checks is tried on a few of production's requests first, and undone when
+/// it errors. One whose checks passed, or with this turned off, switches at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_nothing_tested_is_tried_on_a_few_requests_first() {
+    use apps_control::integrations::Ci;
+    let w = world().await;
+    let body = json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"}, "run": {"port": 80, "min_instances": 1, "rollout": {"step_s": 1}} });
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(body)).await;
+    let id = svc["id"].as_str().unwrap_or_else(|| panic!("{svc}")).to_string();
+    let first = settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!(first["status"], "active", "{first}");
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let (_, env) = call(&w.api, "GET", &base, None).await;
+    let h = host(&env["url"]);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (public, going) = (w.public.clone(), stop.clone());
+    let visitors = tokio::spawn(async move {
+        while !going.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = public.clone().oneshot(Request::builder().uri("/").header("host", &h).body(Body::empty()).unwrap()).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let pushed = |sha: &'static str| {
+        let (w, id, base) = (&w, id.clone(), base.clone());
+        async move {
+            let before = call(&w.api, "GET", &base, None).await.1["latest"]["id"].clone();
+            w.code.push(sha, "a push", &[("server.js", sha)]);
+            let e = get_until(&w.api, &base, |e| e["latest"]["id"] != before).await;
+            let d = settled(w, &id, "production", e["latest"]["id"].as_str().unwrap()).await;
+            let tried = d["steps"].as_array().unwrap().iter().any(|s| s["step"] == "canary_10");
+            (d["status"].as_str().unwrap().to_string(), tried, d["error"].as_str().unwrap_or_default().to_string())
+        }
+    };
+    assert_eq!(pushed("e5e5e5e5e5e5").await, ("active".into(), true, String::new()));
+    // It errors: every request stays on the one before.
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    let (status, tried, why) = pushed("b2b2b2b2b2b2").await;
+    assert!(status == "failed" && tried && why.contains("rolled back at 10%"), "{status} {why}");
+    assert_eq!(call(&w.api, "GET", &base, None).await.1["active"]["revision"], "e5e5e5e5e5e5");
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    // Its checks passed: at once.
+    *w.code.ci.lock() = Some(Ci::Passed);
+    assert_eq!(pushed("c3c3c3c3c3c3").await, ("active".into(), false, String::new()));
+    // Turned off: at once, tested or not.
+    *w.code.ci.lock() = None;
+    let (st, s) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"rollout": {"step_s": 1, "untested": false}}}))).await;
+    assert_eq!((st, &s["run"]["rollout"]["untested"]), (StatusCode::OK, &json!(false)), "{s}");
+    assert_eq!(pushed("d4d4d4d4d4d4").await, ("active".into(), false, String::new()));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    visitors.await.unwrap();
 }
 
 /// A volume is backed up to object storage and restored from it, the environment asleep
@@ -10380,6 +10433,17 @@ async fn builds_share_a_remote_cache_for_turborepo_and_nx() {
     assert!(!w.fake.build_vars.lock().last().unwrap().iter().any(|k| k.starts_with("TURBO_")));
 }
 
+/// A guardrail that names `project`, as rolld's gate puts it on a request that moves a service.
+async fn call_held(r: &axum::Router, project: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let rule: roll_auth::scope::Rule = serde_json::from_value(json!({"product": "apps", "resources": [{"project": project}], "actions": {"delete": "allow"}})).unwrap();
+    let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+    req.extensions_mut().insert(roll_auth::Fixed::new(vec![roll_auth::FixedBy { index: 0, rule, text: "never delete apps".into() }]));
+    let resp = r.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
 /// Moving a service to another project (Render's, Vercel's transfers): refused while it's tied to
 /// the old one, naming what ties it; then it's the new project's (its card too), what it used
 /// stays the old project's, and its live environment redeploys there.
@@ -10406,6 +10470,9 @@ async fn a_service_moves_to_another_project() {
     req.extensions_mut().insert(grant);
     req.extensions_mut().insert(roll_auth::Operator);
     assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    // Nor out of a project a guardrail names, wherever it was when the gate asked.
+    let (st, e) = call_held(&w.api, &w.project, &mv, json!({"project": other})).await;
+    assert!(st == StatusCode::FORBIDDEN && e.to_string().contains("ROLL_ADMIN_TOKEN"), "{st} {e}");
     let (st, moved) = call(&w.api, "POST", &mv, Some(json!({"project": other}))).await;
     assert_eq!((st, moved["project"].as_str()), (StatusCode::OK, Some(other.as_str())), "{moved}");
     assert_eq!(moved["redeployed"][0]["environment"], "production", "{moved}");
@@ -10517,6 +10584,8 @@ async fn a_service_is_transferred_to_another_owner_who_accepts_it() {
     req.extensions_mut().insert(grant);
     req.extensions_mut().insert(roll_auth::Operator);
     assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let (st, e) = call_held(&w.api, &w.project, &accept, json!({})).await;
+    assert!(st == StatusCode::FORBIDDEN && e.to_string().contains("ROLL_ADMIN_TOKEN"), "a guardrail holds it in its project: {st} {e}");
     // A token made to name it since the offer holds the accept too, counted (it's not the
     // acceptor's to read).
     tokens.seen.lock().push("ci (tok_2)".into());
@@ -12411,7 +12480,7 @@ async fn a_compose_file_is_read_as_a_project_without_making_anything() {
     assert_eq!(all, json!([]));
     let (st, v) = call(&w.api, "POST", "/v1/apps/import", Some(json!({ "roll_toml": "[apps.web]\nimage = \"a\"\nrepo = \"b/c\"\n" }))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("app web"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("app 1 (in name order)"), "{v}");
     // Another platform's file (Render's Blueprint): its services and database, as a project.
     let render = "services:\n  - type: web\n    name: api\n    rootDir: server\n    startCommand: node index.js\n    envVars:\n      - key: DATABASE_URL\n        fromDatabase: { name: main, property: connectionString }\n      - key: SECRET\n        generateValue: true\ndatabases:\n  - name: main\n";
     let (st, v) = call(&w.api, "POST", "/v1/apps/import", Some(json!({ "render": render }))).await;

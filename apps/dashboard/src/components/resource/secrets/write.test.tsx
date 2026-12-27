@@ -9,6 +9,8 @@ const notice = vi.hoisted(() => vi.fn());
 vi.mock("./approvers", async (all) => ({ ...(await all<typeof import("./approvers")>()), useWaitsFor: () => () => undefined, useWhoCould: () => () => undefined }));
 vi.mock("./data", async (all) => ({ ...(await all<typeof import("./data")>()), useApi: () => api }));
 vi.mock("@/components/secrets/people", () => ({ usePeople: () => ({ me: "usr_1", dir: { people: new Map([["usr_2", { name: "iris" }]]) } }) }));
+const may = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/project-can", async (all) => ({ ...(await all<typeof import("@/lib/project-can")>()), canNow: may }));
 vi.mock("@/lib/notice", async (all) => ({ ...(await all<typeof import("@/lib/notice")>()), showNotice: notice }));
 
 it("Undo moves a secret back, which going back to before alone doesn't", async () => {
@@ -27,6 +29,19 @@ it("Undo moves a secret back, which going back to before alone doesn't", async (
   // What was replaced there comes back too.
   await undo(true);
   expect(api.rollback).toHaveBeenCalledWith("staging", { to: 6, message: "undone" });
+});
+
+it("offers no Undo for what somebody added and may not delete", async () => {
+  const of = { envs: [{ slug: "staging", name: "Staging" }], changed: () => {} } as unknown as Project;
+  const { result } = renderHook(() => useWrite("prj_1", of));
+  const undo = async (what: string, type: string, can: string[]) => {
+    may.mockReturnValue({ resources: { secrets: { can, ask: [] } } });
+    api.batch.mockReset().mockResolvedValue({ change: { seq: 7 }, items: [{ key: "A", path: "/", type, what: [what] }] });
+    await result.current.write([{ env: "staging", path: "/", ops: [{ op: "set", key: "A", value: "example-new" }] }], { done: "Saved A", failed: "Couldn't save A" });
+    return !!notice.mock.lastCall![0].action;
+  };
+  const developer = ["read", "reveal", "write"];
+  expect([await undo("added", "shared", developer), await undo("changed", "shared", developer), await undo("added", "personal", developer), await undo("added", "shared", [...developer, "delete"])]).toEqual([false, true, true, true]);
 });
 
 const production = { envs: [{ slug: "production", name: "Production" }], changed: () => {} } as unknown as Project;

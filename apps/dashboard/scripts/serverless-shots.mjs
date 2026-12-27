@@ -56,7 +56,7 @@ function world() {
   };
   const all = { sqlite: of("sqlite"), mysql: of("mysql") };
   const place = (kind, d, x, y) => ({ kind, ref: d.id, x, y, added_at: Math.floor(now / 1000), home: "here" });
-  const project = { id: "prj_bakery", name: "bakery", description: "", icon: { kind: "monogram", color: "teal" }, created_at: Math.floor(now / 1000), role: "owner", resources: [place("sqlite", all.sqlite.shop, 100, 100), place("mysql", all.mysql.shop, 440, 100), place("sqlite", all.sqlite.fresh, 100, 320)] };
+  const project = { id: "prj_bakery", name: "bakery", description: "", icon: { kind: "monogram", color: "teal" }, created_at: Math.floor(now / 1000), role: "owner", resources: [place("sqlite", all.sqlite.shop, 100, 100), place("mysql", all.mysql.shop, 440, 100), place("sqlite", all.sqlite.fresh, 100, 320), place("mysql", all.mysql.fresh, 440, 320)] };
   const reply = (method, url, headers, body) => {
     if (url.pathname === "/v1/info") return { status: 200, body: { version: "0.42.0", node: "fra-1", products: ["postgres", "sqlite", "mysql"] } };
     if (url.pathname === "/v1/workspace/projects" && method === "GET") return { status: 200, body: [project] };

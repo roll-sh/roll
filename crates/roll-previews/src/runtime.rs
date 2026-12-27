@@ -1301,6 +1301,7 @@ impl Runtime {
             disk_bytes: Some(self.cfg.service_disk_max_bytes).filter(|b| *b > 0),
             keep: false,
             own_image: t.spec.dockerfile.is_some(),
+            watch: None,
         };
         // Hosts outside roll it may still reach: through the preview's egress proxy, the one way
         // out of its network (code that ignores the variables still can't get out).
@@ -4929,6 +4930,7 @@ impl Runtime {
         let env: Vec<(String, String)> = job.env.iter().map(|(k, v)| (k.clone(), reach_local(&self.iso.reach(v), docker))).collect();
         let spec = code_preview::config::CheckSpec {
             image: job.seed.image.clone(),
+            setup: None,
             run: job.seed.run.clone(),
             timeout: Duration::from_secs(job.seed.timeout_s as u64),
             memory_mb: job.seed.memory_mb,
@@ -5495,7 +5497,7 @@ fn page_shots<'a>(asked: &[&String], said: &str, pngs: impl Iterator<Item = &'a 
                 text: s.text.and_then(|t| crate::page_text(&serde_json::json!({ "text": t }).to_string())),
                 unstable: s.unstable,
                 // A state's step that found nothing (the page's own words in it: one bounded line).
-                step: s.step.map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect()),
+                step: s.step.map(|t| t.chars().filter(|c| !c.is_control()).take(crate::flows::WHY_MAX).collect()),
                 // Its failure was timing (as the browser saw the page): only with one.
                 timing: s.timing && step_at.is_some(),
                 // It failed at a page that asked to sign in: only with a failure.
@@ -6162,6 +6164,7 @@ mod tests {
             disk_bytes: None,
             keep: false,
             own_image: false,
+            watch: None,
         };
         let proxy_name = egress_name(&preview);
         let running = ["inspect", "-f", "{{.State.Running}}", proxy_name.as_str()];

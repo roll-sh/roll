@@ -12,9 +12,11 @@ export function canonicalOn(webUrl: string, pathname: string): string | undefine
 
 /** A body's first words for a link preview: Markdown's marks dropped, one line, at most `max` characters. */
 export function excerpt(body: string, max = 200): string {
-  const text = body
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/<!--[\s\S]*?-->/g, " ")
+  const prose = body.replace(/```[\s\S]*?```/g, " ");
+  // Only a comment that ends is one, and the first words are near the start.
+  const end = prose.lastIndexOf("-->") + 3;
+  const text = (end > 2 ? prose.slice(0, end).replace(/<!--[\s\S]*?-->/g, " ") + prose.slice(end) : prose)
+    .slice(0, 5000)
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
     .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+\.)\s+/gm, "")

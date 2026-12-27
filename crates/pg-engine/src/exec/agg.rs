@@ -174,6 +174,7 @@ impl Builder {
             spread: false,
             ret: d.ret.clone(),
             strict: d.strict,
+            closed: false,
             volatility: 'i',
             imp: dummy,
             min_args: d.min_args,
@@ -1076,7 +1077,7 @@ struct Float2 {
 }
 
 #[derive(Clone, Copy)]
-enum Stat2 {
+pub(crate) enum Stat2 {
     Corr,
     CovarPop,
     CovarSamp,
@@ -1109,64 +1110,64 @@ impl Accum for Float2Agg {
     }
     fn result(&self, _: &ExecCtx) -> Result<Value> {
         let s = &self.st;
-        if let Stat2::RegrCount = self.kind {
-            return Ok(Value::Int8(s.n as i64));
+        float2_result(&[s.n, s.sx, s.sxx, s.sy, s.syy, s.sxy], self.kind)
+    }
+}
+
+/// The final functions over a float8_regr_accum state {N, Sx, Sxx, Sy, Syy, Sxy}.
+pub(crate) fn float2_result(st: &[f64; 6], kind: Stat2) -> Result<Value> {
+    let [n, sx, sxx, sy, syy, sxy] = *st;
+    if let Stat2::RegrCount = kind {
+        return Ok(Value::Int8(n as i64));
+    }
+    if n < 1.0 {
+        return Ok(Value::Null);
+    }
+    let f = |v: f64| Ok(Value::Float8(v));
+    match kind {
+        Stat2::Corr => {
+            if sxx == 0.0 || syy == 0.0 {
+                return Ok(Value::Null);
+            }
+            f(sxy / (sxx * syy).sqrt())
         }
-        if s.n < 1.0 {
-            return Ok(Value::Null);
+        Stat2::CovarPop => f(sxy / n),
+        Stat2::CovarSamp => {
+            if n < 2.0 {
+                Ok(Value::Null)
+            } else {
+                f(sxy / (n - 1.0))
+            }
         }
-        let f = |v: f64| Ok(Value::Float8(v));
-        match self.kind {
-            Stat2::Corr => {
-                if s.sxx == 0.0 || s.syy == 0.0 {
-                    return Ok(Value::Null);
-                }
-                // float8_corr: sqrt each factor if the product under/overflows.
-                let product = s.sxx * s.syy;
-                if product == 0.0 || product.is_infinite() {
-                    f(s.sxy / (s.sxx.sqrt() * s.syy.sqrt()))
-                } else {
-                    f(s.sxy / product.sqrt())
-                }
+        Stat2::RegrSxx => f(sxx),
+        Stat2::RegrSyy => f(syy),
+        Stat2::RegrSxy => f(sxy),
+        Stat2::RegrAvgX => f(sx / n),
+        Stat2::RegrAvgY => f(sy / n),
+        Stat2::RegrSlope => {
+            if sxx == 0.0 {
+                Ok(Value::Null)
+            } else {
+                f(sxy / sxx)
             }
-            Stat2::CovarPop => f(s.sxy / s.n),
-            Stat2::CovarSamp => {
-                if s.n < 2.0 {
-                    Ok(Value::Null)
-                } else {
-                    f(s.sxy / (s.n - 1.0))
-                }
-            }
-            Stat2::RegrSxx => f(s.sxx),
-            Stat2::RegrSyy => f(s.syy),
-            Stat2::RegrSxy => f(s.sxy),
-            Stat2::RegrAvgX => f(s.sx / s.n),
-            Stat2::RegrAvgY => f(s.sy / s.n),
-            Stat2::RegrSlope => {
-                if s.sxx == 0.0 {
-                    Ok(Value::Null)
-                } else {
-                    f(s.sxy / s.sxx)
-                }
-            }
-            Stat2::RegrIntercept => {
-                if s.sxx == 0.0 {
-                    Ok(Value::Null)
-                } else {
-                    f((s.sy - s.sx * s.sxy / s.sxx) / s.n)
-                }
-            }
-            Stat2::RegrR2 => {
-                if s.sxx == 0.0 {
-                    Ok(Value::Null)
-                } else if s.syy == 0.0 {
-                    f(1.0)
-                } else {
-                    f((s.sxy * s.sxy) / (s.sxx * s.syy))
-                }
-            }
-            Stat2::RegrCount => unreachable!(),
         }
+        Stat2::RegrIntercept => {
+            if sxx == 0.0 {
+                Ok(Value::Null)
+            } else {
+                f((sy - sx * sxy / sxx) / n)
+            }
+        }
+        Stat2::RegrR2 => {
+            if sxx == 0.0 {
+                Ok(Value::Null)
+            } else if syy == 0.0 {
+                f(1.0)
+            } else {
+                f((sxy * sxy) / (sxx * syy))
+            }
+        }
+        Stat2::RegrCount => unreachable!(),
     }
 }
 
@@ -2716,7 +2717,7 @@ pub fn feed(call: &AggCall, st: &mut AggState, row: &[Value], ctx: &ExecCtx) -> 
     // normalization (nondeterministic_keys). Keep those on the general path.
     if let Some(last) = &mut x.presorted
         && let [crate::sql::expr::Expr::Col(i, ty)] = call.args.as_slice()
-        && !matches!(ty, T::Bpchar(_)) && !ty.holds_composite()
+        && !matches!(ty, T::Bpchar(_)) && !ty.own_order()
         && let Some(v) = row.get(*i)
     {
         if call.def.skip_nulls && v.is_null() {
@@ -3179,13 +3180,13 @@ impl AggNode {
     }
 
     /// `coll_lt` of `e` over the node's input: a column's kept from the first time it is
-    /// asked (a column whose type neither collates nor is an enum has none, unasked).
+    /// asked (a column whose type neither collates nor has an order of its own has none, unasked).
     #[inline(never)]
     fn lt_of(&self, e: &crate::sql::expr::Expr, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
         let crate::sql::expr::Expr::Col(j, t) = e else {
             return coll_lt(e, self.below().as_deref(), ctx);
         };
-        if !t.collatable() && !matches!(t, T::Enum(..)) {
+        if !t.collatable() && !t.own_order() {
             return None;
         }
         if let Some((_, lt)) = self.col_lts.borrow().iter().find(|(c, _)| c == j) {
@@ -5034,24 +5035,36 @@ fn unmarked(g: &crate::sql::expr::Expr) -> &crate::sql::expr::Expr {
 /// column of the plan `below` (the grouping's input), that column's as far as the planner
 /// traces it (`optimize::output_collation`: through projections, groupings, joins, a set
 /// operation's first arm, to a table's column). A computed key that isn't marked has none
-/// here. An enum orders by its type's "<" (its labels' places, not their names), as the
-/// binder gives an ORDER BY key of one. None: by the values' own order (`SortKey::using`
-/// unset, the sorts' packed keys).
+/// here. An enum orders by its labels' places, not their names, a composite by its fields under
+/// theirs (`collation::for_type`), as the binder gives an ORDER BY key of one. None: by the
+/// values' own order (`SortKey::using` unset, the sorts' packed keys).
 pub(super) fn coll_lt(e: &crate::sql::expr::Expr, below: Option<&crate::sql::plan::Plan>, ctx: &ExecCtx) -> Option<Arc<FuncDef>> {
     use crate::sql::expr::Expr as E;
     let ty = e.ty();
-    if matches!(ty, T::Enum(..)) {
-        return Some(crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def);
-    }
     let c = match e {
         E::Col(j, _) if ty.collatable() => {
-            let name = crate::sql::binder::optimize::output_collation(below?, *j)?;
-            crate::types::collation::by_name(&ctx.catalog(), &name).filter(|c| !c.bytewise())?
+            let name = crate::sql::binder::optimize::output_collation(below?, *j);
+            string_order(&ctx.catalog(), name.as_deref(), &ty)?
         }
         _ => sort_collations(std::slice::from_ref(e), ctx).pop()??,
     };
     let lt = crate::sql::func::resolve_binop("<", &ty, &ty).ok()?.def;
     Some(Arc::new(FuncDef { coll: Some(c), ..(*lt).clone() }))
+}
+
+/// The order of a string (or an array of them) of type `ty` under the collation named `name`
+/// (None: none known) when it isn't its bytes'. A bare bpchar's trailing spaces are its
+/// comparisons' own business.
+pub(crate) fn string_order(
+    cat: &crate::catalog::Catalog,
+    name: Option<&str>,
+    ty: &crate::types::DataType,
+) -> Option<Arc<crate::types::collation::Collation>> {
+    use crate::types::collation;
+    if matches!(ty, T::Array(_)) && ty.own_order() {
+        return collation::for_strings(collation::by_name(cat, name.unwrap_or("default"))?, ty);
+    }
+    collation::by_name(cat, name?).filter(|c| !c.bytewise())
 }
 
 fn same_key(a: &SortKey, b: &SortKey) -> bool {
@@ -5813,10 +5826,10 @@ pub(crate) fn nondeterministic_keys(
             let coll = match k {
                 crate::sql::expr::Expr::Collate(_, name, _) => {
                     let cat = cat.get_or_insert_with(|| ctx.catalog());
-                    crate::types::collation::by_name(cat, name).filter(|c| !c.deterministic)
+                    string_order(cat, Some(name), &k.ty()).filter(|c| !c.deterministic)
                 }
                 // Composites with fields under nondeterministic collations.
-                k if k.ty().holds_composite() => {
+                k if k.ty().own_order() => {
                     let cat = cat.get_or_insert_with(|| ctx.catalog());
                     crate::types::collation::for_type(cat, &k.ty()).filter(|c| !c.deterministic)
                 }
@@ -5842,10 +5855,10 @@ pub(crate) fn sort_collations(
         .map(|k| match k {
             crate::sql::expr::Expr::Collate(_, name, _) => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
-                crate::types::collation::by_name(cat, name).filter(|c| !c.bytewise())
+                string_order(cat, Some(name), &k.ty())
             }
             // (Composites: their fields under theirs.)
-            k if k.ty().holds_composite() => {
+            k if k.ty().own_order() => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
                 crate::types::collation::for_type(cat, &k.ty())
             }

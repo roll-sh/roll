@@ -3457,7 +3457,7 @@ impl Search<'_, '_, '_> {
                 if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                     continue;
                 }
-                let cs = join_clauses_first(match_quals(ii, &prel.quals, None, prel.booleq.as_ref(), self.pl), nrq);
+                let cs = join_clauses_first(match_quals(ii, &prel, None, prel.booleq.as_ref(), self.pl), nrq);
                 if !cs.iter().any(|c| c.qual >= nrq) {
                     continue;
                 }
@@ -3500,7 +3500,7 @@ impl Search<'_, '_, '_> {
                 if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                     continue;
                 }
-                let cs = join_clauses_first(match_quals(ii, &prel.quals, None, prel.booleq.as_ref(), self.pl), nrq);
+                let cs = join_clauses_first(match_quals(ii, &prel, None, prel.booleq.as_ref(), self.pl), nrq);
                 if cs.iter().any(|c| c.qual >= nrq) {
                     let ip = self.pl.index_path(&prel, ix, cs, Vec::new(), false, false);
                     if ip.index_sel < 1.0 {
@@ -3508,7 +3508,7 @@ impl Search<'_, '_, '_> {
                     }
                 }
                 // (The index on the restriction clauses alone.)
-                let cs = match_quals(ii, &own.quals, None, own.booleq.as_ref(), self.pl);
+                let cs = match_quals(ii, own, None, own.booleq.as_ref(), self.pl);
                 if !cs.is_empty() {
                     let ip = self.pl.index_path(own, ix, cs, Vec::new(), false, false);
                     if ip.index_sel < 1.0 {
@@ -3554,7 +3554,7 @@ impl Search<'_, '_, '_> {
             }
             // create_tidscan_paths' parameterized ones: `ctid = outer value`.
             if tid_cand
-                && let Some((quals, removed)) = tid_quals(&prel)
+                && let Some((quals, removed)) = tid_quals(&prel, &self.pl.cat)
                 && quals.iter().any(|q| q.has_outer_refs())
             {
                 let (st, tot) = self.pl.tid_cost(&prel, &quals);
@@ -3737,7 +3737,7 @@ impl Search<'_, '_, '_> {
                 if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                     continue;
                 }
-                let cs = join_clauses_first(match_quals(ii, &prel.quals, None, prel.booleq.as_ref(), self.pl), nrq);
+                let cs = join_clauses_first(match_quals(ii, &prel, None, prel.booleq.as_ref(), self.pl), nrq);
                 if !cs.iter().any(|c| c.qual >= nrq) {
                     continue;
                 }
@@ -3775,7 +3775,7 @@ impl Search<'_, '_, '_> {
                 if !ii.pred.is_empty() && !implied_by(&ii.pred, &own.quals) {
                     continue;
                 }
-                let cs = match_quals(ii, &own.quals, None, own.booleq.as_ref(), self.pl);
+                let cs = match_quals(ii, own, None, own.booleq.as_ref(), self.pl);
                 if !cs.is_empty() {
                     let ip = self.pl.index_path(own, ix, cs, Vec::new(), false, false);
                     if ip.index_sel < 1.0 {
@@ -4183,7 +4183,7 @@ impl Search<'_, '_, '_> {
                     if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                         continue;
                     }
-                    let cs = join_clauses_first(match_quals(ii, &prel.quals, None, prel.booleq.as_ref(), self.pl), nrq);
+                    let cs = join_clauses_first(match_quals(ii, &prel, None, prel.booleq.as_ref(), self.pl), nrq);
                     if !cs.iter().any(|c| c.qual >= nrq) {
                         continue;
                     }
@@ -4216,14 +4216,14 @@ impl Search<'_, '_, '_> {
                     if !ii.pred.is_empty() && !implied_by(&ii.pred, &prel.quals) {
                         continue;
                     }
-                    let cs = join_clauses_first(match_quals(ii, &prel.quals, None, prel.booleq.as_ref(), self.pl), nrq);
+                    let cs = join_clauses_first(match_quals(ii, &prel, None, prel.booleq.as_ref(), self.pl), nrq);
                     if cs.iter().any(|c| c.qual >= nrq) {
                         let ip = self.pl.index_path(&prel, ix, cs, Vec::new(), false, false);
                         if ip.index_sel < 1.0 {
                             bits.push(BPath::Index(ip));
                         }
                     }
-                    let cs = match_quals(ii, &own.quals, None, own.booleq.as_ref(), self.pl);
+                    let cs = match_quals(ii, own, None, own.booleq.as_ref(), self.pl);
                     if !cs.is_empty() {
                         let ip = self.pl.index_path(own, ix, cs, Vec::new(), false, false);
                         if ip.index_sel < 1.0 {
@@ -4416,7 +4416,7 @@ fn distinct_for(p: &Plan, cols: &[usize]) -> bool {
 
 impl Rel {
     /// A copy to add parameterized quals to.
-    fn shallow_with_quals(&self) -> Rel {
+    pub(super) fn shallow_with_quals(&self) -> Rel {
         let mut r = self.shallow();
         r.quals = self.quals.clone();
         r
@@ -5222,6 +5222,8 @@ impl Search<'_, '_, '_> {
         }
         let l = inner.trailing_zeros() as usize;
         let leaf = &self.leaves[l];
+        // (Not a PlaceHolderVar evaluated at the item: no column of its.)
+        let column = |g: usize| (leaf.off..leaf.off + leaf.ncols).contains(&g);
         // A subquery distinct on the columns the join equates (rel_is_distinct_for's
         // query_is_distinct_for: its GROUP BY keys, DISTINCT outputs, or a single row).
         // (Its level's plan as the leaf, or a sub-select an IN made the right side of the
@@ -5257,7 +5259,7 @@ impl Search<'_, '_, '_> {
                     for (x, xl, yl) in [(a, al, bl), (b, bl, al)] {
                         if *xl == inner
                             && *yl & inner == 0
-                            && let Some(g) = key_col(x)
+                            && let Some(g) = key_col(x).filter(|&g| column(g))
                         {
                             cols.push(g - leaf.off);
                         }
@@ -5311,7 +5313,7 @@ impl Search<'_, '_, '_> {
                 for (x, xl, yl) in [(a, al, bl), (b, bl, al)] {
                     if *xl == inner
                         && *yl & inner == 0
-                        && let Some(g) = key_col(x)
+                        && let Some(g) = key_col(x).filter(|&g| column(g))
                     {
                         let col = match proj {
                             None => g - leaf.off,
@@ -7047,6 +7049,18 @@ impl Search<'_, '_, '_> {
         }
     }
 
+    /// CHECK_FOR_INTERRUPTS in the join search, which can take minutes for a dozen relations: None
+    /// ends it, and the statement's planning fails with the cancel or the timeout.
+    fn go_on(&self) -> Option<()> {
+        match self.pl.ctx.check_now() {
+            Ok(()) => Some(()),
+            Err(e) => {
+                self.pl.ctx.fail_estimate(|| e);
+                None
+            }
+        }
+    }
+
     /// standard_join_search over a list's initial relations (base relations, or join
     /// relations of its sub-lists): the join relation of them all.
     fn join_search(&mut self, initial: Vec<usize>, top: bool) -> Option<usize> {
@@ -7060,6 +7074,7 @@ impl Search<'_, '_, '_> {
             let before = self.rels.len();
             let prev = levels[level - 1].clone();
             for (pi, &r) in prev.iter().enumerate() {
+                self.go_on()?;
                 let rs = self.rels[r].set;
                 // (joininfo, has_eclass_joins, has_join_restriction.)
                 let has_join = if self.general {
@@ -7081,6 +7096,7 @@ impl Search<'_, '_, '_> {
                     if rs & bs != 0 {
                         continue;
                     }
+                    self.go_on()?;
                     if has_join {
                         if has_clause(self, rs, bs) {
                             self.make_join_rel(r, b);
@@ -7096,6 +7112,7 @@ impl Search<'_, '_, '_> {
                 let other = level - k;
                 let ks = levels[k].clone();
                 for (ai, &a) in ks.iter().enumerate() {
+                    self.go_on()?;
                     let as_ = self.rels[a].set;
                     let joinable = if self.general {
                         self.clauses.iter().any(|c| c.req & as_ != 0 && c.req & !as_ != 0)
@@ -7113,6 +7130,7 @@ impl Search<'_, '_, '_> {
                     for &b in os.iter().skip(first) {
                         let bs = self.rels[b].set;
                         if as_ & bs == 0 && has_clause(self, as_, bs) {
+                            self.go_on()?;
                             self.make_join_rel(a, b);
                         }
                     }
@@ -7126,6 +7144,7 @@ impl Search<'_, '_, '_> {
                     for &b in &levels[1] {
                         let bs = self.rels[b].set;
                         if rs & bs == 0 {
+                            self.go_on()?;
                             self.make_join_rel(r, b);
                         }
                     }
@@ -7136,6 +7155,7 @@ impl Search<'_, '_, '_> {
             // after their other paths; the topmost one's when the group is planned.)
             if level < n || !top {
                 for ri in before..self.rels.len() {
+                    self.go_on()?;
                     self.pw_rel_path(ri);
                 }
             }
@@ -9404,17 +9424,13 @@ impl Planner<'_, '_> {
         let Some(sorted) = r else {
             // (Empty relations gone, a LATERAL join of what remains: the tree as it
             // became, its sides planned.)
-            if results
-                && let Plan::Join { left, right, params, .. } = &mut lp
-                && !params.is_empty()
-            {
+            if results && matches!(&lp, Plan::Join { params, .. } if !params.is_empty()) {
                 self.absorbed.take();
-                let nl = crate::sql::binder::plan_width(left);
-                let w = crate::sql::binder::plan_width(right);
-                let lneed: Vec<bool> = (0..nl).map(|i| need.get(i).copied().unwrap_or(true) || params.iter().any(|e| e.columns().contains(&i))).collect();
-                let rneed: Vec<bool> = (0..w).map(|i| need.get(nl + i).copied().unwrap_or(true)).collect();
-                self.walk(take(left), &lneed, None);
-                self.walk(take(right), &rneed, None);
+                // (What the join itself reads too, its condition and hash keys.)
+                let mut needs = super::child_needs(&lp, &need).into_iter();
+                let Plan::Join { left, right, .. } = &mut lp else { unreachable!() };
+                self.walk(take(left), &needs.next().expect("a join's left side"), None);
+                self.walk(take(right), &needs.next().expect("a join's right side"), None);
                 self.mark_lifted_join(&mut lp);
                 let input = Arc::new(lp);
                 *p = Plan::Project { input, exprs: map };

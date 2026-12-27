@@ -121,11 +121,13 @@ pub(super) fn subst(e: &Expr, map: &[Expr]) -> Expr {
     })
 }
 
+/// `e`, of the right side of a join that passes it `params`, read by the join itself: what it is passed put in, and the
+/// values of the queries around one row nearer, the join's row not between any more.
 fn subst_outer(e: Expr, params: &[Expr]) -> Expr {
-    e.rewrite(&mut |x| match x {
-        Expr::Outer(1, i, t) => params.get(i).cloned().unwrap_or(Expr::Outer(1, i, t)),
-        x => x,
-    })
+    if params.is_empty() {
+        return e;
+    }
+    crate::sql::paths::deepen::leaving(e, params)
 }
 
 /// Whether the plan reads any value of an enclosing level (a LATERAL join's parameters

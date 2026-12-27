@@ -581,6 +581,8 @@ impl Secrets {
                 Some(list.iter().map(|a| address(a).map(|n| n.to_string())).collect::<std::result::Result<Vec<_>, _>>().map_err(Error::BadRequest)?)
             }
         };
+        // Whoever holds its secret, or comes from its address, says which device is asking.
+        caller.need_fresh_at("trusting a TLS proxy", "in this project")?;
         let id = names::new_id("estp", 20);
         let secret = (proof == Proof::Hmac).then(|| {
             let mut raw = [0u8; 32];

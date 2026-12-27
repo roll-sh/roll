@@ -28,8 +28,15 @@ use std::sync::Arc;
 /// stored maps' shapes, so an open reads neither (`stored_ix`); format 5 stores each
 /// relation's directory record (`reldir`), so pg_class and the statistics views read no
 /// relation's entry. A database stored in an older format is rewritten when first opened
-/// (format 4 gains its directory records alone).
-pub const CATALOG_FORMAT: u32 = 5;
+/// (format 4 gains its directory records alone). Format 6 stores what format 5 does: it says
+/// that the indexes are, or are being, keyed in index key format 5 (`Catalog::
+/// index_key_format`), which a build before would read in the order before and answer
+/// wrongly from; it refuses the catalog instead. (Set by the first commit of that upgrade:
+/// a database it isn't begun in still opens in the build before.)
+pub const CATALOG_FORMAT: u32 = 6;
+
+/// The first format whose records are laid out as this build's.
+pub const RECORDS_FORMAT: u32 = 5;
 
 /// Where the per-object records lie: after `CATALOG_KEY` and the sequences' keys, in the
 /// reserved keyspace of table oid 0.
@@ -434,7 +441,7 @@ macro_rules! stored_fields {
         /// The header's fields as JSON (with `catalog_format`).
         fn header_map(c: &Catalog) -> Result<serde_json::Map<String, serde_json::Value>> {
             let mut m = serde_json::Map::new();
-            m.insert("catalog_format".into(), CATALOG_FORMAT.into());
+            m.insert("catalog_format".into(), c.catalog_format.max(RECORDS_FORMAT).into());
             $(m.insert(
                 stringify!($h).into(),
                 serde_json::to_value(&c.$h).map_err(|e| internal(e.to_string()))?,
@@ -549,6 +556,7 @@ stored_fields! {
         comments = 50 by_ptr,
         sub_rels = 51 by_value,
         min_mxids = 52 by_value,
+        unbuilt_indexes = 53 by_value,
     ],
     sets: [
         opmembers_removed = 100,
@@ -558,6 +566,7 @@ stored_fields! {
         class_has_subclass = 104,
         class_has_rules = 105,
         bpchar_legacy_keys = 106,
+        partition_old_order = 107,
     ],
     header: [
         index_key_format,
@@ -598,7 +607,7 @@ pub fn bytes_written() -> u64 {
 /// the records of the entries that differ.
 pub fn writes(old: &Catalog, new: &Catalog) -> Result<Writes> {
     let mut out = vec![(crate::txn::CATALOG_KEY.to_vec(), Some(header(new)?))];
-    if old.catalog_format < CATALOG_FORMAT {
+    if old.catalog_format < RECORDS_FORMAT {
         // (The stored catalog is one value: every record is new.)
         all_records(new, &mut out)?;
         super::stored_ix::put_ix(new, false, &mut out)?;

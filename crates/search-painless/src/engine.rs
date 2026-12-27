@@ -946,7 +946,11 @@ impl<'s> Instance<'s> {
             let plan = script.fast.as_ref()?;
             let params = script.def.var_index("params").map(|i| self.state.vars[i].clone());
             let mut vm = Vm::new(prog, &mut self.state, host, &mut self.stack);
-            self.fast = match crate::fast::specialize(plan, params.as_ref(), script.def.ret, &mut vm) {
+            let compiled = {
+                let _scope = crate::guard::StackScope::enter(script.stack_bytes, script.max_object);
+                crate::fast::specialize(plan, params.as_ref(), script.def.ret, &mut vm)
+            };
+            self.fast = match compiled {
                 Some(c) => Fast::Ready(c),
                 None => Fast::Off,
             };

@@ -3,9 +3,9 @@ import { usePageAddress } from "../address";
 import { PlaceTitle, PlaceTools } from "../named";
 
 /** What a place has on the line with its name: its Find and its buttons. They wrap where there's no room. */
-export const Firsts = ({ children }: { children: ReactNode }) => (
+export const Firsts = ({ row, children }: { /** On a phone they stay in one row, which scrolls. */ row?: boolean; children: ReactNode }) => (
   <PlaceTools>
-    <div className="sk-firsts">{children}</div>
+    <div className="sk-firsts" data-row={row || undefined}>{children}</div>
   </PlaceTools>
 );
 

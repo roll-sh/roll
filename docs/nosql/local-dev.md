@@ -1,6 +1,6 @@
 # roll nosql — local development and CI
 
-`roll/nosql` is a Docker image that replaces `cassandra:5.0` and `scylladb/scylla` in local
+`ghcr.io/roll-sh/roll-nosql` is a Docker image that replaces `cassandra:5.0` and `scylladb/scylla` in local
 development, CI and Testcontainers. It runs one database in single mode (`rolld --nosql-only`).
 
 - It is ready in well under a second: about 160 ms from container start to `Startup complete`
@@ -11,10 +11,19 @@ development, CI and Testcontainers. It runs one database in single mode (`rolld 
 
 ## Run it
 
+The image isn't published yet. Build it from the root of this repository first:
+
 ```sh
-docker run -d --name nosql -p 9042:9042 roll/nosql                     # ScyllaDB dialect
-docker run -d --name nosql -p 9042:9042 -e CASSANDRA_CLUSTER_NAME=dev roll/nosql   # Cassandra dialect
-docker run -d --name nosql -p 9042:9042 roll/nosql --smp 2 --authenticator PasswordAuthenticator
+docker build -f deploy/nosql/Dockerfile -t ghcr.io/roll-sh/roll-nosql .
+```
+
+Everything below then uses the one you built. Where a machine can't build it, as in CI, push it to a
+registry of yours and use its name there.
+
+```sh
+docker run -d --name nosql -p 9042:9042 ghcr.io/roll-sh/roll-nosql                     # ScyllaDB dialect
+docker run -d --name nosql -p 9042:9042 -e CASSANDRA_CLUSTER_NAME=dev ghcr.io/roll-sh/roll-nosql   # Cassandra dialect
+docker run -d --name nosql -p 9042:9042 ghcr.io/roll-sh/roll-nosql --smp 2 --authenticator PasswordAuthenticator
 docker exec -it nosql cqlsh                                            # cqlsh inside, as in the reference images
 ```
 
@@ -23,10 +32,15 @@ docker exec -it nosql cqlsh                                            # cqlsh i
 | 9042 | CQL |
 | 19042 | CQL, ScyllaDB's shard-aware port (advertised in SUPPORTED) |
 | 8000 | Alternator, the DynamoDB API (always on; ScyllaDB enables it only with `--alternator-port`) |
-| 10000 | ScyllaDB's REST API (`nodetool`), bound to `0.0.0.0` (ScyllaDB binds `127.0.0.1` unless `--api-address`) |
+| 10000 | ScyllaDB's REST API (`nodetool`), on `127.0.0.1` inside the container as ScyllaDB's, unless `--api-address` |
 | 9180 | Prometheus metrics, under ScyllaDB's names |
 | 7070 | the roll API (`/v1/nosql`), for `roll nosql …` and the dashboard; it needs the operator token (`Authorization: Bearer`, see below) |
 
+- **Port 10000 has no password.** Whoever reaches ScyllaDB's REST API can turn CQL off, flush and
+  compact the tables, delete snapshots and switch the slow query log on, whatever `--authenticator`
+  says. So it answers only inside the container (`docker exec`). `--api-address 0.0.0.0` opens it to
+  every container on its network, and with `-p` to the host: publish it only as
+  `-p 127.0.0.1:10000:10000`, never on every address.
 - **Data** lives in the volume `/var/lib/roll`. It survives restarts and new containers on the
   same volume.
 - **The roll API's token.** Set `ROLL_ADMIN_TOKEN` (32 characters or more), or the image makes
@@ -47,7 +61,7 @@ docker exec -it nosql cqlsh                                            # cqlsh i
   (`cqlsh [options] [host [port]]`, `CQLSH_HOST`, `CQLSH_PORT`). It runs roll's built-in shell,
   which prints what the cqlsh of the database's dialect prints.
 - **Commands.** An argument that is not a flag runs as a command, for example
-  `docker run --rm -it roll/nosql cqlsh some-host`.
+  `docker run --rm -it ghcr.io/roll-sh/roll-nosql cqlsh some-host`.
 
 ## Dialect
 
@@ -100,7 +114,7 @@ Flags take both the `--flag value` and the `--flag=value` form.
 | `--enable-user-defined-functions` | Lua UDFs and UDAs |
 | `--experimental-features` | Accepted; roll has no experimental gates |
 | `--broadcast-rpc-address`, `--broadcast-address` | The address in `system.local` and Alternator's `/localnodes` |
-| `--api-address`, `--api-port` | The REST listener (default `0.0.0.0:10000`) |
+| `--api-address`, `--api-port` | The REST listener (default `127.0.0.1:10000`) |
 | `--alternator-port`, `--alternator-address` | The Alternator listener (default `0.0.0.0:8000`) |
 | `--alternator-https-port` | Needs `ROLL_NOSQL_TLS_CERT` / `ROLL_NOSQL_TLS_KEY`; otherwise a warning |
 | `--alternator-write-isolation` | Alternator's default write isolation |
@@ -141,7 +155,7 @@ The configuration file's `client_encryption_options` turns TLS on, as on the ref
 Mount the file and the key material:
 
 ```sh
-docker run -v $PWD/cassandra.yaml:/etc/cassandra/cassandra.yaml:ro -v $PWD/certs:/certs:ro roll/nosql
+docker run -v $PWD/cassandra.yaml:/etc/cassandra/cassandra.yaml:ro -v $PWD/certs:/certs:ro ghcr.io/roll-sh/roll-nosql
 ```
 
 roll reads PEM only. Cassandra 5 reads PEM too, through
@@ -234,8 +248,8 @@ and have `LOGIN`. With `PasswordAuthenticator`, a client certificate is only che
 ## Start from a branch
 
 ```sh
-docker run -e ROLL_NOSQL_FROM=https://api.roll.example/pr-482 -e ROLL_NOSQL_FROM_TOKEN=$ROLL_TOKEN roll/nosql
-docker run -e ROLL_NOSQL_FROM='cql://reader:secret@prod-host:9042?tls=1' -e ROLL_NOSQL_FROM_KEYSPACES=app roll/nosql
+docker run -e ROLL_NOSQL_FROM=https://api.roll.example/pr-482 -e ROLL_NOSQL_FROM_TOKEN=$ROLL_TOKEN ghcr.io/roll-sh/roll-nosql
+docker run -e ROLL_NOSQL_FROM='cql://reader:secret@prod-host:9042?tls=1' -e ROLL_NOSQL_FROM_KEYSPACES=app ghcr.io/roll-sh/roll-nosql
 ```
 
 - **Two forms.** `ROLL_NOSQL_FROM` takes `<api url>/<branch>` (a roll API and a database name or
@@ -254,7 +268,7 @@ docker run -e ROLL_NOSQL_FROM='cql://reader:secret@prod-host:9042?tls=1' -e ROLL
 ```yaml
 services:
   nosql:
-    image: roll/nosql
+    image: ghcr.io/roll-sh/roll-nosql
     command: ["--smp", "2", "--authenticator", "PasswordAuthenticator"]   # or: environment: {CASSANDRA_DC: dc1}
     ports: ["9042:9042", "8000:8000"]
     volumes: ["nosql:/var/lib/roll"]
@@ -277,7 +291,7 @@ Tell each module the roll image is compatible with the one it expects.
 **Java** (`org.testcontainers:testcontainers-cassandra` / `testcontainers-scylladb` 2.x):
 
 ```java
-var roll = DockerImageName.parse("roll/nosql");
+var roll = DockerImageName.parse("ghcr.io/roll-sh/roll-nosql");
 try (var cassandra = new CassandraContainer(roll.asCompatibleSubstituteFor("cassandra")).withInitScript("init.cql")) {
     cassandra.start();   // waits on `cqlsh -u cassandra -p cassandra -e "SELECT release_version …"` in the container
     var session = CqlSession.builder().addContactPoint(cassandra.getContactPoint())
@@ -296,9 +310,9 @@ try (var scylla = new ScyllaDBContainer(roll.asCompatibleSubstituteFor("scylladb
 from testcontainers.cassandra import CassandraContainer   # waits for "Startup complete"
 from testcontainers.scylla import ScyllaContainer         # waits for "Starting listening for CQL clients"
 
-with CassandraContainer("roll/nosql") as c:
+with CassandraContainer("ghcr.io/roll-sh/roll-nosql") as c:
     cluster = Cluster(c.get_contact_points(), load_balancing_policy=DCAwareRoundRobinPolicy(c.get_local_datacenter()))
-with ScyllaContainer("roll/nosql") as s:
+with ScyllaContainer("ghcr.io/roll-sh/roll-nosql") as s:
     session = s.get_cluster().connect()
 ```
 
@@ -306,18 +320,18 @@ with ScyllaContainer("roll/nosql") as s:
 `cqlsh -e "SELECT bootstrapped FROM system.local"` in the container):
 
 ```go
-ctr, err := cassandra.Run(ctx, "roll/nosql", cassandra.WithInitScripts("init.cql"))
+ctr, err := cassandra.Run(ctx, "ghcr.io/roll-sh/roll-nosql", cassandra.WithInitScripts("init.cql"))
 host, _ := ctr.ConnectionHost(ctx)
-sc, err := scylladb.Run(ctx, "roll/nosql", scylladb.WithShardAwareness(), scylladb.WithAlternator())
+sc, err := scylladb.Run(ctx, "ghcr.io/roll-sh/roll-nosql", scylladb.WithShardAwareness(), scylladb.WithAlternator())
 ```
 
 **Node** (`@testcontainers/cassandra`, `@testcontainers/scylladb`):
 
 ```js
-const c = await new CassandraContainer('roll/nosql').withDatacenter('dc1').start();   // Docker health check with cqlsh
+const c = await new CassandraContainer('ghcr.io/roll-sh/roll-nosql').withDatacenter('dc1').start();   // Docker health check with cqlsh
 const client = new cassandra.Client({ contactPoints: [c.getContactPoint()], localDataCenter: c.getDatacenter(),
   authProvider: new cassandra.auth.PlainTextAuthProvider(c.getUsername(), c.getPassword()) });
-const s = await new ScyllaContainer('roll/nosql').start();
+const s = await new ScyllaContainer('ghcr.io/roll-sh/roll-nosql').start();
 ```
 
 ## CI recipes
@@ -330,7 +344,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       nosql:
-        image: roll/nosql
+        image: ghcr.io/roll-sh/roll-nosql         # yours, once pushed: see "Run it"
         env: {CASSANDRA_CLUSTER_NAME: ci}         # Cassandra dialect; drop it for ScyllaDB
         ports: ["9042:9042"]
         options: --health-cmd healthcheck --health-interval 1s --health-retries 30
@@ -353,7 +367,7 @@ The image's Dockerfile is in `deploy/nosql/`. There are two ways to build it:
 - **CI** builds `deploy/nosql/Dockerfile`, a multi-stage release build with cargo cache mounts:
 
   ```sh
-  docker build -f deploy/nosql/Dockerfile -t roll/nosql .
+  docker build -f deploy/nosql/Dockerfile -t ghcr.io/roll-sh/roll-nosql .
   ```
 
 - **A development machine** uses `deploy/nosql/build-local.sh`. It compiles `rolld` and `roll`

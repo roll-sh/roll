@@ -160,20 +160,28 @@ impl Access {
     }
 
     /// The gates an elevation's approval must pass, in order: the project's policy, then each of
-    /// roll's approval rules covering anything the elevation would give.
-    pub(crate) fn elevation_gates(&self, a: &Approval) -> Vec<ElevationGate> {
+    /// roll's approval rules covering anything the elevation would give. `Err`: one of the two
+    /// policies couldn't be read, so nobody knows them all.
+    pub(crate) fn elevation_gates(&self, a: &Approval) -> Result<Vec<ElevationGate>> {
         let project = a.resource.clone().unwrap_or_default();
-        let policy = self.workspace.get().and_then(|ws| ws.elevation_policy(roll_workspace::Scope::All, &project).ok()).unwrap_or_default();
+        let policy = match self.workspace.get().map(|ws| ws.elevation_policy(roll_workspace::Scope::All, &project)) {
+            Some(Ok(p)) => p,
+            None | Some(Err(roll_workspace::Error::NotFound(_))) => Default::default(),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, project, "reading a project's elevation policy");
+                return Err(crate::guardrails::unsure());
+            }
+        };
         // Protected, or naming none (every environment, production too), or not known: the
         // stricter count.
         let protected = a.environment.as_deref().is_none_or(|env| self.resolvers.protected.get("secrets").is_none_or(|f| f(&project, env) != Ok(Some(false))));
         let mut gates = vec![ElevationGate { approvals: if protected { policy.protected_approvals } else { policy.approvals }, approvers: policy.approvers.clone(), roll: None }];
         let role = Role::parse(&a.action).unwrap_or(Role::Admin);
         let rules = roles::elevation_rules(&project, role, a.environment.as_deref());
-        for r in self.policy_now().approval_rules.into_iter().filter(|g| rules.iter().any(|rule| g.covers_rule(rule))) {
+        for r in self.policy_now()?.approval_rules.into_iter().filter(|g| rules.iter().any(|rule| g.covers_rule(rule))) {
             gates.push(ElevationGate { approvals: r.approvals, approvers: r.approvers.clone().unwrap_or_default(), roll: Some(r) });
         }
-        gates
+        Ok(gates)
     }
 
     /// Whether `by` counts toward `gate` of the elevation `a`, as they are now. Never its
@@ -205,17 +213,19 @@ impl Access {
         })
     }
 
-    /// The gates with how many approvals each has now (for whoever reads the approval).
+    /// The gates with how many approvals each has now (for whoever reads the approval: none are
+    /// shown while they can't be read; deciding reads them again).
     pub(crate) fn elevation_gated(&self, a: &Approval) -> Vec<crate::store::Gate> {
         self.elevation_gates(a)
+            .unwrap_or_default()
             .into_iter()
             .map(|g| crate::store::Gate { approved: a.approved_by.iter().filter(|b| self.elevation_counts(a, &g, b)).count(), approvals: g.approvals, approvers: Some(g.approvers) })
             .collect()
     }
 
     /// Whether `user` may approve this elevation now: it's waiting, and they count for a gate.
-    pub(crate) fn may_approve_elevation(&self, a: &Approval, user: &str) -> bool {
-        a.state == "pending" && self.elevation_gates(a).iter().any(|g| self.elevation_counts(a, g, user))
+    pub(crate) fn may_approve_elevation(&self, a: &Approval, user: &str) -> Result<bool> {
+        Ok(a.state == "pending" && self.elevation_gates(a)?.iter().any(|g| self.elevation_counts(a, g, user)))
     }
 
     /// Decide an elevation's approval as `by`. Approving: `by` counts for one of its gates (never
@@ -230,7 +240,13 @@ impl Access {
     fn decide_elevation_once(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<Approval> {
         let found = self.store.approval(id)?;
         let requester = found.grant_id.strip_prefix("session:").unwrap_or(&found.grant_id).to_string();
-        let gates = self.elevation_gates(&found);
+        // Approving takes roll's policy as it's stored now; denying asks nothing of it.
+        let gates = if approve {
+            self.policy_stored()?;
+            self.elevation_gates(&found)?
+        } else {
+            Vec::new()
+        };
         if approve {
             if by == requester {
                 return Err(Error::Code(403, "own_request", "this is your own elevation: someone else approves it".into()));
@@ -334,7 +350,7 @@ impl Access {
     /// never its requester): a link to the approvals page, never a button that decides from the
     /// mail. Roll's admin accounts decide it too (D15), and see it on the page.
     fn mail_approvers(&self, a: &Approval) {
-        let (Some(ws), Some(gate)) = (self.workspace.get(), self.elevation_gates(a).into_iter().next()) else { return };
+        let (Some(ws), Some(gate)) = (self.workspace.get(), self.elevation_gates(a).unwrap_or_default().into_iter().next()) else { return };
         let project = a.resource.as_deref().unwrap_or_default();
         let requester = a.grant_id.strip_prefix("session:").unwrap_or(&a.grant_id);
         let mut who: Vec<String> = Vec::new();
@@ -450,13 +466,13 @@ impl Access {
 
     /// Whether `user` may see elevation `a`: its requester, someone who may decide it, a standing
     /// admin of its project.
-    fn sees_elevation(&self, a: &Approval, user: &str) -> bool {
+    fn sees_elevation(&self, a: &Approval, user: &str) -> Result<bool> {
         let requester = a.grant_id.strip_prefix("session:").unwrap_or(&a.grant_id);
         // Unconfirmed, it's its person's alone until they confirm it (`TOKEN_ELEVATION_ASKS_NEED_THE_PERSON`).
         if a.state == "unconfirmed" {
-            return user == requester;
+            return Ok(user == requester);
         }
-        user == requester || a.approved_by.iter().any(|b| b == user) || self.may_approve_elevation(a, user) || self.standing_admin_of(a, user)
+        Ok(user == requester || a.approved_by.iter().any(|b| b == user) || self.standing_admin_of(a, user) || self.may_approve_elevation(a, user)?)
     }
 
     /// Whether `user` is a standing admin (or owner) of elevation `a`'s project.
@@ -549,6 +565,9 @@ pub(crate) async fn ask(State(a): S, ext: Extensions, body: axum::body::Bytes) -
         {
             return Err(Error::BadRequest("environment is one environment's name".into()));
         }
+        if b.environment.as_deref().is_some_and(roll_auth::scope::names_one_preview) {
+            return Err(Error::BadRequest("a preview's own environment (pv-…) is never matched: ask for \"preview\", which stands for all of them".into()));
+        }
         let name = ws.get(roll_workspace::Scope::All, &b.project).map(|p| p.name).unwrap_or_else(|_| b.project.clone());
         let at = b.environment.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
         let through = via.as_deref().map(|v| format!(" (asked through their token {v})")).unwrap_or_default();
@@ -596,8 +615,11 @@ pub(crate) async fn list(State(a): S, ext: Extensions, Query(q): Query<ListQuery
         if let Asker::Session(u, _) = &asker
             && !mine
         {
-            let theirs: Vec<Approval> = a.store.pending_elevations(500)?.into_iter().filter(|x| !found.iter().any(|f| f.id == x.id) && a.may_approve_elevation(x, u)).collect();
-            found.extend(theirs);
+            for x in a.store.pending_elevations(500)? {
+                if !found.iter().any(|f| f.id == x.id) && a.may_approve_elevation(&x, u)? {
+                    found.push(x);
+                }
+            }
             found.sort_by_key(|x| std::cmp::Reverse(x.created_at));
             found.truncate(limit);
         }
@@ -623,7 +645,7 @@ fn visible(a: &Access, asker: &Asker, id: &str) -> Result<Approval> {
     }
     let ok = match asker {
         Asker::Operator(_) => true,
-        Asker::Session(u, _) => a.sees_elevation(&found, u),
+        Asker::Session(u, _) => a.sees_elevation(&found, u)?,
         Asker::Token(u, _) => found.grant_id == session_of(u),
     };
     if ok { Ok(found) } else { Err(gone()) }
@@ -663,7 +685,7 @@ pub(crate) async fn end(State(a): S, ext: Extensions, Path(id): Path<String>, bo
         let mine = found.grant_id == session_of(&by) || matches!(asker, Asker::Operator(_));
         if matches!(found.state.as_str(), "pending" | "unconfirmed") {
             // Withdrawn by its requester, the operator, or someone who may decide it.
-            if !mine && !a.may_approve_elevation(&found, &by) {
+            if !mine && !a.may_approve_elevation(&found, &by)? {
                 return Err(Error::NotFound(format!("no elevation {id}")));
             }
             if a.store.withdraw_elevation(&id, &by, why.as_deref())? {

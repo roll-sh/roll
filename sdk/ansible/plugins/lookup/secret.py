@@ -12,8 +12,8 @@ description:
   - Returns the values of keys in one folder of a roll secrets environment, references resolved,
     as C(roll run) gives them to a process.
   - With O(as_dict=true) and no key, returns the whole folder as a dictionary.
-  - Built on the Python client C(roll_secrets) (C(pip install roll-secrets)), which must be
-    installed where Ansible runs.
+  - Built on the Python client C(roll_secrets), which must be installed where Ansible runs, from a
+    clone of roll's repository (C(pip install ./sdk/python/roll_secrets)).
   - Values are marked unsafe, so Ansible never templates them. A lookup's result can't be marked
     C(no_log), so set C(no_log=true) on any task whose arguments or result print a value.
   - Keys holding a dynamic credential (a lease) are left out by default and no credential is issued
@@ -166,7 +166,7 @@ def _client(o):
 class LookupModule(LookupBase):
     def run(self, terms, variables=None, **kwargs):
         if not HAS_ROLL_SECRETS:
-            raise AnsibleLookupError("roll.secrets.secret needs the roll_secrets Python client (pip install roll-secrets): %s" % ROLL_SECRETS_IMPORT_ERROR)
+            raise AnsibleLookupError("roll.secrets.secret needs the roll_secrets Python client, installed from https://github.com/roll-sh/roll/tree/main/sdk/python/roll_secrets: %s" % ROLL_SECRETS_IMPORT_ERROR)
         self.set_options(var_options=variables, direct=kwargs)
         names = ("environment", "path", "project", "api_url", "insecure_http", "token", "identity", "oidc_token", "oidc_token_file")
         names += ("as_dict", "dynamic", "cache_ttl", "timeout")

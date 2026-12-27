@@ -2,7 +2,7 @@
 
 use crate::ctx::Ctx;
 use p256::ecdsa::VerifyingKey;
-use s3_proto::auth::Context;
+use s3_proto::auth::{Context, Scheme};
 use s3_proto::sigv4::{self, Verified};
 use s3_proto::{Code, S3Error, sigv4a};
 use s3_store::{AccessKey, Bucket};
@@ -35,9 +35,43 @@ fn ecdsa_key(access_key: &str, secret: &str) -> VerifyingKey {
     k
 }
 
+/// How a request is signed, as a policy's `s3:authType`, `s3:signatureversion` and
+/// `s3:signatureAge` read it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Signature {
+    pub by: &'static str,
+    pub version: &'static str,
+    /// Milliseconds since a presigned URL or a form was signed (always 0 for SigV2, as on AWS).
+    /// Signed headers have none.
+    pub age_ms: Option<i64>,
+}
+
+impl Signature {
+    /// A request signed in its headers with SigV4. The dashboard's and the developer API's
+    /// requests count as one.
+    pub const HEADER: Self = Self { by: "REST-HEADER", version: "AWS4-HMAC-SHA256", age_ms: None };
+
+    /// `signed_at`: Unix seconds, of a presigned URL or a form.
+    pub fn new(by: &'static str, scheme: Scheme, signed_at: Option<i64>, now_s: i64) -> Self {
+        let v2 = scheme == Scheme::V2;
+        let age_ms = signed_at.map(|at| if v2 { 0 } else { now_s.saturating_sub(at).max(0).saturating_mul(1000) });
+        Self { by, version: if v2 { "AWS" } else { Self::HEADER.version }, age_ms }
+    }
+
+    /// The values the condition key `key` (lowercase) can have, if they're only these.
+    pub fn values_of(key: &str) -> Option<&'static [&'static str]> {
+        match key {
+            "s3:authtype" => Some(&["REST-HEADER", "REST-QUERY-STRING", "POST"]),
+            "s3:signatureversion" => Some(&["AWS", "AWS4-HMAC-SHA256"]),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct Auth {
     pub key: AccessKey,
     pub verified: Verified,
+    pub signature: Signature,
     /// Who the key stands for (see `identity.rs`).
     pub identity: std::sync::Arc<crate::identity::Identity>,
 }
@@ -79,7 +113,20 @@ pub(crate) fn authenticate(ctx: &Ctx) -> Result<Option<Auth>, S3Error> {
         _ => e,
     })?;
     Ok(match (verified, found) {
-        (Some((_, verified)), Some(key)) => Some(Auth { identity: identity_of(ctx, &key)?, key, verified }),
+        (Some((scheme, verified)), Some(key)) => {
+            if key.id == crate::cdn::CDN_KEY_ID {
+                crate::cdn::check_key(ctx, scheme)?;
+            }
+            // `Authorization` goes first (`s3_proto::auth::scheme`): with one, the query signs nothing.
+            let signature = if ctx.headers.contains_key("authorization") {
+                Signature::new("REST-HEADER", scheme, None, ctx.now_s())
+            } else {
+                // Checked with the signature; a SigV2 URL has none.
+                let at = ctx.q("X-Amz-Date").and_then(s3_proto::time::parse_amz_date).unwrap_or_default();
+                Signature::new("REST-QUERY-STRING", scheme, Some(at), ctx.now_s())
+            };
+            Some(Auth { identity: identity_of(ctx, &key)?, key, verified, signature })
+        }
         _ => None,
     })
 }

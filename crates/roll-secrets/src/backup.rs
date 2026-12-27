@@ -8,7 +8,7 @@
 //! restored registrations. Personal values, history, leases and tokens aren't in it. `verify`
 //! compares an opened archive with the live project and writes nothing: the restore drill.
 
-use crate::access::{Action, Caller, Scope};
+use crate::access::{Action, Caller, Scope, Takes};
 use crate::backup_rows::{self, IDENTITIES, REGISTRATIONS, Row, SYNCS, Table};
 use crate::envs::{self, Kind};
 use crate::{Error, Import, Link, Op, Required, Result, Secrets, Value, audit, from_json, names};
@@ -237,7 +237,7 @@ pub struct Verified {
 /// registrations' keys included: only a caller who may manage and reveal all of it, as a schedule's
 /// maker must (`backup_schedule.rs`). `admin` alone never includes `reveal`.
 pub(crate) fn need_whole(caller: &Caller, project: &str) -> Result<()> {
-    caller.need(Action::Admin, &Scope::whole(project))?;
+    caller.need(Action::Admin, &Scope::whole(project).takes(Takes::All))?;
     caller.need(Action::Reveal, &Scope::whole(project))
 }
 
@@ -443,7 +443,8 @@ impl Secrets {
     /// restored again: every step in between is one a second run repeats safely (registrations by
     /// name, keys an earlier run wrote kept as they are, settings and policies set again).
     pub fn restore(&self, project: &str, archive: Archive, caller: &Caller) -> Result<Restored> {
-        caller.need(Action::Admin, &Scope::project(project))?;
+        caller.need(Action::Admin, &Scope::project(project).takes(Takes::All))?;
+        caller.kept(Action::Write, &Scope::project(project).takes(Takes::All))?;
         if !(1..=V).contains(&archive.v) {
             return Err(Error::BadRequest(format!("an archive of version {} (this server reads 1 to {V})", archive.v)));
         }

@@ -7,7 +7,7 @@ import { useKnown } from "@/lib/known";
 import { noticeFailed, showNotice } from "@/lib/notice";
 import { notOpen } from "@/lib/not-open";
 import { api, call, formatBytes } from "@/lib/roll-api";
-import type { ServerlessDb } from "@/lib/serverless-api";
+import { makeDatabase, type ServerlessDb } from "@/lib/serverless-api";
 import { serverlessApi, serverlessPath, type ServerlessKind } from "@/lib/serverless-databases";
 import { agoMs, momentMs } from "@/lib/time";
 import { keepUp, useWorkspace } from "@/lib/workspace-store";
@@ -178,7 +178,7 @@ function New({ kind }: { kind: ServerlessKind }) {
     work(true);
     say("");
     try {
-      const made = await serverlessApi.create(kind, name);
+      const made = await makeDatabase(kind, name);
       await navigate({ href: openHref(`${kind}:${made.id}`) });
     } catch (e) {
       say(inWords(errorText(e)));

@@ -298,6 +298,23 @@ impl Literal {
     }
 }
 
+/// Whether two ids name one resource of `product`. A roll code repo (`owner/name`), an owner of
+/// roll code agents and a package go by their name, which is one whatever its case (ASCII), and
+/// roll code takes a repo's with `.git` too: a rule and a request that spell one differently are
+/// about the same one. Any other product's ids are compared as they are.
+fn same_id(product: &str, a: &str, b: &str) -> bool {
+    match product {
+        "code" => bare_repo(a).eq_ignore_ascii_case(bare_repo(b)),
+        "agents" | "packages" => a.eq_ignore_ascii_case(b),
+        _ => a == b,
+    }
+}
+
+/// A repo's name without the `.git` a clone URL ends in (no repo's own name ends so).
+pub fn bare_repo(name: &str) -> &str {
+    name.trim_end_matches(".git")
+}
+
 impl Selector {
     pub fn id(id: impl Into<String>) -> Selector {
         Selector::Id { id: id.into(), index: None }
@@ -306,7 +323,7 @@ impl Selector {
     fn matches(&self, r: &Resource) -> bool {
         match self {
             Selector::Id { id, index } => {
-                r.id.as_deref() == Some(id.as_str())
+                [&r.id, &r.also_id].into_iter().flatten().any(|asked| same_id(&r.product, id, asked))
                     && match (index, r.index.as_deref()) {
                         (None, _) => true,
                         (Some(mine), Some(asked)) => match literal_part(&r.product) {
@@ -330,9 +347,9 @@ impl Selector {
             (Selector::Project { project: a }, Selector::Project { project: b }) => a == b,
             // Whoever holds a workspace project holds its canvas.
             (Selector::Project { project: a }, Selector::Id { id: b, index: Some(_) }) => product == "workspace" && a == b,
-            (Selector::Id { id: a, index: None }, Selector::Id { id: b, .. }) => a == b,
+            (Selector::Id { id: a, index: None }, Selector::Id { id: b, .. }) => same_id(product, a, b),
             (Selector::Id { id: a, index: Some(mine) }, Selector::Id { id: b, index: Some(theirs) }) => {
-                a == b
+                same_id(product, a, b)
                     && match literal_part(product) {
                         Some(literal) => literal.covers(mine, theirs),
                         None => index_covers(mine, theirs),
@@ -704,14 +721,23 @@ impl Hours {
 /// protected.
 pub const PRODUCTION: &str = "production";
 
+/// What rules call every preview's environment, whatever its own name (`pv-12`).
+pub const PREVIEW: &str = "preview";
+
+/// Whether an environment entry names previews by their own names (`pv-12`, `pv-*`), which no request
+/// is ever about: its environment is [`PREVIEW`].
+pub fn names_one_preview(entry: &str) -> bool {
+    entry.starts_with("pv-") || entry == "pv*"
+}
+
 /// One line of text with no backticks: what a rule names is shown to agents and people as text.
 fn plain(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || c == '`')
 }
 
 /// Whether environment entry `pattern` covers `env` (a name, or another entry): the same name, or,
-/// for a pattern ending in `*`, any name starting with what's before it (`pv-*` covers `pv-42`, a
-/// preview's own environment).
+/// for a pattern ending in `*`, any name starting with what's before it (`staging-*` covers
+/// `staging-eu`).
 pub fn env_covers(pattern: &str, env: &str) -> bool {
     pattern == env || pattern.strip_suffix('*').is_some_and(|prefix| !prefix.is_empty() && env.starts_with(prefix))
 }
@@ -722,6 +748,12 @@ pub struct Resource {
     pub product: String,
     /// The product's own id (`None`: the product as a whole).
     pub id: Option<String>,
+    /// Another id a rule may name it by: a bucket of storage's default account, whose rules say
+    /// `logs`, is `<that account>/logs` too.
+    pub also_id: Option<String>,
+    /// A repo's own id, which it keeps when it's renamed. Only roll-access's guardrails read it, and
+    /// it's there only while one names a repo: no rule matches it.
+    pub own: Option<String>,
     /// The workspace project it's in, at the time of the request.
     pub project: Option<String>,
     /// Other workspace projects it's in too (each user places resources in their own projects).
@@ -751,6 +783,9 @@ pub struct Resource {
     /// with each one's key): a rule limited to some keys matches it though the request names none.
     /// Environments and folders still match as they do. A folder's list and values.
     pub filters_keys: bool,
+    /// What the request takes in besides what it names. Only what forbids reads it (roll-access's
+    /// guardrails): it never makes a rule match, so it never allows anything.
+    pub spans: Spans,
     /// A call of an upstream's tool: which of the tool's constraint sets its arguments meet
     /// ([`Rule::within`]).
     pub args: Args,
@@ -759,6 +794,16 @@ pub struct Resource {
     /// missing is unknown, never "in no project" or "protected", so nothing is refused for it:
     /// the gate answers 503. A bot's turn's crossing holds on it.
     pub unread: bool,
+}
+
+/// What a request takes in of a resource without naming it ([`Resource::spans`]): every environment
+/// (a project's backup), every folder there or under the one it names (an environment's delete),
+/// every key. Each counts only where the request leaves that part out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spans {
+    pub environments: bool,
+    pub folders: bool,
+    pub keys: bool,
 }
 
 impl Resource {
@@ -878,6 +923,17 @@ impl Rule {
     /// Whether this rule is about `target` at all (whatever its actions). A rule with hours is
     /// only when [`Scope::at`] found its window open.
     pub fn matches(&self, target: &Target) -> bool {
+        self.about(target, Spans::default())
+    }
+
+    /// [`Rule::matches`] for what forbids (a guardrail): a rule limited to some environments,
+    /// folders or keys is about a request that takes them in without naming them too
+    /// ([`Resource::spans`]). Never use it to allow anything.
+    pub fn meets(&self, target: &Target) -> bool {
+        self.about(target, if let Target::One(r) = target { r.spans } else { Spans::default() })
+    }
+
+    fn about(&self, target: &Target, spans: Spans) -> bool {
         if !self.product_matches(target.product()) || self.hours.as_ref().is_some_and(|h| h.open != Some(true)) {
             return false;
         }
@@ -888,10 +944,12 @@ impl Rule {
                     Resources::Some(sel) => sel.iter().any(|s| s.matches(r)),
                 };
                 let unprotected = !self.unprotected || (r.protected == Some(false) && r.environment.as_deref() != Some(PRODUCTION));
+                let environment = self.environment_matches(r.environment.as_deref()) || (spans.environments && r.environment.is_none());
+                let path = self.path_matches(r.path.as_deref()) || (spans.folders && r.path.as_deref().is_none_or(|p| self.paths.iter().flatten().any(|l| under(l, p))));
                 resource
-                    && self.key_matches(r)
+                    && (self.key_matches(r) || (spans.keys && r.key.is_none()))
                     && self.args_match(r)
-                    && (r.filters_itself || (self.environment_matches(r.environment.as_deref()) && unprotected && self.path_matches(r.path.as_deref())))
+                    && (r.filters_itself || (environment && unprotected && path))
             }
             // A list's items are each checked as one resource, but a rule with keys names no
             // resource of a list (none is a key): it never takes part.
@@ -1068,25 +1126,23 @@ impl Scope {
         Some(out)
     }
 
-    /// [`Scope::indices_reaching`] for a token held `within` a person's session (their own token):
-    /// the patterns of each that the other reaches too, so a narrower session pattern
-    /// (`tenant-a-*` within the token's `tenant-*`) is kept, never dropped.
-    pub fn indices_reaching_within(&self, within: Option<&Scope>, r: &Resource, action: Action, approved: bool) -> Option<Vec<String>> {
-        let Some(w) = within else { return self.indices_reaching(r, action, approved) };
-        match (self.indices_reaching(r, action, approved), w.indices_reaching(r, action, approved)) {
-            (mine, None) => mine,
-            (None, theirs) => theirs,
-            (Some(mine), Some(theirs)) => {
-                let reaches = |s: &Scope, p: &String| {
-                    let o = s.outcome(&Target::One(Resource { index: Some(p.clone()), filters_index: false, ..r.clone() }), action);
-                    o == Outcome::Allow || (approved && o == Outcome::Ask)
-                };
-                let mut both: Vec<String> = mine.iter().filter(|p| reaches(w, p)).chain(theirs.iter().filter(|p| reaches(self, p))).cloned().collect();
-                both.sort();
-                both.dedup();
-                Some(both)
-            }
+    /// [`Scope::indices_reaching`] for a token held `within` others (its person's session, the
+    /// token that asked a bot's turn): the patterns of each that all of them reach, so a narrower
+    /// session pattern (`tenant-a-*` within the token's `tenant-*`) is kept, never dropped.
+    pub fn indices_reaching_within<'a>(&'a self, within: impl Iterator<Item = &'a Scope>, r: &Resource, action: Action, approved: bool) -> Option<Vec<String>> {
+        let all: Vec<&Scope> = std::iter::once(self).chain(within).collect();
+        let limits: Vec<Vec<String>> = all.iter().filter_map(|s| s.indices_reaching(r, action, approved)).collect();
+        if limits.is_empty() {
+            return None;
         }
+        let reaches = |s: &Scope, p: &String| {
+            let o = s.outcome(&Target::One(Resource { index: Some(p.clone()), filters_index: false, ..r.clone() }), action);
+            o == Outcome::Allow || (approved && o == Outcome::Ask)
+        };
+        let mut out: Vec<String> = limits.into_iter().flatten().filter(|p| all.iter().all(|s| reaches(s, p))).collect();
+        out.sort();
+        out.dedup();
+        Some(out)
     }
 
     /// Whether any rule names this product with this action (what `tools/list` shows). A rule about
@@ -1275,6 +1331,21 @@ mod tests {
         }
         assert!(serde_json::from_value::<Rule>(serde_json::json!({ "product": "code", "resources": "*", "quota": { "push": 5 }, "actions": { "write": "allow" } })).is_err());
         assert!(Scope(vec![fifty]).problems().is_empty());
+    }
+
+    /// A repo, an owner and a package are one whatever the case they're spelled in, in the rule or
+    /// in the request, and a repo with `.git` too; another product's ids are compared as they are.
+    #[test]
+    fn a_repo_is_one_in_any_spelling() {
+        let on = |product: &str, id: &str| rule(serde_json::json!({ "product": product, "resources": [{ "id": id }], "actions": { "write": "allow" } }));
+        let asked = |product: &str, id: &str| Target::One(Resource::new(product, id));
+        for id in ["acme/site", "ACME/Site", "acme/site.git"] {
+            assert!(on("code", "acme/site").matches(&asked("code", id)) && on("*", id).matches(&asked("code", "acme/Site")), "{id}");
+            assert!(on("code", "Acme/Site").covers(&on("code", id)), "{id}");
+        }
+        assert!(!on("code", "acme/site").matches(&asked("code", "acme/site2")));
+        assert!(on("agents", "Acme").matches(&asked("agents", "acme")) && on("packages", "Acme/web").matches(&asked("packages", "acme/web")));
+        assert!(!on("storage", "default/Logs").matches(&asked("storage", "default/logs")), "a bucket's name has a case");
     }
 
     /// A rule can name part of a resource: one encryption key of a secrets project, some of its
@@ -1546,8 +1617,9 @@ mod tests {
         // A token held within a session: what both reach, a narrower pattern of either kept.
         let token = scope(serde_json::json!([{ "product": "search", "resources": [{ "id": "srch_1", "index": "tenant-*" }, { "id": "srch_1", "index": "other" }], "actions": { "read": "allow" } }]));
         let session = scope(serde_json::json!([{ "product": "search", "resources": [{ "id": "srch_1", "index": "tenant-a-*" }], "actions": { "read": "allow" } }]));
-        assert_eq!(token.indices_reaching_within(Some(&session), &r, Action::Read, false), Some(vec!["tenant-a-*".to_string()]));
-        assert_eq!(token.indices_reaching_within(Some(&whole), &r, Action::Read, false), Some(vec!["other".to_string(), "tenant-*".to_string()]));
+        assert_eq!(token.indices_reaching_within([&session].into_iter(), &r, Action::Read, false), Some(vec!["tenant-a-*".to_string()]));
+        assert_eq!(whole.indices_reaching_within([&token, &session].into_iter(), &r, Action::Read, false), Some(vec!["tenant-a-*".to_string()]), "what every one of them reaches");
+        assert_eq!(token.indices_reaching_within([&whole].into_iter(), &r, Action::Read, false), Some(vec!["other".to_string(), "tenant-*".to_string()]));
     }
 
     /// Resources, environments and paths narrow a rule; the most permissive matching rule wins; a
@@ -1599,10 +1671,10 @@ mod tests {
             assert!(Scope(vec![]).problems().len() == 1 && serde_json::from_value::<Rule>(serde_json::json!({ "product": "x", "resources": "all", "actions": {} })).is_err());
         }
         {
-            let r: Rule = serde_json::from_value(serde_json::json!({ "product": "apps", "resources": "*", "environments": ["preview", "pv-*"], "actions": { "write": "allow" } })).unwrap();
-            assert!(r.environment_matches(Some("pv-42")) && r.environment_matches(Some("preview")));
+            let r: Rule = serde_json::from_value(serde_json::json!({ "product": "apps", "resources": "*", "environments": ["preview", "eu-*"], "actions": { "write": "allow" } })).unwrap();
+            assert!(r.environment_matches(Some("eu-42")) && r.environment_matches(Some("preview")));
             assert!(!r.environment_matches(Some("production")) && !r.environment_matches(None));
-            let narrower: Rule = serde_json::from_value(serde_json::json!({ "product": "apps", "resources": "*", "environments": ["pv-42"], "actions": { "write": "allow" } })).unwrap();
+            let narrower: Rule = serde_json::from_value(serde_json::json!({ "product": "apps", "resources": "*", "environments": ["eu-42"], "actions": { "write": "allow" } })).unwrap();
             assert!(r.covers(&narrower) && !narrower.covers(&r));
         }
         {

@@ -32,6 +32,8 @@ struct Mock {
     pulls: Mutex<HashMap<u64, Value>>,
     receive_packs: AtomicUsize,
     check_runs: AtomicU64,
+    /// Requests that made or changed check runs through GraphQL, whatever each carried.
+    check_requests: AtomicUsize,
     /// GitHub's git endpoint fails pushes while set.
     fail_pushes: std::sync::atomic::AtomicBool,
     /// Review ids handed out, and each review's inline comments (as GitHub made them).
@@ -107,6 +109,11 @@ async fn me_membership(State(m): S, Path(org): Path<String>, headers: axum::http
     }
     let role = if m.not_org_admin.load(Ordering::SeqCst) { "member" } else { "admin" };
     Json(json!({ "role": role, "state": "active", "organization": { "login": "acme" } })).into_response()
+}
+
+/// How many check runs named `name` were made.
+fn runs_named(m: &Mock, name: &str) -> usize {
+    m.calls.lock().iter().filter(|(method, p, b)| method == "POST" && p.ends_with("/check-runs") && b["name"] == name).count()
 }
 
 type S = State<Arc<Mock>>;
@@ -380,9 +387,53 @@ async fn create_pr_comment(State(m): S, Path((o, r, n)): Path<(String, String, u
     Json(json!({ "id": id, "path": b["path"], "line": b["line"], "body": b["body"], "user": { "login": "roll-test[bot]", "type": "Bot" } }))
 }
 
-/// GitHub's GraphQL API: review threads (node `PRRT_<root comment id>`) and resolving them.
+/// GitHub's GraphQL API: review threads (node `PRRT_<root comment id>`) and resolving them, and
+/// check runs, recorded as the REST calls they stand for (repository `R_<owner>/<repo>`, run
+/// `CR_<owner>/<repo>/<id>`).
 async fn graphql(State(m): S, Json(b): Json<Value>) -> Json<Value> {
     let q = b["query"].as_str().unwrap_or("").to_string();
+    if q.contains("{ repository(owner: $owner, name: $repo) { id } }") {
+        let (o, r) = (b["variables"]["owner"].as_str().unwrap(), b["variables"]["repo"].as_str().unwrap());
+        return Json(json!({ "data": { "repository": { "id": format!("R_{o}/{r}") } } }));
+    }
+    if q.contains("CheckRun(") {
+        m.check_requests.fetch_add(1, Ordering::SeqCst);
+        let rest = |v: &Value| {
+            let mut out = serde_json::Map::new();
+            for (theirs, ours) in [("name", "name"), ("headSha", "head_sha"), ("detailsUrl", "details_url"), ("externalId", "external_id"), ("startedAt", "started_at"), ("completedAt", "completed_at"), ("output", "output")] {
+                if let Some(x) = v.get(theirs) {
+                    out.insert(ours.into(), x.clone());
+                }
+            }
+            for k in ["status", "conclusion"] {
+                if let Some(x) = v[k].as_str() {
+                    assert_eq!(x, x.to_uppercase(), "GraphQL's enums are in capitals");
+                    out.insert(k.into(), x.to_lowercase().into());
+                }
+            }
+            Value::Object(out)
+        };
+        let mut data = serde_json::Map::new();
+        for i in 0..b["variables"].as_object().unwrap().len() {
+            let (at, v) = (format!("r{i}"), &b["variables"][format!("r{i}")]);
+            let repo = v["repositoryId"].as_str().unwrap().strip_prefix("R_").unwrap();
+            let id = match v["checkRunId"].as_str() {
+                Some(node) => {
+                    assert!(q.contains(&format!("{at}: updateCheckRun(input: ${at})")), "{q}");
+                    let id: u64 = node.rsplit('/').next().unwrap().parse().unwrap();
+                    record(&m, "PATCH", format!("/repos/{repo}/check-runs/{id}"), rest(v));
+                    id
+                }
+                None => {
+                    assert!(q.contains(&format!("{at}: createCheckRun(input: ${at})")), "{q}");
+                    record(&m, "POST", format!("/repos/{repo}/check-runs"), rest(v));
+                    m.check_runs.fetch_add(1, Ordering::SeqCst) + 1
+                }
+            };
+            data.insert(at, json!({ "checkRun": { "id": format!("CR_{repo}/{id}") } }));
+        }
+        return Json(json!({ "data": data }));
+    }
     if q.contains("reviewThreads") {
         let mut roots = m.thread_roots.lock().clone();
         roots.extend(m.review_comments.lock().values().flatten().filter_map(|c| c["id"].as_u64()));
@@ -874,6 +925,7 @@ async fn connect_import_webhooks_and_mirror() {
             slug: "pr5-shop".into(),
             state: state.into(),
             services: vec![code_control::model::PreviewServiceLink { name: "web".into(), url: "http://web-pr5-shop.preview.test".into(), state: "sleeping".into() }],
+            open: false,
             page: None,
             resources: Vec::new(),
             sleeping_usd_month: 0.01,
@@ -905,6 +957,7 @@ async fn connect_import_webhooks_and_mirror() {
             page_links: None,
             slower_routes: None,
             new_errors: None,
+            replay: None,
             served_secrets: Vec::new(),
             skipped: None,
             base_change: None,
@@ -936,6 +989,18 @@ async fn connect_import_webhooks_and_mirror() {
     assert_eq!(preview_calls("/issues/5/comments").len(), 1, "one comment, edited in place");
     assert_eq!(preview_calls("/deployments").iter().filter(|(_, p, _)| p.ends_with("/deployments")).count(), 1, "one deployment per head");
 
+    // A failed one says that it failed and where to read why. Neither the reason nor what was printed
+    // leaves roll.
+    let mut failed = env("failed");
+    failed.error = Some("the seed failed with exit code 3\nwhat the seed printed".into());
+    a.code.report_environment(c5_id, Some(&failed)).unwrap();
+    until("the comment and the status say it failed", || async {
+        preview_calls("/issues/comments/").iter().any(|(_, _, b)| b["body"].as_str().is_some_and(|t| t.contains("It couldn't start. [See why in roll](") && t.contains("/acme/app/changes/")))
+            && preview_calls("/statuses/").iter().any(|(_, _, b)| b["context"] == "roll/preview" && b["state"] == "failure")
+    })
+    .await;
+    assert!(!g.mock.calls.lock().iter().any(|(_, _, b)| b.to_string().contains("exit code 3") || b.to_string().contains("what the seed printed")));
+
     // `roll/regressions` follows the comparison with main's preview alone: pending until compared at
     // the head, then failing on a new error, though nothing else about the preview changed.
     let regressions = || preview_calls("/statuses/").iter().filter(|(_, _, b)| b["context"] == "roll/regressions").map(|(_, _, b)| b["state"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
@@ -953,6 +1018,20 @@ async fn connect_import_webhooks_and_mirror() {
     // accepted for a writer who isn't the change's author, through the preview backend.
     let accepted = Arc::new(Accepted::default());
     a.code.set_preview_backend(accepted.clone());
+    // A flow that failed: at which step, never why (nobody says that its repository is private, and
+    // its preview isn't open to everybody).
+    let mut failing = env("ready");
+    let at = code_control::model::PreviewPageReview { path: "flow:pay.1".into(), percent: 0.0, by: None, unstable: false, failed: Some("step 1: text \"the test account\" isn't on the page".into()) };
+    failing.environment.as_mut().unwrap().visual_review =
+        Some(code_control::model::PreviewVisualReview { state: "changed".into(), branch: "main".into(), percent: 0.0, by: None, required: false, head: Some("cs_seen".into()), pages: vec![at], untaken: 0, reason: None, flows: Vec::new(), engines_missed: Vec::new() });
+    a.code.report_environment(c5_id, Some(&failing)).unwrap();
+    until("the comment and roll/visual say where the flow failed", || async {
+        let said = |text: &str| g.mock.calls.lock().iter().any(|(_, _, b)| b.to_string().contains(text));
+        said("its flow `pay` failed at step 1, where") && said("Flow pay failed at step 1: fix it")
+    })
+    .await;
+    assert!(!g.mock.calls.lock().iter().any(|(_, _, b)| b.to_string().contains("the test account")));
+
     let mut waiting = env("ready");
     waiting.environment.as_mut().unwrap().visual_review =
         Some(code_control::model::PreviewVisualReview { state: "changed".into(), branch: "main".into(), percent: 8.0, by: None, required: false, head: Some("cs_seen".into()), pages: Vec::new(), untaken: 0, reason: None, flows: Vec::new(), engines_missed: Vec::new() });
@@ -996,13 +1075,14 @@ async fn connect_import_webhooks_and_mirror() {
         preview_calls("/statuses/").iter().any(|(_, _, b)| b["state"] == "success" && b["description"] == "Preview removed before it was ready")
     })
     .await;
-    // Gone with its teardown failing: the comment says so, in a fence its output can't close.
+    // Gone with its teardown failing: the comment says so and links to the change, which has what
+    // the job printed.
     a.code.report_environment(c5_id, Some(&env("ready"))).unwrap();
     a.code.report_environment_gone(c5_id, Some("the teardown command failed with exit code 3\n\n```\nwebhook still registered")).unwrap();
     until("the comment names the failed teardown", || async {
         preview_calls("/issues/comments/").iter().any(|(_, _, b)| {
             let body = b["body"].as_str().unwrap_or("");
-            body.starts_with("**roll preview**: deleted. Its teardown failed:") && body.contains("exit code 3") && body.matches("```").count() == 2
+            body.starts_with("**roll preview**: deleted. Its teardown failed. [See why in roll](") && !body.contains("exit code 3") && !body.contains("webhook still registered")
         })
     })
     .await;
@@ -1310,7 +1390,16 @@ async fn a_push_heard_but_not_brought_in_is_kept_through_a_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_default_branch_is_mirrored_from_where_github_has_it() {
     let t = Apart::new(fast_mirror()).await;
-    let main = t.github_has("main");
+    // Where GitHub has it is no word about the old one: nothing stops.
+    t.a.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "default_branch": "feature" }))).await;
+    t.a.code.github_reconcile_now(&t.repo_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(mirror_state(&t.a.ok("GET", "/v1/code/repos/acme/app", None).await), "ok");
+    t.a.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "default_branch": "main" }))).await;
+    land_file(&t.a, "back.txt", "back\n").await;
+    let main = t.a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"].as_str().unwrap().to_string();
+    until("main is mirrored again", || async { t.github_has("main") == main }).await;
+
     let (_, theirs) = t.on_github("feature", "docs/theirs.md", "theirs\n");
     let sent = t.pushes();
     t.a.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "default_branch": "feature" }))).await;
@@ -2587,6 +2676,30 @@ async fn outbound_notifications_once_each() {
         assert_eq!(run["external_id"], c3.as_str());
     }
 
+    // roll's own checks: each its check run, and `roll`, the one a branch protection rule requires.
+    let c = a.code.change_or_404(&c3).unwrap();
+    let own = |name: &str, status: &str| serde_json::from_value::<code_control::model::Check>(json!({ "name": name, "status": status, "source": "runner", "url": null, "summary": null, "started_at": null, "finished_at": null })).unwrap();
+    let all = |want: Value| {
+        let calls = g.mock.calls.lock();
+        calls.iter().rev().find(|(_, p, b)| p.contains("/check-runs") && b["details_url"].as_str().is_some_and(|u| u.contains("/changes/")) && ["Checking", "Passed", "Failed", "Not finished"].iter().any(|t| b["output"]["title"] == *t)).is_some_and(|(_, _, b)| b.get("conclusion").unwrap_or(&Value::Null) == &want)
+    };
+    a.code.put_check(&c, Some(&c.head), &own("unit", "running")).unwrap();
+    until("roll's check run", || async { all(Value::Null) && runs_named(&g.mock, "roll") == 1 }).await;
+    a.code.put_check(&c, Some(&c.head), &own("unit", "success")).unwrap();
+    until("roll passed", || async { all(json!("success")) }).await;
+    a.code.put_check(&c, Some(&c.head), &own("lint", "failure")).unwrap();
+    until("roll failed", || async { all(json!("failure")) }).await;
+    assert_eq!(runs_named(&g.mock, "roll"), 1, "one check run, brought up to date");
+
+    // A big change's checks, told together: `roll` and what failed have a line, in a request or two
+    // however many checks there are.
+    let before = g.mock.check_requests.load(Ordering::SeqCst);
+    let many: Vec<_> = (0..200).map(|i| own(&format!("t{i}"), if i == 7 { "failure" } else { "success" })).collect();
+    a.code.put_checks(&c3, Some(&c.head), &many).unwrap();
+    until("the failed one's check run", || async { runs_named(&g.mock, "t7") == 1 }).await;
+    assert_eq!((0..200).map(|i| runs_named(&g.mock, &format!("t{i}"))).sum::<usize>(), 1);
+    assert!(g.mock.check_requests.load(Ordering::SeqCst) - before <= 2);
+
     // GitHub already closed PR 3 (a webhook roll missed): landing writes nothing to it.
     g.mock.pulls.lock().get_mut(&3).unwrap()["state"] = json!("closed");
     a.ok("POST", &format!("/v1/code/changes/{c3}/land"), None).await;
@@ -2614,6 +2727,7 @@ async fn outbound_notifications_once_each() {
     a.code.db.sql().execute("UPDATE changes SET github_pr = 77 WHERE id = ?", [c7["id"].as_str().unwrap()]).unwrap();
     check(c7["id"].as_str().unwrap(), json!({ "name": "later", "status": "running" })).await;
     until("the later check run", || async { g.mock.check_runs.load(Ordering::SeqCst) > n }).await;
+    let c7 = c7["id"].as_str().unwrap().to_string();
     let calls = g.mock.calls.lock().clone();
     assert_eq!(calls.iter().filter(|(_, p, _)| p == "/repos/acme/app/issues/5/comments").count(), 1, "{calls:?}");
     assert_eq!(calls.iter().filter(|(_, p, _)| p == "/repos/acme/app/pulls/5").count(), 1, "{calls:?}");
@@ -2638,6 +2752,23 @@ async fn outbound_notifications_once_each() {
     a.ok("POST", &format!("/v1/code/work/{w12}/complete"), None).await;
     until("issue 12's notification handled", || async { mark(a, &format!("issue-closed:{w12}")).as_deref() == Some("done") }).await;
     assert!(!g.mock.calls.lock().iter().any(|(_, p, _)| p.starts_with("/repos/acme/app/issues/12")));
+
+    // Requests its preview answers differently than main's: `roll` says how many, and which only
+    // where the repository is private on GitHub.
+    let c7 = a.code.change_or_404(&c7).unwrap();
+    let up = json!({ "state": "running", "url": null, "postgres": null, "redis": null, "error": null, "created_at": 1, "environment": {
+        "id": "pv_7", "slug": "pr77", "state": "ready", "services": [], "resources": [], "sleeping_usd_month": 0.0, "active_usd_hour": 0.0, "dashboard_url": null, "head": c7.head, "regressions_compared": true,
+        "replay": { "asked": 3, "differs": 1, "differ": [{ "service": "web", "method": "GET", "path": "/u/ada", "status": 500, "main_status": 200 }] } } });
+    a.code.report_environment(&c7.id, Some(&serde_json::from_value(up).unwrap())).unwrap();
+    let said = |text: &str| g.mock.calls.lock().iter().any(|(_, _, b)| b.to_string().contains(text));
+    a.code.put_check(&c7, Some(&c7.head), &own("unit", "failure")).unwrap();
+    until("roll says how many answer differently", || async { said("the same 3 requests, and 1 answer differently.") }).await;
+    assert!(!said("/u/ada"));
+    g.mock.private.store(true, Ordering::SeqCst);
+    let ev = json!({ "action": "privatized", "repository": repo_json(&g.mock), "sender": { "login": "human", "id": 5 }, "installation": { "id": INSTALLATION } });
+    assert_eq!(hook(a, "repository", "v-1", &ev, SECRET).await, StatusCode::OK);
+    a.code.put_check(&c7, Some(&c7.head), &own("lint", "failure")).unwrap();
+    until("roll says which", || async { said("- GET `/u/ada`: 500 here, 200 there") }).await;
 }
 
 // ── automations (chatops::github) ──
@@ -2961,6 +3092,18 @@ async fn automation_steps_comment_label_status_and_open_a_pull_request() {
     assert_eq!(linked["github_pr"], pr["number"]);
     run("github.pr", json!({ "change": n }), "p2").await;
     assert_eq!(calls("POST", "/repos/acme/app/pulls"), 1, "one pull request per change");
+
+    // A change whose branch is the default one on GitHub, not in roll: nothing is pushed over it.
+    let body = json!({ "title": "Over it", "message": "Over it", "base": "main", "author": "agent", "files": { "over.txt": { "content": "over\n" } } });
+    let (s, c) = a.req("POST", "/v1/code/repos/acme/app/changes", Some(body), Some("admin-secret")).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    a.code.db.sql().execute("UPDATE changes SET branch = 'feature' WHERE id = ?", [c["id"].as_str().unwrap()]).unwrap();
+    let feature = || async { g.gh.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"].clone() };
+    g.gh.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "default_branch": "feature" }))).await;
+    let before = feature().await;
+    let out = run("github.pr", json!({ "change": c["number"] }), "p3").await;
+    assert!(matches!(&out, StepOutcome::Fail(m) if m.contains("the default branch on GitHub")), "{out:?}");
+    assert_eq!(feature().await, before);
 }
 
 // ── pickers (agents::lookup::github) ──

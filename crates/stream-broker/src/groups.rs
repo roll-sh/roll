@@ -12,7 +12,6 @@
 
 use crate::broker::Broker;
 use crate::ids::{new_uuid, now, now_ms};
-use crate::store::OffsetRow;
 use bytes::Bytes;
 use kafka_protocol::ResponseError;
 use std::collections::{BTreeMap, HashMap};
@@ -239,8 +238,6 @@ type Key = (String, String);
 #[derive(Default)]
 pub struct Groups {
     groups: Mutex<HashMap<Key, Arc<Mutex<Group>>>>,
-    /// Transactional offset commits waiting for their transaction: `(stream, group) → producer → rows`.
-    pending_txn: Mutex<HashMap<Key, HashMap<i64, Vec<OffsetRow>>>>,
 }
 
 fn key(stream: &str, group: &str) -> Key {
@@ -250,6 +247,11 @@ fn key(stream: &str, group: &str) -> Key {
 impl Groups {
     fn get(&self, stream: &str, group: &str) -> Option<Arc<Mutex<Group>>> {
         self.groups.lock().unwrap().get(&key(stream, group)).cloned()
+    }
+
+    /// A transaction committed offsets for `group`: it's a group from now on.
+    pub fn got_offsets(&self, b: &Broker, stream: &str, group: &str) {
+        self.get_or_create(b, stream, group);
     }
 
     fn get_or_create(&self, b: &Broker, stream: &str, group: &str) -> Arc<Mutex<Group>> {
@@ -264,15 +266,6 @@ impl Groups {
 
     pub fn drop_stream(&self, stream: &str) {
         self.groups.lock().unwrap().retain(|(s, _), _| s != stream);
-        self.pending_txn.lock().unwrap().retain(|(s, _), _| s != stream);
-    }
-
-    pub fn topic_deleted(&self, stream: &str, topic: &str) {
-        for pending in self.pending_txn.lock().unwrap().iter_mut().filter(|((s, _), _)| s == stream).map(|(_, v)| v) {
-            for rows in pending.values_mut() {
-                rows.retain(|r| r.topic != topic);
-            }
-        }
     }
 
     pub async fn join(&self, b: &Broker, stream: &str, req: JoinRequest) -> JoinResult {
@@ -700,43 +693,6 @@ impl Groups {
                 Ok(())
             }
         }
-    }
-
-    pub fn stage_txn_offsets(&self, stream: &str, group_id: &str, producer_id: i64, rows: Vec<OffsetRow>) {
-        let mut p = self.pending_txn.lock().unwrap();
-        let entry = p.entry(key(stream, group_id)).or_default().entry(producer_id).or_default();
-        for r in rows {
-            entry.retain(|x| !(x.topic == r.topic && x.partition == r.partition));
-            entry.push(r);
-        }
-    }
-
-    /// Apply (commit) or drop (abort) a producer's staged offsets for a group.
-    pub fn end_txn_offsets(&self, b: &Broker, stream: &str, group_id: &str, producer_id: i64, commit: bool) -> anyhow::Result<()> {
-        let rows = {
-            let mut p = self.pending_txn.lock().unwrap();
-            let Some(by_pid) = p.get_mut(&key(stream, group_id)) else { return Ok(()) };
-            let rows = by_pid.remove(&producer_id);
-            if by_pid.is_empty() {
-                p.remove(&key(stream, group_id));
-            }
-            rows
-        };
-        if commit && let Some(rows) = rows {
-            self.get_or_create(b, stream, group_id);
-            b.store.commit_offsets(stream, group_id, &rows)?;
-        }
-        Ok(())
-    }
-
-    /// Partitions with staged transactional offsets (for `require_stable` fetches).
-    pub fn unstable(&self, stream: &str, group_id: &str) -> Vec<(String, i32)> {
-        self.pending_txn
-            .lock()
-            .unwrap()
-            .get(&key(stream, group_id))
-            .map(|m| m.values().flatten().map(|r| (r.topic.clone(), r.partition)).collect())
-            .unwrap_or_default()
     }
 
     // ── admin ──

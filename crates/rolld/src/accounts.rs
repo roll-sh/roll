@@ -88,6 +88,17 @@ pub fn chat_accounts(sessions: Arc<dyn roll_auth::Sessions>, access: Arc<roll_ac
     }
 }
 
+/// Someone an AI agent just signed up lets that agent in (docs/accounts.md, "Signing up from an
+/// agent"): its device request is roll-access's.
+pub struct AgentDevices(pub Arc<roll_access::Access>);
+
+#[async_trait::async_trait]
+impl roll_accounts::agents::Devices for AgentDevices {
+    async fn allow(&self, user_code: &str, person: roll_auth::SignedIn, ip: Option<std::net::IpAddr>) -> Result<(), String> {
+        roll_access::oauth::allow_newcomer(&self.0, user_code, person, ip).await.map_err(|e| e.to_string())
+    }
+}
+
 /// People's accounts in roll-access's audit log (its page, filters and SIEM sinks): what
 /// roll-accounts says happened (docs/accounts.md, "Audit"), and each request's client address
 /// read as the gate reads it (its trusted proxies).

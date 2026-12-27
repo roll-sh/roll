@@ -11,6 +11,7 @@ export {
   type Node,
 } from "./geometry";
 export { resolveColor } from "./color";
+export { drawing, onStoppedDrawing, tiled, useDrawing, type Guard } from "./drawing";
 export { RollMarkEngine, markStates, type MarkEngineOptions, type MarkState } from "./engine";
 export { RollMark, type RollMarkProps } from "./roll-mark";
 export { RollLogo, type RollLogoProps } from "./roll-logo";

@@ -238,8 +238,14 @@ impl Query {
 /// Parses a query from a request body value (`AbstractQueryBuilder.parseTopLevelQuery`).
 /// `src` is the raw body and `base` the path of `value` inside it, for error locations.
 pub fn parse_query(value: &Value, src: Option<&[u8]>, base: &[Seg<'_>]) -> Result<(Query, Vec<String>), EsError> {
+    parse_query_at(0, value, src, base)
+}
+
+/// [`parse_query`] of a query that another one holds in a form of its own, `depth` levels down.
+pub fn parse_query_at(depth: usize, value: &Value, src: Option<&[u8]>, base: &[Seg<'_>]) -> Result<(Query, Vec<String>), EsError> {
     let base: Vec<Seg<'_>> = base.to_vec();
     let mut p = XParser::new(value, src, base);
+    p.depth = depth;
     let q = parse_inner(&mut p)?;
     Ok((q, p.warnings))
 }
@@ -381,7 +387,7 @@ fn parse_named(name: &str, p: &mut XParser<'_>) -> EsResult<Query> {
             let value = p.value().clone();
             p.skip_children();
             let content = value.to_json();
-            return parse_query(&value, Some(content.as_bytes()), &[])
+            return parse_query_at(p.depth - 1, &value, Some(content.as_bytes()), &[])
                 .map(|(q, _)| q)
                 .map_err(|e| EsError::illegal_argument(format!("Failed to rewrite template query: {content}")).caused_by(e));
         }

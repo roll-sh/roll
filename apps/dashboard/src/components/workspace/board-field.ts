@@ -12,7 +12,7 @@
  * state-correct frame under reduced motion.
  */
 
-import { resolveColor } from "@roll/brand";
+import { drawing, resolveColor, tiled } from "@roll/brand";
 
 type RGB = [number, number, number];
 type Point = { x: number; y: number };
@@ -190,7 +190,7 @@ export class BoardField {
   }
 
   /** Re-read the theme's colours (call after a light/dark switch). */
-  refreshColors() {
+  refreshColors = drawing()(() => {
     // Opaque tokens (resolveColor drops alpha): --dot, --edge, --canvas; docs/code/agents-design.md.
     const c = this.canvas;
     this.ink = resolveColor(cssVar(c, "--dot", "#7e828b"));
@@ -202,7 +202,7 @@ export class BoardField {
     this.dotAlpha = lum > 0.5 ? 0.3 : 0.28;
     this.tile = null;
     this.kick();
-  }
+  });
 
   // ── pointer ──
 
@@ -305,7 +305,7 @@ export class BoardField {
       t.beginPath();
       t.arc(size / 2, size / 2, (DOT_R * size) / s, 0, Math.PI * 2);
       t.fill();
-      const pattern = ctx.createPattern(c, "repeat");
+      const pattern = tiled(ctx, c);
       if (!pattern) return false;
       this.tile = { key, pattern, size };
     }
@@ -324,7 +324,7 @@ export class BoardField {
     return true;
   }
 
-  private draw(t: number, reduced: boolean) {
+  private draw = drawing()((t: number, reduced: boolean) => {
     const ctx = this.ctx;
     if (!ctx || !this.w || !this.h) return;
     const k = Number.isFinite(this.view.k) && this.view.k > 0.01 ? this.view.k : 0.01;
@@ -421,7 +421,7 @@ export class BoardField {
     }
 
     this.drawEdges(ctx, t, reduced, k, vx, vy);
-  }
+  });
 
   /** The lines between joined cards: a soft curve between the edges that face each other, a ring where it meets each. */
   private drawEdges(ctx: CanvasRenderingContext2D, t: number, reduced: boolean, k: number, vx: number, vy: number) {

@@ -5,6 +5,7 @@
 //! operator class's picksplit (gistSplit with gist_box_picksplit or range_gist_picksplit)
 //! when the fourth fills.
 
+use std::sync::Arc;
 use crate::exec::pgsort::{Cmp, pg_qsort};
 use std::cmp::Ordering;
 
@@ -800,6 +801,7 @@ fn split(tups: &[Tup]) -> Vec<Vec<Tup>> {
     out
 }
 
+#[derive(Clone)]
 struct Level {
     pages: Vec<Vec<Tup>>,
 }
@@ -817,9 +819,11 @@ struct Page {
     nsn: u64,
 }
 
-/// A GiST index: its pages by block number (block 0 the root).
+/// A GiST index: its pages by block number (block 0 the root). A copy shares them until one of
+/// the two writes to one.
+#[derive(Clone)]
 pub struct Gist {
-    pages: Vec<Page>,
+    pages: Vec<Arc<Page>>,
     levels: Vec<Level>,
     clock: u64,
     /// Leaf pages the last VACUUM deleted (recyclable after the next one), and those free
@@ -840,10 +844,10 @@ struct Step {
 impl Gist {
     fn alloc(&mut self, leaf: bool, tups: Vec<Tup>) -> u32 {
         if let Some(b) = self.free.pop_first() {
-            self.pages[b as usize] = Page { leaf, tups, nsn: 0 };
+            self.pages[b as usize] = Arc::new(Page { leaf, tups, nsn: 0 });
             return b;
         }
-        self.pages.push(Page { leaf, tups, nsn: 0 });
+        self.pages.push(Arc::new(Page { leaf, tups, nsn: 0 }));
         (self.pages.len() - 1) as u32
     }
 
@@ -860,6 +864,7 @@ impl Gist {
             if !p.leaf || gone.contains(&(b as u32)) {
                 continue;
             }
+            let p = Arc::make_mut(p);
             p.tups.retain(|t| t.row == NO_ROW || !dead(t.row));
             if b != 0 && p.tups.is_empty() {
                 empty.insert(b as u32);
@@ -877,7 +882,7 @@ impl Gist {
             while i < self.pages[b].tups.len() && self.pages[b].tups.len() > 1 {
                 let child = self.pages[b].tups[i].child;
                 if empty.remove(&child) {
-                    self.pages[b].tups.remove(i);
+                    Arc::make_mut(&mut self.pages[b]).tups.remove(i);
                     self.deleted.push(child);
                 } else {
                     i += 1;
@@ -972,11 +977,11 @@ impl Gist {
         let need: usize = tuples.iter().map(|t| t.size + ITEM_ID).sum();
         // A full leaf page drops its LP_DEAD tuples first (gistprunepage).
         if free_space(&page.tups) + deleted < need && page.leaf && page.tups.iter().any(|t| t.dead) {
-            self.pages[blk].tups.retain(|t| !t.dead);
+            Arc::make_mut(&mut self.pages[blk]).tups.retain(|t| !t.dead);
         }
         let page = &self.pages[blk];
         if free_space(&page.tups) + deleted >= need {
-            let page = &mut self.pages[blk];
+            let page = Arc::make_mut(&mut self.pages[blk]);
             match old {
                 Some(o) if tuples.len() == 1 => page.tups[o] = tuples[0],
                 Some(o) => {
@@ -1003,21 +1008,21 @@ impl Gist {
                 let b = self.alloc(leaf, d);
                 downs.push(Tup::linking(u, b));
             }
-            self.pages[0] = Page { leaf: false, tups: downs, nsn: 0 };
+            self.pages[0] = Arc::new(Page { leaf: false, tups: downs, nsn: 0 });
             return true;
         }
         let mut info = Vec::new();
         for (i, d) in dist.into_iter().enumerate() {
             let u = union_of(&d);
             let b = if i == 0 {
-                self.pages[blk].tups = d;
+                Arc::make_mut(&mut self.pages[blk]).tups = d;
                 blk as u32
             } else {
                 self.alloc(leaf, d)
             };
             info.push(Tup::linking(u, b));
         }
-        self.pages[blk].nsn = self.clock;
+        Arc::make_mut(&mut self.pages[blk]).nsn = self.clock;
         // gistfinishsplit: the downlinks right to left, then the first two in place of
         // the old one.
         let child = blk as u32;
@@ -1035,8 +1040,8 @@ impl Gist {
     /// gistkillitems: the leaf tuples of rows `rows` marked LP_DEAD (scans skip them, a full
     /// page drops them before it splits).
     pub fn kill(&mut self, rows: &std::collections::HashSet<u32>) {
-        for p in self.pages.iter_mut().filter(|p| p.leaf) {
-            for t in p.tups.iter_mut().filter(|t| rows.contains(&t.row)) {
+        for p in self.pages.iter_mut().filter(|p| p.leaf && p.tups.iter().any(|t| rows.contains(&t.row))) {
+            for t in Arc::make_mut(p).tups.iter_mut().filter(|t| rows.contains(&t.row)) {
                 t.dead = true;
             }
         }
@@ -1117,7 +1122,7 @@ pub fn sorted_build_rows(keys: Vec<(Option<Key>, u32)>) -> Gist {
     });
     // Block 0 is the root's.
     let mut g = Gist {
-        pages: vec![Page::default()],
+        pages: vec![Arc::default()],
         levels: vec![Level { pages: vec![Vec::new()] }],
         clock: 0,
         deleted: Vec::new(),
@@ -1132,7 +1137,7 @@ pub fn sorted_build_rows(keys: Vec<(Option<Key>, u32)>) -> Gist {
         l += 1;
     }
     let root = g.levels[l].pages.pop().unwrap_or_default();
-    g.pages[0] = Page { leaf: l == 0, tups: root, nsn: 0 };
+    g.pages[0] = Arc::new(Page { leaf: l == 0, tups: root, nsn: 0 });
     g.levels.clear();
     g
 }

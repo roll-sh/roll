@@ -1017,12 +1017,12 @@ pub fn follow_info(ctx: &Ctx) -> EsResult<Reply> {
         // A follower whose leader is gone stays `active`, as Elasticsearch's does (its stats
         // say why it reads nothing). One held by an operation it can't apply is `paused`, with
         // the reason as `fatal_exception` (Elasticsearch's field of `_ccr/stats`, which slice
-        // 1b brings).
-        let stuck = ctx.cluster.engine.follow_storage().and_then(|s| s.stuck(&idx.uuid));
+        // 1b brings); so is one roll paused itself (a person's own pause has no reason).
+        let stuck = ctx.cluster.engine.follow_storage().and_then(|s| s.stuck(&idx.uuid)).map(|why| ("illegal_state_exception".to_string(), why));
         let paused = rec.status == FollowStatus::Paused || stuck.is_some();
         e.insert("status".into(), if paused { "paused" } else { "active" }.into());
-        if let Some(why) = stuck {
-            e.insert("fatal_exception".into(), obj! { "type" => "illegal_state_exception", "reason" => why });
+        if let Some((ty, why)) = stuck.or_else(|| rec.reason.clone().filter(|_| paused).map(typed)) {
+            e.insert("fatal_exception".into(), obj! { "type" => ty, "reason" => why });
         }
         if !paused {
             let mut p = Map::new();
@@ -1163,19 +1163,21 @@ fn with_tasks(st: &ClusterState) -> Vec<(Arc<IndexMeta>, FollowRecord)> {
     v
 }
 
+/// A follow record's reason as an exception: its type (`type: reason`) and the rest.
+fn typed(reason: String) -> (String, String) {
+    match reason.split_once(": ") {
+        Some((ty, why)) if !ty.contains(' ') => (ty.to_string(), why.to_string()),
+        _ => ("illegal_state_exception".to_string(), reason),
+    }
+}
+
 /// One follower index's `_ccr/stats` entry.
 fn index_stats(ctx: &Ctx, storage: Option<&Arc<dyn FollowStorage>>, idx: &IndexMeta, rec: &FollowRecord) -> Value {
     let shards = idx.number_of_shards();
     let stats = storage.map(|s| s.shard_stats(ctx.cluster, &idx.uuid, shards)).unwrap_or_default();
     // What stops it for good: an operation it can't apply, or its leader gone.
     let fatal = storage.and_then(|s| s.stuck(&idx.uuid)).map(|why| ("illegal_state_exception".to_string(), why)).or_else(|| {
-        (rec.status == FollowStatus::Failed).then(|| {
-            let reason = rec.reason.clone().unwrap_or_default();
-            match reason.split_once(": ") {
-                Some((ty, why)) if !ty.contains(' ') => (ty.to_string(), why.to_string()),
-                _ => ("illegal_state_exception".to_string(), reason),
-            }
-        })
+        (rec.status == FollowStatus::Failed).then(|| typed(rec.reason.clone().unwrap_or_default()))
     });
     let mut lag = 0i64;
     let mut out = Vec::new();

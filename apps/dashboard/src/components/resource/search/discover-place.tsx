@@ -37,6 +37,8 @@ import { Several, Which } from "./which";
 import { Times } from "./times";
 import { NotSaved, useUnsavedDocuments } from "./unsaved";
 import type { Hit } from "./documents-view";
+// Before service.css, which changes some of it.
+import "../values.css";
 import "../service/service.css";
 import "../nosql/tables.css";
 import "./indexes.css";
