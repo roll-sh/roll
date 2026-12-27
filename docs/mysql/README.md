@@ -495,6 +495,25 @@ Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small table
 `information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
 reopen it: real statements whose planning alone takes over about 5 ms.
 
+### What a parameter is
+
+As in MySQL a `?` has the type of what stands beside it, and the value that arrives is made one of that type, whatever a
+driver sends it as. PHP sends every number as a text, and Node large ones and decimals. (`bind/params.rs`; each rule was
+asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the same.)
+
+- Beside an integer a text of digits is an integer, and any other number a `DECIMAL(65,30)`; beside a `DECIMAL` every
+  number is one. So amounts and large ids are calculated with exactly. A double that was sent as one stays one.
+- What is made of parameters alone (`? + ?`, `-?`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
+  the column it is assigned to. Where nothing does, arithmetic is of doubles and anything else a text.
+- `SET column = ?` stores what was sent, as a literal would be stored.
+- A text that is no number is 0 and warning 1292; in a change in strict mode it is an error, but in `COALESCE`, `IFNULL`,
+  `IF` and `CASE` only where a row gets to it.
+- `PREPARE` tells the client these types. mysql2 for Node sends whole numbers as integers where it is told of one.
+
+**Not the same**: a statement that ran once with a double is one of doubles from then on in MySQL, also for the texts and
+integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
+in both.
+
 ### What a function may take
 
 A few words of SQL make a call that needs gigabytes or minutes. Two things hold for every built-in
