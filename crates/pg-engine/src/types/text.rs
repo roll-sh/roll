@@ -2653,6 +2653,7 @@ pub fn format_value(v: &Value, ty: &DataType, ctx: &FormatCtx) -> String {
             .collect(),
         (Value::Inet(b, m), T::Cidr) => format_inet(b, *m, true),
         (v, T::Base(b)) if b.repr.is_some() => format_value(v, b.repr.as_ref().unwrap(), ctx),
+        (Value::Array(a), T::Array(e)) if e.holds_composite() => super::array::format_array_as(a, e, ctx),
         (Value::Array(a), T::Int2Vector | T::OidVector) => a
             .items
             .iter()

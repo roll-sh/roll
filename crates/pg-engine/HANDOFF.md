@@ -50092,3 +50092,6 @@ and read from the join's row: too few rows, or too many, silently in a plain bui
 `self_join_pair`, which proves the self-join, compares the two scans' conditions after the same move: before, `s = n.y` in the one and `s = n.x` in the other read the same, and a join on half of a two-column key
 was taken for a self-join. A row-security policy reads no row but its own table's: none was misread.
 - Golden `a368_merged_enclosed`.
+**A table's array of composites** (a370-17, 2026-12-27). A stored array holds its element type by oid, and a composite's isn't one of the fixed types: read back, its elements were written by what the values say. A regclass came out as its number, a cidr
+without its mask, in SELECT, casts to text and COPY (so in dumps: a regclass field restored as whatever has that number there). What is stored was always right. `format_value` goes by the column's type now (`array::format_array_as`). Golden `a370_stored_composite_arrays`.
+Open: a range over a composite, or over cidr, has the same fault, made in the query too (its bounds are written without the subtype).
