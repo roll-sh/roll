@@ -8,7 +8,7 @@ use crate::catalog::quote_ident;
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{const_str, inner};
 use crate::sql::binder::{Binder, Clause, resolve_type_name};
-use crate::sql::expr::{Expr, eval};
+use crate::sql::expr::Expr;
 use crate::sql::plan::OutCol;
 use crate::txn::Isolation;
 use crate::types::{DataType, Value};
@@ -745,7 +745,7 @@ impl Session {
             }
             // (EvaluateParams: all of them are set up before any runs.)
             b.check_perms()?;
-            given_exprs.iter().map(|e| eval(e, &[], ctx)).collect::<Result<Vec<_>>>()
+            crate::plpgsql::simple_row(&given_exprs, crate::plpgsql::several_reads(&given_exprs), ctx)
         })?;
         Ok((p, values))
     }
@@ -1025,14 +1025,15 @@ impl Session {
             };
             // Only the input arguments are evaluated (ExecuteCallStmt).
             let modes: Vec<char> = f.all_params().into_iter().map(|p| p.2).collect();
-            let values = args
-                .iter()
+            let args: Vec<_> = args
+                .into_iter()
                 .enumerate()
                 .map(|(i, e)| match modes.get(i) {
-                    Some('o' | 't') => Ok(Value::Null),
-                    _ => eval(e, &[], ctx),
+                    Some('o' | 't') => Expr::Const(Value::Null, e.ty()),
+                    _ => e,
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect();
+            let values = crate::plpgsql::simple_row(&args, crate::plpgsql::several_reads(&args), ctx)?;
             match crate::plpgsql::call_procedure(ctx, &f, values, atomic)? {
                 Some(row) => Ok(QueryResult::rows(
                     f.out_cols
@@ -1130,12 +1131,12 @@ impl Session {
                 plan,
                 std::rc::Rc::new(Vec::new()),
                 None,
-                ctx.child(&[]).keep(),
+                ctx.kept_new(),
             )
             .with_params(params.to_vec())
             .for_cursor(ctx, scroll)?;
             Ok(Cursor::new_lazy(
-                bq.cols.to_vec(),
+                bq.cols.clone(),
                 lazy,
                 keyed.map(|k| k.1),
                 hold,
@@ -1154,7 +1155,7 @@ impl Session {
         self.state
             .cursors
             .borrow_mut()
-            .insert(s.portalname.clone(), c);
+            .insert(s.portalname.clone(), Box::new(c));
         Ok(QueryResult::command("DECLARE CURSOR"))
     }
 
@@ -1186,15 +1187,14 @@ impl Session {
             for name in self.portals.names() {
                 self.close_portal(&name)?;
             }
-            let cursors = std::mem::take(&mut *self.state.cursors.borrow_mut());
-            cursors.into_values().try_for_each(super::cursor::Cursor::close)?;
+            super::cursor::remove_all(&self.state)?.into_iter().try_for_each(|c| c.close())?;
             return Ok(QueryResult::command("CLOSE CURSOR ALL"));
         }
         if self.portals.contains_key(&s.portalname) {
             self.close_portal(&s.portalname)?;
             return Ok(QueryResult::command("CLOSE CURSOR"));
         }
-        let cursor = self.state.cursors.borrow_mut().remove(&s.portalname);
+        let cursor = super::cursor::remove(&self.state, &s.portalname)?;
         // (Its postgres_fdw scans' remote cursors: EndForeignScan.)
         let declared = !self.state.remote.borrow().fdw.declared.is_empty();
         if declared && let Some(lazy) = cursor.as_ref().and_then(|c| c.lazy.as_ref()) {
@@ -1476,7 +1476,7 @@ pub(crate) fn bind_call_typed(
         // The arguments are evaluated when it runs (an output argument's never is).
         b.unplanned = true;
         let r = b
-            .resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)?
+            .in_clause(Clause::Call, |b| b.resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true))?
             .expect("CALL resolves or fails");
         Ok((r, b.perms))
     };

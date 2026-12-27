@@ -628,7 +628,7 @@ impl Clause {
             Clause::Filter => "FILTER",
             Clause::CopyWhere => "COPY FROM WHERE conditions",
             Clause::DistinctOn => "DISTINCT ON",
-            Clause::Call => "CALL",
+            Clause::Call => "CALL arguments",
             Clause::Policy => "policy expressions",
             Clause::FromSubselect => "FROM clause of their own query level",
             Clause::ExecuteParam => "EXECUTE parameters",

@@ -1,0 +1,438 @@
+> SET client_min_messages = notice
+-- SET
+
+> CREATE SCHEMA a365_fk
+-- CREATE SCHEMA
+
+> SET search_path = a365_fk
+-- SET
+
+> CREATE TABLE t(i int)
+-- CREATE TABLE
+
+> CREATE TABLE src AS SELECT g AS k FROM generate_series(1,120) g
+-- SELECT 120
+
+> CREATE SEQUENCE sq
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION cnt() RETURNS int LANGUAGE plpgsql VOLATILE AS $$BEGIN RETURN (SELECT count(*) FROM t); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION cnts() RETURNS int LANGUAGE plpgsql STABLE AS $$BEGIN RETURN (SELECT count(*) FROM t); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION w(k int) RETURNS int LANGUAGE plpgsql AS $$BEGIN INSERT INTO t VALUES (k); RETURN k; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tryin(cmd text, n int) RETURNS text LANGUAGE plpgsql AS $$DECLARE r record; c int := 0; m text; BEGIN FOR r IN SELECT k FROM src LOOP c := c + 1; IF c = n THEN BEGIN EXECUTE replace(cmd, '@', (SELECT quote_ident(name) FROM pg_cursors WHERE statement LIKE '%src%' LIMIT 1)); EXCEPTION WHEN OTHERS THEN m := SQLSTATE || ' ' || SQLERRM; END; END IF; EXIT WHEN c = 70; END LOOP; RETURN concat(c, ' ', r, ' ', m); END$$
+-- CREATE FUNCTION
+
+> DO $$DECLARE r record; p record; BEGIN FOR r IN SELECT k FROM src LIMIT 2 LOOP FOR p IN SELECT statement, is_holdable, is_binary, is_scrollable FROM pg_cursors ORDER BY 1 LOOP RAISE NOTICE '%', p; END LOOP; END LOOP; END$$
+NOTICE 00000: ("SELECT k FROM src LIMIT 2",f,f,f)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: ("SELECT statement, is_holdable, is_binary, is_scrollable FROM pg_cursors ORDER BY 1",f,f,f)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: ("SELECT k FROM src LIMIT 2",f,f,f)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: ("SELECT statement, is_holdable, is_binary, is_scrollable FROM pg_cursors ORDER BY 1",f,f,f)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> SELECT tryin('FETCH @', 1), tryin('FETCH 3 FROM @', 1), tryin('MOVE 5 IN @', 2), tryin('MOVE BACKWARD 1 IN @', 2)
+ERROR 55000: portal "<unnamed portal 7>" cannot be run
+CONTEXT: PL/pgSQL function tryin(text,integer) line 1 at FOR over SELECT rows
+
+> SELECT tryin('CLOSE @', 1)
+tryin:text
+70 (70) 24000 cannot drop pinned portal "<unnamed portal 8>"
+-- SELECT 1
+
+> SELECT tryin('CLOSE ALL', 1)
+tryin:text
+70 (70) 24000 cannot drop pinned portal "<unnamed portal 9>"
+-- SELECT 1
+
+> SELECT tryin('DROP TABLE src', 1)
+tryin:text
+70 (70) 55006 cannot DROP TABLE "src" because it is being used by active queries in this session
+-- SELECT 1
+
+> SELECT tryin('TRUNCATE src', 1)
+tryin:text
+70 (70) 55006 cannot TRUNCATE "src" because it is being used by active queries in this session
+-- SELECT 1
+
+> SELECT tryin('ALTER TABLE src ADD COLUMN z int', 1)
+tryin:text
+70 (70) 55006 cannot ALTER TABLE "src" because it is being used by active queries in this session
+-- SELECT 1
+
+> SELECT tryin('DROP TABLE src', 70)
+tryin:text
+70 (70) 55006 cannot DROP TABLE "src" because it is being used by active queries in this session
+-- SELECT 1
+
+> SELECT tryin('CREATE INDEX ON src (k)', 1)
+tryin:text
+70 (70) 55006 cannot CREATE INDEX "src" because it is being used by active queries in this session
+-- SELECT 1
+
+> SELECT tryin('DELETE FROM src WHERE k > 100', 1)
+tryin:text
+70 (70) 
+-- SELECT 1
+
+> INSERT INTO src SELECT generate_series(101,120)
+-- INSERT 0 20
+
+> DO $$DECLARE c refcursor; r record; BEGIN OPEN c FOR SELECT k FROM src; FETCH c INTO r; DROP TABLE src; END$$
+ERROR 55006: cannot DROP TABLE "src" because it is being used by active queries in this session
+CONTEXT: SQL statement "DROP TABLE src"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> DO $$DECLARE c CURSOR FOR SELECT k FROM src; BEGIN FOR r IN c LOOP CLOSE c; END LOOP; END$$
+ERROR 24000: cannot drop pinned portal "<unnamed portal 17>"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at CLOSE
+
+> DO $$DECLARE c CURSOR FOR SELECT k FROM src; BEGIN FOR r IN c LOOP EXECUTE 'CLOSE ALL'; END LOOP; END$$
+ERROR 24000: cannot drop pinned portal "<unnamed portal 18>"
+CONTEXT: SQL statement "CLOSE ALL"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+
+> DO $$DECLARE c refcursor; a int; b int; d int; BEGIN OPEN c FOR SELECT w(1), cnts(), cnt(); RAISE NOTICE 'open %', cnt(); PERFORM w(2); FETCH c INTO a, b, d; RAISE NOTICE '% % % | %', a, b, d, cnt(); FETCH c INTO a; RAISE NOTICE '% %', a, FOUND; CLOSE c; END$$
+NOTICE 00000: open 0
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 1 0 2 | 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: <NULL> f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> DO $$DECLARE c refcursor; a int; b int; d int; BEGIN OPEN c FOR EXECUTE 'SELECT w($1), cnts(), cnt()' USING 7; RAISE NOTICE 'open %', cnt(); PERFORM w(2); FETCH c INTO a, b, d; RAISE NOTICE '% % % | %', a, b, d, cnt(); CLOSE c; END$$
+NOTICE 00000: open 0
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 7 0 2 | 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> DO $$DECLARE c refcursor; a int; BEGIN OPEN c FOR SELECT 1/0; RAISE NOTICE 'opened'; FETCH c INTO a; END$$
+ERROR 22012: division by zero
+CONTEXT: SQL statement "SELECT 1/0"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at OPEN
+
+> DO $$DECLARE c refcursor; a int := 0; BEGIN OPEN c FOR SELECT 1/a; RAISE NOTICE 'opened'; a := 1; FETCH c INTO a; RAISE NOTICE '%', a; END$$
+ERROR 22012: division by zero
+CONTEXT: SQL statement "SELECT 1/a"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at OPEN
+
+> DO $$DECLARE c refcursor; a int := 3; b int; BEGIN OPEN c FOR SELECT a + cnts(); a := 100; FETCH c INTO b; RAISE NOTICE '%', b; MOVE c; RAISE NOTICE '%', FOUND; END$$
+NOTICE 00000: 3
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE c refcursor; a int; o text; BEGIN OPEN c SCROLL FOR SELECT nextval('sq'); FETCH c INTO a; o := a; FETCH PRIOR FROM c INTO a; o := concat_ws(' ', o, a); FETCH FIRST FROM c INTO a; o := concat_ws(' ', o, a); FETCH LAST FROM c INTO a; RAISE NOTICE '% %', o, a; END$$
+NOTICE 00000: 1 1 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE c refcursor; a int; o text; BEGIN OPEN c FOR SELECT nextval('sq'); FETCH c INTO a; o := a; FETCH PRIOR FROM c INTO a; o := concat_ws(' ', o, a); FETCH FIRST FROM c INTO a; RAISE NOTICE '% %', o, a; END$$
+ERROR 55000: cursor can only scan forward
+HINT: Declare it with SCROLL option to enable backward scan.
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FETCH
+
+> DO $$DECLARE c refcursor; a int; BEGIN OPEN c FOR SELECT w(1); CLOSE c; RAISE NOTICE 'never %', cnt(); END$$
+NOTICE 00000: never 0
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE c refcursor; a int; BEGIN OPEN c FOR INSERT INTO t VALUES (5), (6) RETURNING i; RAISE NOTICE 'open %', cnt(); FETCH c INTO a; RAISE NOTICE '% %', a, cnt(); FETCH c INTO a; RAISE NOTICE '%', a; END$$
+NOTICE 00000: open 0
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 5 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 6
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE c refcursor; a int; BEGIN OPEN c FOR EXECUTE 'INSERT INTO t VALUES (5), (6) RETURNING i'; RAISE NOTICE 'open %', cnt(); FETCH c INTO a; RAISE NOTICE '% %', a, cnt(); END$$
+NOTICE 00000: open 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 5 4
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE c refcursor; a text; BEGIN OPEN c FOR EXPLAIN (COSTS OFF) SELECT 1; FETCH c INTO a; RAISE NOTICE '%', a; END$$
+NOTICE 00000: Result
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE c refcursor; a text; BEGIN OPEN c FOR EXECUTE 'EXPLAIN (COSTS OFF) SELECT 1'; FETCH c INTO a; RAISE NOTICE '%', a; END$$
+NOTICE 00000: Result
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE c refcursor; a text; BEGIN OPEN c FOR EXECUTE 'SHOW work_mem'; FETCH c INTO a; RAISE NOTICE '%', a; END$$
+NOTICE 00000: 4MB
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE c refcursor; a text; BEGIN OPEN c FOR SHOW work_mem; FETCH c INTO a; RAISE NOTICE '%', a; END$$
+NOTICE 00000: 4MB
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> BEGIN
+-- BEGIN
+
+> DECLARE d SCROLL CURSOR FOR SELECT w(5), cnt()
+-- DECLARE CURSOR
+
+> FETCH d
+w:int4 | cnt:int4
+5 | 5
+-- FETCH 1
+
+> FETCH PRIOR FROM d
+w:int4 | cnt:int4
+-- FETCH 0
+
+> FETCH FIRST FROM d
+w:int4 | cnt:int4
+5 | 5
+-- FETCH 1
+
+> CLOSE d
+-- CLOSE CURSOR
+
+> SELECT cnt()
+cnt:int4
+5
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE FUNCTION own(cmd text) RETURNS text LANGUAGE plpgsql AS $$BEGIN EXECUTE cmd; RETURN 'ran'; EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE || ' ' || SQLERRM; END$$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> DECLARE d CURSOR FOR SELECT own('FETCH d'), own('CLOSE d'), own('DROP TABLE src'), own('DECLARE d CURSOR FOR SELECT 1'), (SELECT string_agg(name, ',') FROM pg_cursors) FROM src
+-- DECLARE CURSOR
+
+> FETCH d
+own:text | own:text | own:text | own:text | string_agg:text
+55000 portal "d" cannot be run | 24000 cannot drop active portal "d" | 55006 cannot DROP TABLE "src" because it is being used by active queries in this session | 42P03 cursor "d" already exists | d
+-- FETCH 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE d CURSOR FOR SELECT own('CLOSE ALL') FROM src
+-- DECLARE CURSOR
+
+> DECLARE e CURSOR FOR SELECT 1
+-- DECLARE CURSOR
+
+> FETCH d
+own:text
+ran
+-- FETCH 1
+
+> FETCH d
+own:text
+ran
+-- FETCH 1
+
+> SELECT name FROM pg_cursors
+name:text
+d
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> DO $$DECLARE r record; BEGIN FOR r IN EXECUTE 'SELECT 1; SELECT 2' LOOP RAISE NOTICE '%', r; END LOOP; END$$
+ERROR 42P11: cannot open multi-query plan as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+
+> DO $$DECLARE r record; BEGIN FOR r IN EXECUTE 'SELECT 1; SELECT 2' USING 1 LOOP RAISE NOTICE '%', r; END LOOP; END$$
+ERROR 42P11: cannot open multi-query plan as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+
+> DO $$DECLARE r record; BEGIN FOR r IN EXECUTE '' LOOP RAISE NOTICE '%', r; END LOOP; END$$
+ERROR 42P11: cannot open multi-query plan as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+
+> DO $$DECLARE r record; BEGIN FOR r IN EXECUTE NULL LOOP RAISE NOTICE '%', r; END LOOP; END$$
+ERROR 22004: query string argument of EXECUTE is null
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+
+> DO $$DECLARE r record; BEGIN FOR r IN EXECUTE 'INSERT INTO t VALUES (1)' LOOP RAISE NOTICE '%', r; END LOOP; END$$
+ERROR 42P11: cannot open INSERT query as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+
+> DO $$DECLARE r record; BEGIN FOR r IN EXECUTE 'CREATE TABLE zz(i int)' LOOP RAISE NOTICE '%', r; END LOOP; END$$
+ERROR 42P11: cannot open CREATE TABLE query as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+
+> DO $$DECLARE r record; BEGIN FOR r IN EXECUTE 'SELECT 1 INTO zz' LOOP RAISE NOTICE '%', r; END LOOP; END$$
+ERROR 42P11: cannot open SELECT INTO query as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+
+> DO $$DECLARE r record; BEGIN FOR r IN INSERT INTO t VALUES (1) LOOP RAISE NOTICE '%', r; END LOOP; END$$
+ERROR 42P11: cannot open INSERT query as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+
+> DO $$DECLARE r record; BEGIN FOR r IN EXECUTE 'SELECT nosuch' LOOP RAISE NOTICE '%', r; END LOOP; END$$
+ERROR 42703: column "nosuch" does not exist
+QUERY: SELECT nosuch (at 8)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over EXECUTE statement
+
+> DO $$DECLARE r record; BEGIN FOR r IN SELECT k, FROM src LOOP RAISE NOTICE '%', r; END LOOP; END$$
+ERROR 42601: syntax error at or near "FROM" (at 49)
+
+> DO $$DECLARE c refcursor; BEGIN OPEN c FOR EXECUTE 'SELECT 1; SELECT 2'; END$$
+ERROR 42P11: cannot open multi-query plan as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at OPEN
+
+> DO $$DECLARE c refcursor; BEGIN OPEN c FOR EXECUTE ''; END$$
+ERROR 42P11: cannot open multi-query plan as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at OPEN
+
+> DO $$DECLARE c refcursor; BEGIN OPEN c FOR EXECUTE 'INSERT INTO t VALUES (1)'; END$$
+ERROR 42P11: cannot open INSERT query as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at OPEN
+
+> DO $$DECLARE c refcursor; BEGIN OPEN c FOR INSERT INTO t VALUES (1); END$$
+ERROR 42P11: cannot open INSERT query as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at OPEN
+
+> DO $$DECLARE c refcursor; BEGIN OPEN c FOR EXECUTE 'SELECT 1 INTO zz'; END$$
+ERROR 42P11: cannot open SELECT INTO query as cursor
+CONTEXT: PL/pgSQL function inline_code_block line 1 at OPEN
+
+> CREATE FUNCTION ro() RETURNS int LANGUAGE plpgsql STABLE AS $$DECLARE r record; BEGIN FOR r IN INSERT INTO t VALUES (1) RETURNING i LOOP NULL; END LOOP; RETURN 1; END$$
+-- CREATE FUNCTION
+
+> SELECT ro()
+ERROR 0A000: INSERT is not allowed in a non-volatile function
+CONTEXT: SQL statement "INSERT INTO t VALUES (1) RETURNING i"
+CONTEXT: PL/pgSQL function ro() line 1 at FOR over SELECT rows
+
+> CREATE FUNCTION ro2() RETURNS int LANGUAGE plpgsql STABLE AS $$DECLARE r record; BEGIN FOR r IN EXECUTE 'INSERT INTO t VALUES (1) RETURNING i' LOOP NULL; END LOOP; RETURN 1; END$$
+-- CREATE FUNCTION
+
+> SELECT ro2()
+ERROR 0A000: INSERT is not allowed in a non-volatile function
+CONTEXT: SQL statement "INSERT INTO t VALUES (1) RETURNING i"
+CONTEXT: PL/pgSQL function ro2() line 1 at FOR over EXECUTE statement
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> CREATE PROCEDURE prc(a int, b int, INOUT o text) LANGUAGE plpgsql AS $$BEGIN o := concat(a, ',', b, ',', cnts()); END$$
+-- CREATE PROCEDURE
+
+> CALL prc(w(1), cnts(), NULL)
+o:text
+1,0,1
+-- CALL
+
+> CALL prc(cnts(), w(1) + cnts(), 'x')
+o:text
+1,2,2
+-- CALL
+
+> SELECT count(*) FROM t
+count:int8
+2
+-- SELECT 1
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> DO $$DECLARE o text; r record; cb CURSOR (x int, y int) FOR SELECT x, y, cnts(); BEGIN CALL prc(w(1), cnts(), o); RAISE NOTICE '%', o; OPEN cb(w(1), cnts()); FETCH cb INTO r; RAISE NOTICE '%', r; CLOSE cb; OPEN cb(y := cnts(), x := w(1)); FETCH cb INTO r; RAISE NOTICE '%', r; CLOSE cb; FOR q IN cb(w(1), cnts()) LOOP RAISE NOTICE '%', q; END LOOP; EXECUTE 'CALL prc(w(1), cnts(), $1)' USING 'z'; END$$
+NOTICE 00000: 1,0,1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (1,1,2)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (1,2,3)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (1,3,4)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> PREPARE e(int, int, bigint) AS SELECT $1, $2, $3
+-- PREPARE
+
+> EXECUTE e(w(1), cnts(), cnt())
+?column?:int4 | ?column?:int4 | ?column?:int8
+1 | 0 | 1
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF, VERBOSE) EXECUTE e(w(1), cnts(), cnt())
+QUERY PLAN:text
+Result
+  Output: 1, 1, '2'::bigint
+-- EXPLAIN
+
+> CREATE TABLE ea AS EXECUTE e(w(1), cnts(), cnt())
+ERROR 42701: column "?column?" specified more than once
+
+> SELECT * FROM ea
+ERROR 42P01: relation "ea" does not exist (at 15)
+
+> CALL prc((SELECT 1), 2, NULL)
+ERROR 0A000: cannot use subquery in CALL argument (at 10)
+
+> CALL prc(sum(1), 2, NULL)
+ERROR 42803: aggregate functions are not allowed in CALL arguments (at 10)
+
+> CALL prc(generate_series(1,2), 2, NULL)
+ERROR 0A000: set-returning functions are not allowed in CALL arguments (at 10)
+
+> CALL prc(rank() OVER (), 2, NULL)
+ERROR 42P20: window functions are not allowed in CALL arguments (at 10)
+
+> EXECUTE e((SELECT 1), 2, 3)
+ERROR 0A000: cannot use subquery in EXECUTE parameter (at 11)
+
+> EXECUTE e(sum(1), 2, 3)
+ERROR 42803: aggregate functions are not allowed in EXECUTE parameters (at 11)
+
+> EXECUTE e(generate_series(1,2), 2, 3)
+ERROR 0A000: set-returning functions are not allowed in EXECUTE parameters (at 11)
+
+> DO $$DECLARE o text; BEGIN CALL prc((SELECT 1), 2, o); END$$
+ERROR 0A000: cannot use subquery in CALL argument
+QUERY: CALL prc((SELECT 1), 2, o) (at 10)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at CALL
+
+> DO $$DECLARE o text; BEGIN CALL prc(EXISTS(SELECT 1)::int, 2, o); END$$
+ERROR 0A000: cannot use subquery in CALL argument
+QUERY: CALL prc(EXISTS(SELECT 1)::int, 2, o) (at 10)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at CALL
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_fk CASCADE
+-- DROP SCHEMA
+

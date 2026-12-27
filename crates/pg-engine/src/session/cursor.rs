@@ -19,7 +19,7 @@ use std::sync::Arc;
 const FETCH_ALL: i64 = i64::MAX;
 
 pub struct Cursor {
-    pub cols: Vec<OutCol>,
+    pub cols: Arc<[OutCol]>,
     /// The rows the query produced so far: as returned, or (when its target list is
     /// evaluated each time a row is passed: `Lazy::project`) the rows under it. A cursor that
     /// streams (`streams`) keeps none it has passed: `rows[0]` is row `base` + 1.
@@ -50,12 +50,25 @@ pub struct Cursor {
     /// Read by a PL/pgSQL FOR loop: survives a COMMIT inside the loop.
     pub pinned: bool,
     pub scroll: bool,
+    /// Its query is running (a FETCH, a COMMIT storing its rows): what the session has in its
+    /// place meanwhile (`taken`).
+    pub active: bool,
+    /// It reads only (PORTAL_ONE_SELECT): not one a query writes for, nor a utility's.
+    pub select: bool,
     /// The statement's text and when it was opened (pg_cursors).
-    pub text: String,
+    pub text: Rc<str>,
     pub created: i64,
     /// The query's executor, while it can still produce or re-evaluate rows (None: the
     /// rows are a store).
-    pub lazy: Option<Lazy>,
+    pub lazy: Option<Box<Lazy>>,
+    /// Read ahead: how many rows the query is asked for the next time one is wanted (0: only
+    /// those wanted), and the error it raised for a row after those it has.
+    ahead: usize,
+    late: Option<Error>,
+    /// The plan of its query for the log, once it is done (`auto_explain`).
+    explained: Option<Box<Explained>>,
+    /// What stood for it the last time its query ran, to do so again (`taken`).
+    spare: Option<Box<Cursor>>,
     /// `rows` are under the target list, which is evaluated as rows are passed.
     projected: bool,
     /// The row the executor last returned.
@@ -73,7 +86,7 @@ pub struct Cursor {
     /// to a savepoint drops the cursors opened since (AtSubAbort_Portals).
     pub subxact: usize,
     /// The relations its query reads (its executor keeps them open while it runs).
-    pub rels: Vec<u32>,
+    pub rels: Rc<[u32]>,
     /// Its query locks rows (FOR UPDATE / SHARE).
     pub row_marks: bool,
     /// Without row locks: the tables `WHERE CURRENT OF` finds a row of, once per scan (search_plan_tree): `direct_scans`,
@@ -105,6 +118,13 @@ struct Paged {
     ahead: std::collections::VecDeque<(u32, u32, u32)>,
     /// The page the scan is on (currPos): None once it ran off an end or was rewound.
     cur: Option<u32>,
+}
+
+/// auto_explain's part of a loop's query (auto_explain.log_nested_statements).
+struct Explained {
+    run: crate::ext::auto_explain::Run,
+    instr: Option<Rc<crate::exec::Instr>>,
+    secs: f64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -176,9 +196,9 @@ impl Lazy {
         outer: Rc<Row>,
         coerce: Option<Vec<Expr>>,
         mut kept: crate::exec::Kept,
-    ) -> Lazy {
+    ) -> Box<Lazy> {
         kept.closed_asked = ctx.closed_asked.borrow().clone();
-        Lazy {
+        Box::new(Lazy {
             plan,
             node: None,
             done: false,
@@ -193,23 +213,23 @@ impl Lazy {
             kept,
             temp_cleanup: crate::exec::spill::TempCleanup::portal(),
             snap: ctx.cursor_snapshot(),
-        }
+        })
     }
 
     /// Opened by a routine: with a snapshot of its own (`ExecCtx::routine_command`).
-    pub fn in_routine(mut self, ctx: &ExecCtx) -> Result<Lazy> {
+    pub fn in_routine(mut self: Box<Self>, ctx: &ExecCtx) -> Result<Box<Lazy>> {
         self.snap = ctx.routine_command(|| Ok(ctx.cursor_snapshot()))?;
         Ok(self)
     }
 
     /// Its rights were asked for in another context.
-    pub fn allowed(mut self, perms: &crate::sql::binder::perms::Perms) -> Lazy {
+    pub fn allowed(mut self: Box<Self>, perms: &crate::sql::binder::perms::Perms) -> Box<Lazy> {
         self.kept.closed_asked.extend(perms.closed());
         self
     }
 
     /// With parameters ($n) for the query.
-    pub fn with_params(mut self, params: Vec<Value>) -> Lazy {
+    pub fn with_params(mut self: Box<Self>, params: Vec<Value>) -> Box<Lazy> {
         self.params = params;
         self
     }
@@ -217,10 +237,11 @@ impl Lazy {
     /// Evaluating the query's target list each time a row is passed (as the executor does
     /// scanning back and forth); a query that writes runs to completion at the first fetch
     /// instead.
-    pub fn for_cursor(mut self, ctx: &ExecCtx, scroll: bool) -> Result<Lazy> {
+    pub fn for_cursor(mut self: Box<Self>, ctx: &ExecCtx, scroll: bool) -> Result<Box<Lazy>> {
         if self.plan.modifies() {
             self.fill = true;
-        } else if scroll {
+        } else if scroll && !matches!(&*self.plan, Plan::Project { input, .. } if matches!(**input, Plan::One)) {
+            // (A Result with nothing below can't go back: a Material over it keeps its row.)
             let (plan, exprs) = match split_target(&self.plan) {
                 Some((plan, exprs)) => (plan, Some(exprs)),
                 None => ((*self.plan).clone(), None),
@@ -306,7 +327,7 @@ impl Lazy {
         } = self;
         let mut child = ctx.child(params);
         child.temp_cleanup = temp_cleanup.clone();
-        child.restore(std::mem::take(kept));
+        child.lend(kept);
         let mut ex = Exec {
             plan: &*plan,
             node,
@@ -324,10 +345,11 @@ impl Lazy {
         if r.is_err() {
             ex.node.take();
             *ex.done = true;
-            drop(child.keep());
+            child.take_back(kept);
+            *kept = Default::default();
             temp_cleanup.abort();
         } else {
-            *kept = child.keep();
+            child.take_back(kept);
         }
         ctx.notices
             .borrow_mut()
@@ -474,6 +496,15 @@ impl Exec<'_> {
             return Ok(None);
         }
         if self.node.is_none() {
+            // (A query without FROM: its row, no node made for it but to be counted.)
+            if let Plan::Project { input, exprs } = &**self.plan
+                && matches!(**input, Plan::One)
+                && ctx.instr.borrow().is_none()
+            {
+                ctx.check()?;
+                *self.done = true;
+                return crate::exec::eval_all(exprs, &[], ctx).map(Some);
+            }
             *self.node = Some(crate::exec::nodes::open_need(self.plan, self.scan_need(), ctx)?);
         }
         ctx.check()?;
@@ -516,9 +547,36 @@ pub fn fetch(
     dir: pb::FetchDirection,
     count: i64,
     dest: bool,
-) -> Result<Option<(Vec<Row>, Vec<OutCol>, u64)>> {
-    // The query may use cursors itself: it runs with this one taken out.
-    let Some(mut c) = ctx.sess.cursors.borrow_mut().remove(name) else {
+) -> Result<Option<(Vec<Row>, Arc<[OutCol]>, u64)>> {
+    let Some((rows, c)) = fetch_from(ctx, name, |c, ex, ctx| c.run_fetch(ex, ctx, dir, count, dest), |c| c.cols.clone())? else {
+        return Ok(None);
+    };
+    Ok(Some((rows.0, c, rows.1)))
+}
+
+/// The next rows of the cursor `name`, at most `n`: what a PL/pgSQL loop reads, which has the
+/// cursor's columns. None: no such cursor.
+pub fn next_rows(ctx: &ExecCtx, name: &str, n: i64) -> Result<Option<Vec<Row>>> {
+    if let Some(c) = ctx.sess.cursors.borrow_mut().get_mut(name) {
+        if c.at_end && !c.failed && !c.active {
+            return Ok(Some(Vec::new()));
+        }
+        if n == 1 && let Some(r) = c.made() {
+            return Ok(Some(vec![r]));
+        }
+    }
+    let r = fetch_from(ctx, name, |c, ex, ctx| c.run_fetch(ex, ctx, pb::FetchDirection::FetchForward, n, true), |_| ())?;
+    Ok(r.map(|((rows, _), ())| rows))
+}
+
+/// Run `f`, a fetch, on the cursor `name` and the executor it has; `also`: of the cursor.
+fn fetch_from<T>(
+    ctx: &ExecCtx,
+    name: &str,
+    f: impl FnOnce(&mut Cursor, Option<&mut Exec<'_>>, &ExecCtx) -> Result<(Vec<Row>, u64)>,
+    also: impl FnOnce(&Cursor) -> T,
+) -> Result<Option<((Vec<Row>, u64), T)>> {
+    let Some(mut c) = taken(ctx.sess, name) else {
         return Ok(None);
     };
     let r = if c.failed {
@@ -527,15 +585,19 @@ pub fn fetch(
             format!("portal \"{name}\" cannot be run"),
         ))
     } else {
+        // A query that writes runs to completion first, by a snapshot of its own
+        // (FillPortalStore's PortalRunMulti takes one as it starts).
+        if let Some(lazy) = c.lazy.as_mut().filter(|l| l.fill && l.node.is_none() && !l.done) {
+            lazy.snap = ctx.command_snapshot();
+        }
         let r = c.with_executor(ctx, |c, mut ex, ctx| {
-            // A query that writes runs to completion first.
             if let Some(ex) = ex.as_deref_mut().filter(|e| e.fill) {
                 while let Some(r) = ex.pull(ctx)? {
                     let r = ex.coerce(r, ctx)?;
                     c.push_row(r);
                 }
             }
-            c.run_fetch(ex, ctx, dir, count, dest)
+            f(c, ex, ctx)
         });
         if r.is_err() {
             c.failed = true;
@@ -565,10 +627,65 @@ pub fn fetch(
         }
         r => r,
     };
-    let cols = c.cols.clone();
-    ctx.sess.cursors.borrow_mut().insert(name.to_string(), c);
-    let (rows, n) = r?;
-    Ok(Some((rows, cols, n)))
+    let also = also(&c);
+    give_back(ctx.sess, name, c);
+    Ok(Some((r?, also)))
+}
+
+/// The cursor `name`, to run its query. The query may use cursors itself: it finds one that is
+/// `active` in this one's place, which is listed and keeps its tables in use, but can't run.
+fn taken(sess: &crate::session::state::SessionState, name: &str) -> Option<Box<Cursor>> {
+    let mut all = sess.cursors.borrow_mut();
+    let c = all.get_mut(name)?;
+    if c.active {
+        // (Fetched from by its own query.)
+        let mut failed = c.stand_in();
+        failed.failed = true;
+        return Some(Box::new(failed));
+    }
+    let mut stand_in = c.spare.take().unwrap_or_else(|| Box::new(c.stand_in()));
+    c.stood_by(&mut stand_in);
+    Some(std::mem::replace(c, stand_in))
+}
+
+/// Put back what `taken` gave.
+fn give_back(sess: &crate::session::state::SessionState, name: &str, c: Box<Cursor>) {
+    if c.active {
+        return;
+    }
+    let mut all = sess.cursors.borrow_mut();
+    match all.get_mut(name) {
+        Some(slot) => {
+            let stood = std::mem::replace(slot, c);
+            slot.spare = Some(stood);
+        }
+        None => {
+            all.insert(name.to_string(), c);
+        }
+    }
+}
+
+/// CLOSE's cursor `name`, taken out of the session's: not one a PL/pgSQL loop reads, nor one
+/// whose query runs (PortalDrop). None: no such cursor.
+pub fn remove(sess: &crate::session::state::SessionState, name: &str) -> Result<Option<Box<Cursor>>> {
+    let mut all = sess.cursors.borrow_mut();
+    if let Some(c) = all.get(name) {
+        c.droppable(name)?;
+    }
+    Ok(all.remove(name))
+}
+
+/// CLOSE ALL's (PortalHashTableDeleteAll).
+pub fn remove_all(sess: &crate::session::state::SessionState) -> Result<Vec<Box<Cursor>>> {
+    let mut all = sess.cursors.borrow_mut();
+    // (All but the one whose query runs it: ActivePortal.)
+    let own = all.values().filter(|c| c.active).count() == 1;
+    let goes = |c: &Cursor| !(own && c.active);
+    if let Some((name, c)) = all.iter().find(|(_, c)| goes(c) && (c.pinned || c.active)) {
+        c.droppable(name)?;
+    }
+    let names: Vec<String> = all.iter().filter(|(_, c)| goes(c)).map(|(n, _)| n.clone()).collect();
+    Ok(names.iter().filter_map(|n| all.remove(n)).collect())
 }
 
 /// Whether the cursor's executor is stopped on a row of a temporary table's scan.
@@ -625,6 +742,18 @@ pub fn any_to_persist(sess: &crate::session::state::SessionState, commit: bool) 
     sess.cursors.borrow().values().any(|c| persisted(c, commit))
 }
 
+/// HoldPinnedPortals: a COMMIT or ROLLBACK in the body of a loop keeps the loop's rows, which only
+/// a query that reads has.
+pub fn hold_pinned(ctx: &ExecCtx) -> Result<()> {
+    if ctx.sess.cursors.borrow().values().any(|c| c.pinned && !c.select) {
+        return Err(Error::new(
+            code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot perform transaction commands inside a cursor loop that is not read-only",
+        ));
+    }
+    persist_all(ctx, |c| c.pinned && persisted(c, false))
+}
+
 fn persisted(c: &Cursor, commit: bool) -> bool {
     (c.pinned || (commit && c.hold)) && c.lazy.is_some() && !c.failed
 }
@@ -632,20 +761,24 @@ fn persisted(c: &Cursor, commit: bool) -> bool {
 /// Before the transaction commits, holdable cursors (and those PL/pgSQL loops read, over a
 /// COMMIT or ROLLBACK in a procedure) are run into a store (PersistHoldablePortal).
 pub fn persist_for_commit(ctx: &ExecCtx, commit: bool) -> Result<()> {
+    persist_all(ctx, |c| persisted(c, commit))
+}
+
+fn persist_all(ctx: &ExecCtx, which: impl Fn(&Cursor) -> bool) -> Result<()> {
     let names: Vec<String> = ctx
         .sess
         .cursors
         .borrow()
         .iter()
-        .filter(|(_, c)| persisted(c, commit))
+        .filter(|(_, c)| which(c))
         .map(|(n, _)| n.clone())
         .collect();
     for name in names {
-        let Some(mut c) = ctx.sess.cursors.borrow_mut().remove(&name) else {
+        let Some(mut c) = taken(ctx.sess, &name) else {
             continue;
         };
         let r = c.persist(ctx);
-        ctx.sess.cursors.borrow_mut().insert(name, c);
+        give_back(ctx.sess, &name, c);
         r?;
     }
     Ok(())
@@ -667,18 +800,65 @@ impl Cursor {
         Ok(())
     }
 
+    /// Have its query's plan logged when it is done, where auto_explain asks for that.
+    pub fn explain_nested(&mut self, ctx: &ExecCtx) {
+        if self.lazy.is_none() || !crate::log::logs_nested() {
+            return;
+        }
+        self.explained = crate::ext::auto_explain::start(&ctx.sess.settings.borrow(), true).map(|run| {
+            let instr = run.opts.analyze.then(|| Rc::new(crate::exec::Instr::default()));
+            Box::new(Explained { run, instr, secs: 0.0 })
+        });
+    }
+
+    /// CLOSE, and a loop's end: ExecutorEnd.
+    pub fn end(mut self, ctx: &ExecCtx) -> Result<()> {
+        if let (Some(x), Some(lazy), false) = (self.explained.take(), &self.lazy, self.failed)
+            && x.run.message(x.secs * 1000.0, "", "", &[]).is_some()
+        {
+            let child = ctx.child(&lazy.params);
+            let plan = crate::sql::explain::explain(&lazy.plan, 0, &x.run.opts, &child, &[], x.instr.as_deref(), 0.0, x.secs);
+            if let Some(m) = x.run.message(x.secs * 1000.0, &plan, &self.text, &[]) {
+                crate::ext::auto_explain::emit_nested(ctx, x.run.level, &m);
+            }
+        }
+        self.close()
+    }
+
+    /// What stands for it while its query runs.
+    fn stand_in(&self) -> Cursor {
+        let mut c = Cursor::new([], Vec::new(), None, self.hold, self.scroll, self.text.clone(), self.created);
+        (c.active, c.select, c.rels) = (true, self.select, self.rels.clone());
+        self.stood_by(&mut c);
+        c
+    }
+
+    /// `c`, which stands for it, as it is now.
+    fn stood_by(&self, c: &mut Cursor) {
+        (c.pinned, c.held, c.subxact) = (self.pinned, self.held, self.subxact);
+    }
+
+    fn droppable(&self, name: &str) -> Result<()> {
+        let what = match (self.pinned, self.active) {
+            (true, _) => "pinned",
+            (_, true) => "active",
+            _ => return Ok(()),
+        };
+        Err(Error::new(code::INVALID_CURSOR_STATE, format!("cannot drop {what} portal \"{name}\"")))
+    }
+
     /// Open over `rows`; with `key_table`, each row's last column is its storage key.
     pub fn new(
-        cols: Vec<OutCol>,
+        cols: impl Into<Arc<[OutCol]>>,
         rows: Vec<Row>,
         key_table: Option<u32>,
         hold: bool,
         scroll: bool,
-        text: String,
+        text: impl Into<Rc<str>>,
         created: i64,
     ) -> Cursor {
         let mut c = Cursor {
-            cols,
+            cols: cols.into(),
             rows: Vec::new(),
             base: 0,
             rerun: false,
@@ -692,17 +872,23 @@ impl Cursor {
             hold,
             held: false,
             pinned: false,
+            active: false,
+            select: true,
             scroll,
-            text,
+            text: text.into(),
             created,
             lazy: None,
+            ahead: 0,
+            late: None,
+            explained: None,
+            spare: None,
             projected: false,
             last: None,
             failed: false,
             lim_pos: 0,
             lim_state: LimState::Initial,
             subxact: 0,
-            rels: Vec::new(),
+            rels: Rc::new([]),
             row_marks: false,
             simple: None,
             marks: Vec::new(),
@@ -717,16 +903,17 @@ impl Cursor {
 
     /// Open over a query run as its rows are fetched (`key_table` as for `new`).
     pub fn new_lazy(
-        cols: Vec<OutCol>,
-        lazy: Lazy,
+        cols: impl Into<Arc<[OutCol]>>,
+        lazy: Box<Lazy>,
         key_table: Option<u32>,
         hold: bool,
         scroll: bool,
-        text: String,
+        text: impl Into<Rc<str>>,
         created: i64,
     ) -> Cursor {
         let mut c = Cursor::new(cols, Vec::new(), key_table, hold, scroll, text, created);
         c.projected = lazy.project.is_some();
+        c.select = !lazy.fill;
         c.plain = lazy.project.is_none() && lazy.qual.is_none() && !lazy.fill;
         c.rerun = scroll && c.plain && lazy.coerce.is_none() && replayable(&lazy.plan);
         c.marks = marked_tables(&lazy.plan);
@@ -759,6 +946,51 @@ impl Cursor {
                 None => self.paged = None,
             }
         }
+    }
+
+    /// A PL/pgSQL loop reads it one row at a time: where nothing can tell (the query runs only
+    /// immutable functions and locks nothing), the rows are made some at a time all the same.
+    pub fn read_ahead(&mut self) {
+        let quiet = |p: &Plan| {
+            !crate::sql::explain::plan_observable(p) && !has_row_marks(p) && crate::sql::explain::plan_immutable(p)
+        };
+        if self.plain && !self.scroll && self.lazy.as_ref().is_some_and(|l| quiet(&l.plan)) {
+            self.ahead = 1;
+        }
+    }
+
+    /// The next row, when the query has made it (`read_ahead`).
+    fn made(&mut self) -> Option<Row> {
+        if self.ahead == 0 || self.failed || self.active || !self.streams() || self.pos >= self.produced() {
+            return None;
+        }
+        self.pos += 1;
+        self.portal_pos += 1;
+        self.at_start = false;
+        self.passed()
+    }
+
+    /// More rows after the one just made, as many as the last time and as many again.
+    fn make_more(&mut self, mut ex: Option<&mut Exec<'_>>, ctx: &ExecCtx) -> Result<()> {
+        for _ in 1..self.ahead {
+            let Some(ex) = ex.as_deref_mut() else { break };
+            let r = match ex.pull(ctx) {
+                Ok(Some(r)) => ex.coerce(r, ctx),
+                Ok(None) => break,
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok(r) => self.push_row(r),
+                // (Not a cancel, a timeout, a shortage: those are for now.)
+                Err(e) if matches!(&e.code[..2], "57" | "55" | "53" | "40" | "58" | "XX") => return Err(e),
+                Err(e) => {
+                    self.late = Some(e);
+                    break;
+                }
+            }
+        }
+        self.ahead = (self.ahead * 2).min(64);
+        Ok(())
     }
 
     /// The rows the query has produced so far.
@@ -810,11 +1042,38 @@ impl Cursor {
         let Some(mut lazy) = self.lazy.take() else {
             return f(self, None, ctx);
         };
-        let r = lazy.within(ctx, |ex, ctx| f(self, Some(ex), ctx));
+        let started = self.explained.as_ref().map(|_| std::time::Instant::now());
+        let instr = self.explained.as_ref().and_then(|x| x.instr.clone());
+        let r = lazy.within(ctx, |ex, ctx| {
+            *ctx.instr.borrow_mut() = instr;
+            f(self, Some(ex), ctx)
+        });
+        if let (Some(x), Some(t)) = (&mut self.explained, started) {
+            x.secs += t.elapsed().as_secs_f64();
+        }
         // EOF ends fetching, not the portal's executor lifetime (ExecutorEnd is at
         // CLOSE or commit). Unread hash buffers can still fail when the portal closes.
         self.lazy = Some(lazy);
         r
+    }
+
+    /// The row at its position, let go of by a cursor that keeps none it has passed. Rows and keys
+    /// use the same base; retain just the current key for WHERE CURRENT OF after the fetched row
+    /// has left the portal.
+    fn passed(&mut self) -> Option<Row> {
+        if !self.streams() {
+            return None;
+        }
+        let i = self.pos - 1;
+        let offset = i - self.base;
+        let r = std::mem::take(&mut self.rows[offset]);
+        self.rows.drain(..=offset);
+        if let Some((_, keys)) = &mut self.keys {
+            self.current_key = Some(keys[offset].clone());
+            keys.drain(..=offset);
+        }
+        self.base = i + 1;
+        Some(r)
     }
 
     /// The executor's row at its position, as returned: its target list evaluated again
@@ -825,17 +1084,7 @@ impl Cursor {
             if i < self.base {
                 self.rerun_to(ex.as_deref_mut(), ctx, i)?;
             }
-            if self.streams() {
-                // Rows and keys use the same base; retain just the current key for
-                // WHERE CURRENT OF after the fetched row has left the portal.
-                let offset = i - self.base;
-                let r = std::mem::take(&mut self.rows[offset]);
-                self.rows.drain(..=offset);
-                if let Some((_, keys)) = &mut self.keys {
-                    self.current_key = Some(keys[offset].clone());
-                    keys.drain(..=offset);
-                }
-                self.base = i + 1;
+            if let Some(r) = self.passed() {
                 return Ok(r);
             }
         }
@@ -1029,6 +1278,9 @@ impl Cursor {
                 return Ok(None);
             }
             if self.pos == n {
+                if let Some(e) = self.late.take() {
+                    return Err(e);
+                }
                 let more = match ex.as_deref_mut() {
                     Some(e) => match e.pull(ctx)? {
                         Some(r) if e.project.is_none() => Some(e.coerce(r, ctx)?),
@@ -1042,6 +1294,9 @@ impl Cursor {
                     return Ok(None);
                 };
                 self.push_row(r);
+                if self.ahead > 0 {
+                    self.make_more(ex.as_deref_mut(), ctx)?;
+                }
             }
             self.pos += 1;
             self.enter_page(true);
@@ -1439,6 +1694,7 @@ impl Cursor {
             lazy.close()?;
         }
         self.projected = false;
+        self.ahead = 0;
         self.last = None;
         self.current_key = None;
         self.paged = None;
@@ -2167,12 +2423,12 @@ pub fn spi_cursor_stmt(
                 Some((plan, _)) => Arc::new(plan.clone()),
                 None => bq.plan.clone(),
             };
-            let lazy = Lazy::new(ctx, plan, Rc::new(Vec::new()), None, ctx.child(&[]).keep())
+            let lazy = Lazy::new(ctx, plan, Rc::new(Vec::new()), None, ctx.kept_new())
                 .in_routine(ctx)?
                 .with_params(params.iter().map(|p| p.0.clone()).collect())
                 .for_cursor(ctx, scroll)?;
             let mut c = Cursor::new_lazy(
-                bq.cols.to_vec(),
+                bq.cols.clone(),
                 lazy,
                 keyed.map(|k| k.1),
                 hold,
@@ -2186,7 +2442,7 @@ pub fn spi_cursor_stmt(
             ctx.sess
                 .cursors
                 .borrow_mut()
-                .insert(s.portalname.clone(), c);
+                .insert(s.portalname.clone(), Box::new(c));
             Ok("DECLARE CURSOR".to_string())
         })(),
         N::FetchStmt(s) => (|| {
@@ -2206,12 +2462,12 @@ pub fn spi_cursor_stmt(
         })(),
         N::ClosePortalStmt(s) => {
             if s.portalname.is_empty() {
-                let cursors = std::mem::take(&mut *ctx.sess.cursors.borrow_mut());
-                cursors.into_values().try_for_each(Cursor::close).map(|()| "CLOSE CURSOR ALL".to_string())
+                remove_all(ctx.sess).and_then(|all| all.into_iter().try_for_each(|c| c.close())).map(|()| "CLOSE CURSOR ALL".to_string())
             } else {
-                match ctx.sess.cursors.borrow_mut().remove(&s.portalname) {
-                    Some(c) => c.close().map(|()| "CLOSE CURSOR".to_string()),
-                    None => Err(Error::new(code::INVALID_CURSOR_NAME, format!("cursor \"{}\" does not exist", s.portalname))),
+                match remove(ctx.sess, &s.portalname) {
+                    Err(e) => Err(e),
+                    Ok(Some(c)) => c.close().map(|()| "CLOSE CURSOR".to_string()),
+                    Ok(None) => Err(Error::new(code::INVALID_CURSOR_NAME, format!("cursor \"{}\" does not exist", s.portalname))),
                 }
             }
         }
