@@ -3,6 +3,7 @@
 
 use crate::node::{Catalog, Known};
 use async_trait::async_trait;
+use budget::Who;
 use futures::future::BoxFuture;
 use mysql_engine::{Directory, LoginRecord, Managed, Verifier};
 use mysql_proto::auth;
@@ -32,7 +33,7 @@ impl LocalUsers {
     pub fn known(&self, db: &str, user: &str) -> Known {
         let managed = self.managed.iter().filter(|(m, _)| m.name == user).map(|(m, v)| managed_login(m, *v));
         let made = self.made.lock().get(db).into_iter().flatten().filter(|l| l.user == user).cloned().collect::<Vec<_>>();
-        Known { logins: managed.chain(made).collect(), who: None, max_connections: 500 }
+        Known { logins: managed.chain(made).collect(), max_connections: 500 }
     }
 }
 
@@ -44,6 +45,10 @@ pub fn managed_login(m: &Managed, verifier: [u8; 32]) -> LoginRecord {
 impl Catalog for LocalUsers {
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
         Box::pin(async move { Ok(self.known(db, user)) })
+    }
+
+    fn payer<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Option<Who>> {
+        Box::pin(async { None })
     }
 }
 

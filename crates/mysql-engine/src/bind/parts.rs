@@ -56,9 +56,10 @@ fn alike(a: &Type, b: &Type) -> bool {
 /// Its value depends on who asks, or has more digits than a column of its type.
 fn varies(e: &Expr) -> bool {
     e.any(&mut |e| match &e.kind {
-        ExprKind::Slot(_) => e.ty.kind == Kind::Timestamp,
+        // (A time is of the day it is asked on, where a date is made of it.)
+        ExprKind::Slot(_) => matches!(e.ty.kind, Kind::Timestamp | Kind::Time),
         ExprKind::Call { function, args } => match function.0.name() {
-            "/" => true,
+            "/" | "from_unixtime" => true,
             "week" => args.len() == 1,
             _ => false,
         },

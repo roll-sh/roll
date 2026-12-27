@@ -632,6 +632,14 @@ impl Draft<'_> {
         });
     }
 
+    /// The new password of the account `id`, if this gives it one.
+    pub fn password_of(&self, id: u64) -> Option<[u8; 32]> {
+        self.put.iter().find(|l| l.id == id).and_then(|l| match l.verifier {
+            Verifier::Is(v) => Some(v),
+            _ => None,
+        })
+    }
+
     /// Store it. Whatever fails between the two stores lets nobody in: a login needs the control
     /// plane's record and the account it names, so a record comes before its account and goes after.
     pub async fn commit(mut self) -> Result<()> {

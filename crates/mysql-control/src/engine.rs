@@ -1,7 +1,7 @@
 //! The databases in use on this node: mysql-server's connections and the console's queries, both on
 //! mysql-engine. A database is opened by its first use and let go a few seconds after its last.
 
-use crate::users::{self, Users};
+use crate::users::{self, Login, Users};
 use crate::{SCHEMA, console};
 use crate::sql::{Answer, Query};
 use budget::Who;
@@ -56,9 +56,12 @@ impl mysql_server::Catalog for Logins {
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
         Box::pin(async move {
             let Some((_, logins)) = self.users.records(db, user)? else { return Ok(Known::default()) };
-            let who = self.pays.get().map(|f| f(db)).map(|p| Who::new(&p.account, db).with_percent(p.percent));
-            Ok(Known { logins, who, max_connections: MAX_CONNECTIONS })
+            Ok(Known { logins, max_connections: MAX_CONNECTIONS })
         })
+    }
+
+    fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<Who>> {
+        Box::pin(async move { self.pays.get().map(|f| f(db)).map(|p| Who::new(&p.account, db).with_percent(p.percent)) })
     }
 }
 
@@ -77,13 +80,25 @@ impl mysql_server::Engine for Stored {
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Open> {
         let tenant = self.catalog.live(id)?.tenant;
         let directory = Arc::new(users::Logins { users: self.users.clone(), db: id.to_string() });
-        let served = Served::open(self.store.clone(), self.work.clone(), tenant, connections, directory).await?;
+        let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections, directory).await?;
         let (usage, of) = (self.usage.clone(), id.to_string());
         served.0.meter(move |u| {
             usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
         });
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
-        Ok(Open { served, id: id.to_string(), usage: self.usage.clone() })
+        Ok(Open { served, id: id.to_string(), tenant, usage: self.usage.clone() })
+    }
+
+    async fn is_current(&self, id: &str, db: &Open) -> bool {
+        match self.catalog.live(id) {
+            Ok(d) => d.tenant == db.tenant,
+            Err(Error::NotFound(_) | Error::Conflict { .. }) => false,
+            // Nobody knows: what is open goes on.
+            Err(e) => {
+                tracing::warn!(id, error = %e, "whether an open database is the catalog's couldn't be read");
+                true
+            }
+        }
     }
 }
 
@@ -91,6 +106,8 @@ impl mysql_server::Engine for Stored {
 pub struct Open {
     served: Served,
     id: String,
+    /// Where its data was when it was opened.
+    tenant: String,
     usage: Arc<Usage>,
 }
 
@@ -151,6 +168,14 @@ impl mysql_server::Session for Counted {
 
     fn killed(&self) -> BoxFuture<'static, ()> {
         self.session.killed()
+    }
+
+    fn new_password(&mut self) -> Option<[u8; 32]> {
+        self.session.new_password()
+    }
+
+    fn traffic(&mut self, received: u64, sent: u64) {
+        self.session.traffic(received, sent)
     }
 
     async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
@@ -259,8 +284,8 @@ impl crate::Engine for Engine {
         })
     }
 
-    fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()> {
-        Box::pin(async move { self.node.disconnect(id, Some(user)) })
+    fn end_user<'a>(&'a self, login: &'a Login) -> Fut<'a, ()> {
+        Box::pin(async move { self.node.disconnect_account(&login.db, &login.user, login.account) })
     }
 
     fn users_changed<'a>(&'a self, id: &'a str) -> Fut<'a, ()> {

@@ -53,12 +53,16 @@ wait for the next connection.
 
 - `DROP USER` and `ACCOUNT LOCK` end the account's sessions that are awake, at once. One asleep is
   refused when it wakes. (MySQL leaves both open.)
-- Deleting a user of the API: the control plane calls `Node::disconnect(db, Some(user))`, and
-  `Engine::users_changed()` if the database is loaded.
+- Deleting a user, or giving one another password, through the API: the control plane calls
+  `Node::disconnect_account(db, user, id)`, which leaves those of the same name at another host alone, and for a
+  user of the API `Engine::users_changed()` if the database is loaded.
+- **A password that leaked** (`Mysql::revoke_leaked`): it is replaced, and the node that serves the database is told
+  to end its connections, whichever node heard of the leak. No lease is taken for a database nobody uses.
 - **A new password ends the connections of the old one**, whichever way it was changed: the API, as
   [http-api.md](../mysql/http-api.md) says, or `ALTER USER`. (MySQL leaves them open.) A leaked password is
   the usual reason to change one. The node that serves the database closes them; a session asleep, there or
-  on another node, is compared with today's password when it wakes, and refused.
+  on another node, is compared with today's password when it wakes, and refused. The connection that changed
+  its own user's password stays, awake or asleep (`Session::new_password`).
 
 ## Passwords
 
@@ -168,7 +172,10 @@ Users of the API are safe from that.
   the client's address (from the PROXY header, where there is one). Asked again whenever a session wakes:
   it has to be the same account with the same password.
 - A record whose verifier is none, or that is locked, is a wrong password. `require_tls` on a plain
-  connection too. `max_connections` is for that account on one node (1226), 0 for no limit of its own.
+  connection too. `max_connections` is for that account on one node (1226), 0 for no limit of its own. A
+  connection whose database moves takes its place along: it isn't refused in the middle of its work.
+- `Catalog::payer` is asked once the password was right, when a session wakes, and every 30 s while a database is in
+  use without a break. A wrong password costs one look at the logins.
 - Carry `host` and `id` (`Start`, `Resume`) to `Access::Account`, for users of the API with
   `host: "%"` and `id: created_ms`. `Access::Full` and `ReadOnly` are only for roll's own requests.
 - `Options::directory` is the control plane's, made for that database.
@@ -188,7 +195,10 @@ Users of the API are safe from that.
   asked: a branch has its parent's accounts, and roles have no login.
 - A user made in SQL is changed and deleted in the database, as `ALTER USER` and `DROP USER` do it. A login whose
   account isn't there (a restore went back to before it) goes with the first of the two.
-- `/query` connects as `ROLL` with `Access::Full` or `Access::ReadOnly`.
+- `/query` connects as `ROLL` with `Access::Full`, `Access::Data` (it writes, and changes no accounts) or
+  `Access::ReadOnly`. What a `Data` request makes runs as `roll` and can't be given another definer (1227), and
+  a stored program that runs as `roll` changes no accounts, whoever calls it: nobody leaves one behind for
+  somebody who may do more.
 - After a user is made or deleted: `Engine::users_changed()` where the database is loaded, and
   `disconnect` for a deleted one.
 - docs/mysql/README.md and http-api.md say that `CREATE USER` is refused: that goes with this.
