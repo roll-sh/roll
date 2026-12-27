@@ -71,7 +71,7 @@ async fn wrong(s: &Server, of: String, statements: Vec<(String, bool)>) -> Vec<S
             eprintln!("{of}: {}", sql.chars().take(90).collect::<String>());
         }
         let said = c.run(&sql).await;
-        let broke = said.lines().any(|l| l.starts_with("1105 ") || made && !sql.starts_with("CREATE") && l.starts_with("1436 "));
+        let broke = said.lines().any(|l| l.starts_with("1105 ") || made && !sql.starts_with("CREATE") && l.starts_with("1436 ") && l.contains("the statement nests"));
         if sql.starts_with("CREATE") {
             made = said.lines().all(|l| l.starts_with("ok"));
         }

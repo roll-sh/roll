@@ -302,14 +302,15 @@ impl Binder<'_> {
             let bound = self.during("field list", Phase::Input, |b| b.expr(&i.ast));
             let copied = self.copied.unwrap_or(0) - before.unwrap_or(0);
             // (As large as its own text makes it is well: an index can serve conditions on it only here.)
-            let large = self.large || bound.as_ref().is_ok_and(|e| e.height() > HIGHEST || copied > LARGEST && e.nodes() > LARGEST);
+            // Where rows are changed it can't be a table instead: then it may be as large as all of another's.
+            let most = if self.changing { LARGE } else { LARGEST };
+            let large = self.large || bound.as_ref().is_ok_and(|e| e.height() > HIGHEST || copied > most && e.nodes() > most);
             let (e, size) = match (large, self.changing) {
                 (false, _) => bound.map(|e| { let n = e.nodes(); (e, n) })?,
                 (true, false) => {
                     self.large = true;
                     return Err(Error::new(1041, "Out of memory; a view's column stands for too large an expression").into());
                 }
-                // Each has as much as all of one that isn't changed.
                 (true, true) => {
                     (self.large, self.copied) = (false, before);
                     (typing::constant(Value::Null, Type::new(mysql_types::Kind::Null)), TOO_LARGE)
