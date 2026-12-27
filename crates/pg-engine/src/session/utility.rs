@@ -976,6 +976,8 @@ impl Session {
                     plan = ran;
                 }
                 run = Some((instr, t.elapsed().as_secs_f64()));
+            } else {
+                crate::exec::dml::check_targets(&plan.0, ctx)?;
             }
             let instr = run.as_ref().map(|(i, _)| &**i);
             Ok(explain(

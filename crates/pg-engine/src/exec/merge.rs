@@ -41,38 +41,43 @@ pub struct MergeNode {
     pending: Option<Row>,
 }
 
+/// CheckValidResultRel: each UPDATE / DELETE action, on the target and its members.
+pub(super) fn merge_targets(plan: &MergePlan, ctx: &ExecCtx) -> Result<()> {
+    if !plan.rules.view {
+        use crate::catalog::pubsub::RiCmd;
+        let tables = std::iter::once(&plan.rules.table)
+            .chain(plan.members.iter().map(|m| &m.rules.table));
+        for t in tables {
+            // (A foreign table among them: no MERGE, whatever the wrapper. Not when a
+            // constant false join condition leaves only the dummy root result relation.)
+            let excluded = matches!(
+                &plan.join_cond,
+                Some(crate::sql::expr::Expr::Const(crate::types::Value::Bool(false) | crate::types::Value::Null, _))
+            );
+            if t.foreign.is_some() && !excluded {
+                return Err(crate::error::Error::new(
+                    crate::error::code::FEATURE_NOT_SUPPORTED,
+                    format!("cannot execute MERGE on relation \"{}\"", t.name),
+                )
+                .detail("This operation is not supported for foreign tables."));
+            }
+            for a in &plan.actions {
+                let cmd = match a.cmd {
+                    crate::sql::plan::MergeCmd::Update { .. } => RiCmd::Update,
+                    crate::sql::plan::MergeCmd::Delete { .. } => RiCmd::Delete,
+                    _ => continue,
+                };
+                super::dml::check_replica_identity(t, cmd, ctx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl MergeNode {
     pub fn new(plan: Box<MergePlan>, ctx: &ExecCtx) -> Result<Self> {
         ctx.txn.borrow_mut().output_cid();
-        // CheckValidResultRel: each UPDATE / DELETE action, on the target and its members.
-        if !plan.rules.view {
-            use crate::catalog::pubsub::RiCmd;
-            let tables = std::iter::once(&plan.rules.table)
-                .chain(plan.members.iter().map(|m| &m.rules.table));
-            for t in tables {
-                // (A foreign table among them: no MERGE, whatever the wrapper. Not when a
-                // constant false join condition leaves only the dummy root result relation.)
-                let excluded = matches!(
-                    &plan.join_cond,
-                    Some(crate::sql::expr::Expr::Const(crate::types::Value::Bool(false) | crate::types::Value::Null, _))
-                );
-                if t.foreign.is_some() && !excluded {
-                    return Err(crate::error::Error::new(
-                        crate::error::code::FEATURE_NOT_SUPPORTED,
-                        format!("cannot execute MERGE on relation \"{}\"", t.name),
-                    )
-                    .detail("This operation is not supported for foreign tables."));
-                }
-                for a in &plan.actions {
-                    let cmd = match a.cmd {
-                        crate::sql::plan::MergeCmd::Update { .. } => RiCmd::Update,
-                        crate::sql::plan::MergeCmd::Delete { .. } => RiCmd::Delete,
-                        _ => continue,
-                    };
-                    super::dml::check_replica_identity(t, cmd, ctx)?;
-                }
-            }
-        }
+        merge_targets(&plan, ctx)?;
         let events = plan.events();
         let update_cols = plan.update_cols();
         for e in &events {

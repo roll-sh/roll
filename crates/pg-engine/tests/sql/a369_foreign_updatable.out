@@ -1,0 +1,318 @@
+> create extension postgres_fdw
+-- CREATE EXTENSION
+
+> create extension file_fdw
+-- CREATE EXTENSION
+
+> create server a369u_on foreign data wrapper postgres_fdw options (host 'nowhere.invalid')
+-- CREATE SERVER
+
+> create server a369u_off foreign data wrapper postgres_fdw options (host 'nowhere.invalid', updatable 'false')
+-- CREATE SERVER
+
+> create server a369u_f foreign data wrapper file_fdw
+-- CREATE SERVER
+
+> create foreign table a369u_yes (a int) server a369u_on
+-- CREATE FOREIGN TABLE
+
+> create foreign table a369u_no (a int) server a369u_on options (updatable 'false')
+-- CREATE FOREIGN TABLE
+
+> create foreign table a369u_no2 (a int) server a369u_off
+-- CREATE FOREIGN TABLE
+
+> create foreign table a369u_yes2 (a int) server a369u_off options (updatable 'true')
+-- CREATE FOREIGN TABLE
+
+> create foreign table a369u_file (a int) server a369u_f options (filename '/nonexistent')
+-- CREATE FOREIGN TABLE
+
+> select relname, pg_relation_is_updatable(oid, false) as m, pg_column_is_updatable(oid, 1::int2, false) as c from pg_class where relname like 'a369u%' order by 1
+relname:name | m:int4 | c:bool
+a369u_file | 0 | f
+a369u_no | 0 | f
+a369u_no2 | 0 | f
+a369u_yes | 28 | t
+a369u_yes2 | 28 | t
+-- SELECT 5
+
+> select table_name, is_insertable_into from information_schema.tables where table_name like 'a369u%' order by 1
+table_name:name | is_insertable_into:varchar
+a369u_file | NO
+a369u_no | NO
+a369u_no2 | NO
+a369u_yes | YES
+a369u_yes2 | YES
+-- SELECT 5
+
+> select table_name, is_updatable from information_schema.columns where table_name like 'a369u%' order by 1
+table_name:name | is_updatable:varchar
+a369u_file | NO
+a369u_no | NO
+a369u_no2 | NO
+a369u_yes | YES
+a369u_yes2 | YES
+-- SELECT 5
+
+> insert into a369u_no values (1)
+ERROR 55000: foreign table "a369u_no" does not allow inserts
+
+> update a369u_no set a = 2
+ERROR 55000: foreign table "a369u_no" does not allow updates
+
+> delete from a369u_no
+ERROR 55000: foreign table "a369u_no" does not allow deletes
+
+> insert into a369u_no2 values (1)
+ERROR 55000: foreign table "a369u_no2" does not allow inserts
+
+> update a369u_no2 set a = 2
+ERROR 55000: foreign table "a369u_no2" does not allow updates
+
+> delete from a369u_no2
+ERROR 55000: foreign table "a369u_no2" does not allow deletes
+
+> insert into a369u_file values (1)
+ERROR 0A000: cannot insert into foreign table "a369u_file"
+
+> update a369u_file set a = 1
+ERROR 0A000: cannot update foreign table "a369u_file"
+
+> delete from a369u_file
+ERROR 0A000: cannot delete from foreign table "a369u_file"
+
+> explain (costs off) insert into a369u_no values (1)
+ERROR 55000: foreign table "a369u_no" does not allow inserts
+
+> create table a369u_p (a int) partition by list (a)
+-- CREATE TABLE
+
+> create foreign table a369u_p1 partition of a369u_p for values in (1) server a369u_off
+-- CREATE FOREIGN TABLE
+
+> insert into a369u_p values (1)
+ERROR 55000: foreign table "a369u_p1" does not allow inserts
+
+> create table a369u_src (a int)
+-- CREATE TABLE
+
+> update a369u_no set a = 2 where false
+ERROR 55000: foreign table "a369u_no" does not allow updates
+
+> delete from a369u_no using a369u_src s where s.a = a369u_no.a
+ERROR 55000: foreign table "a369u_no" does not allow deletes
+
+> update a369u_no set a = s.a from a369u_src s where s.a = a369u_no.a
+ERROR 55000: foreign table "a369u_no" does not allow updates
+
+> with w as (delete from a369u_no returning a) select * from w
+ERROR 55000: foreign table "a369u_no" does not allow deletes
+
+> create view a369u_v as select * from a369u_no
+-- CREATE VIEW
+
+> update a369u_v set a = 1
+ERROR 55000: foreign table "a369u_no" does not allow updates
+
+> delete from a369u_v
+ERROR 55000: foreign table "a369u_no" does not allow deletes
+
+> insert into a369u_v values (1)
+ERROR 55000: foreign table "a369u_no" does not allow inserts
+
+> prepare a369u_q as update a369u_no set a = 1
+-- PREPARE
+
+> execute a369u_q
+ERROR 55000: foreign table "a369u_no" does not allow updates
+
+> do $$ begin update a369u_no set a = 1; end $$
+ERROR 55000: foreign table "a369u_no" does not allow updates
+CONTEXT: SQL statement "update a369u_no set a = 1"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> create function a369u_fn() returns void language sql as 'delete from a369u_no'
+-- CREATE FUNCTION
+
+> select a369u_fn()
+ERROR 55000: foreign table "a369u_no" does not allow deletes
+CONTEXT: SQL function "a369u_fn" statement 1
+
+> explain (costs off) update a369u_no set a = 1
+ERROR 55000: foreign table "a369u_no" does not allow updates
+
+> explain (costs off) delete from a369u_no
+ERROR 55000: foreign table "a369u_no" does not allow deletes
+
+> explain (costs off) insert into a369u_file values (1)
+ERROR 0A000: cannot insert into foreign table "a369u_file"
+
+> explain (costs off) update a369u_file set a = 1
+ERROR 0A000: cannot update foreign table "a369u_file"
+
+> explain (costs off) with w as (delete from a369u_no returning a) select 1
+ERROR 55000: foreign table "a369u_no" does not allow deletes
+
+> explain (costs off) execute a369u_q
+ERROR 55000: foreign table "a369u_no" does not allow updates
+
+> explain (generic_plan, costs off) update a369u_no set a = $1
+ERROR 55000: foreign table "a369u_no" does not allow updates
+
+> explain (costs off) update a369u_yes set a = 1
+QUERY PLAN:text
+Update on a369u_yes
+  ->  Foreign Update on a369u_yes
+-- EXPLAIN
+
+> alter foreign table a369u_no options (set updatable 'true')
+-- ALTER FOREIGN TABLE
+
+> explain (costs off) delete from a369u_no
+QUERY PLAN:text
+Delete on a369u_no
+  ->  Foreign Delete on a369u_no
+-- EXPLAIN
+
+> explain (costs off) execute a369u_q
+QUERY PLAN:text
+Update on a369u_no
+  ->  Foreign Update on a369u_no
+-- EXPLAIN
+
+> alter foreign table a369u_no options (set updatable 'false')
+-- ALTER FOREIGN TABLE
+
+> explain (costs off) execute a369u_q
+ERROR 55000: foreign table "a369u_no" does not allow updates
+
+> deallocate a369u_q
+-- DEALLOCATE
+
+> update a369u_p set a = 1
+ERROR 55000: foreign table "a369u_p1" does not allow updates
+
+> explain (costs off) delete from a369u_p
+ERROR 55000: foreign table "a369u_p1" does not allow deletes
+
+> create table a369u_par (a int)
+-- CREATE TABLE
+
+> create foreign table a369u_ch () inherits (a369u_par) server a369u_off
+-- CREATE FOREIGN TABLE
+
+> update a369u_par set a = 1
+ERROR 55000: foreign table "a369u_ch" does not allow updates
+
+> delete from a369u_par
+ERROR 55000: foreign table "a369u_ch" does not allow deletes
+
+> update only a369u_par set a = 1
+-- UPDATE 0
+
+> insert into a369u_par values (1)
+-- INSERT 0 1
+
+> explain (costs off) update a369u_par set a = 1
+ERROR 55000: foreign table "a369u_ch" does not allow updates
+
+> create materialized view a369u_mv as select 1 as a
+-- SELECT 1
+
+> create sequence a369u_sq
+-- CREATE SEQUENCE
+
+> merge into a369u_yes t using a369u_src s on t.a = s.a when matched then delete
+ERROR 0A000: cannot execute MERGE on relation "a369u_yes"
+DETAIL: This operation is not supported for foreign tables.
+
+> merge into a369u_mv t using a369u_src s on t.a = s.a when matched then delete
+ERROR 0A000: cannot execute MERGE on relation "a369u_mv"
+DETAIL: This operation is not supported for materialized views.
+
+> merge into a369u_sq t using a369u_src s on t.last_value = s.a when matched then delete
+ERROR 0A000: cannot execute MERGE on relation "a369u_sq"
+DETAIL: This operation is not supported for sequences.
+
+> explain (costs off) merge into a369u_p t using a369u_src s on t.a = s.a when matched then delete
+ERROR 0A000: cannot execute MERGE on relation "a369u_p1"
+DETAIL: This operation is not supported for foreign tables.
+
+> set client_min_messages = error
+-- SET
+
+> create table a369u_ri (a int unique)
+-- CREATE TABLE
+
+> create publication a369u_pub for table a369u_ri
+-- CREATE PUBLICATION
+
+> reset client_min_messages
+-- RESET
+
+> explain (costs off) update a369u_ri set a = 1
+ERROR 55000: cannot update table "a369u_ri" because it does not have a replica identity and publishes updates
+HINT: To enable updating the table, set REPLICA IDENTITY using ALTER TABLE.
+
+> explain (costs off) delete from a369u_ri
+ERROR 55000: cannot delete from table "a369u_ri" because it does not have a replica identity and publishes deletes
+HINT: To enable deleting from the table, set REPLICA IDENTITY using ALTER TABLE.
+
+> explain (costs off) insert into a369u_ri values (1)
+QUERY PLAN:text
+Insert on a369u_ri
+  ->  Result
+-- EXPLAIN
+
+> explain (costs off) insert into a369u_ri values (1) on conflict (a) do update set a = 2
+ERROR 55000: cannot update table "a369u_ri" because it does not have a replica identity and publishes updates
+HINT: To enable updating the table, set REPLICA IDENTITY using ALTER TABLE.
+
+> drop publication a369u_pub
+-- DROP PUBLICATION
+
+> explain (costs off) delete from a369u_ri
+QUERY PLAN:text
+Delete on a369u_ri
+  ->  Seq Scan on a369u_ri
+-- EXPLAIN
+
+> drop materialized view a369u_mv
+-- DROP MATERIALIZED VIEW
+
+> drop sequence a369u_sq
+-- DROP SEQUENCE
+
+> drop function a369u_fn()
+-- DROP FUNCTION
+
+> drop view a369u_v
+-- DROP VIEW
+
+> drop table a369u_par cascade
+NOTICE 00000: drop cascades to foreign table a369u_ch
+-- DROP TABLE
+
+> drop table a369u_ri, a369u_src
+-- DROP TABLE
+
+> drop table a369u_p
+-- DROP TABLE
+
+> drop extension postgres_fdw cascade
+NOTICE 00000: drop cascades to 6 other objects
+DETAIL: drop cascades to server a369u_on
+DETAIL: drop cascades to foreign table a369u_yes
+DETAIL: drop cascades to foreign table a369u_no
+DETAIL: drop cascades to server a369u_off
+DETAIL: drop cascades to foreign table a369u_no2
+DETAIL: drop cascades to foreign table a369u_yes2
+-- DROP EXTENSION
+
+> drop extension file_fdw cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to server a369u_f
+DETAIL: drop cascades to foreign table a369u_file
+-- DROP EXTENSION
+

@@ -245,6 +245,7 @@ pub fn open_update(up: &UpdatePlan, ctx: &ExecCtx) -> Result<Option<BoxNode>> {
         return Ok(None);
     }
     let Some(direct) = update(up, &ctx.catalog(), ctx.fmt()) else { return Ok(None) };
+    crate::exec::dml::update_targets(up, ctx)?;
     let set_cols = crate::exec::dml::updated_cols(&up.rules, &up.sets);
     DirectNode::start(t.clone(), direct, up.returning.clone(), up.rules.triggers.clone(), tt::UPDATE, set_cols, ctx).map(Some)
 }
@@ -256,6 +257,7 @@ pub fn open_delete(dp: &DeletePlan, ctx: &ExecCtx) -> Result<Option<BoxNode>> {
         return Ok(None);
     }
     let Some(direct) = delete(dp, &ctx.catalog(), ctx.fmt()) else { return Ok(None) };
+    crate::exec::dml::delete_targets(dp, ctx)?;
     DirectNode::start(dp.table.clone(), direct, dp.returning.clone(), dp.triggers.clone(), tt::DELETE, Vec::new(), ctx).map(Some)
 }
 

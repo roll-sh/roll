@@ -147,6 +147,8 @@ pub(crate) fn explain(
             plan = ran;
         }
         run = Some((instr, t.elapsed().as_secs_f64()));
+    } else {
+        crate::exec::dml::check_targets(&plan.0, ctx)?;
     }
     let shown: &[Value] = if generic { &[] } else { &values };
     let out = crate::sql::explain::explain(
