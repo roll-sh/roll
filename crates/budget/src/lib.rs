@@ -248,6 +248,10 @@ impl Budget {
                 *held -= n;
                 if *held == 0 {
                     of.remove(key);
+                    // Many at a time leave no room behind that nobody needs.
+                    if of.capacity() > 64 && of.len() < of.capacity() / 8 {
+                        of.shrink_to(of.len() * 2);
+                    }
                 }
             }
         }

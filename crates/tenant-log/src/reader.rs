@@ -3,14 +3,14 @@
 
 use crate::manifest::{Piece, Place, READ_AHEAD, Run};
 use crate::segment::{self, Entry, Fence, Header, Index};
-use crate::tuning::tuning;
+use crate::tuning::{HashMap, HashSet, tuning};
 use crate::{Error, Lsn, Result};
 use anyhow::Context;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use pg_storage::Objects;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// One log as far as it has been read. The opens and branches that need it at a time share it, so a
@@ -135,7 +135,7 @@ impl LogReader {
             let index: Index = crate::manifest::get_json(&self.objects, &key).await?;
             let fences = index.fences.into_iter().filter(|f| of.contains(&f.1.tenant)).collect();
             let block_of = of.clone();
-            let mut block = Block { of, entries: HashMap::new(), fences };
+            let mut block = Block { of, entries: HashMap::default(), fences };
             for (seq, e) in index.entries.into_iter().filter(|e| block_of.contains(&e.1.tenant)) {
                 block.entries.entry(e.tenant.clone()).or_default().push((seq, e));
             }
