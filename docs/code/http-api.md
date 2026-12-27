@@ -2475,7 +2475,7 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
        event: machine          id: <cursor>   data: {type: "machine", cursor, machine: Machine}
        event: machine_removed  id: <cursor>   data: {type: "machine_removed", cursor, machine: mch_…}
        event: delta            (no id)        data: {type: "delta", machine, delta: Delta}
-       event: usage            (no id)        data: {type: "usage", machine, usage: {cpu, memory?, disk?, cleared? /* {at, bytes}: what its daemon last cleared by itself, as the disk was almost full */}}
+       event: usage            (no id)        data: {type: "usage", machine, usage: {cpu, memory?, disk?, cleared? /* {at, bytes}: what its daemon last cleared by itself, as the disk was almost full */, ports? /* a sandbox's: [{port, name?}], what listens there and may be a page */}}
                                               (what the machine is using now: `cpu` percent of all its
                                               CPUs, `memory` and `disk` {used, total} in bytes; every few
                                               seconds while it's connected, the newest wins)
@@ -2893,6 +2893,14 @@ POST   /v1/code/agents/{owner}/sandboxes/{id}/disk {gb?, max_gb? /* one of them 
        runs low (docs/code/agents.md, "Room on the disk"), at any time. What isn't given stays. 400 neither;
        404 unknown; 409 its disk can't change (disk_max_gb unset), it isn't running or it's changing state;
        422 smaller than it is, or past disk_limit_gb; 503 no room for it now
+PUT    /v1/code/agents/{owner}/sandboxes/{id}/ports/{port} {public: boolean} → Sandbox
+       Whether anyone with its address may open what runs on the port, or only the owner's people (as every port
+       starts; docs/code/agents.md, "Previews"). A person's: 403 for a bot. 400 port 0; 404 unknown; 409 at 32
+       shared ports; 503 without previews.
+POST   /v1/code/sandboxes/visit {to /* the page's URL */, state /* what the preview sent the browser here with */} → {url}
+       A one-use ticket to a page of a sandbox's preview, as the person signed in: url opens it, in the browser it
+       began in, within a minute. 400 not a preview's page; 401; 403 for a token; 404 no such sandbox, or one of an
+       owner they don't manage; 503 without previews.
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
@@ -2922,6 +2930,8 @@ Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: S
            copy_of? /* the sandbox (sbx_…) it was made as a copy of */,
            disk_max_gb? /* how large its disk (size.disk_gb: what it is now) gets by itself; unset where it can't change */,
            disk_limit_gb? /* the largest its memory and plan allow */,
+           preview? /* where its ports open in a browser, with "{port}" for the port; unset without previews */,
+           public_ports: number[] /* those anyone with the address may open */,
            plan_limit?: PlanLimit /* the plan limit behind error, when it was one */}
 PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no sooner than retry_after */
                    | "size_not_allowed" | "account_suspended" /* 403s */ | "spend_cap_reached" /* 402 */,
@@ -2930,7 +2940,8 @@ PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no soo
              account? /* whose plan: org_… or usr_… */, retry_after? /* seconds */}
 SandboxInfo = {local? /* true: in this server's own Docker, as SandboxList.local */, size /* a Size name */, tier /* as Size.tier */, status /* as Sandbox.status */, hourly?: SandboxPrice,
                stopped_reason? /* as Sandbox.stopped_reason */,
-               disk?: {gb, max_gb} /* its size and what it grows to by itself, where that can change */}   (Machine.sandbox)
+               disk?: {gb, max_gb} /* its size and what it grows to by itself, where that can change */,
+               preview?, public_ports? /* as Sandbox's */}   (Machine.sandbox)
 Size = {name /* "standard" */, cpu, memory_gb, disk_gb, tier: "shared" | "vm" /* vm: a microVM with its own kernel (Docker
         runs natively), on the machines backend only; "shared" when a client reads one from before tiers */}
 SandboxPrice = {running: {price_usd /* an hour running */},

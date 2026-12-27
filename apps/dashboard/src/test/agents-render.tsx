@@ -104,6 +104,7 @@ export function fakeServices(
       stop: vi.fn(),
       update: vi.fn(),
       disk: vi.fn(),
+      sharePort: vi.fn(),
       remove: vi.fn(async () => null),
       usage: vi.fn(async () => ({ owner: "acme", month: "2026-11", sandboxes: [], totals: NO_CHARGES })),
       ...sandboxes,

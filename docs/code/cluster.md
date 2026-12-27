@@ -163,6 +163,7 @@ the node item, above).
   | `/v1/code/agents/connect` (a daemon's WebSocket) | the lease `agents:<owner id>` of the machine token's owner |
   | MCP tool calls (`/v1/code/mcp`) | the routes they call, routed as above (MCP calls the API router in process) |
   | preview hosts (`chg-<id>.<preview domain>`) | the change's repo |
+  | sandboxes' preview hosts (`sbx-<machine>-<port>.<preview domain>`) | the lease `agents:<owner id>` of the machine's owner |
   | everything else: info, health, names, owners, tokens, the repo list and creating repos, pricing, review apps, GitHub setup, installations and webhooks, starting and polling an agent login | runs on the node that got it |
 
   A name or id that doesn't exist runs where it arrived (its 404). The owner holds a guard for

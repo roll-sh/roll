@@ -1821,11 +1821,13 @@ struct CodeNode {
 
 impl CodeNode {
     /// Requests for preview hosts go to the preview's container, the rest to `router`.
-    /// Requests for an owner's model gateway's public address go to its machine.
+    /// Requests for an owner's model gateway's public address go to its machine, and those for a
+    /// sandbox's preview to the sandbox.
     fn router(&self, router: axum::Router) -> axum::Router {
         router
             .layer(axum::middleware::from_fn_with_state(self.previews.clone(), code_preview::route))
             .layer(axum::middleware::from_fn_with_state(self.code.clone(), code_control::agents::public::route))
+            .layer(axum::middleware::from_fn_with_state(self.code.clone(), code_control::agents::sandbox::ports::route))
     }
 }
 
@@ -1963,6 +1965,11 @@ async fn start_code(
             Some(u) => Some(u.trim().trim_end_matches('/').to_string()),
             // Behind the edge `edge::configure` set it; anywhere else it's off until it's set.
             None => None,
+        },
+        // Sandboxes' previews, beside roll code's own (`code_preview`): https behind the edge.
+        sandbox_preview_url: {
+            let domain = args.code_preview_domain.trim_matches('.').to_ascii_lowercase();
+            Some(domain).filter(|d| !d.is_empty()).map(|d| if args.edge.enabled { format!("https://{d}") } else { format!("http://{d}:{}", args.api.port()) })
         },
         ..code_control::Config::local(home.to_path_buf())
     };

@@ -78,7 +78,9 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     copy_of TEXT,
     -- How large its disk gets by itself, as its backend last said (disk_gb is what it is now).
     -- NULL where it can't change.
-    disk_max_gb INTEGER
+    disk_max_gb INTEGER,
+    -- Ports anyone with their address may open (a JSON array; `ports.rs`). NULL: none.
+    public_ports TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_sandboxes_owner ON agent_sandboxes (owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS agent_sandboxes_machine ON agent_sandboxes (machine_id);
@@ -139,6 +141,8 @@ pub struct SandboxRow {
     pub copy_of: Option<String>,
     /// How large its disk gets by itself (`size.disk_gb` is what it is now); `None`: it can't change.
     pub disk_max_gb: Option<u32>,
+    /// Ports anyone with their address may open.
+    pub public_ports: Vec<u16>,
 }
 
 /// The roll secrets environment a sandbox's env has values of, and which of its variables they
@@ -183,6 +187,9 @@ impl SandboxRow {
             hourly: self.rates.map(|r| r.info()),
             stopped_reason: self.stopped_reason(),
             disk: self.disk_max_gb.map(|max_gb| super::Disk { gb: self.size.disk_gb, max_gb }),
+            // Where it opens is this server's to say, as it answers (`Code::machine_json`).
+            preview: None,
+            public_ports: self.public_ports.clone(),
         }
     }
 
@@ -198,7 +205,7 @@ impl SandboxRow {
 
 const COLS: &str = "id, owner_id, machine_id, name, backend, backend_id, size, cpu, memory_gb, disk_gb, status, desired, sealed, error, \
                     created_at, updated_at, metered_at, deleted_at, last_active_at, secrets_by, secrets_from, secrets_dropped, secrets_unset, \
-                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target, env_scrub, copy_of, disk_max_gb";
+                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target, env_scrub, copy_of, disk_max_gb, public_ports";
 
 pub(crate) fn status_str(s: SandboxStatus) -> &'static str {
     match s {
@@ -254,6 +261,7 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
         env_scrub: r.get::<_, i64>(32)? != 0,
         copy_of: r.get(33)?,
         disk_max_gb: r.get::<_, Option<i64>>(34)?.and_then(|n| u32::try_from(n).ok()),
+        public_ports: r.get::<_, Option<String>>(35)?.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
         account: r.get(27)?,
         project: r.get(28)?,
         plan_limit: r.get::<_, Option<String>>(29)?.and_then(|j| serde_json::from_str(&j).ok()),
@@ -321,6 +329,35 @@ pub fn set_disk(db: &code_sql::Db, id: &str, disk: super::Disk) -> code_sql::Res
         c.execute("UPDATE agent_sandboxes SET disk_gb = ?, disk_max_gb = ?, updated_at = ? WHERE id = ?", params![disk.gb as i64, disk.max_gb as i64, code_sql::now_ms(), id])?;
         let Some(row) = get(c, id)? else { return Ok(None) };
         sync_machine(c, &row)
+    })
+}
+
+/// Whether a set of ports changed ([`set_public_port`]).
+pub enum Shared {
+    Changed(Option<Box<MachineRow>>),
+    Same,
+    /// It shares as many as it may.
+    TooMany,
+}
+
+/// Let anyone with its address open `port`, or only the owner's people again.
+pub fn set_public_port(db: &code_sql::Db, id: &str, port: u16, public: bool, max: usize) -> code_sql::Result<Shared> {
+    db.write(|c| {
+        let Some(mut row) = get(c, id)? else { return Ok(Shared::Same) };
+        if row.public_ports.contains(&port) == public {
+            return Ok(Shared::Same);
+        }
+        if public && row.public_ports.len() >= max {
+            return Ok(Shared::TooMany);
+        }
+        row.public_ports.retain(|p| *p != port);
+        if public {
+            row.public_ports.push(port);
+            row.public_ports.sort_unstable();
+        }
+        let ports = serde_json::to_string(&row.public_ports).unwrap_or_default();
+        c.execute("UPDATE agent_sandboxes SET public_ports = ?, updated_at = ? WHERE id = ?", params![ports, code_sql::now_ms(), id])?;
+        Ok(Shared::Changed(sync_machine(c, &row)?.map(Box::new)))
     })
 }
 
@@ -393,7 +430,7 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
             return Ok(Created::TooManyMachines);
         }
         c.execute(
-            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0, ?, NULL)"),
+            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0, ?, NULL, NULL)"),
             params![
                 n.id,
                 n.owner_id,

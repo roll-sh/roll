@@ -3181,7 +3181,7 @@ pub enum Delta {
 
 /// What a machine is using right now (docs/code/agents.md, "Usage"): sent every few seconds while
 /// it's connected, shown live and never stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineUsage {
     /// Percent of all its CPUs since the last one (0 to 100).
     pub cpu: u8,
@@ -3193,6 +3193,22 @@ pub struct MachineUsage {
     /// What the daemon last cleared by itself as the disk was about to be full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared: Option<DiskFreed>,
+    /// What listens on a sandbox and may be a page to open (docs/code/agents.md, "Previews"),
+    /// lowest port first, at most [`MAX_PORTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<ListeningPort>,
+}
+
+/// Ports one [`MachineUsage`] names at most.
+pub const MAX_PORTS: usize = 32;
+
+/// A port something on the machine listens on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    /// The program that listens (`node`), at most 32 characters; empty when it can't be told.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 /// Room a sandbox's daemon made by itself (docs/code/agents.md, "Room on the disk").
@@ -3239,6 +3255,10 @@ impl MachineUsage {
         self.cpu = self.cpu.min(100);
         for g in [&mut self.memory, &mut self.disk].into_iter().flatten() {
             g.used = g.used.min(g.total);
+        }
+        self.ports.truncate(MAX_PORTS);
+        for p in &mut self.ports {
+            p.name = p.name.chars().filter(|c| !c.is_control()).take(32).collect();
         }
         self
     }
@@ -3437,6 +3457,14 @@ pub struct SandboxInfo {
     /// Its disk, where that can get larger (roll's own machines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<SandboxDisk>,
+    /// Where what listens on its ports opens in a browser (docs/code/agents.md, "Previews"):
+    /// `https://sbx-<machine>-{port}.roll.site`, `{port}` being the port. Unset where the server
+    /// has no domain for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// The ports anyone with that address may open; the rest open only for its owner's people.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_ports: Vec<u16>,
 }
 
 /// A sandbox's disk: how large it is, and how large it gets by itself as it runs low

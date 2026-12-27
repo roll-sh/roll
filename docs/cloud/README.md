@@ -152,6 +152,7 @@ search paths and prepared statements all rely on session state.
 | `s3.us-east-1.roll.site`, `<bucket>.s3.us-east-1.roll.site` | S3 API (path and virtual-host style) | DNS only |
 | `<bucket>.roll.site`, custom domains | public buckets and sites (the CDN Worker) | proxied |
 | `chg-<id>.roll.site` | code previews | proxied |
+| `sbx-<machine>-<port>.roll.site` | sandboxes' previews | proxied |
 | `origin.us-east-1.roll.sh` | the region's NLB, the target of every DNS-only record above | DNS only |
 
 - **roll.sh** is the product; **roll.site** serves only user content: anything a user uploaded
@@ -679,7 +680,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_DRAIN_TIMEOUT` | `90` | seconds a stopping node waits for its leases to move, behind the edge 70 at most (`crates/rolld/src/last_flush.rs`); `ROLL_CODE_DRAIN_TIMEOUT` stays an alias |
 | `ROLL_LOG_FORMAT` | `json` | one JSON object per line, with access lines and metrics (see "Logs") |
 | `ROLL_QUEUES_USER`, `ROLL_QUEUES_PASSWORD` | `roll-admin`, generated in Secrets Manager | roll queues' admin login (guest/guest is refused behind the edge) |
-| `ROLL_CODE_PREVIEW_DOMAIN` | `roll.site` | previews answer on `chg-<id>.roll.site` |
+| `ROLL_CODE_PREVIEW_DOMAIN` | `roll.site` | previews answer on `chg-<id>.roll.site`, sandboxes' on `sbx-<machine>-<port>.roll.site` |
 | `ROLL_CODE_RUNNER` | `fargate` | where checks and previews run: `docker` (this host, the default) or `fargate` ("Isolated work") |
 | `ROLL_CODE_RUNNER_CONCURRENCY` | `16` | checks running at once from one node (each its own Fargate task; on Docker, containers packed within `ROLL_CODE_NODE_*` instead: docs/code/ci.md) |
 | `ROLL_CODE_FARGATE_CLUSTER`, `_SUBNETS`, `_SECURITY_GROUP` | the stack's cluster, isolated subnets (comma separated) and `IsolatedSecurityGroup` | where tasks run |
@@ -919,7 +920,7 @@ against it, then removes everything it created (all named `roll-cloud-e2e-*`).
   ("Isolated work", "Not done yet").
 - **Buckets on roll.site** are served by host (`<bucket>.roll.site/<key>`, the Worker's
   `ROLL_BUCKET_DOMAIN`) and by path on the zone (`roll.site/<bucket>/<key>`); set the deployment's
-  CDN `base_url` to `https://roll.site` so purges reach both. Bucket names starting `chg-` are
+  CDN `base_url` to `https://roll.site` so purges reach both. Bucket names starting `chg-` or `sbx-` are
   reserved for previews.
 - **Queues' confirm latency.** Queue logs are S3 Standard objects, group-committed per node: a
   publisher confirm waits about 73 ms p50 (240 ms p99) with S3's latency modelled at 25 ± 10 ms per

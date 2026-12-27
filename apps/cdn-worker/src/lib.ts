@@ -29,17 +29,17 @@ export const DEFAULT_ROUTES: Route[] = [
   { prefix: "/", kind: "s3", auth: "any" },
 ];
 
-/** Bucket names starting with this are roll code previews' hostnames (`chg-<id>.roll.site`). */
-export const PREVIEW_PREFIX = "chg-";
+/** Bucket names starting with these are previews' hostnames: roll code's (`chg-<id>.roll.site`) and sandboxes' (`sbx-<machine>-<port>.roll.site`). */
+export const PREVIEW_PREFIXES = ["chg-", "sbx-"];
 
 /**
  * Whether `label` can be a bucket served as `<label>.<domain>`: S3's rules for a name without
  * dots (one DNS label; names with dots use path style, as on S3), and none of the names roll
- * reserves (crates/s3-store/src/validate.rs: S3's prefixes and suffixes, and previews' `chg-`).
+ * reserves (crates/s3-store/src/validate.rs: S3's prefixes and suffixes, and previews' `chg-` and `sbx-`).
  */
 export function isBucketLabel(label: string): boolean {
   if (label.length < 3 || label.length > 63 || !/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(label)) return false;
-  return ![PREVIEW_PREFIX, "xn--", "sthree-", "amzn-s3-demo-"].some((p) => label.startsWith(p)) && !/(-s3alias|--ol-s3|--x-s3|--table-s3)$/.test(label);
+  return ![...PREVIEW_PREFIXES, "xn--", "sthree-", "amzn-s3-demo-"].some((p) => label.startsWith(p)) && !/(-s3alias|--ol-s3|--x-s3|--table-s3)$/.test(label);
 }
 
 /** A domain setting without surrounding dots or space, lowercase. */
