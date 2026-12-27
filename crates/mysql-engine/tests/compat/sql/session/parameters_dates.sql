@@ -1,4 +1,4 @@
--- A parameter beside a date that is no date ('' and '0' of old applications) isn't NULL.
+-- A parameter beside a date that is no date ('' and '0' of old applications): NULL in a list, not for <=>.
 CREATE TABLE k (id INT PRIMARY KEY, d DATE, t DATETIME(3), s TIMESTAMP NULL, KEY (d));
 INSERT INTO k VALUES (1, '2024-02-29', '2024-02-29', '2024-02-29'), (2, '2024-01-01', '2024-01-01', '2024-01-01'), (3, '2023-12-31', '2023-12-31 23:59:59.6', '2023-12-31 23:59:59'), (4, NULL, NULL, NULL);
 SELECT id FROM k WHERE d NOT IN ('', '2024-01-01') ORDER BY id;
