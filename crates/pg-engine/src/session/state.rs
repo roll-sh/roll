@@ -776,7 +776,7 @@ impl SessionState {
     /// Where frame `i` is.
     pub fn frame_at(&self, i: usize) -> crate::error::PlAt {
         match self.frames.borrow().get(i) {
-            Some(crate::error::Frame::Pl { at, .. }) => at.clone(),
+            Some(crate::error::Frame::Pl { at, .. }) => *at,
             _ => crate::error::PlAt::Function,
         }
     }

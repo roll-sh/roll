@@ -538,6 +538,8 @@ struct Derived {
     /// and `lock_timeout` (ms).
     default_txn: (crate::txn::Isolation, bool),
     lock_timeout: i64,
+    /// What PL/pgSQL's calls ask of the settings.
+    pl: PlOptions,
     /// `track_counts` is on; `session_replication_role` is `replica` (read for every row
     /// written).
     track_counts: bool,
@@ -622,6 +624,15 @@ impl std::fmt::Debug for DerivedCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DerivedCache")
     }
+}
+
+/// The settings each call of a PL/pgSQL function reads.
+#[derive(Clone, Copy)]
+pub struct PlOptions {
+    /// track_functions: `all`, and `pl` or `all`.
+    pub track: (bool, bool),
+    /// plpgsql.extra_errors (`true`) / extra_warnings: shadowed_variables, too_many_rows, strict_multi_assignment.
+    pub checks: [Option<bool>; 3],
 }
 
 /// Parameters every transaction sets and resets (`txn_settings`) that nothing in `Derived`
@@ -1535,6 +1546,7 @@ impl Settings {
                 role: self.kept(Identity::Role).and_then(|k| k.role).map(|r| r.0),
                 session: self.kept(Identity::SessionAuthorization).and_then(|k| k.role).map(|r| r.0),
                 path_memo: PathMemo::default(),
+                pl: self.pl_options(),
                 planner: std::sync::OnceLock::new(),
                 joins: std::sync::OnceLock::new(),
                 default_txn: (
@@ -1622,6 +1634,27 @@ impl Settings {
     /// Whether `track_counts` is on.
     pub fn track_counts(&self) -> bool {
         self.derived().track_counts
+    }
+
+    fn pl_options(&self) -> PlOptions {
+        let track = self.get_raw("track_functions");
+        let has = |name: &str, check: &str| {
+            let v = self.get_raw(name).unwrap_or_default();
+            v.eq_ignore_ascii_case("all") || v.split(',').any(|t| t.trim().trim_matches('"').eq_ignore_ascii_case(check))
+        };
+        let level = |check: &str| match () {
+            _ if has("plpgsql.extra_errors", check) => Some(true),
+            _ if has("plpgsql.extra_warnings", check) => Some(false),
+            _ => None,
+        };
+        PlOptions {
+            track: (track.as_deref() == Some("all"), matches!(track.as_deref(), Some("all" | "pl"))),
+            checks: ["shadowed_variables", "too_many_rows", "strict_multi_assignment"].map(level),
+        }
+    }
+
+    pub fn pl(&self) -> PlOptions {
+        self.derived().pl
     }
 
     /// Whether statements get log_statement / duration lines (`Derived::logs_statements`).
