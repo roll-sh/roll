@@ -1239,7 +1239,7 @@ impl Session {
                 self.state.currval.borrow_mut().clear();
                 self.state.lastval.set(None);
                 self.state.seq_cache.borrow_mut().clear();
-                self.drop_temp_tables()?;
+                self.discard_temp()?;
                 Ok(QueryResult::command("DISCARD ALL"))
             }
             M::DiscardPlans => {
@@ -1255,134 +1255,11 @@ impl Session {
                 Ok(QueryResult::command("DISCARD SEQUENCES"))
             }
             M::DiscardTemp => {
-                self.drop_temp_tables()?;
+                self.discard_temp()?;
                 Ok(QueryResult::command("DISCARD TEMP"))
             }
             _ => Ok(QueryResult::command("DISCARD")),
         }
-    }
-
-    /// Drop this session's temporary tables.
-    pub(crate) fn drop_temp_tables(&mut self) -> Result<()> {
-        self.drop_temp_objects(false)
-    }
-
-    /// Drop the temporary objects of this session's temporary schema, or (`all`) of every
-    /// session's (the last session of a database leaving: the others are gone). Quietly, as
-    /// RemoveTempRelations deletes (PERFORM_DELETION_QUIETLY): no notices are sent.
-    /// A crashed server's temporary objects in this session's pg_temp_N go before the
-    /// session uses it (in its startup transaction).
-    pub(crate) fn drop_leftover_temp_objects(&mut self) {
-        let own = self.state.temp_schema();
-        let cat = self.state.db.catalog();
-        let left = cat.schema_unchecked(&own).is_some_and(|s| cat.tables.values().any(|t| t.temporary && t.schema == s.oid));
-        drop(cat);
-        if left {
-            self.state.definer.borrow_mut().push(crate::catalog::BOOTSTRAP_SUPERUSER_OID);
-            let _ = self.drop_temp_objects(false);
-            self.state.definer.borrow_mut().pop();
-        }
-    }
-
-    pub(crate) fn drop_temp_objects(&mut self, all: bool) -> Result<()> {
-        let held = self.state.notice_hold.replace(self.state.notice_hold.get() + 1);
-        let r = super::ddl::keeping_extensions(|| self.drop_temp_objects_quietly(all));
-        self.state.notice_hold.set(held);
-        r
-    }
-
-    fn drop_temp_objects_quietly(&mut self, all: bool) -> Result<()> {
-        let own = self.state.temp_schema();
-        let in_scope = |name: &str| {
-            if all {
-                name.starts_with("pg_temp_")
-            } else {
-                name == own
-            }
-        };
-        let cat = self.state.db.catalog();
-        let names: Vec<String> = cat
-            .tables
-            .values()
-            .filter(|t| t.temporary && in_scope(cat.schema_name(t.schema)))
-            .map(|t| {
-                format!(
-                    "{}.{}",
-                    quote_ident(cat.schema_name(t.schema)),
-                    quote_ident(&t.name)
-                )
-            })
-            .collect();
-        drop(cat);
-        // (RemoveTempRelations deletes quietly: no "drop cascades to" notices.)
-        if !names.is_empty() {
-            let before = self.notices.len();
-            let sql = format!("DROP TABLE IF EXISTS {} CASCADE", names.join(", "));
-            for p in self.parse(&sql)? {
-                self.execute_here(&p)?;
-            }
-            self.end_batch()?;
-            self.notices.truncate(before);
-        }
-        // Then what else is left in the schema (ResetTempTableNamespace empties it): views,
-        // sequences, functions and types of their own.
-        let cat = self.state.db.catalog();
-        let qualified = |schema: u32, name: &str| {
-            format!("{}.{}", quote_ident(cat.schema_name(schema)), quote_ident(name))
-        };
-        let mut stmts: Vec<String> = Vec::new();
-        for (mat, kw) in [(true, "MATERIALIZED VIEW"), (false, "VIEW")] {
-            let views: Vec<String> = cat
-                .views
-                .values()
-                .filter(|v| v.materialized == mat && in_scope(cat.schema_name(v.schema)))
-                .map(|v| qualified(v.schema, &v.name))
-                .collect();
-            if !views.is_empty() {
-                stmts.push(format!("DROP {kw} IF EXISTS {} CASCADE", views.join(", ")));
-            }
-        }
-        let seqs: Vec<String> = cat
-            .sequences
-            .values()
-            .filter(|q| in_scope(cat.schema_name(q.schema)))
-            .map(|q| qualified(q.schema, &q.name))
-            .collect();
-        if !seqs.is_empty() {
-            stmts.push(format!("DROP SEQUENCE IF EXISTS {} CASCADE", seqs.join(", ")));
-        }
-        let path: Vec<String> = Vec::new();
-        for f in cat.functions.values().filter(|f| in_scope(cat.schema_name(f.schema))) {
-            stmts.push(format!(
-                "DROP ROUTINE IF EXISTS {}({}) CASCADE",
-                qualified(f.schema, &f.name),
-                cat.param_type_names(f, &path).join(", ")
-            ));
-        }
-        let mut types: Vec<String> = Vec::new();
-        for d in cat.domains.values().filter(|d| in_scope(cat.schema_name(d.schema))) {
-            types.push(format!("DROP DOMAIN IF EXISTS {} CASCADE", qualified(d.schema, &d.name)));
-        }
-        for e in cat.enums.values().filter(|e| in_scope(cat.schema_name(e.schema))) {
-            types.push(format!("DROP TYPE IF EXISTS {} CASCADE", qualified(e.schema, &e.name)));
-        }
-        stmts.extend(types);
-        drop(cat);
-        for sql in stmts {
-            // (A view's drop may have taken a sequence along: no "skipping" notices.)
-            let before = self.notices.len();
-            let held = self.state.notice_hold.replace(self.state.notice_hold.get() + 1);
-            let r = (|| {
-                for p in self.parse(&sql)? {
-                    self.execute_here(&p)?;
-                }
-                self.end_batch()
-            })();
-            self.state.notice_hold.set(held);
-            r?;
-            self.notices.truncate(before);
-        }
-        Ok(())
     }
 }
 

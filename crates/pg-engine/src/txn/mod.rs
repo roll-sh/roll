@@ -273,10 +273,9 @@ pub struct Database {
     /// Ended sessions still dropping their temporary objects; a new session's login waits
     /// for them, so its first statements don't race their catalog change.
     pub temp_cleanups: AtomicUsize,
-    /// It opened with temporary objects: a crashed server's sessions', which a new session
-    /// in their proc array slot (whose pg_temp_N it is) drops before it starts, as
-    /// InitTempTableNamespace removes them before the namespace is used again.
-    pub temp_leftovers: std::sync::atomic::AtomicBool,
+    /// The proc array slots whose temporary schema is known to be empty, no session having the slot
+    /// (`Session::own_empty_schema`). None are as the database opens.
+    pub temp_empty: Mutex<std::collections::HashSet<i32>>,
     /// When it was last used (`touch`), in `active_clock`'s microseconds.
     last_active: AtomicU64,
     /// LISTEN / NOTIFY between this database's sessions.
@@ -433,7 +432,6 @@ impl Database {
             catalog.tables.len() > 2_000
                 || (catalog.tables.ix().rows.temporary > 0) == catalog.tables.values().any(|t| t.temporary)
         );
-        let temp_leftovers = catalog.tables.ix().rows.temporary > 0;
         // Its MultiXactIds: the last one made, and its members and the others' read as asked.
         let multis = {
             let ts = store.visible_ts();
@@ -478,7 +476,7 @@ impl Database {
             next_txn: crate::counter::Padded(AtomicU64::new(1)),
             sessions: AtomicUsize::new(0),
             temp_cleanups: AtomicUsize::new(0),
-            temp_leftovers: std::sync::atomic::AtomicBool::new(temp_leftovers),
+            temp_empty: Default::default(),
             last_active: AtomicU64::new(active_clock()),
             notify: Default::default(),
             lo_oid: Mutex::new(0),
@@ -2407,6 +2405,14 @@ impl TxnState {
         self.wrote
     }
 
+    /// `c` is the transaction's catalog.
+    fn own_catalog(&mut self, c: Catalog) {
+        if let Some(p) = &self.backend_proc {
+            p.note_ddl();
+        }
+        self.catalog = Some(Arc::new(c));
+    }
+
     /// Replace the catalog (DDL) by `c`, made from `from` (the catalog the command started
     /// from): a first change records it as the base a commit merges from when other DDL committed
     /// meanwhile (which may have happened while the command ran). What the transaction's own
@@ -2428,7 +2434,7 @@ impl TxnState {
         // (A stand-in: the commit writes the records of what changed, `catalog_writes`.)
         self.buffer(CATALOG_KEY.to_vec(), Some(Bytes::new()));
         c.freeze();
-        self.catalog = Some(Arc::new(c));
+        self.own_catalog(c);
         Ok(())
     }
 
@@ -2471,7 +2477,7 @@ impl TxnState {
         let mut next = catmerge::advance(base, own, &cur)?;
         next.bump();
         next.freeze();
-        self.catalog = Some(Arc::new(next));
+        self.own_catalog(next);
         self.catalog_base = Some(cur.version);
         self.catalog_base_cat = Some(cur);
         Ok(())
@@ -2485,7 +2491,7 @@ impl TxnState {
         self.record(CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
         self.wrote = true;
         c.freeze();
-        self.catalog = Some(Arc::new(c));
+        self.own_catalog(c);
         Ok(())
     }
 
@@ -2548,7 +2554,7 @@ impl TxnState {
             },
         );
         c.freeze();
-        self.catalog = Some(Arc::new(c));
+        self.own_catalog(c);
         Ok(())
     }
 

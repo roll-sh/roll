@@ -280,6 +280,57 @@ impl Drop for LatestReads<'_, '_> {
     }
 }
 
+/// RemoveTempRelations: everything in `schemas` goes, with what depends on it. The server's own doing,
+/// not a statement: no event trigger fires, and nothing asks whether the transaction is read-only. An
+/// extension that has one of them for a member stays (PERFORM_DELETION_SKIP_EXTENSIONS).
+pub(crate) fn empty_schemas(ctx: &ExecCtx, schemas: &[u32]) -> Result<()> {
+    keeping_extensions(|| empty_schemas_of(ctx, schemas))
+}
+
+fn empty_schemas_of(ctx: &ExecCtx, schemas: &[u32]) -> Result<()> {
+    use crate::catalog::depend::{REL, members};
+    crate::sql::binder::note_catalog(&ctx.catalog());
+    let mut d = Ddl::new(ctx, "");
+    // (Tables and views first: what depends on them is found by their names, for most other kinds
+    // the whole catalog's dependencies are made.)
+    for rels in [true, false] {
+        let roots = loop {
+            let roots: Vec<_> = members(&d.cat, schemas).into_iter().filter(|r| !rels || r.0 == REL).collect();
+            for r in roots.iter().filter(|r| r.0 == REL) {
+                if let Some(t) = d.cat.tables.get(&r.1) {
+                    ctx.sess.check_not_in_use(t.oid, "DROP TABLE", &t.name)?;
+                }
+                d.note_lock_ok(r.1, table::lockmode::ACCESS_EXCLUSIVE)?;
+            }
+            // (Others' DDL while one was waited for: looked at again.)
+            if !d.moved_on() {
+                break roots;
+            }
+            d.refresh_catalog()?;
+        };
+        if !roots.is_empty() {
+            d.drop_objects(&roots, true)?;
+            d.save()?;
+        }
+    }
+    Ok(())
+}
+
+/// Tables ON COMMIT DROP go (PreCommit_on_commit_actions): not a statement either, `empty_schemas`.
+pub(crate) fn drop_relations(ctx: &ExecCtx, oids: &[u32]) -> Result<()> {
+    crate::sql::binder::note_catalog(&ctx.catalog());
+    let mut d = Ddl::new(ctx, "");
+    let roots: Vec<_> = oids.iter().filter(|o| d.cat.tables.contains_key(o)).map(|o| (crate::catalog::depend::REL, *o, 0)).collect();
+    for r in &roots {
+        d.note_lock_ok(r.1, table::lockmode::ACCESS_EXCLUSIVE)?;
+    }
+    if d.moved_on() {
+        d.refresh_catalog()?;
+    }
+    d.drop_objects(&roots, true)?;
+    d.save()
+}
+
 /// `execute`, for a statement whose `$n` (with these types) are the context's parameters.
 pub fn execute_with_params(
     ctx: &ExecCtx,

@@ -1747,11 +1747,9 @@ impl Engine {
                 .count();
             (others, db_others)
         };
-        session.login(dbname, others, Some((entry.conn_limit, db_others)))?;
         let mut session = session;
-        if session.state.db.temp_leftovers.load(Ordering::Relaxed) {
-            session.drop_leftover_temp_objects();
-        }
+        self.settle_slot(&mut session, pid, true);
+        session.login(dbname, others, Some((entry.conn_limit, db_others)))?;
         // (InitPostgres's transaction commits.)
         session.state.proc.end();
         // CheckMyDatabase: a collation version other than the provider's.
@@ -2056,11 +2054,25 @@ impl Engine {
         db.catalog().index_key_format < crate::storage::keys::INDEX_KEY_FORMAT
     }
 
+    /// A slot whose temporary schema somebody's objects are still in isn't for `session`: it is held until
+    /// there is another one. (`remove`: `Session::own_empty_schema`.)
+    fn settle_slot(&self, session: &mut Session, pid: i32, remove: bool) {
+        let mut left = Vec::new();
+        while !session.own_empty_schema(remove) {
+            let kind = session.state.proc.kind();
+            left.push(session.state.proc.clone());
+            session.take_slot(self.assign_proc(pid, kind));
+        }
+    }
+
     /// An internal session on `db` as the bootstrap superuser, whatever it is called by now
     /// (another role may have its name from before).
     fn internal_session(&self, db: &Arc<Database>) -> Session {
         let name = db.catalog().roles.get(&crate::catalog::BOOTSTRAP_SUPERUSER_OID).map(|r| r.name.clone());
-        Session::new(SessionState::new(db.clone(), self.arc(), name.as_deref().unwrap_or(&self.opts.superuser), 0))
+        let mut session = Session::new(SessionState::new(db.clone(), self.arc(), name.as_deref().unwrap_or(&self.opts.superuser), 0));
+        // (Nothing is removed: the database may be one still to be upgraded.)
+        self.settle_slot(&mut session, 0, false);
+        session
     }
 
     /// Record `db`'s index key format.

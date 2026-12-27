@@ -47470,9 +47470,7 @@ way, both PostgreSQL's order:
   PostgreSQL's socket). Checked: 300 rounds of create a temp table, Terminate, read to EOF, then
   another session's `pg_class` (relpersistence 't') and `pg_stat_activity` counts: 0 of 300
   found either.
-- A session whose temporary objects outlast its 20 cleanup tries now sets the database's
-  `temp_leftovers`, so the next session in its slot drops them before it uses pg_temp_N
-  (InitTempTableNamespace's RemoveTempRelations); they were that session's own tables before.
+- (What a session couldn't remove was left to the next one in its slot, by a DROP that could fail for the same reason: see "Temporary objects go with their session".)
 - `tools/quick-check.sh` keeps a failing regress run's report and engine log
   (`$QC_DIR/kept/regress-<time>/`), so the next once-only difference keeps its error text.
 
@@ -50417,7 +50415,23 @@ its length statistics are made without one, as for a type that has none. Golden 
 **A table's row type is its owner's** (a375-3, 2026-12-27). `obj_owner` knows no row types and gave the initial superuser: the table's owner was told "must be owner of type t" by ALTER EXTENSION ... ADD TYPE, CREATE and DROP CAST and CREATE TRANSFORM. `Ddl::type_owner` asks the
 relation now. (Not `obj_owner` itself: USAGE on types and GRANT read it.) A row type can be a member, with its array type, and stays one through other DDL (`member_exists`). The extension then needs the table, as in 18.6: DROP EXTENSION and DROP TABLE refuse without
 CASCADE. A table that is a member has no row type listed beside it here, so letting only its type go says "is not a member"; 18.6 does it.
-So does whatever the server drops with CASCADE by itself: a temporary table's row type took the extension along at the session's end, and that the columns of its types in everybody's tables, silently (rv-a364, before it landed). `drop_temp_objects`
+So does whatever the server drops with CASCADE by itself: a temporary table's row type took the extension along at the session's end, and that the columns of its types in everybody's tables, silently (rv-a364, before it landed). `ddl::empty_schemas`
 (a session's end, DISCARD, what a killed server left) leaves extensions alone (`ddl::keeping_extensions`, PERFORM_DELETION_SKIP_EXTENSIONS), and a temporary object that is a member goes without being refused (DISCARD TEMP was 2BP01). ON COMMIT DROP does
 take the extension, in 18.6 too. A new DROP of the server's own has to choose. Built-in operators are found, and refused with 42501 (a superuser: 0A000). "cannot add schema .. because the schema contains the extension" is 55000. An upgrade back to a build before this forgets row types as members, nothing else.
 Open, older: the owner of an enum isn't taken for its array type's (CREATE CAST (en[] AS ..) is 42501; 18.6 takes it). DROP TYPE and COMMENT ON TYPE don't find a table's row type (42704), nor COMMENT ON OPERATOR a built-in one. ALTER EXTENSION ... SET SCHEMA was 0A000 with a table and row types as members (18.6 moves them). Golden a375_extension_rowtype; tests/data/object_rights.sql; `a_sessions_end_leaves_the_extension_its_temporary_objects_are_in` (tests/ddl_merge.rs).
+
+## Temporary objects go with their session, and nobody has another's (agent 374, cand/a374-9, 2026-12-27)
+
+A session's temporary schema is its proc array slot's, `pg_temp_N`, and every lookup finds it by that name. What a session had left in it was the next one's: `SELECT * FROM secret` read the rows of an ended session's table (same role, or a superuser; table rights hold).
+- Objects were removed by DROP statements of the ending session. A role's or database's `default_transaction_read_only = on` refused them, for the next session in the slot as well, whose failure was ignored. Now `Session::remove_temp_alone` (session/temp.rs) deletes through
+  `Ddl::drop_objects` in a transaction with options of its own: no statement, so no read-only check, timeout, event trigger or notice (RemoveTempRelations).
+- ON COMMIT DELETE ROWS and DROP go the same way (`Session::as_server`): as statements they failed in a read-only transaction, at the COMMIT of every one in a session that had such a table, and an event trigger could refuse them.
+- The first statement of a transaction arms its waits from the settings (`waits_armed`): a limit set on the transaction before that is lost.
+- Only tables, views, sequences and functions made a session clean up: one with nothing but a type left it (42710 "already exists" for later sessions, over restarts too). `depend::members` lists every kind a schema can hold: a new kind of object with a schema goes in there.
+- No session gets a slot whose schema isn't known to be empty (`Session::own_empty_schema`, before the role's settings and the first message): `Database::temp_empty` has the slots left empty by their last session; any other is looked at, emptied if nobody has a lock there,
+  else the session takes another slot. The engine's own sessions (`internal_session`) don't remove anything, but take no such slot either. So a crashed server's objects, or some a superuser is reading, are never somebody's own. 18.6 empties the schema at a session's first temporary object, and doesn't know `pg_temp` before.
+- The session's end can't be stopped: not by what ended it (`end_temp` has a cancel flag of its own), not by a lock somebody holds on one of the tables: it waits, as in 18.6, until the database is closed. A login waits for a cleanup (`Database::temp_cleanups`) but not for
+  one that waits for a lock: each took 5 s while one was held.
+- What is kept with a temporary schema's name in it is kept by the slot, not by the backend's pid (`SessionState::path_memo`, `Settings::session_search_path`): a session may change its slot as it connects.
+- A session whose transactions never changed the catalog (`Proc::made_ddl`) doesn't look: going through a big catalog's objects at every disconnect costs.
+Tests: tests/temp_objects.rs.

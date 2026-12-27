@@ -811,6 +811,38 @@ pub fn scoped_dependents(ctx: &ExecCtx, cat: &Arc<Catalog>, roots: &[Addr]) -> O
     }
 }
 
+/// Everything `schemas` hold themselves, whatever its kind: the objects a deletion of what is in them
+/// begins with. (Not what goes with another of them: a table's indexes and owned sequences, a
+/// range type's functions and its multirange.)
+pub fn members(cat: &Catalog, schemas: &[u32]) -> Vec<Addr> {
+    use super::tsearch::TsKind;
+    let here = |s: u32| schemas.contains(&s);
+    let mut out: Vec<Addr> = Vec::new();
+    // (Told by the tables' index: reading every table of a big catalog takes a while.)
+    if cat.tables.ix().rows.temporary != 0 || !schemas.iter().all(|s| cat.schema_name(*s).starts_with("pg_temp_")) {
+        out.extend(cat.tables.values().filter(|t| here(t.schema)).map(|t| (REL, t.oid, 0)));
+    }
+    out.extend(cat.views.values().filter(|v| here(v.schema)).map(|v| (REL, v.oid, 0)));
+    out.extend(cat.sequences.values().filter(|s| here(s.schema) && s.owned_by.is_none()).map(|s| (REL, s.oid, 0)));
+    let made: std::collections::HashSet<u32> = cat.ranges.values().flat_map(|r| r.fn_oids.iter().copied()).collect();
+    out.extend(cat.functions.values().filter(|f| here(f.schema) && !made.contains(&f.oid)).map(|f| (PROC, f.oid, 0)));
+    out.extend(cat.enums.values().filter(|e| here(e.schema)).map(|e| (TYPE, e.oid, 0)));
+    out.extend(cat.domains.values().filter(|d| here(d.schema)).map(|d| (TYPE, d.oid, 0)));
+    out.extend(cat.composites.values().filter(|c| here(c.schema)).map(|c| (TYPE, c.oid, 0)));
+    out.extend(cat.ranges.values().filter(|r| here(r.schema)).map(|r| (TYPE, r.oid, 0)));
+    out.extend(cat.base_types.values().filter(|b| here(b.ty.schema)).map(|b| (TYPE, b.oid(), 0)));
+    out.extend(cat.operators.values().filter(|o| here(o.schema)).map(|o| (OPERATOR, o.oid, 0)));
+    out.extend(cat.opfamilies.values().filter(|f| here(f.schema)).map(|f| (OPFAMILY, f.oid, 0)));
+    out.extend(cat.opclasses.values().filter(|c| here(c.schema)).map(|c| (OPCLASS, c.oid, 0)));
+    out.extend(cat.collations.values().filter(|c| here(c.namespace)).map(|c| (COLLATION, c.oid, 0)));
+    out.extend(cat.conversions.values().filter(|c| here(c.schema)).map(|c| (CONVERSION, c.oid, 0)));
+    out.extend(cat.statistics.values().filter(|s| here(s.schema)).map(|s| (STATEXT, s.oid, 0)));
+    for (kind, class) in [(TsKind::Config, TSCONFIG), (TsKind::Dict, TSDICT), (TsKind::Parser, TSPARSER), (TsKind::Template, TSTEMPLATE)] {
+        out.extend(cat.ts_objects(kind).into_iter().filter(|(_, ns, _)| here(*ns)).map(|(oid, ..)| (class, oid, 0)));
+    }
+    out
+}
+
 /// The values of `map` whose oids are in `set` (all of them without one), in oid order.
 fn pick<'a, V>(map: &'a super::pmap::PMap<V>, set: Option<&'a BTreeSet<u32>>) -> Box<dyn Iterator<Item = &'a V> + 'a> {
     match set {

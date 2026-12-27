@@ -2255,6 +2255,11 @@ impl Store {
         self.commit.lock().wal.handle().fail_next_sync_data.store(true, Ordering::Relaxed);
     }
 
+    /// Whether the database is being closed, or is.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire) || self.fenced()
+    }
+
     pub(crate) fn fenced(&self) -> bool {
         self.fenced.load(Ordering::Acquire)
     }
