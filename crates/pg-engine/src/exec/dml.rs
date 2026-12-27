@@ -1772,19 +1772,15 @@ fn near_keys(t: &Table, bix: &BoundIndex, by_values: usize, ops: &[Expr], vals: 
             return Ok(Some(few));
         }
     }
-    let told = |i: usize| bix.constraint.as_ref().is_some_and(|c| c.told_by_name(i));
-    let conds: Vec<(usize, &str, Value)> = ops
-        .iter()
-        .enumerate()
-        .filter_map(|(i, op)| match op {
-            // (Values that differ in bytes are equal under a nondeterministic collation: a
-            // structure can't narrow by them.)
-            // (One a user made is there as its function's body, whose operator (`abs($1) = abs($2)`) says
-            // nothing of the values.)
-            Expr::Call(def, args, _) if args.len() == 2 && told(i) && def.coll.as_ref().is_none_or(|c| c.deterministic) => Some((i, def.name, vals[i].clone())),
-            _ => None,
-        })
-        .collect();
+    let mut conds = super::search::Conds::new();
+    for (i, op) in ops.iter().enumerate() {
+        // (One a user made is there as its function's body, whose operator (`abs($1) = abs($2)`) says
+        // nothing of the values.)
+        match bix.constraint.as_ref().is_some_and(|c| c.told_by_name(i)) {
+            true => conds.add(i, op, |_| Ok(vals[i].clone()))?,
+            false => conds.leave_out(),
+        }
+    }
     match super::search::candidates(t, bix, &conds, None, ctx)? {
         Some(super::search::Found::Keys(keys) | super::search::Found::Exact(keys)) => Ok(Some(keys)),
         _ if by_values > 0 => entries(usize::MAX).map(Some),
@@ -1799,10 +1795,6 @@ fn near_keys(t: &Table, bix: &BoundIndex, by_values: usize, ops: &[Expr], vals: 
 pub fn first_conflict(bix: &BoundIndex, keyed: &[Option<Option<crate::storage::keys::KeyColl>>], rows: &[Vec<Value>], ctx: &ExecCtx) -> Result<Option<(usize, usize)>> {
     const MANY: usize = 64;
     let Some((con, ops)) = bix.constraint.as_ref().and_then(|c| Some((c, c.exclusion.as_ref()?))) else { return Ok(None) };
-    let op = |i: usize| match &ops[i] {
-        Expr::Call(def, args, _) if args.len() == 2 && con.told_by_name(i) => Some(def),
-        _ => None,
-    };
     let same: Vec<(usize, Option<&crate::storage::keys::KeyColl>)> =
         keyed.iter().enumerate().filter(|(i, _)| con.equals(*i)).filter_map(|(i, k)| Some((i, k.as_ref()?.as_ref()))).collect();
     let mut groups: std::collections::HashMap<Vec<u8>, (u32, Vec<u32>)> = Default::default();
@@ -1832,9 +1824,13 @@ pub fn first_conflict(bix: &BoundIndex, keyed: &[Option<Option<crate::storage::k
         }
         let mut among = group;
         if let Some(near) = near.as_ref().filter(|_| group.len() > MANY) {
-            // (Not those under a nondeterministic collation: `near_keys`.)
-            let conds: Vec<(usize, &str, Value)> =
-                (0..ops.len()).filter_map(|c| Some((c, op(c).filter(|d| d.coll.as_ref().is_none_or(|c| c.deterministic))?.name, vals[c].clone()))).collect();
+            let mut conds = super::search::Conds::new();
+            for (c, op) in ops.iter().enumerate() {
+                match con.told_by_name(c) {
+                    true => conds.add(c, op, |_| Ok(vals[c].clone()))?,
+                    false => conds.leave_out(),
+                }
+            }
             if near.search(&conds, &mut found) {
                 among = &found;
             }
