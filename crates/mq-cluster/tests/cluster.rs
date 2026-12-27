@@ -834,3 +834,29 @@ fn dynamodb_endpoint() -> Option<String> {
     }
     ep.clone()
 }
+
+/// How many messages wait is the same from every node, the one that runs the queue included.
+#[test]
+fn a_queues_numbers_are_right_on_every_node() {
+    let env = Env::memory();
+    let nodes: Vec<Node> = ["a", "b", "c"].iter().map(|id| Node::start(&env, id)).collect();
+    Runtime::new().unwrap().block_on(async {
+        let (_c, ch) = channel(&nodes[0].url).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        let names: Vec<String> = (0..9).map(|i| format!("count{i}")).collect();
+        for q in &names {
+            declare(&ch, q).await;
+            assert_eq!(publish_confirmed(&ch, q, 0..3).await.len(), 3);
+        }
+        for n in &nodes {
+            for q in &names {
+                known_on(n, q).await;
+                wait_until(&format!("3 in {q} from {}, owned there: {}", n.nodes.node_id(), n.owns(q)), Duration::from_secs(3), async || {
+                    let (_x, ch) = channel(&n.url).await;
+                    ch.queue_declare(q.as_str().into(), QueueDeclareOptions { passive: true, ..Default::default() }, FieldTable::default()).await.unwrap().message_count() == 3
+                })
+                .await;
+            }
+        }
+    });
+}
