@@ -30,7 +30,7 @@ pub fn elsewhere() -> Error {
 
 /// The type of the elements, if there are arrays of it.
 pub fn element_type(ty: &CastType) -> Result<Type> {
-    let none = |what: &str| Err(Error::unsupported(&format!("CAST-ing data to array of {what}")));
+    let none = |what: &str| Err(Error::unsupported(format!("CAST-ing data to array of {what}")));
     match ty {
         CastType::Char { length: None, .. } | CastType::Binary(None) => return none("char/binary BLOBs"),
         CastType::Double => return none("DOUBLE"),

@@ -233,7 +233,7 @@ impl Binder<'_> {
             // (The definition made sure that it is the whole of an index's part.)
             A::Cast { array: true, expr, ty, .. } if self.blocks.last().is_some_and(|b| b.clause == "functional index") => {
                 let doc = self.expr(expr)?;
-                let doc = self.types.cast(doc, Type::new(Kind::Json))?;
+                let doc = if doc.ty.kind == Kind::Json { doc } else { self.types.cast(doc, Type::new(Kind::Json))? };
                 let index = match &self.definition {
                     Some(rules::Definition::Part(name)) => name.clone(),
                     _ => String::new(),
