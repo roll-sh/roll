@@ -578,8 +578,9 @@ roll's own accounts have no limit, and neither has a rolld without billing.
   **new databases and branches are refused** until some of it is over, and nothing else: no write, no restore. What is in
   the trash stays for all of its days, and history for as long as it was set to.
 - **Not switched on: a shorter history past that bound** (`Cuts::NOW` in `crates/tenant-control/src/history.rs`). What is
-  cut is gone for good, and it is somebody's way back, so it stays off until a review has read it again. Its rules are
-  proposed:
+  cut is gone for good, and it is somebody's way back, so it is switched on only when a review has read it again **and** a
+  mail goes out on the first of the seven days, to the person or to the org's owners and admins. That mail isn't written
+  yet. Neither is a condition for switching the products on. The rules are proposed:
   - **The last day always stays**, for every plan, whatever is stored.
   - **Seven days pass first**, from when the account was found past its bound: because its plan got smaller, or because it
     stores more by itself. From the first day a database says when its history gets shorter and how far it goes back
