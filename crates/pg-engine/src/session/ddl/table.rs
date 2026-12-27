@@ -3635,10 +3635,10 @@ impl Ddl<'_, '_> {
         if t.partkey.is_some() {
             // Each partition checks its own rows.
             for leaf in self.cat.leaves(t.oid) {
-                let lcols: Vec<usize> = cols
-                    .iter()
-                    .filter_map(|c| leaf.column_index(&t.columns[*c].name))
-                    .collect();
+                // (A column being added isn't there yet: its rows are checked with the copy of the key, `new_constraints_to_children`.)
+                let Some(lcols) = cols.iter().map(|c| leaf.column_index(&t.columns[*c].name)).collect::<Option<Vec<usize>>>() else {
+                    continue;
+                };
                 // (Each partition's copy of the key is checked under its own name.)
                 let lname = leaf
                     .constraints

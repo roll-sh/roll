@@ -990,6 +990,19 @@ impl Ddl<'_, '_> {
                     let col = t.columns[column].name.clone();
                     self.not_null_children_valid(t.oid, &col, &c.name, c.validated, true)?;
                 }
+                // A partitioned table's new column with a foreign key: `apply_pending` made the key before the partitions had
+                // the column, which it needs there.
+                ConstraintKind::ForeignKey { ref columns, .. }
+                    if t.partkey.is_some() && c.parent == 0 && columns.iter().any(|&i| i >= before.columns.len()) =>
+                {
+                    for p in self.cat.partitions(t.oid) {
+                        let Some(mut part) = self.cat.tables.get(&p).map(|p| (**p).clone()) else {
+                            continue;
+                        };
+                        self.clone_fk(t, c, &mut part, true)?;
+                        self.cat.put_table(part);
+                    }
+                }
                 _ => {}
             }
         }
