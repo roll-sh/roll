@@ -87,6 +87,8 @@ pub struct Language {
     pub name: String,
     pub base: Version,
     pub ids: [u16; 2],
+    /// Capital letters come before small ones, where nothing else differs.
+    upper_first: bool,
     /// Where a script comes before others: primary weights from one to another move by so much.
     moves: Vec<(u16, u16, i16)>,
     /// By code point.
@@ -111,11 +113,12 @@ pub static LANGUAGES: LazyLock<Vec<Language>> = LazyLock::new(|| {
         let name = (0..r.u8()).map(|_| r.u8() as char).collect();
         let base = if r.u16() == 900 { Version::V900 } else { Version::V400 };
         let ids = [r.u16(), r.u16()];
+        let upper_first = r.u8() == 1;
         let moves = (0..r.u8()).map(|_| (r.u16(), r.u16(), r.u16() as i16)).collect();
         let ces = |r: &mut Reader| (0..r.u8()).map(|_| [r.u16(), r.u16(), r.u16()]).collect();
         let changed = (0..r.u16()).map(|_| (r.u32(), ces(&mut r))).collect();
         let several = (0..r.u16()).map(|_| ((0..r.u8()).map(|_| r.u32()).collect(), ces(&mut r))).collect();
-        Language { name, base, ids, moves, changed, several, uca: OnceLock::new() }
+        Language { name, base, ids, upper_first, moves, changed, several, uca: OnceLock::new() }
     }).collect()
 });
 
@@ -137,6 +140,7 @@ pub struct Uca {
 #[derive(Debug)]
 struct Own {
     base: &'static Uca,
+    upper_first: bool,
     changed: Vec<(u32, u32)>,
     /// The longest first.
     several: Vec<(&'static [u32], u32)>,
@@ -205,7 +209,7 @@ impl Uca {
         several.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
         // (They all begin with one of ASCII's.)
         several.iter().for_each(|(s, _)| u.ascii[s[0] as usize] = SEVERAL);
-        u.of = Some(Own { base, changed, several });
+        u.of = Some(Own { base, upper_first: l.upper_first, changed, several });
         u
     }
 
@@ -237,6 +241,15 @@ impl Uca {
     fn at(&self, place: u32) -> &[Ce] {
         let from = (place >> 8) as usize;
         &self.ces[from..from + (place & 255) as usize]
+    }
+
+    /// A third weight as this table has it.
+    pub fn third(&self, weight: u16) -> u16 {
+        match &self.of {
+            // (Those the language changed have it already.)
+            Some(own) if own.upper_first && weight < 0x100 => weight | if matches!(weight, 8..=12 | 14 | 17 | 18 | 29) { 0x100 } else { 0x300 },
+            _ => weight,
+        }
     }
 
     /// The letters of several characters.

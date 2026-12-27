@@ -4,7 +4,7 @@
     languages.py <UnicodeData-9.0.0.txt> [tailor.json]
 
 zlib-compressed, little-endian: u8 languages, then for each: u8 length, name, u16 base (400, 900), u16 and
-u16 its collations' numbers, u8 moves of primary weights (u16 from, u16 to, i16 by), u16 characters it changes, by code point, then for each: u32 code point, u8 collation elements, (u16, u16, u16) each;
+u16 its collations' numbers, u8 whether upper case comes first, u8 moves of primary weights (u16 from, u16 to, i16 by), u16 characters it changes, by code point, then for each: u32 code point, u8 collation elements, (u16, u16, u16) each;
 u16 letters of several characters, for each: u8 characters, a u32 each, and its elements the same way.
 
 With tailor.json, what a server answered (WEIGHT_STRING of each character, of those that aren't as in the base
@@ -38,7 +38,7 @@ def decompositions(path):
         return [d for x in one[c] for d in full(x)] if c in one else [c]
     return {c: full(c) for c in one}, classes
 
-RULE = re.compile(r"\s*(?:(&)(\[before 1\])?([^<&\[\s]+)|(<{1,3}|=)([^<&/=\s]+)(?:/([^<&\s]+))?)")
+RULE = re.compile(r"\s*(?:(&)(\[before 1\])?([^<&\[\s]+|\[[0-9A-F]{4}\])|(<{1,3}|=)([^<&/=\s]+)(?:/([^<&\s]+))?)")
 
 class Language:
     def __init__(self, version, rules, nfd):
@@ -58,7 +58,11 @@ class Language:
 
     def reorder(self, rules):
         """`[reorder Cyrl]`: that script comes before all others, or after those that are named before it."""
-        self.moves = []
+        self.moves, self.upper = [], False
+        if rules.startswith("[caseFirst upper]"):
+            self.upper = True
+            self.base = {c: [first_case(ce, case_of(ce[2])) for ce in ces] for c, ces in self.base.items()}
+            return rules[len("[caseFirst upper]"):]
         m = re.match(r"\[reorder (Latn )?Cyrl( Mong)?\]", rules)
         if m:
             # A script begins behind the last weight of the one before it.
@@ -84,7 +88,8 @@ class Language:
         return out
 
     def reset(self, s, before):
-        self.ces = self.text(s)
+        # (`&[1348]` is behind that weight, whatever has it.)
+        self.ces = [(int(s[1:5], 16), 0x20, 2)] if re.fullmatch(r"\[....\]", s) else self.text(s)
         if before:
             self.ces = [(self.ces[0][0] - 1, 0x20, self.ces[0][2])]
         self.steps = [0, 0, 0]
@@ -96,12 +101,19 @@ class Language:
         p, q, t = self.steps
         if self.version == 900:
             extra = (p and 0x54A4 + p, q and 0x115 + q, t and 0x20 + t)
-            self.put(s, self.ces + self.text(more) + [extra])
+            more = self.text(more)
+            if self.upper:
+                # As the server has it: `þ/h` has the third weight of `t` alone.
+                more = [(*ce[:2], 0) for ce in more]
+            self.put(s, self.ces + more + [extra])
         else:
             last = self.ces[-1]
             self.put(s, self.ces[:-1] + [(last[0] + p, last[1], last[2])])
 
     def put(self, s, ces):
+        if self.upper:
+            case = 1 if s.isupper() else 3 if s == s.lower() else 2
+            ces = [first_case((*ce[:2], ce[2] & 0xFF), case) for ce in ces]
         if len(s) == 1:
             self.own[ord(s)] = ces
         else:
@@ -123,8 +135,19 @@ class Language:
                 else:
                     rest.append(x)
             changed = tailored.get(tuple(found)) or [ce for x in found for ce in self.of(x)]
-            made[c] = changed + [ce for x in rest for ce in self.of(x)]
+            more = [ce for x in rest for ce in self.of(x)]
+            if self.upper and tuple(found) in tailored:
+                # The accents behind a capital letter of the language's own are capital, too.
+                more = [first_case((*ce[:2], ce[2] & 0xFF), changed[0][2] >> 8) for ce in more]
+            made[c] = changed + more
         self.own.update(made)
+
+def case_of(tertiary):
+    """1 for the weights of capital letters, 3 for all others."""
+    return 1 if tertiary in (8, 9, 10, 11, 12, 14, 17, 18, 29) else 3
+
+def first_case(ce, case):
+    return (*ce[:2], ce[2] and ce[2] | case << 8)
 
 def weights(ces, levels):
     return "0000".join("".join("%04X" % ce[l] for ce in ces if ce[l]) for l in range(levels))
@@ -145,7 +168,7 @@ def main():
         base = l.base
         own = {c: ces for c, ces in l.own.items() if weights(ces, 3) != weights(base.get(c, []), 3)} if l.version == 900 else {c: ces for c, ces in l.own.items() if weights(ces, 1) != weights(base[c], 1)}
         out += struct.pack("<B", len(name)) + name.encode() + struct.pack("<HHH", l.version, int(one), int(two))
-        out += struct.pack("<B", len(l.moves)) + b"".join(struct.pack("<HHh", *m) for m in l.moves) + struct.pack("<H", len(own))
+        out += struct.pack("<BB", l.upper, len(l.moves)) + b"".join(struct.pack("<HHh", *m) for m in l.moves) + struct.pack("<H", len(own))
         for c in sorted(own):
             out += struct.pack("<IB", c, len(own[c])) + b"".join(struct.pack("<HHH", *ce) for ce in own[c])
         out += struct.pack("<H", len(l.several))
@@ -155,6 +178,13 @@ def main():
         if said:
             full = f"utf8mb4_{name}_ci" if l.version == 400 else f"utf8mb4_{name}_0900_as_cs"
             theirs = {int(c): w for c, w, _ in said["single"][full]}
+            if l.upper:
+                # Those the table hasn't got (Han, Hangul) have weights that are computed: only the third are others.
+                def moved(b):
+                    groups = [int(b[i:i + 4], 16) for i in range(0, len(b), 4)]
+                    third = len(groups) - groups[::-1].index(0)
+                    return "".join("%04X" % (first_case((0, 0, t), case_of(t))[2] if n >= third else t) for n, t in enumerate(groups))
+                theirs = {int(c): w for c, w, b in said["single"][full] if int(c) in l.base or w != moved(b)}
             levels, plain = 1 if l.version == 400 else 3, BASE[l.version]
             ours = {c: weights(l.of(c), levels) for c in l.base.keys() | own.keys() if weights(l.of(c), levels) != weights(plain.get(c, []), levels) and (c in theirs or c in ASKED)}
             bad = [c for c in sorted(theirs.keys() | ours.keys()) if theirs.get(c) != ours.get(c)]

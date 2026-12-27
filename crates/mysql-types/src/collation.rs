@@ -867,8 +867,10 @@ impl Iterator for Weights<'_> {
         loop {
             while let Some(e) = self.elements.get(self.at) {
                 self.at += 1;
-                if e[self.level] != 0 {
-                    return Some(e[self.level] as u32);
+                match e[self.level] {
+                    0 => {}
+                    w if self.level == 2 => return Some(self.uca.third(w) as u32),
+                    w => return Some(w as u32),
                 }
             }
             let &first = self.rest.first()?;
