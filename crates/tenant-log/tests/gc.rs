@@ -552,3 +552,47 @@ async fn a_segment_is_looked_at_once_more_before_it_goes() {
     }
     assert_eq!(texts(&mut collector.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
 }
+
+/// A pass writes down what goes, and dies before it goes. The next one deletes it, though the index over
+/// it stays: a later segment of its block is needed.
+#[tokio::test]
+async fn segments_go_after_a_pass_that_died_while_their_index_stays() {
+    let b = Bucket::new(17, Faults::default());
+    let quarantine = Duration::from_secs(1);
+    let log = node("n", &b, quarantine).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    for part in 0..2 {
+        let mut last = 0;
+        for i in 0..150 {
+            last = say(&t, &i.to_string()).await;
+        }
+        if part == 0 {
+            t.advance(state(last, &[])).await.unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let there = count(&log, "dblog/seg/").await;
+    assert_eq!((there > 280, count(&log, "dblog/idx/").await), (true, 1));
+    let dying = b.another();
+    let dies = node("m", &dying, quarantine).await;
+    for _ in 0..2 {
+        assert_eq!(dies.collect_garbage().await.unwrap().gone, 0);
+        tokio::time::sleep(quarantine * 6 / 10).await;
+    }
+    dying.hold(Some("/0000000000000001.zst"));
+    assert!(tokio::time::timeout(Duration::from_millis(200), dies.collect_garbage()).await.is_err());
+    assert_eq!(count(&log, "dblog/seg/").await, there);
+    // They wait for a quarantine as if they had been found only now.
+    let next = node("o", &b, quarantine).await;
+    let (mut gone, mut last) = (0, None);
+    for _ in 0..4 {
+        let c = next.collect_garbage().await.unwrap();
+        gone += c.gone;
+        last = c.next_ms;
+        tokio::time::sleep(quarantine * 6 / 10).await;
+    }
+    assert!(gone > 100, "{gone} gone, and the next pass at {last:?}");
+    assert_eq!((count(&log, "dblog/seg/").await as u64, count(&log, "dblog/idx/").await), (there as u64 - gone, 1));
+    assert_eq!(last, None);
+}

@@ -33,7 +33,7 @@ type Params = [(Value, Type)];
 
 /// A statement begins in the transaction. One of a stored function or a trigger reads what the statement
 /// around it reads, also at READ COMMITTED.
-fn begun(tx: &kv_store::Tx, nested: bool) -> kv_store::Savepoint {
+pub(crate) fn begun(tx: &kv_store::Tx, nested: bool) -> kv_store::Savepoint {
     if nested { tx.savepoint() } else { tx.statement() }
 }
 
@@ -368,6 +368,7 @@ impl Session {
                     grown: &self.grown,
                 };
                 let mut b = Binder::new(settings, &relations, params);
+                b.rows_before = self.rows_before as usize;
                 match roomy(self.text.0.len(), || what.bind(&mut b)) {
                     Ok(out) => {
                         let notes = std::mem::take(&mut b.notes);
@@ -649,7 +650,17 @@ impl Session {
     async fn change(&mut self, s: &ast::Statement, params: &Params, more: bool) -> Result<Done> {
         let mut env = self.env();
         env.writing = true;
-        let out = apart(|| self.change_with(s, params, &mut env)).await;
+        let listed = match &s.kind {
+            S::Insert(i) => match i.source {
+                ast::InsertSource::Listed { span, .. } => Some((i, span)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let out = match listed {
+            Some((i, span)) => apart(|| self.insert_listed(i, span, params, &mut env)).await,
+            None => apart(|| self.change_with(s, params, &mut env)).await,
+        };
         // `ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`
         let said = env.set_last_insert_id;
         self.keep_env(env);
@@ -729,7 +740,7 @@ impl Session {
                     _ if i.ignore => OnDuplicate::Ignore,
                     _ => OnDuplicate::Fail,
                 };
-                deep(dml::insert(&mut cx, b, &family, &family.members[&b.table.id], counters.0, counters.1, mode, numbering)).await
+                deep(dml::insert(&mut cx, b, &family, &family.members[&b.table.id], counters.0, counters.1, mode, numbering, self.among.as_mut())).await
             }
             (Meant::Target(t), S::Update(u)) => deep(dml::update(&mut cx, t, &family, u.ignore)).await,
             (Meant::Target(t), S::Delete(d)) => deep(dml::delete(&mut cx, t, &family, d.ignore)).await,
@@ -755,6 +766,11 @@ impl Session {
             Meant::Rules(r) => Ok(r),
             _ => unreachable!("rules were bound"),
         }
+    }
+
+    /// Whether an INSERT and its rows are right, for the error.
+    pub(crate) async fn bind_insert(&mut self, env: &Env, params: &Params, i: &ast::Insert) -> Result<()> {
+        self.bind(env, params, Mode::Write, What::Insert(i)).await.map(drop)
     }
 
     /// A query's plan.
