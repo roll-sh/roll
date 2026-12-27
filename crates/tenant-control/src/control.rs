@@ -342,11 +342,12 @@ impl Control {
         }
     }
 
-    /// `due_ms`: only if its time in the trash ends then at the latest.
-    async fn purge_now(&self, d: &Database, due_ms: i64) -> Result<()> {
+    /// `due_ms`: only if its time in the trash ends then at the latest. False: it isn't in the trash any more as `d` says, and
+    /// nothing was done.
+    async fn purge_now(&self, d: &Database, due_ms: i64) -> Result<bool> {
         // Another node's clock may be behind: somebody may have undeleted it there just now. From here on nobody can.
         if !self.catalog.condemn(d, due_ms)? {
-            return Ok(());
+            return Ok(false);
         }
         // Only once storage has answered that is it gone, whatever becomes of requests on their way.
         self.log.delete(&d.tenant).await?;
@@ -354,7 +355,7 @@ impl Control {
         if let Some(f) = self.on_purged.get() {
             f(&d.id);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn new_row(&self, name: String, history_days: i64) -> Database {
@@ -511,7 +512,9 @@ impl Control {
             return Err(Error::conflict("not_deleted", format!("{} isn't deleted: delete it first, then for good", d.name)));
         }
         let account = self.catalog.account_of(id)?;
-        self.purge_now(&d, i64::MAX).await?;
+        if !self.purge_now(&d, i64::MAX).await? {
+            return Err(Error::Busy(format!("{} was undeleted or restored just now, and nothing was deleted: look at it, then try again", d.name)));
+        }
         self.made_room(account.as_deref())
     }
 
