@@ -616,11 +616,11 @@ impl Session {
     fn may_begin_again<T>(&self, out: &Result<T>, tries: u32) -> Option<usize> {
         let place = self.killer.place();
         let short = matches!(out, Err(e) if e.code == 1041);
-        if short && tries < 2 && self.programs.nested.is_none() && place.can_begin_again() { place.wanted() } else { None }
+        if short && tries < 3 && self.programs.nested.is_none() && place.can_begin_again() { place.wanted() } else { None }
     }
 
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
-    /// wanted, and then the largest there can be beside what sessions and transactions hold.
+    /// wanted, then most of the memory, and then all there is beside what sessions and transactions hold.
     async fn start_over<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
         self.statement_ended(out).await?;
         self.warnings = self.fresh_warnings();
@@ -630,11 +630,14 @@ impl Session {
         let hold = room.hold();
         let (most, held) = hold.of_database();
         let others = held.saturating_sub(self.engine.held.load(std::sync::atomic::Ordering::Relaxed));
-        let largest = (most / 4 * 3).min(most.saturating_sub(others));
-        if largest <= wanted {
+        let all = most.saturating_sub(others);
+        if all <= wanted {
             return Err(crate::kept::no_memory(budget::Full::Database));
         }
-        let n = if tries > 1 { largest } else { (wanted * 2).max(LEAST).min(largest) };
+        // Not all of it, unless it must be: somebody else has room beside it.
+        let fair = all.min(most / 4 * 3);
+        let n = if tries > 1 { fair } else { (wanted * 2).max(LEAST).min(fair) };
+        let n = if n > wanted { n } else { all };
         let until = tokio::time::Instant::now() + place.patience();
         let got = self.killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?;
         place.keep(got.map_err(crate::kept::no_memory)?);
@@ -1191,8 +1194,11 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
     let mut begun = false;
     while sent < window.limit || window.count_all {
         let next = run.next(cx).await;
-        // One that fails as it goes has said its columns, one that may not wait for a lock hasn't.
-        if matches!(&next, Err(e) if e.code != 3572) && !std::mem::replace(&mut begun, true) {
+        // One that fails as it goes has said its columns, one that may not wait for a lock hasn't, nor one that can
+        // begin again.
+        let place = cx.killer.place();
+        let silent = |e: &Error| e.code == 3572 || e.code == 1041 && place.can_begin_again() && place.wanted().is_some();
+        if matches!(&next, Err(e) if !silent(e)) && !std::mem::replace(&mut begun, true) {
             cx.killer.place().no_way_back();
             sink.columns(columns).await?;
         }
