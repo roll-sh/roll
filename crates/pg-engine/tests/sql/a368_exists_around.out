@@ -1,0 +1,768 @@
+> CREATE TABLE ea_h (id int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> INSERT INTO ea_h SELECT i, i % 5 FROM generate_series(1, 12) i
+-- INSERT 0 12
+
+> CREATE TABLE ea_w (id int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> INSERT INTO ea_w SELECT i, i % 5 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE TABLE ea_u (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO ea_u SELECT i, i % 7 FROM generate_series(1, 60) i
+-- INSERT 0 60
+
+> CREATE TABLE ea_g (id int, y int)
+-- CREATE TABLE
+
+> INSERT INTO ea_g VALUES (3, 3), (4, 90), (5, NULL)
+-- INSERT 0 3
+
+> ANALYZE ea_h, ea_w, ea_u, ea_g
+-- ANALYZE
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a, ea_w b WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id + 99) AND 10 / (b.id - 2) + a.id > 0) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 3
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a, ea_w b WHERE NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id) AND 10 / (b.id - 2) + a.id > 0) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 3
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a JOIN ea_w b ON EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id + 99) AND 10 / (b.id - 2) + a.id > 0) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 3
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a JOIN ea_w b ON NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id) AND 10 / (b.id - 2) + a.id > 0) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 3
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id + 99) AND 10 / (b.id - 2) + a.id > 0)) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 3
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id) AND 10 / (b.id - 2) + a.id > 0)) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 3
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE NOT EXISTS (SELECT 1 FROM ea_w b WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id + 99) AND 10 / (b.id - 2) + a.id > 0)) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 12
+4 | 12
+5 | 12
+-- SELECT 3
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE NOT EXISTS (SELECT 1 FROM ea_w b WHERE NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id) AND 10 / (b.id - 2) + a.id > 0)) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 12
+4 | 12
+5 | 12
+-- SELECT 3
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a LEFT JOIN ea_w b ON b.x = a.x WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id + 99) AND 10 / (b.id - 2) + a.id > 0) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 3
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a LEFT JOIN ea_w b ON b.x = a.x WHERE NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id) AND 10 / (b.id - 2) + a.id > 0) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id AND z.id < 50)) FROM ea_g g
+QUERY PLAN:text
+Seq Scan on ea_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Seq Scan on ea_u z
+                  Filter: ((id < 50) AND (x = g.id))
+          ->  Result
+                One-Time Filter: (InitPlan 1).col1
+                ->  Seq Scan on ea_h a
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id AND z.id < 50)) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 12
+4 | 12
+5 | 12
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM ea_h a WHERE a.x > 1 AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id)) FROM ea_g g
+QUERY PLAN:text
+Seq Scan on ea_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Seq Scan on ea_u z
+                  Filter: (x = g.id)
+          ->  Result
+                One-Time Filter: (NOT (InitPlan 1).col1)
+                ->  Seq Scan on ea_h a
+                      Filter: (x > 1)
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE a.x > 1 AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id)) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 0
+4 | 0
+5 | 0
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM ea_h a JOIN ea_w b ON b.x = a.x AND EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id AND z.id < 50)) FROM ea_g g
+QUERY PLAN:text
+Seq Scan on ea_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Seq Scan on ea_u z
+                  Filter: ((id < 50) AND (x = g.id))
+          ->  Result
+                One-Time Filter: (InitPlan 1).col1
+                ->  Hash Join
+                      Hash Cond: (b.x = a.x)
+                      ->  Seq Scan on ea_w b
+                      ->  Hash
+                            ->  Seq Scan on ea_h a
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a JOIN ea_w b ON b.x = a.x AND EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id AND z.id < 50)) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 96
+4 | 96
+5 | 96
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.y AND z.id = a.id)) FROM ea_g g
+QUERY PLAN:text
+Seq Scan on ea_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Hash Right Semi Join
+                Hash Cond: (z.id = a.id)
+                ->  Seq Scan on ea_u z
+                      Filter: (x = g.y)
+                ->  Hash
+                      ->  Seq Scan on ea_h a
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.y AND z.id = a.id)) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 2
+4 | 0
+5 | 0
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z JOIN ea_w b ON b.id = z.id WHERE z.x = g.id)) FROM ea_g g
+QUERY PLAN:text
+Seq Scan on ea_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Nested Loop
+                  Join Filter: (b.id = z.id)
+                  ->  Seq Scan on ea_w b
+                  ->  Materialize
+                        ->  Seq Scan on ea_u z
+                              Filter: (x = g.id)
+          ->  Result
+                One-Time Filter: (InitPlan 1).col1
+                ->  Seq Scan on ea_h a
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z JOIN ea_w b ON b.id = z.id WHERE z.x = g.id)) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 12
+4 | 12
+5 | 12
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM ea_h a WHERE NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id AND NOT EXISTS (SELECT 1 FROM ea_w b WHERE b.id = g.y))) FROM ea_g g
+QUERY PLAN:text
+Seq Scan on ea_g g
+  SubPlan 3
+    ->  Aggregate
+          InitPlan 2
+            ->  Result
+                  One-Time Filter: (NOT (InitPlan 1).col1)
+                  InitPlan 1
+                    ->  Seq Scan on ea_w b
+                          Filter: (id = g.y)
+                  ->  Seq Scan on ea_u z
+                        Filter: (x = g.id)
+          ->  Result
+                One-Time Filter: (NOT (InitPlan 2).col1)
+                ->  Seq Scan on ea_h a
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id AND NOT EXISTS (SELECT 1 FROM ea_w b WHERE b.id = g.y))) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 12
+4 | 0
+5 | 0
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT g.id, l.n FROM ea_g g LEFT JOIN LATERAL (SELECT count(*) n FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id)) l ON true
+QUERY PLAN:text
+Nested Loop Left Join
+  ->  Seq Scan on ea_g g
+  ->  Aggregate
+        InitPlan 1
+          ->  Seq Scan on ea_u z
+                Filter: (x = g.id)
+        ->  Result
+              One-Time Filter: (InitPlan 1).col1
+              ->  Seq Scan on ea_h a
+-- EXPLAIN
+
+> SELECT g.id, l.n FROM ea_g g LEFT JOIN LATERAL (SELECT count(*) n FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id)) l ON true ORDER BY 1
+id:int4 | n:int8
+3 | 12
+4 | 12
+5 | 12
+-- SELECT 3
+
+> SELECT g.id, l.id FROM ea_g g JOIN LATERAL (SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.y) AND a.id < 3) l ON true ORDER BY 1, 2
+id:int4 | id:int4
+3 | 1
+3 | 2
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.y OFFSET 0)) FROM ea_g g
+QUERY PLAN:text
+Seq Scan on ea_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Seq Scan on ea_u z
+                  Filter: (x = g.y)
+          ->  Result
+                One-Time Filter: (InitPlan 1).col1
+                ->  Seq Scan on ea_h a
+-- EXPLAIN
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.y OFFSET 0)) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 12
+4 | 0
+5 | 0
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > 2))
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a.x = b.x)
+        ->  Hash Right Anti Join
+              Hash Cond: (z.id = a.id)
+              ->  Seq Scan on ea_u z
+                    Filter: (x > 2)
+              ->  Hash
+                    ->  Seq Scan on ea_h a
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: b.x
+                    ->  Seq Scan on ea_w b
+-- EXPLAIN
+
+> SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > 2))
+count:int8 | sum:int8
+5 | 27
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > 2))
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a.x = b.x)
+        ->  Hash Right Semi Join
+              Hash Cond: (z.id = a.id)
+              ->  Seq Scan on ea_u z
+                    Filter: (x > 2)
+              ->  Hash
+                    ->  Seq Scan on ea_h a
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: b.x
+                    ->  Seq Scan on ea_w b
+-- EXPLAIN
+
+> SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > 2))
+count:int8 | sum:int8
+7 | 51
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.id::text = a.id::text AND z.x > 2))
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a.x = b.x)
+        ->  Hash Right Anti Join
+              Hash Cond: ((z.id)::text = (a.id)::text)
+              ->  Seq Scan on ea_u z
+                    Filter: (x > 2)
+              ->  Hash
+                    ->  Seq Scan on ea_h a
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: b.x
+                    ->  Seq Scan on ea_w b
+-- EXPLAIN
+
+> SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.id::text = a.id::text AND z.x > 2))
+count:int8 | sum:int8
+5 | 27
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > a.x))
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a.x = b.x)
+        ->  Hash Right Semi Join
+              Hash Cond: (z.id = a.id)
+              Join Filter: (z.x > a.x)
+              ->  Seq Scan on ea_u z
+              ->  Hash
+                    ->  Seq Scan on ea_h a
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: b.x
+                    ->  Seq Scan on ea_w b
+-- EXPLAIN
+
+> SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > a.x))
+count:int8 | sum:int8
+5 | 44
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z JOIN ea_g g ON g.id = z.x WHERE z.id = a.id))
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a.x = b.x)
+        ->  Hash Right Anti Join
+              Hash Cond: (z.id = a.id)
+              ->  Hash Join
+                    Hash Cond: (z.x = g.id)
+                    ->  Seq Scan on ea_u z
+                    ->  Hash
+                          ->  Seq Scan on ea_g g
+              ->  Hash
+                    ->  Seq Scan on ea_h a
+        ->  Hash
+              ->  HashAggregate
+                    Group Key: b.x
+                    ->  Seq Scan on ea_w b
+-- EXPLAIN
+
+> SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z JOIN ea_g g ON g.id = z.x WHERE z.id = a.id))
+count:int8 | sum:int8
+6 | 33
+-- SELECT 1
+
+> SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > 2) AND EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > a.x))
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> SELECT count(*), sum(a.id) FROM ea_h a WHERE NOT EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > 2))
+count:int8 | sum:int8
+7 | 51
+-- SELECT 1
+
+> SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x > 3 AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > 2))
+count:int8 | sum:int8
+5 | 27
+-- SELECT 1
+
+> SELECT count(*), sum(a.id) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM ea_g g WHERE g.id = b.x AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > 2)))
+count:int8 | sum:int8
+2 | 17
+-- SELECT 1
+
+> SELECT count(*), sum(a.id) FROM ea_h a LEFT JOIN ea_g c ON c.id = a.x WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = c.id AND z.id < 20))
+count:int8 | sum:int8
+8 | 54
+-- SELECT 1
+
+> SELECT g.id, (SELECT count(*) FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w b WHERE b.x = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.id = a.id AND z.x > 2) AND NOT EXISTS (SELECT 1 FROM ea_u z WHERE z.x = g.id AND z.id < 5))) FROM ea_g g ORDER BY 1
+id:int4 | count:int8
+3 | 0
+4 | 0
+5 | 5
+-- SELECT 3
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 JOIN ea_h y ON y.id = z1.id WHERE z1.id = a.x AND EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id)) ORDER BY 1
+id:int4
+1
+2
+3
+4
+6
+7
+8
+9
+11
+12
+-- SELECT 10
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 LEFT JOIN ea_h y ON y.id = z1.id WHERE z1.id = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id + 50)) ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a.id
+  ->  Merge Join
+        Merge Cond: (z1.id = a.x)
+        ->  Index Only Scan using ea_w_pkey on ea_w z1
+        ->  Sort
+              Sort Key: a.x
+              ->  Hash Right Anti Join
+                    Hash Cond: (z2.id = (a.id + 50))
+                    ->  Seq Scan on ea_u z2
+                    ->  Hash
+                          ->  Seq Scan on ea_h a
+-- EXPLAIN
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 LEFT JOIN ea_h y ON y.id = z1.id WHERE z1.id = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id + 50)) ORDER BY 1
+id:int4
+11
+12
+-- SELECT 2
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 JOIN ea_h y ON y.id = z1.id WHERE z1.id = a.x AND EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.x = a.x AND z2.id = z1.id)) ORDER BY 1
+id:int4
+1
+2
+3
+4
+6
+7
+8
+9
+11
+12
+-- SELECT 10
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 JOIN ea_h y ON y.id = z1.id WHERE z1.id = a.x AND (SELECT max(id) FROM ea_u z2 WHERE z2.x = a.x) > 53) ORDER BY 1
+id:int4
+1
+2
+3
+4
+6
+7
+8
+9
+11
+12
+-- SELECT 10
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 JOIN ea_h y ON y.id = z1.id WHERE z1.id = a.x AND a.id < 9) ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a.id
+  ->  Hash Right Semi Join
+        Hash Cond: (y.id = a.x)
+        ->  Hash Join
+              Hash Cond: (z1.id = y.id)
+              ->  Seq Scan on ea_w z1
+              ->  Hash
+                    ->  Seq Scan on ea_h y
+        ->  Hash
+              ->  Seq Scan on ea_h a
+                    Filter: (id < 9)
+-- EXPLAIN
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 JOIN ea_h y ON y.id = z1.id WHERE z1.id = a.x AND a.id < 9) ORDER BY 1
+id:int4
+1
+2
+3
+4
+6
+7
+8
+-- SELECT 7
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 WHERE z1.id = a.x AND (SELECT max(id) FROM ea_u z2 WHERE z2.x = a.x) > 53) ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a.id
+  ->  Merge Join
+        Merge Cond: (z1.id = a.x)
+        ->  Index Only Scan using ea_w_pkey on ea_w z1
+        ->  Sort
+              Sort Key: a.x
+              ->  Seq Scan on ea_h a
+                    Filter: ((SubPlan 1) > 53)
+                    SubPlan 1
+                      ->  Aggregate
+                            ->  Seq Scan on ea_u z2
+                                  Filter: (x = a.x)
+-- EXPLAIN
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 WHERE z1.id = a.x AND (SELECT max(id) FROM ea_u z2 WHERE z2.x = a.x) > 53) ORDER BY 1
+id:int4
+1
+2
+3
+4
+6
+7
+8
+9
+11
+12
+-- SELECT 10
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) z1 (id) WHERE z1.id = a.x AND EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id)) ORDER BY 1
+id:int4
+1
+2
+3
+6
+7
+8
+11
+12
+-- SELECT 8
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) z1 (id) WHERE z1.id = a.x AND (SELECT max(id) FROM ea_u z2 WHERE z2.x = a.x) > 53) ORDER BY 1
+id:int4
+1
+2
+3
+6
+7
+8
+11
+12
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM (VALUES (1), (2)) z1 (id) WHERE z1.id = a.x AND EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id)) ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a.id
+  ->  Hash Right Semi Join
+        Hash Cond: (z2.id = a.id)
+        ->  Seq Scan on ea_u z2
+        ->  Hash
+              ->  Hash Semi Join
+                    Hash Cond: (a.x = "*VALUES*".column1)
+                    ->  Seq Scan on ea_h a
+                    ->  Hash
+                          ->  Values Scan on "*VALUES*"
+-- EXPLAIN
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM (VALUES (1), (2)) z1 (id) WHERE z1.id = a.x AND EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id)) ORDER BY 1
+id:int4
+1
+2
+6
+7
+11
+12
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1, ea_h y WHERE y.id = z1.id AND z1.id = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id + 55)) ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a.id
+  ->  Nested Loop Semi Join
+        ->  Hash Right Anti Join
+              Hash Cond: (z2.id = (a.id + 55))
+              ->  Seq Scan on ea_u z2
+              ->  Hash
+                    ->  Seq Scan on ea_h a
+        ->  Nested Loop
+              Join Filter: (y.id = a.x)
+              ->  Index Only Scan using ea_w_pkey on ea_w z1
+                    Index Cond: (id = a.x)
+              ->  Index Only Scan using ea_h_pkey on ea_h y
+                    Index Cond: (id = z1.id)
+-- EXPLAIN
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1, ea_h y WHERE y.id = z1.id AND z1.id = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id + 55)) ORDER BY 1
+id:int4
+6
+7
+8
+9
+11
+12
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM ea_h a WHERE a.x IN (SELECT z1.id FROM ea_w z1 JOIN ea_h y ON y.id = z1.id WHERE EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id) AND (SELECT max(id) FROM ea_u z2 WHERE z2.x = a.x) > 53) ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a.id
+  ->  Nested Loop Semi Join
+        Join Filter: (y.id = a.x)
+        ->  Seq Scan on ea_h a
+              Filter: ((ANY (id = (hashed SubPlan 2).col1)) AND ((SubPlan 3) > 53))
+              SubPlan 2
+                ->  Seq Scan on ea_u z2
+              SubPlan 3
+                ->  Aggregate
+                      ->  Seq Scan on ea_u z2_1
+                            Filter: (x = a.x)
+        ->  Materialize
+              ->  Hash Join
+                    Hash Cond: (z1.id = y.id)
+                    ->  Seq Scan on ea_w z1
+                    ->  Hash
+                          ->  Seq Scan on ea_h y
+-- EXPLAIN
+
+> SELECT a.id FROM ea_h a WHERE a.x IN (SELECT z1.id FROM ea_w z1 JOIN ea_h y ON y.id = z1.id WHERE EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id) AND (SELECT max(id) FROM ea_u z2 WHERE z2.x = a.x) > 53) ORDER BY 1
+id:int4
+1
+2
+3
+4
+6
+7
+8
+9
+11
+12
+-- SELECT 10
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 LEFT JOIN ea_g y ON y.id = z1.x WHERE z1.id = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id + 50)) ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a.id
+  ->  Nested Loop Semi Join
+        ->  Hash Right Anti Join
+              Hash Cond: (z2.id = (a.id + 50))
+              ->  Seq Scan on ea_u z2
+              ->  Hash
+                    ->  Seq Scan on ea_h a
+        ->  Nested Loop Left Join
+              Join Filter: (y.id = z1.x)
+              ->  Index Scan using ea_w_pkey on ea_w z1
+                    Index Cond: (id = a.x)
+              ->  Seq Scan on ea_g y
+-- EXPLAIN
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 LEFT JOIN ea_g y ON y.id = z1.x WHERE z1.id = a.x AND NOT EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id + 50)) ORDER BY 1
+id:int4
+11
+12
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 LEFT JOIN ea_g y ON y.id = z1.x WHERE z1.id = a.x AND a.id < 9) ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a.id
+  ->  Hash Right Semi Join
+        Hash Cond: (z1.id = a.x)
+        ->  Hash Left Join
+              Hash Cond: (z1.x = y.id)
+              ->  Seq Scan on ea_w z1
+              ->  Hash
+                    ->  Seq Scan on ea_g y
+        ->  Hash
+              ->  Seq Scan on ea_h a
+                    Filter: (id < 9)
+-- EXPLAIN
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 LEFT JOIN ea_g y ON y.id = z1.x WHERE z1.id = a.x AND a.id < 9) ORDER BY 1
+id:int4
+1
+2
+3
+4
+6
+7
+8
+-- SELECT 7
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 LEFT JOIN ea_g y ON y.id = z1.x WHERE z1.id = a.x AND EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id) AND y.y IS NULL) ORDER BY 1
+QUERY PLAN:text
+Sort
+  Sort Key: a.id
+  ->  Hash Right Semi Join
+        Hash Cond: (z2.id = a.id)
+        ->  Seq Scan on ea_u z2
+        ->  Hash
+              ->  Hash Right Semi Join
+                    Hash Cond: (z1.id = a.x)
+                    ->  Hash Left Join
+                          Hash Cond: (z1.x = y.id)
+                          Filter: (y.y IS NULL)
+                          ->  Seq Scan on ea_w z1
+                          ->  Hash
+                                ->  Seq Scan on ea_g y
+                    ->  Hash
+                          ->  Seq Scan on ea_h a
+-- EXPLAIN
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 LEFT JOIN ea_g y ON y.id = z1.x WHERE z1.id = a.x AND EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = a.id) AND y.y IS NULL) ORDER BY 1
+id:int4
+1
+2
+6
+7
+11
+12
+-- SELECT 6
+
+> CREATE FUNCTION ea_v(int) RETURNS int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN $1; END'
+-- CREATE FUNCTION
+
+> SELECT a.id FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_w z1 JOIN ea_h y ON y.id = z1.id WHERE z1.id = a.x AND EXISTS (SELECT 1 FROM ea_u z2 WHERE z2.id = ea_v(a.id))) ORDER BY 1
+id:int4
+1
+2
+3
+4
+6
+7
+8
+9
+11
+12
+-- SELECT 10
+
+> DROP FUNCTION ea_v
+-- DROP FUNCTION
+
+> DELETE FROM ea_h a WHERE EXISTS (SELECT 1 FROM ea_g g WHERE g.id = 77)
+-- DELETE 0
+
+> SELECT count(*) FROM ea_h
+count:int8
+12
+-- SELECT 1
+
+> DROP TABLE ea_h, ea_w, ea_u, ea_g
+-- DROP TABLE
+

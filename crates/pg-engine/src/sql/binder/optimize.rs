@@ -3338,47 +3338,61 @@ fn ec_scan_constants(cat: &Catalog, all: &mut Vec<Expr>, secured: &mut Option<Ar
 ///
 /// `replan` chooses the scan's path again, given which of its columns the level reads: a class may bring an indexed
 /// column's `= value` that no clause had (a policy's `g = id` and `g = f.i` of the statement: `id = f.i`).
+///
+/// An EXISTS that takes values of the queries around its level only waits: it may yet be joined further out
+/// (`exists_join`), and that wants its clauses as written, a policy's among them, not made into others that read the
+/// row around. Once the level around is planned and it is a sub-select still, it is done with the one it is in.
 pub fn subplan_classes(cat: &Catalog, plan: &mut Plan, replan: &dyn Fn(&mut ScanPlan, &[bool])) {
-    fn rewritten(cat: &Catalog, s: &crate::sql::expr::Subquery) -> Option<Plan> {
-        if s.params.is_empty()
-            || s.call.is_some()
-            || (s.kind == crate::sql::expr::SubqueryKind::Exists
-                && crate::sql::explain::exists_hashed_from(&s.plan, true).is_some())
-        {
+    level_classes(cat, plan, replan, false);
+}
+
+/// `subplan_classes` of one level; `last`: none of its sub-selects waits any more.
+fn level_classes(cat: &Catalog, plan: &mut Plan, replan: &dyn Fn(&mut ScanPlan, &[bool]), last: bool) {
+    use crate::sql::expr::{Joined, Subquery, SubqueryKind};
+    fn waits(s: &Subquery) -> bool {
+        s.kind == SubqueryKind::Exists && s.joined != Joined::No && !s.params.is_empty() && s.params.iter().all(|p| p.columns().is_empty())
+    }
+    fn rewritten(cat: &Catalog, s: &Subquery) -> Option<Plan> {
+        if s.kind == SubqueryKind::Exists && crate::sql::explain::exists_hashed_from(&s.plan, true).is_some() {
             return None;
         }
         let mut p = (*s.plan).clone();
         rewrite_level_scan(cat, &mut p).then_some(p)
     }
-    fn wants(cat: &Catalog, p: &Plan) -> bool {
+    // Whether any sub-select of `p`'s level is to be done (`waited`: of those that waited only).
+    fn wants(cat: &Catalog, p: &Plan, last: bool, waited: bool) -> bool {
         let mut es = Vec::new();
         crate::sql::explain::node_exprs(p, &mut es);
         let mut found = false;
         for e in es {
             e.walk(&mut |x| {
                 if !found && let Expr::Subquery(s) = x {
-                    found = rewritten(cat, s).is_some();
+                    let skip = s.params.is_empty() || s.call.is_some() || !last && waits(s) || waited && !waits(s);
+                    found = !skip && (rewritten(cat, s).is_some() || wants(cat, &s.plan, true, true));
                 }
             });
         }
-        found || crate::sql::explain::plan_inputs(p).into_iter().any(|c| wants(cat, c))
+        found || crate::sql::explain::plan_inputs(p).into_iter().any(|c| wants(cat, c, last, waited))
     }
-    if !wants(cat, plan) {
+    if !wants(cat, plan, last, last) {
         return;
     }
     for c in crate::sql::explain::plan_inputs_mut(plan) {
-        if wants(cat, c) {
-            subplan_classes(cat, Arc::make_mut(c), replan);
+        if wants(cat, c, last, last) {
+            level_classes(cat, Arc::make_mut(c), replan, last);
         }
     }
     let one = |e: &mut Expr| {
         *e = std::mem::replace(e, Expr::Const(Value::Null, DataType::Unknown))
             .transform(&mut |x| {
                 Ok(match x {
-                    Expr::Subquery(mut s) => {
+                    Expr::Subquery(mut s) if !(s.params.is_empty() || s.call.is_some() || !last && waits(&s) || last && !waits(&s)) => {
                         if let Some(mut p) = rewritten(cat, &s) {
                             replan_level_scan(&mut p, None, replan);
                             s.plan = Arc::new(p);
+                        }
+                        if wants(cat, &s.plan, true, true) {
+                            level_classes(cat, Arc::make_mut(&mut s.plan), replan, true);
                         }
                         Expr::Subquery(s)
                     }
