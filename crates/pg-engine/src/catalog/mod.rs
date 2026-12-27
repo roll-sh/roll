@@ -2103,11 +2103,14 @@ impl SharedSet {
 }
 
 impl Catalog {
-    /// Name the partitioned tables whose rows go where a build before doesn't look (`partition_new_places`).
-    pub fn look_at_places(&mut self) {
+    /// Name the partitioned tables whose rows go where a build before doesn't look (`partition_new_places`), and write down
+    /// their keys' operator classes: the unclear ones (`pin_partition_classes`).
+    pub fn look_at_places(&mut self) -> Vec<(u32, String, usize)> {
+        let unclear = self.pin_partition_classes();
         let places: Vec<u32> = self.tables.values().filter(|t| partition::new_places(self, t)).map(|t| t.oid).collect();
         self.partition_new_places.extend(places);
         self.places_checked = true;
+        unclear
     }
 }
 

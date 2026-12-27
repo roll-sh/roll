@@ -785,6 +785,30 @@ impl Catalog {
         builtin
     }
 
+    /// Write down which operator classes the partition keys name that say it by a name alone (tables from before
+    /// `PartKeyCol::class`), before another class can have that name. The keys whose name fits several classes, or none:
+    /// table, class name, how many.
+    pub fn pin_partition_classes(&mut self) -> Vec<(u32, String, usize)> {
+        let mut unclear = Vec::new();
+        let named = |t: &super::Table| t.partkey.as_ref().is_some_and(|key| key.cols.iter().any(|k| k.class == 0 && k.opclass.is_some()));
+        for t in self.tables.values().filter(|t| named(t)).cloned().collect::<Vec<_>>() {
+            let mut t = (*t).clone();
+            let Some(key) = &mut t.partkey else { continue };
+            let am = key.strategy.class_method();
+            for k in &mut key.cols {
+                let (0, Some(name)) = (k.class, k.opclass.clone()) else { continue };
+                let fit = self.opclasses.values().filter(|c| c.method == am && c.name == name).count()
+                    + super::system::opclass_oid(am, &name).is_some() as usize;
+                if fit != 1 {
+                    unclear.push((t.oid, name, fit));
+                }
+                k.class = k.class_in(self, key.strategy);
+            }
+            self.put_storage(t);
+        }
+        unclear
+    }
+
     /// The hash support function (FUNCTION 2 for the class's input type) of hash
     /// partition key column `k` of `t`, when its operator class is a made one and the
     /// function a made function.
@@ -809,11 +833,12 @@ impl Catalog {
         if key.strategy == super::PartStrategy::Hash {
             return None;
         }
-        let name = key.cols.get(k)?.opclass.as_ref()?;
-        let Some(c) = self.opclasses.values().find(|c| c.method == 403 && &c.name == name) else {
-            return match name.as_str() {
-                "text_pattern_ops" | "varchar_pattern_ops" => Some(2166),
-                "bpchar_pattern_ops" => Some(2180),
+        let class = key.cols.get(k)?.class_in(self, key.strategy);
+        let Some(c) = self.opclasses.get(&class) else {
+            return match class {
+                // text_pattern_ops, varchar_pattern_ops; bpchar_pattern_ops
+                4217 | 4218 => Some(2166),
+                4219 => Some(2180),
                 _ => None,
             };
         };
@@ -821,6 +846,17 @@ impl Catalog {
             m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype
         })?;
         Some(m.object)
+    }
+
+    /// Whether what orders (btree) or hashes (hash) by made operator class `c` is a function in a user's language, and so
+    /// not what the type's own values say.
+    pub fn class_in_user_code(&self, c: &OpClass) -> bool {
+        let number = if c.method == 405 { 2 } else { 1 };
+        self.opmembers
+            .values()
+            .find(|m| m.func && m.family == c.family && m.number == number && m.left == c.intype && m.right == c.intype)
+            .and_then(|m| self.functions.get(&m.object))
+            .is_some_and(|f| !matches!(f.language.as_str(), "c" | "internal"))
     }
 
     /// The comparison function (FUNCTION 1 for its input type) of made btree operator class `class`, when it is
@@ -901,11 +937,7 @@ impl Catalog {
         if key.strategy != super::PartStrategy::Hash {
             return None;
         }
-        let name = key.cols.get(k)?.opclass.as_ref()?;
-        let c = self
-            .opclasses
-            .values()
-            .find(|c| c.method == 405 && &c.name == name)?;
+        let c = self.opclasses.get(&key.cols.get(k)?.class_in(self, key.strategy))?;
         let m = self.opmembers.values().find(|m| {
             m.func && m.family == c.family && m.number == 2 && m.left == c.intype && m.right == c.intype
         })?;
