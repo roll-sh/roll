@@ -50675,7 +50675,6 @@ A database such a build upgraded keeps them closed; none was released. Upgrade d
 - **The constraint added to a partitioned table never reached the partitions it had** (`exclusion_constraint` made the parent's index only), PRIMARY KEY and UNIQUE .. WITHOUT OVERLAPS too: nothing was checked there, ever. And a
   partition attached with an exclusion constraint of other operators counted as having the parent's. Under ONLY the index is invalid until each partition has one, as in 18.6; a partition's index of a UNIQUE .. WITHOUT OVERLAPS
   is named `.._excl`.
-- 18.6 lets `a` and `A` in with SP-GiST under a nondeterministic collation (its search goes by bytes, so does `WHERE t = 'A'`): on purpose not followed.
 - PERIOD foreign keys over a range type with a collation: the check that a period is covered, and whether an update shrank it, compared bounds by bytes.
 - An enum key beside a domain key in one constraint: every UPDATE failed with "operator does not exist: en = dt" (the pair's columns were taken for the table's columns of those numbers).
 - **A session's search_path switched constraints off**: the operator was looked up by name on the reader's path, so an `=` of one's own schema, or a path without citext's schema (text's `=` then), let duplicates in; ADD CONSTRAINT
@@ -50796,3 +50795,6 @@ the scan asks every condition of the rows again.
   collation still narrows nothing, so `EXCLUDE USING gist (t WITH =)` under one stays quadratic.
 - Goldens a371_spgist_text (every operator after each kind of write, a transaction's own rows, a collation where `w1` = `W1`), a371_partial_access (nearest first and DELETE over a partial index).
 - **Session areas** `indexes`, `rebuilds` (the engine alone), `keptrights`, `parsed` (beside 18.6) in random-sessions/run.py and the farm; `tools/random-sessions.py <binary>` runs the first two without 18.6, 90 seconds a head in the full suite.
+
+- With SP-GiST `a` and `A` both go in under a nondeterministic collation, as in 18.6: its class finds text's `=` (strategy 3) by bytes (`exclusion_collation`). Not followed: `WHERE t = 'A'` by such an index finds only `A` in 18.6, both by the table;
+  here both ways find both.

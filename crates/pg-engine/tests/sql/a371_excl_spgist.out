@@ -1,0 +1,175 @@
+> create collation ci(provider=icu,locale='und-u-ks-level2',deterministic=false)
+-- CREATE COLLATION
+
+> create table a(id int, x text collate ci, exclude using spgist (x with =))
+-- CREATE TABLE
+
+> insert into a values (1, 'A'), (2, 'a')
+-- INSERT 0 2
+
+> insert into a values (3, 'b')
+-- INSERT 0 1
+
+> insert into a values (4, 'B')
+-- INSERT 0 1
+
+> insert into a values (5, 'a')
+ERROR 23P01: conflicting key value violates exclusion constraint "a_x_excl"
+DETAIL: Key (x)=(a) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=a constraint=a_x_excl
+
+> insert into a values (6, 'c'), (7, 'C'), (8, 'c')
+ERROR 23P01: conflicting key value violates exclusion constraint "a_x_excl"
+DETAIL: Key (x)=(c) conflicts with existing key (x)=(c).
+OBJECTS: schema=public table=a constraint=a_x_excl
+
+> insert into a select g, chr(96 + g) from generate_series(9, 20) g
+-- INSERT 0 12
+
+> insert into a select g, chr(96 + g) from generate_series(1, 5) g
+ERROR 23P01: conflicting key value violates exclusion constraint "a_x_excl"
+DETAIL: Key (x)=(a) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=a constraint=a_x_excl
+
+> update a set x = 'B' where id = 3
+ERROR 23P01: conflicting key value violates exclusion constraint "a_x_excl"
+DETAIL: Key (x)=(B) conflicts with existing key (x)=(B).
+OBJECTS: schema=public table=a constraint=a_x_excl
+
+> update a set x = 'D' where id = 3
+-- UPDATE 1
+
+> update a set x = 'a' where id = 1
+ERROR 23P01: conflicting key value violates exclusion constraint "a_x_excl"
+DETAIL: Key (x)=(a) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=a constraint=a_x_excl
+
+> insert into a values (9, 'A') on conflict do nothing
+-- INSERT 0 0
+
+> insert into a values (9, 'aa') on conflict do nothing
+-- INSERT 0 1
+
+> select id, x from a order by id
+id:int4 | x:text
+1 | A
+2 | a
+3 | D
+4 | B
+9 | aa
+9 | i
+10 | j
+11 | k
+12 | l
+13 | m
+14 | n
+15 | o
+16 | p
+17 | q
+18 | r
+19 | s
+20 | t
+-- SELECT 17
+
+> create table b(x text collate ci)
+-- CREATE TABLE
+
+> insert into b values ('A'), ('a'), ('b')
+-- INSERT 0 3
+
+> alter table b add constraint bx exclude using spgist (x with =)
+-- ALTER TABLE
+
+> insert into b values ('A')
+ERROR 23P01: conflicting key value violates exclusion constraint "bx"
+DETAIL: Key (x)=(A) conflicts with existing key (x)=(A).
+OBJECTS: schema=public table=b constraint=bx
+
+> insert into b values ('B')
+-- INSERT 0 1
+
+> alter table b drop constraint bx
+-- ALTER TABLE
+
+> insert into b values ('A')
+-- INSERT 0 1
+
+> alter table b add constraint bx exclude using spgist (x with =)
+ERROR 23P01: could not create exclusion constraint "bx"
+DETAIL: Key (x)=(A) conflicts with key (x)=(A).
+OBJECTS: schema=public table=b constraint=bx
+
+> delete from b
+-- DELETE 5
+
+> insert into b values ('A'), ('a')
+-- INSERT 0 2
+
+> alter table b add constraint bg exclude using btree (x with =)
+ERROR 23P01: could not create exclusion constraint "bg"
+DETAIL: Key (x)=(A) conflicts with key (x)=(a).
+OBJECTS: schema=public table=b constraint=bg
+
+> create table c(x text, exclude using spgist (x collate ci with =) deferrable initially deferred)
+-- CREATE TABLE
+
+> begin
+-- BEGIN
+
+> insert into c values ('A'), ('a')
+-- INSERT 0 2
+
+> commit
+-- COMMIT
+
+> begin
+-- BEGIN
+
+> insert into c values ('a')
+-- INSERT 0 1
+
+> commit
+ERROR 23P01: conflicting key value violates exclusion constraint "c_x_excl"
+DETAIL: Key (x)=(a) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=c constraint=c_x_excl
+
+> create table d(x text collate ci) partition by list (x)
+-- CREATE TABLE
+
+> create table d1 partition of d for values in ('a')
+-- CREATE TABLE
+
+> alter table d add exclude using spgist (x with =)
+-- ALTER TABLE
+
+> insert into d values ('A')
+-- INSERT 0 1
+
+> insert into d values ('a')
+-- INSERT 0 1
+
+> insert into d values ('a')
+ERROR 23P01: conflicting key value violates exclusion constraint "d1_x_excl"
+DETAIL: Key (x)=(a) conflicts with existing key (x)=(a).
+OBJECTS: schema=public table=d1 constraint=d1_x_excl
+
+> create table e(x text collate "C", exclude using spgist (x with =))
+-- CREATE TABLE
+
+> insert into e values ('A'), ('a')
+-- INSERT 0 2
+
+> alter table e alter x type text collate ci
+-- ALTER TABLE
+
+> insert into e values ('A')
+ERROR 23P01: conflicting key value violates exclusion constraint "e_x_excl"
+DETAIL: Key (x)=(A) conflicts with existing key (x)=(A).
+OBJECTS: schema=public table=e constraint=e_x_excl
+
+> drop table a, b, c, d, e
+-- DROP TABLE
+
+> drop collation ci
+-- DROP COLLATION
+
