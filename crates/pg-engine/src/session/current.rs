@@ -17,6 +17,7 @@ pub(crate) struct Entered<'a> {
 }
 
 pub(crate) fn enter<'a>(ctx: &'a ExecCtx<'_>) -> Entered<'a> {
+    crate::catalog::sqlcmp::forget();
     let prev = CURRENT.with(|c| c.replace(ctx as *const ExecCtx<'_> as *const ()));
     Entered {
         prev,

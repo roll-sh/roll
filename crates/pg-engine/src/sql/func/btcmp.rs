@@ -10,9 +10,24 @@ use crate::sql::expr::Expr;
 use crate::types::json::memcmp;
 use crate::types::{DataType, Value};
 
+/// The order of two values of plain types, as those operators have it: none has to be looked up for each pair of a sort by a class
+/// whose function calls btint4cmp.
+fn plain(l: &DataType, r: &DataType, a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    use DataType as T;
+    match (l, r) {
+        (T::Int2 | T::Int4 | T::Int8, T::Int2 | T::Int4 | T::Int8) => Some(a.as_i64()?.cmp(&b.as_i64()?)),
+        (T::Bool, T::Bool) | (T::Oid, T::Oid) | (T::Date, T::Date) | (T::Float4, T::Float4) | (T::Float8, T::Float8) => Some(a.cmp_total(b)),
+        (T::Numeric(_), T::Numeric(_)) | (T::Timestamp(_), T::Timestamp(_)) | (T::Timestamptz(_), T::Timestamptz(_)) => Some(a.cmp_total(b)),
+        _ => None,
+    }
+}
+
 /// By the types' own `<` and `>` operators.
 fn by_operators(a: &[Value], c: &FnCtx) -> Result<Value> {
     let (l, r) = (c.arg_type(0), c.arg_type(1));
+    if c.coll.is_none() && let Some(o) = plain(&l, &r, &a[0], &a[1]) {
+        return Ok(Value::Int4(o as i32));
+    }
     let op = |name: &str, x: &Value, y: &Value| -> Result<bool> {
         let res = resolve_binop(name, &l, &r)?;
         let fmt = c.exec.fmt();
