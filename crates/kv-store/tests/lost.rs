@@ -340,6 +340,74 @@ async fn a_state_whose_answer_was_lost_doesnt_cost_what_it_let_go_of() {
     a_merge_whose_answer_is_lost(true).await;
 }
 
+/// Another state waits for its turn behind that one, of a flush or of a transaction too large for memory, and is stored after
+/// the database was given up. The parent's table is deleted in between.
+async fn a_state_that_waited(large: bool) {
+    let mut p = Play::new(true).await;
+    let db = p.two.open("mysql/b").await.unwrap();
+    let first = p.theirs.iter().find(|k| k.contains("/o/table-")).unwrap().clone();
+    assert!(p.named().await.contains(&first));
+    p.way.1.lock().lose = Some(Lose::Without(first.clone()));
+    let silent = || p.way.1.lock().silent.is_some();
+    let number = async || {
+        let m = p.plain.get(&format!("{BRANCH}manifest.json")).await.unwrap().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&m).unwrap()["number"].as_u64().unwrap()
+    };
+    let mut round = 10;
+    // Something that no table has yet: a commit is there for a flush at once, stored or not.
+    let more = loop {
+        assert!(round < 60, "no merge took the parent's table along");
+        write(&db, round, (0..25).filter(|n| (n + round as u32).is_multiple_of(2)), &mut p.known).await.unwrap();
+        db.flush().await.unwrap();
+        p.known.get_mut(&3).unwrap().push(round + 100);
+        let (its, r) = (db.clone(), round + 100);
+        let more = tokio::spawn(async move { write(&its, r, [3], &mut Rows::new()).await });
+        for _ in 0..200 {
+            if silent() {
+                break;
+            }
+            tokio::time::sleep(MS).await;
+        }
+        if silent() {
+            break more;
+        }
+        more.await.unwrap().unwrap();
+        *p.known.get_mut(&3).unwrap() = vec![round + 100];
+        round += 1;
+    };
+    if large {
+        (40..140).for_each(|n| p.known.entry(n).or_insert_with(|| vec![NEVER]).push(500));
+    }
+    let its = db.clone();
+    let waits = tokio::spawn(async move { if large { write(&its, 500, 40..140, &mut Rows::new()).await } else { its.flush().await } });
+    tokio::time::sleep(MS * 20).await;
+    assert!(!waits.is_finished() && p.way.1.lock().refused < TRIES);
+    let lost = number().await;
+    p.one.collect_garbage().await.unwrap();
+    assert!(!p.tables_of(PARENT).await.contains(&first), "the parent's table is there");
+    while p.way.1.lock().refused < TRIES {
+        tokio::time::sleep(MS).await;
+    }
+    p.way.heard_again();
+    let waited = waits.await.unwrap();
+    let _ = more.await.unwrap();
+    assert!(number().await > lost, "the state that waited isn't stored: {waited:?}");
+    let (db, gave_up) = p.go_on(db).await;
+    println!("large {large}: opened again: {gave_up}; the state that waited: {waited:?}; it names {:?}", p.named().await);
+    assert!(!p.named().await.contains(&first), "it names what the one before let go of");
+    let now = wrong(&db, &p.known).await;
+    drop(db);
+    let later = p.found_by_another().await;
+    assert!(now.is_empty() && later.is_empty(), "large {large}: wrong then: {now:?}; wrong for another node: {later:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_state_that_waited_behind_a_lost_answer_names_nothing_that_is_gone() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    a_state_that_waited(false).await;
+    a_state_that_waited(true).await;
+}
+
 /// What a database does in its life, with the answer to one of its writes lost: each in turn. How many writes there were.
 async fn a_life(lose: Lose) -> [usize; 2] {
     let mut p = Play::new(true).await;
