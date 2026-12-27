@@ -402,6 +402,28 @@ async fn n14_views_of_views() {
     assert!(last.0 < MOST && last.2 < Duration::from_secs(1), "a query of one view, 16 deep: {} MB, {} of them counted, in {:?}; each view more doubles it", last.0, last.1, last.2);
 }
 
+/// The same of views whose column is the sum of the one before with itself: each is bound when it is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n16_columns_of_views_of_views() {
+    let node = Node::start().await;
+    let mut s = node.session(Some("test")).await;
+    run(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, n INT); CREATE VIEW v0 AS SELECT n AS a FROM t; SET max_execution_time = 10000").await;
+    let mut wrong = Vec::new();
+    for n in 1..=20 {
+        for q in [format!("CREATE VIEW v{n} AS SELECT a + a AS a FROM v{}", n - 1), format!("SELECT * FROM v{n}")] {
+            let began = Instant::now();
+            let (most, counted, said) = peak(&node, &q).await;
+            if most > MOST || began.elapsed() > Duration::from_secs(12) {
+                wrong.push(format!("{q}: {most} MB, {counted} of them counted, in {:.1?}: {said}", began.elapsed()));
+            }
+        }
+        if wrong.len() > 2 {
+            break;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n11_query_expansion() {
     let node = Arc::new(Node::start().await);
