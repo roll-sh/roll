@@ -482,7 +482,7 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
 /// A column's type; and whether its collation is the table's.
 pub fn data_type(d: &ast::DataType, name: &str, table: Collation, env: &mut Env) -> Result<(Type, bool)> {
     let int = |size: &IntSize| match size {
-        IntSize::Tiny => Kind::TinyInt,
+        IntSize::Bool | IntSize::Tiny => Kind::TinyInt,
         IntSize::Small => Kind::SmallInt,
         IntSize::Medium => Kind::MediumInt,
         IntSize::Int => Kind::Int,
@@ -551,9 +551,11 @@ pub fn data_type(d: &ast::DataType, name: &str, table: Collation, env: &mut Env)
                 if *w > 255 {
                     return Err(Error::new(1439, format!("Display width out of range for column '{name}' (max = 255)")));
                 }
-                env.warn(1681, "Integer display width is deprecated and will be removed in a future release.");
+                if *size != IntSize::Bool {
+                    env.warn(1681, "Integer display width is deprecated and will be removed in a future release.");
+                }
                 // `TINYINT(1)` is what a BOOL is; other widths mean something with ZEROFILL alone.
-                if *zerofill || *size == IntSize::Tiny && *w == 1 {
+                if *zerofill || matches!(size, IntSize::Bool | IntSize::Tiny) && *w == 1 {
                     t.length = *w;
                 }
             }

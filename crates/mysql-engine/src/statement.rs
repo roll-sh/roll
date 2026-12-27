@@ -106,6 +106,7 @@ impl Session {
                 // A text of comments alone is this too, of nothing.
                 if !list.is_empty() {
                     apart(|| self.values(list, params)).await?;
+                    self.found_rows = 1;
                 }
                 self.ok(more, sink).await
             }
@@ -547,6 +548,7 @@ impl Session {
         if rows.len() > 1 {
             return Err(Error::new(1172, "Result consisted of more than one row"));
         }
+        self.found_rows = rows.len() as u64;
         let Some(row) = rows.pop() else {
             self.warnings.warn(1329, conditions::NO_DATA);
             return Ok(0);

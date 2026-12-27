@@ -208,6 +208,7 @@ impl Session {
             params.push(Param { mode, name: p.name.name.clone(), ty: typed(&p.ty, &p.name.name)? });
         }
         let returns = c.returns.as_ref().map(|t| typed(t, "")).transpose()?;
+        self.keep_env(env);
         if kind == Kind::Function && mysql_types::func::exists(&n.name) {
             self.remark(1585, format!("This function '{}' has the same name as a native function", n.name));
         }

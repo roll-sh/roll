@@ -78,7 +78,7 @@ impl Parser<'_> {
                 Kw::INT | Kw::INTEGER | Kw::INT4 => self.int(IntSize::Int)?,
                 Kw::BIGINT | Kw::INT8 => self.int(IntSize::Big)?,
                 Kw::BOOL | Kw::BOOLEAN => {
-                    TypeKind::Int { size: IntSize::Tiny, width: Some(1), unsigned: false, zerofill: false }
+                    TypeKind::Int { size: IntSize::Bool, width: Some(1), unsigned: false, zerofill: false }
                 }
                 Kw::SERIAL => TypeKind::Int { size: IntSize::Big, width: None, unsigned: true, zerofill: false },
                 Kw::DECIMAL | Kw::DEC | Kw::NUMERIC | Kw::FIXED => {

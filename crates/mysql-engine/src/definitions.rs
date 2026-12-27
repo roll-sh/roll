@@ -60,6 +60,9 @@ impl Session {
             S::AlterView(v) => self.create_view(v, true).await?,
             S::AlterTable(a) => {
                 let copied = deep(self.alter_table(a)).await?;
+                if a.actions.iter().any(|a| matches!(a, ast::AlterAction::EnableKeys | ast::AlterAction::DisableKeys)) {
+                    self.remark(1031, format!("Table storage engine for '{}' doesn't have this option", a.table.name.name));
+                }
                 let info = match &a.actions[..] {
                     [ast::AlterAction::EnableKeys | ast::AlterAction::DisableKeys | ast::AlterAction::ExchangePartition { .. } | ast::AlterAction::Partitions { what: ast::PartitionTask::Truncate, .. }] => String::new(),
                     _ => format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count),

@@ -1381,18 +1381,25 @@ async fn calls_stop_where_the_answer_is_known() {
         (format!("CASE WHEN {one} THEN 1 WHEN {two} THEN 2 END"), "1"), (format!("{null} AND {two}"), many), (format!("0 AND {two}"), "0"), (format!("{one} OR {two}"), "1"), (format!("ELT({one} - 4, {one}, {two})"), "5"), (format!("ELT(9, {one}, {two})"), "NULL"),
         (format!("CONCAT({null}, {two})"), "NULL"), (format!("{null} + {two}"), many), (format!("{null} = {two}"), "NULL"), (format!("GREATEST({null}, {two})"), "NULL"), (format!("REPLACE({null}, {two}, 'a')"), "NULL"), (format!("{null} LIKE {two}"), "NULL"),
         (format!("{null} XOR {two}"), "NULL"), (format!("JSON_ARRAY({null}, {two})"), many), (format!("COALESCE({null}, {two}, {one})"), many), (format!("IF('x', {two}, 7)"), "7"),
+        (format!("NULLIF({null}, {two})"), "NULL"), (format!("NULLIF({one}, {two})"), many), (format!("NULLIF({one}, {null})"), "5"), (format!("FIELD(5, {one}, {two})"), "1"), (format!("FIELD({null}, {two})"), "0"), (format!("FIELD(1, {one}, {two})"), many),
+        (format!("INTERVAL({one}, 9, {two})"), "0"), (format!("INTERVAL({one}, 1, {null}, 9, {two})"), "2"), (format!("INTERVAL({null}, {two})"), "-1"), (format!("INTERVAL({one}, {two})"), many),
+        (format!("MAKE_SET(1, {one}, {two})"), "5"), (format!("MAKE_SET({null}, {two})"), "NULL"), (format!("MAKE_SET(3, {one}, {two})"), many), (format!("MAKE_SET(5, {null}, {two}, {one})"), "5"),
     ] {
         assert_eq!(c.run(&format!("SELECT {call}")).await, is, "{call}");
     }
     for (call, wrote) in [
         ("COALESCE((SELECT w(1)), (SELECT w(2)))", "1"), ("COALESCE(w(1), w(2))", "1"), ("COALESCE((SELECT NULL FROM one), (SELECT w(2)), (SELECT w(3)))", "2"), ("IF(1, (SELECT w(1)), (SELECT w(2)))", "1"), ("ELT(1, w(1), w(2))", "1"),
         ("CONCAT((SELECT NULL FROM one), (SELECT w(2)))", "NULL"), ("(SELECT NULL FROM one) + (SELECT w(2))", "2"), ("(SELECT w(0)) AND (SELECT w(2))", "0"), ("(SELECT w(1)) + (SELECT w(2)) + (SELECT w(3))", "1,2,3"),
+        ("FIELD(w(5), w(1), w(5), w(2))", "1,5,5"), ("FIELD('a', w(1), w(2))", "1,2"), ("INTERVAL(w(5), w(1), w(2), w(9), w(10))", "1,2,5,9"), ("INTERVAL(5, 1, 2, 3, 4, 5, 6, 7, 8, w(9))", "NULL"), ("INTERVAL(w(5), w(6))", "5,6"),
+        ("MAKE_SET(w(2), w(1), w(2), w(3))", "2,2"), ("MAKE_SET(5, w(1), w(2), w(3))", "1,3"), ("MAKE_SET(0, w(1))", "NULL"), ("NULLIF(NULL, w(2))", "NULL"),
     ] {
         c.run(&format!("TRUNCATE seen; SELECT {call}")).await;
         assert_eq!(c.run("SELECT GROUP_CONCAT(n ORDER BY n) FROM seen").await, wrote, "{call}");
     }
     assert_eq!(c.run("SELECT IF('x', 1, 2)").await, "2");
     assert_eq!(c.run("SHOW WARNINGS").await, "Warning|1292|Truncated incorrect DOUBLE value: 'x'");
+    // Seen once, however often it was looked at.
+    assert_eq!(c.run("SELECT FIELD('x', 1, w(2), w(3)); SHOW COUNT(*) WARNINGS").await, "0\n1");
 }
 
 /// Storage that an account may not have more of: what would take more says so, and all that reads or makes room
