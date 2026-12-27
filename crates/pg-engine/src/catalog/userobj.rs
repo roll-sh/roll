@@ -728,6 +728,48 @@ impl Catalog {
         })
     }
 
+    /// The operator `op` an exclusion constraint has on an index column of type `ty` and operator class
+    /// `opclass` (0: the type's default) of access method `method`, where it is an extension's or a
+    /// user's: of the class's family, else the one over an extension's type itself (a constraint
+    /// made before its class was asked for the operator). None: pg_catalog's.
+    pub fn exclusion_operator(&self, method: &str, opclass: u32, ty: &crate::types::DataType, op: &str) -> Option<std::sync::Arc<super::Operator>> {
+        let named = |o: &&std::sync::Arc<super::Operator>| o.name == op && o.left.as_ref().is_some_and(|l| l.same_base(&o.right));
+        let class = self.key_opclass(method, opclass, ty);
+        let ops = || {
+            self.opmembers
+                .values()
+                .filter(|m| class.is_some_and(|c| m.family == c.family) && !m.func)
+                .filter_map(|m| self.operators.get(&m.object))
+                .filter(named)
+        };
+        ops()
+            .find(|o| o.right.same_base(ty))
+            .or_else(|| ops().find(|o| class.is_some_and(|c| o.right.oid() == c.intype)))
+            .or_else(|| self.type_operator(ty, op))
+            .cloned()
+    }
+
+    /// Whether an index's keys are one for two values its exclusion constraint's `=` (`exclusion_operator`) finds equal, as
+    /// far as the operator goes: it is pg_catalog's or the type's own, not one a made operator class brings (`5 = -5`).
+    pub fn equal_has_key(&self, method: &str, opclass: u32, ty: &crate::types::DataType) -> bool {
+        let own = self.type_operator(ty, "=").map(|o| o.oid);
+        self.exclusion_operator(method, opclass, ty, "=").is_none_or(|o| Some(o.oid) == own)
+    }
+
+    /// The operator class of an index column (0: its type's default) that an extension or a user made.
+    pub fn key_opclass(&self, method: &str, opclass: u32, ty: &crate::types::DataType) -> Option<&std::sync::Arc<OpClass>> {
+        let am = self.access_method_by_name(method).map_or_else(|| super::system::access_method_oid(method), |a| a.oid);
+        let class = if opclass != 0 { opclass } else { self.default_opclass(am, ty) };
+        self.opclasses.values().find(|c| c.oid == class)
+    }
+
+    /// The operator `op` over two of an extension's (or a user's) base type `ty` itself: the first made.
+    pub fn type_operator(&self, ty: &crate::types::DataType, op: &str) -> Option<&std::sync::Arc<super::Operator>> {
+        matches!(ty, crate::types::DataType::Base(_))
+            .then(|| self.operators.values().find(|o| o.name == op && o.right.same_base(ty) && o.left.as_ref().is_some_and(|l| l.same_base(ty))))
+            .flatten()
+    }
+
     /// GetDefaultOpClass: the default operator class of access method `am` for a key of
     /// type `ty` (0 if none): a made one for the type, else Postgres's.
     pub fn default_opclass(&self, am: u32, ty: &crate::types::DataType) -> u32 {
