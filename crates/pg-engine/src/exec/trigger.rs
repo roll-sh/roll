@@ -178,7 +178,7 @@ fn call(
     new: Option<Row>,
     ctx: &ExecCtx,
 ) -> Result<Option<Row>> {
-    call_with(bt, t, before, row, event, old, new, None, ctx)
+    call_with(bt, t, before, row, event, old, new, None, None, ctx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,6 +191,7 @@ fn call_with(
     old: Option<Row>,
     new: Option<Row>,
     trans: Option<&Transition>,
+    as_given: Option<&std::cell::Cell<bool>>,
     ctx: &ExecCtx,
 ) -> Result<Option<Row>> {
     let schema = ctx.catalog().schema_name(t.schema).to_string();
@@ -223,7 +224,7 @@ fn call_with(
         u.len() - 1
     };
     crate::scoped::checkpoint("session::in_use");
-    let r = call_trigger_fn(bt, t, before, row, event, old, new, &schema, ctx);
+    let r = call_trigger_fn(bt, t, before, row, event, old, new, &schema, as_given, ctx);
     ctx.sess.in_use.borrow_mut().truncate(depth);
     *ctx.enrs.borrow_mut() = saved;
     r
@@ -239,6 +240,7 @@ fn call_trigger_fn(
     old: Option<Row>,
     new: Option<Row>,
     schema: &str,
+    as_given: Option<&std::cell::Cell<bool>>,
     ctx: &ExecCtx,
 ) -> Result<Option<Row>> {
     // Triggers don't see virtual generated columns' values (BEFORE row triggers get the new
@@ -317,6 +319,7 @@ fn call_trigger_fn(
             args: &bt.trig.args,
             new,
             old,
+            as_given,
         },
     )
 }
@@ -410,16 +413,22 @@ pub fn before_row_in(
         if !when_ok(bt, t, old, Some(&new), ctx)? {
             continue;
         }
+        // (A row the function gives back as it got it isn't checked here: ExecBRInsertTriggers'
+        // newtuple == oldtuple. A built-in one's or an extension's: by its values.)
+        let fits = fits.filter(|_| bt.trig.parent != 0);
+        let as_given = std::cell::Cell::new(false);
+        let given = (fits.is_some() && matches!(&*bt.func.language, "internal" | "c")).then(|| new.clone());
         let r = {
             let _g = crate::scoped::set_ref(&UPDATED_COLS, set_cols.to_vec(), "trigger::UPDATED_COLS");
-            call(bt, t, true, true, event, old.cloned(), Some(new), ctx)
+            call_with(bt, t, true, true, event, old.cloned(), Some(new), None, fits.map(|_| &as_given), ctx)
         };
         match r? {
             Some(r) => new = r,
             None => return Ok(None),
         }
         if let Some(fits) = fits
-            && bt.trig.parent != 0
+            && !as_given.get()
+            && given.is_none_or(|g| g != new)
             && !fits(&new)?
         {
             let schema = ctx.catalog().schema_name(t.schema).to_string();
@@ -885,6 +894,7 @@ fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
                     ev.old.clone(),
                     ev.new.clone(),
                     trans_of(event, bt).as_ref(),
+                    None,
                     ctx,
                 )
             };
@@ -897,7 +907,7 @@ fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
             .iter()
             .filter(|b| applies(b, false, false, e, ctx) && columns_hit(b, e, set_cols))
         {
-            call_with(bt, t, false, false, e, None, None, trans_of(e, bt).as_ref(), ctx)?;
+            call_with(bt, t, false, false, e, None, None, trans_of(e, bt).as_ref(), None, ctx)?;
         }
     }
     Ok(())
@@ -1437,7 +1447,7 @@ pub fn statement(
         .filter(|b| applies(b, false, before, event, ctx) && columns_hit(b, event, set_cols))
     {
         let empty = empty.get_or_insert_with(Transition::default);
-        call_with(bt, t, before, false, event, None, None, Some(&*empty), ctx)?;
+        call_with(bt, t, before, false, event, None, None, Some(&*empty), None, ctx)?;
     }
     Ok(())
 }
