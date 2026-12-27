@@ -1,7 +1,7 @@
 //! What databases did, by day: counted in memory while they're used, written once a minute, and
 //! only for those that were.
 
-use crate::{Catalog, DAY_MS, PRICING, Result};
+use crate::{Catalog, DAY_MS, PRICES, Prices, Result};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -168,7 +168,8 @@ pub struct Totals {
     pub wakes: i64,
     pub storage_bytes: i64,
     pub by_day: Vec<DayView>,
-    pub cost: Cost,
+    /// `None` while there are no prices.
+    pub cost: Option<Cost>,
 }
 
 #[derive(Debug, Serialize)]
@@ -194,11 +195,11 @@ impl Usage {
     pub fn totals(&self, id: &str, days: i64) -> Result<Totals> {
         let now = code_sql::now_ms();
         let from = now.div_euclid(DAY_MS) - days + 1;
-        Ok(totals(id, days, &self.catalog.days(id, from)?, now))
+        Ok(totals(id, days, &self.catalog.days(id, from)?, now, PRICES))
     }
 }
 
-fn totals(id: &str, days: i64, used: &[Day], now_ms: i64) -> Totals {
+fn totals(id: &str, days: i64, used: &[Day], now_ms: i64, prices: Option<Prices>) -> Totals {
     let from = now_ms.div_euclid(DAY_MS) - days + 1;
     let within: Vec<&Day> = used.iter().filter(|d| d.day >= from).collect();
     let sum = |f: fn(&Day) -> i64| within.iter().map(|d| f(d)).fold(0, i64::saturating_add);
@@ -210,9 +211,12 @@ fn totals(id: &str, days: i64, used: &[Day], now_ms: i64) -> Totals {
         let end = used.get(i + 1).map_or(now_ms, |n| n.day * DAY_MS);
         byte_ms += d.stored_bytes as f64 * (end - start).max(0) as f64;
     }
-    let storage_usd = byte_ms / 1e9 / (30 * DAY_MS) as f64 * PRICING.usd_per_gb_month;
-    let rows_read_usd = rows_read as f64 / 1e6 * PRICING.usd_per_million_rows_read;
-    let rows_written_usd = rows_written as f64 / 1e6 * PRICING.usd_per_million_rows_written;
+    let cost = prices.map(|p| {
+        let storage_usd = byte_ms / 1e9 / (30 * DAY_MS) as f64 * p.usd_per_gb_month;
+        let rows_read_usd = rows_read as f64 / 1e6 * p.usd_per_million_rows_read;
+        let rows_written_usd = rows_written as f64 / 1e6 * p.usd_per_million_rows_written;
+        Cost { storage_usd, rows_read_usd, rows_written_usd, total_usd: storage_usd + rows_read_usd + rows_written_usd }
+    });
     Totals {
         id: id.to_string(),
         days,
@@ -223,12 +227,12 @@ fn totals(id: &str, days: i64, used: &[Day], now_ms: i64) -> Totals {
         wakes: sum(|d| d.wakes),
         storage_bytes: used.last().map_or(0, |d| d.stored_bytes),
         by_day: within.iter().map(|d| DayView { day: date(d.day), queries: d.queries, rows_read: d.rows_read, rows_written: d.rows_written, commits: d.commits, wakes: d.wakes }).collect(),
-        cost: Cost { storage_usd, rows_read_usd, rows_written_usd, total_usd: storage_usd + rows_read_usd + rows_written_usd },
+        cost,
     }
 }
 
 /// `2026-12-26` for a day since 1970 (Howard Hinnant's civil-from-days).
-fn date(day: i64) -> String {
+pub(crate) fn date(day: i64) -> String {
     let z = day + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -246,13 +250,16 @@ mod tests {
     #[test]
     fn storage_is_paid_between_days_of_use_and_only_within_the_window() {
         assert_eq!((date(0), date(11_016), date(20_813)), ("1970-01-01".into(), "2000-02-29".into(), "2026-12-26".into()));
+        let p = Prices { usd_per_gb_month: 0.25, usd_per_million_rows_read: 0.001, usd_per_million_rows_written: 1.0 };
         let day = |day, stored_bytes| Day { day, queries: 1, rows_read: 2_000_000, rows_written: 1_000_000, commits: 3, wakes: 1, stored_bytes };
         // Now is the end of day 99, the window its last 10 days. Used before it with 3 GB, on day 95 with 1 GB.
-        let t = totals("sq-a", 10, &[day(50, 3_000_000_000), day(95, 1_000_000_000)], 100 * DAY_MS - 1);
+        let t = totals("sq-a", 10, &[day(50, 3_000_000_000), day(95, 1_000_000_000)], 100 * DAY_MS - 1, Some(p));
         assert_eq!((t.queries, t.rows_written, t.by_day.len(), t.storage_bytes), (1, 1_000_000, 1, 1_000_000_000));
         // 5 days of 3 GB and 5 of 1 GB: 20 GB-days, two thirds of a GB-month.
-        assert!((t.cost.storage_usd - 20.0 / 30.0 * PRICING.usd_per_gb_month).abs() < 1e-6, "{t:?}");
-        assert!((t.cost.rows_written_usd - 1.0).abs() < 1e-9 && (t.cost.rows_read_usd - 0.002).abs() < 1e-9);
-        assert_eq!(totals("sq-a", 10, &[], DAY_MS * 100).cost.total_usd, 0.0);
+        let cost = t.cost.unwrap();
+        assert!((cost.storage_usd - 20.0 / 30.0 * 0.25).abs() < 1e-6, "{cost:?}");
+        assert!((cost.rows_written_usd - 1.0).abs() < 1e-9 && (cost.rows_read_usd - 0.002).abs() < 1e-9);
+        assert_eq!(totals("sq-a", 10, &[], DAY_MS * 100, Some(p)).cost.unwrap().total_usd, 0.0);
+        assert!(totals("sq-a", 10, &[], DAY_MS * 100, None).cost.is_none());
     }
 }

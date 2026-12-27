@@ -878,7 +878,8 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, 
       return { usd: (await redisDatabasesApi.usage(ref, days)).cost.total_usd };
     case "sqlite":
     case "mysql":
-      return { usd: (await serverlessApi.usage(kind, ref, days)).cost.total_usd };
+      // (Nothing is charged for them while they have no prices.)
+      return { usd: (await serverlessApi.usage(kind, ref, days)).cost?.total_usd ?? 0 };
     case "nosql":
       return { usd: (await nosqlDatabasesApi.usage(ref, days)).cost.total_usd };
     case "search":

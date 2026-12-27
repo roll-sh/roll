@@ -50,8 +50,7 @@ at `/sqlite` or `/mysql` needs that name free: look for such an owner first.
 - The two alarms of README.md, "What to watch", go into `deploy/cloud/aws/roll-alerts.yaml`.
 - Of the numbers in README.md, "What an account may have", roll mysql's and the trash's are proposed: decide them.
   All hold from the first day, where billing is on.
-- **Nothing is charged, and no spend cap applies.** Prices are proposed, not decided, and what they need is in
-  README.md, "Bills and the spend cap". Either that is there on the day, or the products are free up to the limits
-  until it is, and say so.
+- **Nothing is charged until there are prices** (`PRICES`, README.md, "Bills and the spend cap"). Either they are decided by
+  the day, or the products are free up to the limits until they are, and say so. What is used is recorded either way.
 - The security review comes first.
 - Take both out of `Product::UNRELEASED`, and their note out of docs/cloud/README.md, "Products".

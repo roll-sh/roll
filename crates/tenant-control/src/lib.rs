@@ -12,6 +12,7 @@
 //! - A lease is taken by the first request that needs the data and given back once it's unused.
 
 pub mod api;
+mod billing;
 mod catalog;
 mod cluster;
 mod control;
@@ -20,11 +21,12 @@ mod limits;
 pub mod sql;
 mod usage;
 
+pub use billing::{AccountDay, Charge, Item, PRICES, Payers, Prices};
 pub use catalog::{Catalog, Database, Page};
 pub use cluster::{KEPT, lease_key, run_on_owner};
 pub use control::{Control, Engine, Fut, InProject, OnBranch, OnPurged, PaidBy, Payer, Settings, spawn_housekeeping};
 pub use error::{Error, Result};
-pub use limits::{Allowance, Allowances, For, Held, Limits};
+pub use limits::{Allowance, Allowances, For, Held, Limits, Standing};
 pub use usage::{Day, Totals, Usage, Used, count};
 
 /// What tells the two products apart here.
@@ -42,18 +44,6 @@ pub const MAX_HISTORY_DAYS: i64 = 30;
 /// How long a deleted database can be undeleted.
 pub const RECOVER_DAYS: i64 = 7;
 pub const DAY_MS: i64 = 86_400_000;
-
-/// List prices, proposed and not decided (docs/databases/README.md, "What it costs, and proposed
-/// prices" has the arithmetic).
-#[derive(Clone, Copy, Debug, serde::Serialize)]
-pub struct Pricing {
-    pub proposed: bool,
-    pub usd_per_gb_month: f64,
-    pub usd_per_million_rows_read: f64,
-    pub usd_per_million_rows_written: f64,
-}
-
-pub const PRICING: Pricing = Pricing { proposed: true, usd_per_gb_month: 0.25, usd_per_million_rows_read: 0.001, usd_per_million_rows_written: 1.0 };
 
 /// `n` random characters that are easy to read aloud (no `l`, `o`, `0`, `1`).
 pub fn random_name(n: usize) -> String {

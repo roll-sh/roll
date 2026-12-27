@@ -4151,7 +4151,7 @@ previews and packages are listed once those products are on.
 | `redis_usage` | A database's usage report. | `GET /v1/redis/databases/{database}/usage` |
 | `redis_update_database` | Change a database's name, memory limit, eviction policy, durability, idle timeout, history or protection: what's left out stays. | `PATCH /v1/redis/databases/{database}` |
 | `redis_list_replicas` | A database's read replicas and their lag. | `GET /v1/redis/databases/{database}/replicas` |
-| `sqlite_overview` | What roll sqlite offers here: its version, region, limits (how far back a restore goes, how long a deleted database can be undeleted) and proposed prices. | `GET /v1/sqlite` |
+| `sqlite_overview` | What roll sqlite offers here: its version, region, limits (how far back a restore goes, how long a deleted database can be undeleted) and its prices once there are any. | `GET /v1/sqlite` |
 | `sqlite_list_databases` | Serverless SQLite databases, newest first: name, id, size, when each was last used, and what it's a branch of. | `GET /v1/sqlite/databases` |
 | `sqlite_get_database` | A SQLite database: its address, size, history and how far back it can be restored. | `GET /v1/sqlite/databases/{database}` |
 | `sqlite_create_database` | A new serverless SQLite database, ready at once: real SQLite over HTTP, for any libSQL client. | `POST /v1/sqlite/databases` |
@@ -4167,8 +4167,8 @@ previews and packages are listed once those products are on.
 | `sqlite_list_tokens` | The tokens that open a database: name, access, last 4 characters, when each was last used and when it expires. | `GET /v1/sqlite/databases/{database}/tokens` |
 | `sqlite_create_token` | A new token for a database (DATABASE_AUTH_TOKEN), shown only in this answer. | `POST /v1/sqlite/databases/{database}/tokens` |
 | `sqlite_revoke_token` | Refuse a token from the next request on. | `DELETE /v1/sqlite/databases/{database}/tokens/{token}` |
-| `sqlite_usage` | A database's queries, rows read and written by day, storage, and an estimated cost. | `GET /v1/sqlite/databases/{database}/usage` |
-| `mysql_overview` | What roll mysql offers here: its version, region, limits (how far back a restore goes, how long a deleted database can be undeleted) and proposed prices. | `GET /v1/mysql` |
+| `sqlite_usage` | A database's queries, rows read and written by day, storage, its cost once there are prices, and how much its account has of what its plan gives. | `GET /v1/sqlite/databases/{database}/usage` |
+| `mysql_overview` | What roll mysql offers here: its version, region, limits (how far back a restore goes, how long a deleted database can be undeleted) and its prices once there are any. | `GET /v1/mysql` |
 | `mysql_list_databases` | Serverless MySQL databases, newest first: name, id, size, when each was last used, and what it's a branch of. | `GET /v1/mysql/databases` |
 | `mysql_get_database` | A MySQL database: its address, size, history and how far back it can be restored. | `GET /v1/mysql/databases/{database}` |
 | `mysql_create_database` | A new serverless MySQL database, ready at once: any MySQL client connects. | `POST /v1/mysql/databases` |
@@ -4184,7 +4184,7 @@ previews and packages are listed once those products are on.
 | `mysql_list_users` | Who may connect: name, access and when each one's password was made. | `GET /v1/mysql/databases/{database}/users` |
 | `mysql_create_user` | A new user with a password of its own and its connection URL, shown only in this answer. | `POST /v1/mysql/databases/{database}/users` |
 | `mysql_delete_user` | Delete a user: its connections close. | `DELETE /v1/mysql/databases/{database}/users/{user}` |
-| `mysql_usage` | A database's queries, rows read and written by day, storage, and an estimated cost. | `GET /v1/mysql/databases/{database}/usage` |
+| `mysql_usage` | A database's queries, rows read and written by day, storage, its cost once there are prices, and how much its account has of what its plan gives. | `GET /v1/mysql/databases/{database}/usage` |
 | `storage_list_buckets` | S3-compatible buckets. | `GET /v1/storage/buckets` |
 | `storage_get_bucket` | A bucket's settings. | `GET /v1/storage/buckets/{bucket}` |
 | `storage_create_bucket` | A new bucket (turn versioning on afterwards with storage_update_bucket, or from the start with object_lock). | `POST /v1/storage/buckets` |

@@ -559,7 +559,7 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - **Both count databases that aren't deleted**, so deleting one helps at once. With those in the trash there may be
   three times as many, and three times as much stored (proposed).
 - **Stored** is what is on their bills (above), history included. It is known when a database closes. While it is
-  open, what it has grown by since then counts too, on the limit and not on the bill.
+  open, what it has grown by since then counts too.
 - Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which
   plan. A restore makes no database that counts, and going back to before what filled a database is a way out: only
   the trash, where it puts what was there, can refuse it.
@@ -570,41 +570,45 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 
 ## Bills and the spend cap
 
-**Nothing is charged and no spend cap applies to either product yet.** What an account may have (above) is what
-bounds it until then.
+**Nothing is charged, and no spend cap holds for these databases, while there are no prices.** They are one table,
+`PRICES` in `crates/tenant-control/src/billing.rs`, and it is empty: no answer, page or bill says what anything costs.
+What an account may have (above) is what bounds it until then.
 
-What billing offers ([docs/billing.md](../billing.md)) is enough: `Billing::record` takes line items, each once by its
-key, `Billing::check_spend` says whether an account reached its cap, and the summary, the statements and the
-invoice take the items of any product. roll packages reports so, once a day.
+**What everybody uses is recorded from the first day**, so that it can be said later what a price would have brought in.
+The record is `usage_days` in each product's catalog: a database has a row for a day on which it did something, or on
+which what it stores or who pays for it changed. A row holds until the next one, so a database that sleeps has none, and
+costs nothing for it.
 
-What is missing:
+- **What**: queries, rows read, rows written, commits, wakes, and the bytes on its bill (above). While a database is open,
+  what it grew by is an estimate, and its next close says the number.
+- **Who paid**: the account when the day ended. A database that goes to another project is on that one's bill from that
+  day on, also while it sleeps. When a whole project goes to somebody else, it's seen at the database's next use, or by
+  the next daily pass.
+- **One that is gone for good** stays on the bills of its days: its rows are kept for 400 days, with nothing stored from
+  the day it went.
+- `Catalog::used_on(day)` adds up a day by account. That is one query, and any day that is recorded can be asked for.
 
-| | Where |
-| --- | --- |
-| **Prices**, decided. Items are recorded at list price and stay as they are, so nothing may be recorded before | `tenant_control::PRICING` |
-| **The daily report**: for every day that ended, an account's stored bytes, rows read and rows written, one item each, `sqlite:<what>:<account>:<day>`. One query a day on one node: a database that sleeps is a row in it, and isn't woken | a new `tenant-control/src/billing.rs`, run by housekeeping |
-| **Who paid on that day.** `databases.account` is who pays now. A database that changes its project in between has to be on both bills, each for its days | a column in `usage_days`, written with the day |
-| **The last days of a purged database.** Its `usage_days` go with it: they have to be reported first | `Catalog::forget`'s caller |
-| **The cap**: `check_spend` where a database, a branch or a restore is made, and where one may grow, beside the plan's limits | `rolld/src/databases.rs`, `limited_by` |
+Once there are prices, housekeeping writes each day that ended to billing, from the day they came (never what was used
+before): an account's stored bytes, rows read and rows written, one line each, whose key makes a second try harmless
+(`Control::bill`, once a day on one node, asking the catalog and never object storage). They are at list price then, on
+the summary and the statements beside every other product's ([docs/billing.md](../billing.md)).
 
-What an account at its cap should see, as proposed:
+**At its spend cap** an account's databases have, from then on:
 
-- Making a database, a branch or a restore is refused with 402 `spend_cap_reached`, as everywhere in roll. It says that
-  the cap can be raised, or when the month ends.
-- Its databases take no writes; the error says why, and it isn't "full". Deleting is a write that costs too, but it
-  is how somebody gets below a limit, so deletes and drops go on, as they do past the storage.
-- **Reads, exports and backups go on**, so that nobody is locked out of their own data. That costs roll something: rows
-  read are the cheapest line by far, and a node's shares bound them. The other way, stopping reads as machines sleep
-  at the cap, is the user's to choose.
-- Nothing is deleted, whatever it stores. What it stores beyond the cap isn't charged that month: overage stops at the cap.
-- The dashboard says it on the database's page and where the account's usage is, with the way to raise the cap. Raising it,
-  or a new month, opens everything within a minute.
+- No new database and no branch: 402 `spend_cap_reached`, as everywhere in roll.
+- No growth: writes that need room are refused as they are past the storage limit, with the same error.
+- Everything else goes on: reads, exports, deletes and going back to an earlier moment. **That reads go on is
+  proposed**, so that nobody is locked out of their own data. It costs roll something, which is bounded by an account's
+  share of a node. The other way is to stop them as machines sleep at the cap.
+- Nothing is deleted, and what is used beyond the cap isn't charged that month: overage stops at the cap. Raising it, or
+  a new month, opens everything within a minute.
+
+Not there yet: the page of a database doesn't say that its account is at the cap, and an account's page of usage has these
+two products only once there are prices.
 
 ## What it costs, and proposed prices
 
-**The prices are proposed, not decided.** They are `tenant_control::PRICING`, and every answer that
-carries them says `"proposed": true`. Nothing is billed yet: the products count usage by database and
-day, and don't report it to billing.
+**The prices are proposed, not decided**, and are here only: the code has none, and nothing is charged (above).
 
 | | Proposed | What roll pays for it (us-east-1, list) |
 | --- | --- | --- |

@@ -199,8 +199,9 @@ struct UsageQuery {
     days: Option<i64>,
 }
 
-async fn usage<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>, Params(q): Params<UsageQuery>) -> Result<Json<crate::Totals>> {
+async fn usage<P: Product>(State(p): State<Arc<P>>, Path(id): Path<String>, Params(q): Params<UsageQuery>) -> Result<Json<Value>> {
     let c = p.control();
     c.catalog.find(&id)?.ok_or_else(|| crate::catalog::no_such(&id))?;
-    Ok(Json(c.usage.totals(&id, q.days.unwrap_or(30).clamp(1, 366))?))
+    let totals = c.usage.totals(&id, q.days.unwrap_or(30).clamp(1, 366))?;
+    Ok(Json(with(json!(totals), json!({ "account": c.standing(&id)? }))))
 }

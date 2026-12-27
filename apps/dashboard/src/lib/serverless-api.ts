@@ -31,8 +31,6 @@ export interface ServerlessDetail {
   branches: number;
 }
 export interface ServerlessPricing {
-  /** Not decided yet: an estimate. */
-  proposed: boolean;
   usd_per_gb_month: number;
   usd_per_million_rows_read: number;
   usd_per_million_rows_written: number;
@@ -42,7 +40,8 @@ export interface ServerlessInfo {
   tls: boolean;
   defaults: { history_days: number };
   limits: { max_history_days: number; /** How long a deleted one can be brought back. */ recover_days: number; max_answer_bytes: number; max_statement_ms: number; /** Of one database: roll mysql's only. */ max_connections?: number };
-  pricing: ServerlessPricing;
+  /** Null: nothing is charged yet. */
+  pricing: ServerlessPricing | null;
 }
 export interface ServerlessUsage {
   id: string;
@@ -56,7 +55,10 @@ export interface ServerlessUsage {
   storage_bytes: number;
   /** Days (UTC) without use are left out. */
   by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
-  cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
+  /** Null while there are no prices. */
+  cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null;
+  /** What the account that pays for it has of this product, and may have. Null: nothing limits it. */
+  account: { plan: string; databases: number; max_databases: number; stored_bytes: number; max_stored_bytes: number } | null;
 }
 export interface Restored<Db> {
   database: Db;

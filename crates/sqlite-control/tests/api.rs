@@ -210,7 +210,7 @@ async fn lists_page_and_search() {
     assert_eq!(n.ok("GET", "/v1/sqlite/databases?project=prj_b", Value::Null).await, json!([]));
 }
 
-/// Usage is counted for who used something, purging takes everything of a database with it, and
+/// Usage is counted for who used something, purging takes everything of a database but that with it, and
 /// garbage is collected only after there was something to.
 #[tokio::test(flavor = "multi_thread")]
 async fn housekeeping_purges_and_then_has_nothing_to_do() {
@@ -230,9 +230,9 @@ async fn housekeeping_purges_and_then_has_nothing_to_do() {
     n.sqlite.control.catalog.sql().execute("UPDATE databases SET purge_ms = 1", ()).unwrap();
     n.sqlite.control.housekeeping().await.unwrap();
     assert!(n.sqlite.control.catalog.find(id).unwrap().is_none());
-    for t in ["tokens", "usage_days"] {
-        assert_eq!(n.sqlite.control.catalog.sql().query_row(&format!("SELECT COUNT(*) FROM {t}"), (), |r| r.get::<_, i64>(0)).unwrap(), 0, "{t}");
-    }
+    let count = |of: &str| n.sqlite.control.catalog.sql().query_row(&format!("SELECT COUNT(*) FROM {of}"), (), |r| r.get::<_, i64>(0)).unwrap();
+    // (What it did stays, for the bill it is on. It stores nothing from now on.)
+    assert_eq!((count("tokens"), count("usage_days WHERE queries = 1 AND stored_bytes + growing_bytes + kept_bytes = 0")), (0, 1));
     let before = n.sqlite.control.log.stats();
     n.sqlite.control.housekeeping().await.unwrap();
     assert_eq!(n.sqlite.control.log.stats(), before, "idle housekeeping asked object storage for something");
@@ -455,7 +455,7 @@ async fn an_account_has_what_its_plan_gives() {
     use tenant_control::{Allowance, Limits};
     let n = Node::start().await;
     let limits = Some(Limits { databases: 2, stored_bytes: 2_000_000 });
-    n.sqlite.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits }))));
+    n.sqlite.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
     n.sqlite.control.paid_by(Box::new(|_| Ok(Some(tenant_control::Payer { account: "usr_a".into(), percent: 100 }))));
     let all = "/v1/sqlite/databases";
     let make = async || n.call("POST", all, json!({ "name": "a" })).await;
@@ -480,10 +480,11 @@ async fn an_account_has_what_its_plan_gives() {
     assert!(status == StatusCode::BAD_REQUEST && full.to_string().contains("may not grow"), "{status} {full}");
     refused(make().await);
     assert_eq!(sql(a, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"], json!([[1]]));
-    // (A branch shares what it began with: it counts what it grew by. Its bill has none of that before it closes.)
-    let day = |id: &str| n.sqlite.control.usage.totals(id, 1).unwrap().storage_bytes;
+    // (It's open still. What it grew by counts, and once.)
     let had = n.sqlite.control.catalog.held("usr_a").unwrap().stored_bytes;
-    assert!((3_000_000..4_000_000).contains(&had) && day(a) < 1_000_000, "{had} {}", day(a));
+    assert!((3_000_000..4_000_000).contains(&had), "{had}");
+    let usage = n.ok("GET", &format!("{all}/{a}/usage"), Value::Null).await;
+    assert_eq!((&usage["account"], &usage["cost"]), (&json!({ "plan": "free", "databases": 2, "max_databases": 2, "stored_bytes": had, "max_stored_bytes": 2_000_000 }), &Value::Null));
     // The other one's too, which is opened only now.
     let c = c["id"].as_str().unwrap();
     let (_, full) = sql(c, "CREATE TABLE t AS SELECT randomblob(1000000) AS a").await;
@@ -492,4 +493,67 @@ async fn an_account_has_what_its_plan_gives() {
     n.ok("POST", &format!("{all}/{a}/restore"), json!({ "at_ms": then })).await;
     n.sqlite.control.usage.flush().await;
     assert_eq!(sql(a, "INSERT INTO t VALUES (randomblob(100000))").await.0, StatusCode::OK);
+}
+
+/// What accounts used is on their bills by day: who paid when the day ended, databases that are gone since, and none for
+/// a database that sleeps, whose bytes stay on its account's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_days_use_is_on_the_bill_of_who_paid_then() {
+    use std::sync::{Arc, Mutex};
+    use tenant_control::{DAY_MS, Item, Payer, Prices};
+    let n = Node::start().await;
+    let c = &n.sqlite.control;
+    // Two databases, and whose they are.
+    let of: Arc<Mutex<std::collections::HashMap<String, String>>> = Arc::default();
+    let (one, all) = (of.clone(), of.clone());
+    c.paid_by(Box::new(move |id| Ok(one.lock().unwrap().get(id).map(|a| Payer { account: a.clone(), percent: 100 }))));
+    c.payers(Box::new(move || Ok(all.lock().unwrap().clone())));
+    let bills: Arc<Mutex<Vec<Item>>> = Arc::default();
+    let to = bills.clone();
+    c.charges(Prices { usd_per_gb_month: 0.3, usd_per_million_rows_read: 0.001, usd_per_million_rows_written: 1.0 }, Box::new(move |items| {
+        to.lock().unwrap().extend(items);
+        Box::pin(async { Ok(()) })
+    }));
+    let mut ids = vec![];
+    for name in ["stays", "goes"] {
+        let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": name })).await;
+        let id = d["id"].as_str().unwrap().to_string();
+        of.lock().unwrap().insert(id.clone(), "usr_a".into());
+        n.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (randomblob(500000))" }] })).await;
+        n.sqlite.engine.close(&id).await.unwrap();
+        ids.push(id);
+    }
+    c.usage.flush().await;
+    // Today isn't over, and what was before there were prices costs nothing.
+    c.bill().await.unwrap();
+    assert!(bills.lock().unwrap().is_empty());
+
+    // A day later.
+    let tomorrow = || c.catalog.sql().write(|c| c.execute_batch(&format!("UPDATE usage_days SET day = 1 - day; UPDATE usage_days SET day = -day; UPDATE jobs SET at_ms = at_ms - {DAY_MS} WHERE name = 'billed';"))).unwrap();
+    let said = || std::mem::take(&mut *bills.lock().unwrap()).into_iter().filter(|i| !i.key.contains(":read:")).map(|i| (i.account, i.description.split(" on ").next().unwrap().to_string(), i.quantity)).collect::<Vec<_>>();
+    tomorrow();
+    // In between one of them was purged, and the other went to somebody else in its sleep.
+    c.catalog.sql().execute("UPDATE databases SET deleted_ms = 1, purge_ms = 1 WHERE id = ?1", [&ids[1]]).unwrap();
+    of.lock().unwrap().remove(&ids[1]);
+    of.lock().unwrap().insert(ids[0].clone(), "org_b".into());
+    c.housekeeping().await.unwrap();
+    assert!(c.catalog.find(&ids[1]).unwrap().is_none());
+    let bill = said();
+    assert_eq!(bill.iter().map(|b| (b.0.as_str(), b.1.as_str())).collect::<Vec<_>>(), [("usr_a", "Stored"), ("usr_a", "Rows written")], "{bill:?}");
+    // (GB-hours of both.)
+    assert!(bill[0].2 > 1_000_000.0 / 1e9 * 24.0, "{bill:?}");
+    c.bill().await.unwrap();
+    assert!(said().is_empty(), "a day is billed once");
+
+    // Then it did nothing, and has a new owner.
+    tomorrow();
+    c.bill().await.unwrap();
+    let bill = said();
+    assert_eq!(bill.iter().map(|b| (b.0.as_str(), b.1.as_str())).collect::<Vec<_>>(), [("org_b", "Stored")], "{bill:?}");
+    assert!((0.5e6 / 1e9 * 24.0..0.9e6 / 1e9 * 24.0).contains(&bill[0].2), "{bill:?}");
+    let days = c.catalog.sql().query_row("SELECT COUNT(*) FROM usage_days WHERE id = ?1", [&ids[0]], |r| r.get::<_, i64>(0)).unwrap();
+    tomorrow();
+    c.bill().await.unwrap();
+    assert_eq!(said(), bill);
+    assert_eq!(c.catalog.sql().query_row("SELECT COUNT(*) FROM usage_days WHERE id = ?1", [&ids[0]], |r| r.get::<_, i64>(0)).unwrap(), days, "a day of sleep has a row");
 }

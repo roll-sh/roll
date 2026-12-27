@@ -1,8 +1,8 @@
 //! Making, changing, branching, restoring and deleting databases.
 
 use crate::catalog::no_such;
-use crate::limits::{Adds, Allowance, Allowances, For};
-use crate::{Catalog, DAY_MS, Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Product, Result, Usage, check_name, random_name};
+use crate::limits::{Adds, Allowance, Allowances, For, Standing};
+use crate::{Catalog, Charge, DAY_MS, Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, Page, Payers, Prices, Product, Result, Usage, check_name, random_name};
 use code_sql::now_ms;
 use parking_lot::Mutex;
 use roll_cluster::Cluster;
@@ -100,6 +100,8 @@ pub struct Control {
     in_project: OnceLock<InProject>,
     paid_by: OnceLock<PaidBy>,
     allowances: OnceLock<Allowances>,
+    pub(crate) payers: OnceLock<Payers>,
+    pub(crate) charges: OnceLock<(Prices, Charge)>,
     /// Whether an account's databases may grow, and until when that is good to know.
     grows: Mutex<HashMap<String, (bool, Instant)>>,
 }
@@ -125,7 +127,7 @@ impl Control {
             }));
             Self {
                 catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(),
-                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), grows: Mutex::default(),
+                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), charges: OnceLock::new(), grows: Mutex::default(),
             }
         })
     }
@@ -184,6 +186,13 @@ impl Control {
         found.map_err(|e| Error::Internal(anyhow::anyhow!("finding what an account may have: {e}")))
     }
 
+    /// What the account that pays for database `id` has, beside what its plan gives. `None`: nothing limits it.
+    pub fn standing(&self, id: &str) -> Result<Option<Standing>> {
+        let Some(Allowance { account, plan, limits: Some(l), .. }) = self.allowance(For::Database(id))? else { return Ok(None) };
+        let held = self.catalog.held(&account)?;
+        Ok(Some(Standing { plan, databases: held.databases, max_databases: l.databases, stored_bytes: held.stored_bytes, max_stored_bytes: l.stored_bytes }))
+    }
+
     /// Whether `account`'s databases may grow: asked when one is opened. Where it can't be told they may.
     pub fn may_grow(&self, account: &str) -> bool {
         const KNOWN: Duration = Duration::from_secs(60);
@@ -192,8 +201,8 @@ impl Control {
             return *yes;
         }
         let ask = || Ok::<_, Error>(match self.allowance(For::Account(account))? {
-            Some(a) if a.limits.is_some() => a.may_grow(self.catalog.held(account)?),
-            _ => true,
+            Some(a) => a.may_grow(self.catalog.held(account)?),
+            None => true,
         });
         let yes = ask().unwrap_or_else(|e| {
             tracing::warn!(account, error = %e, "whether an account's databases may grow can't be told: they may");
@@ -455,6 +464,9 @@ impl Control {
     /// Asks only the catalog when there is nothing to do. Answers who pays for what is kept for branches
     /// ([`Catalog::keep`]), as far as that was found now: both products' tenants are among them.
     pub async fn housekeeping(&self) -> Result<Vec<Kept>> {
+        if let Err(e) = self.bill().await {
+            tracing::warn!(product = self.product().name, error = %e, "yesterday's bills aren't written; trying again in an hour");
+        }
         // One that can't be purged now stays until the next time, and is in nobody's way.
         let mut failed = 0;
         loop {

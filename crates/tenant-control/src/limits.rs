@@ -69,6 +69,18 @@ pub struct Allowance {
     pub plan: String,
     /// `None`: as many as it likes.
     pub limits: Option<Limits>,
+    /// It reached its spend cap: nothing that costs more begins.
+    pub capped: bool,
+}
+
+/// What an account has of a product and may have, for whoever looks at one of its databases.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Standing {
+    pub plan: String,
+    pub databases: i64,
+    pub max_databases: i64,
+    pub stored_bytes: i64,
+    pub max_stored_bytes: i64,
 }
 
 /// Whose allowance is asked for.
@@ -98,6 +110,9 @@ pub(crate) enum Adds {
 impl Allowance {
     /// Whether one more may be made.
     pub(crate) fn one_more(&self, product: Product, held: Held, adds: Adds) -> Result<()> {
+        if self.capped && adds == Adds::Database {
+            return Err(Error::SpendCap);
+        }
         let Some(l) = self.limits else { return Ok(()) };
         let (plan, product) = (&self.plan, product.name);
         let refuse = |why: String| Err(Error::conflict("limit_reached", why));
@@ -122,7 +137,7 @@ impl Allowance {
 
     /// Whether its databases may grow.
     pub fn may_grow(&self, held: Held) -> bool {
-        self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes && held.stored_bytes.saturating_add(held.deleted_bytes) < WITH_TRASH * l.stored_bytes)
+        !self.capped && self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes && held.stored_bytes.saturating_add(held.deleted_bytes) < WITH_TRASH * l.stored_bytes)
     }
 }
 
@@ -135,7 +150,6 @@ fn size(bytes: i64) -> String {
 impl Catalog {
     pub(crate) fn add_accounts(db: &code_sql::Db) -> Result<()> {
         db.add_column("databases", "account", "TEXT")?;
-        db.add_column("databases", "growing_bytes", "BIGINT NOT NULL DEFAULT 0")?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS databases_account ON databases (account);")?;
         Ok(())
     }
@@ -144,7 +158,13 @@ impl Catalog {
     pub fn bill_to(&self, id: &str, account: Option<&str>) -> Result<()> {
         let was: Option<Option<String>> = self.sql().query_row("SELECT account FROM databases WHERE id = ?1", [id], |r| r.get(0)).optional()?;
         if was.is_some_and(|w| w.as_deref() != account) {
-            self.sql().execute("UPDATE databases SET account = ?2 WHERE id = ?1", params![id, account])?;
+            self.sql().write(|c| {
+                c.execute("UPDATE databases SET account = ?2 WHERE id = ?1", params![id, account])?;
+                if crate::catalog::has_days(c, id)? {
+                    crate::catalog::stores(c, id, None)?;
+                }
+                Ok::<_, code_sql::Error>(())
+            })?;
         }
         Ok(())
     }
@@ -172,9 +192,9 @@ impl Catalog {
     }
 
     /// Database `id` is open, and has so many bytes more than when it was opened. What it stores is only known
-    /// when it closes; until then this counts for its account's limit, and isn't on its bill.
+    /// when it closes; until then this counts beside what it stored before (its day has begun: it did something).
     pub(crate) fn grows(&self, id: &str, bytes: i64) -> Result<()> {
-        self.sql().execute("UPDATE databases SET growing_bytes = ?2 WHERE id = ?1 AND growing_bytes <> ?2", params![id, bytes.max(0)])?;
+        self.sql().execute("UPDATE usage_days SET growing_bytes = ?2 WHERE id = ?1 AND growing_bytes <> ?2 AND day = (SELECT MAX(l.day) FROM usage_days l WHERE l.id = ?1)", params![id, bytes.max(0)])?;
         Ok(())
     }
 
@@ -201,7 +221,7 @@ impl Catalog {
 fn held(c: &Conn<'_>, account: &str) -> code_sql::Result<Held> {
     let sql = "SELECT CAST(COALESCE(SUM(a.live), 0) AS BIGINT), COUNT(*), CAST(COALESCE(SUM(a.bytes * a.live), 0) AS BIGINT), CAST(COALESCE(SUM(a.bytes), 0) AS BIGINT)
                  FROM (SELECT CASE WHEN d.deleted_ms IS NULL OR d.purge_ms - d.deleted_ms BETWEEN 1 AND ?2 THEN 1 ELSE 0 END AS live,
-                         COALESCE((SELECT u.stored_bytes + u.kept_bytes FROM usage_days u WHERE u.id = d.id ORDER BY u.day DESC LIMIT 1), 0) + d.growing_bytes AS bytes
+                         COALESCE((SELECT u.stored_bytes + u.growing_bytes + u.kept_bytes FROM usage_days u WHERE u.id = d.id ORDER BY u.day DESC LIMIT 1), 0) AS bytes
                        FROM databases d WHERE d.account = ?1) a";
     c.query_row(sql, params![account, MAKING_MS], |r| {
         let (databases, all): (i64, i64) = (r.get(0)?, r.get(1)?);
@@ -218,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_plans_limits_say_what_is_full() {
-        let of = |plan| Allowance { account: "usr_a".into(), plan: String::from(plan), limits: Limits::of(PRODUCT, plan) };
+        let of = |plan| Allowance { account: "usr_a".into(), plan: String::from(plan), limits: Limits::of(PRODUCT, plan), capped: false };
         let (free, none) = (of("free"), of("enterprise"));
         let one_more = |held, adds| free.one_more(PRODUCT, held, adds);
         let held = |databases, deleted, stored_bytes| Held { databases, deleted, stored_bytes, deleted_bytes: 0 };
@@ -240,6 +260,10 @@ mod tests {
         assert!(free.may_grow(deleted(1_499 * MB)) && !free.may_grow(deleted(1_500 * MB)));
         assert!(one_more(deleted(1_500 * MB), Adds::Database).unwrap_err().to_string().contains("deleted roll sqlite databases store 1.5 GB"));
         assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.may_grow(held(0, 0, i64::MAX)));
+        // At the spend cap nothing is made and nothing grows, whatever the plan. Going back stays a way out.
+        let capped = Allowance { capped: true, ..none };
+        assert!(matches!(capped.one_more(PRODUCT, held(0, 0, 0), Adds::Database), Err(Error::SpendCap)) && !capped.may_grow(held(0, 0, 0)));
+        assert!(capped.one_more(PRODUCT, held(0, 0, 0), Adds::Copy).is_ok());
         // roll mysql has its own.
         assert_eq!(Limits::of(Product { name: "mysql", id_prefix: "my-" }, "free").unwrap().databases, 10);
         assert_eq!((size(5_000 * GB), size(1_230 * MB), size(2 * MB)), ("5000 GB".into(), "1.2 GB".into(), "2 MB".into()));

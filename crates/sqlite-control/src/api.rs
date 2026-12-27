@@ -15,7 +15,7 @@ use sqlite_worker::{Answer, PAGE, Value as Sql, store::MAX_PAGES};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tenant_control::api::{Body, Params, Raw, on_owner, project_of, routes, view};
-use tenant_control::{Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, PRICING, RECOVER_DAYS, Result, Settings};
+use tenant_control::{Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, PRICES, RECOVER_DAYS, Result, Settings};
 
 /// A query's body: its statements and their values.
 const MAX_QUERY_BYTES: usize = 8 << 20;
@@ -61,7 +61,7 @@ async fn info(State(s): Me) -> Json<Value> {
             "max_answer_bytes": s.engine.cfg.answer_bytes,
             "max_statement_ms": s.engine.cfg.statement_time.as_millis() as u64,
         },
-        "pricing": PRICING,
+        "pricing": PRICES,
     }))
 }
 
