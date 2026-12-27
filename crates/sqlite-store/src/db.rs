@@ -10,7 +10,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
 use std::time::Duration;
@@ -100,8 +100,17 @@ pub(crate) struct Inner {
     /// Layers of a commit that isn't in the log yet: the manifest names them first, so that they
     /// aren't taken for garbage while only the log does.
     pending: Vec<String>,
+    /// The manifest may name some of those, also once nobody needs them: the client went away before its commit.
+    pub named: bool,
     /// What the manifest covers.
     pub published: Version,
+}
+
+impl Inner {
+    /// The manifest is to say something else of the layers there are.
+    pub fn unstored(&self) -> bool {
+        self.stack.covered() > self.published || self.named && self.pending.is_empty()
+    }
 }
 
 /// Why pages are read.
@@ -137,6 +146,11 @@ impl Db {
         if stack.runs.first().is_none_or(|r| r.mem().is_none()) {
             stack.runs.insert(0, Run::Mem(Arc::default()));
         }
+        // Its last owner died in the middle of a large commit, or its client went away and nothing was stored since.
+        let named = {
+            let has: HashSet<&String> = stack.layers().map(|l| &l.meta.key).collect();
+            opened.state.refs.iter().any(|k| !has.contains(k))
+        };
         let core = Arc::new(Core {
             id: id.into(),
             uid: store.next.fetch_add(1, Relaxed),
@@ -150,6 +164,7 @@ impl Db {
                 durable_count: count,
                 waiting: VecDeque::new(),
                 pending: Vec::new(),
+                named,
                 published: opened.state.covered,
             }),
             turn: Arc::new(Semaphore::new(1)),
@@ -295,11 +310,12 @@ impl Db {
         // The next wake-up replays a little from the manifest, which has it: no write now, and one
         // layer for many wake-ups.
         let rests = core.rests().await?;
+        let named = core.inner.lock().named;
         while !rests && merge::flush(core, true).await? {}
         core.forget();
         let stack = core.inner.lock().stack.clone();
         // One that nobody wrote stays as it is, with what is known of its wake-ups.
-        let used = !rests && (!core.first.lock().is_empty() || stack.covered() > core.found);
+        let used = !rests && (named || !core.first.lock().is_empty() || stack.covered() > core.found);
         let tenant = core.tenant.write().await.take().ok_or(Error::Closed)?;
         *core.stored.lock() = Some(tenant.close_with(used.then(|| core.state(&stack, Vec::new()))).await?);
         Ok(())
@@ -491,7 +507,7 @@ impl Core {
         let tenant = self.tenant.read().await;
         let tenant = tenant.as_ref().ok_or(Error::Closed)?;
         let i = self.inner.lock();
-        Ok(tenant.rests() && tenant.backlog().0 <= ASLEEP && i.pending.is_empty() && i.stack.covered() <= i.published)
+        Ok(tenant.rests() && tenant.backlog().0 <= ASLEEP && i.pending.is_empty() && !i.named && i.stack.covered() <= i.published)
     }
 
     /// Change the stack, in the manifest first. `edit` is asked twice: commits go on meanwhile. An error ends the open
@@ -501,9 +517,12 @@ impl Core {
         // The one before may have ended this: what is here now may name what was let go of.
         self.usable_for_writer()?;
         let (next, pending) = {
-            let i = self.inner.lock();
+            let mut i = self.inner.lock();
+            // (Before it's stored: this may end halfway.)
+            i.named |= !i.pending.is_empty();
             (edit(&i.stack), i.pending.clone())
         };
+        let named = !pending.is_empty();
         let covered = next.covered();
         self.durable(covered).await?;
         if !self.last.load(Relaxed) {
@@ -519,7 +538,7 @@ impl Core {
         }
         let mut i = self.inner.lock();
         i.stack = Arc::new(edit(&i.stack));
-        i.published = covered;
+        (i.published, i.named) = (covered, named);
         drop(i);
         self.relief.notify_waiters();
         Ok(())
@@ -983,6 +1002,7 @@ impl Writer {
         self.pages.retain(|p, _| *p <= count);
         let core = self.snapshot.core.clone();
         let was = self.snapshot.count;
+        let mut naming = None;
         let mut changed: Pages = Vec::new();
         let frame = if self.spilled.runs.is_empty() {
             changed = self.pages.drain().map(|(p, i)| (p, Bytes::copy_from_slice(&i))).collect();
@@ -1000,6 +1020,7 @@ impl Writer {
             }
             let layers: Vec<_> = self.spilled.layers().map(|l| l.meta.clone()).collect();
             core.inner.lock().pending = layers.iter().map(|m| m.key.clone()).collect();
+            naming = Some(Pending { core: core.clone(), committed: false });
             core.publish(&Stack::clone).await?;
             frame::encode_layers(&Spilled { count, layers })
         };
@@ -1035,6 +1056,7 @@ impl Writer {
                 stack.runs.insert(0, Run::Mem(Arc::new(Mem::default())));
                 i.stack = Arc::new(stack);
                 i.pending.clear();
+                naming.iter_mut().for_each(|p| p.committed = true);
                 core.store.pages.truncate(core.uid, 0);
             }
         }
@@ -1043,6 +1065,26 @@ impl Writer {
         drop(i);
         merge::tend(&self.db.0.core);
         Ok(Commit { version, bytes: frame.len() })
+    }
+}
+
+/// A commit's own layers are named in the manifest before it's in the log. If it never gets there, because the client went
+/// away, nobody needs them: they are named no longer, and the database can rest.
+struct Pending {
+    core: Arc<Core>,
+    committed: bool,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.core.inner.lock().pending.clear();
+        // (Otherwise the close sees to it, or whoever opens it next.)
+        if self.core.usable().is_ok() && tokio::runtime::Handle::try_current().is_ok() {
+            merge::tend(&self.core);
+        }
     }
 }
 

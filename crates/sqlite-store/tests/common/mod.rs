@@ -30,6 +30,8 @@ pub struct S3 {
     pub segments: AtomicU64,
     /// Of a thousand requests for a database's own objects, so many fail; a write may have happened.
     pub failing: AtomicU64,
+    /// How long after it stored something the answer comes.
+    pub answers: Mutex<Duration>,
     /// Every request whose key has this in it is refused, and does nothing. And how many were.
     pub away: Mutex<Option<&'static str>>,
     pub refused: AtomicU64,
@@ -144,6 +146,10 @@ impl ObjectStore for S3 {
         self.check(to)?;
         self.there(to)?;
         let r = self.inner.put_opts(to, body, opts).await;
+        let answers = *self.answers.lock();
+        if !answers.is_zero() {
+            tokio::time::sleep(answers).await;
+        }
         self.check(to)?;
         r
     }
