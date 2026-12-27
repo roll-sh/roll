@@ -390,7 +390,7 @@ mod tests {
             (Type::temporal(Kind::Timestamp, 0), vec![Value::Timestamp(0), Value::Timestamp(1_700_000_000 * MICROS)]),
             (Type::temporal(Kind::Time, 3), vec![Value::Time(Time(-5_000)), Value::Time(Time(0)), Value::Time(Time(7_000))]),
             (Type::varchar(20, Collation::BINARY), s(&strings)),
-            (Type::new(Kind::Json), vec![Value::Json(Arc::new(Json::parse(r#"{"a":[1,"x"]}"#).unwrap().into()))]),
+            (Type::new(Kind::Json), vec![Value::Json(Arc::new(Json::parse(r#"{"a":[1,"x"]}"#).unwrap().try_into().unwrap()))]),
         ];
         for c in ["utf8mb4_0900_ai_ci", "utf8mb4_0900_as_cs", "utf8mb4_bin", "utf8mb4_general_ci", "utf8mb4_unicode_ci", "utf8mb4_0900_bin"] {
             all.push((Type::varchar(20, Collation::by_name(c).unwrap()), s(&strings)));

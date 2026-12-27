@@ -1,0 +1,278 @@
+>>> 07a3cc9c s1 CREATE TABLE t (id INT PRIMARY KEY, j JSON)
+  ok 0
+>>> 6d1a5742 s1 INSERT INTO t VALUES (99, '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0a05572f s1 INSERT INTO t VALUES (101, '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 9d80e4c4 s1 INSERT INTO t VALUES (1010, '{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 71f86087 s1 SELECT id, JSON_DEPTH(j), LENGTH(j) FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# JSON_DEPTH(j) longlong(21) charset 63 binary
+# LENGTH(j) longlong(10) charset 63 binary
+  = id | JSON_DEPTH(j) | LENGTH(j)
+  99 | 100 | 199
+  100 | 101 | 201
+  990 | 100 | 694
+  1000 | 101 | 701
+  rows 4
+>>> e7940efa s1 SELECT LENGTH(CAST('[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[
+# LENGTH(CAST('[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]' AS JSON)) longlong(10) charset 63 binary
+  = LENGTH(CAST('[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]' AS JSON))
+  201
+  rows 1
+>>> b177acaa s1 SELECT LENGTH(CAST('[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[
+# LENGTH(CAST('[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]' AS JSON)) longlong(10) charset 63 binary
+  = LENGTH(CAST('[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]' AS JSON))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 4a5f6317 s1 SELECT LENGTH(JSON_ARRAY(j)) FROM t WHERE id = 99
+# LENGTH(JSON_ARRAY(j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_ARRAY(j))
+  201
+  rows 1
+>>> d98d036e s1 SELECT LENGTH(JSON_OBJECT('a', j)) FROM t WHERE id = 99
+# LENGTH(JSON_OBJECT('a', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_OBJECT('a', j))
+  206
+  rows 1
+>>> 7d0bf824 s1 SELECT LENGTH(JSON_ARRAYAGG(j)) FROM t WHERE id = 99
+# LENGTH(JSON_ARRAYAGG(j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_ARRAYAGG(j))
+  201
+  rows 1
+>>> de060e21 s1 SELECT LENGTH(JSON_OBJECTAGG(id, j)) FROM t WHERE id = 99
+# LENGTH(JSON_OBJECTAGG(id, j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_OBJECTAGG(id, j))
+  207
+  rows 1
+>>> f0e5fdb9 s1 SELECT LENGTH(JSON_ARRAYAGG(j) OVER ()) FROM t WHERE id = 99
+# LENGTH(JSON_ARRAYAGG(j) OVER ()) longlong(10) charset 63 binary
+  = LENGTH(JSON_ARRAYAGG(j) OVER ())
+  201
+  rows 1
+>>> 40373a2c s1 SELECT LENGTH(JSON_OBJECTAGG(id, j) OVER ()) FROM t WHERE id = 99
+# LENGTH(JSON_OBJECTAGG(id, j) OVER ()) longlong(10) charset 63 binary
+  = LENGTH(JSON_OBJECTAGG(id, j) OVER ())
+  207
+  rows 1
+>>> 46101984 s1 SELECT LENGTH(JSON_ARRAY_APPEND('[]', '$', j)) FROM t WHERE id = 99
+# LENGTH(JSON_ARRAY_APPEND('[]', '$', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_ARRAY_APPEND('[]', '$', j))
+  201
+  rows 1
+>>> 77440ac9 s1 SELECT LENGTH(JSON_ARRAY_INSERT('[]', '$[0]', j)) FROM t WHERE id = 99
+# LENGTH(JSON_ARRAY_INSERT('[]', '$[0]', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_ARRAY_INSERT('[]', '$[0]', j))
+  201
+  rows 1
+>>> 1529fc3e s1 SELECT LENGTH(JSON_SET('[]', '$[0]', j)) FROM t WHERE id = 99
+# LENGTH(JSON_SET('[]', '$[0]', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_SET('[]', '$[0]', j))
+  201
+  rows 1
+>>> d7efbe48 s1 SELECT LENGTH(JSON_INSERT('{}', '$.a', j)) FROM t WHERE id = 99
+# LENGTH(JSON_INSERT('{}', '$.a', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_INSERT('{}', '$.a', j))
+  206
+  rows 1
+>>> 8b7a572f s1 SELECT LENGTH(JSON_REPLACE('[1]', '$[0]', j)) FROM t WHERE id = 99
+# LENGTH(JSON_REPLACE('[1]', '$[0]', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_REPLACE('[1]', '$[0]', j))
+  201
+  rows 1
+>>> 5a62bd87 s1 SELECT LENGTH(JSON_EXTRACT(j, '$', '$')) FROM t WHERE id = 99
+# LENGTH(JSON_EXTRACT(j, '$', '$')) longlong(10) charset 63 binary
+  = LENGTH(JSON_EXTRACT(j, '$', '$'))
+  402
+  rows 1
+>>> 12d41c0f s1 SELECT LENGTH(JSON_PRETTY(JSON_ARRAY(j))) FROM t WHERE id = 99
+# LENGTH(JSON_PRETTY(JSON_ARRAY(j))) longlong(10) charset 63 binary
+  = LENGTH(JSON_PRETTY(JSON_ARRAY(j)))
+  20401
+  rows 1
+>>> 9e7bb68a s1 SELECT LENGTH(JSON_UNQUOTE(JSON_ARRAY(j))) FROM t WHERE id = 99
+# LENGTH(JSON_UNQUOTE(JSON_ARRAY(j))) longlong(10) charset 63 binary
+  = LENGTH(JSON_UNQUOTE(JSON_ARRAY(j)))
+  201
+  rows 1
+>>> d70dc581 s1 SELECT LENGTH(JSON_MERGE_PRESERVE('{}', j)) FROM t WHERE id = 990
+# LENGTH(JSON_MERGE_PRESERVE('{}', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_MERGE_PRESERVE('{}', j))
+  694
+  rows 1
+>>> 634c6bb0 s1 SELECT LENGTH(JSON_MERGE_PRESERVE('1', j)) FROM t WHERE id = 990
+# LENGTH(JSON_MERGE_PRESERVE('1', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_MERGE_PRESERVE('1', j))
+  699
+  rows 1
+>>> 92b4b2af s1 SELECT LENGTH(JSON_MERGE_PATCH('{"b": {}}', j)) FROM t WHERE id = 990
+# LENGTH(JSON_MERGE_PATCH('{"b": {}}', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_MERGE_PATCH('{"b": {}}', j))
+  703
+  rows 1
+>>> 9ea7e6a3 s1 SELECT LENGTH(JSON_MERGE_PATCH(j, j)) FROM t WHERE id = 990
+# LENGTH(JSON_MERGE_PATCH(j, j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_MERGE_PATCH(j, j))
+  694
+  rows 1
+>>> bbb50f15 s1 SELECT LENGTH(JSON_MERGE_PRESERVE(j, j)) FROM t WHERE id = 990
+# LENGTH(JSON_MERGE_PRESERVE(j, j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_MERGE_PRESERVE(j, j))
+  699
+  rows 1
+>>> b2abba82 s1 SELECT LENGTH(x) FROM t, JSON_TABLE(j, '$' COLUMNS (x JSON PATH '$')) k WHERE id = 99
+# LENGTH(x) longlong(10) charset 63 binary
+  = LENGTH(x)
+  199
+  rows 1
+>>> 07b47c35 s1 UPDATE t SET j = JSON_ARRAY(j) WHERE id = 99 AND JSON_LENGTH(j) = 1 LIMIT 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 199560c6 s1 UPDATE t SET j = JSON_EXTRACT(j, '$[0]') WHERE id = 99
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ab53197d s1 CREATE TABLE c99 AS SELECT JSON_ARRAY(j) AS x FROM t WHERE id = 99
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a7a753b4 s1 SELECT LENGTH(JSON_ARRAY(j)) FROM t WHERE id = 100
+# LENGTH(JSON_ARRAY(j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_ARRAY(j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 8dd8407b s1 SELECT LENGTH(JSON_OBJECT('a', j)) FROM t WHERE id = 100
+# LENGTH(JSON_OBJECT('a', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_OBJECT('a', j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 37bda0fd s1 SELECT LENGTH(JSON_ARRAYAGG(j)) FROM t WHERE id = 100
+# LENGTH(JSON_ARRAYAGG(j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_ARRAYAGG(j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> d3e41ae2 s1 SELECT LENGTH(JSON_OBJECTAGG(id, j)) FROM t WHERE id = 100
+# LENGTH(JSON_OBJECTAGG(id, j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_OBJECTAGG(id, j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 99e0e12a s1 SELECT LENGTH(JSON_ARRAYAGG(j) OVER ()) FROM t WHERE id = 100
+# LENGTH(JSON_ARRAYAGG(j) OVER ()) longlong(10) charset 63 binary
+  = LENGTH(JSON_ARRAYAGG(j) OVER ())
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 86892c55 s1 SELECT LENGTH(JSON_OBJECTAGG(id, j) OVER ()) FROM t WHERE id = 100
+# LENGTH(JSON_OBJECTAGG(id, j) OVER ()) longlong(10) charset 63 binary
+  = LENGTH(JSON_OBJECTAGG(id, j) OVER ())
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 55e420dd s1 SELECT LENGTH(JSON_ARRAY_APPEND('[]', '$', j)) FROM t WHERE id = 100
+# LENGTH(JSON_ARRAY_APPEND('[]', '$', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_ARRAY_APPEND('[]', '$', j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> e4e5f97a s1 SELECT LENGTH(JSON_ARRAY_INSERT('[]', '$[0]', j)) FROM t WHERE id = 100
+# LENGTH(JSON_ARRAY_INSERT('[]', '$[0]', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_ARRAY_INSERT('[]', '$[0]', j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 82e5cf4b s1 SELECT LENGTH(JSON_SET('[]', '$[0]', j)) FROM t WHERE id = 100
+# LENGTH(JSON_SET('[]', '$[0]', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_SET('[]', '$[0]', j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 794bff59 s1 SELECT LENGTH(JSON_INSERT('{}', '$.a', j)) FROM t WHERE id = 100
+# LENGTH(JSON_INSERT('{}', '$.a', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_INSERT('{}', '$.a', j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> a64bfddc s1 SELECT LENGTH(JSON_REPLACE('[1]', '$[0]', j)) FROM t WHERE id = 100
+# LENGTH(JSON_REPLACE('[1]', '$[0]', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_REPLACE('[1]', '$[0]', j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> c32209e4 s1 SELECT LENGTH(JSON_EXTRACT(j, '$', '$')) FROM t WHERE id = 100
+# LENGTH(JSON_EXTRACT(j, '$', '$')) longlong(10) charset 63 binary
+  = LENGTH(JSON_EXTRACT(j, '$', '$'))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 427cfd3c s1 SELECT LENGTH(JSON_PRETTY(JSON_ARRAY(j))) FROM t WHERE id = 100
+# LENGTH(JSON_PRETTY(JSON_ARRAY(j))) longlong(10) charset 63 binary
+  = LENGTH(JSON_PRETTY(JSON_ARRAY(j)))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 5148977f s1 SELECT LENGTH(JSON_UNQUOTE(JSON_ARRAY(j))) FROM t WHERE id = 100
+# LENGTH(JSON_UNQUOTE(JSON_ARRAY(j))) longlong(10) charset 63 binary
+  = LENGTH(JSON_UNQUOTE(JSON_ARRAY(j)))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 3f003ed0 s1 SELECT LENGTH(JSON_MERGE_PRESERVE('{}', j)) FROM t WHERE id = 1000
+# LENGTH(JSON_MERGE_PRESERVE('{}', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_MERGE_PRESERVE('{}', j))
+  701
+  rows 1
+>>> 546ddb03 s1 SELECT LENGTH(JSON_MERGE_PRESERVE('1', j)) FROM t WHERE id = 1000
+# LENGTH(JSON_MERGE_PRESERVE('1', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_MERGE_PRESERVE('1', j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 30ff65ba s1 SELECT LENGTH(JSON_MERGE_PATCH('{"b": {}}', j)) FROM t WHERE id = 1000
+# LENGTH(JSON_MERGE_PATCH('{"b": {}}', j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_MERGE_PATCH('{"b": {}}', j))
+  710
+  rows 1
+>>> a5ac7576 s1 SELECT LENGTH(JSON_MERGE_PATCH(j, j)) FROM t WHERE id = 1000
+# LENGTH(JSON_MERGE_PATCH(j, j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_MERGE_PATCH(j, j))
+  701
+  rows 1
+>>> f2cfc75c s1 SELECT LENGTH(JSON_MERGE_PRESERVE(j, j)) FROM t WHERE id = 1000
+# LENGTH(JSON_MERGE_PRESERVE(j, j)) longlong(10) charset 63 binary
+  = LENGTH(JSON_MERGE_PRESERVE(j, j))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> a9cf84e7 s1 SELECT LENGTH(x) FROM t, JSON_TABLE(j, '$' COLUMNS (x JSON PATH '$')) k WHERE id = 100
+# LENGTH(x) longlong(10) charset 63 binary
+  = LENGTH(x)
+  201
+  rows 1
+>>> 5387ebae s1 UPDATE t SET j = JSON_ARRAY(j) WHERE id = 100 AND JSON_LENGTH(j) = 1 LIMIT 1
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 5515b150 s1 SELECT id, LENGTH(j) FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# LENGTH(j) longlong(10) charset 63 binary
+  = id | LENGTH(j)
+  99 | 199
+  100 | 201
+  990 | 694
+  1000 | 701
+  rows 4
+>>> a7cf3493 s1 CREATE TABLE c100 AS SELECT JSON_ARRAY(j) AS x FROM t WHERE id = 100
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> bc054013 s1 PREPARE p FROM 'SELECT LENGTH(CAST(? AS JSON))'
+  ok 0 Statement prepared
+>>> 9093817f s1 SET @x = '[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[
+  ok 0
+>>> af855ea1 s1 EXECUTE p USING @x
+# LENGTH(CAST(? AS JSON)) longlong(10) charset 63 binary
+  = LENGTH(CAST(? AS JSON))
+  201
+  rows 1
+>>> afffac56 s1 EXECUTE p USING @y
+# LENGTH(CAST(? AS JSON)) longlong(10) charset 63 binary
+  = LENGTH(CAST(? AS JSON))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> a22b088c s1 CREATE PROCEDURE wrap(k INT) BEGIN DECLARE j JSON DEFAULT JSON_ARRAY(); DECLARE i INT DEFAULT 1; WHI
+  ok 0
+>>> e2a0fdd4 s1 CREATE FUNCTION wrapped(k INT) RETURNS JSON DETERMINISTIC BEGIN DECLARE j JSON DEFAULT '1'; WHILE k 
+  ok 0
+>>> 44abadc6 s1 CALL wrap(100)
+# JSON_DEPTH(j) longlong(21) charset 63 binary
+# LENGTH(j) longlong(10) charset 63 binary
+  = JSON_DEPTH(j) | LENGTH(j)
+  100 | 200
+  rows 1
+  ok 0
+>>> b8a0028b s1 CALL wrap(101)
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 9f4d28d0 s1 SELECT LENGTH(wrapped(100))
+# LENGTH(wrapped(100)) longlong(10) charset 63 binary
+  = LENGTH(wrapped(100))
+  701
+  rows 1
+>>> b85994c7 s1 SELECT LENGTH(wrapped(101))
+# LENGTH(wrapped(101)) longlong(10) charset 63 binary
+  = LENGTH(wrapped(101))
+  error 3157 22032 The JSON document exceeds the maximum depth.
+>>> 6ce2e066 s1 SELECT wrapped(100) = wrapped(100), wrapped(100) < wrapped(99)
+# wrapped(100) = wrapped(100) longlong(1) charset 63 binary
+# wrapped(100) < wrapped(99) longlong(1) charset 63 binary
+  = wrapped(100) = wrapped(100) | wrapped(100) < wrapped(99)
+  1 | 0
+  rows 1
+>>> 1e585837 s1 DELETE FROM t WHERE id = 100
+  ok 1
+>>> 97b2165c s1 SELECT COUNT(*) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1

@@ -128,11 +128,16 @@ impl<'a> Writer<'a> {
     /// The row as it is now, locked, if it is still there. Its index entries are those of this one and of
     /// none that was read before a cascade or a trigger changed it.
     pub async fn again(&self, key: &[u8]) -> Result<Option<Row>> {
+        self.some_again(key, |_| true).await
+    }
+
+    /// The same, with NULL in the columns that aren't wanted.
+    async fn some_again(&self, key: &[u8], wanted: impl Fn(&Type) -> bool) -> Result<Option<Row>> {
         let found = self.tx.get_locked(&self.rows.indexes[0].span, key, LockMode::Exclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
         let Some(stored) = found else { return Ok(None) };
         let mut row: Row = vec![Value::Null; self.rows.types.len()];
-        let all: Vec<usize> = (0..row.len()).collect();
-        self.rows.decode(&stored, &all, &mut row)?;
+        let columns: Vec<usize> = (0..row.len()).filter(|c| wanted(&self.rows.types[*c])).collect();
+        self.rows.decode(&stored, &columns, &mut row)?;
         Ok(Some(row))
     }
 
@@ -891,7 +896,9 @@ pub async fn delete(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
             // A cascade from another row of the statement may have taken it already, or changed it.
             if may_change(t, s, family) {
                 let w = Writer::new(&s.me.rows, cx);
-                let Some(now) = w.again(&key).await? else { continue };
+                // Its triggers may read all of it, and nobody else its documents.
+                let fires = s.me.fires(true, RowEvent::Delete) || s.me.fires(false, RowEvent::Delete);
+                let Some(now) = w.some_again(&key, |t| fires || t.kind != Kind::Json).await? else { continue };
                 old = now;
             }
             cx.fire(s.me, true, RowEvent::Delete, Some(&old), None).await?;

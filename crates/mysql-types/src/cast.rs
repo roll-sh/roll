@@ -525,7 +525,7 @@ fn read_time(v: &Value, t: &Type, env: &Env) -> Option<(Time, bool)> {
 
 /// An SQL value as a JSON scalar (no parsing: a text is a JSON string).
 pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Doc>> {
-    Ok(Arc::new(Doc::from(match v {
+    Ok(Arc::new(Doc::try_from(match v {
         Value::Null => Json::Null,
         // TRUE and FALSE, and what a condition gives.
         Value::Int(n) if t.kind == Kind::BigInt && t.length == 1 => Json::Bool(*n != 0),
@@ -550,9 +550,9 @@ pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Doc>> {
         Value::Bytes(b) => {
             let held = env.work.take(b.len())?;
             let s = Json::string(&*in_utf8(b, t.charset(), env)?);
-            return Ok(Arc::new(Doc::new(s, held)));
+            return Ok(Arc::new(Doc::new(s, held)?));
         }
-    })))
+    })?))
 }
 
 /// The protocol's number of a binary string type.

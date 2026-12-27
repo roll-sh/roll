@@ -74,6 +74,12 @@ pub enum Source {
     Query(Query),
 }
 
+/// The slots of a table's JSON columns.
+fn documents(i: &Item) -> Vec<usize> {
+    let Item::Table { table, first_slot, .. } = i else { return vec![] };
+    (*first_slot..).zip(&table.columns).filter(|(_, c)| c.ty.kind == "json").map(|(s, _)| s).collect()
+}
+
 impl Binder<'_> {
     pub fn insert(&mut self, i: &ast::Insert) -> Bound<Insert> {
         let more = if i.replace { Privileges::DELETE } else if !i.on_duplicate.is_empty() { Privileges::UPDATE } else { Privileges::NONE };
@@ -381,8 +387,6 @@ impl Binder<'_> {
             }
             b.width += tables.len();
             f.width = b.width;
-            // Whole rows are changed, and SET may read any of the others.
-            f.used = (0..width).collect();
             f.limit = limit.as_ref().map(query::wanted);
             f.order = by.iter().map(|o| match o.expr.kind {
                 ExprKind::Slot(n) => Some((n, o.desc)),
@@ -391,6 +395,13 @@ impl Binder<'_> {
             planner::unnest(&mut f, &b.subqueries);
             // (Its rows have place for the subqueries' values too.)
             b.width = f.width;
+            // Whole rows are changed, and SET may read any of the others. One that goes doesn't need its documents, unless
+            // the statement asks for them: they are in no index and refer to nothing, and where one is damaged its row can
+            // still be deleted.
+            let documents: BTreeSet<usize> = if wanted == Privileges::DELETE { f.items.iter().flat_map(documents).collect() } else { BTreeSet::new() };
+            f.used = (0..width).filter(|s| !documents.contains(s)).chain(b.lent.iter().copied()).collect();
+            let asked: Vec<usize> = f.conditions().into_iter().chain(by.iter().map(|o| &o.expr)).flat_map(|e| e.slots()).collect();
+            f.used.extend(asked);
             let planned = planner::join(f);
             if planned.ordered {
                 by.clear();

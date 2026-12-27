@@ -35,7 +35,7 @@ impl Loop {
                 }
                 let left = self.rows.pop_front().expect("a batch isn't empty");
                 if !block.all_hold(cx, first, &left).await? {
-                    if alone(kind, false) {
+                    if kind == Join::Left {
                         bytes += row_size(&left);
                         out.push(left);
                         if out.len() >= BATCH || bytes >= BATCH_BYTES {

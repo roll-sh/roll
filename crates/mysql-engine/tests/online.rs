@@ -382,6 +382,49 @@ async fn a_check_finds_an_index_that_lost_an_entry() {
     assert_eq!(c.run("CHECK TABLE t").await, "test.t|check|Warning|InnoDB: Index 'b' contains 2 entries, should be 3.\ntest.t|check|Warning|InnoDB: Index 'a' has entries that aren't those of the rows.\ntest.t|check|error|Corrupt");
 }
 
+/// A row whose document can't be read: CHECK TABLE tells of it, and it can be deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_with_a_damaged_document_can_be_deleted() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, a INT, j JSON, KEY a (a)); CREATE TABLE kid (id INT PRIMARY KEY, t INT, FOREIGN KEY (t) REFERENCES t (id) ON DELETE CASCADE); CREATE TABLE log (id INT)").await;
+    c.run("INSERT INTO t VALUES (1, 5, '[77]'), (2, 6, '[77]'), (3, 7, '[77]'), (4, 8, '[1]'), (5, 9, '[77]'); INSERT INTO kid VALUES (1, 1), (2, 2), (3, 2)").await;
+    let tx = s.engine.stored().begin(Default::default()).unwrap();
+    let mut rows = tx.scan(kv_store::Span::prefix(vec![16]).into(), Default::default()).unwrap();
+    let mut damaged = 0;
+    loop {
+        let b = rows.next_batch().await.unwrap();
+        if b.is_empty() {
+            break;
+        }
+        for (k, v) in b.iter() {
+            // An array of one, of the number 77.
+            if let Some(at) = v.windows(4).position(|w| w == [8, 1, 3, 77]) {
+                let mut v = v.to_vec();
+                v[at] = 99;
+                tx.load(k.to_vec().into(), Some(v.into())).await.unwrap();
+                damaged += 1;
+            }
+        }
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(damaged, 4);
+    assert_eq!(c.run("CHECK TABLE t").await, "test.t|check|Warning|InnoDB: 4 of 5 rows can't be read.\ntest.t|check|error|Corrupt");
+    assert!(c.run("SELECT * FROM t WHERE id = 1").await.starts_with("1712 "));
+    assert!(c.run("DELETE FROM t WHERE id = 1 AND j IS NOT NULL").await.starts_with("1712 "));
+    assert_eq!(c.run("DELETE FROM t WHERE id = 1").await, "ok 1");
+    assert_eq!(c.run("DELETE FROM t WHERE a > 8 ORDER BY a DESC LIMIT 1").await, "ok 1");
+    // The join finds the row twice.
+    assert_eq!(c.run("DELETE t, kid FROM t JOIN kid ON kid.t = t.id WHERE t.a = 6").await, "ok 3");
+    // A trigger may read all of the row.
+    c.run("CREATE TRIGGER gone AFTER DELETE ON t FOR EACH ROW INSERT INTO log VALUES (OLD.id)").await;
+    assert!(c.run("DELETE FROM t WHERE id = 3").await.starts_with("1712 "));
+    c.run("DROP TRIGGER gone").await;
+    assert_eq!(c.run("DELETE FROM t WHERE id = 3").await, "ok 1");
+    assert_eq!(c.run("CHECK TABLE t").await, "test.t|check|status|OK");
+    assert_eq!(c.run("SELECT * FROM t; SELECT COUNT(*) FROM kid").await, "4|8|[1]\n0");
+}
+
 /// Whatever ends an ALTER, and whenever, nothing of it stays stored: not in the store's keys and not in the bytes
 /// that are paid for. An error or KILL clears up at once, what a node that is gone left goes when the database is
 /// loaded next, though nobody alters anything again.

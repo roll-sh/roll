@@ -396,7 +396,9 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   error 1473, as in MySQL.
 - Anything else nests 256 levels: error 1436 beyond. MySQL takes thousands of an expression's. Conditions with `AND` and
   `OR`, `UNION`s and lists aren't deep, however long they are; a chain of `+` or of `CONCAT(CONCAT(…` is.
-- Stored programs call one another 300 levels deep (1436), cascades are 15 (3008), JSON documents 100 (3157).
+- Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
+  arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
+  sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
 
 Whoever writes a walk through a tree gives it such a call on each level. What a call asks for is twice what is used until
 the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half of that, and one that needs more ends there.
