@@ -125,6 +125,40 @@ async fn a_long_wait_timeout_is_for_those_asleep() {
     assert_eq!(b.query("select 1").await.unwrap(), ["1"]);
 }
 
+/// A KILL that comes in the middle of falling asleep or waking counts, also for a statement that waits
+/// for its session.
+#[tokio::test]
+async fn a_kill_between_awake_and_asleep_is_heard() {
+    let s = server(quick(), None).await;
+    for wakes in [false, true] {
+        *s.counts.slow.lock() = Duration::ZERO;
+        let mut c = Client::connect(s.addr, "app.my-1").await;
+        if wakes {
+            asleep(&s).await;
+        }
+        *s.counts.slow.lock() = Duration::from_millis(300);
+        if wakes {
+            c.command(b"\x03sleep 15000").await;
+        }
+        until("it is in the middle of it", || s.counts.between.load(SeqCst) == 1).await;
+        s.node.disconnect("my-1", Some("app"));
+        let over = tokio::time::timeout(Duration::from_secs(3), c.recv()).await;
+        assert_eq!(over.expect("it is closed"), None);
+        until("nothing is left of it", || s.node.connections("my-1") == 0 && s.counts.running.lock().is_empty()).await;
+    }
+}
+
+/// A database whose closing went wrong opens again.
+#[tokio::test]
+async fn a_database_opens_after_its_closing_panicked() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    s.counts.breaks.store(true, SeqCst);
+    until("it broke", || s.counts.closed.load(SeqCst) == 1).await;
+    let again = tokio::time::timeout(Duration::from_secs(3), c.query("select 1, 2")).await;
+    assert_eq!(again.expect("it is opened").unwrap(), ["1", "2"]);
+}
+
 #[tokio::test]
 async fn a_node_that_stops_ends_what_must_end() {
     let s = server(quick(), None).await;
