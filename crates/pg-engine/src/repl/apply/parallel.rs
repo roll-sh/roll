@@ -63,7 +63,7 @@ struct State {
     /// The leader asked it to finish (logicalrep_pa_worker_stop).
     finish: bool,
     /// The worker's session's cancel flag, once it has one (to end a wait when it stops).
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<Arc<Cancel>>,
 }
 
 /// ParallelApplyWorkerShared plus the message queue between the leader and one worker.
@@ -122,7 +122,7 @@ impl Shared {
         self.cv.notify_all();
     }
 
-    pub fn set_cancel(&self, c: Arc<AtomicBool>) {
+    pub fn set_cancel(&self, c: Arc<Cancel>) {
         self.st.lock().cancel = Some(c);
     }
 
@@ -222,7 +222,7 @@ impl PaWorker {
             } else {
                 self.stop.store(true, Ordering::SeqCst);
                 if let Some(c) = &st.cancel {
-                    c.store(true, Ordering::SeqCst);
+                    c.ask();
                     crate::txn::locks::interrupt(c);
                 }
             }
@@ -358,6 +358,7 @@ impl Pool {
 }
 
 use super::{Reader, RemoteTxn, Worker, Workers, lsn, open_worker};
+use crate::cancel::Cancel;
 use crate::catalog::Subscription;
 use crate::engine::Engine;
 use crate::error::Severity;

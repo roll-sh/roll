@@ -237,10 +237,7 @@ pub fn exec(w: &mut dyn Wire, s: &mut Session, mode: Mode, cmd: Cmd, exported: &
         Cmd::DropSlot { name, wait } => {
             let cancel = s.cancel.clone();
             let d = r.slots.drop_slot(&name, s.state.pid, wait, &|| {
-                if cancel.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                    return Err(Error::new(code::QUERY_CANCELED, "canceling statement due to user request"));
-                }
-                Ok(())
+                cancel.check(None)
             })?;
             if d.plugin.is_some() {
                 r.slots_changed(d.database);
@@ -720,9 +717,7 @@ fn stream_acquired(
         if timeout > 0 && last_recv.elapsed() >= Duration::from_millis(timeout) {
             return Err(Error::new(code::CONNECTION_EXCEPTION, "terminating walsender process due to replication timeout").fatal());
         }
-        if cancel.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            return Err(Error::new(code::QUERY_CANCELED, "canceling statement due to user request"));
-        }
+        cancel.check(None)?;
         if db.log.commit_count() == seen {
             db.log.wait_commit(seen, Duration::from_millis(30));
         }

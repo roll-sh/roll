@@ -528,6 +528,7 @@ impl HashTable {
         let mut lens = super::workmem::OrderLen::default();
         let mut enc = Vec::new();
         while let Some(mut row) = node.next(ctx)? {
+            ctx.check()?;
             let Some(mut tail) = node.projected_tail() else {
                 if let Some(h) = hash(&row) {
                     let len = lens.of(&row, types, order, ctx);

@@ -20,7 +20,6 @@ use crate::types::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// A predicate lock target: (relation, page, tuple offset); page None: the relation,
@@ -522,10 +521,8 @@ impl Ssi {
             // (GetSafeSnapshot's ProcWaitForSignal takes interrupts: a cancel, the
             // statement's or the transaction's timeout; it's no lock: lock_timeout isn't.)
             let now = std::time::Instant::now();
-            let fail = if w.cancel.load(Ordering::Relaxed) {
-                Some(Error::new(code::QUERY_CANCELED, "canceling statement due to user request"))
-            } else if w.deadline.is_some_and(|d| now >= d) {
-                Some(Error::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"))
+            let fail = if w.cancel.due() || w.deadline.is_some_and(|d| now >= d) {
+                Some(w.cancel.error(w.deadline))
             } else if w.txn_deadline.is_some_and(|d| now >= d) {
                 Some(super::locks::transaction_timeout())
             } else {

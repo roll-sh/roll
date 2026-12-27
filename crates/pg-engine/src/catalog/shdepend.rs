@@ -377,7 +377,7 @@ pub fn remote(sess: &crate::session::state::SessionState) -> Vec<(u32, String, O
         let txn = db.begin(
             crate::txn::Isolation::ReadCommitted,
             true,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::default(),
         );
         let los = crate::largeobj::all(&txn).unwrap_or_default();
         let los: Vec<(u32, u32, Option<&super::acl::Acl>)> = los.iter().map(|(o, m)| (*o, m.owner, m.acl.as_ref())).collect();

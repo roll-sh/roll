@@ -175,13 +175,12 @@ fn direct_l1_replay_barrier_preserves_tombstones_snapshots_and_wal_order() {
 #[test]
 fn fresh_transaction_sink_honors_store_compression_policy() {
     use pg_engine::txn::{Database, Isolation};
-    use std::sync::atomic::AtomicBool;
     for compress in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let opts = || StoreOptions { background: false, sync: true, compress, txn_spill_bytes: 64 << 10, ..Default::default() };
         let s = Store::open(dir.path(), opts()).unwrap();
         let db = Database::open("compression", 1, s.clone(), "postgres").unwrap();
-        let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
+        let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::default());
         txn.begin_statement(true).unwrap();
         assert!(txn.open_sink());
         txn.sink_runs_ok();

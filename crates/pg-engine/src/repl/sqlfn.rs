@@ -449,7 +449,7 @@ fn get_changes(a: &[Value], c: &FnCtx, confirm: bool, binary: bool) -> Result<Sr
         let mut done = true;
         for m in super::decode::markers(&db.store, start, end_of_wal) {
             let m: Marker = m?;
-            c.exec.txn.borrow().check_cancel()?;
+            c.exec.check_now()?;
             if upto_lsn != 0 && upto_lsn <= end {
                 done = false;
                 break;

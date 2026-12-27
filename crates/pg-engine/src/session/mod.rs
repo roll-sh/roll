@@ -42,7 +42,7 @@ use state::SessionState;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 pub use copy::{CopyIn, CopyInParsed, CopyOut};
 pub use sink::RowSink;
@@ -513,9 +513,9 @@ pub struct Session {
     /// (`litplan::analyzed_bound`).
     last_unplanned: Option<Arc<crate::sql::binder::Analyzed>>,
     pub portals: Portals,
-    pub cancel: Arc<AtomicBool>,
-    /// The server's loop clears `cancel` when it waits for the client (else a transaction's
-    /// start does: an embedded caller's cancel ends with the statement it meant).
+    pub cancel: Arc<crate::cancel::Cancel>,
+    /// The server's loop forgets the requests before each message (else a transaction's start does: an
+    /// embedded caller's cancel ends with the statement it meant).
     pub reads_clear_cancel: bool,
     /// The running statement's waits are armed (`exec::arm_statement_waits`): its
     /// statement_timeout runs from when it started, across everything it does. Each
@@ -728,7 +728,7 @@ impl Session {
             param_plans: Default::default(),
             last_unplanned: None,
             portals: Default::default(),
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::default(),
             reads_clear_cancel: false,
             waits_armed: false,
             listener: std::cell::OnceCell::new(),
@@ -1022,7 +1022,7 @@ impl Session {
             .take()
             .unwrap_or_else(|| self.default_txn_opts());
         if !self.reads_clear_cancel {
-            self.cancel.store(false, Ordering::Relaxed);
+            self.cancel.forget();
         }
         let pins = self.pin_slot.get_or_insert_with(|| self.state.db.store.pin_slot()).clone();
         let xmins = self.xmin_slot.get_or_insert_with(|| self.state.db.xids().xmin_slot()).clone();
