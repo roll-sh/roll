@@ -20,13 +20,13 @@ impl Rng {
         (self.next() % n as u64) as usize
     }
     /// True `n` times in 100.
-    fn pct(&mut self, n: usize) -> bool {
+    pub fn pct(&mut self, n: usize) -> bool {
         self.below(100) < n
     }
-    fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+    pub fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
         &of[self.below(of.len())]
     }
-    fn word(&mut self, of: &str) -> String {
+    pub fn word(&mut self, of: &str) -> String {
         let words: Vec<&str> = of.split('|').collect();
         self.pick(&words).to_string()
     }

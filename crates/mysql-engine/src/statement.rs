@@ -1,6 +1,6 @@
 //! One statement: what kind it is, the transaction around it, and its answer.
 
-use crate::walk::{Deep, deep, deeper, owning};
+use crate::walk::{Deep, deep, roomy, owning};
 use crate::api::{Change, Column, ColumnFlags, Done, Sink};
 use crate::bind::change::{Insert, Target};
 use crate::bind::rules::Rules;
@@ -46,10 +46,12 @@ impl Session {
             }
             self.text = (text.to_vec(), s.span.start);
             self.count_statement(&s.kind);
+            let grown = self.grown.mark();
             let out = match self.check_lost(&s.kind) {
                 Ok(()) => deep(self.dispatch(s, text, params, more, sink)).await,
                 Err(e) => Err(e),
             };
+            self.grown.back(grown);
             self.text = Default::default();
             self.transaction.in_use = None;
             if let Err(e) = &out {
@@ -88,9 +90,6 @@ impl Session {
             },
             S::Insert(_) | S::Update(_) | S::Delete(_) => {
                 self.may_write()?;
-                // What a transaction changes is counted after each statement: one that has too much already
-                // gets no more.
-                self.rest.set(self.rest.bytes() + ENTRY)?;
                 let done = apart(|| self.change(s, params, more)).await?;
                 sink.done(&done).await
             }
@@ -339,7 +338,9 @@ impl Session {
         let own = matches!(what, What::Rules(_) | What::View(..) | What::Updatable(_));
         // Nor does LOCK TABLES say anything of what one is made of: `SHOW FIELDS FROM v` with `v` locked.
         let unlocked = TableLocks::default();
+        let grown = self.grown.mark();
         loop {
+            self.grown.again(grown);
             let missing = {
                 let vars = &self.vars;
                 let accounts = &self.accounts.settings;
@@ -364,9 +365,10 @@ impl Session {
                     locals: if own { None } else { self.programs.locals() },
                     functions: &functions,
                     user: None,
+                    grown: &self.grown,
                 };
                 let mut b = Binder::new(settings, &relations, params);
-                match deeper(|| what.bind(&mut b)) {
+                match roomy(self.text.0.len(), || what.bind(&mut b)) {
                     Ok(out) => {
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;
@@ -632,7 +634,9 @@ impl Session {
         let mut columns = vec![];
         if let S::Query(q) = &parsed.statement.kind {
             let env = self.env();
+            let grown = self.grown.mark();
             let plan = self.bind(&env, &[], Mode::Use, What::Query(q)).await;
+            self.grown.back(grown);
             // The definitions it looked at are nobody's again: each run looks anew.
             self.statement_ended(&plan).await?;
             columns = self::columns(&plan?.query(), self.vars.results());
@@ -812,12 +816,13 @@ impl Session {
             }
             let rules = self.bind_rules(env, &t).await?;
             let has_triggers = !t.triggers.is_empty() && changed.contains(&t.id);
+            let alone = self.locked.alone(&me);
             let mut rows = Rows::new(t)?;
             rows.noted = self.engine.watched.of(rows.table.id, self.login.connection_id);
             if !temporary {
                 family.named.insert(me, rows.table.id);
             }
-            family.members.insert(rows.table.id, Arc::new(Member { rows, rules, children, has_triggers }));
+            family.members.insert(rows.table.id, Arc::new(Member { rows, rules, children, has_triggers, alone }));
         }
         Ok(family)
     }

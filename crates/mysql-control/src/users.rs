@@ -1,14 +1,19 @@
-//! A database's users: names and passwords clients connect with. They live in the catalog, not in
-//! the database, so that a wrong password is refused without waking it. Every connection looks its
-//! user up. Passwords are roll's own random ones, and only what checks one is stored.
+//! Who may connect to a database (docs/databases/mysql-users.md). One table has every login: the users
+//! made through the API, and those made in SQL, which the engine tells of through [`Logins`]. It is in the
+//! catalog, not in the database, so that a wrong password is refused without waking it, and no branch or old
+//! state of the data has a password in it. What a user made in SQL may do is in the database.
+//!
+//! Every connection looks its user up. The API's passwords are roll's own random ones, and of any password
+//! only what checks one is stored.
 
 use crate::Address;
-use mysql_proto::auth::Secret;
 use code_sql::{OptionalExtension, Row, now_ms, params};
+use mysql_engine::{Directory, LoginRecord, Managed, ROLL, Verifier};
+use mysql_types::Error as SqlError;
 use serde::{Deserialize, Serialize};
 use tenant_control::{Catalog, Database, Error, Result};
 
-/// Of one database.
+/// Of one database, made through the API.
 pub const MAX_USERS: i64 = 100;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,10 +35,16 @@ impl Access {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct User {
+    /// What the API's paths call it: its name, or `name@host` for one made in SQL.
     pub name: String,
     /// What a client gives as the user.
     pub login: String,
-    pub access: Access,
+    /// `None` for one made in SQL: what it may do is what it was granted.
+    pub access: Option<Access>,
+    /// Where it may connect from; `%` is anywhere.
+    pub host: String,
+    /// `false` for one made in SQL without a password, or whose account is locked.
+    pub can_log_in: bool,
     pub created_ms: i64,
     pub password_ms: i64,
 }
@@ -47,33 +58,22 @@ pub struct NewUser {
     pub url: String,
 }
 
-/// What a connection needs to be let in.
-#[derive(Clone, Debug)]
-pub struct Login {
-    pub database: Database,
-    pub access: Access,
-    /// `SHA256(SHA256(password))`: what caching_sha2_password's fast exchange is checked with.
-    pub verifier: [u8; 32],
-}
-
-impl Login {
-    /// What mysql-server checks a password with. (Clients that only know mysql_native_password, from
-    /// before 2018, would need a SHA-1 of it.)
-    pub fn secret(&self) -> Secret {
-        Secret { sha2: self.verifier, sha1: None }
-    }
-}
-
+/// `id` of one made through the API is when it was made. An `inherited` one is a branch's parent's: a view it
+/// made is still read as that user, and nobody logs in as it.
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS users (
-  db_id TEXT NOT NULL, name TEXT NOT NULL, access TEXT NOT NULL, verifier TEXT NOT NULL,
-  created_ms INTEGER NOT NULL, password_ms INTEGER NOT NULL, PRIMARY KEY (db_id, name)
+CREATE TABLE IF NOT EXISTS logins (
+  db_id TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL, id INTEGER NOT NULL, access TEXT,
+  inherited INTEGER NOT NULL, verifier TEXT, locked INTEGER NOT NULL, require_tls INTEGER NOT NULL,
+  max_connections INTEGER NOT NULL, created_ms INTEGER NOT NULL, password_ms INTEGER NOT NULL,
+  PRIMARY KEY (db_id, name, host)
 );
-CREATE INDEX IF NOT EXISTS users_verifier ON users (verifier);
+CREATE INDEX IF NOT EXISTS logins_verifier ON logins (verifier);
+CREATE INDEX IF NOT EXISTS logins_id ON logins (db_id, id);
 ";
-const COLS: &str = "name, access, created_ms, password_ms";
+const COLS: &str = "name, host, access, verifier IS NOT NULL AND locked = 0, created_ms, password_ms";
 
-/// A password is 170 random bits: a plain hash of it can't be guessed back.
+/// An API's password is 170 random bits: a plain hash of it can't be guessed back. (One given in SQL has to
+/// be worth trying: mysql-engine's `access/password.rs`.)
 fn verifier(password: &str) -> String {
     use roll_crypto::sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(Sha256::digest(password.as_bytes())))
@@ -82,6 +82,11 @@ fn verifier(password: &str) -> String {
 fn access(stored: &str) -> Access {
     // Anything but `full` may only read.
     if stored == Access::Full.as_str() { Access::Full } else { Access::ReadOnly }
+}
+
+/// A user's name and host, from what the API's paths call it. (A host has no `@`; a name in SQL may.)
+fn parts(name: &str) -> (&str, &str) {
+    name.rsplit_once('@').unwrap_or((name, "%"))
 }
 
 #[derive(Clone)]
@@ -97,13 +102,21 @@ impl Users {
     }
 
     fn user(&self, db: &str, r: &Row) -> code_sql::Result<User> {
-        let name: String = r.get(0)?;
-        let stored: String = r.get(1)?;
-        Ok(User { login: self.address.login(db, &name), name, access: access(&stored), created_ms: r.get(2)?, password_ms: r.get(3)? })
+        let (name, host): (String, String) = (r.get(0)?, r.get(1)?);
+        let stored: Option<String> = r.get(2)?;
+        Ok(User {
+            login: self.address.login(db, &name),
+            name: if stored.is_some() { name } else { format!("{name}@{host}") },
+            access: stored.as_deref().map(access),
+            host,
+            can_log_in: r.get(3)?,
+            created_ms: r.get(4)?,
+            password_ms: r.get(5)?,
+        })
     }
 
     fn shown(&self, db: &str, about: User, password: String) -> NewUser {
-        NewUser { url: self.address.url(db, &about.name, &password), about, password }
+        NewUser { url: self.address.url(db, parts(&about.name).0, &password), about, password }
     }
 
     pub fn create(&self, db: &str, name: &str, access: Access) -> Result<NewUser> {
@@ -111,61 +124,102 @@ impl Users {
         if name.is_empty() || name.len() > 32 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
             return Err(Error::Invalid("name: 1-32 letters, digits, '-' or '_'".into()));
         }
+        if name == ROLL {
+            return Err(Error::Invalid(format!("name: {ROLL} is what requests over the API run as")));
+        }
         let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
         let now = now_ms();
         let made = self.catalog.sql().write(|c| {
-            let n: i64 = c.query_row("SELECT COUNT(*) FROM users WHERE db_id = ?1", [db], |r| r.get(0))?;
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND access IS NOT NULL AND inherited = 0", [db], |r| r.get(0))?;
             if n >= MAX_USERS {
                 return Ok(None);
             }
-            let sql = "INSERT INTO users (db_id, name, access, verifier, created_ms, password_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT (db_id, name) DO NOTHING";
+            // (A name the branch only has from its parent is free.)
+            c.execute("DELETE FROM logins WHERE db_id = ?1 AND name = ?2 AND inherited = 1", [db, name])?;
+            let sql = "INSERT INTO logins (db_id, name, host, id, access, inherited, verifier, locked, require_tls, max_connections, created_ms, password_ms)
+                       VALUES (?1, ?2, '%', ?5, ?3, 0, ?4, 0, 0, 0, ?5, ?5) ON CONFLICT (db_id, name, host) DO NOTHING";
             Ok::<_, code_sql::Error>(Some(c.execute(sql, params![db, name, access.as_str(), verifier(&password), now])?))
         })?;
         match made {
-            None => Err(Error::Invalid(format!("a database has at most {MAX_USERS} users"))),
+            None => Err(Error::Invalid(format!("a database has at most {MAX_USERS} users made here"))),
             Some(0) => Err(Error::conflict("exists", format!("there is a user {name} already"))),
             Some(_) => {
-                let about = User { name: name.to_string(), login: self.address.login(db, name), access, created_ms: now, password_ms: now };
+                let about = User { name: name.to_string(), login: self.address.login(db, name), access: Some(access), host: "%".into(), can_log_in: true, created_ms: now, password_ms: now };
                 Ok(self.shown(db, about, password))
             }
         }
     }
 
-    /// A new password for `name`; the old one is refused from the next connection on.
+    /// A new password for `name`, one made in SQL too; the old one is refused from the next connection on.
     pub fn rotate(&self, db: &str, name: &str) -> Result<NewUser> {
         self.catalog.live(db)?;
+        let (user, host) = parts(name);
         let password = roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX);
-        let done = self.catalog.sql().execute("UPDATE users SET verifier = ?3, password_ms = ?4 WHERE db_id = ?1 AND name = ?2", params![db, name, verifier(&password), now_ms()])?;
+        let done = self.catalog.sql().execute(
+            "UPDATE logins SET verifier = ?4, password_ms = ?5 WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND inherited = 0",
+            params![db, user, host, verifier(&password), now_ms()],
+        )?;
         if done == 0 {
             return Err(no_such(name));
         }
-        let about = self.catalog.sql().query_row(&format!("SELECT {COLS} FROM users WHERE db_id = ?1 AND name = ?2"), [db, name], |r| self.user(db, r))?;
-        Ok(self.shown(db, about, password))
+        Ok(self.shown(db, self.find(db, name)?, password))
     }
 
+    fn find(&self, db: &str, name: &str) -> Result<User> {
+        let (user, host) = parts(name);
+        let sql = format!("SELECT {COLS} FROM logins WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND inherited = 0");
+        self.catalog.sql().query_row(&sql, [db, user, host], |r| self.user(db, r)).optional()?.ok_or_else(|| no_such(name))
+    }
+
+    /// Those made through the API first, each by name.
     pub fn list(&self, db: &str) -> Result<Vec<User>> {
-        Ok(self.catalog.sql().query(&format!("SELECT {COLS} FROM users WHERE db_id = ?1 ORDER BY name"), [db], |r| self.user(db, r))?)
+        let sql = format!("SELECT {COLS} FROM logins WHERE db_id = ?1 AND inherited = 0 ORDER BY access IS NULL, name, host");
+        Ok(self.catalog.sql().query(&sql, [db], |r| self.user(db, r))?)
+    }
+
+    /// Whether `name` was made in SQL: its account is in the database, and is dropped there
+    /// ([`crate::Engine::drop_user`]), which deletes its login too.
+    pub fn is_of_sql(&self, db: &str, name: &str) -> Result<bool> {
+        Ok(self.find(db, name)?.access.is_none())
     }
 
     pub fn delete(&self, db: &str, name: &str) -> Result<()> {
-        match self.catalog.sql().execute("DELETE FROM users WHERE db_id = ?1 AND name = ?2", [db, name])? {
+        let sql = "DELETE FROM logins WHERE db_id = ?1 AND name = ?2 AND access IS NOT NULL AND inherited = 0";
+        match self.catalog.sql().execute(sql, [db, name])? {
             0 => Err(no_such(name)),
             _ => Ok(()),
         }
     }
 
-    /// What lets `user` into database `db`. `None`: no such user, or the database is deleted, which a
-    /// client isn't told apart from a wrong password. Asked on every connection, never remembered.
-    pub fn login(&self, db: &str, user: &str) -> Result<Option<Login>> {
-        let found: Option<(String, String)> = self
-            .catalog
-            .sql()
-            .query_row("SELECT access, verifier FROM users WHERE db_id = ?1 AND name = ?2", [db, user], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        let Some((stored, verifier)) = found else { return Ok(None) };
+    /// Everything that may let `user` into database `db`, one for each host; [`LoginRecord::choose`] picks by
+    /// where the client is. `None`: the database isn't there or is deleted. Asked on every connection, never
+    /// remembered.
+    pub fn records(&self, db: &str, user: &str) -> Result<Option<(Database, Vec<LoginRecord>)>> {
         let Some(database) = self.catalog.find(db)?.filter(|d| d.deleted_ms.is_none()) else { return Ok(None) };
-        let verifier = hex::decode(verifier).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| Error::Internal(anyhow::anyhow!("the verifier of {user} of {db} can't be read")))?;
-        Ok(Some(Login { database, access: access(&stored), verifier }))
+        let sql = "SELECT id, name, host, verifier, locked, require_tls, max_connections FROM logins WHERE db_id = ?1 AND name = ?2 AND inherited = 0";
+        let records = self.catalog.sql().query(sql, [db, user], |r| {
+            // (One that can't be read lets nobody in.)
+            let verifier = r.get::<_, Option<String>>(3)?.and_then(|v| hex::decode(v).ok()?.try_into().ok()).map_or(Verifier::None, Verifier::Is);
+            Ok(LoginRecord { id: r.get::<_, i64>(0)? as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0) })
+        })?;
+        Ok(Some((database, records)))
+    }
+
+    /// What access a user of the API has, by when it was made; `None` for any other.
+    pub fn access_of(&self, db: &str, user: &str) -> Result<Option<Access>> {
+        let sql = "SELECT access FROM logins WHERE db_id = ?1 AND name = ?2 AND access IS NOT NULL AND inherited = 0";
+        Ok(self.catalog.sql().query_row(sql, [db, user], |r| r.get::<_, String>(0)).optional()?.as_deref().map(access))
+    }
+
+    /// Branch `to` begins with the names of `from`'s users of the API, and nobody logs in as one.
+    pub fn inherit(&self, from: &str, to: &str) -> Result<()> {
+        self.catalog.sql().execute(
+            "INSERT INTO logins (db_id, name, host, id, access, inherited, verifier, locked, require_tls, max_connections, created_ms, password_ms)
+             SELECT ?2, name, host, id, access, 1, NULL, 1, 0, 0, created_ms, password_ms FROM logins WHERE db_id = ?1 AND access IS NOT NULL
+             ON CONFLICT (db_id, name, host) DO NOTHING",
+            [from, to],
+        )?;
+        Ok(())
     }
 
     /// Give the user of a password that was found where anyone reads it another one, which nobody
@@ -173,10 +227,64 @@ impl Users {
     pub fn revoke_leaked(&self, password: &str) -> Result<Option<String>> {
         let (old, new) = (verifier(password), verifier(&roll_auth::credentials::new_secret(roll_auth::credentials::MYSQL_PASSWORD_PREFIX)));
         Ok(self.catalog.sql().write(|c| {
-            let db: Option<String> = c.query_row("SELECT db_id FROM users WHERE verifier = ?1", [&old], |r| r.get(0)).optional()?;
-            c.execute("UPDATE users SET verifier = ?2, password_ms = ?3 WHERE verifier = ?1", params![old, new, now_ms()])?;
+            let db: Option<String> = c.query_row("SELECT db_id FROM logins WHERE verifier = ?1", [&old], |r| r.get(0)).optional()?;
+            c.execute("UPDATE logins SET verifier = ?2, password_ms = ?3 WHERE verifier = ?1", params![old, new, now_ms()])?;
             Ok::<_, code_sql::Error>(db)
         })?)
+    }
+}
+
+/// One database's users as its engine asks for them and tells of them.
+pub struct Logins {
+    pub users: Users,
+    pub db: String,
+}
+
+/// The catalog's trouble names its hosts: that is for our log.
+fn unkept(e: impl std::fmt::Display) -> SqlError {
+    tracing::error!(error = %e, "a database's users couldn't be read or kept");
+    SqlError::new(1105, "Unknown error: the database's users couldn't be read or stored just now: try again")
+}
+
+#[async_trait::async_trait]
+impl Directory for Logins {
+    async fn managed(&self) -> mysql_types::Result<Vec<Managed>> {
+        let sql = "SELECT name, access, created_ms FROM logins WHERE db_id = ?1 AND access IS NOT NULL";
+        let read = |r: &Row| Ok(Managed { name: r.get(0)?, read_only: access(&r.get::<_, String>(1)?) != Access::Full, created_ms: r.get(2)? });
+        self.users.catalog.sql().query(sql, [&self.db], read).map_err(unkept)
+    }
+
+    async fn put(&self, l: LoginRecord) -> mysql_types::Result<()> {
+        let (id, now) = (l.id as i64, now_ms());
+        let kept = self.users.catalog.sql().write(|c| {
+            let of_api: bool = c.query_row("SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND access IS NOT NULL", [&self.db, &l.user, &l.host], |r| Ok(r.get::<_, i64>(0)? > 0))?;
+            // Made there since the engine last read them.
+            if of_api {
+                return Ok(false);
+            }
+            let was: Option<(Option<String>, i64, i64)> =
+                c.query_row("SELECT verifier, created_ms, password_ms FROM logins WHERE db_id = ?1 AND id = ?2 AND access IS NULL", params![self.db, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let (before, created, changed) = was.unwrap_or((None, now, now));
+            let (verifier, changed) = match l.verifier {
+                Verifier::Unchanged => (before, changed),
+                Verifier::None => (None, now),
+                Verifier::Is(v) => (Some(hex::encode(v)), now),
+            };
+            c.execute("DELETE FROM logins WHERE db_id = ?1 AND access IS NULL AND (id = ?2 OR (name = ?3 AND host = ?4))", params![self.db, id, l.user, l.host])?;
+            c.execute(
+                "INSERT INTO logins (db_id, name, host, id, access, inherited, verifier, locked, require_tls, max_connections, created_ms, password_ms) VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![self.db, l.user, l.host, id, verifier, l.locked, l.require_tls, l.max_connections as i64, created, changed],
+            )?;
+            Ok::<_, code_sql::Error>(true)
+        });
+        match kept.map_err(unkept)? {
+            true => Ok(()),
+            false => Err(SqlError::new(1396, format!("Operation CREATE USER failed for '{}'@'{}'", l.user, l.host))),
+        }
+    }
+
+    async fn remove(&self, id: u64) -> mysql_types::Result<()> {
+        self.users.catalog.sql().execute("DELETE FROM logins WHERE db_id = ?1 AND id = ?2 AND access IS NULL", params![self.db, id as i64]).map(drop).map_err(unkept)
     }
 }
 
@@ -186,5 +294,5 @@ fn no_such(name: &str) -> Error {
 
 /// For [`tenant_control::Engine::forget`].
 pub fn forget(c: &code_sql::Conn<'_>, db: &str) -> code_sql::Result<()> {
-    c.execute("DELETE FROM users WHERE db_id = ?1", [db]).map(drop)
+    c.execute("DELETE FROM logins WHERE db_id = ?1", [db]).map(drop)
 }

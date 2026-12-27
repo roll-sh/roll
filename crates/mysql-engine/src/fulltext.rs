@@ -10,17 +10,22 @@
 //! words no index has, so that a phrase can be told from the places alone; each column's begin far
 //! after those of the one before.
 
+use crate::api::Killer;
 use crate::error::from_store;
-use crate::exec::work::Charge;
+use crate::exec::work::{Budget, Charge};
 use crate::exec::{Block, Cx};
 use crate::plan::Expr;
 use crate::rows::Rows;
 use crate::walk::{Deep, nested};
 use bytes::Bytes;
-use kv_store::{ScanOptions, Span};
+use kv_store::{ScanOptions, Span, Tx};
 use mysql_parser::ast::MatchMode;
 use mysql_types::{Collation, Error, Result, Row, Value, value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::iter::Peekable;
 use std::sync::Arc;
 
 /// `innodb_ft_min_token_size` and `innodb_ft_max_token_size`, in characters.
@@ -34,6 +39,14 @@ const COLUMN: u64 = 1 << 32;
 const EXPANDED: usize = 200;
 /// Groups in groups of a boolean query.
 const DEEPEST: usize = 32;
+/// A row's words that take more are found in several rounds, each a part of them: a text of short words
+/// takes twenty times itself when all are kept at once.
+const ROUND: usize = 32 << 20;
+const MOST_ROUNDS: usize = 256;
+/// So many words, and others have their turn.
+const TURN: usize = 4096;
+/// What a word, a row's key or a place of a query takes beside its bytes, about.
+const EACH: usize = 96;
 
 /// The words the manual lists for InnoDB: in no index, and nothing a query finds rows by.
 pub const STOPWORDS: [&str; 36] = [
@@ -50,38 +63,101 @@ struct Token<'a> {
     indexed: bool,
 }
 
-fn tokens(text: &str, ngram: bool) -> Vec<Token<'_>> {
-    let words = text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty());
-    if !ngram {
-        return words.enumerate().map(|(n, word)| {
+fn tokens(text: &str, ngram: bool) -> Tokens<'_> {
+    Tokens { rest: text, word: "", place: 0, ngram, lower: String::new() }
+}
+
+/// The pieces of a text, one after the other: together they may be many times as large.
+struct Tokens<'a> {
+    rest: &'a str,
+    /// What is left of the word before `rest`, of which ngrams are made.
+    word: &'a str,
+    place: u64,
+    ngram: bool,
+    lower: String,
+}
+
+impl<'a> Tokens<'a> {
+    fn next_word(&mut self) -> Option<&'a str> {
+        let is = |c: char| c.is_alphanumeric() || c == '_';
+        let from = &self.rest[self.rest.find(is)?..];
+        let (word, rest) = from.split_at(from.find(|c| !is(c)).unwrap_or(from.len()));
+        self.rest = rest;
+        Some(word)
+    }
+
+    fn lower(&mut self, word: &str) -> &str {
+        self.lower.clear();
+        self.lower.extend(word.chars().flat_map(char::to_lowercase));
+        &self.lower
+    }
+}
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = Token<'a>;
+
+    fn next(&mut self) -> Option<Token<'a>> {
+        if !self.ngram {
+            let word = self.next_word()?;
+            let place = self.place;
+            self.place += 1;
             let length = word.chars().take(LONGEST + 1).count();
-            let indexed = (SHORTEST..=LONGEST).contains(&length) && !STOPWORDS.contains(&&*word.to_lowercase());
-            Token { place: n as u64, word, indexed }
-        }).collect();
-    }
-    // Every two characters that stand together, but those with a stopword in them.
-    let mut out = Vec::new();
-    let mut place = 0;
-    for w in words {
-        let ends: Vec<usize> = w.char_indices().map(|(at, _)| at).chain([w.len()]).collect();
-        for n in 0..ends.len().saturating_sub(NGRAM) {
-            let word = &w[ends[n]..ends[n + NGRAM]];
-            let lower = word.to_lowercase();
-            out.push(Token { place, word, indexed: !STOPWORDS.iter().any(|s| lower.contains(s)) });
-            place += 1;
+            // (None of the list is longer than five.)
+            let indexed = (SHORTEST..=LONGEST).contains(&length) && (length > 5 || !STOPWORDS.contains(&self.lower(word)));
+            return Some(Token { place, word, indexed });
         }
-        // What follows doesn't stand together with it.
-        place += 1;
+        // Every two characters that stand together, but those with a stopword in them.
+        loop {
+            if self.word.is_empty() {
+                self.word = self.next_word()?;
+            }
+            let place = self.place;
+            self.place += 1;
+            let mut ends = self.word.char_indices().map(|(at, c)| at + c.len_utf8());
+            let (one, both) = (ends.next(), ends.nth(NGRAM - 2));
+            let (Some(one), Some(both)) = (one, both) else {
+                // What follows doesn't stand together with it.
+                self.word = "";
+                continue;
+            };
+            let word = &self.word[..both];
+            self.word = &self.word[one..];
+            let lower = self.lower(word);
+            return Some(Token { place, word, indexed: !STOPWORDS.iter().any(|s| lower.contains(s)) });
+        }
     }
-    out
+}
+
+/// What a search or a row's words cost: counted, and over when the statement is killed.
+pub struct Care<'a> {
+    budget: Arc<Budget>,
+    killer: &'a Killer,
+    since: usize,
+}
+
+impl<'a> Care<'a> {
+    pub fn new(budget: Arc<Budget>, killer: &'a Killer) -> Care<'a> {
+        Care { budget, killer, since: 0 }
+    }
+
+    /// One more of many.
+    async fn step(&mut self) -> Result<()> {
+        self.since += 1;
+        if self.since >= TURN {
+            self.since = 0;
+            self.killer.check()?;
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
 }
 
 /// The texts of a row that the index is of, in its columns' order.
-fn texts(rows: &Rows, index: usize, row: &[Value]) -> Vec<String> {
+fn texts<'r>(rows: &'r Rows, index: usize, row: &'r [Value]) -> impl Iterator<Item = Cow<'r, str>> {
     rows.indexes[index].parts.iter().map(|(at, p)| match &row[*at] {
-        Value::Bytes(b) => p.ty.charset().decode_lossy(b).into_owned(),
-        _ => String::new(),
-    }).collect()
+        Value::Bytes(b) => p.ty.charset().decode_lossy(b),
+        _ => "".into(),
+    })
 }
 
 /// A word as entries begin with it.
@@ -102,32 +178,132 @@ fn escaped(key: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// A row's entries in a FULLTEXT index, one for each of its words. `key` is its clustered key.
-pub fn entries(rows: &Rows, index: usize, row: &[Value], key: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+/// A row's entries in a FULLTEXT index, or a part of them.
+type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// Of `of` parts of a row's words the one with number `part`.
+#[derive(Clone, Copy)]
+struct Part {
+    part: usize,
+    of: usize,
+}
+
+/// One entry for each word; if they take more than a round may, how much of the row was read. `key` is the row's clustered key.
+async fn entries(rows: &Rows, index: usize, row: &[Value], key: &[u8], part: Part, care: &mut Care<'_>, charge: &mut Charge) -> Result<Result<Entries, usize>> {
     let e = &rows.indexes[index];
     let suffix = &key[rows.indexes[0].span.start.len()..];
     let collation = e.parts[0].1.ty.collation;
-    let mut words: BTreeMap<Vec<u8>, (String, Vec<u64>)> = BTreeMap::new();
-    for (n, text) in texts(rows, index, row).iter().enumerate() {
-        for t in tokens(text, rows.table.indexes[index].ngram).into_iter().filter(|t| t.indexed) {
-            let mut k = e.span.start.to_vec();
+    let ngram = rows.table.indexes[index].ngram;
+    // Its value, and the last place in it.
+    let mut words: BTreeMap<Vec<u8>, (Vec<u8>, u64)> = BTreeMap::new();
+    let mut k = e.span.start.to_vec();
+    let mut read = 0;
+    for (n, text) in texts(rows, index, row).enumerate() {
+        let mut all = tokens(&text, ngram);
+        while let Some(t) = all.next() {
+            care.step().await?;
+            if !t.indexed {
+                continue;
+            }
+            k.truncate(e.span.start.len());
             word_key(t.word, collation, &mut k);
-            words.entry(k).or_insert_with(|| (t.word.to_string(), vec![])).1.push(n as u64 * COLUMN + t.place);
+            if part.of > 1 {
+                let mut h = DefaultHasher::new();
+                k.hash(&mut h);
+                if h.finish() as usize % part.of != part.part {
+                    continue;
+                }
+            }
+            let length = k.len();
+            k.extend_from_slice(suffix);
+            let place = n as u64 * COLUMN + t.place;
+            if let Some((v, before)) = words.get_mut(&k) {
+                let had = v.capacity();
+                number(place - *before, v);
+                *before = place;
+                charge.add(v.capacity() - had)?;
+                continue;
+            }
+            let mut v = Vec::with_capacity(t.word.len() + 16);
+            v.push(0);
+            v.extend_from_slice(&crate::rows::length(length)?);
+            v.extend_from_slice(&(t.word.len() as u16).to_be_bytes());
+            v.extend_from_slice(t.word.as_bytes());
+            number(place, &mut v);
+            let room = charge.add(k.len() + v.capacity() + EACH);
+            if (room.is_err() || charge.bytes() > ROUND) && part.of < MOST_ROUNDS {
+                return Ok(Err(read + text.len() - all.rest.len()));
+            }
+            room?;
+            words.insert(k.clone(), (v, place));
+        }
+        read += text.len();
+    }
+    Ok(Ok(words.into_iter().map(|(k, (v, _))| (k, v)).collect()))
+}
+
+/// A row's words in a FULLTEXT index: those of `old` go, those of `new` come. Its own lock is all they
+/// need: no other row has them.
+pub async fn change(tx: &Tx, rows: &Rows, index: usize, old: Option<&[Value]>, new: Option<&[Value]>, key: &[u8], care: &mut Care<'_>) -> Result<()> {
+    let length = |row: &[Value]| rows.indexes[index].parts.iter().map(|(at, _)| row[*at].as_bytes().map_or(0, |b| b.len())).sum::<usize>();
+    let whole: usize = [old, new].into_iter().flatten().map(length).sum();
+    let mut round = Part { part: 0, of: 1 };
+    while round.part < round.of {
+        let mut charge = Charge::new(&care.budget);
+        let mut its = [Entries::new(), Entries::new()];
+        let (mut read, mut all) = (0, true);
+        for (row, its) in [old, new].into_iter().zip(&mut its) {
+            let Some(row) = row.filter(|_| all) else { continue };
+            match entries(rows, index, row, key, round, care, &mut charge).await? {
+                Ok(e) => {
+                    *its = e;
+                    read += length(row);
+                }
+                Err(some) => {
+                    read += some;
+                    all = false;
+                }
+            }
+        }
+        if !all {
+            // Smaller parts, from the first on: what was written of them already is written once more.
+            let more = whole as f64 / read.max(1) as f64 * 1.3;
+            round = Part { part: 0, of: ((round.of as f64 * more) as usize).clamp(round.of + 1, MOST_ROUNDS) };
+            continue;
+        }
+        let [mut before, after] = its;
+        for (k, v) in after {
+            care.step().await?;
+            if before.remove(&k).as_ref() != Some(&v) {
+                tx.load(k.into(), Some(v.into())).await.map_err(from_store)?;
+            }
+        }
+        for k in before.into_keys() {
+            care.step().await?;
+            tx.load(k.into(), None).await.map_err(from_store)?;
+        }
+        round.part += 1;
+    }
+    Ok(())
+}
+
+/// Whether a row has the word of an entry, the one with the key `entry`.
+async fn has_word(rows: &Rows, index: usize, row: &[Value], entry: &[u8], care: &mut Care<'_>) -> Result<bool> {
+    let e = &rows.indexes[index];
+    let mut k = Vec::new();
+    for text in texts(rows, index, row) {
+        for t in tokens(&text, rows.table.indexes[index].ngram) {
+            care.step().await?;
+            if t.indexed {
+                k.clear();
+                word_key(t.word, e.parts[0].1.ty.collation, &mut k);
+                if entry[e.span.start.len()..].starts_with(&k) {
+                    return Ok(true);
+                }
+            }
         }
     }
-    words.into_iter().map(|(mut k, (word, places))| {
-        let mut v = vec![0];
-        v.extend_from_slice(&crate::rows::length(k.len())?);
-        v.extend_from_slice(&(word.len() as u16).to_be_bytes());
-        v.extend_from_slice(word.as_bytes());
-        let mut before = 0;
-        for p in places {
-            number(p - before, &mut v);
-            before = p;
-        }
-        k.extend_from_slice(suffix);
-        Ok((k, v))
-    }).collect()
+    Ok(false)
 }
 
 /// Seven bits a byte, the last without the eighth.
@@ -139,23 +315,27 @@ fn number(mut n: u64, out: &mut Vec<u8>) {
     out.push(n as u8);
 }
 
-fn numbers(mut b: &[u8]) -> Option<Vec<u64>> {
-    let (mut out, mut before) = (Vec::new(), 0u64);
-    while !b.is_empty() {
+/// What [`number`] wrote, each from the one before: as far as it can be read.
+#[derive(Clone)]
+struct Places<'a>(&'a [u8], u64);
+
+impl Iterator for Places<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
         let (mut n, mut shift) = (0u64, 0);
         loop {
-            let (first, rest) = b.split_first()?;
-            b = rest;
+            let (first, rest) = self.0.split_first()?;
+            self.0 = rest;
             n |= ((*first & 0x7f) as u64).checked_shl(shift)?;
             shift += 7;
             if *first < 0x80 {
                 break;
             }
         }
-        before = before.checked_add(n)?;
-        out.push(before);
+        self.1 = self.1.checked_add(n)?;
+        Some(self.1)
     }
-    Some(out)
 }
 
 // -- what is searched for
@@ -185,7 +365,7 @@ pub struct Found {
     _charge: Charge,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Sign {
     None,
     Must,
@@ -196,7 +376,7 @@ enum Sign {
     Aside,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Term {
     Word { word: String, prefix: bool },
     /// Words with their places among each other, and whether an index has them.
@@ -207,20 +387,19 @@ enum Term {
 }
 
 impl Term {
-    fn of(text: &str, ngram: bool, prefix: bool, within: Option<u64>) -> Term {
-        let all = tokens(text, ngram);
-        if prefix {
-            return match &all[..] {
-                [one] if !ngram => Term::Word { word: one.word.into(), prefix },
-                _ if ngram && text.chars().count() < NGRAM => Term::Word { word: text.into(), prefix },
-                _ => Term::Phrase { words: all.iter().map(|t| (t.place, t.word.into(), t.indexed)).collect(), within },
-            };
+    fn of(text: &str, ngram: bool, prefix: bool, within: Option<u64>, room: &mut Charge) -> Result<Term> {
+        let mut all = Vec::new();
+        for t in tokens(text, ngram) {
+            // (Once as it is asked for, once as it is looked up.)
+            room.add(2 * (t.word.len() + EACH))?;
+            all.push((t.place, t.word.to_string(), t.indexed));
         }
-        match &all[..] {
-            [one] if one.indexed => Term::Word { word: one.word.into(), prefix },
-            all if all.iter().all(|t| !t.indexed) => Term::Nothing,
-            all => Term::Phrase { words: all.iter().map(|t| (t.place, t.word.into(), t.indexed)).collect(), within },
-        }
+        Ok(match &mut all[..] {
+            [one] if prefix && !ngram || !prefix && one.2 => Term::Word { word: std::mem::take(&mut one.1), prefix },
+            _ if prefix && ngram && text.chars().count() < NGRAM => Term::Word { word: text.into(), prefix },
+            some if !prefix && some.iter().all(|t| !t.2) => Term::Nothing,
+            _ => Term::Phrase { words: all, within },
+        })
     }
 
     /// The words it needs entries of.
@@ -235,25 +414,31 @@ impl Term {
 }
 
 /// Words and quoted phrases; any of them will do.
-fn natural(text: &str, ngram: bool) -> Term {
+fn natural(text: &str, ngram: bool, room: &mut Charge) -> Result<Term> {
     let mut out: Vec<(Sign, Term)> = Vec::new();
-    let mut add = |t: Term| if t != Term::Nothing && !out.iter().any(|(_, o)| *o == t) { out.push((Sign::None, t)) };
+    let mut seen = HashSet::new();
     let parts: Vec<&str> = text.split('"').collect();
+    room.add(size_of_val(&parts[..]))?;
+    let mut add = |t: Term| if t != Term::Nothing && seen.insert(t.clone()) { out.push((Sign::None, t)) };
     for (n, part) in parts.iter().enumerate() {
         // A quote that nothing closes begins no phrase.
         if n % 2 == 1 && n + 1 < parts.len() {
-            add(Term::of(part, ngram, false, None));
+            add(Term::of(part, ngram, false, None, room)?);
         } else {
-            tokens(part, ngram).into_iter().filter(|t| t.indexed).for_each(|t| add(Term::Word { word: t.word.into(), prefix: false }));
+            for t in tokens(part, ngram).filter(|t| t.indexed) {
+                room.add(3 * (t.word.len() + EACH))?;
+                add(Term::Word { word: t.word.into(), prefix: false });
+            }
         }
     }
-    Term::Group(out)
+    Ok(Term::Group(out))
 }
 
 /// `+must -not >more <less ~aside (group) word* "a phrase" @3`
 struct Boolean<'a> {
     rest: &'a str,
     ngram: bool,
+    room: &'a mut Charge,
 }
 
 impl Boolean<'_> {
@@ -291,6 +476,7 @@ impl Boolean<'_> {
                 self.rest = &self.rest[1..];
             }
             let term = self.term(depth)?;
+            self.room.add(size_of::<(Sign, Term)>())?;
             // A word no index has asks for nothing, unless it must be there.
             if term != Term::Nothing || sign == Sign::Must {
                 out.push((sign, term));
@@ -317,7 +503,7 @@ impl Boolean<'_> {
                 within = Some(n[..digits].parse().map_err(|_| Error::new(1064, "syntax error, unexpected '@', expecting $end"))?);
                 self.rest = &n[digits..];
             }
-            return Ok(Term::of(phrase, self.ngram, false, within));
+            return Term::of(phrase, self.ngram, false, within, self.room);
         }
         let end = self.rest.find(|c: char| c.is_whitespace() || "+-><~()\"@*,".contains(c)).unwrap_or(self.rest.len());
         if end == 0 {
@@ -326,21 +512,60 @@ impl Boolean<'_> {
         let (word, rest) = self.rest.split_at(end);
         self.rest = rest;
         let prefix = self.eat('*');
-        Ok(Term::of(word, self.ngram, prefix, None))
+        Term::of(word, self.ngram, prefix, None, self.room)
     }
 }
 
 // -- finding it
 
-/// A word's rows: how often it's there, and where if a phrase asks.
+/// A clustered key.
+type Key = Box<[u8]>;
+
+/// A word's rows: how often it's there, and where, as the index has it.
 struct Postings {
     /// How many entries, which for `word*` are those of several words.
     entries: usize,
-    rows: HashMap<Box<[u8]>, (usize, Vec<u64>)>,
+    rows: HashMap<Key, (usize, Box<[u8]>)>,
 }
 
-/// What makes a row's rank, in the order the server adds it up: the last digit of a sum depends on it.
-type Ranks = HashMap<Box<[u8]>, Vec<f32>>;
+/// What makes the rank of each row found, in the order the server adds it up: the last digit of a sum
+/// depends on it.
+struct Ranks {
+    rows: HashMap<Key, Vec<f32>>,
+    charge: Charge,
+}
+
+impl Ranks {
+    fn new(budget: &Arc<Budget>) -> Ranks {
+        Ranks { rows: HashMap::new(), charge: Charge::new(budget) }
+    }
+
+    fn add(&mut self, key: &[u8], more: &[f32], sign: Sign) -> Result<()> {
+        self.charge.add(size_of_val(more) + 4)?;
+        let to = match self.rows.get_mut(key) {
+            Some(to) => to,
+            None => {
+                self.charge.add(key.len() + EACH)?;
+                self.rows.entry(key.into()).or_default()
+            }
+        };
+        match sign {
+            Sign::More => to.push(1.0),
+            Sign::Less => to.push(-1.0),
+            _ => {}
+        }
+        to.extend(more);
+        Ok(())
+    }
+
+    /// The highest first.
+    fn ordered(&mut self) -> Result<Vec<Key>> {
+        self.charge.add(self.rows.keys().map(|k| 2 * k.len() + EACH).sum())?;
+        let mut all: Vec<(&Key, f32)> = self.rows.iter().map(|(k, r)| (k, r.iter().sum())).collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        Ok(all.into_iter().map(|(k, _)| k.clone()).collect())
+    }
+}
 
 /// Run a search: once for a statement.
 pub fn find<'s>(s: &'s Search, cx: &'s mut Cx<'_>, block: &'s mut Block, row: &'s [Value]) -> Deep<'s, Result<Found>> {
@@ -349,131 +574,343 @@ pub fn find<'s>(s: &'s Search, cx: &'s mut Cx<'_>, block: &'s mut Block, row: &'
         let rows = Rows::new(s.table.clone())?;
         let ngram = s.table.indexes[s.index].ngram;
         let text = value::text(&against, &s.against.ty, &cx.env.zone).map(|t| s.against.ty.charset().decode_lossy(&t).into_owned()).unwrap_or_default();
-        let mut term = match s.mode {
-            MatchMode::Boolean => Boolean { rest: &text, ngram }.group(0)?,
-            _ => natural(&text, ngram),
+        // The query's own words.
+        let mut room = cx.charge();
+        let term = match s.mode {
+            MatchMode::Boolean => Boolean { rest: &text, ngram, room: &mut room }.group(0)?,
+            _ => natural(&text, ngram, &mut room)?,
         };
-        let total = s.table.stats.as_ref().map_or(1, |s| s.rows).max(1);
-        let mut charge = cx.charge();
-        let mut ranks = ranked(&term, &rows, s.index, total, cx, &mut charge).await?;
-        if s.mode == MatchMode::NaturalLanguageWithExpansion && !ranks.is_empty() {
-            // Once more, with every word of the rows found.
-            let best = ordered(&ranks);
-            let Term::Group(list) = &mut term else { unreachable!("a natural query is a group") };
-            for texts in read_texts(&rows, s.index, &best[..best.len().min(EXPANDED)], cx).await?.into_iter().flatten() {
-                for text in texts {
-                    for t in tokens(&text, ngram).into_iter().filter(|t| t.indexed) {
-                        let collation = rows.indexes[s.index].parts[0].1.ty.collation;
-                        let same = |w: &str| collation.eq(&collation.charset().encode(w), &collation.charset().encode(t.word));
-                        if !list.iter().any(|(_, o)| matches!(o, Term::Word { word, .. } if same(word))) {
+        let care = Care::new(cx.budget.clone(), cx.killer);
+        let mut finder = Finder { rows: &rows, index: s.index, total: s.table.stats.as_ref().map_or(1, |s| s.rows).max(1) as f64, cx, care, known: HashMap::new(), kept: room };
+        let mut ranks = finder.ranks(&term).await?;
+        if s.mode == MatchMode::NaturalLanguageWithExpansion && !ranks.rows.is_empty() {
+            let best = ranks.ordered()?;
+            drop(ranks);
+            let term = finder.expanded(term, &best[..best.len().min(EXPANDED)]).await?;
+            ranks = finder.ranks(&term).await?;
+        }
+        let order = ranks.ordered()?;
+        Ok(Found { ranks: ranks.rows.into_iter().map(|(k, r)| (k, r.iter().sum())).collect(), order, _charge: ranks.charge })
+    })
+}
+
+struct Finder<'f, 'c> {
+    rows: &'f Rows,
+    index: usize,
+    /// How many rows the table has.
+    total: f64,
+    cx: &'f mut Cx<'c>,
+    care: Care<'f>,
+    known: HashMap<(String, bool), Postings>,
+    /// For the words and their postings.
+    kept: Charge,
+}
+
+impl Finder<'_, '_> {
+    fn collation(&self) -> Collation {
+        self.rows.indexes[self.index].parts[0].1.ty.collation
+    }
+
+    fn sort_key(&self, word: &str) -> Vec<u8> {
+        let (c, mut key) = (self.collation(), Vec::new());
+        c.sort_key(&c.charset().encode(word), &mut key);
+        key
+    }
+
+    async fn ranks(&mut self, term: &Term) -> Result<Ranks> {
+        let mut words = BTreeSet::new();
+        term.words(&mut words);
+        for (word, prefix) in words {
+            if !self.known.contains_key(&(word.clone(), prefix)) {
+                let found = self.postings(&word, prefix).await?;
+                self.known.insert((word, prefix), found);
+            }
+        }
+        self.of(term).await
+    }
+
+    /// The query once more, with every word of the rows it found.
+    async fn expanded(&mut self, term: Term, best: &[Key]) -> Result<Term> {
+        let Term::Group(mut list) = term else { unreachable!("a natural query is a group") };
+        let mut seen: HashSet<Vec<u8>> = list.iter().filter_map(|(_, t)| match t {
+            Term::Word { word, .. } => Some(self.sort_key(word)),
+            _ => None,
+        }).collect();
+        let ngram = self.rows.table.indexes[self.index].ngram;
+        let mut all = Few::of(best);
+        while let Some(some) = all.next(self.rows, self.index, self.cx).await? {
+            for (_, row) in some {
+                for text in texts(self.rows, self.index, &row) {
+                    for t in tokens(&text, ngram).filter(|t| t.indexed) {
+                        self.care.step().await?;
+                        let key = self.sort_key(t.word);
+                        if !seen.contains(&key) {
+                            self.kept.add(key.len() + 3 * (t.word.len() + EACH))?;
+                            seen.insert(key);
                             list.push((Sign::None, Term::Word { word: t.word.into(), prefix: false }));
                         }
                     }
                 }
             }
-            // Added up in the words' order, as the server does: the last digit of a sum depends on it.
-            list.sort_by_cached_key(|(_, t)| match t {
-                Term::Word { word, .. } => word.to_lowercase(),
-                _ => String::new(),
-            });
-            ranks = ranked(&term, &rows, s.index, total, cx, &mut charge).await?;
         }
-        let order = ordered(&ranks);
-        let ranks = ranks.into_iter().map(|(k, r)| (k, r.iter().sum())).collect();
-        Ok(Found { ranks, order, _charge: charge })
-    })
-}
-
-fn ordered(ranks: &Ranks) -> Vec<Box<[u8]>> {
-    let mut all: Vec<(&Box<[u8]>, f32)> = ranks.iter().map(|(k, r)| (k, r.iter().sum())).collect();
-    all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    all.into_iter().map(|(k, _)| k.clone()).collect()
-}
-
-async fn ranked(term: &Term, rows: &Rows, index: usize, total: u64, cx: &mut Cx<'_>, charge: &mut Charge) -> Result<Ranks> {
-    let mut words = BTreeSet::new();
-    term.words(&mut words);
-    let mut known = HashMap::new();
-    for (word, prefix) in words {
-        let found = postings(&word, prefix, rows, index, cx, charge).await?;
-        known.insert((word, prefix), found);
+        // Added up in the words' order, as the server does: the last digit of a sum depends on it.
+        list.sort_by_cached_key(|(_, t)| match t {
+            Term::Word { word, .. } => word.to_lowercase(),
+            _ => String::new(),
+        });
+        Ok(Term::Group(list))
     }
-    // A phrase with words no index has is looked for in the texts themselves.
-    let mut unsure = HashSet::new();
-    phrases(term, &known, &mut unsure);
-    let mut known_texts = HashMap::new();
-    let unsure: Vec<Box<[u8]>> = unsure.into_iter().collect();
-    for some in unsure.chunks(256) {
-        for (key, texts) in some.iter().zip(read_texts(rows, index, some, cx).await?) {
-            let texts = texts.unwrap_or_default();
-            charge.add(texts.iter().map(|t| t.len() + 48).sum())?;
-            known_texts.insert(key.clone(), texts);
+
+    async fn postings(&mut self, word: &str, prefix: bool) -> Result<Postings> {
+        let (rows, index) = (self.rows, self.index);
+        let e = &rows.indexes[index];
+        let collation = self.collation();
+        let encoded = collation.charset().encode(word);
+        let mut from = e.span.start.to_vec();
+        if prefix {
+            // Only what every longer word begins with: a collation's further levels come after its first.
+            let key = collation.weight_string(&encoded);
+            let level = key.chunks(2).position(|c| c == [0, 0]).map_or(key.len(), |n| n * 2);
+            escaped(&key[..level], &mut from);
+        } else {
+            word_key(word, collation, &mut from);
         }
-    }
-    let collation = rows.indexes[index].parts[0].1.ty.collation;
-    Ok(Ranker { known, texts: known_texts, total: total as f64, ngram: rows.table.indexes[index].ngram, collation }.of(term))
-}
-
-async fn postings(word: &str, prefix: bool, rows: &Rows, index: usize, cx: &mut Cx<'_>, charge: &mut Charge) -> Result<Postings> {
-    let e = &rows.indexes[index];
-    let collation = e.parts[0].1.ty.collation;
-    let encoded = collation.charset().encode(word);
-    let mut from = e.span.start.to_vec();
-    if prefix {
-        // Only what every longer word begins with: a collation's further levels come after its first.
-        let key = collation.weight_string(&encoded);
-        let level = key.chunks(2).position(|c| c == [0, 0]).map_or(key.len(), |n| n * 2);
-        escaped(&key[..level], &mut from);
-    } else {
-        word_key(word, collation, &mut from);
-    }
-    let characters = word.chars().count();
-    let own = cx.tx.has_writes();
-    let clustered = &rows.indexes[0].span.start;
-    let mut out = Postings { entries: 0, rows: HashMap::new() };
-    let mut scan = cx.tx.scan(Span::prefix(from).into(), ScanOptions::default()).map_err(from_store)?;
-    loop {
-        cx.killer.check()?;
-        let batch = cx.killer.guard(std::pin::pin!(scan.next_batch())).await?.map_err(from_store)?;
-        if batch.is_empty() {
-            return Ok(out);
-        }
-        let mut found: Vec<(Box<[u8]>, Bytes, Vec<u64>)> = Vec::with_capacity(batch.len());
-        for (k, v) in batch.iter() {
-            let (suffix, rest) = crate::rows::split(k, v)?;
-            let damaged = || Error::new(1712, format!("Index {} is corrupted", rows.table.indexes[index].name));
-            let (length, rest) = rest.split_at_checked(2).ok_or_else(damaged)?;
-            let (its, places) = rest.split_at_checked(u16::from_be_bytes([length[0], length[1]]) as usize).ok_or_else(damaged)?;
-            if prefix {
-                let its = std::str::from_utf8(its).map_err(|_| damaged())?;
-                let first: String = its.chars().take(characters).collect();
-                if !collation.eq(&collation.charset().encode(&first), &encoded) {
-                    continue;
-                }
+        let characters = word.chars().count();
+        let (tx, killer) = (self.cx.tx, self.cx.killer);
+        let own = tx.has_writes();
+        let clustered = &rows.indexes[0].span.start;
+        let mut out = Postings { entries: 0, rows: HashMap::new() };
+        let mut entries: Vec<Key> = Vec::new();
+        let mut scan = tx.scan(Span::prefix(from).into(), ScanOptions::default()).map_err(from_store)?;
+        loop {
+            killer.check()?;
+            let batch = killer.guard(std::pin::pin!(scan.next_batch())).await?.map_err(from_store)?;
+            if batch.is_empty() {
+                return Ok(out);
             }
-            found.push(([clustered, suffix].concat().into(), Bytes::copy_from_slice(k), numbers(places).ok_or_else(damaged)?));
-        }
-        if own {
-            // Entries of rows this transaction changed itself are still there: they count no more.
-            let keys: Vec<Bytes> = found.iter().map(|(key, ..)| Bytes::copy_from_slice(key)).collect();
-            let stored = cx.killer.guard(std::pin::pin!(cx.tx.multi_get(&keys))).await?.map_err(from_store)?;
-            let mut kept = Vec::with_capacity(found.len());
-            for (f, row) in found.into_iter().zip(stored) {
-                if let Some(row) = row {
-                    if entries(rows, index, &decoded(rows, index, &row)?, &f.0)?.contains_key(&f.1[..]) {
-                        kept.push(f);
+            let mut found: Vec<(Key, (usize, Box<[u8]>))> = Vec::with_capacity(batch.len());
+            for (k, v) in batch.iter() {
+                self.care.step().await?;
+                let (suffix, rest) = crate::rows::split(k, v)?;
+                let damaged = || Error::new(1712, format!("Index {} is corrupted", rows.table.indexes[index].name));
+                let (length, rest) = rest.split_at_checked(2).ok_or_else(damaged)?;
+                let (its, places) = rest.split_at_checked(u16::from_be_bytes([length[0], length[1]]) as usize).ok_or_else(damaged)?;
+                if prefix {
+                    let its = std::str::from_utf8(its).map_err(|_| damaged())?;
+                    let first: String = its.chars().take(characters).collect();
+                    if !collation.eq(&collation.charset().encode(&first), &encoded) {
+                        continue;
                     }
                 }
+                let often = places.iter().filter(|b| **b < 0x80).count();
+                self.kept.add(k.len() + places.len() + EACH)?;
+                found.push(([clustered, suffix].concat().into(), (often, places.into())));
+                if own {
+                    entries.push(k.into());
+                }
             }
-            found = kept;
-        }
-        for (key, _, places) in found {
-            charge.add(key.len() + places.len() * 8 + 80)?;
-            out.entries += 1;
-            // Of several words that begin so, a row's first counts.
-            out.rows.entry(key).or_insert((places.len(), places));
+            if own {
+                // Entries of rows this transaction changed itself are still there: they count no more.
+                let keys: Vec<Key> = found.iter().map(|f| f.0.clone()).collect();
+                let mut kept = vec![false; found.len()];
+                let mut all = Few::of(&keys);
+                while let Some(some) = all.next(rows, index, self.cx).await? {
+                    for (at, row) in some {
+                        kept[at] = has_word(rows, index, &row, &entries[at], &mut self.care).await?;
+                    }
+                }
+                let mut kept = kept.into_iter();
+                found.retain(|_| kept.next() == Some(true));
+                entries.clear();
+            }
+            out.entries += found.len();
+            for (key, places) in found {
+                // Of several words that begin so, a row's first counts.
+                out.rows.entry(key).or_insert(places);
+            }
         }
     }
+
+    fn of<'s>(&'s mut self, t: &'s Term) -> Deep<'s, Result<Ranks>> {
+        nested(async move {
+            match t {
+                Term::Nothing => Ok(self.nothing()),
+                Term::Word { word, prefix } => {
+                    let mut out = self.nothing();
+                    let Some(p) = self.known.get(&(word.clone(), *prefix)) else { return Ok(out) };
+                    for (key, (often, _)) in &p.rows {
+                        self.care.step().await?;
+                        out.add(key, &[p.rank(*often, self.total)], Sign::None)?;
+                    }
+                    Ok(out)
+                }
+                Term::Phrase { words, within } => self.phrase(words, *within).await,
+                Term::Group(list) => self.group(list).await,
+            }
+        })
+    }
+
+    fn nothing(&self) -> Ranks {
+        Ranks::new(&self.care.budget)
+    }
+
+    async fn group(&mut self, list: &[(Sign, Term)]) -> Result<Ranks> {
+        let mut out = None;
+        for (_, t) in list.iter().filter(|(s, _)| *s == Sign::Must) {
+            let mut found = self.of(t).await?;
+            if let Some(before) = &out {
+                let before: &Ranks = before;
+                let mut both = self.nothing();
+                for (k, r) in &before.rows {
+                    self.care.step().await?;
+                    if let Some(more) = found.rows.get(k) {
+                        both.add(k, r, Sign::None)?;
+                        both.add(k, more, Sign::None)?;
+                    }
+                }
+                found = both;
+            }
+            out = Some(found);
+        }
+        // Where some words must be there, the others only add to a row's rank.
+        let (must, mut out) = (out.is_some(), out.unwrap_or_else(|| self.nothing()));
+        for (sign, t) in list.iter().filter(|(s, _)| matches!(s, Sign::None | Sign::More | Sign::Less)) {
+            for (k, more) in &self.of(t).await?.rows {
+                self.care.step().await?;
+                if !must || out.rows.contains_key(k) {
+                    out.add(k, more, *sign)?;
+                }
+            }
+        }
+        for (_, t) in list.iter().filter(|(s, _)| *s == Sign::Not) {
+            let found = self.of(t).await?;
+            out.rows.retain(|k, _| !found.rows.contains_key(k));
+        }
+        Ok(out)
+    }
+
+    /// The rows that have all indexed words of a phrase, and them where it says.
+    async fn phrase(&mut self, words: &[(u64, String, bool)], within: Option<u64>) -> Result<Ranks> {
+        let mut out = self.nothing();
+        let mut seen = HashSet::new();
+        let indexed: Vec<&str> = words.iter().filter(|w| w.2).map(|w| &*w.1).filter(|w| seen.insert(*w)).collect();
+        // The place of each word's list among them.
+        let of: Vec<(u64, usize)> = words.iter().filter(|w| w.2).map(|w| (w.0, indexed.iter().position(|i| *i == w.1).expect("one of them"))).collect();
+        let lists: Vec<&Postings> = indexed.iter().filter_map(|w| self.known.get(&(w.to_string(), false))).collect();
+        let Some(fewest) = lists.iter().min_by_key(|p| p.rows.len()).filter(|_| lists.len() == indexed.len()) else { return Ok(out) };
+        // One with words no index has is looked for in the texts themselves.
+        let whole = words.iter().all(|w| w.2) || within.is_some();
+        let (mut unsure, mut room) = (Vec::new(), Charge::new(&self.care.budget));
+        for key in fewest.rows.keys() {
+            self.care.step().await?;
+            if !lists.iter().all(|p| p.rows.contains_key(key)) {
+                continue;
+            }
+            if !whole {
+                room.add(key.len() + EACH)?;
+                unsure.push(key.clone());
+                continue;
+            }
+            let places: Vec<(u64, Places)> = of.iter().map(|(at, n)| (*at, Places(&lists[*n].rows[key].1, 0))).collect();
+            let there = match within {
+                Some(n) => is_near(places, n, &mut self.care).await?,
+                None => is_there(places, &mut self.care).await?,
+            };
+            if there {
+                out.add(key, &ranks_of(&lists, key, self.total), Sign::None)?;
+            }
+        }
+        if unsure.is_empty() {
+            return Ok(out);
+        }
+        let keys: Vec<(u64, Vec<u8>)> = words.iter().map(|w| (w.0 - words[0].0, self.sort_key(&w.1))).collect();
+        let ngram = self.rows.table.indexes[self.index].ngram;
+        let mut all = Few::of(&unsure);
+        while let Some(some) = all.next(self.rows, self.index, self.cx).await? {
+            for (at, row) in some {
+                let key = &unsure[at];
+                if has_phrase(texts(self.rows, self.index, &row), ngram, &keys, self.collation(), &mut self.care).await? {
+                    out.add(key, &ranks_of(&lists, key, self.total), Sign::None)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Postings {
+    fn rank(&self, often: usize, total: f64) -> f32 {
+        // A word that every row has says next to nothing, and still finds them.
+        let rare = if self.entries as f64 >= total { 1.0001 } else { total / self.entries as f64 };
+        (often as f64 * rare.log10().powi(2)) as f32
+    }
+}
+
+fn ranks_of(lists: &[&Postings], key: &[u8], total: f64) -> Vec<f32> {
+    lists.iter().map(|p| p.rank(p.rows[key].0, total)).collect()
+}
+
+/// Whether the words stand together as in the phrase. Each comes with its place in that.
+async fn is_there(mut lists: Vec<(u64, Places<'_>)>, care: &mut Care<'_>) -> Result<bool> {
+    let (first, mut rest) = (lists.remove(0), lists.into_iter().map(|(at, l)| (at, l.peekable())).collect::<Vec<(u64, Peekable<Places>)>>());
+    for p in first.1 {
+        let mut all = true;
+        for (at, list) in &mut rest {
+            let wanted = p + *at - first.0;
+            while list.next_if(|q| *q < wanted).is_some() {
+                care.step().await?;
+            }
+            all = list.peek() == Some(&wanted);
+            if !all {
+                break;
+            }
+        }
+        if all {
+            return Ok(true);
+        }
+        care.step().await?;
+    }
+    Ok(false)
+}
+
+/// Whether all words of `"a b" @n` are in one column, among so many words from the first of them to the
+/// last.
+async fn is_near(mut lists: Vec<(u64, Places<'_>)>, within: u64, care: &mut Care<'_>) -> Result<bool> {
+    // The next place of each word, and the last one met.
+    let mut next: BinaryHeap<Reverse<(u64, usize)>> = lists.iter_mut().enumerate().filter_map(|(n, (_, l))| l.next().map(|p| Reverse((p, n)))).collect();
+    let (mut last, mut met) = (vec![None; lists.len()], BTreeSet::new());
+    while let Some(Reverse((p, n))) = next.pop() {
+        care.step().await?;
+        if let Some(before) = last[n].replace(p) {
+            met.remove(&(before, n));
+        }
+        met.insert((p, n));
+        if met.len() == lists.len() && met.first().is_some_and(|(first, _)| p - first < within) {
+            return Ok(true);
+        }
+        if let Some(p) = lists[n].1.next() {
+            next.push(Reverse((p, n)));
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one of the texts has the words, by their sort keys, in these places from the first on.
+async fn has_phrase(texts: impl Iterator<Item = Cow<'_, str>>, ngram: bool, words: &[(u64, Vec<u8>)], c: Collation, care: &mut Care<'_>) -> Result<bool> {
+    for text in texts {
+        let mut last: VecDeque<(u64, Vec<u8>)> = VecDeque::with_capacity(words.len());
+        for t in tokens(&text, ngram) {
+            care.step().await?;
+            let mut key = if last.len() == words.len() { last.pop_front().map(|(_, k)| k).unwrap_or_default() } else { Vec::new() };
+            key.clear();
+            c.sort_key(&c.charset().encode(t.word), &mut key);
+            last.push_back((t.place, key));
+            if last.len() == words.len() && last.iter().zip(words).all(|(a, b)| a.0 - last[0].0 == b.0 && a.1 == b.1) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// A stored row with the index's columns filled.
@@ -485,154 +922,33 @@ fn decoded(rows: &Rows, index: usize, stored: &Bytes) -> Result<Row> {
     Ok(row)
 }
 
-/// The indexed texts of rows; `None` of one that isn't there.
-async fn read_texts(rows: &Rows, index: usize, keys: &[Box<[u8]>], cx: &mut Cx<'_>) -> Result<Vec<Option<Vec<String>>>> {
-    let keys: Vec<Bytes> = keys.iter().map(|k| Bytes::copy_from_slice(k)).collect();
-    let stored = cx.killer.guard(std::pin::pin!(cx.tx.multi_get(&keys))).await?.map_err(from_store)?;
-    stored.into_iter().map(|s| s.map(|s| Ok(texts(rows, index, &decoded(rows, index, &s)?))).transpose()).collect()
+/// Rows by their keys, some at a time: many while they are small.
+struct Few<'k> {
+    keys: &'k [Key],
+    at: usize,
+    many: usize,
 }
 
-/// The rows that have all indexed words of a phrase with others in it.
-fn phrases(t: &Term, known: &HashMap<(String, bool), Postings>, out: &mut HashSet<Box<[u8]>>) {
-    match t {
-        Term::Group(list) => list.iter().for_each(|(_, t)| phrases(t, known, out)),
-        Term::Phrase { words, .. } if words.iter().any(|w| !w.2) => out.extend(having_all(words, known)),
-        _ => {}
+impl<'k> Few<'k> {
+    fn of(keys: &'k [Key]) -> Few<'k> {
+        Few { keys, at: 0, many: 4 }
     }
-}
 
-fn having_all(words: &[(u64, String, bool)], known: &HashMap<(String, bool), Postings>) -> Vec<Box<[u8]>> {
-    let mut lists: Vec<&Postings> = words.iter().filter(|w| w.2).filter_map(|w| known.get(&(w.1.clone(), false))).collect();
-    lists.sort_by_key(|p| p.rows.len());
-    let Some((first, rest)) = lists.split_first() else { return vec![] };
-    first.rows.keys().filter(|k| rest.iter().all(|p| p.rows.contains_key(*k))).cloned().collect()
-}
-
-struct Ranker {
-    known: HashMap<(String, bool), Postings>,
-    texts: HashMap<Box<[u8]>, Vec<String>>,
-    total: f64,
-    ngram: bool,
-    collation: Collation,
-}
-
-impl Ranker {
-    fn of(&self, t: &Term) -> Ranks {
-        match t {
-            Term::Nothing => Ranks::new(),
-            Term::Word { word, prefix } => self.word(word, *prefix),
-            Term::Phrase { words, within } => {
-                let mut out = Ranks::new();
-                let indexed: Vec<&(u64, String, bool)> = words.iter().filter(|w| w.2).collect();
-                for key in having_all(words, &self.known) {
-                    if self.is_there(&key, words, *within) {
-                        let mut seen = HashSet::new();
-                        let rank = indexed.iter().filter(|w| seen.insert(&w.1)).map(|w| self.rank(&w.1, false, &key)).collect();
-                        out.insert(key, rank);
-                    }
-                }
-                out
-            }
-            Term::Group(list) => self.group(list),
+    /// Those that are there, by the places of their keys and with the index's columns filled; `None` at
+    /// the end.
+    async fn next(&mut self, rows: &Rows, index: usize, cx: &Cx<'_>) -> Result<Option<Vec<(usize, Row)>>> {
+        let from = self.at;
+        if from == self.keys.len() {
+            return Ok(None);
         }
+        self.at = (from + self.many).min(self.keys.len());
+        let some = &self.keys[from..self.at];
+        let keys: Vec<Bytes> = some.iter().map(|k| Bytes::copy_from_slice(k)).collect();
+        let stored = cx.killer.guard(std::pin::pin!(cx.tx.multi_get(&keys))).await?.map_err(from_store)?;
+        let bytes: usize = stored.iter().flatten().map(Bytes::len).sum();
+        self.many = if bytes > 1 << 20 { (self.many / 4).max(1) } else { (self.many * 4).min(256) };
+        (from..).zip(&stored).filter_map(|(at, s)| s.as_ref().map(|s| Ok((at, decoded(rows, index, s)?)))).collect::<Result<_>>().map(Some)
     }
-
-    fn word(&self, word: &str, prefix: bool) -> Ranks {
-        let Some(p) = self.known.get(&(word.to_string(), prefix)) else { return Ranks::new() };
-        p.rows.keys().map(|k| (k.clone(), vec![self.rank(word, prefix, k)])).collect()
-    }
-
-    fn rank(&self, word: &str, prefix: bool, key: &[u8]) -> f32 {
-        let Some(p) = self.known.get(&(word.to_string(), prefix)) else { return 0.0 };
-        let Some((often, _)) = p.rows.get(key) else { return 0.0 };
-        // A word that every row has says next to nothing, and still finds them.
-        let rare = if p.entries as f64 >= self.total { 1.0001 } else { self.total / p.entries as f64 };
-        (*often as f64 * rare.log10().powi(2)) as f32
-    }
-
-    fn group(&self, list: &[(Sign, Term)]) -> Ranks {
-        let of = |wanted: fn(Sign) -> bool| list.iter().filter(move |(s, _)| wanted(*s)).map(|(s, t)| (*s, self.of(t)));
-        let mut must = of(|s| s == Sign::Must);
-        let mut out = match must.next() {
-            None => {
-                let mut out = Ranks::new();
-                for (sign, found) in of(|s| matches!(s, Sign::None | Sign::More | Sign::Less)) {
-                    for (k, r) in found {
-                        add(out.entry(k).or_default(), &r, sign);
-                    }
-                }
-                out
-            }
-            Some((_, mut out)) => {
-                for (_, found) in must {
-                    out.retain(|k, r| found.get(k).map(|more| add(r, more, Sign::Must)).is_some());
-                }
-                for (sign, found) in of(|s| matches!(s, Sign::None | Sign::More | Sign::Less)) {
-                    for (k, r) in &mut out {
-                        if let Some(more) = found.get(k) {
-                            add(r, more, sign);
-                        }
-                    }
-                }
-                out
-            }
-        };
-        for (_, found) in of(|s| s == Sign::Not) {
-            out.retain(|k, _| !found.contains_key(k));
-        }
-        out
-    }
-
-    fn is_there(&self, key: &[u8], words: &[(u64, String, bool)], within: Option<u64>) -> bool {
-        if let Some(n) = within {
-            return self.is_near(key, words, n);
-        }
-        if words.iter().all(|w| w.2) {
-            let places = |w: &str| self.known.get(&(w.to_string(), false)).and_then(|p| p.rows.get(key)).map_or(&[][..], |(_, p)| p);
-            let (first, rest) = words.split_first().expect("a phrase has words");
-            return places(&first.1).iter().any(|p| rest.iter().all(|w| places(&w.1).binary_search(&(p + w.0 - first.0)).is_ok()));
-        }
-        let encode = |w: &str| self.collation.charset().encode(w);
-        self.texts.get(key).is_some_and(|texts| texts.iter().any(|t| {
-            let all = tokens(t, self.ngram);
-            all.windows(words.len()).any(|some| {
-                some.iter().zip(words).all(|(a, b)| a.place - some[0].place == b.0 - words[0].0 && self.collation.eq(&encode(a.word), &encode(&b.1)))
-            })
-        }))
-    }
-
-    /// All words of `"a b" @n` in one column, among so many words from the first of them to the last.
-    fn is_near(&self, key: &[u8], words: &[(u64, String, bool)], within: u64) -> bool {
-        let lists: Vec<&[u64]> = words.iter().filter(|w| w.2)
-            .filter_map(|w| self.known.get(&(w.1.clone(), false))?.rows.get(key).map(|(_, p)| &p[..])).collect();
-        let mut all: Vec<(u64, usize)> = lists.iter().enumerate().flat_map(|(n, l)| l.iter().map(move |p| (*p, n))).collect();
-        all.sort_unstable();
-        // From each word on, the nearest of every other.
-        let (mut counts, mut missing, mut from) = (vec![0usize; lists.len()], lists.len(), 0);
-        for (last, n) in &all {
-            missing -= (counts[*n] == 0) as usize;
-            counts[*n] += 1;
-            while missing == 0 {
-                if last - all[from].0 < within {
-                    return true;
-                }
-                let gone = all[from].1;
-                counts[gone] -= 1;
-                missing += (counts[gone] == 0) as usize;
-                from += 1;
-            }
-        }
-        false
-    }
-}
-
-fn add(to: &mut Vec<f32>, more: &[f32], sign: Sign) {
-    match sign {
-        Sign::More => to.push(1.0),
-        Sign::Less => to.push(-1.0),
-        _ => {}
-    }
-    to.extend(more);
 }
 
 #[cfg(test)]
@@ -642,7 +958,9 @@ mod tests {
     #[test]
     fn queries_mean_what_the_manual_says() {
         let word = |w: &str| Term::Word { word: w.into(), prefix: false };
-        let of = |q: &str| Boolean { rest: q, ngram: false }.group(0).map_err(|e| e.message);
+        let dir = tempfile::tempdir().unwrap();
+        let mut room = Charge::new(&Budget::new(crate::exec::work::Work::new(crate::exec::work::WorkOptions::new(dir.path())).unwrap(), None));
+        let mut of = |q: &str| Boolean { rest: q, ngram: false, room: &mut room }.group(0).map_err(|e| e.message);
         assert_eq!(of("+apple -(pie* the) ~x"), Ok(Term::Group(vec![
             (Sign::Must, word("apple")),
             (Sign::Not, Term::Group(vec![(Sign::None, Term::Word { word: "pie".into(), prefix: true })])),
@@ -656,8 +974,8 @@ mod tests {
         let places: Vec<u64> = vec![0, 3, 200, COLUMN, COLUMN + 70_000];
         let mut b = Vec::new();
         places.iter().fold(0, |before, p| { number(p - before, &mut b); *p });
-        assert_eq!(numbers(&b), Some(places));
-        let two: Vec<&str> = tokens("MySQL tx", true).iter().filter(|t| t.indexed).map(|t| t.word).collect();
+        assert_eq!(Places(&b, 0).collect::<Vec<_>>(), places);
+        let two: Vec<&str> = tokens("MySQL tx", true).filter(|t| t.indexed).map(|t| t.word).collect();
         assert_eq!(two, ["My", "yS", "SQ", "QL", "tx"]);
     }
 }

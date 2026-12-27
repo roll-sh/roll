@@ -259,7 +259,10 @@ impl Session {
     pub(crate) async fn view_columns(&mut self, v: &View) -> Result<Vec<Output>> {
         let env = self.env();
         let q = parse(&v.query)?;
-        let mut columns = self.bind_view(&env, &q, Naming::Free).await?.0;
+        let grown = self.grown.mark();
+        let bound = self.bind_view(&env, &q, Naming::Free).await;
+        self.grown.back(grown);
+        let mut columns = bound?.0;
         for (c, n) in columns.iter_mut().zip(&v.columns) {
             c.name = n.clone();
         }
@@ -320,16 +323,15 @@ impl Session {
         }
     }
 
-    /// The columns of every view, for information_schema. One whose tables are gone has none.
-    pub(crate) async fn all_view_tables(&mut self, views: Vec<View>) -> Result<Vec<Table>> {
-        let mut out = Vec::with_capacity(views.len());
-        for v in views {
-            match Box::pin(self.view_table(&v)).await {
-                Ok(t) => out.push(t),
-                Err(e) if GONE.contains(&e.code) => self.warnings.warn(1356, invalid(&v)),
-                Err(e) => return Err(e),
+    /// The columns of a view, for information_schema. One whose tables are gone has none.
+    pub(crate) async fn known_view_table(&mut self, v: &View) -> Result<Option<Table>> {
+        match Box::pin(self.view_table(v)).await {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if GONE.contains(&e.code) => {
+                self.warnings.warn(1356, invalid(v));
+                Ok(None)
             }
+            Err(e) => Err(e),
         }
-        Ok(out)
     }
 }

@@ -150,7 +150,8 @@ async fn alter(rows: usize) {
 async fn mixed(rows: usize, clients: usize, reads: bool) {
     let p = place().await;
     fill(&p, rows).await.close().await.unwrap();
-    let node = Node::new(Config::default(), Arc::new(Users::default()), Mysql { store: p.store.clone(), work: p.work.clone() });
+    let users = Arc::new(Users::default());
+    let node = Node::new(Config::default(), users.clone(), Mysql { work: p.work.clone(), ..mysql(p.store.clone(), &users) });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     tokio::spawn(node.clone().serve_listener(listener, None));

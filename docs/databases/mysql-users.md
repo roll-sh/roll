@@ -55,8 +55,10 @@ wait for the next connection.
   refused when it wakes. (MySQL leaves both open.)
 - Deleting a user of the API: the control plane calls `Node::disconnect(db, Some(user))`, and
   `Engine::users_changed()` if the database is loaded.
-- A new password ends nothing, as in MySQL and as [http-api.md](../mysql/http-api.md) says. A session
-  asleep is checked against the account's id, not its password.
+- **A new password ends the connections of the old one**, whichever way it was changed: the API, as
+  [http-api.md](../mysql/http-api.md) says, or `ALTER USER`. (MySQL leaves them open.) A leaked password is
+  the usual reason to change one. The node that serves the database closes them; a session asleep, there or
+  on another node, is compared with today's password when it wakes, and refused.
 
 ## Passwords
 
@@ -162,15 +164,16 @@ Users of the API are safe from that.
 
 **`wire` (mysql-server)**
 
-- `Catalog::lookup(db, user)` answers all records of that name, and `LoginRecord::choose` picks by the
-  client's address (from the PROXY header, where there is one).
+- `Catalog::lookup(db, user)` answers all records of that name (`Known`), and `LoginRecord::choose` picks by
+  the client's address (from the PROXY header, where there is one). Asked again whenever a session wakes:
+  it has to be the same account with the same password.
 - A record whose verifier is none, or that is locked, is a wrong password. `require_tls` on a plain
-  connection too. `max_connections` is for that account, 0 for no limit of its own.
+  connection too. `max_connections` is for that account on one node (1226), 0 for no limit of its own.
 - Carry `host` and `id` (`Start`, `Resume`) to `Access::Account`, for users of the API with
   `host: "%"` and `id: created_ms`. `Access::Full` and `ReadOnly` are only for roll's own requests.
 - `Options::directory` is the control plane's, made for that database.
 - A user's name may have a dot in it: take what follows the last one for a database only when it looks
-  like an id (`my-` and 12 characters).
+  like an id (`my-`, then small letters and digits).
 
 **`control` (mysql-control)**
 

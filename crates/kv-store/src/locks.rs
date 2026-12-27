@@ -22,6 +22,7 @@
 //! that nothing was committed there since it read ([`Ask::relies_on`]; a transaction's rows are
 //! committed before its locks go, so one of the two sees it).
 
+use crate::room::{Counted, Room};
 use crate::{LockMode, TableLock};
 use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
@@ -157,6 +158,9 @@ pub struct Locks {
     /// Bytes of the row locks and stretches held by all, and how many there may be.
     held: usize,
     max_held: usize,
+    /// They are counted in the database's memory too.
+    pub room: Option<Room>,
+    counted: Counted,
     gone: bool,
     /// Transactions some of whose written rows are only on disk ([`Locks::forget_written`]).
     spilled: Vec<TxId>,
@@ -216,6 +220,8 @@ impl Locks {
             blocked_on: HashMap::new(),
             held: 0,
             max_held,
+            room: None,
+            counted: Counted::default(),
             gone: false,
             spilled: Vec::new(),
             spills: 0,
@@ -237,7 +243,8 @@ impl Locks {
             if spills != Some(self.spills) && self.spilled.iter().any(|t| *t != tx) {
                 return Answer::Again;
             }
-            if self.held >= self.max_held {
+            // (More than one lock takes.)
+            if self.held >= self.max_held || self.counted.grow(self.room.as_ref(), self.held + 4096).is_err() {
                 return Answer::TooMany;
             }
         }
@@ -523,6 +530,7 @@ impl Locks {
         if row.holders.is_empty() && queue.is_empty() {
             self.rows.remove(key);
         }
+        self.counted.shrink(self.held);
         self.look_again(queue);
     }
 
@@ -547,6 +555,7 @@ impl Locks {
             }
             false
         });
+        self.counted.shrink(self.held);
     }
 
     /// `tx` wrote `key`, as was found on disk: its lock, for others to wait for.
@@ -564,6 +573,7 @@ impl Locks {
         let Some(o) = self.owners.remove(&tx) else { return };
         self.held -= o.rows.iter().map(row_bytes).sum::<usize>();
         self.held -= o.ranges.iter().flatten().map(|(f, t)| stretch_bytes(f, t)).sum::<usize>();
+        self.counted.shrink(self.held);
         for k in &o.rows {
             if let Some(r) = self.rows.get_mut(k) {
                 r.holders.retain(|h| h.0 != tx);
@@ -709,6 +719,7 @@ impl Locks {
         self.blocked_on.clear();
         self.gap_waits = 0;
         self.held = 0;
+        self.counted.shrink(0);
     }
 
     /// Without transactions it has to be.
