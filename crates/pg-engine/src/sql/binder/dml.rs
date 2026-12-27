@@ -46,6 +46,9 @@ fn no_arbiter() -> Error {
     )
 }
 
+/// An INSERT target's subscripts and field names, their position, and which of the row's values goes there.
+pub(crate) type Placed = (Vec<Node>, i32, usize);
+
 /// process_matched_tle's refusal.
 pub(super) fn assigned_twice(col: &str) -> Error {
     Error::new(code::SYNTAX_ERROR, format!("multiple assignments to same column \"{col}\""))
@@ -1474,10 +1477,10 @@ impl Binder<'_, '_> {
         t: &Arc<Table>,
         view: Option<&super::views::ViewBase>,
         given: usize,
-    ) -> Result<(Vec<usize>, Vec<(Vec<Node>, i32)>, Vec<usize>)> {
+    ) -> Result<(Vec<usize>, Vec<Placed>, Vec<usize>)> {
         let mut target: Vec<usize> = Vec::new();
         // Per target: its subscripts / field names (`INSERT INTO t (a[1]) ...`).
-        let mut paths: Vec<(Vec<Node>, i32)> = Vec::new();
+        let mut paths: Vec<Placed> = Vec::new();
         // An updatable view's columns map onto base columns; computed ones can't be written.
         let mut view_cols: Vec<usize> = Vec::new();
         if let Some(v) = view {
@@ -1566,7 +1569,20 @@ impl Binder<'_, '_> {
                     }
                     target.push(i);
                     view_cols.push(k);
-                    paths.push((rt.indirection.clone(), rt.location));
+                    paths.push((rt.indirection.clone(), rt.location, paths.len()));
+                }
+                // (Elements of one column by several of the view's: assigned in these columns' order.)
+                for (p, b) in target.iter().enumerate() {
+                    let of: Vec<usize> = (p..target.len()).filter(|&i| target[i] == *b).collect();
+                    if target[..p].contains(b) || of.iter().all(|&i| view_cols[i] == view_cols[p]) {
+                        continue;
+                    }
+                    let by: Vec<usize> = of.iter().map(|&i| view_cols[i]).collect();
+                    let order = v.in_columns_order(&by, &paths[p].0).map_err(|col| assigned_twice(&col))?;
+                    let was: Vec<Placed> = of.iter().map(|&i| paths[i].clone()).collect();
+                    for (at, from) in of.iter().zip(order) {
+                        paths[*at] = was[from].clone();
+                    }
                 }
             }
         } else if cols.is_empty() {
@@ -1613,7 +1629,7 @@ impl Binder<'_, '_> {
                     }
                 }
                 target.push(i);
-                paths.push((rt.indirection.clone(), rt.location));
+                paths.push((rt.indirection.clone(), rt.location, paths.len()));
             }
         }
         Ok((target, paths, view_cols))
@@ -2124,6 +2140,8 @@ impl Binder<'_, '_> {
         // (Of the view, and the column under it each is.)
         let mut named: Vec<(usize, usize)> = Vec::new();
         let mut plain_cols: Vec<usize> = Vec::new();
+        // (Elements and fields assigned through a view: the column, the view's, the target, the value.)
+        let mut parts: Vec<(usize, usize, &pb::ResTarget, Expr)> = Vec::new();
         for item in list {
             let Some(NodeEnum::ResTarget(rt)) = inner(item) else {
                 continue;
@@ -2405,13 +2423,26 @@ impl Binder<'_, '_> {
                 })?;
                 self.literal_domain_check(&lit, out, c.domain)?
             } else {
-                let base = match prior {
+                // (Through a view the scope has the view's columns.)
+                let own = |b: &mut Self| b.level().scope.rels[tgt].cols[vcol.unwrap_or(col)].expr.clone();
+                let mut base = match prior {
                     Some(p) => sets.remove(p).1,
-                    // (Through a view the scope has the view's columns.)
-                    None => self.level().scope.rels[tgt].cols[vcol.unwrap_or(col)].expr.clone(),
+                    None => own(self),
                 };
+                let mut now: Vec<(&pb::ResTarget, Expr)> = vec![(rt, e)];
+                if let (Some(v), Some(k)) = (view, vcol) {
+                    parts.push((col, k, rt, now[0].1.clone()));
+                    let of: Vec<_> = parts.iter().filter(|p| p.0 == col).collect();
+                    if of.iter().any(|p| p.1 != k) {
+                        // (By several of the view's columns: all of it again, in these columns' order.)
+                        let by: Vec<usize> = of.iter().map(|p| p.1).collect();
+                        let order = v.in_columns_order(&by, &rt.indirection).map_err(|col| assigned_twice(&col))?;
+                        now = order.into_iter().map(|i| (of[i].2, of[i].3.clone())).collect();
+                        base = own(self);
+                    }
+                }
                 self.in_clause(Clause::UpdateSet, |b| {
-                    b.assign_path(base, &rt.indirection, e, &c.name, rt.location)
+                    now.into_iter().try_fold(base, |base, (rt, e)| b.assign_path(base, &rt.indirection, e, &c.name, rt.location))
                 })?
             };
             sets.push((col, e));
@@ -2437,7 +2468,7 @@ impl Binder<'_, '_> {
         &mut self,
         vals: Vec<Expr>,
         target: &[usize],
-        paths: &[(Vec<Node>, i32)],
+        paths: &[Placed],
         t: &Arc<Table>,
         rules: &TableRules,
         over_system: bool,
@@ -2445,11 +2476,10 @@ impl Binder<'_, '_> {
     ) -> Result<(Vec<Expr>, Vec<usize>)> {
         let mut cols: Vec<usize> = Vec::with_capacity(vals.len());
         let mut out: Vec<Expr> = Vec::with_capacity(vals.len());
-        for (k, (e, &col)) in vals.into_iter().zip(target).enumerate() {
-            let (path, loc) = paths
-                .get(k)
-                .map(|(p, l)| (p.as_slice(), *l))
-                .unwrap_or_default();
+        let mut vals: Vec<Option<Expr>> = vals.into_iter().map(Some).collect();
+        for (k, &col) in target.iter().enumerate().take(vals.len()) {
+            let (path, loc, of) = paths.get(k).map_or((&[][..], 0, k), |(p, l, of)| (p.as_slice(), *l, *of));
+            let Some(e) = vals.get_mut(of).and_then(Option::take) else { continue };
             if path.is_empty() {
                 let at = self.insert_locs.get(k).copied().unwrap_or(-1);
                 let c = &t.columns[col];

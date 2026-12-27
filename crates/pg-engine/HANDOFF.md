@@ -42338,6 +42338,8 @@ default stays off.
   analysed (`noted_level`, `unplanned`): no call in it runs, and what its sub-selects read isn't asked for. CREATE RULE and ALTER VIEW .. SET DEFAULT analyse too, and ran them.
 - **Which column a view's column is** (`column_shown`): one it names, a field of the relation's whole row, or a cast to the column's own type; a write two views up goes by it. Two of them over one column are two assignments, a default among
   them too (`written_twice`), and the error names the column at the relation where the two are one (`met`).
+- **Two columns of a view that are one column of the table**: elements and fields a statement writes through both are assigned in the order of the view's columns, view by view, not in the statement's (rewriteTargetListIU; `ViewBase::in_columns_order`), and only the first of
+  these columns may bring more than one element (process_matched_tle; fields are folded into one FieldStore). Golden a365_view_columns_order. Open: through a view with a rule or a trigger under another view (`rules.rs`, `taken`) they still go in the statement's order.
 Goldens a365_view_writes, a365_view_columns, a365_view_defaults, a365_view_left_out, a365_view_shown. Open: a statement's RETURNING of some columns of a rule's list still plans the others (`RETURNING k`
 of `k, 1 / 0` fails, 18.6 doesn't look at it); COPY to a view runs an IMMUTABLE default's call before it refuses in 18.6; EXPLAIN of INSERT .. SELECT with a set-returning function or LIMIT
 shows no Subquery Scan on "*SELECT*" (tables too, older). INSERT through a view whose WHERE reads the view itself is refused (18.6 inserts); CREATE OR REPLACE VIEW v AS SELECT NULL::v is
