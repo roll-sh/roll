@@ -50692,8 +50692,8 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   row is stored, not at the assignment; an immutable call in a SECURITY DEFINER SQL function runs twice at its first call, and one over constants at PREPARE, not at EXECUTE; a CONTEXT line keeps a PL/pgSQL function's name as it was
   before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator, and the equality DISTINCT and GROUP BY use, aren't asked for; a SQL function that returns a composite of
   one column gives that column where 18.6 uses a made cast to the composite.
-- Cost, thousand instructions a one-row insert (10,000 in one loop), before / with this: plain 29.27 / 29.36, a built-in CHECK 30.81 / 30.89, a user's functions in CHECK, DEFAULT and
-  index 80.40 / 84.10, a domain whose check calls one 69.61 / 72.99. The asking is about 1,200 instructions a function and row (`perms::may_not_run`).
+- Cost, thousand instructions a one-row insert (10,000 in one loop), before / with this: plain 29.27 / 29.35, a built-in CHECK 30.81 / 30.88, a user's functions in CHECK, DEFAULT and
+  index 80.41 / 82.71, a domain whose check calls one 69.61 / 71.69. `Catalog::may_execute` answers from the function's own grants where it can; the role's memberships are the dear part.
 - information_schema's views the engine generates itself (tables, columns, table_constraints, key_column_usage, constraint_column_usage, check_constraints,
   and what reads them) end in the conditions of PostgreSQL's definitions (`Catalog::sees`): a new one of these has to ask it too. `system::row_count` counts
   what a superuser sees. (`a369_information_schema_rows`; a view's column shows its domain.) A foreign table that isn't `updatable` takes no changes

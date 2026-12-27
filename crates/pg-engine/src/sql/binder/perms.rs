@@ -893,11 +893,7 @@ pub(crate) fn check_privileges(perms: &Perms, cat: &crate::catalog::Catalog, ctx
     }
     let asked = perms.funcs.iter().map(|f| (me, f)).chain(perms.agg_funcs.iter().map(|(owner, f)| (*owner, f)));
     for (user, f) in asked {
-        if cat.is_superuser(user) {
-            continue;
-        }
-        let (held, _) = cat.obj_mask(ObjKind::Function, *f, user, db_owner());
-        if held & acl::EXECUTE == 0 {
+        if !cat.may_execute(*f, user, db_owner) {
             return Err(no_execute(*f, cat));
         }
     }
@@ -926,7 +922,7 @@ pub(crate) fn may_not_run(oid: u32, user: Option<u32>, ctx: &ExecCtx) -> Option<
     // (Everybody may, until a GRANT or REVOKE.)
     cat.acl(ObjKind::Function, oid, 0)?;
     let user = user.unwrap_or_else(|| ctx.sess.current_role(&cat));
-    let may = cat.is_superuser(user) || cat.obj_mask(ObjKind::Function, oid, user, ctx.sess.db_owner(&cat)).0 & acl::EXECUTE != 0;
+    let may = cat.may_execute(oid, user, || ctx.sess.db_owner(&cat));
     (!may).then(|| no_execute(oid, &cat))
 }
 
@@ -1053,9 +1049,9 @@ pub(crate) fn may_compute(of: (u32, char), calls: &crate::sql::plan::Calls, ctx:
     }
 }
 
-#[cold]
+#[inline(never)]
 fn ask_to_compute(of: (u32, char), calls: &[u32], ctx: &ExecCtx) -> Result<()> {
-    let state = (ctx.catalog_version(), ctx.current_user());
+    let state = ctx.with_catalog(|cat| (cat.version, ctx.sess.current_role(cat)));
     {
         let mut may = ctx.sess.may_compute.borrow_mut();
         if may.0 != state {
@@ -1072,13 +1068,13 @@ fn ask_to_compute(of: (u32, char), calls: &[u32], ctx: &ExecCtx) -> Result<()> {
 
 /// EXECUTE on each of `calls`, of the current user.
 pub(crate) fn may_call(calls: &[u32], ctx: &ExecCtx) -> Result<()> {
-    if calls.is_empty() {
-        return Ok(());
-    }
-    check_privileges(&Perms { funcs: calls.to_vec(), ..Perms::default() }, &ctx.catalog(), ctx)
+    calls.iter().try_for_each(|f| may_run(*f, ctx))
 }
 
 /// EXECUTE on function `oid`, of the current user.
 pub(crate) fn may_run(oid: u32, ctx: &ExecCtx) -> Result<()> {
-    check_privileges(&Perms { funcs: vec![oid], ..Perms::default() }, &ctx.catalog(), ctx)
+    ctx.with_catalog(|cat| match cat.may_execute(oid, ctx.sess.current_role(cat), || ctx.sess.db_owner(cat)) {
+        true => Ok(()),
+        false => Err(no_execute(oid, cat)),
+    })
 }

@@ -1103,6 +1103,17 @@ impl Catalog {
         }
     }
 
+    /// Whether `role` has EXECUTE on function `oid`: `obj_mask`'s answer, without collecting the role's memberships where a
+    /// grant to everybody or to itself settles it (a user's function nobody granted or revoked is everybody's: acldefault).
+    /// Every statement asks this of every function it calls.
+    pub fn may_execute(&self, oid: u32, role: u32, db_owner: impl FnOnce() -> u32) -> bool {
+        let settled = match self.acl(ObjKind::Function, oid, 0) {
+            None => oid >= super::FIRST_USER_OID,
+            Some(acl) => acl.iter().any(|i| (i.grantee == 0 || i.grantee == role) && i.privs & EXECUTE != 0),
+        };
+        settled || self.is_superuser(role) || self.obj_mask(ObjKind::Function, oid, role, db_owner()).0 & EXECUTE != 0
+    }
+
     /// (privileges, grant options) `role` holds on a schema, function, type, database, ….
     pub fn obj_mask(&self, kind: ObjKind, oid: u32, role: u32, db_owner: u32) -> (u32, u32) {
         let owner = self
