@@ -12,6 +12,9 @@ use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
 use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Value};
 
+/// What one takes to bind, in steps of some nanoseconds.
+const EXPRESSION: usize = 1 << 9;
+
 impl Binder<'_> {
     /// An expression of no table and no subquery; `None` when it has one.
     pub fn alone(&mut self, e: &ast::Expr) -> Bound<Option<Expr>> {
@@ -33,6 +36,7 @@ impl Binder<'_> {
         if let Some(d) = &self.definition {
             d.takes(e)?;
         }
+        self.work.step(EXPRESSION)?;
         walk::deeper(|| self.expr_here(e))
     }
 
