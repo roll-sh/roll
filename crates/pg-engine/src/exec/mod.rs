@@ -881,7 +881,7 @@ pub struct ScalarHash {
 /// A correlated EXISTS as a hash table of its correlated columns' values
 /// (convert_EXISTS_to_ANY): the subquery's parameters each key column compares with.
 pub struct ExistsHash {
-    params: Vec<usize>,
+    keys_of: Vec<crate::sql::expr::Expr>,
     keys: std::collections::HashSet<Vec<Value>>,
 }
 
@@ -2384,38 +2384,76 @@ impl<'a> ExecCtx<'a> {
 
     /// A correlated EXISTS whose correlation is equalities of plain parameters with
     /// columns of types `=` compares exactly: its column values, read once.
+    /// The rows of `plan`, a sub-select's as a hash table, where 18.6 runs the sub-select for each outer row: rows none of those asks for
+    /// are read too. None: a condition raised over one of them, or a user function in it would be seen to run for them.
+    fn tried(&self, plan: Plan) -> Result<Option<Vec<Row>>> {
+        if crate::sql::explain::plan_observable(&plan) {
+            return Ok(None);
+        }
+        match collect(&Arc::new(plan), self, None) {
+            Err(e) if derive::computing_failed(&e, self) => Ok(None),
+            r => r.map(Some),
+        }
+    }
+
     fn exists_hashed(&self, s: &Subquery) -> Result<Option<Rc<ExistsHash>>> {
         if let Some(h) = self.exists_hash.borrow().get(&s.id) {
             return Ok(h.clone());
         }
         let mut made = None;
-        if let Some((plan, keys)) = crate::sql::explain::exists_hashed(&s.plan) {
-            let inner: Vec<DataType> = match &plan {
+        // (Where the plan says so, also in place of an index scan: `exists_hashed_from` leaves the table to be read whole.)
+        use crate::sql::expr::ExistsForm;
+        if let Some((plan, keys)) = crate::sql::explain::exists_hashed_from(&s.plan, s.form == ExistsForm::Hashed) {
+            // (Of an inheritance tree's members: they return the same columns.)
+            let mut one = &plan;
+            while let crate::sql::plan::Plan::Append { inputs, .. } = one
+                && let Some(m) = inputs.first()
+            {
+                one = m;
+            }
+            let inner: Vec<DataType> = match one {
                 crate::sql::plan::Plan::Project { exprs, .. } => exprs.iter().map(|e| e.ty()).collect(),
                 _ => Vec::new(),
             };
-            let params: Option<Vec<usize>> = keys
+            // (Each key's outer side over the row here: the values passed in for its `Outer(1, _)`.)
+            let keys_of: Option<Vec<crate::sql::expr::Expr>> = keys
                 .iter()
                 .zip(&inner)
-                .map(|((o, op), it)| match o {
-                    crate::sql::expr::Expr::Outer(1, i, t)
-                        if op.name == "="
-                            && t.without_typmod() == it.without_typmod()
-                            && crate::sql::binder::optimize::hashable_type(it)
-                            && op.coll.as_ref().is_none_or(|c| c.deterministic) =>
-                    {
-                        Some(*i)
-                    }
-                    _ => None,
+                .map(|((o, op), it)| {
+                    (op.name == "="
+                        && o.ty().without_typmod() == it.without_typmod()
+                        && crate::sql::binder::optimize::hashable_type(it)
+                        && op.coll.as_ref().is_none_or(|c| c.deterministic))
+                    .then(|| {
+                        let mut ok = true;
+                        let e = o.clone().transform(&mut |x| {
+                            Ok(match x {
+                                crate::sql::expr::Expr::Outer(1, i, t) => match s.params.get(i) {
+                                    Some(p) => p.clone(),
+                                    None => {
+                                        ok = false;
+                                        crate::sql::expr::Expr::Outer(1, i, t)
+                                    }
+                                },
+                                x => x,
+                            })
+                        });
+                        e.ok().filter(|_| ok)
+                    })
+                    .flatten()
                 })
                 .collect();
-            if let Some(params) = params.filter(|p| p.len() == keys.len()) {
-                let rows = collect(&Arc::new(plan), self, None)?;
+            if let Some(keys_of) = keys_of.filter(|p| p.len() == keys.len())
+                && let Some(rows) = match s.form {
+                    ExistsForm::Hashed => Some(collect(&Arc::new(plan), self, None)?),
+                    ExistsForm::Free | ExistsForm::Plain => self.tried(plan)?,
+                }
+            {
                 let keys = rows
                     .into_iter()
                     .filter(|r| !r.iter().any(Value::is_null))
                     .collect();
-                made = Some(Rc::new(ExistsHash { params, keys }));
+                made = Some(Rc::new(ExistsHash { keys_of, keys }));
             }
         }
         self.exists_hash.borrow_mut().insert(s.id, made.clone());
@@ -2448,9 +2486,11 @@ impl<'a> ExecCtx<'a> {
                     _ => None,
                 })
                 .collect();
-            if let Some(params) = params.filter(|p| p.len() == nkeys) {
+            if let Some(params) = params.filter(|p| p.len() == nkeys)
+                && let Some(read) = self.tried(plan)?
+            {
                 let mut rows: HashMap<Vec<Value>, Vec<Row>> = HashMap::default();
-                for r in collect(&Arc::new(plan), self, None)? {
+                for r in read {
                     if r[..nkeys].iter().any(Value::is_null) {
                         continue;
                     }
@@ -2521,9 +2561,9 @@ impl<'a> ExecCtx<'a> {
                     && !self.instrumented()
                     && let Some(h) = self.exists_hashed(s)?
                 {
-                    let mut key = Vec::with_capacity(h.params.len());
-                    for &i in &h.params {
-                        let v = eval(&s.params[i], row, self)?;
+                    let mut key = Vec::with_capacity(h.keys_of.len());
+                    for e in &h.keys_of {
+                        let v = eval(e, row, self)?;
                         if v.is_null() {
                             return Ok(Value::Bool(false));
                         }

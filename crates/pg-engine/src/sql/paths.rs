@@ -8301,6 +8301,7 @@ fn plan_level_ordered(
     if let Some(b) = bound {
         note_bound_join_tree(ctx, plan, b);
     }
+    crate::sql::explain::mark_alternatives(ctx, plan);
     crate::ext::postgres_fdw::pushdown::push_level(ctx, plan);
     #[cfg(debug_assertions)]
     assert!(!passed || passes_params(plan, false), "a scan reads a value no join passes it: {plan:?}");
@@ -8763,6 +8764,7 @@ impl Planner<'_, '_> {
                     qual: false,
                     tlist: false,
                     joined: Default::default(),
+                    form: Default::default(),
                 }))
             })
             .collect();

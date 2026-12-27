@@ -4866,6 +4866,7 @@ impl Binder<'_, '_> {
                 qual: self.binding_qual(),
                 tlist: self.binding_tlist(),
                 joined: Joined::No,
+                form: Default::default(),
             }));
             let rs = if one {
                 vec![sq]
@@ -4896,6 +4897,7 @@ impl Binder<'_, '_> {
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
             joined: Joined::No,
+            form: Default::default(),
         })))
     }
 
@@ -5033,6 +5035,7 @@ impl Binder<'_, '_> {
                 qual: self.binding_qual(),
                 tlist: self.binding_tlist(),
                 joined,
+                form: Default::default(),
             }))),
             T::ExprSublink => {
                 if cols.len() != 1 {
@@ -5072,6 +5075,7 @@ impl Binder<'_, '_> {
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
                     joined: Joined::No,
+                    form: Default::default(),
                 })))
             }
             T::ArraySublink => {
@@ -5115,6 +5119,7 @@ impl Binder<'_, '_> {
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
                     joined: Joined::No,
+                    form: Default::default(),
                 })))
             }
             T::AnySublink | T::AllSublink => {
@@ -5180,6 +5185,7 @@ impl Binder<'_, '_> {
                             qual: self.binding_qual(),
                             tlist: self.binding_tlist(),
                             joined,
+                            form: Default::default(),
                         })));
                     }
                 }
@@ -5227,6 +5233,7 @@ impl Binder<'_, '_> {
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
                     joined,
+                    form: Default::default(),
                 })))
             }
             _ => Err(crate::error::unsupported("this kind of subquery")),
@@ -8973,6 +8980,7 @@ impl Binder<'_, '_> {
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
             joined: Joined::No,
+            form: Default::default(),
         }));
         // evaluate_function: an immutable call over constants is its value (a composite one
         // a constant of its type). (One that fails runs, and fails, when executed.)

@@ -1,0 +1,184 @@
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> CREATE TABLE b (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO b SELECT i, i % 5 FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE TABLE c (k int, o int)
+-- CREATE TABLE
+
+> INSERT INTO c SELECT i % 9, i FROM generate_series(1, 200) i
+-- INSERT 0 200
+
+> CREATE TABLE big (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO big SELECT i, i % 5 FROM generate_series(1, 4000) i
+-- INSERT 0 4000
+
+> ANALYZE b, c, big
+-- ANALYZE
+
+> SELECT id, EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND 10 / (c.o - 7) > 9) FROM b z WHERE x = 2 AND id < 9 ORDER BY 1
+id:int4 | exists:bool
+2 | f
+7 | f
+-- SELECT 2
+
+> SELECT id FROM b z WHERE x = 2 AND (EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND 10 / (c.o - 7) > 9) OR id = 3) ORDER BY 1
+ERROR 22012: division by zero
+
+> SELECT id FROM b z WHERE x = 2 AND id < 9 AND (NOT EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND 10 / (c.o - 7) > 9)) IS TRUE ORDER BY 1
+id:int4
+2
+7
+-- SELECT 2
+
+> SELECT id, (SELECT c.o FROM c WHERE c.k = z.x AND c.o < 9 AND 10 / (c.o - 7) > 9) FROM b z WHERE x = 2 AND id < 9 ORDER BY 1
+id:int4 | o:int4
+2 | NULL
+7 | NULL
+-- SELECT 2
+
+> SELECT id, EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND ('1' || c.o)::int > 9) FROM b z WHERE x = 2 AND id < 9 ORDER BY 1
+id:int4 | exists:bool
+2 | t
+7 | t
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT id, EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND 10 / (c.o - 7) > 9) FROM b z WHERE x = 2 AND id < 9
+QUERY PLAN:text
+Seq Scan on b z
+  Filter: ((id < 9) AND (x = 2))
+  SubPlan 1
+    ->  Seq Scan on c
+          Filter: ((k = z.x) AND ((10 / (o - 7)) > 9))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM big z WHERE EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND 10 / (c.o - 7) > 9) OR id < 0
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on big z
+        Filter: ((ANY (x = (hashed SubPlan 2).col1)) OR (id < 0))
+        SubPlan 2
+          ->  Seq Scan on c
+                Filter: ((10 / (o - 7)) > 9)
+-- EXPLAIN
+
+> SELECT count(*) FROM big z WHERE x < 5 AND (EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND 10 / (c.o - 7) > 9) OR id < 0)
+ERROR 22012: division by zero
+
+> SELECT count(*) FROM big z WHERE EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND c.o > 195) OR id < 0
+count:int8
+2400
+-- SELECT 1
+
+> CREATE FUNCTION bad(int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN IF $1 = 7 THEN RAISE EXCEPTION ''seven''; END IF; RETURN $1 > 3; END'
+-- CREATE FUNCTION
+
+> EXPLAIN (COSTS OFF) SELECT id FROM b z WHERE x = 0 AND (EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND bad(c.o))) IS TRUE
+QUERY PLAN:text
+Seq Scan on b z
+  Filter: ((x = 0) AND ((ANY (x = (hashed SubPlan 2).col1)) IS TRUE))
+  SubPlan 2
+    ->  Seq Scan on c
+          Filter: bad(o)
+-- EXPLAIN
+
+> SELECT id FROM b z WHERE x = 0 AND (EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND bad(c.o))) IS TRUE
+ERROR P0001: seven
+CONTEXT: PL/pgSQL function bad(integer) line 1 at RAISE
+
+> SELECT id, EXISTS (SELECT 1 FROM c WHERE c.k = z.x AND bad(c.o)) FROM b z WHERE id = 5
+id:int4 | exists:bool
+5 | t
+-- SELECT 1
+
+> CREATE TABLE s (k int, t text)
+-- CREATE TABLE
+
+> INSERT INTO s SELECT i % 9, CASE WHEN i % 50 = 7 THEN 'x' ELSE i::text END FROM generate_series(1, 200) i
+-- INSERT 0 200
+
+> ANALYZE s
+-- ANALYZE
+
+> EXPLAIN (COSTS OFF) SELECT id, (SELECT 1 FROM s WHERE s.t::int > 195 AND s.k = z.x + 1) FROM b z WHERE x = 4 AND id < 5
+QUERY PLAN:text
+Seq Scan on b z
+  Filter: ((id < 5) AND (x = 4))
+  SubPlan 1
+    ->  Seq Scan on s
+          Filter: ((k = (z.x + 1)) AND ((t)::integer > 195))
+-- EXPLAIN
+
+> SELECT id, (SELECT 1 FROM s WHERE s.t::int > 195 AND s.k = z.x + 1) FROM b z WHERE x = 4 AND id < 5
+id:int4 | ?column?:int4
+4 | NULL
+-- SELECT 1
+
+> SELECT count(*) FROM s WHERE t::int > 0 AND k = 1 + 0
+count:int8
+23
+-- SELECT 1
+
+> CREATE TABLE h (k int, o int)
+-- CREATE TABLE
+
+> CREATE TABLE h1 () INHERITS (h)
+-- CREATE TABLE
+
+> INSERT INTO h SELECT k, o FROM c WHERE o < 90
+-- INSERT 0 89
+
+> INSERT INTO h1 SELECT k, o FROM c WHERE o >= 90
+-- INSERT 0 111
+
+> CREATE TABLE ix AS SELECT * FROM c
+-- SELECT 200
+
+> CREATE INDEX ON ix (k)
+-- CREATE INDEX
+
+> ANALYZE h, h1, ix
+-- ANALYZE
+
+> SELECT count(*) FROM big z WHERE x < 5 AND (EXISTS (SELECT 1 FROM h WHERE h.k = z.x AND 10 / (h.o - 7) > 9) OR id < 0)
+ERROR 22012: division by zero
+
+> SELECT count(*) FROM big z WHERE x < 5 AND (EXISTS (SELECT 1 FROM ix WHERE ix.k = z.x AND bad(ix.o)) OR id < 0)
+ERROR P0001: seven
+CONTEXT: PL/pgSQL function bad(integer) line 1 at RAISE
+
+> SELECT id FROM b z WHERE id = 5 AND (EXISTS (SELECT 1 FROM ix WHERE ix.k = z.x AND 10 / (ix.o - 7) >= 0) OR id = 3)
+id:int4
+5
+-- SELECT 1
+
+> SELECT count(*) FROM big z WHERE EXISTS (SELECT 1 FROM h WHERE h.k = z.x AND h.o > 195) OR id < 0
+count:int8
+2400
+-- SELECT 1
+
+> SELECT count(*) FROM big z WHERE EXISTS (SELECT 1 FROM ix WHERE ix.k = z.x AND ix.o > 195) OR id < 0
+count:int8
+2400
+-- SELECT 1
+
+> SELECT id FROM b z WHERE x = 4 AND (EXISTS (SELECT 1 FROM c WHERE c.k = z.x + 1 AND bad(c.o)) OR id = 3)
+ERROR P0001: seven
+CONTEXT: PL/pgSQL function bad(integer) line 1 at RAISE
+
+> SELECT count(*) FROM big z WHERE EXISTS (SELECT 1 FROM c WHERE c.k = z.x + 1 AND c.o > 195) OR id < 0
+count:int8
+1600
+-- SELECT 1
+
+> SELECT count(*) FROM big z WHERE EXISTS (SELECT 1 FROM c WHERE c.k = nullif(z.x, 2) + 1 AND c.o % 5 = z.id % 5 AND c.o > 150) OR id < 0
+count:int8
+3200
+-- SELECT 1
+

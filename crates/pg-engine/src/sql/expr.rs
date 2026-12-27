@@ -38,6 +38,18 @@ pub enum SubqueryKind {
     RowCompare,
 }
 
+/// The two plans of a correlated EXISTS (AlternativeSubPlan): one run for each outer row, or a hash table made once, of rows no outer row may
+/// ask for. fix_alternative_subplan keeps the cheaper. The executor makes the table wherever it can, for speed; this says whether an error
+/// in making it is the statement's (`Hashed`) or only means that there is no table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExistsForm {
+    /// Not asked: nothing in it can raise.
+    #[default]
+    Free,
+    Plain,
+    Hashed,
+}
+
 #[derive(Clone)]
 pub struct Subquery {
     pub id: usize,
@@ -71,6 +83,8 @@ pub struct Subquery {
     pub tlist: bool,
     /// What PostgreSQL makes of an EXISTS or ANY, from the query as written (`Binder::joined`).
     pub joined: Joined,
+    /// Which form of a correlated EXISTS the plan runs, where it shows (`explain::mark_alternatives`).
+    pub form: ExistsForm,
 }
 
 /// What pull_up_sublinks and pull_up_subqueries make of an EXISTS or ANY sub-select. Decided as it is bound, by where and how it is written: the

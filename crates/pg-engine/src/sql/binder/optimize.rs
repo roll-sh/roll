@@ -416,7 +416,7 @@ pub(crate) fn leakproof_call(cat: &Catalog, d: &crate::sql::func::FuncDef, args:
 /// contain_leaked_vars: whether a qual could reveal the values of the columns it reads, to a
 /// function that isn't leakproof or by an error of its own. Asked of each expression in it
 /// (a sub-select's plan is one whole).
-fn leaks(cat: &Catalog, e: &Expr) -> bool {
+pub(crate) fn leaks(cat: &Catalog, e: &Expr) -> bool {
     // (One that reads nothing of a row stays where it is: its InitPlan would go along, 18.6's stays above.)
     let mut subs = false;
     e.walk(&mut |x| subs = subs || matches!(x, Expr::Subquery(_)));
@@ -3871,7 +3871,8 @@ fn qual_cost(e: &Expr) -> f64 {
             if from.without_typmod() != to.without_typmod()
                 && !(from.is_string() && to.is_string()) =>
         {
-            cost += 1.0
+            // (Through its text, a CoerceViaIO: the one type's output function and the other's input function.)
+            cost += if crate::sql::costs::io_cast(from, to) { 2.0 } else { 1.0 }
         }
         // (An uncorrelated `= ANY` over hashable values is a hashed SubPlan: per row, its
         // comparisons (cost_subplan with useHashTable; the table is built once).)

@@ -231,7 +231,7 @@ pub fn values_of<T>(
 
 /// Whether `e` is of an index's own function or expression, computed for rows the statement didn't ask for. A cancel, a
 /// timeout, a shutdown and no memory or disk are the statement's.
-fn computing_failed(e: &crate::error::Error, ctx: &ExecCtx) -> bool {
+pub(super) fn computing_failed(e: &crate::error::Error, ctx: &ExecCtx) -> bool {
     match &e.code[..2] {
         "53" | "58" => false,
         "57" | "40" | "XX" => e.context.is_some() && ctx.check_now().is_ok(),

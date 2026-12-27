@@ -22079,8 +22079,9 @@ pub(crate) fn exists_hashed_from(
     let mut inner: Vec<Expr> = Vec::new();
     let mut rest: Vec<Expr> = Vec::new();
     for q in preds {
+        // (A user function's call is no sub-select, only run as one.)
         let mut sub = false;
-        q.walk(&mut |x| sub |= matches!(x, Expr::Subquery(_)));
+        q.walk(&mut |x| sub |= matches!(x, Expr::Subquery(s) if s.func.is_none()));
         if sub || q.is_volatile() {
             return None;
         }
@@ -22126,6 +22127,79 @@ pub(crate) fn exists_hashed_from(
         },
         keys,
     ))
+}
+
+/// Whether running `p` can raise by a condition or a value of its own: anything in it that isn't leakproof can.
+pub(crate) fn can_raise(cat: &crate::catalog::Catalog, p: &Plan) -> bool {
+    let mut es = Vec::new();
+    node_exprs(p, &mut es);
+    es.iter().any(|e| super::binder::optimize::leaks(cat, e)) || plan_children(p).iter().any(|c| can_raise(cat, c))
+}
+
+/// fix_alternative_subplan, for the correlated EXISTS of a planned level that have a hashed form over whose rows a condition may raise: each
+/// is marked with the form the plan runs (`Subquery::form`).
+pub(crate) fn mark_alternatives(ctx: &ExecCtx, plan: &mut Plan) {
+    use super::expr::ExistsForm;
+    // (A level planned before, under a Barrier, has its marks.)
+    fn find(p: &Plan, cat: &crate::catalog::Catalog, out: &mut Vec<usize>) {
+        let mut es = Vec::new();
+        node_exprs(p, &mut es);
+        for e in es {
+            e.walk(&mut |x| {
+                if let Expr::Subquery(s) = x
+                    && s.kind == SubqueryKind::Exists
+                    && !s.params.is_empty()
+                    && exists_hashed_from(&s.plan, true).is_some_and(|(h, _)| can_raise(cat, &h))
+                {
+                    out.push(s.id);
+                }
+            });
+        }
+        if !matches!(p, Plan::Barrier { .. }) {
+            plan_inputs(p).iter().for_each(|c| find(c, cat, out));
+        }
+    }
+    fn mark(p: &mut Plan, forms: &[(usize, ExistsForm)]) {
+        let form = |id: usize| forms.iter().find(|f| f.0 == id).map(|f| f.1);
+        super::nodeexprs::node_exprs_mut(p, &mut |e| {
+            let mut has = false;
+            e.walk(&mut |x| has |= matches!(x, Expr::Subquery(s) if form(s.id).is_some()));
+            if has {
+                let old = std::mem::replace(e, Expr::Const(Value::Null, DataType::Bool));
+                *e = old
+                    .transform(&mut |x| {
+                        Ok(match x {
+                            Expr::Subquery(mut s) => {
+                                s.form = form(s.id).unwrap_or(s.form);
+                                Expr::Subquery(s)
+                            }
+                            x => x,
+                        })
+                    })
+                    .expect("a mark raises nothing");
+            }
+        });
+        if !matches!(p, Plan::Barrier { .. }) {
+            for c in plan_inputs_mut(p) {
+                mark(Arc::make_mut(c), forms);
+            }
+        }
+    }
+    let mut ids = Vec::new();
+    find(plan, &ctx.catalog(), &mut ids);
+    if ids.is_empty() {
+        return;
+    }
+    let level = Arc::new(plan.clone());
+    let o = estimate_options();
+    let mut b = estimate_builder(&level, ctx, &o);
+    b.outer_depth = vec![usize::MAX; 16];
+    b.level(&level);
+    let forms: Vec<(usize, ExistsForm)> = ids
+        .into_iter()
+        .map(|id| (id, if b.labels.get(&id).is_some_and(|l| l.hashed) { ExistsForm::Hashed } else { ExistsForm::Plain }))
+        .collect();
+    mark(plan, &forms);
 }
 
 /// A correlated scalar subquery `SELECT exprs FROM t WHERE t.k = outer AND …` over a
