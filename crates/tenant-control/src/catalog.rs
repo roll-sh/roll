@@ -48,7 +48,7 @@ const COLS: &str = "id, name, region, tenant, parent_id, parent_at_ms, history_d
 
 /// `kept`: what a tenant's branches need of what it doesn't need itself any more, and on whose bill it is
 /// (docs/databases/README.md, "Who pays for what is stored"). Both are tenants, which a restore moves from one
-/// database to another.
+/// database to another. `stops`: [`Catalog::stops`].
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS databases (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, region TEXT NOT NULL, tenant TEXT NOT NULL,
@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS usage_days (
 CREATE TABLE IF NOT EXISTS kept (made_by TEXT NOT NULL, payer TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (made_by, payer));
 CREATE INDEX IF NOT EXISTS kept_payer ON kept (payer);
 CREATE TABLE IF NOT EXISTS jobs (name TEXT PRIMARY KEY, at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS stops (account TEXT NOT NULL, bytes INTEGER NOT NULL, until_ms INTEGER, PRIMARY KEY (account, bytes));
 ";
 
 fn database(r: &Row) -> code_sql::Result<Database> {

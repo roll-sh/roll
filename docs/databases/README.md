@@ -586,6 +586,14 @@ roll's own accounts have no limit, and neither has a rolld without billing.
     (`DELETE …/databases/{id}/trash`), and a larger plan (within a minute). The space of the first two is free only after
     a collection of garbage.
   - Otherwise it ends by itself as history gets old and databases leave the trash.
+  - **What a shorter history made free stays free**: a database counts with what it is to keep, open or closed, and not
+    with what its manifest still has. A database that was deleted for good can still be needed by its branches: what
+    they need of it is on their bill from a later collection on.
+  - **After a change to a smaller plan the larger one's bound holds for seven days more** (proposed; `GRACE_MS`), so no
+    app stops from one minute to the next. `usage` and the page say from the first day when writing stops
+    (`stops_from_ms`). The days begin when it's first seen: within a minute if a database is in use, and otherwise when
+    one is next used or looked at. A bound of a larger plan ends on its own day, whatever plans come after it. The
+    limits of the smaller plan (how many databases, how much they store) hold at once, and they refuse no delete.
   - From the first bound on, a database's page and its `usage` say how near it is.
 - **Not switched on: a shorter history past that bound** (`Cuts::NOW` in `crates/tenant-control/src/history.rs`). What is
   cut is gone for good, and it is somebody's way back, so it is switched on only when a review has read it again **and** a

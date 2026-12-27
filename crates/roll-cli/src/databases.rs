@@ -42,6 +42,9 @@ pub enum Shared {
         /// For good, and at once: nobody can bring it back. Of one that is deleted already, too.
         #[arg(long)]
         forever: bool,
+        /// Don't ask before it's deleted for good.
+        #[arg(long, short = 'y', requires = "forever")]
+        yes: bool,
     },
     /// Bring a deleted database back.
     Undelete { db: String },
@@ -215,12 +218,10 @@ impl Product {
     /// The id of the database called `db`: an id, or a name only one of them has.
     async fn id(self, api: &Api, db: &str, deleted: bool) -> anyhow::Result<String> {
         let prefix = if self == Product::Sqlite { "sq-" } else { "my-" };
-        let found: Vec<Value> = self.list(api, Some(db), deleted).await?.into_iter().filter(|d| d["id"] == db || d["name"] == db).collect();
-        match found.as_slice() {
-            [d] => Ok(s(&d["id"])),
-            [] if db.starts_with(prefix) => Ok(db.to_string()),
-            [] => bail!("no {}database called {db}", if deleted { "deleted " } else { "" }),
-            many => bail!("{} databases are called {db}: name one by its id ({})", many.len(), many.iter().map(|d| s(&d["id"])).collect::<Vec<_>>().join(", ")),
+        match the_one(db, self.list(api, Some(db), deleted).await?)? {
+            Some(d) => Ok(s(&d["id"])),
+            None if db.starts_with(prefix) => Ok(db.to_string()),
+            None => bail!("no {}database called {db}", if deleted { "deleted " } else { "" }),
         }
     }
 
@@ -237,6 +238,16 @@ impl Product {
             }
         }
     }
+}
+
+/// Which of them `db` is, an id or a name.
+fn the_one(db: &str, all: Vec<Value>) -> anyhow::Result<Option<Value>> {
+    let mut found: Vec<Value> = all.into_iter().filter(|d| d["id"] == db || d["name"] == db).collect();
+    if found.len() > 1 {
+        let ids = found.iter().map(|d| format!("{}{}", s(&d["id"]), if d["deleted_ms"].is_null() { "" } else { ", deleted" })).collect::<Vec<_>>();
+        bail!("{} databases are called {db}: name one by its id ({})", found.len(), ids.join("; "));
+    }
+    Ok(found.pop())
 }
 
 fn enc(v: &str) -> String {
@@ -442,18 +453,22 @@ async fn shared(p: Product, api: &Api, as_json: bool, cmd: Shared) -> anyhow::Re
             anyhow::ensure!(!body.is_empty(), "nothing to change: give --rename, --history or --protected");
             show(as_json, api.call(Method::PATCH, &p.one(&id), Some(Value::Object(body))).await?, row)
         }
-        Shared::Delete { db, forever: true } => {
-            let id = match p.id(api, &db, false).await {
-                Ok(id) => {
-                    api.call(Method::DELETE, &p.one(&id), None).await?;
-                    id
-                }
-                Err(e) => p.id(api, &db, true).await.map_err(|_| e)?,
-            };
+        Shared::Delete { db, forever: true, yes } => {
+            // Nobody can take it back: a name is to mean one database only, those in the trash among them.
+            let mut all = p.list(api, Some(&db), false).await?;
+            all.extend(p.list(api, Some(&db), true).await?);
+            let Some(d) = the_one(&db, all)? else { bail!("no database called {db}, nor a deleted one") };
+            let (id, name) = (s(&d["id"]), s(&d["name"]));
+            let since = if d["deleted_ms"].is_null() { "not deleted yet".into() } else { format!("deleted {}", when(&d["deleted_ms"])) };
+            let what = format!("the {} database {name} ({id}, {}, {since}) for good, with its history: nobody can bring it back", p.name(), bytes(d["size_bytes"].as_f64().unwrap_or(0.0)));
+            crate::apps::confirm(yes, &name, &what)?;
+            if d["deleted_ms"].is_null() {
+                api.call(Method::DELETE, &p.one(&id), None).await?;
+            }
             api.call(Method::DELETE, &format!("{}/trash", p.one(&id)), None).await?;
-            show(as_json, json!({ "id": id }), |_| println!("deleted {db} for good"))
+            show(as_json, json!({ "id": id }), |_| println!("deleted {name} ({id}) for good"))
         }
-        Shared::Delete { db, forever: false } => {
+        Shared::Delete { db, forever: false, .. } => {
             let id = p.id(api, &db, false).await?;
             show(as_json, api.call(Method::DELETE, &p.one(&id), None).await?, |d| println!("deleted {}. Until it's gone for good in 7 days: roll {} undelete {id}", s(&d["name"]), p.name()))
         }
@@ -693,6 +708,67 @@ mod tests {
         assert_eq!(moment("1766700000000").unwrap(), 1_766_700_000_000);
         assert!(moment("1766700000").is_err() && moment("2w").is_err() && moment("x").is_err());
         assert_eq!(cell(&json!("a\u{1b}[2J\nb")), "a [2J b");
+    }
+
+    #[test]
+    fn a_name_that_several_databases_have_is_none_of_them() {
+        let d = |id: &str, name: &str, deleted_ms: Value| json!({ "id": id, "name": name, "deleted_ms": deleted_ms });
+        let live = [d("sq-a", "shop", Value::Null), d("sq-b", "shop2", Value::Null)];
+        let with_trash = [&live[..], &[d("sq-c", "shop", json!(5)), d("sq-d", "old", json!(5))]].concat();
+        let is = |db: &str, of: &[Value]| the_one(db, of.to_vec()).map(|d| d.map(|d| s(&d["id"])));
+        assert_eq!(is("shop", &live).unwrap().as_deref(), Some("sq-a"));
+        assert_eq!(is("shop", &with_trash).unwrap_err().to_string(), "2 databases are called shop: name one by its id (sq-a; sq-c, deleted)");
+        assert_eq!((is("sq-c", &with_trash).unwrap().as_deref(), is("old", &with_trash).unwrap().as_deref()), (Some("sq-c"), Some("sq-d")));
+        assert_eq!(is("sho", &with_trash).unwrap(), None);
+    }
+
+    /// Whatever can't be told, or isn't one database, deletes none.
+    #[tokio::test]
+    async fn deleting_for_good_needs_both_lists_and_one_database() {
+        use axum::http::{Method, StatusCode, Uri};
+        use std::sync::{Arc, Mutex};
+        // (What the lists of those there are and of the deleted ones answer, and what was deleted.)
+        type Lists = Arc<Mutex<[Option<Value>; 2]>>;
+        let (lists, gone) = (Lists::default(), Arc::new(Mutex::new(Vec::<String>::new())));
+        let (l, g) = (lists.clone(), gone.clone());
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| async move {
+            if method == Method::DELETE {
+                g.lock().unwrap().push(uri.path().replace("/v1/mysql/databases/", ""));
+                return (StatusCode::OK, axum::Json(json!({})));
+            }
+            let deleted = uri.query().unwrap_or_default().contains("deleted=true");
+            match &l.lock().unwrap()[deleted as usize] {
+                Some(v) => (StatusCode::OK, axum::Json(v.clone())),
+                None => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "error": "down" }))),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = Api { base: format!("http://{}", listener.local_addr().unwrap()), http: crate::http().build().unwrap(), key: None, headers: Vec::new(), login: None };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let d = |id: &str, deleted_ms: Value| json!({ "id": id, "name": "shop", "size_bytes": 5, "deleted_ms": deleted_ms });
+        let run = async |there: Option<Value>, deleted: Option<Value>, db: &str, yes: bool| {
+            *lists.lock().unwrap() = [there, deleted];
+            let r = shared(Product::Mysql, &api, true, Shared::Delete { db: db.into(), forever: true, yes }).await;
+            (r.map_err(|e| format!("{e:#}")), std::mem::take(&mut *gone.lock().unwrap()))
+        };
+        let (none, live, trash) = (json!([]), json!([d("my-a", Value::Null)]), json!([d("my-c", json!(5))]));
+        let two = json!([d("my-a", Value::Null), d("my-b", Value::Null)]);
+        for (there, deleted, says) in [
+            (None, Some(trash.clone()), "down"),
+            (Some(live.clone()), None, "down"),
+            (Some(none.clone()), None, "down"),
+            (Some(two), Some(trash.clone()), "my-a; my-b; my-c, deleted"),
+            (Some(live.clone()), Some(trash.clone()), "my-a; my-c, deleted"),
+            (Some(none.clone()), Some(none.clone()), "no database called shop"),
+        ] {
+            let (r, gone) = run(there, deleted, "shop", true).await;
+            assert!(r.as_ref().unwrap_err().contains(says) && gone.is_empty(), "{says}: {r:?} {gone:?}");
+        }
+        // (No terminal, nobody to ask.)
+        let (r, gone) = run(Some(none.clone()), Some(trash.clone()), "shop", false).await;
+        assert!(r.as_ref().unwrap_err().contains("the mysql database shop (my-c, 5 B, deleted ") && gone.is_empty(), "{r:?} {gone:?}");
+        assert_eq!(run(Some(none), Some(trash.clone()), "shop", true).await, (Ok(()), vec!["my-c/trash".to_string()]));
+        assert_eq!(run(Some(live), Some(trash), "my-a", true).await, (Ok(()), vec!["my-a".to_string(), "my-a/trash".to_string()]));
     }
 
     #[test]

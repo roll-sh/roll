@@ -213,7 +213,7 @@ use manifest::{Known, Manifest, now_ms};
 use segment::Note;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tenant::{Held, Shared, Spare, Step};
 use tuning::{HashSet, Moment, tuning};
@@ -460,7 +460,7 @@ impl Log {
         let (handle, status) = self.opened(&id, &m);
         let held = tokio::sync::Mutex::new(Held { m, version, claimed, swaps: 0, tried: Vec::new() });
         let spare = Spare::new(self, &id);
-        let shared = Arc::new(Shared { log: self.clone(), id, handle, status, held, spare });
+        let shared = Arc::new(Shared { log: self.clone(), id, handle, status, held, spare, keeps: AtomicI64::new(i64::MAX) });
         self.known_as(&shared);
         Ok(Opened { tenant: Tenant { shared, keys: AtomicU64::new(1), random: (tuning().random)() as u32 }, state, replay })
     }
@@ -701,10 +701,22 @@ impl Tenant {
     /// ([`Log::weigh`]): what is older is let go when it next stores a state, which one that writes nothing doesn't. What is
     /// only in the log isn't in it yet. No request, no wait: `None` while the manifest is being written.
     pub fn stores_now(&self, retention: Duration) -> Option<u64> {
-        let mut m = self.shared.held.try_lock().ok()?.m.clone();
-        m.retention_ms = m.retention_ms.min(retention.as_millis() as i64);
+        let m = self.shared.held.try_lock().ok()?.m.clone();
+        Some(self.needs(m, retention.as_millis() as i64).ok()?.0)
+    }
+
+    /// Its history is to go back so far at most, though its manifest may not have heard of it yet: that is what
+    /// [`Tenant::close`] weighs.
+    pub fn keeps(&self, retention: Duration) {
+        self.shared.keeps.store(retention.as_millis() as i64, Relaxed);
+    }
+
+    /// What `m` needs once what is too old is gone.
+    fn needs(&self, mut m: Manifest, retention_ms: i64) -> Result<(u64, u64)> {
+        m.retention_ms = m.retention_ms.min(retention_ms);
         m.trim(now_ms());
-        Some(m.weight(&self.shared.id).ok()?.0)
+        let w = m.weight(&self.shared.id)?;
+        Ok((w.0, w.1))
     }
 
     pub fn id(&self) -> &str {
@@ -788,7 +800,8 @@ impl Tenant {
     }
 
     /// Wait for everything appended and forget the tenant, whose manifest then has all of it and
-    /// names no log. Usually it does already. Returns what [`Log::stored_bytes`] would.
+    /// names no log. Usually it does already. Returns what [`Log::stored_bytes`] would once the history that
+    /// is over is gone: a tenant that rests writes nothing, and its manifest still has it.
     pub async fn close(self) -> Result<(u64, u64)> {
         self.close_with(None).await
     }
@@ -800,8 +813,7 @@ impl Tenant {
         if state.is_some() || !self.rests() {
             self.shared.write(&mut held, &Step::Close(state)).await?;
         }
-        let w = held.m.weight(self.id())?;
-        Ok((w.0, w.1))
+        self.needs(held.m.clone(), self.shared.keeps.load(Relaxed))
     }
 }
 
