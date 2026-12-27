@@ -2532,13 +2532,7 @@ impl Ddl<'_, '_> {
                 // (addFkConstraint: ChooseConstraintName(conname, NULL, ""), unique in the
                 // schema.)
                 let name = if part.constraints.iter().any(|c| c.name == con.name) {
-                    let schema = part.schema;
-                    crate::catalog::ObjectName::new(&con.name, None, "").choose(|n| {
-                        part.constraints.iter().any(|c| c.name == n)
-                            || self.cat.tables.values().any(|t| {
-                                t.schema == schema && t.constraints.iter().any(|c| c.name == n)
-                            })
-                    })
+                    crate::catalog::ObjectName::new(&con.name, None, "").choose(|n| self.constraint_named(part.schema, Some(part), n))
                 } else {
                     con.name.clone()
                 };

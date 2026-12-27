@@ -3365,7 +3365,7 @@ impl Ddl<'_, '_> {
                     saw_not_null = true;
                     d.not_null = true;
                     d.not_null_name = Some(if c.conname.is_empty() {
-                        format!("{name}_not_null")
+                        self.domain_constraint_name(&d, "not_null", |n| order.iter().any(|x| x == n))
                     } else {
                         c.conname.clone()
                     });
@@ -3401,14 +3401,7 @@ impl Ddl<'_, '_> {
                     }
                     let e = c.raw_expr.as_deref().unwrap();
                     let cname = if c.conname.is_empty() {
-                        let base_name = format!("{name}_check");
-                        let mut n = base_name.clone();
-                        let mut i = 1;
-                        while pending_checks.iter().any(|(x, _)| *x == n) {
-                            n = format!("{base_name}{i}");
-                            i += 1;
-                        }
-                        n
+                        self.domain_constraint_name(&d, "check", |n| order.iter().any(|x| x == n))
                     } else {
                         c.conname.clone()
                     };
