@@ -71,7 +71,7 @@ use query::{QueryCtx, arc};
 use search_index::collector::top_docs::{TopScoreCollector, TotalRelation};
 use search_index::collector::top_field::{FieldDoc, SortKey, SortValue, TopFieldCollector};
 use search_index::collector::compose::{MinScore, MultiCollector, PostFilter, TerminateAfter};
-use search_index::query::{BooleanQuery, MatchAllQuery, Occur};
+use search_index::query::{BooleanQuery, MatchAllQuery, Occur, patterns};
 use search_index::{Collector, QueryRef, Searcher};
 use std::sync::Arc;
 
@@ -2682,12 +2682,14 @@ fn run_query_phases(n: usize, run: &(dyn Fn(usize) -> EsResult<ShardResult> + Sy
     let slots: Vec<parking_lot::Mutex<Option<EsResult<ShardResult>>>> = (0..n).map(|_| parking_lot::Mutex::new(None)).collect();
     let opensearch = crate::opensearch::active();
     let lookups = extra::LookupScope::current();
+    let patterns = patterns::Scope::current();
     let page = contexts::page_state();
     // The request's cancellation (`_tasks/_cancel`, a closed connection) and its limit reach
     // every shard.
     let ctl = search_index::search::ambient_control().map(|c| search_index::search::SearchControl { cancelled: c.cancelled, limit: c.limit, ..Default::default() });
     pool::for_each_index(pool::Kind::Search, n, (n - 1).min(cores - 1), &|i| {
         let _lookups = extra::LookupScope::adopt(lookups.clone());
+        let _patterns = patterns::Scope::adopt(patterns.clone());
         let _ambient = ctl.clone().map(|c| search_index::search::set_ambient_control(Some(c)));
         let r = crate::opensearch::with(opensearch, || contexts::with_page(page.clone(), || run(i)));
         *slots[i].lock() = Some(r);
@@ -2723,6 +2725,7 @@ pub(super) fn context_checks_of(t: &Target, req: &SearchRequest) -> EsResult<()>
 pub fn execute_on(cluster: &Cluster, req: &SearchRequest, targets: &[Target]) -> EsResult<SearchOutcome> {
     // The search's shard tasks (`_tasks`), under the request's task.
     let _tasks = crate::tasks::search_started(cluster, req, targets);
+    let _patterns = patterns::Scope::enter();
     // The request's limit bounds every phase (DFS, can-match, knn, query, reduce, fetch); the
     // phases without a partial answer fail when it passes.
     let _bound = bound_request(cluster);
@@ -3465,11 +3468,13 @@ fn fetch_parallel(page: &[(usize, ShardHit)], render: impl Fn(usize, &ShardHit) 
     let slots: Vec<parking_lot::Mutex<Vec<UnitOutcome>>> = (0..units.len()).map(|_| parking_lot::Mutex::new(Vec::new())).collect();
     let opensearch = crate::opensearch::active();
     let lookups = extra::LookupScope::current();
+    let patterns = patterns::Scope::current();
     let page_state = contexts::page_state();
     // The fetch phase's deadline and cancellation reach the scripts each unit runs.
     let ctl = search_index::search::ambient_control();
     pool::for_each_index(pool::Kind::Search, units.len(), (units.len() - 1).min(cores - 1), &|u| {
         let _lookups = extra::LookupScope::adopt(lookups.clone());
+        let _patterns = patterns::Scope::adopt(patterns.clone());
         let _ambient = ctl.clone().map(|c| search_index::search::set_ambient_control(Some(c)));
         let out = crate::opensearch::with(opensearch, || {
             contexts::with_page(page_state.clone(), || {
@@ -4535,6 +4540,7 @@ pub(crate) fn add_pit_tiebreaker(src: &mut SearchSource) {
 
 /// Runs a parsed search request: plain, the first page of a scroll, or on a point in time.
 pub fn run(ctx: &Ctx, mut req: SearchRequest) -> EsResult<SearchOutcome> {
+    let _patterns = patterns::Scope::enter();
     // OpenSearch: `_shard_doc` only breaks ties between the shards of a point in time.
     if ctx.cluster.dialect == crate::cluster::Dialect::OpenSearch
         && req.source.pit.is_none()
@@ -5271,6 +5277,7 @@ pub fn count(ctx: &Ctx) -> EsResult<Reply> {
     let mut terminated_early = false;
     // One limit for every shard of the count.
     let _bound = bound_request(ctx.cluster);
+    let _patterns = patterns::Scope::enter();
     for (i, t) in targets.iter().enumerate() {
         // A count is a search (`RestCountAction`): each shard stops at the search's own
         // deadline and counts what it reached.

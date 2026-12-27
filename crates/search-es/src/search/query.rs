@@ -18,7 +18,7 @@ use search_codec::points::encode;
 use search_index::query::{
     BooleanQuery, BoostQuery, ConstantScoreQuery, DisMaxQuery, DocValuesRangeQuery, DocValuesTermsQuery, DvRange, FieldExistsQuery,
     MatchAllQuery, MatchNoneQuery, MultiTermQuery, Occur, PointInSetQuery, PointType, RewriteMethod,
-    TermQuery, ToParentQuery,
+    TermQuery, ToParentQuery, patterns,
 };
 use search_index::schema::ID_FIELD;
 use search_index::{QueryRef, Searcher};
@@ -731,9 +731,14 @@ impl<'a> QueryCtx<'a> {
     }
 
     /// Converts a query (boost and `_name` applied). The automata of all it's made of are
-    /// charged to the `request` breaker for as long as the query is kept.
+    /// charged to the `request` breaker for as long as the query is kept, and what compiling
+    /// them takes counts for the whole search ([`patterns`]): once that is used up it fails,
+    /// though a lenient query goes on without a field whose pattern is too complex by itself.
     pub fn to_query(&self, q: &Query) -> EsResult<QueryRef> {
-        crate::breaker::charging_automata(|| self.cluster.breakers.request(self.cluster, self.st), || self.convert(q))?
+        let _patterns = patterns::Scope::enter();
+        let out = crate::breaker::charging_automata(|| self.cluster.breakers.request(self.cluster, self.st), || self.convert(q))?;
+        patterns::check().map_err(index_err)?;
+        out
     }
 
     fn convert(&self, q: &Query) -> EsResult<QueryRef> {
@@ -1006,9 +1011,8 @@ impl<'a> QueryCtx<'a> {
             // letters in any case among the decoded terms.
             let s = value_text(value);
             if case_insensitive {
-                let aut = search_codec::automaton::Dfa::wildcard(&escape_wildcard(&s), true, search_codec::automaton::dfa::DEFAULT_WORK_LIMIT)
-                    .map_err(|e| EsError::new(400, "too_complex_to_determinize_exception", e.to_string()))?;
-                let aut = Arc::new(super::version_field::Decoded::new(Arc::new(aut)));
+                let aut = patterns::wildcard(&escape_wildcard(&s), true).map_err(index_err)?;
+                let aut = Arc::new(super::version_field::Decoded::new(aut));
                 return Ok(arc(MultiTermQuery::automaton(n, aut, escape_wildcard(&s))));
             }
             return Ok(arc(TermQuery::new(n, super::version_field::encode(&s)?)));
