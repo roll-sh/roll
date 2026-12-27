@@ -220,6 +220,137 @@ last_value:int8
 6
 -- SELECT 1
 
+> CREATE TABLE f (k int, m text)
+-- CREATE TABLE
+
+> INSERT INTO f VALUES (3, 'b'), (4, 'C')
+-- INSERT 0 2
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> CREATE FUNCTION refused(q text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN EXECUTE q; RETURN 'runs'; EXCEPTION WHEN others THEN RETURN sqlstate || ' ' || sqlerrm; END $$
+-- CREATE FUNCTION
+
+> SELECT refused($q$SELECT id < ANY (SELECT k FROM f), count(*) FROM u GROUP BY id > ANY (SELECT k FROM f)$q$)
+refused:text
+42803 column "u.id" must appear in the GROUP BY clause or be used in an aggregate function
+-- SELECT 1
+
+> SELECT refused($q$SELECT id = ANY (SELECT k FROM f), count(*) FROM u GROUP BY id <> ANY (SELECT k FROM f)$q$)
+refused:text
+42803 column "u.id" must appear in the GROUP BY clause or be used in an aggregate function
+-- SELECT 1
+
+> SELECT refused($q$SELECT id < ANY (SELECT k FROM f), count(*) FROM u GROUP BY id < ALL (SELECT k FROM f)$q$)
+refused:text
+42803 column "u.id" must appear in the GROUP BY clause or be used in an aggregate function
+-- SELECT 1
+
+> SELECT refused($q$SELECT (SELECT bool_or(u.id + z.k * 0 < ANY (SELECT k FROM f)) FROM f z), count(*) FROM u GROUP BY (SELECT bool_or(u.id + z.k * 0 > ANY (SELECT k FROM f)) FROM f z)$q$)
+refused:text
+42803 subquery uses ungrouped column "u.id" from outer query
+-- SELECT 1
+
+> SELECT refused($q$SELECT DISTINCT ON (id > ANY (SELECT k FROM f)) id FROM u ORDER BY id < ANY (SELECT k FROM f), id$q$)
+refused:text
+42P10 SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+-- SELECT 1
+
+> SELECT id < ANY (SELECT k FROM f) a, id FROM u ORDER BY id > ANY (SELECT k FROM f), id
+a:bool | id:int4
+t | 1
+t | 2
+t | 3
+f | 4
+f | 5
+f | 6
+-- SELECT 6
+
+> SELECT id <= ALL (SELECT k FROM f) a, id FROM u ORDER BY id < ALL (SELECT k FROM f), id
+a:bool | id:int4
+t | 3
+f | 4
+f | 5
+f | 6
+t | 1
+t | 2
+-- SELECT 6
+
+> SELECT chr(96 + id) LIKE ANY (SELECT m FROM f) a, id FROM u ORDER BY chr(96 + id) ILIKE ANY (SELECT m FROM f), id
+a:bool | id:int4
+f | 1
+f | 4
+f | 5
+f | 6
+t | 2
+f | 3
+-- SELECT 6
+
+> SELECT DISTINCT ON (id > ANY (SELECT k FROM f)) id < ANY (SELECT k FROM f) a, id FROM u ORDER BY id > ANY (SELECT k FROM f), id
+a:bool | id:int4
+t | 1
+f | 4
+-- SELECT 2
+
+> SELECT id, id < ANY (SELECT k FROM f) a, count(*) OVER (PARTITION BY id > ANY (SELECT k FROM f)) FROM u ORDER BY id
+id:int4 | a:bool | count:int8
+1 | t | 3
+2 | t | 3
+3 | t | 3
+4 | f | 3
+5 | f | 3
+6 | f | 3
+-- SELECT 6
+
+> CREATE FUNCTION fa(int) RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''sq'') % 2 + 0 * $1 FROM f LIMIT 1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fb(int) RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''sq'') % 2 + 0 * $1 FROM f LIMIT 1'
+-- CREATE FUNCTION
+
+> SELECT id, fa(id) a, count(*) OVER (PARTITION BY fb(id)) FROM u ORDER BY id
+id:int4 | a:int8 | count:int8
+1 | 1 | 3
+2 | 0 | 3
+3 | 1 | 3
+4 | 0 | 3
+5 | 1 | 3
+6 | 0 | 3
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+12
+-- SELECT 1
+
+> ALTER SEQUENCE sq RESTART
+-- ALTER SEQUENCE
+
+> SELECT id, fa(id) a, count(*) OVER (PARTITION BY fa(id)) FROM u ORDER BY id
+id:int4 | a:int8 | count:int8
+1 | 1 | 3
+2 | 0 | 3
+3 | 1 | 3
+4 | 0 | 3
+5 | 1 | 3
+6 | 0 | 3
+-- SELECT 6
+
+> SELECT last_value FROM sq
+last_value:int8
+6
+-- SELECT 1
+
+> SELECT fa(1), count(*) FROM u GROUP BY fb(1)
+fa:int8 | count:int8
+0 | 3
+1 | 3
+-- SELECT 2
+
+> SELECT fa(id), count(*) FROM u GROUP BY fb(id)
+ERROR 42803: column "u.id" must appear in the GROUP BY clause or be used in an aggregate function (at 11)
+
 > DROP SCHEMA a365osq CASCADE
 -- DROP SCHEMA
 

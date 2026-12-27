@@ -1072,6 +1072,13 @@ impl Expr {
                     && a.params.iter().zip(&b.params).all(|(x, y)| x.same_query_as(y))
                     && a.left.len() == b.left.len()
                     && a.left.iter().zip(&b.left).all(|(x, y)| x.same_query_as(y))
+                    && a.ops.len() == b.ops.len()
+                    && a.ops.iter().zip(&b.ops).all(|(f, g)| same_fn(f, g))
+                    // (A function's call: of that function, whatever its body is.)
+                    && match (&a.call, &b.call) {
+                        (Some(f), Some(g)) => same_fn(&f.def, &g.def) && f.oper == g.oper,
+                        (f, g) => f.is_none() && g.is_none(),
+                    }
                     && as_written(&a.plan) == as_written(&b.plan)
             }
             // (Sublinks below a call or a cast: `abs((SELECT 1))`.)
@@ -1158,7 +1165,9 @@ fn as_written(p: &crate::sql::plan::Plan) -> Vec<String> {
                 Expr::Subquery(mut s) => {
                     let q = std::sync::Arc::make_mut(&mut s.plan);
                     go(q, ctes, out);
-                    out.push(format!("{:?} {:?} {:?} {q:?}", s.kind, s.params, s.left));
+                    let ops: Vec<_> = s.ops.iter().map(|f| (f.oid, f.name)).collect();
+                    let call = s.call.as_ref().map(|c| (c.def.oid, c.def.name, c.oper));
+                    out.push(format!("{:?} {:?} {:?} {ops:?} {call:?} {q:?}", s.kind, s.params, s.left));
                     s.id = 0;
                     Expr::Subquery(s)
                 }
