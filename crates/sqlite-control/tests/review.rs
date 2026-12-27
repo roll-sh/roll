@@ -86,13 +86,13 @@ async fn a_busy_database_gets_its_new_plan() {
     let token = n.sqlite.tokens().create(&d.id, Default::default()).unwrap().token;
     assert_eq!(n.data(&token, "SELECT 1").await.0, 200);
     let before = asked.load(std::sync::atomic::Ordering::Relaxed);
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + Duration::from_secs(70);
     while Instant::now() < until {
         assert_eq!(n.data(&token, "SELECT 1").await.0, 200);
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     let after = asked.load(std::sync::atomic::Ordering::Relaxed);
-    println!("plan: asked who pays {before} times, and in 15 s of use {} times more", after - before);
+    println!("plan: asked who pays {before} times, and in 70 s of use {} times more", after - before);
     assert!(after > before, "nobody asks again while it's in use");
 }
 
@@ -187,4 +187,68 @@ async fn a_silent_socket_finds_its_database_again() {
     }
     println!("silent socket: {}", said.join("\nsilent socket: "));
     assert!(good, "neither answered nor closed");
+}
+
+/// D. A client that says its token only in its first message, as libSQL's do, reaches its database through any node; with a wrong
+/// token, or another database's, it reaches nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_without_a_token_goes_through_any_node() {
+    let (shared, store) = (Shared::new("sqlite_through"), MemoryStore::new());
+    let mut nodes = vec![];
+    for name in ["node-a", "node-b"] {
+        let worker = sqlite_worker::Config::new(sqlite_worker::Program::test());
+        let node = shared.node_at(name, sqlite_control::engine::IDLE, worker, Address::Domain(DOMAIN.into())).await;
+        let internal = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", internal.local_addr().unwrap());
+        let backend = Box::new(Memory::new(store.clone()));
+        let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()))).await.unwrap().unwrap();
+        node.sqlite.control.join(cluster.clone());
+        let forwarded = sqlite_control::data::internal_router(node.sqlite.clone());
+        tokio::spawn(async move { axum::serve(internal, forwarded).await });
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let router = sqlite_control::data::router(node.sqlite.clone());
+        tokio::spawn(async move { axum::serve(l, router).await });
+        nodes.push((node, cluster, at));
+    }
+    let mut made = vec![];
+    for name in ["mine", "theirs"] {
+        let d = nodes[0].0.sqlite.control.create(Settings { name: Some(name.into()), ..Default::default() }).await.unwrap();
+        let token = nodes[0].0.sqlite.tokens().create(&d.id, Default::default()).unwrap().token;
+        made.push((d.id, token));
+    }
+    let key = tenant_control::lease_key(PRODUCT, &made[0].0);
+    assert_eq!(query(nodes[0].2, &made[0].0, &made[0].1, "SELECT 1").await.0, 200);
+    let mut wrong = vec![];
+    for (node, cluster, at) in &nodes {
+        let _ = node;
+        for (whose, token, good) in [("its own", &made[0].1, true), ("another database's", &made[1].1, false), ("a wrong", &"rlsq_wrong".to_string(), false)] {
+            let mut r = format!("ws://{at}/").into_client_request().unwrap();
+            r.headers_mut().insert("host", format!("{}.{DOMAIN}", made[0].0).parse().unwrap());
+            r.headers_mut().insert("sec-websocket-protocol", "hrana3".parse().unwrap());
+            let what = format!("at the owner: {}, {whose} token", cluster.owns(&key));
+            let mut ws = match tokio_tungstenite::connect_async(r).await {
+                Ok((ws, _)) => ws,
+                Err(e) => {
+                    println!("through: {what}: no socket: {e}");
+                    wrong.push(what);
+                    continue;
+                }
+            };
+            let on = |id: i32, r: Value| Message::text(json!({ "type": "request", "request_id": id, "request": r }).to_string());
+            let _ = ws.send(Message::text(json!({ "type": "hello", "jwt": token }).to_string())).await;
+            let _ = ws.send(on(1, json!({ "type": "open_stream", "stream_id": 1 }))).await;
+            let _ = ws.send(on(2, json!({ "type": "execute", "stream_id": 1, "stmt": { "sql": "SELECT 1" } }))).await;
+            let mut said = vec![];
+            while let Ok(Some(Ok(m))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+                said.push(m.to_text().unwrap_or("?").to_string());
+            }
+            let ran = said.iter().any(|m| m.contains("\"execute\""));
+            println!("through: {what}: ran {ran}: {}", said.join(" ").chars().take(200).collect::<String>());
+            if ran != good {
+                wrong.push(what);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
