@@ -428,6 +428,8 @@ pub(crate) struct Ddl<'c, 'a> {
     /// (AttachPartitionEnsureIndexes): an invalid one isn't taken. (CREATE INDEX on the
     /// parent takes it, and is invalid itself then.)
     pub attaching: bool,
+    /// ATTACH PARTITION clones the foreign keys: the rows of the table are new to them.
+    pub attaching_rows: bool,
     /// The oldest row xmin at or past the table's frozen xid that VACUUM's measure of it saw:
     /// (table, that frozen xid, the xmin; u64::MAX: none), so `advance_frozen_xid` doesn't
     /// read the table again; with a TOAST table, the same of the rows with values stored out
@@ -468,6 +470,7 @@ macro_rules! moved {
             merge_notices: std::mem::take(&mut $from.merge_notices),
             combined_types: std::mem::take(&mut $from.combined_types),
             attaching: std::mem::take(&mut $from.attaching),
+            attaching_rows: std::mem::take(&mut $from.attaching_rows),
             measured_xmin: std::mem::take(&mut $from.measured_xmin),
             vacuumed: std::mem::take(&mut $from.vacuumed),
             targrows: std::mem::take(&mut $from.targrows),
@@ -502,6 +505,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             merge_notices: Vec::new(),
             combined_types: None,
             attaching: false,
+            attaching_rows: false,
             lock_nowait: false,
             measured_xmin: Default::default(),
             vacuumed: None,

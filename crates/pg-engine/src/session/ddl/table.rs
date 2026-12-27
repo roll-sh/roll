@@ -5632,10 +5632,15 @@ impl Ddl<'_, '_> {
                 self.combined_types = Some((Arc::new(Table::clone(&t)), Vec::new()));
             }
         }
-        for c in &s.cmds {
-            let Some(NodeEnum::AlterTableCmd(cmd)) = inner(c) else {
-                continue;
-            };
+        // (ATRewriteCatalogs: pass by pass, as written in each. A constraint may name a column the statement adds after it.)
+        let mut cmds: Vec<&pb::AlterTableCmd> = (s.cmds.iter())
+            .filter_map(|c| match inner(c) {
+                Some(NodeEnum::AlterTableCmd(cmd)) => Some(&**cmd),
+                _ => None,
+            })
+            .collect();
+        cmds.sort_by_key(|c| alter_pass(c));
+        for cmd in cmds {
             // ATPrepCmd: a partition pending detach takes nothing but FINALIZE.
             if t.detach_pending
                 && t.partbound.is_some()
@@ -11130,6 +11135,31 @@ fn index_compatible(
         );
         (c.opclass != 0 || (a == b && a != 0)) && !polymorphic && same_coll
     })
+}
+
+/// The pass an ALTER TABLE subcommand runs in (AlterTablePass; an added constraint's by its kind: ATParseTransformCmd).
+fn alter_pass(cmd: &pb::AlterTableCmd) -> u8 {
+    use pb::AlterTableType as A;
+    use pb::ConstrType as C;
+    match A::try_from(cmd.subtype).unwrap_or(A::Undefined) {
+        A::AtDropColumn | A::AtDropConstraint | A::AtDropNotNull | A::AtDropIdentity | A::AtDropExpression => 0,
+        A::AtColumnDefault if cmd.def.is_none() => 0,
+        A::AtAlterColumnType => 1,
+        A::AtAddColumn => 2,
+        A::AtSetExpression => 3,
+        A::AtSetNotNull | A::AtSetIdentity => 7,
+        A::AtAddIndex | A::AtAddIndexConstraint => 8,
+        A::AtColumnDefault | A::AtCookedColumnDefault | A::AtAddIdentity => 10,
+        A::AtAddConstraint => match cmd.def.as_deref().and_then(inner) {
+            Some(NodeEnum::Constraint(c)) => match C::try_from(c.contype) {
+                Ok(C::ConstrNotnull) => 7,
+                Ok(C::ConstrPrimary | C::ConstrUnique | C::ConstrExclusion) => 8,
+                _ => 10,
+            },
+            _ => 10,
+        },
+        _ => 11,
+    }
 }
 
 /// Whether an ALTER TABLE subcommand runs in a pass before AT_PASS_OLD_INDEX (dropping,
