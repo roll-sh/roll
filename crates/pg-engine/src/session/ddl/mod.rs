@@ -1231,7 +1231,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let mut scope = Scope::default();
         for (oid, _, t) in before.tables.changes(&self.cat.tables) {
             let Some(t) = t.filter(|t| !t.temporary) else { continue };
-            let key = |k: &crate::catalog::PartKeyCol| k.opclass.is_some() || k.expr.is_some() || collated(&k.collation);
+            let key = |k: &crate::catalog::PartKeyCol| own(&k.class) || k.expr.is_some() || collated(&k.collation);
             if t.foreign.is_some()
                 || t.partkey.as_ref().is_some_and(|k| k.cols.iter().any(key))
                 || t.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Check { .. }))

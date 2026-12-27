@@ -1592,15 +1592,10 @@ fn userobj_depends(cat: &Catalog, scope: Option<&Scope>, out: &mut Out) {
     }
     for t in pick(&cat.tables, scope.map(|s| &s.tables)) {
         let Some(key) = &t.partkey else { continue };
-        let am = if key.strategy == super::PartStrategy::Hash { 405 } else { 403 };
         for k in &key.cols {
-            if let Some(oid) = k
-                .opclass
-                .as_ref()
-                .and_then(|n| cat.opclasses.values().find(|c| c.method == am && &c.name == n))
-                .map(|c| c.oid)
-            {
-                out.add((REL, t.oid, 0), (OPCLASS, oid, 0), 'n');
+            let class = k.class_in(cat, key.strategy);
+            if cat.opclasses.contains_key(&class) {
+                out.add((REL, t.oid, 0), (OPCLASS, class, 0), 'n');
             }
         }
     }
