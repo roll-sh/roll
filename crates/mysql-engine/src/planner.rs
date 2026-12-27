@@ -798,7 +798,7 @@ struct Choice {
     cost: f64,
     /// In the order asked for, and no more of it are read than a LIMIT wants.
     stops: bool,
-    /// About how many rows it reads if it goes on to its end.
+    /// About how many rows it reads if it goes on to its end, by what is known: bounds may leave them all.
     reads: f64,
 }
 
@@ -1015,6 +1015,7 @@ impl Ask<'_> {
             n => self.table.distinct(i.id, n + within).map(|d| d / self.read.1).map_or((rows * 0.1f64.powi(n as i32)).max(1.0), |d| (rows / d).max(1.0)),
         };
         let mut ranges = 1.0;
+        let mut bounded = None;
         let access = match several {
             Some(list) => {
                 ranges = list.len() as f64;
@@ -1037,6 +1038,7 @@ impl Ask<'_> {
             None if whole_key(fixed) => Access::Points(vec![prefix]),
             None => {
                 if ranged {
+                    bounded = Some(found);
                     let both = like.is_some() || !matches!(low, Bound::Unbounded) && !matches!(high, Bound::Unbounded);
                     found = (found * if both { 0.1 } else { 0.3 }).max(1.0);
                 }
@@ -1053,7 +1055,7 @@ impl Ask<'_> {
         } else if !self.order.is_empty() {
             cost += found * found.log2().max(1.0) * 0.1;
         }
-        Some(Choice { index, access, covering, reverse, rows: (found * self.passes(&answered)).max(0.01), answered, cost, stops: ordered && self.limit.is_some(), reads: found })
+        Some(Choice { index, access, covering, reverse, rows: (found * self.passes(&answered)).max(0.01), answered, cost, stops: ordered && self.limit.is_some(), reads: bounded.unwrap_or(found) })
     }
 
     /// `column LIKE pattern`, when the pattern says what the column begins with, in the order of its keys. The
