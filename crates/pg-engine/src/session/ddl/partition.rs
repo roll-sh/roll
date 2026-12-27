@@ -1287,6 +1287,16 @@ impl Ddl<'_, '_> {
                 c.parent = 0;
                 c.inhcount = 0;
                 if matches!(c.kind, ConstraintKind::ForeignKey { .. }) {
+                    // (A clone's oid has two more after it, its check triggers'. The action triggers it needs now take those
+                    // (`trigger::ri_triggers`), so the check triggers get two of their own, which nothing else has.)
+                    if c.ri_check == 0 {
+                        c.ri_check = self.cat.alloc_oids(2) - 1;
+                        for e in &mut c.ri_enabled {
+                            if let k @ 1..=2 = e.0.wrapping_sub(c.oid) {
+                                e.0 = c.ri_check + k;
+                            }
+                        }
+                    }
                     own_fks.push(c.clone());
                 }
             }
