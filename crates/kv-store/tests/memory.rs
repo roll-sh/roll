@@ -60,12 +60,23 @@ fn it_takes_what_it_says() {
 /// tables too early.
 async fn commits_in_memory_are_counted() {
     let dir = tempfile::tempdir().unwrap();
+    let store = store_in(dir.path(), StoreOptions { memtable_bytes: 1 << 30, memtables_bytes: 1 << 30, ..Default::default() }, LogConfig::default()).await;
+    // The log keeps the first 16 MB of what was committed, for all databases (but for the first two commits,
+    // which go into the manifest): not the store's rows.
+    store.create("mysql/first", Duration::ZERO).await.unwrap();
+    let first = store.open("mysql/first").await.unwrap();
+    for some in 0..9u32 {
+        let tx = first.begin(TxOptions::default()).unwrap();
+        for i in 0..4000 {
+            tx.load(key(some * 4000 + i), Some(value(i.into(), 1000))).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
     for size in [8, 100, 1000] {
-        let store = store_in(dir.path(), StoreOptions { memtable_bytes: 1 << 30, memtables_bytes: 1 << 30, ..Default::default() }, LogConfig::default()).await;
         let id = format!("mysql/m{size}");
         store.create(&id, Duration::ZERO).await.unwrap();
         let db = store.open(&id).await.unwrap();
-        let before = NOW.load(Relaxed);
+        let (before, counted) = (NOW.load(Relaxed), store.stats().unflushed_bytes);
         for some in 0..20u32 {
             let tx = db.begin(TxOptions::default()).unwrap();
             for i in 0..2000 {
@@ -74,9 +85,11 @@ async fn commits_in_memory_are_counted() {
             tx.commit().await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let (takes, says) = (NOW.load(Relaxed) - before, store.stats().unflushed_bytes);
+        let (takes, says) = (NOW.load(Relaxed) - before, store.stats().unflushed_bytes - counted);
         println!("40,000 rows of {size} bytes take {takes} bytes, counted {says}");
         assert!(says * 5 > takes * 4 && says * 4 < takes * 5, "rows of {size} bytes: {takes} bytes taken, {says} counted");
+        // (Open until the end: a close would write.)
+        std::mem::forget(db);
     }
 }
 
@@ -118,7 +131,8 @@ async fn many_loads_take_turns() {
     // (Memtables may fill to twice their bytes before writers wait.)
     let given = cache + 2 * memtables + work + 8 * tx * 3 / 2 + 2 * pending;
     println!("8 loads of 18 MB at once take {} MB at most, of {} MB given", most / MB, given / MB);
-    assert!(most < given, "{} MB taken, {} given", most / MB, given / MB);
+    // (Without turns these take 141 MB, and in turn 38: measured on 2026-12-27.)
+    assert!(most < given / 2, "{} MB taken, {} given", most / MB, given / MB);
     for db in dbs {
         assert_eq!(all(&db.begin(TxOptions::default()).unwrap()).await.len(), 18_000);
     }
