@@ -1,7 +1,9 @@
 //! Control logic: projects, branches, endpoints, wake-on-connect and suspend.
 
-use crate::compute::{DockerDriver, RunSpec, clone_dir, container_name, has_cluster};
+use crate::compute::{DockerDriver, RunSpec, clone_dir, has_cluster};
 use crate::config::Config;
+use crate::driver::Driver;
+use crate::engine::{EngineDriver, EngineSpec, prefix};
 use crate::history::Target;
 use crate::ids::{new_id, new_password, now};
 use crate::store::{Branch, ComputeAnswers, Endpoint, EndpointState, LocalState, Project, READ_ONLY, READ_WRITE, Store};
@@ -44,7 +46,7 @@ pub type Result<T> = std::result::Result<T, ControlError>;
 pub struct Control {
     pub config: Config,
     pub store: Store,
-    pub driver: DockerDriver,
+    pub driver: Driver,
     pub objects: Objects,
     connections: Mutex<HashMap<String, usize>>,
     /// Serialises start/stop/branch operations per endpoint.
@@ -71,6 +73,9 @@ pub struct Control {
     touched: Mutex<HashMap<String, std::time::Instant>>,
     /// Whether an image runs a pooler, for images pinned by digest (which can't move).
     image_pools: Mutex<HashMap<String, bool>>,
+    /// What an engine's branch holds in object storage, by branch, as of its last activity
+    /// ([`Control::stored_bytes`]).
+    pub(crate) sizes: Mutex<HashMap<String, (String, i64, u64)>>,
     /// Whether a project is at home in a workspace project ([`Control::set_homed`]): there its
     /// owner role is a member's to hold, so the operator's SQL never runs as the superuser.
     homed: std::sync::OnceLock<HomedFn>,
@@ -139,12 +144,20 @@ impl Control {
             };
         }
         let store = Store::open(&config.home.join("state.db"))?;
-        let driver = DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?, config.compute_networks).await?;
-        let objects = Objects::new(&config.storage)?;
+        // (An engine's commits are only as safe as a write to a local directory here is.)
+        let objects = match config.engine {
+            Some(_) => Objects::new_durable(&config.storage)?,
+            None => Objects::new(&config.storage)?,
+        };
+        let driver = match &config.engine {
+            Some(bin) => Driver::Engine(EngineDriver::new(bin, &config.home, objects.clone())?),
+            None => Driver::Docker(DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?, config.compute_networks).await?),
+        };
         let control = Arc::new(Self {
             pooler_ready: Mutex::default(),
             touched: Mutex::default(),
             image_pools: Mutex::default(),
+            sizes: Mutex::default(),
             homed: std::sync::OnceLock::new(),
             config,
             store,
@@ -160,11 +173,13 @@ impl Control {
             learning: Mutex::default(),
             holder: new_id("node"),
         });
-        if let Some(socket) = control.driver.wal.socket() {
+        if let Driver::Docker(d) = &control.driver
+            && let Some(socket) = d.wal.socket()
+        {
             crate::api::serve_wal(control.clone(), &socket)?;
         }
         // No decoy's login should wait for its image's answers: learn them now, in the background.
-        if control.config.learn_answers_at_start {
+        if control.config.learn_answers_at_start && control.driver.engine().is_none() {
             for v in SUPPORTED_VERSIONS {
                 tokio::spawn(control.clone().learn_ahead(control.config.image(v), v));
             }
@@ -384,6 +399,22 @@ impl Control {
         self.config.replica_path(e.dir_name())
     }
 
+    /// What computes of `pg_version` run, by reference.
+    pub fn image(&self, pg_version: u32) -> String {
+        match self.driver.engine() {
+            Some(e) => e.image.clone(),
+            None => self.config.image(pg_version),
+        }
+    }
+
+    /// The major versions a project can have.
+    pub fn versions(&self) -> &'static [u32] {
+        match self.driver.engine() {
+            Some(_) => &[18],
+            None => &SUPPORTED_VERSIONS,
+        }
+    }
+
     fn shared_buffers_mb(&self, ep: &Endpoint) -> u64 {
         self.config.mem_mb(ep.min_cu) / 4
     }
@@ -400,7 +431,12 @@ impl Control {
         {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             // Cheap liveness probe; a compute that died underneath us gets restarted below.
-            if crate::compute::answers(port).await {
+            let up = match self.driver.engine() {
+                // (Its port may be another compute's by now.)
+                Some(e) => e.ports(endpoint_id).is_some_and(|p| p.direct == port),
+                None => crate::compute::answers(port).await,
+            };
+            if up {
                 self.store.touch_endpoint(endpoint_id)?;
                 return Ok(addr);
             }
@@ -411,7 +447,7 @@ impl Control {
         let branch = self.store.branch(&ep.branch_id)?.ok_or_else(|| ControlError::NotFound(ep.branch_id.clone()))?;
         let started = std::time::Instant::now();
         // A start from local data, as most are: not initdb's, a restore's or a new replica's.
-        let ordinary = match ep.is_primary() {
+        let ordinary = self.driver.engine().is_some() || match ep.is_primary() {
             true => has_cluster(&self.branch_path(&branch), project.pg_version) && !branch.pending_recovery,
             false => has_cluster(&self.replica_path(&ep), project.pg_version),
         };
@@ -419,6 +455,17 @@ impl Control {
         self.pooler_ready.lock().unwrap().remove(endpoint_id);
 
         let result = async {
+            let cu = ep.cu.clamp(ep.min_cu, ep.max_cu);
+            if let Some(engine) = self.driver.engine() {
+                let spec = EngineSpec {
+                    endpoint_id,
+                    prefix: prefix(branch.dir_name()),
+                    password: &project.password,
+                    mem_mb: self.config.mem_mb(ep.max_cu),
+                    history: Duration::from_secs(project.history_retention_s.max(0) as u64),
+                };
+                return Ok((engine.run(&spec, READY_TIMEOUT).await?, cu));
+            }
             let (data_dir, recover, slow) = if ep.is_primary() {
                 let (dir, recover) = self.hydrate(&branch, &project).await?;
                 (dir, recover, recover)
@@ -443,7 +490,6 @@ impl Control {
                 }
                 (dir, false, fresh)
             };
-            let cu = ep.cu.clamp(ep.min_cu, ep.max_cu);
             let spec = RunSpec {
                 endpoint_id,
                 project_id: &project.id,
@@ -457,7 +503,7 @@ impl Control {
                 cache_mb: self.config.mem_mb(ep.max_cu) * 3 / 4,
                 pooler: self.config.pool_settings(cu),
             };
-            let ports = self.driver.run(&spec, if slow { RECOVERY_TIMEOUT } else { READY_TIMEOUT }).await?;
+            let ports = self.driver.docker("PostgreSQL")?.run(&spec, if slow { RECOVERY_TIMEOUT } else { READY_TIMEOUT }).await?;
             let port = ports.direct;
             if recover {
                 self.finish_recovery(port, &project.password, project.pg_version).await?;
@@ -481,7 +527,7 @@ impl Control {
                 if ordinary {
                     self.starts.lock().unwrap().insert(endpoint_id.to_string(), started.elapsed());
                 }
-                tokio::spawn(self.clone().check_answers(endpoint_id.to_string(), self.config.image(project.pg_version), project.pg_version, port));
+                tokio::spawn(self.clone().check_answers(endpoint_id.to_string(), self.image(project.pg_version), project.pg_version, port));
                 info!(endpoint = endpoint_id, ms = started.elapsed().as_millis() as u64, "compute started");
                 Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
             }
@@ -574,8 +620,8 @@ impl Control {
             return Err(ControlError::Invalid("name must be 1-64 characters".into()));
         }
         let pg_version = pg_version.unwrap_or(self.config.default_pg_version);
-        if !SUPPORTED_VERSIONS.contains(&pg_version) {
-            return Err(ControlError::Invalid(format!("pg_version must be one of {SUPPORTED_VERSIONS:?}")));
+        if !self.versions().contains(&pg_version) {
+            return Err(ControlError::Invalid(format!("pg_version must be one of {:?}", self.versions())));
         }
         let project = Project {
             id: new_id("prj"),
@@ -695,6 +741,12 @@ impl Control {
             data_dir: None,
             app_password: None,
         };
+        if self.driver.engine().is_some() {
+            self.fork_branch(&parent, &parent_ep, &branch, at, schema_only).await?;
+            self.store.insert_branch(&branch)?;
+            self.insert_endpoint(project_id, &branch.id, READ_WRITE)?;
+            return Ok(branch);
+        }
         let dest = self.config.data_path(branch.dir_name());
         {
             let lock = self.lock(&parent_ep.id);
@@ -720,7 +772,7 @@ impl Control {
                 let _ = std::fs::remove_dir_all(&dest);
                 return Err(ControlError::Invalid("a structure-only branch can't be taken from a point in time".into()));
             }
-            if let Err(e) = self.driver.empty_offline(&dest, project.pg_version, &self.config.image(project.pg_version)).await {
+            if let Err(e) = self.driver.docker("A structure-only branch")?.empty_offline(&dest, project.pg_version, &self.config.image(project.pg_version)).await {
                 let _ = std::fs::remove_dir_all(&dest);
                 return Err(e.into());
             }
@@ -733,13 +785,14 @@ impl Control {
     /// A running parent's data into `dest`: a file-system copy under the backup API (shares
     /// blocks on XFS and btrfs), else `pg_basebackup`.
     pub(crate) async fn online_copy(&self, project: &Project, parent: &Branch, parent_ep: &str, dest: &std::path::Path) -> Result<()> {
-        match self.driver.online_clone(parent_ep, &project.password, &self.branch_path(parent), dest, project.pg_version).await {
+        let docker = self.driver.docker("A copy of a running compute")?;
+        match docker.online_clone(parent_ep, &project.password, &self.branch_path(parent), dest, project.pg_version).await {
             Ok(()) => Ok(()),
             Err(e) => {
                 tracing::warn!(error = %e, endpoint = parent_ep, "file-system branch copy failed; using pg_basebackup");
                 let _ = std::fs::remove_dir_all(dest);
                 let image = self.config.image(project.pg_version);
-                self.driver.basebackup(&project.id, parent_ep, &image, project.pg_version, &project.password, dest).await.map_err(Into::into)
+                docker.basebackup(&project.id, parent_ep, &image, project.pg_version, &project.password, dest).await.map_err(Into::into)
             }
         }
     }
@@ -773,6 +826,10 @@ impl Control {
         let _ = std::fs::remove_dir_all(self.branch_path(branch));
         let _ = std::fs::remove_dir_all(self.config.spool_dir(&branch.id));
         self.objects.delete_prefix(&pg_storage::objects::branch_prefix(&branch.id)).await?;
+        if self.driver.engine().is_some() {
+            self.objects.delete_prefix(&prefix(branch.dir_name())).await?;
+            self.sizes.lock().unwrap().remove(&branch.id);
+        }
         Ok(())
     }
 
@@ -810,22 +867,26 @@ impl Control {
         if !allow_private && (roll_net::literal_private_host(&url) || roll_net::private_ip(ip)) {
             return Err(ControlError::Invalid("a relay out goes to a public address, not a private one".into()));
         }
-        let addr = self.driver.open_egress(project_id, id, to).await?;
+        let addr = self.driver.docker("A subscription to another database")?.open_egress(project_id, id, to).await?;
         Ok(Egress { host: crate::compute::egress_name(id), addr })
     }
 
     /// The relay [`Self::open_egress`] made for `id`, removed (none is fine).
     pub async fn close_egress(&self, id: &str) -> Result<()> {
-        Ok(self.driver.close_egress(id).await?)
+        match &self.driver {
+            Driver::Docker(d) => Ok(d.close_egress(id).await?),
+            Driver::Engine(_) => Ok(()),
+        }
     }
 
     /// Every relay of this daemon's whose id `keep` doesn't say is still in use, removed (at
     /// start: what a process that ended left). How many.
     pub async fn sweep_egress(&self, keep: &(dyn Fn(&str) -> bool + Send + Sync)) -> Result<usize> {
+        let Driver::Docker(docker) = &self.driver else { return Ok(0) };
         let mut removed = 0;
-        for id in self.driver.egresses().await? {
+        for id in docker.egresses().await? {
             if !keep(&id) {
-                self.driver.close_egress(&id).await?;
+                docker.close_egress(&id).await?;
                 removed += 1;
             }
         }
@@ -838,6 +899,7 @@ impl Control {
     /// keeps serving while the primary sleeps, and catches up from object storage.
     pub async fn create_replica(&self, project_id: &str, branch_key: &str) -> Result<Endpoint> {
         let branch = self.branch_in(project_id, branch_key)?;
+        self.driver.docker("A read replica")?;
         if self.store.bases(&branch.id)?.is_empty() {
             return Err(ControlError::Conflict(
                 "this branch has no history in object storage yet; start its primary once and try again".into(),
@@ -1091,7 +1153,7 @@ ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact
         let ep = self.root_endpoint(project_id)?;
         // Its compute is up for the role anyway: what its image answers is known before any login.
         let port = self.ensure_running(&ep.id).await?.port();
-        if self.answers(&self.config.image(pg_version), pg_version, Some((&ep.id, port))).await.is_none() {
+        if self.answers(&self.image(pg_version), pg_version, Some((&ep.id, port))).await.is_none() {
             return Err(ControlError::Invalid("roll can't answer a decoy role's logins as this database's Postgres image does, so one here could be told from a missing role".into()));
         }
         // First in Postgres: this fails for a role that exists, which must never become a decoy.
@@ -1149,7 +1211,7 @@ ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact
             return answers;
         }
         let learned = match running {
-            Some((endpoint, port)) => match self.driver.image_id(&container_name(endpoint)).await {
+            Some((endpoint, port)) => match self.driver.image_id(endpoint).await {
                 Ok(id) => self.learn_at(image, &id, pg_version, port).await,
                 Err(e) => Err(e),
             },
@@ -1230,7 +1292,7 @@ ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact
         }
         let _held = self.learning_lock(&image).lock_owned().await;
         let learned = async {
-            let id = self.driver.image_id(&container_name(&endpoint)).await?;
+            let id = self.driver.image_id(&endpoint).await?;
             if self.cached(&image).is_some() && self.known.lock().unwrap().get(&image).is_some_and(|k| k.image_id == id) {
                 return Ok(None);
             }
@@ -1263,8 +1325,8 @@ ORDER BY pg_catalog.cardinality(pg_catalog.pg_blocking_pids(a.pid)) DESC, a.xact
         // A network of its own, gone with it.
         let spec = RunSpec { endpoint_id: &id, project_id: &id, image: image.into(), pg_version, data_dir: &dir, password: &password, cpus: 0.5, mem_mb: 256, shared_buffers_mb: 32, cache_mb: 64, pooler: None };
         let learned = async {
-            let port = self.driver.run(&spec, READY_TIMEOUT).await?.direct;
-            let image_id = self.driver.image_id(&container_name(&id)).await?;
+            let port = self.driver.docker("Learning from a compute of its own")?.run(&spec, READY_TIMEOUT).await?.direct;
+            let image_id = self.driver.image_id(&id).await?;
             self.learn_at(image, &image_id, pg_version, port).await
         }
         .await;

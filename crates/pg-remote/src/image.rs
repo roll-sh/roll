@@ -24,7 +24,7 @@ pub enum At {
     Zero,
     /// In the record's own body.
     Here { pos: u64 },
-    /// In an object of its own (its whole key: a branch names its parent's).
+    /// In an object of its own (its whole key).
     Object { key: String, pos: u64 },
 }
 

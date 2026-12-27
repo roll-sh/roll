@@ -3,6 +3,8 @@
 //!
 //! They need Docker and the compute images (`pg_control::config::IMAGES`), so they only run with
 //! `ROLL_E2E=1` (`scripts/test-postgres.sh` sets it). Optional:
+//! - `ROLL_ENGINE_BIN`: a built `roll-engine`. Computes run it instead of Docker's PostgreSQL, and
+//!   the tests of what only that has are skipped ([`docker_only`])
 //! - `ROLL_E2E_S3_BUCKET` (+ `ROLL_E2E_S3_ENDPOINT`, AWS env vars) to use S3 instead of a directory
 
 use futures::{SinkExt, StreamExt};
@@ -66,6 +68,30 @@ macro_rules! harness {
     };
 }
 
+fn engine() -> Option<PathBuf> {
+    std::env::var_os("ROLL_ENGINE_BIN").map(PathBuf::from)
+}
+
+/// What the test is about is PostgreSQL's in Docker: containers, WAL, replicas, the pooler.
+macro_rules! docker_only {
+    () => {
+        if engine().is_some() {
+            eprintln!("skipped: about PostgreSQL in Docker");
+            return;
+        }
+    };
+}
+
+/// What the test is about is roll's engine.
+macro_rules! engine_only {
+    () => {
+        if engine().is_none() {
+            eprintln!("skipped: set ROLL_ENGINE_BIN to a built roll-engine to run");
+            return;
+        }
+    };
+}
+
 impl Harness {
     async fn start(learn_answers_at_start: bool) -> Option<Self> {
         Self::start_with(learn_answers_at_start, true).await
@@ -99,6 +125,7 @@ impl Harness {
         let proxy_listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 
         let mut config = Config::local(home.clone());
+        config.engine = engine();
         config.public_port = proxy_listen.port();
         config.learn_answers_at_start = learn_answers_at_start;
         config.tenant_superuser = tenant_superuser;
@@ -136,7 +163,9 @@ impl Harness {
         let branch = self.control.branch_in(&project.id, "main").unwrap();
         let ep = self.primary(&branch);
         self.control.ensure_running(&ep.id).await.unwrap();
-        self.wait_for_base(&branch.id).await;
+        if engine().is_none() {
+            self.wait_for_base(&branch.id).await;
+        }
         Db { ep: self.control.endpoint_or_404(&ep.id).unwrap(), project, branch }
     }
 
@@ -453,7 +482,9 @@ async fn scale_to_zero_and_wake_on_connect() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     reconciler::scale(&h.control, &mut HashMap::new()).await.unwrap();
     assert_eq!(h.control.endpoint_or_404(&db.ep.id).unwrap().state, EndpointState::Suspended);
-    assert_eq!(h.docker_inspect(&db.ep.id, "{{.State.Running}}").await, "false");
+    if engine().is_none() {
+        assert_eq!(h.docker_inspect(&db.ep.id, "{{.State.Running}}").await, "false");
+    }
 
     // The next connection wakes it, with the data intact.
     let started = Instant::now();
@@ -465,6 +496,7 @@ async fn scale_to_zero_and_wake_on_connect() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_resize_keeps_sessions() {
+    docker_only!();
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -1549,6 +1581,7 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn branches_are_isolated_copies() {
+    docker_only!();
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -1662,6 +1695,7 @@ async fn docker_out(args: &[&str]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn computes_reach_only_their_own_project() {
+    docker_only!();
     let h = harness!();
     let a = h.project(None).await;
     let b = h.project(None).await;
@@ -1741,6 +1775,7 @@ async fn computes_reach_only_their_own_project() {
 /// address (one with a route out; a published port on loopback isn't reachable from containers).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_compute_reaches_out_only_through_its_relay_to_one_address() {
+    docker_only!();
     let h = harness!();
     let a = h.project(None).await;
     let b = h.project(None).await;
@@ -1840,6 +1875,7 @@ async fn a_compute_reaches_out_only_through_its_relay_to_one_address() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn point_in_time_branches() {
+    docker_only!();
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -1885,6 +1921,7 @@ async fn point_in_time_branches() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restore_in_place_keeps_the_endpoint() {
+    docker_only!();
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -1941,6 +1978,7 @@ async fn restore_in_place_keeps_the_endpoint() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn eviction_and_rehydrate() {
+    docker_only!();
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -1976,6 +2014,7 @@ async fn eviction_and_rehydrate() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn survives_losing_the_local_disk() {
+    docker_only!();
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -1999,6 +2038,7 @@ async fn survives_losing_the_local_disk() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_replicas() {
+    docker_only!();
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -2072,6 +2112,7 @@ async fn read_replicas() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retention_removes_old_history() {
+    docker_only!();
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -2101,6 +2142,7 @@ async fn retention_removes_old_history() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn usage_and_metering() {
+    docker_only!();
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -2127,6 +2169,7 @@ async fn usage_and_metering() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_api() {
+    docker_only!();
     let h = harness!();
     let (status, health) = h.get("/v1/health").await;
     assert_eq!((status, health["ok"].as_bool()), (200, Some(true)));
@@ -2185,6 +2228,7 @@ async fn http_api() {
 // ── Postgres versions ──
 
 async fn version_roundtrip(v: u32) {
+    docker_only!();
     let h = harness!();
     let db = h.project(Some(v)).await;
     let c = h.connect(&db, &db.ep.id).await;
@@ -2231,6 +2275,7 @@ async fn transcript(port: u16, endpoint: &str, user: &str, version: i32, extra: 
 /// no compute and each is told once; it's `NOLOGIN` in Postgres too, and dropping it ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_decoy_role_is_refused_as_a_wrong_password_is() {
+    docker_only!();
     let h = harness!(true);
     // Every image's answers are learned at start, before any project or login needs them.
     wait_for("every compute image's answers, learned at start", Duration::from_secs(300), || async {
@@ -2352,6 +2397,7 @@ async fn a_decoy_role_is_refused_as_a_wrong_password_is() {
 
 /// roll's compute image for `major` (`deploy/postgres` on `IMAGES`' base), built once a run.
 async fn pooler_image(major: u32) {
+    docker_only!();
     static BUILT: tokio::sync::Mutex<Vec<u32>> = tokio::sync::Mutex::const_new(Vec::new());
     let mut built = BUILT.lock().await;
     if built.contains(&major) {
@@ -2430,6 +2476,7 @@ async fn internal_value(h: &Harness, endpoint: &str, db: &str, sql: &str) -> Str
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_url_shares_backends() {
+    docker_only!();
     let h = Arc::new(pooled_harness!(2));
     let db = h.project(None).await;
     let (role, pw) = app_role(&h, &db).await;
@@ -2503,6 +2550,7 @@ async fn pooled_url_shares_backends() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_prepared_statements_follow_the_client() {
+    docker_only!();
     // One server, keeping 5 statements.
     let h = pooled_harness!(1, 5);
     let db = h.project(None).await;
@@ -2548,6 +2596,7 @@ async fn pooled_prepared_statements_follow_the_client() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_url_logins() {
+    docker_only!();
     let h = pooled_harness!(2);
     let (a, b) = (h.project(None).await, h.project(None).await);
     let (ra, pa) = app_role(&h, &a).await;
@@ -2662,6 +2711,7 @@ async fn pooled_url_logins() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_url_lets_the_compute_sleep() {
+    docker_only!();
     let h = pooled_harness!(2);
     let db = h.project(None).await;
     let (role, pw) = app_role(&h, &db).await;
@@ -2729,6 +2779,7 @@ async fn pooled_url_lets_the_compute_sleep() {
 /// and a SCRAM login goes through it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_compute_image_pools_on_every_major() {
+    docker_only!();
     if std::env::var("ROLL_E2E").is_ok() {
         tokio::join!(pooler_image(16), pooler_image(17));
     }
@@ -2747,6 +2798,7 @@ async fn the_compute_image_pools_on_every_major() {
 /// A compute whose image has no pooler (an operator's own, the stock images) has no pooled URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_compute_without_a_pooler_has_no_pooled_url() {
+    docker_only!();
     let Some(h) = Harness::start_pooled(2, 100, None).await else { return };
     let db = h.project(None).await;
     let (role, pw) = app_role(&h, &db).await;
@@ -2763,6 +2815,7 @@ async fn a_compute_without_a_pooler_has_no_pooled_url() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement: ROLL_E2E=1 cargo test -p pg-control --test e2e pooled_throughput -- --ignored --nocapture"]
 async fn pooled_throughput() {
+    docker_only!();
     let h = pooled_harness!(4);
     let db = h.project(None).await;
     let (role, pw) = app_role(&h, &db).await;
@@ -2799,4 +2852,94 @@ async fn pooled_throughput() {
         }
         eprintln!("pooled, run {run}: {} transactions/s", total / 3);
     }
+}
+
+// ── roll's engine ──
+
+/// A project on roll's engine: its data is in object storage and nowhere else once its compute
+/// sleeps, a branch is a copy of its own, and it goes back in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn engine_branches_and_restores() {
+    engine_only!();
+    let h = harness!();
+    let db = h.project(None).await;
+    let c = h.connect(&db, &db.ep.id).await;
+    seed(&c, 500).await;
+    let stored = async |b: &Branch| h.control.objects.list(&pg_control::engine::prefix(b.dir_name())).await.unwrap().len();
+
+    // From a running parent; writes on either side stay there.
+    let dev = h.control.create_branch(&db.project.id, "dev", None, None).await.unwrap();
+    let dev_ep = h.primary(&dev);
+    let d = h.connect(&db, &dev_ep.id).await;
+    d.batch_execute("INSERT INTO t VALUES (100001, 'dev only')").await.unwrap();
+    c.batch_execute("DELETE FROM t WHERE id <= 100").await.unwrap();
+    assert_eq!((count(&d, "SELECT count(*) FROM t").await, count(&c, "SELECT count(*) FROM t").await), (501, 400));
+    let dev = h.control.ensure_app_role(&db.project.id, &dev.id).await.unwrap();
+    let password = dev.app_password.clone().unwrap();
+    h.connect_as(&dev.id, &password, &dev_ep.id).await.unwrap().batch_execute("ALTER TABLE t ADD COLUMN app_note text").await.unwrap();
+    assert!(h.connect_as(&dev.id, &password, &db.ep.id).await.is_err(), "the parent's endpoint doesn't know its role");
+
+    // A reset: the parent's rows, the same endpoint, role and password.
+    drop(d);
+    let reset = h.control.reset_branch(&db.project.id, &dev.id, false, None).await.unwrap();
+    assert_eq!(h.primary(&reset).id, dev_ep.id);
+    assert_eq!(stored(&dev).await, 0, "what it had before is gone");
+    let d = h.connect_as(&dev.id, &password, &dev_ep.id).await.unwrap();
+    assert_eq!(count(&d, "SELECT count(*) FROM t").await, 400);
+    drop(d);
+
+    // Back in time, on a branch and in place.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let good = unix_now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    c.batch_execute("DROP TABLE t").await.unwrap();
+    let was = h.control.create_branch(&db.project.id, "was", None, Some(Target::Time(good))).await.unwrap();
+    assert_eq!(count(&h.connect(&db, &h.primary(&was).id).await, "SELECT count(*) FROM t").await, 400);
+    drop(c);
+    let kept = h.control.restore_branch(&db.project.id, &db.branch.id, Target::Time(good), None).await.unwrap();
+    let c = h.connect(&db, &db.ep.id).await;
+    assert_eq!(count(&c, "SELECT count(*) FROM t").await, 400);
+    let k = h.connect(&db, &h.primary(&kept).id).await;
+    assert_eq!(count(&k, "SELECT count(*) FROM pg_tables WHERE tablename = 't'").await, 0, "what it held before the restore");
+    let history = h.control.history(&db.branch.id).await.unwrap();
+    assert!(history.start.is_some_and(|s| s <= good) && history.end >= Some(good), "still before the restore");
+    let old = h.control.create_branch(&db.project.id, "too-old", None, Some(Target::Time(good - 86_400 * 30))).await;
+    assert!(old.is_err(), "before its history");
+
+    // Suspended, it has nothing here; the next connection reads it back.
+    c.batch_execute("INSERT INTO t VALUES (9001, 'after')").await.unwrap();
+    drop((c, k));
+    for e in h.control.store.endpoints(&db.project.id).unwrap() {
+        h.control.suspend(&e.id).await.unwrap();
+    }
+    assert_eq!(std::fs::read_dir(h.home.join("engine")).unwrap().count(), 0, "a stopped compute leaves nothing on the disk");
+    assert_eq!(count(&h.connect(&db, &db.ep.id).await, "SELECT count(*) FROM t").await, 401);
+
+    // Gone with everything it stored.
+    h.control.delete_project(&db.project.id).await.unwrap();
+    for b in [&db.branch, &reset, &was, &kept] {
+        assert_eq!(stored(b).await, 0, "{}", b.name);
+    }
+}
+
+/// An engine that dies takes nothing it acknowledged with it, and isn't metered from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_engine_that_dies_starts_again() {
+    engine_only!();
+    let h = harness!();
+    let (db, other) = (h.project(None).await, h.project(None).await);
+    let c = h.connect(&db, &db.ep.id).await;
+    let o = h.connect(&other, &other.ep.id).await;
+    seed(&c, 100).await;
+    seed(&o, 7).await;
+    let found = std::process::Command::new("pkill").args(["-9", "-f", &format!("roll-engine.*{}", db.ep.id)]).status().unwrap();
+    assert!(found.success(), "its process");
+    wait_for("the engine to be seen gone", Duration::from_secs(10), || async {
+        reconciler::scale(&h.control, &mut HashMap::new()).await.unwrap();
+        h.control.endpoint_or_404(&db.ep.id).unwrap().state == EndpointState::Suspended
+    })
+    .await;
+    assert_eq!(count(&o, "SELECT count(*) FROM t").await, 7, "another's goes on");
+    let c = h.connect(&db, &db.ep.id).await;
+    assert_eq!(count(&c, "SELECT count(*) FROM t").await, 100);
 }

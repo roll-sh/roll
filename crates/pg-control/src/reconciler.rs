@@ -1,8 +1,9 @@
 //! Background loop: scale-to-zero, live autoscaling, base backups, eviction to object storage,
 //! retention, storage metering and crash recovery.
 
-use crate::compute::{container_name, dir_size};
+use crate::compute::dir_size;
 use crate::control::Control;
+use crate::driver::Running;
 use crate::ids::now;
 use crate::store::{EndpointState, LocalState};
 use std::collections::HashMap;
@@ -35,18 +36,18 @@ pub fn next_step(cu: f64, up: bool, min: f64, max: f64) -> f64 {
     next.clamp(min, max)
 }
 
-/// Bring the store in line with what Docker is actually running (after a daemon restart),
+/// Bring the store in line with what is actually running (after a daemon restart),
 /// and re-attach safekeepers to primaries that kept running.
 pub async fn recover(control: &Arc<Control>) -> anyhow::Result<()> {
     for ep in control.store.all_endpoints()? {
-        let name = container_name(&ep.id);
-        let running = control.driver.is_running(&name).await;
-        if running && let Ok(ports) = control.driver.ports(&ep.id, control.config.pooler.is_some()).await {
+        let running = control.driver.running(&ep.id, control.config.pooler.is_some()).await;
+        if let Running::At(ports) = running {
             let port = ports.direct;
             control.store.set_endpoint_state(&ep.id, EndpointState::Running, Some(ports))?;
             control.store.open_segment(&ep.id, &ep.project_id, ep.cu)?;
             control.store.touch_endpoint(&ep.id)?;
             if ep.is_primary()
+                && control.driver.engine().is_none()
                 && let Some(project) = control.store.project(&ep.project_id)?
             {
                 control.start_receiver(&ep, port, &project.password);
@@ -54,7 +55,7 @@ pub async fn recover(control: &Arc<Control>) -> anyhow::Result<()> {
         } else {
             // Running with no front: started before computes had networks of their own (on the
             // shared `roll` one). Shut it down cleanly; the next connection starts it isolated.
-            if running {
+            if matches!(running, Running::Unreachable) {
                 warn!(endpoint = %ep.id, "compute has no front (an older roll's); stopping it");
                 let _ = control.driver.stop(&ep.id).await;
             }
@@ -93,6 +94,7 @@ pub async fn run(control: Arc<Control>) {
 }
 
 pub async fn scale(control: &Arc<Control>, low: &mut HashMap<String, u32>) -> anyhow::Result<()> {
+    control.settle_ended().await?;
     let endpoints = control.store.all_endpoints()?;
     let running: Vec<_> = endpoints.iter().filter(|e| e.state == EndpointState::Running).collect();
 
@@ -147,6 +149,11 @@ pub async fn scale(control: &Arc<Control>, low: &mut HashMap<String, u32>) -> an
 }
 
 pub async fn maintenance(control: &Arc<Control>, gc: bool) -> anyhow::Result<()> {
+    if control.driver.engine().is_some() {
+        // Running engines keep their own history, checkpoints and retention; a stopped one's data
+        // is in object storage and nowhere else.
+        return Ok(());
+    }
     let cfg = &control.config;
     for branch in control.store.all_branches()? {
         let Some(project) = control.store.project(&branch.project_id)? else { continue };
@@ -217,7 +224,7 @@ pub async fn maintenance(control: &Arc<Control>, gc: bool) -> anyhow::Result<()>
 pub async fn meter_storage(control: &Arc<Control>) -> anyhow::Result<()> {
     for branch in control.store.all_branches()? {
         let mut local = 0;
-        if branch.local_state == LocalState::Local {
+        if branch.local_state == LocalState::Local && control.driver.engine().is_none() {
             let dir = control.branch_path(&branch);
             local = tokio::task::spawn_blocking(move || dir_size(&dir)).await?;
         }

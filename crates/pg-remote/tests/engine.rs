@@ -116,11 +116,11 @@ async fn no_acknowledged_commit_is_lost() {
          CREATE INDEX log_n ON log (n);
          CREATE TABLE account (id int PRIMARY KEY, balance bigint NOT NULL);
          INSERT INTO account SELECT i, 1000 FROM generate_series(0, {ACCOUNTS} - 1) i;
-         CREATE TABLE bulk (a int, b text);
-         CREATE DATABASE other;"
+         CREATE TABLE bulk (a int, b text)"
     ))
     .await
     .unwrap();
+    c.batch_execute("CREATE DATABASE other").await.unwrap();
     now.connect("other").await.batch_execute("CREATE TABLE here (x int); INSERT INTO here VALUES (42)").await.unwrap();
 
     let rounds = std::env::var("ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(10);

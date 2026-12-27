@@ -13,6 +13,9 @@ pub const IMAGES: [(u32, &str); 3] = [
 pub struct Config {
     /// Root for state (`state.db`), the local data cache and the WAL spool.
     pub home: PathBuf,
+    /// Computes run this `roll-engine` (`crates/pg-engine`), a process each on this node, with
+    /// their data in `storage` ([`crate::engine`]). `None`: PostgreSQL in Docker, from `image`.
+    pub engine: Option<PathBuf>,
     /// Postgres image template for computes (`{v}` is the major version); empty: [`IMAGES`].
     /// A decoy role (roll secrets' Postgres decoys) is answered by the proxy only on an image
     /// whose answers before a password roll knows (`pg_proxy::decoy::learn`); on any other its
@@ -116,6 +119,7 @@ impl Config {
         Self {
             storage: StorageConfig::Local(home.join("objects")),
             home,
+            engine: None,
             image: String::new(),
             learn_answers_at_start: true,
             default_pg_version: 18,

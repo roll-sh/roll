@@ -41,6 +41,10 @@ struct Args {
     data: PathBuf,
     #[arg(long, default_value = "127.0.0.1:5433")]
     listen: String,
+    /// Write the address it listens on (`--listen` with port 0 takes a free one) to this file
+    /// once it answers.
+    #[arg(long, value_name = "FILE")]
+    addr_file: Option<PathBuf>,
     /// Superuser name.
     #[arg(long, default_value = "postgres")]
     user: String,
@@ -466,6 +470,12 @@ fn main() -> anyhow::Result<()> {
     );
     pg_engine::log::lifecycle::startup(&engine);
     pg_engine::log::postmaster(Some(&files), pg_engine::error::Severity::Log, "database system is ready to accept connections");
+    if let Some(f) = &a.addr_file {
+        // (Whole or not at all: whoever waits for it reads it as soon as it's there.)
+        let new = f.with_extension("new");
+        std::fs::write(&new, listener.local_addr()?.to_string())?;
+        std::fs::rename(&new, f)?;
+    }
     pg_engine::server::serve(engine, listener, ServerOptions { auth })?;
     Ok(())
 }

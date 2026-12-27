@@ -6,7 +6,7 @@ use object_store::path::Path as ObjPath;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
-use pg_remote::{Loaded, Options, Remote, gc};
+use pg_remote::{Loaded, Options, Remote, fork, gc, history};
 use pg_storage::Objects;
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
@@ -420,4 +420,53 @@ async fn history_is_kept_and_then_cleared() {
     assert_eq!(at(None).await, ("now! and later".into(), false));
     let next = Engine::start(&bucket, options()).await;
     e.check(&next.root);
+}
+
+/// A fork has what its source had at that moment, and the two share nothing from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_is_a_directory_of_its_own() {
+    let bucket = Bucket::new();
+    let objects = bucket.objects();
+    let (branch, earlier) = ("pg/ep_2", "pg/ep_3");
+    assert_eq!(history(&objects, PREFIX).await.unwrap(), None);
+    let mut e = Engine::start(&bucket, options()).await;
+    let started = history(&objects, PREFIX).await.unwrap().unwrap();
+    let big: Vec<u8> = (0..9 << 20).map(|i: u32| (i % 251) as u8 + 1).collect();
+    e.create("big");
+    e.write("big", 0, &big);
+    e.sync("big");
+    e.create("a");
+    e.write("a", 0, b"then");
+    e.sync("a");
+    e.remote.checkpoint().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let then = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    e.write("a", 0, b"now!");
+    e.write("big", 4, b"changed");
+    e.sync("a");
+    e.sync("big");
+
+    fork(&objects, PREFIX, branch, None).await.unwrap();
+    fork(&objects, PREFIX, earlier, Some(then)).await.unwrap();
+    assert!(fork(&objects, PREFIX, branch, None).await.is_err(), "never over another directory");
+    // The source goes on, and goes.
+    e.write("a", 0, b"on..");
+    e.sync("a");
+    assert_eq!(history(&objects, PREFIX).await.unwrap(), Some(started));
+    e.remote.close().await.unwrap();
+    objects.delete_prefix(PREFIX).await.unwrap();
+
+    let mut changed = big.clone();
+    changed[4..11].copy_from_slice(b"changed");
+    for (prefix, a, big) in [(branch, "now!", &changed), (earlier, "then", &big)] {
+        for _ in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let owned = Remote::open(objects.clone(), prefix, &dir.path().join("data"), options()).await.unwrap();
+            assert_eq!(std::fs::read_to_string(owned.root().join("a")).unwrap(), a);
+            assert!(std::fs::read(owned.root().join("big")).unwrap() == *big);
+            owned.close().await.unwrap();
+        }
+        assert!(history(&objects, prefix).await.unwrap().unwrap() > then);
+    }
 }

@@ -1,6 +1,6 @@
 //! HTTP API for the dashboard and CLI, plus the internal WAL endpoint computes restore from.
 
-use crate::control::{Control, ControlError, ProxyRouter, SUPPORTED_VERSIONS};
+use crate::control::{Control, ControlError, ProxyRouter};
 use crate::history::Target;
 use crate::ids::now;
 use crate::store::{Branch, Endpoint, Project};
@@ -70,9 +70,9 @@ async fn health(State(c): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
-        "pg_versions": SUPPORTED_VERSIONS,
+        "pg_versions": c.versions(),
         "default_pg_version": c.config.default_pg_version,
-        "host_cpus": c.driver.host_cpus,
+        "host_cpus": c.driver.host_cpus(),
         "pricing": c.config.pricing,
         "proxy": format!("{}:{}", c.config.public_host, c.config.public_port),
         "storage": c.objects.description,

@@ -25,12 +25,14 @@
 //!   count is refused once another owner claimed the log.
 //! - **Claims outlive the records around them** ([`gc`]): a number an owner lost must stay taken.
 
+mod fork;
 pub mod gc;
 pub mod image;
 pub mod record;
 mod restore;
 mod server;
 
+pub use fork::{fork, history, rewind};
 pub use restore::Loaded;
 
 use anyhow::{Context, bail};
