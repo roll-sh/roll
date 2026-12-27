@@ -12,7 +12,7 @@ STATE = ["SELECT n.nspname || '.' || relname, relkind, pg_get_userbyid(relowner)
          "SELECT proname, pg_get_userbyid(proowner), coalesce(proacl, acldefault('f', proowner))::text FROM pg_proc JOIN pg_namespace n ON n.oid = pronamespace WHERE nspname LIKE 'rg%' ORDER BY 1",
          "SELECT typname, pg_get_userbyid(typowner), coalesce(typacl, acldefault('T', typowner))::text FROM pg_type JOIN pg_namespace n ON n.oid = typnamespace WHERE nspname LIKE 'rg%' AND typtype = 'e' ORDER BY 1",
          "SELECT pg_get_userbyid(defaclrole), defaclobjtype, coalesce(nspname, '-'), (SELECT string_agg(x::text, ',' ORDER BY x::text) FROM unnest(defaclacl) x) FROM pg_default_acl LEFT JOIN pg_namespace n ON n.oid = defaclnamespace WHERE cardinality(defaclacl) > 0 ORDER BY 1, 2, 3",
-         "SELECT pg_get_userbyid(roleid), pg_get_userbyid(member), pg_get_userbyid(grantor), admin_option, inherit_option, set_option FROM pg_auth_members WHERE roleid > 16384 ORDER BY 1, 2, 3"]
+         "SELECT pg_get_userbyid(roleid), pg_get_userbyid(member), pg_get_userbyid(grantor), admin_option, inherit_option, set_option FROM pg_auth_members WHERE pg_get_userbyid(roleid) LIKE replace(current_database(), 'rings_', 'g') || '!_%' ESCAPE '!' ORDER BY 1, 2, 3"]
 RIGHTS = {"TABLE": ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "MAINTAIN", "ALL"], "COLUMN": ["SELECT", "INSERT", "UPDATE", "REFERENCES"], "SCHEMA": ["USAGE", "CREATE", "ALL"], "FUNCTION": ["EXECUTE", "ALL"], "TYPE": ["USAGE"], "SEQUENCE": ["USAGE", "SELECT", "UPDATE", "ALL"]}
 THINGS = {"TABLE": ["rg.t", "rg.u", "rg.v"], "COLUMN": ["rg.t", "rg.u"], "SCHEMA": ["rg", "rg2"], "FUNCTION": ["rg.f()"], "TYPE": ["rg.e"], "SEQUENCE": ["rg.s"]}
 
