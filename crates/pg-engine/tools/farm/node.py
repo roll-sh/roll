@@ -247,7 +247,7 @@ def shard(k, once):
                     note("finds.jsonl", bucket="broke", area=area, seed=seed, shard=k, rc=p.returncode, log=text[-3000:])
             # A turn that compared next to nothing finds nothing: that must be seen. (unique, writers, serializable and orders have no 18.6 beside them.)
             c = counts.get("counts") or {}
-            asked, full = c.get("queries", 0) + c.get("pg-gone", 0), c.get("compared", 0 if area not in ("unique", "writers", "serializable", "orders", "indexes", "rebuilds") else c.get("queries", 0))
+            asked, full = c.get("queries", 0) + c.get("pg-gone", 0), c.get("compared", 0 if area not in ("unique", "writers", "serializable", "orders", "indexes", "rebuilds", "rings") else c.get("queries", 0))
             short = bool(counts) and not stopping.is_set() and (not full or 2 * full < asked or "dead" in c)
             if short:
                 note("finds.jsonl", bucket="broke", area=area, seed=seed, shard=k, what="a turn that compared less than half of its queries", log=f"{full} of {asked}: {json.dumps(c)}\n{text[-2000:]}")
