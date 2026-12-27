@@ -62,6 +62,8 @@ impl Shared {
         let engine = Engine::start(log.clone(), store, Work::new(WorkOptions::new(self.dir.path())).unwrap(), cfg, catalog.clone(), usage.clone(), users);
         let front = Front::new(&engine, cluster.clone()).unwrap();
         let mysql = Mysql::new(catalog, usage, log, engine.clone(), "local", address).unwrap();
+        let control = Arc::downgrade(&mysql.control);
+        engine.grows_if(move |account| control.upgrade().is_none_or(|c| c.may_grow(account)));
         if let Some(c) = cluster {
             mysql.control.join(c);
         }

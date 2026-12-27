@@ -230,11 +230,24 @@ impl Session {
     /// client may send them; the first error ends the text and is returned (what ran before it
     /// stays done). Dropping the future cancels the statement and rolls it back.
     pub async fn execute(&mut self, sql: &[u8], sink: &mut dyn Sink) -> Result<()> {
-        let _busy = self.begin_command("Query", sql)?;
-        // The one copy of it: what is long in the statements are parts of this.
         let mut copy = Kept::new(self.engine.room.clone());
         copy.set(if sql.len() > LONG { sql.len() } else { 0 }).inspect_err(|e| self.note(e))?;
-        let sql = Bytes::from(self.statement_text(sql).into_owned());
+        self.execute_shared(Bytes::copy_from_slice(sql), sink).await
+    }
+
+    /// [`Session::execute`] of a text that its caller counts until this is over: what is long in the
+    /// statements are parts of it.
+    pub async fn execute_shared(&mut self, sql: Bytes, sink: &mut dyn Sink) -> Result<()> {
+        let _busy = self.begin_command("Query", &sql)?;
+        let mut other = Kept::new(self.engine.room.clone());
+        let converted = match self.statement_text(&sql) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(text) => Some(Bytes::from(text)),
+        };
+        if let Some(text) = converted.as_ref().filter(|t| t.len() > LONG) {
+            other.set(text.len()).inspect_err(|e| self.note(e))?;
+        }
+        let sql = converted.unwrap_or(sql);
         let mut at = 0;
         let mut tree = Kept::new(self.engine.room.clone());
         loop {
@@ -528,6 +541,8 @@ impl Session {
         }
         self.killer.begin();
         self.leave_programs();
+        // One that was dropped as it ran left its own.
+        self.text = Default::default();
         self.count("questions");
         Ok(self.me.command(command, text))
     }

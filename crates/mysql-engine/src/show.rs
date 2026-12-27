@@ -144,16 +144,12 @@ impl Session {
                     };
                     vec![text(level), Value::UInt(w.code as u64), text(&w.message)]
                 }).collect();
-                self.table(&[text_column("Level", 7), int_column("Code"), text_column("Message", 512)], rows, more, sink).await
+                self.of_the_last(&[text_column("Level", 7), int_column("Code"), text_column("Message", 512)], rows, more, sink).await
             }
             Show::CountWarnings | Show::CountErrors => {
                 let (warnings, errors) = self.counts();
                 let (name, n) = if matches!(s, Show::CountErrors) { ("@@session.error_count", errors) } else { ("@@session.warning_count", warnings) };
-                // It answers how many there are, and has none itself.
-                let kept = std::mem::take(&mut self.warnings);
-                let out = self.table(&[int_column(name)], vec![vec![Value::UInt(n)]], more, sink).await;
-                self.warnings = kept;
-                out
+                self.of_the_last(&[int_column(name)], vec![vec![Value::UInt(n)]], more, sink).await
             }
             Show::Charsets(f) => {
                 let mut all: Vec<Charset> = Charset::all().collect();
@@ -238,6 +234,15 @@ impl Session {
             Show::OpenTables { .. } => self.table(&titles("Database 64, Table 64, In_use, Name_locked"), vec![], more, sink).await,
             _ => Err(Error::unsupported("this SHOW")),
         }
+    }
+
+    /// What the last statement warned of: the answer has no warnings itself, or a driver that asks as long as
+    /// there are any never came to an end.
+    async fn of_the_last(&mut self, columns: &[Column], rows: Vec<Row>, more: bool, sink: &mut dyn Sink) -> Result<()> {
+        let kept = std::mem::take(&mut self.warnings);
+        let out = self.table(columns, rows, more, sink).await;
+        self.warnings = kept;
+        out
     }
 
     /// A table with those of its columns that the session may know of.

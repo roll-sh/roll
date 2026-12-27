@@ -98,6 +98,21 @@ async fn a_user_made_in_sql_isnt_in_the_way_of_the_apis() {
     assert_eq!((status.as_u16(), &said["code"]), (409, &json!("exists")), "{said}");
 }
 
+/// Nor by a rename, when the API gave the name out since the engine last read them.
+#[tokio::test]
+async fn a_rename_doesnt_take_a_name_the_api_has() {
+    use mysql_engine::{Directory, LoginRecord, Verifier};
+    let shared = Shared::new("mysql_rename");
+    let n = shared.node("test", None).await;
+    let (id, _) = n.create("shop").await;
+    let sql = mysql_control::users::Logins { users: n.mysql.users.clone(), db: id.clone() };
+    let record = |user: &str| LoginRecord { id: 77, user: user.into(), host: "10.%".into(), verifier: Verifier::Unchanged, locked: false, require_tls: false, max_connections: 0 };
+    sql.put(record("mine")).await.unwrap();
+    n.mysql.users.create(&id, "clerk", mysql_control::users::Access::Full).unwrap();
+    assert_eq!(sql.put(record("clerk")).await.map_err(|e| e.code), Err(1396));
+    sql.put(record("mine")).await.unwrap();
+}
+
 /// COM_CHANGE_USER and COM_RESET_CONNECTION: nothing of whoever was there before.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_user_has_their_own_rights_and_nothing_else() {
