@@ -34,6 +34,7 @@ use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery, Wi
 use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
 use mysql_types::{Env, Error, Type, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
@@ -161,7 +162,7 @@ pub struct Binder<'a> {
     varying: usize,
     pub naming: Naming,
     /// Warnings of what is old in the text, by where it stands: an expression may be bound more than once.
-    pub notes: BTreeMap<u32, (u16, &'static str)>,
+    pub notes: BTreeMap<u32, (u16, Cow<'static, str>)>,
     /// UPDATE or DELETE: a derived table is read whole before a row changes, so it may read the target.
     rereads: bool,
     /// The block that has to be bound again as groups: an aggregate in a subquery is of its rows.
@@ -246,6 +247,8 @@ struct Table {
     /// The same, when its columns are to be asked about one by one: the reader has SELECT on some of
     /// them at most.
     asks: Option<Name>,
+    /// By these names then, where a statement gave its columns others: the new row of an INSERT.
+    asks_by: Option<Arc<Columns>>,
     schema: Option<String>,
     alias: String,
     columns: Arc<Columns>,
@@ -289,9 +292,15 @@ struct Column {
 }
 
 impl<'a> Binder<'a> {
-    fn note(&mut self, at: ast::Span, code: u16, message: &'static str) {
+    fn note(&mut self, at: ast::Span, code: u16, message: impl Into<Cow<'static, str>>) {
         if !self.settings.text.0.is_empty() {
-            self.notes.insert(at.start, (code, message));
+            self.notes.insert(at.start, (code, message.into()));
+        }
+    }
+
+    fn old_name(&mut self, at: ast::Span, charset: &str) {
+        if let Some((code, message)) = crate::typing::old_charset(charset) {
+            self.note(at, code, message);
         }
     }
 
@@ -423,7 +432,7 @@ impl<'a> Binder<'a> {
     fn may_read(&self, t: &Table, column: usize) -> Bound<()> {
         let Some(n) = &t.asks else { return Ok(()) };
         let r = self.settings.reader;
-        let c = &t.columns[column].name;
+        let c = &t.asks_by.as_ref().unwrap_or(&t.columns)[column].name;
         match self.naming {
             Naming::Any => r.rights.some_data_in(n, c)?,
             _ => r.rights.column(n, c, Privileges::SELECT)?,

@@ -10,8 +10,8 @@ use crate::catalog::programs::Kind;
 use crate::catalog::{Relation, same_name};
 use crate::names::Name;
 use crate::session::{Session, now_micros};
-use mysql_parser::ast::{self, AuthOption, AuthSecret, Grant, PasswordExpire, PrivilegeKind, PrivilegeLevel, RevokeWhat, RoleChoice, RoutineKind, Setting, StatementKind as S, TlsRequirement, UserOptions};
 use mysql_types::error::Level;
+use mysql_parser::ast::{self, AuthOption, AuthSecret, Grant, PasswordExpire, PrivilegeKind, PrivilegeLevel, RevokeWhat, RoleChoice, RoutineKind, Setting, StatementKind as S, TlsRequirement, UserOptions};
 use mysql_types::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -393,7 +393,7 @@ impl Session {
     fn is_new(&mut self, d: &Draft<'_>, who: &Who, if_not_exists: bool, there: &mut Vec<Who>) -> bool {
         match d.new.get(who).is_none() {
             true => return true,
-            false if if_not_exists => self.warnings.push(Level::Note, 3163, format!("Authorization ID {} already exists.", who.quoted())),
+            false if if_not_exists => self.remark(3163, format!("Authorization ID {} already exists.", who.quoted())),
             false => there.push(who.clone()),
         }
         false
@@ -401,7 +401,7 @@ impl Session {
 
     fn is_gone(&mut self, who: &Who, if_exists: bool, missing: &mut Vec<Who>) {
         match if_exists {
-            true => self.warnings.push(Level::Note, 3162, format!("Authorization ID {} does not exist.", who.quoted())),
+            true => self.remark(3162, format!("Authorization ID {} does not exist.", who.quoted())),
             false => missing.push(who.clone()),
         }
     }

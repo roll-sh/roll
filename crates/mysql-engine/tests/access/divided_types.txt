@@ -1,0 +1,251 @@
+# Which types a partitioning expression's operators and functions take.
+root: create database app
+root: create table app.t1 (c int) partition by hash (c div 2) partitions 3
+root: create table app.t2 (c int) partition by hash (c mod 2) partitions 3
+root: create table app.t3 (c int) partition by hash (c + 1) partitions 3
+root: create table app.t4 (c int) partition by hash (c * 2) partitions 3
+root: create table app.t5 (c int) partition by hash (-c) partitions 3
+root: create table app.t6 (c int) partition by hash (abs(c)) partitions 3
+root: create table app.t7 (c int) partition by hash (floor(c)) partitions 3
+root: create table app.t8 (c int) partition by hash (mod(c, 2)) partitions 3
+root: create table app.t9 (c int) partition by hash (c) partitions 3
+root: create table app.t10 (c decimal(9,2)) partition by hash (c div 2) partitions 3
+root: create table app.t11 (c decimal(9,2)) partition by hash (c mod 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t12 (c decimal(9,2)) partition by hash (c + 1) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t13 (c decimal(9,2)) partition by hash (c * 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t14 (c decimal(9,2)) partition by hash (-c) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t15 (c decimal(9,2)) partition by hash (abs(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t16 (c decimal(9,2)) partition by hash (floor(c)) partitions 3
+root: create table app.t17 (c decimal(9,2)) partition by hash (mod(c, 2)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t18 (c decimal(9,2)) partition by hash (c) partitions 3
+  ! 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+root: create table app.t19 (c double) partition by hash (c div 2) partitions 3
+root: create table app.t20 (c double) partition by hash (c mod 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t21 (c double) partition by hash (c + 1) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t22 (c double) partition by hash (c * 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t23 (c double) partition by hash (-c) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t24 (c double) partition by hash (abs(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t25 (c double) partition by hash (floor(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t26 (c double) partition by hash (mod(c, 2)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t27 (c double) partition by hash (c) partitions 3
+  ! 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+root: create table app.t28 (c varchar(9)) partition by hash (c div 2) partitions 3
+  ! 1564 HY000 This partition function is not allowed
+root: create table app.t29 (c varchar(9)) partition by hash (c mod 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t30 (c varchar(9)) partition by hash (c + 1) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t31 (c varchar(9)) partition by hash (c * 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t32 (c varchar(9)) partition by hash (-c) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t33 (c varchar(9)) partition by hash (abs(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t34 (c varchar(9)) partition by hash (floor(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t35 (c varchar(9)) partition by hash (mod(c, 2)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t36 (c varchar(9)) partition by hash (c) partitions 3
+  ! 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+root: create table app.t37 (c varbinary(9)) partition by hash (c div 2) partitions 3
+root: create table app.t38 (c varbinary(9)) partition by hash (c mod 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t39 (c varbinary(9)) partition by hash (c + 1) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t40 (c varbinary(9)) partition by hash (c * 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t41 (c varbinary(9)) partition by hash (-c) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t42 (c varbinary(9)) partition by hash (abs(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t43 (c varbinary(9)) partition by hash (floor(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t44 (c varbinary(9)) partition by hash (mod(c, 2)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t45 (c varbinary(9)) partition by hash (c) partitions 3
+  ! 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+root: create table app.t46 (c text) partition by hash (c div 2) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t47 (c text) partition by hash (c mod 2) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t48 (c text) partition by hash (c + 1) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t49 (c text) partition by hash (c * 2) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t50 (c text) partition by hash (-c) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t51 (c text) partition by hash (abs(c)) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t52 (c text) partition by hash (floor(c)) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t53 (c text) partition by hash (mod(c, 2)) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t54 (c text) partition by hash (c) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t55 (c date) partition by hash (c div 2) partitions 3
+root: create table app.t56 (c date) partition by hash (c mod 2) partitions 3
+root: create table app.t57 (c date) partition by hash (c + 1) partitions 3
+root: create table app.t58 (c date) partition by hash (c * 2) partitions 3
+root: create table app.t59 (c date) partition by hash (-c) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t60 (c date) partition by hash (abs(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t61 (c date) partition by hash (floor(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t62 (c date) partition by hash (mod(c, 2)) partitions 3
+root: create table app.t63 (c date) partition by hash (c) partitions 3
+  ! 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+root: create table app.t64 (c datetime) partition by hash (c div 2) partitions 3
+root: create table app.t65 (c datetime) partition by hash (c mod 2) partitions 3
+root: create table app.t66 (c datetime) partition by hash (c + 1) partitions 3
+root: create table app.t67 (c datetime) partition by hash (c * 2) partitions 3
+root: create table app.t68 (c datetime) partition by hash (-c) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t69 (c datetime) partition by hash (abs(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t70 (c datetime) partition by hash (floor(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t71 (c datetime) partition by hash (mod(c, 2)) partitions 3
+root: create table app.t72 (c datetime) partition by hash (c) partitions 3
+  ! 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+root: create table app.t73 (c time) partition by hash (c div 2) partitions 3
+root: create table app.t74 (c time) partition by hash (c mod 2) partitions 3
+root: create table app.t75 (c time) partition by hash (c + 1) partitions 3
+root: create table app.t76 (c time) partition by hash (c * 2) partitions 3
+root: create table app.t77 (c time) partition by hash (-c) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t78 (c time) partition by hash (abs(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t79 (c time) partition by hash (floor(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t80 (c time) partition by hash (mod(c, 2)) partitions 3
+root: create table app.t81 (c time) partition by hash (c) partitions 3
+  ! 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+root: create table app.t82 (c year) partition by hash (c div 2) partitions 3
+root: create table app.t83 (c year) partition by hash (c mod 2) partitions 3
+root: create table app.t84 (c year) partition by hash (c + 1) partitions 3
+root: create table app.t85 (c year) partition by hash (c * 2) partitions 3
+root: create table app.t86 (c year) partition by hash (-c) partitions 3
+root: create table app.t87 (c year) partition by hash (abs(c)) partitions 3
+root: create table app.t88 (c year) partition by hash (floor(c)) partitions 3
+root: create table app.t89 (c year) partition by hash (mod(c, 2)) partitions 3
+root: create table app.t90 (c year) partition by hash (c) partitions 3
+root: create table app.t91 (c timestamp) partition by hash (c div 2) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.t92 (c timestamp) partition by hash (c mod 2) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.t93 (c timestamp) partition by hash (c + 1) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.t94 (c timestamp) partition by hash (c * 2) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.t95 (c timestamp) partition by hash (-c) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.t96 (c timestamp) partition by hash (abs(c)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.t97 (c timestamp) partition by hash (floor(c)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.t98 (c timestamp) partition by hash (mod(c, 2)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.t99 (c timestamp) partition by hash (c) partitions 3
+  ! 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+root: create table app.t100 (c enum('a','b')) partition by hash (c div 2) partitions 3
+  ! 1564 HY000 This partition function is not allowed
+root: create table app.t101 (c enum('a','b')) partition by hash (c mod 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t102 (c enum('a','b')) partition by hash (c + 1) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t103 (c enum('a','b')) partition by hash (c * 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t104 (c enum('a','b')) partition by hash (-c) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t105 (c enum('a','b')) partition by hash (abs(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t106 (c enum('a','b')) partition by hash (floor(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t107 (c enum('a','b')) partition by hash (mod(c, 2)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t108 (c enum('a','b')) partition by hash (c) partitions 3
+  ! 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+root: create table app.t109 (c set('a','b')) partition by hash (c div 2) partitions 3
+  ! 1564 HY000 This partition function is not allowed
+root: create table app.t110 (c set('a','b')) partition by hash (c mod 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t111 (c set('a','b')) partition by hash (c + 1) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t112 (c set('a','b')) partition by hash (c * 2) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t113 (c set('a','b')) partition by hash (-c) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t114 (c set('a','b')) partition by hash (abs(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t115 (c set('a','b')) partition by hash (floor(c)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t116 (c set('a','b')) partition by hash (mod(c, 2)) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t117 (c set('a','b')) partition by hash (c) partitions 3
+  ! 1659 HY000 Field 'c' is of a not allowed type for this type of partitioning
+root: create table app.t118 (c bit(8)) partition by hash (c div 2) partitions 3
+root: create table app.t119 (c bit(8)) partition by hash (c mod 2) partitions 3
+root: create table app.t120 (c bit(8)) partition by hash (c + 1) partitions 3
+root: create table app.t121 (c bit(8)) partition by hash (c * 2) partitions 3
+root: create table app.t122 (c bit(8)) partition by hash (-c) partitions 3
+root: create table app.t123 (c bit(8)) partition by hash (abs(c)) partitions 3
+root: create table app.t124 (c bit(8)) partition by hash (floor(c)) partitions 3
+root: create table app.t125 (c bit(8)) partition by hash (mod(c, 2)) partitions 3
+root: create table app.t126 (c bit(8)) partition by hash (c) partitions 3
+root: create table app.t127 (c json) partition by hash (c div 2) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t128 (c json) partition by hash (c mod 2) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t129 (c json) partition by hash (c + 1) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t130 (c json) partition by hash (c * 2) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t131 (c json) partition by hash (-c) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t132 (c json) partition by hash (abs(c)) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t133 (c json) partition by hash (floor(c)) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t134 (c json) partition by hash (mod(c, 2)) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t135 (c json) partition by hash (c) partitions 3
+  ! 1502 HY000 A BLOB field is not allowed in partition function
+root: create table app.t136 (d date) partition by hash (yearweek(d, 1)) partitions 3
+root: create table app.t137 (d date) partition by hash (yearweek(d, 0)) partitions 3
+root: create table app.t138 (d date) partition by hash (yearweek(d, d)) partitions 3
+root: create table app.t139 (d date) partition by hash (yearweek(d, 1 + 1)) partitions 3
+root: create table app.t140 (d date) partition by hash (yearweek(d) div 100) partitions 3
+root: create table app.t141 (d date) partition by hash (week(d)) partitions 3
+  ! 1564 HY000 This partition function is not allowed
+root: create table app.t142 (d datetime) partition by hash (yearweek(d, 3)) partitions 3
+root: create table app.t143 (d timestamp) partition by hash (yearweek(d, 1)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.t144 (d date) partition by hash (mod(d, 7)) partitions 3
+root: create table app.t145 (d varchar(9)) partition by hash (yearweek(d, 1)) partitions 3
+  ! 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed
+root: create table app.t146 (d date) partition by hash (datediff(d, d)) partitions 3
+root: create table app.t147 (d date) partition by hash (weekday(d) + 1) partitions 3
+root: create table app.t148 (a int, b int, d date, s varchar(5)) partition by hash (a div b) partitions 3
+root: create table app.t149 (a int, b int, d date, s varchar(5)) partition by hash (a + b * 2) partitions 3
+root: create table app.t150 (a int, b int, d date, s varchar(5)) partition by hash (a div 2 + yearweek(d, 1)) partitions 3
+root: create table app.t151 (a int, b int, d date, s varchar(5)) partition by hash (abs(a - b)) partitions 3
+root: create table app.t152 (a int, b int, d date, s varchar(5)) partition by hash (s div 2 + a) partitions 3
+  ! 1564 HY000 This partition function is not allowed
+root: create table app.t153 (a int, b int, d date, s varchar(5)) partition by hash (a + s) partitions 3
+  ! 1491 HY000 The PARTITION function returns the wrong type
+root: create table app.t154 (a int, b int, d date, s varchar(5)) partition by hash (a + (s div 2)) partitions 3
+  ! 1564 HY000 This partition function is not allowed

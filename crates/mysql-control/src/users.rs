@@ -310,14 +310,14 @@ impl Directory for Logins {
         let (id, now) = (l.id as i64, now_ms());
         let kept = self.users.catalog.sql().write(|c| {
             let of_api: bool = c.query_row("SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND name = ?2 AND access IS NOT NULL", [&self.db, &l.user], |r| Ok(r.get::<_, i64>(0)? > 0))?;
-            let was: Option<(Option<String>, i64, i64)> =
-                c.query_row("SELECT verifier, created_ms, password_ms FROM logins WHERE db_id = ?1 AND id = ?2 AND access IS NULL", params![self.db, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-            // The API made one of that name since the engine last read them. (One that was there before can be
+            let was: Option<(String, Option<String>, i64, i64)> =
+                c.query_row("SELECT name, verifier, created_ms, password_ms FROM logins WHERE db_id = ?1 AND id = ?2 AND access IS NULL", params![self.db, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+            // The API made one of that name since the engine last read them. (One that had the name before can be
             // changed still.)
-            if of_api && was.is_none() {
+            if of_api && was.as_ref().is_none_or(|w| w.0 != l.user) {
                 return Ok(false);
             }
-            let (before, created, changed) = was.unwrap_or((None, now, now));
+            let (_, before, created, changed) = was.unwrap_or((l.user.clone(), None, now, now));
             let (verifier, changed) = match l.verifier {
                 Verifier::Unchanged => (before, changed),
                 Verifier::None => (None, now),

@@ -1,0 +1,16 @@
+The applications' answers that differ in more than a column's description, sorted by hand on 2026-12-27 (87 of 2,870 on c3e52b5f0a; the
+26 of ours among them were corrected after that and are left out here). None of them is an application's own data.
+
+26  estimates: rows, sizes and cardinalities in SHOW INDEX, SHOW TABLE STATUS and information_schema. MySQL's are often far off themselves
+12  on purpose: `mysql` and `sys` aren't listed among the databases, so that a dump of all of them doesn't take the accounts along
+ 5  on purpose: the accounts and the rights of the user who asks are other ones
+ 3  on purpose: @@license is Apache-2.0, @@performance_schema is OFF
+ 2  on purpose: CONVERT_TZ knows the zones by name, which a fresh MySQL hasn't loaded
+ 2  on purpose: SHOW ENGINES has InnoDB alone
+ 2  on purpose: LOCK TABLES of a view whose definer is gone works, where MySQL refuses with 1449
+ 4  not built: 11 of 41 character sets (big5, cp932, eucjpms, euckr, gb18030, gb2312, gbk, sjis, swe7, tis620, ujis) and 198 of 287
+    collations, in the lists that phpMyAdmin reads
+ 1  not built: the texts of HELP
+ 2  form: SHOW CREATE TABLE's columns are called binary when character_set_results is
+ 1  form: the text of EXPLAIN for a row that isn't there
+ 1  form: a foreign key's index, made anew, is listed in another order

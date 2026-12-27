@@ -40,7 +40,12 @@ fn check(t: &Table, e: &ast::Expr) -> Result<()> {
     if !crate::walk::any(e, &mut |e| matches!(e.kind, E::Column(_))) {
         return Err(Error::new(1486, "Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed"));
     }
-    allowed(t, e, None)
+    let blob = |ty: Type| ty.is_blob() || ty.kind == Kind::Json;
+    if crate::walk::any(e, &mut |e| matches!(&e.kind, E::Column(c) if t.column(&c.name.name).and_then(|c| c.ty.to_type().ok()).is_some_and(blob))) {
+        return Err(Error::new(1502, "A BLOB field is not allowed in partition function"));
+    }
+    // (A column alone is refused for its type, where it is.)
+    if matches!(e.kind, E::Column(_)) { Ok(()) } else { allowed(t, e, None) }
 }
 
 /// The columns a function gives the same for whoever asks, and whenever, by their types. `None`: any.
@@ -79,6 +84,8 @@ fn allowed(t: &Table, e: &ast::Expr, asks: Option<&[&str]>) -> Result<()> {
             _ => true,
         },
         E::Unary { op: UnaryOp::Neg, .. } | E::Extract { .. } => true,
+        // (It would be a number as its collation reads it.)
+        E::Binary { op: BinaryOp::IntDiv, left, right } if [left, right].into_iter().any(|e| is_text(t, e)) => false,
         E::Binary { op, .. } => matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::IntDiv | BinaryOp::Mod),
         E::Func { name, .. } => name.schema.is_none() && ALLOWED.contains(&name.name.name.as_str()),
         _ => false,
@@ -86,7 +93,16 @@ fn allowed(t: &Table, e: &ast::Expr, asks: Option<&[&str]>) -> Result<()> {
     if !ok {
         return Err(Error::new(1564, "This partition function is not allowed"));
     }
-    crate::walk::children(e).into_iter().try_for_each(|c| allowed(t, c, same_for_all(e)))
+    // How YEARWEEK counts is said beside its date.
+    let mode = |n: usize| n > 0 && matches!(&e.kind, E::Func { name, .. } if name.name.name == "yearweek");
+    crate::walk::children(e).into_iter().enumerate().try_for_each(|(n, c)| allowed(t, c, same_for_all(e).filter(|_| !mode(n))))
+}
+
+/// A column of texts that have a collation.
+fn is_text(t: &Table, e: &ast::Expr) -> bool {
+    let E::Column(c) = &e.kind else { return false };
+    let ty = t.column(&c.name.name).and_then(|c| c.ty.to_type().ok());
+    ty.is_some_and(|ty| ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set))
 }
 
 fn by(t: &Table, p: &PartitionBy) -> Result<By> {

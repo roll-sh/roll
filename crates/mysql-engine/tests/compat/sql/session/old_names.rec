@@ -1,0 +1,394 @@
+>>> 28623763 s1 SET NAMES utf8
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> 0884fce1 s1 SET NAMES utf8mb3
+  ok 0
+  warning 1287 'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead
+>>> 16c57404 s1 SET character_set_client = utf8
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> de886902 s1 SET CHARACTER SET utf8
+  ok 0
+>>> a31b06d9 s1 SET NAMES DEFAULT
+  ok 0
+>>> 5642beaf s1 SELECT CAST('a' AS CHAR CHARACTER SET utf8)
+# CAST('a' AS CHAR CHARACTER SET utf8) var_string(4,31) charset 255
+  = CAST('a' AS CHAR CHARACTER SET utf8)
+  a
+  rows 1
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> 5093d03b s1 SELECT CONVERT('a' USING utf8), CONVERT('b' USING utf8mb3)
+# CONVERT('a' USING utf8) var_string(4,31) charset 255
+# CONVERT('b' USING utf8mb3) var_string(4,31) charset 255
+  = CONVERT('a' USING utf8) | CONVERT('b' USING utf8mb3)
+  a | b
+  rows 1
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+  warning 1287 'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead
+>>> b2c6563b s1 SELECT _utf8'a'
+# a var_string(4,31) charset 255 not_null
+  = a
+  a
+  rows 1
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> 899ea424 s1 SELECT _utf8mb3'a' COLLATE utf8mb3_general_ci
+# _utf8mb3'a' COLLATE utf8mb3_general_ci var_string(4,31) charset 255
+  = _utf8mb3'a' COLLATE utf8mb3_general_ci
+  a
+  rows 1
+  warning 1287 'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead
+>>> f51696c0 s1 SELECT N'a', CAST('a' AS NCHAR)
+# a var_string(4,31) charset 255 not_null
+# CAST('a' AS NCHAR) var_string(4,31) charset 255
+  = a | CAST('a' AS NCHAR)
+  a | a
+  rows 1
+  warning 3720 NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.
+  warning 3720 NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.
+>>> aa9bb1ef s1 SELECT CHAR(65 USING utf8)
+# CHAR(65 USING utf8) var_string(16,31) charset 255
+  = CHAR(65 USING utf8)
+  A
+  rows 1
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> 5a8da296 s1 CREATE TABLE u1 (a CHAR(3) CHARACTER SET utf8, b CHAR(3) CHARACTER SET utf8mb3)
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+  warning 1287 'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead
+>>> 753dc6bf s1 CREATE TABLE u2 (a CHAR(3)) CHARSET=utf8
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> dc8998b1 s1 CREATE TABLE u3 (a CHAR(3) COLLATE utf8_bin)
+  ok 0
+  warning 3778 'utf8mb3_bin' is a collation of the deprecated character set UTF8MB3. Please consider using UTF8MB4 with an appropriate collation instead.
+>>> 42583582 s1 CREATE TABLE u4 (a CHAR(3)) COLLATE utf8_bin
+  ok 0
+  warning 3778 'utf8mb3_bin' is a collation of the deprecated character set UTF8MB3. Please consider using UTF8MB4 with an appropriate collation instead.
+>>> b06b4d43 s1 CREATE TABLE u5 (a NCHAR(3), b NATIONAL VARCHAR(3))
+  ok 0
+  warning 3720 NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.
+  warning 3720 NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.
+>>> a1c502df s1 CREATE TABLE u6 (a CHAR(3)) DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_unicode_ci
+  ok 0
+  warning 1287 'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead
+  warning 3778 'utf8mb3_unicode_ci' is a collation of the deprecated character set UTF8MB3. Please consider using UTF8MB4 with an appropriate collation instead.
+>>> cfab38cd s1 ALTER TABLE u2 CONVERT TO CHARACTER SET utf8
+  ok 0 Records: 0  Duplicates: 0  Warnings: 1
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> cf2e5ff6 s1 ALTER TABLE u2 DEFAULT CHARSET=utf8mb3
+  ok 0 Records: 0  Duplicates: 0  Warnings: 1
+  warning 1287 'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead
+>>> 63adebf2 s1 ALTER TABLE u2 ADD COLUMN c CHAR(3) CHARSET utf8
+  ok 0 Records: 0  Duplicates: 0  Warnings: 1
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> 8e37dd3b s1 CREATE DATABASE o CHARSET utf8
+  ok 1
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> 75f0e0bd s1 ALTER DATABASE o CHARSET utf8mb3
+  ok 1
+  warning 1287 'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead
+>>> 8e1be69f s1 DROP DATABASE o
+  ok 0
+>>> 0cc4f2b8 s1 CREATE FUNCTION uf(a CHAR(3) CHARSET utf8) RETURNS INT NO SQL RETURN 1
+  ok 0
+  warning 3719 'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+>>> 40335535 s1 SELECT uf('a')
+# uf('a') long(11) charset 63
+  = uf('a')
+  1
+  rows 1
+>>> acbb4278 s1 CREATE TABLE w (a TINYINT(1), b INT(11), c INT)
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> c02c82b9 s1 CREATE TABLE w2 (a BOOL, b BOOLEAN NOT NULL DEFAULT false)
+  ok 0
+>>> b9a4aad1 s1 CREATE FUNCTION wf(a INT(11)) RETURNS TINYINT(1) NO SQL RETURN 1
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> 7f425ac5 s1 ALTER TABLE w MODIFY a TINYINT(1) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 1
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> 546628cb s1 SELECT @@have_profiling, @@profiling
+# @@have_profiling var_string(87380,31) charset 255
+# @@profiling longlong(1) charset 63 binary
+  = @@have_profiling | @@profiling
+  YES | 0
+  rows 1
+  warning 1287 '@@have_profiling' is deprecated and will be removed in a future release.
+  warning 1287 '@@profiling' is deprecated and will be removed in a future release.
+>>> 2eb56051 s1 SET profiling = 0
+  ok 0
+  warning 1287 '@@profiling' is deprecated and will be removed in a future release.
+>>> 3b2c155c s1 SET SESSION terminology_use_previous = NONE
+  ok 0
+  warning 1287 '@@terminology_use_previous' is deprecated and will be removed in a future release.
+>>> faaa7e55 s1 SELECT @@terminology_use_previous
+# @@terminology_use_previous var_string(87380,31) charset 255
+  = @@terminology_use_previous
+  NONE
+  rows 1
+  warning 1287 '@@terminology_use_previous' is deprecated and will be removed in a future release.
+>>> f7f59a40 s1 SET character_set_database = binary
+  ok 0
+  warning 1681 Updating 'character_set_database' is deprecated. It will be made read-only in a future release.
+>>> 26ae900f s1 SET collation_database = DEFAULT
+  ok 0
+  warning 1681 Updating 'collation_database' is deprecated. It will be made read-only in a future release.
+>>> cbe70e85 s1 SHOW VARIABLES LIKE 'profiling'
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 255 from performance_schema.session_variables
+  = Variable_name | Value
+  profiling | OFF
+  rows 1
+>>> 31a051b1 s1 SET sql_notes = 0
+  ok 0
+>>> f2481078 s1 DROP TABLE IF EXISTS nn
+  ok 0
+>>> 9e118c6d s1 DROP VIEW IF EXISTS nn
+  ok 0
+>>> fa921c8f s1 DROP PROCEDURE IF EXISTS nn
+  ok 0
+>>> ac61a2c6 s1 DROP FUNCTION IF EXISTS nn
+  ok 0
+>>> eeaf0664 s1 DROP EVENT IF EXISTS nn
+  ok 0
+>>> 38a74420 s1 DROP TRIGGER IF EXISTS nn
+  ok 0
+>>> 4516741d s1 DROP DATABASE IF EXISTS nn
+  ok 0
+>>> b536f877 s1 DROP USER IF EXISTS nn
+  ok 0
+>>> a3d6658e s1 CREATE TABLE IF NOT EXISTS w (a INT)
+  ok 0
+>>> b2b939a6 s1 SET sql_notes = 1
+  ok 0
+>>> f348120b s1 DROP TABLE IF EXISTS nn
+  ok 0
+  note 1051 Unknown table 'test.nn'
+>>> b436f6e4 s1 DROP USER IF EXISTS nn
+  ok 0
+  note 3162 Authorization ID 'nn'@'%' does not exist.
+>>> d8543bdb s1 ALTER TABLE w DISABLE KEYS
+  ok 0
+  note 1031 Table storage engine for 'w' doesn't have this option
+>>> a9ef8284 s1 ALTER TABLE w ENABLE KEYS
+  ok 0
+  note 1031 Table storage engine for 'w' doesn't have this option
+>>> 1dd528d0 s1 ALTER TABLE w COMMENT 'x'
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 50045dd3 s1 INSERT INTO w VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a85e7173 s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+>>> dfb944e3 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  3
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> a75e6fe0 s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> b699d2fc s1 SHOW ERRORS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+>>> deb94350 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  3
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> aa5e7499 s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> 213a5c26 s1 SHOW CREATE TABLE w
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  w | CREATE TABLE `w` (\n  `a` tinyint(1) NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='x'
+  rows 1
+>>> e1b94809 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  3
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> a95e7306 s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> 6fed5c65 s1 CHECK TABLE w
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.w | check | status | OK
+  rows 1
+>>> e0b94676 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  3
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> ac5e77bf s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> 400fb08e s1 GET DIAGNOSTICS @n = NUMBER
+  ok 0
+>>> e3b94b2f s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  3
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> ab5e762c s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> e6547ce3 s1 SET @a = 1
+  ok 0
+>>> e2b9499c s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  3
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> ae5e7ae5 s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> 414e39ff s1 UPDATE w SET b = b
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> e5b94e55 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  3
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> ad5e7952 s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> 76a68472 s1 SHOW TABLES LIKE 'w'
+# Tables_in_test (w) var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_test (w)
+  w
+  rows 1
+>>> e4b94cc2 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  1
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> b05e7e0b s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> 20ecec74 s1 SELECT * FROM w WHERE 0
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  rows 0
+>>> e7b9517b s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  0
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> af5e7c78 s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> c5174393 s1 SELECT 1 INTO @z
+  ok 1
+>>> e6b94fe8 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  1
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
+>>> 49aa0470 s1 SELECT * FROM w
+# a tiny(1) charset 63 not_null no_default_value from test.w
+# b long(11) charset 63 from test.w
+# c long(11) charset 63 from test.w
+  = a | b | c
+  1 | 1 | 1
+  2 | 2 | 2
+  3 | 3 | 3
+  rows 3
+>>> 45c03b02 s1 DO 1
+  ok 0
+>>> fda51020 s1 SELECT FOUND_ROWS()
+# FOUND_ROWS() longlong(21) charset 63 not_null binary
+  = FOUND_ROWS()
+  1
+  rows 1
+  warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
