@@ -129,6 +129,11 @@ pub trait Session: Send + Sized + 'static {
     /// `statement` is one [`Session::prepare`] made and `params` as many as it has.
     fn execute(&mut self, statement: u32, params: &[Value<'_>], out: &mut Results<'_>) -> impl Future<Output = Result<(), SqlError>> + Send;
 
+    /// What checks the user's password from now on, if the session has changed it since this was asked last.
+    fn new_password(&mut self) -> Option<[u8; 32]> {
+        None
+    }
+
     /// Forget a prepared statement.
     fn close(&mut self, statement: u32);
 

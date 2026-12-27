@@ -58,7 +58,8 @@ wait for the next connection.
 - **A new password ends the connections of the old one**, whichever way it was changed: the API, as
   [http-api.md](../mysql/http-api.md) says, or `ALTER USER`. (MySQL leaves them open.) A leaked password is
   the usual reason to change one. The node that serves the database closes them; a session asleep, there or
-  on another node, is compared with today's password when it wakes, and refused.
+  on another node, is compared with today's password when it wakes, and refused. The connection that changed
+  its own user's password stays, awake or asleep (`Session::new_password`).
 
 ## Passwords
 
@@ -185,7 +186,10 @@ Users of the API are safe from that.
   as they were made there, though nobody logs in as them (no password, not in the API's list): a view
   that one of them made is read as that user.
 - `name: "roll"` is refused, and a name that a user made in SQL has at `%` is `exists`.
-- `/query` connects as `ROLL` with `Access::Full` or `Access::ReadOnly`.
+- `/query` connects as `ROLL` with `Access::Full`, `Access::Data` (it writes, and changes no accounts) or
+  `Access::ReadOnly`. What a `Data` request makes runs as `roll` and can't be given another definer (1227), and
+  a stored program that runs as `roll` changes no accounts, whoever calls it: nobody leaves one behind for
+  somebody who may do more.
 - After a user is made or deleted: `Engine::users_changed()` where the database is loaded, and
   `disconnect` for a deleted one.
 - docs/mysql/README.md and http-api.md say that `CREATE USER` is refused: that goes with this.

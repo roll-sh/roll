@@ -210,6 +210,10 @@ impl engine::Session for Session {
         Box::pin(async move { killer.until_connection_killed().await })
     }
 
+    fn new_password(&mut self) -> Option<[u8; 32]> {
+        self.0.new_password()
+    }
+
     async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
         self.0.set_multi_statements(multi);
         let mut sink = self.sink(out);

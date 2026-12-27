@@ -659,7 +659,11 @@ impl<E: Engine> Conn<E> {
 
     /// Take over what the last command changed in the session.
     fn settled(&mut self) {
-        if let Life::Awake { session, .. } = &self.life {
+        if let Life::Awake { session, .. } = &mut self.life {
+            // It is asked for again when the session wakes.
+            if let Some(verifier) = session.new_password() {
+                self.stamp = auth::stamp(&verifier);
+            }
             let settings = session.settings();
             self.obey(settings);
         }

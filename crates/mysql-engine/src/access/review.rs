@@ -55,6 +55,37 @@ async fn rv_a_request_that_only_reads_changes_no_setting() {
     assert_eq!(answer(&mut full, "SELECT @@GLOBAL.activate_all_roles_on_login").await, ["| 0"], "it was changed by {said:?}");
 }
 
+/// Who may write but not say who gets in leaves nothing behind that does it once somebody runs it who may.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_about_data_leaves_no_program_that_changes_accounts() {
+    let records = Arc::new(Records::default());
+    records.managed.lock().unwrap().push(Managed { name: "app".into(), read_only: false, created_ms: 5 });
+    let s = Server::start_with(Some(records)).await;
+    let mut data = as_roll(&s.engine, Access::Data).await;
+    for (sql, want) in [
+        ("CREATE DATABASE app", 0),
+        ("CREATE USER mine", 1227),
+        ("CREATE PROCEDURE app.p() CREATE USER mine", 0),
+        ("CREATE PROCEDURE app.setting() SET GLOBAL partial_revokes = 1", 0),
+        ("CREATE PROCEDURE app.text() BEGIN PREPARE s FROM 'CREATE USER mine'; EXECUTE s; END", 0),
+        ("CREATE PROCEDURE app.callers() SQL SECURITY INVOKER CREATE USER mine", 0),
+        ("CREATE DEFINER = app PROCEDURE app.q() CREATE USER mine", 1227),
+        ("CREATE DEFINER = app VIEW app.v AS SELECT 1", 1227),
+    ] {
+        assert_eq!(code(&mut data, sql).await, want, "{sql}");
+    }
+    let (mut app, mut full) = (log_in(&s.engine, "app", None).await.unwrap(), as_roll(&s.engine, Access::Full).await);
+    for sql in ["CALL app.p()", "CALL app.setting()", "CALL app.text()"] {
+        assert_eq!((code(&mut app, sql).await, code(&mut full, sql).await), (1227, 1227), "{sql}");
+    }
+    assert_eq!(code(&mut full, "CALL app.callers()").await, 1227);
+    // One that an administrator made does what they may.
+    for sql in ["CREATE PROCEDURE app.theirs() CREATE USER theirs", "CALL app.theirs()"] {
+        assert_eq!(code(&mut app, sql).await, 0, "{sql}");
+    }
+    assert_eq!(code(&mut full, "CREATE USER mine").await, 0);
+}
+
 /// `roll@%` is roll's: what it made goes on working whatever a customer grants or revokes.
 #[tokio::test(flavor = "multi_thread")]
 async fn rv_nobody_changes_rolls_own_user() {

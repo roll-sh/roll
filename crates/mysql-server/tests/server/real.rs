@@ -249,11 +249,37 @@ async fn users_made_in_sql_log_in_as_their_account() {
     a.query("ALTER USER 'first.last' IDENTIFIED BY 'A-new-0ne-for-everybody'").await.unwrap();
     assert_eq!(one.query("SELECT COUNT(*) FROM d.t").await.unwrap_err().0, 1045);
     assert_eq!(as_user("first.last").await.err().unwrap().0, 1045);
-    // The same name again is another account.
     a.query(&format!("ALTER USER 'first.last' IDENTIFIED BY '{made}'")).await.unwrap();
-    let mut one = as_user("first.last").await.unwrap();
+    // Who changes their own password stays, and wakes with the new one; their other connection doesn't.
+    let (mut one, mut two) = (as_user("first.last").await.unwrap(), as_user("first.last").await.unwrap());
+    until("all sleep", || node.loaded() == 0).await;
+    one.query("ALTER USER USER() IDENTIFIED BY 'My-0wn-new-password'").await.unwrap();
+    until("all sleep", || node.loaded() == 0).await;
+    assert_eq!(one.query("SELECT CURRENT_USER()").await.unwrap(), ["first.last@%"]);
+    assert_eq!(two.query("SELECT 1 + 1").await.unwrap_err().0, 1045);
+    one.query(&format!("SET PASSWORD = '{made}'")).await.unwrap();
+    // An account's connections are closed by its name and its id. (`app` was made at 1.)
+    node.disconnect_account("my-1", "app", 2);
+    a.query("SELECT 1 + 1").await.unwrap();
+    let mut third = Client::connect(addr, "app.my-1").await;
+    node.disconnect_account("my-1", "app", 1);
+    assert_eq!((third.recv().await, a.recv().await), (None, None));
+    let mut a = Client::connect(addr, "app.my-1").await;
+
+    // The same name again is another account.
     until("all sleep", || node.loaded() == 0).await;
     a.query("DROP USER 'first.last'").await.unwrap();
     a.query(&format!("CREATE USER 'first.last' IDENTIFIED BY '{made}'")).await.unwrap();
     assert_eq!(one.query("SELECT CURRENT_USER()").await.unwrap_err().0, 1045);
+
+    // An IPv4 client on a socket for both is written as one.
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let its = node.clone();
+    tokio::spawn(async move {
+        if let Some((io, resume)) = its.accept(Box::new(server), "[::ffff:10.1.2.3]:1000".parse().unwrap(), None).await {
+            its.serve(io, resume).await;
+        }
+    });
+    let mut c = Client::with(client, CAPS, "app.my-1", None).await.unwrap();
+    assert_eq!(c.query("SELECT USER()").await.unwrap(), ["app@10.1.2.3"]);
 }

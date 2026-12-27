@@ -460,6 +460,16 @@ impl<E: Engine> Node<E> {
         }
     }
 
+    /// Close every connection of one account: others may have the same name, at other hosts.
+    pub fn disconnect_account(&self, id: &str, user: &str, account: u64) {
+        if let Some(c) = self.peers.get(id) {
+            c.shut_if(Why::Killed, |h| {
+                let of = h.user.lock();
+                of.0 == user && of.1 == account
+            });
+        }
+    }
+
     /// Unload a database and close its connections: it is about to be deleted or restored.
     pub async fn evict(&self, id: &str) {
         self.disconnect(id, None);
