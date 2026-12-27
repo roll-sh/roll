@@ -1707,11 +1707,17 @@ was to audit every grant.
   entry, so whoever is refused on one repo reads the names of the others in it: a repo whose name
   is private gets an entry of its own.
 - **One that can't be judged holds the request:** when roll can't read which project a resource is
-  in, or which repo it is, an entry that names projects or repos might be about it. A request it
-  would refuse then gets 503 `unavailable` ("roll couldn't check its policy for this just now; try
-  again"), an admin's too, never a refusal naming the entry; a list leaves the item out, and an
-  answer comes without its credentials. An entry about other actions, or one that names neither, is
-  judged as ever.
+  in, or which repo it is, an entry that names projects or repos might be about it, and when it
+  can't look up what a path names (an endpoint's database, a change's repo, a cluster by its name)
+  so might one that names ids. A request it would refuse then gets 503 `unavailable` ("roll couldn't
+  check its policy for this just now; try again"), an admin's too, never a refusal naming the entry;
+  a list leaves the item out, and an answer comes without its credentials. An entry about other
+  actions, or one that names none of these, is judged as ever.
+- **A project's guardrail counts what's at home there, card or not.** A database made in a project
+  and shown on no canvas, or only on another project's, is still that project's for an entry that
+  names it. Only entries count it: what a rule allows is as it was, so an operator's token for the
+  project reaches it only once its card is there. When roll can't read where something is at home, the entry
+  holds it as above. Only requests are held: a service that runs goes on.
 - **Which repos it names is read from roll code, and no request waits for that.** roll asks beside
   the requests and goes by what it knew last meanwhile, so a rename shows in the policy within
   seconds, while the renamed repo is held at once. Only reading or saving the policy, or a what-if

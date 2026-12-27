@@ -10,7 +10,7 @@ use axum::extract::{MatchedPath, OriginalUri, RawPathParams, Request};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use roll_auth::scope::{Action, Effect, Outcome, Resource, Resources, Rule, Scope, Target};
+use roll_auth::scope::{Action, Effect, Home, Outcome, Resource, Resources, Rule, Scope, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -126,6 +126,14 @@ impl Never {
     }
 }
 
+/// `target` as something in the project it's at home in, which only an entry counts: what a
+/// canvas doesn't show there is no token's for it (docs/permissions.md, "Guardrails").
+fn at_home(target: &Target) -> Option<Target> {
+    let Target::One(r) = target else { return None };
+    let Home::In(home) = &r.home else { return None };
+    Some(Target::One(Resource { also_in: r.also_in.iter().chain([home]).cloned().collect(), ..r.clone() }))
+}
+
 /// The policy's `never` as one request meets it: the entries that bind it (an agent's, every
 /// one; anyone else's, all but `agents_only`), the first that refused anything asked of it, and
 /// whether one couldn't be judged ([`Guard::unsure`]).
@@ -209,7 +217,7 @@ impl Guard {
             }
             t => t,
         };
-        self.first(target, action).or_else(|| self.first(&self.as_named(target)?, action))
+        self.first(target, action).or_else(|| self.first(&self.as_named(target)?, action)).or_else(|| self.first(&at_home(target)?, action))
     }
 
     /// A repo under the name the entries have for it, when it was renamed since the policy was read.
@@ -267,8 +275,9 @@ impl Guard {
     }
 
     /// Whether an entry might refuse `action` on `target` and nobody can tell now: which project
-    /// it's in, or which repo it is, couldn't be read ([`roll_auth::scope::Resource::unread`]), and
-    /// in one of the projects the entries name, or as one of their repos, it would be refused.
+    /// it's in ([`roll_auth::scope::Resource::unplaced`]) or at home in ([`Home`]), which one it is
+    /// ([`roll_auth::scope::Resource::unnamed`]) or which repo it is couldn't be read, and in one of
+    /// the projects the entries name, as one of their ids or as one of their repos, it would be.
     fn might_refuse(&self, target: &Target, action: Action) -> bool {
         let Target::One(r) = target else { return false };
         let mut named = self.entries.iter().filter_map(|(_, _, rule)| if let Resources::Some(named) = &rule.resources { Some(named) } else { None }).flatten();
@@ -278,11 +287,15 @@ impl Guard {
         if r.product == "code" && (r.unread || r.id.as_ref().is_some_and(|id| id.contains('/'))) && self.unknown.iter().any(as_repo) {
             return true;
         }
-        r.unread
-            && (named.any(|s| {
-                let roll_auth::scope::Selector::Project { project } = s else { return false };
-                self.refuses(&Target::One(roll_auth::scope::Resource { project: Some(project.clone()), ..r.clone() }), action).is_some()
-            }) || a_repo_of_theirs())
+        let theirs = |s: &roll_auth::scope::Selector| {
+            let may_be = match s {
+                roll_auth::scope::Selector::Project { project } => Resource { project: Some(project.clone()), ..r.clone() },
+                roll_auth::scope::Selector::Id { id, .. } if r.unnamed => Resource { id: Some(id.clone()), ..r.clone() },
+                _ => return false,
+            };
+            self.refuses(&Target::One(may_be), action).is_some()
+        };
+        ((r.unplaced || r.home == Home::Unread) && named.any(theirs)) || (r.unread && a_repo_of_theirs())
     }
 
     /// Whether something asked of it couldn't be judged, and no entry refused anything for certain

@@ -608,6 +608,15 @@ pub struct Deps {
     pub workspace: Option<Arc<roll_workspace::Workspace>>,
 }
 
+/// What a read found: `Ok(None)` when it isn't there, `Err` when it couldn't be read, for rolld's gate.
+pub fn known<T>(read: Result<T>) -> std::result::Result<Option<T>, String> {
+    match read {
+        Ok(v) => Ok(Some(v)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub struct Apps {
     pub cfg: AppsConfig,
     pub store: Store,
@@ -733,6 +742,9 @@ pub struct Apps {
     /// When each closed environment's instances were last moved to a new CA (at most every ten
     /// minutes, an hour after a move that failed, whatever answers in between).
     pub(crate) intercept_renewing: Mutex<HashMap<String, i64>>,
+    /// Pushes whose checks passed and whose deploy couldn't be queued, by [`deploy::waiting`]:
+    /// since when ([`Self::settle_ci_waits`]).
+    pub(crate) ci_failing: Mutex<HashMap<String, i64>>,
     /// Closed environments whose running instances may trust a CA their proxy doesn't serve
     /// (adopted after a takeover, woken while their template was made again): moved again until
     /// a deploy of theirs is live.
@@ -1284,6 +1296,7 @@ impl Apps {
             intercept_cas: Mutex::new(HashMap::new()),
             intercept_pending: Mutex::new(HashMap::new()),
             intercept_renewing: Mutex::new(HashMap::new()),
+            ci_failing: Mutex::new(HashMap::new()),
             intercept_stale: Mutex::new(Default::default()),
             viewed_templates: Mutex::new(HashMap::new()),
             seed_locks: Mutex::new(HashMap::new()),
@@ -2981,12 +2994,17 @@ impl Apps {
     }
 
     /// Whether `env` of `service` is protected to roll's rules ([`Store::env_protected`]): what
-    /// rolld's gate is told for a request naming it, and what apps' own second checks build their
-    /// resources with. `None` when it can't be read (no rule limited to unprotected resources
-    /// reaches it then).
+    /// apps' own second checks build their resources with. `None` when it can't be read (no rule
+    /// limited to unprotected resources reaches it then).
     pub fn env_protected(&self, service: &str, env: &str) -> Option<bool> {
+        self.read_env_protected(service, env).ok().flatten()
+    }
+
+    /// [`Apps::env_protected`] as rolld's gate is told it: `Ok(None)` for no such service, `Err` when
+    /// it couldn't be read, which the gate never takes for either answer.
+    pub fn read_env_protected(&self, service: &str, env: &str) -> std::result::Result<Option<bool>, String> {
         let resources = &self.deps.resources;
-        self.store.env_protected(service, env, &|p, k, r| resources.mask_digest(p, k, r)).ok()
+        known(self.store.env_protected(service, env, &|p, k, r| resources.mask_digest(p, k, r)))
     }
 
     /// Whether `put` does nothing to `env` but stop its deploys: a freeze set, or one that holds
@@ -3010,15 +3028,13 @@ impl Apps {
     }
 
     /// Whether `service` as a whole (its settings, its links: what production runs at its next
-    /// deploy) is protected: once it has a production environment. `None`: no such service, or it
-    /// can't be read.
-    pub fn service_protected(&self, service: &str) -> Option<bool> {
-        self.store.service_any(service).ok()?;
-        match self.store.environment(service, PRODUCTION) {
-            Ok(_) => Some(true),
-            Err(Error::NotFound(_)) => Some(false),
-            Err(_) => None,
+    /// deploy) is protected: once it has a production environment. `Ok(None)`: no such service,
+    /// `Err`: it couldn't be read.
+    pub fn read_service_protected(&self, service: &str) -> std::result::Result<Option<bool>, String> {
+        if known(self.store.service_any(service))?.is_none() {
+            return Ok(None);
         }
+        Ok(Some(known(self.store.environment(service, PRODUCTION))?.is_some()))
     }
 
     pub fn settings_changed(&self) {

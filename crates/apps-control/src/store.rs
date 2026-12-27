@@ -4364,8 +4364,8 @@ impl Store {
             c.execute("INSERT INTO deploy_keys (service, env, key, deployment, created_at) VALUES (?, ?, ?, ?, ?)", params![service, env, k, id, now])?;
         }
         // A newer deploy replaces a queued one; a no-traffic one (a try-out) neither replaces
-        // nor is replaced.
-        if !d.no_traffic {
+        // nor is replaced, and one made failed replaces none.
+        if !d.no_traffic && d.status != DeployStatus::Failed {
             c.execute(
                 "UPDATE deployments SET status = 'superseded', finished_at = ? WHERE service = ? AND env = ? AND status = 'queued' AND id NOT IN (SELECT deployment FROM deploy_no_traffic)",
                 params![now, service, env],
@@ -8583,6 +8583,22 @@ impl Store {
             let pusher = r.get::<_, Option<i64>>(7)?.map(|p| p as u64);
             Ok((CiWait { service: r.get(0)?, env: r.get(1)?, landing: r.get(2)?, sha: r.get(3)?, message: r.get(4)?, author: r.get(5)?, pusher }, r.get(6)?))
         })?)
+    }
+
+    /// A push whose checks passed and whose deploy couldn't be queued
+    /// ([`crate::Apps::settle_ci_waits`]), given up: a failed deployment that says why, where
+    /// whoever waits for it looks. Its id; None when a newer push took its place.
+    pub fn give_up_ci_wait(&self, w: &CiWait, d: NewDeployment, error: &str) -> Result<Option<String>> {
+        let (id, now) = (new_id("dep"), self.now()?);
+        self.write(|c| {
+            if c.execute("DELETE FROM ci_waits WHERE service = ? AND env = ? AND landing = ? AND sha = ?", params![w.service, w.env, w.landing, w.sha])? == 0 {
+                return Ok(None);
+            }
+            self.insert_deployment(c, &id, now, &w.service, &w.env, &d, "", None, false)?;
+            c.execute("UPDATE deployments SET error = ?, finished_at = ? WHERE id = ?", params![error, now, id])?;
+            insert_event(c, now, "deploy.failed", &w.service, &w.env, Some(&id), &serde_json::json!({ "revision": d.revision, "error": error }))?;
+            Ok(Some(id.clone()))
+        })
     }
 
     /// Done waiting (deployed, failed or given up), unless a newer push took its place.

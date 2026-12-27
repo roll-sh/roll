@@ -3863,7 +3863,7 @@ impl Apps {
                         continue;
                     }
                 }
-                if self.settle_ci_waits().await || !failures.is_empty() || landed.is_none() {
+                if self.settle_ci_waits(code_sql::now_ms()).await || !failures.is_empty() || landed.is_none() {
                     delay = Duration::from_secs(2);
                 }
             }
@@ -3935,11 +3935,12 @@ impl Apps {
     }
 
     /// Pushes waiting for their checks: deployed once they pass (or there are none), dropped when
-    /// one fails or after an hour, each said in its environment's log.
-    pub async fn settle_ci_waits(self: &Arc<Self>) -> bool {
+    /// one fails or after an hour, each said in its environment's log. One that passed and still
+    /// can't be deployed an hour later is a failed deploy.
+    pub async fn settle_ci_waits(self: &Arc<Self>, now: i64) -> bool {
         let Ok(waits) = self.db(|s| s.ci_waits()).await else { return true };
         let active = !waits.is_empty();
-        let now = code_sql::now_ms();
+        self.ci_failing.lock().retain(|k, _| waits.iter().any(|(w, _)| waiting(w) == *k));
         for (w, since) in waits {
             let Ok(svc) = self.db({
                 let sid = w.service.clone();
@@ -3956,8 +3957,8 @@ impl Apps {
             let sha = &w.sha[..w.sha.len().min(12)];
             // The branch it follows says whose checks decide (gone: so is the wait).
             let (sid, e) = (w.service.clone(), w.env.clone());
-            let branch = match self.db(move |s| s.environment(&sid, &e)).await {
-                Ok(row) => row.branch,
+            let row = match self.db(move |s| s.environment(&sid, &e)).await {
+                Ok(row) => row,
                 Err(Error::NotFound(_)) => {
                     let (sid, e, l) = (w.service.clone(), w.env.clone(), w.landing);
                     let _ = self.db(move |s| s.end_ci_wait(&sid, &e, l)).await;
@@ -3965,7 +3966,7 @@ impl Apps {
                 }
                 Err(_) => continue,
             };
-            let ci = self.ci_of(&svc, branch.as_deref(), &w.sha).await;
+            let ci = self.ci_of(&svc, row.branch.as_deref(), &w.sha).await;
             let done = match ci {
                 // GitHub's checks may not have started when the push came: a minute for them to.
                 Ok(crate::integrations::Ci::None) if git && now - since < 60_000 => false,
@@ -3990,9 +3991,13 @@ impl Apps {
                     // Checked only as part of a later head that contains it: that head goes out,
                     // the tree that ran the checks (nothing this service watches changed since, or
                     // the wait would have moved to that push).
+                    // Said once, not on every try.
+                    let tried = self.ci_failing.lock().get(&waiting(&w)).copied();
                     let revision = match ci {
                         crate::integrations::Ci::PassedAt(head) => {
-                            log.line(format!("push {sha} had no checks of its own: {} contains it and passed, so that commit deploys", &head[..head.len().min(12)]));
+                            if tried.is_none() {
+                                log.line(format!("push {sha} had no checks of its own: {} contains it and passed, so that commit deploys", &head[..head.len().min(12)]));
+                            }
                             head
                         }
                         _ => w.sha.clone(),
@@ -4004,9 +4009,12 @@ impl Apps {
                         let _ = self.db(move |s| s.end_ci_wait(&sid, &e, l)).await;
                         continue;
                     }
-                    log.line(format!("push {sha}'s checks passed: {}", if matches!(hold, Held::Ready) { "built and held for a person to put live" } else { "deploying" }));
+                    if tried.is_none() {
+                        log.line(format!("push {sha}'s checks passed: {}", if matches!(hold, Held::Ready) { "built and held for a person to put live" } else { "deploying" }));
+                    }
                     let body = hold.body(serde_json::json!({ "revision": revision, "message": w.message }));
-                    let by = By { trigger: Trigger::Push, actor: w.author.as_ref().map(|a| if git { a.clone() } else { format!("git:{a}") }) };
+                    let actor = w.author.as_ref().map(|a| if git { a.clone() } else { format!("git:{a}") });
+                    let by = By { trigger: Trigger::Push, actor: actor.clone() };
                     let key = if git { format!("git:{}:{}", w.env, w.sha) } else { format!("landing:{}", w.landing) };
                     match self.deploy_as(&w.service, &w.env, body, by, None, Some(&key), !git).await {
                         Ok(d) => {
@@ -4016,7 +4024,28 @@ impl Apps {
                             }
                             true
                         }
-                        Err(_) => false,
+                        // Tried again for an hour, as long as checks are waited for. Then it's a
+                        // failed deploy, for whoever pushed it to see.
+                        Err(err) => {
+                            let err = err.to_string();
+                            let err = err.trim_end_matches('.');
+                            if tried.is_none() {
+                                self.ci_failing.lock().insert(waiting(&w), now);
+                                log.line(format!("push {sha} can't be deployed yet, tried again for an hour: {err}"));
+                            }
+                            if tried.is_some_and(|first| now - first > 3_600_000) {
+                                let why = format!("its checks passed, but it couldn't be deployed for an hour: {err}. Deploy it again");
+                                let run = svc.for_env(&row).map_or_else(|_| svc.run.clone(), |s| s.run);
+                                let d = NewDeployment { trigger: Trigger::Push, revision: Some(revision), message: w.message.clone(), image: None, plan: None, rollback_of: None, run, upload: None, status: DeployStatus::Failed, actor, no_traffic: false, no_cache: false, git: None, expect_vars: None };
+                                let (w, said) = (w.clone(), why.clone());
+                                if let Ok(Some(id)) = self.db(move |s| s.give_up_ci_wait(&w, d, &said)).await {
+                                    log.line(format!("push {sha} not deployed: {why}"));
+                                    self.deploy_log(&id).stream(Stream::System).line(format!("failed: {why}"));
+                                    self.changed(&svc.id);
+                                }
+                            }
+                            false
+                        }
                     }
                 }
             };
@@ -4884,6 +4913,21 @@ impl Held {
         }
         body
     }
+}
+
+/// What roll keys its own deploys by starts with (`deploy_keys`): a landing, a push's or a tag's
+/// commit, a base image's next version, the project's changed secrets. None of its callers' does
+/// ([`own_key`]): the deploy it's for would be taken for made already.
+const OWN_KEYS: [&str; 5] = ["landing:", "git:", "git-tag:", "base:", "secrets:"];
+
+/// Whether an `Idempotency-Key` is one only roll gives a deploy.
+pub(crate) fn own_key(key: &str) -> bool {
+    OWN_KEYS.iter().any(|k| key.starts_with(k))
+}
+
+/// A push that waits for its checks, among the others that do.
+fn waiting(w: &crate::store::CiWait) -> String {
+    format!("{}/{}/{}/{}", w.service, w.env, w.landing, w.sha)
 }
 
 /// What a landing's checks say for an environment following `branch` (none: the default), and
