@@ -115,6 +115,7 @@ dump. What becomes of the statements in it that aren't about a table's rows:
 | In a dump | Here |
 | --- | --- |
 | `SET sql_log_bin`, `gtid_purged`, `gtid_next` | there is no binary log: they keep their own values |
+| `CREATE FUNCTION` without `DETERMINISTIC`, `NO SQL` or `READS SQL DATA` | taken. MySQL refuses it (error 1418) while it writes a binary log, unless `log_bin_trust_function_creators` is on; here is no log that it could spoil |
 | `SET terminology_use_previous`, `SET GLOBAL local_infile` | keep their own values |
 | `SET unique_checks = 0` | set, and a duplicate is an error all the same |
 | `SET NAMES`, `sql_mode`, `time_zone`, `foreign_key_checks`, `autocommit` and what else dumps save and set back | work as MySQL's |
@@ -183,6 +184,26 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   and where rows, tables or names are locked (`FOR UPDATE`, `FOR SHARE`, `LOCK TABLES`, `GET_LOCK`): whoever asks
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
+
+## What a transaction sees
+
+What MySQL 8.4.13 does as it is by default, with its binary log on. The answers are recorded in
+`crates/mysql-engine/tests/compat/sql/txn/` (`snapshots`, `unchanged`, `changed_twice`); what ours doesn't do yet is
+in `tests/compat/pending.txt`.
+
+- At `REPEATABLE READ` the snapshot begins at the first plain `SELECT`, not at `BEGIN`; with
+  `START TRANSACTION WITH CONSISTENT SNAPSHOT` at once.
+- What a statement reads in order to change something isn't a plain read, also inside a function or trigger that it
+  calls: `SET @n = (SELECT …)`, `DO`, `INSERT … SELECT`, a subquery in `UPDATE` or `DELETE`. It reads the newest
+  committed rows, locks them, and begins no snapshot.
+- Locking reads and changes work on the newest committed row. What the transaction changed itself is seen in its
+  snapshot, whoever changed the row before. An `UPDATE` that finds the row as it is to be changes nothing: the
+  snapshot's row stays.
+- `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
+  savepoint.
+- **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
+  before. Here a read goes on in its snapshot where the rows and indexes stayed as they were (a column added or
+  dropped, `ENGINE=InnoDB`), and answers 1412 where the table was written anew or has a new index.
 
 ## Changing a table that is in use
 

@@ -629,7 +629,8 @@ impl Gen<'_> {
     fn write(&mut self) -> Query {
         let table = self.r.below(TABLES.len());
         let t = TABLES[table].name;
-        let sql = match self.r.below(20) {
+        let sql = match self.r.below(25) {
+            20.. => self.both_change(table),
             0 => {
                 let (c, kind) = self.column_of(table, &[Dec, Time, Date, Str]).unwrap();
                 let key = self.r.pick(TABLES[table].keys).trim_start_matches("UNIQUE ");
@@ -652,6 +653,46 @@ impl Gen<'_> {
             _ => self.one_write(),
         };
         Query { sql, fold: false, ordered: true, write: true }
+    }
+
+    /// After the transaction's snapshot another connection changes rows of a table, mostly in columns that
+    /// have an index, and then the transaction does, mostly in others. What it reads after that an index
+    /// can answer alone.
+    fn both_change(&mut self, table: usize) -> String {
+        let t = TABLES[table].name;
+        let level = self.r.word("||||SET TRANSACTION ISOLATION LEVEL READ COMMITTED;\n");
+        let mut all = format!("{level}BEGIN;\nSELECT COUNT(*) FROM {t}");
+        for own in [false, true] {
+            for _ in 0..1 + self.r.below(2) {
+                let which = self.r.word("id <= 10|id = 2|id > 0|id IN (1, 3, 4)");
+                let sql = match self.r.below(10) {
+                    0 => format!("DELETE FROM {t} WHERE id = {}", 1 + self.r.below(5)),
+                    1 => {
+                        let id = if own { 1 + self.r.below(5) } else { 5000 + self.r.below(900) };
+                        let c = self.column_of(table, &[Int, Dec, Str, Date, Time]).unwrap().0;
+                        let row = row(self.r, table, id, &self.world.rows, self.world.linked);
+                        format!("INSERT {} VALUES ({row}) ON DUPLICATE KEY UPDATE {c} = VALUES({c})", Self::into(table))
+                    }
+                    _ => format!("UPDATE {t} SET {} WHERE {which} ORDER BY id", self.change(table, t)),
+                };
+                let _ = write!(all, ";\n{}{sql}", if own { "" } else { "/*2*/ " });
+            }
+        }
+        for _ in 0..3 {
+            let (c, _) = self.column_of(table, &[Int, Dec, Str, Date, Time]).unwrap();
+            let read = match self.r.below(4) {
+                0 => {
+                    // (Of 'Bob' and 'bob' either is the least.)
+                    let (c, _) = self.column_of(table, &[Int, Dec, Date, Time]).unwrap();
+                    format!("SELECT COUNT(*), MIN({c}), MAX({c}) FROM {t}")
+                }
+                1 => format!("SELECT id FROM {t} WHERE {c} IS NOT NULL ORDER BY id"),
+                2 => format!("SELECT id, {c} FROM {t} ORDER BY id"),
+                _ => format!("SELECT id FROM {t} WHERE {} ORDER BY id", self.simple(t, table)),
+            };
+            let _ = write!(all, ";\n{read}");
+        }
+        format!("{all};\nSELECT * FROM {t} ORDER BY id;\n{}", self.r.word("COMMIT|COMMIT|ROLLBACK"))
     }
 
     /// A transaction that reads for the first time in one of many ways. Then another connection
