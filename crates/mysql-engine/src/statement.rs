@@ -61,8 +61,8 @@ impl Session {
                     self.note(e);
                 }
                 self.row_count = -1;
-            } else if !asks_about_the_last(&s.kind) {
-                // What a procedure's last statement warned of is still shown, and not counted here.
+            } else {
+                // What a procedure's last statement warned of is shown, and counted once it was.
                 self.counts_now = if matches!(s.kind, S::Call { .. }) { (0, 0) } else { self.counts() };
             }
             out
@@ -700,7 +700,7 @@ impl Session {
             _ => String::new(),
         };
         let affected = if matches!(s.kind, S::Update(_)) && self.login.options.found_rows { c.found } else { c.affected };
-        Ok(Done { affected_rows: affected, last_insert_id: c.made_id.or(said).or(c.given_id).unwrap_or(0), info, ..self.done(more) })
+        Ok(Done { affected_rows: affected, last_insert_id: c.made_id.or(said).or(c.given_id.filter(|_| c.affected > 0)).unwrap_or(0), info, ..self.done(more) })
     }
 
     /// Bind it and run it in the transaction; undo all of it when it fails.

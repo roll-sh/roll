@@ -70,6 +70,10 @@ impl Binder<'_> {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
                 let (value, ty) = (self.settings.system)(*scope, &full)?;
                 let mut e = typing::constant(value, ty);
+                // How the server describes them: 21 digits, or one for ON and OFF.
+                if e.ty.is_integer() {
+                    (e.nullable, e.ty.length) = (true, if e.ty.unsigned { 21 } else { 1 });
+                }
                 // Weaker than a column and stronger than a literal: it joins with whatever a client speaks.
                 if e.ty.is_string() && e.strength == Coercibility::Literal {
                     e.strength = Coercibility::System;
@@ -634,6 +638,9 @@ impl Binder<'_> {
             // The least and the greatest ENUM or SET are those of their texts.
             if matches!(a.func, AggregateFunc::Min | AggregateFunc::Max) {
                 args = args.into_iter().map(|e| s.types.text(e)).collect::<Result<_, _>>()?;
+            }
+            if matches!(a.func, AggregateFunc::Sum | AggregateFunc::Avg) {
+                args = args.into_iter().map(|e| s.types.as_number(e)).collect::<Result<_, _>>()?;
             }
             let order = a.order_by.iter().map(|o| Ok(Order { expr: s.expr(&o.expr)?, desc: o.desc })).collect::<Bound<Vec<_>>>()?;
             Ok((args, order))

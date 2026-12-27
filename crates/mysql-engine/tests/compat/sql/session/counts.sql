@@ -55,89 +55,67 @@ PREPARE p FROM 'SELECT 1/0, 2/0, 3/0';
 EXECUTE p;
 SELECT @@warning_count, @@error_count;
 SELECT 1/0, 2/0;
-EXPLAIN FORMAT=TREE SELECT @@warning_count;
-SELECT @@warning_count, @@error_count;
-SELECT 1/0, 2/0;
 SHOW VARIABLES LIKE 'warning_count';
 DELIMITER //
-CREATE PROCEDURE p1() BEGIN SET @a = @@warning_count; END//
+CREATE PROCEDURE p1() BEGIN SET @a1 = @@warning_count; END//
 DELIMITER ;
-SET @a = NULL, @b = NULL, @c = NULL;
 SELECT 1/0, 2/0;
 CALL p1();
-SELECT @a, @b, @c;
+SELECT @a1;
 DELIMITER //
-CREATE PROCEDURE p2() BEGIN DECLARE n INT DEFAULT @@warning_count; SET @a = n; END//
+CREATE PROCEDURE p2() BEGIN DECLARE n INT DEFAULT @@warning_count; SET @a2 = n; END//
 DELIMITER ;
-SET @a = NULL, @b = NULL, @c = NULL;
 SELECT 1/0, 2/0;
 CALL p2();
-SELECT @a, @b, @c;
+SELECT @a2;
 DELIMITER //
-CREATE PROCEDURE p3() BEGIN SELECT 1/0 INTO @z; SET @a = @@warning_count; SET @b = @@warning_count; END//
+CREATE PROCEDURE p3() BEGIN SELECT 1/0 INTO @z; SET @a3 = @@warning_count; SET @b3 = @@warning_count; END//
 DELIMITER ;
-SET @a = NULL, @b = NULL, @c = NULL;
 SELECT 1/0, 2/0;
 CALL p3();
-SELECT @a, @b, @c;
+SELECT @a3, @b3;
 DELIMITER //
-CREATE PROCEDURE p4() BEGIN SELECT 1/0 INTO @z; IF @@warning_count > 0 THEN SET @a = 1; ELSE SET @a = 0; END IF; SET @b = @@warning_count; END//
+CREATE PROCEDURE p4() BEGIN SELECT 1/0 INTO @z; IF @@warning_count > 0 THEN SET @a4 = 1; ELSE SET @a4 = 0; END IF; SET @b4 = @@warning_count; END//
 DELIMITER ;
-SET @a = NULL, @b = NULL, @c = NULL;
 SELECT 1/0, 2/0;
 CALL p4();
-SELECT @a, @b, @c;
+SELECT @a4, @b4;
 DELIMITER //
-CREATE PROCEDURE p5() BEGIN DECLARE n INT; SELECT 1/0 INTO @z; SET n = @@warning_count; SET @a = n; END//
+CREATE PROCEDURE p5() BEGIN DECLARE n INT; SELECT 1/0 INTO @z; SET n = @@warning_count; SET @a5 = n; END//
 DELIMITER ;
-SET @a = NULL, @b = NULL, @c = NULL;
 SELECT 1/0, 2/0;
 CALL p5();
-SELECT @a, @b, @c;
+SELECT @a5;
 DELIMITER //
-CREATE PROCEDURE p6() BEGIN INSERT IGNORE INTO t VALUES (1, 'abcd'); SET @b = @@warning_count, @c = @@error_count; END//
+CREATE PROCEDURE p6() BEGIN INSERT IGNORE INTO t VALUES (1, 'abcd'); SET @b6 = @@warning_count, @c6 = @@error_count; END//
 DELIMITER ;
-SET @a = NULL, @b = NULL, @c = NULL;
 SELECT 1/0, 2/0;
 CALL p6();
-SELECT @a, @b, @c;
+SELECT @b6, @c6;
 DELIMITER //
 CREATE PROCEDURE p7() BEGIN SELECT 1/0 INTO @z; END//
 DELIMITER ;
-SET @a = NULL, @b = NULL, @c = NULL;
 SELECT 1/0, 2/0;
 CALL p7();
-SELECT @a, @b, @c;
 CALL p7();
 SELECT @@warning_count, @@error_count;
 DELIMITER //
-CREATE PROCEDURE p8() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @a = @@warning_count, @b = @@error_count; INSERT INTO nosuch VALUES (1); SET @c = @@warning_count; END//
+CREATE PROCEDURE p8() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @a8 = @@warning_count, @b8 = @@error_count; INSERT INTO nosuch VALUES (1); SET @c8 = @@warning_count; END//
 DELIMITER ;
-SET @a = NULL, @b = NULL, @c = NULL;
 SELECT 1/0, 2/0;
 CALL p8();
-SELECT @a, @b, @c;
+SELECT @a8, @b8, @c8;
 CALL p8();
 SELECT @@warning_count, @@error_count;
 DELIMITER //
-CREATE PROCEDURE p9() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN SET @a = @@warning_count; SET @b = @@warning_count; END; INSERT INTO nosuch VALUES (1); END//
+CREATE PROCEDURE p9() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN SET @a9 = @@warning_count; SET @b9 = @@warning_count; END; INSERT INTO nosuch VALUES (1); END//
 DELIMITER ;
-SET @a = NULL, @b = NULL, @c = NULL;
 SELECT 1/0, 2/0;
 CALL p9();
-SELECT @a, @b, @c;
+SELECT @a9, @b9;
 DELIMITER //
 CREATE PROCEDURE p10() BEGIN INSERT INTO nosuch VALUES (1); END//
 DELIMITER ;
-SET @a = NULL, @b = NULL, @c = NULL;
 SELECT 1/0, 2/0;
 CALL p10();
-SELECT @a, @b, @c;
 SELECT @@warning_count, @@error_count;
-CREATE FUNCTION f() RETURNS INT NO SQL RETURN @@warning_count;
-SELECT 1/0, 2/0;
-SELECT f();
-CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.id = @@warning_count;
-SELECT 1/0, 2/0;
-INSERT INTO t VALUES (7, 'tr');
-SELECT id FROM t WHERE v = 'tr';

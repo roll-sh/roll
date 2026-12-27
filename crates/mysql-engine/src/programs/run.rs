@@ -317,6 +317,11 @@ impl Session {
         // A statement of the program's own replaces what is known of warnings only when it has some.
         let before = match &step.what {
             What::Run(s) => {
+                // To give a variable of its own a value is no statement: nothing was before it.
+                let own = |i: &ast::SetItem| matches!(i, ast::SetItem::Variable { scope: None, base: None, name, .. } if self.programs.locals().is_some_and(|f| f.variable(&name.name).is_some()));
+                if matches!(&s.kind, StatementKind::Set(items) if items.iter().all(own)) {
+                    self.counts_now = (0, 0);
+                }
                 self.run(s, s.span.of(&program.source), &[], true, sink).await?;
                 let warned = !asks_about_the_last(&s.kind) && self.warnings.count > 0;
                 return Ok(Next::Step(next, warned));

@@ -424,6 +424,10 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         }
         if let (Some(at), Some(counter)) = (auto, &counter) {
             row[at] = number(&row[at], &types[at], counter, numbering, spare, &mut ids)?;
+            if mode == OnDuplicate::Ignore {
+                // The client is told the last one given, if any row went in: also when that one didn't.
+                out.given_id = ids.given_id.or(out.given_id);
+            }
         }
 
         let mut derived = derive(cx, &me.rows, &me.rules, &mut row).await;
@@ -574,7 +578,10 @@ fn number(v: &Value, ty: &Type, counter: &Counter, by: Numbering, spare: &mut st
     };
     let given = match v {
         Value::Int(0) | Value::UInt(0) if !by.zero_is_value => None,
-        Value::Int(n) if *n <= 0 => return Ok(v.clone()),
+        Value::Int(n) if *n <= 0 => {
+            out.given_id = Some(*n as u64);
+            return Ok(v.clone());
+        }
         _ => positive(v),
     };
     if let Some(n) = given {

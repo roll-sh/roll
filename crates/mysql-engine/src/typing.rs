@@ -115,6 +115,9 @@ impl Typing<'_> {
                 self.literal(a, b, None, Beside::One)?;
             }
         }
+        if matches!(name, "+" | "-" | "*" | "/" | "%" | "div" | "neg" | "round" | "abs" | "truncate") {
+            args = args.into_iter().map(|a| self.as_number(a)).collect::<Result<_>>()?;
+        }
         let bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
         let constants = args.iter().map(|a| match &a.kind {
             ExprKind::Const(v) => Some(v.clone()),
@@ -131,6 +134,28 @@ impl Typing<'_> {
             }
         }
         Ok(Expr { kind: ExprKind::Call { function: Function(Arc::new(bound)), args }, ty, nullable, strength })
+    }
+
+    /// `IF(b, a / b, 'none') + 0` counts with the quotient there is and not with its text, which has fewer
+    /// digits: a choice between numbers and texts is one between numbers where a number is asked for.
+    pub fn as_number(self, e: Expr) -> Result<Expr> {
+        let one = |e: Expr| self.cast(self.as_number(e)?, Type::new(Kind::Double));
+        let number = |e: &Expr| e.ty.is_numeric();
+        if !e.ty.is_string() {
+            return Ok(e);
+        }
+        match e.kind {
+            ExprKind::Call { function, mut args } if function.0.name() == "if" && args[1..].iter().any(number) => {
+                let (b, a) = (args.pop().expect("three"), args.pop().expect("three"));
+                // (CASE looks only at what it chooses: the other text warns of nothing.)
+                self.case(None, vec![(args.remove(0), one(a)?)], Some(one(b)?))
+            }
+            ExprKind::Case { whens, otherwise } if whens.iter().map(|w| &w.1).chain(otherwise.as_deref()).any(number) => {
+                let whens = whens.into_iter().map(|(w, r)| Ok((w, one(r)?))).collect::<Result<_>>()?;
+                self.case(None, whens, otherwise.map(|e| one(*e)).transpose()?)
+            }
+            kind => Ok(Expr { kind, ..e }),
+        }
     }
 
     /// Whether a name is a built-in's, as a call may have it.

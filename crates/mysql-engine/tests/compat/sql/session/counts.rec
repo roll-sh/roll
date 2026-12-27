@@ -1,0 +1,537 @@
+>>> 885e3ad0 s1 CREATE TABLE t (id INT, v VARCHAR(3))
+  ok 0
+>>> cc997f25 s1 INSERT INTO t VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> b0f43605 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> b550e942 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  2 | 0
+  rows 1
+>>> b650ead5 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  0 | 0
+  rows 1
+>>> b4e3f3f4 s1 SELECT nosuch
+  error 1054 42S22 Unknown column 'nosuch' in 'field list'
+>>> b350e61c s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 1
+  rows 1
+>>> aff43472 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 7a3e0970 s1 SELEC
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELEC' at line 1
+>>> b450e7af s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 1
+  rows 1
+>>> aef432df s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 7b3e0b03 s1 SELEC
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELEC' at line 1
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1064 | You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'SELEC' at line 1
+  rows 1
+>>> c5430848 s1 INSERT IGNORE INTO t VALUES (3, 'abcdef')
+  ok 1
+  warning 1265 Data truncated for column 'v' at row 1
+>>> b150e2f6 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+>>> e81b4fff s1 SET @x = 1/0
+  ok 0
+  warning 1365 Division by 0
+>>> b250e489 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+>>> f2481078 s1 DROP TABLE IF EXISTS nn
+  ok 0
+  note 1051 Unknown table 'test.nn'
+>>> af50dfd0 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+>>> adf4314c s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 7708cbd4 s1 SELECT @@warning_count, 1/0
+# @@warning_count longlong(21) charset 63 unsigned binary
+# 1/0 newdecimal(7,4) charset 63 binary
+  = @@warning_count | 1/0
+  2 | \N
+  rows 1
+  warning 1365 Division by 0
+>>> b050e163 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+>>> acf42fb9 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 895b5ad8 s1 SHOW COUNT(*) WARNINGS
+# @@session.warning_count longlong(21) charset 63 unsigned binary
+  = @@session.warning_count
+  2
+  rows 1
+>>> bd50f5da s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  2 | 0
+  rows 1
+>>> abf42e26 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 59b15909 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1365 | Division by 0
+  Warning | 1365 | Division by 0
+  rows 2
+>>> be50f76d s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  2 | 0
+  rows 1
+>>> aaf42c93 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> bf9f9cc7 s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> e661c67f s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  0 | 0
+  rows 1
+>>> a9f42b00 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 842e961e s1 SET @b = 1
+  ok 0
+>>> e561c4ec s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  0 | 0
+  rows 1
+>>> b8f4429d s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> e861c9a5 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  0 | 0
+  rows 1
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> b7f4410a s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> eb10d3d8 s1 SET @a = @@warning_count
+  ok 0
+>>> 6f30f22f s1 SELECT @a
+# @a longlong(21) charset 63 unsigned binary
+  = @a
+  2
+  rows 1
+>>> 3f6e43e6 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> ccba16cf s1 INSERT INTO t VALUES (50, @@warning_count)
+  ok 1
+>>> d626956e s1 SELECT v FROM t WHERE id = 50
+# v var_string(12) charset 255 from test.t
+  = v
+  2
+  rows 1
+>>> 406e4579 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> a7321c56 s1 SELECT id FROM t WHERE id = @@warning_count
+# id long(11) charset 63 from test.t
+  = id
+  2
+  rows 1
+>>> 3d6e40c0 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 9a9f22a4 s1 SELECT @@session.warning_count + 1 UNION SELECT 7
+# @@session.warning_count + 1 newdecimal(23) charset 63
+  = @@session.warning_count + 1
+  3
+  7
+  rows 2
+>>> c39694b3 s1 SET max_error_count = 1
+  ok 0
+>>> 3e6e4253 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+>>> e761c812 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  2 | 0
+  rows 1
+>>> caf0e16d s1 SET max_error_count = DEFAULT
+  ok 0
+>>> e369c436 s1 PREPARE p FROM 'SELECT 1/0, 2/0, 3/0'
+  ok 0 Statement prepared
+>>> c852f0f3 s1 EXECUTE p
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+# 3/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0 | 3/0
+  \N | \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> e261c033 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  3 | 0
+  rows 1
+>>> 436e4a32 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 06ae85f3 s1 EXPLAIN FORMAT=TREE SELECT @@warning_count
+# EXPLAIN var_string(312,31) charset 255 not_null
+  = EXPLAIN
+  -> Rows fetched before execution  (cost=0..0 rows=1)\n
+  rows 1
+>>> e161bea0 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  0 | 0
+  rows 1
+>>> 446e4bc5 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> bee8b3d7 s1 SHOW VARIABLES LIKE 'warning_count'
+# Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
+# Value var_string(4096) charset 255 from performance_schema.session_variables
+  = Variable_name | Value
+  warning_count | 0
+  rows 1
+>>> 262606b9 s1 CREATE PROCEDURE p1() BEGIN SET @a1 = @@warning_count; END
+  ok 0
+>>> 416e470c s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> d139cb64 s1 CALL p1()
+  ok 0
+>>> f7cb6762 s1 SELECT @a1
+# @a1 longlong(21) charset 63 unsigned binary
+  = @a1
+  0
+  rows 1
+>>> 1b19572e s1 CREATE PROCEDURE p2() BEGIN DECLARE n INT DEFAULT @@warning_count; SET @a2 = n; END
+  ok 0
+>>> 426e489f s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 65e9395d s1 CALL p2()
+  ok 0
+>>> 19831bf7 s1 SELECT @a2
+# @a2 longlong(21) charset 63 binary
+  = @a2
+  0
+  rows 1
+>>> 488a71ad s1 CREATE PROCEDURE p3() BEGIN SELECT 1/0 INTO @z; SET @a3 = @@warning_count; SET @b3 = @@warning_count
+  ok 0
+>>> 476e507e s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 41eb7d5a s1 CALL p3()
+  ok 0
+>>> 5d30c367 s1 SELECT @a3, @b3
+# @a3 longlong(21) charset 63 unsigned binary
+# @b3 longlong(21) charset 63 unsigned binary
+  = @a3 | @b3
+  1 | 0
+  rows 1
+>>> ce3a8aa6 s1 CREATE PROCEDURE p4() BEGIN SELECT 1/0 INTO @z; IF @@warning_count > 0 THEN SET @a4 = 1; ELSE SET @a
+  ok 0
+>>> 486e5211 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 090db3cb s1 CALL p4()
+  ok 0
+>>> 23c589b9 s1 SELECT @a4, @b4
+# @a4 longlong(21) charset 63 binary
+# @b4 longlong(21) charset 63 unsigned binary
+  = @a4 | @b4
+  0 | 0
+  rows 1
+>>> a4b2e2c6 s1 CREATE PROCEDURE p5() BEGIN DECLARE n INT; SELECT 1/0 INTO @z; SET n = @@warning_count; SET @a5 = n;
+  ok 0
+>>> 596c2e3d s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> a0529748 s1 CALL p5()
+  ok 0
+>>> bccf9936 s1 SELECT @a5
+# @a5 longlong(21) charset 63 binary
+  = @a5
+  0
+  rows 1
+>>> 58486100 s1 CREATE PROCEDURE p6() BEGIN INSERT IGNORE INTO t VALUES (1, 'abcd'); SET @b6 = @@warning_count, @c6 
+  ok 0
+>>> 586c2caa s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 04f8ed11 s1 CALL p6()
+  ok 0
+>>> aa16704d s1 SELECT @b6, @c6
+# @b6 longlong(21) charset 63 unsigned binary
+# @c6 longlong(21) charset 63 unsigned binary
+  = @b6 | @c6
+  1 | 0
+  rows 1
+>>> bee65a08 s1 CREATE PROCEDURE p7() BEGIN SELECT 1/0 INTO @z; END
+  ok 0
+>>> 576c2b17 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> f97a769e s1 CALL p7()
+  ok 1
+  warning 1365 Division by 0
+>>> fa7a7831 s1 CALL p7()
+  ok 1
+  warning 1365 Division by 0
+>>> e461c359 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 0
+  rows 1
+>>> 0f748238 s1 CREATE PROCEDURE p8() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @a8 = @@warning_count, @b8
+  ok 0
+>>> 566c2984 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 7ba1825f s1 CALL p8()
+  ok 0
+>>> ad35c65c s1 SELECT @a8, @b8, @c8
+# @a8 longlong(21) charset 63 unsigned binary
+# @b8 longlong(21) charset 63 unsigned binary
+# @c8 longlong(21) charset 63 unsigned binary
+  = @a8 | @b8 | @c8
+  1 | 0 | 0
+  rows 1
+>>> 7aa180cc s1 CALL p8()
+  ok 0
+>>> e361c1c6 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  0 | 0
+  rows 1
+>>> 1cc7b07d s1 CREATE PROCEDURE p9() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN SET @a9 = @@warning_count; S
+  ok 0
+>>> 556c27f1 s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 2fbd33fc s1 CALL p9()
+  ok 0
+>>> 20042613 s1 SELECT @a9, @b9
+# @a9 longlong(21) charset 63 unsigned binary
+# @b9 longlong(21) charset 63 unsigned binary
+  = @a9 | @b9
+  1 | 0
+  rows 1
+>>> 2a3a818d s1 CREATE PROCEDURE p10() BEGIN INSERT INTO nosuch VALUES (1); END
+  ok 0
+>>> 546c265e s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 036ff472 s1 CALL p10()
+  error 1146 42S02 Table 'test.nosuch' doesn't exist
+>>> ee61d317 s1 SELECT @@warning_count, @@error_count
+# @@warning_count longlong(21) charset 63 unsigned binary
+# @@error_count longlong(21) charset 63 unsigned binary
+  = @@warning_count | @@error_count
+  1 | 1
+  rows 1
+>>> 0ed06048 s1 CREATE FUNCTION f() RETURNS INT NO SQL RETURN @@warning_count
+  ok 0
+>>> 536c24cb s1 SELECT 1/0, 2/0
+# 1/0 newdecimal(7,4) charset 63 binary
+# 2/0 newdecimal(7,4) charset 63 binary
+  = 1/0 | 2/0
+  \N | \N
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> fdb85d01 s1 SELECT f()
+# f() long(11) charset 63
+  = f()
+  1
+  rows 1

@@ -149,7 +149,11 @@ impl Session {
             Show::CountWarnings | Show::CountErrors => {
                 let (warnings, errors) = self.counts();
                 let (name, n) = if matches!(s, Show::CountErrors) { ("@@session.error_count", errors) } else { ("@@session.warning_count", warnings) };
-                self.table(&[int_column(name)], vec![vec![Value::UInt(n)]], more, sink).await
+                // It answers how many there are, and has none itself.
+                let kept = std::mem::take(&mut self.warnings);
+                let out = self.table(&[int_column(name)], vec![vec![Value::UInt(n)]], more, sink).await;
+                self.warnings = kept;
+                out
             }
             Show::Charsets(f) => {
                 let mut all: Vec<Charset> = Charset::all().collect();
