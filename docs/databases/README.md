@@ -97,11 +97,13 @@ A whole rolld with 10,000 roll mysql databases, beside one that never had any:
 | | median | worst |
 | --- | ---: | ---: |
 | roll mysql, an open connection | 11 ms | 68 ms |
-| roll mysql, a new connection (four times 20) | 8 to 22 ms | 2.6 s |
+| roll mysql, a new connection (four rounds) | 8 to 22 ms | 2.6 s |
 | roll mysql, the console | 15 ms | 170 ms |
 | roll sqlite, the console | 170 ms | 373 ms |
 
-roll sqlite's is mostly the start of the database's own process, which gVisor makes slow.
+roll sqlite's includes starting a process for the database's SQLite. How much of it that is, and how much of
+that is gVisor's, wasn't measured. One more round of 20 new connections to roll mysql, the first after
+10,000 databases, had a median of 202 ms; it didn't come back.
 
 ## The layers
 
