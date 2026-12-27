@@ -725,6 +725,7 @@ pub fn cmp_values(c: &Collation, a: &Value, b: &Value) -> Ordering {
     }
     match (a, b) {
         (Value::Text(x), Value::Text(y)) => c.cmp(x, y),
+        (Value::Ext(crate::ext::types::CITEXT, x), Value::Ext(crate::ext::types::CITEXT, y)) => crate::ext::citext::cmp_under(c, x, y),
         // Ranges of a collatable subtype: their bounds under it.
         (Value::Range(_), Value::Range(_)) | (Value::Multirange(_), Value::Multirange(_)) => {
             let _g = crate::types::range::under_ref(c);
@@ -779,6 +780,13 @@ pub fn for_type(cat: &crate::catalog::Catalog, ty: &crate::types::DataType) -> O
         return None;
     }
     for_type_at(cat, ty, 0, false)
+}
+
+/// What a sort of `ty`'s values under the collation named `name` has to be told: None where the values' own order is it, which is
+/// the bytes' for strings and the database's default collation for citext.
+pub fn for_order(cat: &crate::catalog::Catalog, name: &str, ty: &crate::types::DataType) -> Option<Arc<Collation>> {
+    let citext = matches!(ty, crate::types::DataType::Base(b) if b.ext == crate::ext::types::CITEXT);
+    by_name(cat, name).filter(|c| !c.bytewise() || citext && by_name(cat, "default").is_some_and(|d| !d.bytewise()))
 }
 
 /// `for_type` as the operators over whole values compare (record_cmp, array_cmp): what is inside a composite or an

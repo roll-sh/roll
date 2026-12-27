@@ -5062,7 +5062,7 @@ pub(crate) fn string_order(
     if matches!(ty, T::Array(_)) && ty.own_order() {
         return collation::for_strings(collation::by_name(cat, name.unwrap_or("default"))?, ty);
     }
-    let c = collation::by_name(cat, name?).filter(|c| !c.bytewise())?;
+    let c = collation::for_order(cat, name?, ty)?;
     Some(if matches!(ty, T::Bpchar(_)) { c.blank_trimmed() } else { c })
 }
 
