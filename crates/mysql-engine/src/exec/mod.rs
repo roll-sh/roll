@@ -313,6 +313,8 @@ struct Cursor {
     node: Arc<Node>,
     base: Row,
     state: State,
+    /// So many rows are asked of it at most, by a LIMIT: it looks at none behind them.
+    enough: u64,
 }
 
 enum State {
@@ -341,7 +343,7 @@ enum State {
 
 impl Cursor {
     fn new(node: Arc<Node>, base: Row) -> Cursor {
-        Cursor { node, base, state: State::New }
+        Cursor { node, base, state: State::New, enough: u64::MAX }
     }
 
     fn input(&self, node: &Arc<Node>) -> Box<Cursor> {
@@ -367,7 +369,8 @@ impl Cursor {
                 self.state = self.start(cx, block).await?;
             }
             let out = self.step(cx, block).await?;
-            if out.is_none() {
+            self.enough = self.enough.saturating_sub(out.as_ref().map_or(0, |r| r.len() as u64));
+            if out.is_none() || self.enough == 0 {
                 self.state = State::Done;
             }
             Ok(out)
@@ -419,7 +422,11 @@ impl Cursor {
                 })
             }
             Op::Filter { input, .. } => Ok(State::Over(self.input(input))),
-            Op::Project { input, .. } => Ok(State::Made(self.input(input), Vec::new().into_iter())),
+            Op::Project { input, .. } => {
+                let mut input = self.input(input);
+                input.enough = self.enough;
+                Ok(State::Made(input, Vec::new().into_iter()))
+            }
             Op::NestedLoop { left, .. } => Ok(State::Loop(Box::new(Loop::new(*self.input(left))))),
             Op::HashJoin { left, right, keys, .. } => {
                 let (left, right) = (*self.input(left), *self.input(right));
@@ -484,7 +491,9 @@ impl Cursor {
                 if left == 0 {
                     return Ok(State::Done);
                 }
-                Ok(State::Limit { input: self.input(input), skip, left })
+                let mut input = self.input(input);
+                input.enough = skip.saturating_add(left);
+                Ok(State::Limit { input, skip, left })
             }
             Op::Set { first, rest } => {
                 if rest.iter().all(|(op, all, _)| *op == SetOp::Union && *all) {
@@ -557,7 +566,10 @@ impl Cursor {
             }
             (State::Sorted(rows), Op::Sort { by, .. }) => rows.batch(by).await,
             (State::Groups(g), Op::Aggregate { aggregates, .. }) => g.batch(aggregates, cx.env).await,
-            (State::Scan(s), _) => s.next(cx, block).await,
+            (State::Scan(s), _) => {
+                s.enough = usize::try_from(self.enough).unwrap_or(usize::MAX);
+                s.next(cx, block).await
+            }
             (State::Over(input), Op::Filter { on, .. }) => {
                 while let Some(rows) = input.next(cx, block).await? {
                     cx.killer.check()?;
@@ -565,6 +577,9 @@ impl Cursor {
                     for r in rows {
                         if block.all_hold(cx, on, &r).await? {
                             out.push(r);
+                            if out.len() as u64 >= self.enough {
+                                break;
+                            }
                         }
                     }
                     if !out.is_empty() {

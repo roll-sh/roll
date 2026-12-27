@@ -77,6 +77,8 @@ pub struct Session {
     /// What the names in it have made of it.
     pub(crate) grown: Grown,
     pub(crate) tally: Arc<Tally>,
+    /// What it evaluates now is for a program's variable: strict as what a column is given.
+    pub(crate) storing: bool,
     /// Its login's own password, when it gave itself another: [`Session::new_password`].
     pub(crate) new_password: Option<[u8; 32]>,
 }
@@ -152,7 +154,7 @@ impl Session {
         let kept = || Kept::new(engine.room.clone());
         Session {
             texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), new_password: None,
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, new_password: None,
         }
     }
 
@@ -169,6 +171,7 @@ impl Session {
             database: self.database.clone(),
             killer: self.killer.clone(),
             me: self.me.clone(),
+            storing: false,
             new_password: None,
             // What a trigger does, the statement that fired it did.
             tally: self.tally.clone(),
@@ -547,6 +550,7 @@ impl Session {
     /// A statement's settings, its clock and its warnings.
     pub(crate) fn env(&self) -> Env {
         let mut env = self.vars.env();
+        env.writing = self.storing;
         if env.now_utc == 0 {
             env.now_utc = now_micros();
         }

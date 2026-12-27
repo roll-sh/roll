@@ -77,6 +77,8 @@ pub enum Takes {
     ToValue,
     /// Up to the first NULL, which is the answer.
     ToNull,
+    /// None after the first when that is NULL.
+    Given,
     /// The second or the third, as the first says.
     If,
     /// The one of that number.
@@ -89,6 +91,7 @@ impl Takes {
             "coalesce" | "ifnull" => Takes::ToValue,
             "if" => Takes::If,
             "elt" => Takes::Nth,
+            "concat_ws" => Takes::Given,
             "concat" | "greatest" | "least" | "replace" | "substring" | "substr" | "mid" | "like" | "date_add" | "date_sub" | "lpad" | "rpad" | "xor" => Takes::ToNull,
             _ => Takes::All,
         }

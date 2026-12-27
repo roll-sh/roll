@@ -127,6 +127,21 @@ fn said(options: &[ast::PartitionOption]) -> Said {
 }
 
 impl Partitioning {
+    /// The functions of a table whose columns were given other types, which they may not take: what a text says of a
+    /// year depends on who asks.
+    pub(crate) fn check_again(&self, t: &Table) -> Result<()> {
+        for b in std::iter::once(&self.by).chain(&self.sub) {
+            if let By::Hash { expr, .. } | By::Range(expr) | By::List(expr) = b {
+                let parsed = mysql_parser::parse(format!("DO {expr}").as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
+                // (Of a column by itself the type is all there is to it, and its own check says so.)
+                if let ast::StatementKind::Do(list) = &parsed.statement.kind && !matches!(list[0].kind, E::Column(_)) {
+                    check(t, &list[0])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Names are used once, and there aren't too many.
     fn check(&self) -> Result<()> {
         let mut seen: Vec<String> = Vec::new();
@@ -181,6 +196,9 @@ impl Session {
     pub(crate) async fn partitioned(&mut self, mut t: Table, p: &ast::Partitioning) -> Result<Table> {
         let main = by(&t, &p.by)?;
         let sub = p.sub.as_ref().map(|(s, _)| by(&t, s)).transpose()?;
+        if sub.is_some() && main.hashes() {
+            return Err(Error::new(1500, "It is only possible to mix RANGE/LIST partitioning with HASH/KEY partitioning for subpartitioning"));
+        }
         if p.count == Some(0) {
             return Err(Error::new(1504, "Number of partitions = 0 is not an allowed value"));
         }

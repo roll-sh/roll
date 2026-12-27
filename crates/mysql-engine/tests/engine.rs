@@ -1424,3 +1424,44 @@ async fn a_full_database_reads_and_makes_room() {
     s.engine.may_grow(true);
     assert_eq!(c.run("INSERT INTO fresh VALUES (1); CREATE INDEX i ON fresh (id)").await, "ok 1\nok 0");
 }
+
+/// What a program's variable, a parameter or a function's answer is given is as strict as a column; what is only
+/// looked at isn't. LIMIT looks at no row behind its last. As 8.4.13 answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_warns_and_what_fails() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE w (id INT PRIMARY KEY, s VARCHAR(20)); INSERT INTO w VALUES (1,'a'),(2,'b'),(3,'0'),(4,'0x'),(5,'c')").await;
+    for q in [
+        "CREATE FUNCTION f1() RETURNS INT DETERMINISTIC RETURN CAST('x' AS SIGNED)", "CREATE FUNCTION f2() RETURNS INT DETERMINISTIC BEGIN DECLARE a INT DEFAULT CAST('x' AS SIGNED); RETURN 3; END",
+        "CREATE FUNCTION g1() RETURNS INT DETERMINISTIC BEGIN IF CAST('x' AS SIGNED) = 0 THEN RETURN 5; END IF; RETURN 6; END", "CREATE PROCEDURE p1() BEGIN SELECT CAST('x' AS SIGNED), CAST('y' AS SIGNED); END",
+        "CREATE PROCEDURE p4() BEGIN DECLARE a INT; SELECT CAST('x' AS SIGNED); IF 1 THEN SET a = 2; END IF; DROP TABLE IF EXISTS nothere; END", "CREATE PROCEDURE p5() BEGIN SELECT CAST('x' AS SIGNED); SELECT 1; END",
+        "CREATE PROCEDURE p7() BEGIN DECLARE a INT; SET a = CAST('x' AS SIGNED); END", "CREATE PROCEDURE p9() BEGIN DECLARE a INT; SELECT CAST('x' AS SIGNED) INTO a; END", "CREATE PROCEDURE a3() BEGIN SET @u = 'x' + 1; END",
+        "CREATE PROCEDURE a10(x INT) BEGIN END", "CREATE TABLE d (m DECIMAL(5,2), i INT)", "INSERT INTO d VALUES (1.5, 1)", "CREATE TABLE r (id INT PRIMARY KEY, p INT, FOREIGN KEY (p) REFERENCES r (id))", "INSERT INTO r VALUES (1, 1), (2, 1)",
+        "CREATE TABLE h (id INT, d DATETIME) PARTITION BY HASH (YEAR(d)) PARTITIONS 3",
+    ] {
+        assert!(c.run(q).await.starts_with("ok"), "{q}");
+    }
+    let bad = "1292 Truncated incorrect INTEGER value: 'x'";
+    for (sql, is) in [
+        ("SELECT f1()", bad), ("SELECT f2()", bad), ("SELECT g1()", "5"), ("CALL p7()", bad), ("CALL p9()", bad), ("CALL a3()", "ok 0"), ("CALL a10('x' + 1)", "1292 Truncated incorrect DOUBLE value: 'x'"),
+        ("CALL p1(); SELECT @@warning_count", "0|0\nok 0\n2"), ("CALL p4(); SELECT @@warning_count", "0\nok 0\n1"), ("CALL p5(); SELECT @@warning_count", "0\n1\nok 0\n0"),
+        ("SELECT id FROM w WHERE s = 0 LIMIT 1; SELECT @@warning_count", "1\n1"), ("SELECT id FROM w WHERE s = 0 LIMIT 1, 2; SELECT @@warning_count", "2\n3\n2"),
+        ("SELECT id, s + 0 FROM w LIMIT 1; SELECT @@warning_count", "1|0\n1"), ("SELECT id FROM w WHERE s = 0 ORDER BY id DESC LIMIT 2; SELECT @@warning_count", "5\n4\n2"),
+        ("DELETE IGNORE FROM w WHERE s < 10", "ok 5"),
+        ("SELECT m IN ('', 5) FROM d; SELECT @@warning_count", "0\n0"), ("DELETE FROM d WHERE m IN ('7.5', '')", "ok 0"), ("DELETE FROM d WHERE m IN ('7.5', 'x')", "1292 Truncated incorrect DOUBLE value: 'x'"),
+        ("SELECT CONCAT_WS(NULL, CAST('x' AS SIGNED)); SELECT @@warning_count", "Null\n0"),
+        ("REPLACE INTO r VALUES (2, 1)", "ok 2"), ("REPLACE INTO r VALUES (2, 2)", "ok 2"),
+        ("ALTER TABLE h MODIFY d DATE", "ok 0"),
+    ] {
+        assert_eq!(c.run(sql).await, is, "{sql}");
+    }
+    for (sql, code) in [
+        ("REPLACE INTO r VALUES (1, 1)", "1451"), ("REPLACE INTO r VALUES (2, 1)", "1451"),
+        ("ALTER TABLE h MODIFY d TIMESTAMP", "1486"), ("ALTER TABLE h MODIFY d VARCHAR(20)", "1486"), ("ALTER TABLE h MODIFY d INT", "1486"),
+        ("CREATE TABLE u (id INT) PARTITION BY KEY (id) SUBPARTITION BY HASH (id) SUBPARTITIONS 2", "1500"),
+    ] {
+        let said = c.run(sql).await;
+        assert!(said.starts_with(code), "{sql}: {said}");
+    }
+}

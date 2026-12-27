@@ -634,6 +634,9 @@ impl Session {
                 x.table = self.partitioned(x.table, p).await?;
             }
         }
+        if let Some(p) = &x.table.partitioning {
+            p.check_again(&x.table)?;
+        }
         self.check_children(&name, &x.table).await?;
         let new = x.table.foreign_keys.iter().filter(|f| x.new_keys.contains(&f.name));
         self.asked_about(&name, new)?;

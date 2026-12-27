@@ -30,6 +30,8 @@ pub struct ScanCursor {
     others: Option<Others>,
     /// The rows given last, if they are many bytes.
     flight: Option<Charge>,
+    /// So many rows are asked for at most.
+    pub(super) enough: usize,
 }
 
 /// A batch of more bytes is counted.
@@ -67,7 +69,7 @@ impl ScanCursor {
             }
         }
         let Some(head) = heads.first().cloned() else {
-            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), others: None, open: None, lock: None });
+            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), others: None, open: None, lock: None, enough: usize::MAX });
         };
         let parts = &e.parts[scan.partitions.is_some() as usize..];
         let mut ranges = Vec::new();
@@ -111,7 +113,7 @@ impl ScanCursor {
             ranges.reverse();
         }
         let lock = scan.lock.or(cx.lock_reads.then_some(plan::Lock { exclusive: false, wait: Wait::Yes }));
-        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None })
+        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None, enough: usize::MAX })
     }
 
     /// The next rows, at least one; `None` at the end.
@@ -205,6 +207,9 @@ impl ScanCursor {
             }
             if block.all_hold(cx, &self.scan.filter, &row).await? {
                 out.push(row);
+                if out.len() >= self.enough {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -224,7 +229,7 @@ impl ScanCursor {
         let lock = self.lock.expect("a locking scan");
         let mut out = Vec::new();
         let mut bytes = 0;
-        while out.len() < BATCH && bytes < super::BATCH_BYTES {
+        while out.len() < BATCH.min(self.enough) && bytes < super::BATCH_BYTES {
             let Some(Open::Locked(c)) = &mut self.open else { unreachable!("a locking scan") };
             cx.killer.place().rest();
             let Some(entry) = cx.killer.guard(std::pin::pin!(c.next())).await?.map_err(from_store)? else {

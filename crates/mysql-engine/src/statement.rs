@@ -64,8 +64,7 @@ impl Session {
                 }
                 self.row_count = -1;
             } else {
-                // What a procedure's last statement warned of is shown, and counted once it was.
-                self.counts_now = if matches!(s.kind, S::Call { .. }) { (0, 0) } else { self.counts() };
+                self.counts_now = self.counts();
             }
             out
         })
@@ -473,6 +472,14 @@ impl Session {
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
     }
 
+    /// The value of an expression for a program's variable, a parameter, or what a function returns.
+    pub(crate) async fn to_store(&mut self, e: &ast::Expr, params: &Params) -> Result<(Value, Type)> {
+        self.storing = true;
+        let v = self.values(std::slice::from_ref(e), params).await;
+        self.storing = false;
+        Ok(v?.pop().expect("one value"))
+    }
+
     /// The value of an expression that needs neither a transaction nor anything to wait for, as most in
     /// a program's steps are. `None`: it is to be asked as a query.
     pub(crate) async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
@@ -541,7 +548,11 @@ impl Session {
     /// `SELECT … INTO`: how many rows there were, one or none.
     async fn select_into(&mut self, q: &ast::Query, into: &ast::SelectInto, params: &Params) -> Result<u64> {
         let ast::SelectInto::Vars(vars) = into else { return Err(Error::unsupported("SELECT ... INTO OUTFILE and DUMPFILE")) };
-        let (mut rows, columns) = self.small_query(q, params, Relations::new(), 2).await?;
+        // (What rows are looked for by isn't stored.)
+        self.storing = matches!(&q.body, ast::QueryBody::Select(s) if s.from.is_empty()) && vars.iter().any(|v| matches!(v, ast::IntoVar::Local(_)));
+        let found = self.small_query(q, params, Relations::new(), 2).await;
+        self.storing = false;
+        let (mut rows, columns) = found?;
         if columns.len() != vars.len() {
             return Err(Error::new(1222, "The used SELECT statements have a different number of columns"));
         }
@@ -815,6 +826,7 @@ impl Session {
         env.writing = match &s.kind {
             S::Insert(i) => !i.ignore,
             S::Update(u) => !u.ignore,
+            S::Delete(d) => !d.ignore,
             _ => true,
         };
         let meant = self.bind(env, params, Mode::Write, what).await?;
@@ -1104,7 +1116,7 @@ impl Session {
                 self.vars.set(None, "collation_connection", Some((&Value::str(name), &ty)), &mut env).map(|_| ())
             }
             SetItem::Variable { scope: None, base, name, value: Some(e) } if self.programs.has(base.as_ref(), name) => {
-                let (v, ty) = self.values(std::slice::from_ref(e), params).await?.pop().expect("one value");
+                let (v, ty) = self.to_store(e, params).await?;
                 self.assign(base.as_ref(), name, &v, &ty)
             }
             SetItem::Variable { base: Some(b), name, .. } => Err(Error::new(1193, format!("Unknown system variable '{}.{}'", b.name, name.name))),
