@@ -5,24 +5,38 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, ObjectName, Over, Query, QueryBody, SelectItem, TableRef, TableRefKind, WindowSpec};
 
+/// Calls `f` with at least `least` bytes of stack before it, on a new one of `more` if there are fewer. `least` is
+/// twice what the longest way takes from here to the next that asks, unoptimised. Debug builds hold it to that with
+/// `ROLL_STACK=tight`: every `f` has half of `least` then and no more, whatever thread it is on.
+pub fn stack<T>(least: usize, more: usize, f: impl FnOnce() -> T) -> T {
+    #[cfg(debug_assertions)]
+    {
+        static TIGHT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("ROLL_STACK").is_ok_and(|v| v == "tight"));
+        if *TIGHT {
+            return stacker::grow(least / 2, f);
+        }
+    }
+    stacker::maybe_grow(least, more, f)
+}
+
 /// Calls `f`, which goes one level deeper into something, on more stack if little is left. A tree is at
 /// most 256 levels high (`mysql_parser::Mode::max_depth`), and some of our frames are large.
 pub fn deeper<T>(f: impl FnOnce() -> T) -> T {
     // More than any of our frames takes, unoptimised, with what it calls before it comes here again.
-    stacker::maybe_grow(384 << 10, 4 << 20, f)
+    stack(384 << 10, 4 << 20, f)
 }
 
 /// Calls `f`, which goes into the many parts of a long statement one after the other: each of them would
 /// be given a stack of its own by [`deeper`], and the kernel takes its time for that, if this one ends
 /// just where they begin. A short statement isn't worth one.
 pub fn roomy<T>(length: usize, f: impl FnOnce() -> T) -> T {
-    if length > 4 << 10 { stacker::maybe_grow(3 << 19, 8 << 20, f) } else { deeper(f) }
+    if length > 4 << 10 { stack(3 << 19, 8 << 20, f) } else { deeper(f) }
 }
 
 /// Calls `f`, which goes into the parts of an expression for a row, one after the other: like [`roomy`], for what is
 /// asked so often that it has to be cheap when there is stack enough.
 pub fn ahead<T>(f: impl FnOnce() -> T) -> T {
-    stacker::maybe_grow(768 << 10, 4 << 20, f)
+    stack(768 << 10, 4 << 20, f)
 }
 
 /// Trees higher than this get a stack for all their levels at once ([`tall`]): cloning, comparing and
@@ -48,7 +62,7 @@ pub fn check_kept(height: u32) -> Result<(), mysql_types::Error> {
 
 /// Calls `f`, which takes a tree of this height apart.
 pub fn tall<T>(height: u32, f: impl FnOnce() -> T) -> T {
-    if height > TALL { stacker::maybe_grow(TALL_STACK, TALL_STACK + (4 << 20), f) } else { f() }
+    if height > TALL { stack(TALL_STACK, TALL_STACK + (4 << 20), f) } else { f() }
 }
 
 /// A future that polls others inside it to any depth: a plan's steps, cascades. Without it a query of
@@ -82,7 +96,7 @@ impl<T> Future for Deep<'_, T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let (least, more) = self.stack;
         let inner = self.inner.as_mut().expect("polled before it is dropped");
-        stacker::maybe_grow(least, more, || inner.as_mut().poll(cx))
+        stack(least, more, || inner.as_mut().poll(cx))
     }
 }
 
@@ -91,7 +105,7 @@ impl<T> Drop for Deep<'_, T> {
     fn drop(&mut self) {
         let (least, more) = self.stack;
         if let Some(inner) = self.inner.take() {
-            stacker::maybe_grow(least, more, || drop(inner));
+            stack(least, more, || drop(inner));
         }
     }
 }
