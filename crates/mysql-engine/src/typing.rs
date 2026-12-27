@@ -8,13 +8,27 @@ use mysql_types::temporal::{datetime_of_number, parse_datetime, parse_time};
 use mysql_types::{Charset, Coercibility, Collation, DateTime, Env, Error, Kind, Result, Type, Value, cast, compare};
 use std::sync::Arc;
 
-/// It is a number, or may choose one.
-fn may_be_number(e: &Expr) -> bool {
-    e.ty.is_numeric() || match &e.kind {
-        ExprKind::Call { function, args } => function.0.name() == "if" && args[1..].iter().any(may_be_number),
-        ExprKind::Case { whens, otherwise } => whens.iter().map(|w| &w.1).chain(otherwise.as_deref()).any(may_be_number),
+/// It is of such a type, or may choose something that is.
+fn may_be(e: &Expr, of: fn(&Type) -> bool) -> bool {
+    of(&e.ty) || match &e.kind {
+        ExprKind::Call { function, args } => match function.0.name() {
+            "if" => args[1..].iter().any(|a| may_be(a, of)),
+            "nullif" => may_be(&args[0], of),
+            _ => false,
+        },
+        ExprKind::Case { whens, otherwise } => whens.iter().map(|w| &w.1).chain(otherwise.as_deref()).any(|e| may_be(e, of)),
+        ExprKind::Switch { whens, otherwise, .. } => whens.iter().map(|w| &w.2).chain(otherwise.as_deref()).any(|e| may_be(e, of)),
         _ => false,
     }
+}
+
+/// An ENUM is its position where a number is asked for, and a SET its bits.
+fn is_enum(ty: &Type) -> bool {
+    matches!(ty.kind, Kind::Enum | Kind::Set)
+}
+
+fn may_be_number(e: &Expr) -> bool {
+    may_be(e, |ty| ty.is_numeric() || is_enum(ty))
 }
 
 /// Types expressions as a statement's settings say.
@@ -190,8 +204,24 @@ impl Typing<'_> {
                 let whens = whens.into_iter().map(|(w, r)| Ok((w, one(r)?))).collect::<Result<_>>()?;
                 self.case(None, whens, otherwise.map(|e| one(*e)).transpose()?)
             }
+            ExprKind::Switch { operand, whens, otherwise } if whens.iter().map(|w| &w.2).chain(otherwise.as_deref()).any(may_be_number) => {
+                let whens = whens.into_iter().map(|(w, by, r)| Ok((w, by, one(r)?))).collect::<Result<_>>()?;
+                let otherwise = otherwise.map(|e| one(*e).map(Box::new)).transpose()?;
+                Ok(Expr { kind: ExprKind::Switch { operand, whens, otherwise }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
+            }
+            // (Its first argument is evaluated for both, so only what costs nothing and is the same again.)
+            ExprKind::Call { function, args } if function.0.name() == "nullif" && matches!(args[0].kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && is_enum(&args[0].ty) => {
+                let its = args[0].clone();
+                let is_null = truth(ExprKind::IsNull(Box::new(Expr { kind: ExprKind::Call { function, args }, ..e })), false);
+                self.case(None, vec![(is_null, constant(Value::Null, Type::new(Kind::Null)))], Some(one(its)?))
+            }
             kind => Ok(Expr { kind, ..e }),
         }
+    }
+
+    /// What chooses an ENUM, as its position: beside a number, or as a condition. Anything else as it is.
+    pub fn as_position(self, e: Expr) -> Result<Expr> {
+        if e.ty.is_string() && may_be(&e, is_enum) { self.as_number(e) } else { Ok(e) }
     }
 
     /// Whether a name is a built-in's, as a call may have it.
@@ -269,6 +299,11 @@ impl Typing<'_> {
     /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
     /// an index of the column can be asked for it.
     pub fn compare(self, mut op: Compare, mut a: Expr, mut b: Expr) -> Result<Expr> {
+        if b.ty.is_numeric() {
+            a = self.as_position(a)?;
+        } else if a.ty.is_numeric() {
+            b = self.as_position(b)?;
+        }
         use Compare::{Ge, Gt, Le, Lt};
         if let (Lt | Le | Gt | Ge, Some(next)) = (op, self.after(&b, &a)) {
             (op, b) = (if matches!(op, Lt | Le) { Lt } else { Ge }, next);
@@ -444,7 +479,7 @@ impl Typing<'_> {
     /// there are: this is the later one.
     fn after(self, e: &Expr, beside: &Expr) -> Option<Expr> {
         let ExprKind::Const(v @ (Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::Real(_))) = &e.kind else { return None };
-        let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && beside.ty.has_date();
+        let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && matches!(beside.ty.kind, Kind::Date | Kind::DateTime);
         if !column || self.env.mode.allow_invalid_dates {
             return None;
         }

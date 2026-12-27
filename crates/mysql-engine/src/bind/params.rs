@@ -54,7 +54,7 @@ fn beside(ty: &Type, text: Type) -> Type {
     match ty.kind {
         Kind::Year | Kind::Bit | Kind::Json | Kind::Date => ty.clone(),
         Kind::Time => Type::temporal(Kind::Time, 6),
-        Kind::DateTime | Kind::Timestamp => Type::temporal(Kind::DateTime, 6),
+        Kind::DateTime | Kind::Timestamp => Type::temporal(ty.kind, 6),
         Kind::Decimal => exact(),
         Kind::Float | Kind::Double => double(),
         _ if ty.is_integer() && !ty.literal_bits => whole(ty.unsigned),
@@ -119,7 +119,8 @@ impl Binder<'_> {
 
     /// What MySQL says at prepare that each parameter is.
     fn says(&mut self, n: u32, ty: &Type) {
-        self.described.insert(n, ty.clone());
+        let ty = if ty.kind == Kind::Timestamp { Type::temporal(Kind::DateTime, ty.scale) } else { ty.clone() };
+        self.described.insert(n, ty);
     }
 
     /// Parameter `n`, now that its type is known.
@@ -161,7 +162,7 @@ impl Binder<'_> {
                 Value::Bytes(b) => Decimal::parse(b.trim_ascii()).map_or(0, |(d, _)| d.scale()),
                 _ => 0,
             }.min(30);
-            let d = d.round(digits).unwrap_or_else(|_| d.clone());
+            let d = d.round(digits).unwrap_or(*d);
             return Ok(typing::constant(Value::Decimal(d), Type::decimal(65, digits)));
         }
         // Compared, a double and a date are the number they are. (Node sends each number as a double.)
@@ -203,6 +204,14 @@ impl Binder<'_> {
         if let (Sits::One, Some(n)) = (sits, std::str::from_utf8(&digits).ok().and_then(|s| s.parse::<i64>().ok())) {
             let e = typing::constant(Value::Int(n), typing::int_type(digits.len() as u32));
             if self.types.is_after_a_day(&e) {
+                // (Only a parameter has one beside a TIMESTAMP too: the end of the last day.)
+                if want.kind == Kind::Timestamp && let Some(mut d) = u64::try_from(n).ok().and_then(mysql_types::temporal::datetime_of_number) {
+                    while d.day > 1 && !d.is_real() {
+                        d.day -= 1;
+                    }
+                    (d.hour, d.minute, d.second, d.micros) = (23, 59, 59, 999_999);
+                    return Ok(typing::constant(Value::DateTime(d), Type::temporal(Kind::DateTime, 6)));
+                }
                 return Ok(e);
             }
         }
@@ -269,7 +278,8 @@ impl Binder<'_> {
 
     /// A condition.
     pub(super) fn truth(&mut self, e: &ast::Expr) -> Bound<Expr> {
-        self.expr_as(e, &whole(false))
+        let e = self.expr_as(e, &whole(false))?;
+        Ok(self.types.as_position(e)?)
     }
 
     /// Operands of one operation, in their order. Open itself when all of them are: `default` then.

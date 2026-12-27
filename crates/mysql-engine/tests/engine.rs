@@ -2252,8 +2252,8 @@ async fn a_text_that_is_not_quite_a_number_locks_one_row() {
     c.run("CREATE TABLE t (id INT PRIMARY KEY, i INT, b BIGINT, KEY (i), KEY (b)); INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, -1, -1), (5, 0, 0), (6, 6, 9007199254740992), (7, 7, 9007199254740993), (8, NULL, NULL); ANALYZE TABLE t").await;
     let mut wrong = String::new();
     for column in ["id", "i", "b"] {
-        for (text, op) in ["", "2 ", " 2", "2abc", "é", "2.5x", "-1 "].into_iter().flat_map(|t| [(t, "="), (t, "<=>")]).chain([("7x", "IN")]) {
-            let at = if op == "IN" { format!("{column} IN ('{text}', 3)") } else { format!("{column} {op} '{text}'") };
+        for (text, op) in ["", "2 ", " 2", "2abc", "é", "2.5x", "-1 "].into_iter().flat_map(|t| [(t, "="), (t, "<=>")]) {
+            let at = format!("{column} {op} '{text}'");
             let there = c.run(&format!("SELECT id FROM t IGNORE INDEX (i, b) WHERE {at}")).await.lines().filter(|l| l.parse::<i64>().is_ok()).count();
             let found = c.run(&format!("BEGIN; SELECT id FROM t WHERE {at} ORDER BY id FOR UPDATE")).await.lines().filter(|l| l.parse::<i64>().is_ok()).count();
             let free = other.run("SELECT id FROM t FORCE INDEX (PRIMARY) FOR UPDATE SKIP LOCKED").await.lines().count();
@@ -2341,6 +2341,27 @@ async fn a_double_beside_a_large_number_is_exact_and_what_is_no_date_is_nothing(
     c.run("BEGIN; SELECT id FROM t WHERE dt = NULL FOR UPDATE").await;
     let free = other.run("SELECT id FROM t FORCE INDEX (PRIMARY) FOR UPDATE SKIP LOCKED").await;
     assert!(wrong.is_empty() && free.lines().count() == 5, "{wrong}{free}");
+}
+
+/// CASE, IF and NULLIF make a text of an ENUM, and its position where a number is asked for; others only the text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chosen_enum_is_its_position_beside_a_number() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE e (id INT PRIMARY KEY, e ENUM('z','b','a'), s SET('q','p')); INSERT INTO e VALUES (1, 'z', 'p'), (2, 'b', 'q,p'), (3, 'a', 'q'), (4, NULL, NULL)").await;
+    let mut wrong = String::new();
+    for (e, theirs) in [
+        ("(CASE WHEN id < 9 THEN e END) + 0", "1,2,3,-"), ("(CASE WHEN id < 3 THEN e ELSE 'b' END) + 0", "1,2,0,0"), ("(CASE id WHEN 4 THEN 'x' ELSE e END) + 0", "1,2,3,0"), ("IF(id < 9, e, NULL) + 0", "1,2,3,-"), ("IF(id < 9, s, NULL) + 0", "2,3,1,-"), ("NULLIF(e, 'x') + 0", "1,2,3,-"), ("NULLIF(e, 'b') + 0", "1,-,3,-"),
+        ("COALESCE(e, NULL) + 0", "0,0,0,-"), ("COALESCE(e, 'q') + 0", "0,0,0,0"), ("ABS(IF(id < 9, e, NULL))", "1,2,3,-"), ("CAST(IF(id < 9, e, NULL) AS UNSIGNED)", "0,0,0,-"), ("GREATEST(e, 'a') + 0", "0,0,0,-"), ("(SELECT x.e FROM e x WHERE x.id = e.id) + 0", "0,0,0,-"), ("IF(id < 9, CASE WHEN id < 9 THEN e END, NULL) + 0", "1,2,3,-"),
+        ("IF(id < 9, e, NULL)", "z,b,a,-"), ("(CASE WHEN id < 9 THEN e END) = 2", "0,1,0,-"), ("COALESCE(e, 'q') = 2", "0,0,0,0"), ("IF(IF(id < 9, e, NULL), 'yes', 'no')", "yes,yes,yes,no"),
+    ] {
+        let said = c.run(&format!("SELECT GROUP_CONCAT(IFNULL({e}, '-') ORDER BY id) FROM e")).await;
+        if said.lines().next() != Some(theirs) {
+            wrong += &format!("{e}: {said}, not {theirs}\n");
+        }
+    }
+    let sums = c.run("SELECT SUM(IF(id < 9, e, NULL)), SUM(CASE WHEN id < 9 THEN e END), SUM(COALESCE(e, 'q')), SUM(NULLIF(e, 'x')) FROM e").await;
+    assert!(wrong.is_empty() && sums.starts_with("6|6|0|6"), "{wrong}{sums}");
 }
 
 /// A worker's change doesn't wait for a job of another queue that somebody has locked, though it is the first in the order

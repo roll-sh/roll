@@ -1232,6 +1232,8 @@ impl Ask<'_> {
             let same = matches!(by.0.by, As::Int | As::Decimal | As::Real | As::Str(_)) && same_order(by.0.by, &a.ty, e) == Some(true);
             match &e.kind {
                 ExprKind::Const(Value::Null) => continue,
+                // What isn't quite a number is an error only when a row is compared with it.
+                ExprKind::Const(Value::Bytes(b)) if a.ty.is_numeric() && !mysql_types::cast::parse_real(b).1 => return None,
                 ExprKind::Const(_) if same => {}
                 _ => return None,
             }
