@@ -1,8 +1,8 @@
 //! What a script is played against, and an answer as the text that records hold.
 
 use mysql_async::consts::ColumnType;
-use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Error, Opts, OptsBuilder, Value};
+use mysql_async::prelude::{Protocol, Queryable};
+use mysql_async::{Conn, Error, Opts, OptsBuilder, QueryResult, Value};
 use std::fmt::Write;
 
 /// One answer: `text` is what an application sees, `meta` the columns' definitions on the wire.
@@ -104,44 +104,65 @@ impl Session {
         }
     }
 
-    async fn answer(&mut self, sql: &str, volatile: &[String], ordered: bool, out: &mut Reply) -> Result<u16, Error> {
-        let mut result = self.0.query_iter(sql).await?;
-        while let Some(columns) = result.columns() {
-            if columns.is_empty() {
-                let _ = write!(out.text, "  ok {}", result.affected_rows());
-                if let Some(id) = result.last_insert_id() {
-                    let _ = write!(out.text, " id {id}");
-                }
-                let info = result.info();
-                let _ = writeln!(out.text, "{}{}", if info.is_empty() { "" } else { " " }, info);
-                if result.is_empty() {
-                    break;
-                }
-                result.next().await?;
-                continue;
-            }
-            let names: Vec<_> = columns.iter().map(|c| escape(c.name_ref())).collect();
-            let _ = writeln!(out.text, "  = {}", names.join(" | "));
-            for c in columns.iter() {
-                let _ = writeln!(out.meta, "# {}", describe(c));
-            }
-            let mut rows = Vec::new();
-            while let Some(row) = result.next().await? {
-                let cells = columns.iter().zip(row.unwrap()).map(|(c, v)| {
-                    if volatile.contains(&c.name_str().to_lowercase()) { "*".into() } else { cell(c, v) }
-                });
-                rows.push(cells.collect::<Vec<String>>().join(" | "));
-            }
-            if !ordered {
-                rows.sort();
-            }
-            for r in &rows {
-                let _ = writeln!(out.text, "  {r}");
-            }
-            let _ = writeln!(out.text, "  rows {}", rows.len());
+    /// Prepared and run with these parameters. `Err`: it can't be prepared, and what the server said.
+    #[allow(dead_code)] // tests/compat.rs
+    pub async fn execute(&mut self, sql: &str, values: Vec<Value>, volatile: &[String], ordered: bool) -> Result<Reply, String> {
+        let statement = self.0.prep(sql).await.map_err(|e| if let Error::Server(e) = &e { e.code.to_string() } else { e.to_string() })?;
+        let mut reply = Reply::default();
+        let read = match self.0.exec_iter(&statement, values).await {
+            Ok(result) => read(result, volatile, ordered, &mut reply).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(()) => {}
+            Err(Error::Server(e)) => _ = writeln!(reply.text, "  error {} {} {}", e.code, e.state, escape(e.message.as_bytes())),
+            Err(e) => _ = writeln!(reply.text, "  connection lost: {e}"),
         }
-        Ok(result.warnings())
+        let _ = self.0.close(statement).await;
+        Ok(reply)
     }
+
+    async fn answer(&mut self, sql: &str, volatile: &[String], ordered: bool, out: &mut Reply) -> Result<u16, Error> {
+        read(self.0.query_iter(sql).await?, volatile, ordered, out).await
+    }
+}
+
+async fn read<P: Protocol>(mut result: QueryResult<'_, 'static, P>, volatile: &[String], ordered: bool, out: &mut Reply) -> Result<u16, Error> {
+    while let Some(columns) = result.columns() {
+        if columns.is_empty() {
+            let _ = write!(out.text, "  ok {}", result.affected_rows());
+            if let Some(id) = result.last_insert_id() {
+                let _ = write!(out.text, " id {id}");
+            }
+            let info = result.info();
+            let _ = writeln!(out.text, "{}{}", if info.is_empty() { "" } else { " " }, info);
+            if result.is_empty() {
+                break;
+            }
+            result.next().await?;
+            continue;
+        }
+        let names: Vec<_> = columns.iter().map(|c| escape(c.name_ref())).collect();
+        let _ = writeln!(out.text, "  = {}", names.join(" | "));
+        for c in columns.iter() {
+            let _ = writeln!(out.meta, "# {}", describe(c));
+        }
+        let mut rows = Vec::new();
+        while let Some(row) = result.next().await? {
+            let cells = columns.iter().zip(row.unwrap()).map(|(c, v)| {
+                if volatile.contains(&c.name_str().to_lowercase()) { "*".into() } else { cell(c, v) }
+            });
+            rows.push(cells.collect::<Vec<String>>().join(" | "));
+        }
+        if !ordered {
+            rows.sort();
+        }
+        for r in &rows {
+            let _ = writeln!(out.text, "  {r}");
+        }
+        let _ = writeln!(out.text, "  rows {}", rows.len());
+    }
+    Ok(result.warnings())
 }
 
 fn cell(c: &mysql_async::Column, v: Value) -> String {
