@@ -1,0 +1,475 @@
+> CREATE DATABASE locale_ccl LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_ccl
+
+> create table t (n int, d text, c text collate "C", e text collate "en-US-x-icu")
+-- CREATE TABLE
+
+> insert into t select i, v, v, v from unnest('{a,B,A,b,Z,_x,ab}'::text[]) with ordinality x(v, i)
+-- INSERT 0 7
+
+> create function idc(text) returns text language sql immutable as 'select $1 collate "C"'
+-- CREATE FUNCTION
+
+> create function lt(text, text) returns bool language sql immutable as 'select $1 < $2'
+-- CREATE FUNCTION
+
+> create function l2(text, text) returns bool language sql immutable as $$ select $2 < 'b' $$
+-- CREATE FUNCTION
+
+> create function cc(text) returns bool language sql immutable as 'select $1 < ''b'' collate "C"'
+-- CREATE FUNCTION
+
+> create function cst(text) returns text language sql immutable as $$ select 'B'::text $$
+-- CREATE FUNCTION
+
+> create function l3(text, text) returns text language sql immutable as 'select $2'
+-- CREATE FUNCTION
+
+> create type cp as (x text collate "C", y int)
+-- CREATE TYPE
+
+> select string_agg(n::text, ' ' order by n) from t where idc(e) < 'b'
+string_agg:text
+1 3 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where idc(d) < 'b'
+string_agg:text
+1 3 6 7
+-- SELECT 1
+
+> explain (costs off, verbose) select * from t where idc(e) < 'b'
+QUERY PLAN:text
+Seq Scan on public.t
+  Output: n, d, c, e
+  Filter: (t.e < 'b'::text)
+-- EXPLAIN
+
+> select string_agg(e, ' ' order by idc(e), n) from t
+string_agg:text
+_x a A ab b B Z
+-- SELECT 1
+
+> explain (costs off, verbose) select idc(e) from t order by idc(e)
+QUERY PLAN:text
+Sort
+  Output: e
+  Sort Key: t.e COLLATE "en-US-x-icu"
+  ->  Seq Scan on public.t
+        Output: e
+-- EXPLAIN
+
+> select max(idc(e)) from t
+max:text
+Z
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where lt(c, e)
+string_agg:text
+NULL
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where lt(c, 'b')
+string_agg:text
+1 2 3 5 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where lt('b', e)
+string_agg:text
+2 5
+-- SELECT 1
+
+> explain (costs off, verbose) select * from t where lt(c, e)
+QUERY PLAN:text
+Seq Scan on public.t
+  Output: n, d, c, e
+  Filter: (t.c < t.e)
+-- EXPLAIN
+
+> select lt('a' collate "C", 'b' collate "en-US-x-icu")
+ERROR 42P21: collation mismatch between explicit collations "C" and "en-US-x-icu" (at 32)
+
+> select string_agg(n::text, ' ' order by n) from t where l2(c, d)
+string_agg:text
+1 2 3 5 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where l2(e, d)
+string_agg:text
+1 3 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where l2(d, c)
+string_agg:text
+1 2 3 5 6 7
+-- SELECT 1
+
+> explain (costs off, verbose) select * from t where l2(c, d)
+QUERY PLAN:text
+Seq Scan on public.t
+  Output: n, d, c, e
+  Filter: (t.d < 'b'::text)
+-- EXPLAIN
+
+> select string_agg(n::text, ' ' order by n) from t where cc(e collate "en-US-x-icu")
+string_agg:text
+1 2 3 5 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where cst(c) < d
+string_agg:text
+1 4 5 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where cst(e) < d
+string_agg:text
+5
+-- SELECT 1
+
+> select 'a' collate "en-US-x-icu" < idc('B')
+?column?:bool
+t
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where (row(d, 1)::cp).x < 'b'
+string_agg:text
+1 2 3 5 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where (row(e, 1)::cp).x < 'b'
+string_agg:text
+1 2 3 5 6 7
+-- SELECT 1
+
+> explain (costs off, verbose) select (row(e, 1)::cp).x < 'b' from t
+QUERY PLAN:text
+Seq Scan on public.t
+  Output: ((ROW(e, 1)::cp).x < 'b'::text)
+-- EXPLAIN
+
+> select (row('B', 1)::cp).x < 'a' collate "en-US-x-icu", (row('B', 1)::cp).x < 'a'
+?column?:bool | ?column?:bool
+f | t
+-- SELECT 1
+
+> create procedure p1(a text, b text, inout r bool) language sql as 'select a < b'
+-- CREATE PROCEDURE
+
+> create procedure p2(a text, b text, inout r bool) language plpgsql as 'begin r := a < b; end'
+-- CREATE PROCEDURE
+
+> create procedure p3(a text, b text, inout r bool) language sql begin atomic select a < b; end
+-- CREATE PROCEDURE
+
+> call p1('a', 'B', null)
+r:bool
+t
+-- CALL
+
+> call p1('a' collate "C", 'B', null)
+r:bool
+f
+-- CALL
+
+> call p1('a' collate "en-US-x-icu", 'B', null)
+r:bool
+t
+-- CALL
+
+> call p2('a', 'B', null)
+r:bool
+t
+-- CALL
+
+> call p2('a' collate "C", 'B', null)
+r:bool
+f
+-- CALL
+
+> call p2('a' collate "en-US-x-icu", 'B', null)
+r:bool
+t
+-- CALL
+
+> call p3('a' collate "en-US-x-icu", 'B', null)
+r:bool
+t
+-- CALL
+
+> call p2('a' collate "C", 'B' collate "en-US-x-icu", null)
+ERROR 42P21: collation mismatch between explicit collations "C" and "en-US-x-icu" (at 30)
+
+> do $$ declare r bool; begin call p2('a' collate "en-US-x-icu", 'B', r); raise notice '%', r; call p2('a' collate "C", 'B', r); raise notice '%', r; end $$
+NOTICE 00000: t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare i record; begin for i in select c.oid from pg_class c where exists (select from pg_class i where i.oid = c.oid) limit 1 loop raise notice 'x'; end loop; end $$
+ERROR 55000: record "i" is not assigned yet
+DETAIL: The tuple structure of a not-yet-assigned record is indeterminate.
+CONTEXT: SQL statement "select c.oid from pg_class c where exists (select from pg_class i where i.oid = c.oid) limit 1"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+
+> do $$ declare i record; begin select 1 as oid into i; perform 1 from pg_class i where i.oid = 1; end $$
+ERROR 42702: column reference "i.oid" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: SELECT 1 from pg_class i where i.oid = 1 (at 32)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at PERFORM
+
+> do $$ declare i int; begin perform 1 from pg_class i where i.oid = 1; raise notice 'fine'; end $$
+NOTICE 00000: fine
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare i record; begin select 1 as a into i; perform 1 from pg_class i where i.oid = 1; raise notice 'fine2'; end $$
+ERROR 42703: record "i" has no field "oid"
+CONTEXT: SQL statement "SELECT 1 from pg_class i where i.oid = 1"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at PERFORM
+
+> create index ti on t (idc(e))
+-- CREATE INDEX
+
+> create index tl on t (l3(c, d))
+-- CREATE INDEX
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> select string_agg(n::text, ' ' order by n) from t where idc(e) = 'b'
+string_agg:text
+4
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where idc(e) < 'b'
+string_agg:text
+1 3 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where l3(c, d) < 'b'
+string_agg:text
+1 2 3 5 6 7
+-- SELECT 1
+
+> select n from t order by idc(e), n
+n:int4
+6
+1
+3
+7
+4
+2
+5
+-- SELECT 7
+
+> select n from t order by l3(c, d), n
+n:int4
+3
+2
+5
+6
+1
+7
+4
+-- SELECT 7
+
+> reset enable_seqscan
+-- RESET
+
+> reset enable_sort
+-- RESET
+
+> explain (costs off) select * from t where lt(c, 'b')
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (c < 'b'::text)
+-- EXPLAIN
+
+> create collation cx (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> select count(*) from (select unnest(array['a' collate cx, 'A' collate cx, 'b' collate cx]) v union select unnest(array['B' collate cx]) v) q
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from (select distinct v from (select unnest(array['a' collate cx, 'A' collate cx]) v) q) r
+count:int8
+1
+-- SELECT 1
+
+> select v from (select unnest(array['b', 'A', 'a', '_'] collate "C") v) q order by v
+v:text
+A
+_
+a
+b
+-- SELECT 4
+
+> select v from (select regexp_split_to_table('b A a _' collate "C", ' ') v) q order by v
+v:text
+A
+_
+a
+b
+-- SELECT 4
+
+> create table srf as select unnest(array['b' collate "C"]) v
+-- SELECT 1
+
+> select attcollation::regcollation from pg_attribute where attrelid = 'srf'::regclass and attnum = 1
+attcollation:4191
+"C"
+-- SELECT 1
+
+> create function l4(text, text) returns bool language sql immutable begin atomic select $2 < 'b'; end
+-- CREATE FUNCTION
+
+> create function snd(text, text) returns text language sql immutable as 'select $2'
+-- CREATE FUNCTION
+
+> select string_agg(n::text, ' ' order by n) from t where not l2(c, d)
+string_agg:text
+4
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where l2(c, d) = false
+string_agg:text
+4
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where l2(c, d) <> true
+string_agg:text
+4
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where not (l2(c, d) and n > 0)
+string_agg:text
+4
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where not (l2(c, d) or n < 0)
+string_agg:text
+4
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where not lt(c, e)
+string_agg:text
+1 2 3 4 5 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where l4(d, c)
+string_agg:text
+1 3 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where not l4(d, c)
+string_agg:text
+2 4 5
+-- SELECT 1
+
+> explain (costs off, verbose) select * from t where not l2(c, d)
+QUERY PLAN:text
+Seq Scan on public.t
+  Output: n, d, c, e
+  Filter: (t.d >= 'b'::text)
+-- EXPLAIN
+
+> select string_agg(n::text, ' ' order by n) from t where snd(c, d) < 'b'
+string_agg:text
+1 2 3 5 6 7
+-- SELECT 1
+
+> select string_agg(n::text, ' ' order by n) from t where not snd(c, d) < 'b'
+string_agg:text
+4
+-- SELECT 1
+
+> explain (costs off, verbose) select snd(c, d), snd(d, e collate "C") from t
+QUERY PLAN:text
+Seq Scan on public.t
+  Output: d, e
+-- EXPLAIN
+
+> select string_agg(a.n || '-' || b.n, ' ' order by a.n, b.n) from t a join t b on l2(a.c, b.d) and a.n = b.n
+string_agg:text
+1-1 2-2 3-3 5-5 6-6 7-7
+-- SELECT 1
+
+> select count(*) from t a, t b where lt(a.c, b.d) and not lt(b.d, a.c)
+count:int8
+21
+-- SELECT 1
+
+> create table pi (n int, c text collate "C", d text)
+-- CREATE TABLE
+
+> insert into pi select g, v, v from (select g, (array['a','B','A','b','Z','_x','ab','c','Ca'])[g % 9 + 1] || g v from generate_series(1, 900) g) q
+-- INSERT 0 900
+
+> create index pi1 on pi (n) where l2(c, d)
+-- CREATE INDEX
+
+> create index pi2 on pi (n) where idc(d) < 'b'
+-- CREATE INDEX
+
+> analyze pi
+-- ANALYZE
+
+> select count(*), sum(n) from pi where l2(c, d)
+count:int8 | sum:int8
+700 | 315350
+-- SELECT 1
+
+> select count(*), sum(n) from pi where not l2(c, d)
+count:int8 | sum:int8
+200 | 90100
+-- SELECT 1
+
+> select count(*), sum(n) from pi where d < 'b'
+count:int8 | sum:int8
+400 | 180400
+-- SELECT 1
+
+> select count(*), sum(n) from pi where idc(d) < 'b'
+count:int8 | sum:int8
+400 | 180400
+-- SELECT 1
+
+> select count(*), sum(n) from pi where d < 'b' collate "C"
+count:int8 | sum:int8
+700 | 315350
+-- SELECT 1
+
+> delete from pi where idc(d) < 'b' and n < 100
+-- DELETE 44
+
+> insert into pi values (1000, 'Z', 'Z'), (1001, '_', '_')
+-- INSERT 0 2
+
+> select count(*), sum(n) from pi where idc(d) < 'b'
+count:int8 | sum:int8
+357 | 179179
+-- SELECT 1
+
+> select count(*), sum(n) from pi where d < 'b'
+count:int8 | sum:int8
+357 | 179179
+-- SELECT 1
+
+> select count(*), sum(n) from pi where l2(c, d)
+count:int8 | sum:int8
+658 | 315129
+-- SELECT 1
+
+> \c postgres
+
+> DROP DATABASE locale_ccl
+-- DROP DATABASE
+

@@ -822,6 +822,20 @@ impl Binder<'_, '_> {
         (stop..=top).rev()
     }
 
+    /// The error of field `col` of the record variable `q` at level `lvl` that has none of the name, or no value yet.
+    /// None: no record variable.
+    fn pl_record_without(&self, lvl: usize, q: &str, col: &str) -> Option<Error> {
+        let l = &self.levels[lvl];
+        match &l.fn_args.as_ref()?[l.fn_arg_index(q)?].1 {
+            DataType::Row(_) => Some(Error::new(code::UNDEFINED_COLUMN, format!("record \"{q}\" has no field \"{col}\""))),
+            DataType::Record => Some(
+                Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("record \"{q}\" is not assigned yet"))
+                    .detail("The tuple structure of a not-yet-assigned record is indeterminate."),
+            ),
+            _ => None,
+        }
+    }
+
     /// The PL/pgSQL variable `qual.col` names, if any (`label.var`, `record.field`, `var`),
     /// at level `lvl`.
     fn pl_variable(&self, lvl: usize, qual: Option<&[&str]>, col: &str) -> Option<Expr> {
@@ -1198,6 +1212,15 @@ impl Binder<'_, '_> {
                     *is = Some(Answer::Column(ColumnIs { of: of.map(str::to_string), own, number: Some((0, u.1)), nth: 0, name: None }));
                 }
             }
+            // (`record.field` is that field to PL/pgSQL's scanner, whether the record has it or not.)
+            if found.is_some()
+                && conflict == Some(super::VarConflict::Error)
+                && let (Some(pl), Some([q])) = (pl, qual)
+                && self.pl_variable(pl, qual, col).is_none()
+                && let Some(e) = self.pl_record_without(pl, q, col)
+            {
+                return Err(e);
+            }
             if found.is_some()
                 && conflict == Some(super::VarConflict::Error)
                 && let Some(pl) = pl
@@ -1242,29 +1265,22 @@ impl Binder<'_, '_> {
                         let ty = args[i].1.clone();
                         let record = Expr::Outer(1, i, ty.clone());
                         match &ty {
-                            DataType::Row(fields) => {
-                                match self.field_at(fields, col)? {
-                                    Some(f) => {
-                                        self.note_field_select(&record, f);
-                                        found = Some(Expr::Field(
-                                            Box::new(record),
-                                            f,
-                                            fields[f].1.clone(),
-                                        ))
-                                    }
-                                    None => {
-                                        return Err(Error::new(
-                                            code::UNDEFINED_COLUMN,
-                                            format!("record \"{q}\" has no field \"{col}\""),
-                                        ));
+                            DataType::Row(fields) => match self.field_at(fields, col)? {
+                                Some(f) => {
+                                    self.note_field_select(&record, f);
+                                    found = Some(Expr::Field(Box::new(record), f, fields[f].1.clone()));
+                                }
+                                None => {
+                                    if let Some(e) = self.pl_record_without(lvl, q, col) {
+                                        return Err(e);
                                     }
                                 }
+                            },
+                            _ => {
+                                if let Some(e) = self.pl_record_without(lvl, q, col) {
+                                    return Err(e);
+                                }
                             }
-                            DataType::Record => {
-                                return Err(Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("record \"{q}\" is not assigned yet"))
-                                    .detail("The tuple structure of a not-yet-assigned record is indeterminate."));
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -1583,6 +1599,16 @@ impl Binder<'_, '_> {
             && self.scope().rels.iter().any(|r| r.cols.iter().any(|c| c.opaque_record && c.expr.same_as(e)))
     }
 
+    /// Whether `e` has the collation of field `i` of composite `rt` (else a FieldSelect of a constructor stays one).
+    fn of_field(&self, e: &Expr, rt: &crate::types::RowType, i: usize) -> bool {
+        let ty = e.ty();
+        !ty.collatable() || {
+            let field = crate::types::collation::field_collation(&self.cat, rt, i);
+            let field = field.as_deref().or(ty.default_collation()).unwrap_or("default");
+            matches!(self.collation_of(e), Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) if c == field)
+        }
+    }
+
     fn field_select(&mut self, base: Expr, field: &str, loc: i32) -> Result<Expr> {
         // A VALUES list's record column: expandRecordVariable can't see into it, and
         // get_expr_result_tupdesc has no type to describe it by.
@@ -1610,7 +1636,7 @@ impl Binder<'_, '_> {
                         && let Expr::Cast(inner, _, DataType::Row(_), _) = &base
                         && let Expr::Row(items, _) = &**inner
                         && !is_whole_row(inner)
-                        && items.get(i).is_some_and(|c| c.ty() == ty)
+                        && items.get(i).is_some_and(|c| c.ty() == ty && self.of_field(c, &fields, i))
                     {
                         return Ok(items[i].clone());
                     }
@@ -9102,29 +9128,111 @@ impl Binder<'_, '_> {
     /// The input collation (`fn_input_collation`) of a call with `args`: what its collatable
     /// arguments derive; None for the default, or when implicit collations conflict.
     pub(crate) fn call_collation(&self, args: &[Expr]) -> Result<Option<String>> {
-        let mut merged = super::Coll::None;
-        for a in args.iter().filter(|a| a.ty().collatable()) {
-            merged = merged.merge(self.collation_of(a)?)?;
-        }
-        Ok(match merged {
+        Ok(match self.args_collation(args)? {
             super::Coll::Implicit(c) | super::Coll::Explicit(c, _) if c != "default" => Some(c),
             _ => None,
         })
     }
 
-    /// `args` as the parameters of a SQL-standard body: what it compares was bound when the function was made, under the parameters'
-    /// own collations and not under a call's.
-    fn own_collations(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Vec<Expr> {
-        let own = |(i, a): (usize, &Expr)| {
-            let ty = a.ty();
-            let domain = fdef.arg_domains.get(i).copied().flatten().and_then(|d| self.cat.domains.get(&d)).and_then(|d| d.collation.clone());
-            let Some(own) = domain.or_else(|| ty.default_collation().map(str::to_string)).filter(|_| ty.collatable()) else { return a.clone() };
-            match self.collation_of(a) {
-                Ok(super::Coll::Implicit(c)) if c == own => a.clone(),
-                _ => Expr::Collate(Box::new(a.clone()), own, super::IMPLICIT_COLLATE),
-            }
+    /// What the collatable ones of a call's `args` derive together (funccollid).
+    pub(crate) fn args_collation(&self, args: &[Expr]) -> Result<super::Coll> {
+        let mut merged = super::Coll::None;
+        for a in args.iter().filter(|a| a.ty().collatable()) {
+            merged = merged.merge(self.collation_of(a)?)?;
+        }
+        Ok(merged)
+    }
+
+    /// `call_collation` of a CALL of procedure `f` with `args`, the output ones among them (which don't count).
+    pub(crate) fn routine_collation(&self, f: &crate::catalog::Function, args: &[Expr]) -> Result<Option<String>> {
+        let input = |(a, p): (&Expr, (Option<String>, DataType, char))| (!matches!(p.2, 'o' | 't')).then(|| a.clone());
+        self.call_collation(&args.iter().zip(f.all_params()).filter_map(input).collect::<Vec<_>>())
+    }
+
+    /// Whether an index's expression or predicate is being bound. Its keys' collation is what the bound expression shows
+    /// (`expr_collation`), its entries are the rows the predicate chose, and no index says how it was made: one from before the
+    /// call's collation reached the body has to be read as it is.
+    fn in_index_expression(&self) -> bool {
+        self.levels.iter().any(|l| matches!(l.clause, Clause::IndexExpr | Clause::IndexPredicate))
+    }
+
+    /// `args` as the parameters of `fdef`'s body: each under the call's collation (sql_fn_make_param), and where that has none, or
+    /// their implicit ones conflict, under its type's own. In a SQL-standard body always so: what it compares was bound
+    /// when the function was made. An inlined body has them so too: whoever takes one of its comparisons apart (a negation, a
+    /// proof by an index's predicate) derives its collation from the operands. (Implicit, also where the argument has a
+    /// COLLATE: one in the body wins.)
+    fn param_collations(&mut self, fdef: &crate::catalog::Function, args: &[Expr]) -> Vec<Expr> {
+        if fdef.sql_body.is_none() && self.in_index_expression() {
+            return args.to_vec();
+        }
+        let call = match (&fdef.sql_body, self.args_collation(args)) {
+            (None, Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _))) => Some(c),
+            _ => None,
         };
-        args.iter().enumerate().map(own).collect()
+        let mut out = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let ty = a.ty();
+            if !ty.collatable() {
+                out.push(a.clone());
+                continue;
+            }
+            let domain = || fdef.arg_domains.get(i).copied().flatten().and_then(|d| self.cat.domains.get(&d)).and_then(|d| d.collation.clone());
+            let own = call.clone().or_else(domain).or_else(|| ty.default_collation().map(str::to_string));
+            out.push(match own {
+                Some(own) => self.under_collation(a.clone(), &own, super::PARAM_COLLATE),
+                None => a.clone(),
+            });
+        }
+        out
+    }
+
+    /// `e`, its implicit collation `want` (by a COLLATE of location `as_`, IMPLICIT_COLLATE or PARAM_COLLATE).
+    fn under_collation(&mut self, e: Expr, want: &str, as_: i32) -> Expr {
+        if matches!(self.collation_of(&e), Ok(super::Coll::Implicit(c)) if c == want) {
+            return e;
+        }
+        if let Expr::Const(Value::Text(t), ty) = &e {
+            // (A constant's is noted by its text's address: another text.)
+            let e = Expr::Const(Value::text(&**t), ty.clone());
+            self.note_coll_of(&e, super::Coll::Implicit(want.into()));
+            return e;
+        }
+        Expr::Collate(Box::new(e), want.into(), as_)
+    }
+
+    /// `e`, an inlined body's expression in place of a call with `args`: under the collation the call derives, not what
+    /// the body does (inline_function: a CollateExpr for funccollid).
+    fn inlined_collation(&mut self, e: Expr, args: &[Expr]) -> Expr {
+        let ty = e.ty();
+        if !ty.collatable() || self.in_index_expression() {
+            return e;
+        }
+        let want = match self.args_collation(args) {
+            Ok(super::Coll::None) => super::Coll::Implicit(ty.default_collation().unwrap_or("default").into()),
+            Ok(super::Coll::Conflict(..)) | Err(_) => return e,
+            Ok(c) => c,
+        };
+        let (super::Coll::Implicit(name) | super::Coll::Explicit(name, _)) = &want else { return e };
+        let same = |c: &super::Coll| match (c, &want) {
+            (super::Coll::Implicit(a), super::Coll::Implicit(b)) | (super::Coll::Explicit(a, _), super::Coll::Explicit(b, _)) => a == b,
+            _ => false,
+        };
+        if self.collation_of(&e).is_ok_and(|c| same(&c)) {
+            // (The body is the parameter alone: the call's CollateExpr, which shows as a relabeling.)
+            return match e {
+                Expr::Collate(x, c, super::PARAM_COLLATE) => Expr::Collate(x, c, super::IMPLICIT_COLLATE),
+                e => e,
+            };
+        }
+        // (applyRelabelType: one inside goes.)
+        let mut e = e;
+        while let Expr::Collate(x, ..) = e {
+            e = *x;
+        }
+        match &want {
+            super::Coll::Explicit(c, l) => Expr::Collate(Box::new(e), c.clone(), *l),
+            _ => self.under_collation(e, name, super::IMPLICIT_COLLATE),
+        }
     }
 
     /// Whether the search path is another one for the owner of `fdef`, whose body is then bound when it is
@@ -9265,10 +9373,7 @@ impl Binder<'_, '_> {
         let mut lvl = super::Level::new();
         lvl.barrier = true;
         lvl.fn_name = fdef.name.clone();
-        lvl.params = match fdef.sql_body {
-            Some(_) => self.own_collations(fdef, args),
-            None => args.to_vec(),
-        };
+        lvl.params = self.param_collations(fdef, args);
         lvl.fn_arg_domains = (0..args.len()).map(|i| fdef.arg_domain(i)).collect();
         // (A constant doesn't say that it is of a domain, `domain_lost`.)
         let apart = |mode: &super::decisions::Mode| matches!(mode, super::decisions::Mode::Stored(d) if d.tells_domains_apart());
@@ -9447,9 +9552,7 @@ impl Binder<'_, '_> {
         loc: i32,
     ) -> Result<Expr> {
         self.check_srf_placement(loc)?;
-        if fdef.language == "plpgsql" {
-            self.call_collation(&args)?;
-        }
+        self.args_collation(&args)?;
         let at = self.sql_fn_at(fdef, &args, FnPlace::Run);
         let (body, cols) = self.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args))?;
         let body = self.sql_fn_plan(fdef, at, body, Some((crate::sql::plan::SqlFnPlace::Srf, &args)));
@@ -9788,9 +9891,7 @@ impl Binder<'_, '_> {
         }
         let ret = fdef.ret.clone();
         let id = self.fresh_id();
-        if fdef.language == "plpgsql" {
-            self.call_collation(&coerced)?;
-        }
+        self.args_collation(&coerced)?;
         // evaluate_function: a strict call with a NULL constant argument is NULL, whatever
         // its volatility or other arguments (it would never be called), before any inlining.
         // (Not of a domain, whose constant would lose it.)
@@ -9849,12 +9950,14 @@ impl Binder<'_, '_> {
             && !context_dependent
             && !void_mismatch
             && at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining) && !c.fold)
-            && let Some(e) = inline_scalar(&plan, &coerced)
+            && let params = self.param_collations(&fdef, &coerced)
+            && let Some(e) = inline_scalar(&plan, &params)
         {
-            return match coerced.iter().any(|a| matches!(a, Expr::Const(..))) {
-                true => self.ctx.sess.framed(sql_fn_frame(&fdef, SqlFnAt::Inlining), |_| self.fold_inlined(e)),
-                false => Ok(e),
+            let e = match coerced.iter().any(|a| matches!(a, Expr::Const(..))) {
+                true => self.ctx.sess.framed(sql_fn_frame(&fdef, SqlFnAt::Inlining), |_| self.fold_inlined(e))?,
+                false => e,
             };
+            return Ok(self.inlined_collation(e, &coerced));
         }
         // A call that isn't inlined plans its body on its own: the body's relations aren't
         // the statement's (EXPLAIN qualifies columns by the statement's alone).

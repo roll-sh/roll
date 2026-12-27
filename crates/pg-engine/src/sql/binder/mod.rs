@@ -3674,7 +3674,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         kid: &mut dyn FnMut(&Expr) -> Result<Coll>,
     ) -> Result<Coll> {
         let col = match e {
-            Expr::Collate(_, c, IMPLICIT_COLLATE) => return Ok(Coll::Implicit(c.clone())),
+            Expr::Collate(_, c, IMPLICIT_COLLATE | PARAM_COLLATE) => return Ok(Coll::Implicit(c.clone())),
             Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), *l)),
             // A domain declared with a collation gives its values that collation
             // (information_schema's text domains "C": `system::domain_collation`).
@@ -3720,14 +3720,15 @@ impl<'b, 'a> Binder<'b, 'a> {
                 }
                 None
             }
-            // An aggregate's / window function's result: what its arguments derive.
-            Expr::Agg(i, ty) | Expr::Window(i, ty) if ty.collatable() => {
+            // An aggregate's / window function's / set-returning function's result: what its arguments derive.
+            Expr::Agg(i, ty) | Expr::Window(i, ty) | Expr::Srf(i, ty) if ty.collatable() => {
                 let st = depth
                     .checked_sub(1)
                     .and_then(|l| self.levels.get(l))
                     .map(|l| &l.st);
                 let args = match e {
                     Expr::Agg(..) => st.and_then(|st| st.aggs.get(*i)).map(|a| a.args.clone()),
+                    Expr::Srf(..) => st.and_then(|st| st.srfs.get(*i)).map(|c| c.args.clone()),
                     _ => st.and_then(|st| st.windows.get(*i)).map(|w| w.args.clone()),
                 };
                 let mut merged = Coll::None;
@@ -4429,6 +4430,10 @@ fn reg_class_of(t: &DataType) -> Option<u32> {
 /// The location of a COLLATE the binder adds to carry a collation of implicit strength (a
 /// virtual generated column's own).
 pub(crate) const IMPLICIT_COLLATE: i32 = -2;
+
+/// The location of the collation an inlined function's body has an argument under, its parameter's: of implicit strength, and
+/// whatever the column's own is. PostgreSQL has it in the body's operators alone, so nothing shows it.
+pub(crate) const PARAM_COLLATE: i32 = -3;
 
 /// A derived collation (parse_collate.c's strength and collation).
 #[derive(Clone, Debug, PartialEq)]
