@@ -78,6 +78,10 @@ async fn an_idle_node_asks_nothing_and_a_wake_costs_what_it_stores() {
     o.tenant.close().await.unwrap();
     let now = log.stats();
     assert_eq!((now.gets - before.gets, now.puts - before.puts, now.lists - before.lists), (1, 0, 0));
+    // One that takes over from a node that may still have it: the write that refuses that one.
+    log.open_claiming("kv/a", true, |_| {}).await.unwrap().tenant.close().await.unwrap();
+    let then = log.stats();
+    assert_eq!((then.gets - now.gets, then.puts - now.puts, then.lists - now.lists), (1, 1, 0));
 }
 
 #[tokio::test]

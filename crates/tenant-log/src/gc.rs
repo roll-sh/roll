@@ -429,6 +429,8 @@ impl Reader<'_> {
                 needs.segments.add(*seq, *seq);
             }
         }
+        // Not for the fence's own object: this keeps its block's index read, which may be all that leads a pass to
+        // the tenant while no segment says yet that its manifest names the log (tests/last.rs).
         for (seq, f) in fences {
             if run(&f.tenant).is_some_and(|r| f.epoch > r.epoch && *seq > r.after) {
                 needs.segments.add(*seq, *seq);
