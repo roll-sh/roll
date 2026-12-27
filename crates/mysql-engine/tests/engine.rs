@@ -1081,7 +1081,7 @@ async fn reads_of_programs_lock_as_the_statement_around_them() {
         "CREATE PROCEDURE pself() BEGIN SELECT f(); END",
         "CREATE TRIGGER t1 BEFORE INSERT ON tt FOR EACH ROW SET NEW.w = (SELECT COUNT(*) FROM a)",
     ] {
-        assert_eq!(c.0.one(made).await, "ok 0", "{made}");
+        assert_eq!(c.run(made).await, "ok 0", "{made}");
     }
     // At REPEATABLE READ, and below it.
     for (sql, whole, below) in [
