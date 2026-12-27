@@ -50338,3 +50338,13 @@ Open: a cursor over a sub-select that has the FOR UPDATE itself gives no key (`m
 
 `FROM t a1 JOIN w a2 ON a2.x = a1.x AND EXISTS (.. u z1 WHERE z1.id = a1.x) WHERE a2.x IN (SELECT z2.x FROM u z2 WHERE z2.id = 4 AND z2.x = 1)` was XX000 on a checked build: "an index-only scan of u gives column x". `JoinMeta::kept` counts a semi join's right side after its left; the group has
 it elsewhere, so z2.x was taken for z1.x and handed up by a scan that hasn't it. Nothing read it. Golden `a368_semi_kept_columns`.
+
+## A COPY's tag before its commit, a walsender's CopyDone, a golden that hung on a pause (agent 371, cand/a371-21, 2026-12-27)
+
+- **"COPY 2" and then the error**: `COPY d FROM stdin` (and `COPY (INSERT .. RETURNING) TO STDOUT`) sent its tag before the implicit transaction committed, so a deferred constraint's violation, a serialization failure or a commit
+  that couldn't be written came after the client had been told it went well. psql and libpq take the tag for the result. The last statement of a simple query commits first now (`server.rs`, `outcome(.., last)`), as every other
+  statement did. With the extended protocol the commit is Sync's, as in 18.6.
+- A walsender whose client said CopyDone while its temporary slot was being made read on past it and took the next message for part of the copy: the session ended.
+- Golden a162_stats_dead counted dead rows that a pause of the machine let vacuum take before it looked.
+- The farm runs `selfjoins`, and one shard asks its queries mostly inside functions (`FARM_FN`).
+Golden a371_copy_commit; logical_apply's test of CopyDone.

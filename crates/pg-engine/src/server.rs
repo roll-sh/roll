@@ -3034,7 +3034,7 @@ fn simple_batch(
         }
         send_notices(c, s);
         // (The rows a SELECT made before failing went out before the error.)
-        let r = out.and_then(|o| outcome(c, s, o, &[]));
+        let r = out.and_then(|o| outcome(c, s, o, &[], i + 1 == stmts.len()));
         if let Err(e) = r {
             let _ = s.end_batch();
             c.error(&e.in_chars(sql));
@@ -3048,8 +3048,9 @@ fn simple_batch(
     Ok(())
 }
 
-/// Send a statement's results: rows and the command tag, or run a COPY.
-fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16]) -> Result<()> {
+/// Send a statement's results: rows and the command tag, or run a COPY. (`last`: a simple query's
+/// last statement, whose implicit transaction commits before its tag goes out.)
+fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16], last: bool) -> Result<()> {
     match o {
         Outcome::Done(r) => {
             if let Some(cols) = &r.cols
@@ -3091,6 +3092,10 @@ fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16]) -> Result
             c.msg(b'c', |_| {});
             for n in &out.trailing {
                 c.notice(n);
+            }
+            if last {
+                s.end_batch()?;
+                send_notices(c, s);
             }
             command_complete(c, &out.tag);
             Ok(())
@@ -3149,6 +3154,10 @@ fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16]) -> Result
             };
             let r = s.copy_in_stream(cin, &mut read);
             c.sync_lost |= lost.get();
+            let r = match r {
+                Ok(r) if last => s.end_batch().map(|()| r),
+                r => r,
+            };
             send_notices(c, s);
             command_complete(c, &r?.tag);
             Ok(())
@@ -3353,7 +3362,7 @@ fn execute_msg(c: &mut Conn, s: &mut Session, body: &[u8]) -> Result<()> {
             data_rows(c, s, &r, &formats)?;
             command_complete(c, &r.tag);
         }
-        o => outcome(c, s, o, &formats)?,
+        o => outcome(c, s, o, &formats, false)?,
     }
     Ok(())
 }
