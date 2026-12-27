@@ -226,7 +226,7 @@ fn cases() -> Vec<Case> {
         let blocks = [("BEGIN ", "END; "), ("w: WHILE 0 DO ", "END WHILE; "), ("LOOP ", "END LOOP; "), ("IF 0 THEN SELECT 1; ELSE ", "END IF; "), ("IF 0 THEN SELECT 1; ELSEIF 1 THEN ", "END IF; "), ("BEGIN DECLARE CONTINUE HANDLER FOR NOT FOUND ", "END; "), ("CASE WHEN 1 THEN SELECT 1; ELSE ", "END CASE; ")];
         for (open, close) in blocks {
             if n <= 100_000 {
-                add(format!("a body of {open}…{close}, {n}"), vec![], vec![format!("CREATE PROCEDURE p() BEGIN {} END", around(open, "SELECT 1; ", close, n)), "CALL p()".into(), "SHOW CREATE PROCEDURE p".into()], false);
+                add(format!("a body of {open}…{close}, {n}"), vec![], vec![format!("CREATE PROCEDURE p() BEGIN {} END", around(open, if open == "LOOP " { "SIGNAL SQLSTATE '45000'; " } else { "SELECT 1; " }, close, n)), "CALL p()".into(), "SHOW CREATE PROCEDURE p".into()], false);
             }
         }
     }
@@ -297,11 +297,24 @@ async fn doubles() {
         "andor" => format!("SELECT 1{}", " AND 1 OR 0".repeat(n)),
         "case" => format!("SELECT {}", around("CASE ", "1", " WHEN 1 THEN 1 WHEN 2 THEN 2 END", n)),
         "between" => format!("SELECT {}", around("(", "id", " BETWEEN 0 AND 5)", n)).replace("SELECT ", "SELECT * FROM t WHERE "),
+        "loop" | "loop-quiet" | "loop-handler" | "loop-label" => "CALL p()".into(),
         _ => format!("SELECT {}", around("(SELECT ", "1", &format!(" {kind})"), n)),
     };
     let s = Arc::new(Server::start().await);
     let mut c = s.connect(Some("test")).await;
     c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1), (2, 2)").await;
+    // One that never ends by itself, whatever its handlers say to being ended.
+    let body = match kind {
+        "loop" => around("LOOP ", "SET @a = (SELECT MAX(n) FROM t); ", "END LOOP; ", n),
+        "loop-quiet" => around("LOOP ", "SET @a = 1; ", "END LOOP; ", n),
+        "loop-handler" => format!("DECLARE CONTINUE HANDLER FOR SQLEXCEPTION, 1317, SQLSTATE '70100' SET @caught = 1; {}", around("LOOP ", "SET @a = (SELECT MAX(n) FROM t); ", "END LOOP; ", n)),
+        "loop-label" => format!("a: LOOP {} ITERATE a; END LOOP; ", around("IF 1 THEN ", "ITERATE a; ", "END IF; ", n)),
+        _ => String::new(),
+    };
+    if !body.is_empty() {
+        let said = c.run(&format!("CREATE PROCEDURE p() BEGIN {body} END")).await;
+        assert_eq!(said, "ok 0");
+    }
     if kind == "views" {
         c.run("CREATE VIEW w0 AS SELECT n AS a FROM t").await;
         for i in 1..=n {
