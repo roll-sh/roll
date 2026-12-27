@@ -13,15 +13,17 @@ use mysql_types::Collation;
 use std::ops::Range;
 
 
-/// The highest column of a view that is taken into its reader. (Rows are changed through higher ones too, which can't
-/// be tables of their own, up to four times this.)
+/// The highest column of a view that is taken into its reader.
 const HIGHEST: usize = 128;
+/// The size of a column that would be too large. A view whose rows are changed can't be a table of its own instead: its
+/// other columns are there, and this one is refused to whoever reads it.
+const TOO_LARGE: usize = usize::MAX;
 
 /// A view whose tables are among the block's own.
 pub(super) struct Merged {
     /// Each column over the block's slots.
     pub exprs: Vec<Expr>,
-    /// The nodes of each.
+    /// The nodes of each, or [`TOO_LARGE`].
     sizes: Vec<usize>,
     /// Its tables in the block, and their items in the join.
     pub tables: Range<usize>,
@@ -134,7 +136,7 @@ impl Binder<'_> {
         let apart = !self.changing && self.settings.grown.is_apart(its);
         if let Some(s) = mergeable(&v.algorithm, &q, self.changing).filter(|_| !apart) {
             let grown = self.settings.grown.mark();
-            inside.copied = (!self.changing).then_some(0);
+            inside.copied = Some(0);
             match self.merge(&mut inside, s, v, &name, &alias, items) {
                 Ok(true) => {
                     let t = self.block().tables.len() - 1;
@@ -201,20 +203,12 @@ impl Binder<'_> {
         *items = std::mem::take(&mut from.items);
         let b = self.block();
         b.subqueries = std::mem::take(&mut made.subqueries);
-        let sizes: Vec<usize> = bound.iter().flatten().map(|c| c.1.nodes()).collect();
-        let highest = bound.iter().flatten().map(|c| c.1.height()).max().unwrap_or(0);
-        if let Some(copied) = inside.copied {
-            // (As large as its own text makes it is well: an index can serve conditions on it only here.)
-            inside.large |= highest > HIGHEST || copied > LARGEST && sizes.iter().any(|n| *n > LARGEST);
-        } else if highest > 4 * HIGHEST {
-            return Err(Error::new(1436, format!("Thread stack overrun: the columns of view '{}.{}' nest deeper than {} levels", name.schema, name.name, 4 * HIGHEST)).into());
-        }
         let keep = match &bound {
             _ if inside.large => false,
             Err(_) => false,
             // Where a join may find no row all of the view is NULL, whatever its columns are made of; and
             // what differs each time is computed once for a row.
-            Ok(columns) => {
+            Ok((columns, _)) => {
                 let slots = columns.iter().all(|c| matches!(c.1.kind, ExprKind::Slot(_)));
                 (changing || inside.varying == 0) && !(optional && (!slots || !from.filter.is_empty() || !made.filter.is_empty()))
             }
@@ -224,7 +218,7 @@ impl Binder<'_> {
             b.subqueries.truncate(first_subquery);
             return if inside.large { Ok(false) } else { bound.map(|_| false) };
         }
-        let columns = bound?;
+        let (columns, sizes) = bound?;
 
         // The views it is made of, and what they ask of a row.
         let (mut check, mut all) = (Vec::new(), from.filter.clone());
@@ -249,7 +243,8 @@ impl Binder<'_> {
             updatable &= !made.tables.iter().any(its);
         }
 
-        self.settings.grown.copies(sizes.iter().chain(&check.iter().chain(&all).map(Expr::nodes).collect::<Vec<_>>()).sum())?;
+        let nodes = |e: &Expr| e.nodes();
+        self.settings.grown.copies(columns.iter().map(|c| nodes(&c.1)).chain(check.iter().chain(&all).map(nodes)).sum())?;
         let held = self.settings.grown.hold(columns.iter().map(|(c, _)| c.name.len() + size_of::<(Column, Expr)>()).sum())?;
         let b = self.block();
         let first = b.tables.len();
@@ -281,18 +276,17 @@ impl Binder<'_> {
     pub(super) fn copies(&mut self, block: usize, table: usize, column: usize) -> Bound<()> {
         let Some(m) = &self.blocks[block].tables[table].merged else { return Ok(()) };
         let nodes = m.sizes[column];
-        if let Some(all) = &mut self.copied {
-            *all += nodes;
-            if *all > LARGE {
-                self.large = true;
-                return Err(Error::new(1041, "Out of memory; the view's columns are too large to be taken in").into());
-            }
+        let all = self.copied.unwrap_or(0).saturating_add(nodes);
+        if nodes == TOO_LARGE || self.copied.is_some() && all > LARGE {
+            self.large = true;
+            return Err(Error::new(1041, "Out of memory; a view's column stands for too large an expression").into());
         }
+        self.copied = self.copied.map(|_| all);
         Ok(self.settings.grown.copies(nodes)?)
     }
 
-    /// The view's FROM, WHERE and select list, in a block of its own: its columns.
-    fn merged_parts(&mut self, s: &Select, v: &View, from: &mut From) -> Bound<Vec<(Column, Expr)>> {
+    /// The view's FROM, WHERE and select list, in a block of its own: its columns, and the size of each.
+    fn merged_parts(&mut self, s: &Select, v: &View, from: &mut From) -> Bound<(Vec<(Column, Expr)>, Vec<usize>)> {
         let star = self.tables_of(&s.from, from)?;
         if let Some(f) = &s.filter {
             let e = self.during("where clause", Phase::Input, |b| b.expr(f))?;
@@ -302,9 +296,29 @@ impl Binder<'_> {
         if list.len() != v.columns.len() {
             return Err(Error::new(1353, "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts").into());
         }
-        let mut columns = Vec::with_capacity(list.len());
+        let (mut columns, mut sizes) = (Vec::with_capacity(list.len()), Vec::with_capacity(list.len()));
         for (i, name) in list.iter().zip(&v.columns) {
-            let e = self.during("field list", Phase::Input, |b| b.expr(&i.ast))?;
+            let before = self.copied;
+            let bound = self.during("field list", Phase::Input, |b| b.expr(&i.ast));
+            let copied = self.copied.unwrap_or(0) - before.unwrap_or(0);
+            // (As large as its own text makes it is well: an index can serve conditions on it only here.)
+            let large = self.large || bound.as_ref().is_ok_and(|e| e.height() > HIGHEST || copied > LARGEST && e.nodes() > LARGEST);
+            let (e, size) = match (large, self.changing) {
+                (false, _) => bound.map(|e| { let n = e.nodes(); (e, n) })?,
+                (true, false) => {
+                    self.large = true;
+                    return Err(Error::new(1041, "Out of memory; a view's column stands for too large an expression").into());
+                }
+                // Each has as much as all of one that isn't changed.
+                (true, true) => {
+                    (self.large, self.copied) = (false, before);
+                    (typing::constant(Value::Null, Type::new(mysql_types::Kind::Null)), TOO_LARGE)
+                }
+            };
+            if self.changing {
+                self.copied = before;
+            }
+            sizes.push(size);
             let mut o = Output { name: name.clone(), ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None };
             if let ast::ExprKind::Column(c) = &i.ast.kind {
                 o.source = self.source(c);
@@ -320,7 +334,7 @@ impl Binder<'_> {
         if !self.missing.is_empty() {
             return Err(Fail::Missing(std::mem::take(&mut self.missing)));
         }
-        Ok(columns)
+        Ok((columns, sizes))
     }
 
     /// Whether rows can be changed through a view, for its definition.
