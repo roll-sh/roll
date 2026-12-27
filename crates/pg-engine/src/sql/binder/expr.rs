@@ -9434,7 +9434,7 @@ impl Binder<'_, '_> {
                     ..
                 },
             ) => {
-                let own = super::perms::Perms::new(self.cat.version);
+                let own = super::perms::Perms::new(self.ctx.bound(self.cat.version));
                 let outer = std::mem::replace(&mut self.perms, own);
                 let r = self.ctx.sess.framed(sql_fn_frame(f, c.analyze), |_| run(self));
                 self.fn_perms = Some(std::mem::replace(&mut self.perms, outer));

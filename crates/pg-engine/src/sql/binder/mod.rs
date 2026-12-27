@@ -206,9 +206,9 @@ impl Analyzed {
 
     /// This analysis over `cat`, whose differences from its own catalog are none of what it reads
     /// (`session::plandeps::Reads`).
-    pub fn over(&self, cat: &Arc<Catalog>) -> Analyzed {
+    pub fn over(&self, cat: &Arc<Catalog>, bound: perms::Bound) -> Analyzed {
         let a = Analyzed { cat: cat.clone(), ..self.clone() };
-        a.perms.bound_over(cat.version);
+        a.perms.bound_over(bound);
         a
     }
 
@@ -1222,7 +1222,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 .get_raw("enable_partition_pruning")
                 .is_none_or(|v| !matches!(v.as_str(), "off" | "false" | "0")),
         );
-        let over = cat.version;
+        let over = ctx.bound(cat.version);
         Binder {
             cat,
             ctx,
