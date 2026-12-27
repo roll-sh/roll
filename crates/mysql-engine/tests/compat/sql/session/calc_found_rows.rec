@@ -211,11 +211,11 @@
   warning 1287 FOUND_ROWS() is deprecated and will be removed in a future release. Consider using COUNT(*) instead.
 >>> 51f55e57 s1 SELECT (SELECT SQL_CALC_FOUND_ROWS MAX(id) FROM t) AS m
   error 1234 42000 Incorrect usage/placement of 'SQL_CALC_FOUND_ROWS'
->>> bc966540 s1 SELECT SQL_CALC_FOUND_ROWS id + 0 AS a FROM t WHERE id < 3 UNION ALL SELECT id + 0 FROM t ORDER BY a
-# a longlong(12) charset 63 not_null
+>>> 15a43cec s1 SELECT SQL_CALC_FOUND_ROWS 'a' AS a FROM t WHERE id < 3 UNION ALL SELECT 'a' FROM t LIMIT 2
+# a var_string(4) charset 255 not_null
   = a
-  1
-  1
+  a
+  a
   rows 2
   warning 1287 SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.
 >>> 01a5166c s1 SELECT FOUND_ROWS()
@@ -325,22 +325,17 @@
 >>> 80c17a4f s1 PREPARE s FROM ' /* a note */ SELECT BINARY ''a'' AS b'
   ok 0 Statement prepared
   warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
->>> c8394111 s1 EXECUTE s
-# b var_string(4,31) charset 63 binary
-  = b
-  a
-  rows 1
 >>> a276c780 s1 PREPARE s FROM 'SELECT @z := 1'
   ok 0 Statement prepared
   warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
->>> c5393c58 s1 EXECUTE s
+>>> c8394111 s1 EXECUTE s
 # @z := 1 longlong(2) charset 63 not_null binary
   = @z := 1
   1
   rows 1
 >>> aae154cd s1 PREPARE s FROM 'SELECT 1 + ''1x'' AS b'
   ok 0 Statement prepared
->>> c6393deb s1 EXECUTE s
+>>> c5393c58 s1 EXECUTE s
 # b double(23,31) charset 63 not_null binary
   = b
   2
