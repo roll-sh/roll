@@ -50103,3 +50103,9 @@ was taken for a self-join. A row-security policy reads no row but its own table'
 **A table's array of composites** (a370-17, 2026-12-27). A stored array holds its element type by oid, and a composite's isn't one of the fixed types: read back, its elements were written by what the values say. A regclass came out as its number, a cidr
 without its mask, in SELECT, casts to text and COPY (so in dumps: a regclass field restored as whatever has that number there). What is stored was always right. `format_value` goes by the column's type now (`array::format_array_as`). Golden `a370_stored_composite_arrays`.
 Open: a range over a composite, or over cidr, has the same fault, made in the query too (its bounds are written without the subtype).
+
+## A condition over values of the query around only stays with its join when that is one table (agent 368, cand/a368-28, 2026-12-27)
+
+`h LEFT JOIN LATERAL (SELECT .. FROM t a JOIN t b ON b.id = a.id WHERE g.y = 1) l ON true`, g from the query around, lost h's rows without a match. A clause that names no item belongs to the join it was written in (`gather_group`: its scope). Self-join elimination leaves
+one table of that join; no join below the outer one was left to check the clause at, and it was a One-Time Filter over the outer join's result. `restrict_items` gives it to that table now.
+- Golden `a368_outer_values_only`.

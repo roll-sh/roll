@@ -9809,7 +9809,14 @@ impl Planner<'_, '_> {
         };
         let mut i = 0;
         while i < raw_clauses.len() {
-            if mask_of(&raw_clauses[i].0).count_ones() != 1 {
+            // (A clause without items is of the join it was written in, `gather_group`'s scope. When
+            // self-join elimination left one item of that join there is none to check it at but those above,
+            // an outer join's result: it is the item's.)
+            let mask = match mask_of(&raw_clauses[i].0) {
+                0 if general => clause_meta.get(i).map_or(0, |m| m.1),
+                m => m,
+            };
+            if mask.count_ones() != 1 {
                 i += 1;
                 continue;
             }
@@ -9822,7 +9829,7 @@ impl Planner<'_, '_> {
             // item's columns: not the item a PlaceHolderVar's value comes from (`l.i IS NULL` of
             // `(SELECT o.id i FROM t) l` is no restriction of o), and the item too when the values are all
             // of the queries around, or constants.)
-            let own = Some(mask_of(&raw_clauses[i].0).trailing_zeros() as usize).filter(|&l| {
+            let own = Some(mask.trailing_zeros() as usize).filter(|&l| {
                 raw_leaves.get(l).is_some_and(|(lp, off)| cols.iter().all(|&c| c >= *off && c < off + crate::sql::binder::plan_width(lp)))
             });
             let movable = !*on
