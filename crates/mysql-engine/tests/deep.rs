@@ -201,7 +201,8 @@ async fn definitions_of_definitions() {
         let said = [62 / each, 64 / each + 1].map(|n| format!("SELECT {}", around(open, "1", close, n)));
         assert_eq!([c.run(&said[0]).await, c.run(&said[1]).await], ["1", too_many], "{open}");
     }
-    assert_eq!(c.run("CREATE VIEW c1 AS SELECT 1 AS a; CREATE VIEW c2 AS SELECT a FROM c1; ALTER VIEW c1 AS SELECT a FROM c2").await.lines().last().unwrap().split(' ').next(), Some("1462"));
+    // One that would name itself can't be made: what it names is gone while it is.
+    assert_eq!(c.run("CREATE VIEW c1 AS SELECT 1 AS a; CREATE VIEW c2 AS SELECT a FROM c1; ALTER VIEW c1 AS SELECT a FROM c2").await.lines().last().unwrap(), "1146 Table 'test.c1' doesn't exist");
     let generated = vec![(format!("CREATE TABLE gg ({}); INSERT INTO gg (c0) VALUES (1); SELECT c319 FROM gg; UPDATE gg SET c0 = 2", generated.join(", ")), false)];
     all(vec![("views of views".into(), views), ("views that are taken into their readers".into(), merged), ("functions that call functions".into(), functions), ("triggers that fire triggers".into(), triggers), ("columns of columns".into(), generated)]).await;
 }
