@@ -357,7 +357,11 @@ impl Query {
     /// evaluated only once.
     pub fn held_back(&self) -> Option<(Query, Late)> {
         let (root, late) = self.root.held_back(self, &mut std::collections::BTreeSet::new())?;
-        Some((Query { root, plain: None, ..self.clone() }, late))
+        // The rows it gives are as wide as what goes along with them. (What that is of isn't said.)
+        let nothing = crate::typing::constant(Value::Null, Type::new(mysql_types::Kind::Null));
+        let mut columns = self.columns.clone();
+        columns.resize_with(late.from + late.slots.len(), || Output::plain(String::new(), &nothing));
+        Some((Query { root, plain: None, columns, ..self.clone() }, late))
     }
 
     fn varies(&self, e: &Expr) -> bool {

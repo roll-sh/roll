@@ -350,7 +350,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
         Source::Query(q) => {
             let types = q.columns.iter().map(|c| c.ty.clone()).collect();
             match q.held_back() {
-                Some((read, late)) => (Some(Reader::new(cx.all(&read).await?)), types, Some((late, Expressions::new(q.subqueries.clone())))),
+                Some((read, late)) => (Some(Reader::new(cx.joined(&read).await?)), types, Some((late, Expressions::new(q.subqueries.clone())))),
                 None => (Some(Reader::new(cx.all(q).await?)), types, None),
             }
         }
@@ -371,8 +371,8 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             let of = late.row_of(&mut answer);
             for (at, e) in &late.columns {
                 answer[*at] = expressions.value(cx, e, &of).await?;
-                crate::exec::stored(&mut answer[*at], &from_types[*at]);
             }
+            answer.iter_mut().zip(&from_types).for_each(|(v, ty)| crate::exec::stored(v, ty));
         }
         let beside = answer.split_off(answer.len().min(i.columns.len()));
         let mut row: Row = vec![Value::Null; table.columns.len()];
