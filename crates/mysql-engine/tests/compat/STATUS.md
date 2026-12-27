@@ -122,8 +122,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 2 | no error where MySQL has 1264 | session/parameters: `UPDATE t SET x = ? WHERE id = 1` |
 | 0 | 1 | 1 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1 | basic/prepared: `PREPARE two FROM 'SELECT 1; SELECT 2'` |
-| 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1
-  not prepared: 1235 | session/prepared_forms: `SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE n > ? ORDER BY id LIMIT ?` |
+| 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1  not prepared: 1235 | session/prepared_forms: `SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE n > ? ORDER BY id LIMIT ?` |
 | 0 | 1 | 1 | 1099 HY000 Table '…' was locked with a READ lock and can'… | session/locked_programs: `INSERT INTO t VALUES (2)` |
 | 0 | 1 | 1 | 1210 HY000 Incorrect arguments to mysqld_stmt_execute | session/parameters: `SELECT id FROM t ORDER BY id LIMIT ?` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'CAST-ing data to array of values' | types/json: `CREATE TABLE jm (id INT PRIMARY KEY, d JSON, KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY))))` |

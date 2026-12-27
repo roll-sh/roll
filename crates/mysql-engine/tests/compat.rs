@@ -530,7 +530,7 @@ fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
     causes.sort_by_key(|c| std::cmp::Reverse((c.0, c.1, c.2)));
     for (apps, all, n, cause, first) in causes {
         let sql: String = first.sql.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "\\|").chars().take(110).collect();
-        let _ = writeln!(out, "| {apps} | {all} | {n} | {} | {}: `{sql}` |", cause.replace('|', "\\|"), first.script);
+        let _ = writeln!(out, "| {apps} | {all} | {n} | {} | {}: `{sql}` |", cause.replace('|', "\\|").replace('\n', ""), first.script);
     }
     let sum = |apps: bool| {
         let of: usize = totals.iter().filter(|(n, _)| n.starts_with("apps/") == apps).map(|(_, t)| t).sum();
