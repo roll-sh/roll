@@ -6182,6 +6182,9 @@ impl Planner<'_, '_> {
         if let Plan::Barrier { input, secure: false, .. } = p {
             let dirs = self.group_dirs.take();
             self.group_sort_lim.take();
+            // (A lock of this level's went into it only if it has one: none goes into an IN's sub-select.)
+            let own = OWN_LOCK.get() && rowmarks::locks_rows(input);
+            let _own = crate::scoped::set(&OWN_LOCK, own, "rowmarks::OWN_LOCK");
             let removed = plan_level_ordered(self.ctx, take(input), needed, lim, dirs);
             self.removed.set(self.removed.get() + removed);
             return;

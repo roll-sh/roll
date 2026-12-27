@@ -771,7 +771,11 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
             )
         }
         Plan::ProjectSet { input, exprs, srfs } => {
-            let (i, map, keys) = key(input, adds)?;
+            let (i, mut map, keys) = key(input, adds)?;
+            // (What the functions return comes after the input's columns.)
+            let (was, now) = (crate::sql::binder::plan_width(input), crate::sql::binder::plan_width(&i));
+            map.extend(map.len()..was);
+            map.extend((0..srfs.len()).map(|j| now + j));
             let mut out: Vec<Expr> = exprs.iter().map(|e| remap(e, &map)).collect();
             let srfs = srfs
                 .iter()
