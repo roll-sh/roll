@@ -74,11 +74,7 @@ impl Ddl<'_, '_> {
     fn operator_function(&self, parts: &[String], args: &[DataType]) -> Result<(u32, DataType)> {
         let name = parts.last().cloned().unwrap_or_default();
         let schemas: Vec<u32> = match parts {
-            [.., sc, _] => self
-                .cat
-                .schema_by_name(sc)
-                .map(|s| vec![s.oid])
-                .unwrap_or_default(),
+            [.., sc, _] => self.search_path().schemas_for(&self.cat, Some(sc))?,
             _ => self.cat.effective_path(self.search_path()),
         };
         let same = |a: &[DataType]| {
@@ -136,6 +132,7 @@ impl Ddl<'_, '_> {
 
     /// RESTRICT / JOIN: a selectivity estimator of the right signature.
     fn estimator(&self, parts: &[String], join: bool) -> Result<String> {
+        self.search_path().may_name(&self.cat, parts)?;
         let name = parts.last().cloned().unwrap_or_default();
         if (parts.len() == 1 || parts[0] == "pg_catalog")
             && crate::catalog::ESTIMATORS
@@ -159,12 +156,9 @@ impl Ddl<'_, '_> {
     }
 
     /// Schema and name of an operator name list (the creation schema when unqualified).
-    fn operator_target(&self, parts: &[String]) -> Result<(u32, String)> {
-        match parts {
-            [.., sc, n] => Ok((self.cat.schema_oid(sc)?, n.clone())),
-            [n] => Ok((self.creation_schema()?, n.clone())),
-            [] => Err(crate::error::internal("operator name")),
-        }
+    /// The caller asks for CREATE on the schema, unless the operator is there already.
+    fn operator_target(&mut self, parts: &[String]) -> Result<(u32, String)> {
+        self.creation_target_unchecked(parts)
     }
 
     /// The commutator or negator an operator names: an existing one, the new operator itself
@@ -231,7 +225,7 @@ impl Ddl<'_, '_> {
 
     pub(super) fn create_operator(&mut self, s: &pb::DefineStmt) -> Result<String> {
         const TAG: &str = "CREATE OPERATOR";
-        let (schema, name) = self.operator_target(&names(&s.defnames))?;
+        let (schema, name) = self.creation_target(&names(&s.defnames))?;
         let mut left = None;
         let mut right = None;
         let mut function = Vec::new();
@@ -359,8 +353,6 @@ impl Ddl<'_, '_> {
                 ));
             }
             self.require_owner(o.owner, "operator", &o.name)?;
-        } else {
-            self.require_schema_create(schema)?;
         }
         let oid = existing
             .as_ref()
@@ -491,8 +483,8 @@ impl Ddl<'_, '_> {
             }
         };
         let schemas = match &parts[..] {
-            [.., sc, _] => match self.cat.schema_by_name(sc) {
-                Some(s) => vec![s.oid],
+            [.., sc, _] => match self.search_path().namespace(&self.cat, sc)? {
+                Some(s) => vec![s],
                 None if missing_ok => {
                     self.notice(format!("schema \"{sc}\" does not exist, skipping"));
                     return Ok(None);
@@ -608,7 +600,7 @@ impl Ddl<'_, '_> {
         // ValidateOperatorReference: an existing (not shell) operator the user owns.
         let reference = |d: &Self, parts: &[String], l: Option<&DataType>, r: &DataType| -> Result<Arc<Operator>> {
             let (schemas, name) = match parts {
-                [.., sc, n] => (vec![d.cat.schema_oid(sc)?], n.clone()),
+                [.., sc, n] => (vec![d.schema_to_look_in(sc)?], n.clone()),
                 [n] => (d.cat.effective_path(d.search_path()), n.clone()),
                 [] => return Err(crate::error::internal("operator name")),
             };

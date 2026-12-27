@@ -1355,6 +1355,12 @@ async fn sandbox_routes_follow_the_auth_matrix() {
         ("POST", format!("{base}/sbx_nope/update"), NOT_FOUND),
         ("POST", format!("{base}/sbx_nope/disk"), NOT_FOUND),
         ("PUT", format!("{base}/sbx_nope/ports/3000"), NOT_FOUND),
+        ("GET", format!("{base}/sbx_nope/runs"), NOT_FOUND),
+        ("POST", format!("{base}/sbx_nope/runs"), NOT_FOUND),
+        ("GET", format!("{base}/sbx_nope/runs/srn_0123456789abcdef"), NOT_FOUND),
+        ("POST", format!("{base}/sbx_nope/runs/srn_0123456789abcdef/stop"), NOT_FOUND),
+        ("GET", format!("{base}/sbx_nope/files"), NOT_FOUND),
+        ("PUT", format!("{base}/sbx_nope/files"), NOT_FOUND),
         ("DELETE", format!("{base}/sbx_nope"), NOT_FOUND),
     ];
     let body = json!({ "name": "s", "public": false });

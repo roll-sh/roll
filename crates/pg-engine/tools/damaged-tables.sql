@@ -32,6 +32,8 @@
 --              know the index. Or, in a table partitioned by hash that is listed as `old order`: equal keys
 --              went to two partitions, each with its own index, and still can. Remove the extra rows, then
 --              dump and restore the table, or TRUNCATE and fill it: a new one refuses them.
+--              Or the index is by a btree operator class of yours, whose function builds before cand/a370-15
+--              didn't ask what a duplicate is: they took 5 beside -5 where it compares absolute values.
 --   missing    an index without some of the table's rows, for the same reason (REINDEX puts them in).
 --   stale      an index with entries of rows the table doesn't have, or with other values than the rows have.
 --              Before cand/a364-68 a foreign key's action (ON DELETE SET NULL, SET DEFAULT or CASCADE, ON UPDATE)
@@ -203,14 +205,17 @@ BEGIN
 END $$;
 
 DO $$
-DECLARE i record; keys text; cond text; n bigint; m bigint; a numeric; b numeric; plan json; cols text; way text; names text;
+DECLARE i record; keys text; cond text; n bigint; m bigint; a numeric; b numeric; plan json; cols text; way text; names text; same text;
 BEGIN
   FOR i IN SELECT x.indexrelid::regclass AS ix, x.indrelid::regclass AS t, amname FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
            WHERE x.indexrelid >= 16384 AND c.relkind = 'i' AND amname IN ('hash', 'hnsw', 'ivfflat') AND indisvalid AND c.relpersistence <> 't' ORDER BY 1 LOOP
     RAISE NOTICE 'not looked at: % of %, a % index. If it was built CONCURRENTLY: REINDEX INDEX %;', i.ix, i.t, i.amname, i.ix;
   END LOOP;
   FOR i IN SELECT x.indexrelid::regclass AS ix, x.indnatts AS natts, x.indrelid::regclass AS t, c.relname AS name, x.indisunique AS uniq, x.indnullsnotdistinct AS nnd, c.relkind = 'I' AS parted,
-                  x.indnkeyatts AS n, x.indexrelid AS oid, x.indkey[0] AS first, coalesce(pg_get_expr(indpred, indrelid), 'true') AS pred
+                  x.indnkeyatts AS n, x.indexrelid AS oid, x.indkey[0] AS first, coalesce(pg_get_expr(indpred, indrelid), 'true') AS pred,
+                  EXISTS (SELECT FROM pg_opclass o JOIN pg_amproc ON amprocfamily = opcfamily AND amprocnum = 1 AND amproclefttype = opcintype AND amprocrighttype = opcintype
+                                 JOIN pg_proc f ON f.oid = amproc JOIN pg_language l ON l.oid = prolang
+                          WHERE o.oid = ANY(x.indclass::oid[]) AND f.oid >= 16384 AND lanname NOT IN ('c', 'internal')) AS made
            FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
            WHERE x.indexrelid >= 16384 AND (c.relkind = 'i' OR c.relkind = 'I' AND indisunique) AND amname = 'btree' AND indisvalid AND indisready
              AND c.relnamespace <> 'pg_toast'::regnamespace AND c.relpersistence <> 't' AND 0 <> ALL(indclass::oid[])
@@ -220,13 +225,32 @@ BEGIN
       SELECT string_agg('(' || pg_get_indexdef(i.oid, k, false) || ')', ', '),
              string_agg('(' || pg_get_indexdef(i.oid, k, false) || ') IS NOT NULL', ' AND ') INTO keys, cond FROM generate_series(1, i.n) k;
       PERFORM set_config('enable_indexscan', 'off', true), set_config('enable_indexonlyscan', 'off', true), set_config('enable_bitmapscan', 'off', true), set_config('enable_seqscan', 'on', true);
-      IF i.uniq THEN
+      IF i.uniq AND i.made THEN
+        -- (Each row beside the one before it in the classes' order, by their functions.)
+        SELECT string_agg(format('(%s) AS c%s', pg_get_indexdef(i.oid, k, false), k), ', '), string_agg(format('c%s, lag(c%1$s) OVER w AS p%1$s', k), ', '),
+               string_agg(format('c%s USING OPERATOR(%I.%s)', k, n.nspname, p.oprname), ', '),
+               string_agg(format('CASE WHEN c%s IS NULL OR p%1$s IS NULL THEN c%1$s IS NULL AND p%1$s IS NULL ELSE %s(c%1$s, p%1$s) = 0 END', k, amproc::oid::regproc), ' AND ')
+          INTO keys, names, way, same
+          FROM generate_series(1, i.n) k JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_opclass o ON o.oid = x.indclass[k - 1]
+            JOIN pg_amop ON amopfamily = opcfamily AND amopstrategy = 1 AND amoplefttype = opcintype AND amoprighttype = opcintype
+            JOIN pg_operator p ON p.oid = amopopr JOIN pg_namespace n ON n.oid = p.oprnamespace
+            JOIN pg_amproc ON amprocfamily = opcfamily AND amprocnum = 1 AND amproclefttype = opcintype AND amprocrighttype = opcintype;
+        EXECUTE format('SELECT count(*) FROM (SELECT %s, lag(1) OVER w AS row FROM (SELECT %s FROM %s WHERE (%s) AND %s) x WINDOW w AS (ORDER BY %s)) y WHERE row = 1 AND %s',
+                       names, keys, i.t, i.pred, CASE WHEN i.nnd THEN 'true' ELSE cond END, way, same) INTO n;
+        IF n > 0 THEN
+          RAISE WARNING 'duplicate: % of %: % rows with the key of another, by its operator class', i.ix, i.t, n;
+        END IF;
+      ELSIF i.uniq THEN
         EXECUTE format('SELECT count(*) FROM (SELECT FROM %s WHERE (%s) AND %s GROUP BY %s HAVING count(*) > 1) d', i.t, i.pred, CASE WHEN i.nnd THEN 'true' ELSE cond END, keys) INTO n;
         IF n > 0 THEN
           RAISE WARNING 'duplicate: % of %: % keys more than once', i.ix, i.t, n;
         END IF;
       END IF;
       EXIT way WHEN i.first = 0 OR i.parted;
+      IF i.made THEN
+        RAISE NOTICE 'not looked at but for duplicates: % of %, by an operator class of yours. REINDEX INDEX %;', i.ix, i.t, i.ix;
+        EXIT way;
+      END IF;
       -- (How many rows, and what they hold in the index's columns: an index-only scan says what the entries do. In the
       -- index's order and without a sort, so that no index of fewer or other columns is taken.)
       SELECT string_agg(pg_get_indexdef(i.oid, k, false), ', '), string_agg('c' || k, ', '),

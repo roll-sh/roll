@@ -24,7 +24,7 @@ impl Ddl<'_, '_> {
         let schemas: Vec<u32> = if rv.schemaname.is_empty() {
             self.cat.effective_path(self.search_path())
         } else {
-            vec![self.cat.schema_oid(&rv.schemaname)?]
+            vec![self.schema_to_look_in(&rv.schemaname)?]
         };
         for s in schemas {
             if let Some(c) = self
@@ -159,6 +159,10 @@ impl Ddl<'_, '_> {
                         }
                         let (ty, dom) = resolve_type_name(&self.cat, self.search_path(), tn)?;
                         self.require_type_usage(&ty, dom)?;
+                        match self.column_collation(cd, &ty, dom)? {
+                            Some(c) => dims.collations.insert(fields[i].0.clone(), c),
+                            None => dims.collations.remove(&fields[i].0),
+                        };
                         dims.fields[i].1 = ty.clone();
                         fields[i].1 = ty;
                         match dom {
@@ -194,6 +198,9 @@ impl Ddl<'_, '_> {
                                     comp.name
                                 ),
                             ));
+                        }
+                        if let Some(c) = self.column_collation(cd, &ty, dom)? {
+                            dims.collations.insert(cd.colname.clone(), c);
                         }
                         dims.set_dims(&cd.colname, &ty, tn.array_bounds.len() as i16);
                         if let Some(d) = dom {
@@ -231,7 +238,7 @@ impl Ddl<'_, '_> {
                     let cooked = crate::sql::ruleutils::domain_check(self.ctx, &d.base, sql, false);
                     let node = crate::sql::binder::ast::parse_expr(cooked.as_deref().unwrap_or(sql))?;
                     self.binder()
-                        .bind_domain_check(&node, &new_base)
+                        .as_bound(|b| b.bind_domain_check(&node, &new_base))
                         .map_err(|e| e.without_position())?;
                 }
             }
@@ -369,7 +376,7 @@ impl Ddl<'_, '_> {
                 let Ok(node) = crate::sql::binder::ast::parse_expr(sql) else {
                     continue;
                 };
-                let Ok(e) = self.binder().bind_domain_check(&node, &d.base) else {
+                let Ok(e) = self.binder().as_bound(|b| b.bind_domain_check(&node, &d.base)) else {
                     continue;
                 };
                 let mut uses = false;
@@ -485,7 +492,9 @@ impl Ddl<'_, '_> {
                 let rs = pb::RenameStmt {
                     rename_type: pb::ObjectType::ObjectColumn as i32,
                     relation_type: pb::ObjectType::ObjectTable as i32,
+                    // (Found already, by its type: no USAGE on its schema is asked for.)
                     relation: Some(pb::RangeVar {
+                        catalogname: crate::sql::binder::ast::BOUND_RELATION.into(),
                         schemaname: self.cat.schema_name(t.schema).to_string(),
                         relname: t.name.clone(),
                         inh: true,

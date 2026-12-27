@@ -842,7 +842,7 @@ main:has(> .rp-coming) {
 }
 /* On a phone: the way back, what it is and how it does, its button and the rest. The places are a row of their own. */
 @container rp (width < 760px) {
-  .rp-page > * {
+  :is(.rp-page, .rp-top) > * {
     --head: 100px;
   }
   .rp-head {
@@ -1034,5 +1034,117 @@ main:has(> .rp-coming) {
   .rp-page * {
     animation-duration: 0s !important;
     transition-duration: 0s !important;
+  }
+}
+
+/* Beside the sidebar, which has the way back and the places, the top row is what's open and how it does. */
+@media (min-width: 768px) {
+  html:not([data-desktop][data-sidebar="hidden"]) {
+    .rp-head[data-side] {
+      --pad: clamp(24px, 3.35cqw, 60px);
+      padding-left: var(--pad);
+    }
+    .rp-head[data-side] > :is(.rp-menu, .rp-back, .rp-slash, nav),
+    .rp-tucked {
+      display: none;
+    }
+    .rp-head[data-side] > .rp-adds {
+      order: 1;
+      margin: 0;
+    }
+    .rp-head[data-side] > :is(.rp-main, .rp-more) {
+      order: 2;
+      margin: 0;
+    }
+    /* All in one line: its mark, its name, where it answers and how it does. Its mark says what kind it is. */
+    @container rp (width >= 760px) {
+      .rp-head[data-side] > .rp-title > svg {
+        width: 20px;
+        height: 20px;
+      }
+      .rp-head[data-side] > .rp-title > div {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+      }
+      .rp-head[data-side] > .rp-title strong {
+        flex: none;
+        max-width: 28ch;
+        font-size: 14.5px;
+      }
+      .rp-head[data-side] > .rp-title strong i {
+        display: none;
+      }
+      .rp-head[data-side] > .rp-title :is(p, .rp-where) {
+        flex: 0 1 auto;
+        margin: 0;
+        color: var(--subtle);
+        font-size: 12.5px;
+        line-height: 18px;
+      }
+      .rp-head[data-side] > .rp-title .rp-where:hover {
+        color: var(--fg);
+      }
+    }
+    /* Room for no places. */
+    @container rp (width < 760px) {
+      .rp-head[data-side] {
+        --head: 56px;
+        --pad: 18px;
+        padding-bottom: 6px;
+      }
+    }
+    /* Whatever comes after how it does stands at the end. */
+    .rp-head[data-side]::before {
+      order: 1;
+      margin-left: auto;
+      content: "";
+    }
+    .rp-head[data-side] > .rp-more[data-here]:not(:hover, [data-popup-open]) {
+      background: none;
+      color: var(--muted);
+    }
+  }
+}
+
+/* A repository's own pages under the same top row, which stays as they scroll (repo/frame.tsx). */
+.rp-own {
+  --public-top: 54px;
+}
+.rp-top {
+  --head: 54px;
+  position: sticky;
+  z-index: 20;
+  top: 0;
+  background: color-mix(in oklab, var(--canvas) 90%, transparent);
+  backdrop-filter: blur(20px);
+  color: var(--fg);
+  container: rp / inline-size;
+}
+.rp-column {
+  width: 100%;
+  max-width: 1710px;
+  flex: 1;
+  margin-inline: auto;
+  padding: 26px clamp(24px, (100vw - 250px) * 0.0335, 60px) 48px;
+}
+@media (min-width: 768px) {
+  .rp-own {
+    /* The panel's own gaps and edges. */
+    --around: 18px;
+  }
+  .rp-top {
+    border-radius: 12px 12px 0 0;
+  }
+}
+@media (max-width: 767px) {
+  .rp-own {
+    --public-top: 100px;
+  }
+  .rp-own:has(.rp-state[data-long]) {
+    --public-top: 122px;
+  }
+  .rp-column {
+    padding: 18px 18px 32px;
   }
 }

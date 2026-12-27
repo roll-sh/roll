@@ -10,38 +10,39 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 8 | 22 | 60 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 8 | 25 | 75 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 8 | 14 | 37 | column definitions: extra not_null, length of var_string | apps/jdbc: `SELECT @@session.transaction_isolation` |
-| 6 | 12 | 23 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
+| 6 | 14 | 25 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 10 | 36 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 11 | 37 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 14 | 45 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 10 | 26 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 4 | 10 | 18 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
-| 4 | 8 | 18 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 6 | 17 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
 | 4 | 4 | 7 | column definitions: extra blob, extra no_default_value, length of blob, … | apps/drizzle: `select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'drizzle' and I` |
+| 3 | 6 | 16 | column definitions: extra binary, no num | apps/gorm: `SELECT age, count(*) as n, max(created_at) as m FROM `users` WHERE `users`.`deleted_at` IS NULL GROUP BY `age`` |
 | 3 | 6 | 6 | answer: columns' names or how many | apps/metabase: `SHOW GRANTS FOR CURRENT_USER()` |
-| 3 | 5 | 14 | column definitions: extra binary, no num | apps/gorm: `SELECT age, count(*) as n, max(created_at) as m FROM `users` WHERE `users`.`deleted_at` IS NULL GROUP BY `age`` |
 | 3 | 5 | 8 | column definitions: length of var_string, no binary, no no_default_value, … | apps/sqlalchemy: `SHOW FULL TABLES FROM `sqlalchemy`` |
 | 3 | 4 | 7 | column definitions: type var_string is blob | apps/django: `SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DATABASE()` |
 | 3 | 4 | 5 | column definitions: extra binary, length of var_string | apps/django: `SELECT ROW_NUMBER() OVER (PARTITION BY `shopapp_item`.`cat_id` ORDER BY `shopapp_item`.`price`) AS `r`, LOWER(` |
 | 3 | 3 | 9 | column definitions: extra auto_increment, extra multiple_key, extra part_key, … | apps/django: `SELECT `shopapp_item`.`id`, `shopapp_item`.`cat_id`, `shopapp_item`.`sku`, `shopapp_item`.`price`, `shopapp_it` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
+| 2 | 8 | 11 | column definitions: extra not_null | apps/pma: `SELECT CURRENT_USER()` |
 | 2 | 7 | 13 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
-| 2 | 7 | 10 | column definitions: extra not_null | apps/pma: `SELECT CURRENT_USER()` |
 | 2 | 4 | 7 | column definitions: no no_default_value | apps/django: `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'shopap` |
+| 2 | 4 | 5 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
 | 2 | 3 | 5 | column definitions: extra no_default_value, length of blob, length of longlong, … | apps/gorm: `SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column_type, col` |
-| 2 | 3 | 4 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
 | 2 | 2 | 34 | column definitions: length of var_string, no not_null, type blob is var_string, … | apps/tools: `show fields from `a`` |
 | 2 | 2 | 21 | column definitions: extra auto_increment, extra part_key, extra pri_key | apps/rails: `SELECT DISTINCT `authors`.`id` FROM `authors` LEFT OUTER JOIN `books` ON `books`.`author_id` = `authors`.`id` ` |
 | 2 | 2 | 3 | column definitions: length of blob, length of var_string | apps/jdbc: `SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CA` |
 | 1 | 13 | 51 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 8 | 14 | column definitions: type long_blob is blob | apps/laravel: `select kc.constraint_name as `name`, group_concat(kc.column_name order by kc.ordinal_position) as `columns`, k` |
-| 1 | 7 | 12 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
+| 1 | 8 | 13 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
 | 1 | 6 | 37 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
 | 1 | 5 | 6 | column definitions: extra no_default_value, length of blob, length of longlong | apps/drizzle: `select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle_migration` |
 | 1 | 4 | 7 | column definitions: length of blob, length of var_string, no blob, … | apps/tools: `SHOW FUNCTION STATUS WHERE Db = 'tools'` |
+| 1 | 2 | 10 | answer: ORDER OF ROWS | apps/nodeorms: `SHOW INDEX FROM `Books`` |
 | 1 | 2 | 5 | column definitions: extra blob, length of blob | apps/prisma: `SELECT TABLE_NAME AS view_name, VIEW_DEFINITION AS view_sql FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA =` |
 | 1 | 2 | 4 | column definitions: extra binary, type long is longlong | apps/metabase: `-- Metabase:: userID: 1 queryType: MBQL queryHash: bec01d898788574c57c7b37aa8638927e445bf123c98db3a445abfd2ad0` |
 | 1 | 2 | 3 | column definitions: extra binary, extra multiple_key, extra part_key | apps/wordpress: `SELECT comment_post_ID, COUNT(comment_ID) as num_comments FROM wp_comments WHERE comment_post_ID IN ( '6', '4'` |
@@ -73,7 +74,6 @@ In capitals: rows that are wrong.
 | 1 | 1 | 2 | column definitions: length of longlong, length of var_string, no not_null, … | apps/pma: `SHOW REPLICA STATUS` |
 | 1 | 1 | 2 | column definitions: length of newdecimal | apps/wordpress: `SELECT SUM(data_length) AS data_length, SUM(index_length) AS index_length FROM information_schema.TABLES where` |
 | 1 | 1 | 2 | no error where MySQL has 1449 | apps/tools: `LOCK TABLES `a` READ /*!32311 LOCAL */,`b` READ /*!32311 LOCAL */,`v` READ /*!32311 LOCAL */` |
-| 1 | 1 | 1 | answer: ORDER OF ROWS | apps/nodeorms: `SHOW INDEX FROM `Books`` |
 | 1 | 1 | 1 | column definitions: charset, extra binary, length of datetime | apps/django: `SELECT `shopapp_cat`.`id`, `shopapp_cat`.`name`, `shopapp_cat`.`up_id`, COUNT(`shopapp_item`.`id`) AS `n`, SUM` |
 | 1 | 1 | 1 | column definitions: charset, extra binary, length of datetime, … | apps/pma: `SELECT *, `TABLE_SCHEMA` AS `Db`, `TABLE_NAME` AS `Name`, `TABLE_TYPE` AS `TABLE_TYPE`, `ENGINE` AS `Engine`, ` |
 | 1 | 1 | 1 | column definitions: charset, extra blob, length of blob, … | apps/pma: `SELECT `ROUTINE_SCHEMA` AS `Db`, `SPECIFIC_NAME` AS `Name`, `ROUTINE_TYPE` AS `Type`, `DEFINER` AS `Definer`, ` |
@@ -91,20 +91,25 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
+| 0 | 3 | 9 | answer: affected rows, id or info | query/lists_and_loops: `DELETE c, p FROM c JOIN p ON p.id = c.p` |
 | 0 | 3 | 3 | answer: no warning 1287 | basic/prepared: `SELECT 1 \|\| 0, 'a' \|\| 'b'` |
-| 0 | 2 | 7 | answer: affected rows, id or info | query/lists_and_loops: `DELETE c, p FROM c JOIN p ON p.id = c.p` |
 | 0 | 2 | 5 | 1146 42S02 Table '…' doesn'… | basic/defaults: `SHOW CREATE TABLE types` |
 | 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
 | 0 | 2 | 3 | column definitions: extra binary, length of var_string, type longlong is long | types/json: `SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY, a VARCHAR` |
 | 0 | 2 | 3 | column definitions: extra no_default_value, length of blob, length of long, … | ddl/partitions: `SELECT partition_name, partition_ordinal_position, partition_method, partition_expression, partition_descripti` |
 | 0 | 2 | 3 | column definitions: length of double | query/stops_early: `SELECT NULL + (SELECT a FROM two)` |
+| 0 | 2 | 2 | 1235 42000 This version of MySQL doesn'…'CREATE TABLE ... IGNORE or REPLACE SELECT' | basic/writes: `CREATE TABLE z3 IGNORE AS SELECT 1 AS a, 2 AS a` |
 | 0 | 2 | 2 | 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters | ddl/users: `CREATE USER 'bob'@'%' IDENTIFIED BY 'secret'` |
+| 0 | 2 | 2 | column definitions: extra binary, extra part_key, extra pri_key | query/groups: `SELECT id, i, SUM(i) OVER (ORDER BY id), ROW_NUMBER() OVER (PARTITION BY k ORDER BY id), RANK() OVER w, LAG(i,` |
+| 0 | 2 | 2 | column definitions: extra binary, extra part_key, extra pri_key, … | query/groups: `SELECT id, SUM(i) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), FIRST_VALUE(id) OVER (PARTITION` |
+| 0 | 2 | 2 | column definitions: extra not_null, length of longlong | session/prepared_forms: `VALUES ROW(?, ?), ROW(?, 4)` |
 | 0 | 2 | 2 | column definitions: table | ddl/programs_more: `SELECT * FROM vf ORDER BY id` |
 | 0 | 1 | 13 | answer: a warning's text or how many | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, 'x', 2) ORDER BY id` |
 | 0 | 1 | 6 | 1412 HY000 Table definition has changed, please retry transaction | txn/snapshots: `SELECT COUNT(*), MAX(v) FROM u` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'XA' | txn/implicit: `XA START 'x'` |
 | 0 | 1 | 3 | 1292 22007 Incorrect date value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE d IN (20240101, 'x')` |
 | 0 | 1 | 3 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
+| 0 | 1 | 3 | column definitions: length of var_string, no num | query/any_value: `SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY n` |
 | 0 | 1 | 2 | 1486 HY000 Constant, random or timezone-dependent expressions in (sub)partitioning function are not allowed | ddl/partitions_by: `CREATE TABLE p (d DATE) PARTITION BY HASH (DATEDIFF(d, CURDATE())) PARTITIONS 2` |
 | 0 | 1 | 2 | 1564 HY000 This partition function is not allowed | ddl/partitions_by: `CREATE TABLE p (i INT) PARTITION BY HASH (i + CONNECTION_ID()) PARTITIONS 2` |
 | 0 | 1 | 2 | 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column '…'. | types/strict: `INSERT INTO s (j) VALUES ('{bad')` |
@@ -113,11 +118,13 @@ In capitals: rows that are wrong.
 | 0 | 1 | 2 | column definitions: charset, extra blob, length of json, … | types/json: `SELECT d->'$.a.b[2].c', d->>'$.a.b[2].c', d->'$.nope', d->'$."é"' FROM j WHERE id = 1` |
 | 0 | 1 | 2 | column definitions: charset, length of var_string | session/client_collations: `SELECT CONCAT(@@sql_mode, 'x') = 'y', COLLATION(@@sql_mode), COLLATION('a'), COLLATION(CONCAT(1, 'a'))` |
 | 0 | 1 | 2 | column definitions: no binary, table | query/rollup: `SELECT y, SUM(n) FROM s GROUP BY y WITH ROLLUP` |
+| 0 | 1 | 2 | no error where MySQL has 1210 | session/parameters: `SELECT id FROM t ORDER BY id LIMIT ?` |
+| 0 | 1 | 2 | no error where MySQL has 1264 | session/parameters: `UPDATE t SET x = ? WHERE id = 1` |
 | 0 | 1 | 1 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1 | basic/prepared: `PREPARE two FROM 'SELECT 1; SELECT 2'` |
 | 0 | 1 | 1 | 1099 HY000 Table '…' was locked with a READ lock and can'… | session/locked_programs: `INSERT INTO t VALUES (2)` |
+| 0 | 1 | 1 | 1210 HY000 Incorrect arguments to mysqld_stmt_execute | session/parameters: `SELECT id FROM t ORDER BY id LIMIT ?` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'CAST-ing data to array of values' | types/json: `CREATE TABLE jm (id INT PRIMARY KEY, d JSON, KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY))))` |
-| 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'CREATE TABLE ... IGNORE or REPLACE SELECT' | basic/writes: `CREATE TABLE z3 IGNORE AS SELECT 1 AS a, 2 AS a` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'JSON_STORAGE_SIZE()' | types/json: `SELECT JSON_PRETTY('{"a":[1,{"b":[]}],"c":{}}'), JSON_STORAGE_SIZE('{"a":1}')` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'PS_CURRENT_THREAD_ID()' | session/processes: `SELECT PS_CURRENT_THREAD_ID() = PS_THREAD_ID(CONNECTION_ID()), PS_THREAD_ID(0)` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'an enabled event: this database sleeps while nobody uses it, and nothing would wake it for the event'…' | ddl/programs: `CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM l` |
@@ -125,6 +132,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'the table mysql.nope' | txn/locks: `SELECT * FROM mysql.nope` |
 | 0 | 1 | 1 | 1292 22007 Incorrect datetime value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE t IN (20240101, 'x')` |
 | 0 | 1 | 1 | 1539 HY000 Unknown event '…' | ddl/programs: `DROP EVENT e` |
+| 0 | 1 | 1 | 1690 22003 unsigned integer value is out of range in '…' | session/parameters: `SELECT id FROM t ORDER BY id LIMIT ?` |
 | 0 | 1 | 1 | 3143 42000 Invalid JSON path expression. The error is around character position 0. | types/json: `SELECT JSON_EXTRACT('{"a":1}', 'a')` |
 | 0 | 1 | 1 | 3667 42000 Every table function must have an alias. | types/json_table: `SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$'))` |
 | 0 | 1 | 1 | 3691 HY000 Mismatched parenthesis in regular expression. | types/compare: `SELECT 'a' REGEXP '^A$', 'ab' RLIKE 'b', NULL REGEXP 'a', 'a' REGEXP '('` |
@@ -137,16 +145,19 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: charset, length of blob, length of timestamp, … | ddl/routines: `SHOW FUNCTION STATUS WHERE Db = 'test' AND Name = 's'` |
 | 0 | 1 | 1 | column definitions: charset, length of date | ddl/routines: `CALL types()` |
 | 0 | 1 | 1 | column definitions: charset, length of datetime, length of json | ddl/programs_more: `CALL types(1.239, 'y', 'text', '2020-01-02 03:04:05.6789', 'abc', 5, '{"a": 1}')` |
-| 0 | 1 | 1 | column definitions: extra binary, extra part_key, extra pri_key | query/groups: `SELECT id, i, SUM(i) OVER (ORDER BY id), ROW_NUMBER() OVER (PARTITION BY k ORDER BY id), RANK() OVER w, LAG(i,` |
-| 0 | 1 | 1 | column definitions: extra binary, extra part_key, extra pri_key, … | query/groups: `SELECT id, SUM(i) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), FIRST_VALUE(id) OVER (PARTITION` |
 | 0 | 1 | 1 | column definitions: extra binary, length of newdecimal | session/counts: `SELECT @@session.warning_count + 1 UNION SELECT 7` |
+| 0 | 1 | 1 | column definitions: extra binary, length of var_string, no num | query/any_value: `SELECT a.n, ANY_VALUE(b.v) x, SUM(a.id) s FROM t a JOIN t b ON a.id = b.id GROUP BY a.n ORDER BY a.n` |
+| 0 | 1 | 1 | column definitions: extra binary, no num, type string is var_string | query/enum_in_expressions: `SELECT id % 3 g, MAX(e) x, MIN(e) y FROM t GROUP BY g ORDER BY g` |
 | 0 | 1 | 1 | column definitions: extra binary, no part_key, table | query/subqueries: `SELECT * FROM (SELECT u, MAX(t) AS m FROM o GROUP BY u) d JOIN u ON u.id = d.u` |
 | 0 | 1 | 1 | column definitions: extra binary, table, type longlong is long | query/rollup: `SELECT y, c, SUM(n) FROM s GROUP BY y, c WITH ROLLUP HAVING GROUPING(c) = 1 ORDER BY GROUPING(y), y` |
 | 0 | 1 | 1 | column definitions: extra binary, type longlong is long | query/rollup: `SELECT y, SUM(n), RANK() OVER (ORDER BY SUM(n) DESC) FROM s GROUP BY y WITH ROLLUP ORDER BY 3` |
+| 0 | 1 | 1 | column definitions: extra no_default_value, extra not_null, length of blob | session/prepared_makes_tables: `SELECT * FROM m2 ORDER BY id` |
 | 0 | 1 | 1 | column definitions: extra no_default_value, length of long, length of longlong, … | meta/show: `SELECT * FROM information_schema.statistics WHERE table_schema = 'test' ORDER BY index_name, seq_in_index` |
 | 0 | 1 | 1 | column definitions: extra no_default_value, length of var_string, type null is var_string | ddl/programs: `SELECT * FROM information_schema.triggers WHERE trigger_schema = 'test' ORDER BY trigger_name` |
 | 0 | 1 | 1 | column definitions: extra not_null, length of longlong, length of var_string, … | query/rollup: `SELECT y, c, p, SUM(n), GROUPING(y), GROUPING(c), GROUPING(p), GROUPING(y, c, p) FROM s GROUP BY y, c, p WITH ` |
 | 0 | 1 | 1 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
+| 0 | 1 | 1 | column definitions: extra part_key, extra pri_key, type longlong is long | session/prepared_forms: `SELECT id, NTH_VALUE(n, ?) OVER (ORDER BY id) l FROM t ORDER BY id` |
+| 0 | 1 | 1 | column definitions: extra part_key, extra pri_key, type longlong is var_string | session/prepared_forms: `SELECT id, LEAD(n, ?, ?) OVER (ORDER BY id) l FROM t ORDER BY id` |
 | 0 | 1 | 1 | column definitions: extra zerofill | types/functions: `SELECT YEAR('2024-02-09'), QUARTER('2024-05-01'), MONTHNAME('2024-05-01'), DAYNAME('2024-05-01'), DAYOFWEEK('2` |
 | 0 | 1 | 1 | column definitions: length of double, length of newdecimal | types/compare: `SELECT 1.0, 1.10, .5, 1e3, 1.5e-3, 1e100, 123456789012345678901234567890, -0, -0.0, 0x10 + 0` |
 | 0 | 1 | 1 | column definitions: length of double, type long_blob is blob | ddl/programs_more: `SELECT @a, @s, @d, @f, @unset` |
@@ -155,9 +166,12 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: length of var_string, no no_default_value, type long is longlong | meta/show: `SHOW CHARACTER SET LIKE 'utf8%'` |
 | 0 | 1 | 1 | column definitions: length of var_string, table | query/joins: `SELECT * FROM a, LATERAL (SELECT y FROM b WHERE b.a_id = a.id ORDER BY y DESC LIMIT 1) l` |
 | 0 | 1 | 1 | column definitions: no binary | types/json_table: `SELECT JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY)` |
+| 0 | 1 | 1 | column definitions: no num, type var_string is string | query/any_value: `SELECT n, ANY_VALUE(e) x FROM t GROUP BY n ORDER BY n` |
 | 0 | 1 | 1 | column definitions: type long is longlong, type long_blob is blob | ddl/handlers: `CALL diag()` |
+| 0 | 1 | 1 | column definitions: type long_blob is blob, type medium_blob is var_string | session/prepared_forms: `SELECT GROUP_CONCAT(id ORDER BY id SEPARATOR ',') a, CONCAT_WS(?, 1, 2) b FROM t` |
 | 0 | 1 | 1 | column definitions: type long_blob is null | basic/prepared: `SELECT @a, @b, @c, @nope, @n := @n + 1` |
 | 0 | 1 | 1 | column definitions: type longlong is long | basic/prepared: `SELECT @a := id FROM t ORDER BY id` |
+| 0 | 1 | 1 | column definitions: type medium_blob is var_string | session/prepared_forms: `SELECT DATE_FORMAT('2024-02-09', ?) d` |
 | 0 | 1 | 1 | column definitions: type null is var_string | meta/show: `SELECT * FROM information_schema.schemata WHERE schema_name = 'test'` |
 | 0 | 1 | 1 | column definitions: type var_string is null | basic/prepared: `EXECUTE s USING @b, @n, @n` |
 | 0 | 1 | 1 | no error where MySQL has 1064 | ddl/fulltext: `SELECT id FROM f WHERE MATCH (title, body) AGAINST ('+' IN BOOLEAN MODE)` |
@@ -169,7 +183,23 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 2809 of 2870 answers right (363 of them with other column definitions). Areas: 4918 of 5049 answers right (256 of them with other column definitions).
+Applications: 2809 of 2870 answers right (363 of them with other column definitions). Areas: 5109 of 5281 answers right (286 of them with other column definitions).
+
+## Before it is switched on
+
+What applications meet first comes first (`before_on.txt`).
+
+| still wrong | of | what | asked by |
+| ---: | ---: | --- | --- |
+| 12 | 21 | numbers that arrive as texts (PHP's, Node's decimals and large ids) are calculated with as floating point: WRONG DATA is stored past 15 digits, and ROUND('2.5') is 2 | session/parameters_exact |
+| 2 | 16 | LAG(x, ?, ?) and NTH_VALUE(x, ?) refuse an offset that arrives as a text, as from PHP | session/prepared_forms |
+| 1 | 24 | CREATE TABLE ... SELECT with parameters: they were NULL (silently wrong tables) | session/prepared_makes_tables |
+| 0 | 17 | ANY_VALUE(column) with GROUP BY: how applications live with ONLY_FULL_GROUP_BY | query/any_value |
+| 0 | 10 | SELECT DISTINCT over a window function, sorted by it: the connection was lost | query/distinct_windows |
+| 10 | 22 | what a driver's parameter is: '2.5' where a whole number belongs, NaN and Infinity stored as 0, '-1' in a LIMIT, the type of a column made from one, errors' words; and at prepare each is described as a text, whatever it stands beside, which Node's driver looks at | session/parameters |
+| 16 | 24 | ENUM and SET in CASE, IF, COALESCE, NULLIF and LAG sort by their position, beside UPPER(NULL) they are binary: other rows with a LIMIT | query/enum_in_expressions |
+| 0 | 24 | a job queue's locks: whom a worker with SKIP LOCKED makes wait | txn/job_queue |
+| 8 | 29 | an index over a JSON array (CAST ... AS UNSIGNED ARRAY), and paths that MySQL takes | types/json |
 
 ### What the applications' wrong answers are
 
@@ -195,7 +225,7 @@ The applications' answers that differ in more than a column's description, sorte
 ### The programs themselves, on roll mysql
 
 ```text
-2026-12-27, engine of bdbe3f5c8e, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
+2026-12-27, engine of e748baf584, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
 through derived tables 250 deep.
 
 Django                  works
@@ -225,21 +255,31 @@ MySQL Connector/J       runs through, 20 lines differ
 ### Random queries
 
 ```text
-2026-12-27, engine of bdbe3f5c8e: 12,303 statements over random schemas (seeds from 131000 and 132000 as customers write them, 133000 anything
-the grammar allows), 1,810 of them writes. 4,914 queries answered rows, 490,617 in all. MySQL has its binary log on.
-57 differ (0.5%); 44 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
+2026-12-27, engine of c3b23be290: 10,160 statements over random schemas (seeds from 151000 and 152000 as customers write them, 153600, 153700
+and 153800 anything the grammar allows), 1,385 of them writes. 4,225 queries answered rows, 682,375 in all. MySQL has its binary log on.
+20 differ (0.2%); 40 more aren't counted, as MySQL answers them differently itself (optimizer off, no secondary indexes).
 After every write all tables are compared, and each index of ours with its table: no index disagreed.
 
-  9  what a transaction sees or locks: 1412 after another connection's ALTER, as decided (docs/mysql); and a job queue's SELECT ... ORDER BY ...
-     LIMIT ... FOR UPDATE, whose rows are right but which LOCKS TOO MUCH (up to the whole table when nothing matches)
- 37  collations, nearly all in what no customer writes: which of 1267, 1270 and 1271 is said, or none here; 1140
-  6  how many decimals IF and CASE show, a BIT or YEAR 0 in them, a long column's name cut by characters (by bytes there)
-  2  known: a DELETE of two tables, a trigger's cascade that takes rows of the statement (docs/mysql, "Better on purpose")
-  1  1264 of a CAST in a subquery of a DELETE is missing
-  2  where ours seems right: 0 < ANY over a join, and = ALL over an empty subquery with a window function
+  1  WRONG: a UNION told 'ABC' and 'abc' apart: an ENUM beside a text function of NULL is binary here (query/enum_in_expressions)
+  4  which rows a SELECT ... ORDER BY ... LIMIT ... FOR UPDATE locks: some more or fewer; the rows it answers are right
+  8  collations in what no customer writes: which of 1267, 1270 and 1271 is said, or none here
+  5  how many decimals IF and CASE show
+  2  known: a constant that is no number in a statement that changes rows (1292), a DELETE of two tables with a cascade
 
-Words in the languages' collations (random/words.rs), the same engine: 21,475 statements over 103 collations, 2,627 of them writes; 15,854
-answered rows, 333,399 in all. None differs; 19 aren't counted, as MySQL answers them differently itself. No index disagreed with its table.
+One run of this round broke off, as its client couldn't read an answer: a statement that is stopped (max_execution_time) while its client takes
+the rows slowly gets a part of them twice. 24 of 198 such answers were broken, of MySQL's none of 156. It was made up for by the last three seeds.
+
+Words in the languages' collations (random/words.rs), the same engine: 5,188 statements over 103 collations, 621 of them writes; 3,830
+answered rows, 66,531 in all. None differs; 2 aren't counted, as MySQL answers them differently itself. No index disagreed with its table.
+
+Through Node's mysql2 and its execute(), which sends us numbers as DOUBLE (as we describe each parameter as a text), bigints as texts: rounded bounds of nine number types, 24,768 questions,
+ours the same with and without an index in every one; 329 differ from MySQL's (numbers past 2^53, the largest unsigned one, a YEAR beside a small
+parameter, 1e300 beside a FLOAT). NULL and texts as parameters beside columns of four collations, 1,512: right but for the label of a NULL
+and what `ENUM` above does. The rows that a job queue locks, 357 questions: the rows answered are the same in all, 23 lock more, 21 fewer.
+
+The scripts prepared, their literals as parameters (ROLL_COMPAT=params), engine of e748baf584: 2,606 statements each with numbers as texts and as
+integers; 113 and 110 differ, 57 more as they do unprepared. Half of them are warnings and errors of a constant in a list that is no number (1292);
+what is wrong otherwise is in before_on.txt.
 
 Known, and left as they are (whoever finds them again needn't report them):
   - IF or CASE between a BIT and a number: MySQL sends the raw bytes and calls them DECIMAL, ours sends the number, which a client can read.
@@ -260,6 +300,24 @@ Known, and left as they are (whoever finds them again needn't report them):
   - DELETE c, p with a trigger on c that updates p: MySQL's 1442 hangs on which table it reads first, ours always says it.
   - FIND_IN_SET of a word with more bytes than the whole list is 0 there, though the word is in it: ('á', 'a'), but not ('á', 'a,b'). Here it's
     found (docs/mysql, "Better on purpose").
+  - SELECT ... WHERE id IN (2, 5) ORDER BY id LIMIT 1 FOR UPDATE locks both rows here, one there. READ COMMITTED keeps rows locked that fail the
+    rest of the condition.
+  - x = ALL (SELECT CAST(...) ...) where no row passes the subquery's WHERE: 1264 there for a row that never gets through, here ALL of nothing.
+  - EXISTS (SELECT DISTINCT c ... LIMIT 1 OFFSET 2), and the same with GROUP BY c: MySQL drops the DISTINCT or the GROUP BY and finds a third row
+    where there are only two groups. Here there is none.
+  - A job queue with one or a few jobs left (WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE): while a worker holds it, another connection's
+    INSERT of a job waits here. There it depends on the index that the statistics choose: with KEY (state, prio) it waits too.
+  - A prepared statement that is executed again with a value of another type: MySQL keeps the type of the first execution (SELECT ? with 10, then
+    with 'x', is 0), here each execution has its own.
+  - A parameter beside an integer (? + 1, IFNULL(?, id), n / ?) has an integer's type there, whatever the client sent; here it's a DOUBLE when the
+    client sends one, as Node's driver does with every number. The values are the same, but n / ? is "0.9000" there and 0.9 here.
+  - A text parameter '2.5' where a whole number belongs (INTERVAL ? DAY, LEFT(s, ?), ROUND(x, ?)): 3 there, 2 with a warning here.
+  - A NULL parameter's COLLATION() is the connection's there, binary here.
+  - 1264 of a CAST that is a column by itself says '(null)' here, where MySQL names the column.
+  - SELECT MAX(e) FROM t of an ENUM with an index: the last by the member's position there, by its text here, as the manual says and as MySQL has
+    it with a GROUP BY.
+  - GREATEST(s, ?) of two texts that are equal but for case or accents: the last there, the first here.
+  - LIMIT ? with the text '-1' (or one too large): all rows there, 1210 here.
 ```
 
 | script | right | of | wrong columns only |
@@ -303,6 +361,9 @@ Known, and left as they are (whoever finds them again needn't report them):
 | ddl/views_checked | 12 | 12 | 0 |
 | ddl/views_write | 129 | 130 | 5 |
 | meta/show | 35 | 41 | 24 |
+| query/any_value | 17 | 17 | 8 |
+| query/distinct_windows | 10 | 10 | 7 |
+| query/enum_in_expressions | 8 | 24 | 1 |
 | query/groups | 24 | 25 | 12 |
 | query/joins | 35 | 35 | 1 |
 | query/lists_and_loops | 321 | 353 | 0 |
@@ -311,11 +372,16 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/stops_early | 135 | 140 | 4 |
 | query/subqueries | 40 | 40 | 8 |
 | query/with_changes | 23 | 23 | 1 |
+| session/calc_found_rows | 74 | 74 | 1 |
 | session/client_collations | 41 | 42 | 7 |
 | session/counts | 88 | 88 | 5 |
 | session/global_lock | 34 | 34 | 0 |
 | session/locked_programs | 32 | 33 | 3 |
 | session/old_names | 86 | 86 | 11 |
+| session/parameters | 12 | 22 | 1 |
+| session/parameters_exact | 9 | 21 | 0 |
+| session/prepared_forms | 14 | 16 | 9 |
+| session/prepared_makes_tables | 23 | 24 | 2 |
 | session/processes | 29 | 31 | 2 |
 | session/status | 20 | 21 | 1 |
 | session/table_locks | 96 | 96 | 0 |
@@ -324,6 +390,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | txn/changed_twice | 421 | 421 | 0 |
 | txn/deadlock | 11 | 11 | 0 |
 | txn/implicit | 44 | 49 | 0 |
+| txn/job_queue | 24 | 24 | 1 |
 | txn/locks | 91 | 92 | 0 |
 | txn/sessions | 50 | 50 | 0 |
 | txn/snapshots | 452 | 470 | 6 |

@@ -889,7 +889,7 @@ fn exactly(list: &[String], n: usize, what: &str) -> Result<()> {
 /// `pg_get_object_address`: the address of the object `kind` names by `names` / `args`.
 pub fn object_address(
     cat: &std::sync::Arc<Catalog>,
-    sp: &[String],
+    sp: &super::names::SearchPath,
     kind: &str,
     names: &[String],
     args: &[String],
@@ -899,14 +899,14 @@ pub fn object_address(
         Some((_, false)) => return Err(invalid(format!("unsupported object type \"{kind}\""))),
         Some(_) => {}
     }
-    let resolver = CatalogNames::new(cat.clone(), sp.to_vec());
+    let resolver = CatalogNames::new(cat.clone(), sp.clone());
     let type_of = |name: &str| resolver.type_oid(name);
     // A relation named by a qualified name list.
     let rel = |list: &[String]| -> Result<(u32, String)> {
         let (schema, name) = match list {
             [r] => (None, r.as_str()),
             [s, r] => {
-                if cat.schema_by_name(s).is_none() {
+                if cat.schema_unchecked(s).is_none() {
                     return Err(Error::new(
                         code::UNDEFINED_SCHEMA,
                         format!("schema \"{s}\" does not exist"),
@@ -926,7 +926,7 @@ pub fn object_address(
             }
         };
         // (System catalogs and views: their fixed oids, as the relation cache has them.)
-        if let Some(r) = cat.find(schema, name, sp) {
+        if let Some(r) = cat.find(schema, name, sp)? {
             return Ok((r.oid(), name.to_string()));
         }
         let oid = super::system::SysTable::lookup(schema, name, sp)
@@ -1059,13 +1059,7 @@ pub fn object_address(
                 .iter()
                 .map(|a| type_of(a))
                 .collect::<Result<Vec<u32>>>()?;
-            let schemas: Vec<u32> = match schema {
-                Some(s) => cat
-                    .schema_by_name(s)
-                    .map(|s| vec![s.oid])
-                    .unwrap_or_default(),
-                None => cat.effective_path(sp),
-            };
+            let schemas = sp.schemas_for(cat, schema)?;
             let found = schemas.iter().find_map(|sc| {
                 cat.functions_named(fname).find(|f| {
                     f.schema == *sc
@@ -1133,13 +1127,7 @@ pub fn object_address(
                 }
             };
             let (l, r) = (side(&args[0])?, side(&args[1])?);
-            let schemas: Vec<u32> = match schema {
-                Some(s) => cat
-                    .schema_by_name(s)
-                    .map(|s| vec![s.oid])
-                    .unwrap_or_default(),
-                None => cat.effective_path(sp),
-            };
+            let schemas = sp.schemas_for(cat, schema)?;
             let found = schemas.iter().find_map(|sc| {
                 cat.operators.values().find(|o| {
                     o.schema == *sc
@@ -1276,7 +1264,7 @@ pub fn object_address(
             };
             match kind {
                 "schema" => cat
-                    .schema_by_name(n)
+                    .schema_unchecked(n)
                     .map(|s| (NAMESPACE, s.oid, 0))
                     .ok_or_else(|| {
                         Error::new(
@@ -1399,7 +1387,7 @@ pub fn object_address(
             let target = if kind == "publication namespace" {
                 exactly(names, 1, "name")?;
                 exactly(args, 1, "argument")?;
-                match cat.schema_by_name(&names[0]) {
+                match cat.schema_unchecked(&names[0]) {
                     Some(sc) => sc.oid,
                     None => {
                         return Err(Error::new(
@@ -1471,7 +1459,7 @@ pub fn object_address(
                 )
             })?;
             let schema = match names.get(1) {
-                Some(s) => Some(cat.schema_by_name(s).ok_or_else(|| {
+                Some(s) => Some(cat.schema_unchecked(s).ok_or_else(|| {
                     Error::new(code::UNDEFINED_SCHEMA, format!("schema \"{s}\" does not exist"))
                 })?),
                 None => None,
@@ -1633,10 +1621,7 @@ pub fn object_address(
                     ));
                 }
             };
-            let path = match schema {
-                Some(s) => cat.schema_by_name(s).map(|x| vec![x.oid]).unwrap_or_default(),
-                None => cat.effective_path(sp),
-            };
+            let path = sp.schemas_for(cat, schema)?;
             let defs = crate::types::collation::static_defs()
                 .iter()
                 .cloned()

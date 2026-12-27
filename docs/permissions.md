@@ -2580,7 +2580,8 @@ type AuditEvent = {
   `/v1/nosql/databases/{id}/cql` (`nosql_cql`), Redis' `command` on
   `/v1/redis/databases/{id}/command` (`redis_command`: the command and its arguments, such as
   `SET`'s value, `AUTH` or `CONFIG SET requirepass`), a sandbox's `command` on roll apps'
-  `…/sandboxes/{sbx}/exec` (`apps_exec_sandbox`), and a shell's typed keystrokes, `data`, on roll
+  `…/sandboxes/{sbx}/exec` (`apps_exec_sandbox`), an agent sandbox's `command` and `env` on
+  `…/sandboxes/{id}/runs` (`agents_run_sandbox_command`), and a shell's typed keystrokes, `data`, on roll
   apps' and roll previews' `…/shell/sessions/{sh}/keys`) is kept only as its length (an array's as
   the length of its JSON),
   `"[redacted, N bytes]"`, in the log, the operator's inspector and an approval's chat card. The

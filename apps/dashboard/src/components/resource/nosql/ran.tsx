@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { History } from "lucide-react";
 import { Popover, PopoverPopup, PopoverTrigger } from "@/components/agents/ui/popover";
 
@@ -44,7 +44,8 @@ export function download(csv: string, name: string) {
 /** How long it's been running, written without React. */
 export function Clock({ from }: { from: number }) {
   const text = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
+  // (Its end runs before the ref is cleared; an effect's comes after, with a tick in between.)
+  useLayoutEffect(() => {
     const tell = () => (text.current!.textContent = ((performance.now() - from) / 1000).toFixed(1) + " s");
     tell();
     const id = setInterval(tell, 100);

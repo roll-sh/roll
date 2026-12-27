@@ -224,6 +224,76 @@ async fn exclusion_on_conflict(t: Target) {
     assert_eq!(overlaps, 0);
 }
 
+/// ON CONFLICT with a unique index by a made btree operator class as the arbiter (texts whatever their
+/// case), from many sessions at once: one row a key, and no count is lost.
+async fn class_on_conflict(t: Target) {
+    let c = t.connect().await;
+    c.batch_execute(
+        "CREATE FUNCTION ci_cmp(text, text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT bttextcmp(lower($1), lower($2))';
+         CREATE FUNCTION ci_lt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT lower($1) < lower($2)';
+         CREATE FUNCTION ci_le(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT lower($1) <= lower($2)';
+         CREATE FUNCTION ci_eq(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT lower($1) = lower($2)';
+         CREATE FUNCTION ci_ge(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT lower($1) >= lower($2)';
+         CREATE FUNCTION ci_gt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT lower($1) > lower($2)';
+         CREATE OPERATOR |<| (LEFTARG = text, RIGHTARG = text, FUNCTION = ci_lt); CREATE OPERATOR |<=| (LEFTARG = text, RIGHTARG = text, FUNCTION = ci_le);
+         CREATE OPERATOR |=| (LEFTARG = text, RIGHTARG = text, FUNCTION = ci_eq); CREATE OPERATOR |>=| (LEFTARG = text, RIGHTARG = text, FUNCTION = ci_ge);
+         CREATE OPERATOR |>| (LEFTARG = text, RIGHTARG = text, FUNCTION = ci_gt);
+         CREATE OPERATOR CLASS ci_ops FOR TYPE text USING btree AS
+           OPERATOR 1 |<|, OPERATOR 2 |<=|, OPERATOR 3 |=|, OPERATOR 4 |>=|, OPERATOR 5 |>|, FUNCTION 1 ci_cmp(text, text);
+         CREATE TABLE tag (k text, n int); CREATE UNIQUE INDEX tag_u ON tag (k ci_ops)",
+    )
+    .await
+    .unwrap();
+    let mut tasks = Vec::new();
+    for w in 0..SESSIONS as i32 {
+        let t = t.clone();
+        tasks.push(tokio::spawn(async move {
+            let c = t.connect().await;
+            let mut rng = Lcg(w as u64 + 300);
+            for _ in 0..40 {
+                let k: String = "abcd".chars().map(|c| if rng.next(2) == 0 { c } else { c.to_ascii_uppercase() }).collect();
+                let k = format!("{k}{}", rng.next(5));
+                c.execute("INSERT INTO tag VALUES ($1, 1) ON CONFLICT (k) DO UPDATE SET n = tag.n + 1", &[&k])
+                    .await
+                    .unwrap_or_else(|e| panic!("session {w}: {e:?}"));
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let r = c.query_one("SELECT count(*), count(DISTINCT lower(k)), sum(n) FROM tag", &[]).await.unwrap();
+    assert_eq!((r.get::<_, i64>(0), r.get::<_, i64>(1), r.get::<_, i64>(2)), (5, 5, SESSIONS as i64 * 40));
+    // Plain INSERTs of one key, two of three rolled back: one stays, and no writer fails but by a duplicate. (They entered
+    // the key first and looked then: those that had waited for one that rolled back waited for each other.)
+    let mut tasks = Vec::new();
+    for w in 0..SESSIONS as i32 {
+        let t = t.clone();
+        tasks.push(tokio::spawn(async move {
+            let c = t.connect().await;
+            let mut made = 0;
+            for i in 0..60 {
+                let k = if (w + i) % 2 == 0 { format!("k{i}") } else { format!("K{i}") };
+                c.batch_execute("BEGIN").await.unwrap();
+                let r = c.execute("INSERT INTO tag VALUES ($1, 0)", &[&k]).await;
+                if let Err(e) = &r {
+                    assert_eq!(e.code().map(|c| c.code()), Some("23505"), "session {w}: {e:?}");
+                }
+                let keep = (w + i) % 3 == 0;
+                made += (keep && r.is_ok()) as i64;
+                c.batch_execute(if keep { "COMMIT" } else { "ROLLBACK" }).await.unwrap();
+            }
+            made
+        }));
+    }
+    let mut made = 0;
+    for task in tasks {
+        made += task.await.unwrap();
+    }
+    let r = c.query_one("SELECT count(*), count(DISTINCT lower(k)) FROM tag WHERE n = 0", &[]).await.unwrap();
+    assert_eq!((made, r.get::<_, i64>(0), r.get::<_, i64>(1)), (60, 60, 60));
+}
+
 /// SERIALIZABLE transfers retried on serialization failures (and deadlocks): money is
 /// neither made nor lost, every transfer eventually commits once.
 async fn serializable_transfers(t: Target) {
@@ -393,6 +463,11 @@ fn exclusion_on_conflict_never_deadlocks() {
 }
 
 #[test]
+fn class_on_conflict_keeps_one_row_a_key() {
+    on_engine(class_on_conflict);
+}
+
+#[test]
 fn serializable_transfers_retried() {
     on_engine(serializable_transfers);
 }
@@ -519,6 +594,7 @@ fn against_reference() {
         job_queue(t.clone()).await;
         upsert_storm(t.clone()).await;
         exclusion_on_conflict(t.clone()).await;
+        class_on_conflict(t.clone()).await;
         serializable_transfers(t.clone()).await;
         advisory_leader(t.clone()).await;
         notify_order(t.clone()).await;

@@ -1,0 +1,96 @@
+>>> 3ee81486 s1 CREATE TABLE b (id BIGINT PRIMARY KEY, ref BIGINT)
+  ok 0
+>>> 09c5468d s1 INSERT INTO b VALUES (5, 5), (9007199254740992, 9007199254740992), (9007199254740993, 90071992547409
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 91043b3e s1 CREATE TABLE a (id INT PRIMARY KEY, m DECIMAL(24,4))
+  ok 0
+>>> 71896bcf s1 INSERT INTO a VALUES (1, 0.1), (2, 2.5), (3, 1.005), (4, 12345678901234567.88), (5, 1234567890123456
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 1fc71dab s1 SELECT id FROM b WHERE id = ?
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  9007199254740993
+  rows 1
+>>> 436e4c6c s1 SELECT id FROM b WHERE id BETWEEN ? AND ? ORDER BY id
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  9007199254740993
+  rows 1
+>>> 4f2a24dc s1 SELECT id FROM b WHERE id + 0 = ? ORDER BY id
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  9007199254740993
+  rows 1
+>>> 320450d0 s1 SELECT id FROM b WHERE COALESCE(?, id) = id ORDER BY id
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  9007199254740993
+  rows 1
+>>> b73528d1 s1 UPDATE b SET ref = ref + ? WHERE id = ?
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 33f0833d s1 UPDATE b SET ref = ref + ? WHERE id = 1152921504606846977
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2eb5a1d6 s1 SELECT * FROM b ORDER BY id
+# id longlong(20) charset 63 not_null pri_key no_default_value part_key from test.b
+# ref longlong(20) charset 63 from test.b
+  = id | ref
+  5 | 5
+  9007199254740992 | 9007199254740992
+  9007199254740993 | 9007199254740994
+  1152921504606846977 | 1152921504606846978
+  rows 4
+>>> 80c4d234 s1 SELECT id FROM a WHERE m IN (?, ?) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  4
+  rows 1
+>>> 18ddc0d7 s1 UPDATE a SET m = CASE WHEN id = ? THEN m + ? ELSE m END
+  ok 1 Rows matched: 6  Changed: 1  Warnings: 0
+>>> 3fbea037 s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# m newdecimal(26,4) charset 63 from test.a
+  = id | m
+  1 | 0.1000
+  2 | 2.6000
+  3 | 1.0050
+  4 | 12345678901234567.8800
+  5 | 12345678901234567.8900
+  6 | 100.0000
+  rows 6
+>>> b8e99306 s1 UPDATE a SET m = m - ?
+  ok 6 Rows matched: 6  Changed: 6  Warnings: 0
+>>> d0f13931 s1 UPDATE a SET m = ROUND(m * ?, 2) WHERE id < 4
+  ok 2 Rows matched: 3  Changed: 2  Warnings: 0
+>>> 3ebe9ea4 s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# m newdecimal(26,4) charset 63 from test.a
+  = id | m
+  1 | 0.0000
+  2 | 2.5100
+  3 | 0.9100
+  4 | 12345678901234567.7800
+  5 | 12345678901234567.7900
+  6 | 99.9000
+  rows 6
+>>> e01426c7 s1 SELECT SUM(m * ?) a, AVG(m + ?) b FROM a WHERE id < 4
+# a newdecimal(89,30) charset 63 binary
+# b newdecimal(71,30) charset 63 binary
+  = a | b
+  0.342000000000000000000000000000 | 2.145000000000000000000000000000
+  rows 1
+>>> 3e484df2 s1 SELECT ROUND(?) a, ? * 3 b, ? * 100 c, ROUND(?, 1) d
+# a newdecimal(37) charset 63 binary
+# b newdecimal(67,30) charset 63 binary
+# c newdecimal(67,30) charset 63 binary
+# d newdecimal(39,1) charset 63 binary
+  = a | b | c | d
+  3 | 0.300000000000000000000000000000 | 100.500000000000000000000000000000 | 2.5
+  rows 1
+>>> 05dc04ee s1 SELECT id / ? a, id % ? b FROM b WHERE id = 5
+# a newdecimal(25,4) charset 63 binary
+# b longlong(21) charset 63 binary
+  = a | b
+  0.7143 | 1
+  rows 1
+>>> 0d8d44fc s1 DROP TABLE a, b
+  ok 0

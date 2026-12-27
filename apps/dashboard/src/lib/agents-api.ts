@@ -2095,6 +2095,8 @@ export interface MachineUsage {
   cleared?: DiskFreed;
   /** What listens on a sandbox and may be a page to open. */
   ports?: ListeningPort[];
+  /** Commands going on that were started from outside (`roll sandbox exec`). */
+  runs?: number;
 }
 
 export interface ListeningPort {
@@ -3375,7 +3377,7 @@ const jsonObjectD: Decoder<Record<string, unknown>> = (v, p) => {
 };
 
 const gaugeD = obj<Gauge>({ used: int, total: int });
-const machineUsageD = obj<MachineUsage>({ cpu: int, memory: optional(gaugeD), disk: optional(gaugeD), cleared: optional(obj<DiskFreed>({ at: int, bytes: int })), ports: optional(array(obj<ListeningPort>({ port: int, name: optional(str) }))) });
+const machineUsageD = obj<MachineUsage>({ cpu: int, memory: optional(gaugeD), disk: optional(gaugeD), cleared: optional(obj<DiskFreed>({ at: int, bytes: int })), ports: optional(array(obj<ListeningPort>({ port: int, name: optional(str) }))), runs: optional(int) });
 export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   entity: obj<Mirrored>(mirroredFields),
   machine: obj<{ cursor: number; machine: Machine }>({ cursor: int, machine: machineD }),

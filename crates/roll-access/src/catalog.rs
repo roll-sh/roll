@@ -4096,6 +4096,14 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/machines/{machine}/projects", "agents", W, one(&["owner"], "owner")).publishes("repo", project_repo_public),
     row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/update", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/disk", "agents", ADMIN, one(&["owner"], "owner")),
+    // A command on it, as its machine's commands are, and the folders sent to it and fetched. The
+    // command and its variables may hold a value: their lengths only, in the log.
+    row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/runs", "agents", ADMIN, one(&["owner"], "owner")).redacts_body(&["command", "env"]),
+    row("GET", "/v1/code/agents/{owner}/sandboxes/{id}/runs", "agents", R, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/sandboxes/{id}/runs/{run}", "agents", R, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/runs/{run}/stop", "agents", ADMIN, one(&["owner"], "owner")),
+    row("GET", "/v1/code/agents/{owner}/sandboxes/{id}/files", "agents", ADMIN, one(&["owner"], "owner")),
+    row("PUT", "/v1/code/agents/{owner}/sandboxes/{id}/files", "agents", ADMIN, one(&["owner"], "owner")),
     // Whether anyone with its address may open what runs there: how a sandbox's content leaves the
     // owner, as a thread's share is.
     row("PUT", "/v1/code/agents/{owner}/sandboxes/{id}/ports/{port}", "agents", REVEAL, one(&["owner"], "owner")),

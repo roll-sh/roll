@@ -33,16 +33,17 @@ beforeEach(() => {
  *  title, description and labels, and the issue is made with what the person typed on top. */
 it("starts a new issue from the template picked", async () => {
   render(<WorkTab repo={repo({ full_name: "ana/shop", default_branch: "main" })} tick={0} busy={null} run={async (_k, fn) => fn()} />);
+  await screen.findByText("Nothing to do yet");
   fireEvent.click(screen.getByRole("button", { name: /New issue/ }));
 
   fireEvent.click(await screen.findByRole("button", { name: /Bug report/ }));
   const title = screen.getByPlaceholderText("What needs doing?") as HTMLInputElement;
   expect(title.value).toBe("[Bug]: ");
-  expect((screen.getByPlaceholderText(/Context for the agent/) as HTMLTextAreaElement).value).toBe("### Steps\n");
+  expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("### Steps\n");
   expect(screen.getByRole("button", { name: "Choose another" })).toBeTruthy();
 
   fireEvent.change(title, { target: { value: "[Bug]: checkout fails" } });
   expect(screen.queryByRole("button", { name: "Choose another" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Create" }));
+  fireEvent.click(screen.getByRole("button", { name: "Create issue" }));
   expect(api.createWork).toHaveBeenCalledWith("ana/shop", { title: "[Bug]: checkout fails", body: "### Steps\n", labels: ["bug"], priority: 2 });
 });

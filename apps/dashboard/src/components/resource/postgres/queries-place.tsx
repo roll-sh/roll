@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowDown, Copy, Eye, RefreshCw, Search, Square, SquareTerminal, Unplug } from "lucide-react";
+import { ArrowDown, Copy, Eye, Search, Square, SquareTerminal, Unplug } from "lucide-react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { formatCount } from "@/lib/format-count";
 import { useKnown } from "@/lib/known";
@@ -22,6 +22,7 @@ import { branchPath, useDb } from "./data";
 import { postgres } from "./dialect";
 import { busy, laid, long, ms, runOf, sessionsOf, slowOf, stopSql, type Busy, type Session, type Slow, type Text } from "./queries";
 import { useAsked, useCompute } from "./read";
+import { ReadAgain } from "./read-again";
 import { run } from "./run";
 import { COUNTS, runSaid, slowSaid, uncounted, useMissing, useTexts, type Texts } from "./texts";
 import "./queries.css";
@@ -98,7 +99,7 @@ export function Queries() {
         <Bar>
           <BranchMenu />
         </Bar>
-        <Asleep>What runs on it, and what was slow, can be read while its compute runs.</Asleep>
+        <Asleep>What runs on it, and what was slow, can be read once it's awake.</Asleep>
       </div>
     );
   // Said once, when neither could be read.
@@ -126,7 +127,7 @@ export function Queries() {
         Only admins see what it says. <AskAdmins />
       </>
     ) : asleep ? (
-      "What it says can be read while its compute runs."
+      "What it says can be read once it's awake."
     ) : says.error && !says.asking ? (
       "Couldn't read what it says."
     ) : says.asking || lacks ? (
@@ -146,7 +147,7 @@ export function Queries() {
               Only admins see the text. <AskAdmins />
             </span>
           )}
-          {!asleep && <Again at={Math.min(now.at, slow.at)} read={() => Promise.all([now.again(), slow.again(), reads && slowSays.ask(), reads && wanted && runSays.ask()])} />}
+          {!asleep && <ReadAgain at={Math.min(now.at, slow.at)} read={() => Promise.all([now.again(), slow.again(), reads && slowSays.ask(), reads && wanted && runSays.ask()])} />}
         </div>
       </Bar>
       {gone && <Lost clear={() => open(null)}>{/^\d{1,9}$/.test(asked.item!) ? "It isn't running any more." : "That query isn't among the slowest any more."}</Lost>}
@@ -196,35 +197,6 @@ const Unread = ({ of }: { of: Texts }) =>
       Couldn't read their text. Try again
     </button>
   );
-
-/** Reads both again, and says how old they are. Written without React. */
-function Again({ at, read }: { at: number; read: () => Promise<unknown> }) {
-  const [asking, ask] = useState(false);
-  const text = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    const tell = () => {
-      const s = (Date.now() - at) / 1000;
-      text.current!.textContent = !at ? "" : s < 10 ? "Just read" : `Read ${long(Math.floor(s / 10) * 10)} ago`;
-    };
-    tell();
-    const id = setInterval(tell, 2000);
-    return () => clearInterval(id);
-  }, [at]);
-  return (
-    <button
-      className="rp-place pg-again"
-      title="Read again"
-      disabled={asking}
-      onClick={() => {
-        ask(true);
-        void read().finally(() => ask(false));
-      }}
-    >
-      <span ref={text} />
-      <RefreshCw data-turning={asking || undefined} />
-    </button>
-  );
-}
 
 /** Up and down go from one to the next. */
 function step(e: KeyboardEvent<HTMLElement>) {
@@ -434,7 +406,7 @@ function SlowBeside({ statement: s, text, instead, close }: { statement: Slow; t
       {plan && (
         <Button onClick={() => write(`explain (generic_plan)\n${laid(text!.sql)};`)}>
           <SquareTerminal />
-          Explain it in SQL
+          See how it runs
         </Button>
       )}
     </Beside>

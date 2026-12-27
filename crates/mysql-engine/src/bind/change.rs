@@ -125,6 +125,9 @@ impl Binder<'_> {
                     }));
                 }
                 let q = self.query(&q)?;
+                if q.counts.is_some() {
+                    return Err(Error::unsupported("SQL_CALC_FOUND_ROWS in INSERT ... SELECT").into());
+                }
                 if q.columns.len() != columns.len() + beside.len() {
                     return Err(wrong_count(1).into());
                 }

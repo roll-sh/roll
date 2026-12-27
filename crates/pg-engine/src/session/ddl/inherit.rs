@@ -538,11 +538,7 @@ impl Ddl<'_, '_> {
                 let ta = Arc::new(t.clone());
                 crate::sql::binder::ast::parse_expr(e)
                     .and_then(|n| {
-                        self.binder().bind_over_table(
-                            &ta,
-                            &n,
-                            crate::sql::binder::Clause::PartitionKey,
-                        )
+                        self.binder().as_bound(|b| b.bind_over_table(&ta, &n, crate::sql::binder::Clause::PartitionKey))
                     })
                     .is_ok_and(|x| x.columns().contains(&col))
             }

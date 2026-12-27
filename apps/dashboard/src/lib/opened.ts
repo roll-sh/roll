@@ -3,7 +3,7 @@ import { useEffect, useSyncExternalStore } from "react";
 /** One thing the opened page can do or show, as ⌘K, the `?` list and its key read it. */
 export type Offer = { id: string; name: string; also?: string; /** Pressed while nobody types, does it. */ letter?: string; /** Where the page is already. */ here?: boolean; run: () => void };
 /** Something that's open: what it's called, and what it offers right now. */
-export type Opened = { name: string; offers: readonly Offer[] };
+export type Opened = { /** The card it's of. */ card?: string; name: string; offers: readonly Offer[] };
 
 /** The page over the canvas, and the project under it. Where both want a letter it's the page's. */
 const slots: { page: Opened | null; project: Opened | null } = { page: null, project: null };

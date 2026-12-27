@@ -1,0 +1,218 @@
+> CREATE SEQUENCE sq
+-- CREATE SEQUENCE
+
+> CREATE VIEW v AS SELECT last_value, is_called FROM sq
+-- CREATE VIEW
+
+> EXPLAIN SELECT * FROM sq
+QUERY PLAN:text
+Seq Scan on sq  (cost=0.00..1.01 rows=1 width=17)
+-- EXPLAIN
+
+> EXPLAIN SELECT last_value FROM sq WHERE is_called
+QUERY PLAN:text
+Seq Scan on sq  (cost=0.00..1.01 rows=1 width=8)
+  Filter: is_called
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE) SELECT s.is_called FROM sq s
+QUERY PLAN:text
+Seq Scan on public.sq s  (cost=0.00..1.01 rows=1 width=1)
+  Output: is_called
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT last_value FROM sq
+QUERY PLAN:text
+Seq Scan on sq (actual rows=1.00 loops=1)
+-- EXPLAIN
+
+> SELECT nextval('sq'), last_value, is_called FROM sq
+nextval:int8 | last_value:int8 | is_called:bool
+1 | 1 | f
+-- SELECT 1
+
+> SELECT * FROM v
+last_value:int8 | is_called:bool
+1 | t
+-- SELECT 1
+
+> SELECT nextval('sq'), (SELECT last_value FROM sq), (SELECT last_value FROM v)
+nextval:int8 | last_value:int8 | last_value:int8
+2 | 2 | 2
+-- SELECT 1
+
+> WITH a AS MATERIALIZED (SELECT nextval('sq') n) SELECT n, last_value FROM a, LATERAL (SELECT last_value FROM sq WHERE n > 0 OFFSET 0) s
+n:int8 | last_value:int8
+3 | 3
+-- SELECT 1
+
+> SELECT g, nextval('sq'), (SELECT last_value FROM sq WHERE g > 0) FROM generate_series(1, 3) g
+g:int4 | nextval:int8 | last_value:int8
+1 | 4 | 4
+2 | 5 | 5
+3 | 6 | 6
+-- SELECT 3
+
+> SELECT count(*) FROM sq a, sq b WHERE a.last_value = b.last_value
+count:int8
+1
+-- SELECT 1
+
+> PREPARE p AS SELECT last_value, is_called FROM sq
+-- PREPARE
+
+> PREPARE w(int) AS SELECT last_value FROM v WHERE last_value > $1
+-- PREPARE
+
+> EXECUTE p
+last_value:int8 | is_called:bool
+6 | t
+-- SELECT 1
+
+> EXECUTE w(1)
+last_value:int8
+6
+-- SELECT 1
+
+> SELECT nextval('sq')
+nextval:int8
+7
+-- SELECT 1
+
+> EXECUTE p
+last_value:int8 | is_called:bool
+7 | t
+-- SELECT 1
+
+> EXECUTE w(1)
+last_value:int8
+7
+-- SELECT 1
+
+> SELECT setval('sq', 100, false)
+setval:int8
+100
+-- SELECT 1
+
+> EXECUTE p
+last_value:int8 | is_called:bool
+100 | f
+-- SELECT 1
+
+> EXECUTE w(1)
+last_value:int8
+100
+-- SELECT 1
+
+> CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$DECLARE o text := ''; BEGIN
+>   FOR i IN 1..8 LOOP PERFORM nextval('sq'); o := o || ' ' || (SELECT last_value FROM sq); END LOOP;
+>   RETURN o; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s() RETURNS bigint LANGUAGE sql AS 'SELECT last_value FROM sq'
+-- CREATE FUNCTION
+
+> SELECT f()
+f:text
+ 100 101 102 103 104 105 106 107
+-- SELECT 1
+
+> SELECT f(), s()
+f:text | s:int8
+ 108 109 110 111 112 113 114 115 | 115
+-- SELECT 1
+
+> SELECT nextval('sq'), s()
+nextval:int8 | s:int8
+116 | 116
+-- SELECT 1
+
+> CREATE TABLE k (a bigint DEFAULT nextval('sq'), b bigint)
+-- CREATE TABLE
+
+> INSERT INTO k (b) SELECT last_value FROM sq RETURNING *
+a:int8 | b:int8
+117 | 116
+-- INSERT 0 1
+
+> UPDATE k SET b = (SELECT last_value FROM sq) WHERE nextval('sq') > 0 RETURNING *
+a:int8 | b:int8
+117 | 118
+-- UPDATE 1
+
+> BEGIN ISOLATION LEVEL REPEATABLE READ
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT last_value FROM sq
+-- DECLARE CURSOR
+
+> SELECT nextval('sq')
+nextval:int8
+119
+-- SELECT 1
+
+> FETCH c
+last_value:int8
+119
+-- FETCH 1
+
+> SELECT nextval('sq')
+nextval:int8
+120
+-- SELECT 1
+
+> SELECT last_value FROM sq
+last_value:int8
+120
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT last_value FROM sq FOR UPDATE
+ERROR 42809: cannot lock rows in sequence "sq"
+
+> SELECT last_value FROM k, sq FOR SHARE OF sq
+ERROR 42809: cannot lock rows in sequence "sq"
+
+> SELECT last_value > 0 FROM k, sq FOR SHARE OF k
+ERROR 42809: cannot lock rows in sequence "sq"
+
+> CREATE ROLE a373_nobody
+-- CREATE ROLE
+
+> SET ROLE a373_nobody
+-- SET
+
+> SELECT last_value FROM sq
+ERROR 42501: permission denied for sequence sq
+
+> RESET ROLE
+-- RESET
+
+> DROP ROLE a373_nobody
+-- DROP ROLE
+
+> ALTER SEQUENCE sq RESTART WITH 7
+-- ALTER SEQUENCE
+
+> EXECUTE p
+last_value:int8 | is_called:bool
+7 | f
+-- SELECT 1
+
+> DROP VIEW v
+-- DROP VIEW
+
+> DROP SEQUENCE sq CASCADE
+NOTICE 00000: drop cascades to default value for column a of table k
+-- DROP SEQUENCE
+
+> CREATE SEQUENCE sq START 50
+-- CREATE SEQUENCE
+
+> EXECUTE p
+last_value:int8 | is_called:bool
+50 | f
+-- SELECT 1
+

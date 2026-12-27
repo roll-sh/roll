@@ -1568,7 +1568,7 @@ impl Ddl<'_, '_> {
         if in_schema {
             for n in &s.objects {
                 let Some(name) = const_str(n) else { continue };
-                let schema = self.cat.schema_oid(&name)?;
+                let schema = self.schema_to_look_in(&name)?;
                 match objtype {
                     O::ObjectTable => {
                         for t in self.cat.tables.values().filter(|t| t.schema == schema) {
@@ -1643,7 +1643,7 @@ impl Ddl<'_, '_> {
                 }
                 (O::ObjectSchema, _) => {
                     let name = const_str(n).unwrap_or_default();
-                    let sc = self.cat.schema_by_name(&name).ok_or_else(|| {
+                    let sc = self.cat.schema_unchecked(&name).ok_or_else(|| {
                         Error::new(
                             code::UNDEFINED_SCHEMA,
                             format!("schema \"{name}\" does not exist"),
@@ -1955,7 +1955,7 @@ impl Ddl<'_, '_> {
     /// The type a GRANT or an ALTER TYPE ... OWNER names (LookupTypeName: a shell type too).
     fn grant_type_target(&self, tn: &pb::TypeName, domain: bool) -> Result<Target> {
         let (ty, dom) =
-            crate::sql::binder::resolve_type_name_shell(&self.cat, self.search_path(), tn)?;
+            crate::sql::binder::resolve_type_name_shell(&self.cat, self.search_path(), tn).map_err(crate::catalog::right_without_position)?;
         let shown = names(&tn.names).join(".");
         if let Some(d) = dom.and_then(|d| self.cat.domains.get(&d)) {
             return Ok(Target {
@@ -2071,7 +2071,7 @@ impl Ddl<'_, '_> {
                     if let Some(NodeEnum::List(l)) = d.arg.as_deref().and_then(inner) {
                         for n in &l.items {
                             let name = const_str(n).unwrap_or_default();
-                            schemas.push(self.cat.schema_oid(&name)?);
+                            schemas.push(self.schema_named(&name)?);
                         }
                     }
                 }
@@ -2413,30 +2413,6 @@ impl Ddl<'_, '_> {
         sess.temp_ns.get() && self.cat.schemas.get(&schema).is_some_and(|s| s.name == sess.temp_schema())
     }
 
-    /// LookupExplicitNamespace: names qualified with a schema need USAGE on it.
-    pub(super) fn require_schema_usage(&self, schema: &str) -> Result<()> {
-        let me = self.me();
-        if self.cat.is_superuser(me) {
-            return Ok(());
-        }
-        let Some(s) = self.cat.schema_by_name(schema) else {
-            return Ok(());
-        };
-        if self.own_temp(s.oid) {
-            return Ok(());
-        }
-        let (p, _) = self
-            .cat
-            .obj_mask(ObjKind::Schema, s.oid, me, self.db_owner());
-        if p & acl::USAGE == 0 {
-            return Err(Error::new(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("permission denied for schema {schema}"),
-            ));
-        }
-        Ok(())
-    }
-
     /// CREATE on a schema (to create objects in it).
     pub(super) fn require_schema_create(&self, schema: u32) -> Result<()> {
         let me = self.me();
@@ -2493,7 +2469,7 @@ impl Ddl<'_, '_> {
     /// temporary schema is set up, then as CREATE on that schema.
     pub(super) fn require_temp_create(&self) -> Result<()> {
         let name = self.ctx.sess.temp_schema();
-        if self.cat.schema_by_name(&name).is_some() && self.require_temp().is_err() {
+        if self.cat.schema_unchecked(&name).is_some() && self.require_temp().is_err() {
             return Err(Error::new(
                 code::INSUFFICIENT_PRIVILEGE,
                 format!("permission denied for schema {name}"),
@@ -2618,7 +2594,7 @@ impl Ddl<'_, '_> {
             O::ObjectEventTrigger => (depend::EVENT_TRIGGER, self.event_trigger_named(&name())?.oid),
             O::ObjectSchema => {
                 let name = name();
-                let found = self.cat.schema_by_name(&name).map(|s| s.oid);
+                let found = self.cat.schema_unchecked(&name).map(|s| s.oid);
                 (depend::NAMESPACE, found.ok_or_else(|| Error::new(code::UNDEFINED_SCHEMA, format!("schema \"{name}\" does not exist")))?)
             }
             O::ObjectOperator => {

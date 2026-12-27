@@ -504,7 +504,7 @@ and a protected environment's type-the-name delete.
   secret or has anything else on its canvas, to whoever may read them. It opens their page over the
   canvas (`components/resource/secrets/`), and its "…" opens one environment. Its spot is kept with the
   project (`secrets_at`), so it's the same for everybody.
-- **A card opens as a page over the canvas** (`components/resource/`): its places in the top row, and
+- **A card opens as a page over the canvas** (`components/resource/`): its places in the sidebar, and
   closing it goes back to its card. `ready` in `page.ts` lists the kinds that do.
 - **A resource's sheet** (`ResourceSheet`, 2026-12-03; for Postgres, the one kind that
   doesn't open as a page) was a column of boxes: three figures each
@@ -4308,3 +4308,15 @@ problem: the unreachable line said "showing what was last loaded" on a page that
 Looked at and left: the agents surface's first load. "Connecting…" under the thinking mark is
 its design system's full-window state (docs/code/agents-design.md). It honours the loading rules,
 and the canvas's layout isn't known until its data arrives, so a skeleton would only guess.
+
+## One look for a repository's lists
+
+Issues, pull requests, CI, the queue, commits and branches share `components/repo/list-look.ts`: a faint bar
+names a group, a row is one line without a box, and colour is only for what it says (a state, a label, a
+failure). What a row can do besides opening shows on hover, and always on touch. An opened thing's top row is
+one line too: its mark, its name, where it answers and how it does. A page has one white button at most.
+
+A repository has no Search tab: `/`, `t`, ⌘K on its public pages and the header's Search open one box over the
+page (`components/repo/search-box.tsx`). It finds files by name and lines of code as they're typed, and leads
+to the same words in commits, pull requests and issues. `/search` is where "Every match in the code" goes, with
+upper and lower case, patterns and folders to narrow by.

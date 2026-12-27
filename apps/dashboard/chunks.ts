@@ -80,7 +80,7 @@ function plan(any: string, get: Get): Map<string, string> {
             ? [card, OFTEN]
             : is(/\/routes\/.*\?/)
               ? [is(/\/projects\/\$id\//) ? project : [], PAGE]
-              : [shell, HOME_OPENS.some((path) => r.endsWith("/src/" + path)) ? OFTEN : LATER];
+              : [shell, LATER];
     return { all: new Set([...first, ...under, ...needs.get(r)!]), weight };
   });
 

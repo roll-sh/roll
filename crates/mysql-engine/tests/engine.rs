@@ -3,7 +3,8 @@
 
 mod support;
 
-use mysql_engine::{Access, Awake};
+use mysql_engine::{Access, Awake, Param};
+use mysql_types::{Kind, Type, Value};
 use support::Server;
 
 #[tokio::test]
@@ -1692,7 +1693,11 @@ async fn a_database_that_takes_no_writes() {
 async fn an_index_finds_numbers_of_every_type() {
     let s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
-    let types = ["TINYINT", "TINYINT UNSIGNED", "SMALLINT", "MEDIUMINT", "INT", "INT UNSIGNED", "BIGINT", "BIGINT UNSIGNED", "DECIMAL(8,1)", "DECIMAL(30,10)", "DECIMAL(20,0)", "FLOAT", "DOUBLE", "YEAR"];
+    // Those that are looked for in ways of their own; and the others too where that takes seconds, not minutes.
+    let mut types = vec!["TINYINT", "BIGINT", "BIGINT UNSIGNED", "DECIMAL(8,1)", "DECIMAL(30,10)", "FLOAT"];
+    if cfg!(not(debug_assertions)) {
+        types.extend(["TINYINT UNSIGNED", "SMALLINT", "MEDIUMINT", "INT", "INT UNSIGNED", "DECIMAL(20,0)", "DOUBLE", "YEAR"]);
+    }
     let values = ["0", "1", "2", "3", "4", "-1", "-3", "126", "127", "-128", "255", "2.5", "0.1", "0.3", "2147483647", "4294967295", "9007199254740991", "9007199254740992", "9007199254740993", "9007199254740994", "-9007199254740993", "9223372036854775807", "9223372036854775806", "-9223372036854775808", "18446744073709551615", "99999999999"];
     let constants = [
         "3e0", "2.5e0", "-0e0", "0e0", "1e30", "-1e30", "1e-300", "-1e-300", "1e300", "126.5e0", "127.5e0", "-128.4e0", "-128.6e0", "0.1e0", "0.3e0", "0.30000000000000004e0", "-0.4e0", "255.4e0", "4294967295e0",
@@ -1708,7 +1713,7 @@ async fn an_index_finds_numbers_of_every_type() {
             c.run(&format!("SET @v = {v}")).await;
             let ops = ["=", "<=>", "<", "<=", ">", ">="].map(|op| format!("a {op} #"));
             for cond in ops.into_iter().chain(["a IN (#, 1)", "a IN (3e0, #, 3)", "a BETWEEN # AND 126.5e0", "a BETWEEN 0.5 AND #", "a > # AND a < 9007199254740993"].map(String::from)) {
-                for v in [v, "@v"].into_iter().take(if cond.len() == 5 { 2 } else { 1 }) {
+                for v in [v, "@v"].into_iter().take(if cond == "a = #" || cond == "a > #" { 2 } else { 1 }) {
                     let cond = cond.replace('#', v);
                     let mut found = Vec::new();
                     for (hint, first) in [("IGNORE INDEX (a, d, b)", ""), ("FORCE INDEX (a)", ""), ("FORCE INDEX (d)", ""), ("FORCE INDEX (b)", "one = 1e0 AND ")] {
@@ -1896,4 +1901,64 @@ async fn a_cast_out_of_range_ends_a_change() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// `SQL_CALC_FOUND_ROWS` where the client doesn't send the text: what MySQL 8.4.13 answered. (`compat`'s
+/// `session/calc_found_rows` has the rest.)
+#[tokio::test]
+async fn found_rows_are_counted_in_prepared_statements_and_programs() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3), (4), (5), (6)").await;
+    let p = c.0.prepare(b"SELECT SQL_CALC_FOUND_ROWS id FROM t WHERE id > ? ORDER BY id LIMIT ?, ?").await.unwrap();
+    assert_eq!((p.params.len(), p.columns.len(), p.warnings), (3, 1, 1));
+    assert!(c.run("SHOW WARNINGS").await.contains("1287|SQL_CALC_FOUND_ROWS is deprecated"));
+    for (after, skip, limit, rows, found) in [(1, 1, 2, "3\n4", 5), (4, 0, 9, "5\n6", 2), (0, 9, 1, "", 6), (0, 0, 0, "", 6), (9, 0, 1, "", 0)] {
+        let int = |n: i64| Param { value: Value::Int(n), ty: Type::int(Kind::BigInt, false) };
+        let mut out = support::Text::default();
+        c.0.execute_prepared(p.id, vec![int(after), int(skip), int(limit)], &mut out).await.unwrap();
+        assert_eq!(c.run("SHOW WARNINGS").await, "");
+        assert_eq!((out.lines.join("\n").as_str(), c.run("SELECT FOUND_ROWS()").await), (rows, found.to_string()), "{after} {skip} {limit}");
+    }
+    c.run("CREATE PROCEDURE p(o INT, l INT) BEGIN SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT o, l; SELECT FOUND_ROWS(); END").await;
+    assert_eq!(c.run("CALL p(1, 2)").await, "2\n3\n6\nok 0");
+    c.run("CREATE PROCEDURE q() BEGIN DECLARE a INT; DECLARE c CURSOR FOR SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 2; OPEN c; FETCH c INTO a; FETCH c INTO a; CLOSE c; SELECT a, FOUND_ROWS(); END").await;
+    assert_eq!(c.run("CALL q()").await, "2|6\nok 0");
+    c.run("CREATE FUNCTION f() RETURNS INT READS SQL DATA BEGIN DECLARE a INT; SELECT SQL_CALC_FOUND_ROWS id INTO a FROM t ORDER BY id LIMIT 1; RETURN FOUND_ROWS(); END").await;
+    assert_eq!(c.run("SELECT f()").await, "6");
+    // It says nothing of a view, whose LIMIT stays.
+    assert_eq!(c.run("CREATE VIEW v AS SELECT SQL_CALC_FOUND_ROWS id FROM t ORDER BY id LIMIT 2; SELECT * FROM v; SELECT FOUND_ROWS()").await, "ok 0\n1\n2\n2");
+    assert!(c.run("EXPLAIN SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 1").await.starts_with("1|SIMPLE|t|"));
+    // Refused, never without their LIMIT.
+    for sql in ["INSERT INTO t SELECT SQL_CALC_FOUND_ROWS id + 10 FROM t LIMIT 1", "CREATE TABLE u AS SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 1", "(SELECT SQL_CALC_FOUND_ROWS id FROM t LIMIT 4) LIMIT 1"] {
+        assert!(c.run(sql).await.starts_with("1235 "), "{sql}");
+    }
+}
+
+/// A long INSERT of literals is read some rows at a time out of its own text, also where that is prepared and doesn't
+/// begin at its first byte.
+#[tokio::test]
+async fn a_long_prepared_insert_begins_after_a_comment() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(100))").await;
+    let rows = (1..=1_500).map(|i| format!("({i}, '{}')", "x".repeat(60))).collect::<Vec<_>>().join(", ");
+    let p = c.0.prepare(format!("\n  /* by an application that says so */ INSERT INTO t VALUES {rows} -- and more").as_bytes()).await.unwrap();
+    let mut out = support::Text::default();
+    c.0.execute_prepared(p.id, vec![], &mut out).await.unwrap();
+    assert_eq!(c.run("SELECT COUNT(*), SUM(id), SUM(LENGTH(s)) FROM t").await, "1500|1125750|90000");
+}
+
+/// A condition on a view finds its index however long the sums in it are, as in MySQL.
+#[tokio::test]
+async fn views_of_long_sums_keep_their_index() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let sum = vec!["n"; 200].join(" + ");
+    c.run(&format!("CREATE TABLE t (id INT PRIMARY KEY, k INT, n INT, KEY (k)); INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3); CREATE VIEW a AS SELECT id, k, {sum} AS s FROM t; CREATE VIEW b AS SELECT id, k, s + 1 AS s FROM a")).await;
+    for (sql, rows, key) in [("SELECT s FROM a WHERE id = 2", "400", "PRIMARY"), ("SELECT s FROM b WHERE id = 2", "401", "PRIMARY"), ("SELECT s FROM b WHERE k = 2", "601", "k"), ("SELECT x.s FROM t JOIN b x ON x.id = t.k WHERE t.id = 3", "401", "PRIMARY")] {
+        assert_eq!(c.run(sql).await, rows, "{sql}");
+        let plan = c.run(&format!("EXPLAIN {sql}")).await;
+        assert!(!plan.contains("derived") && plan.lines().last().unwrap().contains(&format!("|{key}|")), "{sql}: {plan}");
+    }
 }

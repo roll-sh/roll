@@ -155,7 +155,7 @@ impl Binder<'_, '_> {
                     ));
                 }
                 (None, Some(sql)) => match super::ast::parse_expr(sql)
-                    .and_then(|n| self.bind_over_table(p, &n, super::Clause::PartitionKey))
+                    .and_then(|n| self.as_bound(|b| b.bind_over_table(p, &n, super::Clause::PartitionKey)))
                 {
                     Ok(e) => out.push(super::inherit::to_child(e, p, over)),
                     Err(e) => {
