@@ -394,3 +394,100 @@ fn a_format_4_data_directory_opens_and_upgrades() {
     assert_eq!(reads(&mut s), after);
     engine.shutdown();
 }
+
+/// A build from before tables were partitioned by the hash of ranges, or by a class whose function is in C, looks
+/// for their rows elsewhere: the catalog is stored in a format it refuses while there is such a table, and only then.
+#[test]
+fn a_table_an_older_build_would_misread_raises_the_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE EXTENSION citext");
+    let format = |e: &Engine| e.catalog_format_for_test("postgres").unwrap();
+    let base = format(&engine);
+    run(&mut s, "CREATE TABLE a (k int) PARTITION BY HASH (k);\nCREATE TABLE b (k citext) PARTITION BY RANGE (k);\nCREATE TABLE c (k citext) PARTITION BY LIST (k citext_ops);\nCREATE TABLE d (k text, n numeric) PARTITION BY HASH (k, n)");
+    run(&mut s, "BEGIN;\nCREATE TABLE r (k int4range) PARTITION BY HASH (k);\nROLLBACK");
+    assert_eq!(format(&engine), base);
+    let higher = [
+        "CREATE TABLE x (k int4range) PARTITION BY HASH (k)", "CREATE TABLE x (n int, k citext) PARTITION BY HASH (n, k)", "CREATE TABLE x (k numrange[]) PARTITION BY HASH (k)",
+        "CREATE TABLE x (k text COLLATE \"en-x-icu\") PARTITION BY RANGE (k text_pattern_ops)", "CREATE TABLE x (n int, k char(3)) PARTITION BY RANGE (n, k COLLATE \"en-x-icu\" bpchar_pattern_ops)",
+    ];
+    // (By bytes before too, or no row elsewhere for it.)
+    run(&mut s, "CREATE TABLE o (k text) PARTITION BY RANGE (k text_pattern_ops);\nCREATE TABLE p (k text COLLATE \"en-x-icu\") PARTITION BY LIST (k text_pattern_ops);\nCREATE TABLE q (k varchar(5) COLLATE \"en-x-icu\") PARTITION BY HASH (k varchar_pattern_ops)");
+    assert_eq!(format(&engine), base);
+    // (In a database that sorts by bytes that class orders as the type does.)
+    let pattern = "CREATE TABLE x (n int, k citext) PARTITION BY RANGE (n, k citext_pattern_ops)";
+    run(&mut s, &format!("{pattern};\nDROP TABLE x;\nCREATE DATABASE icu LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0"));
+    run(&mut s, pattern);
+    assert_eq!(format(&engine), base);
+    run(&mut s, "DROP TABLE x");
+    {
+        let mut i = engine.connect(2, "icu", "postgres", "t").unwrap();
+        run(&mut i, &format!("CREATE EXTENSION citext;\n{pattern}"));
+        assert_eq!(engine.catalog_format_for_test("icu").unwrap(), base + 1);
+        // One from a build that put rows there and didn't say so is named at the first login.
+        drop(i);
+        engine.forget_new_places_for_test("icu").unwrap();
+        engine.forget_new_places_for_test("postgres").unwrap();
+        assert_eq!((engine.catalog_format_for_test("icu").unwrap(), format(&engine)), (base, base));
+        let mut i = engine.connect(2, "icu", "postgres", "t").unwrap();
+        drop(engine.connect(3, "postgres", "postgres", "t").unwrap());
+        assert_eq!((engine.catalog_format_for_test("icu").unwrap(), format(&engine)), (base + 1, base));
+        run(&mut i, "DROP TABLE x");
+        assert_eq!(engine.catalog_format_for_test("icu").unwrap(), base);
+    }
+    for (i, make) in higher.iter().enumerate() {
+        run(&mut s, make);
+        assert_eq!(format(&engine), base + 1, "{make}");
+        // Kept across a start and other changes, and gone with the table.
+        if i % 2 == 0 {
+            drop(s);
+            engine.shutdown();
+            drop(engine);
+            engine = open(dir.path());
+            s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        }
+        run(&mut s, "CREATE TABLE y (k int);\nDROP TABLE y");
+        assert_eq!(format(&engine), base + 1, "{make}");
+        run(&mut s, "DROP TABLE x");
+        assert_eq!(format(&engine), base, "{make}");
+    }
+}
+
+/// Transactions a build prepared that named no such tables: this one's first login names those there are, and that isn't
+/// another's change of a table the transaction drops or changes. No mark stays behind, and the table it made has its own.
+#[test]
+fn what_an_older_build_prepared_commits_after_the_tables_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Engine::open(EngineOptions { data_dir: dir.path().into(), max_prepared_transactions: 5, ..Default::default() }).unwrap();
+    let mut engine = open();
+    let base = engine.catalog_format_for_test("postgres").unwrap();
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let make = |t: &str| format!("CREATE TABLE {t} (k int4range) PARTITION BY HASH (k);\nCREATE TABLE {t}_0 PARTITION OF {t} FOR VALUES WITH (MODULUS 1, REMAINDER 0)");
+    run(&mut s, &["a", "b", "c", "d"].map(make).join(";\n"));
+    // (And one whose class is found by its name.)
+    run(&mut s, "CREATE FUNCTION c_cmp(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT btint4cmp($1, $2)';\nCREATE OPERATOR CLASS c_ops FOR TYPE int USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 c_cmp(int, int);\nCREATE TABLE e (k int) PARTITION BY RANGE (k c_ops);\nCREATE TABLE f (k int) PARTITION BY RANGE (k c_ops)");
+    engine.forget_new_places_for_test("postgres").unwrap();
+    for (gid, sql) in [("first", "DROP TABLE d, f"), ("drop", "DROP TABLE a, e"), ("alter","ALTER TABLE b ADD COLUMN n int"), ("undone", "DROP TABLE c")] {
+        run(&mut s, &format!("BEGIN;\n{sql};\nPREPARE TRANSACTION '{gid}'"));
+    }
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), base);
+    // (Twice: the tables are named by then as the transactions are read back.)
+    for restart in 0..2 {
+        drop(s);
+        engine.shutdown();
+        drop(engine);
+        engine = open();
+        s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), base + 1);
+        if restart == 0 {
+            run(&mut s, "COMMIT PREPARED 'first'");
+        }
+    }
+    run(&mut s, "COMMIT PREPARED 'drop';\nCOMMIT PREPARED 'alter';\nROLLBACK PREPARED 'undone';\nINSERT INTO b VALUES ('[1,2)', 1)");
+    assert_eq!(rows(&mut s, "SELECT relname::text FROM pg_class WHERE relkind = 'p' ORDER BY 1"), [r#"[Text("b")]"#, r#"[Text("c")]"#]);
+    run(&mut s, "DROP TABLE b");
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), base + 1);
+    run(&mut s, "DROP TABLE c");
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), base);
+}
