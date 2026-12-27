@@ -161,12 +161,29 @@ fn code(e: &Error) -> Option<u16> {
 
 // -- one thing at a time
 
+/// Run what a test begins with, until all of it is done: the machine may stand still, and object storage refuse
+/// something. (So it must be fit to run twice.)
+async fn set_up(m: &Machine, url: &str, all: &[&str]) {
+    let began = Instant::now();
+    loop {
+        let r = async {
+            let mut c = m.node.connect(url).await?;
+            for sql in all {
+                c.query_drop(*sql).await?;
+            }
+            Ok::<_, Error>(())
+        };
+        let Err(e) = r.await else { return };
+        assert!(began.elapsed() < MS * 40_000, "{e}");
+        sleep(MS * 50).await;
+    }
+}
+
 async fn pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
     let w = World::new(name, 1, Faults { latency: MS * 5, ..Default::default() });
     let all = vec![w.start("node-a").await, w.start("node-b").await];
     let (id, url) = all[0].create("d").await;
-    let mut c = all[0].node.connect(&url).await.unwrap();
-    c.query_drop("CREATE TABLE t (a INT PRIMARY KEY)").await.unwrap();
+    set_up(&all[0], &url, &["CREATE TABLE IF NOT EXISTS t (a INT PRIMARY KEY)"]).await;
     (w, all, id, url)
 }
 
@@ -631,16 +648,9 @@ async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
     for (n, m) in all.iter().enumerate() {
         let (id, url) = m.create(&format!("d{n}")).await;
         let db = Arc::new(Database { id, url, ids: AtomicU64::new(1), txns: Mutex::default(), reads: Mutex::default(), slow: Mutex::default() });
-        let mut c = Client { brief: false, db: db.clone(), ports: ports.clone(), rng: StdRng::seed_from_u64(0) }.connect().await;
         let rows: Vec<String> = (0..KEYS).map(|k| format!("({k}, 0, {EACH})")).collect();
-        for sql in ["CREATE TABLE IF NOT EXISTS acc (k INT PRIMARY KEY, v BIGINT NOT NULL, m BIGINT NOT NULL)".into(), "CREATE TABLE IF NOT EXISTS done (id BIGINT PRIMARY KEY)".into(), format!("REPLACE INTO acc VALUES {}", rows.join(", "))] {
-            // (Object storage may refuse something: that's told, and tried again.)
-            let mut tries = 0;
-            while let Err(e) = c.query_drop(&sql).await {
-                tries += 1;
-                assert!(tries < 5, "{sql}: {e}");
-            }
-        }
+        let rows = format!("REPLACE INTO acc VALUES {}", rows.join(", "));
+        set_up(m, &db.url, &["CREATE TABLE IF NOT EXISTS acc (k INT PRIMARY KEY, v BIGINT NOT NULL, m BIGINT NOT NULL)", "CREATE TABLE IF NOT EXISTS done (id BIGINT PRIMARY KEY)", &rows]).await;
         dbs.push(db);
     }
     let over = Arc::new(AtomicBool::new(false));
