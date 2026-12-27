@@ -1,0 +1,60 @@
+-- what is asked of a partitioned table alone, and which index takes a partition
+CREATE TABLE po (a int, b int) PARTITION BY RANGE (a);
+CREATE TABLE po1 PARTITION OF po FOR VALUES FROM (0) TO (9);
+CREATE TABLE px (a int, b serial NULL);
+CREATE TABLE px (a int, b int, UNIQUE (b) INCLUDE (b));
+SELECT relname FROM pg_class WHERE relname LIKE 'px%' ORDER BY 1;
+CREATE INDEX poi ON ONLY po (a);
+CREATE INDEX po1i ON po1 (a);
+CREATE INDEX pxi ON px (a);
+ALTER INDEX pxi ATTACH PARTITION po1i;
+ALTER INDEX po1i ATTACH PARTITION nope;
+ALTER INDEX poi ATTACH PARTITION pxi;
+ALTER INDEX poi ATTACH PARTITION poi;
+ALTER INDEX poi ATTACH PARTITION nope;
+ALTER INDEX poi ATTACH PARTITION px;
+ALTER INDEX poi ATTACH PARTITION po1i;
+CREATE INDEX po1j ON po1 (a);
+ALTER INDEX poi ATTACH PARTITION po1j;
+CREATE INDEX pob ON ONLY po (b);
+ALTER INDEX pob ATTACH PARTITION po1j;
+ALTER INDEX pob ATTACH PARTITION po1i;
+ALTER TABLE po ADD CONSTRAINT z CHECK (a > 0), ADD CONSTRAINT n NOT NULL a;
+ALTER TABLE ONLY po ALTER CONSTRAINT z NOT ENFORCED;
+ALTER TABLE ONLY po ALTER CONSTRAINT nope DEFERRABLE;
+ALTER TABLE ONLY po ALTER CONSTRAINT n NO INHERIT;
+ALTER TABLE ONLY po1 ALTER CONSTRAINT z NOT ENFORCED;
+DROP TABLE po, px;
+-- a partition's own key under the partitioned table's: an index of the same columns is taken, whichever kind of key it is for
+CREATE TABLE pk (a int, b int NOT NULL) PARTITION BY RANGE (b);
+CREATE TABLE pk1 PARTITION OF pk (CONSTRAINT u UNIQUE (b)) FOR VALUES FROM (0) TO (9);
+CREATE TABLE pk2 PARTITION OF pk (CONSTRAINT v PRIMARY KEY (b)) FOR VALUES FROM (9) TO (20);
+ALTER TABLE pk ADD PRIMARY KEY (b);
+CREATE TABLE pk3 (a int, b int NOT NULL, UNIQUE (b));
+ALTER TABLE pk ATTACH PARTITION pk3 FOR VALUES FROM (20) TO (30);
+SELECT i.indexrelid::regclass, i.indisprimary, h.inhparent::regclass, c.contype, c.conislocal, c.coninhcount
+  FROM pg_index i LEFT JOIN pg_inherits h ON h.inhrelid = i.indexrelid LEFT JOIN pg_constraint c ON c.conindid = i.indexrelid
+ WHERE i.indrelid IN ('pk'::regclass, 'pk1'::regclass, 'pk2'::regclass, 'pk3'::regclass) ORDER BY i.indexrelid::regclass::text;
+INSERT INTO pk VALUES (1, 1);
+INSERT INTO pk1 VALUES (2, 1);
+INSERT INTO pk VALUES (2, 1) ON CONFLICT (b) DO UPDATE SET a = 7 RETURNING *;
+CREATE TABLE pkr (b int REFERENCES pk);
+INSERT INTO pkr VALUES (1), (2);
+DELETE FROM pk1;
+INSERT INTO pkr VALUES (1);
+DELETE FROM pk1;
+DROP TABLE pk, pkr;
+-- a primary key of a parent alone
+CREATE TABLE ip (a int);
+CREATE TABLE ic () INHERITS (ip);
+ALTER TABLE ONLY ip ADD PRIMARY KEY (a);
+ALTER TABLE ic ADD CONSTRAINT n NOT NULL a NOT VALID;
+ALTER TABLE ONLY ip ADD PRIMARY KEY (a);
+ALTER TABLE ic VALIDATE CONSTRAINT n;
+ALTER TABLE ONLY ip ADD PRIMARY KEY (a);
+SELECT conrelid::regclass, conname, conislocal, coninhcount FROM pg_constraint WHERE conrelid IN ('ip'::regclass, 'ic'::regclass) ORDER BY 1::text, 2;
+DROP TABLE ip CASCADE;
+CREATE TABLE ip (a int NOT NULL, d int GENERATED ALWAYS AS (1) STORED);
+CREATE TABLE ic (a int CONSTRAINT n NOT NULL, e int CONSTRAINT n NOT NULL) INHERITS (ip);
+CREATE TABLE ic (d serial) INHERITS (ip);
+DROP TABLE ip;

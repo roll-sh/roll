@@ -1009,17 +1009,7 @@ impl Ddl<'_, '_> {
             }
             None => None,
         };
-        // ChooseIndexColumnNames: a repeated name gets a number.
-        let mut names: Vec<String> = Vec::new();
-        for n in name_parts {
-            let mut cur = n.clone();
-            let mut i = 1;
-            while names.contains(&cur) {
-                cur = format!("{n}{i}");
-                i += 1;
-            }
-            names.push(cur);
-        }
+        let names = unlike(name_parts);
         Ok(IndexParts {
             columns,
             include,
@@ -7620,4 +7610,19 @@ impl Deleted {
             (cons, defs)
         })
     }
+}
+
+/// ChooseIndexColumnNames: a repeated name gets a number.
+pub(super) fn unlike(parts: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for n in parts {
+        let mut cur = n.clone();
+        let mut i = 1;
+        while names.contains(&cur) {
+            cur = format!("{n}{i}");
+            i += 1;
+        }
+        names.push(cur);
+    }
+    names
 }
