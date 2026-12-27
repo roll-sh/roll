@@ -1295,25 +1295,20 @@ impl Deparser<'_, '_> {
                 // one or as its elements, or the call wouldn't be read back.)
                 let array = (self.cat.functions.get(&def.oid))
                     .is_some_and(|f| f.is_variadic() && args.len() == f.args.len() && def.arg_names.iter().all(|n| n.is_empty()));
-                if (def.spread || array)
-                    && let Some((last, rest)) = args.split_last()
-                {
-                    self.list(rest)?;
-                    if !rest.is_empty() {
-                        self.buf.push_str(", ");
-                    }
-                    self.buf.push_str("VARIADIC ");
-                    self.expr(last, true)?;
-                } else if self.cat.functions.contains_key(&def.oid)
+                let spread = def.spread || array;
+                let named = self.cat.functions.contains_key(&def.oid)
                     && def.arg_names.len() == args.len()
-                    && def.arg_names.iter().any(|n| !n.is_empty())
-                {
-                    // A call in named notation (`f(a, flag => x)`).
-                    for (i, (a, n)) in args.iter().zip(&def.arg_names).enumerate() {
+                    && def.arg_names.iter().any(|n| !n.is_empty());
+                if spread || named {
+                    // `f(a, flag => x, VARIADIC list => y)`.
+                    for (i, a) in args.iter().enumerate() {
                         if i > 0 {
                             self.buf.push_str(", ");
                         }
-                        if !n.is_empty() {
+                        if spread && i + 1 == args.len() {
+                            self.buf.push_str("VARIADIC ");
+                        }
+                        if let Some(n) = def.arg_names.get(i).filter(|n| named && !n.is_empty()) {
                             self.buf.push_str(&format!("{} => ", quote_ident(n)));
                         }
                         self.expr(a, true)?;

@@ -1,0 +1,251 @@
+> CREATE SCHEMA vs
+-- CREATE SCHEMA
+
+> SET search_path = vs
+-- SET
+
+> CREATE FUNCTION va(VARIADIC v int[]) RETURNS int LANGUAGE sql STABLE AS 'SELECT array_length($1, 1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vb(a text, VARIADIC v anyarray) RETURNS text LANGUAGE sql STABLE AS 'SELECT $1 || array_length($2, 1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vt(VARIADIC v int[]) RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT unnest($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vo(VARIADIC v int[], OUT p int, OUT q int) LANGUAGE sql STABLE AS 'SELECT $1[1], array_length($1, 1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vd(a int, VARIADIC v int[] DEFAULT '{}') RETURNS int LANGUAGE sql STABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE AGGREGATE vg(VARIADIC int[]) (SFUNC = array_cat, STYPE = int[])
+-- CREATE AGGREGATE
+
+> CREATE TABLE t (x int, arr int[])
+-- CREATE TABLE
+
+> CREATE VIEW w1 AS SELECT va(1, 2, 3), va(VARIADIC ARRAY[1, 2]) b, va(x, x) c, va(VARIADIC arr) d FROM t
+-- CREATE VIEW
+
+> CREATE VIEW w2 AS SELECT vb('a', 1, 2), vb('a', VARIADIC ARRAY['x', 'y']) b, vb(a => 'q', VARIADIC v => ARRAY[1]) c
+-- CREATE VIEW
+
+> CREATE VIEW w3 AS SELECT * FROM vt(1, 2, 3) f(k)
+-- CREATE VIEW
+
+> CREATE VIEW w4 AS SELECT vt(4, 5), (vo(7, 8)).p AS o, (vo(7, 8)).*
+-- CREATE VIEW
+
+> CREATE VIEW w5 AS SELECT * FROM vt(VARIADIC ARRAY[1, 2]) WITH ORDINALITY
+-- CREATE VIEW
+
+> CREATE VIEW w6 AS SELECT * FROM ROWS FROM (vt(1, 2), generate_series(1, 3)) z
+-- CREATE VIEW
+
+> CREATE VIEW w7 AS SELECT vd(1), vd(1, 2) b, format('%s %s', 1, 2) f, format('%s', VARIADIC ARRAY[1]) g, concat(1, 2) h, num_nulls(VARIADIC arr) i FROM t
+-- CREATE VIEW
+
+> CREATE VIEW w8 AS SELECT vg(1, x) k FROM t
+-- CREATE VIEW
+
+> CREATE RULE r AS ON INSERT TO t DO ALSO SELECT va(new.x, 2)
+-- CREATE RULE
+
+> CREATE FUNCTION fb() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT va(1, 2); END
+-- CREATE FUNCTION
+
+> ALTER TABLE t ADD CONSTRAINT vc CHECK (va(x, 2) > 1), ALTER x SET DEFAULT va(1, 2)
+-- ALTER TABLE
+
+> CREATE FUNCTION dq("A b" int, "select" int DEFAULT 7, OUT p int, OUT q int) LANGUAGE sql STABLE AS 'SELECT $1, $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION df(a int, b text DEFAULT 'z', c int DEFAULT 3) RETURNS text LANGUAGE sql STABLE AS 'SELECT $1 || $2 || $3'
+-- CREATE FUNCTION
+
+> CREATE VIEW w9 AS SELECT (dq("A b" => 1)).q AS m, (dq("select" => 2, "A b" => 1)).p AS n, df(1), df(1, 'k') b, df(1, c => 9) c, f.* FROM dq(5) f
+-- CREATE VIEW
+
+> CREATE VIEW x1 AS SELECT * FROM df(1, c => 4), dq("select" => 1, "A b" => 2)
+-- CREATE VIEW
+
+> SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname ~ '^[wx][0-9]$' ORDER BY 1
+relname:name | pg_get_viewdef:text
+w1 |  SELECT va(VARIADIC ARRAY[1, 2, 3]) AS va,
+    va(VARIADIC ARRAY[1, 2]) AS b,
+    va(VARIADIC ARRAY[x, x]) AS c,
+    va(VARIADIC arr) AS d
+   FROM t;
+w2 |  SELECT vb('a'::text, VARIADIC ARRAY[1, 2]) AS vb,
+    vb('a'::text, VARIADIC ARRAY['x'::text, 'y'::text]) AS b,
+    vb(a => 'q'::text, VARIADIC v => ARRAY[1]) AS c;
+w3 |  SELECT k
+   FROM vt(VARIADIC ARRAY[1, 2, 3]) f(k);
+w4 |  SELECT vt(VARIADIC ARRAY[4, 5]) AS vt,
+    (vo(VARIADIC ARRAY[7, 8])).p AS o,
+    (vo(VARIADIC ARRAY[7, 8])).p AS p,
+    (vo(VARIADIC ARRAY[7, 8])).q AS q;
+w5 |  SELECT vt,
+    ordinality
+   FROM vt(VARIADIC ARRAY[1, 2]) WITH ORDINALITY vt(vt, ordinality);
+w6 |  SELECT vt,
+    generate_series
+   FROM ROWS FROM(vt(VARIADIC ARRAY[1, 2]), generate_series(1, 3)) z(vt, generate_series);
+w7 |  SELECT vd(1) AS vd,
+    vd(1, VARIADIC ARRAY[2]) AS b,
+    format('%s %s'::text, 1, 2) AS f,
+    format('%s'::text, VARIADIC ARRAY[1]) AS g,
+    concat(1, 2) AS h,
+    num_nulls(VARIADIC arr) AS i
+   FROM t;
+w8 |  SELECT vg(VARIADIC ARRAY[1, x]) AS k
+   FROM t;
+w9 |  SELECT (dq("A b" => 1)).q AS m,
+    (dq("select" => 2, "A b" => 1)).p AS n,
+    df(1) AS df,
+    df(1, 'k'::text) AS b,
+    df(1, c => 9) AS c,
+    p,
+    q
+   FROM dq(5) f(p, q);
+x1 |  SELECT df.df,
+    dq.p,
+    dq.q
+   FROM df(1, c => 4) df(df),
+    dq("select" => 1, "A b" => 2) dq(p, q);
+-- SELECT 10
+
+> SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r'
+pg_get_ruledef:text
+CREATE RULE r AS
+    ON INSERT TO vs.t DO  SELECT va(VARIADIC ARRAY[new.x, 2]) AS va;
+-- SELECT 1
+
+> SELECT pg_get_function_sqlbody('fb'::regproc)
+pg_get_function_sqlbody:text
+BEGIN ATOMIC
+ SELECT va(VARIADIC ARRAY[1, 2]) AS va;
+END
+-- SELECT 1
+
+> SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'vc'
+pg_get_constraintdef:text
+CHECK ((va(VARIADIC ARRAY[x, 2]) > 1))
+-- SELECT 1
+
+> SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 't'::regclass
+pg_get_expr:text
+va(VARIADIC ARRAY[1, 2])
+-- SELECT 1
+
+> INSERT INTO t VALUES (1, '{4,5,6}')
+va:int4
+2
+-- INSERT 0 1
+
+> SELECT * FROM w1
+va:int4 | b:int4 | c:int4 | d:int4
+3 | 2 | 2 | 3
+-- SELECT 1
+
+> SELECT * FROM w2
+vb:text | b:text | c:text
+a2 | a2 | q1
+-- SELECT 1
+
+> SELECT * FROM w3
+k:int4
+1
+2
+3
+-- SELECT 3
+
+> SELECT * FROM w4
+vt:int4 | o:int4 | p:int4 | q:int4
+4 | 7 | 7 | 2
+5 | 7 | 7 | 2
+-- SELECT 2
+
+> SELECT * FROM w5
+vt:int4 | ordinality:int8
+1 | 1
+2 | 2
+-- SELECT 2
+
+> SELECT * FROM w6
+vt:int4 | generate_series:int4
+1 | 1
+2 | 2
+NULL | 3
+-- SELECT 3
+
+> SELECT * FROM w7
+vd:int4 | b:int4 | f:text | g:text | h:text | i:int4
+1 | 1 | 1 2 | 1 | 12 | 0
+-- SELECT 1
+
+> SELECT * FROM w8
+k:int4[]
+{1,1}
+-- SELECT 1
+
+> SELECT * FROM w9
+m:int4 | n:int4 | df:text | b:text | c:text | p:int4 | q:int4
+7 | 1 | 1z3 | 1k3 | 1z9 | 5 | 7
+-- SELECT 1
+
+> SELECT * FROM x1
+df:text | p:int4 | q:int4
+1z4 | 2 | 1
+-- SELECT 1
+
+> CREATE SCHEMA vd
+-- CREATE SCHEMA
+
+> DO $$ DECLARE r record; BEGIN FOR r IN SELECT relname, pg_get_viewdef(oid) AS d FROM pg_class WHERE relname ~ '^[wx][0-9]$' AND relnamespace = 'vs'::regnamespace ORDER BY 1 LOOP EXECUTE format('CREATE VIEW vd.%I AS %s', r.relname, r.d); END LOOP; END $$
+-- DO
+
+> SELECT a.relname, pg_get_viewdef(a.oid) = pg_get_viewdef(b.oid) AS same FROM pg_class a JOIN pg_class b USING (relname) WHERE a.relname ~ '^[wx][0-9]$' AND a.relnamespace = 'vs'::regnamespace AND b.relnamespace = 'vd'::regnamespace ORDER BY 1
+relname:name | same:bool
+w1 | t
+w2 | t
+w3 | t
+w4 | t
+w5 | t
+w6 | t
+w7 | t
+w8 | t
+w9 | t
+x1 | t
+-- SELECT 10
+
+> SELECT * FROM vd.w1
+va:int4 | b:int4 | c:int4 | d:int4
+3 | 2 | 2 | 3
+-- SELECT 1
+
+> SELECT * FROM vd.w9
+m:int4 | n:int4 | df:text | b:text | c:text | p:int4 | q:int4
+7 | 1 | 1z3 | 1k3 | 1z9 | 5 | 7
+-- SELECT 1
+
+> CREATE OR REPLACE FUNCTION df(a int, b text DEFAULT 'new', c int DEFAULT 4) RETURNS text LANGUAGE sql STABLE AS 'SELECT $1 || $2 || $3'
+-- CREATE FUNCTION
+
+> SELECT * FROM w9
+m:int4 | n:int4 | df:text | b:text | c:text | p:int4 | q:int4
+7 | 1 | 1new4 | 1k4 | 1new9 | 5 | 7
+-- SELECT 1
+
+> SELECT * FROM vd.w9
+m:int4 | n:int4 | df:text | b:text | c:text | p:int4 | q:int4
+7 | 1 | 1new4 | 1k4 | 1new9 | 5 | 7
+-- SELECT 1
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP SCHEMA vd, vs CASCADE
+-- DROP SCHEMA
+

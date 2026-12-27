@@ -9255,31 +9255,9 @@ impl Binder<'_, '_> {
             return Ok(None);
         };
         self.user_fn_loc.get_or_insert(f.location);
-        // Postgres's tree keeps a call in named notation as written (defaults not filled
-        // in): the arguments in their order, the named ones by name.
-        if self.deparse
-            && !f.func_variadic
-            && f.args.iter().any(|a| matches!(inner(a), Some(NodeEnum::NamedArgExpr(_))))
-        {
-            let mut args = Vec::new();
-            let mut arg_names = Vec::new();
-            for (i, a) in f.args.iter().enumerate() {
-                let (pos, n) = match inner(a) {
-                    Some(NodeEnum::NamedArgExpr(na)) => (
-                        fdef.args.iter().position(|(n, _)| n.as_deref() == Some(na.name.as_str())),
-                        na.name.as_str(),
-                    ),
-                    _ => (Some(i), ""),
-                };
-                let Some(e) = pos.and_then(|p| coerced.get(p)) else {
-                    return self.user_call(fdef, coerced, f.location).map(Some);
-                };
-                args.push(e.clone());
-                arg_names.push(func::intern(n));
-            }
-            let mut def = (*func::display_def(&fdef)).clone();
-            def.arg_names = arg_names;
-            return Ok(Some(Expr::Call(Arc::new(def), args, stored_type(&fdef))));
+        if self.deparse {
+            let (def, args) = stored_call(&fdef, coerced, f);
+            return Ok(Some(Expr::Call(def, args, stored_type(&fdef))));
         }
         self.user_call(fdef, coerced, f.location).map(Some)
     }
@@ -10675,6 +10653,33 @@ fn resolve_polymorphic(
         c.1 = subst(&c.1);
     }
     Ok(Arc::new(g))
+}
+
+/// A call `f` of `fdef`, bound with an argument for each parameter (`coerced`), as Postgres's tree keeps
+/// it: the arguments given, in their order, the named ones by name; the defaults aren't written into it
+/// (`f(1)` follows one changed later).
+pub(crate) fn stored_call(fdef: &crate::catalog::Function, coerced: Vec<Expr>, f: &pb::FuncCall) -> (Arc<FuncDef>, Vec<Expr>) {
+    let name = |a: &Node| match inner(a) {
+        Some(NodeEnum::NamedArgExpr(na)) => Some(na.name.clone()),
+        _ => None,
+    };
+    let names: Vec<Option<String>> = f.args.iter().map(name).collect();
+    if names.iter().any(Option::is_some) {
+        let at = |(i, n): (usize, &Option<String>)| match n {
+            Some(n) => fdef.args.iter().position(|(x, _)| x.as_deref() == Some(n.as_str())),
+            None => Some(i),
+        };
+        let args: Option<Vec<Expr>> = names.iter().enumerate().map(|x| at(x).and_then(|p| coerced.get(p)).cloned()).collect();
+        if let Some(args) = args {
+            let mut def = (*func::display_def(fdef)).clone();
+            def.spread = f.func_variadic;
+            def.arg_names = names.iter().map(|n| func::intern(n.as_deref().unwrap_or(""))).collect();
+            return (Arc::new(def), args);
+        }
+    }
+    let mut args = coerced;
+    args.truncate(f.args.len());
+    (func::display_def(fdef), args)
 }
 
 /// The type of a call in a query that is only stored: OUT parameters are the record's columns

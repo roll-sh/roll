@@ -404,13 +404,13 @@ impl D {
         self.value(c.val.as_ref().ok_or(Unhandled)?, false)
     }
 
-    /// `func_arg_expr`: a named argument's name isn't quoted.
+    /// `func_arg_expr`. (libpg_query's own leaves a named argument's name unquoted.)
     fn func_arg(&mut self, n: &Node) -> R {
         if let Some(E::NamedArgExpr(na)) = &n.node {
             if na.name.is_empty() {
                 return Err(Unhandled);
             }
-            self.s(&na.name);
+            self.ident(&na.name);
             self.s(" := ");
             if let Some(arg) = na.arg.as_deref() {
                 self.expr(arg, Ctx::AExpr)?;

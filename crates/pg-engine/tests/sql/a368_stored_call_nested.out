@@ -1,0 +1,211 @@
+> CREATE FUNCTION scn_ov(VARIADIC int[], OUT a int, OUT b int) LANGUAGE sql AS 'SELECT $1[1], array_length($1, 1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION scn_va(VARIADIC int[]) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT array_length($1, 1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION scn_vt(text, VARIADIC text[]) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1 || array_to_string($2, ''-'')'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION scn_vany(VARIADIC anyarray) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT array_length($1, 1)'
+-- CREATE FUNCTION
+
+> CREATE TABLE scn_t (i int, g int, s text)
+-- CREATE TABLE
+
+> INSERT INTO scn_t VALUES (1, 2, 'x'), (3, 4, 'y')
+-- INSERT 0 2
+
+> CREATE TABLE scn_l (r text)
+-- CREATE TABLE
+
+> CREATE VIEW scn_n01 AS SELECT row_to_json(scn_ov(VARIADIC ARRAY[i, g])) AS r FROM scn_t
+-- CREATE VIEW
+
+> CREATE FUNCTION scn_ovn(VARIADIC v int[], OUT p int, OUT q int) LANGUAGE sql STABLE AS 'SELECT $1[1], array_length($1, 1)'
+-- CREATE FUNCTION
+
+> CREATE VIEW scn_n14 AS SELECT row_to_json(scn_ovn(VARIADIC ARRAY[i, g])) AS r, row_to_json(scn_ovn(VARIADIC v => ARRAY[i, g])) AS s FROM scn_t
+-- CREATE VIEW
+
+> CREATE VIEW scn_n02 AS SELECT row_to_json(scn_ov(i, g)) AS r FROM scn_t
+-- CREATE VIEW
+
+> CREATE VIEW scn_n03 AS SELECT scn_va(scn_va(1, 2), scn_va(i, g, 3)) AS r FROM scn_t
+-- CREATE VIEW
+
+> CREATE VIEW scn_n04 AS SELECT abs(scn_va(i, g)) + coalesce(scn_va(VARIADIC ARRAY[i]), 0) AS r FROM scn_t
+-- CREATE VIEW
+
+> CREATE VIEW scn_n05 AS SELECT CASE WHEN scn_va(i, g) > 1 THEN scn_vt(s, 'a', scn_vt('b', 'c')) ELSE NULL END AS r FROM scn_t
+-- CREATE VIEW
+
+> CREATE VIEW scn_n06 AS SELECT (SELECT max(scn_va(i, x)) FROM generate_series(1, 2) x) AS r FROM scn_t
+-- CREATE VIEW
+
+> CREATE VIEW scn_n07 AS SELECT ARRAY[scn_va(i, g), scn_va(i)] AS r FROM scn_t
+-- CREATE VIEW
+
+> CREATE VIEW scn_n08 AS SELECT sum(scn_va(i, g)) OVER (ORDER BY scn_va(i, i, i)) AS r FROM scn_t
+-- CREATE VIEW
+
+> CREATE VIEW scn_n09 AS SELECT i FROM scn_t WHERE scn_va(i, g) = ANY (ARRAY[scn_va(1, 2)]) AND EXISTS (SELECT 1 FROM scn_t z WHERE scn_va(z.i, scn_t.g) = 2) GROUP BY i, scn_va(i, g) HAVING max(scn_va(g, g)) > 0 ORDER BY scn_va(i, i)
+-- CREATE VIEW
+
+> CREATE VIEW scn_n10 AS SELECT row_to_json(scn_ov(VARIADIC (SELECT array_agg(x) FROM generate_series(1, 3) x))) AS r
+-- CREATE VIEW
+
+> CREATE VIEW scn_n11 AS SELECT concat('a', scn_va(i, g)) AS r, format('%s-%s', scn_va(i), scn_vt(s, VARIADIC ARRAY['p', 'q'])) AS f, scn_vany(i, g) AS y, abs(scn_vany('a'::text, 'b')) AS z FROM scn_t
+-- CREATE VIEW
+
+> CREATE VIEW scn_n12 AS SELECT j.* FROM scn_t, LATERAL row_to_json(scn_ov(scn_t.i, scn_t.g)) j(r)
+-- CREATE VIEW
+
+> CREATE VIEW scn_n13 AS SELECT to_json(scn_ov(i, g)) ->> 'b' AS r, (scn_ov(i, g)).b AS c, jsonb_build_object('k', scn_va(i, g)) AS o FROM scn_t
+-- CREATE VIEW
+
+> CREATE TABLE scn_d (i int DEFAULT abs(scn_va(1, 2)), j int, k int GENERATED ALWAYS AS (abs(scn_va(1, scn_va(2, 3)))) STORED, CHECK (abs(scn_va(i, j)) > 0))
+-- CREATE TABLE
+
+> CREATE INDEX scn_di ON scn_d (abs(scn_va(i, j))) WHERE abs(scn_va(j)) > 0
+-- CREATE INDEX
+
+> CREATE RULE scn_r AS ON INSERT TO scn_t DO ALSO INSERT INTO scn_l VALUES (row_to_json(scn_ov(new.i, new.g))::text)
+-- CREATE RULE
+
+> CREATE FUNCTION scn_b1() RETURNS SETOF json LANGUAGE sql BEGIN ATOMIC SELECT row_to_json(scn_ov(VARIADIC ARRAY[i, g])) FROM scn_t; END
+-- CREATE FUNCTION
+
+> CREATE FUNCTION scn_b2(x int DEFAULT abs(scn_va(1, 2, 3))) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT abs(scn_va(x, scn_va(x, x))); END
+-- CREATE FUNCTION
+
+> INSERT INTO scn_t VALUES (5, 6, 'z')
+-- INSERT 0 1
+
+> SELECT * FROM scn_l
+r:text
+{"a":5,"b":2}
+-- SELECT 1
+
+> SELECT relname, pg_get_viewdef(oid) FROM pg_class WHERE relname ~ '^scn_n[0-9][0-9]$' ORDER BY 1
+relname:name | pg_get_viewdef:text
+scn_n01 |  SELECT row_to_json(scn_ov(VARIADIC ARRAY[i, g])) AS r
+   FROM scn_t;
+scn_n02 |  SELECT row_to_json(scn_ov(VARIADIC ARRAY[i, g])) AS r
+   FROM scn_t;
+scn_n03 |  SELECT scn_va(VARIADIC ARRAY[scn_va(VARIADIC ARRAY[1, 2]), scn_va(VARIADIC ARRAY[i, g, 3])]) AS r
+   FROM scn_t;
+scn_n04 |  SELECT (abs(scn_va(VARIADIC ARRAY[i, g])) + COALESCE(scn_va(VARIADIC ARRAY[i]), 0)) AS r
+   FROM scn_t;
+scn_n05 |  SELECT
+        CASE
+            WHEN (scn_va(VARIADIC ARRAY[i, g]) > 1) THEN scn_vt(s, VARIADIC ARRAY['a'::text, scn_vt('b'::text, VARIADIC ARRAY['c'::text])])
+            ELSE NULL::text
+        END AS r
+   FROM scn_t;
+scn_n06 |  SELECT ( SELECT max(scn_va(VARIADIC ARRAY[scn_t.i, x.x])) AS max
+           FROM generate_series(1, 2) x(x)) AS r
+   FROM scn_t;
+scn_n07 |  SELECT ARRAY[scn_va(VARIADIC ARRAY[i, g]), scn_va(VARIADIC ARRAY[i])] AS r
+   FROM scn_t;
+scn_n08 |  SELECT sum(scn_va(VARIADIC ARRAY[i, g])) OVER (ORDER BY (scn_va(VARIADIC ARRAY[i, i, i]))) AS r
+   FROM scn_t;
+scn_n09 |  SELECT i
+   FROM scn_t
+  WHERE ((scn_va(VARIADIC ARRAY[i, g]) = ANY (ARRAY[scn_va(VARIADIC ARRAY[1, 2])])) AND (EXISTS ( SELECT 1
+           FROM scn_t z
+          WHERE (scn_va(VARIADIC ARRAY[z.i, scn_t.g]) = 2))))
+  GROUP BY i, (scn_va(VARIADIC ARRAY[i, g]))
+ HAVING (max(scn_va(VARIADIC ARRAY[g, g])) > 0)
+  ORDER BY (scn_va(VARIADIC ARRAY[i, i]));
+scn_n10 |  SELECT row_to_json(scn_ov(VARIADIC ( SELECT array_agg(x.x) AS array_agg
+           FROM generate_series(1, 3) x(x)))) AS r;
+scn_n11 |  SELECT concat('a', scn_va(VARIADIC ARRAY[i, g])) AS r,
+    format('%s-%s'::text, scn_va(VARIADIC ARRAY[i]), scn_vt(s, VARIADIC ARRAY['p'::text, 'q'::text])) AS f,
+    scn_vany(VARIADIC ARRAY[i, g]) AS y,
+    abs(scn_vany(VARIADIC ARRAY['a'::text, 'b'::text])) AS z
+   FROM scn_t;
+scn_n12 |  SELECT j.r
+   FROM scn_t,
+    LATERAL row_to_json(scn_ov(VARIADIC ARRAY[scn_t.i, scn_t.g])) j(r);
+scn_n13 |  SELECT (to_json(scn_ov(VARIADIC ARRAY[i, g])) ->> 'b'::text) AS r,
+    (scn_ov(VARIADIC ARRAY[i, g])).b AS c,
+    jsonb_build_object('k', scn_va(VARIADIC ARRAY[i, g])) AS o
+   FROM scn_t;
+scn_n14 |  SELECT row_to_json(scn_ovn(VARIADIC ARRAY[i, g])) AS r,
+    row_to_json(scn_ovn(VARIADIC v => ARRAY[i, g])) AS s
+   FROM scn_t;
+-- SELECT 14
+
+> SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'scn_d'::regclass ORDER BY 1
+pg_get_expr:text
+abs(scn_va(VARIADIC ARRAY[1, 2]))
+abs(scn_va(VARIADIC ARRAY[1, scn_va(VARIADIC ARRAY[2, 3])]))
+-- SELECT 2
+
+> SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'scn_d'::regclass AND contype = 'c'
+pg_get_constraintdef:text
+CHECK ((abs(scn_va(VARIADIC ARRAY[i, j])) > 0))
+-- SELECT 1
+
+> SELECT pg_get_indexdef('scn_di'::regclass), pg_get_ruledef((SELECT oid FROM pg_rewrite WHERE rulename = 'scn_r')), pg_get_functiondef('scn_b1'::regproc), pg_get_functiondef('scn_b2'::regproc)
+pg_get_indexdef:text | pg_get_ruledef:text | pg_get_functiondef:text | pg_get_functiondef:text
+CREATE INDEX scn_di ON public.scn_d USING btree (abs(scn_va(VARIADIC ARRAY[i, j]))) WHERE (abs(scn_va(VARIADIC ARRAY[j])) > 0) | CREATE RULE scn_r AS
+    ON INSERT TO public.scn_t DO  INSERT INTO scn_l (r)
+  VALUES ((row_to_json(scn_ov(VARIADIC ARRAY[new.i, new.g])))::text); | CREATE OR REPLACE FUNCTION public.scn_b1()
+ RETURNS SETOF json
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT row_to_json(scn_ov(VARIADIC ARRAY[scn_t.i, scn_t.g])) AS row_to_json
+    FROM scn_t;
+END
+ | CREATE OR REPLACE FUNCTION public.scn_b2(x integer DEFAULT abs(scn_va(VARIADIC ARRAY[1, 2, 3])))
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT abs(scn_va(VARIADIC ARRAY[x, scn_va(VARIADIC ARRAY[x, x])])) AS abs;
+END
+
+-- SELECT 1
+
+> SELECT * FROM scn_n01 ORDER BY 1::text
+r:json
+{"a":1,"b":2}
+{"a":3,"b":2}
+{"a":5,"b":2}
+-- SELECT 3
+
+> SELECT * FROM scn_n10
+r:json
+{"a":1,"b":3}
+-- SELECT 1
+
+> SELECT * FROM scn_n13 ORDER BY c
+r:text | c:int4 | o:jsonb
+2 | 2 | {"k": 2}
+2 | 2 | {"k": 2}
+2 | 2 | {"k": 2}
+-- SELECT 3
+
+> DROP TABLE scn_t, scn_l, scn_d CASCADE
+NOTICE 00000: drop cascades to 14 other objects
+DETAIL: drop cascades to view scn_n01
+DETAIL: drop cascades to view scn_n14
+DETAIL: drop cascades to view scn_n02
+DETAIL: drop cascades to view scn_n03
+DETAIL: drop cascades to view scn_n04
+DETAIL: drop cascades to view scn_n05
+DETAIL: drop cascades to view scn_n06
+DETAIL: drop cascades to view scn_n07
+DETAIL: drop cascades to view scn_n08
+DETAIL: drop cascades to view scn_n09
+DETAIL: drop cascades to view scn_n11
+DETAIL: drop cascades to view scn_n12
+DETAIL: drop cascades to view scn_n13
+DETAIL: drop cascades to function scn_b1()
+-- DROP TABLE
+
+> DROP FUNCTION scn_b2(int), scn_ov(int[]), scn_ovn(int[]), scn_va(int[]), scn_vt(text, text[]), scn_vany(anyarray) CASCADE
+NOTICE 00000: drop cascades to view scn_n10
+-- DROP FUNCTION
+

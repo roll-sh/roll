@@ -2497,11 +2497,8 @@ impl Deparser<'_, '_> {
                                         else {
                                             return Ok(());
                                         };
-                                        calls.push((
-                                            crate::sql::func::display_def(&fdef),
-                                            args,
-                                            fdef.ret.clone(),
-                                        ));
+                                        let (def, args) = crate::sql::binder::stored_call(&fdef, args, fc);
+                                        calls.push((def, args, fdef.ret.clone()));
                                     }
                                 }
                                 if calls.len() > before {
