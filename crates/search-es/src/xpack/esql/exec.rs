@@ -1683,17 +1683,13 @@ fn compile_stage(src: &Src<'_>, cmd: &Cmd, cols: &[Col]) -> EsResult<(Stage, Vec
                 return Err(verification(src, cond.start, &format!("Condition expression needs to be boolean, found [{}]", t.name().to_ascii_uppercase())));
             }
             // Equalities of a left column with a lookup field key the lookup rows.
-            fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+            let (mut parts, mut todo): (Vec<&Expr>, Vec<&Expr>) = (Vec::new(), vec![cond]);
+            while let Some(e) = todo.pop() {
                 match &e.kind {
-                    ExprKind::Bin(BinOp::And, a, b) => {
-                        conjuncts(a, out);
-                        conjuncts(b, out);
-                    }
-                    _ => out.push(e),
+                    ExprKind::Bin(BinOp::And, a, b) => todo.extend([&**b, &**a]),
+                    _ => parts.push(e),
                 }
             }
-            let mut parts = Vec::new();
-            conjuncts(cond, &mut parts);
             let (mut eq, mut lk_idx) = (Vec::new(), Vec::new());
             for p in parts {
                 if let ExprKind::Bin(BinOp::Eq, a, b) = &p.kind

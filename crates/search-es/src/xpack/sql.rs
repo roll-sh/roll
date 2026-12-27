@@ -127,15 +127,23 @@ struct P<'a> {
     /// `params` for the `?` placeholders, in order.
     params: &'a [V],
     next_param: usize,
+    /// Nesting of the expression being parsed ([`P::nest`]).
+    depth: usize,
 }
 
-/// `SqlParser.MAX_EXPRESSION_DEPTH`, as its pre-scan counts it ([`prescan`]).
-const MAX_EXPRESSION_DEPTH: usize = 250;
+/// `SqlParser.MAX_EXPRESSION_DEPTH`, as its pre-scan counts it ([`prescan`]), and whatever else
+/// nests, as it parses ([`P::nest`]). Elasticsearch's is 250: a stack overflow aborts the whole
+/// node, so roll's is lower.
+const MAX_EXPRESSION_DEPTH: usize = 150;
 
 /// The tallest tree a statement may build. Elasticsearch doesn't bound operator chains (only
 /// its JVM stack does), but the tree is walked and dropped recursively, and a stack overflow
 /// aborts the whole node: roll's own bound.
 const MAX_TREE_HEIGHT: usize = 1000;
+
+fn too_deep_at(src: &str, at: usize) -> EsError {
+    parsing(src, at, &format!("SQL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})"))
+}
 
 /// `SqlParser`'s pre-scan of the tokens, before anything parses: parentheses nest, and a run
 /// of `NOT`s or signs adds to the nesting it is in.
@@ -150,7 +158,7 @@ fn prescan(src: &str, t: &[(T, usize, usize)]) -> EsResult<()> {
             other => (run, operand) = (0, matches!(other, T::Word(_) | T::Quoted(_) | T::Str(_) | T::Int(_) | T::Dec(_) | T::Op("?"))),
         }
         if parens + run > MAX_EXPRESSION_DEPTH {
-            return Err(parsing(src, *at, &format!("SQL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})")));
+            return Err(too_deep_at(src, *at));
         }
     }
     Ok(())
@@ -259,11 +267,16 @@ impl P<'_> {
         }
         Ok(e)
     }
-    /// Parses one nesting level deeper (on a fresh stack segment when this one runs low; the
-    /// pre-scan bounds how deep).
+    /// Parses one nesting level deeper (on a fresh stack segment when this one runs low), and no
+    /// deeper than an operand inside as many parentheses as the pre-scan lets through.
     fn nest(&mut self, f: impl FnOnce(&mut Self) -> EsResult<Expr>) -> EsResult<Expr> {
-        let e = crate::stack::maybe_grow(|| f(self))?;
-        self.tall(e)
+        if self.depth > MAX_EXPRESSION_DEPTH {
+            return Err(too_deep_at(self.src, self.pos()));
+        }
+        self.depth += 1;
+        let e = crate::stack::maybe_grow(|| f(self));
+        self.depth -= 1;
+        self.tall(e?)
     }
     fn expr(&mut self) -> EsResult<Expr> {
         let e = self.or()?;
@@ -681,7 +694,7 @@ fn sql_like(pattern: &str, text: &str) -> bool {
 fn parse_with(src: &str, params: &[V]) -> EsResult<Stmt> {
     let t = lex(src)?;
     prescan(src, &t)?;
-    let mut p = P { src, t, i: 0, params, next_param: 0 };
+    let mut p = P { src, t, i: 0, params, next_param: 0, depth: 0 };
     if p.eat_kw("SHOW") {
         if p.eat_kw("TABLES") {
             let like = if p.eat_kw("LIKE") {
