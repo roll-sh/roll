@@ -375,6 +375,7 @@ impl Session {
         let unlocked = TableLocks::default();
         let grown = self.grown.mark();
         let (looks, mut looked) = (Arc::<crate::planner::Looks>::default(), false);
+        let mut assigns = false;
         loop {
             for ranges in looks.wanted() {
                 let rows = self.engine.catalog.look(&ranges).await?;
@@ -402,6 +403,9 @@ impl Session {
                     text: (&self.text.0, self.text.1),
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
+                    executes: self.executes,
+                    // (A function may give one a value.)
+                    given: !assigns && functions.is_empty(),
                     system: &system,
                     locked: if own { &unlocked } else { &self.locked },
                     temporary: &self.temporary,
@@ -414,6 +418,11 @@ impl Session {
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
                 match roomy(self.text.0.len(), || what.bind(&mut b)) {
+                    // The variables it gives a value aren't what they were.
+                    Ok(_) if b.assigns && !assigns => {
+                        assigns = true;
+                        vec![]
+                    }
                     // It is planned once more with what it wanted to know.
                     Ok(_) if !looked && !looks.wanted().is_empty() => {
                         looked = true;
@@ -762,8 +771,8 @@ impl Session {
                 s.options.calc_found_rows = false;
             }
             if let Some(l) = all.limit.take() {
-                window.skip = l.offset.as_ref().map_or(Ok(0), |e| constant(e, params))?;
-                window.limit = constant(&l.count, params)?;
+                window.skip = l.offset.as_ref().map_or(Ok(0), |e| constant(e, params, self.executes))?;
+                window.limit = constant(&l.count, params, self.executes)?;
             }
             window.count_all = true;
             self.warnings.warn(1287, "SQL_CALC_FOUND_ROWS is deprecated and will be removed in a future release. Consider using two separate queries instead.");
@@ -1295,17 +1304,12 @@ struct Window {
 }
 
 /// A LIMIT's number.
-fn constant(e: &ast::Expr, params: &Params) -> Result<u64> {
-    let n = match &e.kind {
-        ast::ExprKind::Literal(ast::Literal::Int(n)) => Some(*n),
-        ast::ExprKind::Param(p) => match params.get(*p as usize) {
-            Some((Value::Int(n), _)) => u64::try_from(*n).ok(),
-            Some((Value::UInt(n), _)) => Some(*n),
-            _ => None,
-        },
-        _ => None,
-    };
-    n.ok_or_else(|| Error::new(1210, "Incorrect arguments to LIMIT"))
+fn constant(e: &ast::Expr, params: &Params, by: &str) -> Result<u64> {
+    match &e.kind {
+        ast::ExprKind::Literal(ast::Literal::Int(n)) => Ok(*n),
+        ast::ExprKind::Param(p) => crate::bind::limit_of(params.get(*p as usize).map_or(&Value::Null, |(v, _)| v), by),
+        _ => Err(Error::new(1210, "Incorrect arguments to LIMIT")),
+    }
 }
 
 /// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are.

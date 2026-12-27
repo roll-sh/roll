@@ -312,20 +312,49 @@ pub enum Place {
 /// left is a value outside of the type's range.
 pub fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> {
     if to.is_integer() {
-        let n = cast::to_i128(v, from, env)?;
+        let text = match v {
+            Value::Bytes(b) if from.is_string() && !from.literal_bits => Some(std::str::from_utf8(b).ok().and_then(|s| s.parse::<i128>().ok())),
+            _ => None,
+        };
+        // The nearest one, and on which side of the value it is.
+        let (n, c) = match (v, text) {
+            (_, Some(Some(n))) => (n, Ordering::Equal),
+            (Value::Real(_), _) | (_, Some(None)) => {
+                let r = cast::to_f64(v, from, env)?;
+                let n = r.round() as i128;
+                (n, (n as f64).total_cmp(&(r + 0.0)))
+            }
+            (Value::Decimal(d), _) => match d.round(0).ok().and_then(|n| Some((n, n.to_i128()?))) {
+                Some((near, n)) => (n, near.cmp(d)),
+                None => return Ok(if d.is_negative() { Place::Under } else { Place::Over }),
+            },
+            _ => (cast::to_i128(v, from, env)?, Ordering::Equal),
+        };
         let (low, high) = to.int_range();
-        return Ok(match () {
+        let own = if to.unsigned { Value::UInt(n as u64) } else { Value::Int(n as i64) };
+        return Ok(match c {
             _ if n < low as i128 => Place::Under,
             _ if n > high as i128 => Place::Over,
-            _ if to.unsigned => Place::At(Value::UInt(n as u64)),
-            _ => Place::At(Value::Int(n as i64)),
+            Ordering::Equal => Place::At(own),
+            c => Place::Beside(own, c.is_gt()),
         });
     }
     Ok(match to.kind {
+        Kind::Float => {
+            let r = cast::to_f64(v, from, env)?;
+            let near = r as f32 as f64;
+            match near.partial_cmp(&r) {
+                _ if near.is_infinite() => if r < 0.0 { Place::Under } else { Place::Over },
+                Some(Ordering::Equal) => Place::At(Value::Real(near)),
+                c => Place::Beside(Value::Real(near), c == Some(Ordering::Greater)),
+            }
+        }
         Kind::Decimal => {
             let d = cast::to_decimal(v, from, env)?;
             let kept = d.round(to.scale).unwrap_or(d);
-            match kept.cmp(&d) {
+            // Beside a double it is compared as one.
+            let c = if let Value::Real(r) = v { kept.to_f64().partial_cmp(r).unwrap_or(Ordering::Equal) } else { kept.cmp(&d) };
+            match c {
                 _ if !kept.fits(to.length, to.scale) => if d.is_negative() { Place::Under } else { Place::Over },
                 Ordering::Equal => Place::At(Value::Decimal(kept)),
                 c => Place::Beside(Value::Decimal(kept), c.is_gt()),
@@ -365,6 +394,17 @@ fn apart(v: Value, is_low: bool, env: &Env) -> Value {
     match (v, &env.zone) {
         (Value::Timestamp(t), Zone::Named(_)) => Value::Timestamp(if is_low { t - MOST } else { t + MOST }),
         (v, _) => v,
+    }
+}
+
+/// Several values of a part are one double past its digits: a bound goes as far out as they can be, and the condition
+/// stays (`same_order` in the planner).
+fn spread(v: Value, from: &Type, to: &Type, is_low: bool) -> Value {
+    match v {
+        Value::Real(r) if from.is_real() && (to.kind == Kind::BigInt && r.abs() >= (1u64 << 53) as f64 || to.kind == Kind::Decimal && to.length > 15) => {
+            Value::Real(if is_low { r.next_down() } else { r.next_up() })
+        }
+        v => v,
     }
 }
 
@@ -466,7 +506,7 @@ fn range(prefix: Vec<u8>, part: Option<&KeyPart>, low: Edge<'_>, high: Edge<'_>,
         if v.is_null() {
             return Ok(None);
         }
-        Ok(match place(&v, ty, &part.ty, env)? {
+        Ok(match place(&spread(v, ty, &part.ty, is_low), ty, &part.ty, env)? {
             Place::At(v) => {
                 let v = if part.ty.kind == Kind::Timestamp { apart(v, is_low, env) } else { v };
                 let mut k = prefix.clone();

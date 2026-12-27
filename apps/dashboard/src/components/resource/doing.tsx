@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { lookAgain, NoAnswer } from "@/lib/in-time";
 import { Meanwhile } from "@/lib/only-mine";
 
@@ -59,7 +59,8 @@ export function Still({ says, from }: { says: string; from: number }) {
 /** Written without React, and not read out each second. */
 function Seconds({ from }: { from: number }) {
   const text = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
+  // (Its end runs before the ref is cleared; an effect's comes after, with a tick in between.)
+  useLayoutEffect(() => {
     const tell = () => (text.current!.textContent = `, ${spent(Math.floor((performance.now() - from) / 1000))}`);
     tell();
     const id = setInterval(tell, 1000);

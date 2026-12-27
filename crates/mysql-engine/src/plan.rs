@@ -21,6 +21,9 @@ use mysql_types::{Coercibility, Type, Value};
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
+/// What a copy of an expression counts for each of its [`Expr::nodes`]: itself, and what its lists and its call take.
+pub const NODE: usize = 2 * size_of::<Expr>();
+
 /// A bound expression: every name is a slot, every node has its type.
 #[derive(Debug, PartialEq)]
 pub struct Expr {
@@ -325,6 +328,28 @@ pub enum Op {
     Working { slots: Range<usize>, id: usize },
 }
 
+impl Node {
+    /// The same for EXISTS, which asks whether there is a row and nothing of what is in it: nobody evaluates the select
+    /// list, and neither order nor DISTINCT matters. `None`: it stays as it is. (MySQL drops DISTINCT and GROUP BY where
+    /// there is an OFFSET too, and then finds rows that aren't there.)
+    pub fn any_row(&self, columns: usize) -> Option<Node> {
+        let limited = |input: &Arc<Node>, limit: &Limit| match limit.offset {
+            None => Some(Op::Limit { input: Arc::new(input.any_row(columns)?), limit: limit.clone() }),
+            Some(_) => None,
+        };
+        let op = match &self.op {
+            Op::Limit { input, limit } | Op::Sort { input, top: Some(limit), .. } => limited(input, limit)?,
+            Op::Sort { input, top: None, .. } | Op::Distinct { input, .. } => return input.any_row(columns),
+            Op::Project { input, .. } => {
+                let nothing = crate::typing::constant(Value::Null, Type::new(mysql_types::Kind::Null));
+                Op::Project { input: input.clone(), exprs: vec![nothing; columns] }
+            }
+            _ => return None,
+        };
+        Some(Node { op, rows: self.rows, cost: self.cost })
+    }
+}
+
 /// An aggregate function bound to its arguments' types: they, its kind and its separator say all.
 #[derive(Clone, Debug)]
 pub struct Collect(pub Arc<mysql_types::agg::Aggregate>);
@@ -596,6 +621,11 @@ impl Expr {
     /// This expression and everything under it. Its height is the parser's to bound.
     pub fn any(&self, f: &mut impl FnMut(&Expr) -> bool) -> bool {
         f(self) || self.children().into_iter().any(|c| deeper(|| c.any(f)))
+    }
+
+    /// How many expressions it is made of, itself too.
+    pub fn nodes(&self) -> usize {
+        1 + self.children().into_iter().map(|c| deeper(|| c.nodes())).sum::<usize>()
     }
 
     pub fn height(&self) -> usize {

@@ -63,7 +63,6 @@ impl Binder<'_> {
             },
             A::Column(name) => self.column(name)?,
             A::UserVar(name) => {
-                self.varying += 1;
                 let name = name.name.to_lowercase();
                 // Of the lengths the server says of one.
                 let mut ty = self.settings.user_vars.get(&name).map_or(Type::varchar(65_532, Collation::BINARY), |(_, t)| t.clone());
@@ -73,12 +72,21 @@ impl Binder<'_> {
                     Kind::LongText => ty.length = 50_331_645,
                     _ => {}
                 }
-                typing::of(ExprKind::UserVar(name), ty, true)
+                let kind = match self.settings.given {
+                    // What it is now, all through the statement: an index can be asked for it.
+                    true => ExprKind::Const(self.settings.user_vars.get(&name).map_or(Value::Null, |(v, _)| v.clone())),
+                    false => {
+                        self.varying += 1;
+                        ExprKind::UserVar(name)
+                    }
+                };
+                typing::of(kind, ty, true)
             }
             A::AssignUserVar { name, value } => {
                 self.note(e.span, 1287, "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.");
                 let v = self.expr(value)?;
                 self.varying += 1;
+                self.assigns = true;
                 Expr { ty: v.ty.clone(), nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
             }
             A::SystemVar { scope, base, name } => {
@@ -187,6 +195,10 @@ impl Binder<'_> {
             }
             A::Exists(q) => {
                 let (n, _) = self.subquery(q)?;
+                let asked = &mut self.block().subqueries[n].query;
+                if let Some(root) = asked.root.any_row(asked.columns.len()) {
+                    *asked = Arc::new(Query { root, plain: None, ..Query::clone(asked) });
+                }
                 sure(ExprKind::Exists(n))
             }
             A::Case { operand, whens, otherwise } => {

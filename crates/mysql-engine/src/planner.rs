@@ -10,7 +10,7 @@ use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, Key
 use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
-use mysql_types::{Kind, Value};
+use mysql_types::{Kind, Result, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
 use std::sync::{Arc, Mutex};
@@ -241,9 +241,11 @@ fn implied(conditions: &mut Vec<Expr>) {
 /// Takes the tables of plain derived tables into the block, in place of what they would have made.
 /// What it returns for a slot of such a table is to stand wherever the slot was read; `kept` are
 /// slots that must stay (a subquery reads them by number).
-pub fn merge(f: &mut From, kept: &BTreeSet<usize>) -> BTreeMap<usize, Expr> {
+///
+/// `copies` is asked for room before an expression is copied, for so many nodes.
+pub fn merge(f: &mut From, kept: &BTreeSet<usize>, copies: &impl Fn(usize) -> Result<()>) -> Result<BTreeMap<usize, Expr>> {
     let mut out = BTreeMap::new();
-    let Some(tree) = f.tree.take() else { return out };
+    let Some(tree) = f.tree.take() else { return Ok(out) };
     let mut optional = BTreeSet::new();
     outer_items(&tree, false, &mut optional);
     let mut trees: BTreeMap<usize, Tree> = BTreeMap::new();
@@ -286,6 +288,7 @@ pub fn merge(f: &mut From, kept: &BTreeSet<usize>) -> BTreeMap<usize, Expr> {
         let Some(t) = &plain.from.tree else { continue };
         trees.insert(i, placed(t, base, &moved));
         f.filter.extend(plain.from.filter.iter().map(&moved));
+        copies(plain.exprs.iter().chain(&plain.from.filter).map(Expr::nodes).sum())?;
         for (s, e) in columns.zip(&plain.exprs) {
             let mut e = moved(e);
             e.nullable |= optional.contains(&i);
@@ -294,12 +297,22 @@ pub fn merge(f: &mut From, kept: &BTreeSet<usize>) -> BTreeMap<usize, Expr> {
     }
     f.tree = Some(replace(tree, &mut trees));
     if !out.is_empty() {
+        copies(growth(f.conditions(), &out))?;
         f.filter.iter_mut().for_each(|e| put(e, &out));
         if let Some(t) = &mut f.tree {
             put_in_tree(t, &out);
         }
     }
-    out
+    Ok(out)
+}
+
+/// The nodes that [`put`] would copy into these.
+pub fn growth<'e>(of: impl IntoIterator<Item = &'e Expr>, with: &BTreeMap<usize, Expr>) -> usize {
+    if with.is_empty() {
+        return 0;
+    }
+    let sizes: BTreeMap<usize, usize> = with.iter().map(|(s, e)| (*s, e.nodes())).collect();
+    of.into_iter().flat_map(|e| e.slots()).filter_map(|s| sizes.get(&s)).filter(|n| **n > 1).sum()
 }
 
 impl From {
@@ -700,6 +713,43 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Optio
 
 /// It can be asked where its slots are first known: it changes nothing, and isn't asked anew for a
 /// reason (`RAND()`).
+/// Whether a column of `ty` has the order of its index in a comparison with this, which becomes a key of that type;
+/// and then whether one value of the column at most equals it. (Beside a double an integer is one too, and past 2^53
+/// several are the same one.)
+fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
+    if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) {
+        return None;
+    }
+    let whole = ty.is_integer() && !matches!(ty.kind, Kind::Year | Kind::Bit);
+    let number = match &other.kind {
+        ExprKind::Const(Value::Bytes(b)) if other.ty.is_string() && !other.ty.literal_bits && !other.ty.dated => std::str::from_utf8(b).ok().and_then(|s| s.parse::<f64>().ok()),
+        ExprKind::Const(Value::Int(n)) => Some(*n as f64),
+        ExprKind::Const(Value::UInt(n)) => Some(*n as f64),
+        ExprKind::Const(Value::Real(r)) => Some(*r),
+        _ => None,
+    }.filter(|n| n.is_finite());
+    let small = number.is_some_and(|n| n.abs() < (1u64 << 53) as f64);
+    let same = match by {
+        As::Int => ty.is_integer(),
+        As::Decimal => ty.kind == Kind::Decimal || ty.is_integer() && other.ty.is_integer() || whole && (other.ty.kind == Kind::Decimal || other.ty.is_string() && number.is_some()),
+        As::Str(c) => ty.is_string() && ty.collation == c,
+        // (A text may be no date, which is an error, or comes before all of them.)
+        As::DateTime => ty.has_date() && other.ty.has_date() && !(ty.kind == Kind::Date && other.ty.kind != Kind::Date),
+        As::Time => ty.kind == Kind::Time && other.ty.kind == Kind::Time,
+        As::Real => match ty.kind {
+            Kind::Double => true,
+            Kind::Float => other.ty.is_numeric() || number.is_some(),
+            // A decimal of 15 digits is another double than the next one.
+            Kind::Decimal if other.ty.is_real() => return Some(ty.length <= 15),
+            _ if whole && other.ty.is_real() => return Some(ty.kind != Kind::BigInt || small),
+            _ => whole && small,
+        },
+        // A YEAR is compared by rules of its own for two digits.
+        As::Null | As::Json | As::Year => false,
+    };
+    same.then_some(true)
+}
+
 fn movable(e: &Expr) -> bool {
     !e.any(&mut |e| match &e.kind {
         ExprKind::AssignUserVar(..) | ExprKind::UserVar(_) | ExprKind::UserLock(..) => true,
@@ -755,21 +805,26 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
             // condition that an index can ask for, or the order that a LIMIT ends early (the next job of a queue), if
             // so few rows are passed on the way there. And nobody waits for rows it isn't about.
             // How many there are is looked up, not guessed: where fewer than the LIMIT wants, the order is read to its end.
+            // Where they are isn't known. The jobs that wait mostly come after all that are done: so at worst.
             let mut about = None;
             if let (Some(_), Some((looks, env)), true) = (lock, &f.looks, choices.iter().any(|c| c.stops)) {
                 let mut env = env.clone();
+                let mut counted = Vec::new();
                 for c in &mut choices {
                     if let Some(n) = crate::exec::scan::constant_ranges(table, c.index, &c.access, &mut env).and_then(|r| looks.rows(r)) {
                         c.reads = n;
-                        // Of those only some hold for the rest of what is asked.
-                        let hold = n * ask.passes(&c.answered);
-                        about = Some(about.map_or(hold, |a: f64| a.min(hold)));
+                        counted.push((n, c.answered.clone()));
                     }
                 }
+                // What an index was asked for a condition by itself is its share of the table.
+                let share = |n: usize| counted.iter().find(|(_, a)| a[..] == [n]).map(|(rows, _)| (rows / ask.table_rows()).min(1.0));
+                // Of those only some hold for the rest of what is asked.
+                let hold = |(n, answered): &(f64, Vec<usize>)| n * ask.passes_by(answered, share);
+                about = counted.iter().map(hold).reduce(f64::min);
             }
             let narrow = choices.iter().any(|c| !full(c));
             let locks = |c: &Choice| match (f.limit.filter(|_| c.stops), about) {
-                (Some(l), Some(about)) if about > 0.0 => (c.reads * l / about.min(c.reads)).min(c.reads),
+                (Some(l), Some(about)) => (c.reads - about.min(c.reads) + l).min(c.reads),
                 (Some(l), None) if !narrow => l.min(c.reads),
                 _ => c.reads,
             };
@@ -904,12 +959,17 @@ impl Ask<'_> {
 
     /// The share of rows that conditions let through, but for those `answered`.
     fn passes(&self, answered: &[usize]) -> f64 {
-        self.conditions.iter().enumerate().filter(|(n, _)| !answered.contains(n)).map(|(_, c)| match &c.kind {
+        self.passes_by(answered, |_| None)
+    }
+
+    /// [`Ask::passes`], where the share of some is known.
+    fn passes_by(&self, answered: &[usize], share: impl Fn(usize) -> Option<f64>) -> f64 {
+        self.conditions.iter().enumerate().filter(|(n, _)| !answered.contains(n)).map(|(n, c)| share(n).unwrap_or(match &c.kind {
             ExprKind::Compare(Compare::Eq | Compare::NullSafeEq, ..) => 0.1,
             ExprKind::Compare(Compare::Ne, ..) => 0.9,
             ExprKind::In(..) => 0.2,
             _ => 0.33,
-        }).product::<f64>().max(1e-6)
+        })).product::<f64>().max(1e-6)
     }
 
     /// What it costs to read on in the order asked for until LIMIT has its rows, of the `out` there are.
@@ -948,9 +1008,14 @@ impl Ask<'_> {
         Some((true, reverse.unwrap_or(false)))
     }
 
-    /// The value a condition compares this column with, when an index can be asked for it: it's
+    /// The value a condition compares this column with, when an index can be asked for just that: it's
     /// known before the row is, and compares as the index sorts.
     fn operand<'e>(&self, c: &'e Expr, column: usize) -> Option<(Compare, &'e Expr)> {
+        self.compared(c, column).filter(|(.., one)| *one).map(|(op, e, _)| (op, e))
+    }
+
+    /// [`Ask::operand`], and whether at most one value of the column equals it: see [`same_order`].
+    fn compared<'e>(&self, c: &'e Expr, column: usize) -> Option<(Compare, &'e Expr, bool)> {
         let ExprKind::Compare(op, a, b, by) = &c.kind else { return None };
         let slot = ExprKind::Slot(self.first + column);
         let (op, other) = match () {
@@ -961,19 +1026,8 @@ impl Ask<'_> {
         let here = self.own.clone();
         let known = other.slots().iter().all(|s| self.known.contains(s) && !here.contains(s));
         let ty = if a.kind == slot { &a.ty } else { &b.ty };
-        // The other side becomes a key of the column's type: that must keep its value and its order.
-        let same = match by.0.by {
-            As::Int => ty.is_integer(),
-            As::Decimal => ty.kind == Kind::Decimal || ty.is_integer() && other.ty.is_integer(),
-            As::Str(c) => ty.is_string() && ty.collation == c,
-            // (A text may be no date, which is an error, or comes before all of them.)
-            As::DateTime => ty.has_date() && other.ty.has_date() && !(ty.kind == Kind::Date && other.ty.kind != Kind::Date),
-            As::Time => ty.kind == Kind::Time && other.ty.kind == Kind::Time,
-            As::Real => ty.kind == Kind::Double,
-            // A YEAR is compared by rules of its own for two digits.
-            As::Null | As::Json | As::Year => false,
-        };
-        (known && same && movable(other)).then_some((op, other))
+        let one = same_order(by.0.by, ty, other)?;
+        (known && movable(other)).then_some((op, other, one))
     }
 
     /// The best access through an index; `None` when reading it is no better than the table.
@@ -994,10 +1048,10 @@ impl Ask<'_> {
             // A key of the first characters finds more than the value, and one local time can be
             // two of UTC: the condition stays.
             let exact = p.prefix.is_none() && self.table.columns[column].ty.kind != "timestamp";
-            let mut its = self.conditions.iter().enumerate().filter_map(|(n, c)| self.operand(c, column).map(|(op, e)| (n, op, e)));
+            let mut its = self.conditions.iter().enumerate().filter_map(|(n, c)| self.compared(c, column).map(|(op, e, one)| (n, op, e, one)));
             // A local time that was twice is two values.
             let twice = self.local && self.table.columns[column].ty.kind == "timestamp";
-            if let Some((n, op, e)) = its.clone().find(|(_, op, _)| matches!(op, Compare::Eq | Compare::NullSafeEq) && !twice) {
+            if let Some((n, op, e, _)) = its.clone().find(|(_, op, _, one)| matches!(op, Compare::Eq | Compare::NullSafeEq) && *one && !twice) {
                 prefix.push(e.clone());
                 null_safe.push(op == Compare::NullSafeEq);
                 if exact {
@@ -1019,7 +1073,8 @@ impl Ask<'_> {
                 break;
             }
             // Bounds of a descending part are its other way round, and NULL sorts first in both.
-            for (n, op, e) in its.by_ref() {
+            for (n, op, e, one) in its.by_ref() {
+                let exact = exact && one;
                 let bound = if matches!(op, Compare::Lt | Compare::Gt) && exact { Bound::Excluded(e.clone()) } else { Bound::Included(e.clone()) };
                 if op == Compare::Eq && matches!((&low, &high), (Bound::Unbounded, Bound::Unbounded)) {
                     (low, high) = (bound.clone(), bound);
@@ -1135,11 +1190,7 @@ impl Ask<'_> {
         }
         let mut out: Vec<Expr> = Vec::with_capacity(list.len());
         for (e, by) in list {
-            let same = match by.0.by {
-                As::Int => a.ty.is_integer(),
-                As::Str(c) => a.ty.is_string() && a.ty.collation == c,
-                _ => false,
-            };
+            let same = matches!(by.0.by, As::Int | As::Decimal | As::Real | As::Str(_)) && same_order(by.0.by, &a.ty, e) == Some(true);
             match &e.kind {
                 ExprKind::Const(Value::Null) => continue,
                 ExprKind::Const(_) if same => {}

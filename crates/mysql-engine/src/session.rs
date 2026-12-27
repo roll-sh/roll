@@ -43,6 +43,8 @@ pub struct Session {
     pub(crate) counts: Counts,
     pub(crate) vars: Vars,
     pub(crate) user_vars: UserVars,
+    /// What runs the prepared statement: `EXECUTE`, or the protocol's `mysqld_stmt_execute`.
+    pub(crate) executes: &'static str,
     /// Of the file that is being loaded.
     pub(crate) rows_before: u64,
     /// While the rows of one INSERT go in some at a time.
@@ -153,7 +155,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "EXECUTE", rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, new_password: None,
         }
     }
@@ -177,7 +179,7 @@ impl Session {
             tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
-            user_vars: UserVars::default(),
+            user_vars: UserVars::default(), executes: "EXECUTE",
             rows_before: 0,
             among: None,
             // Begun: none of its statements ends the transaction.
@@ -395,7 +397,7 @@ impl Session {
         ran
     }
 
-    pub(crate) async fn run_prepared(&mut self, id: u32, params: Vec<Param>, by: &str, sink: &mut dyn Sink) -> Result<()> {
+    pub(crate) async fn run_prepared(&mut self, id: u32, params: Vec<Param>, by: &'static str, sink: &mut dyn Sink) -> Result<()> {
         let Some(s) = self.prepared.get(&id) else { return Err(unknown_statement(&id.to_string(), by)) };
         if s.params as usize != params.len() {
             return Err(Error::new(1210, format!("Incorrect arguments to {by}")));
@@ -406,9 +408,35 @@ impl Session {
         let text = Bytes::copy_from_slice(text.as_bytes());
         let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(text.len(), &mut tree, |mode, tree| parse_shared(&text, mode, tree)).await?.map_err(from_parser)?;
-        let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
+        let mut converted = Kept::of(&self.engine, &self.killer);
+        let mut params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
+        if by != "EXECUTE" {
+            self.as_written(&mut params, &mut converted).await?;
+        }
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
-        owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await
+        let around = std::mem::replace(&mut self.executes, by);
+        let ran = owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await;
+        self.executes = around;
+        ran
+    }
+
+    /// A text the protocol brought is like one that is written in the statement: in the connection's character set, and
+    /// of its collation. Its bytes stay the packet's, unless they are other ones there.
+    async fn as_written(&mut self, params: &mut [(Value, Type)], kept: &mut Kept) -> Result<()> {
+        let connection = self.vars.collation("collation_connection");
+        let mut all = 0;
+        for (v, ty) in params.iter_mut().filter(|(_, t)| t.is_string() && t.collation != Collation::BINARY) {
+            let mut length = ty.length;
+            if let (Value::Bytes(b), true) = (&*v, ty.charset() != connection.charset()) {
+                all += b.len() * connection.charset().max_len() as usize;
+                self.count_text(kept, all).await?;
+                let made = mysql_types::cast::convert_lossy(v, ty, connection, &mut Env::default())?;
+                length = connection.charset().chars(&made) as u32;
+                *v = Value::Bytes(made);
+            }
+            *ty = Type::varchar(length, connection);
+        }
+        Ok(())
     }
 
     /// `COM_STMT_CLOSE`: no answer, and no error for an id that isn't there.

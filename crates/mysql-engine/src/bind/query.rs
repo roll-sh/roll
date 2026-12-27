@@ -24,6 +24,11 @@ pub(super) fn too_deep() -> Fail {
 
 /// The highest expression of a derived table that is taken into the query around it.
 const MERGED: usize = 24;
+/// The nodes of the largest expression of a derived table that is taken in, and of all of its; a view's as far as they
+/// come from other views. Where each level names the one below twice they double: beyond this it stays a table,
+/// whose columns are slots.
+pub(super) const LARGEST: usize = 4_000;
+pub(super) const LARGE: usize = 8 * LARGEST;
 
 impl Binder<'_> {
     /// A statement's own query. [`Fail::Missing`] when relations are to be loaded first.
@@ -349,11 +354,13 @@ impl Binder<'_> {
         }
 
         // Everything that reads a row of the join: what stands over groups reads theirs.
-        let merged = planner::merge(&mut from, &b.lent);
+        let grown = self.settings.grown;
+        let merged = planner::merge(&mut from, &b.lent, &|nodes| grown.copies(nodes))?;
         let mut over: Vec<&mut Expr> = keys.iter_mut().chain(aggregates.iter_mut().flat_map(|a| a.exprs_mut())).collect();
         if !groups {
             over.extend(exprs.iter_mut().chain(&mut having).chain(windows.iter_mut().flat_map(|w| w.exprs_mut())));
         }
+        grown.copies(planner::growth(over.iter().map(|e| &**e), &merged))?;
         over.iter_mut().for_each(|e| planner::put(e, &merged));
         put_parts(&mut from, &parts, types);
         planner::unnest(&mut from, &b.subqueries);
@@ -394,7 +401,10 @@ impl Binder<'_> {
         let alone = b.subqueries.is_empty() && b.reads.is_empty() && self.varying == varying && from.tree.is_some()
             && from.items.iter().all(|i| matches!(i, Item::Table { lock: None, .. } | Item::Derived { lateral: false, .. } | Item::Working { .. } | Item::Rows { .. }));
         // (Expressions taken in stand inside others: they may not be high themselves.)
-        let alone = alone && exprs.iter().chain(from.conditions()).all(|e| e.height() <= MERGED);
+        let alone = alone && exprs.iter().chain(from.conditions()).all(|e| e.height() <= MERGED) && {
+            let sizes: Vec<usize> = exprs.iter().chain(from.conditions()).map(Expr::nodes).collect();
+            sizes.iter().all(|n| *n <= LARGEST) && sizes.iter().sum::<usize>() <= LARGE
+        };
         let plain = (simple && alone && !self.rereads).then(|| Arc::new(Plain { from: from.clone(), exprs: exprs.clone() }));
 
         self.may_look(&mut from);
@@ -535,11 +545,25 @@ impl Binder<'_> {
                     };
                     Ok(typing::constant(Value::UInt(n), Type::int(Kind::BigInt, true)))
                 }
-                ast::ExprKind::Param(_) | ast::ExprKind::Literal(Literal::Int(_)) => self.expr(e),
+                ast::ExprKind::Param(n) => {
+                    let v = self.params.get(*n as usize).map_or(&Value::Null, |(v, _)| v);
+                    Ok(typing::constant(Value::UInt(limit_of(v, self.settings.executes)?), Type::int(Kind::BigInt, true)))
+                }
+                ast::ExprKind::Literal(Literal::Int(_)) => self.expr(e),
                 _ => Err(Error::unsupported("this expression in LIMIT").into()),
             }
         };
         Ok(Limit { offset: l.offset.as_ref().map(&mut one).transpose()?, count: one(&l.count)? })
+    }
+
+    /// An expression where only an integer can be: see [`whole`].
+    pub(super) fn integer(&mut self, e: &ast::Expr) -> Bound<Expr> {
+        let mut out = self.expr(e)?;
+        if let (ast::ExprKind::Param(_), ExprKind::Const(v)) = (&e.kind, &out.kind) && !v.is_null() {
+            let v = whole(v, self.settings.executes)?;
+            out = typing::constant(v.clone(), Type::int(Kind::BigInt, matches!(v, Value::UInt(_))));
+        }
+        Ok(out)
     }
 
     /// The scans that give the clustered keys MATCH needs.
@@ -659,7 +683,7 @@ impl Binder<'_> {
                     for (t, c) in [a, b] {
                         self.may_read(&self.blocks.last().unwrap().tables[t], c)?;
                     }
-                    let (x, y) = (self.at(a), self.at(b));
+                    let (x, y) = (self.at(a)?, self.at(b)?);
                     on.push(self.types.compare(crate::plan::Compare::Eq, x, y)?);
                     let (kept, gone) = if keep_right { (b, a) } else { (a, b) };
                     self.block().tables[gone.0].joined.insert(gone.1);
@@ -725,9 +749,9 @@ impl Binder<'_> {
     }
 
     /// A column of the block by its place, as an input row has it.
-    pub(super) fn at(&mut self, (t, c): (usize, usize)) -> Expr {
-        let b = self.block();
-        b.input(t, c)
+    pub(super) fn at(&mut self, (t, c): (usize, usize)) -> Bound<Expr> {
+        self.copies(self.blocks.len() - 1, t, c)?;
+        Ok(self.block().input(t, c))
     }
 
     fn named(&mut self, n: &ast::NamedTable, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
@@ -1038,6 +1062,38 @@ pub(super) fn renamed(mut q: Query, names: &[Ident]) -> Result<Query, Error> {
         }
     }
     Ok(q)
+}
+
+/// A parameter where only an integer can be. The protocol's texts are read as one, and its doubles are when they have no
+/// fraction (a driver that knows no integers sends them); `EXECUTE … USING` takes neither.
+pub(super) fn whole(v: &Value, by: &str) -> Result<Value, Error> {
+    let wrong = || Error::new(1210, format!("Incorrect arguments to {by}"));
+    match v {
+        Value::Int(_) | Value::UInt(_) | Value::Null => Ok(v.clone()),
+        _ if by == "EXECUTE" => Err(wrong()),
+        Value::Real(r) if *r >= 0.0 && r.fract() == 0.0 && *r < u64::MAX as f64 => Ok(Value::UInt(*r as u64)),
+        Value::Bytes(b) => {
+            let b = b.trim_ascii_start();
+            let b = b.strip_prefix(b"+").unwrap_or(b);
+            let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+            match std::str::from_utf8(&b[..digits]) {
+                Ok("") if !b.starts_with(b"-") => Ok(Value::UInt(0)),
+                Ok(n) => n.parse().map(Value::UInt).map_err(|_| wrong()),
+                Err(_) => Err(wrong()),
+            }
+        }
+        _ => Err(wrong()),
+    }
+}
+
+/// The number of a LIMIT that is a parameter.
+pub(crate) fn limit_of(v: &Value, by: &str) -> Result<u64, Error> {
+    match whole(v, by)? {
+        Value::Null => Ok(0),
+        Value::UInt(n) => Ok(n),
+        Value::Int(n) => u64::try_from(n).map_err(|_| Error::new(1690, format!("unsigned integer value is out of range in '{by}'"))),
+        _ => unreachable!("an integer"),
+    }
 }
 
 /// How many rows a LIMIT lets through and passes over, when it says so by itself.

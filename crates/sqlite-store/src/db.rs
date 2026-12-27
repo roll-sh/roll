@@ -494,7 +494,8 @@ impl Core {
         Ok(tenant.rests() && tenant.backlog().0 <= ASLEEP && i.pending.is_empty() && i.stack.covered() <= i.published)
     }
 
-    /// Change the stack, in the manifest first. `edit` is asked twice: commits go on meanwhile.
+    /// Change the stack, in the manifest first. `edit` is asked twice: commits go on meanwhile. An error ends the open
+    /// database, except [`Error::Closed`]. What was committed stays in the log, and that decides what its clients hear.
     pub async fn publish(&self, edit: &(dyn Fn(&Stack) -> Stack + Send + Sync)) -> Result<()> {
         let _one = self.publishing.lock().await;
         let (next, pending) = {
@@ -510,10 +511,9 @@ impl Core {
             let tenant = self.tenant.read().await;
             let tenant = tenant.as_ref().ok_or(Error::Closed)?;
             let advanced = if ahead { tenant.advance_kept(state).await } else { tenant.advance(state).await };
-            advanced.map_err(|e| match Error::from(e) {
-                Error::Fenced => self.fail(Error::Fenced),
-                e => e,
-            })?;
+            // It may be stored, and only the answer lost. Then what it let go of may be deleted at any moment, and the
+            // next state would name it again: go on from what is stored, not from here.
+            advanced.map_err(|e| self.fail(e.into()))?;
         }
         let mut i = self.inner.lock();
         i.stack = Arc::new(edit(&i.stack));
