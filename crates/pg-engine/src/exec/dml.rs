@@ -1508,7 +1508,6 @@ pub fn exclusion_conflict(
         let (b, o) = row_tid(t, dkey, ctx);
         Some(format!("while checking exclusion constraint on tuple ({b},{o}) in relation \"{}\"", t.name))
     };
-    let by_value = con.leading_eq && bix.index.id != 0;
     'retry: loop {
         ctx.check()?;
         // Others' entries in progress (their rows aren't readable yet), taken before the
@@ -1519,48 +1518,24 @@ pub fn exclusion_conflict(
         // decides which Postgres meets first; it reports the same conflict, after waiting
         // for the others when they come first), unless a transaction in progress is
         // deleting or updating it: then what that one does decides.
-        let rows: Vec<(Vec<u8>, bytes::Bytes)> = if by_value {
-            let prefix = index_value_prefix(t, &bix.index, &vals[..1], &bix.colls);
-            let dkeys: Vec<Vec<u8>> = ctx
-                .txn
-                .borrow()
-                .scan_latest(&prefix, &prefix_end(&prefix))
-                .map(|e| e.map(|(_, d)| d.to_vec()))
-                .collect::<Result<_>>()?;
-            let mut rows = Vec::with_capacity(dkeys.len());
-            for dkey in dkeys {
-                if let Some((_, Some(bytes))) = ctx.txn.borrow().get_latest(&dkey)? {
-                    rows.push((dkey, bytes));
-                }
-            }
-            rows
-        } else {
-            // The rows the index's search structure places near ours (`search`), else
-            // every row.
-            let conds: Vec<(usize, &str, Value)> = ops
-                .iter()
-                .enumerate()
-                .filter_map(|(i, op)| match op {
-                    crate::sql::expr::Expr::Call(def, args, _) if args.len() == 2 => Some((i, def.name, vals[i].clone())),
-                    _ => None,
-                })
-                .collect();
-            match super::search::candidates(t, bix, &conds, None, ctx)? {
-                Some(super::search::Found::Keys(dkeys) | super::search::Found::Exact(dkeys)) => {
-                    let mut rows = Vec::with_capacity(dkeys.len());
-                    for dkey in dkeys {
-                        if let Some((_, Some(bytes))) = ctx.txn.borrow().get_latest(&dkey)? {
-                            rows.push((dkey, bytes));
-                        }
-                    }
-                    rows
-                }
-                _ => {
-                    let start = index_prefix(t.oid, 0);
-                    ctx.txn.borrow().scan_latest(&start, &prefix_end(&start)).collect::<Result<_>>()?
-                }
+        let keys = match near_keys(t, bix, con, ops, vals, ctx)? {
+            Some(keys) => keys.into_iter().map(|k| (k, None)).collect::<Vec<_>>(),
+            // (Nothing tells: every row.)
+            None => {
+                let start = index_prefix(t.oid, 0);
+                ctx.txn.borrow().scan_latest(&start, &prefix_end(&start)).map(|r| r.map(|(k, v)| (k, Some(v)))).collect::<Result<_>>()?
             }
         };
+        let mut rows = Vec::with_capacity(keys.len());
+        for (dkey, row) in keys {
+            let row = match row {
+                Some(row) => Some(row),
+                None => ctx.txn.borrow().get_latest(&dkey)?.and_then(|(_, v)| v),
+            };
+            if let Some(row) = row {
+                rows.push((dkey, row));
+            }
+        }
         let mut modified = None;
         for (dkey, bytes) in rows {
             ctx.check()?;
@@ -1603,6 +1578,117 @@ pub fn exclusion_conflict(
         }
         return Ok(None);
     }
+}
+
+/// The data keys of the rows (committed ones and ours) an exclusion constraint's row of key values
+/// `vals` can conflict with, and maybe more: by the index's entries of its values in the leading `=`
+/// columns, or by the search structure where it has none or where many rows share them and another
+/// column may tell those apart. None: nothing tells, every row may.
+fn near_keys(t: &Table, bix: &BoundIndex, con: &crate::sql::plan::IndexConstraint, ops: &[Expr], vals: &[Value], ctx: &ExecCtx) -> Result<Option<Vec<Vec<u8>>>> {
+    let prefix = index_value_prefix(t, &bix.index, &vals[..con.by_values], &bix.colls);
+    let end = prefix_end(&prefix);
+    // (Reading a few hundred rows costs less than a structure's first making, which reads the table;
+    // where there is one, or in a transaction that writes many rows, a few are many.)
+    let all = index_prefix(t.oid, bix.index.id);
+    let bulk = || ctx.txn.borrow().own_cut(&all, &prefix_end(&all), 128, false).is_some();
+    let many = if super::search::has_structure(&ctx.sess.db, t.oid, bix.index.oid) || bulk() { 16 } else { 256 };
+    let entries = |most: usize| -> Result<Vec<Vec<u8>>> {
+        let scan = ctx.txn.borrow().scan_latest(&prefix, &end);
+        scan.take(most).map(|e| e.map(|(_, d)| d.to_vec())).collect()
+    };
+    if con.by_values == ops.len() {
+        return entries(usize::MAX).map(Some);
+    }
+    if con.by_values > 0
+        // (A scan copies all of the transaction's own entries in its range: not to count them.)
+        && ctx.txn.borrow().own_cut(&prefix, &end, many, false).is_none()
+    {
+        let few = entries(many)?;
+        if few.len() < many {
+            return Ok(Some(few));
+        }
+    }
+    let conds: Vec<(usize, &str, Value)> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match op {
+            // (Values that differ in bytes are equal under a nondeterministic collation: a
+            // structure can't narrow by them.)
+            Expr::Call(def, args, _) if args.len() == 2 && def.coll.as_ref().is_none_or(|c| c.deterministic) => Some((i, def.name, vals[i].clone())),
+            _ => None,
+        })
+        .collect();
+    match super::search::candidates(t, bix, &conds, None, ctx)? {
+        Some(super::search::Found::Keys(keys) | super::search::Found::Exact(keys)) => Ok(Some(keys)),
+        _ if con.by_values > 0 => entries(usize::MAX).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// The first of `rows` (the key values of a table's rows, none with a NULL) that conflicts with another
+/// under index `bix`'s exclusion constraint, and that one: all of them checked against each other.
+/// Rows are grouped by the `=` columns whose equal values have one key (`keyed`, `equality_keys`), and
+/// in a big group those looked at that a structure of all rows places near each other.
+pub fn first_conflict(bix: &BoundIndex, keyed: &[Option<Option<crate::storage::keys::KeyColl>>], rows: &[Vec<Value>], ctx: &ExecCtx) -> Result<Option<(usize, usize)>> {
+    const MANY: usize = 64;
+    let Some(ops) = bix.constraint.as_ref().and_then(|c| c.exclusion.as_ref()) else { return Ok(None) };
+    let op = |i: usize| match &ops[i] {
+        Expr::Call(def, args, _) if args.len() == 2 => Some(def),
+        _ => None,
+    };
+    let same: Vec<(usize, Option<&crate::storage::keys::KeyColl>)> =
+        keyed.iter().enumerate().filter(|(i, _)| op(*i).is_some_and(|d| d.name == "=")).filter_map(|(i, k)| Some((i, k.as_ref()?.as_ref()))).collect();
+    let mut groups: std::collections::HashMap<Vec<u8>, (u32, Vec<u32>)> = Default::default();
+    let mut of = Vec::with_capacity(rows.len());
+    for (i, vals) in rows.iter().enumerate() {
+        ctx.check()?;
+        let mut k = Vec::new();
+        for (c, coll) in &same {
+            encode_index_value(&mut k, &vals[*c], false, false, *coll);
+        }
+        let n = groups.len() as u32;
+        let g = groups.entry(k).or_insert_with(|| (n, Vec::new()));
+        g.1.push(i as u32);
+        of.push(g.0);
+    }
+    let mut members = vec![Vec::new(); groups.len()];
+    groups.into_values().for_each(|(n, g)| members[n as usize] = g);
+    let near = match same.len() < ops.len() && members.iter().any(|g| g.len() > MANY) {
+        true => super::search::Placed::of(bix, rows, ctx)?,
+        false => None,
+    };
+    let mut found = Vec::new();
+    for (i, vals) in rows.iter().enumerate() {
+        let group = &members[of[i] as usize];
+        if group.len() < 2 {
+            continue;
+        }
+        let mut among = group;
+        if let Some(near) = near.as_ref().filter(|_| group.len() > MANY) {
+            // (Not those under a nondeterministic collation: `near_keys`.)
+            let conds: Vec<(usize, &str, Value)> =
+                (0..ops.len()).filter_map(|c| Some((c, op(c).filter(|d| d.coll.as_ref().is_none_or(|c| c.deterministic))?.name, vals[c].clone()))).collect();
+            if near.search(&conds, &mut found) {
+                among = &found;
+            }
+        }
+        for &j in among {
+            ctx.check()?;
+            if j as usize == i || of[j as usize] != of[i] {
+                continue;
+            }
+            let mut pair = vals.clone();
+            pair.extend(rows[j as usize].iter().cloned());
+            let mut all = true;
+            for op in ops {
+                all = all && eval(op, &pair, ctx)? == Value::Bool(true);
+            }
+            if all {
+                return Ok(Some((i, j as usize)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// ExecWithoutOverlapsNotEmpty: the range part of a WITHOUT OVERLAPS key can't be empty
@@ -2127,6 +2213,7 @@ impl RiCon {
                 if old[*p].is_null() {
                     return true;
                 }
+                let _coll = period_coll(&self.child, *p, ctx);
                 return !same(scalar, old, new)
                     || !period_within(&new[*p], &period_ranges(&old[*p]));
             }
@@ -2385,6 +2472,12 @@ fn period_type(ty: &DataType) -> Option<Arc<crate::types::range::RangeType>> {
     }
 }
 
+/// While it lives, bounds compare as those of period column `col` of `t` do (its range type's
+/// collation): held around every comparison of periods below.
+fn period_coll(t: &Table, col: usize, ctx: &ExecCtx) -> crate::types::range::CollGuard<'static> {
+    crate::types::range::under(crate::types::collation::for_type(&ctx.catalog(), &t.columns[col].ty))
+}
+
 /// `a && b` for ranges or multiranges.
 fn period_overlaps(a: &Value, b: &Value) -> bool {
     let (a, b) = (period_ranges(a), period_ranges(b));
@@ -2439,7 +2532,7 @@ fn period_agg(
     let Some(rt) = cols.last().and_then(|c| period_type(&parent.columns[*c].ty)) else {
         return Ok(None);
     };
-    let _coll = crate::types::range::under(crate::types::collation::for_type(&ctx.catalog(), &parent.columns[*cols.last().unwrap_or(&0)].ty));
+    let _coll = period_coll(parent, *cols.last().unwrap_or(&0), ctx);
     let mut all = Vec::new();
     let mut any = false;
     for (leaf, lcols, rows) in scan_tree(parent, cols, &key, &types, ctx, false)? {
@@ -2497,6 +2590,7 @@ pub fn check_fk_period(
     }
     let period = &vals[vals.len() - 1];
     let covered = {
+        let _coll = period_coll(parent, ref_columns[vals.len() - 1], ctx);
         let _owner = ri::as_owner(Asked(0, Query::Check), parent, ref_columns, Does::Lock, |cat| ri_check_period_query(cat, parent, ref_columns), ctx)?;
         period_agg(parent, ref_columns, &vals, &column_types(t, columns), period, ctx)?.is_some_and(|agg| period_within(period, &agg))
     };
@@ -2533,7 +2627,7 @@ fn fk_parent_period(
     let Some(rt) = period_type(&t.columns[ref_columns[n - 1]].ty) else {
         return Ok(());
     };
-    let _coll = crate::types::range::under(crate::types::collation::for_type(&cat, &t.columns[ref_columns[n - 1]].ty));
+    let _coll = period_coll(t, ref_columns[n - 1], ctx);
     let old_period = &oldvals[n - 1];
     let from = column_types(t, ref_columns);
     let mut replacement = None;

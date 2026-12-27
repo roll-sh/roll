@@ -3966,10 +3966,11 @@ impl TxnState {
 
     /// Each write at journal position `from` or later to a key in [start, end): the key,
     /// its value now and the one the write replaced (both this transaction's; None:
-    /// deleted, or none). None: the journal before `from` was spilled.
+    /// deleted, or none). None: the journal before `from` was spilled, or some of it was and a value
+    /// replaced may be among what went (for one who only asks for the values now, `latest`, it goes on).
     #[allow(clippy::type_complexity)]
-    pub fn written_since(&self, start: &[u8], end: &[u8], from: usize) -> Option<Vec<(Vec<u8>, Option<Bytes>, Option<Bytes>)>> {
-        if from < self.journal_base || self.runs.is_some() {
+    pub fn written_since(&self, start: &[u8], end: &[u8], from: usize, latest: bool) -> Option<Vec<(Vec<u8>, Option<Bytes>, Option<Bytes>)>> {
+        if from < self.journal_base || !latest && self.runs.is_some() {
             return None;
         }
         // (A range it deleted since lists the writes of ours it took, `delete_range`; the

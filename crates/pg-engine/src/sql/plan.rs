@@ -1353,6 +1353,10 @@ pub struct IndexConstraint {
     pub exclusion: Option<Vec<Expr>>,
     /// The first exclusion operator is `=`: only rows sharing the first key value can conflict.
     pub leading_eq: bool,
+    /// How many of its first operators are `=` on columns whose equal values have one key in the
+    /// entries the index keeps: only rows with entries of those values can conflict. 0: the search
+    /// structure is asked, or every row read.
+    pub by_values: usize,
     /// A primary key or unique constraint WITHOUT OVERLAPS: its last key can't be empty.
     pub without_overlaps: bool,
 }
