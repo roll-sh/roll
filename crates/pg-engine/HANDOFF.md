@@ -50494,3 +50494,13 @@ Open, older: `r := NEW` where there is no NEW (a DELETE, a statement's trigger),
 ### SELECT without FROM into a record (agent 374, cand/a374-15, 2026-12-28)
 
 `SELECT v.a INTO r` named every column without an alias `?column?` (`bind_simple`), so `r.a` was 42703, and `SELECT (v).* INTO r` was one column holding the row (RETURN QUERY of it: 42804). For a release note: to_json(r) and the like show the names now. Golden `plpgsql_into_names`.
+
+## An unset composite PL/pgSQL variable is NULL (agent 374, cand/a374-8, 2026-12-28)
+
+It was a row of NULLs, `(,)`, and was stored and returned as one. What makes it one, as in 18.6: a field set; SELECT INTO, EXECUTE INTO, FETCH or a loop without a row (no domain is asked then, its own or its fields'); RETURN NEXT of the variable itself, or of the one OUT parameter
+(`Interp::instantiate`). `RETURN NEXT (v)` leaves it.
+- A parameter of type `record` given a composite type is a variable of that type (`Binder::record_parameters`, cfunc_resolve_polymorphic_argtypes): `r.a` failed even for a row that wasn't NULL. For a release note: another shape assigned to such a parameter is converted to the type it was given.
+- Open, older: a value of a composite type with a field of a NOT NULL domain that is a row of NULLs can't be stored in a table's column or assigned on, nor selected FROM the function that returns it (23502); 18.6 checks where a row becomes the type, not each time it is stored (`composite_coerce`
+  for each column in dml.rs). CALL accepts a variable of a domain over the parameter's composite type (18.6: 42601).
+- `table%ROWTYPE`, NEW and OLD are of the table's own row type, without the columns it lost (`run_trigger` takes a stored row's places for them out and puts them back). They go together: with one of them of another width, `v := NEW; NEW := v` stored values one column off.
+Goldens `plpgsql_unset_variables`, `plpgsql_lost_column`.
