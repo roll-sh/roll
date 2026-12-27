@@ -466,13 +466,18 @@ struct Node {
 }
 
 async fn node(objects: Objects, new: bool) -> Node {
+    node_with(objects, new, StoreOptions::default().cache_bytes).await
+}
+
+/// `cache`: what all of the node's databases keep of their tables in memory.
+async fn node_with(objects: Objects, new: bool, cache: usize) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
-    let store = Store::new(log, StoreOptions { spill_dir: Some(dir.path().into()), ..StoreOptions::default() }).unwrap();
+    let store = Store::new(log, StoreOptions { spill_dir: Some(dir.path().into()), cache_bytes: cache, ..StoreOptions::default() }).unwrap();
     if new {
         store.create(TENANT, Duration::from_secs(3600)).await.unwrap();
     }
-    let work = Work::new(WorkOptions::new(dir.path().into())).unwrap();
+    let work = Work::new(WorkOptions::new(dir.path())).unwrap();
     let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work, directory: None, sleepers: None, room: None }).await.unwrap();
     Node { engine, store, _spill: dir }
 }
@@ -509,8 +514,9 @@ async fn o5_a_read_that_fails_after_the_definition_is_stored() {
             drop(c);
             n.engine.close().await.unwrap();
         }
-        // Another node, or the same after an hour: nothing is in memory.
-        let n = node(objects, false).await;
+        // Another node, or the same after an hour. What it reads doesn't stay in memory, as when other databases,
+        // or the table's own rows, take the cache while a long ALTER is at work.
+        let n = node_with(objects, false, 64 << 10).await;
         let (mut c, mut other, mut ddl) = (n.connect(Some("test")).await, n.connect(Some("test")).await, n.connect(Some("test")).await);
         let id = ddl.run("SELECT CONNECTION_ID()").await;
         let job = tokio::spawn(async move { ddl.run(sql).await });
@@ -533,6 +539,7 @@ async fn o5_a_read_that_fails_after_the_definition_is_stored() {
         let rows = c.run("SELECT COUNT(*), SUM(a) FROM t FORCE INDEX (PRIMARY)").await;
         let by = if shown.contains("`ka`") { c.run("SELECT COUNT(*) FROM t FORCE INDEX (ka)").await } else { "20000".into() };
         println!("{sql}: {said}; {} reads were refused; {shown}: rows {rows}, by the index {by}", bucket.refused.load(SeqCst));
+        assert!(bucket.refused.load(SeqCst) > 0, "{sql}: nothing was read after the definition was stored: this shows nothing");
         if rows != "20000|200010000" || by != "20000" {
             wrong.push(format!("{sql}: {said}: of 20,000 rows there are {rows}, and {by} in the index"));
         }
