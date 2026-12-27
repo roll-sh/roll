@@ -2,12 +2,11 @@
 
 use crate::manifest::{self, Manifest, Piece, Run, now_ms};
 use crate::segment::{Batch, Note};
-use crate::tuning::{Moment, tuning};
+use crate::tuning::{HashSet, Moment, tuning};
 use crate::writer::{Log, Status};
 use crate::{Error, Lsn, Result, State};
 use parking_lot::Mutex;
 use pg_storage::ObjectVersion;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -154,7 +153,7 @@ impl Shared {
     /// retention, dropped old history or made a branch: nothing the owner has to know). From those
     /// it goes on. Any other mark is another owner's.
     pub async fn write(&self, held: &mut Held, step: &Step) -> Result<()> {
-        let (key, mark) = (manifest::manifest_key(&self.id), rand::random());
+        let (key, mark) = (manifest::manifest_key(&self.id), (tuning().random)());
         let quarantine = self.log.config().quarantine;
         let limit = if quarantine.is_zero() { Duration::MAX } else { quarantine / 4 };
         let (mut tries, asked) = (0, Moment::now());
@@ -172,7 +171,7 @@ impl Shared {
                 let now = manifest::read_any(self.log.objects(), &self.id).await?.map(|n| n.0);
                 return Err(if now.as_ref().is_some_and(|m| held.wrote(m)) { e } else { self.lost(held, now.as_ref()) });
             }
-            (m.wrote, m.made) = (mark, rand::random());
+            (m.wrote, m.made) = (mark, (tuning().random)());
             // The same mark again may have fewer: then less is known of it.
             match held.tried.iter_mut().find(|t| t.0 == mark) {
                 Some(t) => t.1 = t.1.min(m.end()),

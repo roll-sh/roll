@@ -2,7 +2,7 @@
 
 use crate::count::Sizes;
 use crate::segment::{self, Span, pack, pack_json, unpack, unpack_json};
-use crate::tuning::tuning;
+use crate::tuning::{HashMap, HashSet, tuning};
 use crate::{At, Error, Lsn, Result, State};
 use anyhow::{Context, ensure};
 use base64::Engine;
@@ -12,7 +12,6 @@ use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use pg_storage::{ObjectVersion, Objects};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -42,7 +41,7 @@ pub fn manifest_key(id: &str) -> String {
 
 /// A key of the log's own for `id`. The extension says what it holds, garbage collection goes by it.
 pub fn own_key(id: &str, ext: &str) -> String {
-    format!("{TENANTS}{id}/h/{:x}-{:016x}.{ext}", now_ms(), rand::random::<u64>())
+    format!("{TENANTS}{id}/h/{:x}-{:016x}.{ext}", now_ms(), (tuning().random)())
 }
 
 /// When the object of this key was about to be written, by its name.
@@ -372,8 +371,8 @@ impl Manifest {
     pub fn new(Known { state, sizes }: Known, state_ms: i64, retention_ms: i64) -> Self {
         let now = now_ms();
         Self {
-            made: rand::random(),
-            wrote: rand::random(),
+            made: (tuning().random)(),
+            wrote: (tuning().random)(),
             past: Vec::new(),
             created_ms: now,
             // Also above every epoch of a tenant of this name before it.

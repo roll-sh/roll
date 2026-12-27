@@ -9,6 +9,7 @@ use crate::exec;
 use crate::error::{from_parser, from_parser_in, from_store};
 use crate::bind::Grown;
 use crate::kept::{ENTRY, Kept, UserVars, parse};
+use crate::listed::Among;
 use crate::names::{Held, Mode, Name};
 use crate::processes::{Busy, Process, Running};
 use crate::status::Counts;
@@ -43,6 +44,8 @@ pub struct Session {
     pub(crate) user_vars: UserVars,
     /// Of the file that is being loaded.
     pub(crate) rows_before: u64,
+    /// While the rows of one INSERT go in some at a time.
+    pub(crate) among: Option<Among>,
     pub(crate) transaction: Transaction,
     /// The store ended the last one, which nobody used for long: the next statement is told.
     lost: bool,
@@ -142,7 +145,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), named: Default::default(), text: Default::default(), tally: Arc::default(),
         }
     }
@@ -166,6 +169,7 @@ impl Session {
             vars: self.vars.clone(),
             user_vars: UserVars::default(),
             rows_before: 0,
+            among: None,
             // Begun: none of its statements ends the transaction.
             transaction: Transaction { tx: t.tx.clone(), begun: true, read_only: t.read_only, ..Transaction::default() },
             // LOCK TABLES has what their statements use too, and no name is refused them.

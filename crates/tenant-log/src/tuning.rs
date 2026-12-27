@@ -1,12 +1,21 @@
 //! Sizes nobody has to choose, in one place because tests make them small enough to be reached.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::BuildHasherDefault;
 use std::sync::OnceLock;
 use std::time::Duration;
+
+/// These have the same order in every process, so that a test's seed says all that happens. Their keys are
+/// ids and object keys, which roll makes up: nobody outside can choose ones that collide.
+pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<DefaultHasher>>;
+pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<DefaultHasher>>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tuning {
     /// Unix ms.
     pub clock: fn() -> i64,
+    /// For names and marks that nobody else may come up with.
+    pub random: fn() -> u64,
     /// Uploads at a time. A slow one doesn't hold up the start of the next, only its acknowledgement.
     pub window: usize,
     /// Uploads a node may be ahead of one every `min_gap`, and the most of those for one tenant.
@@ -64,6 +73,7 @@ impl Moment {
 impl Tuning {
     pub const DEFAULT: Self = Self {
         clock: || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
+        random: rand::random,
         window: 4,
         burst: (500.0, 250.0),
         patience: Duration::from_millis(100),

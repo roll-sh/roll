@@ -13,6 +13,7 @@ use crate::exec::work::{Budget, Charge};
 use crate::exec::{Cx, Expressions, Reader};
 use crate::bind::rules::Rules;
 use crate::fulltext::Care;
+use crate::listed::Among;
 use crate::family::{Family, Member, has_parents, tell_children};
 use crate::rows::Rows;
 use bytes::Bytes;
@@ -112,8 +113,8 @@ impl<'a> Writer<'a> {
 
     async fn insert_entry(&self, index: usize, row: &[Value], key: &[u8], lock: DuplicateLock) -> Result<Result<(), Duplicate>> {
         let (k, v) = self.rows.entry(index, row, key)?;
-        let entry: Bytes = k.into();
-        match self.put(index, entry.clone(), v.into(), self.rows.indexes[index].whole_key_is_unique(row), lock).await? {
+        let entry = Bytes::copy_from_slice(&k);
+        match self.put(index, entry.clone(), Bytes::copy_from_slice(&v), self.rows.indexes[index].whole_key_is_unique(row), lock).await? {
             Inserted::Yes => Ok(Ok(())),
             Inserted::Duplicate(there) => Ok(Err(Duplicate { index, key: self.rows.key_of_entry(&entry, &there)? })),
         }
@@ -316,7 +317,7 @@ async fn passes(cx: &mut Cx<'_>, check: Option<&ViewCheck>, row: &[Value]) -> Re
     Ok(())
 }
 
-pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, numbering: Numbering) -> Result<Changed> {
+pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, numbering: Numbering, among: Option<&mut Among>) -> Result<Changed> {
     let table = i.table.clone();
     let tx = cx.tx;
     tx.lock_table(table.id as u64, TableLock::IntentionExclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
@@ -326,9 +327,11 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
     let mut expressions = Expressions::new(i.subqueries.clone());
     let mut out = Changed::default();
     // Numbers of rows that IGNORE left out: the next rows get them, and the last ones are lost.
-    let mut spare = std::collections::VecDeque::new();
+    let many = among.is_some();
+    let mut own = Among::default();
+    let Among { spare, nulls } = among.unwrap_or(&mut own);
     let auto = table.columns.iter().position(|c| c.auto_increment);
-    let single = mode != OnDuplicate::Ignore && matches!(&i.source, Source::Values(rows) if rows.len() == 1);
+    let single = !many && mode != OnDuplicate::Ignore && matches!(&i.source, Source::Values(rows) if rows.len() == 1);
     let fires = me.fires(true, RowEvent::Insert);
 
     // SELECT's rows are read whole before the first is written: the table may be its own source.
@@ -397,7 +400,10 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             if !given[at] {
                 row[at] = if fires { defaults.or_null(at) } else { defaults.of(at, &types[at], cx.env)? };
             } else if explicit_null[at] && !fires {
-                row[at] = not_null(Value::Null, c, &types[at], single, cx.env)?;
+                row[at] = if nulls.contains(&at) { zero(&types[at]) } else { not_null(Value::Null, c, &types[at], single, cx.env)? };
+                if row[at] != Value::Null && matches!(i.source, Source::Values(_)) && !nulls.contains(&at) {
+                    nulls.push(at);
+                }
             }
         }
         for (at, e) in &me.rules.defaults {
@@ -421,7 +427,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             required(&table, types, &mut row, single, cx.env)?;
         }
         if let (Some(at), Some(counter)) = (auto, &counter) {
-            row[at] = number(&row[at], &types[at], counter, numbering, &mut spare, &mut ids)?;
+            row[at] = number(&row[at], &types[at], counter, numbering, spare, &mut ids)?;
         }
 
         let mut derived = derive(cx, &me.rows, &me.rules, &mut row).await;

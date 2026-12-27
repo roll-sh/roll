@@ -4,14 +4,14 @@ use crate::manifest::{Kept, Manifest, Piece, Place, now_ms, put_json};
 use crate::reader::LogReader;
 use crate::segment::{self, Batch, Entry, Fence, Index, Note};
 use crate::tenant::Shared;
-use crate::tuning::{Moment, tuning};
+use crate::tuning::{HashMap, Moment, tuning};
 use crate::{Error, LogConfig, Lsn, MAX_FRAME, Result, Stats, count};
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use parking_lot::Mutex;
 use pg_storage::Objects;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -43,7 +43,7 @@ pub struct Log {
 
 /// No two logs have the same name, so no number in one is ever used twice.
 fn new_name(node: &str) -> Arc<str> {
-    format!("{node}.{:016x}", rand::random::<u64>()).into()
+    format!("{node}.{:016x}", (tuning().random)()).into()
 }
 
 #[derive(Default)]
@@ -554,6 +554,7 @@ impl Log {
             };
             if let Some(due) = wait {
                 tokio::select! {
+                    biased;
                     _ = tokio::time::sleep_until(due) => {}
                     _ = self.kick.notified() => {}
                 }
@@ -723,8 +724,8 @@ impl Inner {
             (l.logged, l.after) = (false, None);
         }
         // (What isn't in an index is read from the segments.)
-        self.naming = HashMap::new();
-        self.block = HashMap::new();
+        self.naming = HashMap::default();
+        self.block = HashMap::default();
         (self.block_fences, self.block_notes) = Default::default();
     }
 
@@ -820,7 +821,7 @@ impl Inner {
         }
         self.pending_bytes -= bytes;
         if self.pending.is_empty() {
-            self.pending = HashMap::new();
+            self.pending = HashMap::default();
             self.turns = VecDeque::new();
         }
         let notes = std::mem::take(&mut self.notes);

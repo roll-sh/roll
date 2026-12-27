@@ -123,7 +123,7 @@ impl Binder<'_> {
                 }
                 Some(q)
             }
-            ast::InsertSource::Values(_) => None,
+            ast::InsertSource::Values(_) | ast::InsertSource::Listed { .. } => None,
         };
         self.rereads = true;
         self.blocks.push(Block { clause: "field list", ..Block::default() });
@@ -143,12 +143,14 @@ impl Binder<'_> {
                     for (n, row) in rows.iter().enumerate() {
                         // `VALUES ()` is a row of defaults.
                         if row.len() != columns.len() && !(row.is_empty() && i.columns.as_ref().is_none_or(Vec::is_empty)) {
-                            return Err(wrong_count(n + 1).into());
+                            return Err(wrong_count(self.rows_before + n + 1).into());
                         }
                         out.push(row.iter().map(|e| self.given(e)).collect::<Bound<Vec<_>>>()?);
                     }
                     Source::Values(out)
                 }
+                // Whoever runs it binds them, some at a time ([`crate::listed`]); EXPLAIN says nothing of them.
+                ast::InsertSource::Listed { .. } => Source::Values(vec![]),
             };
             let mut on_duplicate = Vec::new();
             self.block().tables[0].optional = false;
