@@ -2327,8 +2327,8 @@ pub fn exclusion_operator(ctx: &ExecCtx, ty: &DataType, d: &crate::catalog::Def)
 }
 
 /// Partition `t`'s constraint as a definition over it: the keys in it mean what they do in their tables,
-/// the rest is the engine's own, so of the users' functions, operators and casts only those of the keys are
-/// there to be found. `folded`: as eval_const_expressions leaves it.
+/// the rest is the engine's own, so of the users' functions, operators and casts only those of the keys and of their
+/// operator classes are there to be found. `folded`: as eval_const_expressions leaves it.
 pub fn partition_constraint(
     ctx: &ExecCtx,
     cat: &std::sync::Arc<Catalog>,
@@ -2341,7 +2341,7 @@ pub fn partition_constraint(
     let Some(sql) = sql else { return Ok(None) };
     let node = super::binder::ast::parse_written_expr(&sql)?;
     let keys = partition::constraint_uses(cat, t.oid)?;
-    let theirs: std::collections::HashSet<u32> = keys.users().map(|(_, oid)| oid).collect();
+    let theirs: std::collections::HashSet<u32> = keys.users().map(|(_, oid)| oid).chain(partition::constraint_operators(cat, t.oid)).collect();
     let others = (cat.functions.values().map(|f| f.oid)).chain(cat.operators.keys().copied()).filter(|o| !theirs.contains(o)).collect();
     let mut known = (**cat).clone();
     known.casts.retain(|_, c| keys.casts.iter().any(|(from, to, _)| (*from, *to) == (c.source, c.target)));
