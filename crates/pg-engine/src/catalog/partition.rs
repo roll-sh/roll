@@ -426,13 +426,16 @@ fn call_comparator(f: u32, coll: Option<&str>, a: &Value, b: &Value) -> Option<O
         FAILED.set(first);
         return None;
     }
-    crate::session::current::with_current(|ctx| {
+    crate::session::current::with_moment(|ctx| {
         let cat = ctx.catalog();
         let func = cat.functions.get(&f)?.clone();
         // (An internal function under another name for a type of an extension's, as isn's classes have: Postgres's
         // own order of the values.)
         if func.language == "internal" && func.args.iter().any(|a| matches!(a.1, DataType::Base(_)) && !collation::citext(&a.1)) {
             return Some(a.cmp_total(b));
+        }
+        if let Some(v) = super::sqlcmp::compare(ctx, &cat, &func, coll, a, b) {
+            return Some(v.cmp(&0));
         }
         let called = match func.language == "c" {
             true => {
