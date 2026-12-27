@@ -86,6 +86,7 @@ impl Binder<'_> {
             A::AssignUserVar { name, value } => {
                 self.note(e.span, 1287, "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.");
                 let v = self.expr(value)?;
+                let v = self.types.text(v)?;
                 self.varying += 1;
                 self.assigns = true;
                 Expr { ty: v.ty.clone(), nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
@@ -192,7 +193,7 @@ impl Binder<'_> {
                 if columns.len() != 1 {
                     return Err(one_column().into());
                 }
-                Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) }
+                self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) })?
             }
             A::Exists(q) => {
                 let (n, _) = self.subquery(q)?;
@@ -585,7 +586,10 @@ impl Binder<'_> {
         self.settings.only_full_group_by = strict && !any;
         let args = self.exprs(written);
         self.settings.only_full_group_by = strict;
-        let args = args?;
+        let mut args = args?;
+        if any {
+            args = args.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?;
+        }
         if let Some(d) = &self.definition {
             d.calls(name)?;
         }
@@ -688,10 +692,12 @@ impl Binder<'_> {
         }
         let clause = self.block().clause;
         self.block().collecting = true;
+        let mut own = None;
         let bound = self.during(clause, Phase::Input, |s| {
             let mut args = s.exprs(&a.args)?;
-            // The least and the greatest ENUM or SET are those of their texts.
+            // The least and the greatest ENUM or SET are those of their texts; what they answer is one again, and sorts so.
             if matches!(a.func, AggregateFunc::Min | AggregateFunc::Max) {
+                own = args.first().map(|e| e.ty.clone()).filter(|t| matches!(t.kind, Kind::Enum | Kind::Set));
                 args = args.into_iter().map(|e| s.types.text(e)).collect::<Result<_, _>>()?;
             }
             if matches!(a.func, AggregateFunc::Sum | AggregateFunc::Avg) {
@@ -710,7 +716,11 @@ impl Binder<'_> {
         let made = plan::Aggregate { func: Some(plan::Collect(std::sync::Arc::new(func))), grouping: vec![], distinct, args, order, separator, ty: ty.clone() };
         let b = self.block();
         let n = b.keys.len() + b.aggregate(made);
-        Ok(typing::weighing(typing::column(n, ty, nullable), weight))
+        let found = typing::weighing(typing::column(n, ty, nullable), weight);
+        Ok(match own {
+            Some(ty) => typing::weighing(Expr { nullable, ..self.types.cast(found, ty)? }, weight),
+            None => found,
+        })
     }
 }
 

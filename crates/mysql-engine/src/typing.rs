@@ -551,12 +551,13 @@ impl Typing<'_> {
                 });
                 texts.push((its, e));
             }
-            types.push(&e.ty);
+            // (A column of a UNION is still an ENUM.)
+            types.push(if what == "UNION" { e.ty.clone() } else { e.ty.as_text() });
         }
         if let Some((c, _)) = collation && texts.iter().any(|(_, e)| lost(e, c)) {
             return Err(clash(&texts.iter().map(|t| t.0).collect::<Vec<_>>(), what));
         }
-        compare::unify(types, collation.map_or(self.env.collation, |c| c.0)).ok_or_else(|| Error::unsupported("an expression without a type"))
+        compare::unify(&types, collation.map_or(self.env.collation, |c| c.0)).ok_or_else(|| Error::unsupported("an expression without a type"))
     }
 
     pub fn cast(self, e: Expr, ty: Type) -> Result<Expr> {
@@ -601,8 +602,8 @@ impl Typing<'_> {
         if !matches!(e.ty.kind, Kind::Enum | Kind::Set) {
             return Ok(e);
         }
-        let ty = Type::varchar(e.ty.length, e.ty.collation);
-        self.cast(e, ty)
+        let (ty, strength) = (e.ty.as_text(), e.strength);
+        Ok(Expr { strength, ..self.cast(e, ty)? })
     }
 
     fn as_text(self, e: &Expr) -> Type {

@@ -139,7 +139,10 @@ impl Binder<'_> {
         if a.distinct || !a.order_by.is_empty() {
             return Err(Error::unsupported("<window function>(DISTINCT ..)").into());
         }
-        let args = self.exprs(&a.args)?;
+        let mut args = self.exprs(&a.args)?;
+        if matches!(a.func, ast::AggregateFunc::Min | ast::AggregateFunc::Max) {
+            args = args.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?;
+        }
         let func = self.types.collect(a.func, &args, a.separator.as_deref())?;
         let (ty, nullable, weight) = (func.ty.clone(), func.nullable, func.coercibility);
         let made = Aggregate { func: Some(Collect(Arc::new(func))), grouping: vec![], distinct: false, args, order: vec![], separator: vec![], ty: ty.clone() };
@@ -149,7 +152,7 @@ impl Binder<'_> {
     pub(super) fn window_call(&mut self, w: &ast::WindowCall) -> Bound<Expr> {
         let args = match w.func {
             ast::WindowFunc::Ntile => w.args.iter().map(|a| self.integer(a)).collect::<Bound<_>>()?,
-            _ => self.exprs(&w.args)?,
+            _ => self.exprs(&w.args)?.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
         };
         let name = ranking_name(w.func);
         let func = mysql_types::agg::Window::by_name(name).ok_or_else(|| Error::unsupported(name))?;

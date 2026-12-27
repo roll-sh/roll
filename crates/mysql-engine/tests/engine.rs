@@ -1945,6 +1945,86 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// An expression makes a text of an ENUM and a SET: it sorts, compares and is stored as one. (MIN and MAX in groups
+/// answer the ENUM again. Types and orders are 8.4.13's.)
+#[tokio::test]
+async fn an_enum_in_an_expression_is_a_text() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, e ENUM('open','new','Done','archived'), s SET('open','new','Done')); INSERT INTO t VALUES (1,'new','new'),(2,'open','open'),(3,'Done','Done'),(4,'archived','open,new'),(5,NULL,NULL),(6,'new',''),(7,'open','new,Done')").await;
+    let mut wrong = String::new();
+    for (x, ty, order) in [
+        ("e", "enum('open','new','Done','archived')", "5271634"),
+        ("COALESCE(e, NULL)", "varchar(8)", "5431627"),
+        ("COALESCE(e)", "varchar(8)", "5431627"),
+        ("IFNULL(e, NULL)", "varchar(8)", "5431627"),
+        ("IFNULL(NULL, e)", "varchar(8)", "5431627"),
+        ("IFNULL(e, e)", "varchar(8)", "5431627"),
+        ("IF(id < 9, e, NULL)", "varchar(8)", "5431627"),
+        ("IF(id < 9, e, e)", "varchar(8)", "5431627"),
+        ("CASE WHEN id < 9 THEN e END", "varchar(8)", "5431627"),
+        ("CASE WHEN id < 9 THEN e ELSE e END", "varchar(8)", "5431627"),
+        ("NULLIF(e, 'x')", "varchar(8)", "5431627"),
+        ("NULLIF(e, NULL)", "varchar(8)", "5431627"),
+        ("GREATEST(e, e)", "varchar(8)", "5431627"),
+        ("ELT(1, e)", "varchar(8)", "5431627"),
+        ("(SELECT e)", "enum('open','new','Done','archived')", "5271634"),
+        ("(SELECT x.e FROM t x WHERE x.id = t.id)", "varchar(8)", "5431627"),
+        ("ANY_VALUE(e)", "varchar(8)", "5431627"),
+        ("LAG(e, 0) OVER (ORDER BY id)", "varchar(8)", "5431627"),
+        ("FIRST_VALUE(e) OVER (PARTITION BY id)", "varchar(8)", "5431627"),
+        ("MAX(e) OVER (PARTITION BY id)", "varchar(8)", "5431627"),
+        ("NTH_VALUE(e, 1) OVER (PARTITION BY id)", "varchar(8)", "5431627"),
+        ("s", "set('open','new','Done')", "5621437"),
+        ("COALESCE(s, NULL)", "varchar(13)", "5631724"),
+        ("COALESCE(s)", "varchar(13)", "5631724"),
+        ("IFNULL(s, NULL)", "varchar(13)", "5631724"),
+        ("IFNULL(NULL, s)", "varchar(13)", "5631724"),
+        ("IFNULL(s, s)", "varchar(13)", "5631724"),
+        ("IF(id < 9, s, NULL)", "varchar(13)", "5631724"),
+        ("IF(id < 9, s, s)", "varchar(13)", "5631724"),
+        ("CASE WHEN id < 9 THEN s END", "varchar(13)", "5631724"),
+        ("CASE WHEN id < 9 THEN s ELSE s END", "varchar(13)", "5631724"),
+        ("NULLIF(s, 'x')", "varchar(13)", "5631724"),
+        ("NULLIF(s, NULL)", "varchar(13)", "5631724"),
+        ("GREATEST(s, s)", "varchar(13)", "5631724"),
+        ("ELT(1, s)", "varchar(13)", "5631724"),
+        ("(SELECT s)", "set('open','new','Done')", "5621437"),
+        ("(SELECT x.s FROM t x WHERE x.id = t.id)", "varchar(13)", "5631724"),
+        ("ANY_VALUE(s)", "varchar(13)", "5631724"),
+        ("LAG(s, 0) OVER (ORDER BY id)", "varchar(13)", "5631724"),
+        ("FIRST_VALUE(s) OVER (PARTITION BY id)", "varchar(13)", "5631724"),
+        ("MAX(s) OVER (PARTITION BY id)", "varchar(13)", "5631724"),
+        ("NTH_VALUE(s, 1) OVER (PARTITION BY id)", "varchar(13)", "5631724"),
+    ] {
+        c.run(&format!("DROP TABLE IF EXISTS m; CREATE TABLE m AS SELECT id, {x} r FROM t")).await;
+        let is = c.run("SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'm' AND COLUMN_NAME = 'r'").await;
+        let sorted = c.run(&format!("SELECT id, {x} r FROM t ORDER BY r, id")).await.lines().map(|l| l.split('|').next().unwrap().to_string()).collect::<String>();
+        if (&is[..], &sorted[..]) != (ty, order) {
+            wrong += &format!("{x}: {is} {sorted}, not {ty} {order}\n");
+        }
+    }
+    for (x, ty, order) in [
+        ("MAX(e)", "enum('open','new','Done','archived')", "120"),
+        ("MIN(e)", "enum('open','new','Done','archived')", "201"),
+        ("ANY_VALUE(e)", "varchar(8)", "012"),
+        ("MAX(s)", "set('open','new','Done')", "210"),
+        ("MIN(s)", "set('open','new','Done')", "021"),
+        ("ANY_VALUE(s)", "varchar(13)", "012"),
+    ] {
+        c.run(&format!("DROP TABLE IF EXISTS m; CREATE TABLE m AS SELECT id % 3 g, {x} r FROM t GROUP BY g")).await;
+        let is = c.run("SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'm' AND COLUMN_NAME = 'r'").await;
+        let sorted = c.run(&format!("SELECT id % 3 g, {x} r FROM t GROUP BY g ORDER BY r, g")).await.lines().map(|l| l.split('|').next().unwrap().to_string()).collect::<String>();
+        if (&is[..], &sorted[..]) != (ty, order) {
+            wrong += &format!("{x} in groups: {is} {sorted}, not {ty} {order}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    // Beside a function of NULL too, which is binary by itself.
+    assert_eq!(c.run("SELECT id FROM t WHERE COALESCE(e, UPPER(NULL)) = 'NEW' ORDER BY id").await, "1\n6");
+    assert_eq!(c.run("SELECT id FROM t WHERE COALESCE(s, RPAD(NULL, 2, '*')) IN ('NEW', 'OPEN') ORDER BY id").await, "1\n2");
+}
+
 /// EXISTS asks for a row, and evaluates nothing of the select list. (As 8.4.13.)
 #[tokio::test]
 async fn exists_evaluates_no_select_list() {
