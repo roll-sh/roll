@@ -273,11 +273,10 @@ fn long_data_counts_what_it_takes() {
         assert!(kept < MB, "{kept} bytes, counted as 60,000");
 
         // The execute finds each of them, and none by looking through all.
-        let mut body = vec![0x17, 1, 0, 0, 0, 8, 1, 0, 0, 0, 0xfd];
-        body.extend_from_slice(&params.to_le_bytes()[..3]);
+        let mut body = vec![0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0];
         body.extend(std::iter::repeat_n(0, params.div_ceil(8) as usize));
         body.push(1);
-        body.extend(std::iter::repeat_n([0xfc, 0, 0], params as usize).flatten());
+        body.extend(std::iter::repeat_n([0xfc, 0], params as usize).flatten());
         let began = Instant::now();
         c.command(&body).await;
         assert_ne!(c.recv().await.unwrap()[0], 0xff);
