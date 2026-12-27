@@ -162,6 +162,7 @@ async fn the_api_changes_users_made_in_sql_where_they_are() {
 
     let as_clerk = |password: &str| format!("mysql://clerk.{id}:{password}@127.0.0.1:{}/app", n.port);
     admin.query_drop("CREATE USER clerk IDENTIFIED BY 'Tr1cky-enough-words' PASSWORD EXPIRE").await.unwrap();
+    admin.query_drop("GRANT SELECT ON app.* TO clerk").await.unwrap();
     let new = n.ok("POST", &format!("{one}/users/clerk@%25/password"), Value::Null).await;
     let mut clerk = n.connect(&as_clerk(new["password"].as_str().unwrap())).await.unwrap();
     assert_eq!(clerk.query_first::<i64, _>("SELECT 1").await.unwrap(), Some(1), "its password isn't expired");
