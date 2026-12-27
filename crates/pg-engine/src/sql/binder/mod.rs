@@ -3239,19 +3239,14 @@ impl<'b, 'a> Binder<'b, 'a> {
             Expr::Outer(up, i, _) => (self.levels.len().checked_sub(1 + *up)?, *i),
             _ => return None,
         };
-        let sc = self
-            .levels
-            .get(level)?
-            .scope
-            .rels
-            .iter()
-            .flat_map(|r| &r.cols)
-            .find(|c| matches!(c.expr, Expr::Col(j, _) if j == col))?;
-        // (A subquery's column, and a domain CHECK's VALUE, say it themselves.)
-        let d = match self.cat.tables.get(&sc.table) {
-            Some(t) => t.columns.get(usize::try_from(sc.attnum).ok()?.checked_sub(1)?)?.domain?,
-            None => sc.domain?,
+        // (A subquery's column, and a domain CHECK's VALUE, say it themselves. The column a JOIN .. USING merges is there
+        // twice, once without.)
+        let of = |c: &ScopeCol| match self.cat.tables.get(&c.table) {
+            Some(t) => t.columns.get(usize::try_from(c.attnum).ok()?.checked_sub(1)?)?.domain,
+            None => c.domain,
         };
+        let rels = &self.levels.get(level)?.scope.rels;
+        let d = rels.iter().flat_map(|r| &r.cols).filter(|c| matches!(c.expr, Expr::Col(j, _) if j == col)).find_map(of)?;
         self.cat
             .domain_type(d)
             .filter(|(_, array)| !array)
