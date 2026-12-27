@@ -769,7 +769,7 @@ pub fn constant(e: &Expr, env: &mut Env) -> Option<Value> {
 /// An expression that needs nothing but its row; an error when it does.
 pub fn evaluate(e: &Expr, row: &[Value], env: &mut Env) -> Result<Value> {
     let mut none = crate::kept::UserVars::default();
-    let mut scope = Scope { env, user_vars: &mut none, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0 };
+    let mut scope = Scope { env, user_vars: &mut none, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0, shows: false };
     match scope.eval(e, row) {
         Ok(v) => Ok(v),
         Err(Stop::Failed(e)) => Err(e),

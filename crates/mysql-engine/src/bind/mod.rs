@@ -166,7 +166,7 @@ pub struct Binder<'a> {
     /// What is bound is a view's own query, though no view is around it.
     pub shared: bool,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
-    pub(crate) varying: usize,
+    varying: usize,
     pub naming: Naming,
     /// Warnings of what is old in the text, by where it stands: an expression may be bound more than once.
     pub notes: BTreeMap<u32, (u16, Cow<'static, str>)>,

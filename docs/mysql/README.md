@@ -204,6 +204,8 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 - `DELETE c, p FROM c JOIN p …` deletes every row that the join finds. Where `c` refers to `p` with `ON DELETE SET NULL`,
   MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
   in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
+- `FIND_IN_SET('á', 'a')` is 1 where the collation says that the two are equal. MySQL answers 0 when the word has more
+  bytes than the whole list, and 1 for the same word in `'a,b'`.
 - `NULLIF(f(), x)` calls `f` once. MySQL calls it a second time for the answer when the two differ, so that the answer
   can be `x` after all.
 - An index of a column's first characters (`KEY (name(5))`) changes no answer. With one, MySQL misses rows where the whole
@@ -378,8 +380,8 @@ counts for both, down to 32 MB, which any database has.
   sent nothing and changed nothing that shows, it goes back to where it began, gives back what it holds, waits in the
   budget's queue for a larger place, and runs again in that: for twice what it had wanted, then for three quarters of the
   database's memory, then for all there is beside what sessions and transactions keep. It waits up to 30 s each time,
-  or 2 s in a transaction that has locks; `KILL` and `max_execution_time` end that. One that can't begin again (it has
-  sent rows, set a variable, taken a named lock, called a stored function or one like UUID(), or fires triggers) waits a
+  or 2 s in a transaction that has locks; `KILL` and `max_execution_time` end that. What the store keeps of its changes and locks is in that place too. One that can't begin again (it has
+  sent rows, given a variable a value, taken a named lock, called a stored function, or fires triggers) waits a
   third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
@@ -494,7 +496,8 @@ processors for a database, and as many as processors for the node. Up to 32 of a
 wait for a turn on a thread. The statement of one more begins again if it can, as one that finds no memory does, and
 waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
 takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
-limit is looked up by the call itself, and needs no free thread.
+limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
+thread's other work on before it is parsed and bound, which have nowhere to wait.
 
 | | Grows with | |
 | --- | --- | --- |

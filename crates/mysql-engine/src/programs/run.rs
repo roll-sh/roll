@@ -284,6 +284,10 @@ impl Session {
                             self.warnings = self.fresh_warnings();
                             self.note(&e);
                         }
+                        // Nor that the statement around it begins again for want of memory.
+                        if e.code == 1041 && self.programs.nested.is_some() && self.killer.place().begins_again().is_some() {
+                            return Err(e);
+                        }
                         // Nobody handles that the statement was killed, or that its time is over.
                         if sink.gone || matches!(e.code, 1053 | 1317 | 1927 | 3024) {
                             return Err(e);

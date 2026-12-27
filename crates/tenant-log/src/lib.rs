@@ -317,6 +317,10 @@ pub struct Collected {
     /// Who pays for what a tenant doesn't need itself any more: news of those this pass looked at, and once
     /// more of those the last one did, in case nobody heard it. What was said of others still holds.
     pub kept: Vec<Kept>,
+    /// Tenants that sleep and whose history this collection made shorter, with what each stores of its own now
+    /// ([`Log::stored_bytes`]). Said once more a quarantine later, in case nobody heard it. Whoever opened
+    /// one meanwhile knows better: what it says when it closes is newer.
+    pub shorter: Vec<(String, u64)>,
 }
 
 /// Objects of a tenant that is deleted, or has branches, which only branches need.
