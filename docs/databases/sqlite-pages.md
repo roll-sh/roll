@@ -7,7 +7,7 @@
 - **Tell a client only what is durable.** `Writer::commit` lets the next writer in at once, so a writer may read a commit that isn't in object storage yet. Before an answer goes out, wait for `Db::durable` of the version it was read or written at. A snapshot from `Db::snapshot` is always of a durable version.
 - **Before closing a database nobody uses, wait for `Db::settled`.** Requests go on being served meanwhile. After a large import it lets the merges finish; without it the next wake-up reads an index for each of many layers. A node that goes down calls `Db::close_soon` instead.
 - **When `Db::lost` resolves, or an operation answers `Fenced` or a failed write, drop the `Db`** and open the database again. The same after a `close` that failed: the log has everything acknowledged.
-  A state (a flush, a merge, the layers of a large transaction) that couldn't be stored ends the open database too, whatever the error was: it may be stored and only the answer lost, and then what it let go of may be deleted at any moment (`tests/back.rs`). See "When storage is away".
+  A state (a flush, a merge, the layers of a large transaction) that couldn't be stored ends the open database too, whatever the error was: it may be stored and only the answer lost, and then what it let go of may be deleted at any moment (`tests/back.rs`). A state that waits for its turn meanwhile isn't stored any more. See "When storage is away".
 - **Don't hold a snapshot for a day.** What it reads is kept for the log's quarantine (24 hours) after a merge replaced it, not longer.
 - A restore is a branch at a moment that takes the old database's place in the catalog.
 - The disk cache's directory belongs to one process.
