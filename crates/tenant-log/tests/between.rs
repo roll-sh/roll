@@ -130,3 +130,68 @@ async fn a_branch_that_stood_still_between_its_lists_misses_nothing() {
     made.unwrap();
     assert_eq!(texts(&mut s.three.open("kv/new").await.unwrap()).await, ["a", "b", "c", "d"]);
 }
+
+/// The log's writer is suspended. Another node takes its tenant over, and nobody needs anything of the log
+/// any more. It wakes up, and believes that no time went by.
+#[tokio::test(start_paused = true)]
+async fn a_writer_that_was_suspended_meets_the_fence() {
+    let Scene { b, slow: _slow, one, two: _two, three, busy, a } = scene().await;
+    busy.close().await.unwrap();
+    one.flush().await.unwrap();
+    three.open("kv/a").await.unwrap().tenant.close().await.unwrap();
+    // Twenty quarantines.
+    for _ in 0..40 {
+        tokio::time::sleep(QUARANTINE / 2).await;
+        three.collect_garbage().await.unwrap();
+    }
+    assert_eq!(b.objects().list("dblog/seg/").await.unwrap().into_iter().filter(|o| o.0.contains("/n1.")).count(), 1, "the fence, and nothing else");
+    let lsn = a.append(&[b"lost"]).unwrap();
+    assert!(matches!(a.durable(lsn).await, Err(Error::Fenced(_))), "acknowledged by a former owner");
+    assert_eq!(texts(&mut three.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
+}
+
+/// A fence that nobody will meet isn't kept for good.
+#[tokio::test(start_paused = true)]
+async fn a_fence_goes_after_thirty_quarantines() {
+    let s = scene().await;
+    s.one.flush().await.unwrap();
+    s.busy.close().await.unwrap();
+    s.three.open("kv/a").await.unwrap().tenant.close().await.unwrap();
+    let mut left = Vec::new();
+    for n in 0..34 {
+        tokio::time::sleep(QUARANTINE).await;
+        let c = s.three.collect_garbage().await.unwrap();
+        left.push(s.b.objects().list("dblog/seg/").await.unwrap().len());
+        assert!(c.next_ms.is_some() || *left.last().unwrap() == 0, "pass {n} leaves {left:?} and asks for no other");
+    }
+    assert_eq!((left[25], left[33]), (1, 0), "{left:?}");
+}
+
+/// A branch stands still before its manifest is stored. The parent lets go of what they share, and that goes:
+/// nobody knows yet that the branch needs it.
+#[tokio::test(start_paused = true)]
+async fn a_branch_that_stood_still_before_it_was_there_has_what_it_names() {
+    let s = scene().await;
+    let layer = async |what: &str| {
+        let key = s.a.new_key("layer");
+        s.b.objects().put(&key, bytes(what)).await.unwrap();
+        s.a.advance(state(1, &[&key])).await.unwrap();
+        key
+    };
+    let old = layer("old").await;
+    s.one.flush().await.unwrap();
+    s.slow.hold(Some("kv/new/manifest"));
+    let (made, ()) = futures::join!(s.two.branch("kv/a", "kv/new", At::Now, Duration::ZERO), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        layer("new").await;
+        s.time_goes_by().await;
+        assert!(!s.b.objects().exists(&old).await.unwrap(), "it is to be gone");
+        s.slow.hold(None);
+    });
+    made.unwrap();
+    let mut o = s.three.open("kv/new").await.unwrap();
+    for key in &o.state.refs {
+        assert!(s.b.objects().exists(key).await.unwrap(), "{key} is gone");
+    }
+    assert_eq!(texts(&mut o).await, ["b", "c", "d"]);
+}
