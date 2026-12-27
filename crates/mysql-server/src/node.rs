@@ -3,7 +3,7 @@
 use crate::engine::{Database, Engine};
 use crate::io::Io;
 use crate::logins::Logins;
-use crate::peers::{Budgets, ByDatabase, Why};
+use crate::peers::{Budgets, ByDatabase, Why, shrink};
 use crate::scratch::{BLOCK, Scratch};
 use budget::{Budget, Share, Who};
 use futures::StreamExt;
@@ -400,6 +400,7 @@ impl<E: Engine> Node<E> {
         let mut loaded = self.loaded.lock();
         if loaded.get(&slot.id).is_some_and(|s| Arc::ptr_eq(s, slot)) {
             loaded.remove(&slot.id);
+            shrink(&mut loaded);
         }
     }
 

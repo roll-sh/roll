@@ -4,7 +4,8 @@ Serverless MySQL: an engine of roll's own in Rust that speaks MySQL 8.4's protoc
 is made in a moment, costs what it stores while nobody uses it, and can go back to any moment of its
 last days.
 
-It isn't on roll.sh yet: it waits for a security review of its own.
+It isn't on roll.sh yet: it waits for a security review of its own. A rolld of your own runs it when
+`ROLL_PRODUCTS` names `mysql`: no other setting starts it.
 
 ```sh
 roll mysql create shop            # prints DATABASE_URL
