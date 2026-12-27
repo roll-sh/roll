@@ -297,7 +297,8 @@ daemon names it only when agents run as their own user ("Two users"), and a bot'
 `full_access` only on a daemon that named it too. `bot.no_project_config` says the daemon keeps the
 checkout's own config out of the threads a bot starts (`thread.create`'s `guide`) and their forks:
 those, and words into them, go only to a daemon whose hello on that link names it
-(docs/code/bots.md §7.1). A new
+(docs/code/bots.md §7.1). `bot.no_memory` is no field: a daemon that
+names it runs a bot's sessions without their provider's own memory (docs/code/bots.md §7.8). A new
 such field adds its name there, in `feature::ALL`, and a check before the relay sends it (a bot's
 turn: docs/code/bots.md §5.14, "An older home", which moves the bot's own sandbox to the current
 image and tells a person's machine what to run). `version` is the release's
@@ -1795,7 +1796,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   one, which takes longer than an ordinary wake. It waits while a thread there is under way or
   waiting on someone, or a terminal is open (that memory is someone's work), and it doesn't retry an
   image that failed to load. A gateway that never sleeps is updated by hand (docs/code/gateway.md,
-  "Update the gateway").
+  "Update the gateway"). A bot's own sandbox (docs/code/bots.md, "Its own sandbox") is moved the same
+  way, once: while its daemon's last hello doesn't name `bot.no_memory`.
 - **Copies.** A new sandbox can start as a copy of one the owner has (`copy_of`; **Make copies…** in
   its ⋯ menu makes up to twenty at once, `build-2`, `build-3`…), so ten of them start with the same
   checkouts, tools and finished builds. Only on roll's machines, once a server that's up can do it

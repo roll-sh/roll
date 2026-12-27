@@ -1537,6 +1537,75 @@ async fn an_asleep_gateways_sandbox_updates_itself() {
     assert_eq!(asked(), 1);
 }
 
+/// A bot's own sandbox whose daemon is from before `bot.no_memory` takes a newer image while it
+/// sleeps, without being woken; not under an open terminal, and not once its daemon names it. A
+/// person's Update is in the bot's audit too, which its next turns are told from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bots_older_sandbox_updates_itself_while_asleep() {
+    let w = world(|_| {}).await;
+    let (id, machine, token) = w.running().await;
+    let (mid, _) = w.mock.lock().of(&id);
+    let db = w.a.code.db.sql();
+    let (s, bot) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "rev", "provider": "claude", "home": { "kind": "sandbox" } })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{bot}");
+    // As the turn that made it leaves them (`turn::home`).
+    let home = json!({ "kind": "sandbox", "machine": machine, "sandbox": id }).to_string();
+    db.execute("UPDATE bots SET home = ? WHERE handle = 'rev'", [&home]).unwrap();
+    db.execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) SELECT ?, id, 1 FROM bots WHERE handle = 'rev'", [&id]).unwrap();
+    let looks = || tokio::time::sleep(Duration::from_millis(500));
+    let asked = || w.mock.lock().asked(&mid, "image").len();
+
+    // Its daemon names it: the sandbox keeps its memory, however old its image.
+    let (named, _) = Daemon::connect(&w.url, &token).await;
+    w.mock.lock().machines.get_mut(&mid).unwrap()["image"] = json!(OLD);
+    db.execute("UPDATE agent_sandboxes SET desired = 'asleep' WHERE id = ?", [&id]).unwrap();
+    w.until(&id, "asleep on the old image", |s| s["stopped_reason"] == "idle" && s["update_available"] == true).await;
+    looks().await;
+    assert_eq!(asked(), 0, "nothing it needs");
+    drop(named);
+
+    // An older one, with a terminal open.
+    let older = agent_proto::MachineInfo { features: vec![agent_proto::feature::AGENT_CEILING.into()], ..common::daemon::info() };
+    let terminal = serde_json::from_value(json!({ "kind": "terminal", "id": "term_1", "cwd": "/home/roll", "title": "sh", "status": "running", "cols": 80, "rows": 24, "created_at": 1 })).unwrap();
+    db.execute("UPDATE agent_sandboxes SET desired = 'running' WHERE id = ?", [&id]).unwrap();
+    w.until(&id, "running", status_is("running")).await;
+    let (mut d, _) = Daemon::connect_with(&w.url, &token, older).await;
+    d.upsert(vec![Stamped { seq: 1, entity: terminal }]).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while db.query_row("SELECT COUNT(*) FROM agent_entities WHERE machine_id = ?", [&machine], |r| r.get::<_, i64>(0)).unwrap() == 0 {
+        assert!(Instant::now() < deadline, "the terminal never reached the mirror");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    db.execute("UPDATE agent_sandboxes SET desired = 'asleep' WHERE id = ?", [&id]).unwrap();
+    w.until(&id, "asleep again", |s| s["stopped_reason"] == "idle").await;
+    looks().await;
+    assert_eq!(asked(), 0, "an open terminal's memory is kept");
+    let woken = w.mock.lock().asked(&mid, "start").len();
+
+    // Nothing open: updated once, still asleep, and said in the bot's audit.
+    db.execute("DELETE FROM agent_entities WHERE machine_id = ?", [&machine]).unwrap();
+    let s = w.until(&id, "updated", |s| s["image_pending"] == true).await;
+    assert_eq!((&s["desired"], &s["update_available"]), (&json!("asleep"), &json!(false)), "{s}");
+    looks().await;
+    assert_eq!((w.instance(&id).as_str(), asked(), w.mock.lock().asked(&mid, "start").len()), ("sleeping", 1, woken), "not woken for it");
+    let said = || db.query_row("SELECT COUNT(*) FROM bot_audit WHERE action = 'sandbox.updated'", (), |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(said(), 1);
+
+    // The new image failed there. A person's Update tries it again, and is said once.
+    {
+        let mut f = w.mock.lock();
+        let m = f.machines.get_mut(&mid).unwrap();
+        m.as_object_mut().unwrap().remove("image_pending");
+        m["image"] = json!(OLD);
+    }
+    w.until(&id, "failed", |s| s["image_failed"] == true).await;
+    for _ in 0..2 {
+        let (s, v) = w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/update"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    assert_eq!((asked(), said()), (2, 2), "the second press changed nothing");
+}
+
 /// An image whose daemon can't start never says hello, and machines shows the machine that exited as
 /// released (asleep): its next start takes the current image, or it would boot the broken one for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

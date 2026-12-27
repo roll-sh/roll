@@ -2176,7 +2176,7 @@ async fn with_full_access_off_an_older_home_takes_a_turns_threads() {
 /// it doesn't know. So a turn never sends roll's platform to a home that didn't name it (bots.md
 /// §5.14, "An older home"): its own sandbox moves to the server's current image while nothing runs
 /// on it (woken if it's asleep), the turn held as "Updating…", and starts with the platform once
-/// the new daemon says it has it; with no newer image, or on a person's machine, it runs without and its prompt says the
+/// the new daemon says it has it; with no newer image, while a terminal is open on it, or on a person's machine, it runs without and its prompt says the
 /// one line to pass on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_home_is_brought_up_to_date_before_its_turn() {
@@ -2219,22 +2219,43 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     home.finish("thr_bot1", 1, "completed");
     w.turn_until("ana", &first, "answered", |t| t["state"] == "done").await;
 
-    // A newer image: the idle sandbox moves to it before the next turn, which waits for it.
+    // A newer image, and somebody's terminal open there: it isn't cut off, nor waited for.
     instances.1.store(1, Ordering::Relaxed);
+    let terminal = async |status: &str| {
+        send(&home.out, &home.seq, vec![json!({ "kind": "terminal", "id": "trm_1", "cwd": "/home/roll", "title": "sh", "status": status, "cols": 80, "rows": 24, "created_at": 1 })]);
+        let mirrored = format!("%\"status\":\"{status}\"%");
+        tokio::time::timeout(PATIENCE, async {
+            while w.a.code.db.sql().query_row("SELECT COUNT(*) FROM agent_entities WHERE kind = 'terminal' AND json LIKE ?", [mirrored.as_str()], |r| r.get::<_, i64>(0)).unwrap() == 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+    };
+    terminal("running").await;
+    let (_, open) = w.say("ana", "Anything new?", "old-5").await;
+    let start = home.nth("bot.start", 2).await;
+    let (_, _, prompt, _, turn_token) = started(&start);
+    assert!(!has_platform(&start) && prompt.contains("threads a bot starts in a checkout. It updates once the terminal open on it is closed."), "{prompt}");
+    assert_eq!(instances.0.lock().values().next().unwrap().2, "image-v1", "not updated under the terminal");
+    assert_eq!(w.report(&chat, &turn_token, json!({ "status": "done", "summary": "Not yet." })).await, StatusCode::NO_CONTENT);
+    home.finish("thr_bot1", 2, "completed");
+    w.turn_until("ana", &open, "answered", |t| t["state"] == "done").await;
+    terminal("exited").await;
+
+    // Closed: the idle sandbox moves to it before the next turn, which waits for it.
     let (_, second) = w.say("ana", "And now?", "old-2").await;
     let held = w.turn_until("ana", &second, "held while its sandbox updates", |t| t["state"] == "held").await;
     assert_eq!((held["reason"].as_str(), held["reason_text"].as_str()), (Some("home_updating"), Some("Updating @rev's sandbox to roll's current version. The turn starts once it's back.")), "{held}");
     assert_eq!(instances.0.lock().values().next().unwrap().2, "image-v2", "moved to the current image");
-    assert_eq!(home.sent("bot.start").len(), 1, "nothing sent to the old daemon meanwhile");
+    assert_eq!(home.sent("bot.start").len(), 2, "nothing sent to the old daemon meanwhile");
     // Its daemon on the new image names the features (as a restarted one's hello would), and the
     // turn carries them.
     let _ = home.out.send(DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: hello_info(None) });
-    let start = home.nth("bot.start", 2).await;
+    let start = home.nth("bot.start", 3).await;
     let (_, _, prompt, _, turn_token) = started(&start);
     assert!(has_platform(&start) && prompt.contains("## roll's platform") && !prompt.contains("## Not on your home"), "{prompt}");
     assert!(matches!(start.1, Command::BotStart { runtime_mode: Some(RuntimeMode::FullAccess), .. }));
     assert_eq!(w.report(&chat, &turn_token, json!({ "status": "done", "summary": "Platform's here." })).await, StatusCode::NO_CONTENT);
-    home.finish("thr_bot1", 2, "completed");
+    home.finish("thr_bot1", 3, "completed");
     w.turn_until("ana", &second, "answered", |t| t["state"] == "done").await;
 
     // Asleep on an older daemon when a newer image comes: the update moves it (to boot at its next
@@ -2253,6 +2274,8 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     };
     until("asleep", (BackendState::Stopped, "image-v2")).await;
     home.away(&w).await;
+    // The turns before it, some time ago (turns and updates are kept to the second).
+    w.a.code.db.sql().execute("UPDATE bot_turns SET started_at = started_at - 5", ()).unwrap();
     instances.1.store(2, Ordering::Relaxed);
     let (_, third) = w.say("ana", "Still there?", "old-4").await;
     let held = w.turn_until("ana", &third, "held while its sandbox updates", |t| t["state"] == "held").await;
@@ -2263,7 +2286,7 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     let (_, _, prompt, _, turn_token) = started(&start);
     assert!(has_platform(&start) && !prompt.contains("## Not on your home"), "{prompt}");
     assert_eq!(w.report(&chat, &turn_token, json!({ "status": "done", "summary": "Awake." })).await, StatusCode::NO_CONTENT);
-    woken.finish("thr_bot1", 3, "completed");
+    woken.finish("thr_bot1", 4, "completed");
     w.turn_until("ana", &third, "answered", |t| t["state"] == "done").await;
 
     // A person's machine is theirs to update: one line says what to run there.
@@ -2277,6 +2300,16 @@ async fn an_older_home_is_brought_up_to_date_before_its_turn() {
     let (_, _, prompt, _, _) = started(&start);
     assert!(!has_platform(&start), "{:?}", start.1);
     assert!(prompt.contains("acme-box, @rev's home, runs an older roll without roll's platform tools (databases, Redis, storage and the rest) and agents held to auto_edit in others' threads and threads a bot starts in a checkout: once a newer roll is out, run its install line there again, then restart the agent: `roll agent service install`, or `roll agent up` again if it runs in a terminal."), "{prompt}");
+
+    // The turn that found the sandbox moved was told what went with it, and the chat says so once.
+    let told = |c: &(String, Command)| started(c).2.contains("## Your sandbox was updated");
+    assert!(told(&woken.nth("bot.start", 1).await) && !told(&start), "not on a machine roll didn't touch: {prompt}");
+    let (_, chat) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+    let says = |id: &str| {
+        let turn = chat["turns"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap();
+        turn["actions"].as_array().unwrap().iter().filter(|a| a["kind"] == "home.moved" && a["text"].as_str().unwrap().starts_with("its sandbox was updated")).count()
+    };
+    assert_eq!((says(&first), says(&third)), (0, 1), "{chat}");
 }
 
 /// A bot sees its own admin's sandboxes while they chat. Only that person can commit a precise

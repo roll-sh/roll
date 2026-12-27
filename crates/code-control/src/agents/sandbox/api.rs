@@ -389,12 +389,13 @@ async fn update(State(code): S, caller: Caller, Path((owner, id)): Path<(String,
     if let Some(bot) = caller.bot() {
         return chat::propose(&code, bot, &o, Action::Update { id }).map(IntoResponse::into_response);
     }
-    Ok(update_image(&code, &o.id, &id, None).await?.into_response())
+    Ok(update_image(&code, &o.id, &id, None, Some(&code.bot_actor(&caller))).await?.into_response())
 }
 
-/// Move the sandbox to the backend's current image (`expected`: only if that's still it). Also a
-/// bot's turn's, for the bot's own sandbox while nothing runs on it (`bots::home_update`).
-pub(crate) async fn update_image(code: &Code, owner_id: &str, id: &str, expected: Option<&str>) -> Result<Json<Value>> {
+/// Move the sandbox to the backend's current image (`expected`: only if that's still it), for `by`,
+/// a person. Also a bot's turn's (`by` is `None`), for the bot's own sandbox while nothing runs on
+/// it (`bots::home_update`).
+pub(crate) async fn update_image(code: &Code, owner_id: &str, id: &str, expected: Option<&str>, by: Option<&str>) -> Result<Json<Value>> {
     let lock = code.sandboxes.lock(id);
     let _one = lock.lock().await;
     let mut s = find(code, owner_id, id)?;
@@ -426,6 +427,9 @@ pub(crate) async fn update_image(code: &Code, owner_id: &str, id: &str, expected
         actual = b.update_image(backend_id, &s.spec(), running && !refresh).await.map_err(failed)?;
         if running {
             code.agents.touch(&s.machine_id);
+        }
+        if let Some(by) = by {
+            crate::bots::home_update::updated_by(code, by, &s, &actual.name);
         }
     }
     if s.image.as_ref() != Some(&actual.name) || s.image_pending() != actual.pending {
