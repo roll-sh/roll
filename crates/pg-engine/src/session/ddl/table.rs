@@ -4928,6 +4928,7 @@ impl Ddl<'_, '_> {
         // The relation exists (with its row type, TOAST table and, for a materialized view,
         // its rule) before the query runs (intorel_startup), so a query failing then has
         // taken their oids.
+        self.no_type_named(schema, &name)?;
         let (rowtype, rowarray) = self.cat.alloc_rowtype();
         self.cat.add_toast(&mut t);
         let rule = if matview { self.cat.alloc_oid() } else { 0 };
@@ -5426,7 +5427,7 @@ impl Ddl<'_, '_> {
         if self.cat.relation_entry(schema, name).is_some() {
             return Err(Error::new(code::DUPLICATE_TABLE, format!("relation \"{name}\" already exists")));
         }
-        Ok(())
+        self.no_type_named(schema, name)
     }
 
     // ── ALTER TABLE ──
@@ -8560,6 +8561,9 @@ impl Ddl<'_, '_> {
                             s.newschema
                         ),
                     ));
+                }
+                if matches!(rel, Relation::Table(_) | Relation::View(_)) {
+                    self.type_name_free(new_schema, &name, true)?;
                 }
                 let before = Arc::new(self.cat.clone());
                 let mut moved = vec![super::stored::Change::Rel(rel.oid())];
