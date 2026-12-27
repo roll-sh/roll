@@ -204,6 +204,8 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 - `DELETE c, p FROM c JOIN p …` deletes every row that the join finds. Where `c` refers to `p` with `ON DELETE SET NULL`,
   MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
   in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
+- `FIND_IN_SET('á', 'a')` is 1 where the collation says that the two are equal. MySQL answers 0 when the word has more
+  bytes than the whole list, and 1 for the same word in `'a,b'`.
 - `NULLIF(f(), x)` calls `f` once. MySQL calls it a second time for the answer when the two differ, so that the answer
   can be `x` after all.
 - An index of a column's first characters (`KEY (name(5))`) changes no answer. With one, MySQL misses rows where the whole
