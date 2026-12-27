@@ -1,0 +1,567 @@
+> create schema plc
+-- CREATE SCHEMA
+
+> set search_path = plc
+-- SET
+
+> create table n5 as select g n from generate_series(1, 5) g
+-- SELECT 5
+
+> create function inc(int) returns int language plpgsql immutable as $$ begin return $1 + 1; end $$
+-- CREATE FUNCTION
+
+> select sum(inc(n)), sum(inc(inc(n))) from n5
+sum:int8 | sum:int8
+20 | 25
+-- SELECT 1
+
+> select inc(null), inc(2147483647)
+ERROR 22003: integer out of range
+CONTEXT: PL/pgSQL function inc(integer) line 1 at RETURN
+
+> create function st(a int, b text) returns text language plpgsql strict as $$ declare c int := a * 2; begin c := c + 1; if c > 5 then return b || c; elsif c = 3 then return null; end if; return c::text; end $$
+-- CREATE FUNCTION
+
+> select n, st(n, 'x'), st(n, null) is null as strict from n5 order by n
+n:int4 | st:text | strict:bool
+1 | NULL | t
+2 | 5 | t
+3 | x7 | t
+4 | x9 | t
+5 | x11 | t
+-- SELECT 5
+
+> create or replace function inc(int) returns int language plpgsql immutable as $$ begin return $1 + 10; end $$
+-- CREATE FUNCTION
+
+> select sum(inc(n)) from n5
+sum:int8
+65
+-- SELECT 1
+
+> do $$ declare s int; begin for i in 1..3 loop execute format('create or replace function inc(int) returns int language plpgsql as %L', 'begin return $1 * ' || i || '; end'); select sum(inc(n)) into s from n5; raise notice '%', s; end loop; end $$
+NOTICE 00000: 15
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 30
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: 45
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> begin
+-- BEGIN
+
+> create or replace function inc(int) returns int language plpgsql as $$ begin return -$1; end $$
+-- CREATE FUNCTION
+
+> select sum(inc(n)) from n5
+sum:int8
+-15
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> select sum(inc(n)) from n5
+sum:int8
+45
+-- SELECT 1
+
+> create schema pld
+-- CREATE SCHEMA
+
+> create function one() returns int language sql immutable as 'select 1'
+-- CREATE FUNCTION
+
+> create function pld.one() returns int language sql immutable as 'select 2'
+-- CREATE FUNCTION
+
+> create function useone(int) returns int language plpgsql as $$ begin return $1 + one(); end $$
+-- CREATE FUNCTION
+
+> select sum(useone(n)) from n5
+sum:int8
+20
+-- SELECT 1
+
+> set search_path = pld, plc
+-- SET
+
+> select sum(useone(n)) from n5
+sum:int8
+25
+-- SELECT 1
+
+> set search_path = plc
+-- SET
+
+> select sum(useone(n)) from n5
+sum:int8
+20
+-- SELECT 1
+
+> create function swaps(int) returns int language plpgsql as $$ begin perform set_config('search_path', case when $1 % 2 = 0 then 'pld, plc' else 'plc' end, false); return $1 * 10 + one(); end $$
+-- CREATE FUNCTION
+
+> select n, swaps(n) from n5 order by n
+n:int4 | swaps:int4
+1 | 11
+2 | 22
+3 | 31
+4 | 42
+5 | 51
+-- SELECT 5
+
+> set search_path = plc
+-- SET
+
+> create function conf(n int) returns bigint language plpgsql as $$ declare r bigint; begin select count(*) into r from n5 where n5.n <= conf.n; return r; end $$
+-- CREATE FUNCTION
+
+> create function amb(n int) returns bigint language plpgsql as $$ declare r bigint; begin select count(*) into r from n5 where n = 3; return r; end $$
+-- CREATE FUNCTION
+
+> select conf(3)
+conf:int8
+3
+-- SELECT 1
+
+> select amb(3)
+ERROR 42702: column reference "n" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: select count(*)        from n5 where n = 3 (at 38)
+CONTEXT: PL/pgSQL function amb(integer) line 1 at SQL statement
+
+> set plpgsql.variable_conflict = use_column
+-- SET
+
+> select amb(3)
+ERROR 42702: column reference "n" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: select count(*)        from n5 where n = 3 (at 38)
+CONTEXT: PL/pgSQL function amb(integer) line 1 at SQL statement
+
+> set plpgsql.variable_conflict = use_variable
+-- SET
+
+> select amb(3)
+ERROR 42702: column reference "n" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: select count(*)        from n5 where n = 3 (at 38)
+CONTEXT: PL/pgSQL function amb(integer) line 1 at SQL statement
+
+> reset plpgsql.variable_conflict
+-- RESET
+
+> select amb(3)
+ERROR 42702: column reference "n" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: select count(*)        from n5 where n = 3 (at 38)
+CONTEXT: PL/pgSQL function amb(integer) line 1 at SQL statement
+
+> create function two(int) returns int language plpgsql as $$ declare r int; begin select n into r from n5 where n > $1 order by n; return r; end $$
+-- CREATE FUNCTION
+
+> select two(1)
+two:int4
+2
+-- SELECT 1
+
+> set plpgsql.extra_warnings = 'too_many_rows'
+-- SET
+
+> select two(1)
+WARNING P0003: query returned more than one row
+HINT: Make sure the query returns a single row, or use LIMIT 1.
+CONTEXT: PL/pgSQL function two(integer) line 1 at SQL statement
+two:int4
+2
+-- SELECT 1
+
+> set plpgsql.extra_errors = 'all'
+-- SET
+
+> select two(1)
+ERROR P0003: query returned more than one row
+HINT: Make sure the query returns a single row, or use LIMIT 1.
+CONTEXT: PL/pgSQL function two(integer) line 1 at SQL statement
+
+> reset plpgsql.extra_errors
+-- RESET
+
+> reset plpgsql.extra_warnings
+-- RESET
+
+> select two(1)
+two:int4
+2
+-- SELECT 1
+
+> set track_functions = 'pl'
+-- SET
+
+> select sum(two(n)) from n5
+sum:int8
+14
+-- SELECT 1
+
+> set track_functions = 'none'
+-- SET
+
+> select sum(two(n)) from n5
+sum:int8
+14
+-- SELECT 1
+
+> select pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> select funcname, calls from pg_stat_user_functions where schemaname = 'plc' order by 1
+funcname:name | calls:int8
+two | 5
+-- SELECT 1
+
+> reset track_functions
+-- RESET
+
+> set datestyle = 'German'
+-- SET
+
+> create function dt(date) returns text language plpgsql as $$ begin return 'on ' || $1; end $$
+-- CREATE FUNCTION
+
+> select dt('2020-02-01')
+dt:text
+on 01.02.2020
+-- SELECT 1
+
+> set datestyle = 'ISO'
+-- SET
+
+> select dt('2020-02-01')
+dt:text
+on 2020-02-01
+-- SELECT 1
+
+> create function fl(float8) returns text language plpgsql as $$ begin return $1::text; end $$
+-- CREATE FUNCTION
+
+> select fl(1.0 / 3)
+fl:text
+0.3333333333333333
+-- SELECT 1
+
+> set extra_float_digits = 0
+-- SET
+
+> select fl(1.0 / 3)
+fl:text
+0.333333333333333
+-- SELECT 1
+
+> reset extra_float_digits
+-- RESET
+
+> reset datestyle
+-- RESET
+
+> create function div(int) returns int language plpgsql immutable as $$ declare x int := 1; begin x := 10 / $1; return x; end $$
+-- CREATE FUNCTION
+
+> select div(5)
+div:int4
+2
+-- SELECT 1
+
+> select div(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function div(integer) line 1 at assignment
+
+> select n, div(n - 3) from n5
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function div(integer) line 1 at assignment
+
+> create function outerdiv(int) returns int language plpgsql as $$ begin return div($1) + 1; end $$
+-- CREATE FUNCTION
+
+> select outerdiv(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function div(integer) line 1 at assignment
+CONTEXT: PL/pgSQL function outerdiv(integer) line 1 at RETURN
+
+> select outerdiv(5)
+outerdiv:int4
+3
+-- SELECT 1
+
+> create function cond(int) returns int language plpgsql as $$ begin if 6 / $1 > 2 then return 1; end if; while $1 / ($1 - 3) > 1 loop return 2; end loop; return 3; end $$
+-- CREATE FUNCTION
+
+> select cond(1), cond(4)
+cond:int4 | cond:int4
+1 | 2
+-- SELECT 1
+
+> select cond(3)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function cond(integer) line 1 at WHILE
+
+> select cond(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function cond(integer) line 1 at IF
+
+> do $$ begin perform div(0); exception when division_by_zero then raise notice 'caught %', sqlerrm; end $$
+NOTICE 00000: caught division by zero
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create function note(int) returns int language plpgsql as $$ begin raise notice 'note %', $1; return $1; end $$
+-- CREATE FUNCTION
+
+> select note(1) + note(2)
+NOTICE 00000: note 1
+CONTEXT: PL/pgSQL function note(integer) line 1 at RAISE
+NOTICE 00000: note 2
+CONTEXT: PL/pgSQL function note(integer) line 1 at RAISE
+?column?:int4
+3
+-- SELECT 1
+
+> create function fact(numeric) returns numeric language plpgsql immutable as $$ begin if $1 <= 1 then return 1; end if; return $1 * fact($1 - 1); end $$
+-- CREATE FUNCTION
+
+> select fact(20)
+fact:numeric
+2432902008176640000
+-- SELECT 1
+
+> create function deep(int) returns int language plpgsql as $$ begin return deep($1 + 1); end $$
+-- CREATE FUNCTION
+
+> do $$ begin perform deep(1); exception when others then raise notice '%', sqlstate; end $$
+NOTICE 00000: 54001
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> create type pt as (x int, y int)
+-- CREATE TYPE
+
+> create function mkpt(int) returns pt language plpgsql as $$ begin return row($1, $1 * 2)::pt; end $$
+-- CREATE FUNCTION
+
+> create function nopt(int) returns pt language plpgsql as $$ begin return null; end $$
+-- CREATE FUNCTION
+
+> select mkpt(n), (mkpt(n)).y, nopt(n), nopt(n) is null from n5 where n < 3
+mkpt:user | y:int4 | nopt:user | ?column?:bool
+(1,2) | 2 | NULL | t
+(2,4) | 4 | NULL | t
+-- SELECT 2
+
+> create type p1 as (x int)
+-- CREATE TYPE
+
+> create function mkp1(int) returns p1 language plpgsql as $$ begin return row($1)::p1; end $$
+-- CREATE FUNCTION
+
+> select mkp1(1), (mkp1(2)).x
+mkp1:user | x:int4
+(1) | 2
+-- SELECT 1
+
+> create function noret(int) returns int language plpgsql as $$ begin end $$
+-- CREATE FUNCTION
+
+> select noret(1)
+ERROR 2F005: control reached end of function without RETURN
+CONTEXT: PL/pgSQL function noret(integer)
+
+> create function nothing(int) returns void language plpgsql as $$ begin end $$
+-- CREATE FUNCTION
+
+> select nothing(1), nothing(1) is null
+nothing:void | ?column?:bool
+ | f
+-- SELECT 1
+
+> create domain pos as int check (value > 0)
+-- CREATE DOMAIN
+
+> create function topos(int) returns pos language plpgsql as $$ begin return $1; end $$
+-- CREATE FUNCTION
+
+> select topos(1)
+topos:int4
+1
+-- SELECT 1
+
+> select topos(-1)
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: PL/pgSQL function topos(integer) while casting return value to function's return type
+OBJECTS: schema=plc datatype=pos constraint=pos_check
+
+> create function viapos(pos) returns int language plpgsql as $$ begin $1 := $1 - 1; return $1; end $$
+-- CREATE FUNCTION
+
+> select viapos(2)
+viapos:int4
+1
+-- SELECT 1
+
+> select viapos(1)
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: PL/pgSQL function viapos(pos) line 1 at assignment
+OBJECTS: schema=plc datatype=pos constraint=pos_check
+
+> create function poly(anyelement, anyelement) returns anyelement language plpgsql as $$ begin if $1 > $2 then return $1; end if; return $2; end $$
+-- CREATE FUNCTION
+
+> select poly(1, 2), poly('a'::text, 'b'), poly(1.5, 0.5)
+poly:int4 | poly:text | poly:numeric
+2 | b | 1.5
+-- SELECT 1
+
+> create function cl(text, text) returns bool language plpgsql as $$ begin return $1 < $2; end $$
+-- CREATE FUNCTION
+
+> select cl('a', 'B'), cl('a' collate "C", 'B'), cl('a', 'B' collate "C")
+cl:bool | cl:bool | cl:bool
+f | f | f
+-- SELECT 1
+
+> create table chk (a int check (inc(a) > 2), b int default inc(7))
+-- CREATE TABLE
+
+> insert into chk values (3)
+-- INSERT 0 1
+
+> insert into chk values (0)
+ERROR 23514: new row for relation "chk" violates check constraint "chk_a_check"
+DETAIL: Failing row contains (0, 21).
+OBJECTS: schema=plc table=chk constraint=chk_a_check
+
+> select * from chk
+a:int4 | b:int4
+3 | 21
+-- SELECT 1
+
+> create function big(int) returns bool language plpgsql immutable as $$ begin return $1 > 3; end $$
+-- CREATE FUNCTION
+
+> create index on n5 (big(n))
+-- CREATE INDEX
+
+> select n from n5 where big(n) order by n
+n:int4
+4
+5
+-- SELECT 2
+
+> explain (costs off) select n from n5 where big(n)
+QUERY PLAN:text
+Seq Scan on n5
+  Filter: big(n)
+-- EXPLAIN
+
+> select count(*) filter (where big(n)), max(case when big(n) then inc(n) end) from n5
+count:int8 | max:int4
+2 | 15
+-- SELECT 1
+
+> create function trg() returns trigger language plpgsql as $$ begin new.b := coalesce(new.b, 0) + new.a; if tg_op = 'UPDATE' and new.b > 20 then return null; end if; return new; end $$
+-- CREATE FUNCTION
+
+> create trigger t before insert or update on chk for each row execute function trg()
+-- CREATE TRIGGER
+
+> insert into chk select g, g from generate_series(3, 6) g
+-- INSERT 0 4
+
+> update chk set a = a + 1
+-- UPDATE 4
+
+> select * from chk order by a, b
+a:int4 | b:int4
+3 | 21
+4 | 10
+5 | 13
+6 | 16
+7 | 19
+-- SELECT 5
+
+> select n, inc(n), row_number() over (order by inc(n) desc) from n5 where inc(n) in (select inc(n) from n5 where n < 3) order by n
+n:int4 | inc:int4 | row_number:int8
+1 | 3 | 2
+2 | 6 | 1
+-- SELECT 2
+
+> prepare p(int) as select inc($1), st($1, 'p')
+-- PREPARE
+
+> execute p(1)
+inc:int4 | st:text
+3 | NULL
+-- SELECT 1
+
+> execute p(4)
+inc:int4 | st:text
+12 | p9
+-- SELECT 1
+
+> create role a370_plc_role
+-- CREATE ROLE
+
+> create function who(int) returns text language plpgsql security definer as $$ begin return (current_user = session_user)::text || $1; end $$
+-- CREATE FUNCTION
+
+> grant usage on schema plc to a370_plc_role
+-- GRANT
+
+> grant select on n5 to a370_plc_role
+-- GRANT
+
+> select who(1)
+who:text
+true1
+-- SELECT 1
+
+> set role a370_plc_role
+-- SET
+
+> select who(n) from n5 where n < 3 order by n
+who:text
+true1
+true2
+-- SELECT 2
+
+> reset role
+-- RESET
+
+> revoke execute on function inc(int) from public
+-- REVOKE
+
+> set role a370_plc_role
+-- SET
+
+> select inc(1)
+ERROR 42501: permission denied for function inc
+
+> select useone(1)
+useone:int4
+2
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> set client_min_messages = error
+-- SET
+
+> drop schema plc, pld cascade
+-- DROP SCHEMA
+
+> drop role a370_plc_role
+-- DROP ROLE
+

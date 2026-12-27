@@ -33,7 +33,7 @@ pub struct ErrorData {
 #[derive(Debug, Clone)]
 pub enum Frame {
     /// A PL/pgSQL function (its signature) and where in it (`plpgsql_exec_error_callback`).
-    Pl { sig: String, at: PlAt },
+    Pl { sig: std::sync::Arc<str>, at: PlAt },
     /// A query run on behalf of PL/pgSQL or a trigger (`_SPI_error_callback`): its kind
     /// ("SQL statement", "PL/pgSQL expression", "PL/pgSQL assignment") and text. An error
     /// with a position gets it as its internal query instead; `shift` takes the position
@@ -77,7 +77,7 @@ pub enum SqlFnAt {
 }
 
 /// Where a PL/pgSQL function is.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub enum PlAt {
     /// Nowhere in particular (before its body runs, after it ends).
     #[default]
