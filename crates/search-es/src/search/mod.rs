@@ -1562,7 +1562,9 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
                 query: (post.is_none() && src.min_score.is_none()).then(|| q.clone()),
             };
             agg_profiler = opts.profiler.clone();
-            let c = a.collector(&lookup, &searcher, &opts).map_err(aggs::agg_error)?;
+            // The automata of its `include` and `exclude` patterns, and of its filters, are
+            // charged as a query's are ([`QueryCtx::to_query`]).
+            let c = crate::breaker::charging_automata(|| cluster.breakers.request(cluster, st), || a.collector(&lookup, &searcher, &opts))?.map_err(aggs::agg_error)?;
             lookup.refused()?;
             Some(c)
         }

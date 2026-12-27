@@ -192,6 +192,7 @@ async fn a_searchs_automata_are_charged_until_its_answered() {
             r#"{"query":{"bool":{"filter":{"regexp":{"k":"elastic(search|al)"}}}}}"#,
             r#"{"query":{"term":{"k":{"value":"ElasticSearch","case_insensitive":true}}}}"#,
             r#"{"query":{"query_string":{"query":"k:elasticsaerch~2","lenient":true}}}"#,
+            r#"{"size":0,"aggs":{"a":{"terms":{"field":"k","include":"elastic.*","exclude":".*-old"}}}}"#,
             r#"{"suggest":{"s":{"text":"elasticsaerch","term":{"field":"k"}}}}"#,
             r#"{"suggest":{"s":{"prefix":"elasticsaer","completion":{"field":"c","fuzzy":{"fuzziness":2}}}}}"#,
         ] {
@@ -204,6 +205,57 @@ async fn a_searchs_automata_are_charged_until_its_answered() {
     }
     let (_, stats) = call(&c, "GET", "/_nodes/stats/breaker?filter_path=nodes.*.breakers.request", None).await;
     assert_eq!(at(&stats, "nodes.*.breakers.request.estimated_size_in_bytes").as_i64(), Some(0), "{stats:?}");
+}
+
+/// The shards of a search share the DFA of its patterns, never that there was no room for it:
+/// each one asks for itself, and says so.
+#[tokio::test]
+async fn every_shard_without_room_for_a_pattern_says_so() {
+    let c = Cluster::open(ClusterConfig::new("patterned"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/docs", Some(br#"{"settings":{"index.number_of_shards":3},"mappings":{"properties":{"k":{"type":"keyword"}}}}"#)).await;
+    for (id, k) in ["logs-a", "logs-old", "metrics-a", "traces-a"].iter().enumerate() {
+        let (s, v) = call(&c, "PUT", &format!("/docs/_doc/{id}?refresh=true"), Some(format!(r#"{{"k":"{k}"}}"#).as_bytes())).await;
+        assert_eq!(s, 201, "{v:?}");
+    }
+    let body = br#"{"size":0,"aggs":{"a":{"terms":{"field":"k","include":"(logs|metrics)-.*","exclude":".*-old","order":{"_key":"asc"}}}}}"#;
+    for (limit, room) in [("\"4kb\"", false), ("null", true)] {
+        let set = format!(r#"{{"persistent":{{"indices.breaker.request.limit":{limit}}}}}"#);
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", Some(set.as_bytes())).await.0, 200);
+        let (s, v) = call(&c, "POST", "/docs/_search?request_cache=false", Some(body)).await;
+        let json = v.to_json();
+        if room {
+            let keys: Vec<_> = (0..3).filter_map(|i| at(&v, &format!("aggregations.a.buckets.{i}.key")).as_str()).collect();
+            assert_eq!((s, keys), (200, vec!["logs-a", "metrics-a"]), "{json}");
+        } else {
+            assert!(s == 429 && json.contains("data for [<automaton>] would be") && !json.contains("too_complex"), "{s} {json}");
+        }
+    }
+}
+
+/// A filter an aggregation had no room for leaves nothing behind either.
+#[tokio::test]
+async fn an_aggregations_filter_without_room_is_whole_the_next_time() {
+    let c = Cluster::open(ClusterConfig::new("filtered"), Arc::new(MemoryStore::new())).await.unwrap();
+    call(&c, "PUT", "/docs", Some(br#"{"settings":{"index.number_of_shards":1},"mappings":{"properties":{"k":{"type":"keyword"}}}}"#)).await;
+    // As many documents in one segment as it takes for its filters to be kept.
+    let docs: String = (0..10_000).map(|i| format!("{{\"index\":{{}}}}\n{{\"k\":\"{}\"}}\n", if i % 2 == 0 { "elasticsearch" } else { "lucene" })).collect();
+    assert_eq!(call(&c, "POST", "/docs/_bulk?refresh=true", Some(docs.as_bytes())).await.0, 200);
+    assert_eq!(call(&c, "POST", "/docs/_forcemerge?max_num_segments=1", None).await.0, 200);
+    let filter = r#"{"fuzzy":{"k":{"value":"elasticsaerch","fuzziness":2,"rewrite":"constant_score"}}}"#;
+    let agg = format!(r#"{{"size":0,"aggs":{{"a":{{"significant_terms":{{"field":"k","background_filter":{filter}}}}}}}}}"#);
+    let limit = async |to: &str| {
+        let body = format!(r#"{{"persistent":{{"indices.breaker.request.limit":{to}}}}}"#);
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", Some(body.as_bytes())).await.0, 200);
+    };
+    limit("\"1kb\"").await;
+    for _ in 0..3 {
+        let (s, v) = call(&c, "POST", "/docs/_search?request_cache=false", Some(agg.as_bytes())).await;
+        assert!(s == 429 && v.to_json().contains("data for [<automaton>] would be"), "{s} {v:?}");
+    }
+    limit("null").await;
+    let (s, v) = call(&c, "POST", "/docs/_search?size=0&request_cache=false", Some(format!(r#"{{"query":{{"bool":{{"filter":{filter}}}}}}}"#).as_bytes())).await;
+    assert_eq!((s, at(&v, "hits.total.value").as_i64()), (200, Some(5_000)), "{v:?}");
+    assert_eq!(call(&c, "POST", "/docs/_search?request_cache=false", Some(agg.as_bytes())).await.0, 200);
 }
 
 /// A percolate there was no room for leaves nothing behind: the next one finds its matches.

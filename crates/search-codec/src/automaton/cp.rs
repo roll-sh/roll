@@ -22,7 +22,7 @@ use super::FxBuild;
 use super::dfa::TooComplex;
 use super::nfa::{MAX_CP, Nfa};
 use super::room::Meter;
-use super::steps::{self, COMPARED, MADE, MEMBER};
+use super::steps::{self, MADE, MEMBER};
 
 /// A DFA over code points. State 0 is the start; an empty language has no states.
 #[derive(Clone, Debug, Default)]
@@ -60,7 +60,7 @@ impl CpDfa {
         };
         // What only the construction needs: `entered` and `mark`, then the sets.
         let mut scratch = n * 5;
-        if !meter.take(scratch) {
+        if !steps::take((n + nfa.edges()) * MADE) || !meter.take(scratch) {
             return Err(too_complex());
         }
         let mut entered = vec![false; n];
@@ -69,9 +69,6 @@ impl CpDfa {
             for &(_, _, to) in &st.ranges {
                 entered[to as usize] = true;
             }
-        }
-        if !steps::take((n + nfa.edges()) * MADE) {
-            return Err(too_complex());
         }
         let effort_limit = work_limit as u64 * 10;
         let mut effort = 0u64;
@@ -91,6 +88,7 @@ impl CpDfa {
 
         let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
         let mut points: Vec<u32> = Vec::new();
+        let mut open: Vec<(u32, u32, u32)> = Vec::new();
         let mut targets: Vec<u32> = Vec::new();
         let mut next = 0usize;
         while next < sets.len() {
@@ -111,17 +109,26 @@ impl CpDfa {
                     points.push(r.1.saturating_add(1));
                 }
             }
-            points.sort_unstable();
-            points.dedup();
-            if !steps::take(MADE + set.len() * MEMBER + points.len().saturating_mul(ranges.len()) / COMPARED) {
+            if !steps::take(MADE + set.len() * MEMBER + ranges.len()) {
                 return Err(too_complex());
             }
+            points.sort_unstable();
+            points.dedup();
+            ranges.sort_unstable();
+            open.clear();
+            let mut ahead = ranges.iter().copied().peekable();
             let mut row: Vec<(u32, u32, u32)> = Vec::new();
             for w in points.windows(2) {
                 let (lo, hi) = (w[0], w[1] - 1);
+                // The ranges `lo` is in. Each ends where another point starts, so all of them
+                // reach `hi`.
+                open.retain(|r| lo <= r.1);
+                while let Some(r) = ahead.next_if(|r| r.0 <= lo) {
+                    open.push(r);
+                }
                 targets.clear();
-                for &(a, b, to) in &ranges {
-                    if a <= lo && hi <= b && mark[to as usize] != stamp {
+                for &(_, _, to) in &open {
+                    if mark[to as usize] != stamp {
                         mark[to as usize] = stamp;
                         targets.push(to);
                     }
@@ -132,7 +139,7 @@ impl CpDfa {
                 }
                 close(nfa, &mut targets, &mut mark, stamp);
                 stamp += 1;
-                if !steps::take(MADE + targets.len() * MEMBER) {
+                if !steps::take(MADE + open.len() + targets.len() * MEMBER) {
                     return Err(too_complex());
                 }
                 let id = match ids.get(&targets) {
