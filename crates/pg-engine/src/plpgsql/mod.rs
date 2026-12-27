@@ -56,7 +56,7 @@ pub(crate) fn mark_loaded(ctx: &ExecCtx) {
 /// (`plpgsql.extra_warnings`) go to the client.
 pub fn validate_function(ctx: &ExecCtx, f: &Function, sql: &str) -> Result<()> {
     mark_loaded(ctx);
-    let (shadow, _, _) = extra_checks(ctx);
+    let shadow = extra_check(ctx, "shadowed_variables");
     let spec = function_spec(f, true, shadow);
     // Trigger functions take their arguments from the trigger.
     if spec.trigger != compile::Trigger::None && !f.args.is_empty() {
@@ -324,31 +324,19 @@ fn compile_spec_warned(ctx: &ExecCtx, f: &Function, pseudo_array: bool) -> Resul
     Ok(warned)
 }
 
-/// `plpgsql.extra_errors` / `plpgsql.extra_warnings`: for each of shadowed_variables,
-/// too_many_rows and strict_multi_assignment, `Some(true)` when it's an error, `Some(false)`
-/// when a warning.
-fn extra_checks(ctx: &ExecCtx) -> (Option<bool>, Option<bool>, Option<bool>) {
+/// Whether `plpgsql.extra_errors` / `plpgsql.extra_warnings` ask for `check` now: `Some(true)`
+/// when it's an error, `Some(false)` when a warning.
+fn extra_check(ctx: &ExecCtx, check: &str) -> Option<bool> {
     let st = ctx.sess.settings.borrow();
-    let has = |name: &str, check: &str| {
-        let v = st.get_raw(name).unwrap_or_default();
-        v.eq_ignore_ascii_case("all")
-            || v.split(',')
-                .any(|t| t.trim().trim_matches('"').eq_ignore_ascii_case(check))
+    let asked = |name: &str| {
+        let v = st.get_str(name).unwrap_or_default();
+        v.eq_ignore_ascii_case("all") || v.split(',').any(|t| t.trim().trim_matches('"').eq_ignore_ascii_case(check))
     };
-    let level = |check: &str| {
-        if has("plpgsql.extra_errors", check) {
-            Some(true)
-        } else if has("plpgsql.extra_warnings", check) {
-            Some(false)
-        } else {
-            None
-        }
-    };
-    (
-        level("shadowed_variables"),
-        level("too_many_rows"),
-        level("strict_multi_assignment"),
-    )
+    if asked("plpgsql.extra_errors") {
+        Some(true)
+    } else {
+        asked("plpgsql.extra_warnings").then_some(false)
+    }
 }
 
 /// What compiling a function knows of it: its parameters and result.
@@ -2215,9 +2203,6 @@ struct Interp<'c, 'a> {
     last_using: Vec<(Value, DataType)>,
     /// `print_strict_params`: STRICT errors show the parameters' values.
     strict_params: bool,
-    /// extra_errors (`true`) / extra_warnings `too_many_rows` and `strict_multi_assignment`.
-    too_many_rows: Option<bool>,
-    strict_multi: Option<bool>,
     ret_val: Option<Value>,
     /// The type RETURN's value has, when it still needs the cast to the return type.
     ret_ty: Option<DataType>,
@@ -2347,7 +2332,6 @@ impl<'c, 'a> Interp<'c, 'a> {
                 .entry(format!("{fn_name}:{body_key}"))
                 .or_insert_with(setting)
         });
-        let (_, too_many_rows, strict_multi) = extra_checks(ctx);
         Interp {
             ctx,
             resynced: RefCell::new(None),
@@ -2375,8 +2359,6 @@ impl<'c, 'a> Interp<'c, 'a> {
             last_sql: None,
             last_using: Vec::new(),
             strict_params,
-            too_many_rows,
-            strict_multi,
             ret_val: None,
             ret_ty: None,
             errors: Vec::new(),
@@ -4607,8 +4589,9 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             .map(|p| format!("parameters: {p}"))
         };
-        // too_many_rows doesn't apply to EXECUTE.
-        let too_many = if sql.is_some() { self.too_many_rows } else { None };
+        // too_many_rows doesn't apply to EXECUTE. (As the setting is for this statement: the
+        // function may have changed it.)
+        let too_many = if sql.is_some() && rows.len() > 1 { extra_check(&self.cx(), "too_many_rows") } else { None };
         if rows.len() > 1 && (into.strict || dml || too_many.is_some()) {
             let mut e = Error::new("P0003", "query returned more than one row");
             if let Some(d) = params(self) {
@@ -4709,7 +4692,10 @@ impl<'c, 'a> Interp<'c, 'a> {
     /// strict_multi_assignment: a row's field count differs from its target's (`missing`
     /// target fields without a source, and whether source fields are left over).
     fn multi_assign_check(&self, missing: usize, extra: bool) -> Result<()> {
-        let Some(error) = self.strict_multi else {
+        if missing == 0 && !extra {
+            return Ok(());
+        }
+        let Some(error) = extra_check(&self.cx(), "strict_multi_assignment") else {
             return Ok(());
         };
         for _ in 0..missing + usize::from(extra) {
