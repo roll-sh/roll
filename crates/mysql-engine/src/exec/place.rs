@@ -90,9 +90,11 @@ impl Place {
         self.crowded.store(true, Relaxed);
     }
 
-    /// Whether that was why it failed.
-    pub fn was_crowded(&self) -> bool {
-        self.crowded.load(Relaxed)
+    /// It failed (1041) for want of what others have, and nothing of it shows: how much memory it wanted, 0 if it was
+    /// only a turn for its long calls.
+    pub fn begins_again(&self) -> Option<usize> {
+        let crowded = self.crowded.load(Relaxed).then_some(0);
+        self.wanted().or(crowded).filter(|_| self.can_begin_again())
     }
 
     pub fn is_placed(&self) -> bool {
@@ -129,8 +131,7 @@ impl Place {
         self.again.load(Relaxed)
     }
 
-    /// What it would have held, if that is why it failed.
-    pub fn wanted(&self) -> Option<usize> {
+    fn wanted(&self) -> Option<usize> {
         Some(self.wanted.load(Relaxed)).filter(|n| *n > 0)
     }
 

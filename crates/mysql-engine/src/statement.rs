@@ -623,12 +623,10 @@ impl Session {
         }
     }
 
-    /// It failed for want of memory that others have, and nothing of it shows yet: how much it wanted.
-    /// (0: only a turn for its long calls.)
+    /// [`crate::exec::place::Place::begins_again`], and it hasn't too often.
     fn may_begin_again<T>(&self, out: &Result<T>, tries: u32) -> Option<usize> {
-        let place = self.killer.place();
         let short = matches!(out, Err(e) if e.code == 1041);
-        if short && tries < 3 && self.programs.nested.is_none() && place.can_begin_again() { place.wanted().or(place.was_crowded().then_some(0)) } else { None }
+        if short && tries < 3 && self.programs.nested.is_none() { self.killer.place().begins_again() } else { None }
     }
 
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
@@ -1232,7 +1230,7 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
         // One that fails as it goes has said its columns, one that may not wait for a lock hasn't, nor one that can
         // begin again.
         let place = cx.killer.place();
-        let silent = |e: &Error| e.code == 3572 || e.code == 1041 && place.can_begin_again() && place.wanted().is_some();
+        let silent = |e: &Error| e.code == 3572 || e.code == 1041 && place.begins_again().is_some();
         if matches!(&next, Err(e) if !silent(e)) && !std::mem::replace(&mut begun, true) {
             cx.killer.place().no_way_back();
             sink.columns(columns).await?;
