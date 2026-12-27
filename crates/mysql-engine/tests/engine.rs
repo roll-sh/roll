@@ -1415,10 +1415,10 @@ async fn a_full_database_reads_and_makes_room() {
     ] {
         assert_eq!(c.run(sql).await, format!("1114 The table '{table}' is full"), "{sql}");
     }
-    for sql in ["CREATE TABLE empty (id INT)", "ALTER TABLE t ADD n INT", "ALTER TABLE t DROP n", "ALTER TABLE t RENAME TO t9", "TRUNCATE t9", "ALTER TABLE r TRUNCATE PARTITION p0", "DROP TABLE t9, u", "CREATE USER x", "SELECT COUNT(*) FROM r"] {
+    for sql in ["CREATE TABLE fresh (id INT)", "ALTER TABLE t ADD n INT", "ALTER TABLE t DROP n", "ALTER TABLE t RENAME TO t9", "TRUNCATE t9", "ALTER TABLE r TRUNCATE PARTITION p0", "DROP TABLE t9, u", "CREATE USER x", "SELECT COUNT(*) FROM r"] {
         let said = c.run(sql).await;
         assert!(!said.starts_with("1114"), "{sql}: {said}");
     }
     s.engine.may_grow(true);
-    assert_eq!(c.run("INSERT INTO empty VALUES (1); CREATE INDEX i ON empty (id)").await, "ok 1\nok 0");
+    assert_eq!(c.run("INSERT INTO fresh VALUES (1); CREATE INDEX i ON fresh (id)").await, "ok 1\nok 0");
 }
