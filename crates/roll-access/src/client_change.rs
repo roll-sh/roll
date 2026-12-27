@@ -265,6 +265,7 @@ impl Access {
             user: g.user.clone(),
             connection: None,
             rule: None,
+            outcome: None,
         };
         self.store.audit(&e);
     }

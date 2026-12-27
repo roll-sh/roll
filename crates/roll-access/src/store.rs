@@ -904,6 +904,10 @@ pub struct AuditEvent {
     /// arguments missed a rule's constraint set (`Decided::Unmet`); other kinds of row have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<crate::decided::Decided>,
+    /// How the request ended, when its status doesn't say: roll's own short code
+    /// ([`roll_auth::Outcome`]), never what an upstream wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
 /// The window [`Store::failure_jumps`] looks at, and how many server errors in it count.
@@ -1001,7 +1005,7 @@ const PRUNE_BATCH: i64 = 5_000;
 const AUDIT_QUEUE: usize = 4_096;
 const AUDIT_BATCH: usize = 512;
 
-pub(crate) const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
+pub(crate) const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule, outcome";
 
 /// Text as a row may hold it: Postgres refuses a NUL (a path can carry `%00`).
 fn text(s: &str) -> code_sql::Value {
@@ -1012,7 +1016,7 @@ fn opt(s: &Option<String>) -> code_sql::Value {
     s.as_deref().map_or(code_sql::Value::Null, text)
 }
 
-pub(crate) fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
+pub(crate) fn audit_values(e: &AuditEvent) -> [code_sql::Value; 22] {
     use code_sql::Value::{Int, Null};
     [
         text(&e.id),
@@ -1036,6 +1040,7 @@ pub(crate) fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
         opt(&e.user),
         opt(&e.connection),
         e.rule.as_ref().and_then(|r| serde_json::to_string(r).ok()).map_or(Null, code_sql::Value::Text),
+        opt(&e.outcome),
     ]
 }
 
@@ -1052,7 +1057,7 @@ fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[Au
             let append = |c: &code_sql::Conn<'_>| crate::audit_chain::append(c, key, &rows, None).map(drop);
             return if db.pg_schema().is_some() { db.write_with(code_sql::Isolation::ReadCommitted, append) } else { db.write_unsynced(append) };
         }
-        let marks = format!("({})", vec!["?"; 21].join(", "));
+        let marks = format!("({})", vec!["?"; 22].join(", "));
         let sql = format!("INSERT INTO audit ({AUDIT_FIELDS}) VALUES {}", vec![marks.as_str(); rows.len()].join(", "));
         let args: Vec<code_sql::Value> = rows.iter().flat_map(audit_values).collect();
         db.write_unsynced(|c| {
@@ -1215,7 +1220,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
     })
 }
 
-pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
+pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule, outcome";
 
 pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
     let a: Option<String> = r.get(14)?;
@@ -1242,6 +1247,7 @@ pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
         connection: r.get(19)?,
         // A row this version can't read names no rule, rather than failing the page.
         rule: r.get::<_, Option<String>>(20)?.and_then(|j| serde_json::from_str(&j).ok()),
+        outcome: r.get(21)?,
     })
 }
 
@@ -1506,6 +1512,10 @@ impl Store {
         // The rule that allowed or asked ([`crate::decided::Decided`], JSON): older rows have none.
         if !db.has_column("audit", "rule")? {
             db.add_column("audit", "rule", "TEXT")?;
+        }
+        // How it ended, when its status doesn't say (`AuditEvent::outcome`): older rows have none.
+        if !db.has_column("audit", "outcome")? {
+            db.add_column("audit", "outcome", "TEXT")?;
         }
         // What environment and path a request was about (a remembered approval keeps to them), and
         // who approved it so far (a policy can ask for several people).
@@ -3683,6 +3693,7 @@ impl Store {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was just used: use the tokens that answer gave".into()))
             }
@@ -3714,6 +3725,7 @@ impl Store {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was already used, so the connection was revoked: connect again".into()))
             }

@@ -1654,6 +1654,7 @@ async fn envelope_row(ctx: &Arc<Ctx>, e: &roll_auth::EnvelopeRow, name: &str, ar
         user: g.user.as_deref().map(str::to_string),
         connection: ctx.connection.as_deref().map(str::to_string),
         rule: None,
+        outcome: None,
     };
     if let Some(row) = access.store.queue_audit(row) {
         let _ = tokio::task::spawn_blocking(move || access.store.audit(&row)).await;
@@ -2457,6 +2458,7 @@ async fn operator_audit(ctx: &Arc<Ctx>, row: Option<String>, name: &str, route: 
             user: None,
             connection: ctx.connection.as_deref().map(str::to_string),
             rule: None,
+            outcome: None,
         };
         let access = access.clone();
         if let Some(e) = access.store.queue_audit(e) {
@@ -2735,6 +2737,7 @@ async fn refused_audit(ctx: &Arc<Ctx>, name: &str, found: &guard::Found, started
         user: None,
         connection: ctx.connection.as_deref().map(str::to_string),
         rule: None,
+        outcome: None,
     };
     if let Some(e) = access.store.queue_audit(e) {
         let _ = tokio::task::spawn_blocking(move || access.store.audit(&e)).await;

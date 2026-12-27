@@ -535,6 +535,8 @@ struct Ctx {
     by: Option<crate::audit::By>,
     /// The id the next row takes, when it was named before the route ran (`roll_auth::AuditRow`).
     row_id: Option<String>,
+    /// How the route said the request ended, for the next row ([`roll_auth::Outcome`]).
+    outcome: Option<String>,
     /// A person's grant decides it (their session, or a token of theirs): a list's items are
     /// resolved as [`Access::resource_as`] resolves them for a person.
     person: bool,
@@ -571,7 +573,7 @@ impl Ctx {
             // A time-boxed elevation's approval, when only it allowed the request.
             let e = e.event();
             let id = self.row_id.clone().unwrap_or(e.id.clone());
-            crate::audit::write(&self.access, AuditEvent { id, rule, approval: approval.map(Into::into), ..e });
+            crate::audit::write(&self.access, AuditEvent { id, rule, outcome: self.outcome.clone(), approval: approval.map(Into::into), ..e });
             return;
         }
         let e = AuditEvent {
@@ -597,6 +599,7 @@ impl Ctx {
             user: self.grant.user.clone(),
             connection: self.mcp.as_ref().and_then(|m| m.connection.as_deref()).map(str::to_string),
             rule,
+            outcome: self.outcome.clone(),
         };
         if let Some(e) = self.access.store.queue_audit(e) {
             let access = self.access.clone();
@@ -791,7 +794,7 @@ async fn decide(access: Arc<Access>, mut req: Request, next: Next) -> Response {
     if acting.is_none() && grant.kind != "workload" {
         req.extensions_mut().insert(roll_auth::TokenSecret { hash: crate::hash(&token).into(), access: grant.access });
     }
-    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false, row_id: None };
+    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false, row_id: None, outcome: None };
     ctx.client = match ctx.mcp.as_ref().and_then(|m| m.client.clone()) {
         Some(c) => Some(c.to_string()),
         None => req.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name),
@@ -946,7 +949,7 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let ip = client_ip(&req, &access.config);
     let by = crate::audit::By::of(&req, &person);
     let client = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name);
-    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true, row_id: None };
+    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true, row_id: None, outcome: None };
     judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, agent_before: false, limit: None, person: Some(person), within: None, elevated: Some(elevated) }).await
 }
 
@@ -2409,6 +2412,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     };
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
+    ctx.outcome = resp.extensions().get::<roll_auth::Outcome>().and_then(|o| o.code()).map(str::to_string);
     let resp = if status.is_success() && (filter_list || redact_fields || redact_items || place.is_some() || made.is_some()) {
         post_process(&ctx, row, action, &scope, held, &guard, resp, filter_list, redact_fields, redact_items, place, made).await
     } else {
@@ -2447,6 +2451,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.row_id = row_id.take();
         ctx.audit_decided(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status(), crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(own_rule)), &unmet));
         ctx.row_id = None;
+        ctx.outcome = None;
         // A token's second checks are each a row (what it used, to tighten it to); a person's
         // request is one row.
         for (product, a, r, rule) in seconds.into_iter().filter(|_| !session) {

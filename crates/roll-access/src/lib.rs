@@ -1534,6 +1534,7 @@ impl Access {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 out.push(g);
             }
@@ -1619,6 +1620,7 @@ impl Access {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         });
         Ok(made)
     }
@@ -1652,6 +1654,7 @@ impl Access {
                 user: None,
                 connection: None,
                 rule: None,
+                outcome: None,
             });
         }
         Ok(revoked)
@@ -1700,6 +1703,7 @@ impl Access {
                         user: None,
                         connection: None,
                         rule: None,
+                        outcome: None,
                     });
                 }
                 continue;
@@ -1730,6 +1734,7 @@ impl Access {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 continue;
             }
@@ -1760,6 +1765,7 @@ impl Access {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 continue;
             }
@@ -1800,6 +1806,7 @@ impl Access {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 out.push(g);
             }
@@ -2007,6 +2014,7 @@ impl Access {
                 user: None,
                 connection: None,
                 rule: None,
+                outcome: None,
             });
         }
         Ok(revoked)
@@ -2062,6 +2070,7 @@ impl Access {
                 user: None,
                 connection: None,
                 rule: None,
+                outcome: None,
             });
             Ok::<_, Error>(made)
         })
@@ -2157,6 +2166,7 @@ impl Access {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         });
         let name = mail_name(&g.name);
         let from = ip.as_deref().map(|i| format!(" from {i}")).unwrap_or_default();

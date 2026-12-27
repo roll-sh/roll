@@ -38,6 +38,8 @@ pub struct Row<'a> {
     pub connection: Option<&'a str>,
     /// Which rule decided, as JSON.
     pub rule: Option<&'a Value>,
+    /// How the request ended, when its status doesn't say.
+    pub outcome: Option<&'a str>,
 }
 
 /// JSON as one text whatever order its objects were built or parsed in: keys sorted at every
@@ -88,7 +90,8 @@ fn json(v: Option<&Value>) -> Option<String> {
 }
 
 /// The bytes a row's hash covers: every field, as stored, each length-prefixed ([`put`]), under
-/// the label `roll-access:audit:v1`, so neither chain's rows pass as the other's.
+/// the label `roll-access:audit:v1`, so neither chain's rows pass as the other's. An `outcome`
+/// comes last and only when there is one: rows from before it, and rows without it, hash as they did.
 pub fn canonical(r: &Row<'_>, seq: i64, digest: Option<&str>) -> Vec<u8> {
     let mut out = Vec::with_capacity(512);
     let s = |out: &mut Vec<u8>, v: &str| put(out, &clean(v));
@@ -117,6 +120,10 @@ pub fn canonical(r: &Row<'_>, seq: i64, digest: Option<&str>) -> Vec<u8> {
     o(&mut out, r.connection);
     put_opt(&mut out, json(r.rule).as_deref());
     put_opt(&mut out, digest);
+    if let Some(code) = r.outcome {
+        put(&mut out, "outcome");
+        s(&mut out, code);
+    }
     out
 }
 
@@ -139,7 +146,7 @@ pub fn check_head(walk: &mut Walk<'_>, seq: i64, hash: &str) {
 
 /// Every field an export's row has: [`ExportRow::from_export`] refuses a row with any other.
 const FIELDS: &[&str] = &[
-    "id", "at", "grant_id", "grant_name", "source", "tool", "method", "route", "product", "action", "resource", "decision", "approval", "status", "args", "ip", "duration_ms", "client", "user", "connection", "rule", "seq",
+    "id", "at", "grant_id", "grant_name", "source", "tool", "method", "route", "product", "action", "resource", "decision", "approval", "status", "args", "ip", "duration_ms", "client", "user", "connection", "rule", "outcome", "seq",
     "hash", "digest", "actor_handle", "resource_handle",
 ];
 
@@ -154,6 +161,15 @@ impl ExportRow {
         let Value::Object(o) = serde_json::from_str(line).map_err(|e| format!("not an audit row: {e}"))? else { return Err("not an audit row".into()) };
         if let Some(k) = o.keys().find(|k| !FIELDS.contains(&k.as_str())) {
             return Err(format!("it has a field this roll doesn't know (`{k}`): the export is from a newer roll, so verify it with an up-to-date roll"));
+        }
+        // One of another type would be hashed as if it weren't there, and the line pass with it.
+        let other = |(k, v): &(&String, &Value)| match k.as_str() {
+            "args" | "rule" => false,
+            "at" | "status" | "duration_ms" | "seq" => !v.is_null() && !v.is_i64(),
+            _ => !v.is_null() && !v.is_string(),
+        };
+        if let Some((k, _)) = o.iter().find(other) {
+            return Err(format!("not an audit row: its `{k}` isn't of the kind roll writes"));
         }
         let row = ExportRow(o);
         row.row()?;
@@ -202,6 +218,7 @@ impl ExportRow {
             user: self.str("user"),
             connection: self.str("connection"),
             rule: self.0.get("rule"),
+            outcome: self.str("outcome"),
         })
     }
 
@@ -211,5 +228,39 @@ impl ExportRow {
             Ok(r) => push(walk, &r, self.seq(), self.str("hash"), self.digest(), keys),
             Err(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(more: Value) -> String {
+        let mut v = serde_json::json!({ "id": "aud_1", "at": 1, "source": "mcp", "tool": "tracker__search", "method": "POST", "route": "/v1/mcp/upstreams/{id}/tools/{tool}/call", "decision": "allow", "status": 200, "args": { "b": 1, "a": "x" }, "duration_ms": 3 });
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v.to_string()
+    }
+
+    fn hash(line: &str) -> String {
+        link_bytes("", &canonical(&ExportRow::from_export(line).unwrap().row().unwrap(), 1, None))
+    }
+
+    /// A row with no `outcome` hashes as it did before rows could have one; one that has it is
+    /// hashed with it, so it can't be put on a row, changed or taken off without breaking the chain.
+    #[test]
+    fn an_outcome_is_hashed_only_where_there_is_one() {
+        assert_eq!(hash(&line(serde_json::json!({}))), "42ff9b074ad6d8ca50b0aa924e61cf44aeafdb0c701575b95ecdc189c797b513");
+        let of = |code: &str| hash(&line(serde_json::json!({ "outcome": code })));
+        assert!(of("tool_error") != hash(&line(serde_json::json!({}))) && of("tool_error") != of("held"));
+    }
+
+    /// What isn't text or a number where a row has one is refused, not read as left out: an honest
+    /// line with it added would pass.
+    #[test]
+    fn a_field_of_another_type_is_refused() {
+        for more in [serde_json::json!({ "outcome": ["tool_error"] }), serde_json::json!({ "user": 5 }), serde_json::json!({ "seq": "1" })] {
+            assert!(ExportRow::from_export(&line(more.clone())).is_err(), "{more}");
+        }
+        assert!(ExportRow::from_export(&line(serde_json::json!({ "user": null, "rule": { "kind": "never" }, "seq": 1 }))).is_ok());
     }
 }
