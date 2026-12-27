@@ -21,6 +21,7 @@ pub mod db;
 mod diff_room;
 mod documents;
 pub mod ext;
+pub mod feed;
 pub mod pricing;
 pub mod profile;
 pub mod git;
@@ -127,6 +128,9 @@ pub struct Config {
     /// `https://<slug>.gateway.roll.sh`, and `roll connect` asks the bare domain;
     /// docs/code/gateway.md, "The public address"). `None`: not on this roll.
     pub gateway_public_url: Option<String>,
+    /// What sandboxes' previews are under (`agents/sandbox/ports.rs`): `https://roll.site` opens
+    /// them at `https://sbx-<machine>-<port>.roll.site`. `None`: there are none.
+    pub sandbox_preview_url: Option<String>,
     /// How long a search waits for a repo's code index before answering 503 (a first build, or a
     /// big landing, goes on in the background).
     pub search_index_wait_ms: u64,
@@ -206,6 +210,7 @@ impl std::fmt::Debug for Config {
             max_streams,
             trust_forwarded_for,
             gateway_public_url,
+            sandbox_preview_url,
             search_index_wait_ms,
             review_index_wait_ms,
             database,
@@ -245,6 +250,7 @@ impl std::fmt::Debug for Config {
             .field("max_streams", max_streams)
             .field("trust_forwarded_for", trust_forwarded_for)
             .field("gateway_public_url", gateway_public_url)
+            .field("sandbox_preview_url", sandbox_preview_url)
             .field("search_index_wait_ms", search_index_wait_ms)
             .field("review_index_wait_ms", review_index_wait_ms)
             .field("database", database)
@@ -353,6 +359,7 @@ impl Config {
             max_streams: 10_000,
             trust_forwarded_for: false,
             gateway_public_url: None,
+            sandbox_preview_url: None,
             search_index_wait_ms: 1_000,
             review_index_wait_ms: 60_000,
             database: None,
@@ -647,6 +654,8 @@ pub struct Code {
     /// A release's `previous` by repo, tag, its changeset and the published tags' fingerprint (the
     /// walk back can read 1,000 changesets, for each release on a page).
     pub(crate) release_previous: Cache<(String, String, ChangesetId, u64), Option<String>>,
+    /// What's trending, a few minutes old at most (`feed`, docs/code/feed.md).
+    pub(crate) trending: feed::Boards,
     pub previews: RwLock<Option<Arc<dyn PreviewBackend>>>,
     pub runner: RwLock<Option<Arc<dyn Runner>>>,
     /// The GitHub App, once [`github::enable`] ran.
@@ -874,6 +883,7 @@ impl Code {
             merge_bases: Cache::new(4096),
             compare_lines: Cache::new(1024),
             release_previous: Cache::new(4096),
+            trending: Default::default(),
             previews: RwLock::new(None),
             runner: RwLock::new(None),
             github: std::sync::OnceLock::new(),

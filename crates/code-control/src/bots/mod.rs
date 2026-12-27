@@ -635,6 +635,17 @@ pub(crate) fn own_sandbox(code: &Code, bot_id: &str, m: &crate::agents::store::M
     Ok(!others.iter().any(names_m))
 }
 
+/// The bot that sandbox `sandbox`, running as machine `m`, is the own sandbox of ([`own_sandbox`]):
+/// only one roll recorded its turn making, whether full access is on or off.
+pub(crate) fn whose_sandbox(code: &Code, sandbox: &str, m: &crate::agents::store::MachineRow) -> code_sql::Result<Option<BotRow>> {
+    let db = code.db.sql();
+    let made_by = "SELECT b.id FROM bots b JOIN bot_sandboxes s ON s.bot_id = b.id WHERE s.sandbox_id = ? AND b.owner_id = ?";
+    match db.query_row(made_by, [sandbox, m.owner_id.as_str()], |r| r.get::<_, String>(0)).optional()? {
+        Some(id) if own_sandbox(code, &id, m)? => bot_by_id(db, &id),
+        _ => Ok(None),
+    }
+}
+
 /// One row of `bot_audit`, inside a write.
 pub(crate) fn audit(c: &Conn<'_>, owner_id: &str, bot_id: Option<&str>, actor: &str, action: &str, detail: &Value) -> code_sql::Result<()> {
     c.execute("INSERT INTO bot_audit (owner_id, bot_id, actor, action, detail, at) VALUES (?, ?, ?, ?, ?, ?)", params![owner_id, bot_id, actor, action, detail.to_string(), now()])?;

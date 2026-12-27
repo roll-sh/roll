@@ -21,6 +21,8 @@ use regex_syntax::utf8::Utf8Sequences;
 use super::FxBuild;
 use super::cp::CpDfa;
 use super::nfa::{MAX_CP, Nfa, ascii_case_variants};
+use super::room::{Held, Meter};
+use super::steps::{self, NODE, STATE};
 use super::{Automaton, DEAD};
 
 /// Lucene's default determinize work limit (`Operations.DEFAULT_DETERMINIZE_WORK_LIMIT`), which
@@ -64,8 +66,9 @@ pub struct Budget {
 impl Budget {
     /// No bound: an automaton whose size its caller has bounded already.
     pub const NONE: Budget = Budget { states: usize::MAX, transitions: usize::MAX, table_bytes: usize::MAX };
-    /// A query's regular expression: [`super::regexp::MAX_STATES`] NFA states.
-    pub const QUERY: Budget = Budget { states: super::regexp::MAX_STATES, transitions: usize::MAX, table_bytes: usize::MAX };
+    /// A query's regular expression: [`super::regexp::MAX_STATES`] NFA states and four
+    /// transitions for each.
+    pub const QUERY: Budget = Budget { states: super::regexp::MAX_STATES, transitions: 4 * super::regexp::MAX_STATES, table_bytes: usize::MAX };
 
     /// Most states an automaton may have for its table to fit: each costs four bytes a byte
     /// class, and there is at least one class.
@@ -83,6 +86,8 @@ pub struct Dfa {
     accept: Vec<bool>,
     always: Vec<bool>,
     start: u32,
+    /// What its tables take, in the room it was built in ([`super::room`]).
+    held: Held,
 }
 
 struct ByteState {
@@ -167,6 +172,9 @@ fn to_bytes_nfa(nfa: &Nfa) -> Vec<ByteState> {
     out
 }
 
+/// What one state's list of edges takes besides the edges.
+const EDGES: usize = 40;
+
 #[derive(Clone, Copy)]
 enum Child {
     Local(usize),
@@ -244,12 +252,23 @@ impl Dfa {
     /// [`Dfa::from_nfa`] within `budget`: the code point automaton stops at the states the
     /// table has room for, and the table is sized before it is allocated.
     pub fn from_nfa_within(nfa: &Nfa, work_limit: u32, budget: &Budget) -> Result<Dfa, TooComplex> {
+        Dfa::metered(nfa, work_limit, budget, Meter::open())
+    }
+
+    /// [`Dfa::from_nfa_within`], what it takes counted by `meter` from here on.
+    pub(super) fn metered(nfa: &Nfa, work_limit: u32, budget: &Budget, mut meter: Meter) -> Result<Dfa, TooComplex> {
         if nfa.states.iter().any(|s| !s.bytes.is_empty()) {
             // Embedded byte automata cannot be determinized per code point.
             return Dfa::from_byte_nfa(nfa, work_limit);
         }
-        let cp = CpDfa::determinize(nfa, work_limit, budget.dfa_states())?;
-        Dfa::from_cp(&cp, budget.table_bytes).ok_or_else(|| TooComplex { states: nfa.len(), transitions: nfa.transition_count(), limit: work_limit })
+        let too_large = || TooComplex { states: nfa.len(), transitions: nfa.transition_count(), limit: work_limit };
+        if !meter.take(nfa.heap_bytes().saturating_sub(nfa.counted)) {
+            return Err(too_large());
+        }
+        let cp = CpDfa::determinize(nfa, work_limit, budget.dfa_states(), &mut meter)?;
+        let mut dfa = Dfa::from_cp(&cp, budget.table_bytes, &mut meter).ok_or_else(too_large)?;
+        dfa.held = meter.keep(dfa.heap_bytes());
+        Ok(dfa)
     }
 
     /// The byte DFA of a code point DFA, compiled directly (no subset construction): each code
@@ -259,14 +278,14 @@ impl Dfa {
     /// `[80-BF]` tails of multi-byte characters exist once per target.
     ///
     /// `None` when the table would take more than `table_bytes`: found before it is allocated,
-    /// and while the byte states are still being made.
-    pub(crate) fn from_cp(cp: &CpDfa, table_bytes: usize) -> Option<Dfa> {
+    /// and while the byte states are still being made. `None` as well when `meter` has no room.
+    pub(crate) fn from_cp(cp: &CpDfa, table_bytes: usize, meter: &mut Meter) -> Option<Dfa> {
         if cp.is_empty_language() {
             return Some(Dfa::empty());
         }
         let n = cp.accept.len();
         let max_states = table_bytes / 4;
-        if n > max_states {
+        if n > max_states || !meter.take(n * EDGES) {
             return None;
         }
         // Byte states: the code point states first, then shared intermediate nodes.
@@ -309,9 +328,16 @@ impl Dfa {
                     }
                 }
             }
+            if !steps::take(STATE + trie.len() * NODE) {
+                return None;
+            }
+            let before = edges.len();
             let root = resolve(0, &trie, &mut edges, &mut accept, &mut shared);
+            // A shared state's edges are kept twice: in its row, and to find it again.
+            let made: usize = edges[before..].iter().map(|e| 2 * (EDGES + std::mem::size_of_val(e.as_slice()))).sum();
+            let own = std::mem::size_of_val(root.as_slice());
             edges[s] = root;
-            if edges.len() > max_states {
+            if edges.len() > max_states || !meter.take(own + made) {
                 return None;
             }
         }
@@ -332,7 +358,8 @@ impl Dfa {
             *class = c as u8;
         }
         let nc = (c + 1) as usize;
-        if edges.len().saturating_mul(nc).saturating_mul(std::mem::size_of::<u32>()) > table_bytes {
+        let table = edges.len().saturating_mul(nc).saturating_mul(std::mem::size_of::<u32>());
+        if table > table_bytes || !meter.take(table.saturating_add(2 * edges.len())) {
             return None;
         }
         let mut trans = vec![DEAD; edges.len() * nc];
@@ -345,7 +372,7 @@ impl Dfa {
         let universal = cp.universal();
         let mut always = vec![false; edges.len()];
         always[..n].copy_from_slice(&universal);
-        Some(Dfa { classes, nclasses: nc as u32, trans, accept, always, start: 0 })
+        Some(Dfa { classes, nclasses: nc as u32, trans, accept, always, start: 0, held: Held::default() })
     }
 
     /// Subset construction over UTF-8 bytes of an NFA whose code point ranges are expanded to
@@ -447,6 +474,7 @@ impl Dfa {
             accept,
             always: Vec::new(),
             start: 0,
+            held: Held::default(),
         };
         dfa.prune();
         Ok(dfa)
@@ -461,6 +489,7 @@ impl Dfa {
             accept: Vec::new(),
             always: Vec::new(),
             start: DEAD,
+            held: Held::default(),
         }
     }
 
@@ -590,9 +619,14 @@ impl Dfa {
     /// and a zero length makes that -∞, so `fuzzy` on `""` is an exact query.
     pub fn levenshtein(term: &str, max_edits: u32, prefix_len: usize, transpositions: bool) -> Dfa {
         let max_edits = if term.is_empty() { 0 } else { max_edits };
+        // Levenshtein DFAs are linear in the term length for the supported edit distances: how
+        // much one takes is known, and asked for, before anything is made.
+        let mut meter = Meter::open();
+        if !meter.expect(levenshtein_bytes(term, max_edits, prefix_len)) {
+            return Dfa::empty();
+        }
         let nfa = levenshtein_nfa(term, max_edits, prefix_len, transpositions);
-        // Levenshtein DFAs are linear in the term length for the supported edit distances.
-        Dfa::from_nfa(&nfa, u32::MAX / 16).unwrap_or_else(|_| Dfa::empty())
+        Dfa::metered(&nfa, u32::MAX / 16, &Budget::NONE, meter).unwrap_or_else(|_| Dfa::empty())
     }
 
     /// Lucene's `WildcardQuery` syntax: `*` matches any string, `?` any one character, `\`
@@ -602,7 +636,7 @@ impl Dfa {
         case_insensitive: bool,
         work_limit: u32,
     ) -> Result<Dfa, TooComplex> {
-        Dfa::from_nfa(&wildcard_nfa(pattern, case_insensitive), work_limit)
+        Dfa::chain(pattern, work_limit, &Budget::NONE, || wildcard_nfa(pattern, case_insensitive))
     }
 
     /// [`Dfa::wildcard`] within `budget`. A wildcard is one NFA state a character, so its length
@@ -613,140 +647,37 @@ impl Dfa {
         if pattern.len() >= budget.states {
             return Err(TooComplex { states: pattern.len() + 1, transitions: pattern.len(), limit: work_limit });
         }
-        Dfa::from_nfa_within(&wildcard_nfa(pattern, case_insensitive), work_limit, budget)
+        Dfa::chain(pattern, work_limit, budget, || wildcard_nfa(pattern, case_insensitive))
+    }
+
+    /// The automaton of a pattern that `make` turns into a state a character: room for those is
+    /// asked for before they are made.
+    fn chain(pattern: &str, work_limit: u32, budget: &Budget, make: impl FnOnce() -> Nfa) -> Result<Dfa, TooComplex> {
+        let mut meter = Meter::open();
+        let states = pattern.chars().count() + 1;
+        if !meter.expect(Nfa::chain_bytes(states)) {
+            return Err(TooComplex { states, transitions: states - 1, limit: work_limit });
+        }
+        Dfa::metered(&make(), work_limit, budget, meter)
     }
 
     /// Terms starting with `prefix`, compared case-insensitively like Elasticsearch's `prefix`
     /// query with `case_insensitive` (ASCII letters only); case-sensitive prefixes should use
     /// [`super::Prefix`].
     pub fn prefix_case_insensitive(prefix: &str, work_limit: u32) -> Result<Dfa, TooComplex> {
-        let mut nfa = case_insensitive_string_nfa(prefix);
-        let end = nfa.states.len() as u32 - 1;
-        nfa.add_any(end, end);
-        Dfa::from_nfa(&nfa, work_limit)
+        Dfa::chain(prefix, work_limit, &Budget::NONE, || {
+            let mut nfa = case_insensitive_string_nfa(prefix);
+            let end = nfa.states.len() as u32 - 1;
+            nfa.add_any(end, end);
+            nfa
+        })
     }
 
     /// Exactly `term`, compared case-insensitively like Elasticsearch's `term` query with
     /// `case_insensitive` (ASCII letters only).
     pub fn term_case_insensitive(term: &str, work_limit: u32) -> Result<Dfa, TooComplex> {
-        Dfa::from_nfa(&case_insensitive_string_nfa(term), work_limit)
+        Dfa::chain(term, work_limit, &Budget::NONE, || case_insensitive_string_nfa(term))
     }
-}
-
-impl Dfa {
-    /// The product automaton accepting inputs both accept.
-    pub fn intersection(a: &Dfa, b: &Dfa) -> Dfa {
-        if a.start == DEAD || b.start == DEAD {
-            return Dfa::empty();
-        }
-        // Classes of the product: refine both partitions.
-        let mut classes = [0u8; 256];
-        let mut reps = Vec::new();
-        let mut map: HashMap<(u8, u8), u8> = HashMap::new();
-        for (byte, class) in classes.iter_mut().enumerate() {
-            let key = (a.classes[byte], b.classes[byte]);
-            *class = *map.entry(key).or_insert_with(|| {
-                reps.push(byte as u8);
-                (reps.len() - 1) as u8
-            });
-        }
-        let nc = reps.len();
-        let mut ids: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut pairs = vec![(a.start, b.start)];
-        ids.insert((a.start, b.start), 0);
-        let mut trans = Vec::new();
-        let mut accept = Vec::new();
-        let mut i = 0;
-        while i < pairs.len() {
-            let (x, y) = pairs[i];
-            accept.push(a.is_match(x) && b.is_match(y));
-            for &rep in &reps {
-                let (nx, ny) = (a.accept(x, rep), b.accept(y, rep));
-                let id = if nx == DEAD || ny == DEAD {
-                    DEAD
-                } else {
-                    *ids.entry((nx, ny)).or_insert_with(|| {
-                        pairs.push((nx, ny));
-                        (pairs.len() - 1) as u32
-                    })
-                };
-                trans.push(id);
-            }
-            i += 1;
-        }
-        let mut d = Dfa {
-            classes,
-            nclasses: nc as u32,
-            trans,
-            accept,
-            always: Vec::new(),
-            start: 0,
-        };
-        d.prune();
-        d
-    }
-
-    /// The automaton accepting every valid UTF-8 string this one rejects (Lucene's
-    /// `Operations.complement` over code points).
-    pub fn complement(&self) -> Dfa {
-        let nc = self.nclasses as usize;
-        let n = self.accept.len();
-        let sink = n as u32;
-        let mut trans = Vec::with_capacity((n + 1) * nc);
-        for s in 0..n {
-            for c in 0..nc {
-                let t = self.trans[s * nc + c];
-                trans.push(if t == DEAD { sink } else { t });
-            }
-        }
-        trans.extend(std::iter::repeat_n(sink, nc));
-        let mut accept: Vec<bool> = self.accept.iter().map(|a| !a).collect();
-        accept.push(true);
-        let start = if self.start == DEAD { sink } else { self.start };
-        let flipped = Dfa {
-            classes: self.classes,
-            nclasses: self.nclasses,
-            trans,
-            accept,
-            always: Vec::new(),
-            start,
-        };
-        Dfa::intersection(&flipped, &Dfa::utf8())
-    }
-
-    /// The automaton accepting exactly the valid UTF-8 strings.
-    pub fn utf8() -> Dfa {
-        // States: 0 boundary (accepting), 1..=3 need that many continuation bytes, 4 after E0,
-        // 5 after ED, 6 after F0, 7 after F4.
-        let mut classes = [0u8; 256];
-        let mut sigs: Vec<[u32; 8]> = Vec::new();
-        let mut cols: Vec<[u32; 8]> = Vec::new();
-        for (b, class) in classes.iter_mut().enumerate() {
-            let sig: [u32; 8] = std::array::from_fn(|v| utf8_step(v, b as u8).map_or(DEAD, |x| x as u32));
-            let c = match sigs.iter().position(|s| *s == sig) {
-                Some(c) => c,
-                None => {
-                    sigs.push(sig);
-                    cols.push(sig);
-                    sigs.len() - 1
-                }
-            };
-            *class = c as u8;
-        }
-        let nc = cols.len();
-        let mut trans = vec![DEAD; 8 * nc];
-        for v in 0..8 {
-            for (c, col) in cols.iter().enumerate() {
-                trans[v * nc + c] = col[v];
-            }
-        }
-        let mut accept = vec![false; 8];
-        accept[0] = true;
-        let mut d = Dfa { classes, nclasses: nc as u32, trans, accept, always: Vec::new(), start: 0 };
-        d.prune();
-        d
-    }
-
 }
 
 /// One step of a strict UTF-8 decoder (no overlongs, surrogates or values past U+10FFFF):
@@ -888,6 +819,28 @@ impl Automaton for Dfa {
     fn as_dfa(&self) -> Option<&Dfa> {
         Some(self)
     }
+}
+
+/// About what [`Dfa::levenshtein`] takes while it is built, from its word alone: a number of
+/// states a byte, each with an entry for every group of bytes the word tells apart, and what
+/// making them takes besides. Measured on words of all kinds: they take at most this, but for
+/// two letters over and over (a tenth more, asked for as it grows).
+fn levenshtein_bytes(term: &str, max_edits: u32, prefix_len: usize) -> usize {
+    let mut boundary = [false; 257];
+    for &b in term.as_bytes() {
+        boundary[b as usize] = true;
+        boundary[b as usize + 1] = true;
+    }
+    // The last ones are where UTF-8's own groups begin.
+    let classes = boundary.iter().filter(|b| **b).count() + 14;
+    let part = |bytes: usize, states: usize, beside: usize| bytes.saturating_mul(states * classes * std::mem::size_of::<u32>() + beside);
+    let exact = term.char_indices().nth(prefix_len).map_or(term.len(), |(i, _)| i);
+    let edited = match max_edits {
+        0 => (1, 700),
+        1 => (12, 2_000),
+        _ => (50, 8_200),
+    };
+    part(exact, 1, 700).saturating_add(part(term.len() - exact, edited.0, edited.1))
 }
 
 /// The Levenshtein NFA (see [`Dfa::levenshtein`]).
@@ -1228,13 +1181,13 @@ mod tests {
             let t = std::time::Instant::now();
             let mut cp = CpDfa::default();
             for _ in 0..rounds {
-                cp = CpDfa::determinize(&nfa, u32::MAX / 16, usize::MAX).unwrap();
+                cp = CpDfa::determinize(&nfa, u32::MAX / 16, usize::MAX, &mut Meter::default()).unwrap();
             }
             println!("  cp stage: {:?} ({} cp states)", t.elapsed() / rounds, cp.accept.len());
             let t = std::time::Instant::now();
             let mut d = Dfa::empty();
             for _ in 0..rounds {
-                d = Dfa::from_cp(&cp, usize::MAX).unwrap();
+                d = Dfa::from_cp(&cp, usize::MAX, &mut Meter::default()).unwrap();
             }
             println!("  byte stage: {:?} ({} byte states, {} classes)", t.elapsed() / rounds, d.num_states(), d.nclasses);
         }

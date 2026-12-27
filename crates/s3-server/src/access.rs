@@ -66,7 +66,7 @@ impl Access {
         Self::load_in(ctx.store(), bucket)
     }
 
-    fn load_in(store: &Store, bucket: Bucket) -> Result<Self, S3Error> {
+    pub(crate) fn load_in(store: &Store, bucket: Bucket) -> Result<Self, S3Error> {
         let settings = store.bucket_settings(&bucket.id).s3()?;
         // A stored policy was valid when it was put; if it no longer parses, deny rather than
         // silently drop it.
@@ -423,6 +423,10 @@ impl Cond<'_> {
 }
 
 impl Context for Cond<'_> {
+    fn varies(&self, key: &str) -> bool {
+        self.key.is_some_and(|k| k.ends_with(crate::policy::ANY)) && (key.starts_with("s3:existingobjecttag/") || key == "roll:objectowner")
+    }
+
     fn values(&self, key: &str) -> Option<Vec<String>> {
         let ctx = self.ctx;
         if let Some(id) = self.who.identity()

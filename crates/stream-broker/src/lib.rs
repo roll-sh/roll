@@ -12,6 +12,7 @@ pub mod groups;
 pub mod handlers;
 pub mod http;
 pub mod ids;
+pub mod open;
 pub mod partitioner;
 pub mod records;
 pub mod server;

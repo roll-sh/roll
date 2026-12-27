@@ -886,6 +886,15 @@ impl Brancher for Nosql {
         Ok(roll_previews::mask::nosql_key_masks(&schema, columns))
     }
 
+    async fn hide_as_parent(&self, parent: &str, columns: &mut std::collections::BTreeMap<String, String>) -> anyhow::Result<Vec<String>> {
+        let p = self.0.get(&format!("/v1/nosql/databases/{}", seg(parent))).await?;
+        let theirs = p["masking"].as_object().cloned().ok_or_else(|| anyhow::anyhow!("NoSQL database {parent} doesn't say what it masks"))?;
+        let mut all = columns.iter().map(|(c, f)| (c.clone(), json!(f))).collect();
+        let kept = nosql_control::store::hide_too(&mut all, theirs);
+        *columns = all.into_iter().filter_map(|(c, f)| s(&f).map(|f| (c, f))).collect();
+        Ok(kept)
+    }
+
     /// The parent's columns that can be masked (not a key's: `mask::nosql_columns`).
     async fn columns(&self, parent: &str, max: usize) -> anyhow::Result<Vec<roll_previews::mask::Column>> {
         let schema = self.0.get(&format!("/v1/nosql/databases/{}/schema", seg(parent))).await?;
@@ -2331,6 +2340,38 @@ mod tests {
         assert_eq!(v, serde_json::json!({ "operator": true, "roll": true }));
         later.await.unwrap();
         assert!(api.get("/v1/projects/prj_x").await.is_err(), "other products still go over loopback");
+    }
+
+    /// Where a preview's rule shows more of a column than the database's own mask, what that hides
+    /// is hidden too, and the rest of what the database hides by now is hidden in the branch too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nosql_branch_shows_no_more_than_its_database() {
+        use roll_previews::ports::Brancher as _;
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let mut cfg = nosql_control::NosqlConfig::local(home.path().to_path_buf());
+        cfg.gc_interval = None;
+        let control = nosql_control::Control::new(cfg, nosql_storage::test_objects("previews-parents-mask")).await.unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = super::super::Api::new(l.local_addr().unwrap());
+        let router = nosql_control::api::router(control.clone());
+        tokio::spawn(async move { axum::serve(l, router).await });
+        let nosql = super::Nosql(api.clone());
+        let parent = super::s(&api.post("/v1/nosql/databases", json!({ "name": "shop" })).await.unwrap()["id"]).unwrap();
+        let branch = nosql.branch(&parent, "pv-1", roll_previews::Mode::Branch).await.unwrap().r#ref;
+        // Hidden on the database since: the branch doesn't have these yet.
+        let theirs = json!({ "app.users.email": "mask_default()", "app.users.name": "mask_inner(1, 1)", "app.users.phone": "mask_null()", "app.users.city": "mask_inner(2, 0)" });
+        api.call(axum::http::Method::PATCH, &format!("/v1/nosql/databases/{parent}"), Some(json!({ "masking": theirs }))).await.unwrap();
+
+        let rules = [("app.users.email", "mask_inner(0, 4)"), ("app.users.name", "mask_null()"), ("app.users.city", "mask_inner(0, 2)"), ("app.users.note", "mask_default()")];
+        let mut columns = rules.iter().map(|(c, f)| (c.to_string(), f.to_string())).collect();
+        let kept = nosql.hide_as_parent(&parent, &mut columns).await.unwrap();
+        assert_eq!(kept, ["app.users.city", "app.users.email", "app.users.phone"], "one end shown by each, more shown, and named by no rule");
+        nosql.mask(&parent, &branch, None, &columns, &[], &roll_previews::mask::Salt::new("salt")).await.unwrap();
+        let masked = api.get(&format!("/v1/nosql/databases/{branch}")).await.unwrap()["masking"].clone();
+        let hidden = json!({ "app.users.email": "mask_default()", "app.users.name": "mask_null()", "app.users.phone": "mask_null()", "app.users.city": "mask_inner(0, 0)", "app.users.note": "mask_default()" });
+        assert_eq!(masked, hidden, "the stricter rule stays");
+        assert!(nosql.hide_as_parent("nosql_gone", &mut columns).await.is_err(), "a database that can't be read isn't one that hides nothing");
     }
 
     async fn search_node(home: &std::path::Path, objects: &str) -> (std::sync::Arc<search_control::Control>, std::net::SocketAddr) {

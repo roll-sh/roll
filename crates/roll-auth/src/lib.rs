@@ -51,7 +51,7 @@ pub mod tasks;
 pub mod totp;
 
 pub use fixed::{Fixed, FixedBy};
-pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EnvelopeRow, EventOutcome, McpConnection, ProductEvent};
+pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EnvelopeRow, EventOutcome, McpConnection, Outcome, ProductEvent};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -382,6 +382,10 @@ pub fn account_named(headers: &axum::http::HeaderMap, query: Option<&str>) -> Re
 /// that trust it (docs/members.md, "The canvas rule"), with the person's token held within their
 /// session. A product narrows a list with it before building its answer, or checks a second
 /// resource inside one request. Blocking (it reads the workspace).
+///
+/// Storage has it in every request the gate decided by rules or guardrails, a token's and an
+/// admin's too, for the bucket a setting sends into. One without it and without [`Unheld`] reaches
+/// no other bucket.
 #[derive(Clone)]
 pub struct Reach(pub ReachFn);
 
@@ -394,6 +398,20 @@ pub type ReachFn = Arc<dyn Fn(&str, scope::Action) -> bool + Send + Sync>;
 /// reaches no other index. Its decision is a [`ReachFn`] of the index.
 #[derive(Clone)]
 pub struct OtherIndex(pub ReachFn);
+
+/// The gate took this request for whoever runs roll, and no guardrail holds it: the operator's own
+/// token, roll's own call as the operator, an open daemon, an admin signed in where no guardrail is
+/// about the product. Only the gate says so. A product that would let such a request do more asks
+/// for this, never for what's missing (no grant, no [`Reach`]): a request can also be without those
+/// because nobody decided it here.
+#[derive(Clone, Copy, Debug)]
+pub struct Unheld;
+
+impl Unheld {
+    pub fn on(extensions: &axum::http::Extensions) -> bool {
+        extensions.get::<Unheld>().is_some()
+    }
+}
 
 impl OtherIndex {
     pub fn on(extensions: &axum::http::Extensions) -> Option<&OtherIndex> {
@@ -1053,11 +1071,13 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
         && token.matches(p)
     {
         req.extensions_mut().insert(Operator);
+        req.extensions_mut().insert(Unheld);
         return next.run(req).await;
     }
     // roll's own call as the operator, from another node (in process only): no token presented.
     if presented.is_none() && !req.headers().contains_key(header::AUTHORIZATION) && req.extensions().get::<ActAsOperator>().is_some() {
         req.extensions_mut().insert(Operator);
+        req.extensions_mut().insert(Unheld);
         return next.run(req).await;
     }
     // A public route is public whatever a request carries (a grant holder opening a shared link).
@@ -1213,6 +1233,7 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
         {
             return a.handle_admin(req, next).await;
         }
+        req.extensions_mut().insert(Unheld);
         return gate.answer(witnessed, req, next, None).await;
     }
     let access = req.extensions().get::<MatchedPath>().map_or(Access::Operator, |m| gate.access(m.as_str()));

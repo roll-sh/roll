@@ -5,7 +5,7 @@ use super::rights::Done;
 use crate::catalog::depend;
 use crate::catalog::shdepend::{DATABASE, DEFACL, TABLESPACE};
 use super::{Ddl, def_elems};
-use crate::catalog::acl::{self, Acl, AclItem, AuthMember, DefaultAcl, ObjKind};
+use crate::catalog::acl::{self, Acl, AuthMember, DefaultAcl, ObjKind, new_owner_acl};
 use crate::catalog::{BOOTSTRAP_SUPERUSER_OID, PG_DATABASE_OWNER_OID, Relation, Role};
 use crate::error::{Error, Result, code};
 use crate::session::warning;
@@ -14,6 +14,7 @@ use crate::sql::binder::resolve_type_name;
 use crate::types::DataType;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// An object a GRANT names.
@@ -25,7 +26,7 @@ struct Target {
     owner: u32,
     /// pg_class relkind for relations (tables, views, sequences).
     relkind: char,
-    /// The word "permission denied for …" uses.
+    /// The word "permission denied for …" uses (a view is a table there).
     what: &'static str,
 }
 
@@ -1279,7 +1280,6 @@ impl Ddl<'_, '_> {
                 "grant options can only be granted to roles",
             ));
         }
-        let cascade = s.behavior == pb::DropBehavior::DropCascade as i32;
         // objectNamesToOids: the relations named are locked (not those of ALL ... IN SCHEMA).
         if matches!(objtype, O::ObjectTable | O::ObjectSequence) && s.targtype == pb::GrantTargetType::AclTargetObject as i32 {
             for n in &s.objects {
@@ -1337,7 +1337,7 @@ impl Ddl<'_, '_> {
             let mut want = if all { allowed } else { privs };
             if t.relkind == 'S' && objtype == O::ObjectTable && !all && want & !allowed != 0 {
                 self.ctx.notice(warning(
-                    code::WARNING,
+                    code::INVALID_GRANT_OPERATION,
                     format!(
                         "sequence \"{}\" only supports USAGE, SELECT, and UPDATE privileges",
                         t.name
@@ -1354,138 +1354,40 @@ impl Ddl<'_, '_> {
                     format!("invalid privilege type {bad} for table"),
                 ));
             }
-            if want != 0 || col_privs.is_empty() {
-                self.grant_one(
-                    &t,
-                    0,
-                    None,
-                    want,
-                    all,
-                    s.is_grant,
-                    s.grant_option,
-                    &grantees,
-                    cascade,
-                )?;
-            }
-            if !s.is_grant && t.kind == ObjKind::Table && want != 0 {
-                // Revoking table privileges revokes them from every column too.
-                let cols: Vec<i32> = self
-                    .cat
-                    .acls
-                    .iter()
-                    .filter(|a| a.class == 1259 && a.oid == t.oid && a.sub != 0)
-                    .map(|a| a.sub)
-                    .collect();
-                for sub in cols {
-                    self.grant_one(
-                        &t,
-                        sub,
-                        None,
-                        want & acl::COLUMN_PRIVS,
-                        true,
-                        false,
-                        s.grant_option,
-                        &grantees,
-                        cascade,
-                    )?;
-                }
+            // The columns whose rights change: those named, and, as a REVOKE on a relation goes for its columns too,
+            // every one it has (expand_all_col_privileges), system columns first. (Who has the owner's rights is warned
+            // of nothing there: only those with rights of their own.)
+            let relation = matches!(t.kind, ObjKind::Table | ObjKind::Sequence);
+            let implied = if relation && !s.is_grant { want & acl::COLUMN_PRIVS } else { 0 };
+            let own: BTreeSet<i32> = match implied {
+                0 => BTreeSet::new(),
+                _ => self.cat.acls.iter().filter(|a| a.class == 1259 && a.oid == t.oid && a.sub != 0).map(|a| a.sub).collect(),
+            };
+            let every = implied != 0 && !self.cat.has_privs_of_role(self.me(), t.owner, self.db_owner());
+            let columns = if relation && (every || !own.is_empty() || !col_privs.is_empty()) { self.grant_columns(&t) } else { Vec::new() };
+            let mut cols: BTreeMap<i32, u32> = columns.iter().filter(|c| every || own.contains(&c.0)).map(|c| (c.0, implied)).collect();
+            let before = (!columns.is_empty()).then(|| self.cat.effective_acl(t.kind, t.oid, t.owner));
+            if want != 0 {
+                self.grant_one(&t, None, want, all, s, &grantees)?;
             }
             for (col, bit) in &col_privs {
-                let Some(tbl) = self.cat.tables.get(&t.oid).cloned() else {
-                    // (A system catalog's columns.)
-                    if let Some(st) = crate::catalog::system::SysTable::by_oid(t.oid) {
-                        let fields = match st.row_type() {
-                            Some(crate::types::DataType::Row(r)) => r.fields.clone(),
-                            _ => Vec::new(),
-                        };
-                        // (Its system columns too: ctid is -1, tableoid -6.)
-                        let sys = crate::exec::scan::SYS_COLS
-                            .iter()
-                            .position(|(n, _)| n == col)
-                            .map(|k| -(k as i32) - 1);
-                        let pos = fields.iter().position(|f| &f.0 == col).map(|i| i as i32 + 1);
-                        let Some(attnum) = pos.or(sys) else {
-                            return Err(Error::new(
-                                code::UNDEFINED_COLUMN,
-                                format!(
-                                    "column \"{col}\" of relation \"{}\" does not exist",
-                                    t.name
-                                ),
-                            ));
-                        };
-                        self.grant_one(
-                            &t,
-                            attnum,
-                            Some(col),
-                            *bit,
-                            false,
-                            s.is_grant,
-                            s.grant_option,
-                            &grantees,
-                            cascade,
-                        )?;
-                        continue;
-                    }
-                    if let Some(v) = self.cat.views.get(&t.oid).cloned() {
-                        let Some(i) = v.columns.iter().position(|c| &c.0 == col) else {
-                            return Err(Error::new(
-                                code::UNDEFINED_COLUMN,
-                                format!(
-                                    "column \"{col}\" of relation \"{}\" does not exist",
-                                    t.name
-                                ),
-                            ));
-                        };
-                        self.grant_one(
-                            &t,
-                            i as i32 + 1,
-                            Some(col),
-                            *bit,
-                            false,
-                            s.is_grant,
-                            s.grant_option,
-                            &grantees,
-                            cascade,
-                        )?;
-                    }
-                    continue;
-                };
-                // (System columns have privileges of their own: attnum -1 … -6.)
-                let attnum = match tbl.column_index(col) {
-                    Some(i) => i as i32 + 1,
-                    None => match crate::exec::scan::SYS_COLS.iter().position(|(n, _)| n == col) {
-                        Some(i) => -(i as i32 + 1),
-                        None => {
-                            return Err(Error::new(
-                                code::UNDEFINED_COLUMN,
-                                format!(
-                                    "column \"{col}\" of relation \"{}\" does not exist",
-                                    t.name
-                                ),
-                            ));
-                        }
-                    },
-                };
                 if bit & !acl::COLUMN_PRIVS != 0 {
-                    return Err(Error::new(
-                        code::INVALID_GRANT_OPERATION,
-                        format!(
-                            "invalid privilege type {} for column",
-                            acl::privilege_name(*bit)
-                        ),
-                    ));
+                    return Err(Error::new(code::INVALID_GRANT_OPERATION, format!("invalid privilege type {} for column", acl::privilege_name(*bit))));
                 }
-                self.grant_one(
-                    &t,
-                    attnum,
-                    Some(col),
-                    *bit,
-                    false,
-                    s.is_grant,
-                    s.grant_option,
-                    &grantees,
-                    cascade,
-                )?;
+                let mut bit = *bit;
+                if t.relkind == 'S' && bit & !acl::SELECT != 0 {
+                    self.ctx.notice(warning(code::INVALID_GRANT_OPERATION, format!("sequence \"{}\" only supports SELECT column privileges", t.name)));
+                    bit &= acl::SELECT;
+                }
+                let Some(at) = columns.iter().find(|c| c.1 == *col) else {
+                    return Err(Error::new(code::UNDEFINED_COLUMN, format!("column \"{col}\" of relation \"{}\" does not exist", t.name)));
+                };
+                *cols.entry(at.0).or_default() |= bit;
+            }
+            for (sub, name) in &columns {
+                if let (Some(bits), Some(before)) = (cols.get(sub).filter(|b| **b != 0), &before) {
+                    self.grant_one(&t, Some((*sub, name, before)), *bits, *bits == acl::COLUMN_PRIVS, s, &grantees)?;
+                }
             }
         }
         // A parameter whose ACL is back to the default loses its pg_parameter_acl row.
@@ -1504,20 +1406,30 @@ impl Ddl<'_, '_> {
         Ok(tag.into())
     }
 
-    /// restrict_and_check_grant + merge_acl_with_grant for one object (or column `sub`).
-    #[allow(clippy::too_many_arguments)]
-    fn grant_one(
-        &mut self,
-        t: &Target,
-        sub: i32,
-        col: Option<&str>,
-        privs: u32,
-        all: bool,
-        is_grant: bool,
-        grant_option: bool,
-        grantees: &[u32],
-        cascade: bool,
-    ) -> Result<()> {
+    /// The columns of a relation that can have rights, by attribute number: a system column is -1 (ctid) … -6 (tableoid),
+    /// and a view has none of those.
+    fn grant_columns(&self, t: &Target) -> Vec<(i32, String)> {
+        let own: Vec<(i32, String)> = if let Some(x) = self.cat.tables.get(&t.oid) {
+            x.columns.iter().zip(1..).filter(|c| !c.0.dropped).map(|(c, n)| (n, c.name.clone())).collect()
+        } else if let Some(v) = self.cat.views.get(&t.oid) {
+            v.columns.iter().zip(1..).map(|(c, n)| (n, c.0.clone())).collect()
+        } else if t.kind == ObjKind::Sequence {
+            ["last_value", "log_cnt", "is_called"].iter().zip(1..).map(|(c, n)| (n, c.to_string())).collect()
+        } else {
+            match crate::catalog::system::SysTable::by_oid(t.oid).and_then(|st| st.row_type()) {
+                Some(crate::types::DataType::Row(r)) => r.fields.iter().zip(1..).map(|(f, n)| (n, f.0.to_string())).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let sys = crate::exec::scan::SYS_COLS.iter().zip(1..7i32).rev().filter(|_| t.relkind != 'v');
+        sys.map(|(c, n)| (-n, c.0.to_string())).chain(own).collect()
+    }
+
+    /// restrict_and_check_grant + merge_acl_with_grant for one object, or a column of it (its number, its name, and the
+    /// relation's ACL before the statement).
+    fn grant_one(&mut self, t: &Target, col: Option<(i32, &str, &Acl)>, privs: u32, all: bool, s: &pb::GrantStmt, grantees: &[u32]) -> Result<()> {
+        let (is_grant, grant_option, cascade) = (s.is_grant, s.grant_option, s.behavior == pb::DropBehavior::DropCascade as i32);
+        let sub = col.map_or(0, |c| c.0);
         let me = self.me();
         let db_owner = self.db_owner();
         let stored = match t.kind {
@@ -1531,8 +1443,8 @@ impl Ddl<'_, '_> {
         };
         // Grant options held count table-level ones for columns too.
         let mut held_acl = old.clone();
-        if sub != 0 {
-            held_acl.extend(self.cat.effective_acl(t.kind, t.oid, t.owner));
+        if let Some((_, _, whole)) = col {
+            held_acl.extend(whole);
         }
         let (grantor, avail) = self
             .cat
@@ -1546,9 +1458,9 @@ impl Ddl<'_, '_> {
             };
             if (p | g) & whole == 0 {
                 return Err(match col {
-                    Some(c) => Error::new(
+                    Some((_, c, _)) => Error::new(
                         code::INSUFFICIENT_PRIVILEGE,
-                        format!("permission denied for column {c} of relation {}", t.name),
+                        format!("permission denied for column \"{c}\" of relation \"{}\"", t.name),
                     ),
                     None => Error::new(
                         code::INSUFFICIENT_PRIVILEGE,
@@ -1559,7 +1471,7 @@ impl Ddl<'_, '_> {
         }
         let this = privs & avail;
         let target = match col {
-            Some(c) => format!("column \"{c}\" of relation \"{}\"", t.name),
+            Some((_, c, _)) => format!("column \"{c}\" of relation \"{}\"", t.name),
             None => format!("\"{}\"", t.name),
         };
         if is_grant {
@@ -1594,7 +1506,7 @@ impl Ddl<'_, '_> {
             } else {
                 (this, this)
             };
-            acl::acl_update(&mut new, g, grantor, p, o, is_grant, t.owner, cascade)?;
+            acl::acl_update((&self.cat, db_owner), &mut new, g, grantor, p, o, is_grant, t.owner, cascade)?;
         }
         if stored.is_some() || new != old {
             if t.kind == ObjKind::LargeObject {
@@ -1625,6 +1537,20 @@ impl Ddl<'_, '_> {
         crate::largeobj::existing(&self.ctx.txn.borrow(), oid, crate::largeobj::Snap::Latest)
     }
 
+    /// Large object `oid`, locked to change it, as it is under the lock, and `cat` with what others have committed by
+    /// then: its owner, its rights and those of whoever asks are the ones to go by. (Asked before the wait, who had just
+    /// given the object away could still grant rights on it.)
+    pub(super) fn locked_lo(&mut self, oid: u32) -> Result<crate::largeobj::LoMeta> {
+        self.lo_meta(oid)?;
+        {
+            let mut txn = self.ctx.txn.borrow_mut();
+            crate::largeobj::lock_meta(&mut txn, oid)?;
+            txn.accept_catalog()?;
+        }
+        self.refresh_catalog()?;
+        self.lo_meta(oid)
+    }
+
     pub(super) fn lo_put(&mut self, oid: u32, m: &crate::largeobj::LoMeta) -> Result<()> {
         crate::largeobj::put_meta(&mut self.ctx.txn.borrow_mut(), oid, m)
     }
@@ -1635,7 +1561,7 @@ impl Ddl<'_, '_> {
     }
 
     /// The objects a GRANT names.
-    fn grant_targets(&self, s: &pb::GrantStmt, objtype: pb::ObjectType) -> Result<Vec<Target>> {
+    fn grant_targets(&mut self, s: &pb::GrantStmt, objtype: pb::ObjectType) -> Result<Vec<Target>> {
         use pb::ObjectType as O;
         let mut out = Vec::new();
         let in_schema = s.targtype == pb::GrantTargetType::AclTargetAllInSchema as i32;
@@ -1692,7 +1618,7 @@ impl Ddl<'_, '_> {
                                 name: st.name().to_string(),
                                 owner: BOOTSTRAP_SUPERUSER_OID,
                                 relkind: if st.is_view() { 'v' } else { 'r' },
-                                what: if st.is_view() { "view" } else { "table" },
+                                what: "table",
                             });
                             continue;
                         }
@@ -1901,7 +1827,7 @@ impl Ddl<'_, '_> {
                 }
                 (O::ObjectLargeobject, _) => {
                     let oid = node_oid(Some(n), self.ctx.fmt())?;
-                    let m = self.lo_meta(oid)?;
+                    let m = self.locked_lo(oid)?;
                     // Postgres names it "large object N" in both the warnings and the errors.
                     out.push(Target {
                         kind: ObjKind::LargeObject,
@@ -1986,7 +1912,7 @@ impl Ddl<'_, '_> {
                 name: v.name.clone(),
                 owner: v.owner,
                 relkind: 'm',
-                what: "materialized view",
+                what: "table",
             },
             Relation::View(v) => Target {
                 kind: ObjKind::Table,
@@ -1994,7 +1920,7 @@ impl Ddl<'_, '_> {
                 name: v.name.clone(),
                 owner: v.owner,
                 relkind: 'v',
-                what: "view",
+                what: "table",
             },
             Relation::Sequence(q) => Target {
                 kind: ObjKind::Sequence,
@@ -2252,7 +2178,7 @@ impl Ddl<'_, '_> {
                     } else {
                         (privs, privs)
                     };
-                    acl::acl_update(&mut new, gr, role, p, o, g.is_grant, role, cascade)?;
+                    acl::acl_update((&self.cat, db_owner), &mut new, gr, role, p, o, g.is_grant, role, cascade)?;
                 }
                 if let Some(i) = pos {
                     self.cat.default_acls.remove(i);
@@ -2670,7 +2596,10 @@ impl Ddl<'_, '_> {
 
     pub(super) fn set_database_owner(&mut self, oid: u32, old: u32, new: u32) {
         self.reown_acls(ObjKind::Database, oid, old, new);
-        self.cat.databases.entry(oid).or_default().owner = Some(new);
+        let d = self.cat.databases.entry(oid).or_default();
+        if d.owner.replace(new).is_none() {
+            d.first_owner = Some(old);
+        }
     }
 
     /// ALTER <object> OWNER TO for everything but tables (ALTER TABLE handles those).
@@ -2913,6 +2842,8 @@ impl Ddl<'_, '_> {
                     self.set_owner(kind, d.objid, new);
                 }
                 DEFACL | depend::USER_MAPPING => {}
+                // (Given to somebody else while it was waited for: it isn't theirs any more.)
+                crate::largeobj::CLASS_OID if self.locked_lo(d.objid)?.owner != d.role => {}
                 class => {
                     self.give(class, d.objid, new)?;
                 }
@@ -3021,29 +2952,35 @@ impl Ddl<'_, '_> {
         // their grant options), but for the owner's on what it owns: that is dropped below, or, a
         // database or a tablespace, stays.
         let dbs = self.ctx.sess.databases(&self.cat);
-        let owners: Vec<Option<u32>> = self
-            .cat
-            .acls
-            .iter()
-            .map(|a| {
-                let database = dbs.iter().find(|d| d.0 == a.oid).map_or(BOOTSTRAP_SUPERUSER_OID, |d| d.2);
-                self.cat.owner_by_class(a.class, a.oid, database)
-            })
-            .collect();
-        for (a, owner) in self.cat.acls.iter_mut().zip(owners) {
-            let others: Vec<u32> = roles.iter().copied().filter(|r| Some(*r) != owner).collect();
-            revoke_roles_cascade(&mut a.acl, &others, owner);
+        let db_owner = self.db_owner();
+        let mut left = Vec::new();
+        for (n, a) in self.cat.acls.iter().enumerate() {
+            let database = dbs.iter().find(|d| d.0 == a.oid).map_or(BOOTSTRAP_SUPERUSER_OID, |d| d.2);
+            let owner = self.cat.acl_owner(a.class, a.oid, database).unwrap_or(BOOTSTRAP_SUPERUSER_OID);
+            left.extend(revoke_roles_cascade((&self.cat, db_owner), &a.acl, roles, owner)?.map(|acl| (n, acl)));
         }
+        for (n, acl) in left {
+            self.cat.acls[n].acl = acl;
+        }
+        self.cat.acls.retain(|a| a.sub == 0 || !a.acl.is_empty());
         // Large objects they own go; the others lose their privileges.
-        for (oid, mut m) in self.large_objects()? {
+        for (oid, m) in self.large_objects()? {
+            let theirs = |m: &crate::largeobj::LoMeta| roles.contains(&m.owner) || m.acl.iter().flatten().any(|i| roles.contains(&i.grantee));
+            if !theirs(&m) {
+                continue;
+            }
+            // (As it is once it is locked: given to somebody else meanwhile, it isn't theirs to drop.)
+            crate::largeobj::lock_meta(&mut self.ctx.txn.borrow_mut(), oid)?;
+            let now = crate::largeobj::meta(&self.ctx.txn.borrow(), oid, crate::largeobj::Snap::Latest)?;
+            let Some(mut m) = now.filter(theirs) else { continue };
             if roles.contains(&m.owner) {
                 let mut txn = self.ctx.txn.borrow_mut();
                 txn.lo_close_all(oid);
                 crate::largeobj::drop(&mut txn, oid)?;
             } else if let Some(acl) = &mut m.acl
-                && acl.iter().any(|i| roles.contains(&i.grantee))
+                && let Some(left) = revoke_roles_cascade((&self.cat, db_owner), acl, roles, m.owner)?
             {
-                acl.retain(|i| !roles.contains(&i.grantee));
+                *acl = left;
                 self.lo_put(oid, &m)?;
             }
         }
@@ -3177,51 +3114,13 @@ fn same_acl(a: &Acl, b: &Acl) -> bool {
     a.len() == b.len() && a.iter().all(|i| b.contains(i))
 }
 
-/// aclnewowner: the old owner's entries (as grantee or grantor) become the new owner's,
-/// merged with any the new owner already had.
-pub fn new_owner_acl(old: &Acl, from: u32, to: u32) -> Acl {
-    let mut out: Acl = Vec::new();
-    for item in old {
-        let mut i: AclItem = *item;
-        if i.grantee == from {
-            i.grantee = to;
-        }
-        if i.grantor == from {
-            i.grantor = to;
-        }
-        match out
-            .iter_mut()
-            .find(|o| o.grantee == i.grantee && o.grantor == i.grantor)
-        {
-            Some(o) => {
-                o.privs |= i.privs;
-                o.goptions |= i.goptions;
-            }
-            None => out.push(i),
-        }
+/// RemoveRoleFromObjectACL: what a REVOKE ALL FROM `gone` CASCADE leaves of an ACL (None: nothing goes), with all
+/// that rests on their grant options; what they granted without one goes too. The owner's own rights stay.
+fn revoke_roles_cascade(roles: (&crate::catalog::Catalog, u32), acl: &Acl, gone: &[u32], owner: u32) -> Result<Option<Acl>> {
+    let mut new = acl.clone();
+    let goes = |i: &&acl::AclItem| [i.grantee, i.grantor].iter().any(|r| *r != owner && gone.contains(r)) && !(i.grantee == owner && i.grantor == owner);
+    while let Some(i) = new.iter().find(goes).copied() {
+        acl::acl_update(roles, &mut new, i.grantee, i.grantor, i.privs, i.goptions, false, owner, true)?;
     }
-    out
-}
-
-/// RemoveRoleFromObjectACL: REVOKE ALL FROM `roles` CASCADE on one ACL. Their entries go,
-/// and so (recursively) do the grants that rested on their grant options; the owner's own
-/// grants stay.
-fn revoke_roles_cascade(acl: &mut Acl, roles: &[u32], owner: Option<u32>) {
-    acl.retain(|i| !roles.contains(&i.grantee));
-    let mut dead: Vec<u32> = roles.to_vec();
-    loop {
-        let gone = |i: &crate::catalog::acl::AclItem| {
-            dead.contains(&i.grantor) && Some(i.grantor) != owner
-        };
-        let removed: Vec<u32> = acl.iter().filter(|i| gone(i)).map(|i| i.grantee).collect();
-        if removed.is_empty() {
-            break;
-        }
-        acl.retain(|i| !gone(i));
-        for g in removed {
-            if !dead.contains(&g) && !acl.iter().any(|i| i.grantee == g && i.goptions != 0) {
-                dead.push(g);
-            }
-        }
-    }
+    Ok((new != *acl).then_some(new))
 }

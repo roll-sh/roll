@@ -4,6 +4,7 @@
 
 use super::query::QueryCtx;
 use super::Target;
+use crate::breaker::SharedReservation;
 use crate::cluster::Cluster;
 use crate::engine::fields::{FieldTable, Kind, NESTED_PATH_FIELD};
 use crate::error::{EsError, EsResult};
@@ -216,12 +217,12 @@ pub fn parse(aggs: &Map, raw: Option<(&crate::search_source::AggsRaw, &Map)>) ->
         tsid_after_keys(aggs.to_mut())?;
     }
     let j = to_json(&Value::Obj(aggs.into_owned()));
-    let check = |q: &Json, path: &[search_aggs::xparser::Seg]| check_agg_query(q, path, None);
+    let check = |q: &Json, path: &dyn Fn() -> Vec<search_aggs::xparser::Seg>| check_agg_query(q, path, None);
     let req = match search_aggs::parse(&j, &search_aggs::ParseOptions { check_query: Some(&check), ..Default::default() }) {
         Ok(r) => r,
         Err(e) => {
             if let Some((r, original)) = raw {
-                let check = |q: &Json, path: &[search_aggs::xparser::Seg]| check_agg_query(q, path, Some(&r.body));
+                let check = |q: &Json, path: &dyn Fn() -> Vec<search_aggs::xparser::Seg>| check_agg_query(q, path, Some(&r.body));
                 let opts = search_aggs::ParseOptions {
                     src: Some(&r.body),
                     base: vec![search_aggs::xparser::Seg::Key(r.key.clone())],
@@ -248,7 +249,7 @@ pub fn parse(aggs: &Map, raw: Option<(&crate::search_source::AggsRaw, &Map)>) ->
 pub fn parse_error(aggs: &Map, raw: Option<&crate::search_source::AggsRaw>) -> EsResult<()> {
     let j = to_json(&Value::Obj(aggs.clone()));
     let src = raw.map(|r| r.body.as_slice());
-    let check = |q: &Json, path: &[search_aggs::xparser::Seg]| check_agg_query(q, path, src);
+    let check = |q: &Json, path: &dyn Fn() -> Vec<search_aggs::xparser::Seg>| check_agg_query(q, path, src);
     let opts = match raw {
         Some(r) => search_aggs::ParseOptions { src, base: vec![search_aggs::xparser::Seg::Key(r.key.clone())], check_query: Some(&check), ..Default::default() },
         None => search_aggs::ParseOptions { check_query: Some(&check), ..Default::default() },
@@ -259,7 +260,12 @@ pub fn parse_error(aggs: &Map, raw: Option<&crate::search_source::AggsRaw>) -> E
 /// Parses a query embedded in an aggregation (`filter`, `filters`, `adjacency_matrix`) as
 /// Elasticsearch does while it parses the request: a malformed one fails the whole request,
 /// located in the body, before any shard runs.
-fn check_agg_query(q: &Json, path: &[search_aggs::xparser::Seg], src: Option<&[u8]>) -> search_aggs::Result<()> {
+fn check_agg_query(q: &Json, path: &dyn Fn() -> Vec<search_aggs::xparser::Seg>, src: Option<&[u8]>) -> search_aggs::Result<()> {
+    let q = from_json(q);
+    let read = crate::query::parse_query(&q, None, &[]).map(|_| ());
+    // Only an error is looked up in the body.
+    let (Err(_), Some(src)) = (&read, src) else { return read.map_err(es_to_agg_error) };
+    let path = path();
     let segs: Vec<crate::json::locate::Seg<'_>> = path
         .iter()
         .map(|s| match s {
@@ -267,7 +273,7 @@ fn check_agg_query(q: &Json, path: &[search_aggs::xparser::Seg], src: Option<&[u
             search_aggs::xparser::Seg::Index(i) => crate::json::locate::Seg::Index(*i),
         })
         .collect();
-    crate::query::parse_query(&from_json(q), src, &segs).map(|_| ()).map_err(es_to_agg_error)
+    crate::query::parse_query(&q, Some(src), &segs).map(|_| ()).map_err(es_to_agg_error)
 }
 
 /// The inverse of [`agg_error`], for query errors raised inside aggregation parsing.
@@ -514,15 +520,18 @@ pub fn date_factory() -> search_aggs::wire::DateFactory {
     })
 }
 
-/// The final reduce, rendered.
-pub fn reduce(cluster: &Cluster, st: &ClusterState, req: &AggRequest, parts: Vec<search_aggs::Aggs>, typed_keys: bool, browser: Option<crate::xpack::security::browser::Policy>) -> EsResult<Value> {
+/// The final reduce, rendered: what it renders counts in `memory`.
+pub fn reduce(cluster: &Cluster, st: &ClusterState, req: &AggRequest, parts: Vec<search_aggs::Aggs>, typed_keys: bool, browser: Option<crate::xpack::security::browser::Policy>, memory: &crate::breaker::AnswerMemory) -> EsResult<Value> {
     let max_buckets = st.metadata.cluster_setting("search.max_buckets").and_then(|v| v.parse::<usize>().ok()).unwrap_or(65536);
     // A browser key's `max_buckets` under the cluster's, and no painless in its pipelines.
     let max_buckets = browser.as_ref().map_or(max_buckets, |p| p.max_buckets.min(max_buckets));
     let host: Arc<dyn search_aggs::ScriptHost> = Arc::new(super::agg_scripts::Host::new(cluster, None, 0, String::new()).denying(browser.is_some_and(|p| !p.allow_scripts)));
     let opts = search_aggs::ReduceOptions { final_reduce: true, max_buckets, scripts: Some(host), budget: Some(cluster.breakers.request(cluster, st)), ..Default::default() };
     let out = search_aggs::reduce(parts, req, &opts).map_err(|e| reduce_failure(agg_error(e)))?;
-    Ok(from_json(&out.to_json(typed_keys)))
+    // Twice: as it's rendered here, then as the answer's own tree.
+    let count = |bytes: usize| memory.count(2 * bytes as i64).map_err(es_to_agg_error);
+    let rendered = out.to_json_counted(typed_keys, &count).map_err(|e| reduce_failure(agg_error(e)))?;
+    Ok(from_json(&rendered))
 }
 
 /// A failure of the final reduce. Elasticsearch reduces at the start of the fetch phase, on
@@ -557,6 +566,10 @@ pub struct Lookup<'a> {
     parent_fields: Arc<Vec<crate::search_source::FieldAndFormat>>,
     rescore: Option<Arc<Vec<super::PreparedRescore>>>,
     security: Option<crate::xpack::security::dls::ReadSecurity>,
+    /// What the shard's queries hold: the aggregations keep theirs until the shard is done.
+    held: SharedReservation,
+    /// Why a filter of the shard's own didn't build now ([`Self::refused`]).
+    refused: parking_lot::Mutex<Option<EsError>>,
 }
 
 impl<'a> Lookup<'a> {
@@ -578,7 +591,8 @@ impl<'a> Lookup<'a> {
         self
     }
 
-    pub fn new(cluster: &'a Cluster, st: &'a ClusterState, t: &Target, table: &Arc<FieldTable>, searcher: &Searcher, now: i64) -> Lookup<'a> {
+    /// `held`: the shard's context's ([`QueryCtx::held`]).
+    pub fn new(cluster: &'a Cluster, st: &'a ClusterState, t: &Target, table: &Arc<FieldTable>, searcher: &Searcher, now: i64, held: &SharedReservation) -> Lookup<'a> {
         Lookup {
             cluster,
             st,
@@ -596,7 +610,15 @@ impl<'a> Lookup<'a> {
             parent_fields: Arc::new(Vec::new()),
             rescore: None,
             security: t.security.clone(),
+            held: held.clone(),
+            refused: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// The error of an alias's or a restriction's filter there was no memory for: the
+    /// aggregations over it would count without it, or nothing. Asked once they're bound.
+    pub fn refused(&self) -> EsResult<()> {
+        self.refused.lock().take().map_or(Ok(()), Err)
     }
 }
 
@@ -616,13 +638,25 @@ fn numeric(k: Kind) -> Option<NumericType> {
 }
 
 impl Lookup<'_> {
+    fn ctx(&self) -> QueryCtx<'_> {
+        QueryCtx::new(self.cluster, self.st, &self.idx, &self.table, &self.searcher, self.now, crate::search::query::Reader::of(self.security.clone())).in_remote(self.remote.clone()).holding(&self.held)
+    }
+
+    /// A filter of the shard's own that doesn't build matches nothing.
+    fn unbuilt(&self, e: EsError, what: &str) -> QueryRef {
+        if e.status == 429 {
+            self.refused.lock().get_or_insert(e);
+        }
+        crate::search::query::match_none(what)
+    }
+
     /// A sort's `nested` object (`NestedSortBuilder`): the innermost level's path docs
     /// (with its `filter`) as children, its parent level's docs as parents.
     /// A `_script` or `_geo_distance` key of a `top_hits` / `top_metrics` sort.
     /// A hit sort on a runtime field (it shadows a mapped field of the name).
     fn runtime_sort(&self, field: &str, reverse: bool) -> search_aggs::Result<Option<search_aggs::HitSort>> {
         let err = |e: EsError| search_aggs::AggError::new(e.status, e.kind.to_string(), e.reason().to_string());
-        let ctx = QueryCtx::new(self.cluster, self.st, &self.idx, &self.table, &self.searcher, self.now, crate::search::query::Reader::of(self.security.clone())).in_remote(self.remote.clone());
+        let ctx = self.ctx();
         let rf = super::runtime::RuntimeScope::ambient().filter(|s| s.index_name() == self.idx.name).and_then(|s| s.field(field).cloned()).or_else(|| ctx.runtime_field(field));
         let Some(rf) = rf.filter(|f| f.ty != super::runtime::RtType::GeoPoint) else { return Ok(None) };
         ctx.no_scripts().map_err(err)?;
@@ -633,7 +667,7 @@ impl Lookup<'_> {
     fn computed_sort(&self, item: &Json) -> search_aggs::Result<search_aggs::HitSort> {
         let err = |e: EsError| search_aggs::AggError::new(e.status, e.kind.to_string(), e.reason().to_string());
         let sorts = crate::search_source::parse_sorts_value(&from_json(item)).map_err(err)?;
-        let ctx = QueryCtx::new(self.cluster, self.st, &self.idx, &self.table, &self.searcher, self.now, crate::search::query::Reader::of(self.security.clone())).in_remote(self.remote.clone());
+        let ctx = self.ctx();
         match sorts.into_iter().next() {
             Some(crate::search_source::Sort::Script { script, ty, order, .. }) => {
                 let reverse = order == Some(crate::search_source::SortOrder::Desc);
@@ -807,7 +841,7 @@ impl FieldLookup for Lookup<'_> {
     fn query(&self, query: &Json) -> search_aggs::Result<QueryRef> {
         let v = from_json(query);
         let q = crate::query::parse_query(&v, None, &[]).map_err(|e| search_aggs::AggError::new(e.status, e.kind.to_string(), e.reason().to_string()))?.0;
-        let ctx = QueryCtx::new(self.cluster, self.st, &self.idx, &self.table, &self.searcher, self.now, crate::search::query::Reader::of(self.security.clone())).in_remote(self.remote.clone());
+        let ctx = self.ctx();
         ctx.to_query(&q).map_err(|e| search_aggs::AggError::new(e.status, e.kind.to_string(), e.reason().to_string()))
     }
 
@@ -841,9 +875,9 @@ impl FieldLookup for Lookup<'_> {
 
     fn visible(&self) -> Option<QueryRef> {
         let q = self.filter.security.as_ref()?;
-        let ctx = QueryCtx::new(self.cluster, self.st, &self.idx, &self.table, &self.searcher, self.now, crate::search::query::Reader::of(self.security.clone())).in_remote(self.remote.clone());
+        let ctx = self.ctx();
         // Document level security that doesn't build hides every document.
-        Some(ctx.restricted_to(q).unwrap_or_else(|_| crate::search::query::match_none("document level security")))
+        Some(ctx.restricted_to(q).unwrap_or_else(|e| self.unbuilt(e, "document level security")))
     }
 
     fn global_query(&self) -> QueryRef {
@@ -864,14 +898,14 @@ impl FieldLookup for Lookup<'_> {
             // with nested fields.
             Arc::new(search_index::query::MatchAllQuery)
         };
-        let mut ctx = QueryCtx::new(self.cluster, self.st, &self.idx, &self.table, &self.searcher, self.now, crate::search::query::Reader::of(self.security.clone())).in_remote(self.remote.clone());
+        let mut ctx = self.ctx();
         ctx.runtime_mappings = self.runtime_mappings.clone();
         match self.filter.build(&ctx) {
             Ok(Some(f)) => Arc::new(search_index::query::BooleanQuery::new().add(search_index::query::Occur::Filter, f).add(search_index::query::Occur::Filter, root)),
             Ok(None) => root,
             // Document level security that doesn't build hides every document.
-            Err(_) if self.filter.security.is_some() => crate::search::query::match_none("document level security"),
-            Err(_) => root,
+            Err(e) if self.filter.security.is_some() => self.unbuilt(e, "document level security"),
+            Err(e) => self.unbuilt(e, "the alias's filter"),
         }
     }
 

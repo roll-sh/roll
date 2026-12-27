@@ -165,6 +165,19 @@ impl<'a> Waits<'a> {
         }
     }
 
+    /// Why a wait that began at `start` ends now without what it waits for: canceled, or out of time.
+    pub fn refused(&self, start: Instant, now: Instant) -> Option<Error> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Some(Error::new(code::QUERY_CANCELED, "canceling statement due to user request"))
+        } else if self.lock_timeout.is_some_and(|t| now >= start + t) {
+            Some(Error::new(code::LOCK_NOT_AVAILABLE, "canceling statement due to lock timeout"))
+        } else if self.deadline.is_some_and(|d| now >= d) {
+            Some(Error::new(code::QUERY_CANCELED, "canceling statement due to statement timeout"))
+        } else {
+            self.txn_deadline.is_some_and(|d| now >= d).then(transaction_timeout)
+        }
+    }
+
     fn with_policy(&self, policy: WaitPolicy) -> Waits<'a> {
         Waits {
             policy,
@@ -1235,23 +1248,8 @@ impl LockManager {
                 return Ok(true);
             }
             let now = Instant::now();
-            let fail = if w.cancel.load(Ordering::Relaxed) {
-                Some(Error::new(
-                    code::QUERY_CANCELED,
-                    "canceling statement due to user request",
-                ))
-            } else if w.lock_timeout.is_some_and(|t| now >= start + t) {
-                Some(Error::new(
-                    code::LOCK_NOT_AVAILABLE,
-                    "canceling statement due to lock timeout",
-                ))
-            } else if w.deadline.is_some_and(|d| now >= d) {
-                Some(Error::new(
-                    code::QUERY_CANCELED,
-                    "canceling statement due to statement timeout",
-                ))
-            } else if w.txn_deadline.is_some_and(|d| now >= d) {
-                Some(transaction_timeout())
+            let fail = if let Some(e) = w.refused(start, now) {
+                Some(e)
             } else if !checked && now >= start + w.deadlock_timeout {
                 checked = true;
                 match self.deadlock_check(&mut s, proc) {
@@ -1474,6 +1472,17 @@ impl LockManager {
             }
         }
         count
+    }
+
+    /// The holder of a lock of one of the transaction ids `xids` (`hold_xact_lock`), to wait
+    /// for by `xact_key`: None when none of them holds one here (it is another database's, or
+    /// just gets its id).
+    pub fn holder_of_xids(&self, xids: &[u64]) -> Option<u64> {
+        let s = self.state.lock();
+        s.locks
+            .iter()
+            .filter(|(_, e)| e.xid != 0 && !e.holds.is_empty() && xids.contains(&e.xid))
+            .find_map(|(k, _)| xact_key_owner(k))
     }
 
     /// Hold (sub)transaction `holder`'s own lock from when it gets a transaction id

@@ -630,20 +630,22 @@ impl crate::txn::TxnState {
             }
             _ => e.u8(0),
         }
+        let mut predicates = None;
         match self.sxact.then(|| self.db.ssi.prepared_state(self.id)).flatten() {
-            Some((locks, writes)) => {
+            Some(p) => {
                 e.u8(1);
-                e.u64(locks.len() as u64);
-                for (rel, page, tuple) in locks {
-                    e.u32(rel);
+                e.u64(p.locks.len() as u64);
+                for (rel, page, tuple) in &p.locks {
+                    e.u32(*rel);
                     e.opt_bytes(page.map(u32::to_le_bytes).as_ref().map(|b| &b[..]));
                     e.opt_bytes(tuple.map(u16::to_le_bytes).as_ref().map(|b| &b[..]));
                 }
-                e.u64(writes.len() as u64);
-                for (rel, key) in writes {
-                    e.u32(rel);
-                    e.bytes(&key);
+                e.u64(p.writes.len() as u64);
+                for (rel, key) in &p.writes {
+                    e.u32(*rel);
+                    e.bytes(key);
                 }
+                predicates = Some(p);
             }
             None => e.u8(0),
         }
@@ -665,6 +667,28 @@ impl crate::txn::TxnState {
                 e.u32(oid);
                 e.opt_bytes(v.as_deref());
             }
+        }
+        // The rest of what SSI knows of it, for after a restart. (Last too.)
+        if let Some(p) = predicates {
+            e.u64(p.versions.len() as u64);
+            for (rel, key, ts) in &p.versions {
+                e.u32(*rel);
+                e.bytes(key);
+                e.u64(*ts);
+            }
+            e.u64(p.entries.len() as u64);
+            for (index, key) in &p.entries {
+                e.u32(*index);
+                e.bytes(key);
+            }
+            e.u64(p.ranges.len() as u64);
+            for (index, lo, hi) in &p.ranges {
+                e.u32(*index);
+                e.bytes(lo);
+                e.bytes(hi);
+            }
+            e.u64(p.added_to.len() as u64);
+            p.added_to.iter().for_each(|i| e.u32(*i));
         }
         Ok(e.0)
     }
@@ -835,6 +859,7 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         let hm = map(d.bytes()?)?;
         ddl = Some((hb, hm, catalog_records(&mut d)?));
     }
+    let mut predicates = None;
     if d.u8()? != 0 {
         let mut locks = Vec::new();
         for _ in 0..d.u64()? {
@@ -849,9 +874,7 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
             writes.push((rel, d.bytes()?.to_vec()));
         }
         if iso == Isolation::Serializable {
-            db.ssi.recover_prepared(id, info.xid, locks.clone(), writes);
-            t.sxact = true;
-            t.si_locks = locks;
+            predicates = Some(super::ssi::Prepared { locks, writes, ..Default::default() });
         }
     }
     if !d.done() {
@@ -873,6 +896,17 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         t.catalog_base_cat = Some(Arc::new(base));
         t.catalog = Some(Arc::new(mine));
         t.record(super::CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
+    }
+    if let Some(mut p) = predicates {
+        if !d.done() {
+            p.versions = (0..d.u64()?).map(|_| Ok((d.u32()?, d.bytes()?.to_vec(), d.u64()?))).collect::<Result<_>>()?;
+            p.entries = (0..d.u64()?).map(|_| Ok((d.u32()?, d.bytes()?.to_vec()))).collect::<Result<_>>()?;
+            p.ranges = (0..d.u64()?).map(|_| Ok((d.u32()?, d.bytes()?.to_vec(), d.bytes()?.to_vec()))).collect::<Result<_>>()?;
+            p.added_to = (0..d.u64()?).map(|_| d.u32()).collect::<Result<_>>()?;
+        }
+        t.sxact = true;
+        t.si_locks = p.locks.clone();
+        db.ssi.recover_prepared(id, info.xid, t.read_only, p);
     }
     // (The roles it refers to: locked by the build that prepared it, or by one without these locks.)
     if !old_build() {
@@ -1120,6 +1154,179 @@ mod tests {
         }
         drop(s);
         e.shutdown();
+    }
+
+    /// What makes and what drops an object of a kind (`{n}`: a number of its own; `{a|b}`: the one for even numbers, the other
+    /// for odd), over what `SETUP` has.
+    const KINDS: &[(&str, &str)] = &[
+        ("CREATE TABLE a{n} (i int PRIMARY KEY, j int DEFAULT 3 CHECK (j > 0), g int GENERATED ALWAYS AS IDENTITY); CREATE TRIGGER t{n} BEFORE INSERT ON a{n} FOR EACH ROW EXECUTE FUNCTION tf()", "DROP TABLE a{n}"),
+        ("CREATE TRIGGER t{n} AFTER INSERT ON x{n} FOR EACH ROW EXECUTE FUNCTION tf()", "DROP TRIGGER t{n} ON x{n}"),
+        ("CREATE RULE r{n} AS ON UPDATE TO x{n} DO ALSO NOTHING", "DROP RULE r{n} ON x{n}"),
+        ("CREATE TABLE b{n} (i int); CREATE TABLE b1{n} () INHERITS (b{n})", "DROP TABLE b{n} CASCADE"),
+        ("DROP TABLE y{n}; ANALYZE x{n}; CREATE TABLE hd{n} (i int); CREATE TRIGGER t BEFORE INSERT ON hd{n} FOR EACH ROW EXECUTE FUNCTION tf(); DROP TRIGGER t ON hd{n}", "DROP TABLE hd{n}; CREATE TABLE y{n} () INHERITS (x{n})"),
+        ("CREATE TABLE c{n} (i int, k text) PARTITION BY RANGE (i); CREATE TABLE c1{n} PARTITION OF c{n} FOR VALUES FROM (0) TO (9); CREATE INDEX ON c{n} (i)", "DROP TABLE c{n}"),
+        ("CREATE STATISTICS st{n} ON a, b FROM x{n}; ANALYZE x{n}", "DROP STATISTICS st{n}"),
+        ("CREATE VIEW v{n} AS SELECT * FROM x{n}; CREATE MATERIALIZED VIEW m{n} AS SELECT 1 AS a", "DROP VIEW v{n}; DROP MATERIALIZED VIEW m{n}"),
+        ("CREATE SEQUENCE sq{n}", "DROP SEQUENCE sq{n}"),
+        ("CREATE INDEX i{n} ON x{n} (a)", "DROP INDEX i{n}"),
+        ("CREATE SCHEMA sc{n}", "DROP SCHEMA sc{n}"),
+        ("CREATE DOMAIN d{n} AS int CHECK (VALUE > 0); CREATE TYPE k{n} AS (a int, d d{n})", "DROP TYPE k{n}; DROP DOMAIN d{n}"),
+        ("CREATE TYPE e{n} AS ENUM ('a', 'b')", "DROP TYPE e{n}"),
+        ("CREATE TYPE g{n} AS RANGE (subtype = float8, multirange_type_name = other.mg{n})", "DROP TYPE g{n}"),
+        ("CREATE TYPE _h{n} AS ENUM ('a'); CREATE TYPE h{n} AS ENUM ('a')", "DROP TYPE h{n}; DROP TYPE _h{n}"),
+        ("CREATE TYPE u{n}; CREATE FUNCTION uin{n}(cstring) RETURNS u{n} LANGUAGE internal IMMUTABLE STRICT AS 'textin'; CREATE FUNCTION uout{n}(u{n}) RETURNS cstring LANGUAGE internal IMMUTABLE STRICT AS 'textout'; CREATE TYPE u{n} (INPUT = uin{n}, OUTPUT = uout{n}, LIKE = text)", "DROP TYPE u{n} CASCADE"),
+        ("CREATE FUNCTION f{n}(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 < $2'; CREATE OPERATOR <<<{+|-}| (LEFTARG = int, RIGHTARG = int, FUNCTION = f{n})", "DROP OPERATOR <<<{+|-}| (int, int); DROP FUNCTION f{n}(int, int)"),
+        ("CREATE OPERATOR FAMILY of{n} USING btree; CREATE OPERATOR CLASS oc{n} FOR TYPE int4 USING btree FAMILY of{n} AS OPERATOR 1 <, OPERATOR 3 =, FUNCTION 1 btint4cmp(int4, int4)", "DROP OPERATOR FAMILY of{n} USING btree CASCADE"),
+        ("ALTER OPERATOR FAMILY integer_ops USING btree DROP OPERATOR {1|5} (int4, int2)", "ALTER OPERATOR FAMILY integer_ops USING btree ADD OPERATOR {1 <|5 >} (int4, int2)"),
+        ("CREATE CAST (rowt{0|1} AS text) WITH FUNCTION asrow{0|1}(rowt{0|1})", "DROP CAST (rowt{0|1} AS text)"),
+        ("CREATE TRANSFORM FOR rowt{0|1} LANGUAGE sql (FROM SQL WITH FUNCTION prsd_lextype(internal))", "DROP TRANSFORM FOR rowt{0|1} LANGUAGE sql"),
+        ("CREATE ACCESS METHOD am{n} TYPE TABLE HANDLER heap_tableam_handler; CREATE TABLE amt{n} (i int) USING am{n}", "DROP TABLE amt{n}; DROP ACCESS METHOD am{n}"),
+        ("CREATE CONVERSION cv{n} FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8", "DROP CONVERSION cv{n}"),
+        ("CREATE LANGUAGE la{n} HANDLER plpgsql_call_handler", "DROP LANGUAGE la{n}"),
+        ("CREATE FOREIGN DATA WRAPPER fd{n}; CREATE SERVER sv{n} FOREIGN DATA WRAPPER fd{n}; CREATE USER MAPPING FOR CURRENT_USER SERVER sv{n}; CREATE FOREIGN TABLE ft{n} (i int) SERVER sv{n}", "DROP FOREIGN DATA WRAPPER fd{n} CASCADE"),
+        ("CREATE TEXT SEARCH TEMPLATE tt{n} (LEXIZE = dsimple_lexize); CREATE TEXT SEARCH DICTIONARY td{n} (TEMPLATE = tt{n}); CREATE TEXT SEARCH PARSER tp{n} (START = prsd_start, GETTOKEN = prsd_nexttoken, END = prsd_end, LEXTYPES = prsd_lextype); CREATE TEXT SEARCH CONFIGURATION tc{n} (PARSER = tp{n})", "DROP TEXT SEARCH CONFIGURATION tc{n}; DROP TEXT SEARCH PARSER tp{n}; DROP TEXT SEARCH DICTIONARY td{n}; DROP TEXT SEARCH TEMPLATE tt{n}"),
+        ("CREATE COLLATION co{n} FROM \"C\"", "DROP COLLATION co{n}"),
+        ("CREATE POLICY po{n} ON x{n} USING (true)", "DROP POLICY po{n} ON x{n}"),
+        ("CREATE PUBLICATION pu{n} FOR TABLE x{n}", "DROP PUBLICATION pu{n}"),
+        ("CREATE SUBSCRIPTION su{n} CONNECTION 'dbname=none' PUBLICATION p WITH (connect = false, slot_name = NONE, enabled = false, create_slot = false)", "DROP SUBSCRIPTION su{n}"),
+        ("CREATE EVENT TRIGGER et{n} ON sql_drop WHEN TAG IN ('DROP AGGREGATE') EXECUTE FUNCTION ef()", "DROP EVENT TRIGGER et{n}"),
+        ("COMMENT ON TABLE x{n} IS 'x'", "COMMENT ON TABLE x{n} IS NULL"),
+        ("CREATE ROLE ro{n}", "DROP ROLE ro{n}"),
+        ("CREATE EXTENSION {hstore|citext}", "DROP EXTENSION {hstore|citext}"),
+        ("ALTER FUNCTION pg_catalog.{lower|upper}(text) OWNER TO r", "ALTER FUNCTION pg_catalog.{lower|upper}(text) OWNER TO postgres"),
+        ("CREATE TABLE sp{n} (i int) TABLESPACE spare", "DROP TABLE sp{n}"),
+        ("ALTER TABLESPACE {one|two} OWNER TO r", "ALTER TABLESPACE {one|two} OWNER TO postgres"),
+        ("GRANT SELECT ON x{n} TO r; ALTER TABLE x{n} ALTER a TYPE bigint", "REVOKE SELECT ON x{n} FROM r; ALTER TABLE x{n} ALTER a TYPE int"),
+    ];
+
+    /// Records no statement in a transaction block writes.
+    const NOT_IN_A_BLOCK: &[(&str, &str)] = &[
+        ("min_mxids", "VACUUM's"),
+        ("sub_rels", "a subscription worker's, and CREATE SUBSCRIPTION's with a connection"),
+        ("unbuilt_indexes", "an upgrade's"),
+        ("bpchar_legacy_keys", "an upgrade's"),
+        ("partition_old_order", "an upgrade's"),
+        ("ts_removed", "a built-in text search object's DROP, refused"),
+    ];
+
+    /// Sets that are only ever put into, and why. Who writes the code that takes an entry out removes the set here, and
+    /// gives `KINDS` a statement that does it.
+    const FOR_GOOD: &[(&str, &str)] = &[
+        ("opmembers_removed", "a built-in family member dropped is gone: ADD makes a new one, with an oid of its own"),
+        ("class_has_rules", "relhasrules stays when the last rule is dropped, and nothing here clears it since"),
+    ];
+
+    /// Statement `sql` for number `n`.
+    fn numbered(sql: &str, n: usize) -> String {
+        let mut out = String::new();
+        let mut rest = sql;
+        while let Some((before, after)) = rest.split_once('{') {
+            let (what, after) = after.split_once('}').unwrap();
+            out += before;
+            match what.split_once('|') {
+                Some((even, odd)) => out += if n % 2 == 0 { even } else { odd },
+                None => out += &n.to_string(),
+            }
+            rest = after;
+        }
+        out + rest
+    }
+
+    /// A prepared CREATE and a prepared DROP of an object of every kind, all at once in one database: after a stop, or a crash,
+    /// the server starts, others' DDL goes on, and each finishes either way as if nothing had been. Every kind of catalog
+    /// record is written by one of them (`persist::tag_names`): a new one needs its line in `KINDS`. (A record in one of the
+    /// catalog's sets, `class_has_triggers`, is a key without a value: read as JSON, it kept the server from starting.)
+    #[test]
+    fn a_prepared_change_of_every_kind_survives_a_restart() {
+        let run = |s: &mut Session, sql: &str| {
+            for stmt in sql.split("; ") {
+                s.query(stmt).unwrap_or_else(|e| panic!("{stmt}: {} {}", e.code, e.message));
+            }
+        };
+        let mut seen: std::collections::BTreeMap<u8, [bool; 2]> = Default::default();
+        for (crash, odd) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = |d: &std::path::Path| Engine::open(EngineOptions { data_dir: d.into(), max_prepared_transactions: 200, settings: vec![("wal_level".into(), "logical".into())], ..Default::default() }).unwrap();
+            let e = open(dir.path());
+            let mut s = connect(&e, 1);
+            run(&mut s, "CREATE ROLE r; CREATE SCHEMA other; CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new;END'; CREATE FUNCTION ef() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'");
+            run(&mut s, "SET allow_in_place_tablespaces = on; CREATE TABLESPACE one LOCATION ''; CREATE TABLESPACE two LOCATION ''; CREATE TABLESPACE spare LOCATION ''");
+            for i in 0..2 {
+                run(&mut s, &format!("CREATE TYPE rowt{i} AS (a int); CREATE FUNCTION asrow{i}(rowt{i}) RETURNS text LANGUAGE sql AS 'SELECT 1::text'"));
+            }
+            for (k, (create, drop)) in KINDS.iter().enumerate() {
+                for (n, dropped) in [(2 * k, false), (2 * k + 1, true)] {
+                    run(&mut s, &format!("CREATE TABLE x{n} (a int, b int); CREATE TABLE y{n} () INHERITS (x{n}); INSERT INTO x{n} SELECT i, i FROM generate_series(1, 20) i"));
+                    if dropped {
+                        run(&mut s, &numbered(create, n));
+                    }
+                    run(&mut s, &format!("BEGIN; {}; PREPARE TRANSACTION 'g{n}'", numbered(if dropped { drop } else { create }, n)));
+                }
+            }
+            {
+                let tp = s.state.db.twophase();
+                for t in tp.list.lock().iter().filter_map(|t| t.txn.as_ref()) {
+                    let (base, mine) = (t.catalog_base_cat.as_ref().unwrap(), t.catalog.as_ref().unwrap());
+                    for (tag, oid) in persist::changed_record_keys(base, mine) {
+                        seen.entry(tag).or_default()[persist::record_json(mine, tag, oid).unwrap().is_some() as usize] = true;
+                    }
+                }
+            }
+            // (A crash: the files as they are now.)
+            let copy = tempfile::tempdir().unwrap();
+            let at = if crash { copy.path() } else { dir.path() };
+            if crash {
+                assert!(std::process::Command::new("cp").arg("-r").arg(dir.path().join(".")).arg(at).status().unwrap().success());
+            }
+            drop(s);
+            e.shutdown();
+            drop(e);
+            let e = open(at);
+            let mut s = connect(&e, 1);
+            assert_eq!(get(&mut s, "SELECT count(*) FROM pg_prepared_xacts"), (2 * KINDS.len()).to_string());
+            run(&mut s, "CREATE TABLE beside (i int PRIMARY KEY); CREATE TRIGGER t BEFORE INSERT ON beside FOR EACH ROW EXECUTE FUNCTION tf(); CREATE TABLE beside2 () INHERITS (beside)");
+            for (k, (create, drop)) in KINDS.iter().enumerate() {
+                for (n, dropped) in [(2 * k, false), (2 * k + 1, true)] {
+                    let commit = (k + n + odd) % 2 == 0;
+                    run(&mut s, &format!("{} PREPARED 'g{n}'", if commit { "COMMIT" } else { "ROLLBACK" }));
+                    // (There now, or not: what does the opposite goes through.)
+                    run(&mut s, &numbered(if commit != dropped { drop } else { create }, n));
+                }
+            }
+            drop(s);
+            e.shutdown();
+            drop(e);
+            let e = open(at);
+            let mut s = connect(&e, 1);
+            assert_eq!(get(&mut s, "SELECT count(*) FROM pg_prepared_xacts"), "0");
+            run(&mut s, "DROP TABLE beside CASCADE");
+            drop(s);
+            e.shutdown();
+        }
+        let missed: Vec<_> = persist::tag_names().into_iter().filter(|(tag, name, set)| {
+            let [gone, there] = seen.get(tag).copied().unwrap_or_default();
+            // (A set's records both ways: put in and taken out.)
+            !(NOT_IN_A_BLOCK.iter().any(|x| x.0 == *name) || there && (gone || !set || FOR_GOOD.iter().any(|x| x.0 == *name)))
+        }).collect();
+        assert!(missed.is_empty(), "no prepared transaction here writes {missed:?}: a line in KINDS each, or in NOT_IN_A_BLOCK");
+    }
+
+    /// Every set's record as a state record has it, whatever wrote it: in the base or not, changed or not, and changed by
+    /// another since.
+    #[test]
+    fn sets_records_are_read_back() {
+        let none = serde_json::Map::new;
+        for (tag, name, _) in persist::tag_names().into_iter().filter(|t| t.2) {
+            for (now, was, is) in [(false, false, true), (true, true, false), (false, true, false), (true, false, true)] {
+                let mut cur = crate::catalog::Catalog::bootstrap("postgres");
+                let v = |b: bool| b.then(Bytes::new);
+                persist::apply_record(&mut cur, tag, 77, v(now).as_deref()).unwrap();
+                let (base, mine) = crate::txn::catmerge::recovered(&cur, &none(), &none(), vec![(tag, 77, v(is))], Some(vec![(tag, 77, v(was))])).unwrap_or_else(|e| panic!("{name}: {}", e.message));
+                for (c, want) in [(&base, was), (&mine, is)] {
+                    assert_eq!(persist::record_json(c, tag, 77).unwrap().is_some(), want, "{name} {now} {was} {is}");
+                }
+            }
+        }
     }
 
     /// The statistics a prepared ANALYZE wrote, or ALTER TYPE dropped, are its COMMIT PREPARED's

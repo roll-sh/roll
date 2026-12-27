@@ -67,18 +67,49 @@ pub(super) fn written_at(heap: &Heap, k: &[u8], val: &[u8], v: &Vis) -> Option<T
     }
 }
 
-/// Which of the written `rows` (data key, stored row) partial index `bix` leaves out. None: that
-/// can't be told.
-fn left_out(t: &Table, bix: &BoundIndex, rows: Vec<(&Vec<u8>, &bytes::Bytes)>, ctx: &ExecCtx) -> Option<std::collections::HashSet<(Vec<u8>, bytes::Bytes)>> {
-    if bix.predicate.is_none() || rows.is_empty() {
+/// The entry each of the written `rows` (data key, stored row) has in GiST index `bix`: its key's
+/// `sum`, None where a partial index leaves the row out. None: that can't be told.
+#[allow(clippy::type_complexity)]
+fn entries_of(t: &Table, bix: &BoundIndex, rows: Vec<(&Vec<u8>, &bytes::Bytes)>, ctx: &ExecCtx) -> Option<HashMap<(Vec<u8>, bytes::Bytes), Option<u64>>> {
+    if rows.is_empty() {
         return Some(Default::default());
     }
     let read = rows
         .iter()
         .map(|(k, val)| Some(((*k).clone(), crate::exec::search::spliced(&ctx.sess.db, k, (*val).clone())?)))
         .collect::<Option<Vec<_>>>()?;
-    let made = derive::values_of(t, bix, &read, ctx, |_| Some(())).ok()??;
-    Some(rows.into_iter().zip(made).filter(|(_, m)| m.is_none()).map(|((k, v), _)| (k.clone(), v.clone())).collect())
+    let made = derive::values_of(t, bix, &read, ctx, |vals| gist_entry_key(bix, vals.first()).ok()?.map(|k| sum(&k))).ok()??;
+    Some(rows.into_iter().zip(made).map(|((k, v), m)| ((k.clone(), v.clone()), m)).collect())
+}
+
+/// Entries given to written rows whose keys were compared, and those of them whose keys differed (the
+/// model is made again then: never in normal use), for tests.
+#[doc(hidden)]
+pub static GIST_KEYS: [crate::counter::Counter; 2] = [const { crate::counter::Counter::new() }; 2];
+
+/// Whether a written row's key (its `sum`; None: the index leaves it out) is that of the entry it is given.
+fn same_key(row: Option<u64>, entry: Option<u64>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if entry.is_some() {
+        GIST_KEYS[(row != entry) as usize].fetch_add(1, Relaxed);
+    }
+    row == entry
+}
+
+/// A checksum of an entry's key. An entry's row must have its key: whatever else goes wrong in
+/// telling which entry a written row has (`entry_of`), a scan by the wrong one would give rows its
+/// condition doesn't hold for, and miss some.
+pub(super) fn sum(k: &Option<crate::catalog::gistsim::Key>) -> u64 {
+    use crate::catalog::gistsim::Key;
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::exec::fasthash::FastState::default().build_hasher();
+    match k {
+        None => 0u8.hash(&mut h),
+        // (-0 is 0.)
+        Some(Key::Box(b)) => (1u8, [b.hx, b.hy, b.lx, b.ly].map(|f| (f + 0.0).to_bits())).hash(&mut h),
+        Some(Key::Range(r)) => (2u8, r.empty, r.lower, r.lower_inc, r.upper, r.upper_inc).hash(&mut h),
+    }
+    h.finish()
 }
 
 /// The last version of each row written, in the order they were written first.
@@ -295,8 +326,9 @@ struct GistKept {
     ts: u64,
     /// The history's operations it has.
     ops: usize,
-    /// The tuple each entry names (its HOT chain's root).
+    /// The tuple each entry names (its HOT chain's root), and its key's `sum`.
     tids: Vec<Tid>,
+    sums: Vec<u64>,
     /// The entries no row was known for when they came, by the tuple they name: inserted since the
     /// model was made, or by a transaction still open then.
     fresh: HashMap<Tid, u32>,
@@ -363,11 +395,11 @@ fn with_gist<R>(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &
     let start = index_prefix(t.oid, 0);
     let made = db.store.scan(&start, &prefix_end(&start), pin.ts).collect::<Result<Vec<_>>>();
     match made.and_then(|raw| gist_model_from(t, bix, indexes, |_| Ok(raw), ctx)) {
-        Ok((model, Follows { history, ops, tids, exact })) => {
+        Ok((model, Follows { history, ops, tids, sums, exact })) => {
             let model = gist_model(model);
             let fresh = match model.as_ref() {
                 // (The last of a tuple's: an earlier one went with a VACUUM.)
-                Some((_, rows)) => tids.iter().enumerate().filter(|(e, _)| rows.get(*e as u32).is_empty()).map(|(e, t)| (*t, e as u32)).collect(),
+                Some((_, rows)) => tids.iter().enumerate().filter(|(e, t)| rows.get(*e as u32).is_empty() && **t != gistlog::GONE).map(|(e, t)| (*t, e as u32)).collect(),
                 None => HashMap::new(),
             };
             let mut k = GistKept {
@@ -376,6 +408,7 @@ fn with_gist<R>(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &
                 ts: pin.ts,
                 ops,
                 tids,
+                sums,
                 fresh,
                 of_key: None,
                 changes: Default::default(),
@@ -421,7 +454,7 @@ impl GistKept {
     /// model. False: it has to be made again.
     fn follow(&mut self, t: &Table, bix: &BoundIndex, w: Written, to: u64, ctx: &ExecCtx) -> bool {
         let db = &ctx.sess.db;
-        let Some(out) = left_out(t, bix, w.iter().filter_map(|(_, k, v)| Some((k, v.as_ref()?))).collect(), ctx) else { return false };
+        let Some(has) = entries_of(t, bix, w.iter().filter_map(|(_, k, v)| Some((k, v.as_ref()?))).collect(), ctx) else { return false };
         let rf = db.relfiles.of(t.oid).read();
         let ops = match rf.gist_logs.get(&bix.index.oid) {
             Some(l) if l.number() == self.this.history => l.since(self.ops),
@@ -448,6 +481,7 @@ impl GistKept {
                     tree.insert_row(*key, e);
                     rows.push(Vec::new());
                     self.tids.push(*tid);
+                    self.sums.push(sum(key));
                     self.fresh.insert(*tid, e);
                 }
                 gistlog::Op::Kill(es) => tree.kill(&es.iter().copied().collect()),
@@ -463,11 +497,15 @@ impl GistKept {
             let now = match &val {
                 None => None,
                 Some(val) => match written_at(heap, &k, val, &v) {
-                    Some(tid) => match entry_of(heap.hot_root(tid), old, &self.tids, &self.fresh) {
-                        // (An entry the history doesn't have, or a row the index leaves out.)
-                        None if !out.contains(&(k.clone(), val.clone())) => return false,
-                        e => e,
-                    },
+                    Some(tid) => {
+                        let e = entry_of(heap.hot_root(tid), old, &self.tids, &self.fresh);
+                        // (An entry the history doesn't have, one of another key, or one for a row the
+                        // index leaves out.)
+                        if !same_key(has.get(&(k.clone(), val.clone())).copied().flatten(), e.map(|e| self.sums[e as usize])) {
+                            return false;
+                        }
+                        e
+                    }
                     // (Pruned already: written again since, by one of these commits. Until that one
                     // the row is where it was, and no snapshot from before it is served.)
                     None if w.iter().any(|l| l.1 == k) => {
@@ -513,7 +551,7 @@ impl GistKept {
         if own.is_empty() || self.model.is_none() {
             return Some(view);
         }
-        let out = left_out(t, bix, own.iter().filter_map(|(k, v)| Some((k, v.as_ref()?))).collect(), ctx)?;
+        let has = entries_of(t, bix, own.iter().filter_map(|(k, v)| Some((k, v.as_ref()?))).collect(), ctx)?;
         let back: FastMap<Vec<u8>, u32> = view.other.iter().filter(|(_, k)| !k.is_empty()).map(|(e, k)| (k.clone(), *e)).collect();
         self.of_key();
         let (Some((_, rows)), Some(of_key)) = (self.model.as_ref(), &self.of_key) else { return None };
@@ -526,10 +564,13 @@ impl GistKept {
             let old = back.get(&k).copied().or_else(|| of_key.find(hash(&k), |&e| rows.get(e) == k).copied().filter(|e| !view.other.contains_key(e)));
             let now = match &val {
                 None => None,
-                Some(val) => match entry_of(heap.hot_root(written_at(heap, &k, val, &v)?), old, &self.tids, &self.fresh) {
-                    None if !out.contains(&(k.clone(), val.clone())) => return None,
-                    e => e,
-                },
+                Some(val) => {
+                    let e = entry_of(heap.hot_root(written_at(heap, &k, val, &v)?), old, &self.tids, &self.fresh);
+                    if !same_key(has.get(&(k.clone(), val.clone())).copied().flatten(), e.map(|e| self.sums[e as usize])) {
+                        return None;
+                    }
+                    e
+                }
             };
             if now == old {
                 continue;

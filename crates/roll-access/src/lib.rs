@@ -16,6 +16,7 @@ pub mod audit_chain;
 mod bootstrap;
 mod iam_actions;
 pub mod can;
+pub mod carries;
 pub mod catalog;
 pub mod checkup;
 pub mod constraints;
@@ -54,6 +55,7 @@ pub(crate) fn parse_at(at: Option<&str>, now: i64) -> Result<i64> {
 mod clients_api;
 pub mod redact;
 pub mod store;
+mod opens;
 mod takes_out;
 pub mod sponsors;
 pub mod spool;
@@ -67,7 +69,7 @@ pub mod unusual;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use roll_auth::scope::{Action, Resource, Scope};
+use roll_auth::scope::{Action, Home, Resource, Scope};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -412,6 +414,10 @@ pub trait Resolver: Send + Sync + 'static {
         let _ = (kind, id);
         None
     }
+    /// [`Resolver::resolve`], saying when the lookup failed (`Err`), which is never "not known".
+    fn look(&self, kind: &str, id: &str) -> std::result::Result<Option<Resolved>, String> {
+        Ok(self.resolve(kind, id))
+    }
     /// The workspace projects a resource of this workspace kind is in.
     /// `Err`: the lookup failed, which is never "in none".
     fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> std::result::Result<Vec<String>, String> {
@@ -576,6 +582,11 @@ impl Resolvers {
         self.by_kind.get(kind)?.resolve(kind, id)
     }
 
+    /// [`Resolvers::resolve`]; `Err`: the lookup failed.
+    pub fn look(&self, kind: &str, id: &str) -> std::result::Result<Option<Resolved>, String> {
+        self.by_kind.get(kind).map_or(Ok(None), |r| r.look(kind, id))
+    }
+
     pub fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> std::result::Result<Vec<String>, String> {
         self.workspace.as_ref().map_or_else(|| Ok(Vec::new()), |w| w.projects_of(workspace_kind, r#ref))
     }
@@ -593,6 +604,12 @@ impl Resolvers {
     /// Register what a `kind`'s id is checked under: `f(id)` answers the canonical id (a name to its
     /// id, a replica to its database), or `None` to keep it. One line per product in rolld.
     pub fn by_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+        self.look_fn(kind, move |id| Ok(f(id)));
+    }
+
+    /// [`Resolvers::by_fn`] for a lookup that can fail (`Err`, never an `Ok(None)`): then nobody
+    /// knows which resource it is, nor its project, and what a guardrail might refuse waits.
+    pub fn look_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync + 'static) {
         self.by_kind.insert(kind, Arc::new(Fns(Box::new(f))));
     }
 
@@ -606,8 +623,8 @@ impl Resolvers {
     /// id rules see and those projects (the first its project), or `None` when it's not known.
     /// Then the id stays the path's and it's in no project, so no rule on a project reaches it;
     /// a rule on every resource of the product, or on that very id, still does, and the product
-    /// answers its 404.
-    pub fn in_projects_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<(String, Vec<String>)> + Send + Sync + 'static) {
+    /// answers its 404. `Err`: the lookup failed ([`Resolvers::look_fn`]).
+    pub fn in_projects_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> std::result::Result<Option<(String, Vec<String>)>, String> + Send + Sync + 'static) {
         self.by_kind.insert(kind, Arc::new(InProjects(Box::new(f))));
     }
 
@@ -734,7 +751,7 @@ pub trait ApprovalChat: Send + Sync + 'static {
     }
 }
 
-type IdFn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+type IdFn = Box<dyn Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync>;
 type Revoker = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 /// What a product hears when a decoy token is used ([`Access::on_decoy`]).
@@ -778,11 +795,15 @@ pub fn mail_name(name: &str) -> String {
 }
 
 /// An approval as it leaves roll (a chat card): its route's body fields that can hold a value
-/// (`catalog::Row::redacts_body`) only as their length, no query string's words, and its route for a
-/// path that holds more than names. The dashboard reads it whole.
+/// (`catalog::Row::redacts_body`) only as their length, no query string's words, nor a header's value
+/// ([`carries::Carried`]), and its route for a path that holds more than names. The dashboard reads it
+/// whole.
 pub fn outward(mut a: store::Approval) -> store::Approval {
     redact::outward(&a.method, &a.route, &a.path, &mut a.args);
     a.query = a.query.map(|_| "…".into());
+    for c in &mut a.carries {
+        c.value = c.value.take().map(|_| "…".into());
+    }
     if !redact::path_of_names(&a.path) {
         a.path = a.route.clone();
     }
@@ -790,24 +811,24 @@ pub fn outward(mut a: store::Approval) -> store::Approval {
 }
 
 /// Whether an approval as it leaves roll ([`outward`]) shows less than the request does: a length,
-/// something cut, a query, characters that hide, or more than a card holds. Such a card has no
-/// yes on it, only the approvals page's link, and a press of one is refused
+/// something cut, a query, a header's value, characters that hide, or more than a card holds. Such a
+/// card has no yes on it, only the approvals page's link, and a press of one is refused
 /// ([`Access::decide_from_chat`]).
 pub fn partial(a: &store::Approval) -> bool {
     let (title, all, why) = (card_title(a), says_all(a), because(a));
-    let said = [&title, &all, &a.grant_name, &a.path].into_iter().chain(&why).chain(&a.resource).chain(&a.environment).chain(&a.scope_path).chain(&a.scope_index).chain(&a.scope_key).chain(&a.tool);
+    let said = [&title, &all, &a.grant_name, &a.path].into_iter().chain(&why).chain(&a.resource).chain(&a.environment).chain(&a.scope_path).chain(&a.scope_index).chain(&a.scope_key).chain(&a.tool).chain(a.carries.iter().map(|c| &c.says));
     let said = said.map(String::as_str).collect::<Vec<_>>();
-    redact::is_partial(&a.args) || a.query.is_some() || a.path.contains('{') || !redact::fits_a_card(&a.args, &said) || said.iter().any(|s| one_line(s) != **s) || hides(&a.args.to_string())
+    redact::is_partial(&a.args) || a.query.is_some() || a.carries.iter().any(|c| c.value.is_some()) || a.path.contains('{') || !redact::fits_a_card(&a.args, &said) || said.iter().any(|s| one_line(s) != **s) || hides(&a.args.to_string()) || a.args.to_string().contains(char::is_control)
 }
 
 /// An approval's card in one line: who asks to do what, to which thing, where. One yes for several
-/// actions names each, as the page does.
+/// actions names each, as the page does, and what the request carries is said with it.
 pub fn card_title(a: &store::Approval) -> String {
     let what = a.resource.as_deref().map_or_else(|| a.product.clone(), |r| format!("{} {r}", a.product));
     let at = a.environment.as_deref().map(|e| format!(" in {e}")).unwrap_or_default();
     let parts = a.parts();
     let more: String = parts.iter().skip(1).map(|p| format!(", and {} {}{}{}", p.action, p.product, p.resource.map(|r| format!(" {r}")).unwrap_or_default(), p.environment.map(|e| format!(" in {e}")).unwrap_or_default())).collect();
-    one_line(&format!("{} wants to {} {what}{at}{more}", a.grant_name, a.action))
+    one_line(&format!("{} wants to {} {what}{at}{more}{}", a.grant_name, a.action, carries::in_words(&a.carries)))
 }
 
 /// An approval's whole sentence: every resource or environment when none is named, a folder or a
@@ -828,7 +849,7 @@ pub fn because(a: &store::Approval) -> Option<String> {
 /// Whether `s` holds characters that hide, turn around the text beside them, or break a line where
 /// none is seen.
 fn hides(s: &str) -> bool {
-    s.contains(|c: char| matches!(c, '\u{0085}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{e0000}'..='\u{e0fff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+    s.contains(|c: char| matches!(c, '\u{0085}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{2800}' | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{e0000}'..='\u{e0fff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
 }
 
 /// Text on one line, without what hides: a name a request made up can't write a line of its own
@@ -933,17 +954,25 @@ struct Fns(IdFn);
 struct InProjects(InProjectsFn);
 
 /// A resource's id and its projects, by the id a path names.
-type InProjectsFn = Box<dyn Fn(&str) -> Option<(String, Vec<String>)> + Send + Sync>;
+type InProjectsFn = Box<dyn Fn(&str) -> std::result::Result<Option<(String, Vec<String>)>, String> + Send + Sync>;
 
 impl Resolver for InProjects {
-    fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
-        (self.0)(id).map(|(id, projects)| Resolved { id, environment: None, projects: Some(projects) })
+    fn resolve(&self, kind: &str, id: &str) -> Option<Resolved> {
+        self.look(kind, id).ok().flatten()
+    }
+
+    fn look(&self, _kind: &str, id: &str) -> std::result::Result<Option<Resolved>, String> {
+        Ok((self.0)(id)?.map(|(id, projects)| Resolved { id, environment: None, projects: Some(projects) }))
     }
 }
 
 impl Resolver for Fns {
-    fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
-        (self.0)(id).map(|id| Resolved { id, ..Default::default() })
+    fn resolve(&self, kind: &str, id: &str) -> Option<Resolved> {
+        self.look(kind, id).ok().flatten()
+    }
+
+    fn look(&self, _kind: &str, id: &str) -> std::result::Result<Option<Resolved>, String> {
+        Ok((self.0)(id)?.map(|id| Resolved { id, ..Default::default() }))
     }
 }
 
@@ -1185,9 +1214,9 @@ impl Access {
         // (docs/members.md, "The canvas rule").
         if kind == upstreams::KIND {
             let named = known(self.upstream_id(id), &mut unread, "which upstream it is", product, id);
-            let id = named.unwrap_or_else(|| id.to_string());
+            let (id, unnamed) = (named.unwrap_or_else(|| id.to_string()), unread);
             let project = known(self.upstream_home(&id), &mut unread, "the project it's in", product, &id);
-            return Resource { product: product.into(), id: Some(id), project, unread, ..Default::default() };
+            return Resource { product: product.into(), id: Some(id), project, unread, unplaced: unread, unnamed, ..Default::default() };
         }
         // An org (docs/orgs.md) by its id, its name or a name it had: it's in itself, as a project
         // is, and its members' rules name it (`roll_auth::roles::ORG_PREFIX`). One that isn't
@@ -1195,9 +1224,11 @@ impl Access {
         if kind == "org" {
             let named = known(self.workspace.get().map_or(Ok(None), |w| w.org_id(id)), &mut unread, "which org it is", product, id);
             let id = named.unwrap_or_else(|| id.to_string());
-            return Resource { product: product.into(), id: Some(id.clone()), project: Some(id), unread, ..Default::default() };
+            return Resource { product: product.into(), id: Some(id.clone()), project: Some(id), unread, unplaced: unread, unnamed: unread, ..Default::default() };
         }
-        let resolved = self.resolvers.resolve(kind, id);
+        let looked = self.resolvers.look(kind, id);
+        let unnamed = looked.is_err();
+        let resolved = known(looked, &mut unread, "what it names", product, id);
         let id = resolved.as_ref().map_or_else(|| id.to_string(), |r| r.id.clone());
         // A workspace project (kind `project`) is in itself, and so is what a product keeps per
         // workspace project (secrets' environments, previews' settings): their routes name it.
@@ -1207,27 +1238,28 @@ impl Access {
             p
         } else if let Some(f) = self.resolvers.projects.get(product) {
             // A failed lookup is unknown, never "in no project" (a bot's turn's crossing holds).
-            f(&id).unwrap_or_else(|e| {
-                tracing::warn!(product, resource = %id, error = %e, "access: the project it's in couldn't be read");
-                unread = true;
-                None
-            }).into_iter().collect()
+            known(f(&id), &mut unread, "the project it's in", product, &id).into_iter().collect()
         } else {
             let wk = catalog::workspace_kind(product);
-            let on = wk.map_or_else(|| Ok(Vec::new()), |wk| self.resolvers.projects_of(wk, &id));
-            let mut on = known(on, &mut unread, "the projects it's in", product, &id);
-            if let (true, Some(wk)) = (person && roll_auth::roles::MEMBER_PRODUCTS.contains(&product), wk) {
+            let member = person && roll_auth::roles::MEMBER_PRODUCTS.contains(&product);
+            let on = match wk {
+                None => Ok(Vec::new()),
                 // A database is a person's only through its home (docs/members.md), as an MCP
                 // upstream is, canvas or not: an operator's project trusts its whole canvas, and
                 // every database the operator ever dropped there would otherwise be its members'.
-                if DATABASES.contains(&product) {
-                    on = known(self.home_of(wk, &id), &mut unread, "the project it's at home in", product, &id).into_iter().collect();
-                }
+                // So its canvases aren't asked: one that can't be read says nothing about it.
+                Some(wk) if member && DATABASES.contains(&product) => self.home_of(wk, &id).map(|home| home.into_iter().collect()),
+                Some(wk) => self.resolvers.projects_of(wk, &id),
+            };
+            let mut on = known(on, &mut unread, "the projects it's in", product, &id);
+            if let (true, Some(wk)) = (member, wk) {
                 on.retain(|p| known(self.trusts(p, wk, &id, memo), &mut unread, "whether its project stands for it", product, &id));
             }
             on
         };
         let project = (!projects.is_empty()).then(|| projects.remove(0));
+        // So far only its name and its project were read; what's read from here on leaves it placed.
+        let unplaced = unread;
         let protected = self.resolvers.protected_whole.get(product).and_then(|f| {
             f(&id).unwrap_or_else(|e| {
                 tracing::warn!(product, resource = %id, error = %e, "access: whether it's protected couldn't be read");
@@ -1239,7 +1271,28 @@ impl Access {
         let own = if product == "code" { known(self.repo_id(&id), &mut unread, "which repo it is", product, &id) } else { None };
         // Its account may be named in a rule too.
         let also_id = self.default_account.get().filter(|_| product == "storage" && !id.contains('/')).map(|account| format!("{account}/{id}"));
-        Resource { product: product.into(), id: Some(id), also_id, own, project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, ..Default::default() }
+        let mut r = Resource { product: product.into(), id: Some(id), also_id, own, project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, unplaced, unnamed, ..Default::default() };
+        if self.guards_projects(product) {
+            self.put_home(&mut r);
+        }
+        r
+    }
+
+    /// Says where `r` is at home, for the guardrails alone. What a product keeps in a project itself
+    /// (a service) is in that one.
+    pub(crate) fn put_home(&self, r: &mut Resource) {
+        let homes = |k: &&str| roll_workspace::Kind::parse(k).is_ok_and(|k| roll_workspace::members::HOME_KINDS.contains(&k));
+        let (Some(kind), Some(id)) = (catalog::workspace_kind(&r.product).filter(homes), &r.id) else { return };
+        if self.resolvers.projects.contains_key(r.product.as_str()) {
+            return;
+        }
+        r.home = match self.home_of(kind, id) {
+            Ok(home) => home.map_or(Home::Unsaid, Home::In),
+            Err(e) => {
+                tracing::warn!(product = r.product, resource = id, error = %e, "access: where it's at home couldn't be read: a guardrail on a project holds it meanwhile");
+                Home::Unread
+            }
+        };
     }
 
     /// The workspace project `workspace_kind ref` is at home in, if it has one. `Err`: the lookup
@@ -1329,14 +1382,21 @@ impl Access {
     /// [`roll_auth::AgentCall`] on it), so the policy's agent rules (`agents_ask`, an agents-only
     /// `never`) hold this too, as they would the agent calling the route itself. The call itself
     /// still goes through the gate. Decided by [`Access::decide_as_gate`] (as `/check` and the
-    /// simulator decide); never cached.
+    /// simulator decide); never cached. What couldn't be decided is a no here
+    /// ([`Access::try_acting_may`] tells the two apart).
     pub async fn acting_may(self: &Arc<Self>, acting: &str, agent: bool, method: &str, path: &str, body: Option<&serde_json::Value>) -> bool {
+        self.try_acting_may(acting, agent, method, path, body).await.unwrap_or(false)
+    }
+
+    /// [`Access::acting_may`], for whoever would keep a no. `Err`: it couldn't be decided now (a
+    /// lookup failed), which is no refusal.
+    pub async fn try_acting_may(self: &Arc<Self>, acting: &str, agent: bool, method: &str, path: &str, body: Option<&serde_json::Value>) -> Result<bool> {
         // As the gate decides it (`decide_as_gate`): a person's session as it is now, or a stored
         // grant with its standing, lineage, temporary rules and the policy's guardrails.
         let subject = if acting.starts_with("usr_") { decide::Subject::Session(acting.to_string()) } else { decide::Subject::Grant(acting.to_string()) };
         let headers = axum::http::HeaderMap::new();
         let req = decide::GateRequest { method, path, headers: &headers, body, raw: None, agent };
-        matches!(self.decide_as_gate(subject, req, code_sql::now_ms()).await, Ok(d) if d.outcome == roll_auth::scope::Outcome::Allow)
+        Ok(self.decide_as_gate(subject, req, code_sql::now_ms()).await?.outcome == roll_auth::scope::Outcome::Allow)
     }
 
     /// Whether `acting` (as in [`Access::acting_may`]) would still be let in on `GET path` from
@@ -1486,6 +1546,7 @@ impl Access {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 out.push(g);
             }
@@ -1571,6 +1632,7 @@ impl Access {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         });
         Ok(made)
     }
@@ -1604,6 +1666,7 @@ impl Access {
                 user: None,
                 connection: None,
                 rule: None,
+                outcome: None,
             });
         }
         Ok(revoked)
@@ -1652,6 +1715,7 @@ impl Access {
                         user: None,
                         connection: None,
                         rule: None,
+                        outcome: None,
                     });
                 }
                 continue;
@@ -1682,6 +1746,7 @@ impl Access {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 continue;
             }
@@ -1712,6 +1777,7 @@ impl Access {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 continue;
             }
@@ -1752,6 +1818,7 @@ impl Access {
                     user: None,
                     connection: None,
                     rule: None,
+                    outcome: None,
                 });
                 out.push(g);
             }
@@ -1959,6 +2026,7 @@ impl Access {
                 user: None,
                 connection: None,
                 rule: None,
+                outcome: None,
             });
         }
         Ok(revoked)
@@ -2014,6 +2082,7 @@ impl Access {
                 user: None,
                 connection: None,
                 rule: None,
+                outcome: None,
             });
             Ok::<_, Error>(made)
         })
@@ -2109,6 +2178,7 @@ impl Access {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         });
         let name = mail_name(&g.name);
         let from = ip.as_deref().map(|i| format!(" from {i}")).unwrap_or_default();
@@ -3068,6 +3138,14 @@ impl Access {
     /// Whether a guardrail names a repo, in the policy as this server last read it.
     pub(crate) fn names_repos(&self) -> bool {
         self.policy_cache.last(std::time::Instant::now()).is_ok_and(|p| *p.repos != Default::default() || p.repos_unread.is_some())
+    }
+
+    /// Whether a guardrail about `product` names a project, in the policy as this server last read
+    /// it.
+    fn guards_projects(&self, product: &str) -> bool {
+        use roll_auth::scope::{Resources, Selector};
+        let names = |n: &guardrails::Never| matches!(&n.resources, Resources::Some(l) if l.iter().any(|s| matches!(s, Selector::Project { .. })));
+        self.policy_cache.last(std::time::Instant::now()).is_ok_and(|p| p.never.iter().any(|n| (n.product == "*" || n.product == product) && names(n)))
     }
 
     /// `p` is the policy as it's stored now.

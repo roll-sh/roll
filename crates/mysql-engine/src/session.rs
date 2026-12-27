@@ -97,6 +97,8 @@ pub(crate) struct Transaction {
     pub names: Vec<Held>,
     /// It changed rows, or locked them: not to be forgotten without a word.
     pub holds: bool,
+    /// It changed rows that are stored for good, and not only temporary tables'.
+    pub stored: bool,
     /// While a statement runs: whatever that waits for, the store doesn't take it for idle.
     pub in_use: Option<InUse>,
     /// `SET TRANSACTION`, for the next one only.
@@ -179,7 +181,7 @@ impl Session {
             rows_before: 0,
             among: None,
             // Begun: none of its statements ends the transaction.
-            transaction: Transaction { tx: t.tx.clone(), begun: true, read_only: t.read_only, ..Transaction::default() },
+            transaction: Transaction { tx: t.tx.clone(), begun: true, read_only: t.read_only, stored: t.stored, ..Transaction::default() },
             // LOCK TABLES has what their statements use too, and no name is refused them.
             locked: TableLocks::default(),
             user_locks: UserLocks::new(self.engine.user_locks.clone(), self.login.connection_id, self.engine.room.clone()),
@@ -802,6 +804,7 @@ impl Session {
         self.transaction.next.0 = Some(old.isolation());
         self.transaction.in_use = None;
         self.transaction.holds = false;
+        self.transaction.stored = false;
         let ended = match Arc::into_inner(old) {
             Some(tx) => tx.rollback().await.map_err(from_store),
             None => Ok(()),

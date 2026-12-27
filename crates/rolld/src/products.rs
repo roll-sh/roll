@@ -61,7 +61,7 @@ impl Product {
     /// the product an access line and its metrics are counted under both come from it.
     pub fn prefixes(self) -> &'static [&'static str] {
         match self {
-            Product::Postgres => &["/v1/projects", "/v1/endpoints", "/v1/health", "/internal/wal"],
+            Product::Postgres => &["/v1/projects", "/v1/endpoints", "/v1/health", "/internal/wal", "/internal/postgres"],
             Product::Redis => &["/v1/redis"],
             Product::Streams => &["/v1/streams", "/v1/kafka", "/kafka/v3", "/internal/streams"],
             Product::Tasks => &["/v1/tasks", "/t", "/_roll/tenants", "/internal/tasks"],

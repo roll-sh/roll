@@ -41,6 +41,10 @@ struct Args {
     data: PathBuf,
     #[arg(long, default_value = "127.0.0.1:5433")]
     listen: String,
+    /// Write the address it listens on (`--listen` with port 0 takes a free one) to this file
+    /// once it answers.
+    #[arg(long, value_name = "FILE")]
+    addr_file: Option<PathBuf>,
     /// Superuser name.
     #[arg(long, default_value = "postgres")]
     user: String,
@@ -392,7 +396,10 @@ fn main() -> anyhow::Result<()> {
                         engine.refuse_connections();
                         match m {
                             Shutdown::Smart => {}
-                            Shutdown::Fast => engine.terminate_client_backends(),
+                            Shutdown::Fast => {
+                                engine.terminate_client_backends();
+                                engine.hurry_shutdown(Duration::from_secs(10));
+                            }
                             Shutdown::Immediate => return Some(m),
                         }
                     }
@@ -402,15 +409,11 @@ fn main() -> anyhow::Result<()> {
                 }
             });
             match mode {
-                Some(Shutdown::Immediate) => {
-                    // (Sessions end with the process, without a shutdown checkpoint.)
-                    pg_engine::server::quit_clients(&engine);
-                    engine.save_statements();
-                    lifecycle::shut_down_immediately(&engine);
-                    pg_engine::log::flush();
-                    std::process::exit(0);
-                }
+                Some(Shutdown::Immediate) => quit(&engine),
                 Some(_) => {
+                    // (What is left may wait for a subscriber: `Engine::hurry_shutdown`.)
+                    let late = engine.clone();
+                    std::thread::spawn(move || hurry_on_signals(&late));
                     for (cache, f) in pg_engine::lru::footprints() {
                         tracing::info!(
                             cache,
@@ -467,6 +470,12 @@ fn main() -> anyhow::Result<()> {
     );
     pg_engine::log::lifecycle::startup(&engine);
     pg_engine::log::postmaster(Some(&files), pg_engine::error::Severity::Log, "database system is ready to accept connections");
+    if let Some(f) = &a.addr_file {
+        // (Whole or not at all: whoever waits for it reads it as soon as it's there.)
+        let new = f.with_extension("new");
+        std::fs::write(&new, listener.local_addr()?.to_string())?;
+        std::fs::rename(&new, f)?;
+    }
     pg_engine::server::serve(engine, listener, ServerOptions { auth })?;
     Ok(())
 }
@@ -591,4 +600,28 @@ mod tests {
             assert!(profile(&args(dir.path(), &["--cache-mb", "8"])).unwrap_err().to_string().contains("removed"));
         }
     }
+}
+
+/// An immediate shutdown: sessions end with the process, without a shutdown checkpoint.
+fn quit(engine: &pg_engine::engine::Engine) -> ! {
+    pg_engine::server::quit_clients(engine);
+    engine.save_statements();
+    pg_engine::log::lifecycle::shut_down_immediately(engine);
+    pg_engine::log::flush();
+    std::process::exit(0);
+}
+
+/// While the shutdown runs, SIGINT ends its wait for subscribers and SIGQUIT the process.
+fn hurry_on_signals(engine: &pg_engine::engine::Engine) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    rt.block_on(async {
+        let (Ok(mut int), Ok(mut quit_)) = (signal(SignalKind::interrupt()), signal(SignalKind::quit())) else { return };
+        loop {
+            tokio::select! {
+                _ = int.recv() => engine.hurry_shutdown(Duration::ZERO),
+                _ = quit_.recv() => quit(engine),
+            }
+        }
+    });
 }

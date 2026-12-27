@@ -58,7 +58,7 @@ fn json_error(e: JsonRejection) -> String {
 }
 
 /// `Query` whose rejections (`?limit=-1`) are `{"error": ...}` 400s too.
-struct Params<T>(T);
+pub(crate) struct Params<T>(pub T);
 
 impl<S: Send + Sync, T: serde::de::DeserializeOwned> FromRequestParts<S> for Params<T> {
     type Rejection = ControlError;
@@ -114,6 +114,7 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/storage/keys/{id}", delete(delete_key))
         .merge(crate::roles::routes())
         .merge(crate::targets::routes())
+        .merge(crate::sends::routes())
         .merge(crate::cdn::routes())
         .merge(crate::console::routes())
         .merge(crate::devapi::routes())
@@ -177,7 +178,7 @@ async fn delete_account(State(c): State<AppState>, Path(id): Path<String>) -> Ap
 }
 
 async fn list_buckets(State(c): State<AppState>, Acct(a): Acct) -> ApiResult<Vec<Value>> {
-    Ok(Json(c.store.buckets_of(&a)?.iter().map(|b| c.bucket_view(b)).collect()))
+    Ok(Json(c.store.buckets_of(&a)?.iter().map(|b| c.bucket_row(b)).collect()))
 }
 
 #[derive(Deserialize)]
@@ -223,7 +224,7 @@ struct NotificationsPatch {
     rotate_webhook_secret: bool,
 }
 
-async fn update_bucket(State(c): State<AppState>, Acct(a): Acct, Path(name): Path<String>, JsonBody(p): JsonBody<BucketPatch>) -> ApiResult<Value> {
+async fn update_bucket(State(c): State<AppState>, Acct(a): Acct, crate::sends::Sender(by): crate::sends::Sender, Path(name): Path<String>, JsonBody(p): JsonBody<BucketPatch>) -> ApiResult<Value> {
     let b = c.bucket_in(&a, &name)?;
     if p.update.versioning.is_some() && c.mfa_delete(&name)? {
         return Err(ControlError::Conflict(format!("bucket {name} has MFA Delete on: change its versioning through the S3 API with x-amz-mfa")));
@@ -231,7 +232,7 @@ async fn update_bucket(State(c): State<AppState>, Acct(a): Acct, Path(name): Pat
     if let Some(t) = &p.tags {
         s3_store::config::validate_bucket_tags(t.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
     }
-    let mut settings = c.prepare_settings(&b, p.update.versioning.as_deref(), p.update.public, p.settings)?;
+    let mut settings = c.prepare_settings(&b, p.update.versioning.as_deref(), p.update.public, p.settings, &by)?;
     // Buckets outside roll are checked over the network (their versioning), before anything.
     c.check_replication_targets(&b, &mut settings).await?;
     // Notifications next (their destinations are checked by sending them a test event): a

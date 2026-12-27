@@ -108,6 +108,17 @@ impl Json {
         }
     }
 
+    /// Approximate bytes this value holds, its children's included.
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Json>()
+            + match self {
+                Json::Str(s) => s.len(),
+                Json::Arr(a) => a.iter().map(Json::heap_bytes).sum(),
+                Json::Obj(m) => m.iter().map(|(k, v)| std::mem::size_of::<String>() + k.len() + v.heap_bytes()).sum(),
+                _ => 0,
+            }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),

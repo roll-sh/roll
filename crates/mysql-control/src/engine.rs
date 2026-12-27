@@ -142,7 +142,7 @@ impl mysql_server::Engine for Stored {
         }
         self.opened.lock().insert(id.to_string(), (Arc::downgrade(&served.0), served.0.size_now() as i64));
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
-        Ok(Open { served, id: id.to_string(), tenant, usage: self.usage.clone(), opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone() })
+        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone() })
     }
 
     async fn is_current(&self, id: &str, db: &Open) -> bool {
@@ -164,6 +164,7 @@ pub struct Open {
     id: String,
     /// Where its data was when it was opened.
     tenant: String,
+    catalog: Catalog,
     usage: Arc<Usage>,
     opened: Opened,
     /// In good order: nothing of it is on its way to storage any more.
@@ -201,6 +202,9 @@ impl mysql_server::Database for Open {
     }
 
     async fn close(&self) -> anyhow::Result<()> {
+        if let Ok(Some(d)) = self.catalog.find(&self.id) {
+            self.served.0.keeps(d.keeps());
+        }
         self.served.close().await?;
         self.closed.store(true, Ordering::Release);
         // How large it is, and what of what it needs, its history too, is its own.

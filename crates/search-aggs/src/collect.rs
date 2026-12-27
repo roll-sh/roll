@@ -26,7 +26,7 @@
 //! renumbered by their position in the kept list, when the parent builds — so the
 //! sub-aggregations of the buckets the shard drops are never built.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use search_index::{Collector, LeafCollector, Scorable, ScoreMode, Searcher, SegmentContext};
 
@@ -34,7 +34,7 @@ use crate::error::{AggError, Result};
 use crate::field::FieldLookup;
 use crate::internal::{Agg, AggValue, Aggs};
 use crate::json::Json;
-use crate::memory::MemoryBudget;
+use crate::memory::{MemTracker, MemoryBudget, REDUCE_LABEL};
 use crate::request::{AggDef, AggRequest, PathElement};
 use crate::values::DocCounter;
 
@@ -90,6 +90,14 @@ pub trait Aggregator: Send {
     fn build(&mut self, owning: &[u32]) -> Result<Vec<AggValue>>;
     /// The result of a bucket nothing was collected into.
     fn build_empty(&self) -> AggValue;
+    /// What [`build_empty`](Self::build_empty) holds, sub-aggregations included.
+    fn empty_bytes(&self) -> usize {
+        128
+    }
+    /// What every result holds a copy of: the lists and names its request gave it.
+    fn result_bytes(&self) -> usize {
+        0
+    }
     fn needs_scores(&self) -> bool {
         false
     }
@@ -156,6 +164,8 @@ pub struct BindCtx<'a> {
     pub profile_parent: Option<usize>,
     /// [`ShardOptions::query`].
     pub query: Option<search_index::QueryRef>,
+    /// What the shard's results hold.
+    pub built: Built,
 }
 
 /// Elasticsearch's `CardinalityUpperBound`: an upper bound on the owning bucket ordinals an
@@ -291,15 +301,59 @@ impl<'a> BindCtx<'a> {
     }
 }
 
+/// What a shard's results hold, charged before they're built and until the reduce charges them
+/// itself; shared by every aggregator of the shard. Results under a MiB are never charged.
+#[derive(Clone)]
+pub struct Built(Arc<Mutex<BuiltBytes>>);
+
+struct BuiltBytes {
+    bytes: usize,
+    tracker: MemTracker,
+    max_buckets: usize,
+}
+
+impl Built {
+    fn new(budget: Option<Arc<MemoryBudget>>, max_buckets: usize) -> Built {
+        Built(Arc::new(Mutex::new(BuiltBytes { bytes: 0, tracker: MemTracker::with_label(budget, REDUCE_LABEL), max_buckets })))
+    }
+
+    /// Charges `count` times `each` bytes that are about to be built.
+    fn add(&self, count: usize, each: usize) -> Result<()> {
+        let mut b = self.0.lock().expect("built");
+        b.bytes = b.bytes.saturating_add(count.saturating_mul(each));
+        let bytes = b.bytes;
+        b.tracker.ensure_large(bytes)
+    }
+
+    /// Fails when there's no room for `bytes` more, and holds nothing.
+    fn room(&self, bytes: usize) -> Result<()> {
+        self.0.lock().expect("built").tracker.room(bytes)
+    }
+}
+
+/// What a bucket holds beside its sub-aggregations.
+const BUCKET_BYTES: usize = 128;
+/// What a result holds beside its name and `meta`, which are shared.
+const RESULT_BYTES: usize = std::mem::size_of::<Agg>() + 64;
+/// What an aggregator holds before its first document (Elasticsearch's
+/// `AggregatorBase.DEFAULT_WEIGHT`).
+const AGGREGATOR_BYTES: usize = 5 << 10;
+
 /// An aggregator with its definition.
 pub struct Node {
     pub def: Arc<AggDef>,
+    /// The definition's name, shared by every result built.
+    name: Arc<str>,
     pub agg: Box<dyn Aggregator>,
 }
 
 impl Node {
+    fn new(def: Arc<AggDef>, agg: Box<dyn Aggregator>) -> Node {
+        Node { name: def.name.as_str().into(), def, agg }
+    }
+
     fn wrap(&self, value: AggValue) -> Agg {
-        Agg { name: self.def.name.clone(), meta: self.def.meta.clone(), value }
+        Agg { name: self.name.clone(), meta: self.def.meta.clone(), value }
     }
 }
 
@@ -313,6 +367,11 @@ pub struct Subs {
     /// Breadth-first collection: the deferred nodes and what they will be replayed.
     deferred: Option<Box<Deferred>>,
     deferred_names: Vec<String>,
+    /// The highest bucket ordinal handed to the sub-aggregations.
+    highest: u32,
+    /// The arrays the sub-aggregations keep per bucket ordinal, a number a bucket each.
+    arrays: MemTracker,
+    built: Option<Built>,
 }
 
 /// `BestBucketsDeferringCollector`: the `(doc, bucket)` pairs of every segment, kept until the
@@ -361,8 +420,8 @@ impl Subs {
         ctx.cardinality = outer.for_subs_of(def);
         let mut out = Ok(());
         for d in &def.subs {
-            match crate::parse::create(d, ctx) {
-                Ok(a) => nodes.push(Node { def: d.clone(), agg: a }),
+            match ctx.built.add(1, AGGREGATOR_BYTES).and_then(|()| crate::parse::create(d, ctx)) {
+                Ok(a) => nodes.push(Node::new(d.clone(), a)),
                 Err(e) => {
                     out = Err(e);
                     break;
@@ -372,12 +431,12 @@ impl Subs {
         ctx.cardinality = outer;
         ctx.parents.pop();
         ctx.parent_name = outer_name;
-        out.map(|()| Subs::from_nodes(nodes))
+        out.map(|()| Subs::from_nodes(nodes, Some(ctx.built.clone()), ctx.tracker(def)))
     }
 
-    pub fn from_nodes(nodes: Vec<Node>) -> Subs {
+    fn from_nodes(nodes: Vec<Node>, built: Option<Built>, arrays: MemTracker) -> Subs {
         let needs_scores = nodes.iter().any(|n| n.agg.needs_scores());
-        Subs { nodes, docs: Vec::with_capacity(BATCH), ords: Vec::with_capacity(BATCH), scores: Vec::new(), needs_scores, deferred: None, deferred_names: Vec::new() }
+        Subs { nodes, docs: Vec::with_capacity(BATCH), ords: Vec::with_capacity(BATCH), scores: Vec::new(), needs_scores, deferred: None, deferred_names: Vec::new(), highest: 0, arrays, built }
     }
 
     /// Switches to breadth-first collection: the nodes `keep_live` rejects are collected only
@@ -497,7 +556,7 @@ impl Subs {
     }
 
     pub fn empty() -> Subs {
-        Subs::from_nodes(Vec::new())
+        Subs::from_nodes(Vec::new(), None, MemTracker::default())
     }
 
     #[inline]
@@ -572,11 +631,71 @@ impl Subs {
         Ok(())
     }
 
+    /// Charges `count` times `each` bytes of results that are about to be built.
+    pub fn hold(&self, count: usize, each: usize) -> Result<()> {
+        self.built.as_ref().map_or(Ok(()), |b| b.add(count, each))
+    }
+
+    /// Charges `count` results of [`build_empty`](Self::build_empty) before they're built.
+    pub fn hold_empty(&self, count: usize) -> Result<()> {
+        self.hold(count, self.empty_bytes())
+    }
+
+    /// What [`build_empty`](Self::build_empty) holds.
+    pub fn empty_bytes(&self) -> usize {
+        self.nodes.iter().fold(std::mem::size_of::<Aggs>(), |sum, n| sum.saturating_add(RESULT_BYTES).saturating_add(n.agg.result_bytes()).saturating_add(n.agg.empty_bytes()))
+    }
+
+    /// The first bucket ordinal of `owner` in an aggregation that gives every owner `per`
+    /// buckets.
+    #[inline]
+    pub fn first_slot(&self, owner: u32, per: u32) -> Result<u32> {
+        match owner.checked_mul(per).filter(|first| first.checked_add(per).is_some()) {
+            Some(first) => Ok(first),
+            None => Err(AggError::too_many_buckets(self.built.as_ref().map_or(crate::internal::DEFAULT_MAX_BUCKETS, |b| b.0.lock().expect("built").max_buckets))),
+        }
+    }
+
+    /// Every bucket ordinal of `owning` in such an aggregation, charged before they're listed;
+    /// `keys` is what one owner's bucket keys hold.
+    pub fn slots(&self, owning: &[u32], per: u32, keys: usize) -> Result<Vec<u32>> {
+        self.hold(owning.len(), (per as usize * std::mem::size_of::<u32>()).saturating_add(keys))?;
+        let mut all = Vec::new();
+        for &o in owning {
+            let first = self.first_slot(o, per)?;
+            all.extend(first..first + per);
+        }
+        Ok(all)
+    }
+
+    /// Charges the arrays the sub-aggregations keep per ordinal, a number a bucket each, as the
+    /// highest ordinal grows: not every aggregator reserves its own. Those that do reserve an
+    /// array once it has grown, which is late when ordinals jump far ahead, so a jump must leave
+    /// room for them too.
+    fn reach(&mut self, highest: u32) -> Result<()> {
+        const FAR: u32 = 1 << 20;
+        if highest <= self.highest {
+            return Ok(());
+        }
+        // A deferred node is only handed the buckets that are built.
+        let live = self.deferred.as_ref().map_or(self.nodes.len(), |d| d.mask.iter().filter(|m| !**m).count());
+        if highest >= FAR
+            && highest / 2 > self.highest
+            && let Some(b) = &self.built
+        {
+            b.room(((highest - self.highest) as usize).saturating_mul(64 * live))?;
+        }
+        self.arrays.ensure((highest as usize + 1).saturating_mul(live * std::mem::size_of::<u64>()))?;
+        self.highest = highest;
+        Ok(())
+    }
+
     /// Hands queued pairs to the sub-aggregations.
     pub fn flush(&mut self) -> Result<()> {
         if self.docs.is_empty() {
             return Ok(());
         }
+        self.reach(self.ords.iter().copied().max().unwrap_or(0))?;
         let b = Batch { docs: &self.docs, ords: &self.ords, scores: &self.scores };
         let mask = self.deferred.as_ref().map(|d| d.mask.as_slice());
         for (i, n) in self.nodes.iter_mut().enumerate() {
@@ -595,6 +714,7 @@ impl Subs {
     /// bucket ordinal is the owning ordinal).
     pub fn collect_direct(&mut self, b: Batch<'_>) -> Result<()> {
         self.flush()?;
+        self.reach(b.ords.iter().copied().max().unwrap_or(0))?;
         if let Some(d) = self.deferred.as_mut() {
             for i in 0..b.len() {
                 d.record(b.docs[i], b.ords[i], b.score(i))?;
@@ -630,6 +750,8 @@ impl Subs {
 
     /// The sub-aggregations of each bucket ordinal (`buildSubAggsForAllBuckets`).
     pub fn build(&mut self, ords: &[u32]) -> Result<Vec<Aggs>> {
+        let each = self.nodes.iter().fold(BUCKET_BYTES + std::mem::size_of::<Aggs>(), |sum, n| sum.saturating_add(RESULT_BYTES).saturating_add(n.agg.result_bytes()));
+        self.hold(ords.len(), each)?;
         let mut out: Vec<Aggs> = (0..ords.len()).map(|_| Aggs { list: Vec::with_capacity(self.nodes.len()) }).collect();
         let deferred = self.deferred.take();
         let mask = deferred.as_ref().map(|d| d.mask.clone());
@@ -648,8 +770,7 @@ impl Subs {
             };
             debug_assert_eq!(values.len(), ords.len());
             for (i, v) in values.into_iter().enumerate() {
-                let a = Agg { name: n.def.name.clone(), meta: n.def.meta.clone(), value: v };
-                out[i].list.push(a);
+                out[i].list.push(n.wrap(v));
             }
         }
         Ok(out)
@@ -812,6 +933,7 @@ pub struct AggCollector {
     docs: Vec<u32>,
     scores: Vec<f32>,
     zeros: Vec<u32>,
+    built: Built,
 }
 
 /// Whether any aggregation of the tree has type `ty`.
@@ -841,18 +963,20 @@ impl AggCollector {
             profiler: opts.profiler.clone(),
             profile_parent: None,
             query: opts.query.clone(),
+            built: Built::new(opts.budget.clone(), opts.max_buckets.unwrap_or(crate::internal::DEFAULT_MAX_BUCKETS)),
         };
         let mut nodes = Vec::new();
         let mut globals = Vec::new();
         let mut order = Vec::new();
         for d in &req.aggs {
+            ctx.built.add(1, AGGREGATOR_BYTES)?;
             let agg = crate::parse::create(d, &mut ctx)?;
             if d.type_name == "global" {
                 order.push((true, globals.len()));
-                globals.push(Node { def: d.clone(), agg });
+                globals.push(Node::new(d.clone(), agg));
             } else {
                 order.push((false, nodes.len()));
-                nodes.push(Node { def: d.clone(), agg });
+                nodes.push(Node::new(d.clone(), agg));
             }
         }
         let needs_scores = nodes.iter().any(|n| n.agg.needs_scores());
@@ -866,6 +990,7 @@ impl AggCollector {
             docs: Vec::with_capacity(BATCH),
             scores: Vec::with_capacity(BATCH),
             zeros: vec![0; BATCH],
+            built: ctx.built,
         })
     }
 
@@ -894,7 +1019,13 @@ impl AggCollector {
 
     /// Ends collection: runs `global` aggregations over every doc, then builds the shard's
     /// results in request order.
-    pub fn finish(mut self) -> Result<Aggs> {
+    pub fn finish(self) -> Result<Aggs> {
+        Ok(self.finish_held()?.0)
+    }
+
+    /// [`finish`](Self::finish), with what the results hold still charged: to keep until the
+    /// reduce, which charges them itself.
+    pub fn finish_held(mut self) -> Result<(Aggs, MemTracker)> {
         for n in &mut self.nodes {
             n.agg.post_collection()?;
         }
@@ -920,7 +1051,12 @@ impl AggCollector {
             let v = node.agg.build(&[0])?.pop().ok_or_else(|| AggError::illegal_state("aggregator built no result"))?;
             out.push(node.wrap(v));
         }
-        Ok(Aggs { list: out })
+        let aggs = Aggs { list: out };
+        let mut held = std::mem::take(&mut self.built.0.lock().expect("built").tracker);
+        // What the aggregators collected goes first: the results may have taken it over.
+        drop(self);
+        held.ensure_large(aggs.ram_bytes())?;
+        Ok((aggs, held))
     }
 }
 
@@ -1050,6 +1186,17 @@ impl LeafCollector for GlobalLeaf<'_> {
         }
         Ok(())
     }
+}
+
+/// [`grow`] of an aggregation's counts, reserved in `tracker` before they grow.
+#[inline]
+pub fn grow_counts(counts: &mut Vec<u64>, ord: u32, tracker: &mut MemTracker) -> Result<()> {
+    let need = ord as usize + 1;
+    if counts.len() < need {
+        tracker.ensure(need.max(counts.len() + counts.len() / 2).max(16) * 8)?;
+        grow(counts, ord, 0);
+    }
+    Ok(())
 }
 
 /// Grows a per-ordinal array to hold `ord`, filling with `fill`.

@@ -73,4 +73,6 @@ at `/sqlite` or `/mysql` needs that name free: look for such an owner first.
 - **Nothing is charged until there are prices** (`PRICES`, README.md, "Bills and the spend cap"). Either they are decided by
   the day, or the products are free up to the limits until they are, and say so. What is used is recorded either way.
 - The security review comes first.
+- Take both out of `UNRELEASED` in the Add menu (`components/workspace/add/items.ts`): it then says of one
+  that is off that it isn't available yet, as it does of Postgres.
 - Take both out of `Product::UNRELEASED`, and their note out of docs/cloud/README.md, "Products".

@@ -128,7 +128,7 @@ async fn a_killed_rolld_has_everything_it_acknowledged() {
 
 /// A database that moves to another project leaves the logins its old one made for it behind
 /// (docs/secrets.md, "When a resource moves"): the token and the user roll secrets made there stop,
-/// and one made by hand goes on.
+/// and one made by hand goes on. What forbids something in the new project is about it from then on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_database_that_moves_leaves_its_old_projects_logins_behind() {
     let home = tempfile::tempdir().unwrap();
@@ -175,6 +175,18 @@ async fn a_database_that_moves_leaves_its_old_projects_logins_behind() {
     assert_eq!(ended, (true, true), "the old project's logins still open them\n{}", rolld.started.tail());
     assert_eq!(opens(made[0]["auth"]["token"].as_str().unwrap()).await, StatusCode::OK, "one made by hand is the database's own");
     mysql_async::Conn::from_url(made[1]["user"]["url"].as_str().unwrap()).await.unwrap();
+
+    // A guardrail on the new project holds both from now on, though no card shows them there.
+    let every = |product: &str| json!({ "product": product, "resources": "*", "actions": { "read": "allow", "write": "allow" } });
+    let agent = ask(Method::POST, "/v1/access/tokens".into(), json!({ "name": "agent", "rules": [every("sqlite"), every("mysql")] })).await["token"].as_str().unwrap().to_string();
+    let never = |product: &str| json!({ "product": product, "resources": [{ "project": projects[1] }], "actions": ["write"] });
+    for (kind, d) in [("sqlite", &made[0]), ("mysql", &made[1])] {
+        let rename = async || rolld.api(Method::PATCH, &agent, &format!("/v1/{kind}/databases/{}", d["id"].as_str().unwrap()), json!({ "name": "till" })).await;
+        assert_eq!(rename().await.0, StatusCode::OK, "{kind}");
+        ask(Method::PUT, "/v1/access/policy".into(), json!({ "never": [never(kind)] })).await;
+        let (status, v) = rename().await;
+        assert_eq!((status, &v["code"]), (StatusCode::FORBIDDEN, &json!("policy_never")), "{kind}: {v}");
+    }
 }
 
 /// What an account may have is its plan's (docs/databases/README.md): whose project a database is made in decides whose

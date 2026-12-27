@@ -168,6 +168,7 @@ async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::mid
             user: Some(by.clone()).filter(|b| b.starts_with("usr_")),
             connection: None,
             rule: None,
+            outcome: None,
             args: Some(match (factor, &org) {
                 (Some(f), _) => json!({ "by": by, "fresh_factor": f.as_str() }),
                 (None, Some(o)) => json!({ "by": by, "org": o.org }),
@@ -1234,6 +1235,7 @@ impl Access {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         });
     }
 }
@@ -1926,6 +1928,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
             flow_pass: None,
             asked_because: crate::decided::AskedBecause::only(crate::decided::AskKind::AccessRequest),
             unusual: None,
+            carries: &[],
         })
     })
     .await?;
@@ -2295,7 +2298,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
         }
         format!("\"{}\"", out.replace('"', "\"\""))
     }
-    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle,user,connection,rule\n");
+    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle,user,connection,rule,outcome\n");
     let name = |id: Option<&str>| id.and_then(|id| names.get(id)).cloned().unwrap_or_default();
     for e in events {
         let at = chrono::DateTime::from_timestamp_millis(e.at).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
@@ -2321,6 +2324,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
             e.user.clone().unwrap_or_default(),
             e.connection.clone().unwrap_or_default(),
             e.rule.as_ref().and_then(|r| serde_json::to_string(r).ok()).unwrap_or_default(),
+            e.outcome.clone().unwrap_or_default(),
         ];
         out.push_str(&row.iter().map(|c| cell(c)).collect::<Vec<_>>().join(","));
         out.push('\n');
@@ -2400,11 +2404,12 @@ mod csv_tests {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         };
         let csv = super::audit_csv(std::slice::from_ref(&e), &Default::default());
         let row = csv.lines().nth(1).unwrap();
         assert!(row.starts_with("\"1970-01-01T00:00:00Z\",\"tok_1\",\"'=HYPERLINK(\"\"https://x.example\"\",\"\"click\"\")\""), "{row}");
-        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\",\"\",\"\",\"\""), "{row}");
+        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\",\"\",\"\",\"\",\"\""), "{row}");
         // A separator inside a cell starts another cell in some spreadsheets: defused there too.
         let e2 = crate::store::AuditEvent { grant_name: Some("x; =HYPERLINK(1)|@a".into()), ..e };
         let row2 = super::audit_csv(&[e2], &Default::default());

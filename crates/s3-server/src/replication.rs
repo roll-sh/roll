@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use s3_proto::xml::Node;
 use s3_proto::{Code, S3Error};
-use s3_store::{Bucket, ReplicationConfig, ReplicationRule, RuleFilter, StoreError};
+use s3_store::{Bucket, ReplicationConfig, ReplicationRule, RuleFilter, Store, StoreError};
 
 fn status(n: &Node, name: &str) -> Result<Option<bool>, S3Error> {
     match n.child(name).map(|c| c.text_of("Status").map(str::trim)) {
@@ -198,10 +198,25 @@ pub(crate) async fn put(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Reply {
     writing(ctx, bucket)?;
     let n = read_xml(ctx, body, "ReplicationConfiguration").await?;
     let mut cfg = parse(&n)?;
+    // One that no longer parses can be replaced.
+    if let Some(was) = ctx.store().replication(&bucket.name).ok().flatten() {
+        cfg.keep_ids(&was);
+    }
     cfg.validate(&bucket.name).map_err(|m| S3Error::msg(Code::InvalidRequest, m))?;
+    fill_targets(ctx.store(), &mut cfg).s3()?;
+    // Before a destination is looked at any closer: who may not send there learns nothing of it.
+    let by = crate::sends::put_replication(ctx, bucket, &cfg)?;
     resolve_destinations(&ctx.server.notifier, &mut cfg, &bucket.name, bucket.object_lock.is_some()).await.map_err(|m| S3Error::msg(Code::InvalidRequest, m))?;
-    ctx.store().set_replication(&bucket.name, Some(&cfg)).await.s3()?;
+    ctx.store().set_replication_by(&bucket.name, &cfg, &by).await.s3()?;
     Ok(response::empty(StatusCode::OK))
+}
+
+/// Name the replication target that lists each destination bucket, where a rule names none.
+fn fill_targets(store: &Store, cfg: &mut ReplicationConfig) -> Result<(), StoreError> {
+    for r in cfg.rules.iter_mut().filter(|r| r.target.is_none()) {
+        r.target = store.target_for_bucket(&r.destination)?;
+    }
+    Ok(())
 }
 
 /// Where each rule's destination is: the rule's target, the target listing the bucket, or a
@@ -209,10 +224,8 @@ pub(crate) async fn put(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Reply {
 /// the target now). `Err` says what's wrong.
 pub(crate) async fn resolve_destinations(n: &crate::Notifier, cfg: &mut ReplicationConfig, source: &str, object_lock: bool) -> Result<(), String> {
     let store = n.store();
-    for r in &mut cfg.rules {
-        if r.target.is_none() {
-            r.target = store.target_for_bucket(&r.destination).map_err(|e| e.to_string())?;
-        }
+    fill_targets(store, cfg).map_err(|e| e.to_string())?;
+    for r in &cfg.rules {
         match &r.target {
             Some(t) => n.external.check_destination(t, &r.destination, object_lock, source).await?,
             None => match store.bucket(&r.destination) {

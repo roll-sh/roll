@@ -215,6 +215,7 @@ impl Access {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         });
     }
 

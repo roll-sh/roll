@@ -8,6 +8,7 @@ use crate::{Error, Lsn, Result, State};
 use parking_lot::Mutex;
 use pg_storage::ObjectVersion;
 use std::sync::Arc;
+use std::sync::atomic::AtomicI64;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -20,6 +21,8 @@ pub(crate) struct Shared {
     pub status: watch::Receiver<Status>,
     pub held: tokio::sync::Mutex<Held>,
     pub spare: Spare,
+    /// [`Tenant::keeps`](crate::Tenant::keeps), in ms.
+    pub keeps: AtomicI64,
 }
 
 /// Keys given out for objects of a tenant that no stored manifest has named yet. What is left of

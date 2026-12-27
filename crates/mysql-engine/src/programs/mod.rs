@@ -364,6 +364,7 @@ impl Session {
         self.vars = std::mem::take(&mut s.vars);
         self.temporary = std::mem::take(&mut s.temporary);
         self.transaction.holds |= s.transaction.holds;
+        self.transaction.stored |= s.transaction.stored;
         self.counts = std::mem::take(&mut s.counts);
     }
 

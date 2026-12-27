@@ -1101,6 +1101,7 @@ impl Access {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         };
         if let Some(ev) = self.store.queue_audit(ev) {
             self.store.audit(&ev);

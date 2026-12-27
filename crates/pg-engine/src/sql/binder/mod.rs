@@ -29,7 +29,7 @@ mod sqljson;
 mod sublink;
 mod xml;
 mod xmltable;
-pub(crate) use select::{figure_colname, figure_index_colname};
+pub(crate) use select::{figure_colname, figure_index_colname, grouping_sets_subquery};
 mod types;
 pub(crate) mod unread;
 pub mod views;
@@ -638,6 +638,9 @@ impl Clause {
 /// What a SELECT collects while its expressions are bound.
 #[derive(Default)]
 pub(crate) struct SelectState {
+    /// GROUP BY or DISTINCT compares expressions as they were written: an EXISTS here keeps what
+    /// simplify_EXISTS_query drops until the level is bound (`Binder::late_exists`).
+    pub as_written: bool,
     pub aggs: Vec<AggCall>,
     pub windows: Vec<WindowCall>,
     pub srfs: Vec<SrfCall>,
@@ -1106,6 +1109,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) cur_rtindex: u32,
     /// The flattened range table length of the last query level bound (`Level::rt_flat`).
     pub(crate) last_rt_flat: u32,
+    /// The EXISTS sub-selects of `SelectState::as_written` levels still to be stripped, by id.
+    pub(crate) late_exists: Vec<usize>,
 }
 
 /// Make what the binder reads of the catalog through thread-locals (made casts, built-in
@@ -1244,6 +1249,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             next_id: 1,
             cur_rtindex: 0,
             last_rt_flat: 0,
+            late_exists: Vec::new(),
         }
     }
 

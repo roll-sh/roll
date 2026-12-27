@@ -430,6 +430,15 @@ impl VarRef {
     }
 }
 
+impl VarRef {
+    /// estimate_array_length of an array column: its average count of distinct elements (STATISTIC_KIND_DECHIST's last number).
+    pub fn array_length(&self, cat: &Catalog) -> Option<f64> {
+        const DECHIST: i16 = 5;
+        let slot = self.stats(cat)?.slots.iter().find(|x| x.kind == DECHIST)?;
+        slot.numbers.as_ref()?.iter().last().map(|n| clamp_rows(*n as f64))
+    }
+}
+
 /// A statistics slot's values (parsed) and numbers.
 fn slot(
     s: &ColStats,
@@ -963,6 +972,25 @@ impl Est<'_> {
                 .find(|(x, _)| x.same_as(e))
                 .map(|(_, v)| v.clone()),
         }
+    }
+
+    /// get_variable_numdistinct of an expression without statistics: a boolean's 2 values, else the tuples of
+    /// the relation whose columns it reads (examine_variable's vardata->rel) when they are fewer than the default.
+    fn expr_distinct(&self, e: &Expr) -> Option<f64> {
+        let cols = e.columns();
+        let first = *cols.first()?;
+        if e.ty() == DataType::Bool {
+            return Some(2.0);
+        }
+        // (Two columns at a join may be of two relations, of one table too.)
+        if !self.same_rel && cols.iter().any(|c| *c != first) {
+            return None;
+        }
+        let tuples = match (self.vars)(first) {
+            Some(v) if !v.sub => v.tuples,
+            _ => self.distinct.and_then(|d| d(first))?,
+        };
+        (tuples > 0.0 && tuples < DEFAULT_NUM_DISTINCT).then(|| clamp_rows(tuples))
     }
 
     /// clauselist_selectivity: the product, with `a > x AND a < y` pairs taken as a range.
@@ -1661,10 +1689,12 @@ impl Est<'_> {
                     // constant: one of its tuples' values, var_eq_const.)
                     let small = |x: &Expr| match strip(x) {
                         Expr::Col(i, _) => self.distinct.and_then(|d| d(*i)),
-                        _ => None,
+                        x => self.expr_distinct(x),
                     };
-                    let nd = match (small(l), self.constant(r), self.constant(l), small(r)) {
-                        (Some(d), Some(_), _, _) | (_, _, Some(_), Some(d)) => Some(d.max(1.0)),
+                    let nd = match op {
+                        "=" | "<>" => (self.constant(r).and_then(|_| small(l)))
+                            .or_else(|| self.constant(l).and_then(|_| small(r)))
+                            .map(|d| d.max(1.0)),
                         _ => None,
                     };
                     if let Some(d) = nd {

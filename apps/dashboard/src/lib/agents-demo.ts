@@ -263,6 +263,9 @@ const antigravity: ProviderInfo = {
   capabilities: { steer: false, fork: false, rollback: false, plan_mode: true, images: true, subagents: true, mode_switch: true },
 };
 
+/** What runs on each of the fleet's sandboxes, and opens in a browser. */
+const DEMO_PORTS = [[{ port: 3000, name: "next-server" }, { port: 8080, name: "api" }], [], [{ port: 5173, name: "vite" }], []];
+
 const size = (name: string, cpu: number, memory_gb: number, disk_gb: number, tier: SandboxTier = "shared"): SandboxOffer => ({ name, cpu, memory_gb, disk_gb, tier, hourly: demoSandboxPrice(tier, cpu, memory_gb, disk_gb) });
 const DEMO_SIZES: SandboxOffer[] = [size("standard", 2, 4, 8), size("large", 4, 8, 16), size("xlarge", 4, 16, 32), size("vm", 2, 4, 8, "vm"), size("vm-large", 4, 8, 16, "vm")];
 /** A self-hosted sandbox whose server states no cost. */
@@ -1256,6 +1259,11 @@ export class DemoOwner implements AgentsTransport {
           const disk_gb = to.gb ?? s.size.disk_gb;
           return owner.setSandbox(sid, { size: { ...s.size, disk_gb }, disk_max_gb: Math.max(to.max_gb ?? s.disk_max_gb ?? disk_gb, disk_gb) })!;
         },
+        async sharePort(_o, sid, port, to) {
+          const m = owner.machines.get(sandbox(sid).machine)!;
+          const ports = (m.sandbox?.public_ports ?? []).filter((p) => p !== port);
+          return owner.setSandbox(sid, {}, { sandbox: { ...m.sandbox!, public_ports: to ? [...ports, port] : ports } })!;
+        },
         async stop(_o, sid) {
           sandbox(sid);
           return owner.setSandbox(sid, { status: "stopped", desired: "stopped", stopped_reason: "owner" }, { online: false, last_seen: now() })!;
@@ -1807,7 +1815,7 @@ export class DemoOwner implements AgentsTransport {
       const full = m.name === "image-build" ? 0.93 : 0.15 + (i % 9) * 0.09;
       const cpu = Math.min(100, Math.round(running ? 35 + running * 12 + wave(0) * 40 : wave(0) * 6));
       const used = total * Math.min(0.96, (running ? 0.35 : 0.12) + Math.abs(Math.sin(i * 3.7)) * 0.55);
-      this.emit({ type: "usage", machine: m.id, usage: { cpu, memory: { used: Math.round(used), total }, disk: { used: Math.max(0, Math.round(full * disk) - (this.freed.get(m.id) ?? 0)), total: disk }, ...(m.name === "image-build" && { cleared: { at: Date.now() - 7_200_000, bytes: 5.2 * 1024 ** 3 } }) } });
+      this.emit({ type: "usage", machine: m.id, usage: { cpu, memory: { used: Math.round(used), total }, disk: { used: Math.max(0, Math.round(full * disk) - (this.freed.get(m.id) ?? 0)), total: disk }, ...(m.name === "image-build" && { cleared: { at: Date.now() - 7_200_000, bytes: 5.2 * 1024 ** 3 } }), ...(m.sandbox?.preview && { ports: DEMO_PORTS[i % DEMO_PORTS.length] }) } });
     });
     if (!this.still || round < 2) this.after(3000, () => this.measure(round + 1));
   }
@@ -1824,7 +1832,7 @@ export class DemoOwner implements AgentsTransport {
         name,
         online: !asleep,
         info: { hostname: name, os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, ...this.catalog(mid, "/home/roll", [claude(), codex()]) },
-        sandbox: { size: size.name, tier: size.tier, status: asleep ? "stopped" : "running", ...(asleep && { stopped_reason: "idle" as const }), hourly: size.hourly, disk: { gb: size.disk_gb, max_gb: name === "image-build" ? size.disk_gb : 100 } },
+        sandbox: { size: size.name, tier: size.tier, status: asleep ? "stopped" : "running", ...(asleep && { stopped_reason: "idle" as const }), hourly: size.hourly, disk: { gb: size.disk_gb, max_gb: name === "image-build" ? size.disk_gb : 100 }, preview: `https://sbx-demo${i}-{port}.roll.site`, public_ports: i === 0 ? [3000] : undefined },
         appearance: { color: colors[i % colors.length] },
         created_at: t0 + i,
         last_seen: now(),

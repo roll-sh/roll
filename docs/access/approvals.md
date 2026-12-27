@@ -40,6 +40,11 @@ roll mcp approve apr_…
 roll mcp deny apr_… --reason "not on a Friday"
 ```
 
+`roll mcp approve` prints the whole request (what it does, what it sends, what one yes covers), then
+asks. `--yes` prints it and doesn't ask; a script you run in a terminal needs it. A secret in it is
+`[redacted]`. One that roll kept only a part of, such as a very long text, can't be approved here:
+it prints the link to the dashboard.
+
 `roll mcp approvals --all` lists decided ones too.
 
 ## Approve once, for a while, or always

@@ -1415,6 +1415,70 @@ fn listen_notify() {
     s.engine.shutdown();
 }
 
+/// Optimistic locking as ORMs send it: a row read, and written where its version column, or its xmin, is still the one
+/// read (prepared, over the extended protocol, RETURNING). Of those who read the same one a single write goes through,
+/// also of one that waited for another's transaction. (The condition wasn't asked again after the wait.)
+#[test]
+fn optimistic_locking() {
+    let s = server(AuthMethod::ScramSha256);
+    runtime().block_on(async {
+        let c = s.connect("postgres").await;
+        c.batch_execute("CREATE TABLE doc (id int PRIMARY KEY, n int NOT NULL, version int NOT NULL DEFAULT 1); INSERT INTO doc SELECT g, 0 FROM generate_series(1, 4) g").await.unwrap();
+        let forms = [
+            ("SELECT n, version::text FROM doc WHERE id = $1", "UPDATE doc SET n = $3, version = version + 1 WHERE id = $1 AND version = $2::text::int RETURNING version"),
+            ("SELECT n, xmin::text FROM doc WHERE id = $1", "UPDATE doc SET n = $3, version = version + 1 WHERE id = $1 AND xmin = $2::text::xid RETURNING xmin"),
+            ("SELECT n, ctid::text FROM doc WHERE id = $1", "UPDATE doc SET n = $3, version = version + 1 WHERE id = $1 AND ctid = $2::text::tid RETURNING ctid"),
+            ("SELECT n, version::text FROM doc WHERE id = $1", "DELETE FROM doc WHERE id = $1 AND version = $2::text::int AND n < $3 RETURNING id"),
+        ];
+        for (at, (read, write)) in forms.into_iter().enumerate() {
+            for (plans, end) in [("auto", "COMMIT"), ("force_generic_plan", "COMMIT"), ("force_custom_plan", "ROLLBACK")] {
+                let what = format!("{write} ({plans}, {end})");
+                let (a, b) = (s.connect("postgres").await, s.connect("postgres").await);
+                b.batch_execute(&format!("SET plan_cache_mode = {plans}")).await.unwrap();
+                c.batch_execute("TRUNCATE doc; INSERT INTO doc SELECT g, 0 FROM generate_series(1, 4) g").await.unwrap();
+                let (read, write) = (b.prepare(read).await.unwrap(), b.prepare(write).await.unwrap());
+                let row = b.query_one(&read, &[&1i32]).await.unwrap();
+                let (n, seen): (i32, String) = (row.get(0), row.get(1));
+                a.batch_execute("BEGIN; UPDATE doc SET n = 100, version = version + 1 WHERE id = 1").await.unwrap();
+                let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [&1i32, &seen, &(n + 1)];
+                let waiting = b.query(&write, &params);
+                tokio::pin!(waiting);
+                assert!(tokio::time::timeout(Duration::from_millis(60), &mut waiting).await.is_err(), "{what}: it waits");
+                a.batch_execute(end).await.unwrap();
+                let wrote = waiting.await.unwrap().len();
+                assert_eq!(wrote, usize::from(end == "ROLLBACK"), "{what}");
+                let left = c.query("SELECT n FROM doc WHERE id = 1", &[]).await.unwrap();
+                let want = if end == "COMMIT" { vec![100] } else if at == 3 { vec![] } else { vec![1] };
+                assert_eq!(left.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(), want, "{what}");
+            }
+        }
+        // Eight clients count to 40 each: no count is lost.
+        c.batch_execute("TRUNCATE doc; INSERT INTO doc SELECT g, 0 FROM generate_series(1, 4) g").await.unwrap();
+        let count = |k: usize| {
+            let (s, (read, write)) = (&s, forms[k % 2]);
+            async move {
+                let c = s.connect("postgres").await;
+                c.batch_execute(if k < 4 { "SET plan_cache_mode = force_generic_plan" } else { "SET plan_cache_mode = auto" }).await.unwrap();
+                let (read, write) = (c.prepare(read).await.unwrap(), c.prepare(write).await.unwrap());
+                let mut done = 0;
+                while done < 40 {
+                    let id = 1 + (k as i32 + done) % 2;
+                    let row = c.query_one(&read, &[&id]).await.unwrap();
+                    let (n, seen): (i32, String) = (row.get(0), row.get(1));
+                    c.batch_execute("BEGIN").await.unwrap();
+                    let wrote = c.query(&write, &[&id, &seen, &(n + 1)]).await.unwrap().len() as i32;
+                    c.batch_execute("COMMIT").await.unwrap();
+                    done += wrote;
+                }
+            }
+        };
+        tokio::join!(count(0), count(1), count(2), count(3), count(4), count(5), count(6), count(7));
+        let row = c.query_one("SELECT sum(n)::int, sum(version)::int FROM doc WHERE id < 3", &[]).await.unwrap();
+        assert_eq!((row.get::<_, i32>(0), row.get::<_, i32>(1)), (320, 322), "counts, and versions");
+    });
+    s.engine.shutdown();
+}
+
 /// Any value's binary form, as sent or received.
 #[derive(Debug, PartialEq)]
 struct Raw(Vec<u8>);
