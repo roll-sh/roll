@@ -387,7 +387,7 @@ impl Session {
         let mut cx = Cx::new(tx, &mut env, &mut self.user_vars, &self.killer, &self.engine);
         // As INSERT … SELECT does.
         cx.lock_reads = matches!(level, Isolation::RepeatableRead | Isolation::Serializable);
-        let w = Writer { rows: &to, tx: tx };
+        let w = Writer::new(&to, &cx);
         let mut run = crate::exec::Run::new(plan);
         let mut count = 0;
         while let Some(rows) = run.next(&mut cx).await? {

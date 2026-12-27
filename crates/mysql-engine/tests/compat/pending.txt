@@ -619,6 +619,14 @@ query/subqueries 6c759ef0 columns
 query/subqueries 8ddc1f26 columns
 query/subqueries 91dbe2c1 columns
 query/with_changes b2aed318 columns
+session/client_collations 5d3c3a91 columns
+session/client_collations 723fac66 columns
+session/client_collations 838d0a6f columns
+session/client_collations a350c5f5 columns
+session/client_collations a93f3a2a columns
+session/client_collations d2186e37 columns
+session/client_collations d5193c18 answer
+session/client_collations dc6cea05 columns
 session/locked_programs 5207a2fb columns
 session/locked_programs a85e7173 columns
 session/locked_programs ac2e55bc answer

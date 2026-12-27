@@ -6263,6 +6263,7 @@ dependencies = [
  "hex",
  "kv-store",
  "libc",
+ "mimalloc",
  "mysql-engine",
  "mysql-parser",
  "mysql-proto",

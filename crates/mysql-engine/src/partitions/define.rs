@@ -408,7 +408,7 @@ impl Session {
         let mut env = self.env();
         let mut none = crate::kept::UserVars::default();
         let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, &self.engine);
-        let w = Writer { rows: &to, tx: &change.tx };
+        let w = Writer::new(&to, &cx);
         let (at, place) = rules.partition.as_ref().expect("a partitioned table");
         let mut expressions = Expressions::new(Arc::from([]));
         let mut row = vec![Value::Null; new.columns.len()];
@@ -489,7 +489,7 @@ impl Session {
         let out = Span::prefix(super::prefix(old.id, old.clustered().id, id));
         for (range, a, b) in [(out, &from, &to), (back.indexes[0].span.clone(), &back, &into)] {
             let goes_in = std::ptr::eq(b, &into);
-            let w = Writer { rows: b, tx: &change.tx };
+            let w = Writer::new(b, &cx);
             let mut scan = change.tx.scan(range.into(), ScanOptions::default()).map_err(from_store)?;
             loop {
                 let batch = self.killer.guard(std::pin::pin!(scan.next_batch())).await?.map_err(from_store)?;
