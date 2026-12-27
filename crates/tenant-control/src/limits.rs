@@ -1,15 +1,15 @@
-//! How many databases an account may have, and how much they may store: its plan's, for roll sqlite and roll
-//! mysql together (docs/databases/README.md, "What an account may have"). Past the number nothing new is made;
-//! past the storage nothing grows, and what is there is read and deleted as before.
+//! How many databases an account may have, and how much they may store: its plan's, for each product by itself
+//! (docs/databases/README.md, "What an account may have"). Past the number nothing new is made; past the storage
+//! nothing grows, and what is there is read and deleted as before.
 //!
 //! Who pays for a database is its project's account, which can change. The catalog keeps whose it was when it
 //! was made or last opened: counting asks nobody else, and one that sleeps is found by an index.
 
 use crate::control::MAKING_MS;
-use crate::{Catalog, Database, Error, Result};
+use crate::{Catalog, Database, Error, Product, Result};
 use code_sql::{Conn, OptionalExtension, params};
 
-/// One plan's, for all databases of an account.
+/// One plan's, for all databases that an account has of a product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Not deleted.
@@ -21,26 +21,38 @@ pub struct Limits {
 const MB: i64 = 1_000_000;
 const GB: i64 = 1_000 * MB;
 
-/// **Proposed**, as the prices are: the numbers are the user's to decide. A plan that isn't here has no limit
-/// (`enterprise`, whose contract says it, and roll's own).
-const PLANS: [(&str, Limits); 4] = [
+type Plans = [(&'static str, Limits); 4];
+
+/// **Decided** by the user on 2026-12-27. A plan that isn't here has no limit (`enterprise`, whose contract says it, and
+/// roll's own).
+const SQLITE: Plans = [
     ("free", Limits { databases: 100, stored_bytes: 500 * MB }),
     ("pro", Limits { databases: 1_000, stored_bytes: 50 * GB }),
     ("team", Limits { databases: 10_000, stored_bytes: 500 * GB }),
     ("scale", Limits { databases: 100_000, stored_bytes: 5_000 * GB }),
 ];
 
-/// Deleted ones are there for some days more, and deleting has to help at once. So many times each limit, they and
+/// **Proposed**, for the user to decide. Fewer databases, as nobody makes one for each of their agents or users here; the
+/// same storage, as it costs the same.
+const MYSQL: Plans = [
+    ("free", Limits { databases: 10, stored_bytes: 500 * MB }),
+    ("pro", Limits { databases: 100, stored_bytes: 50 * GB }),
+    ("team", Limits { databases: 1_000, stored_bytes: 500 * GB }),
+    ("scale", Limits { databases: 10_000, stored_bytes: 5_000 * GB }),
+];
+
+/// **Proposed.** Deleted ones are there for some days more, and deleting has to help at once. So many times each limit, they and
 /// the others together: who makes and deletes without end fills nothing.
 const WITH_TRASH: i64 = 3;
 
 impl Limits {
-    pub fn of(plan: &str) -> Option<Limits> {
-        PLANS.iter().find(|p| p.0 == plan).map(|p| p.1)
+    pub fn of(product: Product, plan: &str) -> Option<Limits> {
+        let plans = if product.name == "sqlite" { &SQLITE } else { &MYSQL };
+        plans.iter().find(|p| p.0 == plan).map(|p| p.1)
     }
 }
 
-/// What an account has.
+/// What an account has of a product.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Held {
     pub databases: i64,
@@ -50,21 +62,13 @@ pub struct Held {
     pub deleted_bytes: i64,
 }
 
-impl std::ops::Add for Held {
-    type Output = Held;
-    fn add(self, o: Held) -> Held {
-        Held { databases: self.databases + o.databases, deleted: self.deleted + o.deleted, stored_bytes: self.stored_bytes.saturating_add(o.stored_bytes), deleted_bytes: self.deleted_bytes.saturating_add(o.deleted_bytes) }
-    }
-}
-
-/// An account, its plan, and what it has of the other product.
+/// An account and its plan.
 #[derive(Clone, Debug, Default)]
 pub struct Allowance {
     pub account: String,
     pub plan: String,
     /// `None`: as many as it likes.
     pub limits: Option<Limits>,
-    pub elsewhere: Held,
 }
 
 /// Whose allowance is asked for.
@@ -77,7 +81,7 @@ pub enum For<'a> {
     Account(&'a str),
 }
 
-/// How an account's allowance is found (rolld asks the workspace, billing and the other product). `None`: nobody
+/// How an account's allowance is found (rolld asks the workspace and billing). `None`: nobody
 /// pays, and nothing limits it.
 pub type Allowances = Box<dyn Fn(For<'_>) -> std::result::Result<Option<Allowance>, String> + Send + Sync>;
 
@@ -93,33 +97,31 @@ pub(crate) enum Adds {
 
 impl Allowance {
     /// Whether one more may be made.
-    pub(crate) fn one_more(&self, here: Held, adds: Adds) -> Result<()> {
+    pub(crate) fn one_more(&self, product: Product, held: Held, adds: Adds) -> Result<()> {
         let Some(l) = self.limits else { return Ok(()) };
-        let held = here + self.elsewhere;
-        let plan = &self.plan;
+        let (plan, product) = (&self.plan, product.name);
         let refuse = |why: String| Err(Error::conflict("limit_reached", why));
         if adds != Adds::Copy && held.databases >= l.databases {
-            return refuse(format!("the {plan} plan has {} databases, and this account has {}: delete one, or change the plan", l.databases, held.databases));
+            return refuse(format!("the {plan} plan has {} roll {product} databases, and this account has {}: delete one, or change the plan", l.databases, held.databases));
         }
         if adds == Adds::Undeleted {
             return Ok(());
         }
         if held.databases + held.deleted >= WITH_TRASH * l.databases {
-            return refuse(format!("this account has {} deleted databases, which count for some days more: the {plan} plan has room for {} with them", held.deleted, WITH_TRASH * l.databases));
+            return refuse(format!("this account has {} deleted roll {product} databases, which count for some days more: the {plan} plan has room for {} with them", held.deleted, WITH_TRASH * l.databases));
         }
         if held.stored_bytes.saturating_add(held.deleted_bytes) >= WITH_TRASH * l.stored_bytes {
-            return refuse(format!("this account's deleted databases store {}, for some days more: the {plan} plan has room for {} with them", size(held.deleted_bytes), size(WITH_TRASH * l.stored_bytes)));
+            return refuse(format!("this account's deleted roll {product} databases store {}, for some days more: the {plan} plan has room for {} with them", size(held.deleted_bytes), size(WITH_TRASH * l.stored_bytes)));
         }
         // (Going back to before what filled a database is a way out.)
         if adds != Adds::Copy && held.stored_bytes >= l.stored_bytes {
-            return refuse(format!("the {plan} plan stores {}, and this account's databases store {}: delete what isn't needed, or change the plan", size(l.stored_bytes), size(held.stored_bytes)));
+            return refuse(format!("the {plan} plan stores {} in roll {product}, and this account's databases there store {}: delete what isn't needed, or change the plan", size(l.stored_bytes), size(held.stored_bytes)));
         }
         Ok(())
     }
 
     /// Whether its databases may grow.
-    pub fn may_grow(&self, here: Held) -> bool {
-        let held = here + self.elsewhere;
+    pub fn may_grow(&self, held: Held) -> bool {
         self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes && held.stored_bytes.saturating_add(held.deleted_bytes) < WITH_TRASH * l.stored_bytes)
     }
 }
@@ -151,7 +153,7 @@ impl Catalog {
     pub(crate) fn insert_for(&self, d: &Database, a: Option<&Allowance>, adds: Adds) -> Result<()> {
         self.sql().write(|c| {
             if let Some(a) = a {
-                a.one_more(held(c, &a.account)?, adds)?;
+                a.one_more(self.product(), held(c, &a.account)?, adds)?;
             }
             crate::catalog::insert(c, d)?;
             c.execute("UPDATE databases SET account = ?2 WHERE id = ?1", params![d.id, a.map(|a| &a.account)])?;
@@ -163,7 +165,7 @@ impl Catalog {
     pub(crate) fn undelete_for(&self, id: &str, a: Option<&Allowance>) -> Result<bool> {
         self.sql().write(|c| {
             if let Some(a) = a {
-                a.one_more(held(c, &a.account)?, Adds::Undeleted)?;
+                a.one_more(self.product(), held(c, &a.account)?, Adds::Undeleted)?;
             }
             Ok(crate::catalog::undelete(c, id)?)
         })
@@ -212,29 +214,34 @@ fn held(c: &Conn<'_>, account: &str) -> code_sql::Result<Held> {
 mod tests {
     use super::*;
 
+    const PRODUCT: Product = Product { name: "sqlite", id_prefix: "sq-" };
+
     #[test]
     fn a_plans_limits_say_what_is_full() {
-        let free = Allowance { account: "usr_a".into(), plan: "free".into(), limits: Limits::of("free"), elsewhere: Held { databases: 60, deleted: 0, stored_bytes: 400 * MB, deleted_bytes: 0 } };
-        let here = |databases, deleted, stored_bytes| Held { databases, deleted, stored_bytes, deleted_bytes: 0 };
-        assert!(free.one_more(here(39, 100, 99 * MB), Adds::Database).is_ok() && free.may_grow(here(0, 0, 99 * MB)));
-        for (held, adds, says) in [
-            (here(40, 0, 0), Adds::Database, "has 100 databases, and this account has 100"),
-            (here(39, 201, 0), Adds::Database, "201 deleted databases"),
-            (here(0, 0, 112_300_000), Adds::Database, "stores 500 MB, and this account's databases store 512 MB"),
-            (here(0, 240, 0), Adds::Copy, "240 deleted databases"),
+        let of = |plan| Allowance { account: "usr_a".into(), plan: String::from(plan), limits: Limits::of(PRODUCT, plan) };
+        let (free, none) = (of("free"), of("enterprise"));
+        let one_more = |held, adds| free.one_more(PRODUCT, held, adds);
+        let held = |databases, deleted, stored_bytes| Held { databases, deleted, stored_bytes, deleted_bytes: 0 };
+        assert!(one_more(held(99, 100, 499 * MB), Adds::Database).is_ok() && free.may_grow(held(0, 0, 499 * MB)));
+        for (has, adds, says) in [
+            (held(100, 0, 0), Adds::Database, "has 100 roll sqlite databases, and this account has 100"),
+            (held(99, 201, 0), Adds::Database, "201 deleted roll sqlite databases"),
+            (held(0, 0, 512_300_000), Adds::Database, "stores 500 MB in roll sqlite, and this account's databases there store 512 MB"),
+            (held(60, 240, 0), Adds::Copy, "240 deleted roll sqlite databases"),
         ] {
-            let e = free.one_more(held, adds).unwrap_err();
+            let e = one_more(has, adds).unwrap_err();
             assert!(matches!(&e, Error::Conflict { code: "limit_reached", message } if message.contains(says)), "{e}");
         }
-        // A restore of an account that has all its databases makes none.
-        assert!(free.one_more(here(40, 0, 200 * MB), Adds::Copy).is_ok() && free.one_more(here(39, 300, 200 * MB), Adds::Undeleted).is_ok());
-        assert!(!free.may_grow(here(0, 0, 100 * MB)));
+        // A restore of an account that has all its databases makes none, and one that is full may go back.
+        assert!(one_more(held(100, 0, 600 * MB), Adds::Copy).is_ok() && one_more(held(99, 300, 600 * MB), Adds::Undeleted).is_ok());
+        assert!(!free.may_grow(held(0, 0, 500 * MB)));
         // Deleting helps at once, up to a point.
-        let deleted = |deleted_bytes| Held { deleted_bytes, ..here(0, 1, 0) };
-        assert!(free.may_grow(deleted(1_099 * MB)) && !free.may_grow(deleted(1_100 * MB)));
-        assert!(free.one_more(deleted(1_100 * MB), Adds::Database).unwrap_err().to_string().contains("deleted databases store 1.1 GB"));
-        let none = Allowance { limits: Limits::of("enterprise"), ..free };
-        assert!(none.one_more(here(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.may_grow(here(0, 0, i64::MAX)));
+        let deleted = |deleted_bytes| Held { deleted_bytes, ..held(0, 1, 0) };
+        assert!(free.may_grow(deleted(1_499 * MB)) && !free.may_grow(deleted(1_500 * MB)));
+        assert!(one_more(deleted(1_500 * MB), Adds::Database).unwrap_err().to_string().contains("deleted roll sqlite databases store 1.5 GB"));
+        assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.may_grow(held(0, 0, i64::MAX)));
+        // roll mysql has its own.
+        assert_eq!(Limits::of(Product { name: "mysql", id_prefix: "my-" }, "free").unwrap().databases, 10);
         assert_eq!((size(5_000 * GB), size(1_230 * MB), size(2 * MB)), ("5000 GB".into(), "1.2 GB".into(), "2 MB".into()));
     }
 }

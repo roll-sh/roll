@@ -452,10 +452,10 @@ async fn what_is_undeleted_just_in_time_stays() {
 /// grows, and deleting helps at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_account_has_what_its_plan_gives() {
-    use tenant_control::{Allowance, Held, Limits};
+    use tenant_control::{Allowance, Limits};
     let n = Node::start().await;
     let limits = Some(Limits { databases: 2, stored_bytes: 2_000_000 });
-    n.sqlite.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, elsewhere: Held::default() }))));
+    n.sqlite.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits }))));
     n.sqlite.control.paid_by(Box::new(|_| Ok(Some(tenant_control::Payer { account: "usr_a".into(), percent: 100 }))));
     let all = "/v1/sqlite/databases";
     let make = async || n.call("POST", all, json!({ "name": "a" })).await;

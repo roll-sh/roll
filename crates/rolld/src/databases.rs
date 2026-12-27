@@ -229,16 +229,15 @@ impl Databases {
         }
     }
 
-    /// What an account may have is its plan's, of both products together. Without billing nothing is limited, nor are
+    /// What an account may have is its plan's, of each product by itself. Without billing nothing is limited, nor are
     /// roll's own accounts.
     pub fn limited_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
         use roll_workspace::orgs::Namespace;
-        use tenant_control::{Allowance, For, Held, Limits};
+        use tenant_control::{Allowance, For, Limits};
         let Some(billing) = billing else { return };
-        let all: Vec<_> = self.controls().iter().map(|(kind, c)| (*kind, Arc::downgrade(c))).collect();
         for (kind, control) in self.controls() {
             let (ws, billing) = (workspace.clone(), billing.clone());
-            let others: Vec<_> = all.iter().filter(|o| o.0 != kind).map(|o| o.1.clone()).collect();
+            let product = control.product();
             control.allowances(Box::new(move |of| {
                 let project = match of {
                     For::Project(p) => p.map(str::to_string),
@@ -254,14 +253,8 @@ impl Databases {
                     },
                 };
                 let plan = billing.terms_of(&account).map_err(|e| e.to_string())?.plan.id;
-                let limits = if billing.unlimited(&account).map_err(|e| e.to_string())? { None } else { Limits::of(&plan) };
-                let mut elsewhere = Held::default();
-                if limits.is_some() {
-                    for o in others.iter().filter_map(std::sync::Weak::upgrade) {
-                        elsewhere = elsewhere + o.catalog.held(&account).map_err(|e| e.to_string())?;
-                    }
-                }
-                Ok(Some(Allowance { account, plan, limits, elsewhere }))
+                let limits = if billing.unlimited(&account).map_err(|e| e.to_string())? { None } else { Limits::of(product, &plan) };
+                Ok(Some(Allowance { account, plan, limits }))
             }));
         }
     }

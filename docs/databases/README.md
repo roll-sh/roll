@@ -540,21 +540,24 @@ manifests.
 
 ## What an account may have
 
-Its plan's, for roll sqlite and roll mysql together (`crates/tenant-control/src/limits.rs`). **The numbers are
-proposed**, as the prices are:
+Its plan's, for each product by itself: a full roll mysql is in nobody's way in roll sqlite
+(`crates/tenant-control/src/limits.rs`).
 
-| plan | databases | stored |
-| --- | --- | --- |
-| free | 100 | 500 MB |
-| pro | 1,000 | 50 GB |
-| team | 10,000 | 500 GB |
-| scale | 100,000 | 5 TB |
-| enterprise | by contract | by contract |
+| plan | roll sqlite: databases | stored | roll mysql: databases | stored |
+| --- | --- | --- | --- | --- |
+| free | 100 | 500 MB | 10 | 500 MB |
+| pro | 1,000 | 50 GB | 100 | 50 GB |
+| team | 10,000 | 500 GB | 1,000 | 500 GB |
+| scale | 100,000 | 5 TB | 10,000 | 5 TB |
+| enterprise | by contract | by contract | by contract | by contract |
+
+**roll sqlite's are decided** (by the user, 2026-12-27). **roll mysql's are proposed**: fewer databases, as nobody makes
+one there for each of their agents or users, and the same storage, as it costs the same.
 
 roll's own accounts have no limit, and neither has a rolld without billing.
 
 - **Both count databases that aren't deleted**, so deleting one helps at once. With those in the trash there may be
-  three times as many, and three times as much stored.
+  three times as many, and three times as much stored (proposed).
 - **Stored** is what is on their bills (above), history included. It is known when a database closes. While it is
   open, what it has grown by since then counts too, on the limit and not on the bill.
 - Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which
