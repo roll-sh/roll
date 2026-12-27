@@ -1820,6 +1820,7 @@ fn ssi_bitmap_index(
     let table = Arc::new(t.clone());
     let prefix = index_prefix(t.oid, ix.id);
     super::sizing::heap_blocks(t, ctx)?;
+    let mut size = 0;
     let pages = match ix.method.as_str() {
         "btree" => super::sizing::btree_leaf_pages(t.oid, ix.oid, &prefix, ranges, &ctx.sess.db),
         "hash" => hash_buckets(&table, ix, b, ctx)?,
@@ -1835,7 +1836,10 @@ fn ssi_bitmap_index(
             }
             match indexes.iter().find(|bx| bx.index.oid == ix.oid) {
                 Some(bix) if !vals.is_empty() => {
-                    super::sizing::gin_ssi_pages(&table, bix, &indexes, &vals, false, ctx)?
+                    super::sizing::gin_ssi_pages(&table, bix, &indexes, &vals, false, ctx)?.map(|(ps, n)| {
+                        size = n;
+                        ps
+                    })
                 }
                 _ => None,
             }
@@ -1854,7 +1858,7 @@ fn ssi_bitmap_index(
     if ix.method == "gin"
         && let Some(ps) = &pages
     {
-        ctx.sess.db.ssi.read_pages(me, ix.oid, ps)?;
+        ctx.sess.db.ssi.read_pages(me, ix.oid, ps, size)?;
     }
     ssi_index_read(me, ix, quals, ranges, ctx)
 }
@@ -1870,7 +1874,7 @@ fn ssi_index_read(me: u64, ix: &Index, quals: &[crate::sql::plan::IndexQual], ra
     }
     let mut met: Vec<u64> = Vec::new();
     for (writer, row) in ssi.rows_added(me, ix.oid) {
-        if met.last() != Some(&writer) && quals.iter().all(|q| eval_bool(&q.orig, &row, ctx).unwrap_or(true)) {
+        if met.last() != Some(&writer) && row.is_none_or(|row| quals.iter().all(|q| eval_bool(&q.orig, &row, ctx).unwrap_or(true))) {
             met.push(writer);
         }
     }
@@ -11262,7 +11266,8 @@ impl GistKeys {
                 ctx.txn.borrow_mut().predicate_lock_page(self.index, *p);
             }
             let me = ctx.txn.borrow().id;
-            ctx.sess.db.ssi.read_pages(me, self.index, &pages)?;
+            let size = self.model.model.as_ref().as_ref().map_or(0, |(g, _)| g.nblocks());
+            ctx.sess.db.ssi.read_pages(me, self.index, &pages, size)?;
         }
         match err {
             Some(e) => Err(e),

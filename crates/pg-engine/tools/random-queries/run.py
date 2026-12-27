@@ -14,12 +14,12 @@ One query in twenty also runs inside a function (functions.py).
 server's log names the statement. A server that doesn't come back within 30 s ends the shard (`dead`).
 """
 import collections, json, os, random, re, sys, time
-import counted, ctes, deep, equal, everyday, functions, gen, items, leaks, outer, passed, placed, selfjoins, wider
+import counted, ctes, deep, equal, everyday, functions, gen, items, leaks, outer, passed, placed, pulled, selfjoins, wider
 from gen import settings, quote
 from pgc import Conn, Gone
 
 PG = int(os.environ["RANDOM_QUERIES_PG"])
-KINDS = {"counted": counted, "selfjoins": selfjoins, "everyday": everyday, "passed": passed, "nested": passed, "ctes": ctes, "images": ctes.Images, "leaks": leaks, "equal": equal, "deep": deep, "outer": outer, "items": items, "placed": placed, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
+KINDS = {"counted": counted, "selfjoins": selfjoins, "pulled": pulled, "everyday": everyday, "passed": passed, "nested": passed, "ctes": ctes, "images": ctes.Images, "leaks": leaks, "equal": equal, "deep": deep, "outer": outer, "items": items, "placed": placed, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
 NUM = re.compile(r"-?\d+\.\d*?0*$")
 PGSETS = ["SET enable_self_join_elimination = off", "SET enable_memoize = off", "SET enable_hashjoin = off; SET enable_hashagg = off", "SET enable_mergejoin = off; SET enable_sort = off", "SET enable_nestloop = off; SET enable_indexscan = off",
           "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off"]
@@ -309,7 +309,7 @@ def turns(kind, port, area, seed, end, per, n, tags, out):
                         # Does 18.6 itself give other rows under other plans?
                         try:
                             for ps in PGSETS:
-                                o = ask(pg.c, asked[which], "RESET ALL; " + ps)
+                                o = ask(pg.c, asked[which], "DISCARD PLANS; RESET ALL; " + ps)  # (A function keeps its plans.)
                                 if o[0]:
                                     pg.c.simple("ROLLBACK")
                                 if o[0] != "57014" and judge(want[which], o, q.ordered) not in (None, "repr"):

@@ -701,6 +701,8 @@ impl Planner<'_, '_> {
         for q in &kq {
             restrictions(q, &mut cands);
         }
+        // (Of several restrictions of one key column, one both scans have proves it: the first there is taken.)
+        cands.sort_by_key(|(_, q)| q.as_ref().is_some_and(|q| !rq.iter().any(|x| same_qual(x, q))));
         let Some(extra) = unique_index_ext(self.ctx, &ks.table, &cands) else {
             return false;
         };

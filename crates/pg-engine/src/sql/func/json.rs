@@ -740,7 +740,7 @@ fn array_to_json(a: &[Value], c: &FnCtx) -> Result<Value> {
             .iter()
             .map(|v| {
                 let mut o = String::new();
-                value_to_json_text(v, &arr.elem, c.exec.fmt(), &mut o).map(|_| o)
+                value_to_json_text(v, arr.elem_as(&c.arg_type(0)), c.exec.fmt(), &mut o).map(|_| o)
             })
             .collect::<Result<_>>()?;
         s = format!("[{}]", items.join(",\n "));

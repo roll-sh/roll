@@ -393,6 +393,8 @@ fn numbered_activity_rows(want: Option<i64>, c: &FnCtx) -> Vec<(i32, Vec<Value>)
     let dbo = c.exec.db_owner();
     let all_stats = cat.has_privs_of_role(me, READ_ALL_STATS, dbo);
     let waits = lock_waits(c);
+    // (A READ ONLY DEFERRABLE transaction waiting for a safe snapshot: GetSafeSnapshot's wait.)
+    let safe: Vec<i32> = c.exec.sess.cluster.opened_databases().iter().flat_map(|db| db.ssi.waiting_for_safe()).collect();
     let mut out = Vec::new();
     let live = c.exec.sess.cluster.activity();
     for status in backend_status(c).iter() {
@@ -424,7 +426,7 @@ fn numbered_activity_rows(want: Option<i64>, c: &FnCtx) -> Vec<(i32, Vec<Value>)
                 } else if a.state.starts_with("idle") {
                     Some(("Client", "ClientRead"))
                 } else {
-                    lock().or(a.wait)
+                    lock().or(a.wait).or(safe.contains(&a.pid).then_some(("IPC", "SafeSnapshot")))
                 }
             });
             if let Some((t, e)) = wait.filter(|_| !me_now) {

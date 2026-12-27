@@ -207,14 +207,7 @@ pub fn encode(v: &Value, ty: &DataType, ctx: &FormatCtx, out: &mut BytesMut) -> 
         }
         // array_send by the column's element type (a stored array of composites may hold its
         // elements as their text).
-        (Value::Array(a), T::Array(e)) => {
-            let elem = if matches!(**e, T::Record | T::Unknown | T::AnyElement) {
-                &a.elem
-            } else {
-                &**e
-            };
-            encode_array(a, elem, ctx, out)?
-        }
+        (Value::Array(a), T::Array(_)) => encode_array(a, a.elem_as(ty), ctx, out)?,
         // path_send: a closed flag and a count first; polygon_send: a count.
         (Value::Geo(g), _) => {
             use super::geo::Geo;

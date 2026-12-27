@@ -16,12 +16,16 @@ slow machine finds less, never something false. Every shape comes up by itself (
 batch report, the receipt report, cycles of three and more); --shape narrows the choice to make one
 frequent.
 
+--farm <file>: a turn of the test farm (tools/farm/node.py): the shape comes from the seed, an anomaly is a JSON line in the
+file, and the last line of the output is the turn's counts.
+
 Shapes: mixed; skew (two groups, read one and write the other); batch (writers that read a group and
 add to another, closers, reports, many READ ONLY); ring (three groups in a ring); prepared (every
 writer by PREPARE TRANSACTION; needs max_prepared_transactions); index (reads by index alone, more
 moves).
+One statement at a time, and every serial order tried: tools/random-serializable.py.
 """
-import argparse, collections, os, random, socket, struct, sys, threading, time
+import argparse, collections, json, os, random, socket, struct, sys, threading, time
 
 
 class Failed(Exception):
@@ -89,6 +93,7 @@ class Conn:
 
 
 SEEDED = 6  # rows a group has from the start
+SHAPES = ("mixed", "skew", "batch", "ring", "prepared", "index")
 
 # How a group is read: the settings, and the condition on group {g}.
 SEQ = "SET LOCAL enable_seqscan = on; SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; SET LOCAL enable_bitmapscan = off"
@@ -382,6 +387,13 @@ class Stress:
             print(f"  transaction {n} ({self.what.get(n)})\n    comes before the next: {why}" if len(found) > 1 else f"  transaction {n} ({self.what.get(n)}) {why}")
         for x in self.trouble:
             print("  TROUBLE", x)
+        if self.a.farm:
+            with open(self.a.farm, "a") as f:
+                if found:
+                    f.write(json.dumps(dict(bucket="anomaly", shape=self.a.shape, cycle=[[n, self.what.get(n), why] for n, why in found])) + "\n")
+                for x in self.trouble:
+                    f.write(json.dumps(dict(bucket="broke", shape=self.a.shape, what=x)) + "\n")
+            print(json.dumps(dict(area="serializable", counts=dict(queries=done, refused=refused))))
         c.q(f"DROP TABLE {self.t}")
         return 1 if found else 2 if self.trouble else 0
 
@@ -393,12 +405,16 @@ def main():
     p.add_argument("--seed", default="1")
     p.add_argument("--sessions", type=int, default=8)
     p.add_argument("--round", type=float, default=0.25, help="seconds a set of groups is used")
-    p.add_argument("--shape", default="mixed", choices=("mixed", "skew", "batch", "ring", "prepared", "index"))
+    p.add_argument("--shape", default="mixed", choices=SHAPES)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--user", default="postgres")
     p.add_argument("--db", default="postgres")
     p.add_argument("--password", default="pw")
-    sys.exit(Stress(p.parse_args()).run())
+    p.add_argument("--farm")
+    a = p.parse_args()
+    if a.farm:
+        a.shape = random.Random(a.seed).choice(SHAPES)
+    sys.exit(Stress(a).run())
 
 
 main()

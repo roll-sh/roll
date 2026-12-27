@@ -8920,6 +8920,10 @@ impl Ddl<'_, '_> {
             if t.partkey.is_none() && !self.ctx.txn.borrow().storage_new_here(t.oid) {
                 crate::exec::sizing::estkeep::before_truncate(t, self.ctx);
             }
+            // (ExecuteTruncateGuts', for a table others may have read.)
+            if !t.temporary && !self.ctx.txn.borrow().storage_new_here(t.oid) {
+                self.ctx.txn.borrow().ssi_write_table(t.oid)?;
+            }
             crate::exec::dml::truncate(t, self.ctx)?;
             crate::exec::pgstat::count_truncate(self.ctx, t.oid);
             // (Its indexes are built again, each by a scan of the emptied table:

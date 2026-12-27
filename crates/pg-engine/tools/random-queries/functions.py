@@ -27,6 +27,8 @@ def function(q, r, one, i):
     f, way = f"pg_temp.rq_f{i}", r.choice(["query", "query", "loop", "sql", "sql", "tick", "default"])
     if q.dml and way in ("tick", "default") or not types:
         way = r.choice(["query", "sql"])
+    if not types and not q.dml:
+        way = "sql"  # (No column, no statement of PL/pgSQL's: it wants a destination for `SELECT FROM t`.)
     call = f"{f}({', '.join(f'{quote(q.params[k][1][0])}::{q.params[k][0]}' for k in used)})"
     declare, sql = "", way == "sql" or way == "tick" and r.random() < .5
     at = [m for m in re.finditer(r"(?<=[<>=] )\d{1,9}\b(?! *[:.])", text) if text[:m.start()].count("'") % 2 == 0]
