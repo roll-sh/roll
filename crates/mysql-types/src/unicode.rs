@@ -1,7 +1,8 @@
 //! Unicode's collation tables (UCA 4.0.0, 5.2.0 and 9.0.0), case data and the tables of 8-bit
 //! character sets, unpacked on first use.
 //!
-//! `tools/languages.py` makes what each language changes of a table from CLDR's rules, checked the same way.
+//! `tools/languages.py` makes what each language changes of a table from CLDR's rules, checked the same way;
+//! `data/ja.z` and `data/zh.z` are the lists of characters of Japanese and Chinese from CLDR 33.1.
 //!
 //! `tools/uca.py` makes the data from Unicode's `allkeys.txt` and `UnicodeData.txt` (Unicode-3.0),
 //! the 8-bit ones from what a server answers (`tools/bytes.sh`). Checked against every code point
@@ -33,12 +34,6 @@ impl Pages {
             self.blocks.push([NONE; 256]);
         }
         self.blocks[*page as usize][(c & 255) as usize] = v;
-    }
-
-    /// The code points that have an entry.
-    fn set_ones(&self) -> impl Iterator<Item = u32> {
-        let pages = (0u32..).zip(&self.index).filter(|(_, block)| **block != 0);
-        pages.flat_map(|(page, _)| page << 8..(page + 1) << 8).filter(|c| self.get(*c) != NONE)
     }
 
     fn get(&self, c: u32) -> u32 {
@@ -86,16 +81,37 @@ pub enum Version {
 pub struct Language {
     pub name: String,
     pub base: Version,
+    /// 0 is none.
     pub ids: [u16; 2],
-    /// Capital letters come before small ones, where nothing else differs.
-    upper_first: bool,
-    /// Where a script comes before others: primary weights from one to another move by so much.
-    moves: Vec<(u16, u16, i16)>,
-    /// By code point.
-    changed: Vec<(u32, Vec<Ce>)>,
-    /// Letters of several characters, `ch`.
-    several: Vec<(Vec<u32>, Vec<Ce>)>,
+    /// What it changes, as `tools/languages.py` writes it: read when it's used.
+    rules: Vec<u8>,
     uca: OnceLock<Uca>,
+}
+
+/// Where a script comes before others: primary weights from one to another are so much more (it wraps around), and
+/// have one before them if that isn't 0.
+#[derive(Clone, Copy, Debug)]
+struct Move {
+    from: u16,
+    to: u16,
+    by: u16,
+    before: u16,
+}
+
+impl Language {
+    /// Its collations tell hiragana from katakana, the second one on a fourth level.
+    pub fn is_japanese(&self) -> bool {
+        self.name == "ja"
+    }
+
+    /// The characters whose first weights follow one another, tens of thousands of Chinese ones.
+    fn list(&self) -> Vec<u8> {
+        match self.name.as_str() {
+            "ja" => unpack(include_bytes!("data/ja.z")),
+            "zh" => unpack(include_bytes!("data/zh.z")),
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl PartialEq for Language {
@@ -106,19 +122,16 @@ impl PartialEq for Language {
 
 impl Eq for Language {}
 
-/// A kilobyte or so. The tables are made when one is used.
+/// The tables are made when one is used.
 pub static LANGUAGES: LazyLock<Vec<Language>> = LazyLock::new(|| {
     let mut r = Reader(unpack(include_bytes!("data/languages.z")), 0);
     (0..r.u8()).map(|_| {
         let name = (0..r.u8()).map(|_| r.u8() as char).collect();
         let base = if r.u16() == 900 { Version::V900 } else { Version::V400 };
         let ids = [r.u16(), r.u16()];
-        let upper_first = r.u8() == 1;
-        let moves = (0..r.u8()).map(|_| (r.u16(), r.u16(), r.u16() as i16)).collect();
-        let ces = |r: &mut Reader| (0..r.u8()).map(|_| [r.u16(), r.u16(), r.u16()]).collect();
-        let changed = (0..r.u16()).map(|_| (r.u32(), ces(&mut r))).collect();
-        let several = (0..r.u16()).map(|_| ((0..r.u8()).map(|_| r.u32()).collect(), ces(&mut r))).collect();
-        Language { name, base, ids, upper_first, moves, changed, several, uca: OnceLock::new() }
+        let size = r.u32() as usize;
+        r.1 += size;
+        Language { name, base, ids, rules: r.0[r.1 - size..r.1].to_vec(), uca: OnceLock::new() }
     }).collect()
 });
 
@@ -140,10 +153,17 @@ pub struct Uca {
 #[derive(Debug)]
 struct Own {
     base: &'static Uca,
+    /// Capital letters come before small ones, where nothing else differs.
     upper_first: bool,
+    moves: Vec<Move>,
+    /// The first weights of [`Language::list`].
+    list: Pages,
+    /// By code point.
     changed: Vec<(u32, u32)>,
-    /// The longest first.
-    several: Vec<(&'static [u32], u32)>,
+    /// Letters of several characters, `ch`: by the first, and then the longest first.
+    several: Vec<(Vec<u32>, u32)>,
+    /// The first weights of the characters those begin with, sorted.
+    starts: Vec<u16>,
 }
 
 static UCA400: LazyLock<Uca> = LazyLock::new(|| Uca::load(Version::V400, include_bytes!("data/uca400.z")));
@@ -154,13 +174,17 @@ static UCA900: LazyLock<Uca> = LazyLock::new(|| Uca::load(Version::V900, include
 pub enum Elements<'a> {
     Table(&'a [Ce]),
     Made([Ce; 3], usize),
+    /// A language's own: as they are.
+    Own(&'a [Ce]),
+    Alone([Ce; 1]),
 }
 
 impl std::ops::Deref for Elements<'_> {
     type Target = [Ce];
     fn deref(&self) -> &[Ce] {
         match self {
-            Elements::Table(t) => t,
+            Elements::Table(t) | Elements::Own(t) => t,
+            Elements::Alone(e) => e,
             Elements::Made(a, n) => &a[..*n],
         }
     }
@@ -179,37 +203,36 @@ impl Uca {
     fn with(l: &'static Language) -> Uca {
         let base = Uca::get(l.base);
         let mut u = Uca { version: l.base, single: Pages { index: vec![], blocks: vec![] }, ces: Vec::new(), ascii: base.ascii, of: None };
-        let put = |u: &mut Uca, ces: &[Ce]| {
-            u.ces.extend(ces);
-            ((u.ces.len() - ces.len()) as u32) << 8 | ces.len() as u32
+        let r = &mut Reader(l.rules.clone(), 0);
+        let upper_first = r.u8() & 1 != 0;
+        let first = r.u16() as u32;
+        let moves = (0..r.u8()).map(|_| Move { from: r.u16(), to: r.u16(), by: r.u16(), before: r.u16() }).collect();
+        let mut ces = |r: &mut Reader| {
+            let (at, n) = (u.ces.len() as u32, r.u8());
+            u.ces.extend((0..n).map(|_| [r.u16(), r.u16(), r.u16()]));
+            at << 8 | n as u32
         };
-        let mut all: Vec<(u32, Vec<Ce>)> = l.changed.clone();
-        if !l.moves.is_empty() {
-            let by = |p: u16| l.moves.iter().find(|m| (m.0..=m.1).contains(&p)).map(|m| m.2);
-            for c in base.single.set_ones().filter(|c| l.changed.binary_search_by_key(c, |o| o.0).is_err()) {
-                let its = base.at(base.single.get(c));
-                if its.iter().any(|e| by(e[0]).is_some()) {
-                    all.push((c, its.iter().map(|e| [e[0].wrapping_add_signed(by(e[0]).unwrap_or(0)), e[1], e[2]]).collect()));
-                }
+        let changed = (0..r.u16()).map(|_| (r.u32(), ces(r))).collect();
+        let mut several: Vec<(Vec<u32>, u32)> = (0..r.u16()).map(|_| ((0..r.u8()).map(|_| r.u32()).collect(), ces(r))).collect();
+        several.sort_by_key(|(s, _)| (s[0], std::cmp::Reverse(s.len())));
+        let mut list = Pages::new();
+        let units = l.list();
+        let characters = char::decode_utf16(units.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+        (first..).zip(characters).for_each(|(w, c)| list.set(c.expect("data made by tools/languages.py") as u32, w));
+        let firsts: Vec<u32> = several.iter().map(|(s, _)| s[0]).collect();
+        u.of = Some(Own { base, upper_first, moves, list, changed, several, starts: Vec::new() });
+        let mut starts: Vec<u16> = firsts.into_iter().map(|c| u.first(c)).collect();
+        starts.sort();
+        starts.dedup();
+        u.of.as_mut().expect("just made").starts = starts;
+        u.ascii = std::array::from_fn(|c| {
+            let its = u.elements(c as u32);
+            let mut weights = u.level(&its, 0);
+            match (weights.next(), weights.next()) {
+                (one, None) if !u.several().any(|s| s[0] == c as u32) => one.unwrap_or(0),
+                _ => SEVERAL,
             }
-            all.sort_by_key(|o| o.0);
-        }
-        let mut changed = Vec::with_capacity(all.len());
-        for (c, ces) in &all {
-            changed.push((*c, put(&mut u, ces)));
-            if let Some(a) = u.ascii.get_mut(*c as usize) {
-                let mut its = ces.iter().map(|e| e[0]).filter(|&p| p != 0);
-                *a = match (its.next(), its.next()) {
-                    (one, None) => one.unwrap_or(0),
-                    _ => SEVERAL,
-                };
-            }
-        }
-        let mut several: Vec<_> = l.several.iter().map(|(s, ces)| (&s[..], put(&mut u, ces))).collect();
-        several.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
-        // (They all begin with one of ASCII's.)
-        several.iter().for_each(|(s, _)| u.ascii[s[0] as usize] = SEVERAL);
-        u.of = Some(Own { base, upper_first: l.upper_first, changed, several });
+        });
         u
     }
 
@@ -243,32 +266,60 @@ impl Uca {
         &self.ces[from..from + (place & 255) as usize]
     }
 
-    /// A third weight as this table has it.
-    pub fn third(&self, weight: u16) -> u16 {
-        match &self.of {
-            // (Those the language changed have it already.)
-            Some(own) if own.upper_first && weight < 0x100 => weight | if matches!(weight, 8..=12 | 14 | 17 | 18 | 29) { 0x100 } else { 0x300 },
-            _ => weight,
+    /// The weight of one level of a character's `i`th element, and one that comes before it. 0 is none.
+    pub fn weights(&self, its: &Elements<'_>, i: usize, level: usize) -> [u16; 2] {
+        let w = its[i][level];
+        let own = match (&self.of, its) {
+            (Some(own), Elements::Table(_) | Elements::Made(..)) if w != 0 => own,
+            _ => return [0, w],
+        };
+        match level {
+            // (The second half of a computed weight is a number, whatever weight it looks like.)
+            0 if i == 0 || its[i - 1][0] < 0xfb00 => match own.moves.iter().find(|m| (m.from..=m.to).contains(&w)) {
+                Some(m) => [m.before, w.wrapping_add(m.by)],
+                None => [0, w],
+            },
+            2 if own.upper_first => [0, w | if matches!(w, 8..=12 | 14 | 17 | 18 | 29) { 0x100 } else { 0x300 }],
+            _ => [0, w],
         }
     }
 
+    /// All weights of one level that a character's elements have.
+    pub fn level<'a>(&'a self, its: &'a Elements<'_>, level: usize) -> impl Iterator<Item = u16> + 'a {
+        (0..its.len()).flat_map(move |i| self.weights(its, i, level)).filter(|&w| w != 0)
+    }
+
+    fn first(&self, c: u32) -> u16 {
+        self.level(&self.elements(c), 0).next().unwrap_or(0)
+    }
+
+    /// Whether a letter of several characters may begin with this one, or one that is equal to it.
+    pub fn may_begin(&self, c: u32) -> bool {
+        self.of.as_ref().is_some_and(|o| !o.starts.is_empty() && o.starts.binary_search(&self.first(c)).is_ok())
+    }
+
     /// The letters of several characters.
-    pub fn several(&self) -> impl Iterator<Item = &'static [u32]> {
-        self.of.iter().flat_map(|o| o.several.iter().map(|s| s.0))
+    pub fn several(&self) -> impl Iterator<Item = &[u32]> {
+        self.of.iter().flat_map(|o| o.several.iter().map(|s| &s.0[..]))
     }
 
     /// The letter that `c` begins with what comes next: its elements, and how many of those it takes.
     pub fn letter(&self, c: u32, mut next: impl FnMut(usize) -> Option<u32>) -> Option<(Elements<'_>, usize)> {
-        let own = self.of.as_ref().filter(|o| !o.several.is_empty())?;
-        let (s, place) = own.several.iter().find(|(s, _)| s[0] == c && s[1..].iter().enumerate().all(|(n, x)| next(n) == Some(*x)))?;
-        Some((Elements::Table(self.at(*place)), s.len() - 1))
+        let several = &self.of.as_ref()?.several;
+        let from = several.partition_point(|(s, _)| s[0] < c);
+        let mut its = several[from..].iter().take_while(|(s, _)| s[0] == c);
+        let (s, place) = its.find(|(s, _)| s[1..].iter().enumerate().all(|(n, x)| next(n) == Some(*x)))?;
+        Some((Elements::Own(self.at(*place)), s.len() - 1))
     }
 
     pub fn elements(&self, c: u32) -> Elements<'_> {
         if let Some(own) = &self.of {
             return match own.changed.binary_search_by_key(&c, |o| o.0) {
-                Ok(i) => Elements::Table(self.at(own.changed[i].1)),
-                Err(_) => own.base.elements(c),
+                Ok(i) => Elements::Own(self.at(own.changed[i].1)),
+                Err(_) => match own.list.get(c) {
+                    NONE => own.base.elements(c),
+                    w => Elements::Alone([[w as u16, 0x20, 2]]),
+                },
             };
         }
         // The oldest table's collations know only the first plane.

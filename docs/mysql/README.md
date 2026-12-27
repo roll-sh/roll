@@ -196,26 +196,36 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 - `DELETE c, p FROM c JOIN p …` deletes every row that the join finds. Where `c` refers to `p` with `ON DELETE SET NULL`,
   MySQL deletes the first child and its parent, the cascade sets the other children's reference to NULL, and they stay
   in the table: of three children of one parent two are left, and it says 2 rows. Here it's 4, and none is left.
+- `NULLIF(f(), x)` calls `f` once. MySQL calls it a second time for the answer when the two differ, so that the answer
+  can be `x` after all.
+- An index of a column's first characters (`KEY (name(5))`) changes no answer. With one, MySQL misses rows where the whole
+  texts compare otherwise than what the index has of them: 'Straße' for `name = 'Strasse'`, and in a collation with
+  accents 'az' for `name > 'áb'`. (A unique one is as in MySQL for `=`, and serves no range in Unicode's collations.)
 
 ## Collations
 
 `utf8mb4` and `utf8mb3` have MySQL's collations but for those below, with its names, numbers and padding. A language's own
 (`utf8mb4_german2_ci`, `utf8mb4_sv_0900_ai_ci`) are the common table and what the language changes of it: rules in the
-syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 7 KB of data. A language's
-table is made when one of its collations is first used, once for the node, and is a few kilobytes.
+syntax of Unicode's CLDR (`mysql-types/tools/languages.txt`), from which `languages.py` makes 22 KB of data. Japanese and
+Chinese also have a list of the characters, 6,355 and 41,336 of them, from CLDR 33.1: 12 KB and 99 KB. A language's table
+is made when one of its collations is first used, once for the node: a few kilobytes, 0.1 MB for Japanese and 0.3 MB for
+Chinese.
 
 `mysql-types/tests/orders.rs` holds each of them against MySQL 8.4.13 over 2,500 words: their order, weights, `=`, `LIKE`,
-`LOCATE`, `REPLACE` and both cases.
+`LOCATE`, `REPLACE` and both cases. Japanese and Chinese have 2,300 more words of their own, and every character's weight
+was compared.
 
 **An order doesn't change once it is out**, as indexes are kept in it: `tests/orders/keys.txt` has a sum of each
 collation's keys, and a test fails when one is another. Whoever has to change one gives its keys a version, which an
 index has from when it was made (none is the first), and makes the older ones anew.
 
 Where two or three characters are one letter (`ch` in Czech, `dzs` in Hungarian), texts are ordered by the letter, and LIKE
-goes by the characters, as in MySQL: `'ch' LIKE 'c%'` holds. A script that comes first (Cyrillic in Russian) is moved in front
+goes by the characters, as in MySQL: `'ch' LIKE 'c%'` holds, and `'あ' LIKE 'ア'` also in `ja_0900_as_cs_ks`, whose `=` tells
+them apart. (One thing isn't MySQL's: a Japanese text that begins with ー or ゝ. There MySQL takes the text's last character
+for the one before the mark where accents and forms are compared.) A script that comes first (Cyrillic in Russian) is moved in front
 of the others.
 
-Not there yet, and refused with 1235: Japanese (`ja_0900`) and Chinese (`zh_0900`), `utf8mb3_general_mysql500_ci` and
+Not there yet, and refused with 1235: `utf8mb3_general_mysql500_ci` and
 `utf8mb3_tolower_ci`; the languages' collations of ucs2, utf16 and utf32; and the character sets big5, cp932, eucjpms, euckr,
 gb18030, gb2312, gbk, sjis, swe7, tis620 and ujis.
 

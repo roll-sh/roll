@@ -176,9 +176,18 @@ fn read_value(row: &Bytes, b: &mut &[u8], t: &Type, want: bool) -> Option<Value>
 #[derive(Clone, Debug)]
 pub struct KeyPart {
     pub ty: Type,
-    /// `INDEX (c(10))`: characters, or bytes of a binary string.
-    pub prefix: Option<u32>,
+    pub prefix: Option<Prefix>,
     pub desc: bool,
+}
+
+/// `INDEX (c(10))`: what of a text is in the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefix {
+    /// So many characters, or bytes of a binary string, and all of their key: what a unique index allows once. Whole
+    /// texts may compare otherwise ('az' is behind 'áb', 'ß' is 'ss').
+    Characters(u32),
+    /// So many of the text's weights: a key isn't less than another when its text isn't, and equal texts have equal ones.
+    Weights(u32),
 }
 
 /// Appends a value so that bytes sort as `ORDER BY` does (`desc` turned round), NULL first. Every
@@ -210,13 +219,13 @@ pub fn encode_key(v: &Value, part: &KeyPart, out: &mut Vec<u8>) -> Result<()> {
             Value::DateTime(d) => out.extend_from_slice(&pack_datetime(d).to_be_bytes()),
             Value::Timestamp(x) | Value::Time(Time(x)) => out.extend_from_slice(&((*x as u64) ^ 1 << 63).to_be_bytes()),
             Value::Bytes(b) => {
-                let s = match part.prefix {
-                    Some(n) if t.is_binary() => &b[..b.len().min(n as usize)],
-                    Some(n) => &b[..t.charset().offset(b, n as usize)],
-                    None => b,
-                };
-                let mut k = Vec::with_capacity(s.len() * 2);
-                t.collation.sort_key(s, &mut k);
+                let cut = |n: u32| if t.is_binary() { &b[..b.len().min(n as usize)] } else { &b[..t.charset().offset(b, n as usize)] };
+                let mut k = Vec::new();
+                match part.prefix {
+                    None => t.collation.sort_key(b, &mut k),
+                    Some(Prefix::Weights(n)) if t.collation.is_unicodes() => t.collation.first_weights(b, n as usize, &mut k),
+                    Some(Prefix::Characters(n) | Prefix::Weights(n)) => t.collation.sort_key(cut(n), &mut k),
+                }
                 for x in k {
                     out.push(x);
                     if x == 0 {
