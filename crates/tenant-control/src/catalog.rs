@@ -42,6 +42,9 @@ pub struct Page {
 
 const COLS: &str = "id, name, region, tenant, parent_id, parent_at_ms, history_days, protected, size_bytes, created_ms, last_used_ms, deleted_ms, purge_ms";
 
+/// `kept`: what a tenant's branches need of what it doesn't need itself any more, and on whose bill it is
+/// (docs/databases/README.md, "Who pays for what is stored"). Both are tenants, which a restore moves from one
+/// database to another.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS databases (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, region TEXT NOT NULL, tenant TEXT NOT NULL,
@@ -57,8 +60,6 @@ CREATE TABLE IF NOT EXISTS usage_days (
   rows_written INTEGER NOT NULL, commits INTEGER NOT NULL, wakes INTEGER NOT NULL, stored_bytes INTEGER NOT NULL,
   PRIMARY KEY (id, day)
 );
--- What a tenant's branches need of what it doesn't need itself any more, on whose bill (docs/databases/README.md,
--- Who pays for what is stored). Both are tenants, which a restore moves from one database to another.
 CREATE TABLE IF NOT EXISTS kept (made_by TEXT NOT NULL, payer TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (made_by, payer));
 CREATE INDEX IF NOT EXISTS kept_payer ON kept (payer);
 CREATE TABLE IF NOT EXISTS jobs (name TEXT PRIMARY KEY, at_ms INTEGER NOT NULL);
