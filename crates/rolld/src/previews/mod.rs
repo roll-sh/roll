@@ -623,7 +623,6 @@ impl Api {
         let (status, text) = match routes {
             Some(routes) => {
                 use http_body_util::BodyExt;
-                use tower::ServiceExt;
                 let mut req = axum::http::Request::builder().method(method.as_str()).uri(path).header("content-type", "application/json");
                 if let Some(k) = key {
                     req = req.header("idempotency-key", k);
@@ -631,7 +630,8 @@ impl Api {
                 let mut req = req.body(body.map_or(axum::body::Body::empty(), |b| axum::body::Body::from(b.to_string())))?;
                 req.extensions_mut().insert(roll_auth::Operator);
                 req.extensions_mut().insert(search_control::audit::InProcess);
-                let resp = routes.oneshot(req).await.map_err(|e| anyhow::anyhow!("{method} {path}: {e}"))?;
+                // As a task of its own, as an MCP call's request is.
+                let resp = roll_auth::mcp::through_api(routes, req).await;
                 let status = StatusCode::from_u16(resp.status().as_u16())?;
                 let bytes = resp.into_body().collect().await.map_err(|e| anyhow::anyhow!("{method} {path}: {e}"))?.to_bytes();
                 (status, String::from_utf8_lossy(&bytes).into_owned())

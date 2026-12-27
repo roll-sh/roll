@@ -88,13 +88,14 @@ pub fn index_analysis(settings: &Settings, index: Option<&str>, synonyms: Option
     Analysis::from_settings(&analysis_settings_json(settings), &opts).map_err(es_error)
 }
 
-/// Validates the analysis settings of an index (or template) by building them; settings without
-/// an `index.analysis` group need no work.
+/// Validates the analysis settings of a new index (or template) by building them; settings
+/// without an `index.analysis` group need no work.
 pub fn validate_settings(settings: &Settings, index: Option<&str>) -> Result<(), EsError> {
     if !settings.keys().any(|k| k.starts_with("index.analysis.")) {
         return Ok(());
     }
-    index_analysis(settings, index, None).map(|_| ())
+    let opts = IndexOptions { new: true, ..index_options(settings, index, None) };
+    Analysis::from_settings(&analysis_settings_json(settings), &opts).map(|_| ()).map_err(es_error)
 }
 
 /// Deprecation warnings Elasticsearch's analysis factories log while an index's chains are
@@ -403,6 +404,15 @@ mod tests {
         closed.forget("u1");
         closed.get("u1", "i", &s, 3, Some(sets), 1, all).unwrap();
         assert_eq!(closed.loaded_synonyms("u1").unwrap().1.get("set1"), Some(&Some(vec!["foo => baz".to_string()])));
+    }
+
+    #[test]
+    fn an_index_that_exists_keeps_its_analyzers() {
+        let filters = vec![r#""lowercase""#; search_analysis::MAX_FILTERS + 1].join(",");
+        let s = settings(&format!(r#"{{"analysis":{{"analyzer":{{"a":{{"tokenizer":"standard","filter":[{filters}]}}}}}}}}"#));
+        let e = validate_settings(&s, Some("i")).unwrap_err();
+        assert!(e.reason().starts_with("Analyzer [a] has more than [1000] filters"), "{}", e.reason());
+        assert!(index_analysis(&s, Some("i"), None).unwrap().analyzer("a").is_some());
     }
 
     #[test]

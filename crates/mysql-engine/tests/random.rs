@@ -647,7 +647,7 @@ fn customers_queries_have_what_they_are_for() {
         all.extend(world.setup.iter().filter(|s| s.starts_with("CREATE")).cloned());
         all.extend((0..150).map(|_| world.query(&mut r).sql));
     }
-    for what in ["REFERENCES cust (id) ON DELETE SET NULL", "CREATE TRIGGER", "'garbage'", "'2024-02-30'", "9.994", "23:59:59.6", " a JOIN ", "p.id = p.id + 1000", "REPLACE", "ON DUPLICATE", "SAVEPOINT", "SET @n = (SELECT", SECOND, "ALTER TABLE note"] {
+    for what in ["REFERENCES cust (id) ON DELETE SET NULL", "CREATE TRIGGER", "'garbage'", "'2024-02-30'", "9.994", "23:59:59.6", " a JOIN ", "p.id = p.id + 1000", "REPLACE", "ON DUPLICATE", "SAVEPOINT", "SET @n = (SELECT", SECOND, "ALTER TABLE note", "SKIP LOCKED"] {
         let n = all.iter().filter(|s| s.contains(what)).count();
         println!("{n} of {} have {what}", all.len());
         assert!(n >= 5, "{what}: {n}");

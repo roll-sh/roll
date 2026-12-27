@@ -365,8 +365,7 @@ async fn a7_many_changes_at_once() {
                 jobs.spawn(async move {
                     let mut c = n.connect(Some("test")).await.0;
                     let said = c.run(&q.replace("own", &format!("own_{k}"))).await;
-                    let one = said.lines().find(|l| failed(l)).map_or("done".to_string(), |l| l.chars().take(90).collect());
-                    one
+                    said.lines().find(|l| failed(l)).map_or("done".to_string(), |l| l.chars().take(90).collect::<String>())
                 });
             }
             let mut said = BTreeMap::new();

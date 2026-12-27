@@ -1893,8 +1893,13 @@ Resources:
             # The most kept builds hold, the whole fleet's (they're in the bucket, every
             # project's): past it the project holding the most loses its oldest first.
             - { Name: ROLL_PREVIEWS_IMAGES_MAX_GB, Value: "200" }
-            # Every product but Postgres, whose computes need Docker, until it runs in process.
-            - { Name: ROLL_PRODUCTS, Value: "redis,streams,tasks,storage,nosql,queues,code,search" }
+            - { Name: ROLL_PRODUCTS, Value: "postgres,redis,streams,tasks,storage,nosql,queues,code,search" }
+            # Postgres runs on roll's own engine, the build crates/rolld/src/pg-engine.json names
+            # (docs/cloud/README.md, "Postgres on the fleet"), at most 512 MB a database (2 CU).
+            # For roll's admins alone until the engine is ready for customers.
+            - { Name: ROLL_PG_ENGINE, Value: !Sub "s3://${DataBucket}" }
+            - { Name: ROLL_PG_TRIAL, Value: "1" }
+            - { Name: ROLL_MEM_PER_CU, Value: "256" }
             - { Name: ROLL_QUEUES_USER, Value: roll-admin }
             - { Name: ROLL_SYSTEM_DB_CONNECTIONS, Value: !Ref SystemDbConnections }
             # Accounts and sign-in (docs/accounts.md): each method is on once its parameter is.

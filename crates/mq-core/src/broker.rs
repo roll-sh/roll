@@ -48,6 +48,8 @@ pub struct BrokerConfig {
     pub vhost_publish_rate: u64,
     /// The same in message bytes per second (`max-publish-bytes-rate`).
     pub vhost_publish_bytes_rate: u64,
+    /// What each vhost's messages may do by themselves.
+    pub vhost_own: crate::pace::Limits,
 }
 
 impl Default for BrokerConfig {
@@ -69,6 +71,7 @@ impl Default for BrokerConfig {
             vhost_idle_suspend_ms: 0,
             vhost_publish_rate: 0,
             vhost_publish_bytes_rate: 0,
+            vhost_own: crate::pace::Limits::default(),
         }
     }
 }

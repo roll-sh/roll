@@ -142,6 +142,8 @@ export function Field(p: {
   /** A folder by its name, or one file. */
   take: (folder: string, files: Files) => void;
   tiles: readonly Item[];
+  /** What isn't among them because this roll doesn't run it. */
+  later?: string;
   /** The tiles come first. */
   lead: boolean;
   items: readonly Item[];
@@ -480,6 +482,7 @@ export function Field(p: {
           <Exact key={p.wrong.exact} text={p.wrong.exact} />
         </div>
       )}
+      {p.later && <p>{p.later}</p>}
     </Fragment>
   );
   const lost = p.lost && (

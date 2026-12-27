@@ -55,6 +55,7 @@ async fn world(f: impl FnOnce(&mut SandboxConfig)) -> World {
         c.admin_token = Some(ADMIN.into());
         c.review.secret_key = Some(SECRET_KEY.into());
         c.sandboxes = sc;
+        c.sandbox_preview_url = Some("https://roll.site".into());
     });
     for o in ["acme", "other"] {
         let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": o, "kind": "org" })), Some(ADMIN)).await;
@@ -684,7 +685,7 @@ async fn an_idle_sandbox_sleeps_and_a_command_wakes_it() {
         tokio::select! {
             _ = &mut asleep => break,
             _ = usage.tick() => {
-                d.try_send(&DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 90, memory: None, disk: None, cleared: None } }).await;
+                d.try_send(&DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 90, memory: None, disk: None, cleared: None, ports: Vec::new() } }).await;
             }
         }
     }
@@ -1537,6 +1538,75 @@ async fn an_asleep_gateways_sandbox_updates_itself() {
     assert_eq!(asked(), 1);
 }
 
+/// A bot's own sandbox whose daemon is from before `bot.no_memory` takes a newer image while it
+/// sleeps, without being woken; not under an open terminal, and not once its daemon names it. A
+/// person's Update is in the bot's audit too, which its next turns are told from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bots_older_sandbox_updates_itself_while_asleep() {
+    let w = world(|_| {}).await;
+    let (id, machine, token) = w.running().await;
+    let (mid, _) = w.mock.lock().of(&id);
+    let db = w.a.code.db.sql();
+    let (s, bot) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(json!({ "handle": "rev", "provider": "claude", "home": { "kind": "sandbox" } })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{bot}");
+    // As the turn that made it leaves them (`turn::home`).
+    let home = json!({ "kind": "sandbox", "machine": machine, "sandbox": id }).to_string();
+    db.execute("UPDATE bots SET home = ? WHERE handle = 'rev'", [&home]).unwrap();
+    db.execute("INSERT INTO bot_sandboxes (sandbox_id, bot_id, created_at) SELECT ?, id, 1 FROM bots WHERE handle = 'rev'", [&id]).unwrap();
+    let looks = || tokio::time::sleep(Duration::from_millis(500));
+    let asked = || w.mock.lock().asked(&mid, "image").len();
+
+    // Its daemon names it: the sandbox keeps its memory, however old its image.
+    let (named, _) = Daemon::connect(&w.url, &token).await;
+    w.mock.lock().machines.get_mut(&mid).unwrap()["image"] = json!(OLD);
+    db.execute("UPDATE agent_sandboxes SET desired = 'asleep' WHERE id = ?", [&id]).unwrap();
+    w.until(&id, "asleep on the old image", |s| s["stopped_reason"] == "idle" && s["update_available"] == true).await;
+    looks().await;
+    assert_eq!(asked(), 0, "nothing it needs");
+    drop(named);
+
+    // An older one, with a terminal open.
+    let older = agent_proto::MachineInfo { features: vec![agent_proto::feature::AGENT_CEILING.into()], ..common::daemon::info() };
+    let terminal = serde_json::from_value(json!({ "kind": "terminal", "id": "term_1", "cwd": "/home/roll", "title": "sh", "status": "running", "cols": 80, "rows": 24, "created_at": 1 })).unwrap();
+    db.execute("UPDATE agent_sandboxes SET desired = 'running' WHERE id = ?", [&id]).unwrap();
+    w.until(&id, "running", status_is("running")).await;
+    let (mut d, _) = Daemon::connect_with(&w.url, &token, older).await;
+    d.upsert(vec![Stamped { seq: 1, entity: terminal }]).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while db.query_row("SELECT COUNT(*) FROM agent_entities WHERE machine_id = ?", [&machine], |r| r.get::<_, i64>(0)).unwrap() == 0 {
+        assert!(Instant::now() < deadline, "the terminal never reached the mirror");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    db.execute("UPDATE agent_sandboxes SET desired = 'asleep' WHERE id = ?", [&id]).unwrap();
+    w.until(&id, "asleep again", |s| s["stopped_reason"] == "idle").await;
+    looks().await;
+    assert_eq!(asked(), 0, "an open terminal's memory is kept");
+    let woken = w.mock.lock().asked(&mid, "start").len();
+
+    // Nothing open: updated once, still asleep, and said in the bot's audit.
+    db.execute("DELETE FROM agent_entities WHERE machine_id = ?", [&machine]).unwrap();
+    let s = w.until(&id, "updated", |s| s["image_pending"] == true).await;
+    assert_eq!((&s["desired"], &s["update_available"]), (&json!("asleep"), &json!(false)), "{s}");
+    looks().await;
+    assert_eq!((w.instance(&id).as_str(), asked(), w.mock.lock().asked(&mid, "start").len()), ("sleeping", 1, woken), "not woken for it");
+    let said = || db.query_row("SELECT COUNT(*) FROM bot_audit WHERE action = 'sandbox.updated'", (), |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(said(), 1);
+
+    // The new image failed there. A person's Update tries it again, and is said once.
+    {
+        let mut f = w.mock.lock();
+        let m = f.machines.get_mut(&mid).unwrap();
+        m.as_object_mut().unwrap().remove("image_pending");
+        m["image"] = json!(OLD);
+    }
+    w.until(&id, "failed", |s| s["image_failed"] == true).await;
+    for _ in 0..2 {
+        let (s, v) = w.req("POST", &format!("/v1/code/agents/acme/sandboxes/{id}/update"), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    assert_eq!((asked(), said()), (2, 2), "the second press changed nothing");
+}
+
 /// An image whose daemon can't start never says hello, and machines shows the machine that exited as
 /// released (asleep): its next start takes the current image, or it would boot the broken one for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2333,4 +2403,197 @@ async fn a_project_moved_into_an_org_moves_its_machines_account() {
     let moved = b.at(&format!("PUT /v1/machines/{mid}/account")).expect("moved");
     assert!(b.at("PUT /v1/accounts/org_acme/quotas").is_some_and(|q| q < moved), "the org's quotas before the move");
     assert_eq!(b.fleet.lock().calls[moved].1, json!({ "account": "org_acme" }));
+}
+
+// ── previews (`src/agents/sandbox/ports.rs`) ──
+
+/// A daemon that opens the relay's streams to ports: each goes to the app on `app`, whatever its
+/// port, but 4000, where nothing runs.
+async fn opens_ports(mut d: Daemon, app: u16) {
+    use agent_proto::{TunnelFrame, TunnelTarget};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TunnelFrame>();
+    let mut open = std::collections::HashMap::new();
+    loop {
+        tokio::select! {
+            f = d.recv_any() => match f {
+                Err(TunnelFrame::Open { stream, open: o }) if o.target == TunnelTarget::Port(4000) => d.send_tunnel(&TunnelFrame::close(stream, "nothing is running on port 4000")).await,
+                Err(TunnelFrame::Open { stream, .. }) => {
+                    let (mut r, w) = tokio::net::TcpStream::connect(("127.0.0.1", app)).await.unwrap().into_split();
+                    open.insert(stream, w);
+                    d.send_tunnel(&TunnelFrame::Opened { stream }).await;
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0; 8192];
+                        while let Ok(n @ 1..) = r.read(&mut buf).await {
+                            let _ = tx.send(TunnelFrame::Data { stream, bytes: buf[..n].to_vec() });
+                        }
+                        let _ = tx.send(TunnelFrame::End { stream });
+                    });
+                }
+                Err(TunnelFrame::Data { stream, bytes }) => {
+                    if let Some(w) = open.get_mut(&stream) {
+                        w.write_all(&bytes).await.unwrap();
+                        d.send_tunnel(&TunnelFrame::Window { stream, bytes: bytes.len() as u32 }).await;
+                    }
+                }
+                Err(TunnelFrame::End { stream } | TunnelFrame::Close { stream, .. }) => {
+                    open.remove(&stream);
+                }
+                _ => {}
+            },
+            Some(f) = rx.recv() => d.send_tunnel(&f).await,
+        }
+    }
+}
+
+/// What an app on the sandbox is asked with, and a socket that answers what it's sent.
+async fn an_app() -> u16 {
+    use axum::extract::ws::WebSocketUpgrade;
+    let said = |h: HeaderMap| async move {
+        let of = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+        format!("{} {} {}", of("host"), of("cookie"), of("origin"))
+    };
+    let echo = |ws: WebSocketUpgrade| async move {
+        ws.on_upgrade(|mut s| async move {
+            while let Some(Ok(m)) = s.recv().await {
+                if s.send(m).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let app = Router::new().route("/", get(said)).route("/live", get(echo)).route("/login", get(|| async { (StatusCode::FOUND, [("location", "http://localhost:3000/")]) }));
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    port
+}
+
+/// What runs on a sandbox's port opens at its own address: only for people of the sandbox's
+/// owner, through a ticket bound to their browser, until it's shared; the app reads it's on
+/// localhost, and its live reload's socket works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxs_port_opens_in_a_browser() {
+    use axum::body::Body;
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let mut w = world(|_| {}).await;
+    w.a.router = w.a.router.clone().layer(axum::middleware::from_fn_with_state(w.a.code.clone(), code_control::agents::sandbox::ports::route));
+    let (id, machine, token) = w.running().await;
+    let (d, _) = Daemon::connect(&w.url, &token).await;
+    w.wait_online(&machine, true).await;
+    tokio::spawn(opens_ports(d, an_app().await));
+    let short = machine.strip_prefix("mch_").unwrap();
+    let info = w.machine(&machine).await.unwrap()["sandbox"].clone();
+    assert_eq!((info["preview"].as_str(), &info["public_ports"]), (Some(format!("https://sbx-{short}-{{port}}.roll.site").as_str()), &Value::Null));
+
+    let get = |port: u16, path: &str, headers: &[(&str, &str)]| {
+        let mut r = axum::http::Request::get(path).header("host", format!("sbx-{short}-{port}.roll.site"));
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        let sent = w.a.router.clone();
+        let r = r.body(Body::empty()).unwrap();
+        async move {
+            let r = tower::ServiceExt::oneshot(sent, r).await.unwrap();
+            let (status, h) = (r.status(), r.headers().clone());
+            (status, h, String::from_utf8(axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap())
+        }
+    };
+    let cookies = |h: &HeaderMap| h.get_all("set-cookie").iter().map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string()).collect::<Vec<_>>();
+    let page = ("accept", "text/html");
+
+    // Nobody it knows: a page goes to roll to sign in, anything else is told.
+    let (s, h, _) = get(3000, "/?a=1", &[page]).await;
+    let to = url::Url::parse(h["location"].to_str().unwrap()).unwrap();
+    let asked: BTreeMap<String, String> = to.query_pairs().into_owned().collect();
+    assert_eq!((s, to.path(), asked["to"].as_str()), (StatusCode::FOUND, "/dashboard/agents/visit", format!("https://sbx-{short}-3000.roll.site/?a=1").as_str()));
+    let state = cookies(&h)[0].clone();
+    assert_eq!(get(3000, "/", &[]).await.0, StatusCode::UNAUTHORIZED);
+
+    // A ticket is a signed-in person's who manages the owner, never a token's.
+    let visit = json!({ "to": asked["to"], "state": asked["state"] });
+    assert_eq!(w.req("POST", "/v1/code/sandboxes/visit", Some(visit.clone())).await.0, StatusCode::FORBIDDEN);
+    let ticket = |owner: &str| {
+        let own = w.a.code.owner_or_404(owner).unwrap().id;
+        let mut r = axum::http::Request::post("/v1/code/sandboxes/visit").header("content-type", "application/json").body(Body::from(visit.to_string())).unwrap();
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_1".into(), handle: "ada".into(), admin: false, code_owner: Some(own), fresh_until: 0, session: "ses_1".into() });
+        let sent = w.a.router.clone();
+        async move {
+            let r = tower::ServiceExt::oneshot(sent, r).await.unwrap();
+            let s = r.status();
+            let v: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+            (s, v["url"].as_str().unwrap_or_default().replace(&format!("https://sbx-{short}-3000.roll.site"), ""))
+        }
+    };
+    assert_eq!(ticket("other").await.0, StatusCode::NOT_FOUND);
+    let (s, back) = ticket("acme").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(get(3000, &back, &[page, ("cookie", "__Host-roll_sandbox_state=another")]).await.0, StatusCode::UNAUTHORIZED, "only in the browser it began in");
+    let (_, back) = ticket("acme").await;
+    let (s, h, _) = get(3000, &back, &[page, ("cookie", &state)]).await;
+    assert_eq!((s, h["location"].to_str().unwrap()), (StatusCode::FOUND, "/?a=1"));
+    assert_eq!(get(3000, &back, &[page, ("cookie", &state)]).await.0, StatusCode::UNAUTHORIZED, "once");
+    let session = cookies(&h)[0].clone();
+
+    // In: the app reads localhost, and never roll's cookie.
+    let theirs = format!("{session}; theme=dark");
+    let own = format!("https://sbx-{short}-3000.roll.site");
+    for _ in 0..3 {
+        let (s, h, body) = get(3000, "/", &[page, ("cookie", &theirs), ("origin", &own)]).await;
+        assert_eq!((s, body.as_str()), (StatusCode::OK, "localhost:3000 theme=dark http://localhost:3000"));
+        assert_eq!(h["cdn-cache-control"], "no-store");
+    }
+    assert_eq!(get(3000, "/login", &[("cookie", &theirs)]).await.1["location"], format!("{own}/"));
+    assert_eq!(get(3000, "/", &[("cookie", &theirs), ("origin", "https://evil.roll.site")]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get(5173, "/", &[page, ("cookie", &theirs)]).await.0, StatusCode::FOUND, "another port is another page");
+    assert_eq!(w.a.send(axum::http::Request::get("/").header("host", "sbx-nope-3000.roll.site").body(Body::empty()).unwrap()).await.status(), StatusCode::NOT_FOUND);
+
+    // Shared: anyone with the address, a live reload's socket too.
+    let ports = |p: u16| format!("/v1/code/agents/acme/sandboxes/{id}/ports/{p}");
+    for p in [3000, 4000] {
+        assert_eq!(w.req("PUT", &ports(p), Some(json!({ "public": true }))).await.0, StatusCode::OK);
+    }
+    assert_eq!(w.machine(&machine).await.unwrap()["sandbox"]["public_ports"], json!([3000, 4000]));
+    assert_eq!(get(3000, "/", &[]).await.2, "localhost:3000 - -");
+    let (s, _, body) = get(4000, "/", &[page]).await;
+    assert!(s == StatusCode::BAD_GATEWAY && body.contains("Nothing is running on port 4000"), "{s} {body}");
+    let mut ask = format!("{}/live", w.a.serve().await.replace("http://", "ws://")).into_client_request().unwrap();
+    ask.headers_mut().insert("host", format!("sbx-{short}-3000.roll.site").parse().unwrap());
+    let (mut live, _) = tokio_tungstenite::connect_async(ask).await.unwrap();
+    live.send(Message::text("changed")).await.unwrap();
+    assert_eq!(live.next().await.unwrap().unwrap(), Message::text("changed"));
+
+    let (s, v) = w.req("PUT", &ports(3000), Some(json!({ "public": false }))).await;
+    assert_eq!((s, &v["public_ports"]), (StatusCode::OK, &json!([4000])));
+    assert_eq!(get(3000, "/", &[page]).await.0, StatusCode::FOUND, "private again");
+}
+
+/// A page left open doesn't wake a sandbox that went to sleep; opening it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_left_open_lets_its_sandbox_sleep() {
+    use axum::body::Body;
+    let mut w = world(|c| c.idle_stop = Duration::from_millis(400)).await;
+    w.a.router = w.a.router.clone().layer(axum::middleware::from_fn_with_state(w.a.code.clone(), code_control::agents::sandbox::ports::route));
+    let made = w.create(json!({ "name": "box" })).await;
+    let (id, machine) = (made["sandbox"]["id"].as_str().unwrap().to_string(), made["machine"]["id"].as_str().unwrap().to_string());
+    assert_eq!(w.req("PUT", &format!("/v1/code/agents/acme/sandboxes/{id}/ports/3000"), Some(json!({ "public": true }))).await.0, StatusCode::OK);
+    w.until(&id, "asleep", status_is("stopped")).await;
+    let ask = |h: &[(&str, &str)]| {
+        let mut r = axum::http::Request::get("/").header("host", format!("sbx-{}-3000.roll.site", machine.strip_prefix("mch_").unwrap()));
+        for (k, v) in h {
+            r = r.header(*k, *v);
+        }
+        w.a.send(r.body(Body::empty()).unwrap())
+    };
+    for left_open in [vec![("sec-fetch-mode", "cors"), ("sec-fetch-site", "same-origin")], vec![("sec-fetch-mode", "navigate"), ("sec-fetch-site", "same-origin")], vec![("connection", "upgrade"), ("upgrade", "websocket")]] {
+        assert_eq!(ask(&left_open).await.status(), StatusCode::SERVICE_UNAVAILABLE, "{left_open:?}");
+    }
+    assert_eq!(w.sandbox(&id).await.unwrap()["desired"], "asleep");
+    let opened = ask(&[("sec-fetch-mode", "navigate"), ("sec-fetch-site", "none"), ("sec-fetch-user", "?1")]);
+    tokio::select! {
+        r = opened => panic!("answered with no daemon: {}", r.status()),
+        _ = w.until(&id, "woken", |s| s["desired"] == "running") => {}
+    }
 }

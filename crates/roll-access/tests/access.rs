@@ -210,6 +210,12 @@ async fn copied(ext: axum::http::Extensions, axum::extract::Path((project, env))
     axum::Json(json!({ "reveal": reveal, "write": may(&env, Write) }))
 }
 
+/// A setting that sends into bucket `media`, here and in an account: what the gate says about it.
+fn sends(ext: &axum::http::Extensions) -> axum::Json<Value> {
+    let may = |id: &str| roll_auth::Reach::on(ext).map(|r| r.allows(id, roll_auth::scope::Action::Admin));
+    axum::Json(json!({ "media": may("media"), "acme/media": may("acme/media"), "unheld": roll_auth::Unheld::on(ext) }))
+}
+
 fn postgres() -> Router {
     Router::new()
         .route(
@@ -236,7 +242,8 @@ fn postgres() -> Router {
         .route("/v1/open", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/storage/keys", post(|| async { axum::Json(json!({ "id": "RK1", "secret_access_key": "fresh" })) }))
         .route("/v1/storage/roles/{name}/sessions", post(|| async { axum::Json(json!({ "session_token": "fresh" })) }))
-        .route("/v1/storage/api", get(|| async { axum::Json(json!({ "service_key": "service-1" })) }))
+        .route("/v1/storage/api", get(|| async { axum::Json(json!({ "anon_key": "anon-1", "service_key": "service-1" })) }))
+        .route("/v1/storage/api/keys/rotate", post(|| async { axum::Json(json!({ "service_key": "service-2" })) }))
         // roll code's: a work item, and its comments (a person's or a bot's).
         .route("/v1/code/work/{id}", axum::routing::patch(|| async { axum::Json(json!({})) }))
         .route("/v1/code/work/{id}/comments", post(|| async { (StatusCode::CREATED, axum::Json(json!({}))) }))
@@ -258,10 +265,21 @@ fn postgres() -> Router {
         .route("/v1/redis/databases/{id}", delete(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }).patch(|| async { "{}" }))
         .route("/v1/apps/plan", post(|| async { axum::Json(json!({ "builder": "node" })) }))
         .route("/v1/storage/iam", post(|| async { "{}" }))
+        .route("/v1/storage/buckets/{name}", axum::routing::patch(|ext: axum::http::Extensions| async move { sends(&ext) }))
+        // The same, on the node that owns storage.
+        .route("/internal/storage/control", axum::routing::any(|ext: axum::http::Extensions| async move { sends(&ext) }))
+        .route("/v1/storage/buckets/{name}/url", post(|| async { axum::Json(json!({ "url": "https://s3.test/logs/a.txt" })) }))
         .route("/v1/storage/buckets/{name}/presign", post(|| async { axum::Json(json!({ "url": "https://s3.test/logs/a.txt?X-Amz-Signature=0" })) }))
         .route("/v1/storage/api/auth", axum::routing::put(|| async { axum::Json(json!({ "anon_key": "anon-1", "service_key": "service-1", "auth": { "jwt_issuer": "https://id.test" } })) }))
-        // As storage answers with the keys asked for, and what the gate told it.
-        .route("/v1/storage/cdn/worker", get(|ext: axum::http::Extensions| async move { axum::Json(json!({ "vars": { "ROLL_ORIGIN": "https://s3.test", "ROLL_CDN_PRESIGN_SECRET": "sign-1", "ROLL_CDN_JWT_SECRET": "sign-2" }, "may": ext.get::<roll_auth::Capable>().map(|c| c.0.clone()).unwrap_or_default() })) }))
+        // As storage answers with the keys asked for and without, and what the gate told it.
+        .route("/v1/storage/cdn/worker", get(|axum::extract::RawQuery(query): axum::extract::RawQuery, ext: axum::http::Extensions| async move {
+            let mut vars = json!({ "ROLL_ORIGIN": "https://s3.test" });
+            if query.is_some_and(|q| q.contains("secrets=true")) {
+                vars["ROLL_CDN_PRESIGN_SECRET"] = json!("sign-1");
+                vars["ROLL_CDN_JWT_SECRET"] = json!("sign-2");
+            }
+            axum::Json(json!({ "vars": vars, "may": ext.get::<roll_auth::Capable>().map(|c| c.0.clone()).unwrap_or_default() }))
+        }))
         .route("/v1/apps/projects/{project}/services", post(|| async { axum::Json(json!({ "id": "svc_in" })) }))
         .route("/v1/apps/services/{id}", axum::routing::patch(|| async { axum::Json(json!({ "ok": true })) }))
         .route("/v1/apps/services/{id}/links/{kind}/{ref}", axum::routing::put(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
@@ -1005,6 +1023,73 @@ async fn ask_waits_for_a_person() {
         let (s, out) = d.via_mcp_body(&token, Method::POST, "/v1/code/work/wrk_1/comments").await;
         assert_eq!((s, out["code"].as_str(), out["error"].as_str()), (StatusCode::FORBIDDEN, Some(roll_auth::person_only::CODE), Some(roll_auth::person_only::COMMENTS)), "{out}");
     }
+}
+
+/// An approval tells every header that changes what a request does, in roll's words or by its value
+/// (never a secret's), and a yes is for the request with those alone: what a client, a proxy or
+/// roll's own nodes send anew at every try is neither told nor part of it.
+#[tokio::test]
+async fn an_approval_tells_what_its_headers_change() {
+    const HOME: &str = "111122223333";
+    const SENT: [(&str, &str); 2] = [("roll-callback", "https://a.test/done"), ("roll-forward-authorization", "Bearer abc")];
+    const ANEW: [&str; 26] = [
+        "accept", "accept-encoding", "amz-sdk-invocation-id", "amz-sdk-request", "baggage", "cdn-loop", "cf-connecting-ip", "cf-ray", "cookie", "forwarded", "idempotency-key", "sec-fetch-mode", "sentry-trace", "traceparent",
+        "tracestate", "user-agent", "via", "x-amz-date", "x-amzn-trace-id", "x-forwarded-for", "x-forwarded-port", "x-real-ip", "x-request-id", "x-roll-code-ts", "x-roll-hop-time", "x-stainless-retry-count",
+    ];
+    let d = Daemon::with_resolvers(0, |_| {}, |r| r.default_account_fn(|| Box::pin(async { Ok(HOME.to_string()) })));
+    let rules = json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }, { "product": "storage", "resources": "*", "actions": { "read": "ask" } }, { "product": "apps", "resources": "*", "actions": { "deploy": "ask", "admin": "ask" } }, { "product": "tasks", "resources": "*", "actions": { "write": "ask" } }]);
+    let (token, _) = d.token(rules, json!({})).await;
+    let token = token.as_str();
+    let d = &d;
+    let ask = |method: Method, path: &'static str, headers: Vec<(&'static str, &'static str)>| async move {
+        let (_, out) = d.send(token, method, path, None, &headers).await;
+        assert_eq!(out["code"], "approval_pending", "{path} {headers:?}: {out}");
+        let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+        list.as_array().unwrap().iter().find(|a| a["id"] == out["approval"]).unwrap().clone()
+    };
+    let past = "goes past the deploy freeze and the environment's approvals";
+    let deploy = "/v1/apps/services/svc_a/environments/production/redeploy";
+    let a = ask(Method::POST, deploy, vec![("x-roll-override", "1")]).await;
+    assert_eq!(a["carries"], json!([{ "says": past }]), "{a}");
+    assert!(a["summary"].as_str().unwrap().contains(&format!("; {past} (POST ")), "{a}");
+    // Storage's account: the default one too when it's named, and never twice.
+    let logs = "/v1/storage/buckets/logs";
+    let a = ask(Method::GET, logs, vec![("x-roll-account", HOME)]).await;
+    assert_eq!((&a["resource"], &a["carries"]), (&json!("logs"), &json!([{ "says": format!("in the storage account {HOME}") }])), "{a}");
+    let a = ask(Method::GET, logs, vec![("x-roll-account", "acme")]).await;
+    assert_eq!((&a["resource"], &a["carries"]), (&json!("acme/logs"), &Value::Null), "{a}");
+    // The id an event gets, whichever header gives it.
+    for id in ["roll-event-id", "idempotency-key"] {
+        let a = ask(Method::POST, "/v1/tasks/e/paid", vec![(id, "order-1")]).await;
+        assert_eq!(a["carries"], json!([{ "says": format!("sent with {id}"), "value": "order-1" }]), "{a}");
+    }
+    // A URL loses its password, and all of it goes when what's left holds a token.
+    let signed: &'static str = format!("https://ghp_{}:x-oauth-basic@a.test/done", "a1B2".repeat(9)).leak();
+    let done = "https://a.test/done";
+    for (sent, told) in [
+        (vec!["https://ci:hunter2@a.test/done"], "https://ci:redacted@a.test/done"),
+        (vec![signed], "[redacted]"),
+        (vec![done, "https://ci:hunter2@b.test/done"], "https://a.test/done, https://ci:redacted@b.test/done"),
+        (vec![done, "Bearer abc"], "[redacted]"),
+    ] {
+        let a = ask(Method::DELETE, "/v1/projects/pa", sent.into_iter().map(|v| ("roll-callback", v)).collect()).await;
+        assert_eq!(a["carries"], json!([{ "says": "sent with roll-callback", "value": told }]), "{a}");
+    }
+    // One roll has no words for is told by its value, and a yes isn't for another.
+    let a = ask(Method::DELETE, "/v1/projects/pa", SENT.into_iter().chain(ANEW.map(|n| (n, "1"))).collect()).await;
+    assert_eq!(a["carries"], json!([{ "says": "sent with roll-callback", "value": "https://a.test/done" }, { "says": "sent with roll-forward-authorization", "value": "[redacted]" }]), "{a}");
+    assert!(a["summary"].as_str().unwrap().contains("; sent with roll-callback, roll-forward-authorization (DELETE "), "{a}");
+    let id = a["id"].as_str().unwrap();
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await.0, StatusCode::OK);
+    let again = |name: &'static str, value: &'static str| {
+        let mut headers: Vec<(&str, &str)> = SENT.into_iter().map(|(n, v)| if n == name { (n, value) } else { (n, v) }).chain(ANEW.map(|n| (n, "2"))).collect();
+        headers.push(("x-roll-approval", id));
+        async move { d.send(token, Method::DELETE, "/v1/projects/pa", None, &headers).await }
+    };
+    for (name, value) in [("roll-callback", "https://b.test/done"), ("roll-forward-authorization", "Bearer abd")] {
+        assert_eq!(again(name, value).await.1["code"], "approval_mismatch", "{name}");
+    }
+    assert_eq!(again("roll-callback", SENT[0].1).await.0, StatusCode::OK, "the same request, with what is new at every try");
 }
 
 /// Storage's default account named by its id (`X-Roll-Account`, `?account=`) is the account a
@@ -2274,6 +2359,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         };
         // One more than a prune's batch (store.rs `PRUNE_BATCH`), so it takes two.
         for n in 0..5_001 {
@@ -2332,6 +2418,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             user: None,
             connection: None,
             rule: None,
+            outcome: None,
         };
         let mut worker = d.access.sink_worker();
         for n in 0..3 {
@@ -2562,6 +2649,7 @@ fn audit_row(n: i64, at: i64) -> roll_access::store::AuditEvent {
         user: None,
         connection: Some("conn_1".into()),
         rule: (n % 2 == 0).then_some(roll_access::decided::Decided::AskOtherwise),
+        outcome: (n % 2 == 1).then(|| "tool_error".into()),
     }
 }
 
@@ -2689,6 +2777,13 @@ async fn the_audit_log_is_a_chain_roll_signs() {
     let broken = v.broken.unwrap();
     assert_eq!((broken.reason.as_str(), broken.seq), ("edited", Some(6)), "{}", broken.detail);
     set("prj_a");
+    assert!(store.verify_audit_chain().unwrap().ok);
+    // How it ended is under the chain as the rest is: taken off, the row is no longer roll's.
+    let ended = |code: Option<&str>| db.write(|c| c.execute("UPDATE audit SET outcome = ? WHERE seq = 6", [code])).unwrap();
+    assert_eq!(store.audit_log(&Default::default()).unwrap().iter().filter(|e| e.outcome.as_deref() == Some("tool_error")).count(), 3);
+    ended(None);
+    assert_eq!(store.verify_audit_chain().unwrap().broken.map(|b| (b.reason, b.seq)), Some(("edited".into(), Some(6))));
+    ended(Some("tool_error"));
     assert!(store.verify_audit_chain().unwrap().ok);
 
     // A row deleted: a gap.
@@ -3019,7 +3114,7 @@ async fn a_deploy_past_a_freeze_is_held_as_a_deploy() {
     // With no rule about it, one yes covers both actions, and says so; remembered, neither asks again.
     let asked = card(d.send(&token, Method::POST, &redeploy("staging"), Some(json!({})), &past).await.1).await;
     assert_eq!(asked["action"], "admin", "{asked}");
-    assert!(asked["summary"].as_str().is_some_and(|s| s.starts_with("admin and write apps svc_a ")), "{asked}");
+    assert!(asked["summary"].as_str().is_some_and(|s| s.starts_with("admin and write apps svc_a; goes past the deploy freeze ")), "{asked}");
     let id = asked["id"].as_str().unwrap().to_string();
     assert_eq!(approve_with(&d, "usr_bob", &id, json!({ "remember": "1h" })).await.0, StatusCode::OK);
     assert_eq!(d.send(&token, Method::POST, &redeploy("staging"), Some(json!({})), &past).await.0, StatusCode::OK);
@@ -3042,7 +3137,7 @@ async fn a_deploy_past_a_freeze_is_held_as_a_deploy() {
         };
         let asked = card(send(Vec::new()).await.1).await;
         assert_eq!(asked["action"], "deploy", "{path}: {asked}");
-        assert!(asked["summary"].as_str().is_some_and(|s| s.starts_with("deploy and admin apps svc_a ")), "{path}: {asked}");
+        assert!(asked["summary"].as_str().is_some_and(|s| s.starts_with("deploy and admin apps svc_a")), "{path}: {asked}");
         let id = asked["id"].as_str().unwrap().to_string();
         assert_eq!(approve_with(&d, "usr_bob", &id, json!({ "remember": "1h" })).await.0, StatusCode::BAD_REQUEST, "{path}: a rule's yes is given once");
         assert_eq!(approve_with(&d, "usr_bob", &id, json!({})).await.1["state"], "pending", "{path}: one of two");
@@ -3131,6 +3226,41 @@ async fn a_presigned_upload_needs_write_too() {
     }
 }
 
+/// A link to a file hands out what's in it (docs/permissions.md): `read` as well as `reveal`, for a
+/// token, an admin's session and `/check` alike. One to upload hands out nothing.
+#[tokio::test]
+async fn a_link_to_a_file_needs_read_too() {
+    let d = Daemon::new(50);
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let rules = |actions: Value| json!([{ "product": "storage", "resources": "*", "actions": actions }]);
+    let (blind, _) = d.token(rules(json!({ "reveal": "allow", "write": "allow" })), json!({})).await;
+    let (all, grant) = d.token(rules(json!({ "read": "allow", "reveal": "allow", "write": "allow" })), json!({})).await;
+    let links = |bucket: &str| [("presign", json!({ "key": "a.txt" })), ("presign", json!({ "key": "a.txt", "method": "get" })), ("url", json!({ "key": "a.txt" }))].map(|(to, body)| (format!("/v1/storage/buckets/{bucket}/{to}"), body));
+    let upload = || Some(json!({ "key": "a.txt", "method": "PUT" }));
+    for (path, body) in links("logs") {
+        let (s, out) = d.call(&blind, Method::POST, &path, Some(body.clone())).await;
+        assert_eq!((s, out["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("read")), "{path} {body}: {out}");
+        assert_eq!(d.call(&all, Method::POST, &path, Some(body)).await.0, StatusCode::OK, "{path}");
+    }
+    assert_eq!(d.call(&blind, Method::POST, "/v1/storage/buckets/logs/presign", upload()).await.0, StatusCode::OK);
+
+    // One bucket nobody reads from.
+    let never = json!({ "never": [{ "product": "storage", "resources": [{ "id": "logs" }], "actions": ["read"] }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await.0, StatusCode::OK);
+    for (path, body) in links("logs") {
+        for (_, out) in [d.call(&all, Method::POST, &path, Some(body.clone())).await, d.as_user("usr_root", Method::POST, &path, Some(body.clone())).await] {
+            assert_eq!(out["code"], "policy_never", "{path} {body}: {out}");
+        }
+        let (_, check) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(json!({ "method": "POST", "path": path, "body": body, "token": grant }))).await;
+        assert_eq!(check["guardrail"]["index"], 0, "{path} {body}: {check}");
+    }
+    for (path, body) in links("media") {
+        assert_eq!(d.as_user("usr_root", Method::POST, &path, Some(body)).await.0, StatusCode::OK, "{path}: another bucket");
+    }
+    assert_eq!(d.call(&all, Method::POST, "/v1/storage/buckets/logs/presign", upload()).await.0, StatusCode::OK, "it reads nothing");
+}
+
 /// Storage settings whose answer holds keys: `admin` still changes and reads them, and only a token
 /// that may `reveal` sees the keys (docs/permissions.md, "Credentials in answers").
 #[tokio::test]
@@ -3204,6 +3334,171 @@ async fn storage_credentials_need_what_they_may_do() {
         let (s, v) = d.call(t, Method::GET, api, None).await;
         assert_eq!((s, needs(&v)), (StatusCode::FORBIDDEN, lacks.into()), "{v}");
         assert!(v["error"].as_str().is_some_and(|e| e.ends_with(&format!("needs reveal and admin, and this token has no {lacks}"))), "{v}");
+    }
+}
+
+/// A storage credential is held by the guardrails about each bucket it opens, for a token and an
+/// admin's session alike: the ones it names, and every one an entry could be about when it names
+/// none. One that can do nothing an entry keeps, for other buckets or in another account, is made,
+/// and `/check` says the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storage_credential_asks_the_guardrails_about_the_buckets_it_opens() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let away = down.clone();
+    let d = Daemon::with_resolvers(50, |_| {}, move |r| r.workspace = r.workspace.take().map(|w| Arc::new(Away(w, away)) as Arc<dyn Resolver>));
+    let shop = d.workspace.create("", "shop", "", None).unwrap();
+    d.workspace.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Bucket, "receipts", 0.0, 0.0).unwrap();
+    let all = json!([{ "product": "storage", "resources": "*", "actions": { "read": "allow", "write": "allow", "delete": "allow", "reveal": "allow", "admin": "allow" } }]);
+    let (token, grant) = d.token(all, json!({})).await;
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let d = &d;
+    let never = |entry: Value| async move { assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [entry] }))).await.0, StatusCode::OK) };
+    // What the token gets: an admin's session and `/check` of the token have to agree.
+    let (token, grant) = (token.as_str(), grant.as_str());
+    let asked = |method: Method, path: String, body: Value| async move {
+        let sent = || Some(body.clone()).filter(|b| !b.is_null());
+        let (s, by_token) = d.call(token, method.clone(), &path, sent()).await;
+        let (as_admin, _) = d.as_user("usr_root", method.clone(), &path, sent()).await;
+        let mut ask = json!({ "method": method.as_str(), "path": path, "token": grant });
+        if !body.is_null() {
+            ask["body"] = body.clone();
+        }
+        let (c, check) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(ask)).await;
+        assert_eq!(as_admin, s, "{path} {body}: an admin");
+        let same = match s {
+            StatusCode::OK => check["decision"] == "allow",
+            StatusCode::FORBIDDEN => check["guardrail"]["index"] == 0 && by_token["code"] == "policy_never" && by_token["guardrail"]["index"] == 0,
+            _ => c == s,
+        };
+        assert!(same, "{path} {body}: {by_token}, checked {check}");
+        (s, by_token["error"].as_str().unwrap_or_default().to_string())
+    };
+    fn key(permission: &str, buckets: Value) -> Value {
+        json!({ "name": "ci", "permission": permission, "buckets": buckets })
+    }
+    fn session(permission: &str, buckets: Value) -> Value {
+        json!({ "permission": permission, "buckets": buckets })
+    }
+    let (keys, sessions) = ("/v1/storage/keys", "/v1/storage/roles/uploader/sessions");
+
+    // One bucket nobody deletes from.
+    never(json!({ "product": "storage", "resources": [{ "id": "logs" }], "actions": ["delete"] })).await;
+    for (path, body) in [(keys, key as fn(&str, Value) -> Value), (sessions, session as fn(&str, Value) -> Value)] {
+        for buckets in [json!(["logs"]), json!(["media", "logs"])] {
+            let (s, why) = asked(Method::POST, path.into(), body("write", buckets.clone())).await;
+            assert!(s == StatusCode::FORBIDDEN && why.contains("never delete storage logs"), "{path} {buckets}: {s} {why}");
+        }
+        // None named, or none roll can read: it opens that one too, and the refusal says the way on.
+        for buckets in [Value::Null, json!([]), json!("media"), json!(["media", 1])] {
+            let (s, why) = asked(Method::POST, path.into(), body("admin", buckets.clone())).await;
+            assert!(s == StatusCode::FORBIDDEN && why.contains("--bucket <name>") && why.contains("(guardrail never[0], never delete storage logs)"), "{path} {buckets}: {s} {why}");
+        }
+        assert_eq!(asked(Method::POST, path.into(), body("write", json!(["media"]))).await.0, StatusCode::OK, "{path}: another bucket");
+        assert_eq!(asked(Method::POST, path.into(), body("read", Value::Null)).await.0, StatusCode::OK, "{path}: it deletes nothing");
+        assert_eq!(asked(Method::POST, format!("{path}?account=acme"), body("write", Value::Null)).await.0, StatusCode::OK, "{path}: another account's buckets");
+        assert_eq!(d.call(OPERATOR, Method::POST, path, Some(body("write", Value::Null))).await.0, StatusCode::OK, "{path}: the operator's own token");
+    }
+    // The developer API's service key does everything in every bucket: its settings open without it,
+    // saying which rule keeps it out and whose that is; a rotation, which would only show it, doesn't
+    // run.
+    let settings = [(Method::GET, "/v1/storage/api", Value::Null), (Method::PUT, "/v1/storage/api/auth", json!({}))];
+    let both = |method: &Method, path: String, body: &Value| {
+        let (method, sent) = (method.clone(), Some(body.clone()).filter(|b| !b.is_null()));
+        async move { [d.call(token, method.clone(), &path, sent.clone()).await.1, d.as_user("usr_root", method, &path, sent).await.1] }
+    };
+    let without = |out: &Value, entry: &str| {
+        let why = out["left_out"]["service_key"].as_str().unwrap_or_default();
+        assert_eq!((&out["service_key"], &out["anon_key"]), (&json!("[redacted]"), &json!("anon-1")), "{out}");
+        assert!(why.contains(&format!("only whoever holds roll's operator token can change that rule (guardrail never[0], {entry})")), "{out}");
+    };
+    for (method, path, body) in &settings {
+        assert_eq!(asked(method.clone(), path.to_string(), body.clone()).await.0, StatusCode::OK, "{path}");
+        for out in both(method, path.to_string(), body).await {
+            without(&out, "never delete storage logs");
+        }
+        for out in both(method, format!("{path}?account=acme"), body).await {
+            assert!(out["service_key"] == "service-1" && out["left_out"].is_null(), "{path}: another account's: {out}");
+        }
+    }
+    let rotate = "/v1/storage/api/keys/rotate";
+    let (s, why) = asked(Method::POST, rotate.into(), Value::Null).await;
+    assert!(s == StatusCode::FORBIDDEN && why.contains("only whoever holds roll's operator token can change that rule (guardrail never[0], never delete storage logs)"), "{s} {why}");
+    assert_eq!(asked(Method::POST, format!("{rotate}?account=acme"), Value::Null).await.0, StatusCode::OK);
+    never(json!({ "product": "storage", "resources": [{ "id": "acme/logs" }], "actions": ["delete"] })).await;
+    for (path, buckets, want) in [("?account=acme", json!(["logs"]), 403u16), ("?account=acme", Value::Null, 403), ("", json!(["logs"]), 200), ("", Value::Null, 200)] {
+        assert_eq!(asked(Method::POST, format!("{keys}{path}"), key("write", buckets.clone())).await.0, want, "{path} {buckets}");
+    }
+
+    // A project's: a key that only reads opens what's in it, and what comes into it later.
+    never(json!({ "product": "storage", "resources": [{ "project": shop.id }], "actions": ["read"] })).await;
+    for (buckets, want) in [(json!(["receipts"]), 403u16), (Value::Null, 403), (json!(["media"]), 200)] {
+        assert_eq!(asked(Method::POST, keys.into(), key("read", buckets.clone())).await.0, want, "{buckets}");
+    }
+    down.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(asked(Method::POST, keys.into(), key("read", json!(["media"]))).await.0, StatusCode::SERVICE_UNAVAILABLE, "which project it's in can't be read");
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // About all of storage: naming buckets is no way on, and the refusal doesn't say it is.
+    never(json!({ "product": "storage", "actions": ["read"] })).await;
+    for buckets in [json!(["media"]), Value::Null] {
+        let (s, why) = asked(Method::POST, keys.into(), key("read", buckets.clone())).await;
+        assert!(s == StatusCode::FORBIDDEN && !why.contains("--bucket"), "{buckets}: {s} {why}");
+    }
+
+    // The settings still open when it's what may be shown that's kept.
+    never(json!({ "product": "storage", "actions": ["reveal"] })).await;
+    let (method, path, body) = &settings[0];
+    assert_eq!(asked(method.clone(), path.to_string(), body.clone()).await.0, StatusCode::OK);
+    for out in both(method, path.to_string(), body).await {
+        without(&out, "never reveal storage");
+    }
+
+    // An entry about another product is no bucket's.
+    never(json!({ "product": "postgres", "resources": [{ "id": "logs" }], "actions": ["delete"] })).await;
+    assert_eq!(asked(Method::POST, keys.into(), key("admin", Value::Null)).await.0, StatusCode::OK);
+}
+
+/// The CDN Worker's keys sign links to every account's files: an entry about any bucket or project
+/// keeps them out of the Worker's settings, for a token and an admin's session, and says which. The
+/// other settings stay, and an answer that never had the keys is as it was.
+#[tokio::test]
+async fn the_cdn_workers_keys_ask_the_guardrails_about_every_bucket() {
+    let d = Daemon::new(50);
+    let shop = d.workspace.create("", "shop", "", None).unwrap();
+    let (token, _) = d.token(json!([{ "product": "storage", "resources": "*", "actions": { "read": "allow", "write": "allow", "delete": "allow", "reveal": "allow", "admin": "allow" } }]), json!({})).await;
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let d = &d;
+    let both = |path: &'static str| {
+        let token = token.clone();
+        async move { [d.call(&token, Method::GET, path, None).await, d.as_user("usr_root", Method::GET, path, None).await] }
+    };
+    let keys = ["ROLL_CDN_PRESIGN_SECRET", "ROLL_CDN_JWT_SECRET"];
+    let (worker, plain) = ("/v1/storage/cdn/worker?secrets=true", "/v1/storage/cdn/worker");
+    for resources in [json!([{ "id": "logs" }]), json!([{ "id": "acme/logs" }]), json!([{ "project": shop.id }]), json!("*")] {
+        let entry = json!({ "product": "storage", "resources": resources, "actions": ["delete"] });
+        assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [entry] }))).await.0, StatusCode::OK);
+        // Naming an account changes nothing: the keys are every account's.
+        for path in [worker, "/v1/storage/cdn/worker?secrets=true&account=acme"] {
+            for (s, out) in both(path).await {
+                assert_eq!((s, &out["vars"]["ROLL_ORIGIN"]), (StatusCode::OK, &json!("https://s3.test")), "{path} {entry}: {out}");
+                assert!(!out.to_string().contains("sign-"), "{path} {entry}: {out}");
+                for k in keys {
+                    let why = out["left_out"][k].as_str().unwrap_or_default();
+                    assert!(why.contains("only whoever holds roll's operator token can change that rule (guardrail never[0], never delete storage"), "{path} {entry}: {out}");
+                }
+            }
+        }
+        for (s, out) in both(plain).await {
+            assert_eq!((s, &out["left_out"]), (StatusCode::OK, &Value::Null), "{entry}: {out}");
+        }
+        assert_eq!(d.call(OPERATOR, Method::GET, worker, None).await.1["vars"][keys[0]], "sign-1", "the operator's own token");
+    }
+    // One about another product keeps nothing here.
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [{ "product": "redis", "actions": ["delete"] }] }))).await.0, StatusCode::OK);
+    for (s, out) in both(worker).await {
+        assert_eq!((s, &out["vars"][keys[1]], &out["left_out"]), (StatusCode::OK, &json!("sign-2"), &Value::Null), "{out}");
     }
 }
 
@@ -6024,6 +6319,7 @@ async fn an_agents_activity_and_feedback_reach_the_operator() {
                 user: None,
                 connection: None,
                 rule: None,
+                outcome: None,
             });
         }
         let jumps = d.access.store.failure_jumps(now, &|_| false).unwrap();
@@ -6600,6 +6896,90 @@ async fn a_guardrail_on_a_project_holds_while_the_project_cant_be_read() {
     assert_eq!(ids(&listed), ["pb"], "{listed}");
 }
 
+/// Something at home in a project counts for a guardrail on it whether or not a card shows it there,
+/// and for nothing that allows: a token for the project reaches it once its card is there. While the
+/// home can't be read the guardrail holds, and what it isn't about goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guardrail_on_a_project_holds_what_is_at_home_there_without_a_card() {
+    let d = Daemon::new(50);
+    let shop = d.workspace.create("", "shop", "", None).unwrap().id;
+    d.workspace.set_home(&roll_workspace::Actor::operator(), &shop, roll_workspace::Kind::Postgres, "pa", false).unwrap();
+    let may = |resources: Value| json!([{ "product": "postgres", "resources": resources, "actions": { "read": "allow", "write": "allow", "delete": "allow" } }]);
+    let (token, grant) = d.token(may(json!("*")), json!({})).await;
+    let (shops, _) = d.token(may(json!([{ "project": shop }])), json!({})).await;
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let (pa, pb, query) = ("/v1/projects/pa", "/v1/projects/pb", "/v1/endpoints/ep_pa/query");
+    let never = |action: &str| json!({ "never": [{ "product": "postgres", "resources": [{ "project": shop }], "actions": [action] }] });
+
+    // Tried out before any guardrail names a project.
+    assert_eq!(d.call(&token, Method::DELETE, pa, None).await.0, StatusCode::OK);
+    d.audit_until("/v1/access/audit?action=delete", |l| l.as_array().is_some_and(|l| !l.is_empty())).await;
+    let (_, tried) = d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(json!({ "policy": never("delete"), "days": 1 }))).await;
+    assert_eq!((&tried["rows"][0]["grant"], &tried["rows"][0]["would_be"]), (&json!(grant), &json!("deny")), "{tried}");
+
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never("delete"))).await.0, StatusCode::OK);
+    for (who, (s, out)) in [("token", d.call(&token, Method::DELETE, pa, None).await), ("admin", d.as_user("usr_root", Method::DELETE, pa, None).await)] {
+        assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("policy_never")), "{who}: {out}");
+    }
+    assert_eq!(d.call(&token, Method::DELETE, pb, None).await.0, StatusCode::OK);
+    // The guardrail knows it's at home there, and the project's token still doesn't reach it.
+    assert_eq!(d.call(&shops, Method::POST, query, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.call(&shops, Method::GET, "/v1/projects", None).await, (StatusCode::OK, json!([])));
+
+    let homes = |from: &str, to: &str| test_db(d._dir.path().join("workspace.db"), "workspace").write(|c| c.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), ())).unwrap();
+    homes("homes", "homes_away");
+    for (who, (s, out)) in [("token", d.call(&token, Method::DELETE, pa, None).await), ("admin", d.as_user("usr_root", Method::DELETE, pa, None).await)] {
+        assert_eq!((s, out["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")), "{who}: {out}");
+    }
+    assert_eq!(d.call(&token, Method::POST, query, None).await.0, StatusCode::OK, "not a delete");
+    assert_eq!(d.call(&shops, Method::POST, query, None).await.0, StatusCode::FORBIDDEN, "refused for certain, whatever its home is");
+    homes("homes_away", "homes");
+
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never("read"))).await.0, StatusCode::OK);
+    let listed = d.call(&token, Method::GET, "/v1/projects", None).await.1;
+    assert_eq!(ids(&listed), ["pb"], "{listed}");
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never("delete"))).await.0, StatusCode::OK);
+    d.workspace.place(roll_workspace::Scope::All, &shop, roll_workspace::Kind::Postgres, "pa", 0.0, 0.0).unwrap();
+    assert_eq!(d.call(&shops, Method::POST, query, None).await.0, StatusCode::OK, "its card is there now");
+}
+
+/// A guardrail holds while roll can't look up what a path names (an endpoint's database): one that
+/// names a project, and one that names the database itself. What's known to be somewhere else goes
+/// on: a person's database is at home in one project, whatever its canvases say.
+#[tokio::test]
+async fn a_guardrail_holds_while_nobody_can_say_what_a_path_names() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (lost, down) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (l, away) = (lost.clone(), down.clone());
+    let d = Daemon::with_resolvers(50, |_| {}, move |r| {
+        r.workspace = r.workspace.take().map(|w| Arc::new(Away(w, away)) as Arc<dyn Resolver>);
+        r.look_fn("endpoint", move |id: &str| if l.load(SeqCst) { Err("the database is down".into()) } else { Ok(id.strip_prefix("ep_").map(str::to_string)) });
+    });
+    let shop = d.workspace.create("", "shop", "", None).unwrap().id;
+    d.workspace.place(roll_workspace::Scope::All, &shop, roll_workspace::Kind::Postgres, "pa", 0.0, 0.0).unwrap();
+    let (token, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]), json!({})).await;
+    let query = "/v1/endpoints/ep_pa/query";
+    for named in [json!({ "project": shop }), json!({ "id": "pa" })] {
+        let never = json!([{ "product": "postgres", "resources": [named], "actions": ["write"] }]);
+        assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never }))).await.0, StatusCode::OK);
+        assert_eq!(d.call(&token, Method::POST, query, None).await.0, StatusCode::FORBIDDEN, "{named}");
+        assert_eq!(d.call(&token, Method::POST, "/v1/endpoints/ep_pb/query", None).await.0, StatusCode::OK, "{named}");
+        lost.store(true, SeqCst);
+        let (s, out) = d.call(&token, Method::POST, query, None).await;
+        assert_eq!((s, out["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")), "{named}: {out}");
+        lost.store(false, SeqCst);
+    }
+
+    d.people.add("usr_alice", "alice");
+    let alices = d.workspace.create("usr_alice", "alices", "", None).unwrap().id;
+    d.workspace.set_home(&roll_workspace::Actor::operator(), &alices, roll_workspace::Kind::Postgres, "pb", false).unwrap();
+    let never = json!([{ "product": "postgres", "resources": [{ "project": shop }], "actions": ["write"] }]);
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never }))).await.0, StatusCode::OK);
+    down.store(true, SeqCst);
+    assert_eq!(d.as_user("usr_alice", Method::POST, "/v1/endpoints/ep_pb/query", None).await.0, StatusCode::OK, "at home in alices");
+}
+
 /// Two of the operator's projects and a guardrail that names the first, about something else than
 /// moving and about agents only; a token that may do everything, and roll's admin, whom the policy
 /// exempts. Neither takes anything out of `shop`.
@@ -6760,8 +7140,8 @@ async fn a_service_never_goes_out_of_a_guarded_project() {
     let (of, to, sides) = (projects.clone(), projects.clone(), projects.clone());
     let s = Shop::new("apps", move |r| {
         r.project_fn("apps", move |id: &str| Ok(of.get().map(|(shop, blog)| if id == "svc_shop" { shop.clone() } else { blog.clone() })));
-        r.in_projects_fn("apps-transfer", move |tid: &str| to.get().map(|(_, blog)| (tid.to_string(), vec![blog.clone()])));
-        r.in_projects_fn("apps-transfer-sides", move |_: &str| sides.get().map(|(shop, blog)| ("svc_shop".to_string(), vec![shop.clone(), blog.clone()])));
+        r.in_projects_fn("apps-transfer", move |tid: &str| Ok(to.get().map(|(_, blog)| (tid.to_string(), vec![blog.clone()]))));
+        r.in_projects_fn("apps-transfer-sides", move |_: &str| Ok(sides.get().map(|(shop, blog)| ("svc_shop".to_string(), vec![shop.clone(), blog.clone()]))));
     })
     .await;
     projects.set((s.shop.clone(), s.blog.clone())).unwrap();
@@ -6926,6 +7306,59 @@ async fn a_policy_this_server_never_understood_is_no_yes() {
     assert!(!d.access.policy().unwrap().never.is_empty());
 }
 
+/// A bucket's setting that sends into another bucket: storage asks the gate about that one, and
+/// hears what the token's rules say, what the policy keeps from everyone (an admin too) and what it
+/// makes agents ask about.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_bucket_is_held_to_rules_and_guardrails() {
+    let d = Daemon::new(50);
+    let logs = "/v1/storage/buckets/logs";
+    let set = |t: String| {
+        let d = &d;
+        async move {
+            let (s, v) = d.call(&t, Method::PATCH, logs, Some(json!({}))).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            (v["media"].clone(), v["acme/media"].clone(), v["unheld"].clone())
+        }
+    };
+    let rule = |resources: Value| json!([{ "product": "storage", "resources": resources, "actions": { "read": "allow", "admin": "allow" } }]);
+    let (all, _) = d.token(rule(json!("*")), json!({})).await;
+    let (one, _) = d.token(rule(json!([{ "id": "logs" }, { "id": "acme/media" }])), json!({})).await;
+    assert_eq!(set(all.clone()).await, (json!(true), json!(true), json!(false)));
+    assert_eq!(set(one).await, (json!(false), json!(true), json!(false)));
+    assert_eq!(set(OPERATOR.into()).await, (Value::Null, Value::Null, json!(true)), "nobody asks about the operator, and the gate says so");
+
+    let policy = |p: Value| {
+        let d = &d;
+        async move { assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(p)).await.0, StatusCode::OK) }
+    };
+    policy(json!({ "never": [{ "product": "storage", "resources": [{ "id": "media" }], "actions": ["admin"] }] })).await;
+    assert_eq!(set(all.clone()).await, (json!(false), json!(true), json!(false)));
+    let held = json!({ "media": false, "acme/media": true, "unheld": false });
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    assert_eq!(d.as_user("usr_root", Method::PATCH, logs, Some(json!({}))).await, (StatusCode::OK, held.clone()));
+
+    // Forwarded to the node that owns storage: the admin is held there by the request it carries.
+    let hop = |headers: &[(&str, &str)]| {
+        let (d, csrf) = (&d, roll_auth::csrf_token("rls_usr_root"));
+        let mut h: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        h.extend([("cookie".into(), "roll_session=rls_usr_root".into()), ("x-roll-csrf".into(), csrf)]);
+        async move {
+            let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            d.raw("", Method::PATCH, "/internal/storage/control", Body::from("{}"), &h, None).await
+        }
+    };
+    assert_eq!(hop(&[("x-roll-storage-uri", logs)]).await, (StatusCode::OK, held));
+    assert_eq!(hop(&[]).await.0, StatusCode::BAD_REQUEST, "one that doesn't say what it carries");
+    assert_eq!(hop(&[("x-roll-storage-uri", "/v1/tasks/schedules/sch_1")]).await.0, StatusCode::FORBIDDEN);
+    // Nothing kept from anyone: the gate says so, on every node.
+    policy(json!({})).await;
+    let free = json!({ "media": null, "acme/media": null, "unheld": true });
+    assert_eq!(d.as_user("usr_root", Method::PATCH, logs, Some(json!({}))).await, (StatusCode::OK, free.clone()));
+    assert_eq!(hop(&[("x-roll-storage-uri", logs)]).await, (StatusCode::OK, free));
+}
+
 /// Who can do X on a resource (docs/permissions.md, "Who can do X"): every principal the evaluator
 /// lets do it, with its outcome and the rule or role that gives it. A `*` token, one naming the
 /// resource and one that only asks are there; one naming another resource and an expired one aren't.
@@ -6984,7 +7417,33 @@ async fn who_can_do_x_on_a_resource() {
     let (s, mine) = d.as_user("usr_cy", Method::GET, &path, None).await;
     assert_eq!(s, StatusCode::OK, "{mine}");
     assert_eq!(lines(&mine), vec![("usr_cy".to_string(), "person allow".to_string())]);
+    assert_eq!(mine["seen"], "own");
     assert_eq!(lines(&d.as_user("usr_eve", Method::GET, &path, None).await.1), vec![]);
+
+    // The project's owner sees who reaches it through the project: its people, their tokens
+    // without what those are called or name, and the grants that are the project's own. Of anyone
+    // else's, only that there are some.
+    let mine = json!([{ "product": "previews", "resources": "*", "actions": { "write": "ask" } }]);
+    let (s, cys) = d.as_user("usr_cy", Method::POST, "/v1/access/tokens", Some(json!({ "name": "for my other client", "rules": mine }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{cys}");
+    let cys = cys["grant"]["id"].as_str().unwrap().to_string();
+    let (s, theirs) = d.as_user("usr_ada", Method::GET, &path, None).await;
+    assert_eq!((s, theirs["seen"].as_str(), theirs["outside"].as_bool()), (StatusCode::OK, Some("project"), Some(true)), "{theirs}");
+    let mut want = vec![(named.clone(), "token allow".to_string()), (cys.clone(), "token ask".into()), ("usr_ada".into(), "person allow".into()), ("usr_cy".into(), "person allow".into())];
+    want.sort();
+    assert_eq!(lines(&theirs), want, "{theirs}");
+    let line = |who: &str| theirs["lines"].as_array().unwrap().iter().find(|l| l["id"] == who).unwrap().clone();
+    assert_eq!((line(&cys)["handle"].as_str(), line(&cys)["name"].as_str(), line(&cys)["private"].as_bool(), line(&cys).get("rule")), (Some("cy"), Some("a token"), Some(true), None));
+    assert_eq!(line(&cys)["role"], json!({ "project": id, "role": "developer" }), "what bounds it here");
+    assert_eq!(line(&named)["name"], "named");
+    // Her token sees it only where it may manage the preview itself.
+    for (actions, seen) in [(json!({ "write": "allow" }), "own"), (json!({ "admin": "allow" }), "project")] {
+        let rules = json!([{ "product": "access", "resources": "*", "actions": { "admin": "allow" } }, { "product": "previews", "resources": "*", "actions": actions }]);
+        let (s, t) = d.as_user("usr_ada", Method::POST, "/v1/access/tokens", Some(json!({ "name": seen, "rules": rules }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{t}");
+        let (s, r) = d.call(t["token"].as_str().unwrap(), Method::GET, &path, None).await;
+        assert_eq!((s, r["seen"].as_str()), (StatusCode::OK, Some(seen)), "{r}");
+    }
 }
 
 /// `user` (handle `handle`) joins `project` as `role`, invited by its owner `by`.

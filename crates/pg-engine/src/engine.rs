@@ -201,6 +201,17 @@ struct Registry {
     time: i64,
 }
 
+impl Registry {
+    /// Who owns `d` for a catalog that doesn't say (`shared::DatabaseAttrs::owner`): as CREATE DATABASE left it. (Not the
+    /// entry's owner, which is the next one's as soon as ALTER DATABASE .. OWNER TO has committed: another database's
+    /// catalog gets owner and ACL together a moment later. A session there read the new owner beside the old ACL.)
+    fn unsaid_owner(&self, d: &DbEntry) -> u32 {
+        let first = |s: &Arc<SharedCatalog>| s.databases.get(&d.oid).and_then(|a| a.first_owner);
+        let named = |s: &Arc<SharedCatalog>| s.roles.values().find(|x| x.name == d.owner).map(|x| x.oid);
+        self.shared.as_ref().and_then(|s| first(s).or_else(|| named(s))).unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
+    }
+}
+
 /// `Registry::changing`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Changing {
@@ -344,15 +355,22 @@ enum Claim<'a> {
 /// starts; "shared catalog commit": a commit of the cluster-wide catalogs, `shared_lock`
 /// just taken; "relation lock <name> <mode>": a DDL command about to lock a relation in
 /// that lock mode (`ShareUpdateExclusiveLock`, ...),
-/// `Ddl::note_lock`; "index models <table>": a modelled table's rows read for the models of
+/// `Ddl::note_lock`; "serializable snapshot <pid>": a SERIALIZABLE transaction about to be
+/// registered with its snapshot; "serializable commit <pid>": one's commit visible, SSI not
+/// told yet; "index models <table>": a modelled table's rows read for the models of
 /// indexes it lacks, `sizing::ensure`), and how many threads wait there now.
 static HOLD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
+
+/// Whether `HOLD` names a point: all that is read where none does.
+static HOLDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hold every thread that comes to `point` there, until this is called again (None: hold
 /// none) or a minute has passed: for tests of what waits for what.
 #[doc(hidden)]
 pub fn hold_for_test(point: Option<&str>) {
-    HOLD.lock().0 = point.map(str::to_owned);
+    let mut h = HOLD.lock();
+    h.0 = point.map(str::to_owned);
+    HOLDS.store(point.is_some(), Ordering::SeqCst);
 }
 
 /// How many threads `hold_for_test` holds now.
@@ -361,7 +379,15 @@ pub fn held_for_test() -> usize {
     HOLD.lock().1
 }
 
+#[inline]
 pub(crate) fn hold_at(point: impl FnOnce() -> String) {
+    if HOLDS.load(Ordering::Relaxed) {
+        hold_here(point);
+    }
+}
+
+#[cold]
+fn hold_here(point: impl FnOnce() -> String) {
     let mut h = HOLD.lock();
     if h.0.is_none() {
         return;
@@ -846,11 +872,16 @@ impl Engine {
         self.refusing.store(true, Ordering::Release);
     }
 
+    /// The shutdown under way waits no longer than `within` for its walsenders' clients.
+    pub fn hurry_shutdown(&self, within: Duration) {
+        self.repl.hurry(within);
+    }
+
     pub fn refusing_connections(&self) -> bool {
         self.refusing.load(Ordering::Acquire)
     }
 
-    /// Client backends connected (not the engine's own workers).
+    /// Client backends connected (not the engine's own workers, nor walsenders).
     pub fn client_backends(&self) -> usize {
         self.backends.lock().values().filter(|b| b.activity.lock().backend_type.is_none()).count()
     }
@@ -862,7 +893,6 @@ impl Engine {
         self.backends
             .lock()
             .values()
-            .filter(|b| b.activity.lock().backend_type.is_none())
             .filter_map(|b| b.socket.as_ref().map(|(s, _)| s.clone()))
             .collect()
     }
@@ -1837,6 +1867,7 @@ impl Engine {
                 .collect()
         };
         for (db, _closing) in closing {
+            hold_at(|| format!("closing {}", db.name));
             if !db.store.fenced() {
                 crate::exec::sizing::persist_estimates(&db);
                 if let Err(e) = db.persist_sequences() {
@@ -3053,6 +3084,7 @@ impl Engine {
         // (Apply workers hold sessions: they end before the databases close.)
         self.workers.shutdown();
         self.autovacuum.shutdown();
+        self.repl.drain();
         self.repl.slots.flush();
         for b in self.backends.lock().values() {
             Self::terminate(b);
@@ -3338,13 +3370,9 @@ impl Cluster for Engine {
         self.statements.as_ref()
     }
 
-    fn database_owner(&self, name: &str) -> Option<String> {
-        self.registry
-            .lock()
-            .databases
-            .iter()
-            .find(|d| d.name == name)
-            .map(|d| d.owner.clone())
+    fn database_owner(&self, name: &str) -> Option<u32> {
+        let r = self.registry.lock();
+        r.databases.iter().find(|d| d.name == name).map(|d| r.unsaid_owner(d))
     }
 
     fn database_options(&self, oid: u32) -> DbOptions {
@@ -3380,16 +3408,7 @@ impl Cluster for Engine {
 
     fn databases(&self) -> Vec<(u32, String, u32)> {
         let r = self.registry.lock();
-        let owner = |name: &str| {
-            r.shared
-                .as_ref()
-                .and_then(|s| s.roles.values().find(|x| x.name == name).map(|x| x.oid))
-                .unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID)
-        };
-        r.databases
-            .iter()
-            .map(|d| (d.oid, d.name.clone(), owner(&d.owner)))
-            .collect()
+        r.databases.iter().map(|d| (d.oid, d.name.clone(), r.unsaid_owner(d))).collect()
     }
 
     fn activity(&self) -> Vec<Activity> {
@@ -3727,6 +3746,10 @@ impl Cluster for Engine {
 
     fn opened_databases(&self) -> Vec<Arc<Database>> {
         self.open.lock().dbs.values().cloned().collect()
+    }
+
+    fn locking_databases(&self) -> Vec<Arc<Database>> {
+        self.shared_objects.databases()
     }
 
     fn set_wait(&self, pid: i32, event: Option<(&'static str, &'static str)>) {

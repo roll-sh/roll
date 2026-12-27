@@ -1,0 +1,575 @@
+> CREATE ROLE regress_gc_ann
+-- CREATE ROLE
+
+> CREATE ROLE regress_gc_bob
+-- CREATE ROLE
+
+> CREATE ROLE regress_gc_car
+-- CREATE ROLE
+
+> CREATE ROLE regress_gc_vow
+-- CREATE ROLE
+
+> CREATE ROLE regress_gc_grp
+-- CREATE ROLE
+
+> CREATE FUNCTION gc_kind(what text, rights text) RETURNS TABLE(step text, answer text) LANGUAGE plpgsql AS $$
+> DECLARE s text[];
+> BEGIN
+>   FOREACH s SLICE 1 IN ARRAY ARRAY[['ann', 'GRANT %s ON %s TO regress_gc_bob WITH GRANT OPTION'], ['bob', 'GRANT %s ON %s TO regress_gc_bob WITH GRANT OPTION'], ['bob', 'GRANT %s ON %s TO regress_gc_bob'],
+>       ['bob', 'GRANT %s ON %s TO regress_gc_car WITH GRANT OPTION'], ['car', 'GRANT %s ON %s TO regress_gc_bob WITH GRANT OPTION'], ['car', 'GRANT %s ON %s TO regress_gc_ann WITH GRANT OPTION'],
+>       ['car', 'GRANT %s ON %s TO regress_gc_vow, regress_gc_bob WITH GRANT OPTION'], ['ann', 'REVOKE %s ON %s FROM regress_gc_bob'], ['ann', 'REVOKE %s ON %s FROM regress_gc_bob CASCADE'], ['bob', 'GRANT %s ON %s TO regress_gc_vow']] LOOP
+>     step := s[1] || ': ' || split_part(s[2], ' ', 1);
+>     BEGIN
+>       EXECUTE 'SET LOCAL ROLE regress_gc_' || s[1];
+>       EXECUTE format(s[2], rights, what);
+>       answer := 'ok';
+>     EXCEPTION WHEN OTHERS THEN answer := SQLSTATE || ' ' || SQLERRM;
+>     END;
+>     RETURN NEXT;
+>   END LOOP;
+>   RESET ROLE;
+> END $$
+-- CREATE FUNCTION
+
+> SET client_min_messages = error
+-- SET
+
+> CREATE TABLE gc_t(a int, b int)
+-- CREATE TABLE
+
+> ALTER TABLE gc_t OWNER TO regress_gc_ann
+-- ALTER TABLE
+
+> SELECT * FROM gc_kind('TABLE gc_t', 'SELECT, INSERT')
+step:text | answer:text
+ann: GRANT | ok
+ann: REVOKE | 2BP01 dependent privileges exist
+ann: REVOKE | ok
+bob: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+bob: GRANT | 42501 permission denied for table gc_t
+bob: GRANT | ok
+bob: GRANT | ok
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | ok
+-- SELECT 10
+
+> SELECT relacl FROM pg_class WHERE relname = 'gc_t'
+relacl:1034
+{regress_gc_ann=arwdDxtm/regress_gc_ann}
+-- SELECT 1
+
+> SELECT * FROM gc_kind('TABLE gc_t', 'SELECT (a), UPDATE (a)')
+step:text | answer:text
+ann: GRANT | ok
+ann: REVOKE | 2BP01 dependent privileges exist
+ann: REVOKE | ok
+bob: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+bob: GRANT | 42501 permission denied for column "a" of relation "gc_t"
+bob: GRANT | ok
+bob: GRANT | ok
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | ok
+-- SELECT 10
+
+> SELECT attacl FROM pg_attribute WHERE attrelid = 'gc_t'::regclass AND attname = 'a'
+attacl:1034
+NULL
+-- SELECT 1
+
+> CREATE SEQUENCE gc_s
+-- CREATE SEQUENCE
+
+> ALTER SEQUENCE gc_s OWNER TO regress_gc_ann
+-- ALTER SEQUENCE
+
+> SELECT * FROM gc_kind('SEQUENCE gc_s', 'USAGE')
+step:text | answer:text
+ann: GRANT | ok
+ann: REVOKE | 2BP01 dependent privileges exist
+ann: REVOKE | ok
+bob: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+bob: GRANT | 42501 permission denied for sequence gc_s
+bob: GRANT | ok
+bob: GRANT | ok
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | ok
+-- SELECT 10
+
+> SELECT relacl FROM pg_class WHERE relname = 'gc_s'
+relacl:1034
+{regress_gc_ann=rwU/regress_gc_ann}
+-- SELECT 1
+
+> CREATE SCHEMA gc_n
+-- CREATE SCHEMA
+
+> ALTER SCHEMA gc_n OWNER TO regress_gc_ann
+-- ALTER SCHEMA
+
+> SELECT * FROM gc_kind('SCHEMA gc_n', 'ALL')
+step:text | answer:text
+ann: GRANT | ok
+ann: REVOKE | 2BP01 dependent privileges exist
+ann: REVOKE | ok
+bob: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+bob: GRANT | 42501 permission denied for schema gc_n
+bob: GRANT | ok
+bob: GRANT | ok
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | ok
+-- SELECT 10
+
+> SELECT nspacl FROM pg_namespace WHERE nspname = 'gc_n'
+nspacl:1034
+{regress_gc_ann=UC/regress_gc_ann}
+-- SELECT 1
+
+> CREATE FUNCTION gc_f() RETURNS int LANGUAGE sql AS 'SELECT 1'
+-- CREATE FUNCTION
+
+> ALTER FUNCTION gc_f() OWNER TO regress_gc_ann
+-- ALTER FUNCTION
+
+> SELECT * FROM gc_kind('FUNCTION gc_f()', 'ALL')
+step:text | answer:text
+ann: GRANT | ok
+ann: REVOKE | 2BP01 dependent privileges exist
+ann: REVOKE | ok
+bob: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+bob: GRANT | ok
+bob: GRANT | ok
+bob: GRANT | ok
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | ok
+-- SELECT 10
+
+> SELECT proacl FROM pg_proc WHERE proname = 'gc_f'
+proacl:1034
+{=X/regress_gc_ann,regress_gc_ann=X/regress_gc_ann}
+-- SELECT 1
+
+> CREATE DOMAIN gc_d AS int
+-- CREATE DOMAIN
+
+> ALTER DOMAIN gc_d OWNER TO regress_gc_ann
+-- ALTER DOMAIN
+
+> SELECT * FROM gc_kind('TYPE gc_d', 'ALL')
+step:text | answer:text
+ann: GRANT | ok
+ann: REVOKE | 2BP01 dependent privileges exist
+ann: REVOKE | ok
+bob: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+bob: GRANT | ok
+bob: GRANT | ok
+bob: GRANT | ok
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | ok
+-- SELECT 10
+
+> SELECT typacl FROM pg_type WHERE typname = 'gc_d'
+typacl:1034
+{=U/regress_gc_ann,regress_gc_ann=U/regress_gc_ann}
+-- SELECT 1
+
+> CREATE FOREIGN DATA WRAPPER gc_w
+-- CREATE FOREIGN DATA WRAPPER
+
+> GRANT USAGE ON FOREIGN DATA WRAPPER gc_w TO regress_gc_ann
+-- GRANT
+
+> CREATE SERVER gc_v FOREIGN DATA WRAPPER gc_w
+-- CREATE SERVER
+
+> ALTER SERVER gc_v OWNER TO regress_gc_ann
+-- ALTER SERVER
+
+> SELECT * FROM gc_kind('FOREIGN SERVER gc_v', 'ALL')
+step:text | answer:text
+ann: GRANT | ok
+ann: REVOKE | 2BP01 dependent privileges exist
+ann: REVOKE | ok
+bob: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+bob: GRANT | 42501 permission denied for foreign server gc_v
+bob: GRANT | ok
+bob: GRANT | ok
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | ok
+-- SELECT 10
+
+> SELECT srvacl FROM pg_foreign_server WHERE srvname = 'gc_v'
+srvacl:1034
+{regress_gc_ann=U/regress_gc_ann}
+-- SELECT 1
+
+> SELECT lo_create(36470)
+lo_create:oid
+36470
+-- SELECT 1
+
+> ALTER LARGE OBJECT 36470 OWNER TO regress_gc_ann
+-- ALTER LARGE OBJECT
+
+> SELECT * FROM gc_kind('LARGE OBJECT 36470', 'ALL')
+step:text | answer:text
+ann: GRANT | ok
+ann: REVOKE | 2BP01 dependent privileges exist
+ann: REVOKE | ok
+bob: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+bob: GRANT | 42501 permission denied for large object large object 36470
+bob: GRANT | ok
+bob: GRANT | ok
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | 0LP01 grant options cannot be granted back to your own grantor
+car: GRANT | ok
+-- SELECT 10
+
+> SELECT lomacl FROM pg_largeobject_metadata WHERE oid = 36470
+lomacl:1034
+{regress_gc_ann=rw/regress_gc_ann}
+-- SELECT 1
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> GRANT SELECT ON gc_t TO regress_gc_bob WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_bob
+-- SET
+
+> GRANT SELECT (b) ON gc_t TO regress_gc_car WITH GRANT OPTION
+ERROR 0LP01: grant options cannot be granted back to your own grantor
+
+> GRANT SELECT (b) ON gc_t TO regress_gc_car
+-- GRANT
+
+> SET ROLE regress_gc_car
+-- SET
+
+> GRANT SELECT (b) ON gc_t TO regress_gc_vow
+-- GRANT
+
+> RESET ROLE
+-- RESET
+
+> SELECT relacl, (SELECT attacl FROM pg_attribute WHERE attrelid = c.oid AND attname = 'b') FROM pg_class c WHERE relname = 'gc_t'
+relacl:1034 | attacl:1034
+{regress_gc_ann=arwdDxtm/regress_gc_ann,regress_gc_bob=r*/regress_gc_ann} | {regress_gc_car=r/regress_gc_bob}
+-- SELECT 1
+
+> CREATE TABLE gc_u(a int)
+-- CREATE TABLE
+
+> ALTER TABLE gc_u OWNER TO regress_gc_ann
+-- ALTER TABLE
+
+> GRANT regress_gc_grp TO regress_gc_bob
+-- GRANT ROLE
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> GRANT SELECT, UPDATE ON gc_u TO regress_gc_bob WITH GRANT OPTION
+-- GRANT
+
+> GRANT SELECT ON gc_u TO regress_gc_grp WITH GRANT OPTION
+-- GRANT
+
+> GRANT UPDATE ON gc_u TO regress_gc_car WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_bob
+-- SET
+
+> GRANT SELECT, UPDATE ON gc_u TO regress_gc_bob WITH GRANT OPTION
+ERROR 0LP01: grant options cannot be granted back to your own grantor
+
+> GRANT SELECT ON gc_u TO regress_gc_bob WITH GRANT OPTION
+-- GRANT
+
+> GRANT SELECT, UPDATE ON gc_u TO regress_gc_car, regress_gc_ann WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_car
+-- SET
+
+> GRANT SELECT, UPDATE ON gc_u TO regress_gc_bob WITH GRANT OPTION
+-- GRANT
+
+> GRANT UPDATE ON gc_u TO regress_gc_bob WITH GRANT OPTION
+-- GRANT
+
+> GRANT SELECT ON gc_u TO regress_gc_vow WITH GRANT OPTION
+-- GRANT
+
+> RESET ROLE
+-- RESET
+
+> SELECT relacl FROM pg_class WHERE relname = 'gc_u'
+relacl:1034
+{regress_gc_ann=arwdDxtm/regress_gc_ann,regress_gc_bob=r*w*/regress_gc_ann,regress_gc_grp=r*/regress_gc_ann,regress_gc_car=w*/regress_gc_ann,regress_gc_bob=r*/regress_gc_bob,regress_gc_car=r*w*/regress_gc_bob,regress_gc_ann=r*w*/regress_gc_bob,regress_gc_bob=r*w*/regress_gc_car,regress_gc_vow=r*/regress_gc_car}
+-- SELECT 1
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> REVOKE SELECT ON gc_u FROM regress_gc_bob
+-- REVOKE
+
+> RESET ROLE
+-- RESET
+
+> SELECT relacl FROM pg_class WHERE relname = 'gc_u'
+relacl:1034
+{regress_gc_ann=arwdDxtm/regress_gc_ann,regress_gc_bob=w*/regress_gc_ann,regress_gc_grp=r*/regress_gc_ann,regress_gc_car=w*/regress_gc_ann,regress_gc_bob=r*/regress_gc_bob,regress_gc_car=r*w*/regress_gc_bob,regress_gc_ann=r*w*/regress_gc_bob,regress_gc_bob=r*w*/regress_gc_car,regress_gc_vow=r*/regress_gc_car}
+-- SELECT 1
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> REVOKE SELECT ON gc_u FROM regress_gc_grp
+-- REVOKE
+
+> REVOKE ALL ON gc_u FROM regress_gc_car
+-- REVOKE
+
+> REVOKE ALL ON gc_u FROM regress_gc_car CASCADE
+-- REVOKE
+
+> RESET ROLE
+-- RESET
+
+> SELECT relacl FROM pg_class WHERE relname = 'gc_u'
+relacl:1034
+{regress_gc_ann=arwdDxtm/regress_gc_ann,regress_gc_bob=w*/regress_gc_ann,regress_gc_bob=r*/regress_gc_bob,regress_gc_car=r*w*/regress_gc_bob,regress_gc_ann=r*w*/regress_gc_bob,regress_gc_bob=r*w*/regress_gc_car,regress_gc_vow=r*/regress_gc_car}
+-- SELECT 1
+
+> CREATE TABLE gc_o(a int)
+-- CREATE TABLE
+
+> ALTER TABLE gc_o OWNER TO regress_gc_ann
+-- ALTER TABLE
+
+> GRANT regress_gc_ann TO regress_gc_vow
+-- GRANT ROLE
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> GRANT SELECT ON gc_o TO regress_gc_bob, regress_gc_vow WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_bob
+-- SET
+
+> GRANT SELECT ON gc_o TO regress_gc_vow WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_vow
+-- SET
+
+> GRANT SELECT ON gc_o TO regress_gc_bob WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> REVOKE ALL ON gc_o FROM regress_gc_bob
+-- REVOKE
+
+> REVOKE ALL ON gc_o FROM regress_gc_vow
+-- REVOKE
+
+> RESET ROLE
+-- RESET
+
+> SELECT relacl FROM pg_class WHERE relname = 'gc_o'
+relacl:1034
+{regress_gc_ann=arwdDxtm/regress_gc_ann,regress_gc_vow=r*/regress_gc_bob,regress_gc_bob=r*/regress_gc_vow}
+-- SELECT 1
+
+> CREATE TABLE gc_b(a int)
+-- CREATE TABLE
+
+> ALTER TABLE gc_b OWNER TO regress_gc_ann
+-- ALTER TABLE
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> GRANT SELECT ON gc_b TO regress_gc_bob, regress_gc_grp, regress_gc_car WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_bob
+-- SET
+
+> GRANT SELECT ON gc_b TO regress_gc_car WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_car
+-- SET
+
+> GRANT SELECT ON gc_b TO regress_gc_vow
+-- GRANT
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> REVOKE ALL ON gc_b FROM regress_gc_bob
+-- REVOKE
+
+> RESET ROLE
+-- RESET
+
+> REVOKE regress_gc_grp FROM regress_gc_bob
+-- REVOKE ROLE
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> REVOKE ALL ON gc_b FROM regress_gc_car
+-- REVOKE
+
+> RESET ROLE
+-- RESET
+
+> SELECT relacl FROM pg_class WHERE relname = 'gc_b'
+relacl:1034
+{regress_gc_ann=arwdDxtm/regress_gc_ann,regress_gc_grp=r*/regress_gc_ann,regress_gc_car=r*/regress_gc_bob,regress_gc_vow=r/regress_gc_car}
+-- SELECT 1
+
+> RESET client_min_messages
+-- RESET
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> GRANT SELECT (a), SELECT (b) ON gc_t TO regress_gc_vow
+-- GRANT
+
+> GRANT UPDATE ON gc_t TO regress_gc_car WITH GRANT OPTION
+-- GRANT
+
+> GRANT USAGE ON SEQUENCE gc_s TO regress_gc_car WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_car
+-- SET
+
+> REVOKE SELECT ON gc_t FROM regress_gc_vow
+WARNING 01006: no privileges could be revoked for "gc_t"
+WARNING 01006: no privileges could be revoked for column "tableoid" of relation "gc_t"
+WARNING 01006: no privileges could be revoked for column "cmax" of relation "gc_t"
+WARNING 01006: no privileges could be revoked for column "xmax" of relation "gc_t"
+WARNING 01006: no privileges could be revoked for column "cmin" of relation "gc_t"
+WARNING 01006: no privileges could be revoked for column "xmin" of relation "gc_t"
+WARNING 01006: no privileges could be revoked for column "ctid" of relation "gc_t"
+WARNING 01006: no privileges could be revoked for column "a" of relation "gc_t"
+WARNING 01006: no privileges could be revoked for column "b" of relation "gc_t"
+-- REVOKE
+
+> REVOKE UPDATE ON SEQUENCE gc_s FROM regress_gc_vow
+WARNING 01006: no privileges could be revoked for "gc_s"
+ERROR 42501: permission denied for column "tableoid" of relation "gc_s"
+
+> REVOKE ALL ON gc_t FROM regress_gc_vow
+-- REVOKE
+
+> GRANT ALL (a) ON gc_t TO regress_gc_vow
+-- GRANT
+
+> SET ROLE regress_gc_grp
+-- SET
+
+> REVOKE SELECT ON gc_t FROM regress_gc_vow
+ERROR 42501: permission denied for table gc_t
+
+> RESET ROLE
+-- RESET
+
+> SELECT attname, attacl FROM pg_attribute WHERE attrelid = 'gc_t'::regclass AND attacl IS NOT NULL ORDER BY attnum
+attname:name | attacl:1034
+a | {regress_gc_vow=r/regress_gc_ann,regress_gc_vow=w/regress_gc_car}
+b | {regress_gc_car=r/regress_gc_bob,regress_gc_vow=r/regress_gc_ann}
+-- SELECT 2
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> REVOKE SELECT ON gc_t FROM regress_gc_vow
+-- REVOKE
+
+> RESET ROLE
+-- RESET
+
+> SELECT attname, attacl FROM pg_attribute WHERE attrelid = 'gc_t'::regclass AND attacl IS NOT NULL ORDER BY attnum
+attname:name | attacl:1034
+a | {regress_gc_vow=w/regress_gc_car}
+b | {regress_gc_car=r/regress_gc_bob}
+-- SELECT 2
+
+> SET ROLE regress_gc_ann
+-- SET
+
+> GRANT SELECT ON LARGE OBJECT 36470 TO regress_gc_bob WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_bob
+-- SET
+
+> GRANT SELECT ON LARGE OBJECT 36470 TO regress_gc_car WITH GRANT OPTION
+-- GRANT
+
+> SET ROLE regress_gc_car
+-- SET
+
+> GRANT SELECT ON LARGE OBJECT 36470 TO regress_gc_vow
+-- GRANT
+
+> RESET ROLE
+-- RESET
+
+> DROP OWNED BY regress_gc_bob
+-- DROP OWNED
+
+> SELECT lomacl FROM pg_largeobject_metadata WHERE oid = 36470
+lomacl:1034
+{regress_gc_ann=rw/regress_gc_ann}
+-- SELECT 1
+
+> SELECT lo_unlink(36470)
+lo_unlink:int4
+1
+-- SELECT 1
+
+> DROP TABLE gc_t, gc_u, gc_o, gc_b
+-- DROP TABLE
+
+> DROP SEQUENCE gc_s
+-- DROP SEQUENCE
+
+> DROP SCHEMA gc_n
+-- DROP SCHEMA
+
+> DROP FUNCTION gc_f(), gc_kind(text, text)
+-- DROP FUNCTION
+
+> DROP DOMAIN gc_d
+-- DROP DOMAIN
+
+> DROP FOREIGN DATA WRAPPER gc_w CASCADE
+NOTICE 00000: drop cascades to server gc_v
+-- DROP FOREIGN DATA WRAPPER
+
+> DROP ROLE regress_gc_ann, regress_gc_bob, regress_gc_car, regress_gc_vow, regress_gc_grp
+-- DROP ROLE
+

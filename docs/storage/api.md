@@ -744,7 +744,9 @@ PATCH  /v1/storage/buckets/{name}  { …, file_size_limit?: number | string | nu
 ```
 
 - The project and its keys are created on first use. Reading them takes a grant's `admin` and
-  `reveal`: the service key does everything in the account.
+  `reveal`: the service key does everything in the account. When a guardrail is about one of the
+  account's buckets the view comes without it (`"[redacted]"`), and `left_out: { service_key }` says
+  why ([permissions.md](../permissions.md), "Guardrails").
 - `/v1/storage/api` and its key and auth routes are the operator's. A signed-in IAM user gets
   403 `OperatorOnly`. The rules routes are authorized as `s3:GetBucketPolicy` and
   `s3:PutBucketPolicy` on the bucket.

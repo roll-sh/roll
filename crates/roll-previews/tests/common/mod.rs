@@ -257,6 +257,8 @@ pub struct FakeData {
     pub branch_now: Mutex<Option<Vec<String>>>,
     /// Masks applied: (branch, columns).
     pub masks: Mutex<Vec<(String, std::collections::BTreeMap<String, String>)>>,
+    /// The columns its parents hide themselves: column → mask, which always stays (`Err`: can't be read).
+    pub own_masks: Mutex<Result<std::collections::BTreeMap<String, String>, String>>,
     /// Branched from history at (Postgres's fake keeps history; the others don't).
     pub at: Mutex<Vec<i64>>,
     /// What `columns` answers, by parent (`Err`: it sleeps).
@@ -297,6 +299,7 @@ impl FakeData {
             fail_snapshot_deletes: AtomicUsize::new(0),
             schema: Mutex::new(None),
             masks: Mutex::new(Vec::new()),
+            own_masks: Mutex::new(Ok(Default::default())),
             at: Mutex::new(Vec::new()),
             columns: Mutex::new(Default::default()),
             branch_now: Mutex::new(None),
@@ -407,6 +410,11 @@ impl Brancher for FakeData {
             anyhow::bail!("the product is down");
         }
         self.delete(if self.kind == Kind::Postgres { parent } else { from }, snapshot, name).await
+    }
+    async fn hide_as_parent(&self, _parent: &str, columns: &mut std::collections::BTreeMap<String, String>) -> anyhow::Result<Vec<String>> {
+        let own = self.own_masks.lock().clone().map_err(anyhow::Error::msg)?;
+        columns.extend(own.clone());
+        Ok(own.into_keys().collect())
     }
     async fn find_snapshot(&self, parent: &str, from: &str, name: &str) -> anyhow::Result<Option<String>> {
         self.find(if self.kind == Kind::Postgres { parent } else { from }, name).await
@@ -1160,6 +1168,8 @@ pub struct FakeSecrets {
     pub placeholder_hosts: Mutex<Vec<(String, Vec<String>)>>,
     /// Values every resolve answers (static secrets).
     pub values: Mutex<Vec<(String, String)>>,
+    /// What every resolve says is wrong (`KEY: why`).
+    pub problems: Mutex<Vec<String>>,
     /// Why each resolve was asked for (`logs`: values read to mask output).
     pub reasons: Mutex<Vec<String>>,
 }
@@ -1184,7 +1194,7 @@ impl roll_previews::ports::Secrets for FakeSecrets {
         let followed = self.followed.lock().clone();
         let values = self.values.lock().clone();
         if !dynamic || !self.dynamic.load(Ordering::SeqCst) {
-            return Ok(roll_previews::ports::Resolved { followed, values, ..Default::default() });
+            return Ok(roll_previews::ports::Resolved { followed, values, problems: self.problems.lock().clone(), ..Default::default() });
         }
         let n = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
         let values = values.into_iter().chain([("DB_PASSWORD".into(), format!("pw-{n}"))]).collect();

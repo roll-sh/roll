@@ -219,3 +219,60 @@ async fn an_account_has_what_its_plan_gives() {
     };
     tokio::time::timeout(std::time::Duration::from_secs(20), again).await.expect("there is room again");
 }
+
+/// An account whose database is written over and over, and never closes, fills no more than so many times what it may store:
+/// then nothing is written until there is room.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_that_rewrites_without_end_is_stopped() {
+    use tenant_control::{Allowance, Engine as _, Limits, Payer};
+    let shared = Shared::new("mysql_stopped");
+    let n = shared.node_that_flushes("a", 1 << 20).await;
+    let c = &n.mysql.control;
+    // (16 MB with its history until nothing new is made, and 32 until nothing is written. Old versions of rows count as data
+    // until a merge.)
+    let limits = Some(Limits::new(10, 8_000_000, 2));
+    c.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
+    c.paid_by(Box::new(|_| Ok(Some(Payer { account: "usr_a".into(), percent: 100 }))));
+    n.engine.paid_by(|_| Payer { account: "usr_a".into(), percent: 100 });
+    let (id, url) = n.create("a").await;
+    let mut w = n.connect(&url).await.unwrap();
+    w.query_drop("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a VARBINARY(1000))").await.unwrap();
+    w.query_drop("INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) SELECT RANDOM_BYTES(1000) FROM n").await.unwrap();
+    // One that has written already, and is in the middle of its transaction. It keeps the database open, too.
+    let mut middle = n.connect(&url).await.unwrap();
+    middle.query_drop("CREATE TABLE u (a INT)").await.unwrap();
+    middle.query_drop("BEGIN").await.unwrap();
+    middle.query_drop("INSERT INTO u VALUES (1)").await.unwrap();
+    let mut refused = None;
+    for _ in 0..400 {
+        let r = w.query_drop("UPDATE t SET a = RANDOM_BYTES(1000)").await;
+        c.usage.flush().await;
+        if let Err(e) = r {
+            refused = Some(e);
+            break;
+        }
+    }
+    let no = refused.unwrap_or_else(|| panic!("nothing stops it: {:?}", c.catalog.held("usr_a")));
+    assert!(matches!(&no, mysql_async::Error::Server(e) if e.code == 1290 && e.message.contains("eep a shorter history")), "{no}");
+    let held = c.catalog.held("usr_a").unwrap();
+    assert!(n.engine.node.is_loaded(&id) && held.all_bytes >= 32_000_000 && held.stored_bytes < 8_000_000, "{held:?}");
+    let rows: Option<i64> = w.query_first("SELECT COUNT(*) FROM t").await.unwrap();
+    assert_eq!(rows, Some(300));
+    for write in ["DELETE FROM t", "DROP TABLE t", "INSERT INTO u VALUES (2)"] {
+        assert_eq!(code(w.query_drop(write).await.unwrap_err()), 1290, "{write}");
+    }
+    middle.query_drop("INSERT INTO u VALUES (3)").await.unwrap();
+    middle.query_drop("COMMIT").await.unwrap();
+    // A shorter history helps at once, and also after it was only read and closed.
+    drop((w, middle));
+    n.engine.close(&id).await.unwrap();
+    n.ok("PATCH", &format!("/v1/mysql/databases/{id}"), json!({ "history_days": 0 })).await;
+    assert_eq!(n.console(&id, "SELECT COUNT(*) FROM t").await, json!([[300]]));
+    n.engine.close(&id).await.unwrap();
+    c.usage.flush().await;
+    let held = c.catalog.held("usr_a").unwrap();
+    assert!(held.all_bytes < 16_000_000, "{held:?}");
+    let mut w = n.connect(&url).await.unwrap();
+    w.query_drop("DELETE FROM t").await.unwrap();
+    assert_eq!(n.console(&id, "SELECT a FROM u ORDER BY a").await, json!([[1], [3]]));
+}

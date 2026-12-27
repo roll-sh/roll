@@ -180,6 +180,8 @@ interface Queue { name: string; vhost: string; type: "classic" | "quorum" | "str
   rates: { publish: number; deliver: number; ack: number; redeliver: number };
   dead_letter_exchange: string | null; dead_lettered: number; is_dlq: boolean;   // something dead-letters into it
   messages_leaving?: number;   // dead letters that haven't arrived in the next queue yet
+  messages_leaving_wait?: "pace" | "room" | "not_taken";   // why: the vhost's messages move by themselves as fast as they may;
+                               // the vhost holds too much for one message to become several; the next queue doesn't take them
   first_offset?: number; next_offset?: number }                                   // streams
 interface Consumer { consumer_tag: string; channel: number; connection: number; ack_required: boolean; exclusive: boolean; priority: number; active: boolean; prefetch: number }
 interface Exchange { name: string; vhost: string; type: string; durable: boolean; auto_delete: boolean; internal: boolean;

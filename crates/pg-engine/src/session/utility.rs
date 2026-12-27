@@ -170,7 +170,11 @@ impl Session {
                         }
                         self.ensure_txn();
                         if let Some(t) = &self.txn {
-                            t.borrow_mut().import_snapshot(&id)?;
+                            // (Given to it with its first snapshot otherwise, which this is.)
+                            let deferrable = self.state.settings.borrow().bool("transaction_deferrable");
+                            let mut t = t.borrow_mut();
+                            t.deferrable = deferrable;
+                            t.import_snapshot(&id)?;
                         }
                     }
                     "SESSION CHARACTERISTICS" => {
@@ -340,7 +344,7 @@ impl Session {
         Ok(QueryResult::command(tag))
     }
 
-    fn set_transaction(&mut self, opts: &[pb::Node]) -> Result<()> {
+    pub(super) fn set_transaction(&mut self, opts: &[pb::Node]) -> Result<()> {
         if self.status == TxnStatus::Idle && !self.implicit && !self.multi_stmt && !self.pipelining {
             self.raise_notice(warning(
                 code::NO_ACTIVE_SQL_TRANSACTION,

@@ -1651,8 +1651,10 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     `<data>/replslots.json` (temp file + rename; fsynced on create / drop / advance; confirmed
     positions written as they move), temporary slots dropped with their session or at its
     next error (PostgresMain's ReplicationSlotCleanup). PostgreSQL's errors, limits and array
-    order (a new slot takes the first free place). Creation waits for the transactions running
-    when it starts (as SnapBuild's consistent point does), then takes the consistent point
+    order (a new slot takes the first free place). Creation waits for every transaction with an
+    id when it starts (`Xids::all_running`; a snapshot's `xip` leaves out those past its xmax, the
+    newest), on their locks (`wait_running`: lock_timeout, a cancel or a deadlock ends it and the
+    slot goes; until it is made pg_replication_slots doesn't show it, 18.6's does), then takes the consistent point
     under the database's commit lock (`Store::with_commit_lock`): every later commit of the
     database has a later position, and a snapshot at that store state (SNAPSHOT 'use' /
     'export') holds exactly the earlier ones.
@@ -1673,6 +1675,11 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     the records and a PREPARE record (two-phase decoding), COMMIT / ROLLBACK PREPARED their own;
     a recovered prepared transaction keeps logging (`log::recovered`). What every slot of a
     database confirmed is removed (`Repl::gc`).
+    A transaction without an id hasn't decided yet: `log::logs_inserts` says no for it, so a
+    path that skips the hooks (`StoredInsert`: rows copied as stored) asks as its first row
+    goes in, with the id taken (`StoredInsert::logged`); before a371-19 a transaction whose
+    first write was INSERT .. SELECT into a table without indexes was not in the stream at all.
+    TRUNCATE takes an id with or without a slot, so that a new slot waits for it.
   - **Decoding** (`repl/decode.rs`, `repl/plugin.rs`): commit records in position order, each
     transaction's records with their positions, driving the plugin as logical.c does: BEGIN /
     changes / COMMIT, streaming blocks once a transaction outgrows logical_decoding_work_mem
@@ -1720,6 +1727,12 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     conflicts are logged as PostgreSQL 18 logs them. The launcher looks every 0.5 s while the
     cluster has subscriptions (or for 10 s after
     subscription DDL woke it) and sleeps otherwise: no periodic work without subscriptions.
+    Shutdown (a371-20): the workers have 18.6's backend types, so a smart shutdown doesn't wait
+    for them as for clients; `Workers::end` stops them and interrupts one that waits for a lock
+    (a prepared transaction's too). On the publisher `Repl::drain` lets the walsenders send what
+    is committed and waits for the clients' confirmation, as 18.6 at most wal_sender_timeout
+    without progress; unlike 18.6 SIGINT gives up after 10 s, a second signal at once
+    (`hurry_shutdown`), and SIGQUIT ends the process during that wait too.
     Verified (agent 87, debug build, PostgreSQL 18.6 publisher): initial copy of three tables
     (PK, REPLICA IDENTITY FULL, unique), then 10,000 small transactions plus PK updates,
     TRUNCATE and FULL-identity updates, both sides identical (row counts, sums, md5 of every
@@ -8374,6 +8387,10 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
   a reader's own temporary tables and schema in front; the answer, an error's text and every row are compared after each step.
 - `keys` (random-queries/keys.py, on owners.py's loop): foreign keys over 41 kinds of key, equal values written differently, the child's type
   or collation another one, indexes of every shape, every action, both sides partitioned; `1` and `1.0`, `a` and `A` count as different.
+- `counted` (random-queries/counted.py): how often volatile calls run; `cshape.py <finds>` sorts them.
+- `rings` (random-queries/rings.py): random GRANT .. WITH GRANT OPTION / GRANTED BY, REVOKE .. CASCADE, memberships, owners, SET ROLE and
+  default privileges; every ACL and membership compared after each statement. A statement the two differ in is undone on both and the
+  sequence goes on. DROP OWNED may take more than in 18.6 (on purpose), counted and not reported.
 - `rights` (random-sessions): one session changes grants, policies, owners and views' and functions' rights beside others that read and
   write under a role with kept plans, cursors, views and functions with their owner's rights.
 - `collect.py <dir> again` / `gone`: the judge runs every open find on a new build, and found.md says what is gone.
@@ -42261,6 +42278,56 @@ Goldens a365_rules_rights, a365_rules_between, a365_rules_defaults.
 Wrong still, with or without rules: INSERT .. SELECT and DEFAULT VALUES through a view don't take its column defaults, and no INSERT takes those of a view further down (cand/a365-36b).
 Open: a SQL function's DELETE on a relation with a DO ALSO rule is refused ("DO ALSO rules are not supported .."), it is bound as a WITH item; 18.6 runs it.
 
+## A user function's call runs for each row (agent 365, cand/a365-43, 2026-12-26)
+
+**One id stored in every row.** `DO $$ BEGIN INSERT INTO p (id) SELECT id FROM src; END $$` with `DEFAULT uid()` ran `uid()` once: so did any VOLATILE user function whose arguments read nothing of the row
+(none, constants, the function's own variables), in every statement of a PL/pgSQL or SQL function, trigger, procedure or DO block, since 3069ca913a (1 November). At the top level it was right.
+
+- `subquery_rows_here` keeps the rows of an InitPlan for as long as the rows of the queries around it are the same (`enclosing_cache`). Inside a function there is always such a row, its variables. A call
+  (`Subquery::func`) is no InitPlan but a FuncExpr: it is kept there no more, whatever its volatility.
+- **A call in a condition that no row changes** (`WHERE allowed(p_user)`, HAVING) is tested once as the scan starts (a One-Time Filter): `optimize::mark_gates` marks it (`FnShow::gates`), and
+  that one is kept. It ran for every row when it had no arguments, at the top level too.
+  Not a policy's, USING and WITH CHECK, nor a view's check option: 18.6 asks those of each row, whose
+  answer may change while the statement runs. **Checks of written rows had the same fault**: inside functions, procedures, triggers and DO blocks a policy's WITH CHECK or a view's check option that
+  calls a VOLATILE user function, or a STABLE one with constant arguments, was asked of the first row and its answer taken for the others.
+- Different still: GROUP BY and DISTINCT over a STABLE call of constants run it for each row, where 18.6 drops the constant key: a function that says STABLE and isn't gives a group for each value.
+- Different in how often a function runs, not in what is stored: a condition no row changes isn't run at all over an empty table (18.6 runs it first, so one that raises raises there; older), and once in a
+  recursive term (18.6: each round); a window's PARTITION BY call runs again for comparisons, LIMIT's is run twice, a set-returning select list's runs once less, a SQL
+  function declared IMMUTABLE that isn't is folded again for each planning.
+Golden a365_calls.
+
+## A row's conditions stop at the first that isn't true (agent 365, cand/a365-49, 2026-12-27)
+
+A list of conditions on a row ends at the first that isn't true, a NULL as well as a false one, and what follows isn't evaluated (ExecQual): `expr::eval_bool`. The value of an AND goes on after a NULL. A cursor that runs its scan's
+conditions itself (`session/cursor.rs` `step_qual`) stops there too now, and so do policies' and view's checks of a written row, MERGE's, a partial index's predicate as it is built, and a foreign table's local conditions. **Whatever
+decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a CHECK constraint, an aggregate's FILTER, a publication's row filter, PL/pgSQL's conditions. Test: object_rights `a_policy_that_is_null_hides_its_row_from_a_cursor`.
+
+## Rules: the levels of the views above, and whose rights a condition reads with (agent 365, cand/a365-48, 2026-12-27)
+
+- **Through security barrier views to a view with rules, or with INSTEAD OF triggers**: the rows the rules' actions read (`modified_rows`) and the target's own (`bind_target`, MERGE's) come from that view's query, not a scan, and only a
+  scan orders its quals by security level. Each barrier's condition is below a barrier of its own over them now (`optimize::add_view_barriers`), around the target alone where the statement has FROM / USING items (`at_first`, over a table too); **one that
+  reads no column as well: safety never depends on what stands below**. Only a leakproof condition that went below a security barrier has none, and a scan orders its quals by level (`add_view_security`, which puts barriers over anything else). EXPLAIN shows the levels as 18.6's one Subquery Scan, its quals in their order (`view_levels`).
+- **A rule's condition reads with the rights of the rule's owner** (setRuleCheckAsUser), as its actions did: `bind_over_rels` takes the owner, for the rows an action reads and for the statement beside a conditional INSTEAD rule. Its
+  functions are called by whoever runs the statement. Making a rule only looks at the condition, as before.
+Golden a365_rule_levels; object_rights `a_barrier_over_any_view_with_rules_hides_its_rows`, `a_barrier_condition_without_columns_hides_every_row`, each with a control: the same writes must fail where the row is shown.
+
+## Each call of a SQL function is a run of its own (agent 365, cand/a365-45, 2026-12-27)
+
+**The same number given out again, an account taken below zero.** The statement of a SQL function that isn't inlined (`Plan::Context`) runs in the context of the statement that calls it, and that keeps things by what the
+plan names them: a sub-select's answer above all. A VOLATILE function called for several rows of one statement had, from its second call on, the answers of the first: `INSERT INTO no SELECT coalesce((SELECT max(a) FROM no), 0) + 1
+RETURNING a` gave 1, 1, 1. PL/pgSQL functions, CALL and triggers run in contexts of their own and were right.
+
+- `exec::Run` is what one run keeps: sub-selects' answers (`subq_cache`, `enclosing_cache`), the sets made for IN, EXISTS and scalar sub-selects, SubPlans' trees and memo, WITH queries and work tables, the calls a scan
+  bound, the rows moved to another partition, catalogs read for rescans. `ExecCtx::in_run` gives the context another one for as long as a part of that run goes on, and its own back however it ends (an error, a recursive call).
+- `ContextNode` has one for each call, from its planning to its last row. A plan made for a call numbers its sub-selects by itself: they could be the calling statement's numbers too.
+- **A new thing kept in ExecCtx by a plan's id or address belongs in `Run`**, unless it is right for every run of the statement (estimates).
+- **A condition no row changes** (`FnShow::gates`, a365-43) is asked once a run: kept in `gate_cache`, of `Run`, and a recursive term has its own in each round (`with_gates`), as a setting may change between. A cursor is
+  one run for all its FETCHes (`Kept`).
+- Open, older (reviews of a365-43): equal USING checks of a FOR ALL policy are asked twice of a new row, 18.6 asks equal ones once; MERGE asks the SELECT policy again of the row it matched; `a.id IN (SELECT .. WHERE f(o.id))`
+  over the rows of a query around runs the inner query for each `a` (9 s for 18.6's 3 ms with 2,000 rows).
+- A STABLE function's sub-selects are run for each call as well, as in 18.6: a call costs what they cost.
+Golden a365_runs (each function twice: the first use of a session alone looks right).
+
 ## Definitions that come back to themselves (agent 365, cand/a365-41, 2026-12-26)
 
 - **Anybody who may create a view could end the server**: `CREATE OR REPLACE VIEW v AS SELECT k FROM v; UPDATE v SET k = 1` (INSERT, DELETE and MERGE too, two views over each other) ran down
@@ -49543,6 +49610,56 @@ again (`RelFiles::unlaid`; not remembered over a restart whose estimate was kept
 statement. ANALYZE and REINDEX fail as 18.6's do. User functions still run for other rows in a writer's statement, which 18.6's never do: a369-0g3 reads
 the stored entries instead. Test `tests/index_functions.rs`.
 
+**A prepared transaction's catalog records** (a364-73, 2026-12-27). Its state record has the records it changed and what they were (`twophase::catalog_records`).
+Not every one is JSON: a member of a set (`persist.rs`, `sets:`; class_has_triggers ..) is a key with an empty value. `catmerge::recovered` read them all as
+JSON: after a prepared DROP TABLE of a table with a trigger the server didn't start. Read a stored record by `persist::stored_json`, which knows each tag's
+form from the table of fields. **A new map or set needs a line in `twophase::tests::KINDS`** (a statement that writes it), else the test fails and names it.
+OPEN: one prepared transaction that can't be read still keeps the whole server from starting (its error names the transaction and the database). To start without
+its database: only where the identity record says for certain which it is; and until it opens the transaction has to count as running for everything
+cluster-wide: its id, VACUUM of shared objects, the store's clean-up, pg_prepared_xacts, and a way to roll it back (branch wip/a364-73-start has the start).
+
+**A right comes from the owner, through whomever, or falls** (a364-70, 2026-12-26; catalog/acl.rs). A grantee could give their grant option back to
+themselves, or in a ring (bob to car to bob): the owner's REVOKE .. CASCADE then left both reading. `acl_update` refuses it as 18.6 does (0LP01,
+`check_circularity`; for a column only its own list counts, not the table's option). `recursive_revoke` counts options held through a membership, as
+18.6, but not those that come back to the grantee in a ring of direct grants. **Not as 18.6, on purpose**: two who each have the option from the owner may
+grant it to each other (there and here); after the owner's REVOKE .. CASCADE from both, 18.6 leaves both the right for good, here it is gone (and the
+REVOKE without CASCADE is 2BP01). A ring that lost its last grant by the owner before this build isn't reached by a REVOKE of theirs: tools/damaged-tables.sql
+finds it and says what ends it. As in 18.6: a column's right granted by the TABLE's option stays when that goes (the tool lists it). `grants_stand` follows rights to the owner too (two sessions' REVOKEs can leave a ring). A database's
+owner is in the shared catalog only once set, so `DatabaseAttrs::first_owner` keeps whose it was; `SharedCatalog::given_away` does for databases and
+tablespaces what catmerge's does, for the transactions of other databases. **A new class with an owner and an ACL needs its row in `Catalog::acl_owner`**
+(and, shared, in `SharedCatalog::owners_of`). A REVOKE on a relation goes on to every column (`grant_columns`), with 18.6's warnings and its 42501 on a
+sequence. Tests: sql/a364_grant_circularity.sql, ddl_merge.rs. OPEN: ALTER TABLESPACE pg_default OWNER TO does nothing; relacl stays NULL after a REVOKE
+that takes nothing (18.6 writes the default out); DROP OWNED also takes rights others than the owner gave (18.6 leaves them; decided: ours stays); a commit of a GRANT takes 85 ms
+with 3,000 objects that have ACLs.
+
+**Owner and rights of an object don't merge apart** (a364-69, 2026-12-26). An ACL says who granted. Two transactions' catalogs were merged item by
+item, so a GRANT made beside an open ALTER .. OWNER TO kept the old owner as grantor (schemas, functions, types, servers): rights that the new
+owner's REVOKE doesn't touch, and a right revoked beside it came back. `catmerge::given_away` gives the object's ACL to the new owner on every side before
+the merge (aclnewowner), as if the GRANT had come first. `grants_stand`: a merge that would leave a right whose grantor no longer has the grant option
+fails (40001). A new owner beside another change of the object's own record is that change first and the ALTER after it. 18.6 refuses one of the two ("tuple
+concurrently updated") or waits; that comes with a364-51b's locks. Memberships: 18.6 itself leaves a membership granted beside the REVOKE of its
+grantor's ADMIN OPTION; ours refuses it. Tests: ddl_merge.rs (an owner's change beside every GRANT and REVOKE). tools/damaged-tables.sql lists rights without a
+basis (`rights`).
+
+**A statement asks everything again of a row it waited for** (a364-68b, 2026-12-26; since the first version). After a wait, UPDATE and DELETE checked
+only those parts of the WHERE clause that read nothing but the target's own columns: a join, `xmin = <old>` (optimistic locking) and row security
+weren't asked again; MERGE didn't look at the view or the SELECT policies; FOR UPDATE joined the new version with any row of a VALUES, function, CTE or
+sub-select. **One place now, `exec/epq.rs`**: the row's newest version beside the same rows of the others, over the whole condition (`UpdatePlan::recheck`,
+an `Asked`: policies, then the rest). The source's row has all columns the condition reads, so no plan runs again and a statement that meets no changed
+row pays nothing. **An EXISTS or IN that 18.6 makes a join is asked for the same inner row** (`found_again`), found again from the version read, and only
+if what it reads of the row changed. FOR UPDATE does run its plan again, its other sources pinned (`rowmarks::with_copies`, `with_rows`, `pinned`): the
+copies are added when the plan is opened, so EXPLAIN shows the plan as it was (counts go to the plan's own nodes: `Instr::made_of`), and once per plan
+(`KeptCopies`); a level without such a source isn't touched. System columns of the locked table are read behind the row's key (`key_first`).
+On purpose not as 18.6: NOT EXISTS is asked again over all rows (18.6 changes a row that no longer qualifies), and so are the arms of a UNION ALL.
+Large objects: lo_unlink locks the pages it drops, and everything that changes an object's metadata locks and reads it again (a GRANT brought a dropped
+one back), `Ddl::locked_lo`: the owner, the rights and the caller's roles are those under the lock (a364-68c: who had just given the object away could still
+grant rights on it). MERGE (a364-68c): only a sub-select that pull_up_sublinks makes a join is asked for the row it had found; in an outer join's condition
+that is one reading nothing but the nullable side, so with WHEN NOT MATCHED BY SOURCE none on the target. Tests: ddl_scenarios/asked_again.txt, large_objects.txt; fk_actions.rs `a_row_changed_meanwhile_is_asked_again`; wire.rs `optimistic_locking`.
+A policy that reads a system column works through a view (a364-68c), and a new row's `tableoid` is its table's (`check_rls`; it was 0, so `tableoid = 't'::regclass`
+refused every UPDATE).
+OPEN: EXPLAIN ANALYZE's LockRows line counts rows a recheck dropped; a row its own transaction wrote before isn't checked by a foreign key again (RI_FKey_fk_upd_check_required); FOR UPDATE beside `IN (SELECT f())`,
+which stays a SubPlan here.
+
 **A row is what it is once its lock is held** (a364-68, 2026-12-26; since the first version). Foreign keys' actions read the referencing rows, locked
 each and waited, and wrote back the copy from before the wait: other sessions' committed updates were lost, rows that had moved to another parent went
 with the old one. **To change a row, take it from `scan::lock_current`** (it is the newest version, rechecked); for a query of a foreign key that locks
@@ -49550,7 +49667,7 @@ FOR KEY SHARE, `dml::share_row`. `Locked::Same` alone says that a copy from befo
 and wait (so they can deadlock, as in 18.6); an action runs as a command of its own (`ExecCtx::as_command`): what a trigger changed under it is 27000;
 a key WITHOUT OVERLAPS is a key to `any_key_column`; pg_trigger_depth() counts the action's trigger. Tests: ddl_scenarios/actions_wait.txt,
 tests/fk_actions.rs (random load: sums, references, indexes). tools/damaged-tables.sql finds what was damaged (`stale`, `orphans`): the lost values are
-still in the index. OPEN (a364-68b): UPDATE .. FROM and DELETE .. USING don't check the join again after a wait; lo_put beside lo_unlink.
+still in the index.
 
 **A role in use and its DROP ROLE wait for each other** (a364-61, 2026-12-25). `BEGIN; ALTER TABLE t OWNER
 TO r`, DROP ROLE r in another session, COMMIT: both went through, and t belonged to nobody; the same for
@@ -49689,7 +49806,7 @@ through a view, as in 18.6. Golden `a371_view_set_default`.
 `io o JOIN LATERAL (SELECT FROM it t LEFT JOIN LATERAL (SELECT o.y k) k ON NULL FULL JOIN LATERAL (SELECT coalesce(w.x, o.y) x FROM iw w) s ON t.x = s.x) q ON true` gave 12,015 rows for 10,287, under default settings and silently. Where a
 group becomes one join with passed values because its FROM-less items went (`plan_lifted`), the columns its two sides must give were listed there by hand: those read above it and the values passed, not what its own condition and hash keys
 read. A side then read an index alone that hasn't the column (NULL in its rows), or left out a sub-select's output (NULL too, no index needed: a grouped or limited one). `child_needs` says it now, as for every other join.
-- Checked builds: an index-only scan whose index hasn't a column the finished plan above it reads is an error when the level is planned (`paths::covered`, EXPLAIN too). It can't see an output already left out at planning. Not asked when the scan is
+- (Every build since cand/a368-21.) Checked builds: an index-only scan whose index hasn't a column the finished plan above it reads is an error when the level is planned (`paths::covered`, EXPLAIN too). It can't see an output already left out at planning. Not asked when the scan is
   opened: a reader may ask for whole rows it uses a part of (a scroll cursor does), which was a false alarm in 16 of 4,500 random queries.
 - Golden `a368_needed_by_the_join`.
 - OPEN: a FULL JOIN with passed values isn't refused where 18.6 says 0A000 (`t.x < s.x AND s.y = 1`): `check_full_joins` skips it.
@@ -49763,6 +49880,10 @@ by an UPDATE waiting for a row of one that maintains it). Without 1's second hal
 - **hnsw and ivfflat lacked the rows written during the build**: validation skipped native access methods. Each changed row is marked updated and its value inserted (`Validate::Native`): a scan checks such a row
   against its value and returns it once, so an entry more does no harm.
 - CREATE INDEX CONCURRENTLY builds at a snapshot from after its first wait: two rows with one value that a writer it waits for removes don't fail it.
+- `pg_index.indislive` is stored (`Index::dead`): an index a canceled drop left unmaintained isn't live, and REINDEX TABLE / SCHEMA / DATABASE and LIKE INCLUDING INDEXES pass it by (REINDEX TABLE made it valid again).
+- A unique index's validation holds its keys' locks for 50 ms at most, then commits (`LOCKED` in `validate_entries`): a writer adding one of them waited for a batch of up to 131,072 rows. Its checks after the first never
+  queue behind other writers either (`Dirty::Partial`), which could have ended in a deadlock.
+- ALTER TABLE .. REPLICA IDENTITY made an unmaintained index count as maintained when its mark changed.
 - OPEN: `pg_index.indislive` isn't stored, so an index a canceled drop left unmaintained shows as live (18.6: not).
 
 ## `p IS NULL` through a GiST index of more than one page (agent 371, cand/a371-10, 2026-12-26; found by rv-a371-5)
@@ -49800,6 +49921,7 @@ rollback ends them again, which changes nothing. pg_stat_activity shows no `back
 This cures the lasting wrong answers. A passing one stays (2 of 6 runs of rv-a371-5's hunt.py: right when asked again): the model of a GiST index a reader makes places a row by its newest version, not by the one its
 snapshot sees. cand/a371-5b has that (8 runs without one).
 - `pg_index.indislive` is stored (`Index::dead`): an index a canceled drop left unmaintained isn't live, and REINDEX TABLE / SCHEMA / DATABASE and LIKE INCLUDING INDEXES pass it by (REINDEX TABLE made it valid again).
+  So does a rewrite of the table (ALTER, VACUUM FULL, CLUSTER, TRUNCATE: cand/a371-9c; they made it valid, or failed with 23505 over a unique one's duplicates), and a partitioned parent's index doesn't take it.
 - A unique index's validation holds its keys' locks for 50 ms at most, then commits (`LOCKED` in `validate_entries`): a writer adding one of them waited for a batch of up to 131,072 rows. Its checks after the first never
   queue behind other writers either (`Dirty::Partial`), which could have ended in a deadlock.
 - ALTER TABLE .. REPLICA IDENTITY made an unmaintained index count as maintained when its mark changed.
@@ -49824,7 +49946,284 @@ Which tuple a commit's row is, its stored TID says (`written_at`; never "the row
 names (`entry_of`): a heap-only version has its chain root's. An entry the history doesn't have, where the index's predicate doesn't leave the row out, means the model is made again. A row
 the heap has pruned already keeps its entry in the model a reader makes for its older snapshot. ~/.cache/a371/gin/stress.py found each of these within minutes to an hour: eight sessions
 write and compare index searches with a sequential scan under one snapshot (the farm's `indexes` area does the same for every method).
+Since cand/a371-16 the model keeps a checksum of each entry's key, and a written row must have the key of the entry it is given (`entries_of`, `sum`): otherwise the model is made again. Both faults found so far (an aborted
+version taken for the newest) would have been this, not wrong rows.
+Not a fault of ours: a point with a NaN inserted into a GiST index makes a page unfindable (its parent's box has a NaN bound). 18.6 picks the page at random: `<@ box` found 0 of 99 rows in 11 of 20 tries.
+Test stored_filters::gist_model_entries_have_their_rows_keys counts the keys compared and those that differ (`GIST_KEYS`).
 A GiST index that has no model (a box, a tsvector, two columns, some range types) says so by what it indexes, before anything is read (`gist_can_be_modelled`): every plan asks, and read the whole table for a "none".
 Open: rolled back insertions leave pages in 18.6's pending list, not in the model; after a VACUUM 18.6 keeps the freed pages (23 where the model has 15);
 a serializable search of a GIN index makes the whole model each time (`gin_ssi_pages`); SP-GiST on text has no search structure (5 to 10 ms
 at 20,000 rows, 18.6 0.1).
+Three refused transactions on one row with a VACUUM between hung every later statement on the table (`prev_of` went round in circles); cured with it: spec roll-aborted-chain.
+Since cand/a371-15 a failed transaction's snapshot goes at the error too (VACUUM isn't held back, what it exported can't be imported: 55000), and what it did under SERIALIZABLE counts no more (a READ ONLY DEFERRABLE one
+goes on); its versions in the store stay pinned until the ROLLBACK. BEGIN inside a block applies its options after the warning, with SET TRANSACTION's checks (25001 inside a savepoint or after a query). Spec
+roll-aborted-snapshot, golden a371_begin_in_block.
+
+## An aborted transaction stays aborted, however many aborted since (agent 371, cand/a371-14, 2026-12-26; found by rv-a371-12)
+
+`Xids` remembered 65,536 aborted ids; an older one read as committed. The heap models name an aborted writer until its page is pruned, so after that many aborts (one PL/pgSQL loop with an EXCEPTION block, or an
+application that rolls back often) a VACUUM and some inserts gave places out twice: a GiST search found 750 of 800 rows. `txn/aborted.rs` keeps every one since the start, at most a bit an id (18.6's pg_xact: two), a
+run of them in nothing. Nothing is freed before the restart: who still names an old id isn't known. Ids from before the start read as committed as before: no model names one (a crash's models are made from the
+rows, kept ones hold no ids), but `pg_xact_status` of an aborted one is wrong there (18.6: aborted). Who asks about old ids: the heap models' `Vis`, `estpages` (slots used again) and `pg_xact_status`; SSI and logical
+decoding have lists of their own.
+- A statement the failed block refuses no longer ends the ids again, nor (cand/a371-15) goes over the locks (13 ms each after 10,000 released savepoints), and ending many takes the lock once (`Xids::finish_all`).
+- ROLLBACK TO ends the ids before it lets the row locks go, as an error does.
+Golden a371_old_aborts.
+
+## A self-join's clause becomes the kept table's own condition (agent 368, cand/a368-21, 2026-12-26)
+
+`g, (SELECT count(*) FROM (SELECT id, g.x x, y FROM tb) q0 JOIN ta q1 ON q1.id = q0.id WHERE q0.id IN (SELECT e.id FROM tb e WHERE e.x = q0.x))` gave 0 for 75, silently and under default settings where an index-only scan on the key is the cheaper
+one (wide rows), else XX000 "no join passes in column 8". Self-join elimination makes e and the tb in q0 one table; the clause reads that table alone then, and a PlaceHolderVar evaluated at it. Clauses over one item were moved into the item before the
+elimination only: this one stayed a join's, and nothing said that the scan has to give `x`. `restrict_items` runs after it too (remove_self_join_rel). Besides, a clause over one item that is left a join's counts as a need of its columns.
+- An index-only scan asked for a column its index hasn't is an error in every build now, when the level is planned (`paths::uncovered`; only for plans that have such a scan). It was an assertion of checked builds, and no query of the random areas had the shape with rows in it.
+- Golden `a368_self_join_clause`. Not affected (h/sjm.py, 9,636 statements): UNION ALL arms, partitions, FOR UPDATE, UPDATE / DELETE / MERGE.
+
+## A self-join's clause becomes the kept table's own condition (agent 368, cand/a368-21, 2026-12-26)
+
+`g, (SELECT count(*) FROM (SELECT id, g.x x, y FROM tb) q0 JOIN ta q1 ON q1.id = q0.id WHERE q0.id IN (SELECT e.id FROM tb e WHERE e.x = q0.x))` gave 0 for 75, silently and under default settings where an index-only scan on the key is the cheaper
+one (wide rows), else XX000 "no join passes in column 8". Self-join elimination makes e and the tb in q0 one table; the clause reads that table alone then, and a PlaceHolderVar evaluated at it. Clauses over one item were moved into the item before the
+elimination only: this one stayed a join's, and nothing said that the scan has to give `x`. `restrict_items` runs after it too (remove_self_join_rel). Besides, a clause over one item that is left a join's counts as a need of its columns.
+- An index-only scan asked for a column its index hasn't is an error in every build now, when the level is planned (`paths::uncovered`; only for plans that have such a scan). It was an assertion of checked builds, and no query of the random areas had the shape with rows in it.
+- Golden `a368_self_join_clause`. Not affected (h/sjm.py, 9,636 statements): UNION ALL arms, partitions, FOR UPDATE, UPDATE / DELETE / MERGE.
+
+## IN and = ANY sub-selects joined as convert_ANY_sublink_to_join does (agent 373, cand/a373-5, 2026-12-27)
+
+18.6 makes a join of `x op ANY (SELECT ..)` as long as the sub-select reads no relation but this level's (then LATERAL) and those further out, the left side reads this level and isn't volatile. Ours kept a SubPlan, run for every row, for four forms; random queries
+that took 18.6 0.001 to 0.5 s took 5 s to over 60 s (deep 1798700100/24 and /57, 1798321340/27, 1798321335/218). `binder/sublink.rs`, nothing in the planner:
+- A clause of the sub-select with a sub-select of its own that reads the parent (`u.a <> ALL (SELECT .. WHERE w.c <> t.a)`): the join's clause, its SubPlan with it (`joins_with_sublinks`, `sub_join`).
+- DISTINCT, LIMIT, a set operation or windows in it (`any_join_lateral`, `whole`): a LATERAL "ANY_subquery". One that reads values from further out alone isn't LATERAL: any plan with those values in place (`deepen::without`; it was a table scan only).
+- No FROM (`c IN (SELECT t.a)`): the comparison itself (`one_row_to_ops`).
+- A STABLE or IMMUTABLE user function's call in its WHERE is an expression, not a sub-select (`shallow_sublinks`); for EXISTS too.
+- A DISTINCT of nothing but constants and values from outside ends at its first row (`distinct_keys_fixed`, a LimitNode; EXPLAIN showed the Limit already for constants).
+- What stays a SubPlan is in the golden beside its 18.6 plan: under OR and NOT, in a select list, a volatile left side, a left side of another query, an ON clause that reads the side it isn't on.
+- Left: a VOLATILE call in the sub-select's WHERE keeps it a SubPlan (18.6 joins it, and calls it less often). A semi join over a side distinct by its clauses isn't made an inner join with a Memoize when the side is LATERAL: cand/a373-5b.
+Golden `a373_in_joins`, with row security and a barrier view: what a hidden row holds isn't told.
+
+## Estimates on small tables, and of set-returning select lists (agent 373, cand/a373-4, 2026-12-27)
+
+`e100 WHERE k::numeric IN (1, 2, 3, 4)` was estimated at 2 rows, 18.6 says 4: an expression without statistics compared by `=` or `<>` counted 200 distinct values whatever the table's size. get_variable_numdistinct takes the relation's tuples when
+they are fewer than 200, 2 for a boolean (`Est::expr_distinct`); joins did already. It turns plans, and which of two equal values an INTERSECT returns (its smaller arm's). A sub-select's, a CTE's and a function's rows count the same way (`col_distinct`).
+- estimate_num_groups multiplies the groups of the columns a set-returning call reads by the most rows a call gives (srf_multiplier; a call inside an expression by 1, a volatile one over no column makes each row a group): `ColInfo::groups` carries it as
+  `Groups::Calls`, dropped where a sub-select ends. An INTERSECT, DISTINCT or GROUP BY over `SELECT generate_series(1, k), k` had 1, 200 or all rows. A hashed DISTINCT pays for computing such a key once more a group.
+- A UNION was hashed where that cost less at all; add_path keeps the path in order when both costs are within 1 % (`parallel::unsorted_kept`, as DISTINCT, GROUP BY and INTERSECT do). A hashed UNION that either sorted path makes redundant is no choice any more, for a LIMIT either.
+- The arms of a set operation reading an index in its order (`setop_arms_in_order`) were weighed by total cost alone: `explain::ordered_arms_win` has add_path's rule, start cost and disabled nodes with it. Arms within 1 % of their cheapest scans come from the index as in 18.6, and with enable_seqscan off too. Golden `a373_setop_arm_ties`.
+  Left: under a LIMIT the arms aren't weighed by what the LIMIT reads (`SELECT k FROM p WHERE v < 90 UNION SELECT k FROM q WHERE v < 90 LIMIT 5`: 18.6 merges two index scans, ours hashes two sequential ones); an INTERSECT's two arms are taken from their indexes together or not at all.
+- (Review, second commit) A ProjectSet under a grouping is as wide as what the grouping reads (make_group_input_target), and a plain column in it as its own values: a `GROUP BY` over a call sorted because the whole input row was to be in the hash table
+  (1.4 s hashed, 2.3 s sorted). A call among another's arguments counts by what it reads itself. An expression beside a call, and a window function's result in a DISTINCT, count the columns they read (`columns_read`; `DISTINCT count(*) OVER ()` had 200 groups, 18.6 1).
+  A sub-select's and a CTE's columns are of a relation of ITS rows (`subquery_var_stats`): a unique column's fraction was multiplied by the table's. `unnest(column)` gives the column's average number of distinct elements (`VarRef::array_length`), not 10.
+  A UNION's Sorts under an ORDER BY count as disabled with enable_sort off. Golden `a373_calls_grouped`.
+- 272 EXPLAINs against 18.6 (~/.cache/a373/est.py): 77 had other row counts, none now. No golden recorded before changes its plan.
+- Left: DISTINCT over a call and a constant keeps the constant in its Sort Key. `unnest(column)` in FROM still counts 10 rows.
+- Left, costs and widths alone: the inner one of two ProjectSets shows the whole row's width; a grouping over a FROM sub-select with a set-returning select list leaves out its Subquery Scan's cost, a hashed GROUP BY the computing of such a key a group.
+- Left: under a UNION 18.6 keeps an arm's own Append (a view's UNION ALL) as a node, ours merges its members into the outer one, in EXPLAIN and in the executor's list of arms; it shows, and costs half a cpu_tuple_cost a row less.
+- Left (rv-a368-4): a condition isn't pushed into the scans of an inlined SQL function whose body is a UNION ALL when it stands as an arm. `SELECT DISTINCT k FROM vu UNION ..` with vu a UNION ALL view: the condition stays above the view's Append inside the
+  DISTINCT (18.6: in its scans). equal 1798321139/195: `r2.b = r2.c`, which follows from the other equalities, isn't derived; 18.6 filters r2 with it.
+Golden `a373_small_tables`.
+
+## A condition over a set operation goes into its arms only where 18.6 lets it (agent 373, cand/a373-3c, 2026-12-27)
+
+`SELECT * FROM (SELECT n FROM l EXCEPT SELECT n FROM r) s WHERE n::text = '1.0'` gave the 1.0 that r's 1.00 takes away: `push_qual_setop` put the condition into both arms, and r's row went. Since the engine's first commit. Found by the wide
+joins, 1798320335/1521, as an error (42P22: the arms' sizes with the condition inside turned an INTERSECT round, and its other arm compares two collations). `push_into_union_all` asks clause by clause now, as subquery_is_pushdown_safe and
+qual_is_pushdown_safe (`setop_takes`; `setop_arm_takes` for a UNION ALL that is an append relation): in a tree that compares rows anywhere none goes in where there is an EXCEPT, an arm with a LIMIT or grouping sets, or, for a column the clause reads, a leaf query of another type than the
+operation's (`k INTERSECT 1.00`), a volatile or set-returning output, one that is no DISTINCT ON key or no window's partition key (a constant is none). A UNION ALL of leaves of its own types gives each arm what it takes, the rest is filtered above
+that arm; a clause goes below an arm's windows, grouping or DISTINCT ON (`push_into_level`).
+- The binder says it, where it still has the statement (`plan::SetTree`, on SetOp and Append): whether the node is an operand of the operation above it, which columns some leaf has in another type (by oid: a length is none), and 18.6's unsafeFlags of the leaf
+  queries themselves. Don't read any of it off the plan: a view's UNION ALL is the same Append, the cast of `char(3)` to `char(2)`'s column looks like one to another type, and a LIMIT may be the arm's or its FROM sub-select's (that one doesn't bar the
+  clause: it stands above it, in the arm). cand/a373-3 did, and lost rows and indexes that were right before (rv-a368-4).
+- An INTERSECT's arms, the one of fewer groups first, were turned when the sub-select was bound, by their sizes without the condition, and two of one size stayed turned: another spelling of equal values came out (1.00 for 1.0). `Plan::SetOp::turned`
+  keeps the order written.
+- Open, the order of an INTERSECT's arms (which spelling of equal values comes out): an expression without statistics compared by `=` is estimated at 1/200 on a table of fewer than 200 rows, in 18.6 at 1/rows, and a set operation over a set-returning
+  select list at 1 group (cand/a373-4).
+- Open, a plan alone: an arm that is a UNION ALL of its own (`(..) UNION ALL (SELECT s.v FROM (a UNION ALL (SELECT DISTINCT ON ..)) s)` under an INTERSECT) is merged into the outer one before it is asked, and its DISTINCT ON keeps the clause above the whole tree.
+- `random-queries/setops.py` compares rows and WHERE the condition stands, against 18.6: cand/a373-3 differed there in 655 of 5,007 queries without a wrong row in most of them, now 4 of 5,332.
+- 18.6 loses a WHERE clause itself where it removes a LEFT JOIN: `FROM (p LEFT JOIN t ON t.id = p.id) LEFT JOIN (SELECT 2 x) s ON true WHERE s.x = p.x` with t.id a key returns every row of p (18.7: right). The engine doesn't follow it (coordinator, 12-26):
+  `random_joins.rs`, `a_removed_left_join_leaves_the_clauses_above_it`, has the rows written out. `random-queries/run.py` counts a difference as this (`pg-wrong`) only where 18.6 itself gives the engine's answer with its unique keys dropped.
+Golden `a373_except_filter`.
+
+## Random queries that test something (agent 368, cand/a368-22, tools only, 2026-12-26)
+
+Half of the queries with a sub-select in the areas everyday, classes, constructs and passed never ran it: empty tables (10 to 15 % of them) and conditions no row passes. A fault sat in area `items` with its outer table empty (seed 1798312002/134), and the plain builds "agreed".
+18.6 answers first; of the queries without a row 18 % go on to the engine now (rows too many show there), each that is an error on 18.6 too (`run.py`, EMPTY), the generators and their seeds unchanged. `random-queries/empties.py <18.6's port> <seconds an area> [0]` measures it: rows at all, sub-selects never run, and sub-selects whose value differs between the
+rows outside (one that is the same for all hides a value read from the wrong place). Rows at all / none run / differs, before and now: everyday 36 / 54 / 13 -> 76 / 19 / 28 %, classes 37 / 49 / 15 -> 74 / 33 / 30,
+constructs 44 / 50 / 19 -> 83 / 26 / 35, passed 38 / 53 / 12 -> 71 / 25 / 21.
+
+## A semi join's clause without a column of its level gates the query, not the last join (agent 373, cand/a373-1, 2026-12-26)
+
+`g, (SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.c < a.x) AND EXISTS (SELECT 1 FROM d WHERE g.c > g.b AND d.x <= a.x))` counted every row of `a` the NOT EXISTS lets by where `g.c > g.b` is false (since 3c265d2431,
+2026-10-22; found by the area `deep`, 1798321340/115). `gather_group` made such a clause the semi join's own with no items; one without items is checked at the group's last join, and an ANTI join there took it for its own condition: a false one
+keeps rows. distribute_qual_to_rels has ojscope NULL for a semi join: the clause is placed as an inner join's is, a gating qual of the top join domain, or, inside an outer join's nullable side, of the join it was written at; one over a
+single item goes to that item. IN and = ANY too. The plan has 18.6's `Result / One-Time Filter` above the join now, so nothing below runs where it is false.
+- Only values of a query further out were affected: a `$1`, a PL/pgSQL variable or now() came out right.
+- Left: a semi join of two items alone (no other join in the group) still checks such a clause per pair, where 18.6 gates it (same rows); EXISTS and NOT EXISTS whose WHERE names no column of the query they are in
+  (`b.c = g.b`) are made joins, where 18.6 has an InitPlan (convert_EXISTS_sublink_to_join wants a Var of the parent), and one that has the parent's columns only inside a sub-select of its own stays a SubPlan where 18.6 makes a join. Same rows.
+- Left, plan text (as before): inside an outer join's nullable side EXPLAIN shows a gating qual over an outer or anti join as that join's `Filter`, and no Materialize above it; it runs gated (`GateNode`).
+- Left (its reviewer's find): such a condition can raise where 18.6 never asks it, because one side is provably empty there: `a.x IN (SELECT x FROM d WHERE 1 = 2) AND EXISTS (SELECT 1 FROM t WHERE t.x = a.x AND 10 / (g.c - 1) > 0)`.
+Golden `a373_semi_outer_value`.
+
+## A scan's conditions never come before its policies (agent 368, cand/a368-24, 2026-12-26)
+
+`SELECT count(*) FROM acc a JOIN acc b ON a.id = b.id WHERE 100 / (a.id - 15) + b.bal > -999` under `POLICY USING (may(owner))`: 22012 for a row the policy hides, 10 on 18.6. A self-join on a key becomes one scan, and its conditions were then
+ordered by cost alone: what the user wrote ran before a policy that costs more, and its error (or a function of the user's that raises its argument) shows hidden rows. By default, on main.
+- A scan keeps the conditions of every security level now (`ScanPlan::secured`, the lowest first; before, the lowest alone), and `optimize::order_restrictions` is the one function that orders them: by level, then cost, a cheap leakproof
+  one at the lowest level (order_qual_clauses). The function that ordered by cost alone (`order_quals`) is gone. Two scans that become one keep both scans' levels.
+- A correlated sub-select's scan with several equalities to values around did the same (`rewrite_level_scan`). And between policies, not for the user's conditions: in UPDATE / DELETE / MERGE a restrictive policy that reads no column came after the
+  permissive ones, whose error could then show a row it hides (`add_security_filter`).
+- If a policy's condition isn't in the filter as it was put there (a pass rewrote it), its level isn't known: the order stays as it was, both scans' own first.
+- Checked builds: `check_security_order` at every scan opened under row security: levels ascend but for leakproof conditions, and an index's or bitmap's conditions are of the lowest level or leakproof. XX000 if not.
+- Golden `a368_security_levels`. Random queries, area `leaks`: joins of a table under a policy with itself on its key.
+- OPEN, not a leak: a policy that reads no column is a One-Time Filter above the scan here, in the scan's Filter on 18.6.
+**A bpchar's trailing spaces as a key** (a370-11, 2026-12-26). `agg::string_order` gave aggregates' DISTINCT, a window's PARTITION BY and the sorts below
+them the bare collation of a bpchar, and they compare by it alone: 'a' and 'a  ' were two under an ICU or a nondeterministic collation. It gives
+`Collation::blank_trimmed` now; hash keys (`KeyNorm::Bpchar`) leave the spaces out themselves and ask `Collation::exact`. IN (SELECT ..) over a bpchar[] and mode()
+had faults of their own. Golden `a370_bpchar_keys`: 23 queries over 7 kinds of key. DISTINCT aggregates compared every value with every one before where equality isn't the bytes' (char(n), bpchar, a nondeterministic collation, arrays and composites of them): 33 s for
+20,000 values; `Distinct` keeps a set of grouping keys now. A comparison's collation and an index key's have different oids for a bpchar: ask `Collation::order_oid` (`paths::key_order`).
+Open: `costs::eq_const_coll` compares a most common value with its spaces (an estimate only); no merge join on a bpchar under an ICU collation (18.6 has one; with hash joins off ours loops).
+**What an error shows** (a370-14, 2026-12-26). A key's values are shown to who may read them: SELECT on the table or on each key column, no row-level security in force (`dml::key_visible`; a foreign key's:
+`dml::ri_key_visible`). An exclusion constraint's violation, "could not create unique index", "could not create exclusion constraint" and ADD or VALIDATE of a foreign key didn't ask: an INSERT showed the
+existing row's key to a user without SELECT. Golden `a370_hidden_values`: 38 statements by a user with nothing, with SELECT on some columns, on the table, and under a policy, and 19 of an owner's, with FORCE ROW LEVEL SECURITY and without SELECT.
+A partition's DETACH shows them always, as 18.6 does. Another message with a key goes through one of the two.
+Different on purpose: ADD FOREIGN KEY by an owner under a forced policy. 18.6's check reads through the policy, finds no row and calls the constraint valid; ours reads the table and refuses.
+
+## A prepared serializable transaction is a concurrent writer to a READ ONLY one (agent 374, cand/a374-1, 2026-12-26; found by rv-a371-15)
+
+`Ssi::register` left out transactions past `pre_commit` when a READ ONLY transaction took its snapshot: with no other writer open the reader wasn't tracked at all, and a DEFERRABLE one didn't wait. 18.6 counts them
+until COMMIT PREPARED (WritableSxactCount, possibleUnsafeConflicts). A report on a closed batch that a prepared transaction still put a receipt in committed, and a second one after COMMIT PREPARED differed. `finish`
+already handles such a transaction's `possible_unsafe`. Every writer in the middle of its COMMIT was left out the same way. Spec `roll-prepared-reports` (needs max_prepared_transactions), tests/twophase.rs.
+Not cured by it: the races of the snapshot with the end of another transaction (cand/a374-2).
+
+## A serializable snapshot, an index scan and a new entry never miss each other (agent 374, cand/a374-2, 2026-12-27)
+
+Three ways two SERIALIZABLE transactions passed each other without a rw-conflict, all in `txn/ssi.rs` and its callers; batch reports, READ ONLY or not, went wrong within a second of real threads.
+- The snapshot was taken before `Ssi::register`. A writer that ended between the two was forgotten (`clear_old` asks the registered ones alone). `register` takes it itself now, under its lock, as GetSerializableTransactionSnapshotInt does.
+- A commit is visible before `finish`. A READ ONLY snapshot taken between saw the closer, and the writer that read the batch open then found no committed conflict out: the snapshot counted as safe. `committing` tells SSI the timestamp under
+  the commit lock (`landed_ts`), and `finish` and `conflict_out` go by it. PostgreSQL 18.6 has that window (SXACT_FLAG_COMMITTED comes after ProcArrayEndTransaction): with READ ONLY reports batchrace.py
+  showed the anomaly there in 7 of 16 runs of 12 to 20 s (postgres:18.6-alpine, fsync=off, several runs at once on a loaded server), in none of 2 with ordinary reports; rv-a371-5 saw it in 2 of 8 on fresh containers. That it is this window is read, not proven. Our aim is none.
+- An index scan met only entries that an INSERT recorded for btree and hash. An UPDATE that moves a row into the range was never recorded (plain write skew, every time), nor any row of a GiST, SP-GiST, BRIN or extension index outside its page
+  locks; and `write` checked the page locks before the entry was there. `wrote_entry` / `wrote_row` record and check at once; the reader keeps its entry ranges, which hold wherever the pages split.
+Deliberately not as 18.6: the foreign key check takes no SIRead lock (18.6 refuses an UPDATE of another column of the parent beside it; no result can tell); a TID range scan does (18.6 takes none and misses the conflict).
+`tools/serializable-stress.py <port>`: random transactions whose results alone prove a cycle, for the engine and 18.6, six shapes, no false finds from timing. Tests: tests/serializable.rs, spec roll-serializable-index-writes.
+
+## A policy's equality stays asked first when it makes a class with the user's (agent 368, cand/a368-27, 2026-12-27)
+
+Under `USING (tenant = 7)`, `SELECT .. WHERE tenant = 7 AND 1 / (id - 15) > -9` ran the user's second condition on hidden rows, by default, without a join; so did `WHERE tenant = o AND ..`, two policies with one equality, and a view's condition over
+a policy's. `ec_scan_constants` makes one `column = constant` of the equalities of a class: it took the policy's out and put the derived ones behind the user's conditions, after the order by security level was made.
+- As in equivclass.c: a clause above the lowest level that isn't leakproof enters no class; derived clauses are of the lowest level of the class's sources (ec_min_security); a class with a source above it takes leakproof operators only (ec_max_security).
+  The classes with values of the row around (`outer_value_classes`) do the same.
+- The order is made after the last step that changes a scan's conditions (`in_level_order`), not before.
+- Levels are counted, not looked up: of several conditions that say the same, the lowest level's is one, the first (`levels_of`). A policy's condition that isn't in the filter as it was given is put back in its place, instead of leaving the order as it is.
+- Checked builds also refuse a scan whose filter hasn't each level's conditions (`check_security_order`).
+- Golden `a368_policy_repeated`; the random area `leaks` repeats policies' conditions, whole and in part.
+- (cand/a368-27b) `merge_self_join` keeps each condition's level through the merge; of two equal ones, whichever way round, the lower one's stays, asked once. A scroll cursor asks the scan's conditions itself (`split_qual`): the scan is none under row
+  security then, which checked builds took for a policy gone. Golden `a368_policy_cursors`.
+- NEXT: a condition that carries its level with it, as RestrictInfo.security_level, instead of lists beside the filter. OPEN, speed: under a policy `g = id` 18.6 reaches a row by the index on id, ours reads the table.
+
+## A clause that is over one table only since self-join elimination is the outer join's (agent 368, cand/a368-25, 2026-12-26)
+
+`g LEFT JOIN LATERAL (SELECT a.id i FROM (SELECT id, g.x k, e FROM t) a JOIN u ON u.id = a.id JOIN t c ON c.id = a.id WHERE c.e = a.k) l ON true` lost the rows of g without a match, silently and by default (UPDATE, INSERT and MERGE from such a
+join lost writes). `place_lateral_placeholders` gives a clause over one item that reads a value from outside it to the outer join above, but it runs when the group is gathered; `c.e = a.k` is over one item only once a and c are one table.
+It stayed an inner join's clause and was checked above the LEFT JOIN. `place_merged_clauses`, right after the elimination, puts the value itself (`g.x`) into the clause, which says then that it is between two items, and makes it the condition
+of the lowest outer or semi join with the item on its right side and the value on its left. With both on one side it is an inner join's: only checked builds refused that before ("a join's clause reads column .., which its side .. drops").
+- Golden `a368_merged_lateral`.
+
+## How often a call runs: LIMIT, EXISTS, beside a set (agent 371, cand/a371-17, 2026-12-26)
+
+Found by the farm's area `counted` (`random-queries/counted.py`: volatile functions log each call, the log is compared after each statement; `cshape.py <finds>` sorts what it finds).
+- **LIMIT with a volatile expression ran it twice, and by the second value**: `LIMIT nextval('s')` gave 2 rows. The plan asks for LIMIT + OFFSET as it opens, to bound the sort or scan below (`limit_rows`), before the
+  LIMIT itself computes them. It doesn't ask for volatile ones now (18.6 bounds the sort with them too: here the sort is a whole one then).
+- **An EXISTS ran its select list for its first row**: `EXISTS (SELECT 1/(a-a) FROM t)` failed, calls in it had their effect. `fold::exists_stripped` throws away what simplify_EXISTS_query does: the list, DISTINCT,
+  ORDER BY, a GROUP BY without aggregates, a constant LIMIT that isn't 0 (WITH TIES too); nothing of an EXISTS with aggregates, windows, sets, HAVING, grouping sets (`GROUP BY ()`), OFFSET, a set operation or row locks
+  (`fold::exists_query` asks the query as written: its plan no longer tells). Before, only a list of constants went. In a level with GROUP BY or DISTINCT it goes only once the level is bound (`Binder::late_exists`,
+  `fold::strip_late`): grouping keys are compared as they were written, with the values of the row around the list reads.
+- OFFSET is computed before LIMIT (recompute_limits): with one sequence in both the wrong rows came.
+- Beside a set-returning function in the select list the other columns are computed once more as the set ends (ExecProjectSRF): `SELECT nextval('s'), generate_series(1, 3)` leaves the sequence at 4.
+- **A volatile call in a sub-select's column that nobody reads ran with NULL for its arguments** where an index-only scan had the other columns: `SELECT id FROM (SELECT id, f(a) x FROM t) s ORDER BY id`. Such a column
+  is kept (remove_unused_subquery_outputs), but `paths::child_needs` left out what it reads.
+Golden a371_counted.
+OPEN: a SCROLL cursor over a volatile LIMIT / OFFSET computes it once; 18.6 computes it again when the scan starts over after going back. A volatile condition in the ON of an outer join inside an EXISTS that became a semi join
+runs as often as the plan asks (2 rows here, 8 in 18.6).
+
+## Conditions merged into a scan inside a join are read one row further out (agent 368, cand/a368-26, 2026-12-27)
+
+Self-join elimination puts the removed scan's conditions, and the clauses between the two, into the kept one. Where that one is a LATERAL item (a join passes it a row), a value of the queries around is one row further out there; it was put in as it was
+and read from the join's row: too few rows, or too many, silently in a plain build (`n.x <= n.y` became `m.id <= ^1#1`); a checked build failed when the scan ran. `merge_self_join` moves them now (`enclosed`, as `restrict_items` does), and
+`self_join_pair`, which proves the self-join, compares the two scans' conditions after the same move: before, `s = n.y` in the one and `s = n.x` in the other read the same, and a join on half of a two-column key
+was taken for a self-join. A row-security policy reads no row but its own table's: none was misread.
+- Golden `a368_merged_enclosed`.
+**A table's array of composites** (a370-17, 2026-12-27). A stored array holds its element type by oid, and a composite's isn't one of the fixed types: read back, its elements were written by what the values say. A regclass came out as its number, a cidr
+without its mask, in SELECT, casts to text and COPY (so in dumps: a regclass field restored as whatever has that number there). What is stored was always right. `format_value` goes by the column's type now (`array::format_array_as`). Golden `a370_stored_composite_arrays`.
+Open: a range over a composite, or over cidr, has the same fault, made in the query too (its bounds are written without the subtype).
+
+## A condition over values of the query around only stays with its join when that is one table (agent 368, cand/a368-28, 2026-12-27)
+
+`h LEFT JOIN LATERAL (SELECT .. FROM t a JOIN t b ON b.id = a.id WHERE g.y = 1) l ON true`, g from the query around, lost h's rows without a match. A clause that names no item belongs to the join it was written in (`gather_group`: its scope). Self-join elimination leaves
+one table of that join; no join below the outer one was left to check the clause at, and it was a One-Time Filter over the outer join's result. `restrict_items` gives it to that table now.
+- Golden `a368_outer_values_only`.
+
+## An imported snapshot holds back what it sees (agent 371, cand/a371-18, 2026-12-27; found by rv-a371-15)
+
+SET TRANSACTION SNAPSHOT registered the xmin of the day the importer came, and an export held none of its own (a READ COMMITTED exporter let go of it with the statement). Whatever the snapshot saw and had been
+deleted or updated between the export and the import was free to go: another session's GiST search marked its entries dead, and the importer found 229 of 400 rows by the index, from then on until its end (a scan of the
+table, btree and hash read the store's versions, which its pin keeps). pg_dump with several jobs reads by such snapshots. An export holds its snapshot's xmin until its transaction ends or fails (`Exported::xmin`), the import
+registers that one (ProcArrayInstallImportedXmin: `Xids::import`). A replication slot's snapshot (CREATE_REPLICATION_SLOT .. EXPORT_SNAPSHOT / USE_SNAPSHOT) holds one from before its consistent point.
+- The import takes its pin of the store's versions under the exports' lock too: an exporter that committed between the two let the versions go, and a plain scan missed rows (1 import of 4,100 at the same moment as the COMMIT;
+  with a sleep between them within 51). A slot's own snapshot is pinned under the commit lock, at its consistent point: pinned later, two updates of a row in
+  between took it from the first copy (rv-a371-5, with 3 ms of sleep there: 50 of 367 slots saw no rows; now 0 of 345; never seen without the sleep).
+- A slot's exported snapshot ends with the connection's next query, SQL or a replication command, and with the connection (`walsender::Exported`'s drop): only a replication command let it go before the last cure, and VACUUM was held back until a restart.
+- A replication connection closed while its new slot waits, or that sent Terminate or anything else, ends and leaves no slot, as in 18.6 (what came is read before the slot is kept, waited or not, as ProcessRepliesIfAny does; a query sent right behind the creation is refused there too); the SQL function's does, as in 18.6.
+- Lock order: SSI's lock, then the exports', then the store's snapshots. Never call into SSI under the exports' lock.
+Tests app_concurrency::an_imported_snapshot_sees_its_rows (also `against_reference`), logical_apply::{a_slots_exported_snapshot_ends_with_the_next_query, a_slot_nobody_waits_for_any_more_goes}, xids::an_import_pins_before_the_export_goes.
+
+## Random queries inside functions, and self-joins (agent 368, cand/a368-23, tools only, 2026-12-27)
+
+- `random-queries/functions.py`: one query in twenty also runs in a PL/pgSQL function (RETURN QUERY, FOR .. LOOP, a constant as a variable) or a LANGUAGE sql one that isn't inlined; now and then a volatile function of the user's counts its calls, in the select list or as a DEFAULT.
+  On ab69b818f5, where such a call ran once a statement, 213 finds in 1,322 functions; with a365-43b none in 5,249 but errors of another code or order (area `types`). `RANDOM_QUERIES_FN=1` runs every query that way.
+- Area `selfjoins`: self-joins on a key in LATERAL sub-selects (rv-a368-4's latgen.py), a two-column key joined on one column only, and a merged copy that brings a sub-select. On 2ffc12b6ab, before a368-25 to -28, 253 finds in 45 seconds. In the full suite's list.
+- The suite's bar for a shard counts what was asked of both servers: since cand/a368-22 it took the queries without a row, which run.py leaves out, for not compared, and said "did not run".
+Ranges and multiranges had the same fault, made in a query too (a370-20): `range::format_as` writes their bounds by the subtype, and `ArrayValue::elem_as` is the one place that says which type an array's elements have. Golden `a370_range_bounds`.
+
+## A pulled-up sub-select's own LATERAL joins keep the values of its row (agent 368, cand/a368-29, 2026-12-27)
+
+`g JOIN LATERAL (SELECT a2.e z FROM t a2 JOIN (SELECT i.id, g.y m FROM t i) a1 ON a2.id = a1.id JOIN u ON a2.e = a1.m) l ON l.z = g.x` failed (XX000 "outer reference without an outer row"). Inside l, a1 is passed a row of its own (g.y); the condition derived there,
+`g.y = g.x`, reads g.x from the row l was passed. Pulling l up dissolves that row: a1's own values were carried over, g.x wasn't. With two such levels there was a row to read
+from, the wrong one: silent wrong rows (243 of 7,002 in h/folded.py's forms), no self-join needed. `walk` (outerjoins.rs) puts what an item reads of the dissolved row into the item's own (`deepen::folded`), and what is further out comes one row nearer.
+- The proof of a self-join prefers, for a key column, a condition both scans have (speed only: one scan where there were two).
+- Golden `a368_folded_rows`.
+
+## Random queries: sub-selects pulled up through several levels, and columns of types of their own (agent 368, cand/a368-32, tools only, 2026-12-27)
+
+- Area `pulled`: one to three pulled-up levels, joins that pass rows on, outer joins between, aggregates and set operations as or beside the lowest level. On 33e1357d9e 28 finds of 1,687 compared (18 XX000, 10 wrong rows); with cand/a368-29 one of 2,269, and that one is
+  18.6's own fault: a Memoize whose key leaves out a value the cached scan's filter reads. It answers as we do with `enable_memoize = off`.
+- Each column of a table has an integer type of its own there, and in `outer`, `items`, `selfjoins` (six schemas in ten) and `deep` (half): the classes are the same, and a checked build tells a value read from the wrong row outside by its type (`deepen::assert_numbered`). Two values of one type changed for
+  each other it can't tell.
+- The full suite runs `pulled` and `selfjoins` alone for a minute on each head's checked build ("pulled-up queries").
+- A find of the function mode is asked of 18.6 under other plans after `DISCARD PLANS`: a function kept its plans, and "vague" missed them. A query without a column goes into a SQL function only.
+
+Found by the function mode, open (agent 365), 18.6 against ours:
+
+- `CREATE FUNCTION f1() RETURNS SETOF record LANGUAGE plpgsql AS $$DECLARE r record; BEGIN FOR r IN SELECT 1, ROW(2, 3) LOOP RETURN NEXT r; END LOOP; END$$; SELECT * FROM f1() AS t(a int, b record)`: `1 | (2,3)`; ours 42804 "wrong record type supplied in RETURN NEXT".
+- `SELECT '0/0'::pg_lsn + 'NaN'::numeric`: 0A000; ours 22003 with the same words (`-` too: not checked).
+- `CREATE FUNCTION f5() RETURNS SETOF numrange LANGUAGE sql AS $$SELECT numrange(0, 1, 'x') FROM a WHERE ('[1]'::jsonb)::bool$$; SELECT * FROM f5()`: 42601 "invalid range bound flags"; ours 22023, of the other expression. Outside a function both give the same.
+- `CREATE FUNCTION f7() RETURNS void LANGUAGE plpgsql AS $$BEGIN SELECT FROM a; END$$; SELECT f7()`: 42601 "query has no destination for result data"; ours runs it.
+
+## Predicate locks beside DDL, page splits and a restart (agent 374, cand/a374-3, 2026-12-27)
+
+Each a missed rw-conflict on every run, right on 18.6, found by comparing predicate.c's callers one by one:
+- TRUNCATE and DROP TABLE write what others read of the table (`Ssi::write_table`, CheckTableForSerializableConflictIn), and what they wrote there: 18.6 commits a TRUNCATE by one that counted the table before another's insertion, and the row is
+  lost (trunclost.py of agent 374; rv-a374-3's truncrows.py is the same with rows changed).
+- An index dropped or built again, and a table rewritten (ALTER, CLUSTER, VACUUM FULL): locks there are on the whole table from then on (`whole_table`, TransferPredicateLocksToHeapRelation). Kept apart from the session's own list, which it sends anew.
+- DROP / REINDEX INDEX CONCURRENTLY move the locks as they mark the old index dead (rv-a374-3: between that and its end, or for good after a cancel, writes met no reader of it).
+- A GiST insertion checks each page it changes, the ones above its leaf too where a downlink grows (`Gist::pages_for`): a box outside every key was read in the root alone.
+  Not cured, and 18.6 misses it by the same check (10 to 17 of 40 there, all here): two transactions find the same box empty, no downlink of the root covers it (rows there were deleted and vacuumed, more came elsewhere, so the root alone is read and locked),
+  and both insert into it. The first insertion makes a downlink grow and meets the second's lock on the root; the growth is in the index at once, so the second insertion finds it covered, checks its leaf alone and misses the first's lock: both commit.
+  An idea, not reviewed: a reader keeps a fingerprint of each upper page it read, and an insertion that passes such a page unchanged meets the readers whose fingerprint differs by then. Ignored test `a_place_the_first_insertion_opened`.
+- GiST and GIN are known by pages: when an index has another number of pages than the other transaction saw, a page split, and the two count as meeting (`read_sizes`, `write_sizes`; PredicateLockPageSplit copies the lock). May refuse once too often then.
+- A prepared transaction after a restart is taken to have conflicts in and out (`recovered`, as SXACT_FLAG_SUMMARY_CONFLICT_*), and its state record keeps its entries, ranges, row versions and the indexes it added to: new fields at the end, a record
+  without them is read as before: one prepared before the upgrade is taken to have conflicts, but its index entries, ranges and row versions aren't known, and a report through an index can still miss it.
+- SET TRANSACTION SNAPSHOT: refused when the exporter ends as it is imported; a READ ONLY importer is told of writers that ended since the snapshot (18.6 commits the wrong report there when the exporter is READ ONLY).
+- Committed readers stay while a writer beside them is open (a prepared one: for as long as it is). Snapshots, reads and commits went over all of them, 7 ms a report at first and 12 ms after 6,000 (rv-a371-15); `active`, `wrote` and `done` keep them out of
+  the way; a write goes over those that ended after its snapshot. Their memory (3 to 4 MB for 6,000) stays: open. 18.6 summarizes old ones and then refuses much more.
+- A transaction kept every row it added to a GIN, GiST, SP-GiST or BRIN index (20 MB for 60,000, rv-a374-2): past `MAX_ROWS` an index it has added to the whole index, and any scan of it meets it (it may refuse once too often then).
+- pg_stat_activity shows IPC / SafeSnapshot while a DEFERRABLE reader waits.
+The farm has the areas `serializable` (`tools/serializable-stress.py`, real threads) and `orders` (`tools/random-serializable.py`, after rv-a374-2's oracle: random transactions one statement at a time, with savepoints, READ ONLY, DEFERRABLE and two-phase
+commit, and every serial order tried on a model). The second runs 90 seconds in the full suite for each head. On 1e65821db9 it played 108,791 interleavings (sequential, B-tree and hash scans) and found none without a serial order; on a build of 2026-12-25 one in 93 had none. A short form
+with a fixed seed is `random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.

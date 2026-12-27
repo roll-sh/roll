@@ -80,7 +80,7 @@ async fn control_plane_streams_topics_keys() {
     assert_eq!(ok(c.get(format!("{base}/v1/streams/{id}/keys"))).await.as_array().unwrap().len(), 2);
     ok(c.delete(format!("{base}/v1/streams/{id}/keys/{user2}"))).await;
     assert_eq!(ok(c.get(format!("{base}/v1/streams/{id}/keys"))).await.as_array().unwrap().len(), 1);
-    assert!(tb.broker.credential(&user2).is_none());
+    assert!(tb.broker.credential(&user2).unwrap().is_none());
 
     // Topics: create with the stream's default partitions, then grow and reconfigure online.
     let t = ok(c.post(format!("{base}/v1/streams/{id}/topics")).json(&json!({ "name": "orders", "configs": { "retention.ms": "3600000" } }))).await;
@@ -117,7 +117,7 @@ async fn control_plane_streams_topics_keys() {
     ok(c.delete(format!("{base}/v1/streams/{id}"))).await;
     let (st, _) = status(c.get(format!("{base}/v1/streams/{id}"))).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    assert!(tb.broker.credential(username).is_none());
+    assert!(tb.broker.credential(username).unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

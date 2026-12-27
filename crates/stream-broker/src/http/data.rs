@@ -750,7 +750,15 @@ async fn initial_positions(b: &Broker, stream: &Stream, topic: &Topic, q: &ReadQ
 /// `GET .../topics/{t}/tail`: Server-Sent Events, one `record` event per record. Event ids are
 /// cursors, so `Last-Event-ID` resumes where a dropped connection stopped.
 async fn tail(State(api): S, Path((s, t)): Path<(String, String)>, Query(mut q): Query<ReadQuery>, headers: Caller) -> ApiResult<Response> {
-    let stream = data_stream(&api, &headers, &s)?;
+    let (stream, key) = super::data_stream_as(&api, &headers, &s)?;
+    // Deleting its key ends it; a key deleted since the check above is seen here.
+    let cut = crate::open::Cut::default();
+    let opened = key.as_deref().map(|k| api.b.open.add(&stream.id, Some(k), &cut));
+    if let Some(k) = key
+        && api.b.credential(&k).map_err(super::ask_again)?.is_none()
+    {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "invalid API key"));
+    }
     let topic = super::topic_of(&stream, &t)?;
     let opts = q.opts()?;
     if let Some(id) = headers.get("last-event-id").and_then(|v| v.to_str().ok()) {
@@ -763,27 +771,33 @@ async fn tail(State(api): S, Path((s, t)): Path<(String, String)>, Query(mut q):
     let (tx, rx) = mpsc::channel::<Event>(64);
     let api2 = api.clone();
     tokio::spawn(async move {
-        loop {
-            let records = match read_many(&api2, &stream, &topic, &mut pos, ReadOpts { limit: 500, max_bytes: 1 << 20, ..opts }, Duration::from_secs(15)).await {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(Event::default().event("error").data(json!({ "error": e.message, "code": e.code }).to_string())).await;
-                    return;
+        let _opened = opened;
+        let read = async {
+            loop {
+                let records = match read_many(&api2, &stream, &topic, &mut pos, ReadOpts { limit: 500, max_bytes: 1 << 20, ..opts }, Duration::from_secs(15)).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx.send(Event::default().event("error").data(json!({ "error": e.message, "code": e.code }).to_string())).await;
+                        return;
+                    }
+                };
+                let n = records.len();
+                for (i, r) in records.into_iter().enumerate() {
+                    let mut ev = Event::default().event("record").data(serde_json::to_string(&r).unwrap_or_default());
+                    if i + 1 == n {
+                        ev = ev.id(format_cursor(&pos));
+                    }
+                    if tx.send(ev).await.is_err() {
+                        return;
+                    }
                 }
-            };
-            let n = records.len();
-            for (i, r) in records.into_iter().enumerate() {
-                let mut ev = Event::default().event("record").data(serde_json::to_string(&r).unwrap_or_default());
-                if i + 1 == n {
-                    ev = ev.id(format_cursor(&pos));
-                }
-                if tx.send(ev).await.is_err() {
+                if tx.is_closed() || topic.deleted.load(Ordering::Relaxed) {
                     return;
                 }
             }
-            if tx.is_closed() || topic.deleted.load(Ordering::Relaxed) {
-                return;
-            }
+        };
+        if cut.or(read).await.is_none() {
+            let _ = tx.try_send(Event::default().event("error").data(json!({ "error": "this API key was deleted", "code": "unauthorized" }).to_string()));
         }
     });
     let events = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (Ok::<_, Infallible>(e), rx)) });

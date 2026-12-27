@@ -9,8 +9,11 @@
 //!    delay, 40 s), and each HTTP answer closes its connection, so the ones a proxy keeps open move
 //!    too;
 //! 2. the listeners stop accepting (a connection that still arrives is refused, or hangs where a
-//!    supervisor holds the socket open: the delay has to outlast the NLB), and keep-alive HTTP connections close after their request in flight;
-//! 3. the products drain: each hands its tenants to other nodes and closes those tenants'
+//!    supervisor holds the socket open: the delay has to outlast the NLB). The HTTP connections
+//!    they took are still served: one with an answer under way closes behind it, and one that
+//!    hasn't asked yet, or that a proxy keeps open, may have a request on the way. It closes with
+//!    its next answer, or without one after a few seconds ([`HANDOVER_LINGER`]);
+//! 3. meanwhile the products drain: each hands its tenants to other nodes and closes those tenants'
 //!    connections itself, gradually, as it lets each one go;
 //! 4. the edge closes the connections still open: the ones no product here owns (spliced on to
 //!    another node's tenant, or never past their first message).
@@ -22,6 +25,21 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// How long an HTTP connection may stay silent once the listeners stopped accepting. A new one
+/// needs a TLS handshake's round trips (and maybe a packet sent again) before its first request;
+/// those a proxy keeps open had the whole delay to go, each with an answer.
+const LINGER: Duration = Duration::from_secs(3);
+
+/// The same when the next process serves already ([`Drain::set_relieved`]): there is no delay
+/// then, so this is all the time a kept connection has to go with an answer. One closed while
+/// it's silent can still cross a request on its way, the more rarely the longer it was silent.
+/// No longer than queue clients get to move (rolld's `stop`), which runs beside it: a deploy
+/// waits for it on every node.
+pub const HANDOVER_LINGER: Duration = Duration::from_secs(10);
+
+/// How long a closed HTTP connection waits for its client to close it too: a round trip, and some.
+pub(crate) const GOODBYE: Duration = Duration::from_secs(1);
+
 /// Where a stop is, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Phase {
@@ -30,6 +48,8 @@ enum Phase {
     Draining,
     /// The listeners take no new connections.
     Refusing,
+    /// HTTP connections close, but for the request in flight.
+    Finishing,
     /// The connections left are being closed.
     Closing,
 }
@@ -41,6 +61,8 @@ struct State {
     held: bool,
     /// What the node needs before it's put into service, in words.
     waiting: Option<&'static str>,
+    /// The next process already accepts on this node's listeners: health checks go on passing.
+    relieved: bool,
     phase: Phase,
     /// Listeners still accepting ([`Listening`] guards alive).
     listening: usize,
@@ -48,7 +70,7 @@ struct State {
 
 /// A listener's accept loop is running: the drain's stop waits for every one to close before the
 /// products drain. Dropped when the listener's socket is closed (or its task ends).
-pub(crate) struct Listening(Drain);
+pub struct Listening(Drain);
 
 impl Drop for Listening {
     fn drop(&mut self) {
@@ -56,10 +78,21 @@ impl Drop for Listening {
     }
 }
 
+/// An HTTP connection a listener took, until it's dropped: a stop waits for it, for a few
+/// seconds.
+pub struct Open(Drain);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.1.send_modify(|n| *n -= 1);
+    }
+}
+
 /// Shared by everything that needs to know: the health check, the listeners, the products' own
-/// drains.
+/// drains. The second is how many HTTP connections are open: apart, so that one coming or going
+/// wakes nobody but a stop.
 #[derive(Clone)]
-pub struct Drain(Arc<watch::Sender<State>>);
+pub struct Drain(Arc<watch::Sender<State>>, Arc<watch::Sender<usize>>);
 
 impl Default for Drain {
     fn default() -> Self {
@@ -77,7 +110,8 @@ impl std::fmt::Debug for Drain {
 impl Drain {
     /// Not serving yet, not draining.
     pub fn new() -> Self {
-        Self(Arc::new(watch::channel(State { serving: false, held: false, waiting: None, phase: Phase::Running, listening: 0 }).0))
+        let state = State { serving: false, held: false, waiting: None, relieved: false, phase: Phase::Running, listening: 0 };
+        Self(Arc::new(watch::channel(state).0), Arc::new(watch::channel(0).0))
     }
 
     /// The listeners are up (or, `false`, down).
@@ -97,6 +131,13 @@ impl Drain {
     /// what doesn't need it is answered.
     pub fn set_waiting(&self, on: Option<&'static str>) {
         self.0.send_modify(|s| s.waiting = on);
+    }
+
+    /// The next process already takes this node's connections: the node stays in service while
+    /// this one drains (a health check it still answers passes), and silent connections get
+    /// [`HANDOVER_LINGER`].
+    pub fn set_relieved(&self) {
+        self.0.send_modify(|s| s.relieved = true);
     }
 
     fn reach(&self, phase: Phase) {
@@ -125,9 +166,16 @@ impl Drain {
     }
 
     /// A listener starts accepting; it stops (and closes its socket) at [`Drain::stop_accepting`].
-    pub(crate) fn listening(&self) -> Listening {
+    pub fn listening(&self) -> Listening {
         self.0.send_modify(|s| s.listening += 1);
         Listening(self.clone())
+    }
+
+    /// An HTTP connection was taken: called before its listener's [`Listening`] can go, so a stop
+    /// never misses it.
+    pub fn opened(&self) -> Open {
+        self.1.send_modify(|n| *n += 1);
+        Open(self.clone())
     }
 
     /// Resolves once no listener accepts any more (every [`Listening`] guard dropped).
@@ -141,9 +189,19 @@ impl Drain {
         self.reach(Phase::Closing);
     }
 
+    /// Give the HTTP connections still open time for their last answer, then have the silent ones
+    /// closed, and wait for that: the process ends soon after the stop.
+    async fn last_answers(&self) {
+        let linger = if self.0.borrow().relieved { HANDOVER_LINGER } else { LINGER };
+        let mut open = self.1.subscribe();
+        let _ = tokio::time::timeout(linger, open.wait_for(|n| *n == 0)).await;
+        self.reach(Phase::Finishing);
+        let _ = tokio::time::timeout(GOODBYE, open.wait_for(|n| *n == 0)).await;
+    }
+
     /// The stop, in order (see the module docs): fail health checks, keep accepting for `delay`,
-    /// stop accepting, run `products` (their drains, which close their own connections), then
-    /// close what's left. Returns what `products` returned.
+    /// stop accepting, run `products` (their drains, which close their own connections) while HTTP
+    /// connections get their last answer, then close what's left. Returns what `products` returned.
     pub async fn stop<T>(&self, delay: Duration, products: impl Future<Output = T>) -> T {
         self.start();
         tokio::time::sleep(delay).await;
@@ -151,7 +209,7 @@ impl Drain {
         // Closed before the products let go of anything (an accept loop stuck elsewhere doesn't
         // hold the stop up for long).
         let _ = tokio::time::timeout(Duration::from_secs(2), self.listeners_closed()).await;
-        let out = products.await;
+        let (out, ()) = tokio::join!(products, self.last_answers());
         self.close();
         out
     }
@@ -160,10 +218,10 @@ impl Drain {
         self.0.borrow().phase >= Phase::Draining
     }
 
-    /// Serving, waiting for nothing and not draining: what `/healthz` reports.
+    /// Serving, waiting for nothing and not draining (or relieved): what `/healthz` reports.
     pub fn healthy(&self) -> bool {
         let s = *self.0.borrow();
-        s.serving && s.waiting.is_none() && s.phase == Phase::Running
+        s.serving && s.waiting.is_none() && (s.phase == Phase::Running || s.relieved)
     }
 
     /// Resolves once the listeners are up ([`Drain::set_serving`]).
@@ -186,6 +244,11 @@ impl Drain {
     /// Resolves once the listeners stop accepting.
     pub async fn refusing(&self) {
         self.reached(Phase::Refusing).await
+    }
+
+    /// Resolves once HTTP connections have had their time to ask.
+    pub async fn finishing(&self) {
+        self.reached(Phase::Finishing).await
     }
 
     /// Resolves once [`Drain::close`] was called.

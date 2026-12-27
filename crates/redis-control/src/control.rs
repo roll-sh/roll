@@ -10,6 +10,7 @@ use redis_server::node::{Catalog, DbSpec, Node, NodeConfig, Secret};
 use redis_server::persist::{self, Objects, Shipper, ShipperConfig, Until};
 use axum::response::IntoResponse;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -148,6 +149,9 @@ pub struct DbOptions {
     pub protected: Option<bool>,
 }
 
+/// How long after a database was deleted nothing more of it is stored.
+const SETTLED_S: i64 = 600;
+
 const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
 
 fn random_string(n: usize) -> String {
@@ -267,6 +271,17 @@ impl Control {
         );
         let control = Arc::new(Self { cfg, store, node, shipper, cluster: Default::default(), on_branch: Default::default() });
         control.clone().start_metering();
+        let weak = Arc::downgrade(&control);
+        tokio::spawn(async move {
+            // At once: a server that stopped may have left some.
+            while let Some(control) = weak.upgrade() {
+                if let Err(e) = control.clear_gone().await {
+                    tracing::warn!(error = %e, "clearing deleted redis databases from storage failed; trying again");
+                }
+                drop(control);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
         if let Some(every) = control.cfg.gc_interval {
             let weak = Arc::downgrade(&control);
             tokio::spawn(async move {
@@ -312,6 +327,62 @@ impl Control {
             }
         }
         Ok(n)
+    }
+
+    /// Takes what deleted databases, and branches that never came to be, left in storage; every
+    /// node, every minute, until nothing is there. A database is forgotten only once nothing was
+    /// found for [`SETTLED_S`]: a write on its way when it was deleted may still arrive.
+    pub async fn clear_gone(&self) -> anyhow::Result<()> {
+        let going = self.store.going(now())?;
+        if going.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<&str> = going.iter().map(|(id, _)| id.as_str()).collect();
+        let left = self.clear(&ids).await?;
+        for (id, since) in &going {
+            if !left.contains(id) && since + SETTLED_S < now() {
+                self.store.gone(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes the manifests of `ids` (off the list) and of their restore archives, and answers
+    /// whose it found, or couldn't unload. Only the manifests: branches may still use the
+    /// snapshots and log, which garbage collection deletes once nothing does.
+    async fn clear(&self, ids: &[&str]) -> anyhow::Result<HashSet<String>> {
+        let mut left = HashSet::new();
+        for id in ids {
+            // A client that came back while it was being deleted.
+            if let Err(e) = self.node.evict(id).await {
+                tracing::warn!(db = id, error = %e, "unloading a deleted redis database failed");
+                left.insert(id.to_string());
+            }
+        }
+        for (key, _) in self.objects().list("redis/db/").await? {
+            let Some(name) = key.strip_prefix("redis/db/").and_then(|k| k.strip_suffix("/manifest.json")) else { continue };
+            // A restore archive is `<id>.<archive>`.
+            let id = name.split_once('.').map_or(name, |(id, _)| id);
+            if ids.contains(&id) {
+                left.insert(id.to_string());
+                if let Err(e) = self.objects().delete(&key).await {
+                    tracing::warn!(key, error = %e, "deleting a deleted redis database's manifest failed; trying again");
+                }
+            }
+        }
+        Ok(left)
+    }
+
+    /// [`Control::clear`] for one that just went, whoever waits for it. What fails is done by
+    /// [`Control::clear_gone`].
+    async fn clear_now(self: &Arc<Self>, id: &str) {
+        let (control, id) = (self.clone(), id.to_string());
+        let cleared = tokio::spawn(async move {
+            if let Err(e) = control.clear(&[id.as_str()]).await {
+                tracing::warn!(db = id, error = %e, "clearing a deleted redis database from storage failed; trying again");
+            }
+        });
+        let _ = cleared.await;
     }
 
     /// `redis://` and HTTP connection details for a database or replica.
@@ -472,21 +543,16 @@ impl Control {
         Ok(d)
     }
 
-    pub async fn delete(&self, id: &str) -> Result<()> {
+    /// Deletes a database. Once it's off the list its data goes too, even if the caller goes away,
+    /// storage fails or this node stops ([`Control::clear_gone`]).
+    pub async fn delete(self: &Arc<Self>, id: &str) -> Result<()> {
         let d = self.get(id)?;
         for r in self.store.replicas(&d.id)? {
             self.evict_replica(&r.id).await?;
         }
         self.node.evict(&d.id).await?;
-        self.store.delete_db(&d.id)?;
-        // Only the manifests (the database's and its restore archives'): branches may still use
-        // its snapshots and log, which garbage collection deletes once nothing does.
-        let archives = format!("redis/db/{}.", d.id);
-        for (key, _) in self.objects().list("redis/db/").await? {
-            if key.ends_with("/manifest.json") && (key == persist::manifest_key(&d.id) || key.starts_with(&archives)) {
-                self.objects().delete(&key).await?;
-            }
-        }
+        self.store.delete_db(&d.id, now())?;
+        self.clear_now(&d.id).await;
         Ok(())
     }
 
@@ -499,7 +565,7 @@ impl Control {
 
     /// A new database with `parent`'s data as of `at` (Unix seconds, default now). Instant: the
     /// branch records which part of the parent's history it starts from (no data is copied).
-    pub async fn branch(&self, parent: &str, name: &str, at: Option<i64>) -> Result<RedisDb> {
+    pub async fn branch(self: &Arc<Self>, parent: &str, name: &str, at: Option<i64>) -> Result<RedisDb> {
         let p = self.get(parent)?;
         if let Some(t) = at {
             self.check_window(&p, t).await?;
@@ -520,8 +586,15 @@ impl Control {
             return Err(ControlError::Conflict(format!("a database named {name} already exists")));
         }
         let until = at.map_or(Until::LATEST, |t| Until::time(t * 1000));
-        self.node.branch(&p.id, &d.id, until).await?;
-        self.store.insert_db(&d)?;
+        self.store.begin_branch(&d.id, now())?;
+        let made = self.node.branch(&p.id, &d.id, until).await.and_then(|_| self.store.insert_branch(&d));
+        if let Err(e) = made {
+            // Were this to fail too, its note is still there.
+            if matches!(self.store.drop_branch(&d.id, now()), Ok(true)) {
+                self.clear_now(&d.id).await;
+            }
+            return Err(e.into());
+        }
         if let Some(Err(e)) = self.on_branch.get().map(|f| f(&p, &d)) {
             let _ = self.delete(&d.id).await;
             return Err(ControlError::Internal(anyhow::anyhow!("the branch couldn't go in its parent's project, so it wasn't made: {e}")));

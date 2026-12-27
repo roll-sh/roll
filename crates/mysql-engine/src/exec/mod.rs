@@ -8,7 +8,7 @@ pub mod aggregate;
 mod dedup;
 pub mod eval;
 mod join;
-mod scan;
+pub(crate) mod scan;
 mod sort;
 pub mod spill;
 pub(crate) mod place;

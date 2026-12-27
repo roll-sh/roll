@@ -84,6 +84,8 @@ export function PreviewSettingsDialog({
   const [seedBase, setSeedBase] = useState<SeedBaseSaid | null>(null);
   // What the rules wait on in roll secrets, kept here too: a save can start the form again.
   const [asks, setAsks] = useState<RevealAsk[]>([]);
+  // And what it said of rules it saved.
+  const [warnings, setWarnings] = useState<string[]>([]);
   return (
     <Dialog
       open={open}
@@ -92,6 +94,7 @@ export function PreviewSettingsDialog({
         setKey((k) => k + 1);
         setSeedBase(null);
         setAsks([]);
+        setWarnings([]);
       }}
       title="Preview rules"
       lead="Which pull requests get a preview, how their data is branched, and when they sleep and go."
@@ -109,6 +112,8 @@ export function PreviewSettingsDialog({
           seedBase={seedBase}
           asks={asks}
           onAsks={setAsks}
+          warnings={warnings}
+          onWarnings={setWarnings}
           onSeedBase={(said) => {
             setSeedBase(said);
             if (said.saved) setKey((k) => k + 1);
@@ -160,6 +165,8 @@ function Form({
   onSeedBase,
   asks,
   onAsks,
+  warnings,
+  onWarnings,
 }: {
   projectId: string;
   resources: PlacedResource[];
@@ -171,6 +178,9 @@ function Form({
   /** The lasting approvals the rules wait on in roll secrets (`LastingAsks`). */
   asks: RevealAsk[];
   onAsks: (asks: RevealAsk[]) => void;
+  /** What roll said of the rules it saved. */
+  warnings: string[];
+  onWarnings: (warnings: string[]) => void;
   onSeedBase: (said: SeedBaseSaid) => void;
 }) {
   const [s, setS] = useState(saved);
@@ -339,6 +349,8 @@ function Form({
       if (loses && !(await confirmAction(`${loses.title} ${loses.says}`, { action: loses.action, danger: loses.danger }))) return;
       const rules = await previewsApi.putSettings(projectId, patch);
       onSaved(rules);
+      const warned = rules.warnings ?? [];
+      onWarnings(warned);
       // Rules saved that still wait on a lasting approval: said with Ask, and the form stays open.
       const needed = (rules.lasting_needed ?? []).map((lasting): RevealAsk => ({ project: projectId, env: lasting.environment, path: "/", lasting }));
       onAsks(needed);
@@ -353,7 +365,7 @@ function Form({
           )
         : null;
       if (said) onSeedBase(said);
-      else if (!needed.length) onDone();
+      else if (!needed.length && !warned.length) onDone();
     } catch (e) {
       // A rule that waits on a lasting approval: what to ask for, beside roll's words.
       const ask = e instanceof ApiError && e.status === 403 ? askOf(`/v1/previews/projects/${encodeURIComponent(projectId)}/settings`, e.body, projectId) : null;
@@ -995,6 +1007,14 @@ function Form({
       </Section>
 
       <LastingAsks page={projectId} asks={asks} />
+      {warnings.length > 0 && (
+        <div role="status" className="rounded-lg border border-line-2 px-3 py-2 text-[13px] break-words text-soft">
+          Saved.
+          {warnings.map((w) => (
+            <p key={w}>{w}</p>
+          ))}
+        </div>
+      )}
       {error && !issuersError && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[13.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">

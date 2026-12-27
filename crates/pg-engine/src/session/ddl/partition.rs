@@ -1621,6 +1621,7 @@ impl Ddl<'_, '_> {
         oids.dedup();
         oids.into_iter()
             .filter_map(|o| self.cat.indexes.get(&o).cloned())
+            .filter(|x| !x.dead)
             .collect()
     }
 
@@ -1633,7 +1634,7 @@ impl Ddl<'_, '_> {
         comments: bool,
     ) -> Result<Table> {
         use crate::catalog::{Constraint, ConstraintKind, Index};
-        for six in self.table_index_list(src).into_iter().filter(|x| !x.dead) {
+        for six in self.table_index_list(src) {
             if six.primary && t.pkey.is_some() {
                 return Err(Error::new(
                     code::INVALID_TABLE_DEFINITION,

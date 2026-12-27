@@ -267,6 +267,18 @@ impl Db {
         *self.0.core.stored.lock()
     }
 
+    /// What it needs of its own making by now, with so much history, though it's open ([`tenant_log::Tenant::stores_now`]).
+    pub fn own_now(&self, history: Duration) -> Option<u64> {
+        self.0.core.tenant.try_read().ok()?.as_ref()?.stores_now(history)
+    }
+
+    /// How far back it is to go at most: what [`Db::stored_bytes`] counts ([`tenant_log::Tenant::keeps`]).
+    pub fn keeps(&self, history: Duration) {
+        if let Some(t) = self.0.core.tenant.try_read().ok().as_ref().and_then(|t| t.as_ref()) {
+            t.keeps(history);
+        }
+    }
+
     async fn close_in(&self, hurry: bool) -> Result<()> {
         let core = &self.0.core;
         core.hurry.fetch_or(hurry, Relaxed);

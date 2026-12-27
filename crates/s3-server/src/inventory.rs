@@ -92,6 +92,20 @@ fn field(name: &str, e: &InventoryEntry, owner: &str) -> String {
     }
 }
 
+/// What the keys of configuration `id`'s reports on bucket `source` start with (`d`: its
+/// `S3BucketDestination`).
+pub(crate) fn base(source: &str, id: &str, d: &Node) -> String {
+    match d.text_of("Prefix").unwrap_or_default().trim_end_matches('/') {
+        "" => format!("{source}/{id}"),
+        prefix => format!("{prefix}/{source}/{id}"),
+    }
+}
+
+/// Whether a configuration is on.
+pub(crate) fn enabled(cfg: &Node) -> bool {
+    cfg.text_of("IsEnabled").is_some_and(|e| e.trim().eq_ignore_ascii_case("true"))
+}
+
 /// One finished data file.
 struct DataFile {
     key: String,
@@ -101,6 +115,7 @@ struct DataFile {
 
 struct Report<'a> {
     server: &'a Server,
+    source: &'a Bucket,
     dest: Bucket,
     base: String,
     files: Vec<DataFile>,
@@ -109,6 +124,12 @@ struct Report<'a> {
 impl Report<'_> {
     async fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<(), String> {
         let store = &self.server.store;
+        // A report takes a while, and is written by the bucket's name.
+        if store.bucket(&self.dest.name).map_err(|e| format!("destination: {e}"))?.id != self.dest.id {
+            return Err(format!("destination: {}", s3_store::sends::Unsent::Replaced.says(&self.dest.name)));
+        }
+        // Asked for every file: a long report stops where the destination's policy changes.
+        crate::sends::report_taken(store, self.source, &self.dest, key)?;
         let len = body.len() as u64;
         let headers = ObjectHeaders { content_type: Some(content_type.into()), ..Default::default() };
         crate::put_object(store, &self.dest, key, headers, s3_store::bytes_body(bytes::Bytes::from(body)), len, &WriteCondition::none()).await.map_err(|e| e.to_string())?;
@@ -134,12 +155,11 @@ async fn report(server: &Server, source: &Bucket, id: &str, cfg: &Node) -> Resul
     let d = cfg.child("Destination").and_then(|d| d.child("S3BucketDestination")).ok_or("no destination")?;
     let arn = d.text_of("Bucket").unwrap_or_default();
     let dest_name = arn_bucket(arn).ok_or_else(|| format!("{arn} isn't an S3 bucket ARN"))?;
-    let dest = store.bucket(dest_name).map_err(|e| format!("destination: {e}"))?;
+    let dest = store.sent_to(&source.name, kind::INVENTORY, id, dest_name, 0).map_err(|e| format!("destination: {e}"))?;
     let format = d.text_of("Format").unwrap_or("CSV").trim();
     if format != "CSV" {
         return Err(format!("{format} inventories aren't supported"));
     }
-    let prefix = d.text_of("Prefix").unwrap_or_default().trim_end_matches('/');
     let all = cfg.text_of("IncludedObjectVersions").map(str::trim) == Some("All");
     let filter = cfg.child("Filter").and_then(|f| f.text_of("Prefix")).unwrap_or_default().to_string();
     let wanted: Vec<String> = cfg.child("OptionalFields").map(|o| o.all("Field").map(|f| f.text.trim().to_string()).collect()).unwrap_or_default();
@@ -150,10 +170,12 @@ async fn report(server: &Server, source: &Bucket, id: &str, cfg: &Node) -> Resul
     columns.extend(FIELDS.iter().copied().filter(|f| wanted.iter().any(|w| w == f)));
     let now = store.now();
     let (folder, hive) = stamps(now);
-    let base = if prefix.is_empty() { format!("{}/{id}", source.name) } else { format!("{prefix}/{}/{id}", source.name) };
+    let base = base(&source.name, id, d);
+    // Before the bucket is read through for nothing.
+    crate::sends::report_taken(store, source, &dest, &format!("{base}/{folder}/manifest.json"))?;
     // The bucket owner's canonical id.
     let owner = store.account(&source.account_id).ok().flatten().map_or_else(|| store.owner_id(), |a| a.canonical);
-    let mut rep = Report { server, dest, base: base.clone(), files: Vec::new() };
+    let mut rep = Report { server, source, dest, base: base.clone(), files: Vec::new() };
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
     let mut rows = 0u64;
     let mut after = None;
@@ -230,7 +252,7 @@ pub(crate) async fn run(server: &Server, force: bool) -> usize {
             let Some(last) = cfgs.last().map(|(id, _)| id.clone()) else { break };
             for (id, v) in &cfgs {
                 let Ok(n) = xml::parse(v.as_bytes()) else { continue };
-                if !n.text_of("IsEnabled").is_some_and(|e| e.trim().eq_ignore_ascii_case("true")) {
+                if !enabled(&n) {
                     continue;
                 }
                 let period = if n.child("Schedule").and_then(|s| s.text_of("Frequency")).map(str::trim) == Some("Weekly") { 7 * DAY_MS } else { DAY_MS };

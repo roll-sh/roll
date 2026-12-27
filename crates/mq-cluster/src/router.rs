@@ -12,6 +12,7 @@ use crate::{Cluster, Decision, OwnedQueue, outcome_code};
 use bytes::{Bytes, BytesMut};
 use mq_core::cluster::QueueStart;
 use mq_core::gate::{Gate, Pass};
+use mq_core::pace::Pace;
 use mq_core::queue::engine::QueueHost;
 use mq_core::queue::letters::Handed;
 use mq_core::queue::stream::{Chunk, ChunkSink, ChunkSubscription, Entry, StreamCmd, StreamStats};
@@ -54,6 +55,19 @@ pub(crate) struct RouterRef {
     pub ctl: mpsc::UnboundedSender<Ctl>,
     /// The owner's node, while the queue runs elsewhere.
     pub remote: Mutex<Option<Arc<Peer>>>,
+    /// How often in a row that node had no numbers for it.
+    pub missing: AtomicU32,
+}
+
+impl RouterRef {
+    /// That node has no numbers for the queue: it may have moved, and as long as nothing is sent
+    /// there, nothing else says so. It may also only not run there yet, so this is looked up less and
+    /// less often.
+    pub(crate) fn not_there(&self) {
+        if (self.missing.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two() {
+            let _ = self.ctl.send(Ctl::Retarget);
+        }
+    }
 }
 
 /// This node's tenure as the queue's owner: the lease's guard (a handoff waits for it), and the
@@ -300,6 +314,9 @@ impl QueueHost for RouterHost {
     fn gate(&self) -> Gate {
         self.inner.gate()
     }
+    fn pace(&self) -> Arc<Pace> {
+        self.inner.pace()
+    }
     fn queue_removed(&self, name: &str) {
         self.shared.deleted.store(true, Ordering::Release);
         self.inner.queue_removed(name);
@@ -351,7 +368,7 @@ impl Router {
             _ => (None, None),
         };
         let handle = Arc::new(handle);
-        let rref = Arc::new(RouterRef { key: key.clone(), handle: Arc::downgrade(&handle), ctl: ctl_tx.clone(), remote: Mutex::new(None) });
+        let rref = Arc::new(RouterRef { key: key.clone(), handle: Arc::downgrade(&handle), ctl: ctl_tx.clone(), remote: Mutex::new(None), missing: AtomicU32::new(0) });
         let host = start.host.clone();
         let mut r = Router {
             key,
@@ -1256,7 +1273,7 @@ fn drop_cmd(cmd: QueueCmd, meta: &QueueMeta) {
 }
 
 /// Counters a stats reply carries, in order.
-pub(crate) const STATS: usize = 13;
+pub(crate) const STATS: usize = 19;
 /// Those every version sends. The others came later.
 const FIRST_STATS: usize = 11;
 
@@ -1275,6 +1292,12 @@ pub(crate) fn stats_of(s: &QueueShared) -> [u64; STATS] {
         s.dead_lettered.load(Ordering::Relaxed),
         s.leaving.load(Ordering::Relaxed),
         s.stuck.load(Ordering::Relaxed),
+        s.leaving_bytes.load(Ordering::Relaxed),
+        s.waits.load(Ordering::Relaxed),
+        s.gone.load(Ordering::Relaxed),
+        s.gone_bytes.load(Ordering::Relaxed),
+        s.made.load(Ordering::Relaxed),
+        s.made_bytes.load(Ordering::Relaxed),
     ]
 }
 
@@ -1296,6 +1319,12 @@ pub(crate) fn apply_stats(s: &QueueShared, v: &[u64]) {
     s.dead_lettered.store(v[10], Ordering::Relaxed);
     s.leaving.store(v.get(11).copied().unwrap_or(0), Ordering::Relaxed);
     s.stuck.store(v.get(12).copied().unwrap_or(0), Ordering::Relaxed);
+    s.leaving_bytes.store(v.get(13).copied().unwrap_or(0), Ordering::Relaxed);
+    s.waits.store(v.get(14).copied().unwrap_or(0), Ordering::Relaxed);
+    s.gone.store(v.get(15).copied().unwrap_or(0), Ordering::Relaxed);
+    s.gone_bytes.store(v.get(16).copied().unwrap_or(0), Ordering::Relaxed);
+    s.made.store(v.get(17).copied().unwrap_or(0), Ordering::Relaxed);
+    s.made_bytes.store(v.get(18).copied().unwrap_or(0), Ordering::Relaxed);
     if was_empty && v[0] > 0 {
         s.available.notify_waiters();
     }

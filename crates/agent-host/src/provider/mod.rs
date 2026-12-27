@@ -113,7 +113,8 @@ pub struct SessionConfig {
     pub no_web: bool,
     /// The provider's own memory is off, reading and writing (every session of a roll bot): what a
     /// bot remembers is roll's to keep (docs/code/bots.md §7.8). Claude: auto memory off; Codex:
-    /// its memories off; ACP agents: Grok's memory off.
+    /// its memories off; ACP agents: Grok's memory and the Claude Agent's auto memory off; Muse:
+    /// its memory off.
     pub no_memory: bool,
 }
 

@@ -104,9 +104,9 @@ fn values(user: &User<'_>, name: &str) -> Vec<Value> {
 fn compile(pattern: &str) -> Option<Result<MultiTermQuery, String>> {
     if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
         let flags = crate::query::term_level::regexp_flags::to_codec(crate::query::term_level::regexp_flags::ALL);
-        return Some(MultiTermQuery::regexp(0, &pattern[1..pattern.len() - 1], flags, false, MAX_STATES).map_err(|e| e.to_string()));
+        return Some(MultiTermQuery::regexp(u32::MAX, &pattern[1..pattern.len() - 1], flags, false, MAX_STATES).map_err(|e| e.to_string()));
     }
-    pattern.contains(['*', '?']).then(|| MultiTermQuery::wildcard(0, pattern, false).map_err(|e| e.to_string()))
+    pattern.contains(['*', '?']).then(|| MultiTermQuery::wildcard(u32::MAX, pattern, false).map_err(|e| e.to_string()))
 }
 
 /// Why `pattern` doesn't compile, if it doesn't.
