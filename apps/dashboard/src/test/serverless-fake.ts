@@ -123,7 +123,7 @@ export function serverlessFake({ now = Date.now, answer = () => ({ columns: ["1"
         const old = db.last_used_ms === null ? 0 : Math.min(count, Math.ceil((now() - db.created_ms) / DAY));
         const by_day = Array.from({ length: old }, (_, i) => ({ day: new Date(now() - (old - 1 - i) * DAY).toISOString().slice(0, 10), queries: 900 + ((i * 7919) % 700), rows_read: 41_000 + ((i * 104_729) % 38_000), rows_written: 210 + ((i * 1299) % 330) }));
         const sum = (key: "queries" | "rows_read" | "rows_written") => by_day.reduce((s, d) => s + d[key], 0);
-        return { status: 200, body: { id, days: count, queries: sum("queries"), rows_read: sum("rows_read"), rows_written: sum("rows_written"), storage_bytes: db.size_bytes, by_day, cost: null, account: { plan: "free", databases: 3, max_databases: 100, stored_bytes: 12 << 20, max_stored_bytes: 500 << 20 } } };
+        return { status: 200, body: { id, days: count, queries: sum("queries"), rows_read: sum("rows_read"), rows_written: sum("rows_written"), storage_bytes: db.size_bytes, by_day, cost: null, account: { plan: "free", databases: 3, max_databases: 100, stored_bytes: 97 << 20, max_stored_bytes: 500 << 20 } } };
       }
       case "schema":
         return { status: 200, body: db.schema };
