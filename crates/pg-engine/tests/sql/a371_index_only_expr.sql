@@ -1,0 +1,24 @@
+-- An index over a call that comes down to a column finds the column's values, and has no such column to return.
+CREATE FUNCTION a371_id(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+CREATE EXTENSION btree_gist;
+CREATE TABLE a371_io (id int PRIMARY KEY, n int, v text);
+INSERT INTO a371_io SELECT i, i % 7, 'v' || i % 3 FROM generate_series(1, 400) i;
+CREATE INDEX a371_iox ON a371_io (a371_id(id));
+CREATE INDEX a371_iog ON a371_io USING gist (a371_id(n));
+VACUUM ANALYZE a371_io;
+EXPLAIN (COSTS OFF) SELECT id FROM a371_io WHERE id = 4;
+SELECT id FROM a371_io WHERE id = 4;
+ALTER TABLE a371_io DROP CONSTRAINT a371_io_pkey;
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT id FROM a371_io WHERE id = 4;
+SELECT id FROM a371_io WHERE id = 4;
+SELECT id FROM a371_io WHERE a371_id(id) = 5;
+SELECT id FROM a371_io ORDER BY id LIMIT 3;
+SELECT count(*), sum(n) FROM a371_io WHERE n = 3;
+CREATE INDEX a371_ioi ON a371_io (a371_id(id)) INCLUDE (n);
+SELECT id, n FROM a371_io WHERE id = 6;
+SELECT n FROM a371_io WHERE id < 4;
+RESET enable_seqscan;
+DROP TABLE a371_io;
+DROP FUNCTION a371_id(int);
+DROP EXTENSION btree_gist;

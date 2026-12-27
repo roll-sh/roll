@@ -50349,3 +50349,9 @@ it elsewhere, so z2.x was taken for z1.x and handed up by a scan that hasn't it.
 - Golden a162_stats_dead counts rows of the transactions not flushed yet: a pause of a second flushed them. It flushes them itself now.
 - The farm runs `selfjoins`, and one shard asks its queries mostly inside functions (`FARM_FN`).
 Golden a371_copy_commit; logical_apply's test of CopyDone.
+
+## An index over a function that comes down to a column (agent 371, cand/a371-28, 2026-12-27; found by the farm's area `owners`)
+
+`CREATE FUNCTION f(int) .. LANGUAGE sql IMMUTABLE AS 'SELECT $1'; CREATE INDEX ON t (f(id))`: every `SELECT id FROM t WHERE id = 4` failed ("an index-only scan of t gives column id, which its index hasn't", XX000), on any plan that read only `id`.
+The index's key is `id` once the call is inlined, so conditions on `id` use it, as in 18.6; but `canreturn` took the inlined key for a column of the index too. It goes by the index's own columns now (indkey, 0 for an expression).
+Golden a371_index_only_expr.
