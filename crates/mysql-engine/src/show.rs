@@ -147,8 +147,8 @@ impl Session {
                 self.table(&[text_column("Level", 7), int_column("Code"), text_column("Message", 512)], rows, more, sink).await
             }
             Show::CountWarnings | Show::CountErrors => {
-                let errors = self.warnings.kept.iter().filter(|w| w.level == Level::Error).count() as u64;
-                let (name, n) = if matches!(s, Show::CountErrors) { ("@@session.error_count", errors) } else { ("@@session.warning_count", self.warnings.count) };
+                let (warnings, errors) = self.counts();
+                let (name, n) = if matches!(s, Show::CountErrors) { ("@@session.error_count", errors) } else { ("@@session.warning_count", warnings) };
                 self.table(&[int_column(name)], vec![vec![Value::UInt(n)]], more, sink).await
             }
             Show::Charsets(f) => {

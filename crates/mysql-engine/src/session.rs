@@ -66,6 +66,9 @@ pub struct Session {
     pub(crate) explaining: bool,
     /// The last statement's, for SHOW WARNINGS.
     pub(crate) warnings: Warnings,
+    /// `@@warning_count` and `@@error_count`: of the statement before this one, and of this one when it is over.
+    pub(crate) counts_before: (u64, u64),
+    pub(crate) counts_now: (u64, u64),
     /// The running statement's names, as its rights were asked about.
     pub(crate) named: crate::access::named::Named,
     /// The running statement's text, and where it stood in the client's.
@@ -145,7 +148,7 @@ impl Session {
         let kept = || Kept::new(engine.room.clone());
         Session {
             texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone()), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), named: Default::default(), text: Default::default(), tally: Arc::default(),
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(),
         }
     }
 
@@ -189,6 +192,9 @@ impl Session {
             found_rows: self.found_rows,
             row_count: 0,
             warnings: Warnings::default(),
+            // For a trigger's first statement.
+            counts_before: (0, 0),
+            counts_now: self.counts_before,
         }
     }
 
@@ -225,7 +231,10 @@ impl Session {
         let mut tree = Kept::new(self.engine.room.clone());
         loop {
             let parsed = parse(&sql[at..], &self.parser(), &mut tree);
-            let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| self.note(e))?;
+            let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| {
+                self.warnings = self.fresh_warnings();
+                self.note(e)
+            })?;
             let height = parsed.height;
             if parsed.params > 0 {
                 return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
@@ -552,6 +561,12 @@ impl Session {
     /// An error is a row of SHOW WARNINGS too.
     pub(crate) fn note(&mut self, e: &Error) {
         self.warnings.add(Warning { level: Level::Error, code: e.code, message: e.message.clone(), signal: e.signal.clone() });
+        self.counts_now = self.counts();
+    }
+
+    /// How many warnings there are, and how many of them are errors.
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (self.warnings.count, self.warnings.kept.iter().filter(|w| w.level == Level::Error).count() as u64)
     }
 
     // -- whose session it is
