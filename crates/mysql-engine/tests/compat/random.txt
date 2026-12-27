@@ -67,3 +67,5 @@ Known, and left as they are (whoever finds them again needn't report them):
   - d = ? of a DATE or DATETIME, prepared, with '2024-02-30': MySQL finds the rows with NULL, here none is found.
   - d NOT IN (?, ?) of a DATE, prepared, with what is no date ('', '0', '2024') finds nothing on both. MySQL finds rows if the other value has a
     time of day ('2023-12-31 23:59:59.6'); here it stays nothing. Written into the text both find them.
+  - SELECT COALESCE(e, NULL) r ... UNION SELECT NULL ORDER BY r of an ENUM or SET (IF and CASE beside NULL too): MySQL sorts by the member's
+    position there, though it sorts the same expression as a text without the UNION. Here it's a text in both.
