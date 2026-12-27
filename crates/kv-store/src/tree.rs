@@ -77,6 +77,17 @@ impl Dropped {
 }
 
 impl Tree {
+    /// About how many bytes the database is: its tables and large values as they are stored, and the rows that
+    /// aren't yet. Not what a drop has taken already, though it may lie there a moment longer.
+    pub fn size(&self) -> u64 {
+        let written = self.levels.tables().chain(self.frozen.iter().flat_map(|f| f.tables.iter().flat_map(|r| r.iter())));
+        let ours: Vec<&Arc<Table>> = written.filter(|t| !self.drops.iter().any(|d| d.has_all_of(t))).collect();
+        let tables: u64 = ours.iter().map(|t| t.meta.size).sum();
+        let large: u64 = large_sizes(ours.iter().copied()).values().sum();
+        let rows = self.mem.row_bytes() + self.frozen.iter().map(|f| f.mem.row_bytes()).sum::<usize>();
+        tables + large + rows as u64
+    }
+
     /// `l` are the tables from now on, without what nobody sees.
     pub fn tidied(&mut self, mut l: Levels, oldest: u64) {
         l.tidy(oldest, &self.claimed);

@@ -49,6 +49,11 @@ impl Mem {
         self.bytes.load(Relaxed)
     }
 
+    /// The bytes of the rows themselves, about what they are in a table before it's packed.
+    pub fn row_bytes(&self) -> usize {
+        self.bytes().saturating_sub(self.map.len() * OVERHEAD)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
