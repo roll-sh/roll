@@ -1,0 +1,956 @@
+> CREATE SCHEMA a365_vo
+-- CREATE SCHEMA
+
+> SET search_path = a365_vo
+-- SET
+
+> CREATE TYPE ct AS (x int, y int, z int)
+-- CREATE TYPE
+
+> CREATE TABLE b(id int PRIMARY KEY, a int[], c ct, n int)
+-- CREATE TABLE
+
+> CREATE VIEW v AS SELECT id, a AS p, a AS q, c AS r, c AS s, n AS m, n AS o FROM b
+-- CREATE VIEW
+
+> CREATE FUNCTION rs() RETURNS void LANGUAGE sql AS $$TRUNCATE b; INSERT INTO b VALUES (1, '{10,20,30}', '(1,2,3)', 7), (2, '{40,50,60}', '(4,5,6)', 8)$$
+-- CREATE FUNCTION
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET p[1] = 101, q[2] = 202 WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {101,202,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET q[2] = 202, p[1] = 101 WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {101,202,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET p[1] = 101, q[1] = 202 WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {202,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET p[1] = 101, p[2] = 202 WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {101,202,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET p[1] = q[2], q[2] = p[1] WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {20,10,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET p = '{1}', q[2] = 202 WHERE id = 1
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET r.x = 101, s.y = 202 WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (101,202,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET r.x = 101, s.x = 202 WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (202,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET m = 1, o = 2 WHERE id = 1
+ERROR 42601: multiple assignments to same column "n"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, p[1], q[2]) VALUES (3, 101, 202)
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+3 | {101,202} | NULL | NULL
+-- SELECT 3
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, r.x, s.y) VALUES (3, 101, 202)
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+3 | NULL | (101,202,) | NULL
+-- SELECT 3
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, p[1], q[2]) VALUES (3, 101, 202), (4, 5, 6)
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+3 | {101,202} | NULL | NULL
+4 | {5,6} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET p[1] = 101, q[2] = 202
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {101,202,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO v USING (VALUES (1),(9)) s(i) ON v.id = s.i WHEN MATCHED THEN UPDATE SET p[1] = 101, q[2] = 202 WHEN NOT MATCHED THEN INSERT (id, p[1], q[2]) VALUES (s.i, 5, 6)
+-- MERGE 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {101,202,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+9 | {5,6} | NULL | NULL
+-- SELECT 3
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, p[1], q[2]) SELECT g, 101, 202 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {101,202} | NULL | NULL
+11 | {101,202} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, p[1], q[1]) SELECT g, 101, 202 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {202} | NULL | NULL
+11 | {202} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, p[1], p[2:3], q[1]) SELECT g, 101, '{71,72}', 202 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {202,71,72} | NULL | NULL
+11 | {202,71,72} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, p[1], p[2:3], q[1]) VALUES (10, 101, '{71,72}', 202)
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {202,71,72} | NULL | NULL
+-- SELECT 3
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, p[1], p[2:3], q[1]) VALUES (10, 101, '{71,72}', 202), (11, 1, '{2,3}', 4)
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {202,71,72} | NULL | NULL
+11 | {4,2,3} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, p[1], p[2]) SELECT g, 101, 202 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {101,202} | NULL | NULL
+11 | {101,202} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, r.x, s.y) SELECT g, 101, 202 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | NULL | (101,202,) | NULL
+11 | NULL | (101,202,) | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (p[1], id, q[2]) SELECT 101, g, 202 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {101,202} | NULL | NULL
+11 | {101,202} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET (p[1], q[2]) = (SELECT 101, 202) WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {101,202,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET p[1:2] = '{5,6}', p[3] = 7, q[1] = 9 WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {9,6,7} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> CREATE VIEW v2 AS SELECT id, p AS pp, q AS qq, p AS pq FROM v
+-- CREATE VIEW
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v2 (id, pp[1], qq[2], pq[3]) SELECT g, 1, 2, 3 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {1,2,3} | NULL | NULL
+11 | {1,2,3} | NULL | NULL
+-- SELECT 4
+
+> CREATE VIEW d AS SELECT id, a AS p, a AS q FROM b
+-- CREATE VIEW
+
+> ALTER VIEW d ALTER q SET DEFAULT '{9,8}'
+-- ALTER VIEW
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO d (id, p[1], q[1]) SELECT g, 101, 202 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {202} | NULL | NULL
+11 | {202} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO d (id, p[1], q[2]) SELECT g, 101, 202 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {101,202} | NULL | NULL
+11 | {101,202} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO d (id, p[1]) SELECT g, 101 FROM generate_series(10,11) g
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO d (id, q[1]) SELECT g, 101 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {101} | NULL | NULL
+11 | {101} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO d (id, p[1], p[2:3], q[1]) SELECT g, 101, '{71,72}', 202 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {202,71,72} | NULL | NULL
+11 | {202,71,72} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO d (id, p[1], p[2], q[1]) SELECT g, 101, 102, 202 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {202,102} | NULL | NULL
+11 | {202,102} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO d (id, p[1], p[2]) SELECT g, 101, 102 FROM generate_series(10,11) g
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO d (id, p[1], p[2:3], q[1]) VALUES (10, 101, '{71,72}', 202)
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {202,71,72} | NULL | NULL
+-- SELECT 3
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO d (id, p[1], p[2:3], q[1]) VALUES (10, 101, '{71,72}', 202), (11, 1, '{1,2}', 3)
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {202,71,72} | NULL | NULL
+11 | {3,1,2} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, p[1], q[1]) SELECT g, 99, 99 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {99} | NULL | NULL
+11 | {99} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (id, p[1], p[2:3], q[1]) SELECT g, 99, '{71,72}', 99 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {99,71,72} | NULL | NULL
+11 | {99,71,72} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO v (p[1], id, p[2:3], q[1]) SELECT 99, g, '{71,72}', 99 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {99,71,72} | NULL | NULL
+11 | {99,71,72} | NULL | NULL
+-- SELECT 4
+
+> CREATE VIEW e AS SELECT id, a AS q, a AS p FROM b
+-- CREATE VIEW
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO e (id, p[1], p[2:3], q[1]) SELECT g, 99, '{71,72}', 99 FROM generate_series(10,11) g
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO e (id, p[1], p[2], q[1]) SELECT g, 99, 98, 97 FROM generate_series(10,11) g
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO e (id, p[1], p[2], q[1]) VALUES (10, 99, 98, 97)
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO e (id, p[1], q[1]) SELECT g, 99, 97 FROM generate_series(10,11) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {99} | NULL | NULL
+11 | {99} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE e SET p[1] = 99, p[2] = 98, q[1] = 97
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE v SET p[1] = 99, p[2] = 98, q[1] = 97
+-- UPDATE 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {97,98,30} | (1,2,3) | 7
+2 | {97,98,60} | (4,5,6) | 8
+-- SELECT 2
+
+> CREATE VIEW e2 AS SELECT id, p AS p2, q AS q2, p AS r2 FROM e
+-- CREATE VIEW
+
+> CREATE VIEW e3 AS SELECT id, r2 AS a3, q2 AS b3, p2 AS c3 FROM e2
+-- CREATE VIEW
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO e3 (id, a3[1], b3[1], c3[1]) SELECT g, 1, 2, 3 FROM generate_series(10,11) g
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO e3 (id, c3[1], b3[1]) VALUES (10, 1, 2), (11, 3, 4)
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {1} | NULL | NULL
+11 | {3} | NULL | NULL
+-- SELECT 4
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO e3 (id, b3[1], b3[2], a3[1]) VALUES (10, 1, 2, 3)
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | {3,2} | NULL | NULL
+-- SELECT 3
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO e3 (id, a3[1], a3[2], b3[1]) VALUES (10, 1, 2, 3)
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO e3 (id, a3[1], c3[2], b3[1]) VALUES (10, 1, 2, 3)
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE e3 SET a3[1] = 1, b3[1] = 2, c3[1] = 3
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE e3 SET c3[1] = 1, a3[1] = 2 WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {2,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE e SET p[1] = 1, q[1] = 2
+-- UPDATE 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {1,20,30} | (1,2,3) | 7
+2 | {1,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE e SET (p[1], q[1]) = (SELECT 1, 2), n = 5 WHERE id = 2
+ERROR 42703: column "n" of relation "e" does not exist (at 44)
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE e SET (p[1], q[1]) = (SELECT 1, 2) WHERE id = 2
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {1,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO e (id, p[1], q[1]) VALUES (1, 5, 6) ON CONFLICT (id) DO UPDATE SET p[1] = 8, q[1] = 9
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {8,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO e USING (VALUES (1),(9)) s(i) ON e.id = s.i WHEN MATCHED THEN UPDATE SET p[1] = 101, q[1] = 202 WHEN NOT MATCHED THEN INSERT (id, p[1], q[1]) VALUES (s.i, 5, 6)
+-- MERGE 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {101,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+9 | {5} | NULL | NULL
+-- SELECT 3
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO e USING (VALUES (1),(9)) s(i) ON e.id = s.i WHEN MATCHED THEN UPDATE SET p[1] = 101, p[2] = 5, q[1] = 202
+ERROR 42601: multiple assignments to same column "a"
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+-- SELECT 2
+
+> CREATE VIEW f AS SELECT id, c AS s, c AS r FROM b
+-- CREATE VIEW
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO f (id, r.x, s.x, r.y) VALUES (10, 1, 2, 3)
+-- INSERT 0 1
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO f (id, r.x, s.x) VALUES (10, 1, 2), (11, 3, 4)
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (1,2,3) | 7
+2 | {40,50,60} | (4,5,6) | 8
+10 | NULL | (1,,) | NULL
+11 | NULL | (3,,) | NULL
+-- SELECT 4
+
+> UPDATE f SET r.x = 7, s.x = 8, s.y = 9
+-- UPDATE 4
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (7,9,3) | 7
+2 | {40,50,60} | (7,9,6) | 8
+10 | NULL | (7,9,) | NULL
+11 | NULL | (7,9,) | NULL
+-- SELECT 4
+
+> UPDATE f SET r.x = 7, s.x = 8
+-- UPDATE 4
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+1 | {10,20,30} | (7,9,3) | 7
+2 | {40,50,60} | (7,9,6) | 8
+10 | NULL | (7,9,) | NULL
+11 | NULL | (7,9,) | NULL
+-- SELECT 4
+
+> TRUNCATE b
+-- TRUNCATE TABLE
+
+> INSERT INTO f (id, r.x, s.x, r.y, s.y) VALUES (10, 1, 2, 3, 4), (11, 5, 6, 7, 8)
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+10 | NULL | (1,3,) | NULL
+11 | NULL | (5,7,) | NULL
+-- SELECT 2
+
+> UPDATE f SET r.x = 7, s.x = 8, r.y = 9, s.y = 10 WHERE id = 10
+-- UPDATE 1
+
+> UPDATE f SET (r.y, s.y, s.x) = (SELECT 1, 2, 3) WHERE id = 11
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+10 | NULL | (7,9,) | NULL
+11 | NULL | (3,1,) | NULL
+-- SELECT 2
+
+> MERGE INTO f USING (VALUES (10),(12)) s(i) ON f.id = s.i WHEN MATCHED THEN UPDATE SET r.x = 101, s.x = 102, r.y = 103 WHEN NOT MATCHED THEN INSERT (id, r.x, r.y, s.x) VALUES (s.i, 5, 6, 7)
+-- MERGE 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | a:int4[] | c:user | n:int4
+10 | NULL | (101,103,) | NULL
+11 | NULL | (3,1,) | NULL
+12 | NULL | (5,6,) | NULL
+-- SELECT 3
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_vo CASCADE
+-- DROP SCHEMA
+

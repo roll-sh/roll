@@ -156,6 +156,40 @@ impl ViewBase {
         a.and_then(|k| self.base.columns.get(k)).map(|c| c.name.clone()).unwrap_or_default()
     }
 
+    /// The column of each relation under it that its column `k` is, the first view's own first, the base relation's last.
+    fn way_down(&self, k: usize) -> Vec<Option<usize>> {
+        let mut way = vec![Some(k)];
+        for (_, map, _) in &self.layers {
+            way.push(way[way.len() - 1].and_then(|k| map.get(k).copied().flatten()));
+        }
+        way
+    }
+
+    /// Elements and fields of one base column that are written by the first view's columns `by`, in the statement's
+    /// order: the order they are assigned in. rewriteTargetListIU puts together what is assigned to one column, view by
+    /// view, in the order of the columns of the view above. Only the first of these may have more than one assignment of
+    /// an element (`path`: what is written; process_matched_tle puts fields in one FieldStore, however many), else Err:
+    /// the column's name.
+    pub fn in_columns_order(&self, by: &[usize], path: &[Node]) -> std::result::Result<Vec<usize>, String> {
+        let ways: Vec<Vec<Option<usize>>> = by.iter().map(|k| self.way_down(*k)).collect();
+        let elements = matches!(path.first().and_then(inner), Some(NodeEnum::AIndices(_)));
+        for l in (1..=self.layers.len()).filter(|_| elements) {
+            for (i, w) in ways.iter().enumerate() {
+                let first = ways.iter().filter(|o| o[l] == w[l]).filter_map(|o| o[l - 1]).min();
+                if w[l - 1] != first && ways[..i].iter().any(|o| o[l - 1] == w[l - 1]) {
+                    let under = match self.layers.get(l) {
+                        Some((view, ..)) => w[l].and_then(|k| view.columns.get(k)).map(|c| c.0.clone()),
+                        None => w[l].and_then(|k| self.base.columns.get(k)).map(|c| c.name.clone()),
+                    };
+                    return Err(under.unwrap_or_default());
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..by.len()).collect();
+        order.sort_by_key(|&i| ways[i].iter().rev().copied().collect::<Vec<_>>());
+        Ok(order)
+    }
+
     /// rewriteTargetListIU at each relation under the first view: the name of a column an INSERT that names `given` of
     /// the first's writes twice, one of them (or both) by a view's default for a column it shows. (Two that are
     /// named are found before.)

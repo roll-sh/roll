@@ -2048,7 +2048,7 @@ impl Binder<'_, '_> {
         &mut self,
         sel: &pb::SelectStmt,
         target: &[usize],
-        paths: &[(Vec<Node>, i32)],
+        paths: &[super::dml::Placed],
         t: &Arc<Table>,
         rules: &crate::sql::plan::TableRules,
         over: (bool, bool),
