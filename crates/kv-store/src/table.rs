@@ -515,10 +515,12 @@ pub struct TableWriter {
 }
 
 impl TableWriter {
-    pub fn new(block_bytes: usize) -> Self {
+    /// `bytes`: about how large it gets. It takes that at once, untouched: growing to it would take twice as
+    /// much on the way.
+    pub fn new(block_bytes: usize, bytes: usize) -> Self {
         Self {
             block_bytes,
-            out: Vec::new(),
+            out: Vec::with_capacity(bytes + bytes / 32 + block_bytes),
             block: Vec::new(),
             rows: 0,
             last: Vec::new(),

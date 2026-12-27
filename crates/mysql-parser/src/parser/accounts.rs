@@ -136,7 +136,7 @@ impl Parser<'_> {
             return Err(self.error());
         } else if self.eat_kw(Kw::AS) {
             option.secret = Some(AuthSecret::Hash(match self.literal()? {
-                Literal::String { value, charset: None } | Literal::Hex { value, charset: None } => value,
+                Literal::String { value, charset: None } | Literal::Hex { value, charset: None } => value.into(),
                 _ => return Err(self.error()),
             }));
         }

@@ -316,7 +316,7 @@ impl Session {
         // A statement of the program's own replaces what is known of warnings only when it has some.
         let before = match &step.what {
             What::Run(s) => {
-                self.run(s, s.span.of(&program.source), &[], true, sink).await?;
+                self.run(s, bytes::Bytes::copy_from_slice(s.span.of(&program.source)), &[], true, sink).await?;
                 let warned = !asks_about_the_last(&s.kind) && self.warnings.count > 0;
                 return Ok(Next::Step(next, warned));
             }

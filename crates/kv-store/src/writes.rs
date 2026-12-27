@@ -184,8 +184,9 @@ pub async fn on_disk_between(runs: &[(u32, Run)], from: &Bytes, to: &Bytes, last
 
 /// Write [`Writes::sorted`] to a file.
 pub async fn spill(store: Arc<Store>, rows: Vec<Row>) -> Result<Run> {
+    let bytes = rows.iter().map(|r| r.0.len() + r.2.size() + 16).sum();
     let table = tokio::task::spawn_blocking(move || {
-        let mut w = TableWriter::new(store.options.block_bytes);
+        let mut w = TableWriter::new(store.options.block_bytes, bytes);
         for (key, n, value) in &rows {
             w.add(key, *n, value)?;
         }
@@ -211,8 +212,12 @@ pub fn to_merge(runs: &[(u32, Run)]) -> Option<(usize, u32)> {
 /// Merge runs, keeping all that wasn't undone. Of a key that only has undone changes one stays: that
 /// it's there says that the transaction has it locked.
 pub async fn merge(store: &Arc<Store>, runs: &[(u32, Run)], undone: &[(u64, u64)]) -> Result<Run> {
-    let mut merge = Merge::new(runs.iter().map(|(_, r)| Head::whole_run(r.clone())).collect(), false);
-    let (mut key, mut versions, mut out, mut w) = (Vec::new(), Vec::new(), Vec::new(), TableWriter::new(store.options.block_bytes));
+    let _room = store.work.files(runs.len(), false).await;
+    let window = store.work.window(runs.len());
+    let mut merge = Merge::new(runs.iter().map(|(_, r)| Head::whole_run(r.clone(), window)).collect(), false);
+    let bytes = runs.iter().flat_map(|(_, r)| r.iter()).map(|t| t.meta.size as usize).sum::<usize>().min(store.options.table_bytes);
+    let new = || TableWriter::new(store.options.block_bytes, bytes);
+    let (mut key, mut versions, mut out, mut w) = (Vec::new(), Vec::new(), Vec::new(), new());
     let file = async |w: TableWriter| {
         let store = store.clone();
         tokio::task::spawn_blocking(move || to_file(&store, w)).await.map_err(anyhow::Error::from)?
@@ -225,7 +230,7 @@ pub async fn merge(store: &Arc<Store>, runs: &[(u32, Run)], undone: &[(u64, u64)
             false => versions.truncate(1),
         }
         if w.size() >= store.options.table_bytes && !versions.is_empty() {
-            out.push(file(std::mem::replace(&mut w, TableWriter::new(store.options.block_bytes))).await?);
+            out.push(file(std::mem::replace(&mut w, new())).await?);
         }
         for (n, v) in versions.drain(..) {
             w.add(&key, n, &v)?;
