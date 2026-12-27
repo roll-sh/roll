@@ -823,7 +823,20 @@ fn negate(e: Expr, not: bool) -> Expr {
         return e;
     }
     let nullable = e.nullable;
-    typing::truth(ExprKind::Not(Box::new(e)), nullable)
+    // `NOT a > b` is `a <= b`, which an index can be asked for: NULL where that is, and one of the two of any values.
+    let kind = match e.kind {
+        ExprKind::Compare(op, a, b, by) if op != Compare::NullSafeEq => ExprKind::Compare(match op {
+            Compare::Eq => Compare::Ne,
+            Compare::Ne => Compare::Eq,
+            Compare::Lt => Compare::Ge,
+            Compare::Ge => Compare::Lt,
+            Compare::Gt => Compare::Le,
+            Compare::Le => Compare::Gt,
+            Compare::NullSafeEq => unreachable!("not here"),
+        }, a, b, by),
+        kind => ExprKind::Not(Box::new(Expr { kind, ..e })),
+    };
+    typing::truth(kind, nullable)
 }
 
 fn digits(n: u64) -> u32 {

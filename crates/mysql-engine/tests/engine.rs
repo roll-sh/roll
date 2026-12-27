@@ -1755,7 +1755,7 @@ async fn an_index_finds_numbers_of_every_type() {
         for v in constants {
             c.run(&format!("SET @v = {v}")).await;
             let ops = ["=", "<=>", "<", "<=", ">", ">="].map(|op| format!("a {op} #"));
-            for cond in ops.into_iter().chain(["a IN (#, 1)", "a IN (3e0, #, 3)", "a BETWEEN # AND 126.5e0", "a BETWEEN 0.5 AND #", "a > # AND a < 9007199254740993"].map(String::from)) {
+            for cond in ops.into_iter().chain(["NOT a > #", "NOT a = #", "a IN (#, 1)", "a IN (3e0, #, 3)", "a BETWEEN # AND 126.5e0", "a BETWEEN 0.5 AND #", "a > # AND a < 9007199254740993"].map(String::from)) {
                 for v in [v, "@v"].into_iter().take(if cond == "a = #" || cond == "a > #" { 2 } else { 1 }) {
                     let cond = cond.replace('#', v);
                     let mut found = Vec::new();
@@ -1782,7 +1782,7 @@ async fn numbers_of_another_type_lock_their_rows() {
     for (cond, most) in [
         ("id = 3e0", 1), ("id <=> 3e0", 1), ("id IN (3e0, 7)", 2), ("id > 995.5e0", 5), ("id < 3e0", 3), ("id BETWEEN 2.5e0 AND 5.5e0", 4), ("id = 3.5e0", 0), ("id = 1e30", 0), ("o = 3e0", 10), ("o = 3.0", 10), ("o = 3.5", 0), ("o IN (3.0, 4)", 20), ("o > 97.5", 20), ("u = 3e0", 10), ("u = -1e0", 0),
         ("b = 3e0", 10), ("b IN (3e0, 7)", 20), ("b = 9007199254740993e0", 0), ("b > 97.5e0", 20), ("m = 3.5e0", 10), ("m IN (3.5e0, 4.5)", 20), ("w = 3.5e0", 10), ("w > 98.4e0", 20), ("f = 3.5e0", 10), ("f = 3.5", 10), ("a = 3e0 AND c = 13e0", 10), ("a = 3 AND c > 80.5e0", 21), ("a = 3e0 AND c IN (13e0, 23)", 20),
-        ("o = @i", 10), ("o = @t", 10), ("o = @d", 10), ("o = @m", 10), ("id = @i", 1), ("b = @t", 10), ("o = '3.0'", 10), ("o = SQRT(9)", 10),
+        ("o = @i", 10), ("o = @t", 10), ("o = @d", 10), ("o = @m", 10), ("id = @i", 1), ("b = @t", 10), ("o = '3.0'", 10), ("o = SQRT(9)", 10), ("NOT o > 1e0", 21), ("NOT (o <> 3)", 10), ("NOT id >= 3", 3),
     ] {
         for q in [format!("SELECT id FROM i WHERE {cond} FOR UPDATE"), format!("UPDATE i SET c = c + 1 WHERE {cond}"), format!("DELETE FROM i WHERE {cond}")] {
             let said = c.run(&format!("BEGIN; {q}")).await;
@@ -2188,6 +2188,14 @@ async fn an_empty_queue_locks_nobodys_rows() {
             if all - free > most {
                 wrong += &format!("{level}: {left} left: {q}: {} locked, not {most}\n", all - free);
             }
+        }
+        // A backlog behind many that are done, each of which waited once.
+        c.run("CREATE TABLE back (id INT PRIMARY KEY, state VARCHAR(9), KEY (state)); SET cte_max_recursion_depth = 9000; INSERT INTO back SELECT n, 'new' FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n + 1 FROM s WHERE n < 8000) SELECT n FROM s) d; ANALYZE TABLE back; UPDATE back SET state = 'done' WHERE id <= 6500").await;
+        c.run("BEGIN; UPDATE back SET state = 'mine' WHERE state = 'new' ORDER BY id LIMIT 1").await;
+        let free = other.run("SELECT id FROM back USE INDEX () WHERE id > 0 FOR UPDATE SKIP LOCKED").await.lines().count();
+        c.run("ROLLBACK; DROP TABLE back").await;
+        if 8000 - free > 1500 {
+            wrong += &format!("{level}: 1500 wait behind 6500: {} locked\n", 8000 - free);
         }
         // A new job is kept out by the gap it would go into, and at READ COMMITTED not even by that.
         c.run("BEGIN; SELECT id FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE").await;

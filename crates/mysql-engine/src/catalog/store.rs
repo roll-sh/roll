@@ -105,9 +105,9 @@ impl Catalog {
     }
 
     /// How many entries these ranges have now, counted while they are few. (Counted, because an estimate knows entries
-    /// that are deleted too, and of a queue's next jobs most are.)
-    pub async fn look(&self, ranges: &[kv_store::KeyRange]) -> Result<f64> {
-        const FEW: usize = 64;
+    /// that are deleted too, and every job that is done was one that waits. A backlog has thousands.)
+    pub async fn look(&self, ranges: &[kv_store::KeyRange]) -> Result<crate::planner::Looked> {
+        const FEW: usize = 4096;
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let (mut seen, mut about) = (0, 0);
         for r in ranges {
@@ -124,7 +124,7 @@ impl Catalog {
             }
         }
         tx.rollback().await.map_err(from_store)?;
-        Ok(seen.max(about) as f64)
+        Ok(crate::planner::Looked { least: seen as f64, about: seen.max(about) as f64 })
     }
 
     /// What is known of a table's indexes, found anew when it is twice as large as it was then, or half:

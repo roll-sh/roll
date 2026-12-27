@@ -19,11 +19,18 @@ use std::sync::{Arc, Mutex};
 /// asked again once somebody has looked ([`Looks::wanted`]). Only for reads that lock and end at a LIMIT, where a
 /// guess could lock a whole table.
 #[derive(Default)]
-pub struct Looks(Mutex<Vec<(Vec<kv_store::KeyRange>, Option<f64>)>>);
+pub struct Looks(Mutex<Vec<(Vec<kv_store::KeyRange>, Option<Looked>)>>);
+
+/// How many there are: at least, as far as they were counted, and about.
+#[derive(Clone, Copy)]
+pub struct Looked {
+    pub least: f64,
+    pub about: f64,
+}
 
 impl Looks {
     /// So many; `None` the first time.
-    fn rows(&self, of: Vec<kv_store::KeyRange>) -> Option<f64> {
+    fn rows(&self, of: Vec<kv_store::KeyRange>) -> Option<Looked> {
         let mut all = self.0.lock().unwrap();
         match all.iter().find(|(r, _)| *r == of) {
             Some((_, n)) => *n,
@@ -39,7 +46,7 @@ impl Looks {
         self.0.lock().unwrap().iter().filter(|(_, n)| n.is_none()).map(|(r, _)| r.clone()).collect()
     }
 
-    pub fn found(&self, of: Vec<kv_store::KeyRange>, rows: f64) {
+    pub fn found(&self, of: Vec<kv_store::KeyRange>, rows: Looked) {
         self.0.lock().unwrap().iter_mut().filter(|(r, _)| *r == of).for_each(|(_, n)| *n = Some(rows));
     }
 }
@@ -812,8 +819,9 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 let mut counted = Vec::new();
                 for c in &mut choices {
                     if let Some(n) = crate::exec::scan::constant_ranges(table, c.index, &c.access, &mut env).and_then(|r| looks.rows(r)) {
-                        c.reads = n;
-                        counted.push((n, c.answered.clone()));
+                        c.reads = n.about.min(ask.table_rows()).max(n.least);
+                        // What is only guessed may be far more than there is, and then reading in order looks cheap.
+                        counted.push((n.least, c.answered.clone()));
                     }
                 }
                 // What an index was asked for a condition by itself is its share of the table.
