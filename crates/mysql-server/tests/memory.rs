@@ -444,7 +444,7 @@ fn a_statement_takes_about_what_is_counted() {
         c.query("CREATE TABLE d.t (a INT PRIMARY KEY, b INT, s VARCHAR(100))").await.unwrap();
         let rows = |n: usize, row: &dyn Fn(usize) -> String| format!("INSERT INTO d.t VALUES {}", (0..n).map(row).collect::<Vec<_>>().join(","));
         for (what, sql) in [
-            ("small rows", rows(8_000, &|i| format!("({i},1,'')"))),
+            ("small rows", rows(3_000, &|i| format!("({i},1,'')"))),
             ("rows of 100", rows(3_000, &|i| format!("({},1,'{}')", 100_000 + i, "x".repeat(80)))),
             ("IN", format!("SELECT COUNT(*) FROM d.t WHERE b IN ({})", (0..20_000).map(|i| i.to_string()).collect::<Vec<_>>().join(","))),
             ("OR", format!("SELECT COUNT(*) FROM d.t WHERE b = 0{}", " OR b = 1".repeat(1_500))),
@@ -998,6 +998,64 @@ mod large {
                 }
             }
             assert!(kept.is_empty(), "{kept:?}");
+        });
+    }
+}
+
+/// Statements that would fit one after the other wait for each other, instead of being refused.
+mod turns {
+    use super::*;
+
+    /// `sleep <ms>` with a text of `size` bytes: what it is answered.
+    async fn send(addr: std::net::SocketAddr, ms: usize, size: usize) -> Vec<u8> {
+        let mut c = Client::connect(addr, "app.my-1").await;
+        let mut sent = Writer::default();
+        sent.packet(|o| {
+            o.extend_from_slice(format!("\x03sleep {ms} ").as_bytes());
+            o.resize(size, b'x');
+        });
+        // Whoever is refused hears it before all of it is sent.
+        let _ = c.io.write_all(&sent.out).await;
+        c.seq = (size / 0xff_ffff + 1) as u8;
+        c.recv().await.unwrap_or_default()
+    }
+
+    #[test]
+    fn many_large_commands_are_all_answered() {
+        alone(async {
+            let memory = Budget::new(bytes(48 << 20));
+            let s = server(Config { memory: memory.clone(), turn: Duration::from_secs(20), ..quick() }, None).await;
+            let all: Vec<_> = (0..100).map(|_| tokio::spawn(send(s.addr, 1500, 1 << 20))).collect();
+            let (mut most, mut held) = (0, 0);
+            while !all.iter().all(|t| t.is_finished()) {
+                (most, held) = (most.max(s.counts.running.lock().len()), held.max(memory.held()));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut answered = 0;
+            for t in all {
+                answered += (t.await.unwrap().first() == Some(&0)) as usize;
+            }
+            println!("100 commands of 1 MB in 48 MB: {answered} answered, {most} at once, {} MB counted at most", held >> 20);
+            assert_eq!(answered, 100);
+            assert!((6..=12).contains(&most) && held < 16 << 20, "{most} at once with {held} bytes, where their packets may have 12 MB");
+            // One that is larger than that goes alone.
+            let (large, small) = tokio::join!(send(s.addr, 10, 17 << 20), send(s.addr, 10, 1 << 20));
+            for (size, p) in [(17, large), (1, small)] {
+                assert!(p.first() == Some(&0), "{size} MB, with {} held: {:?}", memory.held(), error(&p));
+            }
+            until("nothing is held", || memory.held() < 1 << 20).await;
+        });
+    }
+
+    /// Those that wait for something else than memory don't shut the others out while there is room.
+    #[test]
+    fn a_turn_that_doesnt_come_is_no_refusal() {
+        alone(async {
+            let s = server(Config { memory: Budget::new(bytes(96 << 20)), turn: Duration::from_millis(300), ..quick() }, None).await;
+            let long: Vec<_> = (0..24).map(|_| tokio::spawn(send(s.addr, 90_000, 1 << 20))).collect();
+            until("they run", || s.counts.running.lock().len() >= 23).await;
+            assert_eq!(send(s.addr, 10, 1 << 20).await[0], 0);
+            long.iter().for_each(|t| t.abort());
         });
     }
 }

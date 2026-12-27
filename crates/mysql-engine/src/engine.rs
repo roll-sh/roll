@@ -180,6 +180,11 @@ impl Engine {
         self.db.stored_bytes()
     }
 
+    /// About what it stores while it is open ([`kv_store::Db::size_now`]).
+    pub fn size_now(&self) -> u64 {
+        self.db.size_now()
+    }
+
     /// What is stored, as it is: for tests. (Opened a second time, this engine would lose it.)
     #[doc(hidden)]
     pub fn stored(&self) -> &kv_store::Db {
