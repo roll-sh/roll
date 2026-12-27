@@ -13,7 +13,7 @@ fn pipe(s: &Server) -> (DuplexStream, JoinHandle<()>) {
     let node = s.node.clone();
     let task = tokio::spawn(async move {
         if let Some((io, resume)) = node.accept(Box::new(server), "127.0.0.1:1".parse().unwrap(), None).await {
-            node.serve(io, resume).await;
+            node.serve(io, resume, Default::default()).await;
         }
     });
     (client, task)

@@ -17,13 +17,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node, Arc<Cluster>) {
-    let node = shared.node(name).await;
+    serve(shared.node(name).await, store, name).await
+}
+
+async fn serve(node: Node, store: &MemoryStore, name: &'static str) -> (Node, Arc<Cluster>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let backend = Box::new(Memory::new(store.clone()));
-    // (A busy machine that stands still for a second or two doesn't cost a node its leases.)
+    // (A busy machine that stands still for a second or two doesn't cost a node its leases, and one that belongs on another
+    // node goes there when a test says so.)
     let (node_ttl, lease_ttl) = (Duration::from_secs(4), Duration::from_secs(6));
-    let cfg = ClusterConfig { node_ttl, lease_ttl, ..ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()) };
+    let cfg = ClusterConfig { rebalance_every: Duration::from_secs(3600), node_ttl, lease_ttl, ..ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()) };
     let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     node.sqlite.control.join(cluster.clone());
     let internal = sqlite_control::api::router(node.sqlite.clone())
@@ -221,6 +225,60 @@ async fn a_database_that_moved_is_claimed_by_its_new_node() {
     until("its new node opens and claims it", &|| cluster_b.unheld(&key) == Some(true)).await;
     let (status, said) = b.data(&token, "SELECT COUNT(*) FROM t").await;
     assert_eq!(said["results"][0]["rows"][0][0], 0, "{status} {said}");
+}
+
+/// A node that is cut off still takes a database for its own, which another one has by now. The first write is the new
+/// one's, or nobody's before it: the old node's is refused, though it had the database open first. And a database that
+/// nobody had is only read by a request that only reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_that_takes_over_writes_and_the_one_before_doesnt() {
+    // (Cut off: what one says about leases the others don't hear.)
+    let (shared, here, there) = (Shared::new("sqlite_cut_off"), MemoryStore::new(), MemoryStore::new());
+    let (a, cluster_a) = serve(shared.node_with("node-a", Duration::from_secs(60)).await, &here, "node-a").await;
+    let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "d" })).await;
+    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
+    let key = tenant_control::lease_key(sqlite_control::PRODUCT, id);
+    for sql in ["CREATE TABLE t (a)", "INSERT INTO t VALUES (1)"] {
+        assert_eq!(a.data(token, sql).await.0, StatusCode::OK);
+    }
+    // Closed in good order, and its lease given back.
+    let give_back = async || {
+        a.sqlite.engine.close(id).await.unwrap();
+        let gone = async {
+            while cluster_a.owns(&key) {
+                cluster_a.release_if_idle(&key, Duration::ZERO, || true);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), gone).await.expect("the lease is given back");
+    };
+    give_back().await;
+    let before = a.sqlite.control.log.stats();
+    assert_eq!(a.data(token, "SELECT a FROM t").await.1["results"][0]["rows"], json!([[1]]));
+    assert_eq!((a.sqlite.control.log.stats().puts, cluster_a.unheld(&key)), (before.puts, Some(true)), "an ordinary wake wrote something");
+
+    // There somebody else had it, and it moves to the second node.
+    let last = tokio::task::spawn_blocking({
+        let there = there.clone();
+        move || Cluster::join(Box::new(Memory::new(there)), ClusterConfig::for_tests("node-x", "http://127.0.0.1:1", b"sqlite cluster test secret".to_vec())).unwrap()
+    });
+    let last = last.await.unwrap();
+    assert!(last.acquire(&key).unwrap().is_some());
+    let (b, cluster_b) = serve(shared.node_with("node-b", Duration::from_secs(60)).await, &there, "node-b").await;
+    last.drain(Duration::from_secs(10)).await;
+    let claimed = async {
+        while cluster_b.unheld(&key) != Some(true) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), claimed).await.expect("its new node claims it");
+    // The old node had it open all the time.
+    assert!(a.sqlite.engine.is_open(id) && cluster_a.owns(&key));
+    let (status, said) = a.data(token, "INSERT INTO t VALUES (2)").await;
+    assert!(!status.is_success(), "the old node wrote: {said}");
+    let (status, said) = b.data(token, "INSERT INTO t VALUES (3)").await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(b.data(token, "SELECT a FROM t").await.1["results"][0]["rows"], json!([[1], [3]]));
 }
 
 fn store_leases(c: &Cluster) -> usize {

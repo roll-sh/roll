@@ -4,7 +4,7 @@ use super::{By, MOST, Once, Part, Partition, Partitioning, Said, not_managed};
 use crate::api::Sink;
 use crate::bind::rules::Rules;
 use crate::catalog::store::Change;
-use crate::catalog::{Relation, Table, same_name};
+use crate::catalog::{IndexKind, Relation, Table, same_name};
 use crate::dml::Writer;
 use crate::error::from_store;
 use crate::exec::{Cx, Expressions};
@@ -143,6 +143,21 @@ fn said(options: &[ast::PartitionOption]) -> Said {
 }
 
 impl Partitioning {
+    /// The functions of a table whose columns were given other types, which they may not take: what a text says of a
+    /// year depends on who asks.
+    pub(crate) fn check_again(&self, t: &Table) -> Result<()> {
+        for b in std::iter::once(&self.by).chain(&self.sub) {
+            if let By::Hash { expr, .. } | By::Range(expr) | By::List(expr) = b {
+                let parsed = mysql_parser::parse(format!("DO {expr}").as_bytes(), &mysql_parser::Mode::default()).map_err(crate::error::from_parser)?;
+                // (Of a column by itself the type is all there is to it, and its own check says so.)
+                if let ast::StatementKind::Do(list) = &parsed.statement.kind && !matches!(list[0].kind, E::Column(_)) {
+                    check(t, &list[0])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Names are used once, and there aren't too many.
     fn check(&self) -> Result<()> {
         let mut seen: Vec<String> = Vec::new();
@@ -197,6 +212,9 @@ impl Session {
     pub(crate) async fn partitioned(&mut self, mut t: Table, p: &ast::Partitioning) -> Result<Table> {
         let main = by(&t, &p.by)?;
         let sub = p.sub.as_ref().map(|(s, _)| by(&t, s)).transpose()?;
+        if sub.is_some() && main.hashes() {
+            return Err(Error::new(1500, "It is only possible to mix RANGE/LIST partitioning with HASH/KEY partitioning for subpartitioning"));
+        }
         if p.count == Some(0) {
             return Err(Error::new(1504, "Number of partitions = 0 is not an allowed value"));
         }
@@ -529,6 +547,7 @@ impl Session {
         let mut expressions = Expressions::new(Arc::from([]));
         let all: Vec<usize> = (0..other.columns.len()).collect();
         let out = Span::prefix(super::prefix(old.id, old.clustered().id, id));
+        let numbers = self.engine.db.counter(old.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
         for (range, a, b) in [(out, &from, &to), (back.indexes[0].span.clone(), &back, &into)] {
             let goes_in = std::ptr::eq(b, &into);
             let w = Writer::new(b, &cx);
@@ -548,7 +567,12 @@ impl Session {
                             return Err(Error::new(1737, "Found a row that does not match the partition"));
                         }
                     }
-                    let key = b.key_again(&row, key)?;
+                    // A row without a key is known by its number, in all of its table: the other partitions may have it.
+                    let key = if goes_in && old.clustered().kind == IndexKind::Hidden {
+                        b.key(&row, Some(numbers.take(1, 1, 1, u64::MAX).ok_or_else(|| Error::new(1114, format!("The table '{}' is full", old.name)))?))?
+                    } else {
+                        b.key_again(&row, key)?
+                    };
                     if let Err(d) = w.insert(&row, key, LockMode::Shared).await? {
                         return Err(w.duplicate(&d, &row, cx.env));
                     }

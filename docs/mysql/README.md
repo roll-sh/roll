@@ -71,8 +71,16 @@ What `mysql-control` decides:
 - **A database whose connections all sleep has no lease**, and wakes on whichever node its next command
   comes to. So a new password, or a deleted user, ends the connections in use at once, and one that sleeps
   at its next command.
-- A client that vanished is noticed within two minutes (TCP keepalive after 60 quiet seconds), and its
-  locks are let go.
+- **A client that vanished** without closing its connection is noticed within about two minutes, and its locks are
+  let go. While nothing is on its way to it, TCP keepalive finds that out (after 60 quiet seconds). With an answer on
+  its way keepalive is silent, and TCP goes on trying for a quarter of an hour; so a session that holds something (a
+  transaction, a lock) looks at what TCP knows, from 10 seconds after its last command and then about once a second: something unacknowledged, and nothing heard for
+  over two minutes (`mysql_server::Link`). Who only reads slowly answers TCP, and isn't cut. A session that holds
+  nothing isn't looked at.
+- **When a node dies that only passed connections on**, the owner ends them too: it looks at the list of members every
+  2 seconds, once for each node that clients came by. A node that says nothing more is gone from the list after 5
+  seconds, and its connections 5 to 7 seconds later, so its clients, back by another node, don't wait long for their
+  own old locks. (One whose process dies closes its connections, and they end at once.) And the node that passes a connection on looks after the client, since the owner can't see it.
 - **Going to sleep**: a session with nothing open is put away 10 seconds after its last command, and a
   database is let go 5 seconds after its last session was (`mysql_server::Config`, `sleep_after` and
   `unload_after`). There is no process of its own. Usage is written once a minute: a node that crashes
@@ -356,8 +364,15 @@ counts for both, down to 32 MB, which any database has.
 
 - The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
   1116.
-- Over a bound the statement gets error 1041 (1114 for disk) and the connection goes on. A command that finds no room
-  while it is still coming in ends its connection after the same error.
+- A statement that would fit by itself isn't refused because others have the memory (`exec/place.rs`). As long as it has
+  sent nothing and changed nothing that shows, it goes back to where it began, gives back what it holds, waits in the
+  budget's queue for a larger place, and runs again in that: for twice what it had wanted, then for three quarters of the
+  database's memory, then for all there is beside what sessions and transactions keep. It waits up to 30 s each time,
+  or 2 s in a transaction that has locks; `KILL` and `max_execution_time` end that. One that can't begin again (it has
+  sent rows, set a variable, taken a named lock, called a stored function or one like UUID(), or fires triggers) waits a
+  third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
+- Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
+  command that finds no room while it is still coming in ends its connection after the same error.
 - A part of a long text is copied before it is kept, and a small command that came with a large one too: what is counted
   is what is held.
 - Without a directory for its files an engine doesn't start (`WorkOptions::dir`).
@@ -450,7 +465,10 @@ whether it goes on: `KILL`, and a time limit, end a call in the middle.
 **Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
 another one. After that it runs in turns (`exec/turns.rs`): at once at most half as many such calls as there are
 processors for a database, and as many as processors for the node. Up to 32 of a database and 128 of the node
-wait for a turn; one more ends with 1041. A time limit is looked up by the call itself, and needs no free thread.
+wait for a turn on a thread. The statement of one more begins again if it can, as one that finds no memory does, and
+waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
+takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
+limit is looked up by the call itself, and needs no free thread.
 
 | | Grows with | |
 | --- | --- | --- |

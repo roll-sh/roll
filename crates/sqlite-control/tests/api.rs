@@ -422,6 +422,45 @@ async fn what_is_stored_is_on_one_databases_bill() {
     assert_eq!(stored(id).await, both - kept);
 }
 
+/// What the collection of garbage holds back is told, with the time since when, until somebody has put it right
+/// (docs/databases/garbage.md). It's what the metric `GarbageStoppedHours` is made of.
+#[tokio::test(flavor = "multi_thread")]
+async fn garbage_that_is_held_back_is_told_until_it_is_put_right() {
+    let mut shared = common::Shared::new("sqlite_held");
+    shared.log.quarantine = std::time::Duration::ZERO;
+    let n = shared.node("test").await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    n.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1)" }] })).await;
+    n.sqlite.engine.close(id).await.unwrap();
+    // (Which also says that something was written.)
+    n.sqlite.control.usage.flush().await;
+    let (catalog, objects) = (&n.sqlite.control.catalog, n.sqlite.control.log.objects());
+    let collect = async || {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        // (Not only once a day.)
+        catalog.sql().execute("DELETE FROM jobs WHERE name = 'garbage'", ()).unwrap();
+        n.sqlite.control.housekeeping().await.unwrap();
+        let ran = catalog.sql().query_row("SELECT COUNT(*) FROM jobs WHERE name = 'garbage'", (), |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(ran, 1, "a pass ran");
+        catalog.garbage_stopped_ms().unwrap()
+    };
+    assert_eq!(collect().await, None);
+    let key = format!("dblog/t/sqlite/{id}/manifest.json");
+    // Something changes there, so a pass looks at it, and can't read what it needs.
+    n.sqlite.control.log.set_retention(&format!("sqlite/{id}"), std::time::Duration::from_secs(9)).await.unwrap();
+    n.sqlite.control.log.flush().await.unwrap();
+    let was = objects.get(&key).await.unwrap().unwrap();
+    objects.put(&key, "{".into()).await.unwrap();
+    let since = collect().await.expect("it is told");
+    assert!((now_ms() - since) < 60_000, "{since}");
+    for _ in 0..3 {
+        assert_eq!(collect().await, Some(since), "since the first time");
+    }
+    objects.put(&key, was).await.unwrap();
+    assert_eq!(collect().await, None);
+}
+
 /// A node whose clock is ahead purges nothing that was undeleted on another at the last moment; and once it has begun nobody
 /// undeletes what is going.
 #[tokio::test]

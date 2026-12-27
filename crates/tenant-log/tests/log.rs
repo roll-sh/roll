@@ -794,7 +794,7 @@ async fn an_open_that_hangs_does_not_take_a_collected_log_for_an_empty_one() {
     }
     drop((t, one));
     slow.hold(Some("dblog/idx"));
-    let hangs = tokio::spawn(async move { two.open(T).await.map(|o| (o, two)) });
+    let hangs = tokio::spawn(async move { (two.open(T).await, two) });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let new = three.open(T).await.unwrap().tenant;
     say(&new, "f").await;
@@ -804,7 +804,10 @@ async fn an_open_that_hangs_does_not_take_a_collected_log_for_an_empty_one() {
     }
     assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
     slow.hold(None);
-    let (mut o, _two) = hangs.await.unwrap().unwrap();
+    // Somebody else took it since, and it says so. Opened again it has all.
+    let (first, two) = hangs.await.unwrap();
+    assert!(matches!(first, Err(Error::Fenced(_))), "{first:?}");
+    let mut o = two.open(T).await.unwrap();
     assert_eq!(texts(&mut o).await, ["a", "b", "c", "d", "e", "f"]);
 }
 

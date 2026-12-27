@@ -373,10 +373,12 @@ impl Log {
         self.take(id, false, found).await
     }
 
-    /// Like [`Log::open_with`]. `claim`: whoever opened the tenant before, on any node, can't write it any more
-    /// once this returns, also if none of them wrote to a log yet. (Without it the first to write goes on, and
-    /// that may be a node that lost its lease and doesn't know it yet.) One write of the manifest more: for a
-    /// node that takes over from one that may still have it open, not for a tenant that nobody had.
+    /// Like [`Log::open_with`]. `claim`: once this returns, whoever opened the tenant before the claim was stored,
+    /// on any node, can't write it any more, also if none of them wrote to a log yet. (Without it the first to
+    /// write goes on, and that may be a node that lost its lease and doesn't know it yet. The same holds for
+    /// one that opens it without a claim after this one's was stored, even before this returns.)
+    /// One write of the manifest more: for a node that takes over from one that may still have it open, not
+    /// for a tenant that nobody had.
     pub async fn open_claiming(self: &Arc<Self>, id: &str, claim: bool, found: impl FnOnce(&State)) -> Result<Opened> {
         self.take(id, claim, found).await
     }
