@@ -17,6 +17,7 @@ pub(crate) struct Entered<'a> {
 }
 
 pub(crate) fn enter<'a>(ctx: &'a ExecCtx<'_>) -> Entered<'a> {
+    crate::catalog::sqlcmp::forget();
     let prev = CURRENT.with(|c| c.replace(ctx as *const ExecCtx<'_> as *const ()));
     Entered {
         prev,
@@ -27,6 +28,8 @@ pub(crate) fn enter<'a>(ctx: &'a ExecCtx<'_>) -> Entered<'a> {
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
         CURRENT.with(|c| c.set(self.prev));
+        // (Nor is the catalog they name kept for a session that does nothing.)
+        crate::catalog::sqlcmp::forget();
     }
 }
 
@@ -40,4 +43,13 @@ pub fn with_current<R>(f: impl for<'x> FnOnce(&'x ExecCtx<'x>) -> R) -> Option<R
     // previous pointer back when dropped; `f` can't keep the borrow (R doesn't name 'x).
     let ctx: &ExecCtx<'_> = unsafe { &*(p as *const ExecCtx<'_>) };
     Some(f(ctx))
+}
+
+/// `with_current` for what goes by the search path, the settings, the role or the catalog of this moment, an operator class's
+/// function: what asks may be a function that the statement calls, with others than the statement began with.
+pub fn with_moment<R>(f: impl for<'x> FnOnce(&'x ExecCtx<'x>) -> R) -> Option<R> {
+    with_current(|ctx| match ctx.path_unsure() || ctx.names_stale() {
+        true => f(&ctx.resynced()),
+        false => f(ctx),
+    })
 }
