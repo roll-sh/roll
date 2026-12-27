@@ -1732,9 +1732,8 @@ impl Ddl<'_, '_> {
                 {
                     crate::catalog::Catalog::object_name(&t.name, &[], "pkey")
                 }
-                Some(c)
-                    if matches!(c.kind, ConstraintKind::Exclusion { .. }) && c.period.is_none() =>
-                {
+                // (A UNIQUE .. WITHOUT OVERLAPS too: ChooseIndexName looks for operators first.)
+                Some(c) if matches!(c.kind, ConstraintKind::Exclusion { .. }) => {
                     crate::catalog::Catalog::object_name(&t.name, &refs, "excl")
                 }
                 Some(_) => crate::catalog::Catalog::object_name(&t.name, &refs, "key"),
@@ -1913,6 +1912,11 @@ impl Ddl<'_, '_> {
                         && a.collation == b.collation
                 })
         };
+        // (CompareIndexInfo: an exclusion constraint's index goes under one with the same operators only.)
+        let ops = |c: Option<&Constraint>| match c.map(|c| &c.kind) {
+            Some(ConstraintKind::Exclusion { ops, .. }) => Some(ops.clone()),
+            _ => None,
+        };
         let attaching = self.attaching;
         let existing = if attach {
             self.table_index_list(&part).into_iter().find(|ix| {
@@ -1922,10 +1926,11 @@ impl Ddl<'_, '_> {
                     .find(|c| c.kind.index() == Some(ix.oid));
                 (ix.valid || !attaching)
                     && same(ix)
+                    && ops(con) == ops(pcon.as_ref())
                     && match (&pcon, con) {
                         // (DefineIndex takes any constraint's, a UNIQUE one below a PRIMARY KEY too; ATTACH its own kind's.)
                         (Some(p), Some(c)) => {
-                            !attaching || std::mem::discriminant(&p.kind) == std::mem::discriminant(&c.kind)
+                            (!attaching || std::mem::discriminant(&p.kind) == std::mem::discriminant(&c.kind)) && p.period == c.period
                         }
                         // (A plain index takes a constraint's one: DefineIndex only wants
                         // a constraint below a constraint.)
@@ -2009,9 +2014,8 @@ impl Ddl<'_, '_> {
                 {
                     crate::catalog::Catalog::object_name(&part.name, &[], "pkey")
                 }
-                Some(c)
-                    if matches!(c.kind, ConstraintKind::Exclusion { .. }) && c.period.is_none() =>
-                {
+                // (A UNIQUE .. WITHOUT OVERLAPS too: ChooseIndexName looks for operators first.)
+                Some(c) if matches!(c.kind, ConstraintKind::Exclusion { .. }) => {
                     crate::catalog::Catalog::object_name(&part.name, &refs, "excl")
                 }
                 Some(_) => crate::catalog::Catalog::object_name(&part.name, &refs, "key"),

@@ -50766,3 +50766,65 @@ counted as valid. Tests: goldens a364_retyped_keys, a364_exclude_forms, a364_exc
 of statements waits as in 18.6, under older snapshots, with savepoints and prepared transactions. **Where 18.6 stops with an error of its own lookup** (XX000
 or 42703, something the other session dropped or renamed while the ALTER waited) ours goes on, and ends where 18.6 does with the two one after the other.
 **Not tested:** a crash in the middle of such an ALTER, and more than two sessions that write at once.
+
+## Exclusion constraints that let duplicates in (agent 371, cand/a371-23, 2026-12-27)
+
+`exclusion_conflict` looked the rows of an equal first value up among the index's stored entries whatever the index was, and "no entry" meant "no conflict".
+- **SP-GiST over strings**: `EXCLUDE USING spgist (t WITH =)` keeps no entries, so nothing was ever found: `('a'), ('a')` went in.
+- **A nondeterministic collation**: the operators were bound without the index column's collation (index_recheck_constraint uses it), so `a` and `A` were two values to GiST, SP-GiST, btree, hash and
+  WITHOUT OVERLAPS alike; `<>` refused them for each other. And GiST's entries are keyed by the value's bytes (only btree and hash have key collations).
+- Now `IndexConstraint::by_values` says how many of the first operators are `=` on columns whose equal values have one key in the entries the index keeps (btree and hash under their key collation; GiST where equal means equal
+  bytes: not under a nondeterministic collation, nor an unconstrained bpchar): those rows are looked at (`dml::near_keys`). Where many share them, or there are none, the search structure is asked, and what that can't narrow reads
+  the table. A condition under a nondeterministic collation narrows nothing.
+- **Writing many rows was quadratic** (INSERT .. SELECT of 4,000 ranges 12.5 s, 18.6 0.23): a transaction's own rows were placed under a fixed mapping of a key's top 32 bits, by which whole numbers are all one. `Own` maps them
+  anew as they grow and goes on after its journal is spilled. A table's structure kept the mapping it was built with, over a young table a handful of rows' or none: `Quant::fit` leaves room for a hundred times the span on both
+  sides, and a small structure is made again sooner (`Grid::stale`). And each new entry in progress was compared with all the transaction's earlier ones under the lock manager's mutex (`ExclList::speculative` now): 7 s for
+  32,000 rows under a plain `EXCLUDE USING btree (t WITH =)`, every other session waiting for its locks meanwhile.
+  A row with a long value stored out of line, in any column, is placed with it (`Txn::whole_own`): without it every later row was compared with it.
+- A table's rows are checked against each other in one go (`dml::first_conflict`): grouped by every `=` column (`equality_keys`, as a btree keys them, under any collation), in big groups by what a structure places near.
+- **Only ADD CONSTRAINT and REINDEX looked at the rows that were there** (IndexCheckExclusion): ATTACH PARTITION, ADD on a partitioned table with partitions, ALTER COLUMN TYPE (a USING or another COLLATE) and SET EXPRESSION let
+  conflicting rows in, also under a PRIMARY KEY WITHOUT OVERLAPS, empty periods too. `build_index` checks now, and the end of an ALTER for each index over changed values (`Ddl::check_exclusion`); VACUUM FULL and CLUSTER don't, as in 18.6, nor ADD COLUMN and SET LOGGED, whose rewrites 18.6 checks too: they leave
+  the values as they are.
+- **The constraint added to a partitioned table never reached the partitions it had** (`exclusion_constraint` made the parent's index only), PRIMARY KEY and UNIQUE .. WITHOUT OVERLAPS too: nothing was checked there, ever. And a
+  partition attached with an exclusion constraint of other operators counted as having the parent's. Under ONLY the index is invalid until each partition has one, as in 18.6; a partition's index of a UNIQUE .. WITHOUT OVERLAPS
+  is named `.._excl`.
+- 18.6 lets `a` and `A` in with SP-GiST under a nondeterministic collation (its search goes by bytes, so does `WHERE t = 'A'`): on purpose not followed.
+- PERIOD foreign keys over a range type with a collation: the check that a period is covered, and whether an update shrank it, compared bounds by bytes.
+- An enum key beside a domain key in one constraint: every UPDATE failed with "operator does not exist: en = dt" (the pair's columns were taken for the table's columns of those numbers).
+- **A session's search_path switched constraints off**: the operator was looked up by name on the reader's path, so an `=` of one's own schema, or a path without citext's schema (text's `=` then), let duplicates in; ADD CONSTRAINT
+  over citext never found any (an index is built under a restricted path). It is the index's operator class's now (`Catalog::exclusion_operator`), pg_catalog's else.
+- **OPEN, AND WORSE THAN A WRONG ANSWER: every other stored expression is still looked up on the reader's search_path** (a369-1v is the barrier, a367-57 the cure). With `SET search_path = mine, pg_catalog` and a function `mine.abs`,
+  `PARTITION BY RANGE (abs(i))` puts a row INTO THE WRONG PARTITION, and it stays there when the path is right again: silent damage in the data. CHECKs, domain checks, trigger WHEN, rules, policies and security_barrier views
+  answer by one's own operators; expression indexes aren't matched; without the extension's schema on the path citext's `=` in a CHECK is text's. Scripts: a369's shadow.sql, sp2.sql and rls.sql in ~/.cache/a371/a371-23.
+- OPEN: `EXCLUDE USING gist (t gist_trgm_ops WITH %)` and any operator an extension or a user made is refused (42883, before too): the constraint keeps the operator's name alone, resolved by the reader's search_path.
+- An operator class of one's own whose `=` finds 5 and -5 equal (`EXCLUDE USING btree (i mine.by_abs WITH OPERATOR(mine.=))`) let both in: the entry of the same value was looked for. Its rows are compared one by one now
+  (`Catalog::equal_has_key`), as a unique index by such a class is (a370). OPEN: the operator's schema isn't kept, so conexclop and
+  pg_get_constraintdef say pg_catalog's `=` (the query below doesn't find such a table's duplicates), and a `WITH =` that is no member of the class is taken for the member of
+  that name where 18.6 refuses it (42809).
+- ALTER COLUMN TYPE and an index's operator class: PostgreSQL makes the index again from its definition, which names no class that is its type's default. So that one, written or not, becomes the new type's default (`Ddl::classes_of_new_type`), and any
+  other must take the new type (42804; a unique index by a made class went on over another type). citext is taken by text's classes, name isn't. Golden a371_alter_class.
+- `EXCLUDE USING gist` over citext is refused as in 18.6 (btree_gist's class for text has no citext operator); it was accepted and compared by case or not as the search_path was. One that exists keeps citext's `=`.
+- Cost: an INSERT into `EXCLUDE USING gist (t WITH =)` with t under a nondeterministic collation, or into `USING spgist (t WITH =)`, still reads the table (18.6 searches the index); another column that narrows (a range) keeps it
+  fast. Entries keyed under the collation would need another entry format for GiST; SP-GiST's come with a371-11.
+- **Tables that hold duplicates already** (made since exclusion constraints came): nothing checks them at the start. This finds them, one row a pair (psql, `\gexec` runs the queries it makes):
+
+```sql
+SELECT format('SELECT %L AS con, a.c AS row, b.c AS other FROM (SELECT ctid c, %s FROM ONLY %s%s) a JOIN (SELECT ctid c, %s FROM ONLY %s%s) b ON a.c < b.c AND %s',
+              n.conrelid::regclass || '.' || n.conname, k.keys, n.conrelid::regclass, w, k.keys, n.conrelid::regclass, w, k.ops)
+FROM pg_constraint n JOIN pg_index i ON i.indexrelid = n.conindid,
+     LATERAL (SELECT coalesce(' WHERE ' || pg_get_expr(i.indpred, i.indrelid), '') w) p,
+     LATERAL (SELECT string_agg(format('(%s)%s k%s', pg_get_indexdef(i.indexrelid, s, false), ' COLLATE ' || nullif(i.indcollation[s - 1], 0)::regcollation, s), ', ') keys,
+                     string_agg(format('a.k%s OPERATOR(%I.%s) b.k%s', s, o.oprnamespace::regnamespace, o.oprname, s), ' AND ') ops
+              FROM generate_series(1, i.indnkeyatts) s JOIN pg_operator o ON o.oid = n.conexclop[s]) k
+WHERE n.conexclop IS NOT NULL AND (SELECT relkind FROM pg_class WHERE oid = n.conrelid) = 'r'
+\gexec
+```
+  Partitions that lack their parent's constraint (DROP CONSTRAINT and ADD on the parent gives it to them):
+
+```sql
+SELECT n.conrelid::regclass AS parent, n.conname, i.inhrelid::regclass AS partition, pg_get_constraintdef(n.oid)
+FROM pg_constraint n JOIN pg_class p ON p.oid = n.conrelid AND p.relkind = 'p' JOIN pg_index x ON x.indexrelid = n.conindid AND x.indisvalid JOIN pg_inherits i ON i.inhparent = n.conrelid
+WHERE n.conexclop IS NOT NULL AND NOT EXISTS (SELECT FROM pg_constraint c WHERE c.conparentid = n.oid AND c.conrelid = i.inhrelid AND c.conexclop = n.conexclop)
+ORDER BY 1, 2, 3;
+```
+Goldens a371_excl_equal, a371_excl_partitions. Random constraints beside 18.6: `tools/random-sessions/excl.py <engine port> <18.6 port> <seconds> <seed>`; seconds of each write by the number of rows: `excl_grow.py <port> <rows..>`.
