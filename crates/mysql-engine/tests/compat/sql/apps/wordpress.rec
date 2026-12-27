@@ -501,7 +501,7 @@
   post_mime_type | varchar(100) | utf8mb4_unicode_520_ci | NO |  |  |  | select,insert,update,references | 
   comment_count | bigint | \N | NO |  | 0 |  | select,insert,update,references | 
   rows 23
->>> 539f3d51 s1 INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_excerpt`,
+>>> e5df3706 s1 INSERT INTO `wp_posts` (`post_author`, `post_date`, `post_date_gmt`, `post_content`, `post_excerpt`,
   ok 1 id 1
 >>> 56ead332 s1 INSERT INTO `wp_term_relationships` (`term_taxonomy_id`, `object_id`) VALUES (1, 1)
   ok 1
@@ -616,7 +616,7 @@
 # post_mime_type var_string(400) charset 246 not_null from wordpress.wp_posts
 # comment_count longlong(20) charset 63 not_null from wordpress.wp_posts
   = ID | post_author | post_date | post_date_gmt | post_content | post_title | post_excerpt | post_status | comment_status | ping_status | post_password | post_name | to_ping | pinged | post_modified | post_modified_gmt | post_content_filtered | post_parent | guid | menu_order | post_type | post_mime_type | comment_count
-  1 | 1 | 2026-12-26 08:52:11 | 2026-12-26 08:52:11 | <!-- wp:paragraph -->\n<p>Welcome to WordPress. This is your first post. Edit or delete it, then start writing!</p>\n<!-- /wp:paragraph --> | Hello world! |  | publish | open | open |  | hello-world |  |  | 2026-12-26 08:52:11 | 2026-12-26 08:52:11 |  | 0 | http://127.0.0.1:8181/?p=1 | 0 | post |  | 1
+  1 | 1 | 2026-12-26 08:52:11 | 2026-12-26 08:52:11 | <!-- wp:paragraph -->\n<p>Some words.</p>\n<!-- /wp:paragraph --> | Hello world! |  | publish | open | open |  | hello-world |  |  | 2026-12-26 08:52:11 | 2026-12-26 08:52:11 |  | 0 | http://127.0.0.1:8181/?p=1 | 0 | post |  | 1
   rows 1
 >>> 6beae537 s1 UPDATE `wp_options` SET `option_value` = '/index.php/%year%/%monthnum%/%day%/%postname%/' WHERE `opt
   ok 1 Rows matched: 1  Changed: 1  Warnings: 0
@@ -2623,7 +2623,7 @@
 # post_mime_type var_string(400) charset 246 not_null from wordpress.wp_posts
 # comment_count longlong(20) charset 63 not_null from wordpress.wp_posts
   = ID | post_author | post_date | post_date_gmt | post_content | post_title | post_excerpt | post_status | comment_status | ping_status | post_password | post_name | to_ping | pinged | post_modified | post_modified_gmt | post_content_filtered | post_parent | guid | menu_order | post_type | post_mime_type | comment_count
-  1 | 1 | 2026-12-26 08:52:11 | 2026-12-26 08:52:11 | <!-- wp:paragraph -->\n<p>Welcome to WordPress. This is your first post. Edit or delete it, then start writing!</p>\n<!-- /wp:paragraph --> | Hello world! |  | publish | open | open |  | hello-world |  |  | 2026-12-26 08:52:11 | 2026-12-26 08:52:11 |  | 0 | http://127.0.0.1:8181/?p=1 | 0 | post |  | 1
+  1 | 1 | 2026-12-26 08:52:11 | 2026-12-26 08:52:11 | <!-- wp:paragraph -->\n<p>Some words.</p>\n<!-- /wp:paragraph --> | Hello world! |  | publish | open | open |  | hello-world |  |  | 2026-12-26 08:52:11 | 2026-12-26 08:52:11 |  | 0 | http://127.0.0.1:8181/?p=1 | 0 | post |  | 1
   4 | 0 | 2026-12-26 08:52:17 | 2026-12-26 08:52:17 | body 1 | It's |  | publish | open | open |  | post-1 |  |  | 2026-12-26 08:52:31 | 2026-12-26 08:52:31 |  | 0 | http://127.0.0.1:8181/?p=4 | 0 | post |  | 1
   6 | 0 | 2026-12-26 08:52:23 | 2026-12-26 08:52:23 | body 3 | Post 3 |  | publish | open | open |  | post-3 |  |  | 2026-12-26 08:52:23 | 2026-12-26 08:52:23 |  | 0 | http://127.0.0.1:8181/?p=6 | 0 | post |  | 0
   rows 3

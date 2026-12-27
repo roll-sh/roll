@@ -13,6 +13,7 @@ def shape(q):
 def short(m):
     """Applications' long texts are bulk and their authors': what matters here is the statement around them."""
     v = m[0]
+    if "<!-- wp:" in v: return "'<p>Some words.</p>'"
     if len(v) <= 160: return v
     try: json.loads(re.sub(r"\\(.)", r"\1", v[1:-1])); return v
     except ValueError: return f"'long text of {len(v)}'"
@@ -27,6 +28,8 @@ for a in apps:
         elif kind == "Init DB": lines.append(f"{s}: USE `{arg}`")
         elif kind == "Quit": lines.append(f"{s} leaves")
         elif kind in ("Query", "Execute") and arg:
+            # (What HELP answers is MySQL's manual.)
+            if re.match(r"(?i)help\b", arg): skipped += 1; continue
             if re.match(r"(?i)\(*\s*(select|show|desc|explain|with|set (names|session|sql|character|@@|autocommit|time))\b", arg) and not re.search(r"(?i)last_insert_id|for update|for share|get_lock|release_lock|found_rows", arg):
                 k = shape(arg) if arg[:3].lower() != "set" else s + arg
                 seen[k] += 1

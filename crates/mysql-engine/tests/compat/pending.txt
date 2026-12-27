@@ -336,7 +336,6 @@ apps/tools 0eb6256e columns
 apps/tools 10718914 columns
 apps/tools 10971751 columns
 apps/tools 23ac9e63 columns
-apps/tools 271df7f4 answer
 apps/tools 3066c050 answer
 apps/tools 31c83178 columns
 apps/tools 32c8330b columns
