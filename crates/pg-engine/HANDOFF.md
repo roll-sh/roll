@@ -50136,3 +50136,10 @@ Tests app_concurrency::an_imported_snapshot_sees_its_rows (also `against_referen
   On ab69b818f5, where such a call ran once a statement, 213 finds in 1,322 functions; with a365-43b none in 5,249 but errors of another code or order (area `types`). `RANDOM_QUERIES_FN=1` runs every query that way.
 - Area `selfjoins`: self-joins on a key in LATERAL sub-selects (rv-a368-4's latgen.py), a two-column key joined on one column only, and a merged copy that brings a sub-select. On 2ffc12b6ab, before a368-25 to -28, 253 finds in 45 seconds. In the full suite's list.
 - The suite's bar for a shard counts what was asked of both servers: since cand/a368-22 it took the queries without a row, which run.py leaves out, for not compared, and said "did not run".
+
+## What compares by bytes in a database whose default collation is ICU's (agent 371, cand/a371-22, 2026-12-27)
+
+`types::json::varstr_cmp` compares by the database's default collation, for jsonb. `func/btcmp.rs` used it for what is by bytes whatever the default is: `~<~` and its kin, `bttext_pattern_cmp`, `byteacmp`,
+`gin_cmp_tslexeme`, `bttextcmp` under "C", and the ties of a deterministic collation. They use `json::memcmp` now. A function with a collation gets it in its `FuncDef`: `bpcharcmp`, `btnametextcmp` and `bttextnamecmp`
+never did (`needs_collation` didn't name them), so they were wrong under `COLLATE "en-x-icu"` in every database. Nothing on disk is ordered by `varstr_cmp` but the RANGE partitions of pattern classes (agent 370's).
+Known: `tsvector_cmp` returns 1 where 18.6 returns 31 (the sign is right). Test: locale's bytes.sql.
