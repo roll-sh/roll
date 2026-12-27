@@ -21,9 +21,10 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let backend = Box::new(Memory::new(store.clone()));
-    // (A busy machine that stands still for a second or two doesn't cost a node its leases.)
+    // (A busy machine that stands still for a second or two doesn't cost a node its leases, and one that belongs on another
+    // node goes there when a test says so.)
     let (node_ttl, lease_ttl) = (Duration::from_secs(4), Duration::from_secs(6));
-    let cfg = ClusterConfig { node_ttl, lease_ttl, ..ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()) };
+    let cfg = ClusterConfig { rebalance_every: Duration::from_secs(3600), node_ttl, lease_ttl, ..ClusterConfig::for_tests(name, url, b"sqlite cluster test secret".to_vec()) };
     let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
     node.sqlite.control.join(cluster.clone());
     let internal = sqlite_control::api::router(node.sqlite.clone())
