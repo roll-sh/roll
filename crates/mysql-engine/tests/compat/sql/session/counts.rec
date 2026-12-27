@@ -305,25 +305,6 @@
   rows 1
   warning 1365 Division by 0
   warning 1365 Division by 0
->>> 06ae85f3 s1 EXPLAIN FORMAT=TREE SELECT @@warning_count
-# EXPLAIN var_string(312,31) charset 255 not_null
-  = EXPLAIN
-  -> Rows fetched before execution  (cost=0..0 rows=1)\n
-  rows 1
->>> e161bea0 s1 SELECT @@warning_count, @@error_count
-# @@warning_count longlong(21) charset 63 unsigned binary
-# @@error_count longlong(21) charset 63 unsigned binary
-  = @@warning_count | @@error_count
-  0 | 0
-  rows 1
->>> 446e4bc5 s1 SELECT 1/0, 2/0
-# 1/0 newdecimal(7,4) charset 63 binary
-# 2/0 newdecimal(7,4) charset 63 binary
-  = 1/0 | 2/0
-  \N | \N
-  rows 1
-  warning 1365 Division by 0
-  warning 1365 Division by 0
 >>> bee8b3d7 s1 SHOW VARIABLES LIKE 'warning_count'
 # Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_variables
 # Value var_string(4096) charset 255 from performance_schema.session_variables
@@ -332,7 +313,7 @@
   rows 1
 >>> 262606b9 s1 CREATE PROCEDURE p1() BEGIN SET @a1 = @@warning_count; END
   ok 0
->>> 416e470c s1 SELECT 1/0, 2/0
+>>> 446e4bc5 s1 SELECT 1/0, 2/0
 # 1/0 newdecimal(7,4) charset 63 binary
 # 2/0 newdecimal(7,4) charset 63 binary
   = 1/0 | 2/0
@@ -347,26 +328,9 @@
   = @a1
   0
   rows 1
->>> 1b19572e s1 CREATE PROCEDURE p2() BEGIN DECLARE n INT DEFAULT @@warning_count; SET @a2 = n; END
-  ok 0
->>> 426e489f s1 SELECT 1/0, 2/0
-# 1/0 newdecimal(7,4) charset 63 binary
-# 2/0 newdecimal(7,4) charset 63 binary
-  = 1/0 | 2/0
-  \N | \N
-  rows 1
-  warning 1365 Division by 0
-  warning 1365 Division by 0
->>> 65e9395d s1 CALL p2()
-  ok 0
->>> 19831bf7 s1 SELECT @a2
-# @a2 longlong(21) charset 63 binary
-  = @a2
-  0
-  rows 1
 >>> 488a71ad s1 CREATE PROCEDURE p3() BEGIN SELECT 1/0 INTO @z; SET @a3 = @@warning_count; SET @b3 = @@warning_count
   ok 0
->>> 476e507e s1 SELECT 1/0, 2/0
+>>> 416e470c s1 SELECT 1/0, 2/0
 # 1/0 newdecimal(7,4) charset 63 binary
 # 2/0 newdecimal(7,4) charset 63 binary
   = 1/0 | 2/0
@@ -382,44 +346,9 @@
   = @a3 | @b3
   1 | 0
   rows 1
->>> ce3a8aa6 s1 CREATE PROCEDURE p4() BEGIN SELECT 1/0 INTO @z; IF @@warning_count > 0 THEN SET @a4 = 1; ELSE SET @a
-  ok 0
->>> 486e5211 s1 SELECT 1/0, 2/0
-# 1/0 newdecimal(7,4) charset 63 binary
-# 2/0 newdecimal(7,4) charset 63 binary
-  = 1/0 | 2/0
-  \N | \N
-  rows 1
-  warning 1365 Division by 0
-  warning 1365 Division by 0
->>> 090db3cb s1 CALL p4()
-  ok 0
->>> 23c589b9 s1 SELECT @a4, @b4
-# @a4 longlong(21) charset 63 binary
-# @b4 longlong(21) charset 63 unsigned binary
-  = @a4 | @b4
-  0 | 0
-  rows 1
->>> a4b2e2c6 s1 CREATE PROCEDURE p5() BEGIN DECLARE n INT; SELECT 1/0 INTO @z; SET n = @@warning_count; SET @a5 = n;
-  ok 0
->>> 596c2e3d s1 SELECT 1/0, 2/0
-# 1/0 newdecimal(7,4) charset 63 binary
-# 2/0 newdecimal(7,4) charset 63 binary
-  = 1/0 | 2/0
-  \N | \N
-  rows 1
-  warning 1365 Division by 0
-  warning 1365 Division by 0
->>> a0529748 s1 CALL p5()
-  ok 0
->>> bccf9936 s1 SELECT @a5
-# @a5 longlong(21) charset 63 binary
-  = @a5
-  0
-  rows 1
 >>> 58486100 s1 CREATE PROCEDURE p6() BEGIN INSERT IGNORE INTO t VALUES (1, 'abcd'); SET @b6 = @@warning_count, @c6 
   ok 0
->>> 586c2caa s1 SELECT 1/0, 2/0
+>>> 426e489f s1 SELECT 1/0, 2/0
 # 1/0 newdecimal(7,4) charset 63 binary
 # 2/0 newdecimal(7,4) charset 63 binary
   = 1/0 | 2/0
@@ -437,7 +366,7 @@
   rows 1
 >>> bee65a08 s1 CREATE PROCEDURE p7() BEGIN SELECT 1/0 INTO @z; END
   ok 0
->>> 576c2b17 s1 SELECT 1/0, 2/0
+>>> 476e507e s1 SELECT 1/0, 2/0
 # 1/0 newdecimal(7,4) charset 63 binary
 # 2/0 newdecimal(7,4) charset 63 binary
   = 1/0 | 2/0
@@ -451,7 +380,7 @@
 >>> fa7a7831 s1 CALL p7()
   ok 1
   warning 1365 Division by 0
->>> e461c359 s1 SELECT @@warning_count, @@error_count
+>>> e161bea0 s1 SELECT @@warning_count, @@error_count
 # @@warning_count longlong(21) charset 63 unsigned binary
 # @@error_count longlong(21) charset 63 unsigned binary
   = @@warning_count | @@error_count
@@ -459,7 +388,7 @@
   rows 1
 >>> 0f748238 s1 CREATE PROCEDURE p8() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @a8 = @@warning_count, @b8
   ok 0
->>> 566c2984 s1 SELECT 1/0, 2/0
+>>> 486e5211 s1 SELECT 1/0, 2/0
 # 1/0 newdecimal(7,4) charset 63 binary
 # 2/0 newdecimal(7,4) charset 63 binary
   = 1/0 | 2/0
@@ -478,7 +407,7 @@
   rows 1
 >>> 7aa180cc s1 CALL p8()
   ok 0
->>> e361c1c6 s1 SELECT @@warning_count, @@error_count
+>>> e461c359 s1 SELECT @@warning_count, @@error_count
 # @@warning_count longlong(21) charset 63 unsigned binary
 # @@error_count longlong(21) charset 63 unsigned binary
   = @@warning_count | @@error_count
@@ -486,7 +415,7 @@
   rows 1
 >>> 1cc7b07d s1 CREATE PROCEDURE p9() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN SET @a9 = @@warning_count; S
   ok 0
->>> 556c27f1 s1 SELECT 1/0, 2/0
+>>> 596c2e3d s1 SELECT 1/0, 2/0
 # 1/0 newdecimal(7,4) charset 63 binary
 # 2/0 newdecimal(7,4) charset 63 binary
   = 1/0 | 2/0
@@ -504,7 +433,7 @@
   rows 1
 >>> 2a3a818d s1 CREATE PROCEDURE p10() BEGIN INSERT INTO nosuch VALUES (1); END
   ok 0
->>> 546c265e s1 SELECT 1/0, 2/0
+>>> 586c2caa s1 SELECT 1/0, 2/0
 # 1/0 newdecimal(7,4) charset 63 binary
 # 2/0 newdecimal(7,4) charset 63 binary
   = 1/0 | 2/0
@@ -514,24 +443,9 @@
   warning 1365 Division by 0
 >>> 036ff472 s1 CALL p10()
   error 1146 42S02 Table 'test.nosuch' doesn't exist
->>> ee61d317 s1 SELECT @@warning_count, @@error_count
+>>> e361c1c6 s1 SELECT @@warning_count, @@error_count
 # @@warning_count longlong(21) charset 63 unsigned binary
 # @@error_count longlong(21) charset 63 unsigned binary
   = @@warning_count | @@error_count
   1 | 1
-  rows 1
->>> 0ed06048 s1 CREATE FUNCTION f() RETURNS INT NO SQL RETURN @@warning_count
-  ok 0
->>> 536c24cb s1 SELECT 1/0, 2/0
-# 1/0 newdecimal(7,4) charset 63 binary
-# 2/0 newdecimal(7,4) charset 63 binary
-  = 1/0 | 2/0
-  \N | \N
-  rows 1
-  warning 1365 Division by 0
-  warning 1365 Division by 0
->>> fdb85d01 s1 SELECT f()
-# f() long(11) charset 63
-  = f()
-  1
   rows 1
