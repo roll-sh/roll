@@ -112,20 +112,10 @@ async fn join(shared: &Shared, store: &MemoryStore, name: &'static str) -> (Node
     (node, cluster, at)
 }
 
-/// C. A WebSocket that was silent while its database went to another node goes on, or is closed so that its client connects again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_silent_socket_finds_its_database_again() {
-    let (shared, store) = (Shared::new("sqlite_silent"), MemoryStore::new());
-    let (a, cluster_a, at) = join(&shared, &store, "node-a").await;
-    let (b, cluster_b, _) = join(&shared, &store, "node-b").await;
-    let (id, token) = loop {
-        let d = a.sqlite.control.create(Settings { name: Some("d".into()), ..Default::default() }).await.unwrap();
-        if cluster_a.preferred(&tenant_control::lease_key(PRODUCT, &d.id)).is_some_and(|n| n.id == "node-a") {
-            let token = a.sqlite.tokens().create(&d.id, Default::default()).unwrap().token;
-            break (d.id, token);
-        }
-    };
-    let key = tenant_control::lease_key(PRODUCT, &id);
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+/// A WebSocket on which one statement was answered.
+async fn greeted(at: SocketAddr, token: &str) -> Ws {
     let mut r = format!("ws://{at}/").into_client_request().unwrap();
     r.headers_mut().insert("sec-websocket-protocol", "hrana3".parse().unwrap());
     r.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
@@ -138,6 +128,34 @@ async fn a_silent_socket_finds_its_database_again() {
     for _ in 0..3 {
         assert!(ws.next().await.unwrap().unwrap().to_text().unwrap().contains("ok"));
     }
+    ws
+}
+
+/// C. A WebSocket that was silent while its database went to another node goes on, or is closed so that its client connects again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_socket_finds_its_database_again() {
+    let (shared, store) = (Shared::new("sqlite_silent"), MemoryStore::new());
+    let (a, cluster_a, at) = join(&shared, &store, "node-a").await;
+    let mut sockets = vec![];
+    for _ in 0..8 {
+        let d = a.sqlite.control.create(Settings { name: Some("d".into()), ..Default::default() }).await.unwrap();
+        let token = a.sqlite.tokens().create(&d.id, Default::default()).unwrap().token;
+        sockets.push((d.id, token.clone(), greeted(at, &token).await));
+    }
+    // A node joins, which some of them belong on from now on.
+    let (b, cluster_b, _) = join(&shared, &store, "node-b").await;
+    let until = Instant::now() + Duration::from_secs(10);
+    let (id, token, mut ws) = loop {
+        let theirs = sockets.iter().position(|(id, ..)| cluster_a.preferred(&tenant_control::lease_key(PRODUCT, id)).is_some_and(|n| n.id == "node-b"));
+        if let Some(i) = theirs {
+            break sockets.swap_remove(i);
+        }
+        assert!(Instant::now() < until, "none of 8 belongs on the new node");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let key = tenant_control::lease_key(PRODUCT, &id);
+    let on = |id: i32, r: Value| Message::text(json!({ "type": "request", "request_id": id, "request": r }).to_string());
+    let sql = |id: i32, stream: i32| on(id, json!({ "type": "execute", "stream_id": stream, "stmt": { "sql": "SELECT 1" } }));
     // It says nothing until the database sleeps, and its lease is given back. The next request comes in at the other node.
     let asleep = async {
         while a.sqlite.engine.open_now() > 0 {
@@ -155,6 +173,7 @@ async fn a_silent_socket_finds_its_database_again() {
     }
     assert!(cluster_b.owns(&key));
     assert_eq!(b.data(&token, "SELECT 1").await.0, 200);
+    assert!(b.sqlite.engine.open_now() > 0 && cluster_b.owns(&key) && !cluster_a.owns(&key), "it is served by the other node");
     let (mut said, mut good) = (vec![], false);
     for i in 0..8 {
         // (A new stream each time, as clients do after an error.)
