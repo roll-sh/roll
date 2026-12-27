@@ -30,6 +30,7 @@ mod fulltext;
 mod info;
 mod json;
 mod kept;
+mod listed;
 mod load;
 mod names;
 mod online;

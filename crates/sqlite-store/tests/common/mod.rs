@@ -5,6 +5,7 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::*;
+use parking_lot::Mutex;
 use pg_storage::Objects;
 use sqlite_store::{Store, StoreConfig};
 use std::sync::Arc;
@@ -29,6 +30,60 @@ pub struct S3 {
     pub segments: AtomicU64,
     /// Of a thousand requests for a database's own objects, so many fail; a write may have happened.
     pub failing: AtomicU64,
+    /// How uploads in parts end from now on, the keys of all that were begun, and how many were completed.
+    pub parts: Mutex<Parts>,
+    pub begun: Mutex<Vec<String>>,
+    pub completed: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Parts {
+    #[default]
+    Stored,
+    /// The second part is refused.
+    PartFails,
+    CompleteFails,
+    /// S3 has ended the upload by itself: whatever comes after the first part is a 404.
+    Ended,
+}
+
+#[derive(Debug)]
+struct Upload {
+    inner: Box<dyn MultipartUpload>,
+    how: Parts,
+    parts: u32,
+    completed: Arc<AtomicU64>,
+}
+
+impl Upload {
+    fn refused(&self) -> Error {
+        match self.how {
+            Parts::Ended => Error::NotFound { path: "the upload".into(), source: "NoSuchUpload".into() },
+            _ => Error::Generic { store: "test", source: "refused".into() },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl MultipartUpload for Upload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        self.parts += 1;
+        if self.parts > 1 && matches!(self.how, Parts::PartFails | Parts::Ended) {
+            let e = self.refused();
+            return Box::pin(async { Err(e) });
+        }
+        self.inner.put_part(data)
+    }
+    async fn complete(&mut self) -> Result<PutResult> {
+        if self.how != Parts::Stored {
+            return Err(self.refused());
+        }
+        self.completed.fetch_add(1, Relaxed);
+        self.inner.complete().await
+    }
+    async fn abort(&mut self) -> Result<()> {
+        self.inner.abort().await
+    }
 }
 
 impl std::fmt::Display for S3 {
@@ -82,7 +137,9 @@ impl ObjectStore for S3 {
     }
     async fn put_multipart_opts(&self, to: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
         self.puts.fetch_add(2, Relaxed);
-        self.inner.put_multipart_opts(to, opts).await
+        self.begun.lock().push(to.to_string());
+        let inner = self.inner.put_multipart_opts(to, opts).await?;
+        Ok(Box::new(Upload { inner, how: *self.parts.lock(), parts: 0, completed: self.completed.clone() }))
     }
     async fn get_opts(&self, from: &Path, opts: GetOptions) -> Result<GetResult> {
         self.gets.fetch_add(1, Relaxed);

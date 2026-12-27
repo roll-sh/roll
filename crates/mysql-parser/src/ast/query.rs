@@ -293,6 +293,9 @@ pub enum InsertPriority {
 pub enum InsertSource {
     /// Rows may be empty (`VALUES ()`), and their values [`ExprKind::Default`].
     Values(Vec<Vec<Expr>>),
+    /// Many rows in which there are only literals: where they stand in the text, and how many there are.
+    /// [`crate::rows`] reads them a few at a time; a tree of all takes hundreds of times their text.
+    Listed { span: Span, rows: usize },
     Query(Box<Query>),
 }
 
