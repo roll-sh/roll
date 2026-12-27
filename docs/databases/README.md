@@ -561,9 +561,10 @@ roll's own accounts have no limit, and neither has a rolld without billing.
 - **Stored** is their data as it is now, so deleting data helps at once too. Neither their history counts, which is
   there for days whatever is deleted, nor what a branch shares with where it came from. It is known when a database
   closes; while it is open, what it has grown by since then counts.
-- **All of it together** (history, and the trash) may be three times as much stored: whoever writes and deletes without
-  end fills nothing. An account at that bound is as full as one at the limit until some of it is over; fewer days of
-  history bring that nearer.
+- **All of it together** (history, and the trash) may be ten times as much stored (proposed): whoever writes and deletes
+  without end fills nothing. What was just written is stored twice until it's merged, and a small database that is
+  updated all the time has a long history. An account at that bound is as full as one at the limit until some of it is
+  over; fewer days of history bring that nearer.
 - SQLite keeps the pages of what was deleted for what comes next, and is as large as before: the same database goes on
   in them. `VACUUM` gives them back to the account's others.
 - Past either, a new database or a branch is refused with 409 `limit_reached`, which says which limit and which

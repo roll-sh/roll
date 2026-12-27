@@ -48,7 +48,7 @@ at `/sqlite` or `/mysql` needs that name free: look for such an owner first.
 ## Also
 
 - The two alarms of README.md, "What to watch", go into `deploy/cloud/aws/roll-alerts.yaml`.
-- Of the numbers in README.md, "What an account may have", roll mysql's and the trash's are proposed: decide them.
+- Of the numbers in README.md, "What an account may have", roll mysql's and the bounds with trash and history are proposed: decide them.
   All hold from the first day, where billing is on.
 - **Nothing is charged until there are prices** (`PRICES`, README.md, "Bills and the spend cap"). Either they are decided by
   the day, or the products are free up to the limits until they are, and say so. What is used is recorded either way.

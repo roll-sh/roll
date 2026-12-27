@@ -209,7 +209,13 @@ async fn an_account_has_what_its_plan_gives() {
     let (status, no) = n.call("POST", &format!("{all}/{b}/query"), json!({ "sql": "CREATE TABLE u AS SELECT 1 AS a" })).await;
     assert!(status == 400 && no.to_string().contains("1114"), "{status} {no}");
     // What makes room goes on, and then all does.
+    // (When its rows are out of memory too: at the latest when the database closes.)
     c.query_drop("DROP TABLE t").await.unwrap();
-    n.mysql.control.usage.flush().await;
-    n.console(&b, "CREATE TABLE u AS SELECT 1 AS a").await;
+    let again = async {
+        while n.call("POST", &format!("{all}/{b}/query"), json!({ "sql": "CREATE TABLE u AS SELECT 1 AS a" })).await.0 != StatusCode::OK {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            n.mysql.control.usage.flush().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), again).await.expect("there is room again");
 }

@@ -539,8 +539,9 @@ async fn a_days_use_is_on_the_bill_of_who_paid_then() {
     assert!(c.catalog.find(&ids[1]).unwrap().is_none());
     let bill = said();
     assert_eq!(bill.iter().map(|b| (b.0.as_str(), b.1.as_str())).collect::<Vec<_>>(), [("usr_a", "Stored"), ("usr_a", "Rows written")], "{bill:?}");
-    // (GB-hours of both.)
-    assert!(bill[0].2 > 1_000_000.0 / 1e9 * 24.0, "{bill:?}");
+    // (GB-hours, of both.)
+    let gb_hours = c.usage.totals(&ids[0], 1).unwrap().storage_bytes as f64 / 1e9 * 24.0;
+    assert!(gb_hours > 0.5e6 / 1e9 * 24.0 && bill[0].2 > 1.5 * gb_hours, "{gb_hours} {bill:?}");
     c.bill().await.unwrap();
     assert!(said().is_empty(), "a day is billed once");
 
@@ -549,7 +550,7 @@ async fn a_days_use_is_on_the_bill_of_who_paid_then() {
     c.bill().await.unwrap();
     let bill = said();
     assert_eq!(bill.iter().map(|b| (b.0.as_str(), b.1.as_str())).collect::<Vec<_>>(), [("org_b", "Stored")], "{bill:?}");
-    assert!((0.5e6 / 1e9 * 24.0..0.9e6 / 1e9 * 24.0).contains(&bill[0].2), "{bill:?}");
+    assert!((bill[0].2 - gb_hours).abs() < 1e-9, "{gb_hours} {bill:?}");
     let days = c.catalog.sql().query_row("SELECT COUNT(*) FROM usage_days WHERE id = ?1", [&ids[0]], |r| r.get::<_, i64>(0)).unwrap();
     tomorrow();
     c.bill().await.unwrap();

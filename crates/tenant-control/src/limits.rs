@@ -41,9 +41,13 @@ const MYSQL: Plans = [
     ("scale", Limits { databases: 10_000, stored_bytes: 5_000 * GB }),
 ];
 
-/// **Proposed.** Deleted ones are there for some days more, and deleting has to help at once. So many times each limit, they and
-/// the others together: who makes and deletes without end fills nothing.
+/// **Proposed.** Deleted ones are there for some days more, and deleting has to help at once: so many times the number,
+/// they and the others together. Who makes and deletes without end fills nothing.
 const WITH_TRASH: i64 = 3;
+
+/// **Proposed.** The same for bytes, with all history: so many times what may be stored. More, as a small database that is
+/// updated all the time has a long history, and what was just written is stored twice until it's merged.
+const WITH_HISTORY: i64 = 10;
 
 impl Limits {
     pub fn of(product: Product, plan: &str) -> Option<Limits> {
@@ -131,8 +135,8 @@ impl Allowance {
         if adds == Adds::Copy {
             return Ok(());
         }
-        if held.all_bytes >= WITH_TRASH * l.stored_bytes {
-            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: the {plan} plan has room for {} with those", size(held.all_bytes), size(WITH_TRASH * l.stored_bytes)));
+        if held.all_bytes >= WITH_HISTORY * l.stored_bytes {
+            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: the {plan} plan has room for {} with those", size(held.all_bytes), size(WITH_HISTORY * l.stored_bytes)));
         }
         if held.stored_bytes >= l.stored_bytes {
             return refuse(format!("the {plan} plan stores {} in roll {product}, and this account's databases there store {}: delete what isn't needed, or change the plan", size(l.stored_bytes), size(held.stored_bytes)));
@@ -142,7 +146,7 @@ impl Allowance {
 
     /// Whether its databases may grow.
     pub fn may_grow(&self, held: Held) -> bool {
-        !self.capped && self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes && held.all_bytes < WITH_TRASH * l.stored_bytes)
+        !self.capped && self.limits.is_none_or(|l| held.stored_bytes < l.stored_bytes && held.all_bytes < WITH_HISTORY * l.stored_bytes)
     }
 }
 
@@ -264,9 +268,9 @@ mod tests {
         assert!(!free.may_grow(held(0, 0, 500 * MB)));
         // Deleting helps at once, up to a point: history and the trash are there for some days more.
         let with = |all_bytes| Held { all_bytes, ..held(0, 1, 0) };
-        assert!(free.may_grow(with(1_499 * MB)) && !free.may_grow(with(1_500 * MB)));
-        assert!(one_more(with(1_500 * MB), Adds::Database).unwrap_err().to_string().contains("store 1.5 GB with their history and the deleted ones"));
-        assert!(one_more(with(1_500 * MB), Adds::Copy).is_ok());
+        assert!(free.may_grow(with(4_999 * MB)) && !free.may_grow(with(5_000 * MB)));
+        assert!(one_more(with(5_000 * MB), Adds::Database).unwrap_err().to_string().contains("store 5 GB with their history and the deleted ones"));
+        assert!(one_more(with(5_000 * MB), Adds::Copy).is_ok());
         assert!(none.one_more(PRODUCT, held(1 << 40, 0, i64::MAX), Adds::Database).is_ok() && none.may_grow(held(0, 0, i64::MAX)));
         // At the spend cap nothing is made and nothing grows, whatever the plan. Going back stays a way out.
         let capped = Allowance { capped: true, ..none };
