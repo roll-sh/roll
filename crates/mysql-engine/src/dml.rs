@@ -157,6 +157,10 @@ impl<'a> Writer<'a> {
             self.delete(old, key).await?;
             return self.insert(new, new_key, LockMode::Shared).await;
         }
+        // Somebody changed the row since this transaction's snapshot. It sees the row now, because it changes it, and
+        // has to find it by every index: by entries that stay as they are, but which the snapshot hasn't got.
+        let unseen = self.rows.indexes.len() > 1 && self.tx.snapshot_at().is_some()
+            && self.tx.get(key).await.map_err(from_store)?.is_none_or(|seen| seen != self.rows.encode(old));
         for n in 1..self.rows.indexes.len() {
             if self.is_fulltext(n) {
                 if self.rows.indexes[n].parts.iter().any(|(at, _)| old[*at] != new[*at]) {
@@ -165,7 +169,7 @@ impl<'a> Writer<'a> {
                 continue;
             }
             let (before, after) = (self.rows.entry(n, old, key)?, self.rows.entry(n, new, key)?);
-            if before == after {
+            if before == after && !unseen {
                 continue;
             }
             if before.0 == after.0 {
