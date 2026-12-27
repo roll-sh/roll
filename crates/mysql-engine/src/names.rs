@@ -8,7 +8,7 @@
 use crate::api::Killer;
 use mysql_types::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -56,7 +56,8 @@ struct Wait {
     ticket: i64,
     owner: u32,
     mode: Mode,
-    granted: oneshot::Sender<()>,
+    /// Or not: it is in a circle, and gives way.
+    granted: oneshot::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -84,7 +85,7 @@ impl Entry {
             let w = self.queue.pop_front().unwrap();
             waiting.remove(&w.owner);
             // Its receiver lives as long as it is in the queue: [`Waiting`].
-            if w.granted.send(()).is_ok() {
+            if w.granted.send(true).is_ok() {
                 self.held.push((w.owner, w.mode));
             }
         }
@@ -117,12 +118,13 @@ impl All {
         }
     }
 
-    /// Does `from` wait, through others, for itself? Everybody it can reach is looked at once, and so is
-    /// each place in a queue for each way to wait, however many wait there.
-    fn circle(&self, from: u32) -> bool {
+    /// Does `from` wait, through others, for itself? Then the others of such a circle. Everybody it can reach is
+    /// looked at once, and so is each place in a queue for each way to wait, however many wait there.
+    fn circle(&self, from: u32) -> Option<Vec<u32>> {
         // Of a name and a mode: whether its holders were looked at, and how much of its queue.
         let mut looked: HashMap<(&Name, Mode), (bool, usize)> = HashMap::new();
-        let mut seen = HashSet::from([from]);
+        // Who was met, and by whom.
+        let mut seen = HashMap::from([(from, from)]);
         let mut next = vec![from];
         while let Some(o) = next.pop() {
             let Some((name, mode, ticket)) = self.waiting.get(&o) else { continue };
@@ -141,14 +143,41 @@ impl All {
             }
             for b in found {
                 if b == from {
-                    return true;
+                    let mut others = vec![o];
+                    while let Some(by) = others.last().and_then(|l| seen.get(l)).filter(|by| **by != from) {
+                        others.push(*by);
+                    }
+                    others.retain(|o| *o != from);
+                    return Some(others);
                 }
-                if seen.insert(b) {
+                if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(b) {
+                    e.insert(o);
                     next.push(b);
                 }
             }
         }
-        false
+        None
+    }
+
+    /// `owner` waits, and maybe in a circle. A transaction that is in it and wants to use one more table gives
+    /// way to LOCK TABLES and to DDL, as in MySQL: those have nothing they could begin again with, and would never
+    /// come through beside enough writers. `false`: nobody does, so it is `owner` that can't wait.
+    fn may_wait(&mut self, owner: u32) -> bool {
+        while let Some(others) = self.circle(owner) {
+            let is_use = |o: &u32| self.waiting.get(o).is_some_and(|(_, m, _)| matches!(m, Mode::Use | Mode::Write));
+            if is_use(&owner) {
+                return false;
+            }
+            let Some(loses) = others.into_iter().find(is_use) else { return false };
+            let (name, ..) = self.waiting.remove(&loses).expect("just seen");
+            if let Some(e) = self.names.get_mut(&name)
+                && let Some(at) = e.queue.iter().position(|w| w.owner == loses)
+            {
+                let _ = e.queue.remove(at).expect("it is there").granted.send(false);
+            }
+            self.go_on(&name);
+        }
+        true
     }
 }
 
@@ -193,14 +222,14 @@ struct Waiting<'a> {
     name: &'a Name,
     owner: u32,
     mode: Mode,
-    granted: oneshot::Receiver<()>,
+    granted: oneshot::Receiver<bool>,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let mut all = self.names.0.lock().unwrap();
         all.leave_queue(self.name, self.owner);
-        if self.granted.try_recv().is_ok()
+        if self.granted.try_recv() == Ok(true)
             && let Some(e) = all.names.get_mut(self.name)
         {
             e.release(self.owner, self.mode);
@@ -252,10 +281,10 @@ impl Names {
                 let w = Wait { ticket, owner, mode, granted };
                 if mine { e.queue.push_front(w) } else { e.queue.push_back(w) }
                 all.waiting.insert(owner, (name.clone(), mode, ticket));
-                if all.circle(owner) {
+                if !all.may_wait(owner) {
                     all.leave_queue(&name, owner);
                     all.go_on(&name);
-                    return Err(Error::new(1213, "Deadlock found when trying to get lock; try restarting transaction"));
+                    return Err(deadlock());
                 }
                 Some(wait)
             }
@@ -263,12 +292,17 @@ impl Names {
         if let Some(granted) = granted {
             let mut w = Waiting { names: self, name: &name, owner, mode, granted };
             match killer.wait(self.1, std::pin::pin!(tokio::time::timeout(timeout, &mut w.granted))).await? {
-                Ok(Ok(())) => {}
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return Err(deadlock()),
                 _ => return Err(Error::new(1205, "Lock wait timeout exceeded; try restarting transaction")),
             }
         }
         Ok(Held { names: self.clone(), name, owner, mode })
     }
+}
+
+fn deadlock() -> Error {
+    Error::new(1213, "Deadlock found when trying to get lock; try restarting transaction")
 }
 
 #[cfg(test)]
