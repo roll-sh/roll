@@ -188,9 +188,9 @@ impl Signed {
         &self.identity.account.id
     }
 
-    fn ctx(&self, server: &Arc<Server>, peer: Option<IpAddr>, user_agent: Option<&str>) -> Ctx {
+    pub(crate) fn ctx(&self, server: &Arc<Server>, from: Origin<'_>) -> Ctx {
         let verified = s3_proto::sigv4::Verified { access_key: self.key.id.clone(), payload: s3_proto::sigv4::Payload::Unsigned, stream: None };
-        request(server, peer, user_agent, Some(Auth { key: self.key.clone(), verified, signature: crate::auth::Signature::HEADER, identity: self.identity.clone() }))
+        request(server, from.peer, from.user_agent, Some(Auth { key: self.key.clone(), verified, signature: crate::auth::Signature::HEADER, identity: self.identity.clone() }))
     }
 
     /// May the user do `action` (an S3 action) on `bucket` (and `key`)? With a bucket, the
@@ -198,7 +198,7 @@ impl Signed {
     /// request; without one (`ListAllMyBuckets`, `CreateBucket` of `name`), the user's own
     /// policies.
     pub fn authorize(&self, server: &Arc<Server>, from: Origin<'_>, action: &str, bucket: Option<&str>, key: Option<&str>, identity_only: bool) -> Result<(), ConsoleError> {
-        let ctx = self.ctx(server, from.peer, from.user_agent);
+        let ctx = self.ctx(server, from);
         let denied = |_| ConsoleError::new(403, "AccessDenied", format!("User: {} is not authorized to perform: {action}{}", self.identity.caller_arn, bucket.map(|b| format!(" on resource: {}", crate::access::resource_arn(b, key))).unwrap_or_default()));
         let r = match bucket {
             Some(b) if !identity_only => crate::access::authorize(&ctx, ctx.who(), b, key, action, Need::Admin),
@@ -222,7 +222,7 @@ pub async fn iam(server: &Arc<Server>, caller: Caller<'_>, peer: Option<IpAddr>,
     let action = p.get("Action").ok_or_else(|| ConsoleError::new(400, "MissingAction", "Missing Action"))?.to_string();
     let store = server.store.clone();
     let (ctx, identity) = match caller {
-        Caller::Session(s) => (s.ctx(server, peer, user_agent), s.identity.clone()),
+        Caller::Session(s) => (s.ctx(server, Origin { peer, user_agent }), s.identity.clone()),
         Caller::Root(account) => {
             store.require_account(account).map_err(|e| ConsoleError::new(404, "NoSuchEntity", e.to_string()))?;
             // The account's root user (an admin key over every bucket, never stored).

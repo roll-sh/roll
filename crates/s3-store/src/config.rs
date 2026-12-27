@@ -12,7 +12,7 @@
 
 use crate::error::{Result, StoreError};
 use crate::rows;
-use crate::store::{Store, find_bucket};
+use crate::store::{BucketRow, Store, find_bucket};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use roll_crypto::sha2::{Digest, Sha256};
@@ -158,6 +158,8 @@ pub(crate) fn check_may_be_public(c: &Connection, bucket_id: &str, name: &str, d
 pub(crate) fn drop_bucket_config(c: &Connection, bucket_id: &str) -> Result<()> {
     c.execute("DELETE FROM bucket_config WHERE bucket_id = ?1", [bucket_id])?;
     crate::events::drop_bucket(c, bucket_id)?;
+    crate::setters::drop_bucket(c, bucket_id)?;
+    crate::sends::forget(c, bucket_id)?;
     Ok(())
 }
 
@@ -173,6 +175,39 @@ pub(crate) fn copy_bucket_config(c: &Connection, from: &str, to: &str, denies: O
         c.execute("INSERT INTO bucket_config (bucket_id, kind, id, value) VALUES (?1, ?2, '', ?3)", params![to, kind::POLICY, doc])?;
         // Whom it names is kept by their ids, the same ones for the branch.
         c.execute("INSERT INTO bucket_config (bucket_id, kind, id, value) SELECT ?2, kind, id, value FROM bucket_config WHERE bucket_id = ?1 AND kind = ?3", params![from, to, kind::POLICY_PRINCIPALS])?;
+    }
+    crate::setters::copy_reports(c, from, to)?;
+    crate::sends::copy(c, from, to)
+}
+
+/// Set or remove one configuration value of `b` ([`Store::set_bucket_config`]).
+pub(crate) fn put_row(c: &Connection, b: &BucketRow, kind: &str, id: &str, value: Option<&str>, max: Option<usize>, now: i64) -> Result<()> {
+    // What the CDN has of the bucket may no longer be allowed out.
+    if crate::cdn::guards_access(kind) {
+        crate::cdn::purge_bucket(c, b, now)?;
+    }
+    crate::sends::save(c, &b.id, kind, id, value)?;
+    match value {
+        Some(v) => {
+            if let Some(max) = max
+                && bucket_config_row(c, &b.id, kind, id)?.is_none()
+            {
+                let n: i64 = c.query_row("SELECT count(*) FROM bucket_config WHERE bucket_id = ?1 AND kind = ?2", params![b.id, kind], |r| r.get(0))?;
+                if n as usize >= max {
+                    return Err(StoreError::InvalidArgument(format!("at most {max} {kind} configurations per bucket")));
+                }
+            }
+            c.execute(
+                "INSERT INTO bucket_config (bucket_id, kind, id, value) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (bucket_id, kind, id) DO UPDATE SET value = excluded.value",
+                params![b.id, kind, id, v],
+            )?;
+        }
+        None => {
+            c.execute("DELETE FROM bucket_config WHERE bucket_id = ?1 AND kind = ?2 AND id = ?3", params![b.id, kind, id])?;
+            if kind == kind::INVENTORY {
+                crate::setters::drop_report(c, &b.id, id)?;
+            }
+        }
     }
     Ok(())
 }
@@ -250,30 +285,7 @@ impl Store {
         let now = self.now();
         self.write(|c| {
             let b = find_bucket(c, bucket)?;
-            // What the CDN has of the bucket may no longer be allowed out.
-            if crate::cdn::guards_access(kind) {
-                crate::cdn::purge_bucket(c, &b, now)?;
-            }
-            match value {
-                Some(v) => {
-                    if let Some(max) = max
-                        && bucket_config_row(c, &b.id, kind, id)?.is_none()
-                    {
-                        let n: i64 = c.query_row("SELECT count(*) FROM bucket_config WHERE bucket_id = ?1 AND kind = ?2", params![b.id, kind], |r| r.get(0))?;
-                        if n as usize >= max {
-                            return Err(StoreError::InvalidArgument(format!("at most {max} {kind} configurations per bucket")));
-                        }
-                    }
-                    c.execute(
-                        "INSERT INTO bucket_config (bucket_id, kind, id, value) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (bucket_id, kind, id) DO UPDATE SET value = excluded.value",
-                        params![b.id, kind, id, v],
-                    )?;
-                }
-                None => {
-                    c.execute("DELETE FROM bucket_config WHERE bucket_id = ?1 AND kind = ?2 AND id = ?3", params![b.id, kind, id])?;
-                }
-            }
-            Ok(())
+            put_row(c, &b, kind, id, value, max, now)
         })
         .await
     }

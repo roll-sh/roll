@@ -27,7 +27,7 @@ PATCH /v1/storage/buckets/site | {"replication": {"rules": [{"destination": "cop
 PATCH /v1/storage/buckets/site | {"notifications": {"configurations": [{"destination": "arn:aws:sqs:eu-west-1:1:q"}]}} | admin, out
 PATCH /v1/storage/buckets/site | {"notifications": {"configurations": [{"destination": "arn:roll:queues:shop:uploads"}]}} | admin
 PATCH /v1/storage/buckets/site | {"file_size_limit": "20MB"} | admin
-POST /v1/storage/buckets/site/presign | {"key": "a.txt", "method": "GET"} | reveal, out
+POST /v1/storage/buckets/site/presign | {"key": "a.txt", "method": "GET"} | reveal, and read, out
 POST /v1/storage/buckets/site/presign | {"key": "a.txt", "method": "PUT"} | reveal, and write
 POST /v1/storage/buckets/site/rules | {"preset": "public-read"} | admin, public
 POST /v1/storage/keys | {"name": "reader", "permission": "read"} | reveal

@@ -195,6 +195,7 @@ function KeysPanel({ view, onView }: { view: StorageApiView; onView: (v: Storage
   const { copied, copy } = useCopy();
   const { busy, error, run } = useAction(noop);
   const [rotating, setRotating] = useState(false);
+  const held = !!view.left_out?.service_key;
   return (
     <Panel
       title="API keys"
@@ -220,13 +221,29 @@ function KeysPanel({ view, onView }: { view: StorageApiView; onView: (v: Storage
             <span className="font-mono text-fg">service_role</span>
             <span className="rounded-md border border-danger/40 px-1.5 py-px text-[10px] text-danger">secret</span>
           </p>
-          <SecretField id="service" value={view.service_key} masked={maskSecret(view.service_key, 12)} copied={copied} onCopy={copy} />
-          <p className="text-[11px] text-subtle">Full access to this account&apos;s storage. Servers only: never ship it to a browser.</p>
+          {held ? (
+            <p className="text-[12px] text-muted">
+              Not shown: this key opens every bucket, and a rule in roll&apos;s policy closes some of that to everybody. Only whoever holds roll&apos;s operator
+              token can change the rule. If you need a key, make an access key for single buckets.{" "}
+              <Link href="/dashboard/access/policy" className="text-accent hover:underline">
+                See the rule
+              </Link>
+            </p>
+          ) : (
+            <>
+              <SecretField id="service" value={view.service_key} masked={maskSecret(view.service_key, 12)} copied={copied} onCopy={copy} />
+              <p className="text-[11px] text-subtle">Full access to this account&apos;s storage. Servers only: never ship it to a browser.</p>
+            </>
+          )}
         </div>
       </div>
       <div className="space-y-3 border-t border-line px-5 py-4">
         <ErrorNote error={error} />
-        {rotating ? (
+        {held ? (
+          <p className="text-[12px] text-subtle">
+            If a key leaked, ask whoever holds roll&apos;s operator token to rotate both. The same rule stops it here, because nobody would see the new one.
+          </p>
+        ) : rotating ? (
           <Confirm
             word="rotate"
             action="Rotate keys"

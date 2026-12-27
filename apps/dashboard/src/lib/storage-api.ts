@@ -395,8 +395,10 @@ export interface StorageApiView {
   cdn_endpoint?: string | null;
   /** Public: safe in browsers; requests act as `anon` unless a user token is sent. */
   anon_key: string;
-  /** Secret: full access, for servers only. */
+  /** Secret: full access, for servers only. `"[redacted]"` when roll's policy keeps it out (`left_out`). */
   service_key: string;
+  /** Why a key isn't in the answer, in words: which rule keeps it out and who can change that. */
+  left_out?: { service_key?: string };
   key_generation: number;
   /** Unix ms. */
   keys_issued_at: number;
