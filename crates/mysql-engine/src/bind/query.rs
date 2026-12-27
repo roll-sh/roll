@@ -1086,11 +1086,14 @@ pub(super) fn whole(v: &Value, by: &str) -> Result<Value, Error> {
             let b = b.trim_ascii_start();
             let b = b.strip_prefix(b"+").unwrap_or(b);
             let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
-            match std::str::from_utf8(&b[..digits]) {
-                Ok("") if !b.starts_with(b"-") => Ok(Value::UInt(0)),
-                Ok(n) => n.parse().map(Value::UInt).map_err(|_| wrong()),
-                Err(_) => Err(wrong()),
-            }
+            // One below 0 or past the end is as large as can be: all rows.
+            let below = b.starts_with(b"-") && b[1..].iter().take_while(|c| c.is_ascii_digit()).any(|c| *c != b'0');
+            Ok(Value::UInt(match std::str::from_utf8(&b[..digits]) {
+                _ if below => u64::MAX,
+                Ok("") => 0,
+                Ok(n) => n.parse().unwrap_or(u64::MAX),
+                Err(_) => 0,
+            }))
         }
         _ => Err(wrong()),
     }
@@ -1106,7 +1109,7 @@ pub(crate) fn limit_of(v: &Value, by: &str) -> Result<u64, Error> {
     match whole(v, by)? {
         Value::Null => Ok(0),
         Value::UInt(n) => Ok(n),
-        Value::Int(n) => u64::try_from(n).map_err(|_| Error::new(1690, format!("unsigned integer value is out of range in '{by}'"))),
+        Value::Int(n) => u64::try_from(n).map_err(|_| Error::new(1690, format!("{} integer value is out of range in '{by}'", if by == "EXECUTE" { "unsigned" } else { "signed" }))),
         _ => unreachable!("an integer"),
     }
 }
