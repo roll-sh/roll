@@ -303,7 +303,7 @@ impl Session {
     }
 
     /// `bytes` of a statement's text, counted in `kept`, once there is room.
-    async fn count_text(&self, kept: &mut Kept, bytes: usize) -> Result<()> {
+    pub(crate) async fn count_text(&self, kept: &mut Kept, bytes: usize) -> Result<()> {
         if bytes > LONG && let Err(e) = kept.set(bytes) {
             if !self.waits_for_room(kept, 1).await? {
                 return Err(e);
