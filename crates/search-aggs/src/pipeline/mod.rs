@@ -17,6 +17,7 @@
 pub mod movfn;
 pub mod values;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{AggError, Result};
@@ -761,66 +762,77 @@ fn validate_pipeline(p: &PipelineDef, siblings: &[Arc<AggDef>], parent: Option<&
 
 /// `resolvePipelineAggregatorOrder`: dependency order of a level's pipelines.
 pub fn resolve_order(aggs: &[Arc<AggDef>], pipelines: &[Arc<PipelineDef>]) -> std::result::Result<Vec<Arc<PipelineDef>>, String> {
-    let mut ordered: Vec<Arc<PipelineDef>> = Vec::new();
-    let mut unmarked: Vec<Arc<PipelineDef>> = pipelines.to_vec();
-    let mut temp: Vec<String> = Vec::new();
-    while let Some(first) = unmarked.first().cloned() {
-        visit(&first, aggs, pipelines, &mut ordered, &mut unmarked, &mut temp)?;
+    let mut by_name = HashMap::new();
+    for (i, p) in pipelines.iter().enumerate() {
+        by_name.entry(p.name.as_str()).or_insert(i);
+    }
+    let mut ordered = Vec::with_capacity(pipelines.len());
+    let mut done = vec![false; pipelines.len()];
+    // The pipelines waiting for the one they read, each with the paths it has left, and their names.
+    let mut waiting = Vec::new();
+    let mut names = HashSet::new();
+    for first in 0..pipelines.len() {
+        let mut next = Some(first);
+        loop {
+            if let Some(i) = next {
+                let p = &pipelines[i];
+                if names.contains(p.name.as_str()) {
+                    return Err(format!("Cyclical dependency found with pipeline aggregator [{}]", p.name));
+                }
+                if !done[i] {
+                    names.insert(p.name.as_str());
+                    waiting.push((i, p.kind.buckets_paths().into_iter()));
+                }
+            }
+            let Some((i, paths)) = waiting.last_mut() else { break };
+            let p = &pipelines[*i];
+            next = match paths.next() {
+                Some(path) => pipeline_read(&path, aggs, &by_name)?,
+                None => {
+                    done[*i] = true;
+                    names.remove(p.name.as_str());
+                    ordered.push(p.clone());
+                    waiting.pop();
+                    None
+                }
+            };
+        }
     }
     Ok(ordered)
 }
 
-fn visit(
-    p: &Arc<PipelineDef>,
-    aggs: &[Arc<AggDef>],
-    pipelines: &[Arc<PipelineDef>],
-    ordered: &mut Vec<Arc<PipelineDef>>,
-    unmarked: &mut Vec<Arc<PipelineDef>>,
-    temp: &mut Vec<String>,
-) -> std::result::Result<(), String> {
-    if temp.contains(&p.name) {
-        return Err(format!("Cyclical dependency found with pipeline aggregator [{}]", p.name));
+/// Which of a level's pipelines the `buckets_path` `bp` reads (`None`: an aggregation, or the
+/// bucket itself).
+fn pipeline_read(bp: &str, aggs: &[Arc<AggDef>], pipelines: &HashMap<&str, usize>) -> std::result::Result<Option<usize>, String> {
+    // A malformed path fails the request's validation ("Invalid path element [.] in path
+    // [.]", "Invalid path []"), as `AggregationPath.parse` does here in Elasticsearch.
+    let path = AggPath::parse(bp).map_err(|e| e.reason)?;
+    let Some(first) = path.elements.first() else { return Ok(None) };
+    if bp == "_count" || bp == "_key" {
+        return Ok(None);
     }
-    if !unmarked.iter().any(|u| Arc::ptr_eq(u, p)) {
-        return Ok(());
-    }
-    temp.push(p.name.clone());
-    for bp in p.kind.buckets_paths() {
-        // A malformed path fails the request's validation ("Invalid path element [.] in path
-        // [.]", "Invalid path []"), as `AggregationPath.parse` does here in Elasticsearch.
-        let path = AggPath::parse(&bp).map_err(|e| e.reason)?;
-        let Some(first) = path.elements.first() else { continue };
-        if bp == "_count" || bp == "_key" {
+    let Some(mut agg) = aggs.iter().find(|a| a.name == first.name) else {
+        return match pipelines.get(first.name.as_str()) {
+            Some(&i) => Ok(Some(i)),
+            None => Err(format!("No aggregation found for path [{bp}]")),
+        };
+    };
+    for i in 1..path.elements.len() {
+        let el = &path.elements[i];
+        let last = i == path.elements.len() - 1;
+        if last && (el.name.eq_ignore_ascii_case("_key") || el.name == "_count") {
+            break;
+        }
+        if let Some(sub) = agg.subs.iter().find(|s| s.name == el.name) {
+            agg = sub;
             continue;
         }
-        if let Some(mut agg) = aggs.iter().find(|a| a.name == first.name).cloned() {
-            for i in 1..path.elements.len() {
-                let el = &path.elements[i];
-                let last = i == path.elements.len() - 1;
-                if last && (el.name.eq_ignore_ascii_case("_key") || el.name == "_count") {
-                    break;
-                }
-                if let Some(sub) = agg.subs.iter().find(|s| s.name == el.name) {
-                    agg = sub.clone();
-                    continue;
-                }
-                if last && agg.pipelines.iter().any(|sp| sp.name == el.name) {
-                    continue;
-                }
-                temp.retain(|n| n != &p.name);
-                return Err(format!("No aggregation [{}] found for path [{bp}]", el.name));
-            }
+        if last && agg.pipelines.iter().any(|sp| sp.name == el.name) {
             continue;
         }
-        match pipelines.iter().find(|x| x.name == first.name) {
-            Some(dep) => visit(dep, aggs, pipelines, ordered, unmarked, temp)?,
-            None => return Err(format!("No aggregation found for path [{bp}]")),
-        }
+        return Err(format!("No aggregation [{}] found for path [{bp}]", el.name));
     }
-    unmarked.retain(|u| !Arc::ptr_eq(u, p));
-    temp.retain(|n| n != &p.name);
-    ordered.push(p.clone());
-    Ok(())
+    Ok(None)
 }
 
 /// Applies pipelines to the top level of a final reduce.
@@ -1572,4 +1584,31 @@ impl NativeSelector {
 /// Results that implement Elasticsearch's `HistogramFactory`.
 fn is_histogram_like(v: &AggValue) -> bool {
     matches!(v, AggValue::Histogram(_) | AggValue::DateHistogram(_) | AggValue::AutoDateHistogram(_) | AggValue::VariableWidthHistogram(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_order;
+
+    fn order(aggs: serde_json::Value) -> Result<Vec<String>, String> {
+        let r = crate::parse_value(&aggs).unwrap();
+        resolve_order(&r.aggs, &r.pipelines).map(|o| o.iter().map(|p| p.name.clone()).collect())
+    }
+
+    #[test]
+    fn a_pipeline_comes_after_the_ones_it_reads() {
+        let max = |path: &str| serde_json::json!({ "max_bucket": { "buckets_path": path } });
+        let days = serde_json::json!({ "terms": { "field": "day" }, "aggs": { "sales": { "sum": { "field": "price" } } } });
+        assert_eq!(
+            order(serde_json::json!({ "a": max("b"), "days": days, "b": max("c"), "c": max("days>sales"), "d": max("b"), "e": max("days>_count") })),
+            Ok(["c", "b", "a", "d", "e"].map(String::from).to_vec())
+        );
+        assert_eq!(
+            order(serde_json::json!({ "a": max("b"), "b": max("c"), "c": max("a") })),
+            Err("Cyclical dependency found with pipeline aggregator [a]".into())
+        );
+        assert_eq!(order(serde_json::json!({ "a": max("a") })), Err("Cyclical dependency found with pipeline aggregator [a]".into()));
+        assert_eq!(order(serde_json::json!({ "a": max("b"), "b": max("x") })), Err("No aggregation found for path [x]".into()));
+        assert_eq!(order(serde_json::json!({ "days": days, "a": max("days>x") })), Err("No aggregation [x] found for path [days>x]".into()));
+    }
 }
