@@ -1,0 +1,826 @@
+> CREATE TABLE oc_t (id int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> INSERT INTO oc_t SELECT i, i FROM generate_series(1, 2) i
+-- INSERT 0 2
+
+> CREATE TABLE oc_h (id int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> INSERT INTO oc_h SELECT i, i FROM generate_series(1, 2) i
+-- INSERT 0 2
+
+> CREATE TABLE oc_g (id int)
+-- CREATE TABLE
+
+> INSERT INTO oc_g VALUES (2)
+-- INSERT 0 1
+
+> ANALYZE oc_t, oc_h, oc_g
+-- ANALYZE
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN (SELECT 1 i FROM oc_t WHERE 10 / (g.id - 2) > 0) l ON l.i > h.id) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: ((1 > h.id) AND ((10 / (g.id - 2)) > 0))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN (SELECT 1 i FROM oc_t WHERE 10 / (g.id - 2) > 0) l ON l.i > h.id) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.id > h.id + 5 AND 10 / (g.id - 2) > 0) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: ((t.id > (h.id + 5)) AND ((10 / (g.id - 2)) > 0))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.id > h.id + 5 AND 10 / (g.id - 2) > 0) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_t t RIGHT JOIN oc_h h ON t.id > h.id + 5 AND 10 / (g.id - 2) > 0) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: ((t.id > (h.id + 5)) AND ((10 / (g.id - 2)) > 0))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_t t RIGHT JOIN oc_h h ON t.id > h.id + 5 AND 10 / (g.id - 2) > 0) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_t t WHERE t.id > h.id + 5 AND 10 / (g.id - 2) > 0)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Anti Join
+                Join Filter: ((t.id > (h.id + 5)) AND ((10 / (g.id - 2)) > 0))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_t t WHERE t.id > h.id + 5 AND 10 / (g.id - 2) > 0)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.id > h.id AND 10 / (g.id - 2) > 0) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: ((t.id > h.id) AND ((10 / (g.id - 2)) > 0))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.id > h.id AND 10 / (g.id - 2) > 0) FROM oc_g g
+ERROR 22012: division by zero
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h JOIN oc_t t ON t.id > h.id + 5 AND 10 / (g.id - 2) > 0) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Result
+                One-Time Filter: ((10 / (g.id - 2)) > 0)
+                ->  Nested Loop
+                      Join Filter: (t.id > (h.id + 5))
+                      ->  Seq Scan on oc_h h
+                      ->  Materialize
+                            ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h JOIN oc_t t ON t.id > h.id + 5 AND 10 / (g.id - 2) > 0) FROM oc_g g
+ERROR 22012: division by zero
+
+> SELECT (SELECT count(*) FROM oc_h h WHERE EXISTS (SELECT 1 FROM oc_t t WHERE t.id > h.id + 5 AND 10 / (g.id - 2) > 0)) FROM oc_g g
+ERROR 22012: division by zero
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h FULL JOIN oc_t t ON t.id = h.id AND 10 / (g.id - 2) > 0) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Hash Full Join
+                Hash Cond: (h.id = t.id)
+                Join Filter: ((10 / (g.id - 2)) > 0)
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h FULL JOIN oc_t t ON t.id = h.id AND 10 / (g.id - 2) > 0) FROM oc_g g
+ERROR 22012: division by zero
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND EXISTS (SELECT 1 FROM oc_t z WHERE z.x = g.id + 9) AND 10 / (t.id - 2) + h.id > -99) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Seq Scan on oc_t z
+                  Filter: (x = (g.id + 9))
+          ->  Hash Left Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: ((InitPlan 1).col1 AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND EXISTS (SELECT 1 FROM oc_t z WHERE z.x = g.id + 9) AND 10 / (t.id - 2) + h.id > -99) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND (SELECT count(*) FROM oc_t z WHERE z.x = g.id) > 9) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Aggregate
+                  ->  Seq Scan on oc_t z
+                        Filter: (x = g.id)
+          ->  Hash Left Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: (((InitPlan 1).col1 > 9) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND (SELECT count(*) FROM oc_t z WHERE z.x = g.id) > 9) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_t t WHERE t.x = h.x AND (SELECT max(z.id) FROM oc_t z WHERE z.x = g.id) < 0 AND 10 / (t.id - 2) + h.id > -99)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Aggregate
+                  ->  Seq Scan on oc_t z
+                        Filter: (x = g.id)
+          ->  Hash Anti Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: (((InitPlan 1).col1 < 0) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_t t WHERE t.x = h.x AND (SELECT max(z.id) FROM oc_t z WHERE z.x = g.id) < 0 AND 10 / (t.id - 2) + h.id > -99)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h FULL JOIN oc_t t ON t.x = h.x AND (SELECT max(z.id) FROM oc_t z WHERE z.x = g.id) < 0 AND 10 / (t.id - 2) + h.id > -99) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Aggregate
+                  ->  Seq Scan on oc_t z
+                        Filter: (x = g.id)
+          ->  Hash Full Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: (((InitPlan 1).col1 < 0) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h FULL JOIN oc_t t ON t.x = h.x AND (SELECT max(z.id) FROM oc_t z WHERE z.x = g.id) < 0 AND 10 / (t.id - 2) + h.id > -99) FROM oc_g g
+count:int8
+4
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND EXISTS (SELECT 1 FROM oc_t z WHERE z.x = g.id + 9 AND z.id < h.id) AND h.id + t.id > 99) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          ->  Hash Left Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: (((h.id + t.id) > 99) AND EXISTS(SubPlan 1))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+                SubPlan 1
+                  ->  Seq Scan on oc_t z
+                        Filter: ((id < h.id) AND (x = (g.id + 9)))
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND EXISTS (SELECT 1 FROM oc_t z WHERE z.x = g.id + 9 AND z.id < h.id) AND h.id + t.id > 99) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_t t WHERE now() IS NOT NULL AND h.id = g.id)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Anti Join
+                Join Filter: ((now() IS NOT NULL) AND (h.id = g.id))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_t t WHERE now() IS NOT NULL AND h.id = g.id)) FROM oc_g g
+count:int8
+1
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT g.id, z.n FROM oc_g g LEFT JOIN LATERAL (SELECT count(t.id) n FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND EXISTS (SELECT 1 FROM oc_t z WHERE z.x = g.id + 9) AND 10 / (t.id - 2) + h.id > -99) z ON true
+QUERY PLAN:text
+Nested Loop Left Join
+  ->  Seq Scan on oc_g g
+  ->  Aggregate
+        InitPlan 1
+          ->  Seq Scan on oc_t z
+                Filter: (x = (g.id + 9))
+        ->  Hash Left Join
+              Hash Cond: (h.x = t.x)
+              Join Filter: ((InitPlan 1).col1 AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+              ->  Seq Scan on oc_h h
+              ->  Hash
+                    ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT g.id, z.n FROM oc_g g LEFT JOIN LATERAL (SELECT count(t.id) n FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND EXISTS (SELECT 1 FROM oc_t z WHERE z.x = g.id + 9) AND 10 / (t.id - 2) + h.id > -99) z ON true
+id:int4 | n:int8
+2 | 0
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND g.id IN (SELECT z.x FROM oc_t z WHERE z.id > g.id + 9)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          ->  Hash Left Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: ((ANY (g.id = (hashed SubPlan 1).col1)) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+                SubPlan 1
+                  ->  Seq Scan on oc_t z
+                        Filter: (id > (g.id + 9))
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND g.id IN (SELECT z.x FROM oc_t z WHERE z.id > g.id + 9)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_t t WHERE t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND g.id = ANY (SELECT z.x FROM oc_t z WHERE z.id > g.id + 9))) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          ->  Hash Anti Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: ((ANY (g.id = (hashed SubPlan 1).col1)) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+                SubPlan 1
+                  ->  Seq Scan on oc_t z
+                        Filter: (id > (g.id + 9))
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_t t WHERE t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND g.id = ANY (SELECT z.x FROM oc_t z WHERE z.id > g.id + 9))) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h FULL JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND g.id IN (SELECT z.x FROM oc_t z WHERE z.id > g.id + 9)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          ->  Hash Full Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: ((ANY (g.id = (hashed SubPlan 1).col1)) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+                SubPlan 1
+                  ->  Seq Scan on oc_t z
+                        Filter: (id > (g.id + 9))
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h FULL JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND g.id IN (SELECT z.x FROM oc_t z WHERE z.id > g.id + 9)) FROM oc_g g
+count:int8
+4
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND h.id + t.id IN (SELECT z.x FROM oc_t z WHERE z.id > g.id + 9)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          ->  Hash Left Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: ((ANY ((h.id + t.id) = (hashed SubPlan 1).col1)) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+                SubPlan 1
+                  ->  Seq Scan on oc_t z
+                        Filter: (id > (g.id + 9))
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND h.id + t.id IN (SELECT z.x FROM oc_t z WHERE z.id > g.id + 9)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND (g.id, g.id) = (SELECT z.id, z.x + 1 FROM oc_t z WHERE z.id = g.id)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND (g.id, g.id) < (SELECT z.id - 5, z.x FROM oc_t z WHERE z.id = g.id)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Seq Scan on oc_t z
+                  Filter: (id = g.id)
+          ->  Hash Left Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: ((ROW(g.id, g.id) < ROW((InitPlan 1).col1, (InitPlan 1).col2)) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND 10 / (t.id - 2) + h.id > -99 AND (g.id, g.id) < (SELECT z.id - 5, z.x FROM oc_t z WHERE z.id = g.id)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND h.id + t.id > 99 AND g.id < ALL (SELECT z.x - 5 FROM oc_t z WHERE z.id = g.id)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          ->  Hash Left Join
+                Hash Cond: (h.x = t.x)
+                Join Filter: (((h.id + t.id) > 99) AND (ALL (g.id < (SubPlan 1).col1)))
+                ->  Seq Scan on oc_h h
+                ->  Hash
+                      ->  Seq Scan on oc_t t
+                SubPlan 1
+                  ->  Materialize
+                        ->  Seq Scan on oc_t z
+                              Filter: (id = g.id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_t t ON t.x = h.x AND h.id + t.id > 99 AND g.id < ALL (SELECT z.x - 5 FROM oc_t z WHERE z.id = g.id)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> DROP ROLE IF EXISTS oc_u
+NOTICE 00000: role "oc_u" does not exist, skipping
+-- DROP ROLE
+
+> CREATE ROLE oc_u
+-- CREATE ROLE
+
+> CREATE FUNCTION oc_may(int) RETURNS bool LANGUAGE plpgsql STABLE COST 1000 AS 'BEGIN RETURN $1 <> 2; END'
+-- CREATE FUNCTION
+
+> CREATE TABLE oc_p (id int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> INSERT INTO oc_p SELECT i, i FROM generate_series(1, 4) i
+-- INSERT 0 4
+
+> ALTER TABLE oc_p ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON oc_p USING (oc_may(id))
+-- CREATE POLICY
+
+> ANALYZE oc_p
+-- ANALYZE
+
+> GRANT ALL ON oc_p, oc_h, oc_g, oc_t TO oc_u
+-- GRANT
+
+> SET ROLE oc_u
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) > -99 AND g.id = 2) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: (g.id = 2)
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: (oc_may(id) AND ((10 / (id - 2)) > '-99'::integer))
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) > -99 AND g.id = 2) FROM oc_g g
+count:int8
+6
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON t.id > h.id AND 10 / (t.id - 2) > -99 AND 10 / (g.id - 3) < 0) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: ((t.id > h.id) AND ((10 / (g.id - 3)) < 0))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: (oc_may(id) AND ((10 / (id - 2)) > '-99'::integer))
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON t.id > h.id AND 10 / (t.id - 2) > -99 AND 10 / (g.id - 3) < 0) FROM oc_g g
+count:int8
+4
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN (SELECT 1 i, p.id FROM oc_p p WHERE g.id = 2 AND 10 / (p.id - 2) > -99) l ON l.i >= h.id) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: ((g.id = 2) AND (1 >= h.id))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p p
+                            Filter: (oc_may(id) AND ((10 / (id - 2)) > '-99'::integer))
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN (SELECT 1 i, p.id FROM oc_p p WHERE g.id = 2 AND 10 / (p.id - 2) > -99) l ON l.i >= h.id) FROM oc_g g
+count:int8
+4
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_p t WHERE g.id > 1 AND 10 / (t.id - 2) + h.id > 99)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Anti Join
+                Join Filter: ((g.id > 1) AND (((10 / (t.id - 2)) + h.id) > 99))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_p t WHERE g.id > 1 AND 10 / (t.id - 2) + h.id > 99)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_p t FULL JOIN oc_h h ON t.id = h.id AND g.id = 2 AND 10 / (t.id - 2) > -99) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Hash Full Join
+                Hash Cond: (t.id = h.id)
+                Join Filter: ((g.id = 2) AND ((10 / (t.id - 2)) > '-99'::integer))
+                ->  Seq Scan on oc_p t
+                      Filter: oc_may(id)
+                ->  Hash
+                      ->  Seq Scan on oc_h h
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_p t FULL JOIN oc_h h ON t.id = h.id AND g.id = 2 AND 10 / (t.id - 2) > -99) FROM oc_g g
+count:int8
+4
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN (oc_p a JOIN oc_p b ON a.id = b.id) ON a.x > h.id AND g.id = 2 AND 10 / (a.id - 2) + b.x > -99) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: ((b.x > h.id) AND (g.id = 2))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p b
+                            Filter: (oc_may(id) AND (((10 / (id - 2)) + x) > '-99'::integer))
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN (oc_p a JOIN oc_p b ON a.id = b.id) ON a.x > h.id AND g.id = 2 AND 10 / (a.id - 2) + b.x > -99) FROM oc_g g
+count:int8
+4
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND (g.id + 1) * 2 + g.id * 3 > 100) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: (((((g.id + 1) * 2) + (g.id * 3)) > 100) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND (g.id + 1) * 2 + g.id * 3 > 100) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_p t WHERE 10 / (t.id - 2) + h.id > -99 AND (g.id + 1) * 2 + g.id * 3 > 100)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Anti Join
+                Join Filter: (((((g.id + 1) * 2) + (g.id * 3)) > 100) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h WHERE NOT EXISTS (SELECT 1 FROM oc_p t WHERE 10 / (t.id - 2) + h.id > -99 AND (g.id + 1) * 2 + g.id * 3 > 100)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h FULL JOIN oc_p t ON t.id = h.id AND 10 / (t.id - 2) + h.id > -99 AND (g.id + 1) * 2 + g.id * 3 > 100) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Hash Full Join
+                Hash Cond: (t.id = h.id)
+                Join Filter: (((((g.id + 1) * 2) + (g.id * 3)) > 100) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_p t
+                      Filter: oc_may(id)
+                ->  Hash
+                      ->  Seq Scan on oc_h h
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h FULL JOIN oc_p t ON t.id = h.id AND 10 / (t.id - 2) + h.id > -99 AND (g.id + 1) * 2 + g.id * 3 > 100) FROM oc_g g
+count:int8
+5
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_p t RIGHT JOIN oc_h h ON 10 / (t.id - 2) + h.id > -99 AND (g.id + 1) * 2 + g.id * 3 > 100) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: (((((g.id + 1) * 2) + (g.id * 3)) > 100) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_p t RIGHT JOIN oc_h h ON 10 / (t.id - 2) + h.id > -99 AND (g.id + 1) * 2 + g.id * 3 > 100) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND g.id::text || 'x' LIKE '%1x') FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: ((((g.id)::text || 'x'::text) ~~ '%1x'::text) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND g.id::text || 'x' LIKE '%1x') FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND (SELECT max(x) FROM oc_t) > 5) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  InitPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Aggregate
+                  ->  Seq Scan on oc_t
+          ->  Nested Loop Left Join
+                Join Filter: (((InitPlan 1).col1 > 5) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND (SELECT max(x) FROM oc_t) > 5) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND (SELECT max(x) + g.id FROM oc_t) > 5) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Aggregate
+                  ->  Seq Scan on oc_t
+          ->  Nested Loop Left Join
+                Join Filter: (((InitPlan 1).col1 > 5) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND (SELECT max(x) + g.id FROM oc_t) > 5) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND g.id = ANY (SELECT x + 5 FROM oc_t)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: ((ANY (g.id = (hashed SubPlan 1).col1)) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+                SubPlan 1
+                  ->  Seq Scan on oc_t
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND g.id = ANY (SELECT x + 5 FROM oc_t)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON t.id > h.id + 9 AND 10 / (g.id - 2) > 0) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: (((10 / (g.id - 2)) > 0) AND (t.id > (h.id + 9)))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON t.id > h.id + 9 AND 10 / (g.id - 2) > 0) FROM oc_g g
+ERROR 22012: division by zero
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (g.id - 2) > 0 AND 5 / t.id > h.id + 9) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: (((10 / (g.id - 2)) > 0) AND ((5 / t.id) > (h.id + 9)))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (g.id - 2) > 0 AND 5 / t.id > h.id + 9) FROM oc_g g
+ERROR 22012: division by zero
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON (SELECT z.x FROM oc_t z WHERE z.id = h.id) > 9 AND (g.id + 1) * 2 + g.id * 3 > 100) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: (((((g.id + 1) * 2) + (g.id * 3)) > 100) AND ((SubPlan 1) > 9))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+                SubPlan 1
+                  ->  Seq Scan on oc_t z
+                        Filter: (id = h.id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON (SELECT z.x FROM oc_t z WHERE z.id = h.id) > 9 AND (g.id + 1) * 2 + g.id * 3 > 100) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM oc_p t WHERE (g.id, g.id) = (SELECT z.id, z.x FROM oc_t z WHERE z.id < g.id + 9) AND 10 / (g.id - 2) > 0) FROM oc_g g
+ERROR 21000: more than one row returned by a subquery used as an expression
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND (g.id, g.id) = (SELECT z.id, z.x + 1 FROM oc_t z WHERE z.id = g.id)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND (h.id::text, g.id) < (SELECT '', z.x FROM oc_t z WHERE z.id = g.id)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          InitPlan 1
+            ->  Seq Scan on oc_t z
+                  Filter: (id = g.id)
+          ->  Nested Loop Left Join
+                Join Filter: ((((10 / (t.id - 2)) + h.id) > '-99'::integer) AND (ROW((h.id)::text, g.id) < ROW((InitPlan 1).col1, (InitPlan 1).col2)))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND (h.id::text, g.id) < (SELECT '', z.x FROM oc_t z WHERE z.id = g.id)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND g.id IN (SELECT z.x FROM oc_t z WHERE z.id > g.id + 9)) FROM oc_g g
+QUERY PLAN:text
+Seq Scan on oc_g g
+  SubPlan 2
+    ->  Aggregate
+          ->  Nested Loop Left Join
+                Join Filter: ((ANY (g.id = (hashed SubPlan 1).col1)) AND (((10 / (t.id - 2)) + h.id) > '-99'::integer))
+                ->  Seq Scan on oc_h h
+                ->  Materialize
+                      ->  Seq Scan on oc_p t
+                            Filter: oc_may(id)
+                SubPlan 1
+                  ->  Seq Scan on oc_t z
+                        Filter: (id > (g.id + 9))
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM oc_h h LEFT JOIN oc_p t ON 10 / (t.id - 2) + h.id > -99 AND g.id IN (SELECT z.x FROM oc_t z WHERE z.id > g.id + 9)) FROM oc_g g
+count:int8
+2
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> DROP TABLE oc_t, oc_h, oc_g, oc_p
+-- DROP TABLE
+
+> DROP FUNCTION oc_may(int)
+-- DROP FUNCTION
+
+> DROP ROLE oc_u
+-- DROP ROLE
+

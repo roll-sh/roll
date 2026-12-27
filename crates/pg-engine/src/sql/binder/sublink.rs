@@ -6,7 +6,7 @@
 
 use super::optimize::{conjuncts, width};
 use crate::catalog::Catalog;
-use crate::sql::expr::{Expr, Subquery, SubqueryKind};
+use crate::sql::expr::{Expr, Joined, Subquery, SubqueryKind};
 use crate::sql::plan::{Access, JoinKind, Plan, ScanPlan};
 use crate::types::Value;
 use std::sync::Arc;
@@ -54,6 +54,9 @@ pub(super) fn pull_up(
             },
             _ => return false,
         };
+        if sub.joined == Joined::No {
+            return false;
+        }
         match sub.kind {
             SubqueryKind::Exists => exists_join(cat, plan, sub, anti, bound).is_some(),
             SubqueryKind::Any if !anti => any_join(cat, plan, sub, unplanned).is_some(),
@@ -126,6 +129,7 @@ fn pull_up_parts(
         };
         let w = width(&plan);
         let joined = match sub.kind {
+            _ if sub.joined == Joined::No => None,
             SubqueryKind::Exists => exists_join(cat, &plan, sub, anti, bound),
             SubqueryKind::Any if !anti => any_join(cat, &plan, sub, unplanned),
             _ => None,
@@ -251,16 +255,13 @@ fn reads_outer(e: &Expr) -> bool {
 /// as distribute_qual_to_rels places a pseudoconstant qual of an outer join's ON clause at
 /// its scope, not as a gating qual of the right side. (Not a policy that reads no column,
 /// `USING (is_member())`: a security qual of its relation, checked before the join's clauses.)
-fn joined_quals((mut corr, local): (Vec<Expr>, Vec<Expr>), anti: bool) -> (Vec<Expr>, Vec<Expr>) {
-    if corr.is_empty() || !anti {
-        return (corr, local);
-    }
-    let (free, local): (Vec<Expr>, Vec<Expr>) =
-        local.into_iter().partition(|e| {
-            e.columns().is_empty() && !e.has_outer_refs() && !crate::sql::explain::expr_volatile_deep(e) && !super::optimize::security_qual(e)
-        });
-    corr.extend(free);
-    (corr, local)
+fn joined_quals(parts: Vec<Expr>, anti: bool) -> (Vec<Expr>, Vec<Expr>) {
+    let anti = anti && parts.iter().any(reads_outer);
+    // (In the order written, which decides between conditions of one cost.)
+    parts.into_iter().partition(|e| {
+        reads_outer(e)
+            || anti && e.columns().is_empty() && !e.has_outer_refs() && !crate::sql::explain::expr_volatile_deep(e) && !super::optimize::security_qual(e)
+    })
 }
 
 /// The scan as the right side of the join: its own quals only, its path chosen again.
@@ -286,7 +287,7 @@ fn sub_rel(p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::D
         if let Some(f) = &s.filter {
             conjuncts(f.clone(), &mut parts);
         }
-        joined_quals(parts.into_iter().partition::<Vec<Expr>, _>(reads_outer), anti)
+        joined_quals(parts, anti)
     };
     if let Some(s) = plain_scan(p) {
         let (corr, local) = split(s);
@@ -307,7 +308,7 @@ fn sub_rel(p: &Plan, anti: bool) -> Option<(Vec<Expr>, Plan, Vec<crate::types::D
         if let Some(f) = filter {
             conjuncts(f.clone(), &mut parts);
         }
-        let (corr, local) = joined_quals(parts.into_iter().partition(reads_outer), anti);
+        let (corr, local) = joined_quals(parts, anti);
         let types = table.columns().iter().map(|(_, t)| t.clone()).collect();
         return Some((
             corr,
@@ -1640,7 +1641,7 @@ fn any_join(cat: &Catalog, plan: &Plan, sub: &Subquery, unplanned: &Unplanned) -
     }
     // A correlated sub-select that isn't a simple one (an aggregate's): convert_ANY_sublink_to_join
     // makes it a LATERAL subquery ("ANY_subquery") the join reads.
-    if let Some(j) = any_join_lateral(cat, plan, sub) {
+    if let Some(j) = any_join_lateral(cat, plan, sub, false) {
         return Some(j);
     }
     // The select list (through the binder's casting projection) over one table scan.
@@ -1778,7 +1779,9 @@ fn any_join(cat: &Catalog, plan: &Plan, sub: &Subquery, unplanned: &Unplanned) -
             };
             (Vec::new(), rhs, types, false)
         }
-        None => return None,
+        // (Any other that PostgreSQL leaves a subquery of the query, LATERAL as it reads this level: with an outer, semi or anti join that does, an
+        // ORDER BY, HAVING, a WITH.)
+        None => return any_join_lateral(cat, plan, sub, true),
     };
     if scan_limited {
         return None;
@@ -2011,9 +2014,10 @@ fn any_join_srf(cat: &Catalog, plan: &Plan, sub: &Subquery) -> Option<Plan> {
 
 /// `any_join` for a correlated sub-select planned as a query level of its own (an
 /// aggregation, or the MIN / MAX InitPlan planning made of one): the join's right side is
-/// that subquery, LATERAL, its outer references the join's values. At most one row (no
+/// that subquery, LATERAL, its outer references the join's values. `copy`: whatever is in it, if PostgreSQL leaves it one
+/// (`Joined::Copy`). At most one row (no
 /// grouping): an inner join, as reduce_unique_semijoins makes it.
-fn any_join_lateral(cat: &Catalog, plan: &Plan, sub: &Subquery) -> Option<Plan> {
+fn any_join_lateral(cat: &Catalog, plan: &Plan, sub: &Subquery, copy: bool) -> Option<Plan> {
     if sub.params.is_empty() || sub.test_op.is_some() {
         return None;
     }
@@ -2038,6 +2042,7 @@ fn any_join_lateral(cat: &Catalog, plan: &Plan, sub: &Subquery) -> Option<Plan> 
         Plan::Scan(s) => s.limit.is_some(),
         _ => false,
     };
+    let whole = whole || copy && sub.joined == Joined::Copy;
     if !whole && !matches!(p, Plan::Agg { .. }) && !(minmax && matches!(p, Plan::One)) {
         return None;
     }

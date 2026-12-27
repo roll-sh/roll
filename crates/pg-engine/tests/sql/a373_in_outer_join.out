@@ -1,0 +1,152 @@
+> CREATE TABLE t (id int PRIMARY KEY, a int, b int, s text)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i % 7, nullif(i % 5, 4), 'm' || i % 4 FROM generate_series(1, 60) i
+-- INSERT 0 60
+
+> CREATE TABLE f (id int, k int, m text)
+-- CREATE TABLE
+
+> INSERT INTO f SELECT i, nullif(i % 9, 8), 'm' || i % 5 FROM generate_series(1, 50) i
+-- INSERT 0 50
+
+> CREATE TABLE w (k int, n int)
+-- CREATE TABLE
+
+> INSERT INTO w SELECT i % 6, i FROM generate_series(1, 20) i
+-- INSERT 0 20
+
+> ANALYZE t, f, w
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM t WHERE t.id IN (SELECT f.id FROM f WHERE EXISTS (SELECT 1 FROM f g WHERE g.m = t.s AND g.k = f.k))
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop Semi Join
+        ->  Seq Scan on t
+        ->  Subquery Scan on "ANY_subquery"
+              Filter: (t.id = "ANY_subquery".id)
+              ->  Hash Join
+                    Hash Cond: (f.k = g.k)
+                    ->  Seq Scan on f
+                    ->  Hash
+                          ->  HashAggregate
+                                Group Key: g.k
+                                ->  Seq Scan on f g
+                                      Filter: (m = t.s)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM t WHERE t.id IN (SELECT f.id FROM f WHERE NOT EXISTS (SELECT 1 FROM f g WHERE g.m = t.s AND g.k = f.k))
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop Semi Join
+        ->  Seq Scan on t
+        ->  Subquery Scan on "ANY_subquery"
+              Filter: (t.id = "ANY_subquery".id)
+              ->  Hash Anti Join
+                    Hash Cond: (f.k = g.k)
+                    ->  Seq Scan on f
+                    ->  Hash
+                          ->  Seq Scan on f g
+                                Filter: (m = t.s)
+-- EXPLAIN
+
+> SELECT count(*), sum(id) FROM t WHERE t.id IN (SELECT f.id FROM f WHERE EXISTS (SELECT 1 FROM f g WHERE g.m = t.s AND g.k = f.k))
+count:int8 | sum:int8
+45 | 1145
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM t WHERE t.id IN (SELECT f.id FROM f WHERE NOT EXISTS (SELECT 1 FROM f g WHERE g.m = t.s AND g.k = f.k))
+count:int8 | sum:int8
+5 | 130
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM t WHERE t.b < ANY (SELECT f.k FROM f WHERE EXISTS (SELECT 1 FROM f g WHERE g.m = t.s AND g.k = f.k AND g.id > t.id))
+count:int8 | sum:int8
+36 | 834
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM t WHERE t.a IN (SELECT coalesce(w.k, 3) FROM f LEFT JOIN w ON w.k = f.k AND w.n > t.id WHERE f.id < 9)
+count:int8 | sum:int8
+19 | 362
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM t WHERE (t.a, t.b) IN (SELECT f.k, w.k FROM f JOIN w ON w.n = f.id WHERE f.id IN (SELECT g.id FROM f g WHERE g.m = t.s))
+count:int8 | sum:int8
+7 | 110
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM t WHERE t.a IN (SELECT DISTINCT w.k FROM w WHERE w.n <= t.id) AND t.id IN (SELECT f.id FROM f WHERE EXISTS (SELECT 1 FROM f g WHERE g.m = t.s AND g.k = f.k))
+count:int8 | sum:int8
+38 | 956
+-- SELECT 1
+
+> SELECT id, (SELECT count(*) FROM t x WHERE x.id IN (SELECT f.id FROM f WHERE EXISTS (SELECT 1 FROM f g WHERE g.m = x.s AND g.k = f.k AND g.id <> t.id))) FROM t WHERE id < 6 ORDER BY 1
+id:int4 | count:int8
+1 | 45
+2 | 45
+3 | 45
+4 | 45
+5 | 45
+-- SELECT 5
+
+> SELECT t.id, w.n FROM w LEFT JOIN t ON t.id = w.n AND t.id IN (SELECT f.id FROM f WHERE EXISTS (SELECT 1 FROM f g WHERE g.m = t.s AND g.k = f.k)) WHERE w.n < 12 ORDER BY 2
+id:int4 | n:int4
+1 | 1
+2 | 2
+3 | 3
+4 | 4
+5 | 5
+6 | 6
+7 | 7
+NULL | 8
+9 | 9
+10 | 10
+11 | 11
+-- SELECT 11
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM t WHERE t.a IN (SELECT f.k FROM f JOIN w ON w.n = f.id WHERE f.id > t.id)
+QUERY PLAN:text
+Aggregate
+  ->  Hash Semi Join
+        Hash Cond: (t.a = f.k)
+        Join Filter: (f.id > t.id)
+        ->  Seq Scan on t
+        ->  Hash
+              ->  Hash Join
+                    Hash Cond: (f.id = w.n)
+                    ->  Seq Scan on f
+                    ->  Hash
+                          ->  Seq Scan on w
+-- EXPLAIN
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM t WHERE id < 20 AND t.id IN (SELECT f.id FROM f WHERE EXISTS (SELECT 1 FROM f g WHERE g.m = t.s AND g.k = f.k)) RETURNING id
+id:int4
+1
+10
+11
+12
+13
+14
+15
+16
+18
+19
+2
+3
+4
+5
+6
+7
+9
+-- DELETE 17
+
+> ROLLBACK
+-- ROLLBACK
+

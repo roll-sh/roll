@@ -1436,7 +1436,7 @@ impl Binder<'_, '_> {
             col.domain = domain;
             cols.push(col);
             let named = domain.is_some() || self.cat.user_type_name(crate::catalog::system::type_oid(&self.cat, &ty)).is_some();
-            let type_shown = named.then(|| self.cat.format_type(&ty, domain, &self.ctx.search_path));
+            let type_shown = named.then(|| self.cat.format_type(&ty, domain, self.names_path()));
             out.push(sj::ColSpec {
                 name: c.name.clone(),
                 at,

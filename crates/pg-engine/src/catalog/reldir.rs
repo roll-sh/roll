@@ -412,7 +412,7 @@ impl super::Catalog {
             return super::PG_TOAST_OID;
         }
         let name = self.schema_name(d.schema).replacen("pg_temp_", "pg_toast_temp_", 1);
-        self.schema_by_name(&name).map_or(super::PG_TOAST_OID, |s| s.oid)
+        self.schema_unchecked(&name).map_or(super::PG_TOAST_OID, |s| s.oid)
     }
 }
 

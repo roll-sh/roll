@@ -49,13 +49,18 @@ pub trait NameResolver: Send + Sync {
     fn catalog_version(&self) -> Option<u64> {
         None
     }
+    /// These names for what was bound before, when that is looked up differently
+    /// (`names::SearchPath::as_bound`).
+    fn as_bound(&self) -> Option<Arc<dyn NameResolver>> {
+        None
+    }
     /// A user-defined operator as regoper (`with_args`: regoperator) shows it.
     fn oper_display(&self, _oid: u32, _with_args: bool) -> Option<String> {
         None
     }
     /// User-defined operators by (possibly qualified) name: (oid, left type oid, right type oid).
-    fn opers_named(&self, _name: &str) -> Vec<(u32, Option<u32>, u32)> {
-        Vec::new()
+    fn opers_named(&self, _name: &str) -> Result<Vec<(u32, Option<u32>, u32)>> {
+        Ok(Vec::new())
     }
     /// A function as regprocedure shows it: `name(integer,text)`.
     fn proc_signature(&self, _oid: u32) -> Option<String> {
@@ -63,18 +68,18 @@ pub trait NameResolver: Send + Sync {
     }
     /// regconfig / regdictionary input and output.
     fn ts_oid(&self, kind: crate::catalog::tsearch::TsKind, name: &str) -> Result<u32> {
-        crate::catalog::Catalog::default().ts_lookup_text(kind, name, &[])
+        crate::catalog::Catalog::default().ts_lookup_text(kind, name, &crate::catalog::names::SearchPath::engine([]))
     }
     fn ts_name(&self, kind: crate::catalog::tsearch::TsKind, oid: u32) -> Option<String> {
         crate::catalog::Catalog::default().ts_display(kind, oid, &[])
     }
     /// regcollation input: a (possibly qualified) collation name's parts.
-    fn collation_oid(&self, parts: &[String]) -> Option<u32> {
-        match parts {
+    fn collation_oid(&self, parts: &[String]) -> Result<Option<u32>> {
+        Ok(match parts {
             [n] => crate::catalog::system::collation_oid(n),
             [s, n] if s == "pg_catalog" => crate::catalog::system::collation_oid(n),
             _ => None,
-        }
+        })
     }
     /// regcollation output.
     fn collation_name(&self, oid: u32) -> Option<String> {
@@ -2378,7 +2383,7 @@ fn resolve_ts(s: &str, ctx: &FormatCtx, kind: crate::catalog::tsearch::TsKind) -
     }
     match &ctx.names {
         Some(n) => n.ts_oid(kind, s),
-        None => crate::catalog::Catalog::default().ts_lookup_text(kind, s, &[]),
+        None => crate::catalog::Catalog::default().ts_lookup_text(kind, s, &crate::catalog::names::SearchPath::engine([])),
     }
 }
 
@@ -2419,7 +2424,7 @@ fn parse_regoper(s: &str, ctx: &FormatCtx) -> Result<u32> {
         Vec::new()
     };
     if let Some(n) = &ctx.names {
-        ops.extend(n.opers_named(t).iter().map(|o| o.0));
+        ops.extend(n.opers_named(t)?.iter().map(|o| o.0));
     }
     match ops.len() {
         0 => Err(Error::new(
@@ -2492,7 +2497,7 @@ fn parse_regoperator(s: &str, ctx: &FormatCtx) -> Result<u32> {
         && let Some(n) = &ctx.names
     {
         found = n
-            .opers_named(t.split_once('(').map_or(t, |p| p.0).trim())
+            .opers_named(t.split_once('(').map_or(t, |p| p.0).trim())?
             .iter()
             .find(|o| o.1 == left && Some(o.2) == right)
             .map(|o| o.0);
@@ -2521,7 +2526,7 @@ fn parse_regcollation(s: &str, ctx: &FormatCtx) -> Result<u32> {
     }
     let parts = crate::catalog::names::parse_qualified(t)?;
     let found = match &ctx.names {
-        Some(n) => n.collation_oid(&parts),
+        Some(n) => n.collation_oid(&parts)?,
         None => match parts.as_slice() {
             [n] => crate::catalog::system::collation_oid(n),
             [s, n] if s == "pg_catalog" => crate::catalog::system::collation_oid(n),

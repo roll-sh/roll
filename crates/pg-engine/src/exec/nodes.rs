@@ -64,7 +64,12 @@ pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
     {
         need = ctx.logical_need.take();
     }
-    let mut node = crate::stack::guard(|| open_node(plan, need.as_deref(), ctx))?;
+    let kept = if ctx.reruns.get() { super::kept::node(plan, need.as_deref(), ctx) } else { None };
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+    let mut node = match kept {
+        Some(k) => k,
+        None => crate::stack::guard(|| open_node(plan, need.as_deref(), ctx))?,
+    };
     #[cfg(debug_assertions)]
     {
         node = super::widths::Width::wrap(node, plan, need, ctx);
@@ -147,6 +152,48 @@ fn narrow_agg(plan: &Plan, ctx: &ExecCtx) -> Option<Arc<Plan>> {
         input: Arc::new(Plan::Project { input: below.clone(), exprs: keep.iter().map(|&i| exprs[i].clone()).collect() }),
         groups: groups.iter().map(re).collect(),
         sets: None,
+        aggs,
+    }))
+}
+
+/// An Aggregate with a volatile grouping key: the same one over a projection that computes
+/// the key, once for each row (as the target list below PostgreSQL's Aggregate and its Sort
+/// does), its keys and the equal expressions in its aggregates read as that column. Else the
+/// key was computed again for each grouping set, after a sort by it, and in `sum(k)` over
+/// `GROUP BY k`. None: no such key.
+fn keys_once(plan: &Plan) -> Option<Arc<Plan>> {
+    let Plan::Agg { input, groups, sets, aggs } = plan else { return None };
+    if !groups.iter().any(Expr::is_volatile) {
+        return None;
+    }
+    let n = crate::sql::binder::optimize::width(input);
+    let mut exprs: Vec<Expr> = crate::sql::paths::analyzejoins::col_types(input).into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect();
+    exprs.resize_with(n, || Expr::Const(Value::Null, crate::types::DataType::Unknown));
+    for g in groups.iter().map(Expr::uncollated).filter(|g| g.is_volatile()) {
+        if !exprs[n..].iter().any(|e| e.same_as(g)) {
+            exprs.push(g.clone());
+        }
+    }
+    let made = exprs.split_off(n);
+    exprs.extend(made.iter().map(|m| m.unwritten().clone()));
+    let read = |e: &Expr| e.clone().read_as(&made, n);
+    let aggs = aggs
+        .iter()
+        .map(|a| {
+            let mut a = a.clone();
+            a.args = a.args.iter().map(read).collect();
+            a.filter = a.filter.as_ref().map(read);
+            for k in &mut a.order_by {
+                k.expr = read(&k.expr);
+            }
+            a
+        })
+        .collect();
+    let groups = groups.iter().map(read).collect();
+    Some(Arc::new(Plan::Agg {
+        input: Arc::new(Plan::Project { input: input.clone(), exprs }),
+        groups,
+        sets: sets.clone(),
         aggs,
     }))
 }
@@ -379,7 +426,7 @@ fn open_append(inputs: &[Arc<Plan>], inh: bool, ctx: &ExecCtx) -> BoxNode {
     })
 }
 
-fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<BoxNode> {
+pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<BoxNode> {
     use super::need as nd;
     Ok(match &**plan {
         Plan::One => Box::new(VecNode::new(vec![Vec::new()])),
@@ -729,7 +776,14 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             cur: None,
         }),
         // (Grouping sets are a node of their own: none of their code in `AggNode`.)
-        Plan::Agg { input, groups, sets: Some(sets), aggs } => super::groupsets::open(plan, input, groups, sets, aggs, ctx)?,
+        Plan::Agg { input, groups, sets: Some(sets), aggs } => {
+            if let Some(once) = keys_once(plan)
+                && let Plan::Agg { input, groups, aggs, .. } = &*once
+            {
+                return super::groupsets::open(plan, input, groups, sets, aggs, ctx);
+            }
+            super::groupsets::open(plan, input, groups, sets, aggs, ctx)?
+        }
         Plan::Agg {
             input,
             groups,
@@ -738,7 +792,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         } => {
             // (Its estimates from the plan as it is; its expressions and input from the narrowed
             // one, `narrow_agg`.)
-            if let Some(narrow) = narrow_agg(plan, ctx)
+            if let Some(narrow) = keys_once(plan).or_else(|| narrow_agg(plan, ctx))
                 && let Plan::Agg { input, groups, aggs, .. } = &*narrow
             {
                 return Ok(Box::new(
@@ -1113,6 +1167,10 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             // what another writes.
             let mut dml = Vec::new();
             for (id, p) in ctes {
+                // (Read again as far as it ran, where nothing it reads has changed.)
+                if !p.modifies() && ctx.cte_kept(p) && ctx.ctes.borrow().contains_key(id) {
+                    continue;
+                }
                 ctx.cte_plans.borrow_mut().insert(*id, Rc::new(crate::sql::explain::CtePlan::of(p)));
                 let state = if p.modifies() {
                     let st = Rc::new(RefCell::new(CteState {
@@ -8049,6 +8107,8 @@ struct NestLoopNode {
     /// a pair is copied into one row only once it passes (a catalog join's filter rejecting
     /// thousands of pairs of wide rows copied each).
     cond_kernel: Option<Box<super::kernel::K>>,
+    /// Those of `params` that are values of a row further out.
+    passed: Option<Rc<super::kept::Passed>>,
     params: Vec<Expr>,
     nleft: usize,
     nright: usize,
@@ -8453,14 +8513,14 @@ impl NestLoopNode {
     /// or opened (the first time, or when it can't rescan).
     fn open_inner(&mut self, p: &Rc<Row>, ctx: &ExecCtx) -> Result<()> {
         if let Some(n) = self.inner.as_mut()
-            && ctx.with_outer(p.clone(), || n.rescan(ctx))?
+            && ctx.with_outer_again(p.clone(), self.passed.as_ref(), || n.rescan(ctx))?
         {
             return Ok(());
         }
         // (The last one goes first: its scan's marks are made as it ends.)
         self.inner = None;
         let need = self.keep.as_ref().map(|k| (self.nleft..self.nleft + self.nright).map(|i| k.get(i).copied().unwrap_or(false)).collect());
-        self.inner = Some(ctx.with_outer(p.clone(), || open_need(&self.right_plan, need, ctx))?);
+        self.inner = Some(ctx.with_outer_again(p.clone(), self.passed.as_ref(), || open_need(&self.right_plan, need, ctx))?);
         Ok(())
     }
 
@@ -8487,6 +8547,7 @@ impl NestLoopNode {
             right_plan,
             cond_kernel: compile_boxed(cond.as_ref()),
             cond,
+            passed: super::kept::passed(&params),
             params,
             nleft,
             nright,
@@ -8617,7 +8678,7 @@ impl NestLoopNode {
         if self.fixed {
             if self.right.is_none() {
                 let p = eval_all(&self.params, &[], ctx)?;
-                let rows = ctx.with_outer(Rc::new(p), || self.collect_right(ctx))?;
+                let rows = ctx.with_outer_again(Rc::new(p), self.passed.clone().as_ref(), || self.collect_right(ctx))?;
                 self.right_matched = vec![false; rows.len()];
                 self.right = Some(Rc::new(rows));
             }
@@ -8657,7 +8718,7 @@ impl NestLoopNode {
                 return Ok(InnerRows::Rows(rows.clone(), 0));
             }
             let p = eval_all(&self.params, left, ctx)?;
-            let rows = ctx.with_outer(Rc::new(p), || self.collect_right(ctx))?;
+            let rows = ctx.with_outer_again(Rc::new(p), self.passed.clone().as_ref(), || self.collect_right(ctx))?;
             let rows = Rc::new(rows);
             if let (Some(m), Some(k)) = (&mut self.memo, memo_key) {
                 // EMPTY_ENTRY_MEMORY_BYTES and CACHE_TUPLE_BYTES.
@@ -9064,7 +9125,7 @@ impl NestLoopNode {
                     }
                     InnerRows::Stream(p) => {
                         let n = self.inner.as_mut().expect("an inner side open");
-                        match ctx.with_outer(p.clone(), || n.next(ctx))? {
+                        match ctx.with_outer_again(p.clone(), self.passed.as_ref(), || n.next(ctx))? {
                             Some(r) => {
                                 streamed = r;
                                 (usize::MAX, &streamed)
@@ -11800,7 +11861,7 @@ impl Node for RecursiveNode {
                 continue;
             }
             if let Some(p) = self.produced.as_mut() {
-                match ctx.with_gates(&mut self.gates, || p.next(ctx))? {
+                match ctx.again(|| ctx.with_gates(&mut self.gates, || p.next(ctx)))? {
                     Some(r) => match self.keep(r, ctx) {
                         Some(r) => return Ok(Some(r)),
                         None => continue,
@@ -11836,7 +11897,7 @@ impl Node for RecursiveNode {
                 .borrow_mut()
                 .insert(self.id, Rc::new(std::mem::take(&mut self.working)));
             self.gates.clear();
-            self.produced = Some(ctx.with_gates(&mut self.gates, || open(&self.recursive, ctx))?);
+            self.produced = Some(ctx.again(|| ctx.with_gates(&mut self.gates, || open(&self.recursive, ctx)))?);
         }
     }
 }

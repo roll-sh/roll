@@ -80,14 +80,14 @@ fn text_array(items: Vec<Value>) -> Value {
 /// The catalog and search path the text search objects are looked up in.
 struct Lookup {
     catalog: Arc<Catalog>,
-    search_path: Vec<String>,
+    search_path: crate::catalog::names::SearchPath,
 }
 
 impl Lookup {
     fn new(c: &FnCtx) -> Lookup {
         Lookup {
             catalog: c.exec.catalog(),
-            search_path: c.exec.search_path.to_vec(),
+            search_path: c.exec.search_path.clone(),
         }
     }
 
