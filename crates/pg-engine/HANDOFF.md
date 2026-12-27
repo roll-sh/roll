@@ -50397,3 +50397,12 @@ lets it go: run it before the extension's owner drops the extension. That also f
 On purpose not 18.6's: adding a built-in object, a table's row type or an array type is 0A000 (it was taken and forgotten at the next DDL), and so is adding to plpgsql, which a superuser could.
 Tests: tests/data/object_rights.sql, "alter extension: add, drop": every kind from six logins, recorded from 18.6. Golden a375_extension_owner (and that DROP EXTENSION doesn't reach
 what was refused).
+
+## PL/pgSQL assignments convert as exec_cast_value does (agent 374, cand/a374-7, 2026-12-27)
+
+A constant too long for a varchar(n), char(n), bit(n) or varbit(n) variable was cut without an error, also in a trigger's NEW: a failed assignment cast was tried again as an explicit one.
+- Only an assignment binds its conversion into the expression (`coerce_pl`; `Compiled::Query::through_text` where the types have no assignment cast). A DEFAULT, a condition, a loop bound, RETURN and a composite value are evaluated in their own type and converted then
+  (`eval_as`, `Interp::cast`, `exec_cast_value`): through text where there is no assignment cast, read without the type's modifier, which is applied after (5 is `00:00:05` for an interval, nothing for an `interval day`).
+- A condition's name catches every code it has (`string_data_right_truncation` is 22001 and 01004) and names errors alone, as plerrcodes.h does. For a release note: a stored function with `WHEN no_data` or `WHEN warning` fails when it is called (42704), as in 18.6; it was accepted.
+- cand/a365-47 and -54 change the same struct (`Compiled::Query`: `one_snapshot`, `cols` as an Arc) and the functions around it. Whoever lands second type-checks on the first.
+Golden `plpgsql_values_that_do_not_fit`.
