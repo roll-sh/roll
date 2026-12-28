@@ -879,3 +879,45 @@ CREATE TEXT SEARCH TEMPLATE zz (LEXIZE = dsimple_lexize) | CREATE TEXT SEARCH TE
 CREATE TEXT SEARCH PARSER zz (START = prsd_start, GETTOKEN = prsd_nexttoken, END = prsd_end, LEXTYPES = prsd_lextype) | CREATE TEXT SEARCH PARSER zz (START = prsd_start, GETTOKEN = prsd_nexttoken, END = prsd_end, LEXTYPES = prsd_lextype) | waits, ERR 23505 duplicate key value violates unique constraint "pg_ts_parser_prsname_index"
 CREATE OPERATOR FAMILY zz USING btree | CREATE OPERATOR CLASS zz FOR TYPE int USING btree AS OPERATOR 1 < | waits, ERR 23505 duplicate key value violates unique constraint "pg_opfamily_am_name_nsp_index"
 ALTER COLLATION cl RENAME TO zz | CREATE COLLATION zz FROM "C" | waits, ERR 23505 duplicate key value violates unique constraint "pg_collation_name_enc_nsp_index"
+ALTER TYPE e RENAME TO n9 | CREATE TABLE n9(a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TYPE e RENAME TO n9 | CREATE TYPE n9 AS ENUM ('x') | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TYPE e RENAME TO n9 | CREATE DOMAIN n9 AS int | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TYPE e RENAME TO n9 | CREATE TYPE n9 AS (a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TYPE co RENAME TO n9 | CREATE TABLE n9(a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TYPE co RENAME TO n9 | CREATE TYPE n9 AS ENUM ('x') | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TYPE co RENAME TO n9 | CREATE DOMAIN n9 AS int | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TYPE co RENAME TO n9 | CREATE TYPE n9 AS (a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER DOMAIN d RENAME TO n9 | CREATE TABLE n9(a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER DOMAIN d RENAME TO n9 | CREATE TYPE n9 AS ENUM ('x') | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER DOMAIN d RENAME TO n9 | CREATE DOMAIN n9 AS int | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER DOMAIN d RENAME TO n9 | CREATE TYPE n9 AS (a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TABLE k RENAME TO n9 | CREATE TABLE n9(a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TABLE k RENAME TO n9 | CREATE TYPE n9 AS ENUM ('x') | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TABLE k RENAME TO n9 | CREATE SEQUENCE n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+ALTER VIEW v RENAME TO n9 | CREATE TABLE n9(a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER VIEW v RENAME TO n9 | CREATE TYPE n9 AS ENUM ('x') | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER VIEW v RENAME TO n9 | CREATE SEQUENCE n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+ALTER SEQUENCE q RENAME TO n9 | CREATE TABLE n9(a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+ALTER SEQUENCE q RENAME TO n9 | CREATE TYPE n9 AS ENUM ('x') | ok
+ALTER SEQUENCE q RENAME TO n9 | CREATE SEQUENCE n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+ALTER INDEX i1 RENAME TO n9 | CREATE TABLE n9(a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+ALTER INDEX i1 RENAME TO n9 | CREATE TYPE n9 AS ENUM ('x') | ok
+ALTER INDEX i1 RENAME TO n9 | CREATE SEQUENCE n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+CREATE TABLE n9(a int) | ALTER TYPE e RENAME TO n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+CREATE TYPE n9 AS ENUM ('x') | ALTER DOMAIN d RENAME TO n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+CREATE TYPE n9 AS ENUM ('x') | ALTER TABLE k RENAME TO n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+CREATE INDEX n9 ON ct(a) | ALTER SEQUENCE q RENAME TO n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+CREATE DOMAIN n9 AS int | ALTER TYPE co RENAME TO n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER SCHEMA s1 RENAME TO n9 | CREATE SCHEMA n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_namespace_nspname_index"
+CREATE SCHEMA n9 | ALTER SCHEMA s1 RENAME TO n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_namespace_nspname_index"
+ALTER SCHEMA s1 RENAME TO n9 | CREATE SCHEMA s1 | ERR 42P06 schema "s1" already exists
+ALTER TABLE k RENAME TO n9 | CREATE TABLE k(a int) | ERR 42P07 relation "k" already exists
+ALTER TYPE e RENAME TO n9 | CREATE TYPE e AS ENUM () | ERR 42710 type "e" already exists
+ALTER TYPE sx.e SET SCHEMA s1 | CREATE TABLE s1.e(a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TABLE k SET SCHEMA s1 | CREATE TABLE s1.k(a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+ALTER TABLE k RENAME TO n9 | ALTER TABLE k2 RENAME TO n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+ALTER TYPE e RENAME TO n9 | ALTER DOMAIN d RENAME TO n9 | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+CREATE TYPE s1.n9 | DROP SCHEMA s1 CASCADE | waits, ok
+CREATE TYPE s1.n9 | DROP SCHEMA s1 | waits, ERR 2BP01 cannot drop schema s1 because other objects depend on it
+DROP SCHEMA s1 CASCADE | CREATE TYPE s1.n9 | waits, ERR 42704 referenced schema was concurrently dropped
+CREATE TYPE n9 | CREATE TABLE n9(a int) | waits, ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"

@@ -907,39 +907,38 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 names.push((NSPNAME, 0, s.name.clone(), *oid));
             }
         }
-        let rel = |names: &mut Vec<(u32, u32, String, u32)>, oid: u32, schema: u32, name: &str, rowtype: bool| {
-            if rowtype {
-                names.push((TYPNAME, schema, name.to_string(), oid));
-            }
-            names.push((RELNAME, schema, name.to_string(), oid));
+        // (A new relation's type comes before it, a renamed or moved one's after it.)
+        let rel = |names: &mut Vec<(u32, u32, String, u32)>, oid: u32, schema: u32, name: &str, rowtype: bool, new: bool| {
+            let row = [(TYPNAME, rowtype && new), (RELNAME, true), (TYPNAME, rowtype && !new)];
+            names.extend(row.into_iter().filter(|r| r.1).map(|r| (r.0, schema, name.to_string(), oid)));
         };
         for (_, was, now) in before.tables.changes(&self.cat.tables) {
             let Some(t) = now.filter(|t| !t.temporary) else { continue };
             // (Its indexes move to the new schema with it.)
             if was.is_some_and(|w| w.schema != t.schema) {
                 for i in t.indexes.iter().chain(&t.pkey_index).filter_map(|i| self.cat.indexes.get(i)) {
-                    rel(&mut names, i.oid, t.schema, &i.name, false);
+                    rel(&mut names, i.oid, t.schema, &i.name, false, true);
                 }
             }
             if was.is_none_or(|w| w.name != t.name || w.schema != t.schema) {
-                rel(&mut names, t.oid, t.schema, &t.name, t.rowtype != 0);
+                rel(&mut names, t.oid, t.schema, &t.name, t.rowtype != 0, was.is_none());
             }
         }
         for (_, was, now) in before.views.changes(&self.cat.views) {
             if let Some(v) = now.filter(|v| was.is_none_or(|w| w.name != v.name || w.schema != v.schema)) {
-                rel(&mut names, v.oid, v.schema, &v.name, true);
+                rel(&mut names, v.oid, v.schema, &v.name, true, was.is_none());
             }
         }
         for (_, was, now) in before.sequences.changes(&self.cat.sequences) {
             if let Some(s) = now.filter(|s| was.is_none_or(|w| w.name != s.name || w.schema != s.schema)) {
-                rel(&mut names, s.oid, s.schema, &s.name, false);
+                rel(&mut names, s.oid, s.schema, &s.name, false, true);
             }
         }
         for (_, was, now) in before.indexes.changes(&self.cat.indexes) {
             if let Some(i) = now.filter(|i| was.is_none_or(|w| w.name != i.name))
                 && let Some(t) = self.cat.index_table(i.table).filter(|t| !t.temporary)
             {
-                rel(&mut names, i.oid, t.schema, &i.name, false);
+                rel(&mut names, i.oid, t.schema, &i.name, false, true);
             }
         }
         // (Types that are no relation.)
@@ -961,7 +960,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         // (A composite type is a relation of its own.)
         for (_, was, c) in made_or_changed(&before.composites, &self.cat.composites) {
             if was.is_none_or(|b| b.name != c.name || b.schema != c.schema) {
-                rel(&mut names, c.oid, c.schema, &c.name, true);
+                rel(&mut names, c.oid, c.schema, &c.name, true, was.is_none());
             }
         }
         if names.is_empty() {
@@ -980,18 +979,16 @@ impl<'c, 'a> Ddl<'c, 'a> {
         // What committed meanwhile (the transaction waited for, or one that committed after
         // this statement's catalog was taken).
         let now = self.ctx.sess.db.latest_catalog();
-        let known = |oid: u32| self.knew(oid);
+        let at = |c: &Catalog, t: u32, ns: u32, name: &str| c.user_type_name(t).is_some_and(|(s, n, _)| (s, n) == (ns, name));
         for (index, ns, name, mine) in &names {
             let taken = match *index {
-                NSPNAME => now.schema_unchecked(name).is_some_and(|s| !known(s.oid)),
+                NSPNAME => now.schema_unchecked(name).is_some_and(|s| s.oid != *mine && !self.freed(|c| c.schemas.get(&s.oid).is_some_and(|x| x.name == *name))),
                 _ => now.relation_entry(*ns, name).is_some_and(|(kind, oid)| {
                     let rowtype = !matches!(kind, RelKind::Sequence | RelKind::Index);
-                    // (Or one this command read only after it had looked for the name, once it
-                    // had waited for a lock: still there under it here.)
-                    let beside = || *mine != oid && self.cat.relation_place(oid) == Some((*ns, name.as_str()));
-                    (!known(oid) || beside()) && (*index == RELNAME || rowtype)
-                }) || now.composites.values().any(|c| c.schema == *ns && c.name == *name && c.oid != *mine && !known(c.oid))
-                    || *index == TYPNAME && now.type_by_name(Some(*ns), name, &[]).is_some_and(|t| t != *mine && !known(t) && now.user_type_name(t).is_some()),
+                    *mine != oid && (*index == RELNAME || rowtype) && !self.freed(|c| c.relation_place(oid) == Some((*ns, name.as_str())))
+                }) || now.composites.values().any(|c| c.schema == *ns && c.name == *name && c.oid != *mine && !self.freed(|x| at(x, c.oid, *ns, name)))
+                    || *index == TYPNAME
+                        && now.type_by_name(Some(*ns), name, &[]).is_some_and(|t| t != *mine && now.user_type_name(t).is_some() && !self.freed(|c| at(c, t, *ns, name))),
             };
             if taken {
                 let (index_name, detail) = match *index {
@@ -1139,6 +1136,12 @@ impl<'c, 'a> Ddl<'c, 'a> {
         for (_, was, e) in made_or_changed(&before.enums, &self.cat.enums) {
             if was.is_none_or(|b| b.schema != e.schema) {
                 add(NAMESPACE_CLASS, e.schema);
+            }
+        }
+        // (A shell type's too: it refers to nothing else.)
+        for (_, was, b) in made_or_changed(&before.base_types, &self.cat.base_types) {
+            if was.is_none_or(|w| w.ty.schema != b.ty.schema) {
+                add(NAMESPACE_CLASS, b.ty.schema);
             }
         }
         for d in crate::catalog::rows::added(&before.default_acls, &self.cat.default_acls, |d| d.oid).into_iter().filter(|d| d.schema != 0) {
@@ -2047,29 +2050,13 @@ impl<'c, 'a> Ddl<'c, 'a> {
             return true;
         }
         let now = self.ctx.sess.db.latest_catalog();
-        now.relation_entry(schema, name).is_some_and(|(_, oid)| !self.knew(oid))
+        now.relation_entry(schema, name).is_some_and(|(_, oid)| !self.freed(|c| c.relation_place(oid) == Some((schema, name))))
     }
 
-    /// Whether committed object `oid` (a schema, a relation or a composite type) isn't news to
-    /// this command: it was there as the command read the catalog, or this transaction dropped
-    /// it (it's in the catalog the transaction's was made from, and no longer in its own).
-    pub(super) fn knew(&self, oid: u32) -> bool {
-        let has = |c: &Catalog| {
-            c.schemas.contains_key(&oid)
-                || c.tables.contains_key(&oid)
-                || c.views.contains_key(&oid)
-                || c.sequences.contains_key(&oid)
-                || c.indexes.contains_key(&oid)
-                || c.composites.contains_key(&oid)
-                || c.enums.contains_key(&oid)
-                || c.domains.contains_key(&oid)
-                || c.ranges.contains_key(&oid)
-                || c.base_types.contains_key(&oid)
-                || c.functions.contains_key(&oid)
-        };
-        let txn = self.ctx.txn.borrow();
-        has(&self.synced)
-            || txn.catalog_base().is_some_and(|b| has(&b)) && txn.changed_catalog().is_some_and(|own| !has(&own))
+    /// Whether this transaction took a name from the object that has it in what is committed, by a DROP or by another name:
+    /// `there` in a catalog that it has read, and not in its own. (One that somebody else gave the name since is known too.)
+    fn freed(&self, there: impl Fn(&Catalog) -> bool) -> bool {
+        !there(&self.cat) && (there(&self.synced) || self.ctx.txn.borrow().catalog_base().is_some_and(|b| there(&b)))
     }
 
     /// `open_locked` in `mode` with no check before the lock (relation_openrv).
