@@ -518,7 +518,8 @@ impl Drop for InLine<'_> {
 /// They never all wait for each other, whosever databases they are of. One may wait only if what they lack would be within the
 /// bounds once everybody was gone who doesn't wait like that. Of those who stood in a circle one would have come last, and
 /// seen that only the others in it could help: that one is refused, and gives back what they have. (Who doesn't wait here can
-/// stay for long, or wait for something else that one of these has. Only the time ends that.)
+/// stay for long, or wait for something else that one of these has. What sessions and open transactions keep isn't seen
+/// across databases. Only the time ends such a wait.)
 pub struct Stays {
     budget: Arc<Budget>,
     who: Who,
